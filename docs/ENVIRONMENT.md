@@ -241,6 +241,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_DSPARK_VECTOR_EXP` | kernels-sys/src/draft.rs | 0, 1 (default with ARM64 assembly on Linux glibc) | Select vector exponentials for DSpark bidirectional attention and candidate tree probabilities. Rounding may change draft rankings. Target verification is unchanged. | tuning |
 | `OXE_PLANE_HEAD_THP` | kernels-sys/csrc/oxe_plane_head.cpp | `on` (default), `off` | Linux requests huge pages for a 2 MiB-aligned anonymous plane head. Actual promotion depends on the kernel. Anonymous pages consume RAM until close on no-swap hosts. Off, insufficient headroom (512 MiB reserve), allocation or advice failure selects a reclaimable unnamed file under HOME. | tuning |
 | `OXE_Q4K_PAIR` | kernels-sys/build.rs | `on` (default), `off` | Build-time switch for adjacent Q4_K row-pair fusion in the 2–8 lane verify kernel. Off retains the single-pair assembly. | tuning |
 | `OXE_W14_RANGE` | kernels-sys/csrc/oxe_vl.inc | `on` (default), `off` | Use Wave 14 for complete Q4_K and Q6_K slices of at least 64 rows at K 2048, 2560, 3072 or 4096 when split arithmetic is supported. Off restores legacy shape selection and Linux paired gate loads. Restart between runs. | tuning |

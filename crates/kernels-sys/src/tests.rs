@@ -2009,6 +2009,7 @@ fn vl_gemv_bitwise() {
             (136, 2048),
             (64, 768),
             (16, 4096),
+            (8, 10240),
         ] {
             seed += 1;
             let mut rng = Rng::new(seed);
@@ -4367,3 +4368,7 @@ fn pld_peaks_preserve_probability_bits() {
     assert_eq!(peaks, [4, 1, 3]);
     assert_eq!(plain, tapped);
 }
+
+#[cfg(draft_asm)]
+#[path = "dspark_tests.rs"]
+mod dspark;

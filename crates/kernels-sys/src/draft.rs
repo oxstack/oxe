@@ -164,6 +164,182 @@ pub fn cdf(p: &[f32], exclude: usize, target: f32) -> usize {
     last
 }
 
+pub fn q2_panels() -> bool {
+    #[cfg(draft_asm)]
+    return enabled() && std::arch::is_aarch64_feature_detected!("i8mm");
+    #[cfg(not(draft_asm))]
+    false
+}
+
+/// # Safety
+/// Requires q2_panels(), nonzero sizes, 672*blocks bytes per panel,
+/// lanes contiguous Q8_K rows, and lanes disjoint outputs of 8*panels floats.
+#[cfg_attr(not(draft_asm), allow(unused_variables))]
+pub unsafe fn q2_head(
+    w: *const u8,
+    x: *const u8,
+    y: *mut f32,
+    stride: usize,
+    blocks: usize,
+    panels: usize,
+    lanes: usize,
+) {
+    #[cfg(draft_asm)]
+    {
+        unsafe extern "C" {
+            fn oxe_dspark_q2k_8x8_7lane(
+                w: *const u8,
+                x: *const u8,
+                y: *mut f32,
+                stride: usize,
+                blocks: usize,
+                panels: usize,
+                lanes: usize,
+            );
+        }
+        unsafe { oxe_dspark_q2k_8x8_7lane(w, x, y, stride, blocks, panels, lanes) };
+    }
+    #[cfg(not(draft_asm))]
+    unreachable!()
+}
+
+/// # Safety
+/// Requires minicpm5::expert_supported(), two packed Q4_K 256x2048
+/// tiles and seven contiguous Q8_K input rows. Each scratch has at least
+/// 5120 writable bytes. Output spans seven 292-byte blocks at stride 9344.
+/// Inputs, outputs and scratch must be disjoint.
+#[cfg_attr(not(draft_asm), allow(unused_variables))]
+pub unsafe fn gu7(
+    gate: *const u8,
+    up: *const u8,
+    x: *const u8,
+    y: *mut u8,
+    pack: *mut f32,
+    tmp: *mut f32,
+) {
+    #[cfg(draft_asm)]
+    {
+        unsafe extern "C" {
+            #[cfg_attr(
+                target_os = "macos",
+                link_name = "oxe_ggml_cpp_v86_oxe_dspark_gu4_q8k_7lane"
+            )]
+            fn oxe_dspark_gu4_q8k_7lane(
+                gate: *const u8,
+                up: *const u8,
+                x: *const u8,
+                y: *mut u8,
+                pack: *mut f32,
+                tmp: *mut f32,
+            );
+        }
+        unsafe { oxe_dspark_gu4_q8k_7lane(gate, up, x, y, pack, tmp) };
+    }
+    #[cfg(not(draft_asm))]
+    unreachable!()
+}
+
+/// Preserve first-minimum ties and initial fill across both ranges.
+/// A NaN in the initial set requires the original ordered Rust comparisons.
+pub fn try_top64(row: &[f32], ranges: [std::ops::Range<usize>; 2], dst: &mut [(u32, f32)]) -> bool {
+    #[cfg(draft_asm)]
+    if dst.len() == 64 && row.len() <= u32::MAX as usize && enabled() {
+        unsafe extern "C" {
+            fn oxe_w4_top64(x: *const f32, n: usize, base: usize, scores: *mut f32, ids: *mut u32);
+        }
+        let mut ids = [u32::MAX; 64];
+        let mut scores = [f32::NEG_INFINITY; 64];
+        let mut used = 0;
+        for range in ranges {
+            if range.is_empty() {
+                continue;
+            }
+            let base = range.start;
+            let values = &row[range];
+            let take = values.len().min(64 - used);
+            for (i, &v) in values[..take].iter().enumerate() {
+                if v.is_nan() {
+                    return false;
+                }
+                ids[used] = (base + i) as u32;
+                scores[used] = v;
+                used += 1;
+            }
+            let rest = &values[take..];
+            if !rest.is_empty() {
+                // SAFETY: both outputs now have 64 initialized non-NaN entries.
+                unsafe {
+                    oxe_w4_top64(
+                        rest.as_ptr(),
+                        rest.len(),
+                        base + take,
+                        scores.as_mut_ptr(),
+                        ids.as_mut_ptr(),
+                    )
+                };
+            }
+        }
+        for i in 0..64 {
+            dst[i] = (ids[i], scores[i]);
+        }
+        return true;
+    }
+    #[cfg(not(draft_asm))]
+    let _ = (row, ranges, dst);
+    false
+}
+
+pub fn vector_exp() -> bool {
+    #[cfg(draft_asm)]
+    {
+        static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        enabled()
+            && *USE.get_or_init(|| match std::env::var("OXE_DSPARK_VECTOR_EXP").as_deref() {
+                Ok("1") => true,
+                Ok(_) => false,
+                Err(_) => cfg!(all(target_os = "linux", target_env = "gnu")),
+            })
+    }
+    #[cfg(not(draft_asm))]
+    false
+}
+
+/// First context.len() scores become half probabilities. Remaining
+/// scores are normalized in place. Pad both parts to four with -infinity.
+#[cfg_attr(not(draft_asm), allow(unused_variables))]
+pub fn bidir(scores: &mut [f32], context: &mut [u16], scale: f32) {
+    assert!(
+        scores.len() >= context.len()
+            && !scores.is_empty()
+            && scores.len().is_multiple_of(4)
+            && context.len().is_multiple_of(4)
+    );
+    #[cfg(draft_asm)]
+    {
+        unsafe extern "C" {
+            fn oxe_dspark_bidir_softmax_f16(
+                x: *mut f32,
+                n: usize,
+                total: usize,
+                out: *mut u16,
+                scale: f32,
+            );
+        }
+        // SAFETY: both disjoint slices span whole vectors.
+        unsafe {
+            oxe_dspark_bidir_softmax_f16(
+                scores.as_mut_ptr(),
+                context.len(),
+                scores.len(),
+                context.as_mut_ptr(),
+                scale,
+            )
+        };
+    }
+    #[cfg(not(draft_asm))]
+    unreachable!()
+}
+
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;

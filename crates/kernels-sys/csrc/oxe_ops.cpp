@@ -17,6 +17,8 @@ extern "C" {
 
 #if defined(KERNELS_SYS_WAVE2) && !defined(NO_ASM_KERNELS)
 #define KERNELS_SYS_WAVE2_ENABLED
+void oxe_w2_sigmoid_f32(const float *, float *, int64_t);
+void oxe_w2_half_row(const float *, ggml_fp16_t *, int64_t);
 void oxe_w2_rms(const float *, const float *, float *, int64_t, float);
 void oxe_w2_rope(float *, float *, const float *, int);
 void oxe_w2_silu(const float *, const float *, float *, int);
@@ -48,6 +50,7 @@ void oxe_w4_merge(int, const float *, int64_t, const float *, const float *, flo
 void oxe_w4_chunk4(const float *, int64_t, ggml_fp16_t *, int64_t, int, float *, float *, float);
 void oxe_w4_probs(const uint16_t *, int64_t, float *, int64_t, int);
 void oxe_w4_half4(int, const ggml_fp16_t *, int64_t, int, const ggml_fp16_t *, int64_t, float *, int64_t);
+HalfPair oxe_w4_wide1, oxe_w4_wide2, oxe_w4_wide3;
 void oxe_w4_wide4(int, const ggml_fp16_t *, int64_t, int, const ggml_fp16_t *, int64_t, float *, int64_t);
 void oxe_w4_qk8(int64_t, const uint8_t *, int64_t, const void *, const float *, float *, int64_t);
 void oxe_w4_pv4(int, const uint8_t *, int64_t, const float *, int64_t, float *, int64_t);
@@ -241,9 +244,13 @@ float oxe_vec_dot_bf16_f32(int n, const uint16_t * x, const float * y) {
 
 // ggml_cpu_fp32_to_fp16 (from_float of GGML_TYPE_F16; also the f32 -> f16 KV-cache copy)
 void oxe_fp32_to_fp16_row(const float * x, ggml_fp16_t * y, int64_t n) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (n > 0) oxe_w2_half_row(x, y, n);
+#else
     for (int64_t i = 0; i < n; i++) {
         y[i] = GGML_CPU_FP32_TO_FP16(x[i]);
     }
+#endif
 }
 
 void oxe_silu_f32(int n, float * y, const float * x) {
@@ -276,6 +283,15 @@ void oxe_swiglu_f32(int n, float * y, const float * gate, const float * up) {
 
 // unary-ops.cpp op_sigmoid / op_softplus / op_exp, elementwise
 void oxe_sigmoid_f32(int64_t n, float * y, const float * x) {
+#if defined(KERNELS_SYS_WAVE2_ENABLED) && defined(__GLIBC__)
+    // The 32-way exp reduction matches the glibc expf rounding contract.
+    if (n >= 8) {
+        oxe_w2_sigmoid_f32(x, y, n / 8);
+        x += n & ~INT64_C(7);
+        y += n & ~INT64_C(7);
+        n &= 7;
+    }
+#endif
     for (int64_t i = 0; i < n; i++) {
         y[i] = 1.f / (1.f + expf(-x[i]));
     }
@@ -1052,14 +1068,15 @@ void oxe_dot_f16_tile_f32(int n, const ggml_fp16_t * x, int64_t xs, int nx, cons
                           float * out, int64_t ox, int64_t oy, const int * n_full) {
     (void) n_full;
 #ifdef OXE_W4_KV
-    if (n > 0 && n % 8 == 0 && nx >= 4 && ny % 4 == 0 && ox == 1) {
-        const int rows = nx & ~3;
-        for (int c = 0; c < ny; c += 4)
-            oxe_w4_wide4(n, x, xs, rows, y + c * ys, ys, out + c * oy, oy);
-        if (rows == nx) return;
-        x += rows * xs;
-        out += rows;
-        nx -= rows;
+    if (n > 0 && n % 8 == 0 && nx > 0 && ny > 0 && ox == 1) {
+        int c = 0;
+        for (; c <= ny - 4; c += 4)
+            oxe_w4_wide4(n, x, xs, nx, y + c * ys, ys, out + c * oy, oy);
+        if (c < ny) {
+            const auto tail = ny - c == 3 ? oxe_w4_wide3 : ny - c == 2 ? oxe_w4_wide2 : oxe_w4_wide1;
+            tail(n, x, xs, nx, y + c * ys, ys, out + c * oy, oy);
+        }
+        return;
     }
 #endif
     if (n % 8 != 0) {
@@ -1419,7 +1436,7 @@ void oxe_w6_weights32(const float *, int64_t, ggml_fp16_t *, int, float *, float
 void oxe_w6_half32(const ggml_fp16_t *, int64_t, int64_t, const ggml_fp16_t *, float *);
 void oxe_w6_half256(const ggml_fp16_t *, int64_t, int64_t, const ggml_fp16_t *, float *);
 using W6Pv = void(const uint8_t *, int64_t, const float *, float *, int64_t, int64_t, int);
-W6Pv oxe_w6_pv_4, oxe_w6_pv_8;
+W6Pv oxe_w6_pv_16, oxe_w6_pv_4, oxe_w6_pv_8;
 void oxe_w6_merge(int, const float *, int64_t, const float *, const float *, float *, int, float);
 
 // Same buffer contracts as fchunk. Only a complete cached chunk may
@@ -1449,7 +1466,7 @@ bool oxe_w6_attention(const float *s, int64_t ss, int nc, const int *valid, floa
             return true;
         }
     }
-    const int heads = q8 && nc >= 8 ? 8 : 4;
+    const int heads = q8 ? nc : 4;
     for (int c = 0; c < nc; c += heads) {
         if (!q8) {
             if (len == 32) oxe_w6_half32((const ggml_fp16_t *)v, vs, hd, p + len*c, out + c*hd);
@@ -1457,7 +1474,7 @@ bool oxe_w6_attention(const float *s, int64_t ss, int nc, const int *valid, floa
         } else {
             for (int j = 0; j < heads; j += 4)
                 oxe_w4_probs(p + len*(c+j), len, pf+j, heads, len);
-            const auto pv = heads == 8 ? oxe_w6_pv_8 : oxe_w6_pv_4;
+            const auto pv = heads == 16 ? oxe_w6_pv_16 : heads == 8 ? oxe_w6_pv_8 : oxe_w6_pv_4;
             for (int d = 0; d < hd; d += 64/heads)
                 pv((const uint8_t *)v + (d/32)*34, vs, pf, out + c*hd + d, hd, 2 + d%32, len);
         }
@@ -1598,8 +1615,7 @@ void oxe_attn_fmerge_f32(int nch, const float * part, int64_t ps, const float * 
 #ifdef OXE_W4_KV
     if (nch > 0 && d0 >= 0 && d1 > d0 && d1 - d0 >= 16) {
         const int count = (d1 - d0) & ~15;
-        const auto merge = count == 128 || count == 256 ? oxe_w6_merge : oxe_w4_merge;
-        merge(nch, part + d, ps, w, gate + d, out + d, count, inv);
+        oxe_w6_merge(nch, part + d, ps, w, gate + d, out + d, count, inv);
         d += count;
     }
 #endif

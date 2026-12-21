@@ -83,10 +83,24 @@ finish oxe_w4_half4
     faddp v\a\().4s,v\a\().4s,v\b\().4s
     faddp v\c\().4s,v\c\().4s,v\d\().4s
     faddp v\a\().4s,v\a\().4s,v\c\().4s
+    cmp w3,#4
+    b.lo 5f
     str q\a,[x16]
+    b 7f
+5:
+    tbz w3,#1,6f
+    str d\a,[x16]
+    tbz w3,#0,7f
+    add x8,x16,#8
+    st1 {v\a\().s}[2],[x8]
+    b 7f
+6:
+    str s\a,[x16]
+7:
     add x16,x16,x7
 .endm
-entry oxe_w4_wide4
+.macro wide_cols cols
+entry oxe_w4_wide\cols
     lsl x2,x2,#1
     lsl x5,x5,#1
     lsl x7,x7,#2
@@ -95,43 +109,94 @@ entry oxe_w4_wide4
     add x9,x8,x2
     add x10,x9,x2
     add x11,x10,x2
+    // Only the final incomplete group aliases missing rows to row zero.
+    cmp w3,#4
+    b.hs 3f
+    mov x11,x8
+    cmp w3,#3
+    csel x10,x10,x8,hs
+    cmp w3,#2
+    csel x9,x9,x8,hs
+3:
     mov x12,x4
     add x13,x12,x5
     add x14,x13,x5
     add x15,x14,x5
     mov w17,w0
-    .irp i,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-    movi v\i\().4s,#0
-    .endr
+    movi v16.4s,#0
+    movi v17.4s,#0
+    movi v18.4s,#0
+    movi v19.4s,#0
+    movi v20.4s,#0
+    movi v21.4s,#0
+    movi v22.4s,#0
+    movi v23.4s,#0
+    movi v24.4s,#0
+    movi v25.4s,#0
+    movi v26.4s,#0
+    movi v27.4s,#0
+    movi v28.4s,#0
+    movi v29.4s,#0
+    movi v30.4s,#0
+    movi v31.4s,#0
 2:
     ldr q0,[x8],#16
     ldr q1,[x9],#16
     ldr q2,[x10],#16
     ldr q3,[x11],#16
     ldr q4,[x12],#16
+.if \cols > 1
     ldr q5,[x13],#16
+.endif
+.if \cols > 2
     ldr q6,[x14],#16
+.endif
+.if \cols > 3
     ldr q7,[x15],#16
+.endif
     wide fmlal,4,16,17,18,19
+.if \cols > 1
     wide fmlal,5,20,21,22,23
+.endif
+.if \cols > 2
     wide fmlal,6,24,25,26,27
+.endif
+.if \cols > 3
     wide fmlal,7,28,29,30,31
+.endif
     wide fmlal2,4,16,17,18,19
+.if \cols > 1
     wide fmlal2,5,20,21,22,23
+.endif
+.if \cols > 2
     wide fmlal2,6,24,25,26,27
+.endif
+.if \cols > 3
     wide fmlal2,7,28,29,30,31
+.endif
     subs w17,w17,#8
     b.ne 2b
     mov x16,x6
     fold 16,17,18,19
+.if \cols > 1
     fold 20,21,22,23
+.endif
+.if \cols > 2
     fold 24,25,26,27
+.endif
+.if \cols > 3
     fold 28,29,30,31
+.endif
     add x6,x6,#16
     add x1,x1,x2,lsl #2
     subs w3,w3,#4
-    b.ne 1b
-finish oxe_w4_wide4
+    b.gt 1b
+finish oxe_w4_wide\cols
+.endm
+wide_cols 1
+wide_cols 2
+wide_cols 3
+wide_cols 4
 
 // Four K rows by eight queries. Q is already packed in pairs by the
 // hoist path. SMMLA(Q,K) yields two adjacent positions per query.
@@ -816,6 +881,8 @@ finish oxe_w4_above
 // DFlash2's common k=16. The two caller-owned arrays persist across
 // ranges. Recompute the first minimum slot after every replacement.
 // Skip a group of eight only when NO lane beats the current floor.
+#include "oxe_w4_top64.S"
+
 entry oxe_w4_top16
     mov x5,#0
 1:

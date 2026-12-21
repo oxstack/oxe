@@ -866,6 +866,71 @@ finish oxe_w2_top1
 .endif
 .endm
 
+#include "oxe_dspark_bidir_softmax_f16.S"
+#include "oxe_dspark_q2k_8x8_7lane.S"
+entry oxe_w2_half_row
+    cmp x2,#16
+    b.lo 2f
+1:
+    ldp q0,q1,[x0],#32
+    ldp q2,q3,[x0],#32
+    fcvtn v0.4h,v0.4s
+    fcvtn v2.4h,v2.4s
+    fcvtn2 v0.8h,v1.4s
+    fcvtn2 v2.8h,v3.4s
+    stp q0,q2,[x1],#32
+    sub x2,x2,#16
+    cmp x2,#16
+    b.hs 1b
+2:
+    mov x3,#1
+    b 3f
+entry oxe_w2_half_strided
+3:
+    lsl x3,x3,#1
+    cmp x2,#8
+    b.lo 5f
+4:
+    ldp q0,q1,[x0],#32
+    fcvtn v0.4h,v0.4s
+    fcvtn2 v0.8h,v1.4s
+    .irp i,0,1,2,3,4,5,6,7
+    st1 {v0.h}[\i],[x1],x3
+    .endr
+    sub x2,x2,#8
+    cmp x2,#8
+    b.hs 4b
+5:
+    cbz x2,7f
+6:
+    ldr s0,[x0],#4
+    fcvt h0,s0
+    str h0,[x1]
+    add x1,x1,x3
+    subs x2,x2,#1
+    b.ne 6b
+7:
+finish oxe_w2_half_strided
+    OXE_FUNC_END(oxe_w2_half_row)
+
+// Strict glibc attention. Other libm implementations may round differently.
+entry oxe_w2_sigmoid_f32
+    ds_exp_init
+1:
+    ldp q0,q23,[x0],#32
+    fneg v0.4s,v0.4s
+    ds_exp
+    fadd v24.4s,v28.4s,v5.4s
+    fneg v0.4s,v23.4s
+    ds_exp
+    fadd v5.4s,v28.4s,v5.4s
+    fdiv v24.4s,v28.4s,v24.4s
+    fdiv v5.4s,v28.4s,v5.4s
+    stp q24,q5,[x1],#32
+    subs x2,x2,#1
+    b.ne 1b
+finish oxe_w2_sigmoid_f32
+
 entry oxe_w2_silu
     poly_init
 #include "oxe_swiglu16.S"

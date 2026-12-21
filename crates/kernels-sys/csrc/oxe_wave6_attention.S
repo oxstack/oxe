@@ -218,9 +218,56 @@ finish oxe_w6_pv_\heads
 w6_pv 4
 w6_pv 8
 
+// Four V channels shared by all sixteen heads. Preserve time order.
+entry oxe_w6_pv_16
+    lsl x4,x4,#2
+    adr x7,.Lextend
+    ldr q2,[x7]
+    .irp i,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    clearvec \i
+    .endr
+1:
+    ldr h5,[x0]
+    ldr s6,[x0,x5]
+    ldp q1,q3,[x2]
+    ldp q4,q7,[x2,#32]
+    add x2,x2,#64
+    fcvt s5,h5
+    add x0,x0,x1
+    tbl v0.16b,{v6.16b},v2.16b
+    .irp i,1,3,4,7
+    fmul v\i\().4s,v\i\().4s,v5.s[0]
+    .endr
+    scvtf v0.4s,v0.4s,#24
+    fmla v16.4s,v0.4s,v1.s[0]
+    fmla v17.4s,v0.4s,v1.s[1]
+    fmla v18.4s,v0.4s,v1.s[2]
+    fmla v19.4s,v0.4s,v1.s[3]
+    fmla v20.4s,v0.4s,v3.s[0]
+    fmla v21.4s,v0.4s,v3.s[1]
+    fmla v22.4s,v0.4s,v3.s[2]
+    fmla v23.4s,v0.4s,v3.s[3]
+    fmla v24.4s,v0.4s,v4.s[0]
+    fmla v25.4s,v0.4s,v4.s[1]
+    fmla v26.4s,v0.4s,v4.s[2]
+    fmla v27.4s,v0.4s,v4.s[3]
+    fmla v28.4s,v0.4s,v7.s[0]
+    fmla v29.4s,v0.4s,v7.s[1]
+    fmla v30.4s,v0.4s,v7.s[2]
+    fmla v31.4s,v0.4s,v7.s[3]
+    subs w6,w6,#1
+    b.ne 1b
+    .irp i,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str q\i,[x3]
+    add x3,x3,x4
+    .endr
+finish oxe_w6_pv_16
+
 // Chunk rescale. Same ordered FMA and final two multiplies as Wave 4.
 entry oxe_w6_merge
     lsl x2,x2,#2
+    cmp w6,#64
+    b.lo 4f
 1:
     mov w7,w0
     mov x8,x1
@@ -250,7 +297,41 @@ entry oxe_w6_merge
     add x4,x4,#256
     add x5,x5,#256
     subs w6,w6,#64
+    cmp w6,#64
+    b.hs 1b
+    cbz w6,5f
+4:
+1:
+    mov w7,w0
+    mov x8,x1
+    mov x9,x3
+    .irp i,16,17,18,19
+    clearvec \i
+    .endr
+2:
+    ldr s1,[x9],#4
+    fcmp s1,#0.0
+    b.eq 3f
+    .irp i,16,17,18,19
+    ldr q2,[x8,#((\i-16)*16)]
+    fmla v\i\().4s,v2.4s,v1.s[0]
+    .endr
+3:
+    add x8,x8,x2
+    subs w7,w7,#1
+    b.ne 2b
+    .irp i,16,17,18,19
+    ldr q2,[x4,#((\i-16)*16)]
+    fmul v\i\().4s,v\i\().4s,v0.s[0]
+    fmul v\i\().4s,v\i\().4s,v2.4s
+    str q\i,[x5,#((\i-16)*16)]
+    .endr
+    add x1,x1,#64
+    add x4,x4,#64
+    add x5,x5,#64
+    subs w6,w6,#16
     b.ne 1b
+5:
 finish oxe_w6_merge
 
 // Two adjacent V channels by two heads. Finish both head pairs

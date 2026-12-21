@@ -528,6 +528,27 @@ fn attention(bench: bool, snapshot: &mut Vec<u8>) {
                 assert!(expected.iter().zip(&out).all(|(a, b)| *a == b.to_bits()));
                 run(true);
                 assert!(expected.iter().zip(&out).all(|(a, b)| *a == b.to_bits()));
+                for count in (16..=hd).step_by(16) {
+                    out.fill(f32::NAN);
+                    // SAFETY: every partial and the gate cover hd channels.
+                    unsafe {
+                        oxe_w6_merge(
+                            n as _,
+                            part.as_ptr(),
+                            (hd + 1) as _,
+                            w.as_ptr(),
+                            gate.as_ptr(),
+                            out.as_mut_ptr(),
+                            count as _,
+                            inv,
+                        );
+                    }
+                    assert!(expected[..count]
+                        .iter()
+                        .zip(&out)
+                        .all(|(a, b)| *a == b.to_bits()));
+                    assert!(out[count..].iter().all(|v| v.is_nan()));
+                }
                 if bench {
                     eprint!("merge hd={hd} n={n} ");
                     measure(run, 5000);

@@ -658,7 +658,9 @@ impl Fa {
             scr.w.resize(nch.div_ceil(4) * 4, 0.0);
         }
         let rows = self.nkv * hd;
-        let my = rows * tid / nth..rows * (tid + 1) / nth;
+        let unit = if hd.is_multiple_of(16) { 16 } else { 1 };
+        let split = |i| rows / unit * i / nth * unit;
+        let my = split(tid)..split(tid + 1);
         for kvh in 0..self.nkv {
             let a = my.start.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
             let b = my.end.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
@@ -1345,7 +1347,9 @@ impl FaQ8 {
             scr.w.resize(slot_stride.div_ceil(4) * 4, 0.0);
         }
         let rows = self.nkv * hd;
-        let my = rows * tid / nth..rows * (tid + 1) / nth;
+        let unit = if hd.is_multiple_of(16) { 16 } else { 1 };
+        let split = |i| rows / unit * i / nth * unit;
+        let my = split(tid)..split(tid + 1);
         for kvh in 0..self.nkv {
             let a = my.start.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
             let b = my.end.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
