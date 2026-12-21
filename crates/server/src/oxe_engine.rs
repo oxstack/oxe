@@ -31,6 +31,22 @@ use sched::{DetachedPool, Team};
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(feature = "npu-device")]
+struct PrefillRecipe {
+    model: std::path::PathBuf,
+    mode: String,
+    go: Option<std::path::PathBuf>,
+    cpus: Vec<usize>,
+}
+
+#[cfg(feature = "npu-device")]
+struct Handoff {
+    pack: Option<std::sync::Arc<oxn::vdraft_v2::OxvdPack>>,
+    recipe: Option<PrefillRecipe>,
+    decoding: bool,
+    depth: usize,
+}
+
 pub struct OxeEngine {
     #[cfg(test)]
     pub(crate) http_states: Option<std::collections::BTreeMap<u64, Vec<u8>>>,
@@ -56,6 +72,8 @@ pub struct OxeEngine {
     mtp_max_depth: usize,
     #[cfg(feature = "npu-prefill")]
     npu_prefill_identity: Option<String>,
+    #[cfg(feature = "npu-device")]
+    handoff: Handoff,
     /// MTP speculation was asked for (depth > 0) but the model has no usable MTP block: why. The
     /// engine then runs without speculation (`--spec-type none`), reported in /props.
     spec_fallback: Option<String>,
@@ -716,22 +734,31 @@ impl OxeEngine {
             }
         };
         #[cfg(feature = "npu-device")]
-        let eng = {
-            let mut core = eng;
-            if mtp.is_none()
-                && dspark.is_none()
-                && dflash2.is_none()
-                && nanbeige_spec.is_none()
-                && plan.desc.arch == "minicpm5_moe"
-            {
-                if let Some(path) = cpm5_pack {
-                    match core.enable_cpm5_draft(path) {
-                        Ok(()) => depth = 4,
-                        Err(_) => eprintln!("OXVD02 unavailable, continuing with target decoding"),
-                    }
-                }
+        let handoff = {
+            // Validate before startup, but do not claim FastRPC until greedy decode.
+            let pack = cpm5_pack
+                .filter(|_| {
+                    mtp.is_none()
+                        && dspark.is_none()
+                        && dflash2.is_none()
+                        && nanbeige_spec.is_none()
+                })
+                .and_then(|path| {
+                    eng.prepare_cpm5_draft(path)
+                        .map_err(|_| {
+                            eprintln!("OXVD02 unavailable, continuing with target decoding");
+                        })
+                        .ok()
+                });
+            if pack.is_some() {
+                depth = 4;
             }
-            core
+            Handoff {
+                pack,
+                recipe: None,
+                decoding: false,
+                depth: 4,
+            }
         };
         if let Some(d) = &mut dspark {
             d.set_indent_table(indent_table.clone());
@@ -768,6 +795,8 @@ impl OxeEngine {
             spec_fallback,
             #[cfg(feature = "npu-prefill")]
             npu_prefill_identity: None,
+            #[cfg(feature = "npu-device")]
+            handoff,
             sam_scope: None,
             sam_scope_new_turn: false,
             ws_sam_draft_buf: Vec::with_capacity(model::engine::MAX_LANES),
@@ -938,9 +967,74 @@ impl OxeEngine {
             stats.attn_identity,
             moe_suffix,
         ));
+        #[cfg(feature = "npu-device")]
+        if backend_mode == "device" && self.handoff.pack.is_some() {
+            self.handoff.recipe = Some(PrefillRecipe {
+                model: model.into(),
+                mode: mode.into(),
+                go: go.map(Into::into),
+                cpus: pack_cpus.into(),
+            });
+        }
         self.log_npu_prefill();
         Ok(())
     }
+    #[cfg(feature = "npu-device")]
+    fn enter_draft(&mut self) {
+        if self.handoff.decoding || self.handoff.depth == 0 {
+            return;
+        }
+        let Some(pack) = self.handoff.pack.clone() else {
+            return;
+        };
+        if self.handoff.recipe.is_some() {
+            if self
+                .eng
+                .npu_prefill_stats()
+                .is_none_or(|s| s.first_error.is_some())
+            {
+                return;
+            }
+            self.cow_pool.clear();
+            self.eng.release_npu_prefill();
+        }
+        self.handoff.decoding = true;
+        if self.eng.lease_cpm5_draft(pack).is_err() {
+            eprintln!("OXVD02 lease unavailable, continuing with target decoding");
+            self.handoff.pack = None;
+        }
+        self.eng.set_cpm5_depth(self.handoff.depth);
+    }
+
+    #[cfg(feature = "npu-device")]
+    fn enter_prompt(&mut self) -> Result<()> {
+        if !self.handoff.decoding {
+            return Ok(());
+        }
+        if let Some(recipe) = self.handoff.recipe.take() {
+            self.eng.release_cpm5_draft();
+            let identity = self.npu_prefill_identity.clone();
+            let result = self.enable_npu_prefill(
+                &recipe.model,
+                &recipe.mode,
+                recipe.go.as_deref(),
+                &recipe.cpus,
+            );
+            if result.is_err() || self.npu_prefill_identity != identity {
+                self.eng.release_npu_prefill();
+                self.npu_prefill_identity = identity;
+                self.handoff.recipe = Some(recipe);
+                return Err(EngineError(
+                    "cannot restore original NPU prefill backend".into(),
+                ));
+            }
+        } else {
+            return Ok(());
+        } // No hardware prefill owner to restore.
+        self.handoff.decoding = false;
+        Ok(())
+    }
+
     #[cfg(feature = "npu-prefill")]
     fn log_npu_prefill(&self) {
         if let Some(s) = self.eng.npu_prefill_stats() {
@@ -2353,6 +2447,9 @@ impl OxeEngine {
         capture_dspark_kv: bool,
         (cancel, mut progress): (Option<&std::sync::atomic::AtomicBool>, impl FnMut(usize)),
     ) -> std::result::Result<Vec<f32>, crate::generate::GenError> {
+        #[cfg(feature = "npu-device")]
+        self.enter_prompt()
+            .map_err(crate::generate::GenError::Engine)?;
         if prompt.is_empty() {
             return Err(crate::generate::GenError::Engine(EngineError(
                 "empty prompt".into(),
@@ -2996,6 +3093,12 @@ impl Engine for OxeEngine {
         self.eng.pos()
     }
     fn release_accelerators(&mut self) {
+        #[cfg(feature = "npu-device")]
+        {
+            self.eng.release_cpm5_draft();
+            self.handoff.pack = None;
+            self.handoff.recipe = None;
+        }
         #[cfg(feature = "npu-prefill")]
         if let Some(s) = self.eng.npu_prefill_stats() {
             self.cow_pool.clear();
@@ -3269,6 +3372,8 @@ impl Engine for OxeEngine {
         Ok(self.eng.logits())
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        #[cfg(feature = "npu-device")]
+        self.enter_prompt()?;
         if tokens.len() > 1 && self.eng.kv_type() == model::engine::KvType::Tq4 {
             for token in tokens {
                 self.prefill(std::slice::from_ref(token))?;
@@ -3336,6 +3441,8 @@ impl Engine for OxeEngine {
     /// `OXE_PREFILL_QUIET=0`). DSpark stays on `prefill_state_only` (capturing hidden taps without
     /// computing discarded intermediate logits) and queues taps lazily; MTP keeps the normal path.
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
+        #[cfg(feature = "npu-device")]
+        self.enter_prompt()?;
         if self.eng.kv_type() == model::engine::KvType::Tq4
             || self.mtp.is_some()
             || tokens.len() < 2
@@ -4037,6 +4144,7 @@ impl Engine for OxeEngine {
                 && self.eng.pos() < self.eng.n_ctx
             {
                 self.ensure_verify()?;
+                self.enter_draft();
                 let _head = self.eng.argmax_head_scope();
                 let pos = self.eng.pos();
                 if let Some(g) = self.eng.cpm5_greedy(&self.pool, token) {
@@ -4200,7 +4308,10 @@ impl Engine for OxeEngine {
     }
     fn spec_set_depth(&mut self, depth: usize) {
         #[cfg(feature = "npu-device")]
-        self.eng.set_cpm5_depth(depth);
+        {
+            self.handoff.depth = depth;
+            self.eng.set_cpm5_depth(depth);
+        }
         if let Some(d) = &mut self.dspark {
             d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
         } else if let Some(d) = &mut self.dflash2 {
@@ -4284,21 +4395,6 @@ pub fn read_proc_cma_meminfo() -> Option<CmaMemInfo> {
 pub fn read_proc_cma_meminfo() -> Option<CmaMemInfo> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     parse_cma_meminfo(&text)
-}
-
-/// A private drafter would take the process-wide FastRPC owner before
-/// prefill can open it. Reserve that owner even for an unresolved auto probe.
-/// Decide before allocating verify lanes and independently of strict fallback.
-pub fn cpm5_draft_pack<'a>(prefill: Option<&str>, pack: Option<&'a Path>) -> Option<&'a Path> {
-    let pack = pack?;
-    if let Some(mode) = prefill {
-        let backend = mode.split(':').next().unwrap_or_default().trim();
-        if backend.eq_ignore_ascii_case("auto") || backend.eq_ignore_ascii_case("device") {
-            eprintln!("oxe-server: reserving FastRPC for NPU prefill, skipping OXVD02");
-            return None;
-        }
-    }
-    Some(pack)
 }
 
 /// Parse an `OXE_NPU_STRICT`-style boolean value (`1|true|yes|on` -> `true`).
@@ -4488,19 +4584,6 @@ fn scratch_admission_tracks_writes() {
 #[cfg(test)]
 mod npu_fallback_tests {
     use super::*;
-
-    #[test]
-    fn cpm5_draft_reserves_fastrpc_for_prefill_before_strict_startup() {
-        let pack = Some(Path::new("draft.oxvd"));
-        for mode in ["device", "device:w8", "device:fp16", "auto", "AUTO"] {
-            // A second owner would make strict prefill startup fatal.
-            assert_eq!(cpm5_draft_pack(Some(mode), pack), None, "{mode}");
-        }
-        for mode in [None, Some("emu"), Some("emu:w8"), Some("emu:fp16")] {
-            assert_eq!(cpm5_draft_pack(mode, pack), pack);
-        }
-        assert_eq!(cpm5_draft_pack(None, None), None);
-    }
 
     #[test]
     fn parses_proc_meminfo_cma_exhausted_and_healthy() {
@@ -4858,6 +4941,51 @@ HugePages_Total:       0
 #[cfg(all(test, feature = "npu-prefill"))]
 mod npu_tests {
     use super::*;
+    #[cfg(all(feature = "npu-device", target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    fn failed_draft_lease_restores_prompt_identity_and_strict_logits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mini.gguf");
+        model::testkit::mini_minicpm5_model(&path);
+        let mut e = OxeEngine::open_cache(
+            &path,
+            None,
+            &[0, 1],
+            None,
+            64,
+            128,
+            0,
+            Some(dir.path().join("cache")),
+        )
+        .unwrap();
+        e.enable_npu_prefill(&path, "emu", None, &[0, 1]).unwrap();
+        let id = e.state_id().unwrap();
+        let prompt = [3; 32];
+        let expected = e.prefill(&prompt).unwrap().to_vec();
+        assert!(e.eng.npu_prefill_stats().unwrap().calls > 0);
+        // Exercise device ownership transitions with emulated prefill and
+        // force a lease rejection before opening any hardware.
+        e.handoff.recipe = Some(PrefillRecipe {
+            model: path,
+            mode: "emu".into(),
+            go: None,
+            cpus: vec![0, 1],
+        });
+        e.handoff.pack = Some(std::sync::Arc::new(oxn::vdraft_v2::OxvdPack {
+            checksum: 0,
+            vocab_map: Box::new([u32::MAX; oxn::vdraft_v2::VDRAFT_VOCAB]),
+            payload: Box::default(),
+        }));
+        e.enter_draft();
+        assert!(e.eng.npu_prefill_stats().is_none());
+        assert!(e.handoff.pack.is_none());
+        assert_eq!(e.state_id().unwrap(), id);
+        e.eng.reset();
+        assert_eq!(e.prefill(&prompt).unwrap(), expected);
+        assert!(e.eng.npu_prefill_stats().unwrap().calls > 0);
+        assert_eq!(e.state_id().unwrap(), id);
+    }
+
     #[test]
     #[ignore = "requires an explicitly generated synthetic mini GGUF; no real model or NPU"]
     fn mini_npu_emu_state_identity_and_teardown() {

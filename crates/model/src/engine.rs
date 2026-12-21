@@ -2429,7 +2429,7 @@ impl<'a> Engine<'a> {
         if self.f32_reference.is_some() {
             return Err("f32 reference cannot offload to NPU".into());
         }
-        if self.expert_arena.is_some() || self.planar.is_some() {
+        if self.expert_arena.is_some() {
             return Err("NPU prefill is incompatible with alternate CPU expert layouts".into());
         }
         if self.npu_prefill.is_some() {
@@ -3173,7 +3173,7 @@ impl<'a> Engine<'a> {
                         || !self.moe_fused
                         || self.exact_delta
                         || self.dec_vl & VL_MV == 0
-                        || !self.native_cpu_experts()
+                        || !self.cpu_projection_available()
                     {
                         eprintln!("OXQ3P disabled: native MiniCPM5 experts unavailable");
                         return;
@@ -7839,13 +7839,9 @@ impl<'a> Engine<'a> {
     }
 
     #[inline]
-    fn native_cpu_experts(&self) -> bool {
+    fn cpu_projection_available(&self) -> bool {
         #[cfg(feature = "f32-reference")]
         if self.f32_reference.is_some() {
-            return false;
-        }
-        #[cfg(feature = "npu-prefill")]
-        if self.npu_prefill.is_some() {
             return false;
         }
         self.trace.is_none()
@@ -7855,7 +7851,18 @@ impl<'a> Engine<'a> {
     /// The optional NPU routes can consume float input even for packed weights.
     #[inline]
     fn only_q8k(&self, w: &WeightRef) -> bool {
-        self.native_cpu_experts() && !w.is_f32() && w.qtype().act() == ActType::Q8K
+        #[cfg(feature = "npu-prefill")]
+        if self.npu_prefill.is_some() {
+            return false;
+        }
+        self.cpu_projection_available() && !w.is_f32() && w.qtype().act() == ActType::Q8K
+    }
+
+    // Planar projections consume Q8_K locally. Keep float staging for
+    // every other NPU consumer, including strict prompt and replay.
+    #[inline]
+    fn expert_panel_input(&self, w: &WeightRef) -> bool {
+        self.only_q8k(w) || (self.planar_active && !w.is_f32() && w.qtype().act() == ActType::Q8K)
     }
 
     fn norm_q8k(&self, ts: &mut ThreadState, src: Option<&[f32]>, wid: Tid) {
@@ -12549,8 +12556,8 @@ impl<'a> Engine<'a> {
             && ne == 2048
             && ff_exp == 512
             && self.ws.sidecar.is_none()
-            && self.only_q8k(&wg)
-            && self.only_q8k(&wu)
+            && self.expert_panel_input(&wg)
+            && self.expert_panel_input(&wu)
             && wg.qtype() == wu.qtype()
             && matches!(wg.qtype(), QType::Q4K | QType::Q6K)
             && wg.k == ne
@@ -12581,7 +12588,7 @@ impl<'a> Engine<'a> {
         let native = self.cpm5_expert
             && !projected
             && panels
-            && self.only_q8k(&wd)
+            && self.expert_panel_input(&wd)
             && wd.k == 512
             && wd.rows == 2048
             && matches!(wd.qtype(), QType::Q4K | QType::Q6K)
