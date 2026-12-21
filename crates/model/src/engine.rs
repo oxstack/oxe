@@ -6942,6 +6942,16 @@ impl<'a> Engine<'a> {
     }
 
     fn thread_run<const SHARD: bool>(&self, ctx: &mut Ctx, run: &Run, input: &[f32]) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.plan.desc.arch == "minicpm5_moe"
+            && (1..=16).contains(&run.toks.len())
+            && !run.mtp
+            && run.multi_slot.is_none()
+            && !self.streams_experts()
+        {
+            // The phase and in-phase barriers share the same wait policy.
+            ctx.use_short_phase_barriers();
+        }
         let tid = ctx.tid;
         // SAFETY: ThreadStates of `tid` are used only by this worker.
         let all = unsafe { &mut *self.threads[tid].get() };

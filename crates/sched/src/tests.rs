@@ -558,5 +558,23 @@ fn short_phase_and_normal_waits_share_the_same_sense() {
             }
         });
     }
+    for short_phases in [true, false] {
+        pool.run(|ctx| {
+            if short_phases {
+                ctx.use_short_phase_barriers();
+            }
+            assert_eq!(ctx.short_phases, short_phases);
+            for round in 1..=256 {
+                slots[ctx.tid].store(round, Relaxed);
+                ctx.barrier();
+                for slot in &slots {
+                    if slot.load(Relaxed) != round {
+                        errors.fetch_add(1, Relaxed);
+                    }
+                }
+                ctx.barrier();
+            }
+        });
+    }
     assert_eq!(errors.load(Relaxed), 0);
 }
