@@ -215,6 +215,8 @@ impl Weights<'_> {
 /// largest panel and expert dimensions passed to `forward_with`.
 #[derive(Default)]
 pub struct Workspace {
+    q_input: Vec<kernel::Q8>,
+    q_hidden: Vec<kernel::Q8>,
     result: Vec<f32>,
     rotated: Vec<codec::Block>,
     projected: Vec<codec::Block>,
@@ -338,14 +340,30 @@ impl<'a> Expert<'a> {
         self.forward_with(input, &mut work)?;
         Ok(work.result)
     }
+    /// Reference path with FP32 activations for comparison with ordered Metal.
+    pub fn forward_fp32(&self, input: &[f32]) -> Result<Vec<f32>> {
+        let mut work = Workspace::default();
+        self.forward_impl(input, &mut work, None)?;
+        Ok(work.result)
+    }
     /// Like `forward`, borrowing the output until the next workspace use.
     pub fn forward_with<'w>(&self, input: &[f32], work: &'w mut Workspace) -> Result<&'w [f32]> {
+        self.forward_impl(input, work, kernel::sdot())
+    }
+    fn forward_impl<'w>(
+        &self,
+        input: &[f32],
+        work: &'w mut Workspace,
+        panel_dot: Option<kernel::PanelDot>,
+    ) -> Result<&'w [f32]> {
         if input.is_empty() || !input.len().is_multiple_of(self.k) || input.len() / self.k > 8 {
             return Err("expected M x K with M=1..8");
         }
         let m = input.len() / self.k;
         let Workspace {
             result,
+            q_input,
+            q_hidden,
             rotated,
             projected,
             hidden,
@@ -361,10 +379,18 @@ impl<'a> Expert<'a> {
             }
         };
         rotate(input, rotated);
+        let vq = panel_dot.filter(|_| self.coding == Coding::Vq && self.live > self.hi);
+        if vq.is_some() {
+            kernel::quantize(rotated, q_input);
+        }
         self.visit(|data, width, rows, q4, kind| {
             let down = matches!(kind, Projection::Down);
+            let vq = vq.filter(|_| !q4);
             let x = if down {
                 rotate(hidden, projected);
+                if vq.is_some() {
+                    kernel::quantize(projected, q_hidden);
+                }
                 &*projected
             } else {
                 &*rotated
@@ -373,7 +399,13 @@ impl<'a> Expert<'a> {
                 hidden.resize(m * rows, 0.);
             }
             for (i, r) in data.chunks_exact(stride(width, q4)).enumerate() {
-                let dots = kernel::dot(&r[4..], x, m, q4, self.coding);
+                // The weight scale is shared by the whole row and factors
+                // out of the block sum for both dot kernels.
+                let dots = if let Some(dot) = vq {
+                    dot(&r[4..], if down { q_hidden } else { q_input }, m)
+                } else {
+                    kernel::dot(&r[4..], x, m, q4, self.coding)
+                };
                 for (t, dot) in dots[..m].iter().enumerate() {
                     let j = t * rows + i;
                     let v = dot * scale(r);
@@ -387,5 +419,78 @@ impl<'a> Expert<'a> {
             }
         });
         Ok(result)
+    }
+}
+
+#[test]
+fn vq_panels() {
+    let mut seed = 17u32;
+    let mut sample = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32 as f32) / (i32::MAX as f32)
+    };
+    let k = 128;
+    let n = 96;
+    let [up, gate, down] =
+        std::array::from_fn(|_| (0..k * n).map(|_| sample() / 8.).collect::<Vec<_>>());
+    let x: Vec<_> = (0..k * 8).map(|_| sample()).collect();
+    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+    let asm = kernel::sdot().is_some();
+    eprintln!("SDOT enabled={asm}");
+    for gate in [None, Some(gate.as_slice())] {
+        let bytes = Weights {
+            k,
+            up: &up,
+            gate,
+            down: &down,
+        }
+        .pack_coded(
+            Profile::Titan48,
+            Rank::Product,
+            [0; 32],
+            Coding::Vq,
+            |_, _, _, _| None,
+        )
+        .unwrap();
+        let expert = Expert::open(&bytes, [0; 32]).unwrap();
+        let mut dense = vec![];
+        for row in x.chunks_exact(k) {
+            let mut out = vec![0.; k];
+            for i in 0..n {
+                let u = dot(row, &up[i * k..][..k]);
+                let h = if let Some(g) = gate {
+                    let v = dot(row, &g[i * k..][..k]);
+                    u * v / (1. + (-v).exp())
+                } else {
+                    u.max(0.).powi(2)
+                };
+                for (v, w) in out.iter_mut().zip(&down[i * k..][..k]) {
+                    *v += h * w;
+                }
+            }
+            dense.extend(out);
+        }
+        for m in 1..=8 {
+            let input = &x[..m * k];
+            let reference = expert
+                .forward_impl(input, &mut Workspace::default(), Some(kernel::vq_reference))
+                .unwrap()
+                .to_vec();
+            let fp = expert.forward_fp32(input).unwrap();
+            let actual = expert.forward(input).unwrap();
+            assert!(actual
+                .iter()
+                .zip(if asm { &reference } else { &fp })
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            let noise = |v: &[f32]| {
+                v.iter()
+                    .zip(&dense)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum::<f64>()
+            };
+            let delta = 10. * (noise(&fp) / noise(&reference)).log10();
+            eprintln!("SwiGLU={} M={m} delta={delta:.5} dB", gate.is_some());
+            assert!(delta.abs() < 0.05);
+        }
     }
 }

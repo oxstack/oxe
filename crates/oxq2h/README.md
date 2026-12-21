@@ -12,6 +12,13 @@ in each fingerprint. Keep the bytes alive during inference. Pass one through
 eight contiguous K-element tokens to `forward`. Each dimension is limited to
 2²⁰ and each matrix to 2²⁸ weights.
 
+On ARM64 with dot product instructions and assembly enabled, `forward` and
+`forward_with` quantize each rotated VQ activation block to signed bytes
+using its absolute maximum divided by 127. Gate and up share the input panel.
+The SDOT kernel shares each codebook lookup across up to eight tokens.
+Q4 rows, other encodings and CPUs without dot product retain FP32 activations.
+Use `forward_fp32` for the original ordered CPU reference on every platform.
+
 ## Encoding
 
 A path with any all-zero weight vector is removed, including negative zeros.
@@ -109,7 +116,7 @@ Both methods return expert-major, then token-major output for M = 1 through 8.
   order and separate down scales on Metal. For SwiGLU it synchronizes to
   evaluate SiLU × up with host `expf` and processes up to four tokens at
   once to stay within the same scratch allocation. The tests compare FP32
-  output bits against `Expert::forward` on finite synthetic fixtures.
+  output bits against `Expert::forward_fp32` on finite synthetic fixtures.
 
 `Metal::pack` still produces legacy records. `Metal::pack_coded` supports
 identity metrics and original dimensions up to 4096. VQ uses the CPU for

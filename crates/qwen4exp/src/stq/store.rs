@@ -450,7 +450,8 @@ pub(crate) struct Sidecar {
     files: Option<io::Result<Vec<File>>>,
     model: PathBuf,
     bank: OnceLock<Bank>,
-    ox_setting: Option<std::ffi::OsString>,
+    ox_path: Option<PathBuf>,
+    pub(crate) stream_r4: bool,
     ox: OnceLock<Oxq2hExpertStore>,
     #[cfg(test)]
     ox_shape: Option<oxq2h_store::Shape>,
@@ -494,7 +495,7 @@ impl Sidecar {
         Self {
             model: model.into(),
             files: Some(Ok(vec![File::open(model).unwrap()])),
-            ox_setting: Some(setting.into()),
+            ox_path: oxq2h_store::discover(model, Some(setting.as_ref())).unwrap(),
             ox_shape: Some(shape),
             discovery: Discovery::Off,
             ..Self::default()
@@ -529,14 +530,21 @@ impl Sidecar {
         self.bank.get().is_some() || self.ox.get().is_some()
     }
 
-    pub(crate) fn new(weights: &Weights, path: &Path) -> Self {
-        Self {
+    pub(crate) fn new(weights: &Weights, path: &Path) -> Result<Self, String> {
+        let ox_path = oxq2h_store::discover(path, std::env::var_os("OXE_QWEN4_OXQ2H").as_deref())?;
+        let stream_r4 = ox_path.is_some()
+            && !std::env::var("OXE_QWEN4_OXQ2H_SKIP_R4").is_ok_and(|v| v.trim() == "0");
+        Ok(Self {
             discovery: Discovery::from_env(),
-            ox_setting: std::env::var_os("OXE_QWEN4_OXQ2H"),
+            ox_path,
+            stream_r4,
             files: Some(weights.files.iter().map(|f| f.file().try_clone()).collect()),
             model: path.to_owned(),
             ..Self::default()
-        }
+        })
+    }
+    pub(crate) fn ox_configured(&self) -> bool {
+        self.ox_path.is_some()
     }
     pub(crate) fn allowed(&self, fully_resident: bool) -> bool {
         self.ox.get().is_some() || self.discovery.allowed(fully_resident)
@@ -552,7 +560,7 @@ impl Sidecar {
         if !fast || self.loaded() {
             return Ok(());
         }
-        if let Some(path) = oxq2h_store::discover(&self.model, self.ox_setting.as_deref())? {
+        if let Some(path) = &self.ox_path {
             let files = self
                 .files
                 .as_ref()
@@ -562,10 +570,10 @@ impl Sidecar {
             let shape = oxq2h_store::MODEL;
             #[cfg(test)]
             let shape = self.ox_shape.unwrap_or(shape);
-            let store = Oxq2hExpertStore::open(&path, shape, files, threads, reclaim)
+            let store = Oxq2hExpertStore::open(path, shape, files, threads, reclaim)
                 .map_err(|e| format!("Qwen4 OXQ2H: {e}"))?;
             let _ = self.ox.set(store);
-            eprintln!("qwen4: validated OXQ2H for :fast decode");
+            eprintln!("qwen4: validated OXQ2H for :fast");
             return Ok(());
         }
         if !self.allowed(fully_resident) {
@@ -685,13 +693,14 @@ impl Sidecar {
     // one input and TOP_K disjoint output vectors with graph-provided strides.
     pub(crate) unsafe fn dispatch(&self, c: &FgExpertCall) -> bool {
         if !self.active()
-            || !(1..=MAX_BATCH).contains(&(c.n_tokens as usize))
+            || c.n_tokens <= 0
+            || (c.n_tokens as usize > MAX_BATCH && self.ox.get().is_none())
             || c.il as usize >= LAYERS
         {
             return false;
         }
         if c.kind == FG_EXP_FETCH {
-            return !c.router.is_null();
+            return self.ox.get().is_some() || !c.router.is_null();
         }
         if c.kind != FG_EXP_BATCH || c.ith < 0 || c.ith >= c.nth {
             return false;
@@ -705,19 +714,32 @@ impl Sidecar {
             let mut work = store.scratch[ith % store.scratch.len()]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            return self.dispatch_rows(c, shape, |key, slots| {
-                for panel in slots.chunks(8) {
-                    let input = &mut work.input;
-                    input.clear();
-                    input.reserve(panel.len() * shape.k);
-                    for &slot in panel {
-                        let x = c.src.byte_add(slot / TOP_K * c.src_nb2);
-                        input.extend_from_slice(std::slice::from_raw_parts(x, shape.k));
+            // Prefill has no graph width cap. Keep router scratch bounded
+            // and use the same per-expert panel code as decode and verify.
+            for base in (0..c.n_tokens as usize).step_by(MAX_BATCH) {
+                let chunk = FgExpertCall {
+                    n_tokens: (c.n_tokens - base as i32).min(MAX_BATCH as i32),
+                    ids: c.ids.byte_add(base * c.ids_nb1),
+                    src: c.src.byte_add(base * c.src_nb2),
+                    dst: c.dst.byte_add(base * c.dst_nb2),
+                    ..*c
+                };
+                let c = &chunk;
+                self.dispatch_rows(c, shape, |key, slots| {
+                    for panel in slots.chunks(8) {
+                        let input = &mut work.input;
+                        input.clear();
+                        input.reserve(panel.len() * shape.k);
+                        for &slot in panel {
+                            let x = c.src.byte_add(slot / TOP_K * c.src_nb2);
+                            input.extend_from_slice(std::slice::from_raw_parts(x, shape.k));
+                        }
+                        let output = store.forward(key, &mut work);
+                        scatter(c, panel, output, shape.k);
                     }
-                    let output = store.forward(key, &mut work);
-                    scatter(c, panel, output, shape.k);
-                }
-            });
+                });
+            }
+            return true;
         }
         let Some(bank) = self.bank.get() else {
             return false;

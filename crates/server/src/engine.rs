@@ -367,8 +367,18 @@ pub trait Engine: Send + 'static {
     /// Scope automatic proposals to one greedy decode slice.
     /// Explicit horizon settings bypass this hook.
     fn set_auto_horizon(&mut self, _enabled: bool) {}
+    /// Select request-specific experts without changing strict prompt or
+    /// copy controls. True means these KV rows require fast taint.
+    fn prepare_fast_experts(&mut self, _mode: FastMode) -> Result<bool> {
+        Ok(false)
+    }
     /// Resolve optional decode weights before entering the infallible mode switch.
     fn prepare_decode(&self, _mode: FastMode) -> Result<()> {
+        Ok(())
+    }
+    /// Copy probes tighten verification without changing the request identity.
+    fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
+        self.set_decode_mode(if copy { FastMode::Strict } else { request });
         Ok(())
     }
     /// Generation only. Even an explicitly relaxed prompt stays outside this scope.
@@ -704,6 +714,8 @@ pub struct StubEngine {
     /// v0.5.10 tests: current fast mode and recorded mode per call
     pub fast_mode: FastMode,
     pub fast_mode_log: Vec<FastMode>,
+    #[cfg(test)]
+    pub fast_experts: bool,
     pub prefill_fast_modes: Vec<FastMode>,
     pub decode_fast_modes: Vec<FastMode>,
     pub strict_tokens: Vec<u32>,
@@ -739,6 +751,8 @@ impl StubEngine {
             saves: 0,
             fast_mode: FastMode::Strict,
             fast_mode_log: Vec::new(),
+            #[cfg(test)]
+            fast_experts: false,
             prefill_fast_modes: Vec::new(),
             decode_fast_modes: Vec::new(),
             strict_tokens: Vec::new(),
@@ -1008,6 +1022,10 @@ impl Engine for StubEngine {
         self.fresh = true;
         self.rescript();
         Ok(())
+    }
+    #[cfg(test)]
+    fn prepare_fast_experts(&mut self, mode: FastMode) -> Result<bool> {
+        Ok(self.fast_experts && mode.is_fast() && !mode.is_turbo())
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
         self.fast_mode = mode;

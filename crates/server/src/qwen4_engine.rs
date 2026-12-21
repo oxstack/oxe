@@ -3355,8 +3355,9 @@ impl Qwen4Engine {
         unsafe {
             ctx.set_expert_fn(Some(qwen4exp::qwen4_experts::Qwen4Experts::callback()), ud);
         }
-        ctx.set_expert_async(true);
-        if qwen4exp::qwen4_experts::Qwen4Experts::prewarm_enabled_from_env() {
+        // Split launch/wait nodes only support the native expert pool.
+        ctx.set_expert_async(!exp.oxq2h_configured());
+        if !exp.stream_r4() && qwen4exp::qwen4_experts::Qwen4Experts::prewarm_enabled_from_env() {
             exp.bind_verify_prewarm(ctx);
             qwen4exp::qwen4_experts::Qwen4Experts::start_background_prewarm(&mut exp);
         }
@@ -7285,6 +7286,51 @@ impl Qwen4Engine {
     }
 }
 
+impl Qwen4Engine {
+    fn configure_request_controls(&mut self, mode: FastMode) {
+        self.fast_npu_verify.set_mode(mode);
+        match mode {
+            FastMode::Strict => {
+                self.configure_fast_mode_v2(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0);
+            }
+            FastMode::NearLossless(cfg) => {
+                let min_k = if cfg.moe_min_k > 0 {
+                    cfg.moe_min_k
+                } else if cfg.turbo {
+                    5
+                } else {
+                    6
+                };
+                // Qwen4 already adapts a 32K hot prefix. Cutting it a second
+                // time lost useful code proposals and increased verification.
+                let draft_cap = if cfg.fast_vocab_cap
+                    == crate::engine::FastConfig::default_turbo().fast_vocab_cap
+                    && cfg.turbo
+                {
+                    32_768
+                } else {
+                    cfg.fast_vocab_cap
+                };
+                let tau_solo = cfg.moe_prune_tau_solo;
+                self.configure_fast_mode_v2(
+                    cfg.relax_delta,
+                    qwen4_gap_lock(
+                        cfg,
+                        std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
+                    ),
+                    cfg.moe_prune_tau,
+                    tau_solo,
+                    min_k,
+                    cfg.moe_edge_first,
+                    cfg.moe_edge_last,
+                    cfg.qsa_top_k,
+                    draft_cap,
+                );
+            }
+        }
+    }
+}
+
 impl Engine for Qwen4Engine {
     type Snapshot = Qwen4Snapshot;
     fn n_ctx(&self) -> usize {
@@ -7333,12 +7379,37 @@ impl Engine for Qwen4Engine {
             }
         }
     }
+    fn prepare_fast_experts(&mut self, mode: FastMode) -> Result<bool> {
+        if !sidecar_decode_mode(mode) {
+            return Ok(false);
+        }
+        let Some(exp) = &self._experts else {
+            qwen4exp::stq::check_mapped_fallback(&self.expert_path).map_err(EngineError)?;
+            return Ok(false);
+        };
+        if !exp.oxq2h_configured() {
+            return Ok(false);
+        }
+        exp.activate_oxq2h().map_err(EngineError)?;
+        Ok(true)
+    }
     fn prepare_decode(&self, mode: FastMode) -> Result<()> {
         if let Some(exp) = &self._experts {
             exp.prepare_stq(sidecar_decode_mode(mode))
                 .map_err(EngineError)?;
         } else if sidecar_decode_mode(mode) {
             qwen4exp::stq::check_mapped_fallback(&self.expert_path).map_err(EngineError)?;
+        }
+        Ok(())
+    }
+    fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
+        let controls = if copy { FastMode::Strict } else { request };
+        if self.prepare_fast_experts(request)? {
+            // Keep the validated mapping active across prefill, copy probes
+            // and verification. Switching it off discards its resident pages.
+            self.configure_request_controls(controls);
+        } else {
+            self.set_decode_mode(controls);
         }
         Ok(())
     }
@@ -7354,46 +7425,7 @@ impl Engine for Qwen4Engine {
             exp.set_stq_decode(false);
             exp.set_lowrank_decode(None);
         }
-        self.fast_npu_verify.set_mode(mode);
-        match mode {
-            FastMode::Strict => {
-                self.configure_fast_mode_v2(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0);
-            }
-            FastMode::NearLossless(cfg) => {
-                let min_k = if cfg.moe_min_k > 0 {
-                    cfg.moe_min_k
-                } else if cfg.turbo {
-                    5
-                } else {
-                    6
-                };
-                // Qwen4 already adapts a 32K hot prefix. Cutting it a second
-                // time lost useful code proposals and increased verification.
-                let draft_cap = if cfg.fast_vocab_cap
-                    == crate::engine::FastConfig::default_turbo().fast_vocab_cap
-                    && cfg.turbo
-                {
-                    32_768
-                } else {
-                    cfg.fast_vocab_cap
-                };
-                let tau_solo = cfg.moe_prune_tau_solo;
-                self.configure_fast_mode_v2(
-                    cfg.relax_delta,
-                    qwen4_gap_lock(
-                        cfg,
-                        std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
-                    ),
-                    cfg.moe_prune_tau,
-                    tau_solo,
-                    min_k,
-                    cfg.moe_edge_first,
-                    cfg.moe_edge_last,
-                    cfg.qsa_top_k,
-                    draft_cap,
-                );
-            }
-        }
+        self.configure_request_controls(mode);
     }
     fn set_strict_tokens(&mut self, ids: &[u32]) {
         self.configure_strict_tokens(ids);

@@ -17,6 +17,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
     println!("cargo:rerun-if-changed=csrc/oxq2h_arm64.S");
     println!("cargo:rerun-if-changed=csrc/oxq2h_trellis_arm64.S");
+    println!("cargo:rerun-if-changed=csrc/oxq2h_vq_arm64.S");
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
         && matches!(
             env::var("CARGO_CFG_TARGET_OS").as_deref(),
@@ -28,6 +29,7 @@ fn main() {
         cc::Build::new()
             .file("csrc/oxq2h_arm64.S")
             .file("csrc/oxq2h_trellis_arm64.S")
+            .file("csrc/oxq2h_vq_arm64.S")
             .compile("oxq2h");
         println!("cargo:rustc-cfg=oxq2h_asm");
     }

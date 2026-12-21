@@ -56,6 +56,21 @@ fn fixture(path: &Path) {
     fs::write(path, bytes).unwrap();
 }
 
+pub(crate) fn titan_fixture(model: &Path) -> stq::Sidecar {
+    fixture(model);
+    let files = [Gguf::open(model).unwrap()];
+    let tensors: Vec<_> = files[0]
+        .header
+        .tensors
+        .iter()
+        .cloned()
+        .map(|t| (0, t))
+        .collect();
+    let path = model.with_extension("qwen4.oxq2h");
+    write_pack(&files, &tensors, MINI, &path, Profile::Titan48, Coding::Vq).unwrap();
+    stq::Sidecar::ox_fixture(model, MINI, path.to_str().unwrap())
+}
+
 #[test]
 fn oxq2h_gguf_to_fast_callback() {
     let dir = tempfile::tempdir().unwrap();
@@ -119,7 +134,7 @@ fn oxq2h_gguf_to_fast_callback() {
                 .pack_coded(profile, Rank::Product, id, coding, |_, _, _, _| None)
                 .unwrap()
             });
-            for m in 1..=9 {
+            for m in (1..=9).chain([65]) {
                 let input: Vec<_> = (0..m * k)
                     .map(|i| ((i * 13 % 37) as f32 - 15.) / 37.)
                     .collect();
@@ -144,6 +159,9 @@ fn oxq2h_gguf_to_fast_callback() {
                     router: std::ptr::null(),
                 };
                 side.enable(true);
+                call.kind = crate::stream::FG_EXP_FETCH;
+                assert!(unsafe { side.dispatch(&call) });
+                call.kind = FG_EXP_BATCH;
                 for ith in 0..2 {
                     call.ith = ith;
                     // SAFETY: contiguous token-major buffers with TOP_K disjoint outputs.

@@ -107,3 +107,112 @@ fn parity() {
         }
     }
 }
+
+#[repr(C)]
+pub(crate) struct Q8 {
+    values: [i8; 16],
+    scale: f32,
+}
+
+pub(crate) fn quantize(x: &[Block], out: &mut Vec<Q8>) {
+    out.clear();
+    out.extend(x.iter().map(|b| {
+        let scale = b.iter().fold(0f32, |a, v| a.max(v.abs())) / 127.;
+        let values = if scale == 0. {
+            [0; 16]
+        } else {
+            b.map(|v| (v / scale).round() as i8)
+        };
+        Q8 { values, scale }
+    }));
+}
+
+pub(crate) type PanelDot = fn(&[u8], &[Q8], usize) -> [f32; 8];
+
+pub(crate) fn sdot() -> Option<PanelDot> {
+    #[cfg(oxq2h_asm)]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        return Some(vq);
+    }
+    None
+}
+
+#[cfg(oxq2h_asm)]
+fn vq(data: &[u8], x: &[Q8], m: usize) -> [f32; 8] {
+    let blocks = data.len() / 3;
+    assert!(
+        (1..=8).contains(&m) && blocks > 0 && data.len() == blocks * 3 && x.len() == blocks * m
+    );
+    let mut out = [0.; 8];
+    unsafe extern "C" {
+        fn oxq2h_vq_sdot(
+            data: *const u8,
+            x: *const Q8,
+            blocks: usize,
+            m: usize,
+            y: *mut f32,
+            book: *const [i8; 4],
+        );
+    }
+    // SAFETY: caller selected dotprod. Each three-byte block consumes
+    // M repr(C) panels and the kernel stores exactly eight results.
+    unsafe {
+        oxq2h_vq_sdot(
+            data.as_ptr(),
+            x.as_ptr(),
+            blocks,
+            m,
+            out.as_mut_ptr(),
+            crate::trellis::BOOK.as_ptr(),
+        )
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn vq_reference(data: &[u8], x: &[Q8], m: usize) -> [f32; 8] {
+    let mut out = [0.; 8];
+    for (bytes, panel) in data.as_chunks::<3>().0.iter().zip(x.chunks_exact(m)) {
+        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+        for (acc, token) in out.iter_mut().zip(panel) {
+            let mut sum = 0;
+            for (i, quad) in token.values.as_chunks::<4>().0.iter().enumerate() {
+                let w = crate::trellis::BOOK[((word >> (6 * i)) & 63) as usize];
+                for (&v, weight) in quad.iter().zip(w) {
+                    sum += i32::from(v) * i32::from(weight);
+                }
+            }
+            *acc = (sum as f32).mul_add(token.scale, *acc);
+        }
+    }
+    out
+}
+
+#[cfg(oxq2h_asm)]
+#[test]
+#[ignore = "explicit SDOT benchmark on dotprod hardware or QEMU max"]
+fn bench_vq() {
+    use std::{hint::black_box, time::Instant};
+    let asm = sdot().expect("benchmark requires dotprod");
+    let row: Vec<_> = (0..384).map(|i| (i * 139 + 79) as u8).collect();
+    for m in 1..=8 {
+        let x = vec![[0.25; 16]; 128 * m];
+        let mut q = vec![];
+        quantize(&x, &mut q);
+        assert_eq!(
+            asm(&row, &q, m).map(f32::to_bits),
+            vq_reference(&row, &q, m).map(f32::to_bits)
+        );
+        for sdot in [false, true] {
+            let t = Instant::now();
+            for _ in 0..512 {
+                black_box(if sdot {
+                    asm(black_box(&row), &q, m)
+                } else {
+                    dot(black_box(&row), &x, m, false, Coding::Vq)
+                });
+            }
+            eprintln!("M={m} SDOT={sdot} 512x2048 {:?}", t.elapsed());
+        }
+    }
+}

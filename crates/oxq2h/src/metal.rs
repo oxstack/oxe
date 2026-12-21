@@ -225,7 +225,7 @@ impl Metal {
     }
 
     /// Preserve CPU FMA and reduction order. SwiGLU evaluates the pointwise
-    /// activation on the host to use the same expf as Expert::forward.
+    /// activation on the host to use the same expf as Expert::forward_fp32.
     pub fn forward_exact(&mut self, e: &Resident, input: &[f32]) -> Result<Vec<f32>> {
         self.run(e, input, true).map(|p| p.0)
     }
@@ -340,7 +340,7 @@ fn full_experts() {
                 let packed = gpu.load(&e).unwrap();
                 for m in 1..=8 {
                     let input = &x[..m * k];
-                    let expected = cpu.forward(input).unwrap();
+                    let expected = cpu.forward_fp32(input).unwrap();
                     let ordered = gpu.forward_exact(&packed, input).unwrap();
                     for (i, (&a, &b)) in ordered.iter().zip(&expected).enumerate() {
                         assert_eq!(a.to_bits(), b.to_bits(), "{coding:?} M={m} i={i} {a} {b}");
@@ -502,7 +502,7 @@ fn all_profiles_and_codings() {
                     let input = &x[..m * k];
                     let expected: Vec<_> = experts
                         .iter()
-                        .flat_map(|e| e.forward(input).unwrap())
+                        .flat_map(|e| e.forward_fp32(input).unwrap())
                         .collect();
                     let exact = gpu.forward_exact(&resident, input).unwrap();
                     let parallel = gpu.forward(&resident, input).unwrap();
