@@ -1089,13 +1089,13 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 memset(result.contents,0xff,result.length);
                 auto cmd=[queue commandBuffer];
                 auto enc=[cmd computeCommandEncoder];
-                [enc setComputePipelineState:down && width>=2 && width<=4 ? small : pipe];
+                bool quad=down && width>=2 && width<=6;
+                [enc setComputePipelineState:quad ? small : pipe];
                 unsigned index=0;
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
                 // Exercise the same SIMD widths as the indirect step dispatch.
-                bool quad=down && width>=2 && width<=4;
                 unsigned groups=quad ? 2 : width>=2 ? 4 : 1;
                 unsigned channels=quad ? 4 : 2;
                 [enc dispatchThreadgroups:MTLSizeMake(stride/channels/groups,count,1)
@@ -1111,6 +1111,46 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 assert(!memcmp(one.contents,many.contents,one.length));
                 for(unsigned i=0;i<25;++i)
                     assert(std::isfinite(static_cast<float *>(many.contents)[(8*i+i%8)*stride]));
+            }
+            if(down) {
+                // Compare the single-token projection and residual update to
+                // the first eight sparse singleton routes followed by expert_post.
+                struct Pick { unsigned expert,rank; float weight; };
+                auto picks=buffer(8*3), shared=buffer(2048), scale=buffer(1), inject=buffer(4);
+                auto reference=buffer(8192), fused=buffer(8192), input=buffer(8*512);
+                for(unsigned i=0;i<8;++i) {
+                    unsigned rank=9*i;
+                    static_cast<Pick *>(picks.contents)[i]={i,rank,(i+1)/36.f};
+                    memcpy(static_cast<float *>(input.contents)+i*512,values+rank*512,512*sizeof(float));
+                }
+                for(auto b:{shared,scale,inject,reference})
+                    for(unsigned i=0;i<b.length/sizeof(float);++i)
+                        static_cast<float *>(b.contents)[i]=(int(rng()%2001)-1000)*.001f;
+                memcpy(fused.contents,reference.contents,reference.length);
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                auto bind=[&](NSString *name,std::initializer_list<Buffer> args) {
+                    auto fn=[lib newFunctionWithName:name];
+                    auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
+                    assert(pipeline);
+                    [enc setComputePipelineState:pipeline];
+                    unsigned i=0;
+                    for(auto b:args) [enc setBuffer:b offset:0 atIndex:i++];
+                };
+                bind(@"expert_post",{reference,one,picks,shared,scale,inject});
+                [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                unsigned offsets[8]={};
+                bind(@"step_down_one",{arena,input,picks});
+                [enc setBytes:offsets length:sizeof(offsets) atIndex:3];
+                [enc setBytes:&bytes length:sizeof(bytes) atIndex:4];
+                unsigned index=5;
+                for(auto b:{shared,scale,inject,fused}) [enc setBuffer:b offset:0 atIndex:index++];
+                [enc dispatchThreadgroups:MTLSizeMake(512,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                assert(!memcmp(reference.contents,fused.contents,reference.length));
             }
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
