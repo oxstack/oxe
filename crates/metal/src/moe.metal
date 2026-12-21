@@ -42,7 +42,7 @@ inline void select_routes(device const float *prob, device const float *bias, de
         uint winner = simd_min(best==simd_max(best) ? id : 160u);
         if (winner%32==lane) scores[winner/32] = -INFINITY;
         if (lane==0) {
-            uint rank = atomic_fetch_add_explicit(counts+winner,1,memory_order_relaxed);
+            uint rank = counts ? atomic_fetch_add_explicit(counts+winner,1,memory_order_relaxed) : j;
             routes[t*16+j] = Route{winner,rank,prob[winner]};
             total += prob[winner];
         }

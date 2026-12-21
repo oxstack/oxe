@@ -1574,3 +1574,47 @@ fn minicpm5_attn_core_out_fusion_bitwise_and_barrier_savings() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn diet_roundtrip_router_and_head() {
+    let (dir, path) = mcpm_paths("diet");
+    let out = dir.join("diet.gguf");
+    crate::diet::pack(&path, &out, true, true).unwrap();
+    let a = gguf::Gguf::open(&path).unwrap();
+    let b = gguf::Gguf::open(&out).unwrap();
+    for t in &a.header.tensors {
+        let u = b.header.tensor(&t.name).unwrap();
+        assert_eq!(t.shape, u.shape);
+        if t.name.ends_with(".ffn_gate_inp.weight") {
+            assert_eq!(u.ty, GgmlType::Q8_0)
+        } else if t.name == "output.weight" || t.name.ends_with(".ffn_down_exps.weight") {
+            assert_eq!(u.ty, GgmlType::Q4_K)
+        } else {
+            assert_eq!(a.tensor_data(t), b.tensor_data(u));
+            continue;
+        }
+        if !cfg!(target_arch = "aarch64") {
+            continue;
+        }
+        let mut x = vec![0.; t.elements() as usize];
+        let mut y = x.clone();
+        if t.ty == GgmlType::F32 {
+            for (v, s) in x.iter_mut().zip(a.tensor_data(t).as_chunks::<4>().0) {
+                *v = f32::from_le_bytes(*s)
+            }
+        } else {
+            kernels_sys::dequantize_row(kernels_sys::QType::Q6K, a.tensor_data(t), &mut x)
+        }
+        kernels_sys::dequantize_row(crate::desc::qtype(u.ty).unwrap(), b.tensor_data(u), &mut y);
+        let cosine = dot(&x, &y) / (dot(&x, &x) * dot(&y, &y)).sqrt();
+        assert!(cosine >= 0.995, "{} cosine {cosine}", t.name);
+    }
+    if cfg!(target_arch = "aarch64") {
+        let (plan, ws, pool) = mini_engine_parts(&out, &mini_opts(&dir), 2);
+        let eng = Engine::new(&plan, &ws, cfg(false)).unwrap();
+        eng.prefill(&pool, &[3; 16], 16).unwrap();
+        eng.step(&pool, 4);
+        assert!(eng.logits().iter().all(|v| v.is_finite()));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
