@@ -372,7 +372,7 @@ fn keys(plan: &Plan) -> impl Iterator<Item = usize> + '_ {
     plan.blocks
         .iter()
         .enumerate()
-        .flat_map(|(b, (_, w))| (0..w.experts.len()).map(move |i| b * NANO.experts + i))
+        .flat_map(|(b, (_, w))| (0..w.expert_count()).map(move |i| b * NANO.experts + i))
 }
 
 fn expand_mxfp4(src: &[u8], dst: &mut [f32]) {
@@ -3280,7 +3280,7 @@ pub(crate) fn reserve(workers: usize, tokens: usize) -> u64 {
     (8 << 20) + (workers * (192 << 10) + tokens * 10 * (4 * NANO.latent + 8)) as u64
 }
 
-#[cfg(feature = "testkit")]
+#[cfg(any(test, feature = "testkit"))]
 pub(crate) fn write_mini_pack(path: &Path, plan: &Plan) {
     let count = keys(plan).count();
     let mut header = Vec::with_capacity(header_total_bytes(count));

@@ -40,7 +40,7 @@ pub use engine::{
 };
 pub use weights::{
     inspect, inspect_with_env, is_directory, kv_budget, kv_budget_mode, kv_fp8, kv_mode, kv_tq4,
-    KvMode, KV_BYTES, RESERVE,
+    write_thin_bundle, KvMode, KV_BYTES, RESERVE,
 };
 
 /// Check a Linux CPU list with the same bounds and range rules as Nano affinity.

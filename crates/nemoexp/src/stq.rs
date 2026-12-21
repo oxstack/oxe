@@ -584,7 +584,7 @@ fn keys(plan: &Plan) -> impl Iterator<Item = usize> + '_ {
     plan.blocks
         .iter()
         .enumerate()
-        .flat_map(|(b, (_, w))| (0..w.experts.len()).map(move |i| b * NANO.experts + i))
+        .flat_map(|(b, (_, w))| (0..w.expert_count()).map(move |i| b * NANO.experts + i))
 }
 
 #[derive(Clone, Copy)]
@@ -1694,7 +1694,7 @@ fn for_each_group(
     Ok(())
 }
 
-#[cfg(feature = "testkit")]
+#[cfg(any(test, feature = "testkit"))]
 pub(crate) fn write_mini_pack(path: &Path, plan: &Plan, format: Format) {
     // Sparse file with valid all-zero production records and real digests.
     let mut h = header(plan);

@@ -23,6 +23,12 @@ fn run(
     mut args: Vec<OsString>,
     pack_profile: impl FnOnce(&Path, &Path, Format, &Path, Option<f64>) -> Result<(), String>,
 ) -> Result<(), String> {
+    if args.get(1).is_some_and(|a| a == "--write-thin-bundle") {
+        if args.len() != 4 {
+            return Err("usage: nemo_stq_pack --write-thin-bundle CHECKPOINT OUT_DIR".into());
+        }
+        return nemoexp::write_thin_bundle(args[2].as_ref(), args[3].as_ref());
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PackFmt {
         Stq(Format),

@@ -354,11 +354,7 @@ fn hvx_dispatch_cpu_projection_and_speculative_path_consistency() {
             },
             w,
         )],
-        root: Weights {
-            m: Default::default(),
-            v: Default::default(),
-            experts: Vec::new(),
-        },
+        root: Weights::default(),
         bytes: 0,
         dense: crate::weights::DenseQuantMode::Bf16,
     };
