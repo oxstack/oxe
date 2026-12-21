@@ -764,7 +764,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
             unsigned routes=rows*8, expertThreads=rows>=2 ? 128 : 32;
-            if(rows==4 && routedEnabled()) {
+            const bool shortMoe=moeTilesEnabled() && rows>=2 && rows<=8;
+            if(rows==4 && (routedEnabled() || shortMoe)) {
                 start(StepOp::step_scores4,{mixed,weight(a.router),low}); send(256);
             } else {
                 start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
@@ -786,7 +787,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             start(StepOp::shared_scale,{mixed,weight(a.shared_scale),scale},true); send(rows);
             stage(Router);
-            if(rows<=4) {
+            const bool compact=rows<=4 || shortMoe;
+            if(compact) {
                 start(StepOp::step_route,{low,picks,tiles});
             } else {
                 start(StepOp::step_reset,{counts},true); flat(256);
@@ -797,7 +799,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bytes(4,&routes,4);
             unsigned gridOffset=profile ? i*6*sizeof(unsigned) : 0;
             if(ok) [enc setBuffer:grid offset:gridOffset atIndex:5];
-            send(1,1,rows<=4 ? rows*32 : 256);
+            send(1,1,compact ? rows*32 : 256);
             stage(GateUp);
             auto gateName=e.gate_format==2 ? StepOp::step_expert2 :
                 e.gate_format==3 ? StepOp::step_expert3 :
@@ -805,10 +807,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 e.gate_format==5 ? StepOp::step_gate5 :
                 e.gate_format==23 ? StepOp::step_expert23 :
                 e.gate_format==42 ? StepOp::step_expert42 : StepOp::Count;
+            const bool shortGate=shortMoe && (e.gate_format==4 || e.gate_format==23);
+            const bool quad=shortGate && rows==2;
+            if(quad) gateName=e.gate_format==4 ? StepOp::step_quad4 : StepOp::step_quad23;
+            else if(shortGate && rows<=4) gateName=e.gate_format==4 ? StepOp::step_short4 : StepOp::step_short23;
             start(gateName,{l.arena,mixed,norm,tiles});
             bytes(4,&e.gate,4);
             if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset
-                       threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
+                       threadsPerThreadgroup:MTLSizeMake(quad ? 64 : expertThreads,1,1)];
             stage(SharedDown);
             dense(a.shared_down,up,out,true);
             bool fusedDown=rows==1 && e.down_format==5;
@@ -817,7 +823,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 auto downName=e.down_format==2 ? StepOp::step_down2 :
                     e.down_format==3 ? StepOp::step_down3 :
                     e.down_format==4 ? StepOp::step_down4 :
-                    e.down_format==5 ? (rows<=6 ? StepOp::step_down_small : StepOp::step_expert5) :
+                    e.down_format==5 ? (rows<=6 || shortMoe ? StepOp::step_down_small : StepOp::step_expert5) :
                     e.down_format==42 ? StepOp::step_down42 : StepOp::Count;
                 start(downName,{l.arena,norm,proj,tiles});
                 bytes(4,&e.gate,4);

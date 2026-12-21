@@ -52,6 +52,13 @@ static bool stepTilesEnabled() {
     }();
     return enabled;
 }
+static bool moeTilesEnabled() {
+    static const bool enabled=[] {
+        const char *v=std::getenv("OXE_METAL_MOE_TILES");
+        return v && !strcmp(v,"1");
+    }();
+    return enabled;
+}
 static bool routedEnabled() {
     static const bool enabled=[] {
         const char *v=std::getenv("OXE_METAL_ROUTED");
@@ -82,6 +89,7 @@ struct Chain {
         auto macros=[NSMutableDictionary dictionary];
         if(slabPrefill) macros[@"QWEN_SLAB_PREFILL"]=@1;
         if(step && stepTilesEnabled()) macros[@"QWEN_STEP_TILES"]=@1;
+        if(moeTilesEnabled()) macros[@"QWEN_MOE_TILES"]=@1;
         if(routedEnabled()) macros[@"QWEN_ROUTED"]=@1;
         opt.preprocessorMacros=macros;
         opt.mathMode=MTLMathModeSafe;
@@ -197,7 +205,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(recurrent_bf16) X(recurrent_conv) X(recurrent_f32) X(recurrent_gates) X(recurrent_norm)\
     X(shared_act) X(shared_scale) X(step_advance) X(step_argmax) X(step_topk_stripe) X(step_topk_merge) X(step_down2) X(step_down3)\
     X(step_down4) X(step_down42) X(step_down_one) X(step_down_small) X(step_embedding)\
-    X(step_expert2) X(step_expert23) X(step_expert3) X(step_expert4) X(step_expert42)\
+    X(step_quad4) X(step_quad23) X(step_short4) X(step_short23) X(step_expert2) X(step_expert23) X(step_expert3) X(step_expert4) X(step_expert42)\
     X(step_expert5) X(step_gate5) X(step_gdn) X(step_hc_1) X(step_hc_2) X(step_hc_3)\
     X(step_hc_4) X(step_hc_6) X(step_history) X(step_indices) X(step_max_stripe) X(step_mm17_1)\
     X(step_mm17_13) X(step_mm17_2) X(step_mm17_3) X(step_mm17_4) X(step_mm17_8) X(step_mm3_1)\
@@ -227,7 +235,8 @@ struct StepPipelines {
     bool ready=false;
     explicit StepPipelines(id<MTLLibrary> lib) {
         for(size_t i=0;i<std::size(stepNames);++i) {
-            if(i==size_t(StepOp::step_scores4) && !routedEnabled()) continue;
+            if(!moeTilesEnabled() && i>=size_t(StepOp::step_quad4) && i<=size_t(StepOp::step_short23)) continue;
+            if(i==size_t(StepOp::step_scores4) && !routedEnabled() && !moeTilesEnabled()) continue;
             if(!stepTilesEnabled() && (i==size_t(StepOp::step_qk) || i==size_t(StepOp::step_pv))) continue;
             NSString *name=[NSString stringWithUTF8String:stepNames[i]];
             auto fn=[lib newFunctionWithName:name];

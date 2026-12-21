@@ -462,6 +462,7 @@ const KNOWN: &[(&str, Kind)] = &[
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_QWEN_STEP", Kind::Bool01),
     ("OXE_METAL_MMA_PREFILL", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_METAL_MOE_TILES", Kind::Bool01),
     ("OXE_METAL_PLE_ASYNC_L0", Kind::Bool01),
     ("OXE_METAL_HEAD_EARLY_STOP", Kind::Bool01),
     (
