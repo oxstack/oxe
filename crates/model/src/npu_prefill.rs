@@ -1751,9 +1751,9 @@ pub(crate) unsafe fn copy_expert_weights(
     let gb = wge.expert_bytes();
     let db = wde.expert_bytes();
     debug_assert_eq!(gb, wue.expert_bytes());
-    std::ptr::copy_nonoverlapping(wge.rows_ptr(e, 0), dst, gb);
-    std::ptr::copy_nonoverlapping(wue.rows_ptr(e, 0), dst.add(gb), gb);
-    std::ptr::copy_nonoverlapping(wde.rows_ptr(e, 0), dst.add(2 * gb), db);
+    kernels_sys::glue::stage(wge.rows_ptr(e, 0), dst, gb);
+    kernels_sys::glue::stage(wue.rows_ptr(e, 0), dst.add(gb), gb);
+    kernels_sys::glue::stage(wde.rows_ptr(e, 0), dst.add(2 * gb), db);
 }
 
 /// Pack one matrix of expert `e` from `WeightRef` into Wave 12 `OXN_MOE_W_W4A8` format.
@@ -2724,6 +2724,9 @@ fn plan_moe_single_wave(
 /// # Safety
 /// `src` must be readable for `k` floats and `dst` must be writable for `k` `u16` elements.
 pub(crate) unsafe fn pack_moe_x_rowmajor_row(src: *const f32, k: usize, dst: *mut u16) -> bool {
+    if kernels_sys::glue::ENABLED && k > 0 && k.is_multiple_of(16) {
+        return kernels_sys::glue::oxe_half_row(src, dst, k) != 0;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::{
@@ -2788,6 +2791,22 @@ pub(crate) unsafe fn pack_moe_x_tile(
     let m_base = rt * 32;
     let tile_rt = dst_x.add(rt * nkt * 1024);
 
+    if kernels_sys::glue::ENABLED && nkt > 0 {
+        let row = |m| {
+            if m < np {
+                src_base.add(tok_of(m) * k)
+            } else {
+                std::ptr::null()
+            }
+        };
+        for p in 0..16 {
+            let m = m_base + 2 * p;
+            if kernels_sys::glue::oxe_half_pair(row(m), row(m + 1), tile_rt.add(p * 64), nkt) == 0 {
+                return false;
+            }
+        }
+        return true;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::{
@@ -2872,35 +2891,17 @@ pub(crate) unsafe fn pack_moe_x_tile(
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let mut h0 = vec![0u16; k];
-        let mut h1 = vec![0u16; k];
-        for p in 0..16 {
-            let m0 = m_base + 2 * p;
-            let m1 = m0 + 1;
-            if m0 < np {
-                let r0 = std::slice::from_raw_parts(src_base.add(tok_of(m0) * k), k);
-                oxn::tiles::f32s_to_halfs(r0, &mut h0);
-                if h0.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
-                    return false;
-                }
-            } else {
-                h0.fill(0);
-            }
-            if m1 < np {
-                let r1 = std::slice::from_raw_parts(src_base.add(tok_of(m1) * k), k);
-                oxn::tiles::f32s_to_halfs(r1, &mut h1);
-                if h1.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
-                    return false;
-                }
-            } else {
-                h1.fill(0);
-            }
+        for local in 0..32 {
+            let m = m_base + local;
+            let src = (m < np).then(|| src_base.add(tok_of(m) * k));
             for kt in 0..nkt {
-                let tile_p = tile_rt.add(kt * 1024 + p * 64);
-                let k0 = kt * 32;
-                for kk in 0..32 {
-                    *tile_p.add(2 * kk) = h0[k0 + kk];
-                    *tile_p.add(2 * kk + 1) = h1[k0 + kk];
+                let pair = tile_rt.add(kt * 1024 + local / 2 * 64 + local % 2);
+                for c in 0..32 {
+                    let h = src.map_or(0, |r| oxn::tiles::f32_to_half(*r.add(kt * 32 + c)));
+                    if h & 0x7c00 == 0x7c00 {
+                        return false;
+                    }
+                    *pair.add(c * 2) = h;
                 }
             }
         }
@@ -3107,6 +3108,16 @@ pub(crate) unsafe fn unpack_moe_y_row_weighted(
     let odd = rm & 1;
     let tile_rt = src_y.add(rt * nkt * 1024);
 
+    if kernels_sys::glue::ENABLED && nkt > 0 {
+        return kernels_sys::glue::oxe_weighted(
+            tile_rt.add(p * 64),
+            dst,
+            nkt,
+            odd,
+            init as usize,
+            weight,
+        ) != 0;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::{
@@ -3154,36 +3165,16 @@ pub(crate) unsafe fn unpack_moe_y_row_weighted(
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let mut h = vec![0u16; k];
         for kt in 0..nkt {
-            let tile_p = tile_rt.add(kt * 1024 + p * 64);
-            let k0 = kt * 32;
-            for kk in 0..32 {
-                h[k0 + kk] = *tile_p.add(2 * kk + odd);
-            }
-        }
-        if h.iter().any(|&v| (v & 0x7c00) == 0x7c00) {
-            return false;
-        }
-        let mut tmp = vec![0.0f32; k];
-        oxn::tiles::halfs_to_f32s(&h, &mut tmp);
-        let d = std::slice::from_raw_parts_mut(dst, k);
-        let unit_w = weight.to_bits() == 1.0f32.to_bits();
-        if init {
-            if unit_w {
-                d.copy_from_slice(&tmp);
-            } else {
-                for c in 0..k {
-                    d[c] = tmp[c] * weight;
+            let pair = tile_rt.add(kt * 1024 + p * 64 + odd);
+            for c in 0..32 {
+                let h = *pair.add(2 * c);
+                if h & 0x7c00 == 0x7c00 {
+                    return false;
                 }
-            }
-        } else if unit_w {
-            for c in 0..k {
-                d[c] += tmp[c];
-            }
-        } else {
-            for c in 0..k {
-                d[c] += tmp[c] * weight;
+                let value = oxn::tiles::half_to_f32(h) * weight;
+                let out = dst.add(kt * 32 + c);
+                *out = if init { value } else { *out + value };
             }
         }
         true
@@ -14860,6 +14851,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn attention_delta(label: &str, a: &[f32], b: &[f32]) {
+        assert!(a.iter().chain(b).all(|v| v.is_finite()));
+        let log_z = |v: &[f32]| {
+            let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            m + v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
+        };
+        let (za, zb) = (log_z(a), log_z(b));
+        let mut max_abs = 0f64;
+        let mut kl = 0.;
+        for (&x, &y) in a.iter().zip(b) {
+            let (x, y) = (x as f64, y as f64);
+            max_abs = max_abs.max((x - y).abs());
+            kl += (x - za).exp() * ((x - za) - (y - zb));
+        }
+        assert!(a.iter().any(|&x| x != 0.) && b.iter().any(|&x| x != 0.));
+        let cos = cosine_sim(a, b);
+        eprintln!("{label} max_abs={max_abs:.9} cosine={cos:.10} KL={kl:.10}");
+        assert!(max_abs < 0.1 && cos >= 0.9999 && (-1e-12..1e-3).contains(&kl));
+    }
+
     fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
         assert_eq!(a.len(), b.len());
         let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
@@ -15069,13 +15080,8 @@ mod tests {
                 "expected 6 OXN_OP_ATTN calls in Only mode, got {}",
                 st_only.attn_calls
             );
-            let cos1 = cosine_sim(&log_w9_c1, &log_only_c1);
-            let cos2 = cosine_sim(&log_w9_c2, &log_only_c2);
-            assert!(cos1 >= 0.9999, "MiniCPM5 Only chunk1 cos={cos1:.6}");
-            assert!(
-                cos2 >= 0.9999,
-                "MiniCPM5 Only chunk2 (p0=256) cos={cos2:.6}"
-            );
+            attention_delta("only chunk 1", &log_w9_c1, &log_only_c1);
+            attention_delta("only chunk 2", &log_w9_c2, &log_only_c2);
             assert_eq!(
                 tok_only_c1, tok_w9_c1,
                 "MiniCPM5 Only chunk1 argmax mismatch"
@@ -15102,13 +15108,8 @@ mod tests {
                 "expected 6 OXN_OP_ATTN calls in Hybrid mode (2L*(uA+uB) + 2L tail), got {}",
                 st_hyb.attn_calls
             );
-            let cos1 = cosine_sim(&log_w9_c1, &log_hyb_c1);
-            let cos2 = cosine_sim(&log_w9_c2, &log_hyb_c2);
-            assert!(cos1 >= 0.9999, "MiniCPM5 Hybrid chunk1 cos={cos1:.6}");
-            assert!(
-                cos2 >= 0.9999,
-                "MiniCPM5 Hybrid chunk2 (p0=256) cos={cos2:.6}"
-            );
+            attention_delta("hyb chunk 1", &log_w9_c1, &log_hyb_c1);
+            attention_delta("hyb chunk 2", &log_w9_c2, &log_hyb_c2);
             assert_eq!(
                 tok_hyb_c1, tok_w9_c1,
                 "MiniCPM5 Hybrid chunk1 argmax mismatch"
@@ -16867,6 +16868,67 @@ mod tests {
                 audit: HashMap::new(),
                 stats: Stats::default(),
             }),
+        }
+    }
+
+    #[test]
+    fn glue_layout_bits() {
+        let k = 2048;
+        let x: Vec<_> = (0..31 * k)
+            .map(|i| ((i * 131 % 1009) as f32 - 504.) / 101.)
+            .collect();
+        let mut y = vec![0xffff; 32 * k];
+        let mut row = vec![0xffff; k];
+        let mut acc = vec![0.; k];
+        // SAFETY: all 31 input rows are present and output covers a complete padded tile.
+        unsafe {
+            assert!(pack_moe_x_tile(
+                x.as_ptr(),
+                k,
+                31,
+                0,
+                |i| 30 - i,
+                y.as_mut_ptr()
+            ));
+            for i in 0..32 {
+                if i < 31 {
+                    assert!(pack_moe_x_rowmajor_row(
+                        x.as_ptr().add((30 - i) * k),
+                        k,
+                        row.as_mut_ptr()
+                    ));
+                } else {
+                    row.fill(0);
+                }
+                let w = 0.371257;
+                acc.fill(-0.63);
+                assert!(unpack_moe_y_row_weighted(
+                    y.as_ptr(),
+                    k,
+                    i,
+                    w,
+                    false,
+                    acc.as_mut_ptr()
+                ));
+                for c in 0..k {
+                    let h = if i < 31 {
+                        oxn::tiles::f32_to_half(x[(30 - i) * k + c])
+                    } else {
+                        0
+                    };
+                    assert_eq!(row[c], h);
+                    assert_eq!(y[c / 32 * 1024 + i / 2 * 64 + 2 * (c % 32) + i % 2], h);
+                    assert_eq!(
+                        acc[c].to_bits(),
+                        (-0.63 + oxn::tiles::half_to_f32(h) * w).to_bits()
+                    );
+                }
+            }
+            assert!(!pack_moe_x_rowmajor_row(
+                [1e9; 16].as_ptr(),
+                16,
+                row.as_mut_ptr()
+            ));
         }
     }
 

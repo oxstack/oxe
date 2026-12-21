@@ -1678,6 +1678,7 @@ pub trait MiniBackend: Send {
 
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
+    router_high: std::collections::HashMap<usize, Vec<u16>>,
     pld: bool,
     peaks: std::sync::Mutex<Option<(usize, [i32; 3])>>,
     governor: adaptive::Governor,
@@ -2790,7 +2791,30 @@ impl<'a> Engine<'a> {
         } else {
             default_tiled_min_kv
         };
+        // Bound the optional cache across all layers. Non-BF16 weights
+        // and matrices beyond budget use the full-width NEON kernel.
+        let mut router_high = std::collections::HashMap::new();
+        if kernels_sys::glue::ENABLED {
+            let mut budget = 32 * 1024 * 1024;
+            for layer in &plan.layers {
+                let crate::plan::Ffn::Moe(m) = &layer.ffn else {
+                    continue;
+                };
+                let Some(Some(w)) = ws.refs.get(m.router) else {
+                    continue;
+                };
+                if w.is_f32()
+                    && w.n_expert == 1
+                    && w.k.checked_mul(w.rows).and_then(|n| n.checked_mul(4)) == Some(w.bytes)
+                {
+                    if let Some(data) = kernels_sys::glue::pack(w.f32_slice(), &mut budget) {
+                        router_high.insert(w.ptr, data);
+                    }
+                }
+            }
+        }
         let e = Engine {
+            router_high,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             mini: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -8231,6 +8255,23 @@ impl<'a> Engine<'a> {
             // SAFETY: rows of expert e of a k-wide f32 tensor; x has k floats; out has rows.len() floats.
             unsafe {
                 let base = w.f32().add((e * w.rows + rows.start) * w.k);
+                if kernels_sys::glue::ENABLED
+                    && e == 0
+                    && w.rows == self.plan.desc.n_expert
+                    && !cfg!(feature = "f32-reference")
+                    && kernels_sys::glue::project(
+                        base,
+                        self.router_high.get(&w.ptr).map(|v| &v[rows.start * w.k..]),
+                        x,
+                        out,
+                        w.k,
+                        1,
+                        rows.len(),
+                        rows.len(),
+                    )
+                {
+                    return;
+                }
                 ffi::oxe_gemv_f32_4r(w.k as i32, rows.len() as i32, base, x, out);
             }
         } else {
@@ -12194,6 +12235,24 @@ impl<'a> Engine<'a> {
         };
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let projected = false;
+        // Keep SME panel ownership uniform across workers even when a
+        // streaming-width check fails on just one worker.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let panel_assigned = self.ordered_routers.get(l).is_some_and(Option::is_some);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let panel_assigned = false;
+        let rows = if kernels_sys::glue::ENABLED
+            && !panel_assigned
+            && wr.is_f32()
+            && wr.rows.is_multiple_of(4)
+            && self.trace.is_none()
+            && !cfg!(feature = "f32-reference")
+        {
+            let edge = |i| wr.rows / 4 * i / nt * 4;
+            edge(tid)..edge(tid + 1)
+        } else {
+            rows
+        };
         if !projected {
             // this thread owns router logits `rows`
             self.mv_xn_lanes(tss, &wr, 0, rows.clone(), |ln, _| {
