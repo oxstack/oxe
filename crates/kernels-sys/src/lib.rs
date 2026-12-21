@@ -18,6 +18,7 @@ pub mod glue;
 pub mod metal;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod ordered;
+pub mod packed_router;
 pub mod router;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod sme;

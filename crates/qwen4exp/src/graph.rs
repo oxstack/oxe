@@ -14,6 +14,47 @@ use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use tokenizer::latin::CompactVocab;
 
+// The graph owns each fixed-shape router for the lifetime of all its nodes.
+#[cfg(target_arch = "aarch64")]
+mod packed {
+    use kernels_sys::packed_router::PackedF32Router;
+
+    #[no_mangle]
+    unsafe extern "C" fn fg_pack_router(w: *const f32) -> *mut PackedF32Router {
+        // SAFETY: the builder checks contiguous F32, alignment and exact dimensions.
+        let weights = unsafe { std::slice::from_raw_parts(w, 2048 * 256) };
+        PackedF32Router::pack(weights, 2048)
+            .map_or(std::ptr::null_mut(), |r| Box::into_raw(Box::new(r)))
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn fg_drop_router(p: *mut PackedF32Router) {
+        // SAFETY: the model's unique_ptr calls this once with the original Box.
+        unsafe {
+            drop(Box::from_raw(p));
+        }
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn fg_router_rows(
+        p: *const PackedF32Router,
+        x: *const f32,
+        y: *mut f32,
+        start: usize,
+        end: usize,
+    ) {
+        assert!(start <= end && end <= 256);
+        // SAFETY: one contiguous activation and disjoint worker output ranges.
+        unsafe {
+            (*p).project(
+                start,
+                std::slice::from_raw_parts(x, 2048),
+                std::slice::from_raw_parts_mut(y.add(start), end - start),
+            );
+        }
+    }
+}
+
 #[repr(C)]
 pub struct FgRegion {
     pub base: *mut c_void,
