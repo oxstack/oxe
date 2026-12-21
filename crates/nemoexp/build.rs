@@ -1,3 +1,5 @@
+#[path = "../arm-cpu/build.rs"]
+mod arm_flags;
 fn main() {
     use std::env::var;
     if var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
@@ -115,7 +117,10 @@ fn main() {
         if var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
             return;
         }
-        cc::Build::new()
+        // Linux Nemo consists of assembly. Preserve specialized -march groups.
+        let mut tiles = cc::Build::new();
+        arm_flags::configure(&mut tiles, "", false);
+        tiles
             .file("src/tiles.S")
             .file("src/rotation.S")
             .file("src/hc.S")

@@ -1,5 +1,7 @@
 #[path = "../apple-cpu/build.rs"]
 mod apple_cpu;
+#[path = "../arm-cpu/build.rs"]
+mod arm_flags;
 // Builds the vendored ggml subset plus our shims with EXACTLY the flags llama.cpp uses for the
 // library each item comes from (read from the pinned build's build.ninja, KleidiAI off):
 //   ggml-cpu  (repack kernels, arm quants, vec.cpp, ported ops):
@@ -69,9 +71,9 @@ fn main() {
     if use_asm {
         c1.define("KERNELS_SYS_WAVE2", None);
     }
+    let actual = arm_flags::configure(&mut c1, arch, true);
     c1.include(&vendor)
         .include(&generated)
-        .flag(arch)
         .file(csrc.join("oxe_quants.c"))
         .file(csrc.join("oxe_cohort_kv.c"))
         .file(csrc.join("oxe_exact_delta.c"))
@@ -127,7 +129,8 @@ fn main() {
     if darwin {
         apple_cpu::variants("oxe_ggml_cpp", &mut cpp_m1, &mut cpp, CPU_ARCH);
     } else {
-        cpp.flag(CPU_ARCH).compile("oxe_ggml_cpp");
+        arm_flags::configure(&mut cpp, CPU_ARCH, true);
+        cpp.compile("oxe_ggml_cpp");
     }
 
     // ggml-cpu C++: upstream vec.cpp verbatim + the ported ops (against the upstream headers)
@@ -175,8 +178,8 @@ fn main() {
         // assembly needs I8MM, guarded separately in oxe_ops.cpp.
         apple_cpu::variants("oxe_ggml_ops", &mut ops.clone(), &mut ops, CPU_ARCH);
     } else {
+        arm_flags::configure(&mut ops, CPU_ARCH, true);
         ops.file(csrc.join("oxe_isa_roof.cpp"))
-            .flag(CPU_ARCH)
             .compile("oxe_ggml_ops");
     }
 
@@ -199,6 +202,12 @@ fn main() {
     // (the kernels-sys lib test failed to link in CI otherwise). Link order only; same objects.
     let mut c0 = cc::Build::new();
     base(&mut c0);
+    if !darwin
+        && std::env::var("OXE_CLANG_THINLTO").as_deref() == Ok("1")
+        && c0.get_compiler().is_like_clang()
+    {
+        c0.flag("-ffp-contract=off");
+    }
     c0.include(&vendor)
         .include(&generated)
         .file(generated.join("quants_base.c"))
@@ -212,5 +221,5 @@ fn main() {
     println!("cargo:rerun-if-changed={}", vendor.display());
     println!("cargo:rerun-if-changed={}", csrc.display());
     println!("cargo:rerun-if-changed=../qwen4exp/csrc/plane_head.inc");
-    println!("cargo:rustc-env=OXE_KERNEL_CFLAGS=ggml-cpu: -O3 -DNDEBUG {CPU_ARCH}; ggml-base: -O3 -DNDEBUG");
+    println!("cargo:rustc-env=OXE_KERNEL_CFLAGS=ggml-cpu: -O3 -DNDEBUG {actual}; ggml-base: -O3 -DNDEBUG");
 }

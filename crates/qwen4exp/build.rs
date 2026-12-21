@@ -1,5 +1,7 @@
 #[path = "../apple-cpu/build.rs"]
 mod apple_cpu;
+#[path = "../arm-cpu/build.rs"]
+mod arm_flags;
 // Builds the vendored Flash kernel subset (vendor/ggml-flash, see its PROVENANCE.md) with the same
 // ggml-cpu flags as crates/kernels-sys: -O3 -DNDEBUG -std=gnu11 -march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme.
 // GCC FMA contraction (-ffp-contract=fast, the GNU default) is part of the numerics.
@@ -42,15 +44,18 @@ fn main() {
     if v.join("compat.c").exists() {
         b.file(v.join("compat.c"));
     }
-    if apple_cpu::darwin() {
+    let actual = if apple_cpu::darwin() {
         // Upstream otherwise aborts gemm4 without MATMUL_INT8. Keep R4's
         // four-token fold using the SDOT implementation in dotprod.h.
         let mut m1 = b.clone();
         m1.define("R4_HAVE_GEMM", "1");
         apple_cpu::variants("oxf_flash", &mut m1, &mut b, CPU_ARCH);
+        CPU_ARCH.to_owned()
     } else {
-        b.flag(CPU_ARCH).compile("oxf_flash");
-    }
+        let flag = arm_flags::configure(&mut b, CPU_ARCH, true);
+        b.compile("oxf_flash");
+        flag
+    };
 
     // PREFILL expert tiles (csrc/pf_expert.c + the tiles of pf_kernels.c), FMA contraction OFF: the fold is explicit
     let mut pf = cc::Build::new();
@@ -110,7 +115,8 @@ fn main() {
     if darwin {
         apple_cpu::variants("oxf_pf", &mut pf_m1, &mut pf, CPU_ARCH);
     } else {
-        pf.flag(CPU_ARCH).compile("oxf_pf");
+        arm_flags::configure(&mut pf, CPU_ARCH, true);
+        pf.compile("oxf_pf");
     }
 
     // The qwen4exp graph port, linked against the PRODUCTION ggml objects (tools/sync_ggml_prod.sh).
@@ -219,7 +225,7 @@ fn main() {
         .unwrap_or("unknown");
     println!("cargo:rustc-env=OXF_GGML_PROD_CPU_SHA={cpu_sha}");
     println!("cargo:rerun-if-changed={}", v.display());
-    println!("cargo:rustc-env=OXF_KERNEL_CFLAGS=-O3 -DNDEBUG -std=gnu11 {CPU_ARCH}");
+    println!("cargo:rustc-env=OXF_KERNEL_CFLAGS=-O3 -DNDEBUG -std=gnu11 {actual}");
 }
 
 /// Record the engine commit (plus "-dirty") in the M0 report; runs on every target, so a
@@ -312,9 +318,9 @@ fn graph_object(
             omp.join("lib").display()
         );
     } else {
-        graph_cc
-            .flag("-mcpu=oryon-1+rng+crc+nopauth+dotprod+i8mm+nosve+nosme")
-            .flag("-fopenmp");
+        // The graph passes through ld -r and objcopy before Rust sees it.
+        graph_cc.cpp(true).flag("-fopenmp");
+        arm_flags::configure(&mut graph_cc, CPU_ARCH, false);
     }
     let objs = graph_cc
         .cpp(true)
@@ -340,12 +346,12 @@ fn graph_object(
             .define("PF_DENSE_ASM", None)
             .file(csrc.join("pf_dense_asm.S"));
     }
+    arm_flags::configure(&mut tiles, arch, false);
     let pf_objs = tiles
         .opt_level(3)
         .define("NDEBUG", None)
         .warnings(true)
         .flag("-std=gnu11")
-        .flag(arch)
         .flag("-ffp-contract=off")
         .flag("-fno-fast-math")
         .include(csrc)
