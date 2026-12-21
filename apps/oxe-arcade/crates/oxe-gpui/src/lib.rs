@@ -68,6 +68,17 @@ fn kind(row: &Json) -> Mode {
         _ => Mode::Chat,
     }
 }
+fn can_unload(local: &Json) -> bool {
+    local["state"].as_str().is_some_and(|state| {
+        state.eq_ignore_ascii_case("ready") || state.eq_ignore_ascii_case("hibernated")
+    }) && local["active_model"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty())
+        && local["active_requests"].as_u64().unwrap_or_default() == 0
+        && local["queued_requests"].as_u64().unwrap_or_default() == 0
+        && local["busy"].as_bool() != Some(true)
+}
+
 fn image_resolutions(model: &Json) -> &'static [usize] {
     let max = model["max_image_side"].as_u64().unwrap_or(u64::MAX);
     &RESOLUTIONS[..RESOLUTIONS
@@ -234,6 +245,7 @@ pub struct OxeArcadeView {
     overlay: Option<Overlay>,
     mode: Mode,
     snapshot: Option<Snapshot>,
+    status_revision: u64,
     model: String,
     node: usize,
     busy: Option<&'static str>,
@@ -479,6 +491,7 @@ impl OxeArcadeView {
             events: None,
             chat: Chat::default(),
             snapshot: None,
+            status_revision: 0,
             model: String::new(),
             node: 0,
             busy: None,
@@ -791,11 +804,15 @@ impl OxeArcadeView {
                         };
                         match update {
                             control::Update::Snapshot(local, jobs) => {
+                                v.status_revision = v.status_revision.wrapping_add(1);
                                 s.local = local;
                                 s.jobs = jobs;
                             }
                             control::Update::Catalog => unreachable!(),
-                            control::Update::Status(local) => s.local = local,
+                            control::Update::Status(local) => {
+                                v.status_revision = v.status_revision.wrapping_add(1);
+                                s.local = local;
+                            }
                             control::Update::Jobs(jobs) => s.jobs = jobs,
                             control::Update::Disconnected(e) => {
                                 v.snapshot = None;
@@ -815,6 +832,23 @@ impl OxeArcadeView {
             drop(sub);
         }));
     }
+    fn unload_model(&mut self, cx: &mut Context<Self>) {
+        if !can_unload(self.local()) {
+            return;
+        }
+        let Some(addr) = self.snapshot.as_ref().and_then(|s| s.control) else {
+            return;
+        };
+        let revision = self.status_revision;
+        self.work("Unloading…", cx, move |tx| {
+            tx.send_blocking(Event::Unloaded(
+                revision,
+                client::unload(addr).map_err(|e| e.to_string()),
+            ))?;
+            Ok(())
+        });
+    }
+
     fn reload_catalog(&mut self, cx: &mut Context<Self>) {
         let Some(addr) = control::address(&self.settings.endpoint) else {
             self.note = "Registered locally. Choose a loopback engine to load the catalog.".into();
@@ -947,6 +981,16 @@ impl OxeArcadeView {
                     self.node = 0
                 }
             }
+            Event::Unloaded(revision, Ok(result)) => {
+                // A subsequent load can already have published a newer SSE status.
+                if revision == self.status_revision
+                    && let Some(snapshot) = &mut self.snapshot
+                {
+                    snapshot.local = control::status(&result["status"]);
+                }
+                self.note = oxe_control::unload_message(&result);
+            }
+            Event::Unloaded(_, Err(message)) => self.note = message,
             Event::Failed(msg) => {
                 if let Some(p) = &mut self.transfer
                     && p.active()

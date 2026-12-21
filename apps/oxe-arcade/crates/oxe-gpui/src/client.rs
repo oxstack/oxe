@@ -14,6 +14,7 @@ pub enum Event {
     Cancelled,
     Inspected(String),
     Offline,
+    Unloaded(u64, std::result::Result<Json, String>),
     Snapshot(Box<Snapshot>),
     Delta(String, u128),
     Timings(Json),
@@ -73,6 +74,10 @@ pub fn reload(addr: std::net::SocketAddr) -> Result<()> {
         }
     }
     Err("Engine busy. Choose Reload catalog when the current request finishes.".into())
+}
+
+pub fn unload(addr: std::net::SocketAddr) -> Result<Json> {
+    Ok(oxe_control::unload(addr)?)
 }
 
 pub fn topology(master: &Master) -> Result<Json> {
@@ -457,7 +462,8 @@ mod http_tests {
         status: &'static str,
     ) -> (String, std::thread::JoinHandle<Vec<Json>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
         let worker = std::thread::spawn(move || {
             let mut requests = vec![];
             for (route, reply) in replies {
@@ -469,6 +475,7 @@ mod http_tests {
                 let mut len = 0;
                 let mut json_type = false;
                 let mut authorized = false;
+                let mut valid_host = false;
                 loop {
                     line.clear();
                     assert_ne!(reader.read_line(&mut line).unwrap(), 0);
@@ -479,10 +486,12 @@ mod http_tests {
                     if let Some(n) = header.strip_prefix("content-length: ") {
                         len = n.parse().unwrap()
                     }
+                    valid_host |= header == format!("host: {addr}");
                     authorized |= header == "authorization: bearer test-master";
                     json_type |= header == "content-type: application/json";
                 }
                 assert_eq!(authorized, reply.contains("managed-test"));
+                assert!(valid_host);
                 if len > 0 {
                     assert!(json_type);
                     let mut body = vec![0; len];
@@ -521,6 +530,25 @@ mod http_tests {
             assert!(err.contains(message), "{err}");
         }
     }
+    #[test]
+    fn unload_posts_to_loopback_and_preserves_busy_message() {
+        let route = "POST /_control/v1/unload";
+        let expected = json!({"unloaded":"demo","status":{"state":"Empty"}});
+        let (base, worker) = server(vec![(route, expected.to_string())]);
+        assert_eq!(
+            unload(crate::control::address(&base).unwrap()).unwrap(),
+            expected
+        );
+        worker.join().unwrap();
+
+        let message = "engine busy, wait for active requests to finish before unloading";
+        let (base, worker) = server_with_status(vec![(route, message.into())], "409 Conflict");
+        let error = unload(crate::control::address(&base).unwrap()).unwrap_err();
+        assert!(error.to_string().contains(message));
+        worker.join().unwrap();
+        assert!(unload("192.0.2.1:8090".parse().unwrap()).is_err());
+    }
+
     #[test]
     fn managed_master_auth_and_local_reload() {
         let (local, engine) = server(vec![("POST /_control/v1/reload", "{}".into())]);

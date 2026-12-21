@@ -108,6 +108,35 @@ pub fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn unload(args: &[String]) -> Result<(), String> {
+    const HELP: &str = "usage: oxe unload [--endpoint URL] [--json]";
+    let mut endpoint = None;
+    let mut json = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--endpoint" => endpoint = Some(args.next().ok_or(HELP)?),
+            "--json" => json = true,
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            _ => return Err(HELP.into()),
+        }
+    }
+    let default = crate::preferences::load()
+        .unwrap_or_default()
+        .local_endpoint();
+    let addr = oxe_control::launch::endpoint(endpoint.unwrap_or(&default))?;
+    let result = oxe_control::unload(addr)?;
+    if json {
+        println!("{result}");
+    } else {
+        println!("{}", oxe_control::unload_message(&result));
+    }
+    Ok(())
+}
+
 fn status_line(snapshot: &ControlStatus) -> String {
     format!(
         "{:?}  {}",

@@ -16,7 +16,7 @@ use nix::unistd::Pid;
 const OXE: &str = env!("CARGO_BIN_EXE_oxe");
 
 const FAKE: &str = r#"#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, signal, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 args = sys.argv[1:]
@@ -41,6 +41,12 @@ mode = "endless" if "endless" in alias else ("slow" if "slow" in alias else "str
 
 def mark(suffix):
     open(os.path.join(run, alias + suffix), "w").write("1")
+
+def terminate(signum, frame):
+    mark(".term")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, terminate)
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -448,6 +454,102 @@ fn allow_empty_without_config() {
             serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
         assert_eq!(body[key], expected);
     }
+}
+
+#[test]
+fn unload_stops_idle_child_and_allows_another_request() {
+    let fixture = Fixture::new(&[("held", "")]);
+    let _serve = fixture.start();
+    let port = fixture.listen;
+    let base = format!("http://127.0.0.1:{port}");
+    let unload_url = format!("{base}/_control/v1/unload");
+    let unload = || agent().post(&unload_url).send_empty().unwrap();
+    let read_json = |mut reply: ureq::http::Response<ureq::Body>| -> Value {
+        assert_eq!(reply.status(), 200);
+        serde_json::from_str(&reply.body_mut().read_to_string().unwrap()).unwrap()
+    };
+
+    for (host, extra) in [
+        ("example.org".to_owned(), ""),
+        (
+            format!("127.0.0.1:{port}"),
+            "Origin: https://example.org\r\n",
+        ),
+    ] {
+        assert!(
+            headers_only(port, "POST", "/_control/v1/unload", &host, extra)
+                .starts_with("HTTP/1.1 403")
+        );
+    }
+    for _ in 0..2 {
+        let result = read_json(unload());
+        assert!(result["unloaded"].is_null());
+        assert_eq!(result["status"]["state"], "Empty");
+    }
+
+    let turn = std::thread::spawn(move || chat_message(port, "held", "first"));
+    assert!(wait_for(
+        &fixture.marker("held", ".first"),
+        Duration::from_secs(5)
+    ));
+    let pid = fixture.pid("held").unwrap();
+    let mut conflict = unload();
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(
+        conflict.body_mut().read_to_string().unwrap(),
+        "engine busy, wait for active requests to finish before unloading"
+    );
+    assert!(!exited(pid));
+
+    std::fs::write(fixture.marker("release.", "first"), "").unwrap();
+    let (code, text) = turn.join().unwrap();
+    assert_eq!(code, 200);
+    assert!(text.contains("data: [DONE]"));
+
+    let mut events = agent()
+        .get(format!("{base}/_control/v1/events"))
+        .call()
+        .unwrap();
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(events.body_mut().as_reader());
+    let mut frame = String::new();
+    let mut next_event = || {
+        frame.clear();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() != 0 && !line.trim().is_empty() {
+            frame.push_str(&line);
+            line.clear();
+        }
+        assert!(!frame.is_empty(), "control stream closed");
+        frame.clone()
+    };
+    let snapshot = next_event();
+    assert!(snapshot.starts_with("event: snapshot\n"));
+    assert!(snapshot.contains(r#""state":"Ready""#));
+
+    let cli = Command::new(OXE)
+        .args(["unload", "--endpoint", &base, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let result: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(result["unloaded"], "held");
+    assert_eq!(result["status"]["state"], "Empty");
+    assert!(result["status"]["model"].is_null());
+    assert!(reaped(pid));
+    assert!(fixture.marker("held", ".term").exists());
+    loop {
+        let frame = next_event();
+        if frame.starts_with("event: status\n") && frame.contains(r#""state":"Empty""#) {
+            break;
+        }
+    }
+    assert_eq!(chat_message(port, "held", "first").0, 200);
+    assert_ne!(fixture.pid("held"), Some(pid));
 }
 
 #[test]

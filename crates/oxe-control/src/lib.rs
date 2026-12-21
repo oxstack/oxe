@@ -31,3 +31,44 @@ pub fn check_response(response: &mut ureq::http::Response<ureq::Body>) -> Result
         None => format!("HTTP {status}"),
     })
 }
+
+/// Ask the loopback supervisor to release its resident model.
+pub fn unload(addr: std::net::SocketAddr) -> Result<serde_json::Value, String> {
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err("Unload requires a loopback oxe serve endpoint".into());
+    }
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(std::time::Duration::from_secs(3)))
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .new_agent();
+    let mut response = agent
+        .post(format!("http://{addr}/_control/v1/unload"))
+        .send_empty()
+        .map_err(|e| format!("Cannot reach local oxe serve at {addr}: {e}"))?;
+    let status = response.status();
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(64 << 10)
+        .read_to_vec()
+        .map_err(|e| format!("Cannot read unload response: {e}"))?;
+    if !status.is_success() {
+        let message = String::from_utf8_lossy(&body);
+        return Err(match message.trim() {
+            "" => format!("Unload failed (HTTP {status})"),
+            message => format!("Unload failed (HTTP {status}): {message}"),
+        });
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("Invalid unload response: {e}"))
+}
+
+pub fn unload_message(result: &serde_json::Value) -> String {
+    match result["unloaded"].as_str() {
+        Some(model) => format!("Unloaded {model} from RAM"),
+        None => "No model loaded in RAM".into(),
+    }
+}
