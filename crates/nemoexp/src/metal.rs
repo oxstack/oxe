@@ -18,8 +18,16 @@ struct Image {
 }
 
 #[derive(Default)]
-pub(crate) struct Registration(OnceLock<Mapping>, OnceLock<Mapping>);
+pub(crate) struct Registration(OnceLock<Mapping>, OnceLock<Mapping>, bool);
 impl Registration {
+    pub(crate) fn prepare_w2(&mut self, data: &[u8], bf16: bool) {
+        self.2 = finite_weights(data, bf16);
+    }
+
+    pub(crate) fn sparse_w2(&self) -> bool {
+        self.2
+    }
+
     fn map(slot: &OnceLock<Mapping>, data: &[u8]) -> usize {
         // SAFETY: resident owners drop the registration before releasing
         // or replacing the mapping. The GPU reads only during a joined run.
@@ -52,7 +60,7 @@ impl Drop for Mapping {
 unsafe extern "C" {
     fn nemo_metal_map(ptr: *const u8, n: usize) -> usize;
     fn nemo_metal_unmap(handle: usize);
-    fn nemo_metal_init(verbose: bool, trellis: bool) -> bool;
+    fn nemo_metal_init(verbose: bool, trellis: bool, sparse_w2: bool) -> bool;
     fn nemo_metal_submit(runs: *const Run, count: usize) -> *mut c_void;
     fn nemo_metal_complete(
         ticket: *mut c_void,
@@ -79,11 +87,13 @@ fn backend() -> Option<&'static MetalBackend> {
                 return None;
             }
             let trellis = std::env::var("OXE_NEMO_METAL_STQ").as_deref() == Ok("1");
+            let sparse_w2 = std::env::var("OXE_NEMO_METAL_SPARSE_W2").as_deref() == Ok("1");
             // SAFETY: OnceLock publishes the immutable pipeline set after successful init.
-            unsafe { nemo_metal_init(mode == "on", trellis || cfg!(test)) }.then(|| MetalBackend {
-                trellis,
-                zip: std::env::var("OXE_NEMO_METAL_OXMX4Z").as_deref() == Ok("1"),
-            })
+            unsafe { nemo_metal_init(mode == "on", trellis || cfg!(test), sparse_w2 || cfg!(test)) }
+                .then(|| MetalBackend {
+                    trellis,
+                    zip: std::env::var("OXE_NEMO_METAL_OXMX4Z").as_deref() == Ok("1"),
+                })
         })
         .as_ref()
 }
@@ -292,6 +302,25 @@ pub(crate) fn dense(
     cols: usize,
     rows: usize,
 ) -> Option<(Batch, Vec<u32>)> {
+    project(registration, w, x, cols, rows, false)
+}
+
+fn finite_weights(data: &[u8], bf16: bool) -> bool {
+    let exponent = if bf16 { 0x7f80 } else { 0x7c00 };
+    data.as_chunks::<2>()
+        .0
+        .iter()
+        .all(|&bytes| u16::from_le_bytes(bytes) & exponent != exponent)
+}
+
+pub(crate) fn project(
+    registration: &Registration,
+    w: Dense<'_>,
+    x: &q8::Shared<'_>,
+    cols: usize,
+    rows: usize,
+    sparse: bool,
+) -> Option<(Batch, Vec<u32>)> {
     backend()?;
     let m = x.rows.len();
     if !(1..=32).contains(&m)
@@ -335,6 +364,11 @@ pub(crate) fn dense(
     if kind >= 2 && nx != m * cols / 32 * 36 {
         return None;
     }
+    let kind = if sparse && kind < 2 && m == 1 && registration.sparse_w2() {
+        kind + 4
+    } else {
+        kind
+    };
     let shape = [cols as u32, rows as u32, kind, m as u32];
     let image = Image {
         data: data.as_ptr(),

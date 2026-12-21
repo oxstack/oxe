@@ -263,7 +263,7 @@ impl BatchCoordinator {
             && std::env::var("OXE_QWEN4_MULTI_BATCH").as_deref() == Ok("1")
             && (engine as &dyn Any)
                 .downcast_ref::<crate::qwen4_engine::Qwen4Engine>()
-                .is_some_and(|e| e.continuous_cpu())
+                .is_some_and(BatchEngine::continuous_http)
         {
             self.qwen4 = true;
             self.set_max_seqs(self.max_seqs().min(8));

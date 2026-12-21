@@ -2310,6 +2310,10 @@ fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
     };
     let mut h = w.m[up].apply(x);
     activate(&mut h, shared, stats);
+    #[cfg(target_os = "macos")]
+    if let Some(out) = w.m[down].sparse_w2(&h) {
+        return out;
+    }
     w.m[down].apply(&h)
 }
 fn activate(h: &mut Batch, shared: bool, stats: &mut Stats) {
