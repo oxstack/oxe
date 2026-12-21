@@ -1656,6 +1656,7 @@ pub fn f32_to_f16(x: &[f32], y: &mut [u16]) {
 pub mod draft;
 pub mod fused;
 pub mod minicpm5;
+pub mod oxq3p;
 pub mod wave10;
 pub mod wave5;
 pub mod wave9;

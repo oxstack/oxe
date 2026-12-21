@@ -1,5 +1,6 @@
-//! CPU-only strict F16 MiniCPM5 benchmark for the two four-core clusters on Snapdragon X Plus.
-//! Pass target GGUF, DSpark GGUF, worker count and mode (run, att, head or audit).
+//! For tsunami runs use strict or fast with seven workers. In parity mode the draft argument is a new logits output file.
+//! CPU-only F16 MiniCPM5 benchmark for the two four-core clusters on Snapdragon X Plus.
+//! Pass target GGUF, DSpark GGUF, worker count and mode. Quality mode checks the active fast layout and strict replay.
 //! Run each sample in a fresh process. Decode timing excludes prefill and charges
 //! the entire last speculative block, even if it passes the 64-token limit.
 //! For head parity set OXE_PLANE_HEAD=on. Audit executes one plain step for tracing.
@@ -19,10 +20,23 @@ fn main() -> Result<(), String> {
     };
     let (target, draft) = (PathBuf::from(target), PathBuf::from(draft));
     let nt = count.parse::<usize>().map_err(|e| e.to_string())?;
-    if !(1..=8).contains(&nt) || !matches!(mode.as_str(), "att" | "head" | "audit" | "run") {
-        return Err("expected 1–8 workers and att, head, audit or run".into());
+    if !(1..=8).contains(&nt)
+        || !matches!(
+            mode.as_str(),
+            "att" | "head" | "audit" | "run" | "strict" | "fast" | "parity" | "quality"
+        )
+    {
+        return Err(
+            "expected 1–8 workers and att, head, audit, run, strict, fast, quality or parity"
+                .into(),
+        );
     }
-    let cpus = &[0, 4, 1, 5, 2, 6, 3, 7][..nt];
+    let tsunami = matches!(mode.as_str(), "strict" | "fast" | "parity" | "quality");
+    let cpus = if tsunami && nt == 7 {
+        &[4, 1, 5, 2, 6, 3, 7][..]
+    } else {
+        &[0, 4, 1, 5, 2, 6, 3, 7][..nt]
+    };
     let tok = tokenizer::Tokenizer::from_gguf(&target).map_err(|e| e.to_string())?;
     let pool = sched::Pool::new(cpus, Duration::from_micros(100)).map_err(|e| e.to_string())?;
     let n_ctx = if mode == "att" { 4352 } else { 1280 };
@@ -32,7 +46,7 @@ fn main() -> Result<(), String> {
         &loaded.ws,
         EngineConfig {
             n_ctx,
-            logits: mode != "run",
+            logits: !matches!(mode.as_str(), "run" | "strict" | "fast"),
             trace: false,
             profile: false,
         },
@@ -50,6 +64,11 @@ fn main() -> Result<(), String> {
     );
     let enc = |s: &str| tok.encode(s, true, true);
     let code = enc("<|im_start|>user\nWrite a Python function to compute the first n Fibonacci numbers. Include an example.<|im_end|>\n<|im_start|>assistant\n");
+    let code = if tsunami {
+        enc("<|im_start|>user\nWrite a Rust function to compute the first n Fibonacci numbers. Include an example.<|im_end|>\n<|im_start|>assistant\n")
+    } else {
+        code
+    };
     let prose = enc("<|im_start|>user\nExplain why sunsets are red and the daytime sky is blue in simple terms.<|im_end|>\n<|im_start|>assistant\n");
     let mut edit = enc("<|im_start|>user\nRewrite the following Python module replacing item with value. Return only code.\n");
     let tail = enc("\n<|im_end|>\n<|im_start|>assistant\n");
@@ -60,6 +79,67 @@ fn main() -> Result<(), String> {
     }
     edit.truncate(983 - tail.len());
     edit.extend(tail);
+    if mode == "quality" {
+        use model::engine::FastModeV2Config;
+        let prompts = [
+            "Explain the color of the sunset in one sentence.",
+            "Return only Rust code for fn fib(n: usize) -> Vec<u64> giving the first n Fibonacci numbers starting at zero.",
+            "Replace item with value. Return only code.\ndef add_0(item):\n    return item + 0",
+        ];
+        for request in prompts {
+            e.reset();
+            e.set_fast_config_v2(FastModeV2Config::strict());
+            let prompt = enc(&format!(
+                "<|im_start|>user\n{request}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            ));
+            let seed = e.prefill(&pool, &prompt, 64).unwrap();
+            let snap = e.save_recurrent();
+            e.step(&pool, seed);
+            let gold = e.logits().to_vec();
+            e.restore_recurrent(&snap);
+            e.set_fast_config_v2(FastModeV2Config::fast());
+            assert_eq!(
+                e.oxq3p_active(),
+                std::env::var_os("OXE_CPM5_OXQ3P_PATH").is_some()
+            );
+            let mut out = vec![seed];
+            while out.len() < 256 && !tok.is_eog(*out.last().unwrap()) {
+                out.push(e.step(&pool, *out.last().unwrap()));
+            }
+            println!("quality {:?}", tok.decode(&out, true));
+            for cfg in [FastModeV2Config::turbo(), FastModeV2Config::strict()] {
+                e.set_fast_config_v2(cfg);
+                assert!(!e.oxq3p_active());
+            }
+            e.restore_recurrent(&snap);
+            e.step(&pool, seed);
+            assert_eq!(gold.len(), loaded.plan.desc.n_vocab);
+            assert!(gold
+                .iter()
+                .zip(e.logits())
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+        return Ok(());
+    }
+    if mode == "parity" {
+        use std::io::Write;
+        let mut file =
+            std::io::BufWriter::new(std::fs::File::create_new(&draft).map_err(|e| e.to_string())?);
+        e.prefill(&pool, &code, 64);
+        let snap = e.save_recurrent();
+        for n in 1..=16 {
+            e.restore_recurrent(&snap);
+            e.verify(&pool, &edit[..n]);
+            for i in 0..n {
+                assert_eq!(e.logits_lane(i).len(), loaded.plan.desc.n_vocab);
+                for x in e.logits_lane(i) {
+                    assert!(x.is_finite());
+                    file.write_all(&x.to_le_bytes()).unwrap();
+                }
+            }
+        }
+        return file.flush().map_err(|e| e.to_string());
+    }
     if mode == "audit" {
         let next = e.step(&pool, code[0]);
         println!("audit {next}");
@@ -184,12 +264,23 @@ fn main() -> Result<(), String> {
         ("code", code),
         ("edit", edit),
     ] {
+        if mode == "fast" {
+            e.set_fast_config_v2(model::engine::FastModeV2Config::strict());
+            assert!(!e.oxq3p_active());
+        }
         e.reset();
         drv.reset();
         let now = Instant::now();
         let seed = drv.prefill_batched(&e, &pool, &pool, &p, 128);
         let pp = now.elapsed();
         let snap = e.save_recurrent();
+        if mode == "fast" {
+            e.set_fast_config_v2(model::engine::FastModeV2Config::fast());
+            assert_eq!(
+                e.oxq3p_active(),
+                std::env::var_os("OXE_CPM5_OXQ3P_PATH").is_some()
+            );
+        }
         let mut x = seed;
         let mut ids = vec![seed];
         let now = Instant::now();
@@ -213,6 +304,7 @@ fn main() -> Result<(), String> {
             if rep > 0 {
                 drv.sync(p.len());
             }
+            let before = (drv.stats.steps, drv.stats.accepted, drv.stats.drafted);
             let mut out = vec![seed];
             let mut b = vec![];
             let now = Instant::now();
@@ -228,7 +320,24 @@ fn main() -> Result<(), String> {
                 ids == out[..65],
                 drv.stats.steps
             );
-            assert_eq!(ids, out[..65]);
+            if tsunami {
+                println!(
+                    "passes {} accepted {} drafted {} text {:?}",
+                    drv.stats.steps - before.0,
+                    drv.stats.accepted - before.1,
+                    drv.stats.drafted - before.2,
+                    tok.decode(&out[..65], true)
+                );
+            }
+            if mode != "fast" {
+                assert_eq!(ids, out[..65]);
+            }
+        }
+    }
+    if tsunami {
+        println!("memory {:?}", model::load::memory_report());
+        if let Ok(s) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+            println!("{:?}", s.lines().find(|s| s.starts_with("AnonHugePages")));
         }
     }
     Ok(())
