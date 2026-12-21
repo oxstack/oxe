@@ -177,26 +177,12 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
     for (uint u=0; u<U; ++u)
         for (uint v=0; v<4; ++v)
             c[u][v] = make_filled_simdgroup_matrix<float,8,8>(0.f);
-#ifdef QWEN_MOE_TILES
-    // The fused gate/up panels have K=2048. Carry the next activation
-    // stripe across the MMA loop and issue its load before unpacking.
-    Panel4 ahead[4];
-    if(PairBytes) for(uint h=0;h<4;++h)
-        ahead[h]=tid<U*32 && input<p.w ? Panel4(*(device const float4 *)(x+input*2048+tid%2*16+h*4)) : Panel4(0);
-#endif
     for (uint k=0; k<p.y; k+=32) {
         // Issue both device reads before waiting for the previous panel.
         // The barrier protects threadgroup storage only.
         Panel4 weights[4], acts[4];
         uint col = tid%2*16;
         for (uint h=0; h<4; ++h) {
-#ifdef QWEN_MOE_TILES
-            if(PairBytes) {
-                acts[h]=ahead[h];
-                if(k+32<2048 && tid<U*32 && input<p.w)
-                    ahead[h]=Panel4(*(device const float4 *)(x+input*2048+k+32+col+h*4));
-            } else
-#endif
             acts[h] = tid<U*32 && input < p.w ? Panel4(*(device const float4 *)(x+input*p.y+k+col+h*4)) : Panel4(0);
         }
 #ifdef RESIDENT_PANEL

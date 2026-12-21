@@ -89,7 +89,7 @@ struct Chain {
         auto macros=[NSMutableDictionary dictionary];
         if(slabPrefill) macros[@"QWEN_SLAB_PREFILL"]=@1;
         if(step && stepTilesEnabled()) macros[@"QWEN_STEP_TILES"]=@1;
-        if(moeTilesEnabled()) macros[@"QWEN_MOE_TILES"]=@1;
+        if(step && moeTilesEnabled()) macros[@"QWEN_MOE_TILES"]=@1;
         if(routedEnabled()) macros[@"QWEN_ROUTED"]=@1;
         opt.preprocessorMacros=macros;
         opt.mathMode=MTLMathModeSafe;
