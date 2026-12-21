@@ -2734,6 +2734,7 @@ dependencies = [
  "oxe-ane",
  "oxe-control",
  "oxe-mesh",
+ "oxe-metal",
  "oxe-supervisor",
  "oxn",
  "sched",
