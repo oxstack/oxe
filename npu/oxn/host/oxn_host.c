@@ -26,7 +26,7 @@
 #include "oxn_w8a8.h"
 #include "oxn_attn_check.h"
 #include "oxn_dsa_check.h"
-#include "oxn_vtcm_draft_check.h"
+#include "oxn_vtcm_draft_v2_check.h"
 #include "oxn_nemo_gdp_check.h"
 #include "oxn_host.h"
 
@@ -412,6 +412,13 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
     if (h->s[si].inflight) return fail(NULL, err, errlen, "stream command still in flight");
     if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(NULL, err, errlen, "cmd: bad argument count %d", na);
     if (op == OXN_OP_STREAM) return fail(NULL, err, errlen, "stream setup is internal");
+    if (op == OXN_OP_CERT_INT) {
+        if (na != 3 || !(h->s[si].caps & OXN_CAP_CERT_INT) || !a[2] || a[2] > 64 ||
+            a[0] >= h->s[si].nbuf || a[1] >= h->s[si].nbuf || a[0] == a[1] ||
+            h->s[si].bufs[a[1]].borrowed_readonly || h->s[si].sv[a[0]].bytes < 3200*a[2] ||
+            h->s[si].sv[a[1]].bytes < 8192*a[2])
+            return fail(NULL, err, errlen, "invalid integer tile command");
+    }
     if (op == OXN_OP_Q4K_PROBE || op == OXN_OP_DOORBELL) {
         int out = op == OXN_OP_DOORBELL ? 0 : 2;
         if (na <= out || a[out] >= h->s[si].nbuf || h->s[si].bufs[a[out]].borrowed_readonly)
@@ -507,7 +514,14 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
         if (!(h->s[si].caps & OXN_CAP_VTCM_DRAFT))
             return fail(NULL, err, errlen, "VTCM_DRAFT: missing OXN_CAP_VTCM_DRAFT capability");
         uint32_t detail = 0;
-        int lc = oxn_vdraft_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        /* Control commands address the resident ABI. A smaller v2-only bank
+         * cannot have a v1 model loaded. The DSP checks the actual version. */
+        int control = a[OXN_VDRAFT_SUB] != OXN_VDRAFT_LOAD && a[OXN_VDRAFT_SUB] != OXN_VDRAFT_STEP;
+        int v2 = (a[OXN_VDRAFT_FLAGS] & OXN_VDRAFT_F_INT4) != 0 ||
+                 (control && h->s[si].vtcm < OXN_VDRAFT_VTCM_MIN_BYTES);
+        if (v2 && !(h->s[si].caps & OXN_CAP_VTCM_DRAFT_INT4))
+            return fail(NULL, err, errlen, "OXVD02 unsupported");
+        int lc = (v2 ? oxn_vdraft_v2_check : oxn_vdraft_check)(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) {
             return fail(NULL, err, errlen, "local refusal: session %d oxn_vdraft_check 0x%08x detail %u: %s", si,
                         (unsigned) lc, (unsigned) detail, oxn_strerror(lc));

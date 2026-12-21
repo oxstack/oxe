@@ -848,7 +848,11 @@ impl Device {
         })
     }
 
-    /// True when the loaded DSP skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`).
+    /// ABI 2 requires a distinct capability in addition to op 26.
+    pub fn has_vtcm_draft_int4(&mut self) -> bool {
+        self.has_vtcm_draft() && self.query_info_caps() & crate::CAP_VTCM_DRAFT_INT4 != 0
+    }
+
     pub fn has_vtcm_draft(&mut self) -> bool {
         (self.query_info_caps() & crate::CAP_VTCM_DRAFT) != 0
     }
@@ -917,11 +921,14 @@ impl Device {
     }
 
     fn vtcm_draft_cmd(&mut self, session: usize, a: &[u32; 9]) -> Result<([u32; 12], f64), String> {
+        self.tile_cmd(session, OP_VTCM_DRAFT, a)
+    }
+    fn tile_cmd(&mut self, session: usize, op: u32, a: &[u32]) -> Result<([u32; 12], f64), String> {
         if self.failed() {
             return Err("device failed or closed".into());
         }
         if session >= self.sessions() {
-            return Err("vtcm_draft session out of range".into());
+            return Err("tile command session out of range".into());
         }
         let mut rsp = OxnRsp {
             status: 0,
@@ -936,7 +943,7 @@ impl Device {
             oxn_host_cmd(
                 self.h,
                 session as c_int,
-                OP_VTCM_DRAFT,
+                op,
                 a.as_ptr(),
                 a.len() as c_int,
                 &mut rsp,
@@ -946,7 +953,7 @@ impl Device {
             )
         };
         if rc != 0 {
-            return Err(format!("oxn VTCM_DRAFT: {}", err_text(&err)));
+            return Err(format!("oxn tile command {op}: {}", err_text(&err)));
         }
         Ok((rsp.v, wall))
     }
@@ -963,6 +970,12 @@ impl Device {
             Some(c) => (VDRAFT_F_CHECK_CRC, c),
             None => (0, 0),
         };
+        let flags = flags
+            | if bytes as usize == crate::vdraft_v2::VDRAFT_PAYLOAD_BYTES {
+                crate::vdraft_v2::FLAG_INT4
+            } else {
+                0
+            };
         let a = [VDRAFT_SUB_LOAD, slot, off, bytes, 0, 0, 0, flags, exp];
         let (v, wall_s) = self.vtcm_draft_cmd(session, &a)?;
         Ok(VtcmDraftLoadStats {
@@ -1035,7 +1048,11 @@ impl Device {
             steps,
             seed_tok,
             0,
-            0,
+            if target_h_bytes as usize == crate::vdraft_v2::VDRAFT_TARGET_H_BYTES {
+                crate::vdraft_v2::FLAG_INT4
+            } else {
+                0
+            },
             0,
         ];
         let (v, wall_s) = self.vtcm_draft_cmd(session, &a)?;
@@ -1412,7 +1429,11 @@ impl Backend for Device {
             steps,
             seed_tok,
             0,
-            0,
+            if target_h_bytes as usize == crate::vdraft_v2::VDRAFT_TARGET_H_BYTES {
+                crate::vdraft_v2::FLAG_INT4
+            } else {
+                0
+            },
             0,
         ];
         self.stream_submit_raw(session, OP_VTCM_DRAFT, &a, None)
@@ -1788,6 +1809,14 @@ impl Backend for Device {
         args: &crate::NemoMxfp4Args,
     ) -> Result<GemmStats, String> {
         Device::nemo_mxfp4_moe(self, session, args)
+    }
+
+    fn cert_int(&mut self, x: u32, y: u32, blocks: u32) -> Result<(), String> {
+        if self.query_info_caps() & crate::CAP_CERT_INT == 0 {
+            return Err("integer tiles unsupported".into());
+        }
+        self.tile_cmd(0, crate::OP_CERT_INT, &[x, y, blocks])
+            .map(|_| ())
     }
 
     fn supports_vtcm_draft(&mut self) -> bool {
