@@ -30,7 +30,7 @@ workers = re.compile(
     r"hc_(silu|w8_deq|pregated_step)_worker|oxn_hc_pre_gated_tile|"
     r"attn_(?:.*_worker|sm_.*|merge_body|epilogue_.*)|"
     r"dsa_(?:.*_worker|sm_.*|topk_.*|pack_.*|merge_body)|"
-    r"vdraft_(?:.*_worker|hvx_.*)|"
+    r"vdraft_(?:.*_worker|hvx_.*)|vd2_(?:worker|mv|norm|attention)|"
     r"nemo_(?:mxfp4_.*_worker|hvx_.*|relu2_pair_sf|gdp_.*)"
 )
 required = {"oxn_native_batch", "op_stream", "oxn_skel_handle_invoke", "oxn_gemm_hmx3", "oxn_gemm_w8a8_hmx",

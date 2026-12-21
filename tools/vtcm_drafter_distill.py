@@ -89,16 +89,16 @@ def initialize(seed=0):
     return weights
 
 
-def vocab_map(ids):
+def vocab_map(ids, size=V):
     ids = np.asarray(ids)
     if (
-        ids.shape != (V,)
+        ids.shape != (size,)
         or ids.dtype.kind not in "iu"
         or ids.min() < 0
         or ids.max() > 0xFFFFFFFF
-        or np.unique(ids).size != V
+        or np.unique(ids).size != size
     ):
-        raise ValueError("expected 8192 distinct u32 target IDs")
+        raise ValueError(f"expected {size} distinct u32 target IDs")
     return ids.astype("<u4")
 
 
@@ -173,23 +173,23 @@ def verify_pack(blob, reference=None, min_cos=0.999):
     return weights, ids
 
 
-def records(stream, binary=False):
+def records(stream, binary=False, *, hidden_size=H, vocab_size=V):
     """Read a binary file-like object one bounded record at a time."""
     while True:
         if binary:
-            header = stream.read(H * 4 + 12)
+            header = stream.read(hidden_size * 4 + 12)
             if not header:
                 return
-            if len(header) != H * 4 + 12:
+            if len(header) != hidden_size * 4 + 12:
                 raise ValueError("short record header")
-            prev, nxt, k = struct.unpack_from("<3I", header, H * 4)
-            if not 1 <= k <= V:
+            prev, nxt, k = struct.unpack_from("<3I", header, hidden_size * 4)
+            if not 1 <= k <= vocab_size:
                 raise ValueError("invalid top-k")
             body = stream.read(k * 8)
             if len(body) != k * 8:
                 raise ValueError("short top-k")
             yield (
-                np.frombuffer(header, "<f4", H),
+                np.frombuffer(header, "<f4", hidden_size),
                 prev,
                 nxt,
                 np.frombuffer(body, "<u4", k),
@@ -205,30 +205,30 @@ def records(stream, binary=False):
             yield tuple(obj[key] for key in FIELDS)
 
 
-def batches(source, ids, batch_size, unroll):
+def batches(source, ids, batch_size, unroll, *, hidden_size=H, vocab_size=V):
     if not 1 <= unroll <= 3 or not 1 <= batch_size <= 1024:
         raise ValueError("expected unroll 1..3 and batch size 1..1024")
-    lookup = {int(t): i for i, t in enumerate(vocab_map(ids))}
+    lookup = {int(t): i for i, t in enumerate(vocab_map(ids, vocab_size))}
     shape = (batch_size, unroll)
     count = 0
     for h, prev, nxt, top, logits in source:
         b, t = divmod(count, unroll)
         if count == 0:
-            hidden = np.empty((*shape, H), np.float32)
+            hidden = np.empty((*shape, hidden_size), np.float32)
             tokens = np.empty(shape, np.int64)
             labels = np.empty(shape, np.int64)
-            teacher = np.zeros((*shape, V), np.float32)
+            teacher = np.zeros((*shape, vocab_size), np.float32)
         h, top, logits = (
             np.asarray(h, np.float32),
             np.asarray(top),
             np.asarray(logits, np.float32),
         )
         if (
-            h.shape != (H,)
+            h.shape != (hidden_size,)
             or not np.isfinite(h).all()
             or top.ndim != 1
             or top.dtype.kind not in "iu"
-            or not 1 <= top.size <= V
+            or not 1 <= top.size <= vocab_size
             or logits.shape != top.shape
             or not np.isfinite(logits).all()
             or np.unique(top).size != top.size
@@ -266,6 +266,8 @@ def batches(source, ids, batch_size, unroll):
 def loss_and_grad(weights, batch, alpha=0.5, torch=None):
     """Shared forward pass. NumPy uses explicit vector-Jacobian products."""
     hidden, tokens, labels, teacher = batch
+    width = weights["embed"].shape[1]
+    query_heads = width // HEAD
     b, t = tokens.shape
     xp = torch or np
     grads = {}
@@ -317,9 +319,9 @@ def loss_and_grad(weights, batch, alpha=0.5, torch=None):
         def merge(a):
             return a.swapaxes(1, 2).swapaxes(1, 3).reshape(b, t, -1)
 
-        q = rotate(heads(fused[..., :D], Q // KV))
-        k = rotate(heads(fused[..., D : D + KV * HEAD], 1))
-        v = heads(fused[..., D + KV * HEAD :], 1)
+        q = rotate(heads(fused[..., :width], query_heads // KV))
+        k = rotate(heads(fused[..., width : width + KV * HEAD], 1))
+        v = heads(fused[..., width + KV * HEAD :], 1)
         scores = q @ k.swapaxes(-1, -2) / math.sqrt(HEAD) + mask
         if torch:
             p = torch.softmax(scores, -1)
@@ -329,7 +331,7 @@ def loss_and_grad(weights, batch, alpha=0.5, torch=None):
         out, do = linear(merge(p @ v), prefix + "o_proj")
 
         def backward(dy):
-            dz = heads(do(dy), Q // KV)
+            dz = heads(do(dy), query_heads // KV)
             dv = (p.swapaxes(-1, -2) @ dz).sum(2, keepdims=True)
             dp = dz @ v.swapaxes(-1, -2)
             ds = p * (dp - (p * dp).sum(-1, keepdims=True)) / math.sqrt(HEAD)
@@ -367,7 +369,7 @@ def loss_and_grad(weights, batch, alpha=0.5, torch=None):
         kl = torch.nn.functional.kl_div(logp, teacher, reduction="sum") / (b * t)
         loss = alpha * kl + (1 - alpha) * ce
         loss.backward()
-        return loss.item(), {name: w.grad for name, w in weights.items()}
+        return loss.item(), {name: w.grad for name, w in weights.items() if w.is_leaf}
 
     shifted = logits - logits.max(-1, keepdims=True)
     logp = shifted - np.log(np.exp(shifted).sum(-1, keepdims=True))
@@ -379,7 +381,7 @@ def loss_and_grad(weights, batch, alpha=0.5, torch=None):
     dx = final(head(delta / (b * t)))
     for backward in reversed(reverse):
         dx = backward(dx)
-    np.add.at(grads["embed"], tokens, project(dx)[..., H:])
+    np.add.at(grads["embed"], tokens, project(dx)[..., hidden.shape[-1]:])
     return float(alpha * kl + (1 - alpha) * ce), grads
 
 
@@ -395,7 +397,7 @@ def backend(name):
     return None
 
 
-def train(weights, stream, steps, lr=0.001, clip=1.0, alpha=0.5, engine="auto"):
+def train(weights, stream, steps, lr=0.001, clip=1.0, alpha=0.5, engine="auto", *, qat=None):
     """Clipped SGD. Mutate FP32 weights and return the last pre-update loss."""
     if (
         steps < 1
@@ -417,7 +419,13 @@ def train(weights, stream, steps, lr=0.001, clip=1.0, alpha=0.5, engine="auto"):
             for w in params.values():
                 w.grad = None
             batch = tuple(torch.as_tensor(x, device=device) for x in batch)
-        loss, grads = loss_and_grad(params, batch, alpha, torch)
+        forward = params
+        if qat is not None and step >= steps * 7 // 10:
+            # Manual NumPy backward treats fake quantization as identity.
+            forward = {key: qat(w, torch) if w.ndim == 2 else w for key, w in params.items()}
+        loss, grads = loss_and_grad(forward, batch, alpha, torch)
+        if torch:
+            grads = {key: w.grad for key, w in params.items()}
         rate = lr * (1 + math.cos(math.pi * step / steps)) / 2
         if not math.isfinite(loss):
             raise ValueError("nonfinite loss")

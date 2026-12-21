@@ -628,7 +628,7 @@ impl NpuCtx {
 
     // Single-session VTCM commands reuse activation 0. Never expose ownership
     // of the backend (or allow callers to unmap a placed weight).
-    fn draft_backend(&mut self) -> Result<&mut dyn Backend, String> {
+    pub(crate) fn draft_backend(&mut self) -> Result<&mut dyn Backend, String> {
         if self.sessions() != 1 {
             return Err("VTCM draft needs one HOLD session".into());
         }
@@ -640,12 +640,33 @@ impl NpuCtx {
             .as_mut())
     }
 
+    /// Exclusive reuse of session zero's existing bounded ACT and OUT mappings.
+    pub fn certified_tiles(&mut self, input: &[u8], out: &mut [i32]) -> Result<(), String> {
+        use crate::hmx_cert::*;
+        let blocks = input.len() / RECORD;
+        if !(1..=MAX_BLOCKS).contains(&blocks)
+            || input.len() != blocks * RECORD
+            || out.len() != blocks * DOTS
+        {
+            return Err("invalid integer tile dimensions".into());
+        }
+        let y = self.out_buf_info(0)?;
+        if y.len < std::mem::size_of_val(out) {
+            return Err("short integer output".into());
+        }
+        let x = self.stage_draft(input)?;
+        self.draft_backend()?.cert_int(x, y.slot, blocks as u32)?;
+        // SAFETY: exclusive context, synchronous completion and checked output extent.
+        unsafe { std::ptr::copy_nonoverlapping(y.ptr.cast::<i32>(), out.as_mut_ptr(), out.len()) }
+        Ok(())
+    }
+
     pub fn supports_vtcm_draft(&mut self) -> bool {
         self.draft_backend()
             .is_ok_and(|be| be.supports_vtcm_draft())
     }
 
-    fn stage_draft(&mut self, bytes: &[u8]) -> Result<u32, String> {
+    pub(crate) fn stage_draft(&mut self, bytes: &[u8]) -> Result<u32, String> {
         let buf = self.act_buf_info(0, 0)?;
         if bytes.len() > buf.len {
             return Err("short VTCM staging buffer".into());

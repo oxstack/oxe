@@ -102,6 +102,7 @@ struct VtcmDraftEmuState {
     session: usize,
     crc: u32,
     kv_pos: u32,
+    int4: bool,
     raw_payload: Vec<u8>,
     weights: Vec<Vec<f32>>, // row-major [O * K] matching crate::vdraft::VDRAFT_MATRICES
     norms: Vec<Vec<f32>>,   // 5 x 384
@@ -119,10 +120,19 @@ impl VtcmDraftEmuState {
             VDRAFT_KV_HEADS, VDRAFT_LAYERS, VDRAFT_MATRICES, VDRAFT_NORMS, VDRAFT_PACKED_BYTES,
             VDRAFT_WINDOW,
         };
-        validate_payload(payload)?;
+        use crate::vdraft_v2 as v2;
+        let int4 = payload.len() == v2::VDRAFT_PAYLOAD_BYTES;
+        let (width, packed) = if int4 {
+            v2::validate_payload(payload)?;
+            (v2::VDRAFT_D, v2::VDRAFT_PACKED_BYTES)
+        } else {
+            validate_payload(payload)?;
+            (VDRAFT_D, VDRAFT_PACKED_BYTES)
+        };
+
         let crc = fnv1a32(payload);
         let mut weights = Vec::with_capacity(VDRAFT_MATRICES.len());
-        for spec in &VDRAFT_MATRICES {
+        for spec in VDRAFT_MATRICES.iter().filter(|_| !int4) {
             let mut mat = vec![0.0f32; spec.rows * spec.cols];
             for r in 0..spec.rows {
                 dequant_packed_row(
@@ -136,8 +146,8 @@ impl VtcmDraftEmuState {
         }
         let mut norms = Vec::with_capacity(VDRAFT_NORMS);
         for n in 0..VDRAFT_NORMS {
-            let base = VDRAFT_PACKED_BYTES + n * VDRAFT_D * 4;
-            let mut v = vec![0.0f32; VDRAFT_D];
+            let base = packed + n * width * 4;
+            let mut v = vec![0.0f32; width];
             for (i, dst) in v.iter_mut().enumerate() {
                 let off = base + i * 4;
                 *dst = f32::from_le_bytes([
@@ -158,6 +168,7 @@ impl VtcmDraftEmuState {
             session,
             crc,
             kv_pos: 0,
+            int4,
             raw_payload: payload.to_vec(),
             weights,
             norms,
@@ -180,7 +191,33 @@ impl VtcmDraftEmuState {
         }
     }
 
-    fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut [f32]) {
+    fn matvec(&self, index: usize, x: &[f32], out: &mut [f32]) {
+        let rows = out.len();
+        let cols = x.len();
+        if self.int4 {
+            use crate::vdraft_v2::{group, VDRAFT_MATRICES};
+            let m = &VDRAFT_MATRICES[index];
+            let peak = x.iter().fold(0f32, |p, v| p.max(v.abs()));
+            let xs = if peak == 0. { 1. } else { peak / 127. };
+            let q: Vec<i8> = x
+                .iter()
+                .map(|v| (v / xs).round().clamp(-127., 127.) as i8)
+                .collect();
+            for (row, dst) in out.iter_mut().enumerate() {
+                *dst = 0.;
+                for (k, a) in q.as_chunks::<32>().0.iter().enumerate() {
+                    let (w, ws) = group(&self.raw_payload, m, row, k);
+                    let dot: i32 = w
+                        .iter()
+                        .zip(a)
+                        .map(|(&w, &a)| i32::from(w) * i32::from(a))
+                        .sum();
+                    *dst += dot as f32 * (xs * ws);
+                }
+            }
+            return;
+        }
+        let w = &self.weights[index];
         for (r, dst) in out.iter_mut().take(rows).enumerate() {
             let row = &w[r * cols..(r + 1) * cols];
             let mut acc = 0.0f32;
@@ -230,8 +267,25 @@ impl VtcmDraftEmuState {
 
     fn step_one(&mut self, target_h: &[f32], tok: u32, pos: u32) -> (u32, f32) {
         use crate::vdraft::{
-            VDRAFT_D, VDRAFT_FF, VDRAFT_H, VDRAFT_HEAD_DIM, VDRAFT_KV_HEADS, VDRAFT_LAYERS,
-            VDRAFT_QKV_OUT, VDRAFT_Q_HEADS, VDRAFT_VOCAB, VDRAFT_WINDOW,
+            VDRAFT_FF, VDRAFT_HEAD_DIM, VDRAFT_KV_HEADS, VDRAFT_LAYERS, VDRAFT_WINDOW,
+        };
+        use crate::{vdraft as v1, vdraft_v2 as v2};
+        let (width, hidden, qkv_dim, heads, vocab) = if self.int4 {
+            (
+                v2::VDRAFT_D,
+                v2::VDRAFT_H,
+                v2::VDRAFT_QKV_OUT,
+                v2::VDRAFT_Q_HEADS,
+                v2::VDRAFT_VOCAB,
+            )
+        } else {
+            (
+                v1::VDRAFT_D,
+                v1::VDRAFT_H,
+                v1::VDRAFT_QKV_OUT,
+                v1::VDRAFT_Q_HEADS,
+                v1::VDRAFT_VOCAB,
+            )
         };
         let pos_slot = (pos as usize) & (VDRAFT_WINDOW - 1);
         let n_valid = (pos as usize + 1).min(VDRAFT_WINDOW);
@@ -245,25 +299,32 @@ impl VtcmDraftEmuState {
             }
         }
 
-        let emb_mat = &self.weights[9];
-        let mut x_in = vec![0.0f32; VDRAFT_H + VDRAFT_D];
-        x_in[..VDRAFT_H].copy_from_slice(target_h);
-        let e_off = tok as usize * VDRAFT_D;
-        x_in[VDRAFT_H..].copy_from_slice(&emb_mat[e_off..e_off + VDRAFT_D]);
+        let mut x_in = vec![0.0f32; hidden + width];
+        x_in[..hidden].copy_from_slice(target_h);
+        let e_off = tok as usize * width;
+        if self.int4 {
+            for (k, dst) in x_in[hidden..]
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let (q, s) = v2::group(&self.raw_payload, &v2::VDRAFT_MATRICES[9], tok as usize, k);
+                for (x, v) in dst.iter_mut().zip(q) {
+                    *x = v as f32 * s;
+                }
+            }
+        } else {
+            x_in[hidden..].copy_from_slice(&self.weights[9][e_off..e_off + width]);
+        }
 
-        let mut h = vec![0.0f32; VDRAFT_D];
-        Self::matvec(
-            &self.weights[0],
-            &x_in,
-            VDRAFT_D,
-            VDRAFT_H + VDRAFT_D,
-            &mut h,
-        );
+        let mut h = vec![0.0f32; width];
+        self.matvec(0, &x_in, &mut h);
 
-        let mut h_norm = vec![0.0f32; VDRAFT_D];
-        let mut qkv = vec![0.0f32; VDRAFT_QKV_OUT];
-        let mut attn_out = vec![0.0f32; VDRAFT_D];
-        let mut tmp_d = vec![0.0f32; VDRAFT_D];
+        let mut h_norm = vec![0.0f32; width];
+        let mut qkv = vec![0.0f32; qkv_dim];
+        let mut attn_out = vec![0.0f32; width];
+        let mut tmp_d = vec![0.0f32; width];
         let mut ff = vec![0.0f32; VDRAFT_FF];
         let mut scores = vec![0.0f32; VDRAFT_WINDOW];
         let scale = 1.0f32 / (VDRAFT_HEAD_DIM as f32).sqrt();
@@ -271,16 +332,10 @@ impl VtcmDraftEmuState {
             let wi = 1 + l * 4;
             let ni = l * 2;
             Self::rmsnorm(&h, &self.norms[ni], &mut h_norm);
-            Self::matvec(
-                &self.weights[wi],
-                &h_norm,
-                VDRAFT_QKV_OUT,
-                VDRAFT_D,
-                &mut qkv,
-            );
+            self.matvec(wi, &h_norm, &mut qkv);
 
             // RoPE Q
-            for qh in 0..VDRAFT_Q_HEADS {
+            for qh in 0..heads {
                 let base = qh * VDRAFT_HEAD_DIM;
                 for j in 0..32 {
                     let e = qkv[base + 2 * j];
@@ -292,8 +347,8 @@ impl VtcmDraftEmuState {
             // RoPE K + KV store
             let kv_layer_off = l * VDRAFT_KV_HEADS * VDRAFT_WINDOW * VDRAFT_HEAD_DIM;
             for hk in 0..VDRAFT_KV_HEADS {
-                let k_off = VDRAFT_D + hk * VDRAFT_HEAD_DIM;
-                let v_off = VDRAFT_D + VDRAFT_KV_HEADS * VDRAFT_HEAD_DIM + hk * VDRAFT_HEAD_DIM;
+                let k_off = width + hk * VDRAFT_HEAD_DIM;
+                let v_off = width + VDRAFT_KV_HEADS * VDRAFT_HEAD_DIM + hk * VDRAFT_HEAD_DIM;
                 let slot_off = kv_layer_off + (hk * VDRAFT_WINDOW + pos_slot) * VDRAFT_HEAD_DIM;
                 for j in 0..32 {
                     let e = qkv[k_off + 2 * j];
@@ -305,9 +360,19 @@ impl VtcmDraftEmuState {
                     .copy_from_slice(&qkv[v_off..v_off + VDRAFT_HEAD_DIM]);
             }
 
+            if self.int4 {
+                for hk in 0..VDRAFT_KV_HEADS {
+                    let off = kv_layer_off + (hk * VDRAFT_WINDOW + pos_slot) * VDRAFT_HEAD_DIM;
+                    for bank in [&mut self.kv_k, &mut self.kv_v] {
+                        for x in &mut bank[off..off + VDRAFT_HEAD_DIM] {
+                            *x = half_to_f32(f32_to_half(*x));
+                        }
+                    }
+                }
+            }
             // GQA causal sliding-window attention
-            for qh in 0..VDRAFT_Q_HEADS {
-                let hk = qh / (VDRAFT_Q_HEADS / VDRAFT_KV_HEADS);
+            for qh in 0..heads {
+                let hk = qh / (heads / VDRAFT_KV_HEADS);
                 let q = &qkv[qh * VDRAFT_HEAD_DIM..(qh + 1) * VDRAFT_HEAD_DIM];
                 let head_base = kv_layer_off + hk * VDRAFT_WINDOW * VDRAFT_HEAD_DIM;
                 let mut m = f32::NEG_INFINITY;
@@ -344,26 +409,20 @@ impl VtcmDraftEmuState {
             }
 
             // O_proj + residual
-            Self::matvec(
-                &self.weights[wi + 1],
-                &attn_out,
-                VDRAFT_D,
-                VDRAFT_D,
-                &mut tmp_d,
-            );
-            for i in 0..VDRAFT_D {
+            self.matvec(wi + 1, &attn_out, &mut tmp_d);
+            for i in 0..width {
                 h[i] += tmp_d[i];
             }
 
             // FF_norm + FF_up + sqReLU + FF_down + residual
             Self::rmsnorm(&h, &self.norms[ni + 1], &mut h_norm);
-            Self::matvec(&self.weights[wi + 2], &h_norm, VDRAFT_FF, VDRAFT_D, &mut ff);
+            self.matvec(wi + 2, &h_norm, &mut ff);
             for v in &mut ff {
                 let r = (*v).max(0.0);
                 *v = r * r;
             }
-            Self::matvec(&self.weights[wi + 3], &ff, VDRAFT_D, VDRAFT_FF, &mut tmp_d);
-            for i in 0..VDRAFT_D {
+            self.matvec(wi + 3, &ff, &mut tmp_d);
+            for i in 0..width {
                 h[i] += tmp_d[i];
             }
         }
@@ -372,15 +431,12 @@ impl VtcmDraftEmuState {
         Self::rmsnorm(&h, &self.norms[4], &mut h_norm);
         let mut best_val = f32::NEG_INFINITY;
         let mut best_idx = 0u32;
-        for r in 0..VDRAFT_VOCAB {
-            let row = &emb_mat[r * VDRAFT_D..(r + 1) * VDRAFT_D];
-            let mut acc = 0.0f32;
-            for c in 0..VDRAFT_D {
-                acc += row[c] * h_norm[c];
-            }
+        let mut logits = vec![0.; vocab];
+        self.matvec(9, &h_norm, &mut logits);
+        for (r, acc) in logits.into_iter().enumerate() {
             if acc > best_val {
-                best_val = acc;
                 best_idx = r as u32;
+                best_val = acc;
             }
         }
         (best_idx, best_val)
@@ -1301,6 +1357,31 @@ impl Backend for Emu {
             steps: total_steps,
             ..Default::default()
         })
+    }
+
+    fn cert_int(&mut self, x: u32, y: u32, blocks: u32) -> Result<(), String> {
+        use crate::hmx_cert::*;
+        let n = blocks as usize;
+        if self.moe_caps & crate::CAP_CERT_INT == 0 || !(1..=MAX_BLOCKS).contains(&n) || x == y {
+            return Err("invalid integer command".into());
+        }
+        let a = self.sessions[0]
+            .get(x as usize)
+            .filter(|s| s.len >= n * RECORD)
+            .ok_or("invalid integer input")?;
+        let b = self.sessions[0]
+            .get(y as usize)
+            .filter(|s| s.len >= n * DOTS * 4)
+            .ok_or("invalid integer output")?;
+        self.vdraft = None;
+        // SAFETY: distinct live aligned emulator allocations with checked extents.
+        unsafe {
+            emulate(
+                std::slice::from_raw_parts(a.ptr, n * RECORD),
+                std::slice::from_raw_parts_mut(b.ptr.cast(), n * DOTS),
+            )
+        }
+        Ok(())
     }
 
     fn supports_vtcm_draft(&mut self) -> bool {
@@ -3666,7 +3747,16 @@ impl Backend for Emu {
         bytes: u32,
         expected_crc: Option<u32>,
     ) -> Result<VtcmDraftLoadStats, String> {
-        use crate::vdraft::{VDRAFT_MAGIC, VDRAFT_PAYLOAD_BYTES, VDRAFT_VTCM_MIN_BYTES};
+        use crate::{vdraft as v1, vdraft_v2 as v2};
+        use v1::VDRAFT_MAGIC;
+        let (size, minimum) = if bytes as usize == v2::VDRAFT_PAYLOAD_BYTES {
+            if expected_crc.is_none() || self.moe_caps & crate::CAP_VTCM_DRAFT_INT4 == 0 {
+                return Err("OXVD02 unsupported".into());
+            }
+            (v2::VDRAFT_PAYLOAD_BYTES, v2::VDRAFT_VTCM_MIN_BYTES)
+        } else {
+            (v1::VDRAFT_PAYLOAD_BYTES, v1::VDRAFT_VTCM_MIN_BYTES)
+        };
         let t0 = Instant::now();
         if (self.moe_caps & CAP_VTCM_DRAFT) == 0 {
             return Err("oxn: vtcm_draft unsupported by backend".into());
@@ -3674,19 +3764,17 @@ impl Backend for Emu {
         if session >= self.sessions.len() {
             return Err(format!("VDRAFT_SESSION: session {session} out of range"));
         }
-        if self.vtcm < VDRAFT_VTCM_MIN_BYTES {
+        if self.vtcm < minimum {
             return Err(format!(
-                "VDRAFT_ARGS: vtcm {} < minimum {VDRAFT_VTCM_MIN_BYTES}",
+                "VDRAFT_ARGS: vtcm {} < minimum {minimum}",
                 self.vtcm
             ));
         }
         if (off & 127) != 0 {
             return Err(format!("VDRAFT_ARGS: unaligned offset {off}"));
         }
-        if bytes as usize != VDRAFT_PAYLOAD_BYTES {
-            return Err(format!(
-                "VDRAFT_ARGS: payload bytes {bytes} != {VDRAFT_PAYLOAD_BYTES}"
-            ));
+        if bytes as usize != size {
+            return Err(format!("VDRAFT_ARGS: payload bytes {bytes} != {size}"));
         }
         let s = self.sessions[session]
             .get(slot as usize)
@@ -3711,8 +3799,8 @@ impl Backend for Emu {
         let wall_s = t0.elapsed().as_secs_f64();
         Ok(VtcmDraftLoadStats {
             crc,
-            payload_bytes: VDRAFT_PAYLOAD_BYTES as u32,
-            vtcm_min_bytes: VDRAFT_VTCM_MIN_BYTES,
+            payload_bytes: size as u32,
+            vtcm_min_bytes: minimum,
             dsp_us: (wall_s * 1e6) as u32,
             wall_s,
             pcycles: 0,
@@ -3820,9 +3908,12 @@ impl Backend for Emu {
         steps: u32,
         seed_tok: u32,
     ) -> Result<VtcmDraftStepStats, String> {
-        use crate::vdraft::{
-            VDRAFT_H, VDRAFT_MAGIC, VDRAFT_MAX_STEPS, VDRAFT_TARGET_H_BYTES, VDRAFT_VOCAB,
-            VDRAFT_VTCM_MIN_BYTES,
+        use crate::{vdraft as v1, vdraft_v2 as v2};
+        use v1::{VDRAFT_MAGIC, VDRAFT_MAX_STEPS};
+        let (hidden, vocab, minimum) = if self.vdraft.as_ref().is_some_and(|st| st.int4) {
+            (v2::VDRAFT_H, v2::VDRAFT_VOCAB, v2::VDRAFT_VTCM_MIN_BYTES)
+        } else {
+            (v1::VDRAFT_H, v1::VDRAFT_VOCAB, v1::VDRAFT_VTCM_MIN_BYTES)
         };
         let t0 = Instant::now();
         if (self.moe_caps & CAP_VTCM_DRAFT) == 0 {
@@ -3831,21 +3922,22 @@ impl Backend for Emu {
         if session >= self.sessions.len() {
             return Err(format!("VDRAFT_SESSION: session {session} out of range"));
         }
-        if self.vtcm < VDRAFT_VTCM_MIN_BYTES {
+        if self.vtcm < minimum {
             return Err("VDRAFT_ARGS: insufficient VTCM".into());
         }
         if (target_h_off & 127) != 0 {
             return Err(format!("VDRAFT_ARGS: unaligned offset {target_h_off}"));
         }
-        if target_h_bytes as usize != VDRAFT_TARGET_H_BYTES {
+        if target_h_bytes as usize != (hidden * 2) {
             return Err(format!(
-                "VDRAFT_ARGS: target_h bytes {target_h_bytes} != {VDRAFT_TARGET_H_BYTES}"
+                "VDRAFT_ARGS: target_h bytes {target_h_bytes} != {}",
+                hidden * 2
             ));
         }
         if steps == 0 || steps as usize > VDRAFT_MAX_STEPS {
             return Err(format!("VDRAFT_ARGS: invalid steps {steps}"));
         }
-        if seed_tok as usize >= VDRAFT_VOCAB {
+        if seed_tok as usize >= vocab {
             return Err(format!("VDRAFT_ARGS: seed_tok {seed_tok} out of range"));
         }
         let s = self.sessions[session]
@@ -3857,7 +3949,7 @@ impl Backend for Emu {
         let target_h_bytes_slice = unsafe {
             std::slice::from_raw_parts(s.ptr.add(target_h_off as usize), target_h_bytes as usize)
         };
-        let mut target_h = vec![0.0f32; VDRAFT_H];
+        let mut target_h = vec![0.0f32; hidden];
         for (i, dst) in target_h.iter_mut().enumerate() {
             let bits =
                 u16::from_le_bytes([target_h_bytes_slice[i * 2], target_h_bytes_slice[i * 2 + 1]]);
@@ -8283,6 +8375,73 @@ mod tests {
                 }
             )
             .is_err());
+    }
+
+    #[test]
+    fn vdraft_v2_export_replay_and_rollback() {
+        use crate::vdraft_v2::*;
+        let pack = if let Some(path) = std::env::var_os("VDRAFT_TEST_PACK") {
+            OxvdPack::from_file(std::path::Path::new(&path)).unwrap()
+        } else {
+            let mut payload = Vec::with_capacity(VDRAFT_PAYLOAD_BYTES);
+            for spec in VDRAFT_MATRICES {
+                let w: Vec<_> = (0..spec.rows * spec.cols)
+                    .map(|i| (((i * 73 + i / 29) % 127) as f32 - 63.) / 2048.)
+                    .collect();
+                payload.extend(pack_matrix_f32(&w, spec.rows, spec.cols).unwrap());
+            }
+            for _ in 0..VDRAFT_NORM_BYTES / 4 {
+                payload.extend(1f32.to_le_bytes());
+            }
+            OxvdPack::from_payload_and_vocab(&payload, std::array::from_fn(|i| i as u32)).unwrap()
+        };
+        let mut blob = pack.to_bytes();
+        assert_eq!(OxvdPack::from_bytes(&blob).unwrap().checksum, pack.checksum);
+        blob[VDRAFT_FILE_BYTES - 1] ^= 1;
+        assert!(OxvdPack::from_bytes(&blob).is_err());
+        let mut emu = Emu::with_moe_caps(VDRAFT_VTCM_MIN_BYTES, 2, CAP_VTCM_DRAFT);
+        let buf = emu
+            .alloc(0, VDRAFT_PAYLOAD_BYTES.next_multiple_of(ALIGN))
+            .unwrap();
+        // SAFETY: freshly allocated emulator mapping covers the whole checked payload.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pack.payload.as_ptr(), buf.ptr, VDRAFT_PAYLOAD_BYTES)
+        }
+        let load = |emu: &mut Emu| {
+            emu.vtcm_draft_load(
+                0,
+                buf.slot,
+                0,
+                VDRAFT_PAYLOAD_BYTES as u32,
+                Some(pack.checksum),
+            )
+        };
+        assert!(load(&mut emu).is_err());
+        emu.moe_caps |= crate::CAP_VTCM_DRAFT_INT4;
+        assert_eq!(load(&mut emu).unwrap().crc, pack.checksum);
+        assert!(emu.vtcm_draft_reset_kv(1).is_err());
+        let h = emu.alloc(0, 8192).unwrap();
+        vdraft_fill_target_h(h, 23);
+        let step = |emu: &mut Emu| emu.vtcm_draft_step(0, h.slot, 0, 4096, 4, 12799).unwrap();
+        let first = step(&mut emu);
+        assert!(first.logits.iter().all(|x| x.is_finite()));
+        assert!(first.tokens.iter().all(|&i| i < 12800));
+        assert!(first.logits.iter().any(|&x| x != 0.));
+        emu.vtcm_draft_rewind_kv(0, 0).unwrap();
+        let replay = step(&mut emu);
+        assert_eq!(replay.tokens, first.tokens);
+        assert_eq!(
+            replay.logits.map(f32::to_bits),
+            first.logits.map(f32::to_bits)
+        );
+        emu.vdraft.as_mut().unwrap().kv_pos = 513;
+        step(&mut emu);
+        assert!(emu
+            .vtcm_draft_rewind_kv(0, 512)
+            .unwrap_err()
+            .contains("VDRAFT_ARGS"));
+        emu.vtcm_draft_rewind_kv(0, 513).unwrap();
+        assert_eq!(emu.vtcm_draft_crc(0).unwrap().kv_pos, 513);
     }
 
     fn vdraft_make_pack() -> crate::vdraft::OxvdPack {

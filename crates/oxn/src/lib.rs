@@ -6,6 +6,7 @@
 //! the same contract on the DSP through the C host library in `npu/oxn/host`.
 
 pub mod hex_jit;
+pub mod hmx_cert;
 pub mod linear;
 pub mod mapping_probe;
 pub mod shared_memory;
@@ -36,6 +37,7 @@ fn fastrpc_library_path_separators() {
 pub mod emu;
 pub mod tiles;
 pub mod vdraft;
+pub mod vdraft_v2;
 pub mod wfmt;
 
 pub const OXN_PROTO_VER: u32 = 3;
@@ -137,7 +139,10 @@ pub const CAP_DSA_STREAM: u32 = 1 << 25;
 pub const CAP_NEMO_MXFP4_MOE: u32 = 1 << 26;
 /// Strike #12: `OXN_OP_NEMO_GDP` in-VTCM HVX FP32/qf32 Gated Delta Product recurrence (bit 27).
 pub const CAP_NEMO_GDP: u32 = 1 << 27;
-pub const CAPS_ALL: u32 = 0x0fffffff;
+pub const CAP_CERT_INT: u32 = 1 << 29;
+pub const OP_CERT_INT: u32 = 29;
+pub const CAP_VTCM_DRAFT_INT4: u32 = 1 << 28;
+pub const CAPS_ALL: u32 = 0x3fffffff;
 
 /// `OXN_OP_NEMO_MXFP4_MOE = 27` constants (mirrors `npu/oxn/common/oxn_nemo_mxfp4_check.h`).
 pub const NEMO_MOE_MAX_K: u32 = 1024;
@@ -1890,6 +1895,11 @@ pub trait Backend: Send {
     ) -> Result<GemmStats, String> {
         Err("oxn: nemo_mxfp4_moe unsupported by backend".into())
     }
+    /// Synchronous exact signed tile dots. No implicit conversion of input codes.
+    fn cert_int(&mut self, _x: u32, _y: u32, _blocks: u32) -> Result<(), String> {
+        Err("integer tiles unsupported".into())
+    }
+
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`, bit 23).
     fn supports_vtcm_draft(&mut self) -> bool {
         false
@@ -2049,7 +2059,7 @@ mod attn_wire_tests {
         assert!(nemo_mxfp4_vtcm_min(768, 4096) <= 8 * 1024 * 1024);
         assert_eq!(CAP_NEMO_MXFP4_MOE, 1 << 26);
         assert_eq!(CAP_NEMO_GDP, 1 << 27);
-        assert_eq!(CAPS_ALL, 0x0fffffff);
+        assert_eq!(CAPS_ALL, 0x3fffffff);
 
         let stream_base = DsaParams {
             nkv: 8192,

@@ -58,6 +58,7 @@ enum oxn_op {
     OXN_OP_ECHO_LOOP = 23, /* count */
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
     OXN_OP_DSA    = 25, /* FP16 HMX DeepSeek Sparse Attention (resident <=4096, streaming <=65535); see common/oxn_dsa_check.h */
+    OXN_OP_CERT_INT = 29, /* ACT, OUT, count of independent 64x32x32 integer tiles */
     OXN_OP_VTCM_DRAFT = 26, /* 100%-VTCM-resident INT8 2-layer Transformer micro-drafter; see common/oxn_vtcm_draft_check.h */
     OXN_OP_NEMO_MXFP4_MOE = 27, /* Exact in-VTCM HVX E2M1->FP16 + FP16 HMX ReLU^2 MoE; see common/oxn_nemo_mxfp4_check.h */
     OXN_OP_NEMO_GDP = 28, /* In-VTCM HVX FP32/qf32 NemoChonk-Nano-95B Gated Delta Product recurrence; see common/oxn_nemo_gdp_check.h */
@@ -92,7 +93,9 @@ enum oxn_op {
 #define OXN_CAP_DSA_STREAM           (1u << 25) /* Tiled streaming OXN_OP_DSA for nkv > 4096 (up to 65535) */
 #define OXN_CAP_NEMO_MXFP4_MOE       (1u << 26) /* OXN_OP_NEMO_MXFP4_MOE exact E2M1->FP16 HMX ReLU^2 MoE */
 #define OXN_CAP_NEMO_GDP             (1u << 27) /* OXN_OP_NEMO_GDP in-VTCM HVX Gated Delta Product recurrence */
-#define OXN_CAPS_ALL                 0x0fffffffu
+#define OXN_CAP_VTCM_DRAFT_INT4      (1u << 28) /* bit 24 is MULTI_FFN */
+#define OXN_CAP_CERT_INT             (1u << 29)
+#define OXN_CAPS_ALL                 0x3fffffffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -333,6 +336,7 @@ enum {
     OXN_VDRAFT_EXPECTED_CRC = 8,
     OXN_VDRAFT_NARGS        = 9,
 };
+#define OXN_VDRAFT_F_INT4 0x02u /* ABI 2 LOAD and STEP. Controls use the resident ABI. */
 #define OXN_VDRAFT_F_CHECK_CRC 0x01u /* LOAD: fail unless computed FNV-1a-32 == EXPECTED_CRC */
 
 /* OXN_OP_NEMO_GDP (op 28) in-VTCM HVX FP32/qf32 NemoChonk-Nano-95B Gated Delta Product (GDP):
