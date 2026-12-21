@@ -945,7 +945,7 @@ fn cmd_gen(a: &Args) {
     .unwrap_or_else(|e| die(&e));
     let t0 = Instant::now();
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let (eng, anchor) = {
+    let (eng, mut next) = {
         let mut eng = eng;
         oxe_metal::moe::attach(&mut eng).unwrap_or_else(|e| die(&e));
         let anchor = if resident {
@@ -953,11 +953,11 @@ fn cmd_gen(a: &Args) {
         } else {
             None
         };
-        (eng, anchor)
+        let next = anchor.unwrap_or_else(|| p.iter().fold(0, |_, &t| eng.step(&s.pool, t)));
+        (eng, next)
     };
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    let anchor = None;
-    let mut next = anchor.unwrap_or_else(|| p.iter().fold(0, |_, &t| eng.step(&s.pool, t)));
+    let mut next = p.iter().fold(0, |_, &t| eng.step(&s.pool, t));
     let tp = t0.elapsed();
     let mut out = Vec::new();
     let t1 = Instant::now();
