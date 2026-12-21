@@ -45,6 +45,13 @@ struct Arg {
     size_t offset;
     Arg(Buffer buf=nil,size_t off=0):b(buf),offset(off){}
 };
+static bool stepTilesEnabled() {
+    static const bool enabled=[] {
+        const char *v=std::getenv("OXE_METAL_STEP_TILES");
+        return v && !strcmp(v,"1");
+    }();
+    return enabled;
+}
 static bool routedEnabled() {
     static const bool enabled=[] {
         const char *v=std::getenv("OXE_METAL_ROUTED");
@@ -74,6 +81,7 @@ struct Chain {
         slabPrefill=!step && mma && !strcmp(mma,"on");
         auto macros=[NSMutableDictionary dictionary];
         if(slabPrefill) macros[@"QWEN_SLAB_PREFILL"]=@1;
+        if(step && stepTilesEnabled()) macros[@"QWEN_STEP_TILES"]=@1;
         if(routedEnabled()) macros[@"QWEN_ROUTED"]=@1;
         opt.preprocessorMacros=macros;
         opt.mathMode=MTLMathModeSafe;
@@ -199,7 +207,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(step_mm4_4) X(step_mm4_8) X(step_mm5_1) X(step_mm5_2) X(step_mm5_3) X(step_mm5_4)\
     X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm8_1)\
     X(step_mm8_2) X(step_mm8_3) X(step_mm8_4) X(step_ple) X(step_ple_bf16) X(step_pool)\
-    X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qkv) X(step_raise_1)\
+    X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qk) X(step_qkv) X(step_pv) X(step_raise_1)\
     X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_scores4)\
     X(step_shared_1) X(step_shared_2) X(step_shared_3) X(step_shared_4) X(step_shared_6)\
     X(step_small_1) X(step_small_2) X(step_small_3) X(step_small_4) X(step_tail) X(step_tiles)\
@@ -220,6 +228,7 @@ struct StepPipelines {
     explicit StepPipelines(id<MTLLibrary> lib) {
         for(size_t i=0;i<std::size(stepNames);++i) {
             if(i==size_t(StepOp::step_scores4) && !routedEnabled()) continue;
+            if(!stepTilesEnabled() && (i==size_t(StepOp::step_qk) || i==size_t(StepOp::step_pv))) continue;
             NSString *name=[NSString stringWithUTF8String:stepNames[i]];
             auto fn=[lib newFunctionWithName:name];
             if(!fn || ![fn.name isEqualToString:name]) {

@@ -128,40 +128,48 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
     bool scale=p.x>=256;
     auto w=scale ? inject : down;
     float sum[W]={};
-#ifdef QWEN_ROUTED
-    // Each eight-lane subgroup reads its common scale directly from
-    // the same R4 block as the codes. Keep the 32-float4 lane stride.
     w+=(p.x%256)/4*256*136;
     uint row=p.x%4;
-    for(uint j=lane;j<2048;j+=32) {
-        auto block=w+j/8*136;
-        half d=((device const half *)block)[row];
-        auto codes=*(device const char4 *)(block+8+j%8/2*32+row*8+j%2*4);
-        half4 a=d*half4(codes);
-        #pragma unroll
-        for(uint t=0;t<W;++t)
-            sum[t]+=dot(float4(a),x[min(first+t,rows-1)*2048+j]);
-    }
+#if defined(QWEN_ROUTED)
+    constexpr bool direct=true;
+#elif defined(QWEN_STEP_TILES)
+    constexpr bool direct=W==1;
 #else
-    // R4 stores four half scales and four interleaved rows per block.
-    // Load one scale per lane for 32 blocks, then broadcast within
-    // each eight-lane subgroup. Preserve the original per-lane dot order.
-    w+=(p.x%256)/4*256*136;
-    uint row=p.x%4;
-    for(uint base=0;base<256;base+=32) {
-        float d=float(((device const half *)(w+(base+lane)*136))[row]);
-        #pragma unroll
-        for(uint k=0;k<32;k+=4) {
-            uint block=base+k+lane/8;
-            float scale=simd_shuffle(d,k+lane/8);
-            auto codes=*(device const char4 *)(w+block*136+8+lane%8/2*32+row*8+lane%2*4);
-            half4 a=half(scale)*half4(codes);
+    constexpr bool direct=false;
+#endif
+    if(direct) {
+        // Each eight-lane subgroup reads its common scale directly from
+        // the same R4 block as the codes. Keep the 32-float4 lane stride.
+#ifdef QWEN_STEP_TILES
+        #pragma unroll 8
+#endif
+        for(uint j=lane;j<2048;j+=32) {
+            auto block=w+j/8*136;
+            half d=((device const half *)block)[row];
+            auto codes=*(device const char4 *)(block+8+j%8/2*32+row*8+j%2*4);
+            half4 a=d*half4(codes);
             #pragma unroll
             for(uint t=0;t<W;++t)
-                sum[t]+=dot(float4(a),x[min(first+t,rows-1)*2048+(base+k)*8+lane]);
+                sum[t]+=dot(float4(a),x[min(first+t,rows-1)*2048+j]);
+        }
+    } else {
+        // R4 stores four half scales and four interleaved rows per block.
+        // Load one scale per lane for 32 blocks, then broadcast within
+        // each eight-lane subgroup. Preserve the original per-lane dot order.
+        for(uint base=0;base<256;base+=32) {
+            float d=float(((device const half *)(w+(base+lane)*136))[row]);
+            #pragma unroll
+            for(uint k=0;k<32;k+=4) {
+                uint block=base+k+lane/8;
+                float scale=simd_shuffle(d,k+lane/8);
+                auto codes=*(device const char4 *)(w+block*136+8+lane%8/2*32+row*8+lane%2*4);
+                half4 a=half(scale)*half4(codes);
+                #pragma unroll
+                for(uint t=0;t<W;++t)
+                    sum[t]+=dot(float4(a),x[min(first+t,rows-1)*2048+(base+k)*8+lane]);
+            }
         }
     }
-#endif
     for(uint t=0;t<W;++t) if(first+t<rows) {
         float v=simd_sum(sum[t])*.25f;
         if(!lane) {
@@ -867,5 +875,94 @@ kernel void step_topk_merge(device const uint2 *lists, device uint2 *hits, const
         if(!lane) hits[t*k+r]=uint2(high==UINT_MAX ? 0x7fc00000u :
             (high&0x80000000u ? high^0x80000000u : ~high),winner);
         if(best.y==winner && r+1<k) head[idx]=lists[++cursor[idx]];
+    }
+}
+
+// Parallelize independent eight-key products. Store the matrix fragments
+// in lane order, padded to a complete 32-key softmax update.
+kernel void step_qk(device const float *q,device const QsaInput *k,device const uint *mask,
+                    device float2 *tiles,uint2 p [[threadgroup_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    uint r=lane/16*4+lane/2%4, c=lane/8%2*4+lane%2*2;
+    mask+=p.y/2*2052;
+    uint count=*mask++;
+    if(p.x/4*32>=count) return;
+    uint pos=p.x*8+c;
+    k+=p.y%2*8;
+    auto a=k+mask[min(pos,count-1)]*16;
+    auto b=k+mask[min(pos+1,count-1)]*16;
+    q+=(p.y*8+r)*256+c;
+    auto acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint i=0;i<32;++i) {
+        simdgroup_half8x8 query,key;
+        query.thread_elements()[0]=half(q[i*8]);
+        query.thread_elements()[1]=half(q[i*8+1]);
+        uint d=i%4*8+r;
+        key.thread_elements()[0]=qsa_read(a,i/4,d);
+        key.thread_elements()[1]=qsa_read(b,i/4,d);
+        simdgroup_multiply_accumulate(acc,query,key,acc);
+    }
+    float2 s=float2(acc.thread_elements()[0],acc.thread_elements()[1])/16.f;
+    tiles[(p.y*260+p.x)*32+lane]=select(float2(-INFINITY),s,uint2(pos,pos+1)<count);
+}
+
+// Split only the value dimension. Each SIMD group reproduces the
+// original running maximum, mass and FP32 accumulation in key order.
+kernel void step_pv(device const float2 *tiles,device const QsaInput *v,device const uint *mask,
+                    device const float *full,device float *out,uint2 p [[threadgroup_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    uint r=lane/16*4+lane/2%4, c=lane/8%2*4+lane%2*2;
+    uint part=p.x, off=(p.y*8+r)*256;
+    mask+=p.y/2*2052;
+    uint count=*mask++;
+    tiles+=p.y*260*32;
+    v+=p.y%2*8;
+    float2 result[4]={};
+    float peak = -INFINITY, mass = 0;
+    for (uint base=0;base<count;base+=32) {
+        float2 scores[4];
+        float high = peak;
+        for (uint j=0;j<4;++j) {
+            scores[j]=tiles[(base/8+j)*32+lane];
+            high = max(high,max(scores[j].x,scores[j].y));
+        }
+        high = max(high,simd_shuffle_xor(high,1));
+        high = max(high,simd_shuffle_xor(high,8));
+        float factor = exp(peak-high);
+        peak = high;
+        simdgroup_half8x8 probs[4];
+        float subtotal=0;
+        for (uint j=0;j<4;++j) {
+            float2 prob=exp(scores[j]-peak);
+            probs[j].thread_elements()[0]=half(prob.x);
+            probs[j].thread_elements()[1]=half(prob.y);
+            subtotal+=prob.x+prob.y;
+        }
+        subtotal+=simd_shuffle_xor(subtotal,1);
+        subtotal+=simd_shuffle_xor(subtotal,8);
+        mass=mass*factor+subtotal;
+        // All four value fragments visit the same selected rows.
+        // Resolve the sparse mask once, including the partial last tile.
+        uint indices[4];
+        for (uint j=0;j<4;++j) indices[j]=mask[min(base+j*8+r,count-1)]*16;
+        for (uint i=0;i<4;++i) {
+            auto acc = make_filled_simdgroup_matrix<float,8,8>(0.f);
+            for (uint j=0;j<4;++j) {
+                auto a=v+indices[j]+part;
+                uint d=i*8+c;
+                simdgroup_half8x8 value;
+                value.thread_elements()[0]=qsa_read(a,0,d);
+                value.thread_elements()[1]=qsa_read(a,0,d+1);
+                simdgroup_multiply_accumulate(acc,probs[j],value,acc);
+            }
+            result[i]=fma(result[i],float2(factor),float2(acc.thread_elements()[0],acc.thread_elements()[1]));
+        }
+    }
+    // Apply the independent output gate before writing back.
+    for (uint i=0;i<4;++i) {
+        uint index=off+part*32+i*8+c;
+        uint gate=off*2+256+part*32+i*8+c;
+        float2 y=result[i]/mass;
+        *(device float2 *)(out+index)=y*float2(logistic(full[gate]),logistic(full[gate+1]));
     }
 }
