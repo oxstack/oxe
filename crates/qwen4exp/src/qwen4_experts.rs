@@ -3549,13 +3549,15 @@ impl Qwen4Experts {
         };
 
         let stq = crate::stq::Sidecar::new(weights, model_path)?;
-        let reserve_for = |available: u64| {
-            let os_floor = if available >= (16u64 << 30) {
+        let os_floor_for = |available: u64| {
+            if available >= (16u64 << 30) {
                 2304u64 << 20
             } else {
                 2816u64 << 20
-            };
-            os_floor
+            }
+        };
+        let reserve_for = |available: u64| {
+            os_floor_for(available)
                 .saturating_add(kv_budget_bytes)
                 .saturating_add(residency::RESERVE)
         };
@@ -3578,6 +3580,8 @@ impl Qwen4Experts {
         };
         let avail = memory.available;
         let effective_avail = memory.headroom();
+        #[cfg(feature = "npu-prefill")]
+        let os_floor = os_floor_for(effective_avail);
         let reserve = reserve_for(effective_avail);
         let sum_slot: usize = geom.iter().map(|g| g.slot).sum();
         let free_for_experts = memory.experts(reserve, sum_slot as u64)?;
