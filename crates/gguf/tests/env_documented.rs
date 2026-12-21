@@ -7,7 +7,7 @@
 //! Two registries are not readers and are skipped: `server/src/startup_check.rs` (the list of
 //! known names it validates) and the `ARITH_KNOBS` array of `server/src/state_store.rs` (names
 //! that go into the state identity). Names built at run time would need a prefix entry here; the
-//! engine has none today. Also include literal getenv calls in the Qwen4 graph and FastRPC host.
+//! engine has none today. Also include literal getenv calls in kernels, the Qwen4 graph and FastRPC host.
 //!
 //! Rows of class `test` are read by tests, fixtures or benches only, so they are exempt from the
 //! "has a non-test reader" direction; they must still appear in some `.rs` file of the workspace.
@@ -146,6 +146,8 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
     }
     // Native readers without a Rust wrapper.
     for graph in [
+        "kernels-sys/csrc/oxe_vl.inc",
+        "kernels-sys/csrc/oxe_plane_head.cpp",
         "qwen4exp/csrc/flash_graph.cpp",
         "qwen4exp/csrc/chain.inc",
         "qwen4exp/csrc/chain.mm",

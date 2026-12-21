@@ -643,12 +643,7 @@ fn oxe_engine_dspark_long_chunked_prefill_bounds_pending_at_max_ctx() {
     let mut next = argmax(spec.prefill(&prompt[second..]).unwrap());
     let (mat_len, log_len) = spec.dspark_kv_lens().unwrap();
     assert_eq!(log_len, prompt.len());
-    assert!(
-        log_len - mat_len <= model::dflash::DEFAULT_DSPARK_MAX_CTX,
-        "pending tokens {} exceeded DEFAULT_DSPARK_MAX_CTX ({})",
-        log_len - mat_len,
-        model::dflash::DEFAULT_DSPARK_MAX_CTX
-    );
+    assert_eq!(mat_len, log_len - cap);
     assert_eq!(next, base_toks[0]);
 
     let mut spec_toks = vec![next];
