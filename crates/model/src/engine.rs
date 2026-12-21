@@ -14765,7 +14765,7 @@ mod w4c_oryon_tests {
         };
         let a = "minicpm5_moe";
         let vocab = 64u64;
-        let nh = 32u64;
+        let nh = if e == 2048 { 64u64 } else { 32u64 };
         let nkvh = 4u64;
         let hd = 64u64;
         let aw = nh * hd;

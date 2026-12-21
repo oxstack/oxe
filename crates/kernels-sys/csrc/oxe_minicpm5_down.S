@@ -674,7 +674,11 @@ OXE_SYM(\name):
     and x4,x4,#-64
     add x3,x4,#640
     mov w5,#64
+#ifdef __linux__
+    bl OXE_SYM(oxe_w13_gu4)
+#else
     bl OXE_SYM(oxe_w10_gu4)
+#endif
     add x1,sp,#63
     and x1,x1,#-64
     ldp x0,x2,[x29,#16]
