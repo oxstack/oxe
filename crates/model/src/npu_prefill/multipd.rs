@@ -90,6 +90,18 @@ mod tests {
     };
 
     #[test]
+    fn reserved_bytes_track_all_sessions_and_release() {
+        use std::sync::atomic::Ordering;
+        let usage = super::super::PdUsage::new(3);
+        for (pd, mib) in usage.reserved.iter().zip([3200, 3000, 2800]) {
+            pd.store(mib << 20, Ordering::Release);
+        }
+        assert_eq!(usage.total_reserved_bytes(), 9000 << 20);
+        usage.reserved[1].store(0, Ordering::Release);
+        assert_eq!(usage.total_reserved_bytes(), 6000 << 20);
+    }
+
+    #[test]
     fn clamps_host_and_cma_budgets_before_falling_back() {
         let budget = |host_gib, cma_total_gib, cma_free_gib| {
             dma_budget(&format!(
@@ -247,7 +259,10 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn native_mixed_quant_prefill_has_bitwise_parity_across_sessions() {
-        use super::super::{Config, TEST_W4A8_MOE_MODE};
+        use super::super::{
+            Config, NpuAttnMode, TestNpuAttnGuard, TEST_NPU_ATTN_HYBRID_CPU_PERMILLE,
+            TEST_W4A8_MOE_MODE,
+        };
         use crate::engine::{Engine, EngineConfig};
         use crate::weights::{Backing, LoadOptions, Verify};
 
@@ -268,7 +283,10 @@ mod tests {
         let pool = sched::Pool::new(&cpus[..2], std::time::Duration::from_micros(50)).unwrap();
         let tokens: Vec<u32> = (0..256).map(|i| (i * 17 + 3) % 64).collect();
 
-        let run = |sessions, rows, triple| {
+        let run = |sessions, rows, triple, hybrid: bool| {
+            let _mode =
+                hybrid.then(|| TestNpuAttnGuard::new(NpuAttnMode::Hybrid, Some(250), Some(500)));
+            TEST_NPU_ATTN_HYBRID_CPU_PERMILLE.with(|c| c.set(hybrid.then_some(250)));
             let mut engine = Engine::new(
                 &loaded.plan,
                 &loaded.ws,
@@ -297,17 +315,24 @@ mod tests {
                 pool.cpus(),
             );
             TEST_W4A8_MOE_MODE.with(|mode| mode.set(None));
+            TEST_NPU_ATTN_HYBRID_CPU_PERMILLE.with(|c| c.set(None));
             let stats = stats.unwrap();
+            assert_eq!(stats.pd_sessions, sessions);
             assert_eq!(stats.moe_w4a8_layers, 0);
             assert_eq!(stats.moe_hot_slots_per_layer, loaded.plan.desc.n_expert + 1);
 
             engine.set_test_triple_moe(triple);
+            let _vk = hybrid.then(|| engine.test_force_vk_dual());
             let token = engine.prefill(&pool, &tokens[..rows], rows).unwrap();
             let logits = engine
                 .logits()
                 .iter()
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>();
+            if hybrid {
+                assert!(engine.npu_prefill_stats().unwrap().attn_calls > 0);
+            }
+            drop(_vk);
             let stats = engine.release_npu_prefill().unwrap();
             assert!(stats.moe_experts > 0);
             assert!(stats.first_error.is_none());
@@ -315,11 +340,13 @@ mod tests {
         };
         // Keep the attention and dense projection schedules identical within
         // each comparison. At 128 rows DualPipe is inactive even when forced.
-        let reference = run(1, 128, false);
-        assert_eq!(run(2, 128, false), reference);
-        assert_eq!(run(3, 128, false), reference);
-        let dual = run(3, 256, false);
-        assert_eq!(run(3, 256, true), dual);
+        let reference = run(1, 128, false, false);
+        assert_eq!(run(2, 128, false, false), reference);
+        assert_eq!(run(3, 128, false, false), reference);
+        let dual = run(3, 256, false, false);
+        assert_eq!(run(3, 256, true, false), dual);
+        // Same head and token split, CPU middle slice at GPU join vs first MoE launch.
+        assert_eq!(run(3, 256, false, true), run(3, 256, true, true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
