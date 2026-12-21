@@ -12,13 +12,15 @@ default = []
 npu-device = ["oxn/device"]
 
 [dependencies]
-int8-gemm = { path = "../int8-gemm" }
 gguf = { path = "../gguf" }
 kernels-sys = { path = "../kernels-sys" }
 tokenizer = { path = "../tokenizer" }
 oxn = { path = "../oxn" }
 serde_json.workspace = true
 sha2.workspace = true
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+int8-gemm = { path = "../int8-gemm" }
 
 [[bin]]
 name = "qwen3-te"

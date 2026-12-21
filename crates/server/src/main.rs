@@ -1733,6 +1733,7 @@ fn main() {
                 None,
                 pressure,
                 cpm5_pack,
+                oxe_npu_prefill.as_deref(),
             )
             .unwrap_or_else(|e| {
                 eprintln!("oxe engine: {e}");

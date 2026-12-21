@@ -355,6 +355,15 @@ struct LBuf<T> {
     raw: Raw<T>,
     stride: usize,
 }
+// Offset consecutive MiniCPM5 slots by one extra cache line.
+fn expert_stride(ne: usize) -> usize {
+    if ne == 2048 {
+        2064
+    } else {
+        ne
+    }
+}
+
 impl<T> LBuf<T> {
     /// SAFETY: as [`Raw::at`].
     #[allow(clippy::mut_from_ref)]
@@ -1403,7 +1412,7 @@ impl ScratchShape {
         let hq = c.lanes::<u8>(k_used * d.ff_exp / QK_K * hq_blk, lanes);
         let epart = c.lanes::<f32>(
             if k_used > 0 {
-                (k_used + 1) * d.n_embd
+                (k_used + 1) * expert_stride(d.n_embd)
             } else {
                 0
             },
@@ -1659,7 +1668,11 @@ impl ScratchShape {
 /// Positions before `base` are committed. Lane i owns provisional row base+i.
 /// The engine retains the only commit, compact, rollback and snapshot logic.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[non_exhaustive]
 pub struct MiniBurst<'b> {
+    /// In strict greedy scope, return winner and runner-up IDs followed by
+    /// their FP32 score bits. Outside that scope fill every logit instead.
+    pub top: Option<&'b mut [[u32; 4]]>,
     pub tokens: &'b [u32],
     pub masks: &'b [u32],
     pub pos_ids: &'b [u32],
@@ -1673,6 +1686,14 @@ pub struct MiniBurst<'b> {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub trait MiniBackend: Send {
+    fn split_attention(&self) -> bool {
+        false
+    }
+    fn draft(&mut self, _batch: crate::dflash::MiniDraft<'_>) -> bool {
+        false
+    }
+    /// Release the no-copy view before moving or replacing its mapping.
+    fn unbind(&mut self);
     fn run(&mut self, burst: MiniBurst<'_>) -> Result<(), String>;
 }
 
@@ -1683,7 +1704,7 @@ pub struct Engine<'a> {
     governor: adaptive::Governor,
     union_core: usize,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    mini: Option<std::sync::Mutex<Box<dyn MiniBackend + 'a>>>,
+    pub(crate) mini: Option<std::sync::Mutex<Box<dyn MiniBackend + 'a>>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ordered_routers: Vec<Option<kernels_sys::ordered::Router>>,
     #[cfg(all(
@@ -1720,6 +1741,7 @@ pub struct Engine<'a> {
     moe_placement: [std::sync::OnceLock<cluster::Placement>; 2],
     cluster_local: bool,
     cluster_steal: Option<bool>,
+    split_wave2: Option<bool>,
     cpm5_expert: bool,
     planar: Option<crate::weights::expert_arena::Planar>,
     planar_active: bool,
@@ -2897,9 +2919,14 @@ impl<'a> Engine<'a> {
             moe_cluster_next: Default::default(),
             moe_placement: Default::default(),
             cluster_local: cpm5 && std::env::var("OXE_MOE_CLUSTER_LOCAL").as_deref() != Ok("off"),
+            split_wave2: match std::env::var("OXE_MOE_SPLIT_WAVE2").as_deref() {
+                Ok("on") => Some(true),
+                Ok("off") => Some(false),
+                _ => None,
+            },
             cluster_steal: match std::env::var("OXE_MOE_CLUSTER_STEAL").as_deref() {
-                Ok("1") => Some(true),
-                Ok("0") => Some(false),
+                Ok("1" | "on") => Some(true),
+                Ok("0" | "off") => Some(false),
                 _ => None,
             },
             #[cfg(test)]
@@ -4837,6 +4864,10 @@ impl<'a> Engine<'a> {
         self.check_slot_compat(slot);
         std::mem::swap(&mut self.fork_range, &mut slot.fork_range);
         std::mem::swap(&mut self.shared_prefix, &mut slot.shared_prefix);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(backend) = &mut self.mini {
+            backend.get_mut().unwrap().unbind();
+        }
         std::mem::swap(&mut self._kv_arena, &mut slot._arena);
         std::mem::swap(&mut self.kcache, &mut slot.kcache);
         std::mem::swap(&mut self.vcache, &mut slot.vcache);
@@ -4929,8 +4960,11 @@ impl<'a> Engine<'a> {
         // valid); int8 types name themselves (kv=k8|v8|kv8), so no file is read across types
         let mut kv = self.kv_type().state_tag();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if self.mini.is_some() {
+        if let Some(backend) = &self.mini {
             kv.push_str(" decode=mini-metal-f16-kt-vt-v1");
+            if backend.lock().unwrap().split_attention() {
+                kv.push_str("-split256-v1");
+            }
         }
         if d.rope_attn_factor != 1. {
             kv.push_str(&format!(" rope_attn={}", d.rope_attn_factor));
@@ -5286,6 +5320,11 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn mini_metal_active(&self) -> bool {
+        self.mini.is_some()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn install_mini_backend(
         &mut self,
         backend: Box<dyn MiniBackend + 'a>,
@@ -5348,8 +5387,11 @@ impl<'a> Engine<'a> {
                 self.scratch.hout.raw.at(0..n * 2048),
             )
         };
+        let greedy = self.argmax_scopes.load(Relaxed) != 0 && !self.is_fast_mode();
+        let mut top = [[0; 4]; MAX_LANES];
         backend
             .run(MiniBurst {
+                top: greedy.then_some(&mut top[..n]),
                 tokens,
                 masks: &masks[..n],
                 pos_ids: &pos_ids[..n],
@@ -5365,10 +5407,17 @@ impl<'a> Engine<'a> {
         self.last_verify_drop_layer.store(28, Relaxed);
         let mut out = [u32::MAX; MAX_LANES];
         for (ln, row) in logits.as_chunks::<130560>().0.iter().enumerate() {
-            assert!(row.iter().all(|v| v.is_finite()));
-            let mut best = (f32::NEG_INFINITY, u32::MAX);
-            let mut second = best;
-            head_top2(row, 0, &mut best, &mut second);
+            let (best, second) = if greedy {
+                let [first, next, a, b] = top[ln];
+                assert!(first < 130560 && next < 130560, "non-finite Metal logits");
+                ((f32::from_bits(a), first), (f32::from_bits(b), next))
+            } else {
+                assert!(row.iter().all(|v| v.is_finite()));
+                let mut best = (f32::NEG_INFINITY, u32::MAX);
+                let mut second = best;
+                head_top2(row, 0, &mut best, &mut second);
+                (best, second)
+            };
             out[ln] = best.1;
             // SAFETY: publish a single worker's top two after completion.
             unsafe {
@@ -5552,6 +5601,10 @@ impl<'a> Engine<'a> {
         self.vcache8 = Raw::new(&mapped, plane, self.vcache8.len);
         self.conv_state = Raw::new(&mapped, 0, 0);
         self.ssm_state = Raw::new(&mapped, 0, 0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(backend) = &mut self.mini {
+            backend.get_mut().unwrap().unbind();
+        }
         self._kv_arena = mapped;
     }
 
@@ -7847,11 +7900,9 @@ impl<'a> Engine<'a> {
                 }
                 (PhaseKind::Head, Work::Head { rows }) => {
                     let xin_ready = if let Some(prev_l) = pending_moe_reduce.take() {
-                        let norm = (self.cpm5_norm
-                            && tid != 0
-                            && !run.mtp
-                            && self.only_q8k(self.w(self.plan.output)))
-                        .then_some(run.head_norm);
+                        let norm =
+                            (self.cpm5_norm && !run.mtp && self.only_q8k(self.w(self.plan.output)))
+                                .then_some(run.head_norm);
                         self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset, norm);
                         true
                     } else {
@@ -12734,7 +12785,7 @@ impl<'a> Engine<'a> {
 
     /// L1-fused expert-parallel MoE: execute one complete routed expert `e` across all lanes
     /// `users = [(ln, slot_j), ...]`: gate(ff_exp) + up(ff_exp) -> SwiGLU (L1) -> quantize (L1) ->
-    /// full contiguous down(n_embd) -> slot-indexed `self.scratch.epart[ln][slot_j * n_embd..]`.
+    /// full contiguous down(n_embd) -> slot-indexed `self.scratch.epart[ln][slot_j * stride..]`.
     fn moe_fused_one_expert(
         &self,
         tss: &mut [ThreadState],
@@ -12763,7 +12814,7 @@ impl<'a> Engine<'a> {
                     unsafe {
                         self.scratch
                             .epart
-                            .at(ln, j * 2048..(j + 1) * 2048)
+                            .at(ln, j * expert_stride(2048)..j * expert_stride(2048) + 2048)
                             .copy_from_slice(row)
                     }
                 }
@@ -12869,7 +12920,7 @@ impl<'a> Engine<'a> {
         }
         let mut od = [std::ptr::null_mut(); WIDTH];
         for (i, &(ln, j)) in users.iter().enumerate() {
-            od[i] = self.scratch.epart.ptr_at(ln, j * ne);
+            od[i] = self.scratch.epart.ptr_at(ln, j * expert_stride(ne));
         }
         if let Some((format, gate, up, down)) = self
             .planar
@@ -13043,7 +13094,7 @@ impl<'a> Engine<'a> {
     }
 
     /// L1-fused MoE shared-expert down chunk: quantizes `self.scratch.hsh` once per thread into `sh_hq`
-    /// and computes `down_shexp[rows]` into `self.scratch.epart[ln][k * n_embd + rows.start..]`.
+    /// and computes `down_shexp[rows]` into `self.scratch.epart[ln][k * stride + rows.start..]`.
     fn moe_fused_shexp_chunk(
         &self,
         tss: &mut [ThreadState],
@@ -13077,7 +13128,10 @@ impl<'a> Engine<'a> {
         let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
         let nulls = [std::ptr::null(); MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter().enumerate() {
-            outs[ln] = self.scratch.epart.ptr_at(ln, k * ne + rows.start);
+            outs[ln] = self
+                .scratch
+                .epart
+                .ptr_at(ln, k * expert_stride(ne) + rows.start);
             acts[ln] = if packed {
                 self.scratch.hsh_q.ptr_at(ln, 0)
             } else {
@@ -13208,7 +13262,10 @@ impl<'a> Engine<'a> {
                         unsafe {
                             self.scratch
                                 .epart
-                                .at(s / k, s % k * ne..(s % k + 1) * ne)
+                                .at(
+                                    s / k,
+                                    s % k * expert_stride(ne)..s % k * expert_stride(ne) + ne,
+                                )
                                 .copy_from_slice(y);
                         }
                     },
@@ -13246,13 +13303,18 @@ impl<'a> Engine<'a> {
         }
         if store.is_none()
             && n == 1
-            && placement.is_none()
-            && !self.cpm5_expert
+            && ((!self.cpm5_expert && placement.is_none())
+                || (self.cpm5_expert
+                    && self.split_wave2.unwrap_or((9..=12).contains(&nt))
+                    && !self.planar_active
+                    && self.expert_arena.is_none()
+                    && self.ws.sidecar.is_none()))
             && !streaming
             && k0 > nt
             && k0 % nt != 0
         {
             // Wave 1 (no barrier): each of the `nt` threads runs `full / nt` whole L1-fused experts.
+            let tid = placement.map_or(tid, |p| p.rank(tid));
             let rem = k0 % nt;
             let full = k0 - rem;
             let per = full / nt;
@@ -13322,14 +13384,19 @@ impl<'a> Engine<'a> {
                     let r1 = b * 8;
                     let e = tss[0].ids[full + ri] as usize;
                     // SAFETY: self.scratch.h[0][ri*ff_exp..(ri+1)*ff_exp] complete since ibar, read-only.
-                    let hrow = unsafe { self.scratch.h.at(0, ri * ff_exp..(ri + 1) * ff_exp) };
+                    let hrow = unsafe {
+                        std::slice::from_raw_parts(self.scratch.h.ptr_at(0, ri * ff_exp), ff_exp)
+                    };
                     let ad = if wd.is_f32() {
                         std::ptr::null()
                     } else {
                         quantize_act(down_at, hrow, &mut tss[0].moe_hq[..hq_bytes]);
                         tss[0].moe_hq.as_ptr()
                     };
-                    let od = self.scratch.epart.ptr_at(0, (full + ri) * ne + r0);
+                    let od = self
+                        .scratch
+                        .epart
+                        .ptr_at(0, (full + ri) * expert_stride(ne) + r0);
                     self.mv_lanes(&wd, e, r0..r1, 1, &[od], &[hrow.as_ptr()], &[ad]);
                 }
             }
@@ -13515,7 +13582,7 @@ impl<'a> Engine<'a> {
             self.moe_fused_one_expert(tss, l, e as usize, slice, store);
         };
         if let Some(p) = placement {
-            let tickets = cluster::Tickets::new(&tss[0].moe_tasks);
+            let tickets = cluster::Tickets::new(&tss[0].moe_tasks, p);
             let steal = self
                 .cluster_steal
                 .unwrap_or_else(|| n_exp != 16 || tss.iter().any(|ts| ts.k_eff != 16));
@@ -13569,6 +13636,7 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let ne = d.n_embd;
         let k = d.n_expert_used;
+        let stride = expert_stride(ne);
         let has_sh_gate = self.layer(l).moe().shexp_gate.is_some();
         let tap_slot = if tid == 0 {
             self.hidden_tap.slot(l)
@@ -13576,9 +13644,9 @@ impl<'a> Engine<'a> {
             None
         };
         for (ln, ts) in tss.iter_mut().enumerate() {
-            // SAFETY: epart[ln][0..(k+1)*ne] complete (MoeFused barrier); x1 read-only here.
+            // SAFETY: epart[ln][0..(k+1)*stride] complete (MoeFused barrier); x1 read-only here.
             let ep = unsafe {
-                std::slice::from_raw_parts(self.scratch.epart.ptr_at(ln, 0), (k + 1) * ne)
+                std::slice::from_raw_parts(self.scratch.epart.ptr_at(ln, 0), (k + 1) * stride)
             };
             let x1 = unsafe { std::slice::from_raw_parts(self.scratch.x1.ptr_at(ln, 0), ne) };
             let private = ts.private_x1;
@@ -13587,6 +13655,8 @@ impl<'a> Engine<'a> {
             if let Some(id) = norm {
                 assert!(kernels_sys::minicpm5::reduce(
                     ep,
+                    stride,
+                    tid == 0 && id == self.plan.out_norm,
                     (!private).then_some(x1),
                     &ts.w[..k_eff],
                     if has_sh_gate { sg } else { 1. },
@@ -13620,12 +13690,12 @@ impl<'a> Engine<'a> {
                         if wj == 0. && self.moe_union_budget > 0 {
                             continue;
                         }
-                        let ej = &ep[j * ne + base..j * ne + base + len];
+                        let ej = &ep[j * stride + base..j * stride + base + len];
                         for i in 0..len {
                             acc[i] += ej[i] * wj;
                         }
                     }
-                    let esh = &ep[k * ne + base..k * ne + base + len];
+                    let esh = &ep[k * stride + base..k * stride + base + len];
                     let x1s = &x1[base..base + len];
                     let dst = &mut ts.xin[base..base + len];
                     if has_sh_gate {
@@ -14518,12 +14588,13 @@ impl<'a> Engine<'a> {
                 ts.xin
                     .copy_from_slice(unsafe { self.scratch.x2.at(ln, 0..d.n_embd) });
             }
-            if fused {
-                if ts.acts.packed_norm.take() != Some(norm) {
+            // The fused reducer retains the complete normalized row for worker zero.
+            if ts.acts.packed_norm.take() != Some(norm) {
+                if fused {
                     self.norm_q8k(ts, None, norm);
+                } else {
+                    self.norm(ts, None, norm);
                 }
-            } else {
-                self.norm(ts, None, norm);
             }
             if tid == 0 {
                 // SAFETY: thread 0 writes h_nextn; read only between runs.
@@ -15804,6 +15875,54 @@ mod w4c_oryon_tests {
                         "T={width} clusters={clusters} lane={i}"
                     );
                 }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn minicpm5_split_wave2_logits() {
+        if !kernels_sys::minicpm5::expert_supported() {
+            return;
+        }
+        let (dir, path) = test_dir("split-wave2");
+        // Keep native panel dimensions and all 16 routed slots with a smaller expert bank.
+        write_moe_fixture(&path, 2048, 32, 512);
+        let mut expected = None;
+        for nt in 6..=12 {
+            let (plan, ws, pool) = build_parts(&path, &dir, nt);
+            let mut engine = Engine::with_options(
+                &plan,
+                &ws,
+                test_cfg(),
+                EngineOptions {
+                    verify_lanes: 1,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            engine.set_moe_fused(true);
+            engine.cluster_local = true;
+            engine.moe_placement[0] =
+                std::sync::OnceLock::from(cluster::Placement::fixture(pool.cpus(), 3));
+            for split in [false, true] {
+                engine.cpm5_expert = true;
+                engine.cpm5_norm = split;
+                engine.split_wave2 = Some(split);
+                engine.reset();
+                let before = engine.cpm5_dispatch[1].load(Relaxed);
+                engine.step(&pool, 3);
+                // Two MoE layers. Only wave one visits the whole-expert leaf.
+                let whole = if split { 16 / nt * nt } else { 16 };
+                assert_eq!(engine.cpm5_dispatch[1].load(Relaxed) - before, 2 * whole);
+                let row = engine.logits();
+                assert!(row.iter().all(|v| v.is_finite()));
+                assert!(
+                    same_bits(row, expected.get_or_insert_with(|| row.to_vec())),
+                    "nt={nt} split={split}"
+                );
+                eprintln!("nt={nt} split={split} logits match");
             }
         }
         std::fs::remove_dir_all(dir).unwrap();

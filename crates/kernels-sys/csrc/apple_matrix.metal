@@ -172,7 +172,9 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
     constexpr uint span=PairBytes ? 16 : 32;
     uint m=tile.y*64, n=tile.x*(2*span);
     uint i=tid/64*(8*U), j=tid/32%2*span;
+#ifndef MINI_GRAPH
     if(PairBytes && tid>=64) w+=PairBytes/16*15;
+#endif
     simdgroup_float8x8 c[U][4];
     for (uint u=0; u<U; ++u)
         for (uint v=0; v<4; ++v)
@@ -226,7 +228,12 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
                     weights[2*h+v]=Panel4(float4(as_type<uchar4>(bits[2*h+v]))*d-biasValue);
             }
 #else
+#ifdef MINI_GRAPH
+            // MiniCPM passes independent gate and up pointers.
+            uint row = n + (PairBytes ? tid/2%32 : tid/2);
+#else
             uint row = n + tid/2;
+#endif
             uint r = row%8;
             uint section = k/32%8;
             device const uchar *block = w+(row/8*(p.y/256)+k/256)*(p.x==5 ? 1408 : 1152);
@@ -295,7 +302,12 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
             if(PairBytes) {
                 float2 g=float2(c[u][v].thread_elements()[0],c[u][v].thread_elements()[1]);
                 float2 z=float2(c[u][v+2].thread_elements()[0],c[u][v+2].thread_elements()[1]);
+#ifdef MINI_GRAPH
+                float2 out=float2(quotient(g.x,1.f+exp_arm(-g.x)),
+                                  quotient(g.y,1.f+exp_arm(-g.y)))*z;
+#else
                 float2 out=(g/(1.f+exp(-g)))*z;
+#endif
                 simdgroup_float8x8 o;
                 o.thread_elements()[0]=out.x;
                 o.thread_elements()[1]=out.y;
