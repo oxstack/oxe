@@ -1,4 +1,5 @@
 use super::*;
+use crate::oxq2h_store::{self, Oxq2hExpertStore};
 use crate::stream::{FgExpertCall, FG_EXP_BATCH, FG_EXP_FETCH};
 use gguf::qwen4::Weights;
 use sha2::{Digest, Sha256};
@@ -117,7 +118,7 @@ pub(crate) fn checkpoint(weights: &Weights) -> Result<[u8; 32], String> {
     fingerprint(weights.files.iter().map(|f| f.file())).map_err(err)
 }
 
-fn fingerprint<'a>(files: impl Iterator<Item = &'a File>) -> io::Result<[u8; 32]> {
+pub(crate) fn fingerprint<'a>(files: impl Iterator<Item = &'a File>) -> io::Result<[u8; 32]> {
     let mut hash = Sha256::new();
     for dim in [LAYERS, EXPERTS, N_EMBD, FF_EXP] {
         hash.update((dim as u64).to_le_bytes());
@@ -417,6 +418,9 @@ pub(super) fn discover(model: &Path) -> Result<Option<PathBuf>, String> {
 
 /// Called only for fast requests when the unified expert graph is unavailable.
 pub fn check_mapped_fallback(model: &Path) -> Result<(), String> {
+    if oxq2h_store::discover(model, std::env::var_os("OXE_QWEN4_OXQ2H").as_deref())?.is_some() {
+        return Err("Qwen4 OXQ2H requires the unified expert callback".into());
+    }
     check_mapped(model, Discovery::from_env())
 }
 
@@ -446,6 +450,10 @@ pub(crate) struct Sidecar {
     files: Option<io::Result<Vec<File>>>,
     model: PathBuf,
     bank: OnceLock<Bank>,
+    ox_setting: Option<std::ffi::OsString>,
+    ox: OnceLock<Oxq2hExpertStore>,
+    #[cfg(test)]
+    ox_shape: Option<oxq2h_store::Shape>,
     active: AtomicBool,
 }
 impl Bank {
@@ -482,6 +490,17 @@ impl Sidecar {
     }
 
     #[cfg(test)]
+    pub(crate) fn ox_fixture(model: &Path, shape: oxq2h_store::Shape, setting: &str) -> Self {
+        Self {
+            model: model.into(),
+            files: Some(Ok(vec![File::open(model).unwrap()])),
+            ox_setting: Some(setting.into()),
+            ox_shape: Some(shape),
+            discovery: Discovery::Off,
+            ..Self::default()
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn test_bank(reclaim: impl FnOnce() -> Result<(), String>) -> Self {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         let id = fingerprint(std::iter::empty()).unwrap();
@@ -507,19 +526,20 @@ impl Sidecar {
     }
 
     pub(crate) fn loaded(&self) -> bool {
-        self.bank.get().is_some()
+        self.bank.get().is_some() || self.ox.get().is_some()
     }
 
     pub(crate) fn new(weights: &Weights, path: &Path) -> Self {
         Self {
             discovery: Discovery::from_env(),
+            ox_setting: std::env::var_os("OXE_QWEN4_OXQ2H"),
             files: Some(weights.files.iter().map(|f| f.file().try_clone()).collect()),
             model: path.to_owned(),
             ..Self::default()
         }
     }
     pub(crate) fn allowed(&self, fully_resident: bool) -> bool {
-        self.discovery.allowed(fully_resident)
+        self.ox.get().is_some() || self.discovery.allowed(fully_resident)
     }
 
     pub(crate) fn prepare(
@@ -529,7 +549,26 @@ impl Sidecar {
         threads: usize,
         reclaim: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        if !fast || !self.allowed(fully_resident) || self.bank.get().is_some() {
+        if !fast || self.loaded() {
+            return Ok(());
+        }
+        if let Some(path) = oxq2h_store::discover(&self.model, self.ox_setting.as_deref())? {
+            let files = self
+                .files
+                .as_ref()
+                .ok_or("missing model")?
+                .as_ref()
+                .map_err(|e| e.to_string())?;
+            let shape = oxq2h_store::MODEL;
+            #[cfg(test)]
+            let shape = self.ox_shape.unwrap_or(shape);
+            let store = Oxq2hExpertStore::open(&path, shape, files, threads, reclaim)
+                .map_err(|e| format!("Qwen4 OXQ2H: {e}"))?;
+            let _ = self.ox.set(store);
+            eprintln!("qwen4: validated OXQ2H for :fast decode");
+            return Ok(());
+        }
+        if !self.allowed(fully_resident) {
             return Ok(());
         }
         let count = COUNT;
@@ -624,6 +663,14 @@ impl Sidecar {
         Ok(())
     }
     pub(crate) fn enable(&self, on: bool) {
+        if let Some(store) = self.ox.get() {
+            if self.active.swap(on, Ordering::AcqRel) && !on {
+                if let Err(e) = store.release_pages() {
+                    eprintln!("qwen4 OXQ2H: {e}");
+                }
+            }
+            return;
+        }
         let Some(bank) = self.bank.get() else { return };
         if self.active.swap(on, Ordering::AcqRel) && !on {
             if let Err(e) = bank.release_pages() {
@@ -649,13 +696,56 @@ impl Sidecar {
         if c.kind != FG_EXP_BATCH || c.ith < 0 || c.ith >= c.nth {
             return false;
         }
+        let ith = c.ith as usize;
+        if let Some(store) = self.ox.get() {
+            let shape = store.shape;
+            if c.il as usize >= shape.layers {
+                return false;
+            }
+            let mut work = store.scratch[ith % store.scratch.len()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return self.dispatch_rows(c, shape, |key, slots| {
+                for panel in slots.chunks(8) {
+                    let input = &mut work.input;
+                    input.clear();
+                    input.reserve(panel.len() * shape.k);
+                    for &slot in panel {
+                        let x = c.src.byte_add(slot / TOP_K * c.src_nb2);
+                        input.extend_from_slice(std::slice::from_raw_parts(x, shape.k));
+                    }
+                    let output = store.forward(key, &mut work);
+                    scatter(c, panel, output, shape.k);
+                }
+            });
+        }
         let Some(bank) = self.bank.get() else {
             return false;
         };
-        let ith = c.ith as usize;
         let mut work = bank.scratch[ith % bank.scratch.len()]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.dispatch_rows(c, oxq2h_store::MODEL, |key, slots| {
+            let (rate, start) = bank.plan.index(key);
+            let w = &bank.data[HEADER + start..HEADER + bank.plan.index(key + 1).1];
+            for (a, &slot) in slots.iter().enumerate() {
+                let x = c.src.byte_add(slot / TOP_K * c.src_nb2);
+                work.rows[a * N_EMBD..][..N_EMBD]
+                    .copy_from_slice(std::slice::from_raw_parts(x, N_EMBD));
+            }
+            work.expert(bank.format, rate, w, slots.len());
+            scatter(c, slots, &work.rows, N_EMBD);
+        })
+    }
+
+    // Same callback contract as dispatch. Shape is fixed by the engine.
+    unsafe fn dispatch_rows(
+        &self,
+        c: &FgExpertCall,
+        shape: oxq2h_store::Shape,
+        mut run: impl FnMut(usize, &[usize]),
+    ) -> bool {
+        let ith = c.ith as usize;
         // Each distinct expert belongs to one worker. Preserve token order
         // when gathering shared verify rows, then scatter into router slots.
         const END: u16 = u16::MAX;
@@ -671,11 +761,11 @@ impl Sidecar {
         let pairs = c.n_tokens as usize * TOP_K;
         for p in (0..pairs).rev() {
             let e = *c.ids.byte_add(p / TOP_K * c.ids_nb1).add(p % TOP_K) as usize;
-            if e >= EXPERTS {
+            if e >= shape.experts {
                 if ith == 0 {
                     c.dst
                         .byte_add(p / TOP_K * c.dst_nb2 + p % TOP_K * c.dst_nb1)
-                        .write_bytes(0, N_EMBD);
+                        .write_bytes(0, shape.k);
                 }
                 continue;
             }
@@ -690,9 +780,7 @@ impl Sidecar {
         }
         for &expert in &owned[..count] {
             let e = expert as usize;
-            let key = c.il as usize * EXPERTS + e;
-            let (rate, start) = bank.plan.index(key);
-            let w = &bank.data[HEADER + start..HEADER + bank.plan.index(key + 1).1];
+            let key = c.il as usize * shape.experts + e;
             let mut slots = [0; MAX_BATCH];
             let mut p = head[e];
             // A router normally selects distinct IDs per token. Bound
@@ -701,24 +789,25 @@ impl Sidecar {
                 let mut n = 0;
                 while p != END && n < MAX_BATCH {
                     slots[n] = p as usize;
-                    let x = c.src.byte_add(p as usize / TOP_K * c.src_nb2);
-                    work.rows[n * N_EMBD..][..N_EMBD]
-                        .copy_from_slice(std::slice::from_raw_parts(x, N_EMBD));
                     n += 1;
                     p = next[p as usize];
                 }
                 #[cfg(test)]
                 PASSES.set(PASSES.get() + 1);
-                work.expert(bank.format, rate, w, n);
-                for (a, &slot) in slots[..n].iter().enumerate() {
-                    let y = c
-                        .dst
-                        .byte_add(slot / TOP_K * c.dst_nb2 + slot % TOP_K * c.dst_nb1);
-                    y.copy_from_nonoverlapping(work.rows.as_ptr().add(a * N_EMBD), N_EMBD);
-                }
+                run(key, &slots[..n]);
             }
         }
         true
+    }
+}
+
+// SAFETY: slots belong exclusively to this worker, as assigned by dispatch_rows.
+unsafe fn scatter(c: &FgExpertCall, slots: &[usize], rows: &[f32], k: usize) {
+    for (&slot, row) in slots.iter().zip(rows.chunks_exact(k)) {
+        let y = c
+            .dst
+            .byte_add(slot / TOP_K * c.dst_nb2 + slot % TOP_K * c.dst_nb1);
+        y.copy_from_nonoverlapping(row.as_ptr(), k);
     }
 }
 

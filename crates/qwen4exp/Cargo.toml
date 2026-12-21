@@ -10,6 +10,9 @@ build = "build.rs"
 [dependencies]
 model = { path = "../model", optional = true, features = ["hyperdrive"] }
 gguf = { path = "../gguf" }
+oxq2h = { path = "../oxq2h" }
+crc32fast = "1"
+self_cell = "1"
 oxe2 = { path = "../../tools/oxe2" }
 tokenizer = { path = "../tokenizer" }
 kernels-sys = { path = "../kernels-sys" }

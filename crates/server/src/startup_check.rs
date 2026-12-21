@@ -421,6 +421,20 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GDN_WY_CHUNK", Kind::Word(&["32", "64"])),
     ("OXE_GDN_PAIRED_GRAM", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
+    (
+        "OXE_QWEN4_OXQ2H",
+        Kind::Check(|v| {
+            if v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("auto")
+                || std::path::Path::new(v).file_name().is_some()
+                    && (v.contains('/') || v.contains('.'))
+            {
+                Ok(())
+            } else {
+                Err("expected off, auto or a sidecar path".into())
+            }
+        }),
+    ),
     ("OXE_QWEN4_STQ", Kind::Word(&["auto", "on", "off"])),
     ("OXE_QWEN4_STQ_PATH", QWEN4_STQ),
     ("OXE_QWEN4_STQ_SIDECAR", QWEN4_STQ),
@@ -729,7 +743,8 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
     }
     // Match metal_option in flash_graph.cpp, including vertical tabs.
     let t = match name {
-        "OXE_QWEN4_STQ_PATH"
+        "OXE_QWEN4_OXQ2H"
+        | "OXE_QWEN4_STQ_PATH"
         | "OXE_QWEN4_STQ_SIDECAR"
         | "OXE_NEMO_STQ_PATH"
         | "OXE_QWEN4_VTCM_DRAFTER"
@@ -1058,6 +1073,15 @@ fn metal_ple_async_overrides() {
     for v in ["", " 1 ", "10"] {
         assert_eq!(check(v).errors.len(), 1);
     }
+}
+
+#[test]
+fn qwen4_oxq2h_mode() {
+    let check = |s: &str| check_env(&[("OXE_QWEN4_OXQ2H".into(), s.into())]);
+    for value in ["", "off", "auto", "model.qwen4.oxq2h", "./custom"] {
+        assert!(check(value).errors.is_empty());
+    }
+    assert_eq!(check("on").errors.len(), 1);
 }
 
 #[test]

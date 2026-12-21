@@ -1,9 +1,10 @@
 use crate::codec::{had, Block};
 use crate::Coding;
 
-pub fn rotate(input: &[f32], m: usize) -> Vec<Block> {
+pub fn rotate(input: &[f32], m: usize, out: &mut Vec<Block>) {
     let width = input.len() / m;
-    let mut out = Vec::with_capacity(width.div_ceil(16) * m);
+    out.clear();
+    out.reserve(width.div_ceil(16) * m);
     for i in (0..width).step_by(16) {
         for token in input.chunks_exact(width) {
             let mut x = [0.; 16];
@@ -12,7 +13,6 @@ pub fn rotate(input: &[f32], m: usize) -> Vec<Block> {
             out.push(had(x));
         }
     }
-    out
 }
 
 #[cfg(any(test, not(oxq2h_asm)))]
@@ -82,11 +82,13 @@ pub fn dot(data: &[u8], x: &[Block], m: usize, q4: bool, coding: Coding) -> [f32
 fn parity() {
     for m in 1..=8 {
         for blocks in [1, 3, 129] {
-            let x = rotate(
+            let mut x = Vec::new();
+            rotate(
                 &(0..blocks * m * 16)
                     .map(|i| ((i * 937 % 1021) as f32 - 510.) / 19.)
                     .collect::<Vec<_>>(),
                 m,
+                &mut x,
             );
             for (q4, coding) in [
                 (true, Coding::Legacy),

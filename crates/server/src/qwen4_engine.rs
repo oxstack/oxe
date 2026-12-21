@@ -2185,8 +2185,8 @@ impl ToolCallJumpTable {
 }
 
 // Residency and overrides belong to the expert store. Keep the other
-// fast-mode levers independent of whether STQ is selected.
-fn stq_decode_mode(mode: FastMode) -> bool {
+// fast-mode levers independent of whether STQ or OXQ2H is selected.
+fn sidecar_decode_mode(mode: FastMode) -> bool {
     mode.is_fast() && !mode.is_turbo()
 }
 
@@ -7335,9 +7335,9 @@ impl Engine for Qwen4Engine {
     }
     fn prepare_decode(&self, mode: FastMode) -> Result<()> {
         if let Some(exp) = &self._experts {
-            exp.prepare_stq(stq_decode_mode(mode))
+            exp.prepare_stq(sidecar_decode_mode(mode))
                 .map_err(EngineError)?;
-        } else if stq_decode_mode(mode) {
+        } else if sidecar_decode_mode(mode) {
             qwen4exp::stq::check_mapped_fallback(&self.expert_path).map_err(EngineError)?;
         }
         Ok(())
@@ -7345,7 +7345,7 @@ impl Engine for Qwen4Engine {
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
         if let Some(exp) = &self._experts {
-            exp.set_stq_decode(stq_decode_mode(mode));
+            exp.set_stq_decode(sidecar_decode_mode(mode));
             exp.set_lowrank_decode(mode.is_fast().then_some(mode.is_turbo()));
         }
     }
@@ -8846,13 +8846,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qwen4_stq_only_for_fast_decode() {
+    fn qwen4_sidecars_only_for_fast_decode() {
         use crate::engine::FastConfig;
-        assert!(!stq_decode_mode(FastMode::Strict));
-        assert!(stq_decode_mode(FastMode::NearLossless(
+        assert!(!sidecar_decode_mode(FastMode::Strict));
+        assert!(sidecar_decode_mode(FastMode::NearLossless(
             FastConfig::default_near_lossless()
         )));
-        assert!(!stq_decode_mode(FastMode::Turbo(
+        assert!(!sidecar_decode_mode(FastMode::Turbo(
             FastConfig::default_turbo()
         )));
     }
