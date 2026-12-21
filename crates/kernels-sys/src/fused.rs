@@ -62,13 +62,21 @@ pub fn enabled() -> bool {
 /// MiniCPM5 selection. Keep normalization in the caller so both gating
 /// policies retain the original ordered sum and unmodified probabilities.
 pub fn sigmoid_top16(x: &[f32], bias: Option<&[f32]>, prob: &mut [f32], ids: &mut [i32]) -> bool {
-    #[cfg(all(draft_asm, target_os = "linux"))]
-    if enabled()
-        && x.len() == 160
-        && bias.is_none_or(|b| b.len() == 160)
-        && prob.len() >= 160
-        && ids.len() == 16
+    #[cfg(not(all(draft_asm, target_os = "linux")))]
     {
+        let _ = (x, bias, prob, ids);
+        false
+    }
+    #[cfg(all(draft_asm, target_os = "linux"))]
+    {
+        if !enabled()
+            || x.len() != 160
+            || bias.is_some_and(|b| b.len() != 160)
+            || prob.len() < 160
+            || ids.len() != 16
+        {
+            return false;
+        }
         unsafe extern "C" {
             fn oxe_sigmoid_top16(x: *const f32, bias: *const f32, prob: *mut f32, ids: *mut i32);
         }
@@ -81,9 +89,8 @@ pub fn sigmoid_top16(x: &[f32], bias: Option<&[f32]>, prob: &mut [f32], ids: &mu
                 ids.as_mut_ptr(),
             );
         }
-        return true;
+        true
     }
-    false
 }
 
 /// Four independent verify lanes, each with GEMV rounding and layout.
