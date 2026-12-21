@@ -1879,6 +1879,123 @@ fn kbench_mmid_cold() {
     }
 }
 
+#[cfg(all(draft_asm, target_os = "linux"))]
+#[test]
+fn minicpm5_native_verify_shapes_bitwise() {
+    let mut rng = Rng::new(0x2048_0512);
+    for (ty, k, n) in [
+        (QType::Q4K, 2048, 512),    // expert gate and up
+        (QType::Q5K, 2048, 512),    // alternate K-quant on the same panels
+        (QType::Q6K, 512, 2048),    // expert down
+        (QType::Q8_0, 2048, 2048),  // width-2048 projection and Wave 14
+        (QType::Q6K, 2048, 16_320), // 130,560-token head on eight workers
+    ] {
+        let source = random_rows(ty, n, k, &mut rng);
+        let mut packed = vec![0; source.len()];
+        repack(ty, &source, &mut packed, n, k);
+        let acts: Vec<_> = (0..16).map(|_| random_act(ty.act(), k, &mut rng)).collect();
+        let act_ptrs: Vec<_> = acts.iter().map(|a| a.as_ptr()).collect();
+        let baseline: Vec<_> = acts
+            .iter()
+            .map(|a| {
+                let mut row = vec![0.0; n];
+                gemv(ty, k, &mut row, &packed, a);
+                row
+            })
+            .collect();
+        let mut out = vec![vec![f32::NAN; n + 1]; 16];
+        let outs: Vec<_> = out.iter_mut().map(|o| o.as_mut_ptr()).collect();
+        for width in 1..=16 {
+            // SAFETY: full packed rows, one activation and disjoint n+1 outputs per lane.
+            assert!(
+                unsafe {
+                    gemv_lanes_raw(
+                        ty,
+                        k,
+                        &outs[..width],
+                        packed.as_ptr(),
+                        &act_ptrs[..width],
+                        n,
+                    )
+                },
+                "{ty:?} K={k} N={n} T={width} refused native dispatch"
+            );
+            for (got, want) in out.iter().zip(&baseline).take(width) {
+                assert!(got[n].is_nan());
+                assert!(
+                    got[..n]
+                        .iter()
+                        .zip(want)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{ty:?} K={k} N={n} T={width} differs from one-lane GEMV"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(draft_asm, target_os = "linux", target_env = "gnu"))]
+#[test]
+fn minicpm5_native_fused_expert_bitwise() {
+    // The fused kernel is specifically for the split-rounding reference.
+    if !split_quant_supported() {
+        eprintln!("skipping Wave 10 parity with a contracted reference");
+        return;
+    }
+    let (k, n, ty) = (2048, 512, QType::Q4K);
+    let mut rng = Rng::new(0x512_2048);
+    let mut pack = || {
+        let source = random_rows(ty, n, k, &mut rng);
+        let mut packed = vec![0; source.len()];
+        repack(ty, &source, &mut packed, n, k);
+        packed
+    };
+    let (gate, up) = (pack(), pack());
+    let acts: Vec<_> = (0..16).map(|_| random_act(ty.act(), k, &mut rng)).collect();
+    let act_ptrs: Vec<_> = acts.iter().map(|a| a.as_ptr()).collect();
+    let bytes = ActType::Q8K.bytes(n);
+    let baseline: Vec<_> = acts
+        .iter()
+        .map(|a| {
+            let (mut g, mut u, mut h) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            let mut q = vec![0; bytes];
+            gemv(ty, k, &mut g, &gate, a);
+            gemv(ty, k, &mut u, &up, a);
+            ops::swiglu(&g, &u, &mut h);
+            quantize_act(ActType::Q8K, &h, &mut q);
+            q
+        })
+        .collect();
+    let mut gate_tmp = vec![[0.0; 256]; 16];
+    let mut up_tmp = vec![[0.0; 256]; 16];
+    let mut out = vec![vec![0; bytes + 1]; 16];
+    let g: Vec<_> = gate_tmp.iter_mut().map(|x| x.as_mut_ptr()).collect();
+    let u: Vec<_> = up_tmp.iter_mut().map(|x| x.as_mut_ptr()).collect();
+    let dst: Vec<_> = out.iter_mut().map(|x| x.as_mut_ptr()).collect();
+    for width in 1..=16 {
+        // SAFETY: two complete 512x2048 panels, sixteen independent activation,
+        // scratch and two-block destination spans, limited to the active lanes.
+        assert!(
+            unsafe {
+                wave10::expert::<512>(
+                    ty,
+                    gate.as_ptr(),
+                    up.as_ptr(),
+                    &act_ptrs[..width],
+                    &g[..width],
+                    &u[..width],
+                    &dst[..width],
+                )
+            },
+            "MiniCPM5 expert gate/up refused T={width}"
+        );
+        for (got, want) in out.iter().zip(&baseline).take(width) {
+            assert_eq!(got[bytes], 0);
+            assert_eq!(&got[..bytes], want, "MiniCPM5 fused gate/up T={width}");
+        }
+    }
+}
+
 /// OD-6b: the verify-lane GEMVs (csrc/oxe_vl.inc) are bitwise the GEMV per lane, for every weight
 /// type, 2-4 lanes, every assignment of lanes to pair slots, with extreme weight codes.
 #[test]

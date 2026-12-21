@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// One CPU's platform data, injected by the caller: sysfs `online` / `cpu_capacity` /
-/// `cache/index2/shared_cpu_list` (see [`read_cpu_dir`]), an override, or a test fixture.
+/// sysfs cache topology (see [`read_cpu_dir`]), an override, or a test fixture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuData {
     pub id: usize,
@@ -40,7 +40,7 @@ pub struct CpuData {
     pub online: bool,
     /// Relative capacity (sysfs `cpu_capacity`), or `None` when it is unknown.
     pub capacity: Option<u32>,
-    /// Canonical L2 cluster id (lowest CPU id from `cache/index2/shared_cpu_list`), or `None`
+    /// Canonical L2 cluster id (lowest CPU id sharing the L2 cache), or `None`
     /// when cache topology is unavailable.
     pub l2_cluster: Option<usize>,
 }
@@ -219,19 +219,43 @@ pub fn stride_by_cluster(
     out
 }
 
-/// Read the canonical L2 cluster id (lowest CPU id in `cache/index2/shared_cpu_list`) for `id`
+/// Read the canonical L2 cluster id (lowest CPU id sharing the L2 cache) for `id`
 /// under a sysfs CPU root (such as `/sys/devices/system/cpu`).
 pub fn read_l2_cluster_from_sysfs(sysfs_cpu_root: &Path, id: usize) -> Option<usize> {
     read_l2_cluster_dir(id, &sysfs_cpu_root.join(format!("cpu{id}")))
 }
 
 fn read_l2_cluster_dir(id: usize, cpu_dir: &Path) -> Option<usize> {
-    let raw = std::fs::read_to_string(cpu_dir.join("cache/index2/shared_cpu_list")).ok()?;
-    let list = parse_shared_cpu_list(&raw)?;
-    if !list.contains(&id) {
-        return None;
+    let cache = cpu_dir.join("cache");
+    let cluster = |dir: &Path| {
+        let raw = std::fs::read_to_string(dir.join("shared_cpu_list")).ok()?;
+        let list = parse_shared_cpu_list(&raw)?;
+        list.contains(&id).then(|| list[0])
+    };
+    let is_l2 = |dir: &Path| {
+        std::fs::read_to_string(dir.join("level")).is_ok_and(|s| s.trim() == "2")
+            && std::fs::read_to_string(dir.join("type"))
+                .is_ok_and(|s| matches!(s.trim(), "Data" | "Unified"))
+    };
+    let index2 = cache.join("index2");
+    if is_l2(&index2) {
+        if let Some(id) = cluster(&index2) {
+            return Some(id);
+        }
     }
-    list.first().copied()
+    for entry in std::fs::read_dir(cache).ok()?.flatten() {
+        let dir = entry.path();
+        if is_l2(&dir) {
+            if let Some(id) = cluster(&dir) {
+                return Some(id);
+            }
+        }
+    }
+    // Keep supporting layout-only fixtures and sysfs exports without cache metadata.
+    match std::fs::read_to_string(index2.join("level")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => cluster(&index2),
+        _ => None,
+    }
 }
 
 /// Order `cpus` round-robin across L2 clusters read from `sysfs_cpu_root`, or keep the input
@@ -420,8 +444,8 @@ pub fn select_with_stride(
 ///   online (some platforms have no per-CPU switch).
 /// - `cpu_capacity`: the trimmed integer; a missing, empty, unparsable or `0` value is unknown
 ///   (`None`), never an error — the conservative direction is "no capacity data".
-/// - `cache/index2/shared_cpu_list`: Linux cpulist of CPUs sharing L2; missing or malformed yields
-///   `l2_cluster = None` (falls back cleanly to linear ordering).
+/// - `cache/index*/shared_cpu_list`: Linux cpulist of CPUs sharing the data or unified L2.
+///   Missing or malformed topology yields `l2_cluster = None`.
 pub fn read_cpu_dir(id: usize, dir: &Path) -> CpuData {
     let online = match std::fs::read_to_string(dir.join("online")) {
         Ok(s) => s.trim() != "0",
@@ -610,9 +634,16 @@ mod tests {
         for (range, list) in specs {
             for id in range {
                 let cdir = root.join(format!("cpu{id}"));
-                std::fs::create_dir_all(cdir.join("cache/index2")).unwrap();
+                let cache = cdir.join("cache");
+                std::fs::create_dir_all(cache.join("index2")).unwrap();
+                std::fs::create_dir_all(cache.join("index3")).unwrap();
                 std::fs::write(cdir.join("cpu_capacity"), "1024\n").unwrap();
-                std::fs::write(cdir.join("cache/index2/shared_cpu_list"), list).unwrap();
+                std::fs::write(cache.join("index2/level"), "3\n").unwrap();
+                std::fs::write(cache.join("index2/type"), "Unified\n").unwrap();
+                std::fs::write(cache.join("index2/shared_cpu_list"), "0-11\n").unwrap();
+                std::fs::write(cache.join("index3/level"), "2\n").unwrap();
+                std::fs::write(cache.join("index3/type"), "Unified\n").unwrap();
+                std::fs::write(cache.join("index3/shared_cpu_list"), list).unwrap();
             }
         }
         let data = read_cpu_tree(&root).unwrap();

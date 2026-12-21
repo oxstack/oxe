@@ -324,7 +324,8 @@ static __attribute__((noinline)) void oxe_w14_q80_pairs(
 static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     if (n < QK8_0) return oxe_vl_zero(s, nl, nc/4*4);
 #ifdef KERNELS_SYS_WAVE14
-    if (nc == 2048 && (n == 2560 || n == 3072 || n == 4096)) {
+    // MiniCPM5's 2048-wide projections fit the same whole-K activation tile.
+    if (nc == 2048 && (n == 2048 || n == 2560 || n == 3072 || n == 4096)) {
         if (nl == 2) return oxe_w14_q80_pairs(n, s, vx, vy, nc);
         if (nl == 4) return oxe_vl_q80_run<2,false,true>(n, s, vx, vy, nl, nc);
         if (nl == 8) return oxe_vl_q80_run<4,false,true>(n, s, vx, vy, nl, nc);

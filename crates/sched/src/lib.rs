@@ -139,7 +139,13 @@ impl Barrier {
             }
         } else {
             let events = has_events();
-            let attempts = if events { SPINS + 2 } else { 1024 };
+            let attempts = if events {
+                SPINS + 2
+            } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+                SPINS.max(1024)
+            } else {
+                1024
+            };
             for i in 0..attempts {
                 if self.sense.load(Acquire) & 1 == s {
                     return;
@@ -182,12 +188,23 @@ pub struct Ctx<'a> {
     pub nthreads: usize,
     barrier: &'a Barrier,
     sense: &'a mut u32,
+    short_phases: bool,
 }
 
 impl Ctx<'_> {
     #[inline]
     pub fn barrier(&mut self) {
-        self.barrier.wait(self.sense);
+        if self.short_phases {
+            self.short_phase_barrier();
+        } else {
+            self.barrier.wait(self.sense);
+        }
+    }
+
+    /// Use the short-phase wait for subsequent barriers inside this job.
+    /// Call on every participant before entering the first phase.
+    pub fn use_short_phase_barriers(&mut self) {
+        self.short_phases = true;
     }
 
     /// For short, repeated phases on a pinned team. Allow more active polling
@@ -524,6 +541,7 @@ impl Pool {
                     nthreads: active,
                     barrier: &barrier,
                     sense: &mut sense,
+                    short_phases: ctx.short_phases,
                 });
             }
         });
@@ -591,10 +609,11 @@ fn run_job(sh: &Shared, tid: usize, sense: &mut u32) {
         nthreads: sh.n,
         barrier: &sh.barrier,
         sense,
+        short_phases: false,
     };
     // SAFETY: the job pointer is valid until the join barrier completes (see Pool::run).
     unsafe { (*job)(&mut ctx) };
-    ctx.barrier(); // join
+    sh.barrier.wait(ctx.sense); // join
     std::mem::forget(guard); // normal return: disarm
 }
 
