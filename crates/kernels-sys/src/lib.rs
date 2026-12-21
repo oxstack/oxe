@@ -1872,6 +1872,40 @@ pub mod ops {
             )
         }
     }
+    /// # Safety
+    /// Each y + i * stride must be writable and disjoint from x.
+    pub unsafe fn half_strided(x: &[f32], y: *mut u16, stride: usize) {
+        #[cfg(draft_asm)]
+        {
+            unsafe extern "C" {
+                fn oxe_w2_half_strided(x: *const f32, y: *mut u16, n: usize, stride: usize);
+            }
+            unsafe { oxe_w2_half_strided(x.as_ptr(), y, x.len(), stride) }
+        }
+        #[cfg(not(draft_asm))]
+        for i in 0..x.len() {
+            unsafe { ffi::oxe_fp32_to_fp16_row(x.as_ptr().add(i), y.add(i * stride), 1) }
+        }
+    }
+
+    pub fn fast_sigmoid(x: &[f32], y: &mut [f32]) {
+        assert!(y.len() >= x.len());
+        #[cfg(draft_asm)]
+        if x.len() >= 8 && crate::draft::enabled() {
+            unsafe extern "C" {
+                fn oxe_w2_sigmoid_f32(x: *const f32, y: *mut f32, groups: usize);
+            }
+            // SAFETY: both spans cover all complete groups.
+            unsafe { oxe_w2_sigmoid_f32(x.as_ptr(), y.as_mut_ptr(), x.len() / 8) };
+            let end = x.len() / 8 * 8;
+            if end < x.len() {
+                sigmoid(&x[end..], &mut y[end..]);
+            }
+            return;
+        }
+        sigmoid(x, y);
+    }
+
     pub fn sigmoid(x: &[f32], y: &mut [f32]) {
         assert!(y.len() >= x.len());
         unsafe { ffi::oxe_sigmoid_f32(x.len() as i64, y.as_mut_ptr(), x.as_ptr()) }

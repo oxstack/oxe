@@ -671,6 +671,120 @@ OXE_FUNC_END(\name)
 .endm
 q80_wide oxe_w14_q80_four,2
 q80_wide oxe_w14_q80_eight,4
+
+// Stream unbounded K directly from Q8_0 lanes, one weight load per
+// panel. Odd final lanes duplicate the input pointer, never the store.
+.macro stream_pair a,b,lo,hi
+    ld1r {v18.4h},[\lo],#2
+    ld1r {v19.4h},[\hi],#2
+    ldp q20,q21,[\lo],#32
+    ldp q22,q23,[\hi],#32
+    zip1 v18.4h,v18.4h,v19.4h
+    fcvtl v18.4s,v18.4h
+    zip1 v19.2d,v20.2d,v22.2d
+    zip2 v20.2d,v20.2d,v22.2d
+    zip1 v22.2d,v21.2d,v23.2d
+    zip2 v23.2d,v21.2d,v23.2d
+    movi v21.4s,#0
+    movi v8.4s,#0
+    smmla v21.4s,v0.16b,v19.16b
+    smmla v8.4s,v1.16b,v19.16b
+    smmla v21.4s,v2.16b,v20.16b
+    smmla v8.4s,v3.16b,v20.16b
+    smmla v21.4s,v4.16b,v22.16b
+    smmla v8.4s,v5.16b,v22.16b
+    smmla v21.4s,v6.16b,v23.16b
+    smmla v8.4s,v7.16b,v23.16b
+    fmul v19.4s,v18.4s,v16.4s
+    fmul v18.4s,v18.4s,v17.4s
+    scvtf v21.4s,v21.4s
+    scvtf v8.4s,v8.4s
+    fmla v\a\().4s,v21.4s,v19.4s
+    fmla v\b\().4s,v8.4s,v18.4s
+.endm
+
+.macro stream_q80 name,lanes
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
+    fmov x17,d8
+    mov x7,#0
+1:
+    mov w6,w0
+    movi v24.4s,#0
+    movi v25.4s,#0
+    movi v26.4s,#0
+    movi v27.4s,#0
+    movi v28.4s,#0
+    movi v29.4s,#0
+    movi v30.4s,#0
+    movi v31.4s,#0
+    ldp x8,x9,[x3]
+.if \lanes > 2
+    ldp x10,x11,[x3,#16]
+.endif
+.if \lanes > 4
+    ldp x12,x13,[x3,#32]
+.endif
+.if \lanes > 6
+    ldp x14,x15,[x3,#48]
+.endif
+2:
+    ldr d16,[x2],#8
+    ldp q0,q1,[x2]
+    ldp q2,q3,[x2,#32]
+    ldp q4,q5,[x2,#64]
+    ldp q6,q7,[x2,#96]
+    prfm pldl1strm,[x2,#544]
+    add x2,x2,#128
+    zip1 v16.8h,v16.8h,v16.8h
+    fcvtl2 v17.4s,v16.8h
+    fcvtl v16.4s,v16.4h
+    stream_pair 24,25,x8,x9
+.if \lanes > 2
+    stream_pair 26,27,x10,x11
+.endif
+.if \lanes > 4
+    stream_pair 28,29,x12,x13
+.endif
+.if \lanes > 6
+    stream_pair 30,31,x14,x15
+.endif
+    subs w6,w6,#1
+    b.ne 2b
+    .irp i,0,1,2,3,4,5,6,7
+    .if \i < \lanes
+        ldr x8,[x1,#(8*\i)]
+        .if \i == 0
+        uzp1 v0.4s,v24.4s,v25.4s
+        .elseif \i == 1
+        uzp2 v0.4s,v24.4s,v25.4s
+        .elseif \i == 2
+        uzp1 v0.4s,v26.4s,v27.4s
+        .elseif \i == 3
+        uzp2 v0.4s,v26.4s,v27.4s
+        .elseif \i == 4
+        uzp1 v0.4s,v28.4s,v29.4s
+        .elseif \i == 5
+        uzp2 v0.4s,v28.4s,v29.4s
+        .elseif \i == 6
+        uzp1 v0.4s,v30.4s,v31.4s
+        .else
+        uzp2 v0.4s,v30.4s,v31.4s
+        .endif
+        str q0,[x8,x7]
+    .endif
+    .endr
+    add x7,x7,#16
+    subs w4,w4,#1
+    b.ne 1b
+    fmov d8,x17
+    ret
+OXE_FUNC_END(\name)
+.endm
+.irp n,1,2,3,4,5,6,7,8
+stream_q80 oxe_w14_q80_\n\()lane,\n
+.endr
+
 #endif
 OXE_STACK_NOTE
 

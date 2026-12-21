@@ -340,6 +340,7 @@ void oxe_vl_q6k_1lane(int n, float * s, const void * vx, const void * vy, int nc
 
 void oxe_vl_q80_1lane(int n, float * s, const void * vx, const void * vy, int nc) {
 #ifdef OXE_VL_HAVE_Q80
+    if (n > 4096) return oxe_vl_gemv_q8_0(n, &s, vx, &vy, 1, nc);
     oxe_vl_q80_1lane_impl(n, s, vx, vy, nc);
 #else
     ggml_gemv_q8_0_4x8_q8_0(n, s, 0, vx, vy, 1, nc);

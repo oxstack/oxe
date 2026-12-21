@@ -9183,6 +9183,14 @@ impl<'a> Engine<'a> {
         self.mv_xn_lanes(tss, gate, 0, rows.clone(), gate_out);
     }
 
+    fn attention_sigmoid(&self, x: &[f32], y: &mut [f32]) {
+        if self.is_fast_mode() {
+            ops::fast_sigmoid(x, y);
+        } else {
+            ops::sigmoid(x, y);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attn_qkv(
         &self,
@@ -9271,7 +9279,7 @@ impl<'a> Engine<'a> {
                             self.scratch.aq16.at(c * hd..(c + 1) * hd),
                         );
                         if d.has_attn_gate {
-                            ops::sigmoid(
+                            self.attention_sigmoid(
                                 self.attn_gate_slice(&ts.qg, h),
                                 self.scratch.agate.at(c * hd..(c + 1) * hd),
                             );
@@ -9393,7 +9401,7 @@ impl<'a> Engine<'a> {
                     // SAFETY: column (lane ln, head h) of agate is written only by the owner of
                     // query head h and read after at least one internal barrier inside AttnCore.
                     unsafe {
-                        ops::sigmoid(gr, self.scratch.agate.at(c * hd..(c + 1) * hd));
+                        self.attention_sigmoid(gr, self.scratch.agate.at(c * hd..(c + 1) * hd));
                     }
                 }
             }
@@ -9491,7 +9499,6 @@ impl<'a> Engine<'a> {
                 self.mv_xn_lanes(tss, &wv, 0, v_rows.clone(), |_, ts| ts.tmp.as_mut_ptr());
             }
             let ai = self.att_index[l];
-            let mut h16 = [0u16; 1];
             for (ln, ts) in tss.iter_mut().enumerate() {
                 self.add_bias(l, 2, v_rows.start, &mut ts.tmp[..v_rows.len()]);
                 let (vcache, pos) = match multi_slot {
@@ -9502,11 +9509,15 @@ impl<'a> Engine<'a> {
                     }
                     None => (self.vcache, pos0 + ln),
                 };
-                for (i, r) in v_rows.clone().enumerate() {
-                    let (kvh, dim) = (r / hd, r % hd);
-                    ops::fp32_to_fp16(&ts.tmp[i..i + 1], &mut h16);
-                    // SAFETY: this thread owns V rows `v_rows` at position `pos`.
-                    unsafe { *vcache.ptr_at(self.vrow(ai, kvh * hd + dim) + pos) = h16[0] };
+                if !v_rows.is_empty() {
+                    // SAFETY: each worker owns these rows at its assigned slot position.
+                    unsafe {
+                        ops::half_strided(
+                            &ts.tmp[..v_rows.len()],
+                            vcache.ptr_at(self.vrow(ai, v_rows.start) + pos),
+                            self.v_stride,
+                        )
+                    };
                 }
                 if self.trace.is_some() {
                     self.tr(
@@ -9682,7 +9693,7 @@ impl<'a> Engine<'a> {
                     };
                     // SAFETY: column (ln, h) owned by this thread; published by ibar below.
                     unsafe {
-                        ops::sigmoid(gslice, self.scratch.agate.at(c * hd..(c + 1) * hd));
+                        self.attention_sigmoid(gslice, self.scratch.agate.at(c * hd..(c + 1) * hd));
                     }
                 }
             }
@@ -10859,7 +10870,7 @@ impl<'a> Engine<'a> {
                 if d.has_attn_gate {
                     for hi in 0..nh {
                         let h = h0 + hi;
-                        ops::sigmoid(self.attn_gate_slice(&ts0.qg, h), &mut ts0.gsig);
+                        self.attention_sigmoid(self.attn_gate_slice(&ts0.qg, h), &mut ts0.gsig);
                         let o = unsafe { self.scratch.o.at(0, h * hd..(h + 1) * hd) };
                         for j in 0..hd {
                             o[j] *= ts0.gsig[j];
@@ -10869,7 +10880,7 @@ impl<'a> Engine<'a> {
                         let ln = i + 1;
                         for hi in 0..nh {
                             let h = h0 + hi;
-                            ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
+                            self.attention_sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
                             let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
                             for j in 0..hd {
                                 o[j] *= ts.gsig[j];
@@ -12068,7 +12079,7 @@ impl<'a> Engine<'a> {
                 // SAFETY: complete after the barrier; read only.
                 let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
                 if d.has_attn_gate {
-                    ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut gate);
+                    self.attention_sigmoid(self.attn_gate_slice(&ts.qg, h), &mut gate);
                     for j in 0..hd {
                         let r = (out[j] * gate[j]) as f64;
                         e2 += (o[j] as f64 - r).powi(2);
@@ -12129,7 +12140,7 @@ impl<'a> Engine<'a> {
                 // SAFETY: O rows of our query heads.
                 let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
                 if d.has_attn_gate {
-                    ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
+                    self.attention_sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
                     for j in 0..hd {
                         o[j] = ts.aout[j] * ts.gsig[j];
                     }
@@ -12218,7 +12229,7 @@ impl<'a> Engine<'a> {
         // SAFETY: O rows of our query heads.
         let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
         if d.has_attn_gate {
-            ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
+            self.attention_sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
             for j in 0..hd {
                 o[j] = ts.aout[j] * ts.gsig[j];
             }
@@ -15261,7 +15272,7 @@ impl<'a> Engine<'a> {
                             self.scratch.aq16.at(c * hd..(c + 1) * hd),
                         );
                         if d.has_attn_gate {
-                            ops::sigmoid(
+                            self.attention_sigmoid(
                                 self.attn_gate_slice(&ts.qg, h),
                                 self.scratch.agate.at(c * hd..(c + 1) * hd),
                             );
@@ -15280,7 +15291,6 @@ impl<'a> Engine<'a> {
         if unsafe { npu.verify_kv_done() } {
             let kvw = d.n_head_kv * hd;
             let ai = self.att_index[l];
-            let mut h16 = [0u16; 1];
             for ln in 0..tss.len() {
                 if !k_rows.is_empty() {
                     // SAFETY: verify_scratch.k read-only; this thread owns `k_rows` of `kraw`.
@@ -15310,10 +15320,12 @@ impl<'a> Engine<'a> {
                                 }
                                 None => (self.vcache, run.pos0 + ln),
                             };
-                            for r in v_rows.clone() {
-                                let (kvh, dim) = (r / hd, r % hd);
-                                ops::fp32_to_fp16(&vr[r..r + 1], &mut h16);
-                                *vcache.ptr_at(self.vrow(ai, kvh * hd + dim) + pos) = h16[0];
+                            if !v_rows.is_empty() {
+                                ops::half_strided(
+                                    &vr[v_rows.clone()],
+                                    vcache.ptr_at(self.vrow(ai, v_rows.start) + pos),
+                                    self.v_stride,
+                                );
                             }
                         }
                     }

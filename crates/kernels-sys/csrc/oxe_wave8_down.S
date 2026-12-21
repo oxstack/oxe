@@ -84,6 +84,11 @@ OXE_FUNC_BEGIN(oxe_w8_down2)
     fmla v11.4s,v19.4s,v\d\().4s
 .endm
 OXE_SYM(oxe_w8_down2):
+    mov w13,2
+    b .Lpair_body
+.Ldspark_pair:
+    mov w13,8
+.Lpair_body:
     stp d8,d9,[sp,-64]!
     stp d10,d11,[sp,16]
     stp d12,d13,[sp,32]
@@ -93,7 +98,7 @@ OXE_SYM(oxe_w8_down2):
 1:
     mov x7,x1
     mov x8,x2
-    mov w11,2
+    mov w11,w13
     .irp r,8,9,10,11
     movi v\r\().4s,0
     .endr
@@ -150,4 +155,5 @@ OXE_SYM(oxe_w8_down2):
     ldp d8,d9,[sp],64
     ret
 OXE_FUNC_END(oxe_w8_down2)
+#include "oxe_dspark_gu4_q8k_7lane.S"
 OXE_STACK_NOTE

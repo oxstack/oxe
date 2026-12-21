@@ -1558,7 +1558,11 @@ impl DraftVocabHead {
                                 kernels_sys::repack(QType::Q4K, &grp_raw, dst_grp, nr, k);
                             }
                             DraftHeadQuant::Q2K => {
-                                dst_grp.copy_from_slice(&grp_raw);
+                                if kernels_sys::draft::q2_panels() {
+                                    pack_q2k_panel(&grp_raw, dst_grp, k / 256);
+                                } else {
+                                    dst_grp.copy_from_slice(&grp_raw);
+                                }
                             }
                         }
                     }
@@ -3856,6 +3860,7 @@ impl DsparkModel {
                 // ---------------------------------------------------------------
                 // Phase 2: All 5 dense draft layers inside the SAME pool job
                 // ---------------------------------------------------------------
+                let mut pending_residual = std::ptr::null();
                 for (l, layer) in layers.iter().enumerate() {
                     let t_la = if prof && tid == 0 {
                         Some(Instant::now())
@@ -3877,7 +3882,7 @@ impl DsparkModel {
                             tid,
                             nth,
                             h_ptr as *mut f32,
-                            std::ptr::null(),
+                            pending_residual,
                             &layer.attn_norm,
                             norm_ptr as *mut f32,
                             eps,
@@ -4390,164 +4395,214 @@ impl DsparkModel {
                         ffn_npu_done
                     };
 
+                    pending_residual = std::ptr::null();
                     if !ffn_npu_done {
-                        let (g_range, u_range) = if gu_same_act {
-                            unsafe {
-                                let gr = matmul_dspark_in_job(
-                                    tid,
-                                    nth,
-                                    &layer.ffn_gate,
-                                    norm_ptr as *const f32,
-                                    act4_ptr as *const u8,
-                                    act1_ptr as *const u8,
-                                    gate_ptr as *mut f32,
-                                    ff,
-                                    0,
-                                    n_blk,
-                                    m4,
-                                    rem,
-                                );
-                                let ur = matmul_dspark_in_job(
-                                    tid,
-                                    nth,
-                                    &layer.ffn_up,
-                                    norm_ptr as *const f32,
-                                    act4_ptr as *const u8,
-                                    act1_ptr as *const u8,
-                                    up_ptr as *mut f32,
-                                    ff,
-                                    0,
-                                    n_blk,
-                                    m4,
-                                    rem,
-                                );
-                                (gr, ur)
+                        let fused = match (&layer.ffn_gate, &layer.ffn_up) {
+                            (
+                                DsparkWeight::Packed {
+                                    ty: QType::Q4K,
+                                    data: g,
+                                    k: 2048,
+                                    rows: 8192,
+                                },
+                                DsparkWeight::Packed {
+                                    ty: QType::Q4K,
+                                    data: u,
+                                    k: 2048,
+                                    rows: 8192,
+                                },
+                            ) if de == 2048
+                                && ff == 8192
+                                && n_blk == 7
+                                && rem == 7
+                                && layer.ffn_down.act_type() == Some(ActType::Q8K)
+                                && !layer.ffn_down.is_ane()
+                                && kernels_sys::minicpm5::expert_supported() =>
+                            {
+                                Some((g, u))
                             }
+                            _ => None,
+                        };
+                        let down_input = if let Some((g, u)) = fused {
+                            for tile in (tid..32).step_by(nth) {
+                                // SAFETY: tile owns 256 weight rows and 7*256 floats in
+                                // each scratch. Unused act4 holds the seven down rows,
+                                // disjoint from the live gate inputs in act1.
+                                unsafe {
+                                    let offset = tile * 256 * QType::Q4K.row_bytes(2048);
+                                    kernels_sys::draft::gu7(
+                                        g.as_ptr().add(offset),
+                                        u.as_ptr().add(offset),
+                                        act1_ptr as *const u8,
+                                        (act4_ptr as *mut u8).add(tile * 292),
+                                        (gate_ptr as *mut f32).add(tile * 7 * 256),
+                                        (up_ptr as *mut f32).add(tile * 7 * 256),
+                                    );
+                                }
+                            }
+                            act4_ptr
                         } else {
-                            let gr = unsafe {
-                                matmul_dspark_in_job(
-                                    tid,
-                                    nth,
-                                    &layer.ffn_gate,
-                                    norm_ptr as *const f32,
-                                    act4_ptr as *const u8,
-                                    act1_ptr as *const u8,
-                                    gate_ptr as *mut f32,
-                                    ff,
-                                    0,
-                                    n_blk,
-                                    m4,
-                                    rem,
-                                )
+                            let (g_range, u_range) = if gu_same_act {
+                                unsafe {
+                                    let gr = matmul_dspark_in_job(
+                                        tid,
+                                        nth,
+                                        &layer.ffn_gate,
+                                        norm_ptr as *const f32,
+                                        act4_ptr as *const u8,
+                                        act1_ptr as *const u8,
+                                        gate_ptr as *mut f32,
+                                        ff,
+                                        0,
+                                        n_blk,
+                                        m4,
+                                        rem,
+                                    );
+                                    let ur = matmul_dspark_in_job(
+                                        tid,
+                                        nth,
+                                        &layer.ffn_up,
+                                        norm_ptr as *const f32,
+                                        act4_ptr as *const u8,
+                                        act1_ptr as *const u8,
+                                        up_ptr as *mut f32,
+                                        ff,
+                                        0,
+                                        n_blk,
+                                        m4,
+                                        rem,
+                                    );
+                                    (gr, ur)
+                                }
+                            } else {
+                                let gr = unsafe {
+                                    matmul_dspark_in_job(
+                                        tid,
+                                        nth,
+                                        &layer.ffn_gate,
+                                        norm_ptr as *const f32,
+                                        act4_ptr as *const u8,
+                                        act1_ptr as *const u8,
+                                        gate_ptr as *mut f32,
+                                        ff,
+                                        0,
+                                        n_blk,
+                                        m4,
+                                        rem,
+                                    )
+                                };
+                                ctx.barrier();
+                                unsafe {
+                                    quantize_input_in_job(
+                                        tid,
+                                        nth,
+                                        layer.ffn_up.act_type(),
+                                        norm_ptr as *const f32,
+                                        de,
+                                        m4,
+                                        rem,
+                                        act4_ptr as *mut u8,
+                                        act1_ptr as *mut u8,
+                                    );
+                                }
+                                ctx.barrier();
+                                let ur = unsafe {
+                                    matmul_dspark_in_job(
+                                        tid,
+                                        nth,
+                                        &layer.ffn_up,
+                                        norm_ptr as *const f32,
+                                        act4_ptr as *const u8,
+                                        act1_ptr as *const u8,
+                                        up_ptr as *mut f32,
+                                        ff,
+                                        0,
+                                        n_blk,
+                                        m4,
+                                        rem,
+                                    )
+                                };
+                                (gr, ur)
                             };
-                            ctx.barrier();
+
+                            if g_range == u_range
+                                && !layer.ffn_gate.is_ane()
+                                && !layer.ffn_up.is_ane()
+                            {
+                                // FUSED L1-hot SwiGLU on this thread's exact `[r0..r1)` columns!
+                                let (r0, r1) = g_range;
+                                if r1 > r0 {
+                                    for b in 0..n_blk {
+                                        // SAFETY: disjoint `[r0..r1)` columns per thread.
+                                        unsafe {
+                                            let g_s = std::slice::from_raw_parts(
+                                                (gate_ptr as *const f32).add(b * ff + r0),
+                                                r1 - r0,
+                                            );
+                                            let u_s = std::slice::from_raw_parts(
+                                                (up_ptr as *const f32).add(b * ff + r0),
+                                                r1 - r0,
+                                            );
+                                            let o_s = std::slice::from_raw_parts_mut(
+                                                (swiglu_ptr as *mut f32).add(b * ff + r0),
+                                                r1 - r0,
+                                            );
+                                            swiglu_slice(g_s, u_s, o_s);
+                                        }
+                                    }
+                                }
+                                ctx.barrier();
+                            } else {
+                                ctx.barrier();
+                                let c0 = tid * ff / nth;
+                                let c1 = (tid + 1) * ff / nth;
+                                if c1 > c0 {
+                                    for b in 0..n_blk {
+                                        unsafe {
+                                            let g_s = std::slice::from_raw_parts(
+                                                (gate_ptr as *const f32).add(b * ff + c0),
+                                                c1 - c0,
+                                            );
+                                            let u_s = std::slice::from_raw_parts(
+                                                (up_ptr as *const f32).add(b * ff + c0),
+                                                c1 - c0,
+                                            );
+                                            let o_s = std::slice::from_raw_parts_mut(
+                                                (swiglu_ptr as *mut f32).add(b * ff + c0),
+                                                c1 - c0,
+                                            );
+                                            swiglu_slice(g_s, u_s, o_s);
+                                        }
+                                    }
+                                }
+                                ctx.barrier();
+                            }
+
+                            // 2h. FFN Down projection + Fused L1-hot Residual Add (`h += proj_out`)!
                             unsafe {
                                 quantize_input_in_job(
                                     tid,
                                     nth,
-                                    layer.ffn_up.act_type(),
-                                    norm_ptr as *const f32,
-                                    de,
+                                    layer.ffn_down.act_type(),
+                                    swiglu_ptr as *const f32,
+                                    ff,
                                     m4,
                                     rem,
                                     act4_ptr as *mut u8,
                                     act1_ptr as *mut u8,
                                 );
                             }
-                            ctx.barrier();
-                            let ur = unsafe {
-                                matmul_dspark_in_job(
-                                    tid,
-                                    nth,
-                                    &layer.ffn_up,
-                                    norm_ptr as *const f32,
-                                    act4_ptr as *const u8,
-                                    act1_ptr as *const u8,
-                                    up_ptr as *mut f32,
-                                    ff,
-                                    0,
-                                    n_blk,
-                                    m4,
-                                    rem,
-                                )
-                            };
-                            (gr, ur)
+                            act1_ptr
                         };
-
-                        if g_range == u_range && !layer.ffn_gate.is_ane() && !layer.ffn_up.is_ane()
-                        {
-                            // FUSED L1-hot SwiGLU on this thread's exact `[r0..r1)` columns!
-                            let (r0, r1) = g_range;
-                            if r1 > r0 {
-                                for b in 0..n_blk {
-                                    // SAFETY: disjoint `[r0..r1)` columns per thread.
-                                    unsafe {
-                                        let g_s = std::slice::from_raw_parts(
-                                            (gate_ptr as *const f32).add(b * ff + r0),
-                                            r1 - r0,
-                                        );
-                                        let u_s = std::slice::from_raw_parts(
-                                            (up_ptr as *const f32).add(b * ff + r0),
-                                            r1 - r0,
-                                        );
-                                        let o_s = std::slice::from_raw_parts_mut(
-                                            (swiglu_ptr as *mut f32).add(b * ff + r0),
-                                            r1 - r0,
-                                        );
-                                        swiglu_slice(g_s, u_s, o_s);
-                                    }
-                                }
-                            }
-                            ctx.barrier();
-                        } else {
-                            ctx.barrier();
-                            let c0 = tid * ff / nth;
-                            let c1 = (tid + 1) * ff / nth;
-                            if c1 > c0 {
-                                for b in 0..n_blk {
-                                    unsafe {
-                                        let g_s = std::slice::from_raw_parts(
-                                            (gate_ptr as *const f32).add(b * ff + c0),
-                                            c1 - c0,
-                                        );
-                                        let u_s = std::slice::from_raw_parts(
-                                            (up_ptr as *const f32).add(b * ff + c0),
-                                            c1 - c0,
-                                        );
-                                        let o_s = std::slice::from_raw_parts_mut(
-                                            (swiglu_ptr as *mut f32).add(b * ff + c0),
-                                            c1 - c0,
-                                        );
-                                        swiglu_slice(g_s, u_s, o_s);
-                                    }
-                                }
-                            }
-                            ctx.barrier();
-                        }
-
-                        // 2h. FFN Down projection + Fused L1-hot Residual Add (`h += proj_out`)!
-                        unsafe {
-                            quantize_input_in_job(
-                                tid,
-                                nth,
-                                layer.ffn_down.act_type(),
-                                swiglu_ptr as *const f32,
-                                ff,
-                                m4,
-                                rem,
-                                act4_ptr as *mut u8,
-                                act1_ptr as *mut u8,
-                            );
-                        }
                         ctx.barrier();
-                        let (d0, d1) = unsafe {
+                        unsafe {
                             matmul_dspark_in_job(
                                 tid,
                                 nth,
                                 &layer.ffn_down,
                                 swiglu_ptr as *const f32,
                                 act4_ptr as *const u8,
-                                act1_ptr as *const u8,
+                                down_input as *const u8,
                                 proj_out_ptr as *mut f32,
                                 de,
                                 0,
@@ -4556,18 +4611,8 @@ impl DsparkModel {
                                 rem,
                             )
                         };
-                        if d1 > d0 {
-                            for b in 0..n_blk {
-                                // SAFETY: disjoint `[d0..d1)` columns per thread.
-                                unsafe {
-                                    let hp = (h_ptr as *mut f32).add(b * de + d0);
-                                    let pp = (proj_out_ptr as *const f32).add(b * de + d0);
-                                    for i in 0..(d1 - d0) {
-                                        *hp.add(i) += *pp.add(i);
-                                    }
-                                }
-                            }
-                        }
+                        // The next norm owns entire rows after this barrier.
+                        pending_residual = proj_out_ptr as *const f32;
                         ctx.barrier();
                     } // !ffn_npu_done
                     if let Some(tf) = t_lf {
@@ -4602,7 +4647,7 @@ impl DsparkModel {
                         tid,
                         nth,
                         h_ptr as *mut f32,
-                        std::ptr::null(),
+                        pending_residual,
                         output_norm,
                         u_norm_ptr as *mut f32,
                         eps,
@@ -4618,7 +4663,26 @@ impl DsparkModel {
                 ctx.barrier();
 
                 let (s0, s1, d0, d1) = if let Some(dh) = draft_head {
-                    let (sr0, sr1) = if dh.head_quant == DraftHeadQuant::Q2K {
+                    let (sr0, sr1) = if is_q2k_head && kernels_sys::draft::q2_panels() {
+                        let start = tid * (n_static / 8) / nth;
+                        let end = (tid + 1) * (n_static / 8) / nth;
+                        if start < end {
+                            // SAFETY: loader packed full eight-row panels. The head uses
+                            // contiguous Q8_K rows and each worker owns disjoint logits.
+                            unsafe {
+                                kernels_sys::draft::q2_head(
+                                    dh.static_w.as_ptr().add(start * 8 * dh.row_bytes),
+                                    act1_ptr as *const u8,
+                                    (logits_ptr as *mut f32).add(start * 8),
+                                    n_rows,
+                                    de / 256,
+                                    end - start,
+                                    n_blk,
+                                );
+                            }
+                        }
+                        (start * 8, end * 8)
+                    } else if is_q2k_head {
                         unsafe {
                             matmul_q2k_q8k_in_job(
                                 tid,
@@ -5262,18 +5326,28 @@ fn dspark_select_candidate_tree(
         }
         *evals += cnt as u64;
 
-        let mut sum_exp = 0.0f32;
-        for j in 0..cnt {
-            let e = (scores[j] - mx).exp();
-            probs[j] = e;
-            sum_exp += e;
-        }
-        if sum_exp <= 0.0 || !sum_exp.is_finite() {
-            return;
-        }
-        let inv_sum = 1.0f32 / sum_exp;
-        for j in 0..cnt {
-            probs[j] = (probs[j] * inv_sum * conf).clamp(0.0, 1.0);
+        if cnt > 0 && mx.is_finite() && kernels_sys::draft::vector_exp() {
+            let padded = cnt.next_multiple_of(4);
+            probs[..cnt].copy_from_slice(&scores[..cnt]);
+            probs[cnt..padded].fill(f32::NEG_INFINITY);
+            kernels_sys::draft::bidir(&mut probs[..padded], &mut [], 1.0);
+            for p in &mut probs[..cnt] {
+                *p = (*p * conf).clamp(0.0, 1.0);
+            }
+        } else {
+            let mut sum_exp = 0.0f32;
+            for j in 0..cnt {
+                let e = (scores[j] - mx).exp();
+                probs[j] = e;
+                sum_exp += e;
+            }
+            if sum_exp <= 0.0 || !sum_exp.is_finite() {
+                return;
+            }
+            let inv_sum = 1.0f32 / sum_exp;
+            for j in 0..cnt {
+                probs[j] = (probs[j] * inv_sum * conf).clamp(0.0, 1.0);
+            }
         }
 
         // Select top-`branch_k` distinct candidate tokens in descending probability order.
@@ -5567,6 +5641,9 @@ fn extract_top64_two_ranges(
     dst: &mut [(u32, f32)],
 ) {
     debug_assert_eq!(dst.len(), MARKOV_TOP_K);
+    if kernels_sys::draft::try_top64(row, [r_static.clone(), r_dyn.clone()], dst) {
+        return;
+    }
     let mut count = 0usize;
     let mut min_val = f32::INFINITY;
     let mut min_pos = 0usize;
@@ -12650,6 +12727,16 @@ unsafe fn rms_norm_and_quantize_in_job(
             let b = m4 + i;
             if b < n_blk {
                 let h_row = std::slice::from_raw_parts_mut(h_ptr.add(b * de), de);
+                if de == 2048 && act_opt == Some(ActType::Q8K) {
+                    let resid = (!resid_ptr.is_null())
+                        .then(|| std::slice::from_raw_parts(resid_ptr.add(b * de), de));
+                    let norm = std::slice::from_raw_parts_mut(norm_out_ptr.add(b * de), de);
+                    let q = std::slice::from_raw_parts_mut(act1_ptr.add(i * act_rb), act_rb);
+                    if kernels_sys::minicpm5::residual(h_row, resid, norm_w, q, norm, eps) {
+                        i += nth;
+                        continue;
+                    }
+                }
                 if !resid_ptr.is_null() {
                     let p_row = std::slice::from_raw_parts(resid_ptr.add(b * de), de);
                     for j in 0..de {
@@ -13170,11 +13257,14 @@ unsafe fn bidirectional_attention_in_job(
         return;
     }
 
-    if ts.scores.len() < total_kv {
-        ts.scores.resize(total_kv, 0.0);
-    }
-    if ts.probs.len() < total_kv {
-        ts.probs.resize(total_kv, 0.0);
+    let vector_exp = kernels_sys::draft::vector_exp();
+    let padded = if vector_exp {
+        p_pad + n_blk.next_multiple_of(4)
+    } else {
+        total_kv
+    };
+    if ts.scores.len() < padded {
+        ts.scores.resize(padded, 0.0);
     }
 
     let mut h = h0;
@@ -13224,6 +13314,24 @@ unsafe fn bidirectional_attention_in_job(
             for b in 0..n_blk {
                 let col = hi * n_blk + b;
                 let q_src = &q[b * q_dim + head * hd..b * q_dim + (head + 1) * hd];
+                if vector_exp {
+                    let scores = &mut ts.scores[..padded];
+                    scores[..n_ctx_kv]
+                        .copy_from_slice(&ts.ctx_scores[col * n_ctx_kv..(col + 1) * n_ctx_kv]);
+                    scores[n_ctx_kv..].fill(f32::NEG_INFINITY);
+                    for b2 in 0..n_blk {
+                        let kb = &k_blk[b2 * kv_dim + kvh * hd..b2 * kv_dim + (kvh + 1) * hd];
+                        scores[p_pad + b2] = dot_f32_slice(q_src, kb);
+                    }
+                    kernels_sys::draft::bidir(
+                        scores,
+                        &mut ts.p16[col * p_pad..(col + 1) * p_pad],
+                        scale,
+                    );
+                    ts.blk_probs[col * n_blk..(col + 1) * n_blk]
+                        .copy_from_slice(&scores[p_pad..p_pad + n_blk]);
+                    continue;
+                }
                 let mut max_s = f32::NEG_INFINITY;
                 if n_ctx_kv > 0 {
                     let cs = &ts.ctx_scores[col * n_ctx_kv..(col + 1) * n_ctx_kv];
@@ -13246,22 +13354,22 @@ unsafe fn bidirectional_attention_in_job(
                 let mut sum = 0.0f32;
                 for t in 0..total_kv {
                     let e = (ts.scores[t] - max_s).exp();
-                    ts.probs[t] = e;
+                    ts.scores[t] = e;
                     sum += e;
                 }
                 let inv = 1.0 / sum;
                 for t in 0..total_kv {
-                    ts.probs[t] *= inv;
+                    ts.scores[t] *= inv;
                 }
                 if n_ctx_kv > 0 {
                     let p_row = &mut ts.p16[col * p_pad..(col + 1) * p_pad];
-                    f32_to_f16_slice(&ts.probs[..n_ctx_kv], &mut p_row[..n_ctx_kv]);
+                    f32_to_f16_slice(&ts.scores[..n_ctx_kv], &mut p_row[..n_ctx_kv]);
                     for z in &mut p_row[n_ctx_kv..p_pad] {
                         *z = 0;
                     }
                 }
                 ts.blk_probs[col * n_blk..(col + 1) * n_blk]
-                    .copy_from_slice(&ts.probs[n_ctx_kv..total_kv]);
+                    .copy_from_slice(&ts.scores[n_ctx_kv..total_kv]);
             }
         }
 
@@ -14097,6 +14205,29 @@ pub fn dequantize_row_q2_k(src: &[u8], dst: &mut [f32]) {
                 out[base + 16 + l] = ds[1] * ((byte >> 2) & 3) as f32 - ms[1];
                 out[base + 32 + l] = ds[2] * ((byte >> 4) & 3) as f32 - ms[2];
                 out[base + 48 + l] = ds[3] * ((byte >> 6) & 3) as f32 - ms[3];
+            }
+        }
+    }
+}
+
+// Interleave each pair of rows in the operand order consumed by SMMLA.
+fn pack_q2k_panel(src: &[u8], dst: &mut [u8], blocks: usize) {
+    assert_eq!(src.len(), 8 * blocks * Q2K_BLK_BYTES);
+    assert_eq!(dst.len(), src.len());
+    for b in 0..blocks {
+        for row in 0..8 {
+            let at = (row * blocks + b) * Q2K_BLK_BYTES;
+            let w = &src[at..at + Q2K_BLK_BYTES];
+            let pair = &mut dst[(4 * b + row / 2) * 168..][..168];
+            let r = row % 2;
+            pair[2 * r..2 * r + 2].copy_from_slice(&w[80..82]);
+            pair[4 + 2 * r..6 + 2 * r].copy_from_slice(&w[82..84]);
+            for j in 0..16 {
+                pair[8 + 2 * j + r] = w[j];
+            }
+            for j in 0..8 {
+                let to = 40 + j * 16 + r * 8;
+                pair[to..to + 8].copy_from_slice(&w[16 + j * 8..24 + j * 8]);
             }
         }
     }
@@ -22254,6 +22385,10 @@ mod tests {
             base_toks.push(tok);
         }
 
+        // Optional binary snapshot for comparing the same synthetic drafts
+        // across builds or vector and libm probability calculations.
+        let mut snapshot = std::env::var_os("DSPARK_LOGIT_SNAPSHOT")
+            .map(|path| std::fs::File::create(path).unwrap());
         // Test all 3 quant modes + 2-slice hot vocab + Top-64 / Exact Markov + lazy taps + KV save/load!
         for (qi, quant) in [DsparkQuant::Q4K, DsparkQuant::Q8_0, DsparkQuant::Bf16]
             .into_iter()
@@ -22304,6 +22439,24 @@ mod tests {
             if qi == 0 {
                 // Prompt contained high-ID tokens 41, 53 -> dynamic slice must be populated!
                 assert!(driver.model.draft_vocab_shape().unwrap().1 >= 8);
+            }
+            if let Some(file) = &mut snapshot {
+                use std::io::Write;
+                // Pin the width and position before adaptive scheduling
+                // can skip a burst or shorten the tree based on timing.
+                let depth = driver.model.cfg.max_draft_tokens();
+                driver
+                    .model
+                    .draft_block(&pool, &eng, next, eng.pos(), depth, 0., driver.conf_mode);
+                let width = driver
+                    .model
+                    .draft_head
+                    .as_ref()
+                    .map_or(plan.desc.n_vocab, |head| head.active_rows());
+                let logits = &driver.model.scratch.logits[..width * driver.model.cfg.block_size];
+                for logit in logits {
+                    file.write_all(&logit.to_le_bytes()).unwrap();
+                }
             }
             let mut step_out = Vec::new();
             while gen_toks.len() < n_gen {
@@ -26294,6 +26447,50 @@ mod tests {
             );
         }
 
+        if kernels_sys::draft::q2_panels() {
+            let mut panels = vec![0; w_q2.len()];
+            for (src, dst) in w_q2
+                .chunks_exact(8 * q2_rb)
+                .zip(panels.chunks_exact_mut(8 * q2_rb))
+            {
+                pack_q2k_panel(src, dst, k / 256);
+            }
+            let input = x_q8.repeat(2);
+            for lanes in 1..=8 {
+                let mut reference = vec![42.0; (rows + 3) * 8];
+                let mut actual = reference.clone();
+                unsafe {
+                    matmul_q2k_q8k_in_job(
+                        0,
+                        1,
+                        w_q2.as_ptr(),
+                        k,
+                        rows,
+                        input.as_ptr(),
+                        reference.as_mut_ptr(),
+                        rows + 3,
+                        0,
+                        lanes,
+                    );
+                    kernels_sys::draft::q2_head(
+                        panels.as_ptr(),
+                        input.as_ptr(),
+                        actual.as_mut_ptr(),
+                        rows + 3,
+                        k / 256,
+                        rows / 8,
+                        lanes,
+                    );
+                }
+                for (i, (a, b)) in actual.iter().zip(reference).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "lanes={lanes} index={i} {a} vs {b}"
+                    );
+                }
+            }
+        }
         let mut out_q2 = vec![0.0f32; n_slots * rows];
         for tid in 0..4 {
             unsafe {

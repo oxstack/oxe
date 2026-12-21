@@ -102,6 +102,12 @@ extern "C" void oxe_w14_q80_four(int, float *const *, const void *, const void *
 extern "C" void oxe_w14_q80_eight(int, float *const *, const void *, const void *, int);
 #endif
 
+#ifdef KERNELS_SYS_WAVE14
+using Q80Stream = void(int, float *const *, const void *, const void *const *, int);
+extern "C" Q80Stream oxe_w14_q80_1lane, oxe_w14_q80_2lane, oxe_w14_q80_3lane, oxe_w14_q80_4lane,
+                     oxe_w14_q80_5lane, oxe_w14_q80_6lane, oxe_w14_q80_7lane, oxe_w14_q80_8lane;
+#endif
+
 // Full packs 128 blocks for two or four pairs (20 or 40 KiB). Keeping
 // the whole reduction in one tile avoids a second pass over the panels.
 template<int NP, bool Wave6 = false, bool Full = false>
@@ -324,6 +330,16 @@ static __attribute__((noinline)) void oxe_w14_q80_pairs(
 static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     if (n < QK8_0) return oxe_vl_zero(s, nl, nc/4*4);
 #ifdef KERNELS_SYS_WAVE14
+    if (nc > 0 && nc % 4 == 0 && nl >= 1 && nl <= 8 && (n > 4096 || nl == 7)) {
+        static constexpr Q80Stream *stream[] = {
+            oxe_w14_q80_1lane, oxe_w14_q80_2lane, oxe_w14_q80_3lane, oxe_w14_q80_4lane,
+            oxe_w14_q80_5lane, oxe_w14_q80_6lane, oxe_w14_q80_7lane, oxe_w14_q80_8lane
+        };
+        const void *lanes[8];
+        for (int i = 0; i < nl; ++i) lanes[i] = vy[i];
+        if (nl & 1) lanes[nl] = vy[nl-1];
+        return stream[nl-1](n/32, s, vx, lanes, nc/4);
+    }
     // MiniCPM5's 2048-wide projections fit the same whole-K activation tile.
     if (nc == 2048 && (n == 2048 || n == 2560 || n == 3072 || n == 4096)) {
         if (nl == 2) return oxe_w14_q80_pairs(n, s, vx, vy, nc);

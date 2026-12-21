@@ -250,6 +250,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_DSPARK_VECTOR_EXP` | kernels-sys/src/draft.rs | 0, 1 (default with ARM64 assembly on Linux glibc) | Select vector exponentials for DSpark bidirectional attention and candidate tree probabilities. Rounding may change draft rankings. Target verification is unchanged. | tuning |
 | `OXE_PLANE_HEAD_3BIT` | kernels-sys/csrc/oxe_plane_head.cpp | `off` (default), `on` | Linux ARM64 assembly builds only. Opt into a 97.12 MiB anonymous 3-bit MiniCPM5 screening index in place of both planes. Requires the original packed Q6_K matrix and 512 MiB headroom. Ignores THP policy. Unsafe scale ranges or unavailable storage use exhaustive GEMV. | experiment |
 | `OXE_PLANE_HEAD_THP` | kernels-sys/csrc/oxe_plane_head.cpp | `on` (default), `off` | Linux requests huge pages for a 2 MiB-aligned anonymous plane head. Actual promotion depends on the kernel. Anonymous pages consume RAM until close on no-swap hosts. Off, insufficient headroom (512 MiB reserve), allocation or advice failure selects a reclaimable unnamed file under HOME. | tuning |
 | `OXE_Q4K_PAIR` | kernels-sys/build.rs | `on` (default), `off` | Build-time switch for adjacent Q4_K row-pair fusion in the 2–8 lane verify kernel. Off retains the single-pair assembly. | tuning |
