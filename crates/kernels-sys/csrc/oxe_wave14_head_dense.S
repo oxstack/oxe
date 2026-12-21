@@ -97,7 +97,7 @@ OXE_FUNC_END(\name)
     five 18,20,4,16
 .endm
 
-.macro asymmetric name,bits
+.macro asymmetric name,bits,stream=1
 start \name,8,3
 .if \bits == 5
     movi v30.16b,#1
@@ -111,6 +111,15 @@ start \name,8,3
     movi v27.4s,#0
     cbz w10,4f
 2:  ldr q17,[x2]
+#ifdef __linux__
+    .if (\bits == 4) && \stream
+    .set hint,1152
+    .rept 9
+    prfm pldl1strm,[x2,#hint]
+    .set hint,hint+128
+    .endr
+    .endif
+#endif
     ldr s18,[x5]
     add x6,x5,#4
     add x7,x6,#32
@@ -314,7 +323,7 @@ asymmetric oxe_w14_q5,5
     mla v25.4s,v6.4s,v7.4s
 
 .endm
-.macro sixkernel name,apple
+.macro sixkernel name,apple,stream=1
 .set apple_q6,\apple
 start \name,8,3
     movi v31.16b,#170
@@ -325,8 +334,14 @@ start \name,8,3
     cbz w10,4f
 2:  add x6,x2,#144
 #ifndef __APPLE__
-    .if apple_q6
-    // One packed 1680-byte record ahead, in 64-byte steps.
+    .if \stream
+    // One packed record ahead, covering both planes.
+    .set hint,1680
+    .rept 14
+    prfm pldl1strm,[x2,#hint]
+    .set hint,hint+128
+    .endr
+    .elseif apple_q6
     .set hint,1680
     .rept 27
     prfm pldl1strm,[x2,#hint]
@@ -550,7 +565,11 @@ OXE_FUNC_END(oxe_w14_q80_pairs)
 
 // Append so every Oryon leaf keeps its original offset.
 #if !defined(WAVE14_VERIFY) && !defined(WAVE14_TRIAL)
-sixkernel oxe_apple_q6,1
+sixkernel oxe_apple_q6,1,0
+#ifdef __linux__
+asymmetric oxe_w14_q4_base,4,0
+sixkernel oxe_w14_q6_base,0,0
+#endif
 
 // Two activation pairs share each set of eight weight vectors. Accumulate
 // all blocks before deinterleaving the four-row outputs.

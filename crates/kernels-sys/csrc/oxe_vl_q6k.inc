@@ -46,10 +46,16 @@ static const bool apple_q6 = [] {
 #endif
 OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const void * x, int nc) {
 #ifdef KERNELS_SYS_WAVE14
+    if (!oxe_w6_split_quant()) return ggml_gemv_q6_K_8x8_q8_K(n, s, 0, w, x, 1, nc);
+    if (oxe_w14_slice(6, n, s, w, x, nc)) return;
     if (oxe_w14_dense(n, nc) || (n == 2048 && (nc == 151936 || nc == 248320)))
     {
         if (apple_q6 && n == 2048) return oxe_apple_q6(n, s, w, x, nc);
+#ifdef __linux__
+        return oxe_w14_q6_base(n, s, w, x, nc);
+#else
         return oxe_w14_q6(n, s, w, x, nc);
+#endif
     }
     // Keep the dense dispatch above and streaming panels on their existing
     // kernels. The paired high-plane loop wins on cache-resident M2 slices.

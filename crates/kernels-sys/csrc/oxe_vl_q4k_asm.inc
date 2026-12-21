@@ -160,6 +160,22 @@ OXE_VL_INLINE void oxe_q4k_dot_wide(const uint8_t *w, const int8_t *x, const int
     for (int p = 0; p < NP; ++p) acc[p] = a[p];
 }
 
+#ifdef KERNELS_SYS_Q4K_PAIR
+// The narrow leaf handles all four q groups as two adjacent pairs.
+extern "C" {
+using NarrowDot = void(const uint8_t *, const void *, const void *, void *,
+                       const float32x4_t *, const float32x4_t *);
+NarrowDot oxe_q4k_narrow1, oxe_q4k_narrow2, oxe_q4k_narrow3, oxe_q4k_narrow4;
+}
+template <int NP>
+OXE_VL_INLINE void oxe_q4k_dot_narrow(const uint8_t *w, const int8_t (*x)[NP*8][16],
+        const int16_t (*sc)[8][4], float (&acc)[NP][4][4],
+        const float32x4_t *wd, const float32x4_t *xd) {
+    static_assert(NP >= 1 && NP <= 4);
+    constexpr NarrowDot *leaves[] = {oxe_q4k_narrow1, oxe_q4k_narrow2, oxe_q4k_narrow3, oxe_q4k_narrow4};
+    leaves[NP-1](w, x, sc, acc, wd, xd);
+}
+#else
 // 2..8 tokens. v16..19 and v20..23 hold low and high dots in parallel.
 // Each LDP feeds both chains. Only the final two FMLAs are dependent.
 template <int NP>
@@ -269,3 +285,4 @@ OXE_VL_INLINE void oxe_q4k_dot_narrow(const uint8_t *w, const int8_t *x, const i
           "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory");
     for (int p = 0; p < NP; ++p) acc[p] = a[p];
 }
+#endif

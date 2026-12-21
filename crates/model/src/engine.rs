@@ -7368,7 +7368,6 @@ impl<'a> Engine<'a> {
         if self.plan.desc.arch == "minicpm5_moe"
             && (1..=16).contains(&run.toks.len())
             && !run.mtp
-            && run.multi_slot.is_none()
             && !self.streams_experts()
         {
             // The phase and in-phase barriers share the same wait policy.
@@ -8846,17 +8845,32 @@ impl<'a> Engine<'a> {
                 ts.qg[rows.start..].as_mut_ptr()
             }
         };
+        self.mv_xn_pair(tss, q, gate, rows.clone(), q_out, gate_out);
+    }
+
+    // Attention Q/gate and dense FFN gate/up share one normalized input.
+    // Keep the two destinations separate until their usual consumers run.
+    fn mv_xn_pair(
+        &self,
+        tss: &mut [ThreadState],
+        q: &WeightRef,
+        gate: &WeightRef,
+        rows: Range<usize>,
+        q_out: impl Fn(usize, &mut ThreadState) -> *mut f32,
+        gate_out: impl Fn(usize, &mut ThreadState) -> *mut f32,
+    ) {
         if tss.len() == 1
             && self.dec_vl & VL_Q6K_ONE != 0
             && self.plan.desc.arch == "minicpm5_moe"
             && self.ws.sidecar.is_none()
             && !rows.is_empty()
             && rows.start.is_multiple_of(8)
-            && rows.end <= 4096
+            && rows.end <= q.rows
+            && (q.rows == 4096 || (q.rows == 8192 && kernels_sys::wave14_range()))
             && [q, gate].iter().all(|w| {
                 w.layout == crate::weights::Layout::Packed(QType::Q4K)
                     && w.k == 2048
-                    && w.rows == 4096
+                    && w.rows == q.rows
                     && w.n_expert == 1
                     && self.only_q8k(w)
             })
@@ -12140,25 +12154,30 @@ impl<'a> Engine<'a> {
         {
             return 1.0;
         }
-        match d.expert_gating {
-            ExpertGating::Softmax => {
-                ops::soft_max(lg, &mut ts.probs, &mut ts.pwp);
-            }
-            ExpertGating::Sigmoid => {
-                ops::sigmoid(lg, &mut ts.probs);
-            }
-        }
-        let sel: &[f32] = if let Some(b_tid) = lt.exp_probs_b {
-            let bias = self.w(b_tid).f32_slice();
-            for i in 0..d.n_expert {
-                ts.pwp[i] = ts.probs[i] + bias[i];
-            }
-            &ts.pwp[..d.n_expert]
-        } else {
-            &ts.probs[..d.n_expert]
-        };
         let k = d.n_expert_used;
-        ops::argsort_top_k(sel, k, &mut ts.ids, &mut ts.iscr);
+        let bias = lt.exp_probs_b.map(|tid| self.w(tid).f32_slice());
+        if !(self.trace.is_none()
+            && matches!(d.expert_gating, ExpertGating::Sigmoid)
+            && kernels_sys::fused::sigmoid_top16(lg, bias, &mut ts.probs, &mut ts.ids[..k]))
+        {
+            match d.expert_gating {
+                ExpertGating::Softmax => {
+                    ops::soft_max(lg, &mut ts.probs, &mut ts.pwp);
+                }
+                ExpertGating::Sigmoid => {
+                    ops::sigmoid(lg, &mut ts.probs);
+                }
+            }
+            let sel: &[f32] = if let Some(bias) = bias {
+                for (i, &b) in bias[..d.n_expert].iter().enumerate() {
+                    ts.pwp[i] = ts.probs[i] + b;
+                }
+                &ts.pwp[..d.n_expert]
+            } else {
+                &ts.probs[..d.n_expert]
+            };
+            ops::argsort_top_k(sel, k, &mut ts.ids, &mut ts.iscr);
+        }
         for j in 0..k {
             ts.w[j] = ts.probs[ts.ids[j] as usize];
         }
@@ -13793,8 +13812,14 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.mv_xn_lanes(tss, &wg, 0, rows.clone(), |_, ts| ts.g.as_mut_ptr());
-        self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
+        self.mv_xn_pair(
+            tss,
+            &wg,
+            &wu,
+            rows.clone(),
+            |_, ts| ts.g.as_mut_ptr(),
+            |_, ts| ts.u.as_mut_ptr(),
+        );
         let at = self.w(f.down).qtype().act();
         let blk = at.bytes(QK_K);
         for (ln, ts) in tss.iter_mut().enumerate() {

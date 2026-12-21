@@ -109,6 +109,11 @@ fn main() {
         cpp.define("KERNELS_SYS_WAVE4_KV", None);
         cpp.define("KERNELS_SYS_WAVE2", None);
         cpp.define("KERNELS_SYS_Q4K_ASM", None);
+        println!("cargo:rerun-if-env-changed=OXE_Q4K_PAIR");
+        if std::env::var("OXE_Q4K_PAIR").as_deref() != Ok("off") {
+            cpp.define("KERNELS_SYS_Q4K_PAIR", None)
+                .file(csrc.join("oxe_q4k_narrow.S"));
+        }
         cpp.define("KERNELS_SYS_WAVE8_DOWN", None)
             .file(csrc.join("oxe_wave8_down.S"));
         cpp.define("KERNELS_SYS_Q6K_ASM", None);
@@ -127,6 +132,12 @@ fn main() {
     if darwin {
         apple_cpu::variants("oxe_ggml_cpp", &mut cpp_m1, &mut cpp, CPU_ARCH);
     } else {
+        // Clang can contract vmlaq/vmlsq in some lanes but leave the
+        // reference split. Match the GCC NEON fold in both builds. Explicit
+        // vfmaq operations still fuse. Keep ops and score flags separate.
+        if cpp.get_compiler().is_like_clang() {
+            cpp.flag("-ffp-contract=off");
+        }
         cpp.flag(CPU_ARCH).compile("oxe_ggml_cpp");
     }
 
