@@ -717,10 +717,33 @@ void oxe_rope_neox_inplace(float * x, int n_dims, const float * cache) {
 // caller's own copy of what is being written to the cache). V^T rows: vt + d*v_stride (n_kv
 // halves, zero past the valid positions). Positions > pos_last are masked. q16: head_dim halves
 // of scratch, kq/mask/wp: n_kv floats each, p16: n_kv halves.
-void oxe_attn_head_f16(const float * q, const ggml_fp16_t * k, int64_t k_stride, const ggml_fp16_t * k_last,
+// Optional indices of the three strongest earlier keys, sampled while
+// converting the probability row. No second scan of scores or KV.
+static inline void store_probs(const float * prob, ggml_fp16_t * dst, int n, int pos, int * peaks) {
+    if (!peaks) {
+        for (int i = 0; i < n; ++i) dst[i] = GGML_CPU_FP32_TO_FP16(prob[i]);
+        return;
+    }
+    float best[3] = {};
+    for (int i = 0; i < n; ++i) {
+        const float v = prob[i];
+        dst[i] = GGML_CPU_FP32_TO_FP16(v);
+        if (i >= pos || !(v > best[2])) continue;
+        int j = 2;
+        while (j && v > best[j-1]) {
+            best[j] = best[j-1];
+            peaks[j] = peaks[j-1];
+            --j;
+        }
+        best[j] = v;
+        peaks[j] = i;
+    }
+}
+
+void oxe_attn_head_f16_peaks(const float * q, const ggml_fp16_t * k, int64_t k_stride, const ggml_fp16_t * k_last,
                        const ggml_fp16_t * vt, int64_t v_stride,
                        int n_kv, int pos_last, int head_dim, float scale, ggml_fp16_t * q16, float * kq, float * mask,
-                       float * wp, ggml_fp16_t * p16, float * out, int window, float cap) {
+                       float * wp, ggml_fp16_t * p16, float * out, int window, float cap, int * peaks) {
     for (int i = 0; i < head_dim; i++) {
         q16[i] = GGML_CPU_FP32_TO_FP16(q[i]);
     }
@@ -743,14 +766,19 @@ void oxe_attn_head_f16(const float * q, const ggml_fp16_t * k, int64_t k_stride,
         scale = 1.0f;
     }
     oxe_soft_max_f32(n_kv, kq, kq, scale, mask, wp);
-    for (int p = 0; p < n_kv; p++) {
-        p16[p] = GGML_CPU_FP32_TO_FP16(kq[p]);
-    }
+    store_probs(kq, p16, n_kv, pos_last, peaks);
     for (int d = 0; d < head_dim; d++) {
         float s = 0.0f;
         ggml_vec_dot_f16(n_kv, &s, 0, (ggml_fp16_t *) (vt + d * v_stride), 0, p16, 0, 1);
         out[d] = s;
     }
+}
+
+void oxe_attn_head_f16(const float * q, const ggml_fp16_t * k, int64_t k_stride, const ggml_fp16_t * k_last,
+                       const ggml_fp16_t * vt, int64_t v_stride,
+                       int n_kv, int pos_last, int head_dim, float scale, ggml_fp16_t * q16, float * kq, float * mask,
+                       float * wp, ggml_fp16_t * p16, float * out, int window, float cap) {
+    oxe_attn_head_f16_peaks(q, k, k_stride, k_last, vt, v_stride, n_kv, pos_last, head_dim, scale, q16, kq, mask, wp, p16, out, window, cap, nullptr);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -931,10 +959,10 @@ extern "C" {
 
 // Same as oxe_attn_head_f16, but accumulates KQ dot products in f32 so un-normalized K/Q
 // products > FP16 max (65504) do not overflow to +-inf.
-void oxe_attn_head_f16_f32(const float * q, const ggml_fp16_t * k, int64_t k_stride, const ggml_fp16_t * k_last,
+void oxe_attn_head_f16_f32_peaks(const float * q, const ggml_fp16_t * k, int64_t k_stride, const ggml_fp16_t * k_last,
                            const ggml_fp16_t * vt, int64_t v_stride,
                            int n_kv, int pos_last, int head_dim, float scale, ggml_fp16_t * q16, float * kq, float * mask,
-                           float * wp, ggml_fp16_t * p16, float * out, int window, float cap) {
+                           float * wp, ggml_fp16_t * p16, float * out, int window, float cap, int * peaks) {
     for (int i = 0; i < head_dim; i++) {
         q16[i] = GGML_CPU_FP32_TO_FP16(q[i]);
     }
@@ -955,14 +983,19 @@ void oxe_attn_head_f16_f32(const float * q, const ggml_fp16_t * k, int64_t k_str
         scale = 1.0f;
     }
     oxe_soft_max_f32(n_kv, kq, kq, scale, mask, wp);
-    for (int p = 0; p < n_kv; p++) {
-        p16[p] = GGML_CPU_FP32_TO_FP16(kq[p]);
-    }
+    store_probs(kq, p16, n_kv, pos_last, peaks);
     for (int d = 0; d < head_dim; d++) {
         float s = 0.0f;
         ggml_vec_dot_f16(n_kv, &s, 0, (ggml_fp16_t *) (vt + d * v_stride), 0, p16, 0, 1);
         out[d] = s;
     }
+}
+
+void oxe_attn_head_f16_f32(const float * q, const ggml_fp16_t * k, int64_t k_stride, const ggml_fp16_t * k_last,
+                           const ggml_fp16_t * vt, int64_t v_stride,
+                           int n_kv, int pos_last, int head_dim, float scale, ggml_fp16_t * q16, float * kq, float * mask,
+                           float * wp, ggml_fp16_t * p16, float * out, int window, float cap) {
+    oxe_attn_head_f16_f32_peaks(q, k, k_stride, k_last, vt, v_stride, n_kv, pos_last, head_dim, scale, q16, kq, mask, wp, p16, out, window, cap, nullptr);
 }
 
 // Same interface as oxe_dot_f16_tile, accumulating in f32 (for KQ scores without QK-norm).
@@ -1278,8 +1311,8 @@ void oxe_dot_f16_tile_finish_acc(int tail_n, const ggml_fp16_t * x, int64_t xs, 
 // the remaining groups of four are exp(-inf) = +0 (ggml_v_expf returns s1*s1 = 2^-250 -> +0)
 // and add +0.0 to the double sum, so max, sum and every probability are unchanged. Writes the f16
 // probabilities to p16[0, n_out) (+0 beyond pos). kq is read on [0, pos]; wp/dp scratch >= n4.
-void oxe_attn_softmax_row_f16(const float * kq, int pos, int n_kv, float scale, float * wp, float * dp,
-                              ggml_fp16_t * p16, int n_out) {
+void oxe_attn_softmax_row_f16_peaks(const float * kq, int pos, int n_kv, float scale, float * wp, float * dp,
+                              ggml_fp16_t * p16, int n_out, int * peaks) {
     const float slope = 1.0f;
     const int n4 = std::min(n_kv, (pos + 4) & ~3);
     for (int i = 0; i < n4; i++) {
@@ -1296,12 +1329,15 @@ void oxe_attn_softmax_row_f16(const float * kq, int pos, int n_kv, float scale, 
     sum = 1.0/sum;
     ggml_vec_scale_f32(n4, dp, sum);
     const int nw = std::min(n4, n_out);
-    for (int i = 0; i < nw; i++) {
-        p16[i] = GGML_CPU_FP32_TO_FP16(dp[i]);
-    }
+    store_probs(dp, p16, nw, pos, peaks);
     for (int i = nw; i < n_out; i++) {
         p16[i] = 0;
     }
+}
+
+void oxe_attn_softmax_row_f16(const float * kq, int pos, int n_kv, float scale, float * wp, float * dp,
+                              ggml_fp16_t * p16, int n_out) {
+    oxe_attn_softmax_row_f16_peaks(kq, pos, n_kv, scale, wp, dp, p16, n_out, nullptr);
 }
 
 

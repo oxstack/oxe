@@ -10441,6 +10441,35 @@ impl DsparkGuard {
 /// A workspace lookup borrowed for this greedy round only.
 pub type WorkspaceCopy<'a> = (LinearCopySource, usize, &'a [u32]);
 
+// The previous root attends to a key inside the source phrase. Probe
+// only six alignments around each peak and require a single substitution.
+fn pld_skip_one(
+    history: &[u32],
+    anchor: u32,
+    peaks: [i32; 3],
+    winner: u32,
+    max: usize,
+) -> Option<&[u32]> {
+    let split = history.len().checked_sub(5)?;
+    let (source, tail) = history.split_at(split);
+    for peak in peaks.into_iter().filter_map(|p| usize::try_from(p).ok()) {
+        for end in peak + 1..=peak + 6 {
+            if end < 6 || end + SAM_MIN_AVAIL > source.len() || source[end] != winner {
+                continue;
+            }
+            let diff = source[end - 6..end]
+                .iter()
+                .zip(tail.iter().chain([&anchor]))
+                .filter(|(a, b)| a != b)
+                .count();
+            if diff == 1 {
+                return Some(&source[end..source.len().min(end.saturating_add(max))]);
+            }
+        }
+    }
+    None
+}
+
 fn dspark_copy_len(matched: usize, tokens: &[u32], head: Option<(u32, f32)>) -> Option<usize> {
     let first = *tokens.first()?;
     match head {
@@ -10956,6 +10985,24 @@ impl DsparkDriver {
                 .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
         }
         (!self.sam_draft_buf.is_empty()).then_some((source, matched))
+    }
+
+    fn attention_copy(
+        out: &mut Vec<u32>,
+        history: &[u32],
+        eng: &Engine,
+        p: usize,
+        x: u32,
+        max: usize,
+        head: Option<(u32, f32)>,
+    ) -> Option<(LinearCopySource, usize)> {
+        if max < SAM_MIN_AVAIL || history.len() != p {
+            return None;
+        }
+        let tokens = pld_skip_one(history, x, eng.recent_peaks(p)?, head?.0, max.min(15))?;
+        out.clear();
+        out.extend_from_slice(tokens);
+        Some((LinearCopySource::ReanchoredSam, 5))
     }
 
     fn agree_copy(
@@ -11519,7 +11566,21 @@ impl DsparkDriver {
         );
         // Read the neural root before any SAM or workspace branches are merged.
         if let Some((src, matched)) =
-            Self::agree_copy(&mut self.sam_draft_buf, copy, cand.dspark_head)
+            Self::agree_copy(&mut self.sam_draft_buf, copy, cand.dspark_head).or_else(|| {
+                if copy.is_none() {
+                    Self::attention_copy(
+                        &mut self.sam_draft_buf,
+                        self.sam.tokens(),
+                        eng,
+                        p,
+                        x,
+                        sam_k_max,
+                        cand.dspark_head,
+                    )
+                } else {
+                    None
+                }
+            })
         {
             self.stats.draft_s += t0.elapsed().as_secs_f64();
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, matched, out);
@@ -11981,7 +12042,23 @@ impl DsparkDriver {
                 },
             )
         });
-        if let Some((src, matched)) = Self::agree_copy(&mut self.sam_draft_buf, copy, head) {
+        if let Some((src, matched)) =
+            Self::agree_copy(&mut self.sam_draft_buf, copy, head).or_else(|| {
+                if copy.is_none() {
+                    Self::attention_copy(
+                        &mut self.sam_draft_buf,
+                        self.sam.tokens(),
+                        eng,
+                        p,
+                        x,
+                        sam_max,
+                        head,
+                    )
+                } else {
+                    None
+                }
+            })
+        {
             self.stats.draft_s += draft_ms * 1e-3;
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, matched, out);
             return;
@@ -12014,7 +12091,7 @@ impl DsparkDriver {
         vt[0] = x;
         vt[1..=k].copy_from_slice(&drafts[..k]);
         let vpool = eng.select_verify_team_for(pool, verify_pool, k + 1);
-        let g = eng.verify(vpool, &vt[..=k]);
+        let g = eng.verify_draft(vpool, &vt[..=k]);
         self.recycler.observe_verify(&vt[..=k], &g[..=k]);
         self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
         let mut a = 0usize;
@@ -21395,6 +21472,27 @@ mod tests {
         assert!(!k.is_empty());
         assert_ne!(k, kv_projection_suffix([false, false, true].into_iter()));
         assert_ne!(k, kv_projection_suffix([true, true, false].into_iter()));
+    }
+
+    #[test]
+    fn pld_rename_requires_agreement_and_commits_only_verified_prefix() {
+        let hist = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 33, 4, 5];
+        assert_eq!(
+            pld_skip_one(&hist, 6, [-1, 3, 2], 7, 15),
+            Some(&[7, 8, 9, 10][..])
+        );
+        assert_eq!(pld_skip_one(&hist, 6, [3; 3], 8, 15), None);
+        assert_eq!(pld_skip_one(&hist, 66, [3; 3], 7, 15), None);
+        for rejected in 0..=4 {
+            let mut plain = [7, 8, 9, 10, 11];
+            plain[rejected] = 99;
+            let block = [6, 7, 8, 9, 10];
+            let n = exact_copy_prefix(&block, &plain);
+            assert_eq!(n, rejected);
+            let mut committed = block[1..1 + n].to_vec();
+            committed.push(plain[n]);
+            assert_eq!(committed, plain[..=n]);
+        }
     }
 
     #[test]
