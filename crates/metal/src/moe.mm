@@ -18,7 +18,7 @@ struct MiniProgram {
 #ifdef MINI_GEMV
     unsigned gemvBase=0;
     enum Gemv { Linear4, Linear6, Router, Routes, Pair, Down4, Down6,
-                DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, Argmax, ResAdd, SharedRouter, Qkv, Merge, Flash, FlashMerge, DraftRotate, DraftAttention, GemvCount };
+                DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, Argmax, ResAdd, SharedRouter, Qkv, Merge, Flash, FlashMerge, DraftRotate, DraftAttention, DraftTop, DraftTile, GemvCount };
 #endif
     MiniProgram(const char *source, bool narrow) {
         device = MTLCreateSystemDefaultDevice();
@@ -42,7 +42,7 @@ struct MiniProgram {
             names = [names arrayByAddingObjectsFromArray:@[@"mini_linear4", @"mini_linear6",
                     @"narrow_router", @"narrow_routes",
                     @"narrow_pair", @"narrow_down4", @"narrow_down6", @"direct_routes",
-                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"mini_argmax", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention"]];
+                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"mini_argmax", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention", @"draft_top64", @"draft_tile"]];
             if (names.count!=gemvBase+GemvCount) return;
         }
 #endif
@@ -57,8 +57,12 @@ struct MiniProgram {
             if (i==10 && op.maxTotalThreadsPerThreadgroup<512) return;
 #endif
 #ifdef MINI_GEMV
-            if (narrow && (i==gemvBase+Routes || i==gemvBase+Argmax || i==gemvBase+Flash) && op.maxTotalThreadsPerThreadgroup<256) return;
+            if (narrow && (i==gemvBase+Routes || i==gemvBase+Argmax || i==gemvBase+Flash || i==gemvBase+DraftTop) && op.maxTotalThreadsPerThreadgroup<256) return;
 #endif
+            if (narrow && StageTimer().enabled)
+                fprintf(stderr,"Metal limits %s threads=%lu static_bytes=%lu\n",
+                        [names[i] UTF8String],(unsigned long)op.maxTotalThreadsPerThreadgroup,
+                        (unsigned long)op.staticThreadgroupMemoryLength);
             [result addObject:op];
         }
         ops = [result copy];
@@ -94,6 +98,7 @@ struct MiniMetalSession {
     MiniProfile profile;
     bool flash=false;
     Buffer lastTaps;
+    unsigned tapRows=0;
     struct MiniDsparkSession { Buffer buffers[12]; } draft;
 };
 
@@ -642,7 +647,10 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (session && model->top) memcpy(model->top,prob.contents,rows*16);
             else memcpy(output, projected.contents, (session ? rows : 1)*130560*4);
             if (session) memcpy(model->hidden,norm.contents,rows*2048*4);
-            if (session) session->lastTaps=model->taps ? taps : nil;
+            if (session) {
+                session->lastTaps=model->taps ? taps : nil;
+                session->tapRows=model->taps ? rows : 0;
+            }
             if (model->taps) memcpy(model->taps,taps.contents,rows*5*2048*4);
         } else {
             if (seconds && rows<=16) {
@@ -716,7 +724,7 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
 extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
                                 const uint8_t *const *matrices, const float *const *norms,
                                 const uint32_t *ids, const float *features, uint16_t *k, uint16_t *v,
-                                const uint32_t *shape, float *hidden, float *logits) {
+                                const uint32_t *shape, float *hidden, uint32_t *top) {
 #ifndef MINI_GEMV
     return false;
 #else
@@ -751,10 +759,10 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
             if (!slot) slot=[device newBufferWithLength:count*4 options:MTLResourceStorageModeShared];
             return slot;
         };
-        auto x=scratch(7*2048), norm=scratch(16*2048), fc=scratch(9*2048);
-        auto q=scratch(7*4096), key=scratch(16*256), val=scratch(16*256);
-        auto context=scratch(7*4096), proj=scratch(7*2048), gate=scratch(7*8192);
-        auto up=scratch(7*8192), output=scratch(7*16384), input=scratch(9*10240);
+        auto x=scratch(8*2048), norm=scratch(16*2048), fc=scratch(9*2048);
+        auto q=scratch(8*4096), key=scratch(16*256), val=scratch(16*256);
+        auto context=scratch(8*4096), proj=scratch(8*2048), gate=scratch(8*8192);
+        auto up=scratch(8*8192), output=scratch(8*16384), input=scratch(9*10240);
         for (unsigned i=0;i<next;++i) if (!draft.buffers[i]) return false;
         auto cmd=[s->queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];
@@ -768,10 +776,12 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
             [enc dispatchThreadgroups:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
         };
         auto linear=[&](unsigned i,Buffer src,Buffer dst,unsigned in,unsigned out,unsigned n) {
-            bind(base+MiniProgram::Linear4,{weights[i],src,dst});
+            bool tile=n>=5 && n<=8;
+            bind(base+(tile ? MiniProgram::DraftTile : MiniProgram::Linear4),{weights[i],src,dst});
             uint32_t dims[]={in,out,n};
             [enc setBytes:dims length:sizeof(dims) atIndex:3];
-            send(out/32,1,128);
+            if (tile) send(out/16);
+            else send(out/32,1,128);
         };
         bind(base+MiniProgram::Embed,{s->weights});
         [enc setBufferOffset:embedding atIndex:0];
@@ -782,7 +792,7 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
             // A tree commit can select nonconsecutive siblings, or the
             // features can come from CPU prefill. Reuse only an exact prefix.
             size_t bytes=pending*10240*4;
-            if (s->lastTaps && !memcmp(s->lastTaps.contents,features,bytes)) input=s->lastTaps;
+            if (s->lastTaps && pending<=s->tapRows && !memcmp(s->lastTaps.contents,features,bytes)) input=s->lastTaps;
             else memcpy(input.contents,features,bytes);
             linear(0,input,fc,10240,2048,pending);
             bind(7,{fc,scales[0],norm});
@@ -826,13 +836,45 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
         bind(7,{x,scales[21],norm});
         send(rows);
         linear(36,norm,output,2048,16384,rows);
+        bind(base+MiniProgram::DraftTop,{output,proj});
+        send(rows,1,256);
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
         if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
         memcpy(hidden,norm.contents,rows*2048*4);
-        memcpy(logits,output.contents,rows*16384*4);
+        memcpy(top,proj.contents,rows*64*8);
+        if (s->profile.wall)
+            fprintf(stderr,"mini_draft rows=%u pending=%u gpu_ms=%.4f\n",
+                    rows,pending,1000*(cmd.GPUEndTime-cmd.GPUStartTime));
         return true;
     }
 #endif
 }
+
+#ifdef MINI_GEMV
+// Exercise the shortlist independently of the target verifier, which
+// can hide incorrect proposals by rejecting them all.
+extern "C" bool oxe_mini_top_probe(const char *source, const float *input, uint32_t *pairs) {
+    @autoreleasepool {
+        const auto &p=mini_program(source,true);
+        if (!p.ops) return false;
+        auto queue=[p.device newCommandQueue];
+        auto cmd=[queue commandBuffer];
+        auto enc=[cmd computeCommandEncoder];
+        auto x=[p.device newBufferWithBytes:input length:16384*4 options:MTLResourceStorageModeShared];
+        auto y=[p.device newBufferWithLength:64*8 options:MTLResourceStorageModeShared];
+        if (!x || !y || !enc) return false;
+        [enc setComputePipelineState:p.ops[p.gemvBase+MiniProgram::DraftTop]];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:y offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
+        memcpy(pairs,y.contents,64*8);
+        return true;
+    }
+}
+#endif

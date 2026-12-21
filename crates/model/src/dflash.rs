@@ -2111,7 +2111,7 @@ pub struct MiniDraft<'a> {
     pub end: usize,
     pub position: usize,
     pub hidden: &'a mut [f32],
-    pub logits: &'a mut [f32],
+    pub top: &'a mut [[u32; 2]],
 }
 
 /// Native DSpark parallel block-diffusion drafter with single-job fused execution,
@@ -3582,6 +3582,7 @@ impl DsparkModel {
         let mut gpu_done = false;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.metal_q4
+            && use_top64
             && n_rows == 16384
             && n_dyn == 0
             && n_blk <= 7
@@ -3624,6 +3625,8 @@ impl DsparkModel {
                 norms.push(&self.output_norm);
                 matrices.push(Some(head.static_w.as_slice()));
                 if let Some(matrices) = matrices.into_iter().collect::<Option<Vec<_>>>() {
+                    let mut top = [[0u32; 2]; 7 * MARKOV_TOP_K];
+                    let top = &mut top[..n_blk * MARKOV_TOP_K];
                     gpu_done = backend.lock().unwrap().draft(MiniDraft {
                         matrices,
                         norms,
@@ -3641,9 +3644,20 @@ impl DsparkModel {
                         end: kv_end_after_pend,
                         position: pos,
                         hidden: &mut self.scratch.u_norm[..n_blk * de],
-                        logits: &mut self.scratch.logits[..n_blk * n_rows],
+                        top,
                     });
-                    self.metal_rounds += usize::from(gpu_done);
+                    gpu_done &= top
+                        .iter()
+                        .all(|&[id, bits]| id < 16384 && f32::from_bits(bits).is_finite());
+                    if gpu_done {
+                        for (dst, &[id, bits]) in
+                            self.scratch.top64_global.iter_mut().zip(top.iter())
+                        {
+                            *dst = (id, f32::from_bits(bits));
+                        }
+                        self.scratch.top64_counts[..n_blk].fill(MARKOV_TOP_K);
+                        self.metal_rounds += 1;
+                    }
                 }
             }
         }
@@ -4696,12 +4710,12 @@ impl DsparkModel {
             pool.run_job(&|ctx: &mut Ctx| {
                 let tid = ctx.tid;
                 let (s0, s1, d0, d1, t_p3) = if gpu_done {
-                    (tid * n_rows / nth, (tid + 1) * n_rows / nth, 0, 0, None)
+                    (0, 0, 0, 0, None)
                 } else {
                     cpu_backbone(ctx)
                 };
 
-                if use_top64 {
+                if use_top64 && !gpu_done {
                     // Fused L1/L2-hot local Top-64 extraction for each slot `k in i_beg..n_blk`!
                     for k in i_beg..n_blk {
                         let dst_off = (tid * MAX_LANES + k) * MARKOV_TOP_K;
@@ -4742,6 +4756,8 @@ impl DsparkModel {
                         si += nth;
                     }
                     ctx.barrier();
+                }
+                if use_top64 {
                     if let Some(t3) = t_p3 {
                         unsafe {
                             *(prof_ptr as *mut u64).add(4) = t3.elapsed().as_micros() as u64;

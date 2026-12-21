@@ -66,7 +66,7 @@ unsafe extern "C" {
         v: *mut u16,
         shape: *const u32,
         hidden: *mut f32,
-        logits: *mut f32,
+        top: *mut u32,
     ) -> bool;
     fn oxe_mini_unbind(session: *mut c_void);
     fn oxe_mini_free(session: *mut c_void);
@@ -663,7 +663,7 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             || b.k.len() != (b.context * 1280).next_multiple_of(8192)
             || b.v.len() != (b.stride * 1280).next_multiple_of(8192)
             || b.hidden.len() != n * 2048
-            || b.logits.len() != n * 16384
+            || b.top.len() != n * 64
             || b.matrices.len() != 37
             || b.norms.len() != 22
         {
@@ -710,7 +710,7 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
                 b.v.as_mut_ptr(),
                 shape.as_ptr(),
                 b.hidden.as_mut_ptr(),
-                b.logits.as_mut_ptr(),
+                b.top.as_mut_ptr().cast(),
             )
         }
     }
@@ -888,6 +888,35 @@ mod narrow_tests {
         assert!(check_replay(0, &[1.], &[1.]).is_ok());
         assert!(check_replay(0, &[1.], &[1. + f32::EPSILON]).is_err());
         assert!(check_replay(0, &[f32::INFINITY], &[f32::INFINITY]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an Apple Silicon GPU"]
+    fn draft_top64_ties_and_stripes() {
+        unsafe extern "C" {
+            fn oxe_mini_top_probe(source: *const u8, input: *const f32, top: *mut u32) -> bool;
+        }
+        for stride in [1, 256, 997] {
+            let mut input = vec![-12.0f32; 16384];
+            for i in 0..64 {
+                input[(i * stride + 255) % 16384] = (i / 3) as f32;
+            }
+            let mut sorted: Vec<_> = (0..16384usize).collect();
+            sorted.sort_by(|&a, &b| input[b].total_cmp(&input[a]));
+            let mut output = [[0u32; 2]; 64];
+            // SAFETY: the synchronous probe reads 16384 scores and writes 64 pairs.
+            assert!(unsafe {
+                oxe_mini_top_probe(
+                    source(true).as_ptr(),
+                    input.as_ptr(),
+                    output.as_mut_ptr().cast(),
+                )
+            });
+            for ([index, bits], expected) in output.into_iter().zip(sorted) {
+                assert_eq!(index as usize, expected);
+                assert_eq!(bits, input[expected].to_bits());
+            }
+        }
     }
 
     #[test]
