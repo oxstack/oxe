@@ -62,12 +62,14 @@ residual oxe_cpm5_res_rms_q8k_row,1
 
 // ep, x1, weights, k_eff, s0 shared multiplier, norm, packed,
 // output, tile, s1 eps. Shared slot is always 16, even after pruning.
-entry oxe_cpm5_moe_reduce_rms_q8k_1
+.macro moe_reduce name,retain
+entry \name
+    ldr x12,[sp] // ninth integer argument is the slot stride in bytes
     fmov s22,s0
     fmov s23,s1
     movi v24.2d,#0
     mov x8,#0
-    add x14,x0,#32,lsl #12
+    add x14,x0,x12,lsl #4
 1:
     add x9,x0,x8
     mov x10,x2
@@ -75,18 +77,18 @@ entry oxe_cpm5_moe_reduce_rms_q8k_1
     ldr s2,[x10],#4
     ldp q16,q17,[x9]
     ldp q18,q19,[x9,#32]
-    .irp r,16,17,18,19
-    fmul v\r\().4s,v\r\().4s,v2.s[0]
+    .irp r,v16.4s,v17.4s,v18.4s,v19.4s
+    fmul \r,\r,v2.s[0]
     .endr
 2:
     subs x11,x11,#1
     b.eq 3f
-    add x9,x9,#8192
+    add x9,x9,x12
     ldr s2,[x10],#4
     ldp q4,q5,[x9]
     ldp q6,q7,[x9,#32]
-    .irp r,4,5,6,7
-    fmul v\r\().4s,v\r\().4s,v2.s[0]
+    .irp r,v4.4s,v5.4s,v6.4s,v7.4s
+    fmul \r,\r,v2.s[0]
     .endr
     fadd v16.4s,v16.4s,v4.4s
     fadd v17.4s,v17.4s,v5.4s
@@ -94,11 +96,11 @@ entry oxe_cpm5_moe_reduce_rms_q8k_1
     fadd v19.4s,v19.4s,v7.4s
     b 2b
 3:
-    .irp r,16,17,18,19
+    .irp r,v16.4s,v17.4s,v18.4s,v19.4s
     ldr q1,[x14,x8]
     ldr q2,[x1,x8]
     fmul v1.4s,v1.4s,v22.s[0]
-    fadd v0.4s,v\r\().4s,v1.4s
+    fadd v0.4s,\r,v1.4s
     fadd v0.4s,v0.4s,v2.4s
     str q0,[x6,x8]
     sum4
@@ -111,5 +113,8 @@ entry oxe_cpm5_moe_reduce_rms_q8k_1
     mov x1,x5
     mov x12,x7
     mov x13,#2048
-    norm_finish 0
-finish oxe_cpm5_moe_reduce_rms_q8k_1
+    norm_finish \retain
+finish \name
+.endm
+moe_reduce oxe_cpm5_moe_reduce_rms_q8k_1,0
+moe_reduce oxe_cpm5_moe_reduce_rms_q8k_row,1
