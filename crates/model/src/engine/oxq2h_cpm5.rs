@@ -1,0 +1,186 @@
+//! Layer-major MiniCPM5 expert archive. Record fingerprints bind both the
+//! checkpoint and the slot so swapping two valid records fails validation.
+use oxq2h::{Coding, Expert, Profile, Rank, Weights};
+use sha2::{Digest, Sha256};
+use std::{io::Write, path::Path};
+const MAGIC: &[u8; 8] = b"OXQ5H01\0";
+const D: usize = 2048;
+const F: usize = 512;
+const E: usize = 160;
+type Result<T> = std::result::Result<T, String>;
+fn fingerprint(sha: &str, i: usize) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(sha)
+        .chain_update((i as u64).to_le_bytes())
+        .finalize()
+        .into()
+}
+
+fn matrix(g: &gguf::Gguf, l: usize, e: usize, name: &str) -> Result<Vec<f32>> {
+    let t = g
+        .header
+        .tensor(&format!("blk.{l}.ffn_{name}_exps.weight"))
+        .ok_or("missing expert tensor")?;
+    let (k, n) = if name == "down" { (F, D) } else { (D, F) };
+    if t.shape != [k as u64, n as u64, E as u64] {
+        return Err("unexpected expert dimensions".into());
+    }
+    let ty = crate::desc::qtype(t.ty).ok_or("unsupported expert type")?;
+    let rb = ty.row_bytes(k);
+    let mut a = vec![0.; k * n];
+    let bytes = g
+        .tensor_data(t)
+        .get(e * n * rb..(e + 1) * n * rb)
+        .ok_or("short expert tensor")?;
+    for (row, out) in bytes.chunks_exact(rb).zip(a.chunks_exact_mut(k)) {
+        kernels_sys::dequantize_row(ty, row, out);
+    }
+    if name != "down" {
+        return Ok(a);
+    }
+    let mut b = vec![0.; k * n];
+    for j in 0..n {
+        for i in 0..k {
+            b[i * n + j] = a[j * k + i];
+        }
+    }
+    Ok(b)
+}
+
+pub fn pack(
+    model: &Path,
+    output: &Path,
+    profile: Profile,
+    coding: Coding,
+    threads: usize,
+    layers: usize,
+) -> Result<()> {
+    if !(1..=32).contains(&threads) || !(1..=27).contains(&layers) {
+        return Err("expected threads 1..32 and layers 1..27".into());
+    }
+    let g = gguf::Gguf::open(model).map_err(|e| e.to_string())?;
+    if g.header.architecture() != Some("minicpm5_moe") {
+        return Err("expected MiniCPM5 MoE".into());
+    }
+    let sha = crate::weights::model_sha256_opt(model, &crate::weights::cache_dir(None)?, false)?;
+    let mut file = std::fs::File::create_new(output).map_err(|e| e.to_string())?;
+    file.write_all(MAGIC).map_err(|e| e.to_string())?;
+    for l in 1..=layers {
+        let start = std::time::Instant::now();
+        let encode = |e: usize| -> Result<Vec<u8>> {
+            let gate = matrix(&g, l, e, "gate")?;
+            let up = matrix(&g, l, e, "up")?;
+            let down = matrix(&g, l, e, "down")?;
+            Weights {
+                k: D,
+                up: &up,
+                gate: Some(&gate),
+                down: &down,
+            }
+            .pack_coded(
+                profile,
+                Rank::Product,
+                fingerprint(&sha, (l - 1) * E + e),
+                coding,
+                |_, _, _, _| None,
+            )
+            .map_err(String::from)
+        };
+        for first in (0..E).step_by(threads) {
+            std::thread::scope(|scope| -> Result<()> {
+                let tasks = (first..E.min(first + threads))
+                    .map(|e| scope.spawn(move || encode(e)))
+                    .collect::<Vec<_>>();
+                for task in tasks {
+                    let bytes = task.join().map_err(|_| "worker failed")??;
+                    file.write_all(&(bytes.len() as u32).to_le_bytes())
+                        .and_then(|_| file.write_all(&bytes))
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })?;
+        }
+        eprintln!("layer {l}: {:.3}s", start.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
+type Records<'a> = Vec<Expert<'a>>;
+self_cell::self_cell! {
+    pub(super) struct Store {
+        owner: memmap2::Mmap,
+        #[covariant]
+        dependent: Records,
+    }
+}
+impl Store {
+    pub(super) fn open(path: &Path, sha: &str) -> Result<Self> {
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        if file.metadata().map_err(|e| e.to_string())?.len() > 6u64 << 30 {
+            return Err("oversized expert store".into());
+        }
+        // SAFETY: the archive is immutable for its lifetime, like the GGUF.
+        // Packer uses create_new so it never truncates a mapped archive.
+        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        map.advise(memmap2::Advice::Sequential)
+            .map_err(|e| e.to_string())?;
+        let store = Self::try_new(map, |map| parse(map, sha))?;
+        #[cfg(unix)]
+        store
+            .borrow_owner()
+            .advise(memmap2::Advice::Random)
+            .map_err(|e| e.to_string())?;
+        Ok(store)
+    }
+    pub(super) fn expert(&self, l: usize, e: usize) -> &Expert<'_> {
+        &self.borrow_dependent()[(l - 1) * E + e]
+    }
+}
+fn parse<'a>(map: &'a [u8], sha: &str) -> Result<Records<'a>> {
+    let mut bytes = map.strip_prefix(MAGIC).ok_or("invalid MiniCPM5 archive")?;
+    let mut records = Vec::<Expert>::with_capacity(E * 27);
+    for i in 0..E * 27 {
+        let (size, rest) = bytes.split_first_chunk::<4>().ok_or("short size")?;
+        let (record, tail) = rest
+            .split_at_checked(u32::from_le_bytes(*size) as usize)
+            .ok_or("short record")?;
+        let expert = Expert::open(record, fingerprint(sha, i))?;
+        if expert.shape() != (D, F)
+            || !expert.is_swiglu()
+            || expert.coding() == Coding::Legacy
+            || records
+                .first()
+                .is_some_and(|x| x.profile() != expert.profile() || x.coding() != expert.coding())
+        {
+            return Err("incompatible expert".into());
+        }
+        records.push(expert);
+        bytes = tail;
+    }
+    if !bytes.is_empty() {
+        return Err("trailing data".into());
+    }
+    Ok(records)
+}
+
+#[test]
+fn archive_rejects_damage_and_slot_swaps() {
+    let data = [1.; 16];
+    let tag = fingerprint("a", 0);
+    let mut record = Weights {
+        k: 16,
+        up: &data,
+        gate: Some(&data),
+        down: &data,
+    }
+    .pack(Profile::Cpm31, Rank::Sum, tag)
+    .unwrap();
+    assert!(Expert::open(&record, tag).is_ok());
+    assert!(Expert::open(&record, fingerprint("a", 1)).is_err());
+    assert!(Expert::open(&record, fingerprint("b", 0)).is_err());
+    record[60] ^= 1;
+    assert!(Expert::open(&record, tag).is_err());
+    assert!(parse(MAGIC, "a").is_err());
+    assert!(parse(&[0; 20], "a").is_err());
+}

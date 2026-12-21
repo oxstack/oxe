@@ -5721,6 +5721,10 @@ fn kv_tq4_checkpoint_identity() {
 #[test]
 #[ignore = "invoked in isolated processes by metal_decode_parity"]
 fn metal_sequence() {
+    use crate::metal::tests::{OVERLAP_CALLS, OVERLAP_NS};
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut elapsed = std::time::Duration::ZERO;
+    let mut overlap = 0;
     for sampled in [false, true] {
         let mut engine = mini_copy_engine();
         assert_eq!(
@@ -5730,6 +5734,8 @@ fn metal_sequence() {
         let mut logits = engine.prefill(&[1, 2, 3, 4]).unwrap();
         let mut ids = Vec::new();
         let mut rows = Vec::new();
+        let before = OVERLAP_NS.load(Relaxed);
+        let start = std::time::Instant::now();
         for draw in [0.31, 0.7, 0.95, 0.02, 0.51, 0.38, 0.82, 0.12] {
             let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let id = if sampled {
@@ -5748,10 +5754,21 @@ fn metal_sequence() {
             rows.push(logits);
             logits = engine.decode(id as u32).unwrap();
         }
+        elapsed += start.elapsed();
+        overlap += OVERLAP_NS.load(Relaxed) - before;
         println!("sequence {}", json!([ids, rows]));
     }
     let calls = crate::metal::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed);
-    println!("dispatches {calls}");
+    let async_calls = OVERLAP_CALLS.load(Relaxed);
+    assert_eq!(
+        async_calls > 0,
+        crate::metal::enabled() && std::env::var("OXE_NEMO_METAL_ASYNC").as_deref() == Ok("on")
+    );
+    println!(
+        "dispatches {calls} async={async_calls} mini_tok_s={:.2} overlap_us_per_token={:.3}",
+        16. / elapsed.as_secs_f64(),
+        overlap as f64 / 16000.
+    );
     assert_eq!(
         calls > 0,
         std::env::var("OXE_NEMO_METAL").as_deref() == Ok("on")
@@ -5762,10 +5779,11 @@ fn metal_sequence() {
 #[test]
 #[ignore = "physical Apple GPU"]
 fn metal_decode_parity() {
-    let run = |mode: &str| {
+    let run = |mode: &str, overlap: &str| {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["metal_sequence", "--ignored", "--nocapture"])
             .env("OXE_NEMO_METAL", mode)
+            .env("OXE_NEMO_METAL_ASYNC", overlap)
             .output()
             .unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -5787,7 +5805,12 @@ fn metal_decode_parity() {
         assert_eq!(data.len(), 2);
         data
     };
-    for ((ids, a), (other, b)) in run("off").into_iter().zip(run("on")) {
+    let sync = run("on", "off");
+    for ((ids, a), (other, b)) in sync.iter().zip(run("on", "on")) {
+        assert_eq!(ids, &other);
+        assert_eq!(crate::metal::tests::metrics("async", a, &b).1, 0);
+    }
+    for ((ids, a), (other, b)) in run("off", "off").into_iter().zip(sync) {
         println!("tokens={ids:?}");
         assert_eq!(ids, other);
         assert!(crate::metal::tests::metrics("mini", &a, &b).0 < 1e-5);
