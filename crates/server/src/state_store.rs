@@ -124,6 +124,7 @@ pub(crate) const ARITH_KNOBS: &[&str] = &[
     // An engine that picks fa2 by itself (auto at 256K, no variable set) must key on its actual
     // path too: OxeEngine::arith_id appends ` pf_attn=fa2` from `Engine::pf_attn_fa2()`
     "OXE_PF_ATTN",
+    "OXE_VK_ATTN_F16",
     "OXE_ATTN_FUSED_MIN_KV",
     "OXE_ATTN_FUSED_1LANE_MIN_KV",
     // v0.1.3 APPEND-PREFILL: the fa2x kernel's f16 chain length and chunk (arith_id also appends
@@ -147,7 +148,16 @@ pub(crate) const ARITH_KNOBS: &[&str] = &[
 
 /// Environment knobs that select an arithmetic path of the oxe engine (sorted `K=V`, set ones only).
 pub fn arith_env() -> String {
-    arith_env_with(|k| std::env::var(k).ok())
+    let env = arith_env_with(|k| std::env::var(k).ok());
+    with_vk_precision(env, model::vk_attn::mixed_gqa16_active())
+}
+
+// A requested mixed pipeline can fall back to FP32 on the current device.
+pub(crate) fn with_vk_precision(mut env: String, mixed: bool) -> String {
+    if mixed {
+        env.push_str(",vk_gqa16=mixed");
+    }
+    env
 }
 
 /// [`arith_env`] over a given reader (tests: no process-wide environment change, which the

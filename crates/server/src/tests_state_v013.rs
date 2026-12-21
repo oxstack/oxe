@@ -1279,6 +1279,25 @@ fn class_ranks() {
     assert_eq!(crate::cache::rank(PRIO_CUT), crate::cache::PRIO_ANCHOR);
 }
 
+#[test]
+fn vk_gqa16_precision_is_in_persisted_identity() {
+    use crate::state_store::{arith_env_with, with_vk_precision};
+    let identity = |flag: Option<&str>, mixed| {
+        let env = arith_env_with(|k| match k {
+            "OXE_VK_ATTN_F16" => flag.map(str::to_owned),
+            _ => None,
+        });
+        ident("sha256:m", &with_vk_precision(env, mixed)).hash
+    };
+    let fallback = identity(Some("1"), false);
+    let mixed = identity(Some("1"), true);
+    assert_ne!(fallback, mixed);
+    for off in [None, Some("0")] {
+        assert_ne!(identity(off, false), fallback);
+        assert_ne!(identity(off, false), mixed);
+    }
+}
+
 /// Lane A input: the prefill attention path and the fused cutoffs are in the identity, so a state
 /// made under one path is never resumed under another (the env side; the engine's own auto path:
 /// tests_v013_int).
