@@ -200,6 +200,7 @@ fn main() {
             .define("KERNELS_SYS_WAVE4_KV", None)
             .file(csrc.join("oxe_wave4_kv_quant.S"))
             .file(csrc.join("oxe_wave2.S"))
+            .file(csrc.join("oxe_minicpm5_down.S"))
             .compile("oxe_wave2");
     }
 

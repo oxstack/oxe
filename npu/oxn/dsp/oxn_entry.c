@@ -48,7 +48,7 @@
 #include "../common/oxn_w8a8.h"
 #include "../common/oxn_attn_check.h"
 #include "../common/oxn_dsa_check.h"
-#include "../common/oxn_vtcm_draft_check.h"
+#include "../common/oxn_vtcm_draft_v2_check.h"
 #include "../common/oxn_nemo_mxfp4_check.h"
 #include "../common/oxn_nemo_gdp_check.h"
 
@@ -413,6 +413,28 @@ static int op_vtcm_draft(const struct oxn_cmd * c, struct oxn_rsp * r, int * use
     struct oxn_slot_view sv[OXN_MAX_SLOTS];
     for (int i = 0; i < OXN_MAX_SLOTS; i++) sv[i].bytes = g.slot[i].bytes;
     uint32_t detail = 0;
+    const uint32_t action = c->a[OXN_VDRAFT_SUB];
+    const int load = action == OXN_VDRAFT_LOAD;
+    const int step = action == OXN_VDRAFT_STEP;
+    if ((c->a[OXN_VDRAFT_FLAGS] & OXN_VDRAFT_F_INT4) || (!load && g.vdraft_loaded == VD2_ABI_VER)) {
+        int err = oxn_vdraft_v2_check(c->a, sv, g.res.vtcm_bytes, &detail);
+        if (err || (!load && g.vdraft_loaded != VD2_ABI_VER)) return fail(r, OXN_E_VDRAFT_ARGS, detail);
+        const uint8_t *src = NULL;
+        if (load || step) {
+            src = (const uint8_t *)(uintptr_t)(g.slot[c->a[OXN_VDRAFT_SLOT]].va + c->a[OXN_VDRAFT_OFF]);
+            *used_dma = 1;
+        }
+        if (load) g.vdraft_loaded = 0;
+        uint64_t start = HAP_perf_get_qtimer_count();
+        err = oxn_vdraft_v2(g.res.vtcm, g.dq, &g.pool, src, c->a, g.vdraft_crc, r->v);
+        if (err) {
+            if (err != OXN_E_VDRAFT_ARGS) g.vdraft_loaded = 0;
+            return fail(r, err, action);
+        }
+        if (load) { g.vdraft_loaded = VD2_ABI_VER; g.vdraft_crc = r->v[0]; }
+        r->v[9] = (uint32_t)HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - start);
+        return 0;
+    }
     int e = oxn_vdraft_check(c->a, sv, g.res.vtcm_bytes, &detail);
     if (e) return fail(r, e, detail);
 
@@ -682,12 +704,13 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         return fail(r, OXN_E_BATCH_ARGS, dma_bytes);
     }
     /* UDMA command list DDR -> VTCM (100% ARM64-coherent!), then copy into g.batch_cmds so all VTCM is free.
-     * When a VTCM drafter is resident, stage commands in the free tail above OXN_VDRAFT_VTCM_MIN_BYTES so
+     * When a VTCM drafter is resident, stage commands in the free tail above the resident allocation so
      * rejected batches and ECHO-only batches leave the resident bank intact. */
     uint8_t * cmd_vtcm = g.res.vtcm;
-    if (g.vdraft_loaded && g.res.vtcm_bytes > OXN_VDRAFT_VTCM_MIN_BYTES &&
-        dma_bytes <= g.res.vtcm_bytes - OXN_VDRAFT_VTCM_MIN_BYTES) {
-        cmd_vtcm = g.res.vtcm + OXN_VDRAFT_VTCM_MIN_BYTES;
+    uint32_t resident = g.vdraft_loaded == VD2_ABI_VER ? VD2_MIN : OXN_VDRAFT_VTCM_MIN_BYTES;
+    if (g.vdraft_loaded && g.res.vtcm_bytes > resident &&
+        dma_bytes <= g.res.vtcm_bytes - resident) {
+        cmd_vtcm = g.res.vtcm + resident;
     } else {
         g.vdraft_loaded = 0;
         g.vdraft_crc = 0;
@@ -1164,6 +1187,47 @@ static int op_pwrinfo(struct oxn_rsp * r) { r->v[7] = 0; return 0; }
 
 #include "oxn_probes.h"
 
+void oxn_hvx_w8a8_cert_worker(void *, uint32_t, uint32_t);
+
+/* K32 bounds the raw unsigned dot by 32*255*128, even at the signed
+ * extremes. Each record carries the exact -128*column_sum correction. */
+static __attribute__((noinline)) int op_cert_int(const struct oxn_cmd *c, struct oxn_rsp *r) {
+    uint32_t x = c->a[0], y = c->a[1], n = c->a[2];
+    if (!g.started || g.perop || !g.res.rctx || !g.dq || !g.res.vtcm || g.res.vtcm_bytes < 18432)
+        return fail(r, OXN_E_RES_NOT_HELD, 0);
+    if (!n || n > 64 || x >= OXN_MAX_SLOTS || y >= OXN_MAX_SLOTS ||
+        g.slot[x].bytes < n*3200 || g.slot[y].bytes < n*8192 || g.slot[x].fd == g.slot[y].fd)
+        return fail(r, OXN_E_MODE_ARGS, n);
+    uint8_t *v = g.res.vtcm;
+    const uint8_t *in = (const uint8_t *)(uintptr_t)g.slot[x].va;
+    uint8_t *out = (uint8_t *)(uintptr_t)g.slot[y].va;
+    int rc = HAP_compute_res_hmx_lock(g.res.rctx);
+    if (rc) return fail(r, OXN_E_HMX_LOCK, rc);
+    if (!oxn_hvx_pool_enter(&g.pool)) {
+        HAP_compute_res_hmx_unlock(g.res.rctx);
+        return fail(r, OXN_E_RES_NOT_HELD, 1);
+    }
+    g.vdraft_loaded = 0;
+    g.vdraft_crc = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (probe_copy(v, in + 3200*i, 3200)) {
+            rc = fail(r, OXN_E_DMATEST_FAIL, i);
+            break;
+        }
+        oxn_hmx_w8a8_dot_block_3pass(v+4096, v+6144, v+8192, v, (int8_t *)(v+2048),
+            (int32_t *)(v+3072), (uint32_t *)(v+3328), 1, 1, 1);
+        oxn_hvx_pool_submit(&g.pool, oxn_hvx_w8a8_cert_worker, v);
+        oxn_hvx_pool_wait(&g.pool);
+        if (probe_copy(out + 8192*i, v+10240, 8192)) {
+            rc = fail(r, OXN_E_DMATEST_FAIL, i);
+            break;
+        }
+    }
+    oxn_hvx_pool_leave(&g.pool);
+    HAP_compute_res_hmx_unlock(g.res.rctx);
+    return rc;
+}
+
 /* Fixed-work, register/VTCM-only INT8 throughput probe. The pool owns HVX. */
 enum { ROOF_GROUPS = 32768, ROOF_VECTORS = 3 << 20 };
 
@@ -1370,6 +1434,7 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_STREAM: rc = op_stream(c, r); break;
         case OXN_OP_DOORBELL: rc = op_doorbell(c, r); break;
         case OXN_OP_ECHO_LOOP: rc = op_echo_loop(c, r); break;
+        case OXN_OP_CERT_INT: rc = op_cert_int(c, r); used_dma = 1; break;
         case OXN_OP_Q4K_PROBE: rc = op_q4k_probe(c, r); used_dma = 1; break;
         case OXN_OP_ROOF:    rc = op_roof(c, r); break;
         case OXN_OP_INFO: {

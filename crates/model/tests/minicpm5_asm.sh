@@ -8,7 +8,7 @@ cargo build --release --locked -p model --example minicpm5_wave2
 exe=${CARGO_TARGET_DIR:-target}/release/examples/minicpm5_wave2
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-export OXE_PLANE_HEAD=on OXE_W14_RANGE=on
+export OXE_PLANE_HEAD=on OXE_CPM5_MEGAKERNEL=on OXE_W14_RANGE=on
 
 # 28 attention pairs of 4096 rows and one dense FFN pair of 8192 rows.
 # Down uses 14 layers of Q4_K and 13 of Q6_K.
@@ -32,18 +32,18 @@ commands
  set $gu = $gu + 1
  continue
 end
-break oxe_w13_q4_4
+break oxe_cpm5_down_q4k_k512_1
 commands
  silent
- if $x0 == 512 && $x4 == 2048
+ if $x3 == 256
   set $downfour = $downfour + 1
  end
  continue
 end
-break oxe_w13_q6_4
+break oxe_cpm5_down_q6k_k512_1
 commands
  silent
- if $x0 == 512 && $x4 == 2048
+ if $x3 == 256
   set $downsix = $downsix + 1
  end
  continue

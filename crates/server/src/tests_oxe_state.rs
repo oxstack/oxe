@@ -581,8 +581,8 @@ fn oxe_engine_dspark_zero_ttft_deferred_prefill_and_quiet_state_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Cross the deferred DSpark window during chunked prefill. Discard expired
-/// taps, retain the full active window and preserve exact greedy output.
+/// Cross the default DSpark window during chunked prefill and verify that
+/// the pending features stay bounded while greedy decoding remains exact.
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn oxe_engine_dspark_long_chunked_prefill_bounds_pending_at_max_ctx() {
@@ -598,8 +598,8 @@ fn oxe_engine_dspark_long_chunked_prefill_bounds_pending_at_max_ctx() {
     model::testkit::mini_dspark_model(&draft);
 
     let cap = model::dflash::DEFAULT_DSPARK_MAX_CTX;
-    let first = cap / 2;
-    let second = cap + 128;
+    let first = cap / 2 + 128;
+    let second = 2 * first;
     let prompt: Vec<u32> = (0..second + 100)
         .map(|i| ((i * 11 + 3) % 60) as u32 + 1)
         .collect();
@@ -636,7 +636,8 @@ fn oxe_engine_dspark_long_chunked_prefill_bounds_pending_at_max_ctx() {
     .unwrap();
     spec.prefill_quiet(&prompt[..first]).unwrap();
     assert_eq!(spec.dspark_kv_lens(), Some((0, first)));
-    // The oldest 128 taps are outside the window before projection.
+    // The second chunk moves the window. Discard the expired prefix while
+    // retaining all in-window taps for deferred projection.
     spec.prefill_quiet(&prompt[first..second]).unwrap();
     assert_eq!(spec.dspark_kv_lens(), Some((second - cap, second)));
     let mut next = argmax(spec.prefill(&prompt[second..]).unwrap());
