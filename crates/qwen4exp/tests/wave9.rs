@@ -166,13 +166,9 @@ fn direct_expert_matches_separate_graph_and_down() {
                         );
                     }
                 }
-                let gated = matches!(
-                    (ty, half, m),
-                    (QType::Q4K, true, 1) | (QType::Q6K, false, 8)
-                );
                 assert_eq!(
                     used,
-                    !gated && kernels_sys::fused::enabled() && kernels_sys::split_quant_supported()
+                    kernels_sys::fused::enabled() && kernels_sys::split_quant_supported()
                 );
                 for (i, y) in out.iter().enumerate() {
                     if !used {

@@ -22,6 +22,7 @@ trace() {
     echo "$cc $mode $unit $width $(grep -c '^Trace' "$d/trace")"
 }
 
+"$gnu-g++" "${flags[@]}" -c "$k/csrc/oxe_wide_q5k.S" -o "$d/q5.o"
 for cc in gcc clang; do
     cxx=("$gnu-g++")
     if [[ $cc == clang ]]; then
@@ -36,7 +37,7 @@ for cc in gcc clang; do
             bin=$d/$cc-$mode-$unit
             "${cxx[@]}" "${flags[@]}" "${defs[@]}" -c "$k/csrc/oxe_$unit.cpp" -o "$bin.o"
             "$gnu-objdump" -dC "$bin.o" >"$bin.dis"
-            "$gnu-g++" -static "$d/$unit.o" "$bin.o" -o "$bin"
+            "$gnu-g++" -static "$d/$unit.o" "$bin.o" "$d/q5.o" -o "$bin"
             args=()
             bytes=1935744
             if [[ $unit == shim ]]; then

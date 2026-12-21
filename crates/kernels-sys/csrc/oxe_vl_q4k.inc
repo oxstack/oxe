@@ -101,6 +101,9 @@ static_assert(sizeof(block_q4_Kx8) == 1152 && sizeof(block_q8_K) == 292);
 extern "C" void oxe_w12_q4(int, float *, const void *, const void *, int);
 OXE_VL_INLINE void oxe_vl_q4k_1lane_impl(int n, float * s, const void * w, const void * x, int nc) {
 #ifdef KERNELS_SYS_WAVE14
+#ifdef KERNELS_SYS_REQUIRE_WIDE
+    if (!oxe_w6_split_quant()) __builtin_trap();
+#endif
     if (!oxe_w6_split_quant()) return ggml_gemv_q4_K_8x8_q8_K(n, s, 0, w, x, 1, nc);
     if (oxe_w14_slice(4, n, s, w, x, nc)) return;
     if ((oxe_w14_dense(n, nc) && !(n == 4096 && nc == 2048)) ||
@@ -569,6 +572,18 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
             }
         }
     }
+#if defined(KERNELS_SYS_WIDE) && defined(KERNELS_SYS_Q4K_PAIR)
+    if constexpr (USE_PRE && NP <= 4) {
+        if (nb > 0 && nc >= 8 && oxe_w6_split_quant()) {
+            return oxe_wide_panel<block_q4_Kx8>(oxe_wide4[nl-2], vx, pre.x, pre.xd,
+                                                pre.bsz, nb, nc, s, nl, gu);
+        }
+    }
+#ifdef KERNELS_SYS_REQUIRE_WIDE
+    // Differential builds must reach the native leaf for every lane tile.
+    __builtin_trap();
+#endif
+#endif
     const int ng = nc / 8;
     const block_q4_Kx8 * w_base = (const block_q4_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
@@ -859,6 +874,25 @@ static __attribute__((noinline)) void oxe_down_pair_512(float * const *out, cons
 #endif
 
 static void oxe_vl_gemv_q4_K(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+#if defined(KERNELS_SYS_WIDE) && defined(KERNELS_SYS_Q4K_PAIR)
+    if (nl > 8 && n >= QK_K && n <= 48*QK_K) {
+        // Leave at least two lanes in the second tile. Bound the distance
+        // to the second read of each weight panel to 512 KiB per worker.
+        const int first = nl == 9 ? 6 : 8;
+        const size_t nb = n / QK_K;
+        const int step = int((512 * 1024) / (nb * sizeof(block_q4_Kx8))) * 8;
+        for (int row = 0; row < nc; ) {
+            const int rows = nc - row < step ? nc - row : step;
+            const auto *w = static_cast<const block_q4_Kx8 *>(vx) + (row/8) * nb;
+            float *out[OXE_VL_TILE];
+            for (int i = 0; i < nl; ++i) out[i] = s[i] + row;
+            oxe_vl_gemv_q4_K(n, out, w, vy, first, rows);
+            oxe_vl_gemv_q4_K(n, out+first, w, vy+first, nl-first, rows);
+            row += rows;
+        }
+        return;
+    }
+#endif
 #if defined(KERNELS_SYS_WAVE8_DOWN) && !defined(__clang__)
     if (n == 512 && nl == 2 && nc == 2048) {
         oxe_down_pair_512(s, vx, vy);

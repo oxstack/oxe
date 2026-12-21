@@ -68,17 +68,11 @@ pub unsafe fn expert<const ROWS: usize>(
     u: &[*mut f32],
     dst: &[*mut u8],
 ) -> bool {
-    if matches!(
-        (ty, ROWS, acts.len()),
-        (QType::Q4K, 256, 1) | (QType::Q6K, 512, 8)
-    ) {
-        return false;
-    }
     // SAFETY: same panel contract.
     unsafe { packed::<ROWS>(ty, gate, up, acts, g, u, dst) }
 }
 
-/// Force the native leaf even for a single 256-row Q4 panel.
+/// Native packed projection shared by the expert and direct panel entry points.
 /// # Safety
 /// See [expert].
 pub unsafe fn packed<const ROWS: usize>(

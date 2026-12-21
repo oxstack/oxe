@@ -98,7 +98,8 @@ static __attribute__((noinline)) void oxe_vl_k_tile(int n, float *const *s, cons
             }
             // Narrow kernels cover multiple row pairs in one pass.
             for (int q = 0; q < Kernel::template passes<NP>; ++q)
-                Kernel::run(w, pre, len, q, &acc[0][q]);
+                if constexpr (Kernel::bias) Kernel::run(w, pre, len, q, &acc[0][q], nl);
+                else Kernel::run(w, pre, len, q, &acc[0][q]);
             for (int p = 0; p < NP; ++p)
                 oxe_vl_store8(acc[p], s[2*p]+row, 2*p+1 < nl ? s[2*p+1]+row : nullptr);
         }
