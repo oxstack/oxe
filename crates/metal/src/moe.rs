@@ -199,7 +199,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
     #[cfg(feature = "mini-gemv")]
     if rows <= 16 {
         let mut single = vec![0.; 2048];
-        for (t, input) in x.chunks_exact(2048).enumerate() {
+        for (t, input) in x.as_chunks::<2048>().0.iter().enumerate() {
             run(input, &mut single, None)?;
             check_replay(t, &single, &y[t * 2048..][..2048])?;
         }
@@ -208,7 +208,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
             // the routing distribution for the random inputs.
             let mut skew = vec![0.; x.len()];
             run(&x[..2048].repeat(rows), &mut skew, None)?;
-            for (t, row) in skew.chunks_exact(2048).enumerate() {
+            for (t, row) in skew.as_chunks::<2048>().0.iter().enumerate() {
                 check_replay(t, &y[..2048], row)?;
             }
         }
@@ -595,13 +595,13 @@ mod narrow_tests {
                     b[2 * r..2 * r + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
                 }
                 if q == 4 {
-                    for group in b[32..128].chunks_exact_mut(12) {
+                    for group in b[32..128].as_chunks_mut::<12>().0 {
                         group[..4].copy_from_slice(&[1, 2, 3, 4]);
                         group[8..].copy_from_slice(&[5, 6, 7, 8]);
                     }
                     b[128..].fill(0x11);
                 } else {
-                    for group in b[16..144].chunks_exact_mut(8) {
+                    for group in b[16..144].as_chunks_mut::<8>().0 {
                         group.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
                     }
                     b[144..1168].fill(0x11);
