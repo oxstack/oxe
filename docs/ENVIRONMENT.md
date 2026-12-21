@@ -295,16 +295,16 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DFLASH2_VOCAB` | model/src/dflash.rs | `auto`, `full`, or integer vocab shortlist size; unset/`auto`: `32768+2048` `Q8_0_4x8` hot-vocab when `n_vocab >= 100_000` | draft vocabulary shortlist for Qwen4 DFlash2 | tuning |
 | `OXE_DSPARK_CONF_MODE` | model/src/dflash.rs | `margin`, `prob`, or `off`; default `prob` | confidence gating mode for MiniCPM5 DSpark drafts | tuning |
 | `OXE_DSPARK_CONF_THRESH` | model/src/dflash.rs | float in `0..1`; unset: built-in default | per-token confidence cutoff for DSpark dynamic draft truncation | tuning |
-| `OXE_DSPARK_DEFER_PREFILL` | server/src/oxe_engine.rs | `0` disables; `1` or unset: on | defers DSpark draft KV seeding until after target prefill completes | experiment |
-| `OXE_DSPARK_DRAFT_VOCAB` | model/src/dflash.rs | integer vocab shortlist size; unset: full/auto | optional draft vocabulary shortlist for MiniCPM5 DSpark | tuning |
+| `OXE_DSPARK_DEFER_PREFILL` | server/src/oxe_engine.rs | `0` disables; `1` or unset: on | defers DSpark draft KV projection until decode or a cache checkpoint needs it | experiment |
+| `OXE_DSPARK_DRAFT_VOCAB` | model/src/dflash.rs | integer, `N:q2k`, `auto`, or `0` (full); unset: `16384:q2k` on MiniCPM5, full on other targets | optional draft vocabulary shortlist for MiniCPM5 DSpark | tuning |
 | `OXE_DSPARK_GEMM_MODE` | model/src/dflash.rs | `auto`, `dot`, or `gemm`; default `auto` | matrix kernel selection inside the DSpark drafter | experiment |
 | `OXE_DSPARK_LOG` | model/src/dflash.rs | any value enables; unset: off | per-request DSpark acceptance and timing summary on stderr | tuning |
 | `OXE_DSPARK_MARKOV` | model/src/dflash.rs | `0` disables; `1` or unset: on | Markov transition hint for DSpark draft confidence calibration | experiment |
-| `OXE_DSPARK_MAX_CTX` | model/src/dflash.rs | integer ring-buffer size; unset: built-in default | caps DSpark draft KV cache ring length | tuning |
+| `OXE_DSPARK_MAX_CTX` | model/src/dflash.rs | positive integer, `0` or `unlimited`; default `2048` | bounds the DSpark prompt KV window | tuning |
 | `OXE_DSPARK_MODEL` | server/src/main.rs, server/src/oxe_engine.rs | path to a DSpark GGUF | default DSpark draft model path when `--draft-model` is omitted | option |
 | `OXE_DSPARK_OPT_STOP` | model/src/dflash.rs | `0` disables; `1` or unset: on | enables optimal speculative draft-length stopping in DSpark | experiment |
 | `OXE_DSPARK_PROF` | model/src/dflash.rs | any value enables; unset: off | per-phase DSpark draft timing breakdown on stderr | tuning |
-| `OXE_DSPARK_QUANT` | model/src/dflash.rs | `f16`, `q8`, or `auto`; default `q8` | weight precision of the MiniCPM5 DSpark drafter | experiment |
+| `OXE_DSPARK_QUANT` | model/src/dflash.rs | `q4_k`, `q8_0`, or `bf16`; default `q4_k` | weight precision of the MiniCPM5 DSpark drafter | experiment |
 | `OXE_DSPARK_SAM` | model/src/dflash.rs | `0` disables; `1` or unset: on | O(1) Suffix Automaton (SAM) lossless draft bypass ahead of DSpark | experiment |
 | `OXE_DSPARK_TRACE` | model/src/dflash.rs | any value enables; unset: off | per-step DSpark acceptance trace on stderr | tuning |
 | `OXE_DSPARK_TREE` | model/src/dflash.rs | `0` disables (linear chain); `1` or unset: on | enables lossless best-first Tree-DSpark speculative verification | experiment |
