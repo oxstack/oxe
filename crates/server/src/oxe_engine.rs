@@ -55,6 +55,7 @@ pub struct OxeEngine {
     /// MTP depth the engine was built for (verify lanes - 1); per-request depths are <= this
     mtp_max_depth: usize,
     triforce_depth: usize,
+    quest_counters: (u64, u64),
     #[cfg(feature = "npu-prefill")]
     npu_prefill_identity: Option<String>,
     /// MTP speculation was asked for (depth > 0) but the model has no usable MTP block: why. The
@@ -776,6 +777,7 @@ impl OxeEngine {
             nanbeige_spec,
             mtp_id,
             mtp_max_depth: depth,
+            quest_counters: (0, 0),
             triforce_depth: if triforce { depth.min(6) } else { 0 },
             spec_fallback,
             #[cfg(feature = "npu-prefill")]
@@ -1863,6 +1865,9 @@ impl OxeEngine {
             d.stats.drafted += depth as u64;
             d.stats.accepted += accepted.len() as u64;
             d.stats.tokens_out += g.len() as u64;
+        } else {
+            self.quest_counters.0 += depth as u64;
+            self.quest_counters.1 += accepted.len() as u64;
         }
         self.ws_last_step = Some((pos, g.len()));
         self.observe_sam_scope(&[token]);
@@ -4239,6 +4244,20 @@ impl Engine for OxeEngine {
         }
         Ok(())
     }
+    fn adaptive_min_width(&self) -> usize {
+        // A smaller probe never drafts, so the controller cannot learn.
+        if self.triforce_depth != 0
+            && self.mtp_max_depth >= 4
+            && self.dspark.is_none()
+            && self.dflash2.is_none()
+            && self.nanbeige_spec.is_none()
+            && self.mtp.is_none()
+        {
+            4
+        } else {
+            1
+        }
+    }
     fn spec_max_depth(&self) -> usize {
         self.mtp_max_depth
     }
@@ -4291,7 +4310,7 @@ impl Engine for OxeEngine {
         self.mtp
             .as_ref()
             .map(|d| (d.stats.drafted, d.stats.accepted))
-            .unwrap_or((0, 0))
+            .unwrap_or(self.quest_counters)
     }
 }
 
@@ -4533,6 +4552,51 @@ fn scratch_admission_tracks_writes() {
         server.per_lane_scratch_bytes(1)
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn adaptive_quest_without_sidecar() {
+    // Isolate process-wide engine configuration from concurrent tests.
+    if std::env::var("OXE_TRIFORCE_QUEST").as_deref() != Ok("1") {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("adaptive_quest_without_sidecar")
+            .env("OXE_TRIFORCE_QUEST", "1")
+            .env("OXE_KV_TYPE", "f16")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.gguf");
+    model::testkit::mini_minicpm5_context(&target, 64, 8448);
+    let mut spec = OxeEngine::open_cache(
+        &target,
+        None,
+        &[0, 1, 2, 3],
+        None,
+        256,
+        8448,
+        0,
+        Some(dir.path().join("cache")),
+    )
+    .unwrap();
+    let prompt: Vec<_> = (0..8192).map(|i| i % 60 + 1).collect();
+    let mut token = crate::sampling::argmax(spec.prefill(&prompt).unwrap());
+    for mode in ["on", "auto"] {
+        let controller = crate::adaptive_drafter::Controller::new(mode, spec.adaptive_min_width());
+        let depth = controller.cap(spec.spec_max_depth());
+        assert_eq!(depth, 4);
+        spec.spec_set_depth(depth);
+        let (drafted, accepted) = spec.spec_counters();
+        let (_, winners) = spec.decode_spec_argmax(token).unwrap().unwrap();
+        assert_eq!(
+            spec.spec_counters(),
+            (drafted + 4, accepted + winners.len() as u64 - 1)
+        );
+        token = *winners.last().unwrap();
+    }
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]
