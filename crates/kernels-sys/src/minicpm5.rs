@@ -67,6 +67,20 @@ unsafe extern "C" {
         y: *mut f32,
         t: *mut f32,
         eps: f32,
+        stride_bytes: usize,
+    );
+    fn oxe_cpm5_moe_reduce_rms_q8k_row(
+        ep: *const f32,
+        x: *const f32,
+        p: *const f32,
+        k: usize,
+        sg: f32,
+        w: *const f32,
+        q: *mut u8,
+        y: *mut f32,
+        t: *mut f32,
+        eps: f32,
+        stride_bytes: usize,
     );
 }
 
@@ -175,6 +189,8 @@ pub fn residual(
 #[allow(clippy::too_many_arguments)]
 pub fn reduce(
     ep: &[f32],
+    stride: usize,
+    retain: bool,
     x: Option<&[f32]>,
     p: &[f32],
     sg: f32,
@@ -186,18 +202,24 @@ pub fn reduce(
 ) -> bool {
     #[cfg(draft_asm)]
     if supported()
-        && ep.len() >= 17 * 2048
+        && matches!(stride, 2048 | 2064)
+        && ep.len() >= 17 * stride
         && x.is_none_or(|v| v.len() >= 2048)
         && (1..=16).contains(&p.len())
         && w.len() >= 2048
         && q.len() >= 2336
         && y.len() >= 2048
-        && tile.len() >= 256
+        && tile.len() >= if retain { 2048 } else { 256 }
     {
         let ptr = y.as_mut_ptr();
+        let kernel = if retain {
+            oxe_cpm5_moe_reduce_rms_q8k_row
+        } else {
+            oxe_cpm5_moe_reduce_rms_q8k_1
+        };
         // SAFETY: all row lengths bounded above, y supports in-place residual.
         unsafe {
-            oxe_cpm5_moe_reduce_rms_q8k_1(
+            kernel(
                 ep.as_ptr(),
                 x.map_or(ptr.cast_const(), |v| v.as_ptr()),
                 p.as_ptr(),
@@ -208,6 +230,7 @@ pub fn reduce(
                 ptr,
                 tile.as_mut_ptr(),
                 eps,
+                stride * 4,
             )
         };
         return true;

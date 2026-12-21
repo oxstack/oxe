@@ -661,7 +661,7 @@ multi oxe_cpm5_down_q6k_k512_np,oxe_cpm5_down_q6k_k512_2,oxe_cpm5_down_q6k_k512_
 
 // x0 gate, x1 up, x2 down, x3 input table, x4 output table.
 // Keep the packed intermediate inside the frame across both calls.
-.macro whole name,down,lanes
+.macro whole name,down,lanes,pair=0
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
     stp x29,x30,[sp,#-32]!
@@ -685,17 +685,21 @@ OXE_SYM(\name):
     ldr x2,[x2]
     mov w3,#256
 .else
-    // 4 tiles, two 640-byte slots, pointer tables and stack arg.
+    // Four tiles and aligned packed storage for a pair or two Q8_K rows.
     sub sp,sp,#4096
     sub sp,sp,#1472
+#ifndef __linux__
     mov x2,x1
     mov x1,x0
     mov w0,#4
+#endif
     add x4,sp,#16
     add x5,sp,#32
     add x6,sp,#48
+#ifndef __linux__
     mov w7,#2
     str w7,[sp]
+#endif
     add x8,sp,#127
     and x8,x8,#-64
     add x9,x8,#640
@@ -706,12 +710,28 @@ OXE_SYM(\name):
     add x8,x8,#2048
     add x9,x9,#2048
     stp x8,x9,[x5]
+#ifdef __linux__
+    mov x2,x3
+    mov x3,x4
+    mov x4,x5
+    mov x5,x6
+    bl OXE_SYM(oxe_cpm5_pair)
+    ldp x0,x2,[x29,#16]
+    ldp x3,x4,[x2]
+    ldr x1,[sp,#48]
+    add x2,x1,#1024
+    mov w5,#256
+    bl OXE_SYM(\pair)
+    b 9f
+#else
     bl OXE_SYM(oxe_w10_lanes)
     ldp x0,x2,[x29,#16]
     add x1,sp,#48
     mov x3,#2
+#endif
 .endif
     bl OXE_SYM(\down)
+9:
     mov sp,x29
     ldp x29,x30,[sp],#32
     ret
@@ -719,6 +739,6 @@ OXE_FUNC_END(\name)
 .endm
 whole oxe_cpm5_exp_q444_1,oxe_cpm5_down_q4k_k512_1,1
 whole oxe_cpm5_exp_q446_1,oxe_cpm5_down_q6k_k512_1,1
-whole oxe_cpm5_exp_q444_2,oxe_cpm5_down_q4k_k512_np,2
-whole oxe_cpm5_exp_q446_2,oxe_cpm5_down_q6k_k512_np,2
+whole oxe_cpm5_exp_q444_2,oxe_cpm5_down_q4k_k512_np,2,CPM5_PAIR4
+whole oxe_cpm5_exp_q446_2,oxe_cpm5_down_q6k_k512_np,2,oxe_cpm5_down_q6k_k512_2
 OXE_STACK_NOTE

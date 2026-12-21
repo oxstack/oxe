@@ -18,7 +18,7 @@ struct MiniProgram {
 #ifdef MINI_GEMV
     unsigned gemvBase=0;
     enum Gemv { Linear4, Linear6, Router, Routes, Pair, Down4, Down6,
-                DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, GemvCount };
+                DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, Argmax, ResAdd, SharedRouter, Qkv, Merge, Flash, FlashMerge, DraftRotate, DraftAttention, DraftTop, DraftTile, GemvCount };
 #endif
     MiniProgram(const char *source, bool narrow) {
         device = MTLCreateSystemDefaultDevice();
@@ -42,7 +42,7 @@ struct MiniProgram {
             names = [names arrayByAddingObjectsFromArray:@[@"mini_linear4", @"mini_linear6",
                     @"narrow_router", @"narrow_routes",
                     @"narrow_pair", @"narrow_down4", @"narrow_down6", @"direct_routes",
-                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair"]];
+                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"mini_argmax", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention", @"draft_top64", @"draft_tile"]];
             if (names.count!=gemvBase+GemvCount) return;
         }
 #endif
@@ -57,8 +57,12 @@ struct MiniProgram {
             if (i==10 && op.maxTotalThreadsPerThreadgroup<512) return;
 #endif
 #ifdef MINI_GEMV
-            if (narrow && i==gemvBase+Routes && op.maxTotalThreadsPerThreadgroup<256) return;
+            if (narrow && (i==gemvBase+Routes || i==gemvBase+Argmax || i==gemvBase+Flash || i==gemvBase+DraftTop) && op.maxTotalThreadsPerThreadgroup<256) return;
 #endif
+            if (narrow && StageTimer().enabled)
+                fprintf(stderr,"Metal limits %s threads=%lu static_bytes=%lu\n",
+                        [names[i] UTF8String],(unsigned long)op.maxTotalThreadsPerThreadgroup,
+                        (unsigned long)op.staticThreadgroupMemoryLength);
             [result addObject:op];
         }
         ops = [result copy];
@@ -90,8 +94,12 @@ extern "C" void oxe_mini_prepare(const char *source) {
 struct MiniMetalSession {
     const MiniProgram *program;
     id<MTLCommandQueue> queue;
-    Buffer weights, angles, scratch[24];
+    Buffer weights, angles, kv, scratch[24];
     MiniProfile profile;
+    bool flash=false;
+    Buffer lastTaps;
+    unsigned tapRows=0;
+    struct MiniDsparkSession { Buffer buffers[12], scales[22]; } draft;
 };
 
 static Buffer mini_weights(id<MTLDevice> device,void *mapping,size_t bytes) {
@@ -105,11 +113,12 @@ static Buffer mini_weights(id<MTLDevice> device,void *mapping,size_t bytes) {
 }
 
 extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, size_t bytes,
-                                           const float *angles, unsigned context) {
+                                           const float *angles, unsigned context, bool flash) {
     @autoreleasepool {
         auto &program=mini_program(source,true);
         if (!program.ops || !context || context>32768) return nullptr;
         auto session=new MiniMetalSession{};
+        session->flash=flash;
         session->program=&program;
         session->queue=[program.device newCommandQueue];
         session->weights=mini_weights(program.device,mapping,bytes);
@@ -119,8 +128,14 @@ extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, siz
             delete session;
             return nullptr;
         }
+        session->profile.prepare(program.device);
         return session;
     }
+}
+
+extern "C" void oxe_mini_unbind(MiniMetalSession *session) {
+    session->kv=nil;
+    session->lastTaps=nil;
 }
 
 extern "C" void oxe_mini_free(MiniMetalSession *session) {
@@ -144,6 +159,7 @@ struct Mini {
     size_t embedding;
     const uint32_t *ids;
     float *hidden;
+    uint32_t *top;
     MiniPath path;
 };
 
@@ -181,14 +197,14 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
         unsigned capacity=session ? 16 : rows;
         auto x = alloc(padded * 2048), y = alloc(padded * 2048), prob = alloc(capacity * 160);
         auto routes = alloc(capacity * 16 * 3), counts = alloc(28 * 160), starts = alloc(167);
-        // Narrow panels hold sixteen occurrences and at most one partial
+        // Narrow panels hold four occurrences and at most one partial
         // panel per expert. Each route owns one activation and output.
         unsigned descriptors = tiles, slots = tiles*64, panelRows = 64;
 #ifdef MINI_GEMV
         if ((!model || session) && rows<=16) {
-            panelRows = 16;
-            descriptors = 160 + capacity*16/panelRows;
-            slots = capacity*16;
+            panelRows = 4;
+            descriptors = 160 + capacity*16/panelRows + (session ? 4 : 0);
+            slots = capacity*16 + (session ? 16 : 0);
         }
 #endif
         auto experts = alloc(descriptors), tokens = alloc(descriptors * panelRows);
@@ -196,6 +212,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
         if (!arena || !queue || !x || !y || !prob || !routes || !counts || !starts ||
             !experts || !tokens || !hidden || !projected)
             return false;
+        bool borrowedTaps=false;
         Buffer kv, rope, norm, a, b, k, v, query, context, shared, taps, scores;
         if (model) {
             if (model->context < rows || model->context > 32768 || model->stride < model->context ||
@@ -203,12 +220,19 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 return false;
             size_t len = 28 * 256 * 2 * (model->context + model->stride);
             if ((len & mask) || len > device.maxBufferLength) return false;
-            kv = [device newBufferWithBytesNoCopy:model->kv length:len
-                                         options:MTLResourceStorageModeShared deallocator:nil];
+            // The engine unbinds before slot swaps or remapping. Never
+            // retain views of inactive slots whose owner could unmap them.
+            if (session) kv=session->kv;
+            if (!kv || kv.contents!=model->kv || kv.length!=len) {
+                kv=[device newBufferWithBytesNoCopy:model->kv length:len
+                                           options:MTLResourceStorageModeShared deallocator:nil];
+                if (session) session->kv=kv;
+            }
             rope = session ? session->angles :
                 [device newBufferWithBytes:model->rope length:rows*128*4 options:MTLResourceStorageModeShared];
             if (session) {
-                scores=alloc(16*32*model->context);
+                // MiniPartial rounds to 132 floats at float4 alignment.
+                scores=alloc(16*32*(session->flash ? 132*((model->context+255)/256) : model->context));
                 if (!scores) return false;
             }
             norm = alloc(padded*2048);
@@ -220,6 +244,17 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             context = alloc(padded*4096);
             shared = alloc(padded*2048);
             taps = alloc(session ? 16*5*2048 : model->taps ? rows*5*2048 : 1);
+            // Only wrap complete pages inside the current mutable slice.
+            // The borrowed view must not escape the synchronous submission.
+            size_t tapBytes=rows*5*2048*sizeof(float);
+            if (session && model->taps && !((uintptr_t(model->taps)|tapBytes)&mask)) {
+                auto view=[device newBufferWithBytesNoCopy:model->taps length:tapBytes
+                                                   options:MTLResourceStorageModeShared deallocator:nil];
+                if (view) {
+                    taps=view;
+                    borrowedTaps=true;
+                }
+            }
             if (!kv || !rope || !norm || !a || !b || !k || !v || !query || !context || !shared || !taps)
                 return false;
         }
@@ -237,7 +272,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
         for (unsigned run = 0; run < warmup + (model || !seconds ? 1u : 3u); ++run) {
             if (!session) memset(counts.contents, 0, counts.length);
             auto probe=session ? &session->profile : nullptr;
-            if (probe) probe->prepare(device);
+            if (probe) probe->count=0;
             auto stamp=[&]() {
                 using namespace std::chrono;
                 return probe && probe->wall ? duration<double,std::milli>(steady_clock::now().time_since_epoch()).count() : 0.;
@@ -288,9 +323,15 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #endif
                 ) {
                     const unsigned base=program.gemvBase;
-                    bind(base+MiniProgram::Router,{inputRows,arena,prob});
+                    uint32_t sharedCount=session ? (rows+3)/4 : 0;
+                    if (session) {
+                        const auto w=model->offsets[layer];
+                        bind(base+MiniProgram::SharedRouter,{inputRows,arena,prob,arena,arena,hidden});
+                        [enc setBufferOffset:w[7] atIndex:3];
+                        [enc setBufferOffset:w[8] atIndex:4];
+                    } else bind(base+MiniProgram::Router,{inputRows,arena,prob});
                     [enc setBufferOffset:off[0] atIndex:1];
-                    send(160,rows);
+                    send(session ? 224 : 160,rows);
                     const bool direct=rows==1;
                     if (direct) {
                         bind(base+MiniProgram::DirectRoutes,{prob,arena,routes});
@@ -302,6 +343,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         [enc setBufferOffset:off[1] atIndex:1];
                         [enc setBytes:&scale length:4 atIndex:7];
                         [enc setBytes:&rows length:4 atIndex:8];
+                        [enc setBytes:&sharedCount length:4 atIndex:9];
                         send(1,1,256);
                     }
                     auto projectExpert = [&](unsigned op, Buffer src, Buffer dst) {
@@ -312,7 +354,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     [enc setBufferOffset:off[2] atIndex:0];
                     [enc setBufferOffset:off[3] atIndex:1];
                     auto dispatchExperts = [&](unsigned n, unsigned args) {
-                        if (direct) send(n/32,16,128);
+                        if (direct) send(n/32,16+(session && n==2048),128);
                         else [enc dispatchThreadgroupsWithIndirectBuffer:starts indirectBufferOffset:args*4
                                   threadsPerThreadgroup:MTLSizeMake(128,1,1)];
                     };
@@ -321,9 +363,12 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                                            : (kind==4 ? MiniProgram::Down4 : MiniProgram::Down6);
                     projectExpert(downOp,hidden,projected);
                     [enc setBufferOffset:off[4] atIndex:0];
+                    if (session) [enc setBufferOffset:model->offsets[layer][9] atIndex:1];
                     dispatchExperts(2048,164);
-                    bind(6,{routes,projected,y});
-                    send(64,rows);
+                    if (!session) {
+                        bind(6,{routes,projected,y});
+                        send(64,rows);
+                    }
                     return;
                 }
 #endif
@@ -343,13 +388,10 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 bind(3, {routes, starts, tokens});
                 send(rows, 1, 16);
                 bind(4, {arena, arena, inputRows, hidden, starts, experts, tokens});
-                [enc setBuffer:projected offset:0 atIndex:8];
                 [enc setBufferOffset:off[2] atIndex:0];
                 [enc setBufferOffset:off[3] atIndex:1];
                 [enc setBytes:&rows length:4 atIndex:7];
                 send(16, tiles, 128);
-                bind(12,{hidden,projected});
-                send(tiles*64*512/32);
                 bind(kind == 4 ? 5 : 15, {arena, hidden, projected, starts, experts});
                 [enc setBufferOffset:off[4] atIndex:0];
                 send(32, tiles, 128);
@@ -412,50 +454,78 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 for (unsigned l=0; l<28; ++l) {
                     const auto w = model->offsets[l];
                     if (!stage(MiniProfile::QkvGate)) return false;
-                    rms(w[0]);
-                    if (l<parallelLayers) {
-                        bind(18,{arena,gateWeights});
-                        [enc setBufferOffset:w[4] atIndex:0];
-                        send(2048*4096/4/128,1,128);
-                        [enc endEncoding];
-                        [cmd encodeSignalEvent:gateReady value:l+1];
-                        enc=[cmd computeCommandEncoder];
-                        if (!enc) return false;
-                    }
-#ifdef MINI_EXPERIMENTAL
-                    bool paired=!session && l>=parallelLayers && rows<768;
-                    if (paired) {
-                        bind(20,{arena,arena,norm,a,b});
-                        [enc setBufferOffset:w[1] atIndex:0];
-                        [enc setBufferOffset:w[4] atIndex:1];
-                        [enc setBytes:&rows length:4 atIndex:5];
-                        send(128,(rows+63)/64,128);
-                    }
-#else
-                    constexpr bool paired=false;
+#ifdef MINI_GEMV
+                    if (session && rows==1) {
+                        MiniPath path=model->path;
+                        path.layer=l;
+                        bind(program.gemvBase+MiniProgram::Qkv,{x,arena,arena,arena,arena,arena,query,b,kv,rope});
+                        [enc setBufferOffset:w[0] atIndex:1];
+                        [enc setBufferOffset:w[1] atIndex:2];
+                        [enc setBufferOffset:w[4] atIndex:3];
+                        [enc setBufferOffset:w[2] atIndex:4];
+                        [enc setBufferOffset:w[3] atIndex:5];
+                        [enc setBytes:&path length:sizeof(path) atIndex:10];
+                        [enc setBytes:&model->types[l][0] length:4 atIndex:11];
+                        send(272,1,128);
+                    } else
 #endif
-                    if (!paired) project(w[1],4,2048,4096,norm,a);
-                    project(w[2],4,2048,256,norm,k);
-                    project(w[3],model->types[l][0],2048,256,norm,v);
-                    if (!paired && l>=parallelLayers) project(w[4],4,2048,4096,norm,b);
+                    {
+                        rms(w[0]);
+                        if (l<parallelLayers) {
+                            bind(18,{arena,gateWeights});
+                            [enc setBufferOffset:w[4] atIndex:0];
+                            send(2048*4096/4/128,1,128);
+                            [enc endEncoding];
+                            [cmd encodeSignalEvent:gateReady value:l+1];
+                            enc=[cmd computeCommandEncoder];
+                            if (!enc) return false;
+                        }
+#ifdef MINI_EXPERIMENTAL
+                        bool paired=!session && l>=parallelLayers && rows<768;
+                        if (paired) {
+                            bind(20,{arena,arena,norm,a,b});
+                            [enc setBufferOffset:w[1] atIndex:0];
+                            [enc setBufferOffset:w[4] atIndex:1];
+                            [enc setBytes:&rows length:4 atIndex:5];
+                            send(128,(rows+63)/64,128);
+                        }
+#else
+                        constexpr bool paired=false;
+#endif
+                        if (!paired) project(w[1],4,2048,4096,norm,a);
+                        project(w[2],4,2048,256,norm,k);
+                        project(w[3],model->types[l][0],2048,256,norm,v);
+                        if (!paired && l>=parallelLayers) project(w[4],4,2048,4096,norm,b);
+                    }
 #ifdef MINI_GEMV
                     if (session) {
                         if (!stage(MiniProfile::Attention)) return false;
                         MiniPath path=model->path;
                         path.layer=l;
                         const unsigned base=program.gemvBase;
-                        bind(base+MiniProgram::Append,{a,k,v,query,kv,rope});
-                        [enc setBytes:&path length:sizeof(path) atIndex:6];
-                        send(64,rows);
-                        bind(base+MiniProgram::Scores,{query,kv,scores});
-                        [enc setBytes:&path length:sizeof(path) atIndex:3];
-                        send((path.base+path.first+rows+3)/4,rows*8,128);
-                        bind(base+MiniProgram::Softmax,{scores});
-                        [enc setBytes:&path length:sizeof(path) atIndex:1];
-                        send(rows*32,1,128);
-                        bind(base+MiniProgram::Values,{scores,kv,b,context});
-                        [enc setBytes:&path length:sizeof(path) atIndex:4];
-                        send(8,rows*8,128);
+                        if (rows>1) {
+                            bind(base+MiniProgram::Append,{a,k,v,query,kv,rope});
+                            [enc setBytes:&path length:sizeof(path) atIndex:6];
+                            send(64,rows);
+                        }
+                        if (session->flash) {
+                            bind(base+MiniProgram::Flash,{query,kv,scores});
+                            [enc setBytes:&path length:sizeof(path) atIndex:3];
+                            send((path.base+path.first+rows+255)/256,rows*8,256);
+                            bind(base+MiniProgram::FlashMerge,{scores,b,context});
+                            [enc setBytes:&path length:sizeof(path) atIndex:3];
+                            send(rows*32);
+                        } else {
+                            bind(base+MiniProgram::Scores,{query,kv,scores});
+                            [enc setBytes:&path length:sizeof(path) atIndex:3];
+                            send((path.base+path.first+rows+3)/4,rows*4,128);
+                            bind(base+MiniProgram::Softmax,{scores});
+                            [enc setBytes:&path length:sizeof(path) atIndex:1];
+                            send(rows*32,1,128);
+                            bind(base+MiniProgram::Values,{scores,kv,b,context});
+                            [enc setBytes:&path length:sizeof(path) atIndex:4];
+                            send(8,rows*8,128);
+                        }
                     } else
 #endif
                     {
@@ -481,9 +551,18 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         send(rows*16,1,128);
                     }
                     if (!stage(MiniProfile::Output)) return false;
-                    project(w[5],4,4096,2048,context,shared);
-                    bind(11,{x,shared});
-                    send(64*rows);
+#ifdef MINI_GEMV
+                    if (session && rows==1) {
+                        bind(program.gemvBase+MiniProgram::ResAdd,{arena,context,x});
+                        [enc setBufferOffset:w[5] atIndex:0];
+                        send(64,1,128);
+                    } else
+#endif
+                    {
+                        project(w[5],4,4096,2048,context,shared);
+                        bind(11,{x,shared});
+                        send(64*rows);
+                    }
                     // Prompts need only the final logit row after the last
                     // KV write. Verification retains every lane through the head.
                     if (!session && l == 27) {
@@ -492,29 +571,33 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     }
                     if (!stage(l ? MiniProfile::Shared : MiniProfile::Dense)) return false;
                     rms(w[6]);
-                    unsigned width = l ? 512 : 8192;
+                    if (!session || !l) {
+                        unsigned width = l ? 512 : 8192;
 #ifdef MINI_GEMV
-                    if (session && rows==1) {
-                        bind(program.gemvBase+MiniProgram::SinglePair,{arena,arena,norm,a});
-                        [enc setBufferOffset:w[7] atIndex:0];
-                        [enc setBufferOffset:w[8] atIndex:1];
-                        [enc setBytes:&width length:4 atIndex:4];
-                        // Spread the small shared projection across more cores.
-                        if (l) send(width/8);
-                        else send(width/32,1,128);
-                    } else
+                        if (session && rows==1) {
+                            bind(program.gemvBase+MiniProgram::SinglePair,{arena,arena,norm,a});
+                            [enc setBufferOffset:w[7] atIndex:0];
+                            [enc setBufferOffset:w[8] atIndex:1];
+                            [enc setBytes:&width length:4 atIndex:4];
+                            send(width/32,1,128);
+                        } else
 #endif
-                    {
-                        project(w[7],4,2048,width,norm,a);
-                        project(w[8],4,2048,width,norm,b);
-                        bind(12,{a,b});
-                        send(rows*width/32);
+                        {
+                            project(w[7],4,2048,width,norm,a);
+                            project(w[8],4,2048,width,norm,b);
+                            bind(12,{a,b});
+                            send(rows*width/32);
+                        }
+                        project(w[9],model->types[l][1],width,2048,a,shared);
                     }
-                    project(w[9],model->types[l][1],width,2048,a,shared);
                     if (l && !stage(MiniProfile::Routed)) return false;
                     if (l) routed(norm,w+10,model->types[l][1],l);
                     if (!stage(MiniProfile::Other)) return false;
-                    bind(13,{x,shared,y,l <= 25 ? taps : b});
+#ifdef MINI_GEMV
+                    if (session && l) bind(program.gemvBase+MiniProgram::Merge,{x,projected,routes,taps});
+                    else
+#endif
+                        bind(13,{x,shared,y,l <= 25 ? taps : b});
                     if (residualOffset) [enc setBufferOffset:residualOffset atIndex:0];
                     bool save = model->taps && (l==1 || l==7 || l==13 || l==19 || l==25);
                     uint32_t finish[] = {l,save ? tap++ : 5u};
@@ -533,6 +616,12 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 rms(model->norm);
                 // Reuse projected scratch for all active vocabulary rows.
                 project(model->head,6,2048,130560,norm,projected,!session);
+#ifdef MINI_GEMV
+                if (session && model->top) {
+                    bind(program.gemvBase+MiniProgram::Argmax,{projected,prob});
+                    send(1,rows,256);
+                }
+#endif
                 rows = promptRows; // CPU gate overlap below still covers all rows.
             }
             [enc endEncoding];
@@ -567,9 +656,16 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (seconds && run>=warmup) seconds[run-warmup] = cmd.GPUEndTime - cmd.GPUStartTime;
         }
         if (model) {
-            memcpy(output, projected.contents, (session ? rows : 1)*130560*4);
+            if (session && model->top) memcpy(model->top,prob.contents,rows*16);
+            else memcpy(output, projected.contents, (session ? rows : 1)*130560*4);
             if (session) memcpy(model->hidden,norm.contents,rows*2048*4);
-            if (model->taps) memcpy(model->taps,taps.contents,rows*5*2048*4);
+            if (session) {
+                if (session->profile.wall && model->taps)
+                    fprintf(stderr,"mini_taps rows=%u direct=%d\n",rows,borrowedTaps);
+                session->lastTaps=model->taps && !borrowedTaps ? taps : nil;
+                session->tapRows=session->lastTaps ? rows : 0;
+            }
+            if (model->taps && !borrowedTaps) memcpy(model->taps,taps.contents,rows*5*2048*4);
         } else {
             if (seconds && rows<=16) {
                 unsigned unique=0;
@@ -632,6 +728,172 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
                 fprintf(stderr,"Q6_K head %.1f GB/s (18 dispatches)\n",18.*bytes/1e9/(cmd.GPUEndTime-cmd.GPUStartTime));
         }
         memcpy(output,y.contents,16*n*4);
+        return true;
+    }
+}
+#endif
+
+// All borrowed bindings are scoped to this synchronous submission. Only
+// fixed-size intermediate activations survive a draft or KV rewind.
+extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
+                                const uint8_t *const *matrices, const float *const *norms,
+                                const uint32_t *ids, const float *features, uint16_t *k, uint16_t *v,
+                                const uint32_t *shape, float *hidden, uint32_t *top) {
+#ifndef MINI_GEMV
+    return false;
+#else
+    @autoreleasepool {
+        const auto &program=*s->program;
+        auto device=program.device;
+        const unsigned base=program.gemvBase, rows=shape[0], pending=shape[1], total=rows+pending;
+        auto view=[&](const void *ptr,size_t bytes)->Buffer {
+            if ((uintptr_t(ptr)|bytes)&(getpagesize()-1)) return nil;
+            return [device newBufferWithBytesNoCopy:const_cast<void *>(ptr) length:bytes
+                                             options:MTLResourceStorageModeShared deallocator:nil];
+        };
+        auto keys=view(k,(size_t(shape[2])*2560+16383)&~size_t(16383));
+        auto values=view(v,(size_t(shape[3])*2560+16383)&~size_t(16383));
+        if (!keys || !values) return false;
+        Buffer weights[37];
+        auto &scales=s->draft.scales;
+        const unsigned widths[]={4096,256,256,4096,8192,8192,8192};
+        for (unsigned i=0;i<37;++i) {
+            unsigned width=i==0 ? 10240 : i==36 ? 16384 : widths[(i-1)%7];
+            weights[i]=view(matrices[i],width*1152);
+            if (!weights[i]) return false;
+        }
+        for (unsigned i=0;i<22;++i) {
+            unsigned width=i==21 || i%4<2 ? 2048 : 128;
+            // Reuse storage only. A new sidecar may supply different norms.
+            if (!scales[i]) {
+                scales[i]=[device newBufferWithLength:width*4 options:MTLResourceStorageModeShared];
+                if (!scales[i]) return false;
+            }
+            memcpy(scales[i].contents,norms[i],width*4);
+        }
+        auto &draft=s->draft;
+        unsigned next=0;
+        auto scratch=[&](unsigned count)->Buffer {
+            auto &slot=draft.buffers[next++];
+            if (!slot) slot=[device newBufferWithLength:count*4 options:MTLResourceStorageModeShared];
+            return slot;
+        };
+        auto x=scratch(8*2048), norm=scratch(16*2048), fc=scratch(9*2048);
+        auto q=scratch(8*4096), key=scratch(16*256), val=scratch(16*256);
+        auto context=scratch(8*4096), proj=scratch(8*2048), gate=scratch(8*8192);
+        auto up=scratch(8*8192), output=scratch(8*16384), input=scratch(9*10240);
+        for (unsigned i=0;i<next;++i) if (!draft.buffers[i]) return false;
+        auto cmd=[s->queue commandBuffer];
+        auto enc=[cmd computeCommandEncoder];
+        if (!enc) return false;
+        auto bind=[&](unsigned op,std::initializer_list<Buffer> args) {
+            [enc setComputePipelineState:program.ops[op]];
+            unsigned i=0;
+            for (auto b:args) [enc setBuffer:b offset:0 atIndex:i++];
+        };
+        auto send=[&](unsigned w,unsigned h=1,unsigned threads=32) {
+            [enc dispatchThreadgroups:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+        };
+        auto linear=[&](unsigned i,Buffer src,Buffer dst,unsigned in,unsigned out,unsigned n) {
+            bool tile=n>=5 && n<=8;
+            bind(base+(tile ? MiniProgram::DraftTile : MiniProgram::Linear4),{weights[i],src,dst});
+            uint32_t dims[]={in,out,n};
+            [enc setBytes:dims length:sizeof(dims) atIndex:3];
+            if (tile) send(out/16);
+            else send(out/32,1,128);
+        };
+        bind(base+MiniProgram::Embed,{s->weights});
+        [enc setBufferOffset:embedding atIndex:0];
+        [enc setBytes:ids length:rows*4 atIndex:1];
+        [enc setBuffer:x offset:0 atIndex:2];
+        send(64,rows);
+        if (pending) {
+            // A tree commit can select nonconsecutive siblings, or the
+            // features can come from CPU prefill. Reuse only an exact prefix.
+            size_t bytes=pending*10240*4;
+            if (s->lastTaps && pending<=s->tapRows && !memcmp(s->lastTaps.contents,features,bytes)) input=s->lastTaps;
+            else if (auto borrowed=view(features,bytes)) input=borrowed;
+            else memcpy(input.contents,features,bytes);
+            linear(0,input,fc,10240,2048,pending);
+            bind(7,{fc,scales[0],norm});
+            [enc setBufferOffset:rows*2048*4 atIndex:2];
+            send(pending);
+        }
+        uint32_t args[8];
+        memcpy(args,shape,sizeof(args));
+        for (unsigned l=0;l<5;++l) {
+            unsigned m=1+l*7,a=1+l*4;
+            args[7]=l;
+            bind(7,{x,scales[a],norm});
+            send(rows);
+            linear(m,norm,q,2048,4096,rows);
+            linear(m+1,norm,key,2048,256,total);
+            linear(m+2,norm,val,2048,256,total);
+            auto rotate=[&](Buffer src,unsigned index,unsigned heads,unsigned count) {
+                bind(base+MiniProgram::DraftRotate,{src,scales[index],val,keys,values});
+                [enc setBytes:args length:sizeof(args) atIndex:5];
+                [enc setBytes:&heads length:4 atIndex:6];
+                send(heads,count);
+            };
+            rotate(q,a+1,32,rows);
+            rotate(key,a+2,2,total);
+            bind(base+MiniProgram::DraftAttention,{q,key,val,keys,values,context});
+            [enc setBytes:args length:sizeof(args) atIndex:6];
+            send(rows*32,1,128);
+            linear(m+3,context,proj,4096,2048,rows);
+            bind(11,{x,proj});
+            send(rows*16,1,128);
+            bind(7,{x,scales[a+3],norm});
+            send(rows);
+            linear(m+4,norm,gate,2048,8192,rows);
+            linear(m+5,norm,up,2048,8192,rows);
+            bind(12,{gate,up});
+            send(rows*64,1,128);
+            linear(m+6,gate,proj,8192,2048,rows);
+            bind(11,{x,proj});
+            send(rows*16,1,128);
+        }
+        bind(7,{x,scales[21],norm});
+        send(rows);
+        linear(36,norm,output,2048,16384,rows);
+        bind(base+MiniProgram::DraftTop,{output,proj});
+        send(rows,1,256);
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
+        memcpy(hidden,norm.contents,rows*2048*4);
+        memcpy(top,proj.contents,rows*64*8);
+        if (s->profile.wall)
+            fprintf(stderr,"mini_draft rows=%u pending=%u gpu_ms=%.4f\n",
+                    rows,pending,1000*(cmd.GPUEndTime-cmd.GPUStartTime));
+        return true;
+    }
+#endif
+}
+
+#ifdef MINI_GEMV
+// Exercise the shortlist independently of the target verifier, which
+// can hide incorrect proposals by rejecting them all.
+extern "C" bool oxe_mini_top_probe(const char *source, const float *input, uint32_t *pairs) {
+    @autoreleasepool {
+        const auto &p=mini_program(source,true);
+        if (!p.ops) return false;
+        auto queue=[p.device newCommandQueue];
+        auto cmd=[queue commandBuffer];
+        auto enc=[cmd computeCommandEncoder];
+        auto x=[p.device newBufferWithBytes:input length:16384*4 options:MTLResourceStorageModeShared];
+        auto y=[p.device newBufferWithLength:64*8 options:MTLResourceStorageModeShared];
+        if (!x || !y || !enc) return false;
+        [enc setComputePipelineState:p.ops[p.gemvBase+MiniProgram::DraftTop]];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:y offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
+        memcpy(pairs,y.contents,64*8);
         return true;
     }
 }

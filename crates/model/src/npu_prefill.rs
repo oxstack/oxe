@@ -228,7 +228,10 @@ pub struct Stats {
     pub calls: u64,
     pub rows: u64,
     pub host_scratch_bytes: usize,
+    /// Total reserved across all PDs, including staging and expert slabs.
     pub reserved_dma_bytes: usize,
+    /// Actual backend session count after device admission and fallback.
+    pub pd_sessions: usize,
     pub occupied_weight_bytes: usize,
     pub first_error: Option<String>,
     pub accelerator: Option<NpuStats>,
@@ -488,6 +491,12 @@ impl PdUsage {
             .get(session)
             .map(|a| a.load(Ordering::Acquire))
             .unwrap_or(0)
+    }
+
+    fn total_reserved_bytes(&self) -> usize {
+        self.reserved.iter().fold(0usize, |total, bytes| {
+            total.saturating_add(bytes.load(Ordering::Acquire))
+        })
     }
 
     fn used_slots(&self, session: usize) -> usize {
@@ -4166,6 +4175,8 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
     static TEST_NPU_ATTN_MODE: std::cell::Cell<Option<NpuAttnMode>> =
         const { std::cell::Cell::new(None) };
+    static TEST_NPU_ATTN_HYBRID_CPU_PERMILLE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
     static TEST_NPU_ATTN_HYBRID_GPU_PERMILLE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static TEST_NPU_ATTN_HYBRID_UA_GPU_PERMILLE: std::cell::Cell<Option<usize>> =
@@ -4230,6 +4241,10 @@ pub(crate) fn npu_attn_hybrid_ua_gpu_permille_env() -> Option<usize> {
 }
 
 pub(crate) fn npu_attn_hybrid_cpu_permille_env() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(v) = TEST_NPU_ATTN_HYBRID_CPU_PERMILLE.with(|c| c.get()) {
+        return Some(v);
+    }
     std::env::var("OXE_NPU_ATTN_HYBRID_CPU_PERMILLE")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -6690,7 +6705,7 @@ impl Prefill {
                     cpu_f32_matrices,
                     prepared: s.linears + dense_q6k_count * 3,
                     skipped,
-                    reserved_dma_bytes: reserved_pd,
+                    pd_sessions: ns,
                     occupied_weight_bytes: s.weights_bytes,
                     weights_fmt: if w8a8_active {
                         w8a8_weights_fmt(w8a8_cfg, swiglu_supported && swiglu_ffns > 0)
@@ -9445,7 +9460,7 @@ impl Prefill {
         s.verify_calls = self.verify_calls.load(Ordering::Relaxed);
         s.attn_calls = self.attn_calls();
         s.attn_kv_q8_calls = self.attn_kv_q8_calls();
-        s.reserved_dma_bytes = self.pd_usage.reserved_bytes(0);
+        s.reserved_dma_bytes = self.pd_usage.total_reserved_bytes();
         s.pd_used_slots = self.pd_usage.used_slots(0);
         s.expert_units_started_during_shared = self.experts_during_shared.load(Ordering::Relaxed);
         s.accelerator = Some(self.ctx.stats());

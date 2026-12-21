@@ -53,7 +53,7 @@ fn main() -> Result<(), String> {
         ));
     }
     eng.reset();
-    let check = |lane: usize, i: usize, g: u32| {
+    let check = |eng: &Engine, lane: usize, i: usize, g: u32| {
         let (winner, row, taps, _) = &reference[i];
         assert_eq!(g, *winner);
         for (a, b) in [
@@ -71,13 +71,31 @@ fn main() -> Result<(), String> {
     for n in 1..=16 {
         let out = eng.verify(&pool, &ids[..n]);
         for (i, &g) in out[..n].iter().enumerate() {
-            check(i, i, g);
+            check(&eng, i, i, g);
+        }
+        let expected: Vec<_> = (0..n).map(|i| eng.gather_argmax_top2(i)).collect();
+        // Greedy scope must leave the same confidence values and winners.
+        let scope = eng.argmax_head_scope();
+        let greedy = eng.verify(&pool, &ids[..n]);
+        drop(scope);
+        assert_eq!(out, greedy);
+        for (i, &(id, best, second)) in expected.iter().enumerate() {
+            let (winner, a, b) = eng.gather_argmax_top2(i);
+            assert_eq!(
+                (winner, a.to_bits(), b.to_bits()),
+                (id, best.to_bits(), second.to_bits())
+            );
         }
         eng.commit(n);
         assert!(state(&eng) == reference[n - 1].3);
         eng.reset();
         println!("width={n} bitwise logits, taps and KV passed");
     }
+    let mut slot = eng.alloc_slot_kv()?;
+    eng.swap_slot_kv(&mut slot);
+    assert_eq!(eng.step(&pool, ids[0]), reference[0].0);
+    eng.swap_slot_kv(&mut slot);
+    drop(slot);
     eng.read_state(&mut reference[2].3.as_slice(), 3).unwrap();
     let snap = eng.save_recurrent();
     let tree = eng.verify_tree(
@@ -86,7 +104,7 @@ fn main() -> Result<(), String> {
         &[-1, 0, 0, 1, 2],
     );
     for (i, lane) in [0, 2, 4].into_iter().enumerate() {
-        check(lane, i + 3, tree[lane]);
+        check(&eng, lane, i + 3, tree[lane]);
     }
     eng.commit_tree(&[0, 2, 4]);
     assert!(state(&eng) == reference[5].3);
@@ -94,7 +112,7 @@ fn main() -> Result<(), String> {
     let (copy, n) = eng.verify_copy(&pool, &ids[3..], &[1.; 13]);
     assert_eq!(n, 13);
     for (i, &g) in copy[..n].iter().enumerate() {
-        check(i, i + 3, g);
+        check(&eng, i, i + 3, g);
     }
     eng.commit(2);
     assert!(state(&eng) == reference[4].3);
@@ -144,10 +162,19 @@ fn main() -> Result<(), String> {
     }
     long.truncate(4096);
     assert_eq!(long.len(), 4096);
-    if sidecar.as_os_str() == "--profile" {
+    if matches!(
+        sidecar.to_str(),
+        Some("--profile" | "--profile512" | "--profile2048")
+    ) {
+        if sidecar.as_os_str() == "--profile512" {
+            long.truncate(512);
+        } else if sidecar.as_os_str() == "--profile2048" {
+            long.truncate(2048);
+        }
         let mut e = make()?;
         oxe_metal::moe::attach(&mut e)?;
         let mut t = oxe_metal::resident_prompt(&mut e, &long).ok_or("resident 4096")?;
+        let _head = e.argmax_head_scope();
         for step in 0..32 {
             let start = Instant::now();
             t = e.step(&pool, t);
@@ -159,17 +186,31 @@ fn main() -> Result<(), String> {
         }
         return Ok(());
     }
-    let mut plain = [Vec::new(), Vec::new()];
-    for case in ["prose", "rust", "warm", "linear", "tree", "cold"] {
+    let mut plain = std::collections::HashMap::new();
+    for (case, workload) in [
+        ("prose", "prose"),
+        ("rust", "rust"),
+        ("warm", "warm"),
+        ("linear", "rust"),
+        ("tree", "rust"),
+        ("tree_prose", "prose"),
+        ("tree_warm", "warm"),
+        ("cold", "cold"),
+    ] {
+        let tree = case.starts_with("tree");
+        let speculative = tree || case == "linear";
         let mut cpu = Vec::new();
         let mut metal = Vec::new();
         for gpu in [false, true, true, false] {
             let mut e = make()?;
-            let mut draft = if matches!(case, "linear" | "tree") {
-                let d = DsparkModel::load(&sidecar, 28, 2048, 130560, 4352, 8)?;
+            let mut draft = if speculative {
+                let mut d = DsparkModel::load(&sidecar, 28, 2048, 130560, 4352, 8)?;
+                if std::env::var("OXE_MINI_METAL_DSPARK").as_deref() == Ok("on") {
+                    d.apply_draft_vocab_from_env(&target)?;
+                }
                 let mut driver = DsparkDriver::new(&mut e, d, 0)?;
                 driver.sam_enabled = false;
-                driver.tree_enabled = case == "tree";
+                driver.tree_enabled = tree;
                 driver.horizon = driver.tree_enabled;
                 Some(driver)
             } else {
@@ -178,13 +219,18 @@ fn main() -> Result<(), String> {
             if gpu {
                 oxe_metal::moe::attach(&mut e)?;
             }
-            let prompt = match case {
+            let prompt = match workload {
                 "prose" => &prose,
                 "cold" => &long,
                 _ => &code,
             };
-            if case == "warm" {
+            if workload == "warm" {
                 oxe_metal::resident_prompt(&mut e, &long[..512]).ok_or("resident warm prefix")?;
+                // The discarded edit must never enter the draft prefix.
+                if let Some(d) = &mut draft {
+                    d.model
+                        .queue_prefill_features(&pool, e.tapped_prefill(), 0, 512);
+                }
                 let saved = e.save_recurrent();
                 e.prefill(&pool, &prose, 256);
                 e.restore_recurrent(&saved);
@@ -200,10 +246,11 @@ fn main() -> Result<(), String> {
             let pp = start.elapsed().as_secs_f64();
             let mut ids = Vec::with_capacity(80);
             let mut block = Vec::new();
+            let _head = e.argmax_head_scope();
             let start = Instant::now();
             while ids.len() < 64 {
                 if let Some(d) = &mut draft {
-                    if case == "tree" {
+                    if tree {
                         d.step_tree(&e, &pool, next, &mut block);
                     } else {
                         d.step(&e, &pool, next, &mut block);
@@ -217,12 +264,17 @@ fn main() -> Result<(), String> {
                 }
             }
             let sec = start.elapsed().as_secs_f64();
-            let (accepted, drafted) = draft.map_or((0, 0), |d| (d.stats.accepted, d.stats.drafted));
-            if matches!(case, "linear" | "tree") {
-                assert_eq!(plain[gpu as usize], ids[..64], "{case} gpu={gpu}");
+            if gpu && std::env::var("OXE_MINI_METAL_DSPARK").as_deref() == Ok("on") {
+                if let Some(d) = &draft {
+                    eprintln!("Metal draft rounds={}", d.model.metal_rounds);
+                    assert!(d.model.metal_rounds > 0);
+                }
             }
-            if case == "rust" {
-                plain[gpu as usize] = ids[..64].to_vec();
+            let (accepted, drafted) = draft.map_or((0, 0), |d| (d.stats.accepted, d.stats.drafted));
+            if speculative {
+                assert_eq!(plain[&(workload, gpu)], ids[..64], "{case} gpu={gpu}");
+            } else {
+                plain.insert((workload, gpu), ids[..64].to_vec());
             }
             let reference = if gpu { &mut metal } else { &mut cpu };
             if reference.is_empty() {

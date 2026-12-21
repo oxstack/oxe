@@ -769,6 +769,8 @@ struct ThpBytes {
     #[cfg(not(target_os = "linux"))]
     buf: Box<[u64]>,
     #[cfg(not(target_os = "linux"))]
+    offset: usize,
+    #[cfg(not(target_os = "linux"))]
     len: usize,
 }
 
@@ -811,10 +813,19 @@ impl ThpBytes {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Self {
-                buf: vec![0u64; len.div_ceil(8)].into_boxed_slice(),
-                len,
-            }
+            // Page-align large Apple buffers for synchronous no-copy Metal views.
+            let pad = if cfg!(all(target_os = "macos", target_arch = "aarch64")) && len >= 262144 {
+                2048
+            } else {
+                0
+            };
+            let buf = vec![0u64; len.div_ceil(8) + 2 * pad].into_boxed_slice();
+            let offset = if pad == 0 {
+                0
+            } else {
+                buf.as_ptr().align_offset(16384)
+            };
+            Self { buf, offset, len }
         }
     }
 
@@ -831,7 +842,7 @@ impl ThpBytes {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            self.buf.as_ptr() as *const u8
+            self.buf[self.offset..].as_ptr() as *const u8
         }
     }
 
@@ -843,12 +854,15 @@ impl ThpBytes {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            self.buf.as_mut_ptr() as *mut u8
+            self.buf[self.offset..].as_mut_ptr() as *mut u8
         }
     }
 
     #[inline]
-    #[cfg(feature = "npu-prefill")]
+    #[cfg(any(
+        feature = "npu-prefill",
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
             &[]
@@ -866,6 +880,15 @@ impl ThpBytes {
             // SAFETY: backing buffer is valid for self.len bytes.
             unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
         }
+    }
+
+    #[inline]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn metal_kv(&mut self) -> &mut [u16] {
+        let n = self.len.next_multiple_of(16384) / 2;
+        assert!(n <= (self.buf.len() - self.offset) * 4);
+        // SAFETY: initialized page padding belongs to this exclusive allocation.
+        unsafe { std::slice::from_raw_parts_mut(self.as_u16_mut_ptr(), n) }
     }
 
     #[inline]
@@ -989,7 +1012,10 @@ impl DsparkWeight {
         }
     }
 
-    #[cfg(feature = "npu-prefill")]
+    #[cfg(any(
+        feature = "npu-prefill",
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     #[inline]
     fn packed_q4k_slice(&self) -> Option<&[u8]> {
         match self {
@@ -2069,9 +2095,31 @@ impl DraftScratch {
     }
 }
 
+/// Borrowed only for one synchronous submission. Matrix order is FC,
+/// then Q/K/V/O/gate/up/down per layer, then the static vocabulary.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub struct MiniDraft<'a> {
+    pub matrices: Vec<&'a [u8]>,
+    pub norms: Vec<&'a [f32]>,
+    pub ids: &'a [u32],
+    pub taps: &'a [f32],
+    pub k: &'a mut [u16],
+    pub v: &'a mut [u16],
+    pub context: usize,
+    pub stride: usize,
+    pub start: usize,
+    pub end: usize,
+    pub position: usize,
+    pub hidden: &'a mut [f32],
+    pub top: &'a mut [[u32; 2]],
+}
+
 /// Native DSpark parallel block-diffusion drafter with single-job fused execution,
 /// 2-slice `Q4_K_8x8` hot vocab, Top-64 NEON Markov rerank, and lazy deferred KV injection.
 pub struct DsparkModel {
+    metal_q4: bool,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub metal_rounds: usize,
     pub cfg: DsparkConfig,
     pub quant: DsparkQuant,
     pub markov_mode: MarkovMode,
@@ -2295,7 +2343,19 @@ impl DsparkModel {
         // Under default mixed-precision `Q4K`, keep context projection `fc` and `K/V` projections
         // (<7% of backbone params) in `Q8_0` so cross-attention KV injection stays full precision
         // while the 5 layers' big dense projections (`Q, O, Gate, Up, Down`, ~93%) use MSE-`Q4_K`.
+        let metal_q4 = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && quant == DsparkQuant::Q4K
+            && n_layer == 5
+            && n_embd == 2048
+            && n_head == 32
+            && n_head_kv == 2
+            && head_dim == 128
+            && n_ff == 8192
+            && n_vocab == 130560
+            && cfg.tap_layers.len() == 5
+            && std::env::var("OXE_MINI_METAL_DSPARK").as_deref() == Ok("on");
         let kv_fc_quant = match quant {
+            DsparkQuant::Q4K if metal_q4 => DsparkQuant::Q4K,
             DsparkQuant::Q4K => DsparkQuant::Q8_0,
             other => other,
         };
@@ -2498,6 +2558,9 @@ impl DsparkModel {
             .unwrap_or(usize::MAX)
             .min(dspark_max_ctx_from_env());
         let model = Self {
+            metal_q4,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_rounds: 0,
             cfg,
             quant,
             markov_mode,
@@ -2716,7 +2779,10 @@ impl DsparkModel {
     ) -> Result<Option<usize>, String> {
         self.apply_draft_vocab(
             target_gguf,
-            std::env::var("OXE_DSPARK_DRAFT_VOCAB").ok().as_deref(),
+            std::env::var("OXE_DSPARK_DRAFT_VOCAB")
+                .ok()
+                .as_deref()
+                .or(self.metal_q4.then_some("16384")),
         )
     }
 
@@ -2786,7 +2852,11 @@ impl DsparkModel {
         let rows = self.set_draft_vocab_2slice_quant(
             target_gguf,
             &ids,
-            DEFAULT_DYNAMIC_DRAFT_VOCAB,
+            if self.metal_q4 && raw == Some("16384") {
+                0
+            } else {
+                DEFAULT_DYNAMIC_DRAFT_VOCAB
+            },
             head_quant,
         )?;
         if let Some(dh) = &mut self.draft_head {
@@ -2840,6 +2910,9 @@ impl DsparkModel {
 
     /// Distinguish persisted draft KV by the actual feature and K/V projections.
     pub fn draft_kv_suffix(&self) -> String {
+        if self.metal_q4 {
+            return ":mini-metal-q4-v1".into();
+        }
         let flags = std::iter::once(self.fc.is_ane()).chain(
             self.layers
                 .iter()
@@ -3507,6 +3580,91 @@ impl DsparkModel {
         seed_arr[..n_seed].copy_from_slice(&seed_toks[..n_seed]);
 
         // Output slots written by thread 0 at the end of the single persistent job (in Top-64 mode).
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let gpu_done = false;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut gpu_done = false;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_q4
+            && use_top64
+            && n_rows == 16384
+            && n_dyn == 0
+            && n_blk <= 7
+            && n_pend <= 16
+            && self.cfg.rms_eps == 1e-6
+            && self.cfg.rope_freq_base == 5_000_000.
+            && self.kv.n_ctx >= 128
+        {
+            if let (Some(backend), Some(head)) = (
+                &target.mini,
+                self.draft_head
+                    .as_ref()
+                    .filter(|h| h.head_quant == DraftHeadQuant::Q4K),
+            ) {
+                let mut ids = [self.cfg.mask_token_id; 7];
+                ids[0] = x_anchor;
+                ids[1..1 + n_seed].copy_from_slice(&seed_arr[..n_seed]);
+                let mut norms = vec![self.enc_output_norm.as_ref()];
+                let mut matrices = vec![self.fc.packed_q4k_slice()];
+                for l in &self.layers {
+                    norms.extend([
+                        l.attn_norm.as_ref(),
+                        l.attn_q_norm.as_deref().unwrap_or_default(),
+                        l.attn_k_norm.as_deref().unwrap_or_default(),
+                        l.ffn_norm.as_ref(),
+                    ]);
+                    matrices.extend(
+                        [
+                            &l.attn_q,
+                            &l.attn_k,
+                            &l.attn_v,
+                            &l.attn_out,
+                            &l.ffn_gate,
+                            &l.ffn_up,
+                            &l.ffn_down,
+                        ]
+                        .map(DsparkWeight::packed_q4k_slice),
+                    );
+                }
+                norms.push(&self.output_norm);
+                matrices.push(Some(head.static_w.as_slice()));
+                if let Some(matrices) = matrices.into_iter().collect::<Option<Vec<_>>>() {
+                    let mut top = [[0u32; 2]; 7 * MARKOV_TOP_K];
+                    let top = &mut top[..n_blk * MARKOV_TOP_K];
+                    gpu_done = backend.lock().unwrap().draft(MiniDraft {
+                        matrices,
+                        norms,
+                        ids: &ids[..n_blk],
+                        taps: &self.pending_taps[..n_pend * fc_k],
+                        k: self.kv.k.metal_kv(),
+                        v: self.kv.vt.metal_kv(),
+                        context: self.kv.n_ctx,
+                        stride: self.kv.v_stride,
+                        start: self
+                            .kv
+                            .start
+                            .min(kv_end_after_pend)
+                            .max(kv_end_after_pend.saturating_sub(self.attention_window)),
+                        end: kv_end_after_pend,
+                        position: pos,
+                        hidden: &mut self.scratch.u_norm[..n_blk * de],
+                        top,
+                    });
+                    gpu_done &= top
+                        .iter()
+                        .all(|&[id, bits]| id < 16384 && f32::from_bits(bits).is_finite());
+                    if gpu_done {
+                        for (dst, &[id, bits]) in
+                            self.scratch.top64_global.iter_mut().zip(top.iter())
+                        {
+                            *dst = (id, f32::from_bits(bits));
+                        }
+                        self.scratch.top64_counts[..n_blk].fill(MARKOV_TOP_K);
+                        self.metal_rounds += 1;
+                    }
+                }
+            }
+        }
         let mut out_drafts = [0u32; MAX_LANES];
         let mut out_confs = [1.0f32; MAX_LANES];
         let mut out_len = 0usize;
@@ -3583,8 +3741,7 @@ impl DsparkModel {
             let top64_evals_ptr = (&mut top64_evals as *mut u64) as usize;
             let prof_ptr = prof_us.as_mut_ptr() as usize;
 
-            // ONE SINGLE PERSISTENT `pool.run_job` FOR THE ENTIRE DRAFT STEP!
-            pool.run_job(&|ctx: &mut Ctx| {
+            let cpu_backbone = |ctx: &mut Ctx| {
                 let tid = ctx.tid;
                 let t_p0 = if prof && tid == 0 {
                     Some(Instant::now())
@@ -4554,7 +4711,17 @@ impl DsparkModel {
                     (r0, r1, 0, 0)
                 };
 
-                if use_top64 {
+                (s0, s1, d0, d1, t_p3)
+            };
+            pool.run_job(&|ctx: &mut Ctx| {
+                let tid = ctx.tid;
+                let (s0, s1, d0, d1, t_p3) = if gpu_done {
+                    (0, 0, 0, 0, None)
+                } else {
+                    cpu_backbone(ctx)
+                };
+
+                if use_top64 && !gpu_done {
                     // Fused L1/L2-hot local Top-64 extraction for each slot `k in i_beg..n_blk`!
                     for k in i_beg..n_blk {
                         let dst_off = (tid * MAX_LANES + k) * MARKOV_TOP_K;
@@ -4595,6 +4762,8 @@ impl DsparkModel {
                         si += nth;
                     }
                     ctx.barrier();
+                }
+                if use_top64 {
                     if let Some(t3) = t_p3 {
                         unsafe {
                             *(prof_ptr as *mut u64).add(4) = t3.elapsed().as_micros() as u64;
@@ -10559,6 +10728,21 @@ pub mod horizon;
 mod sampled_tree;
 
 impl DsparkDriver {
+    // Wide neural bursts often load many new experts for rejected lanes.
+    // Keep exact copy opportunities independent of the last neural result.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn neural_width(&self, eng: &Engine, limit: usize) -> usize {
+        if eng.mini_metal_active() {
+            limit.min(if matches!(self.last, Some((_, 1))) {
+                4
+            } else {
+                8
+            })
+        } else {
+            limit
+        }
+    }
+
     pub fn new(eng: &mut Engine, model: DsparkModel, depth: usize) -> Result<Self, String> {
         let max_d = model.cfg.max_draft_tokens();
         let depth = if depth == 0 { max_d } else { depth.min(max_d) };
@@ -11444,6 +11628,10 @@ impl DsparkDriver {
             return;
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let max_verify = self.neural_width(eng, max_verify);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let k_max = k_max.min(max_verify - 1);
         let tree_max_verify = max_verify.min(SPEC_TREE_MAX_VERIFY);
         let budget = if self.depth >= single_cap {
             tree_max_verify
@@ -11963,6 +12151,9 @@ impl DsparkDriver {
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let k_max = self.neural_width(eng, k_max + 1) - 1;
 
         // Guard decision + linear Arm 2 (`CheapTree`) vs Arm 4 (`Plain`).
         let allow_branching = eng.plan.desc.n_recurrent() == 0;
