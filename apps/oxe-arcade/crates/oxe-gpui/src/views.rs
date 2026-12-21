@@ -588,6 +588,16 @@ impl OxeArcadeView {
             v.overlay = Some(Overlay::Selector)
         })
     }
+    fn unload_button(&self, name: &'static str, cx: &Cx) -> Option<Div> {
+        if self.busy == Some("Unloading…") {
+            return Some(muted_key(self.p, "Unloading…"));
+        }
+        (self.busy.is_none()
+            && self.snapshot.as_ref().is_some_and(|s| s.control.is_some())
+            && can_unload(self.local()))
+        .then(|| div().child(key(self.p, name, false, cx, |v, _, cx| v.unload_model(cx))))
+    }
+
     fn home(&self, cx: &Cx) -> Div {
         let p = self.p;
         let (state, color) = self.status();
@@ -747,10 +757,17 @@ impl OxeArcadeView {
                             .child(led(color))
                             .child(label(state, color)),
                     )
-                    .child(label(
-                        format!("{silicon}   /   {backend}      ·      Resident   {active}"),
-                        NIGHT.secondary,
-                    ))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(label(
+                                format!(
+                                    "{silicon}   /   {backend}      ·      Resident   {active}"
+                                ),
+                                NIGHT.secondary,
+                            ))
+                            .children(self.unload_button("Unload from RAM", cx)),
+                    )
                     .child(
                         row()
                             .justify_between()
@@ -1163,6 +1180,20 @@ impl OxeArcadeView {
             grid = grid.child(cards);
         }
         col()
+            .children(self.unload_button("Unload", cx).map(|button| {
+                panel(p).child(
+                    row()
+                        .justify_between()
+                        .child(label(
+                            self.local()["active_model"]
+                                .as_str()
+                                .unwrap_or("Model")
+                                .to_owned(),
+                            p.text,
+                        ))
+                        .child(button),
+                )
+            }))
             .children(
                 self.transfer
                     .as_ref()
@@ -2370,6 +2401,30 @@ mod tests {
 #[cfg(test)]
 mod alignment {
     use super::*;
+
+    #[test]
+    fn unload_requires_an_idle_resident_model() {
+        for (state, allowed) in [
+            ("Ready", true),
+            ("Hibernated", true),
+            ("Busy", false),
+            ("Empty", false),
+            ("Loading", false),
+            ("Offline", false),
+        ] {
+            assert_eq!(
+                can_unload(&json!({"state": state, "active_model": "demo"})),
+                allowed
+            );
+            assert!(!can_unload(&json!({"state": state})));
+        }
+        assert!(!can_unload(
+            &json!({"state":"Hibernated","active_model":"demo","active_requests":1})
+        ));
+        assert!(!can_unload(
+            &json!({"state":"Ready","active_model":"demo","queued_requests":1})
+        ));
+    }
 
     #[test]
     fn agent_connect_uses_only_catalog_text_models() {

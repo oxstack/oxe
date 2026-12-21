@@ -490,6 +490,8 @@ impl ClientAccess {
 struct LiveHost {
     current: tokio::sync::RwLock<Arc<Host>>,
     reload: Arc<Semaphore>,
+    // Cover HTTP work before it acquires a supervisor lease. Streams keep the lease.
+    request_admission: tokio::sync::RwLock<()>,
 }
 
 impl LiveHost {
@@ -497,13 +499,14 @@ impl LiveHost {
         Arc::new(Self {
             current: tokio::sync::RwLock::new(host),
             reload: Arc::new(Semaphore::new(1)),
+            request_admission: tokio::sync::RwLock::new(()),
         })
     }
 }
 
 async fn handle(
     request: Request<Incoming>,
-    host: Arc<LiveHost>,
+    live: Arc<LiveHost>,
     access: &ClientAccess,
     address: SocketAddr,
     peer: SocketAddr,
@@ -513,15 +516,18 @@ async fn handle(
         return reply;
     }
     if request.uri().path().starts_with("/_control/") {
-        return control::route(request, host, address, peer, !access.keys.is_empty()).await;
+        return control::route(request, live, address, peer, !access.keys.is_empty()).await;
     }
-    let host = host.current.read().await.clone();
+    let host = live.current.read().await.clone();
     match (request.method(), request.uri().path()) {
         (_, path)
             if path.starts_with("/_local/mesh/")
                 && host.mesh_worker.get().is_some()
                 && host.active_requests.load(Ordering::Acquire) == 0 =>
         {
+            let Ok(_request) = live.request_admission.try_read() else {
+                return busy_response(messages);
+            };
             match host
                 .mesh_worker
                 .get()
@@ -543,6 +549,9 @@ async fn handle(
         }
         (&Method::GET, "/v1/realtime")
         | (&Method::POST, "/v1/audio/speech" | "/v1/audio/transcriptions") => {
+            let Ok(_request) = live.request_admission.try_read() else {
+                return busy_response(messages);
+            };
             let Some(_admission) = server::http::Admission::enter() else {
                 return busy_response(messages);
             };
@@ -560,6 +569,9 @@ async fn handle(
         | (&Method::POST, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens")
         | (&Method::POST, "/v1/completions")
         | (&Method::POST, "/v1/responses" | "/responses") => {
+            let Ok(_request) = live.request_admission.try_read() else {
+                return busy_response(messages);
+            };
             let Some(_admission) = server::http::Admission::enter() else {
                 return busy_response(messages);
             };
@@ -2875,12 +2887,14 @@ impl Host {
 
     // Hold this lock through TERM and reap so even an idle tick racing an
     // incoming chat cannot overlap its allocation with the old image child.
-    fn evict_image(&self) -> io::Result<()> {
+    fn evict_image(&self) -> io::Result<Option<String>> {
         let mut idle = self.idle_image.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(image) = idle.take() {
+            let model = image.child.status().model.map(str::to_owned);
             image.child.finish_transient()?;
+            return Ok(model);
         }
-        Ok(())
+        Ok(None)
     }
 
     // Drive the normal supervisor pressure guard while an image child is parked.
@@ -3549,11 +3563,41 @@ impl Host {
         self.evict_image()?;
         self.pool.clear();
         self.clear_healthy();
-        let deadline = Instant::now() + Duration::from_secs(10);
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         lifecycle.shutdown(Instant::now())?;
+        self.wait_stopped(&mut lifecycle)
+    }
+
+    fn unload_idle(&self) -> io::Result<(Option<String>, Value)> {
+        let image = self.evict_image()?;
+        let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let status = lifecycle.status();
+        let model = status
+            .model
+            .filter(|_| status.pid.is_some())
+            .map(str::to_owned);
+        self.pool.clear();
+        self.clear_healthy();
+        self.sleeping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.child_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.prefix.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Unlike shutdown, unload leaves the lifecycle queue open for the next load.
+        lifecycle.unload(Instant::now())?;
+        self.wait_stopped(&mut lifecycle)?;
+        let status = self.refresh_status(&lifecycle, Some(Self::empty_status()));
+        Ok((model.or(image), status))
+    }
+
+    fn wait_stopped(&self, lifecycle: &mut Lifecycle) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let status = self.observe_lifecycle(&lifecycle);
+            let status = self.observe_lifecycle(lifecycle);
             if status.pid.is_none()
                 && matches!(
                     status.state,

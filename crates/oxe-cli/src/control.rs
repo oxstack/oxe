@@ -45,6 +45,9 @@ pub(super) async fn route(
     if req.method() == Method::POST && path == "reload" {
         return reload(live).await;
     }
+    if req.method() == Method::POST && path == "unload" {
+        return unload(live).await;
+    }
     let host = live.current.read().await;
     let value = match (req.method(), path) {
         (&Method::GET, "capabilities") => json!(ControlCapabilities::default()),
@@ -71,9 +74,52 @@ pub(super) async fn route(
     json_response(StatusCode::OK, value)
 }
 
+async fn unload(live: Arc<LiveHost>) -> Response<ServeBody> {
+    let Ok(permit) = live.reload.clone().try_acquire_owned() else {
+        return error_body(StatusCode::CONFLICT, "reload or unload already in progress");
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let host = live.current.blocking_read();
+        let busy = || {
+            error_body(
+                StatusCode::CONFLICT,
+                "engine busy, wait for active requests to finish before unloading",
+            )
+        };
+        let Ok(_admission) = live.request_admission.try_write() else {
+            return busy();
+        };
+        if host.active_requests.load(Ordering::Acquire) > 0
+            || host.gate.active() > 0
+            || host
+                .audio_active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            || host
+                .image_active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            return busy();
+        }
+        match host.unload_idle() {
+            Ok((model, status)) => {
+                host.jobs.notify(Event::Status);
+                json_response(StatusCode::OK, json!({"unloaded": model, "status": status}))
+            }
+            Err(e) => error_body(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| error_body(StatusCode::INTERNAL_SERVER_ERROR, "unload failed"))
+}
+
 async fn reload(live: Arc<LiveHost>) -> Response<ServeBody> {
     let Ok(permit) = live.reload.clone().try_acquire_owned() else {
-        return error_body(StatusCode::CONFLICT, "reload already in progress");
+        return error_body(StatusCode::CONFLICT, "reload or unload already in progress");
     };
     // Prepare the entire replacement off the HTTP executor. A failed parse or
     // model check leaves both the current catalog and its child untouched.
@@ -400,7 +446,11 @@ impl Host {
         }
     }
 
-    fn refresh_status(&self, lifecycle: &Lifecycle, snapshot: Option<ControlStatus>) -> Value {
+    pub(super) fn refresh_status(
+        &self,
+        lifecycle: &Lifecycle,
+        snapshot: Option<ControlStatus>,
+    ) -> Value {
         let mut cache = self.last_status.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(snapshot) = snapshot {
             *cache = snapshot;
@@ -479,6 +529,32 @@ impl Host {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn unload_conflicts_with_other_control_or_admission() {
+        let cfg = Config::empty("models.toml".into());
+        let host = Arc::new(Host::new(cfg).unwrap());
+        let live = LiveHost::new(host.clone());
+        {
+            let _permit = live.reload.try_acquire().unwrap();
+            assert_eq!(unload(live.clone()).await.status(), StatusCode::CONFLICT);
+        }
+        {
+            let _request = live.request_admission.read().await;
+            assert_eq!(unload(live.clone()).await.status(), StatusCode::CONFLICT);
+        }
+        {
+            let _lease = host.gate.acquire_operation().await.unwrap();
+            assert_eq!(unload(live.clone()).await.status(), StatusCode::CONFLICT);
+        }
+        {
+            let activity = Activity::new(&host, 1);
+            assert_eq!(unload(live.clone()).await.status(), StatusCode::CONFLICT);
+            assert_eq!(host.active_requests.load(Ordering::Acquire), 1);
+            drop(activity);
+        }
+        assert_eq!(unload(live).await.status(), StatusCode::OK);
+    }
 
     #[tokio::test]
     async fn reload_succeeds_while_subscriber_waits_for_status() {
