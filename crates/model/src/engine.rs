@@ -3027,7 +3027,6 @@ impl<'a> Engine<'a> {
                 if let Some(path) = std::env::var_os("OXE_CPM5_OXQ3P_PATH") {
                     if !self.cpm5_expert
                         || !self.moe_fused
-                        || self.trace.is_some()
                         || self.exact_delta
                         || self.dec_vl & VL_MV == 0
                         || !self.native_cpu_experts()
@@ -3047,18 +3046,6 @@ impl<'a> Engine<'a> {
             }
             self.planar_active = self.planar.is_some();
         }
-    }
-
-    fn native_cpu_experts(&self) -> bool {
-        #[cfg(feature = "npu-prefill")]
-        if self.npu_prefill.is_some() {
-            return false;
-        }
-        #[cfg(feature = "f32-reference")]
-        if self.f32_reference.is_some() {
-            return false;
-        }
-        true
     }
 
     pub fn oxq3p_active(&self) -> bool {
@@ -7584,9 +7571,8 @@ impl<'a> Engine<'a> {
         ts.acts.invalidate();
     }
 
-    /// Only omit the normalized float row when every consumer reads Q8_K.
-    /// The optional NPU routes can consume float input even for packed weights.
-    fn only_q8k(&self, w: &WeightRef) -> bool {
+    #[inline]
+    fn native_cpu_experts(&self) -> bool {
         #[cfg(feature = "f32-reference")]
         if self.f32_reference.is_some() {
             return false;
@@ -7595,7 +7581,14 @@ impl<'a> Engine<'a> {
         if self.npu_prefill.is_some() {
             return false;
         }
-        self.trace.is_none() && !w.is_f32() && w.qtype().act() == ActType::Q8K
+        self.trace.is_none()
+    }
+
+    /// Only omit the normalized float row when every consumer reads Q8_K.
+    /// The optional NPU routes can consume float input even for packed weights.
+    #[inline]
+    fn only_q8k(&self, w: &WeightRef) -> bool {
+        self.native_cpu_experts() && !w.is_f32() && w.qtype().act() == ActType::Q8K
     }
 
     fn norm_q8k(&self, ts: &mut ThreadState, src: Option<&[f32]>, wid: Tid) {
