@@ -683,12 +683,19 @@ impl Drop for Pool {
 
 /// What the engine needs from a thread team: run one job on every worker (with a join).
 pub trait Team {
+    /// Pinned CPU IDs in worker order, when known.
+    fn pinned_cpus(&self) -> &[usize] {
+        &[]
+    }
     fn nthreads(&self) -> usize;
     fn run_job(&self, job: &(dyn Fn(&mut Ctx) + Sync));
     fn barrier_episodes(&self) -> u64;
 }
 
 impl Team for Pool {
+    fn pinned_cpus(&self) -> &[usize] {
+        self.cpus()
+    }
     fn nthreads(&self) -> usize {
         Pool::nthreads(self)
     }
@@ -826,6 +833,9 @@ impl DetachedPool {
 }
 
 impl Team for DetachedPool {
+    fn pinned_cpus(&self) -> &[usize] {
+        self.cpus()
+    }
     fn nthreads(&self) -> usize {
         self.n
     }
