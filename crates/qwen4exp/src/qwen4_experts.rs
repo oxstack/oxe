@@ -5662,9 +5662,11 @@ impl Qwen4Experts {
         let rb = layout.row_bytes(w, k);
         // Each lane owns a complete activation and a disjoint output slice
         // already offset to this worker's first row. Only raw weights use rb.
+        // Leave IQ4_XS to the faster 2-row x 4-lane SMMLA `pf_expert_iq4xs_vl`
+        // kernel below, and skip Q8_0 below T=4 where single-column dot is faster.
         if matches!(layout, ExpertLayout::Raw)
-            && matches!(w, W::Iq4Xs | W::Q8_0)
-            && (2..=8).contains(&acts.len())
+            && matches!(w, W::Q8_0)
+            && (4..=8).contains(&acts.len())
             && outs.len() >= acts.len()
             && crate::stream::fg_raw_expert_cols(
                 w.ggml_type(),
@@ -11638,7 +11640,7 @@ mod placement_tests {
     }
 
     #[test]
-    fn cluster_stride_stays_inside_wide_compute_reservation() {
+    fn cluster_stride_spans_all_clusters_with_disjoint_io_complement() {
         let root = tempfile::tempdir().unwrap();
         let allowed: Vec<_> = (0..12).collect();
         for id in &allowed {
@@ -11651,11 +11653,60 @@ mod placement_tests {
             )
             .unwrap();
         }
-        let compute = crate::graph::executor_cpus(root.path(), &allowed, 8);
-        assert_eq!(expert_io_cpus(&allowed, &compute), [8, 9, 10, 11]);
-        let mut sorted = compute;
-        sorted.sort_unstable();
-        assert_eq!(sorted, allowed[..8]);
+        // 12-core 3x4 clusters: compute spans all 3 clusters (full 36 MiB L2),
+        // and spare I/O gets the exact disjoint complement.
+        let compute = crate::graph::executor_cpus_with_stride(root.path(), &allowed, 8, true);
+        assert_eq!(compute, [0, 4, 8, 1, 5, 9, 2, 6]);
+        let spare = expert_io_cpus(&allowed, &compute);
+        assert_eq!(spare, [3, 7, 10, 11]);
+        assert!(spare
+            .iter()
+            .all(|c| allowed.contains(c) && !compute.contains(c)));
+
+        // Disabling stride restores contiguous linear reservation.
+        let linear = crate::graph::executor_cpus_with_stride(root.path(), &allowed, 8, false);
+        assert_eq!(linear, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(expert_io_cpus(&allowed, &linear), [8, 9, 10, 11]);
+
+        // 8-core 2x4 clusters: 6 compute across both clusters, 2 disjoint I/O.
+        let root8 = tempfile::tempdir().unwrap();
+        let allowed8: Vec<_> = (0..8).collect();
+        for id in &allowed8 {
+            let dir = root8.path().join(format!("cpu{id}/cache/index2"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let first = id / 4 * 4;
+            std::fs::write(
+                dir.join("shared_cpu_list"),
+                format!("{first}-{}", first + 3),
+            )
+            .unwrap();
+        }
+        let compute8 = crate::graph::executor_cpus_with_stride(root8.path(), &allowed8, 6, true);
+        assert_eq!(compute8, [0, 4, 1, 5, 2, 6]);
+        assert_eq!(expert_io_cpus(&allowed8, &compute8), [3, 7]);
+
+        // Hybrid padding keeps Prime cores first and strides only the remainder.
+        let hybrid = tempfile::tempdir().unwrap();
+        for id in &allowed {
+            let cdir = hybrid.path().join(format!("cpu{id}"));
+            let dir = cdir.join("cache/index2");
+            std::fs::create_dir_all(&dir).unwrap();
+            let first = id / 4 * 4;
+            std::fs::write(
+                dir.join("shared_cpu_list"),
+                format!("{first}-{}", first + 3),
+            )
+            .unwrap();
+            let cap = if (4..8).contains(id) {
+                "1024\n"
+            } else {
+                "512\n"
+            };
+            std::fs::write(cdir.join("cpu_capacity"), cap).unwrap();
+        }
+        let compute_h = crate::graph::executor_cpus_with_stride(hybrid.path(), &allowed, 6, true);
+        assert_eq!(compute_h, [4, 5, 6, 7, 0, 8]);
+        assert_eq!(expert_io_cpus(&allowed, &compute_h), [1, 2, 3, 9]);
     }
 }
 

@@ -1079,6 +1079,10 @@ static bool mtp_raw_try(ggml_type type, int64_t k, const void *weights, size_t s
     if (n < 2 || n > 8 || !fg_wave3_enabled()) return false;
     const bool iq = type == GGML_TYPE_IQ4_XS;
     if (!iq && type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q4_0) return false;
+    // Expert IQ4_XS has a much faster 2-row x 4-lane SMMLA kernel (pf_expert_iq4xs_vl).
+    if (expert && iq) return false;
+    // Q8_0 loses to ggml's 1-column vec_dot at T=2 and is borderline at T=3 on Oryon-1.
+    if (type == GGML_TYPE_Q8_0 && n < 4) return false;
     const int block = iq ? 256 : 32;
     if (k <= 0 || k % block) return false;
     const auto *tr = ggml_get_type_traits_cpu(type);
@@ -1089,8 +1093,6 @@ static bool mtp_raw_try(ggml_type type, int64_t k, const void *weights, size_t s
     if (iq) {
         static const int iq_mode = mtp_raw_probe(tr->vec_dot, 136);
         mode = iq_mode;
-        // pf_expert_iq4xs_vl explicitly uses fmaf even in non-contracting builds.
-        if (expert && mode != 1) return false;
     } else if (type == GGML_TYPE_Q8_0) {
         static const int q8_mode = mtp_raw_probe(tr->vec_dot, 34);
         mode = q8_mode;
@@ -10168,8 +10170,9 @@ static void fg_hc_pre_gated_op(ggml_tensor * dst, int ith, int nth, void *) {
 extern "C" void fg_hc_tap4(float *, const float *, const float *, float *, const float *, size_t, size_t);
 extern "C" void fg_hc_ffn4(float *, const float *, const float *, const float *, const float *, size_t, size_t);
 
-// Partition short batches across features too. Each worker owns complete
-// 128-byte stripes in all four streams and the corresponding tap, if any.
+// Keep whole tokens together across workers to avoid repeated expf() calls and
+// cross-cluster cache-line bouncing observed when splitting short batches into
+// 32-feature stripes. Each worker processes all four streams in one pass.
 template<bool FFN>
 static bool fg_hc_stripes(ggml_tensor *dst, int ith, int nth, float *tap = nullptr, size_t tap_stride = 0) {
     const auto *res = dst->src[0];
@@ -10179,16 +10182,10 @@ static bool fg_hc_stripes(ggml_tensor *dst, int ith, int nth, float *tap = nullp
     if (dst->ne[1] != 4 || width < 32 || width % 32 || nt < 1 ||
         res->nb[1] != (size_t)width * sizeof(float) || !fg_wave3_enabled()) return false;
 
-    const int64_t stripes = width / 32;
-    const int64_t total = nt * stripes;
-    // Keep whole tokens together for prefill.
-    const int64_t units = nt < nth ? total : nt;
-    const int64_t step = nt < nth ? 1 : stripes;
-    const int64_t end = (units * (ith + 1) / nth) * step;
-    for (int64_t u = (units * ith / nth) * step; u < end;) {
-        const int64_t t = u / stripes;
-        const int64_t offset = (u % stripes) * 32;
-        const int64_t count = std::min(end - u, stripes - u % stripes);
+    const int64_t t0 = nt * ith / nth;
+    const int64_t t1 = nt * (ith + 1) / nth;
+    const size_t tiles = (size_t)width / 8;
+    for (int64_t t = t0; t < t1; ++t) {
         auto row = [t](const ggml_tensor *x) {
             return (const char *)x->data + t * x->nb[1];
         };
@@ -10197,17 +10194,16 @@ static bool fg_hc_stripes(ggml_tensor *dst, int ith, int nth, float *tap = nullp
             const float iv = *(const float *)(row(inj) + s * inj->nb[0]);
             weights[s] = 2.0f / (1.0f + expf(-iv));
         }
-        float *out = (float *)dst->data + t * 4 * width + offset;
-        const float *r = (const float *)((const char *)res->data + t * res->nb[2]) + offset;
-        const float *b = (const float *)row(block) + offset;
+        float *out = (float *)dst->data + t * 4 * width;
+        const float *r = (const float *)((const char *)res->data + t * res->nb[2]);
+        const float *b = (const float *)row(block);
         if constexpr (FFN) {
             weights[4] = *(const float *)row(dst->src[3]);
-            fg_hc_ffn4(out, r, b, (const float *)row(dst->src[2]) + offset,
-                       weights, res->nb[1], count * 4);
+            fg_hc_ffn4(out, r, b, (const float *)row(dst->src[2]),
+                       weights, res->nb[1], tiles);
         } else {
-            fg_hc_tap4(out, r, b, tap + t * tap_stride + offset, weights, res->nb[1], count * 4);
+            fg_hc_tap4(out, r, b, tap + t * tap_stride, weights, res->nb[1], tiles);
         }
-        u += count;
     }
     return true;
 }
