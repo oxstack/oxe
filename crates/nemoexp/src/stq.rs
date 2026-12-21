@@ -1205,6 +1205,12 @@ impl Store {
             checksum,
         ))
     }
+    pub(crate) fn draft_resident(&self, id: usize) -> bool {
+        self.vq
+            .as_ref()
+            .is_some_and(|vq| vq.fully_resident() && vq.is_resident(40, id))
+    }
+
     pub(crate) fn is_vq(&self) -> bool {
         self.vq.is_some()
     }

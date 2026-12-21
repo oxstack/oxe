@@ -19,6 +19,8 @@ cargo test --locked --release -p nemoexp --features portable-stq --lib bench_spa
 
 ## Server discovery
 
+The server checks for [OXQ2H](nemo-oxq2h.md) before OXSTQ, using `model.oxq2h` in a checkpoint directory or `<stem>.oxq2h` beside a GGUF. Set `OXE_NEMO_STQ_PATH` to select a specific pack when both exist.
+
 For a safetensors checkpoint at `/models/nano`, create `/models/nano/model.oxstq`. For `/models/nano.gguf`, create `/models/nano.oxstq`.
 
 ```sh
@@ -29,7 +31,9 @@ Start the server with the original checkpoint and append `:fast` to the model na
 
 The first `:fast` request reserves 4 MiB for fixed metadata and scratch plus worker panels and buffers for up to 25 decode or verification rows. Decode borrows budget from the MXFP4 expert cache, keeping at least 80 MXFP4 slots for prefill. Consecutive fast requests can reuse the STQ ring. KV growth or a strict or turbo request can reclaim it. The server keeps the strict checkpoint identity and limits strict reuse and disk persistence to the untainted prefix.
 
-Read the Nano request log for `stq_format` (`oxstq1` or `oxstq2`), `stq_capacity_estimate`, `stq_resident`, `stq_routes` and `stq_misses`. Routes and misses count only STQ work in this request, including draft and verification. A loaded format with zero routes indicates no STQ execution.
+Read the Nano request log for `stq_format` (`oxq2h`, `oxstq1` or `oxstq2`), `stq_capacity_estimate`, `stq_resident`, `stq_routes` and `stq_misses`. Routes and misses count only STQ work in this request, including draft and verification. A loaded format with zero routes indicates no STQ execution.
+
+With `oxq2h_full_resident=1`, the block 40 MTP drafter can use up to `OXE_NEMO_DRAFT_RESIDENT_K` routed experts (default 4) alongside the shared expert. A partial OXQ2H ring or an OXSTQ ring uses only the shared expert at positive K. Set K to `0` for unrestricted routing, which can incur reads. Check `mtp_draft_resident_hits` and `mtp_draft_cold_skipped` for routing decisions. Confidence and measured verification cost can still limit proposals.
 
 ## Standalone use
 
