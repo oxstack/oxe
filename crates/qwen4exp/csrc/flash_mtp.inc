@@ -364,7 +364,7 @@ void mm_cols_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 #ifdef FG_WAVE3
     // Only full rows share weights. Leave sparse head selections above untouched.
     if (w->type == GGML_TYPE_Q6_K && vdt == GGML_TYPE_Q8_K && n >= 2 && n <= 8 &&
-        K > 0 && K % 256 == 0 && fg_wave3_enabled() && mtp_q6_compatible(vec_dot)) {
+        K > 0 && K % 256 == 0 && !fg_is_repacked(w) && fg_wave3_enabled() && mtp_q6_compatible(vec_dot)) {
         for (int64_t r = r0; r < r1; ++r) {
             fg_mtp_q6((const char *) w->data + r * w->nb[1], cols, stride,
                       (float *) dst->data + r, dst->nb[1], K / 256, n);

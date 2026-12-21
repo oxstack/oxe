@@ -13,11 +13,11 @@ In `fg_hc_post_ffn_op` the shared expert is still accumulated into the
 routed output with one FP32 FMA, then injected into four residuals with
 four independent FMAs. The kernel processes eight features per iteration.
 The previous token partition left all but one worker idle at T=1.
-Both paths now divide short batches in 32-feature stripes. For example,
-T=2, width 2560 and 12 workers give 160 stripes, 13 or 14 per worker.
-Boundaries are 128 bytes apart, but an unaligned tensor base may still
-share cache lines. Splitting a token repeats the four scalar sigmoid
-evaluations on each participating worker. Measure this cost on hardware.
+After native AArch64 benchmarking showed that splitting short batches into
+32-feature stripes across L2 clusters regressed both paths (repeated scalar
+sigmoid evaluations and cross-cluster cache coherence traffic), dispatch now
+keeps whole tokens together (`t0..t1`) while still running the fused four-stream
+assembly kernels per token.
 
 Both kernels follow the existing assembly switch. Building or running with
 `OXE_ASM_KERNELS=off` selects the previous implementation. They require

@@ -275,7 +275,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_CLUSTER_IROH_LOCAL` | oxe-cli/src/cluster_iroh.rs | unset | Set to 1 for loopback-only tests with shared address hints and no relay or public lookup | option |
 | `OXE_CLUSTER_RELAY_URL` | oxe-cli/src/cluster_iroh.rs | Helsinki for listeners and oxe:// peers, public for plain iroh:// clients | HTTPS relay, overridden by --relay or --relay-url | option |
 | `OXE_CLUSTER_JOIN_KEY_FILE` | oxe-cli/src/cluster_cmd.rs | unset disables dynamic membership on serve | Bearer key file for cluster serve and join, overridden by --join-key-file | option |
-| `OXE_CLUSTER_STRIDE` | sched/src/placement.rs | `0` disables; `1` or unset: on | Round-robin pinning across L2 clusters. The Qwen4 server strides within its reserved compute CPUs to leave separate cores for expert I/O. | tuning |
+| `OXE_CLUSTER_STRIDE` | sched/src/placement.rs | `0` disables; `1` or unset: on | Round-robin pinning across all available L2 clusters first. The Qwen4 server spreads compute CPUs across clusters to keep full L2 capacity and assigns expert I/O to the remaining disjoint complement CPUs. | tuning |
 | `OXE_DFLASH2_CONF_THRESH` | server/src/qwen4_engine.rs | float in `0..1`; unset: built-in adaptive default | confidence threshold for early-stopping Qwen4 DFlash2 speculative drafts | tuning |
 | `OXE_DFLASH2_CAUSAL` | model/src/dflash.rs | `1` / `0`; unset: GGUF `dflash.attention.causal` else `1` | optional causal attention mask override for DFlash2 drafters | experiment |
 | `OXE_DFLASH2_HOT_PREFIX` | server/src/qwen4_engine.rs | `0`/`full`/`off` disables; integer N (default `32768`) | adaptive zero-copy hot-vocab prefix size on `ExternalLmHead` (`32K -> 64K -> 128K -> full` auto-widen) | tuning |

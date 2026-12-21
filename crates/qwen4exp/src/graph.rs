@@ -1662,28 +1662,50 @@ pub fn active_threads(n_tokens: usize, dec_threads: usize, verify_threads: usize
 }
 
 /// Reserve the widest team before assigning I/O. Prefer Prime cores on hybrid
-/// machines. Stride inside the reservation so the spare cores stay contiguous
-/// on homogeneous machines even when L2 topology is visible.
+/// machines and stride round-robin across all available L2 clusters first so
+/// partial teams keep full L2 capacity; spare I/O takes the complement CPUs.
 pub fn executor_cpus(root: &std::path::Path, allowed: &[usize], width: usize) -> Vec<usize> {
+    executor_cpus_with_stride(
+        root,
+        allowed,
+        width,
+        sched::placement::cluster_stride_enabled(),
+    )
+}
+
+/// Pure form of [`executor_cpus`] with an explicit L2 cluster-stride toggle.
+pub fn executor_cpus_with_stride(
+    root: &std::path::Path,
+    allowed: &[usize],
+    width: usize,
+    stride: bool,
+) -> Vec<usize> {
     let mut cpus = sched::placement::read_cpu_tree(root)
         .ok()
         .and_then(|data| {
-            sched::placement::select_with_stride(&data, None, Some(allowed), width, false).ok()
+            sched::placement::select_with_stride(&data, None, Some(allowed), width, stride).ok()
         })
         .map_or_else(Vec::new, |p| p.cpus);
-    for &cpu in allowed {
-        if cpus.len() >= width {
-            break;
-        }
-        if !cpus.contains(&cpu) {
+    if cpus.is_empty() {
+        let mut fallback = sched::placement::cluster_strided_cpus_from(root, allowed, stride);
+        fallback.truncate(width);
+        return fallback;
+    }
+    if cpus.len() < width {
+        let remainder: Vec<usize> = allowed
+            .iter()
+            .copied()
+            .filter(|c| !cpus.contains(c))
+            .collect();
+        let ordered_rem = sched::placement::cluster_strided_cpus_from(root, &remainder, stride);
+        for cpu in ordered_rem {
+            if cpus.len() >= width {
+                break;
+            }
             cpus.push(cpu);
         }
     }
-    sched::placement::cluster_strided_cpus_from(
-        root,
-        &cpus,
-        sched::placement::cluster_stride_enabled(),
-    )
+    cpus
 }
 
 /// Persistent L2-cluster-strided `sched::Pool` cache backing `ex_run` in `flash_graph.cpp`.
