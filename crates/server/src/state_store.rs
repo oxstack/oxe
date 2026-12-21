@@ -102,6 +102,7 @@ pub(crate) const ARITH_KNOBS: &[&str] = &[
     "OXE_VL",
     "OXE_KV",
     "OXE_KV_TYPE",
+    "OXE_KV_TQ4",
     // P2 review: the knobs the first list missed (`--pf-group-t1/-t2` set the first two)
     "OXE_PF_GROUP_T1",
     "OXE_PF_GROUP_T2",

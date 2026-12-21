@@ -249,3 +249,79 @@ fn full_shapes() {
     compare(2048, 512, true);
     compare(4096, 768, false);
 }
+
+#[cfg(oxq2h_asm)]
+#[test]
+fn cpm31_native_panel() {
+    if !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return;
+    }
+    let mut seed = 1234567u32;
+    let mut sample = |n: usize| {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32) * 2e-11
+            })
+            .collect::<Vec<_>>()
+    };
+    let k = 2048;
+    let n = 512;
+    let up = sample(k * n);
+    let gate = sample(k * n);
+    let down = sample(k * n);
+    let x = sample(k * 8);
+    let w = Weights {
+        k,
+        up: &up,
+        gate: Some(&gate),
+        down: &down,
+    };
+    let bytes = w
+        .pack_coded(
+            Profile::Cpm31,
+            Rank::Product,
+            [0; 32],
+            Coding::Vq,
+            |_, _, _, _| None,
+        )
+        .unwrap();
+    let e = Expert::open(&bytes, [0; 32]).unwrap();
+    let d: Vec<_> = (0..k * n).map(|i| down[i % n * k + i / n]).collect();
+    let dense_y: Vec<_> = x
+        .chunks_exact(k)
+        .flat_map(|x| dense(&d, &activate(dense(&up, x), Some(dense(&gate, x)))))
+        .collect();
+    let mut work = oxq2h::Workspace::default();
+    for m in 1..=8 {
+        let input = &x[..m * k];
+        let before = e.forward(input).unwrap();
+        let after = e.forward_panel(input, &mut work).unwrap();
+        let noise = |y: &[f32]| {
+            y.iter()
+                .zip(&dense_y)
+                .map(|(a, b)| f64::from(a - b).powi(2))
+                .sum::<f64>()
+        };
+        let delta = 10. * (noise(&before) / noise(after)).log10();
+        assert!(delta.abs() < 0.05, "{m} {delta}");
+        let mut time = |panel: bool| {
+            let now = Instant::now();
+            for _ in 0..12 {
+                black_box(
+                    if panel {
+                        e.forward_panel(input, &mut work)
+                    } else {
+                        e.forward_with(input, &mut work)
+                    }
+                    .unwrap(),
+                );
+            }
+            now.elapsed().as_secs_f64()
+        };
+        eprintln!(
+            "M={m} SQNR delta={delta:.5} dB speedup={:.3}x",
+            time(false) / time(true)
+        );
+    }
+}

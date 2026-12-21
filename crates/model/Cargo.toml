@@ -18,6 +18,11 @@ npu-device = ["npu-prefill", "oxn/device"]
 testkit = []
 
 [dependencies]
+oxq2h = { path = "../oxq2h" }
+memmap2.workspace = true
+self_cell = "1"
+sha2.workspace = true
+oxe-tq4 = { path = "../tq4" }
 oxe-safetensors = {path="../oxe-safetensors"}
 serde_json.workspace = true
 oxe-ane = { path = "../oxe-ane" }
@@ -32,7 +37,6 @@ oxn = { path = "../oxn" }
 flate2 = "1"
 
 [dev-dependencies]
-sha2.workspace = true
 tokenizer = { path = "../tokenizer" }
 
 [[example]]

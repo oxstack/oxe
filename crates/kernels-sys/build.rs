@@ -190,6 +190,7 @@ fn main() {
             .file(csrc.join("oxe_wave4_kv_quant.S"))
             .file(csrc.join("oxe_wave2.S"))
             .file(csrc.join("oxe_minicpm5_down.S"))
+            .file(csrc.join("oxe_oxq3p_arm64.S"))
             .compile("oxe_wave2");
     }
 
