@@ -134,6 +134,12 @@ fn main() {
     if darwin {
         apple_cpu::variants("oxe_ggml_cpp", &mut cpp_m1, &mut cpp, CPU_ARCH);
     } else {
+        // Clang can contract vmlaq/vmlsq in some lanes but leave the
+        // reference split. Match the GCC NEON fold in both builds. Explicit
+        // vfmaq operations still fuse. Keep ops and score flags separate.
+        if cpp.get_compiler().is_like_clang() {
+            cpp.flag("-ffp-contract=off");
+        }
         arm_flags::configure(&mut cpp, CPU_ARCH, true);
         cpp.compile("oxe_ggml_cpp");
     }
