@@ -39,6 +39,7 @@ struct Joining<Chat> {
     chat: Chat,
     splits: Vec<usize>,
     start: Instant,
+    telemetry: Turn<'static>,
 }
 
 pub(super) fn emit(
@@ -60,9 +61,7 @@ pub(super) fn emit(
 fn finish(slot: ActiveSlot, result: Result<bool, GenError>) {
     match result {
         Ok(_) => slot.send_ok(),
-        Err(e) => {
-            let _ = slot.done_tx.send(Err(e));
-        }
+        Err(e) => slot.send_error(e),
     }
 }
 
@@ -137,11 +136,14 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     match w.engine.new_chat() {
                         Ok(mut chat) => {
                             chat.set_prefill_cancel(req.gp.cancel.clone());
+                            let start = Instant::now();
+                            let telemetry = Turn::start(req.prompt.len(), start);
                             joining = Some(Joining {
                                 req,
                                 chat,
                                 splits,
-                                start: Instant::now(),
+                                start,
+                                telemetry,
                             })
                         }
                         Err(e) => {
@@ -162,8 +164,10 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     .expect("unfinished prompt");
                 let chunk = &j.req.prompt[pos..end];
                 if j.req.gp.cancelled() {
+                    drop(j.telemetry);
                     let _ = j.req.done_tx.send(Err(GenError::Cancelled));
                 } else if chunk.iter().any(|&t| t as usize >= w.engine.n_vocab()) {
+                    drop(j.telemetry);
                     let _ = j.req.done_tx.send(Err(GenError::Engine(EngineError(
                         "invalid batch token".into(),
                     ))));
@@ -173,8 +177,10 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     } else {
                         GenError::Engine(e)
                     };
+                    drop(j.telemetry);
                     let _ = j.req.done_tx.send(Err(error));
                 } else if last {
+                    j.telemetry.note_prefill(end);
                     j.chat.set_prefill_cancel(None);
                     let timing = Timings {
                         prompt_n: n,
@@ -183,7 +189,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                         resume_src: "cold",
                         ..Default::default()
                     };
-                    let mut slot = start_slot(w, j.req, timing, true);
+                    let mut slot = start_slot(w, j.req, timing, true, Some(j.telemetry));
                     #[cfg(test)]
                     if let Some(trace) = &mut w.trace_logits {
                         trace.push(j.chat.logits().to_vec());
@@ -193,6 +199,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                         result => finish(slot, result),
                     }
                 } else {
+                    j.telemetry.note_prefill(end);
                     joining = Some(j);
                 }
             }

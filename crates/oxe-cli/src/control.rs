@@ -1,4 +1,4 @@
-//! Local-only supervisor API. The inference child never links the control crate.
+//! Local-only supervisor API.
 use super::*;
 use oxe_control::{
     admission::Fit,
@@ -48,7 +48,10 @@ pub(super) async fn route(
     let host = live.current.read().await;
     let value = match (req.method(), path) {
         (&Method::GET, "capabilities") => json!(ControlCapabilities::default()),
-        (&Method::GET, "status") => host.control_status(),
+        (&Method::GET, "status") => {
+            host.refresh_child_throughput().await;
+            host.control_status()
+        }
         (&Method::GET, "models") => host.catalog(),
         (&Method::GET, "integrations") => host.integrations(address, keyed),
         (&Method::GET, "jobs") => json!({"jobs":host.jobs.list()}),
@@ -139,7 +142,11 @@ async fn reload(live: Arc<LiveHost>) -> Response<ServeBody> {
 
 impl LiveHost {
     async fn event_status(&self) -> Value {
-        let snapshot = Host::empty_status();
+        let snapshot = {
+            let host = self.current.read().await;
+            // Frequent throughput events reuse the resident hardware sample.
+            (host.active_requests.load(Ordering::Acquire) == 0).then(Host::empty_status)
+        };
         let mut delay = Duration::from_millis(2);
         loop {
             // Neither the catalog guard nor a strong host reference may survive
@@ -393,15 +400,17 @@ impl Host {
         }
     }
 
-    fn refresh_status(&self, lifecycle: &Lifecycle, mut snapshot: ControlStatus) -> Value {
-        self.update_status(&mut snapshot, &lifecycle.status());
+    fn refresh_status(&self, lifecycle: &Lifecycle, snapshot: Option<ControlStatus>) -> Value {
         let mut cache = self.last_status.lock().unwrap_or_else(|e| e.into_inner());
-        *cache = snapshot;
+        if let Some(snapshot) = snapshot {
+            *cache = snapshot;
+        }
+        self.update_status(&mut cache, &lifecycle.status());
         json!(*cache)
     }
 
     fn control_status(&self) -> Value {
-        let snapshot = Self::empty_status();
+        let snapshot = Some(Self::empty_status());
         match self.try_lifecycle() {
             Some(lifecycle) => self.refresh_status(&lifecycle, snapshot),
             None => json!(*self.last_status.lock().unwrap_or_else(|e| e.into_inner())),
@@ -562,6 +571,129 @@ margin_bytes = 1
                 .unwrap(),
             snapshot["status"]
         );
+    }
+
+    #[tokio::test]
+    async fn live_throughput_probes_only_for_watchers_and_explicit_status() {
+        let mut host = Host::new(
+            Config::parse(
+                Path::new("models.toml"),
+                r#"
+binary = "/bin/sleep"
+[models.demo]
+model = "/bin/sleep"
+arguments = ["--engine", "stub"]
+context_window = 4096
+max_output = 64
+[models.demo.allocation_budget]
+kv_bytes_per_position = 1
+scratch_bytes = 0
+mtp_state_bytes = 0
+margin_bytes = 1
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        host.endpoints.get_mut("demo").unwrap().port = listener.local_addr().unwrap().port();
+        let mut lifecycle = Lifecycle::new(host.cfg.max_waiters, Policy { idle_timeout: None });
+        let mut model = host.models["demo"].clone();
+        model.config.arguments = vec!["10".into()];
+        lifecycle.load(model, Instant::now(), Ok(sample())).unwrap();
+        lifecycle
+            .poll(Instant::now(), Ok(sample()), || Ok(true))
+            .unwrap();
+        let pid = lifecycle.status().pid.unwrap();
+        host.gate = lifecycle.requests();
+        host.lifecycle = Mutex::new(lifecycle);
+        *host.child_telemetry.get_mut().unwrap() = Some((
+            pid,
+            oxe_control::status::EngineTelemetry {
+                active_backend: Some("CPU".into()),
+                process_swap_bytes: Some(0),
+                ..Default::default()
+            },
+        ));
+        let host = Arc::new(host);
+
+        let (polls, generated) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(1)));
+        let server = tokio::spawn({
+            let (polls, generated) = (polls.clone(), generated.clone());
+            async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    polls.fetch_add(1, Ordering::Relaxed);
+                    let n = generated.load(Ordering::Relaxed);
+                    let throughput = if n == 0 {
+                        json!({"phase":"idle","active_requests":0,"prompt_tokens":0,
+                            "prompt_total":0,"cached_tokens":0,"generated_tokens":0,
+                            "last":{"prompt_tokens":10,"cached_tokens":4,"generated_tokens":5,
+                                "prefill_tok_s":400.0,"decode_tok_s":42.3}})
+                    } else {
+                        json!({"phase":"decode","active_requests":1,"prompt_tokens":10,
+                            "prompt_total":10,"cached_tokens":4,"generated_tokens":n,
+                            "prefill_tok_s":400.0,"decode_tok_s":42.3})
+                    };
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        assert_eq!(request.uri().path(), "/health");
+                        let response = json_response(
+                            StatusCode::OK,
+                            json!({"status":"ok","throughput":throughput}),
+                        );
+                        async { Ok::<_, Infallible>(response) }
+                    });
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let _lease = host.gate.try_acquire().unwrap();
+        let activity = Activity::new(&host, 1);
+        host.start_ticker();
+        tokio::time::sleep(THROUGHPUT_TICK_INTERVAL + Duration::from_millis(25)).await;
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+        assert!(host.refresh_child_throughput().await);
+        let snapshot = host.control_status();
+        assert_eq!(snapshot["state"], "Busy");
+        assert_eq!(snapshot["hardware"]["active_backend"], "CPU");
+        assert_eq!(snapshot["hardware"]["process_swap_bytes"], 0);
+        assert_eq!(snapshot["hardware"]["throughput"]["generated_tokens"], 1);
+        assert_eq!(host.discovery()["throughput"]["decode_tok_s"], 42.3);
+
+        let mut events = host.jobs.subscribe();
+        generated.store(5, Ordering::Relaxed);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            Event::Status
+        );
+        assert_eq!(
+            host.control_status()["hardware"]["throughput"]["generated_tokens"],
+            5
+        );
+        assert!(!host.refresh_child_throughput().await);
+        assert!(events.try_recv().is_err());
+        generated.store(0, Ordering::Relaxed);
+        drop(activity);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            Event::Status
+        );
+        let snapshot = host.control_status();
+        assert_eq!(snapshot["state"], "Ready");
+        assert_eq!(
+            snapshot["hardware"]["throughput"]["last"]["decode_tok_s"],
+            42.3
+        );
+        server.abort();
     }
 
     #[tokio::test]

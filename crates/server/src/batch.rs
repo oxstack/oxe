@@ -24,6 +24,7 @@ use crate::generate::{
 use crate::oxe_engine::{OxeBatchDraft, OxeBatchSlot, OxeEngine};
 use crate::sampling::{token_prob, top_probs, Sampler};
 use crate::service::State;
+use crate::telemetry::Turn;
 use crate::thinking_budget::Budget;
 use model::engine::{MultiSlotSeq, MAX_BATCH_ROWS, MAX_BATCH_SLOTS};
 use std::any::Any;
@@ -629,6 +630,7 @@ fn group_round(active: &mut [ActiveSlot], width: usize) {
 
 /// Per-sequence decode state inside [`BatchCoordinator`].
 struct ActiveSlot {
+    telemetry: Option<Turn<'static>>,
     adaptive: crate::adaptive_drafter::Controller,
     ev: Option<Box<crate::ev_depth::Controller>>,
     affinity: Affinity,
@@ -769,6 +771,9 @@ impl ActiveSlot {
             ft.accepted(tok, t);
         }
         self.n_decoded += 1;
+        if let Some(turn) = &mut self.telemetry {
+            turn.record_decode_token();
+        }
         let piece_for = |id| {
             tok.piece(
                 id,
@@ -896,6 +901,11 @@ impl ActiveSlot {
         let _ = tx.send(Ok(result));
     }
 
+    fn send_error(self, error: GenError) {
+        drop(self.telemetry);
+        let _ = self.done_tx.send(Err(error));
+    }
+
     fn into_result(
         mut self,
     ) -> (
@@ -948,6 +958,9 @@ impl ActiveSlot {
             probs: self.probs_all,
             reasoning_tokens: 0,
         };
+        if let Some(turn) = self.telemetry {
+            turn.finish(&res.timings);
+        }
         (tx, res)
     }
 }
@@ -1246,6 +1259,7 @@ fn start_slot<E: Engine>(
     req: PendingReq,
     timings: Timings,
     scoped: bool,
+    mut telemetry: Option<Turn<'static>>,
 ) -> ActiveSlot {
     let n = req.prompt.len();
     let n_ctx = w.engine.n_ctx();
@@ -1276,7 +1290,11 @@ fn start_slot<E: Engine>(
         .map(crate::forced_tool::ForcedTool::new);
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
+    if let Some(turn) = &mut telemetry {
+        turn.finish_prefill(prompt_ms, true);
+    }
     ActiveSlot {
+        telemetry,
         adaptive: crate::adaptive_drafter::Controller::new(
             w.adaptive_mode,
             w.engine.adaptive_min_width(),
@@ -1354,6 +1372,7 @@ fn admit_primary_slot<E: Engine>(
         return Ok(None);
     }
     let t0 = Instant::now();
+    let mut telemetry = Turn::start(n, t0);
     let reuse = taint_reuse(req.gp.fast_mode);
     let mut cache_n = 0usize;
     let mut resume_src = "cold";
@@ -1428,6 +1447,7 @@ fn admit_primary_slot<E: Engine>(
             w.cache.reset(&mut w.engine);
         }
 
+        telemetry.set_cached(cache_n);
         let step = w
             .ubatch
             .max(1)
@@ -1472,6 +1492,7 @@ fn admit_primary_slot<E: Engine>(
                 None
             };
             w.cache.appended(seg);
+            telemetry.note_prefill(end);
             if w.engine.hot_enabled()
                 && !scoped
                 && req.gp.cache_prompt
@@ -1530,6 +1551,7 @@ fn admit_primary_slot<E: Engine>(
             w.engine.set_cancel(None);
             w.engine.set_sam_scope(None);
             w.cache.reset(&mut w.engine);
+            drop(telemetry);
             let _ = req.done_tx.send(Err(e));
             return Ok(None);
         }
@@ -1539,9 +1561,11 @@ fn admit_primary_slot<E: Engine>(
         w.engine.set_cancel(None);
         w.engine.set_sam_scope(None);
         w.cache.reset(&mut w.engine);
+        drop(telemetry);
         let _ = req.done_tx.send(Err(GenError::Cancelled));
         return Ok(None);
     }
+    telemetry.set_cached(cache_n);
     let prompt_n = n.saturating_sub(cache_n);
 
     // Honor prefill-only (`n_predict == 0`) requests cleanly before sampling Token #1.
@@ -1573,6 +1597,7 @@ fn admit_primary_slot<E: Engine>(
             probs: Vec::new(),
             reasoning_tokens: 0,
         };
+        telemetry.finish(&res.timings);
         let _ = req.done_tx.send(Ok(res));
         return Ok(None);
     }
@@ -1590,6 +1615,7 @@ fn admit_primary_slot<E: Engine>(
             ..Default::default()
         },
         scoped,
+        Some(telemetry),
     );
 
     // Sample and emit Token #1 directly from the exact prefill logits.
@@ -1618,7 +1644,7 @@ fn admit_primary_slot<E: Engine>(
             if scoped {
                 w.cache.reset(&mut w.engine);
             }
-            let _ = slot.done_tx.send(Err(e));
+            slot.send_error(e);
             Ok(None)
         }
     }
@@ -1656,6 +1682,7 @@ fn admit_extra_slot<E: Engine>(
     let strict_t1_tail = w.strict_t1_tail;
     let oxe = downcast_oxe_mut(&mut w.engine);
     let t0 = Instant::now();
+    let mut telemetry = Turn::start(n, t0);
     let splits = cold_splits(w.msg_split, strict_t1_tail, &req);
     let key = cow_request(oxe, &req, w.ubatch, strict_t1_tail, &splits);
     let pooled = key.as_ref().filter(|_| fork.is_none()).and_then(|key| {
@@ -1685,6 +1712,7 @@ fn admit_extra_slot<E: Engine>(
                 None => match oxe.alloc_batch_slot() {
                     Ok(s) => s,
                     Err(e) => {
+                        drop(telemetry);
                         let _ = req.done_tx.send(Err(GenError::Engine(e)));
                         return None;
                     }
@@ -1694,10 +1722,18 @@ fn admit_extra_slot<E: Engine>(
         )
     };
     let shared = extra.pos();
+    telemetry.set_cached(shared);
 
     let result = if forked {
         oxe.set_fast_mode(FastMode::Strict);
-        oxe.finish_fork(&mut extra, &req.prompt, &splits, shared_logits, &req.gp)
+        oxe.finish_fork(
+            &mut extra,
+            &req.prompt,
+            &splits,
+            shared_logits,
+            &req.gp,
+            |end| telemetry.note_prefill(end),
+        )
     } else {
         oxe.prefill_batch_slot(
             &mut extra,
@@ -1705,13 +1741,14 @@ fn admit_extra_slot<E: Engine>(
             &splits,
             strict_t1_tail,
             capture_dspark_kv,
-            req.gp.cancel.as_deref(),
+            (req.gp.cancel.as_deref(), |end| telemetry.note_prefill(end)),
         )
     };
     let logits = match result {
         Ok(lg) => lg,
         Err(e) => {
             recycle(slot_pool, extra);
+            drop(telemetry);
             let _ = req.done_tx.send(Err(e));
             return None;
         }
@@ -1739,12 +1776,19 @@ fn admit_extra_slot<E: Engine>(
             n_prompt: n,
             n_decoded: 0,
             timings: Timings {
-                cache_n: 0,
-                prompt_n: n,
+                cache_n: shared,
+                prompt_n: n - shared,
                 prompt_ms,
                 predicted_n: 0,
                 predicted_ms: 0.0,
-                resume_src: "cold",
+                resume_src: if from_pool {
+                    "cow"
+                } else if forked {
+                    "fork"
+                } else {
+                    "cold"
+                },
+                resume_ms: if from_pool { resume_ms } else { 0.0 },
                 queue_ms,
                 render_ms: req.gp.render_ms,
                 tokenize_ms: req.gp.tokenize_ms,
@@ -1754,6 +1798,7 @@ fn admit_extra_slot<E: Engine>(
             probs: Vec::new(),
             reasoning_tokens: 0,
         };
+        telemetry.finish(&res.timings);
         let _ = req.done_tx.send(Ok(res));
         return None;
     }
@@ -1776,7 +1821,9 @@ fn admit_extra_slot<E: Engine>(
         .map(crate::forced_tool::ForcedTool::new);
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
+    telemetry.finish_prefill(prompt_ms, true);
     let mut slot = ActiveSlot {
+        telemetry: Some(telemetry),
         adaptive: crate::adaptive_drafter::Controller::new(
             w.adaptive_mode,
             w.engine.adaptive_min_width(),
@@ -1844,7 +1891,7 @@ fn admit_extra_slot<E: Engine>(
             if let Some(ex) = slot.extra.take() {
                 recycle(slot_pool, ex);
             }
-            let _ = slot.done_tx.send(Err(e));
+            slot.send_error(e);
             None
         }
     }
@@ -2098,7 +2145,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             if active[idx].gp.cancelled() {
                 let mut dead = active.remove(idx);
                 retire_slot(w, &mut dead, &mut active, &mut slot_pool, true);
-                let _ = dead.done_tx.send(Err(GenError::Cancelled));
+                dead.send_error(GenError::Cancelled);
             } else {
                 idx += 1;
             }
@@ -2161,10 +2208,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     w.engine.set_sam_scope(None);
                     match step_res {
                         Err(err) => {
-                            let _ = done.done_tx.send(Err(err));
+                            done.send_error(err);
                         }
                         Ok(false) if done.gp.cancelled() && done.stop == StopType::None => {
-                            let _ = done.done_tx.send(Err(GenError::Cancelled));
+                            done.send_error(GenError::Cancelled);
                         }
                         Ok(_) => {
                             done.send_ok();
@@ -2376,7 +2423,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 SlotStep::Cancelled => {
                     let mut dead = active.remove(s);
                     retire_slot(w, &mut dead, &mut active, &mut slot_pool, true);
-                    let _ = dead.done_tx.send(Err(GenError::Cancelled));
+                    dead.send_error(GenError::Cancelled);
                 }
             }
         }
@@ -3154,7 +3201,7 @@ mod tests {
         let splits = compute_prefill_splits(true, &gp, 0, b.len());
         let fork = w
             .engine
-            .finish_fork(&mut branch, &b, &splits, &[], &gp)
+            .finish_fork(&mut branch, &b, &splits, &[], &gp, |_| {})
             .unwrap();
         assert_eq!(bits(&fork), logits);
         w.engine.adopt_cow(branch.kv);
@@ -4471,6 +4518,7 @@ mod tests {
             ..Default::default()
         };
         ActiveSlot {
+            telemetry: None,
             adaptive: crate::adaptive_drafter::Controller::new("off", 1),
             ev: None,
             affinity: Affinity::default(),

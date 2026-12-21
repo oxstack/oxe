@@ -1,0 +1,356 @@
+//! Resident text-generation counters shared by serial, sliced and batched workers.
+use crate::generate::Timings;
+use arc_swap::ArcSwapOption;
+use oxe_control::status::{LastThroughput, ThroughputPhase, ThroughputTelemetry};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed},
+};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+static CLOCK: OnceLock<Instant> = OnceLock::new();
+static LIVE: Counters = Counters::new();
+
+fn now_us() -> u64 {
+    CLOCK.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+fn rate(tokens: u64, elapsed_ms: f64) -> Option<f64> {
+    if tokens == 0 || !elapsed_ms.is_finite() || elapsed_ms < 0.1 {
+        return None;
+    }
+    let rounded = (tokens as f64 * 10_000.0 / elapsed_ms).round() / 10.0;
+    rounded.is_finite().then_some(rounded)
+}
+
+struct Prefill {
+    tokens: AtomicU64,
+    elapsed_us: AtomicU64,
+    measured: AtomicU64,
+}
+
+impl Prefill {
+    const fn new() -> Self {
+        Self {
+            tokens: AtomicU64::new(0),
+            elapsed_us: AtomicU64::new(0),
+            measured: AtomicU64::new(0),
+        }
+    }
+
+    fn rate(&self) -> Option<f64> {
+        let elapsed_ms = self.elapsed_us.load(Relaxed) as f64 / 1000.0;
+        let measured = self.measured.load(Relaxed).max(1);
+        rate(
+            self.tokens.load(Relaxed).saturating_mul(measured),
+            elapsed_ms,
+        )
+    }
+}
+
+struct Counters {
+    active: AtomicUsize,
+    prefill: AtomicUsize,
+    decode: AtomicUsize,
+    prompt_tokens: AtomicU64,
+    prompt_total: AtomicU64,
+    cached_tokens: AtomicU64,
+    generated_tokens: AtomicU64,
+    decode_started_us: AtomicU64,
+    ongoing_prefill: Prefill,
+    completed_prefill: Prefill,
+    last: ArcSwapOption<LastThroughput>,
+}
+
+impl Counters {
+    const fn new() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            prefill: AtomicUsize::new(0),
+            decode: AtomicUsize::new(0),
+            prompt_tokens: AtomicU64::new(0),
+            prompt_total: AtomicU64::new(0),
+            cached_tokens: AtomicU64::new(0),
+            generated_tokens: AtomicU64::new(0),
+            decode_started_us: AtomicU64::new(0),
+            ongoing_prefill: Prefill::new(),
+            completed_prefill: Prefill::new(),
+            last: ArcSwapOption::const_empty(),
+        }
+    }
+
+    fn snapshot(&self) -> ThroughputTelemetry {
+        let active_requests = self.active.load(Acquire);
+        let last = self.last.load().as_deref().cloned();
+        if active_requests == 0 {
+            return ThroughputTelemetry {
+                last,
+                ..Default::default()
+            };
+        }
+        let decoding = self.decode.load(Relaxed);
+        let (phase, prefill_tok_s) = if self.prefill.load(Relaxed) > 0 || decoding == 0 {
+            (ThroughputPhase::Prefill, self.ongoing_prefill.rate())
+        } else {
+            (ThroughputPhase::Decode, self.completed_prefill.rate())
+        };
+        let prompt_total = self.prompt_total.load(Relaxed);
+        let generated_tokens = self.generated_tokens.load(Relaxed);
+        // Estimate aggregate throughput from tokens over mean elapsed time,
+        // so a cohort sharing a decode clock reports its combined tok/s.
+        let decode_tok_s = if decoding > 0 {
+            let elapsed_us = CLOCK
+                .get()
+                .map_or(0, |clock| clock.elapsed().as_micros() as u64)
+                .saturating_mul(decoding as u64)
+                .saturating_sub(self.decode_started_us.load(Relaxed));
+            rate(
+                generated_tokens,
+                elapsed_us as f64 / (1000.0 * decoding as f64),
+            )
+        } else {
+            None
+        };
+        ThroughputTelemetry {
+            phase,
+            active_requests,
+            prompt_tokens: self.prompt_tokens.load(Relaxed).min(prompt_total),
+            prompt_total,
+            cached_tokens: self.cached_tokens.load(Relaxed),
+            generated_tokens,
+            prefill_tok_s,
+            decode_tok_s,
+            last,
+        }
+    }
+}
+
+pub(crate) fn snapshot() -> ThroughputTelemetry {
+    LIVE.snapshot()
+}
+
+pub(crate) struct Turn<'a> {
+    live: &'a Counters,
+    started: Instant,
+    prompt_total: u64,
+    cached: u64,
+    prompt_done: u64,
+    prefill_us: u64,
+    wait_ms: f64,
+    decode_started: Option<u64>,
+    generated: u64,
+}
+
+impl Turn<'static> {
+    pub(crate) fn start(prompt_len: usize, started: Instant) -> Self {
+        Self::new(&LIVE, prompt_len, started)
+    }
+}
+
+impl<'a> Turn<'a> {
+    fn new(live: &'a Counters, prompt_len: usize, started: Instant) -> Self {
+        live.prompt_total.fetch_add(prompt_len as u64, Relaxed);
+        live.prefill.fetch_add(1, Relaxed);
+        live.active.fetch_add(1, AcqRel);
+        Self {
+            live,
+            started,
+            prompt_total: prompt_len as u64,
+            cached: 0,
+            prompt_done: 0,
+            prefill_us: 0,
+            wait_ms: 0.0,
+            decode_started: None,
+            generated: 0,
+        }
+    }
+
+    pub(crate) fn set_cached(&mut self, cached: usize) {
+        let cached = cached as u64;
+        let delta = cached - self.cached;
+        self.cached = cached;
+        self.prompt_total -= delta;
+        self.live.cached_tokens.fetch_add(delta, Relaxed);
+        self.live.prompt_total.fetch_sub(delta, Relaxed);
+    }
+
+    pub(crate) fn set_wait_ms(&mut self, wait_ms: f64) {
+        self.wait_ms = wait_ms;
+    }
+
+    pub(crate) fn note_prefill(&mut self, position: usize) {
+        let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0 - self.wait_ms;
+        self.update_prefill(position, elapsed_ms);
+    }
+
+    fn update_prefill(&mut self, position: usize, elapsed_ms: f64) {
+        let done = (position as u64)
+            .saturating_sub(self.cached)
+            .min(self.prompt_total);
+        let elapsed_us = if done == 0 {
+            0
+        } else {
+            ((elapsed_ms * 1000.0) as u64).max(self.prefill_us)
+        };
+        let live = self.live;
+        live.prompt_tokens
+            .fetch_add(done - self.prompt_done, Relaxed);
+        live.ongoing_prefill
+            .tokens
+            .fetch_add(done - self.prompt_done, Relaxed);
+        live.ongoing_prefill
+            .elapsed_us
+            .fetch_add(elapsed_us - self.prefill_us, Relaxed);
+        if self.prompt_done == 0 && done > 0 {
+            live.ongoing_prefill.measured.fetch_add(1, Relaxed);
+        }
+        self.prompt_done = done;
+        self.prefill_us = elapsed_us;
+    }
+
+    pub(crate) fn finish_prefill(&mut self, prompt_ms: f64, decode: bool) {
+        self.update_prefill((self.cached + self.prompt_total) as usize, prompt_ms);
+        if decode {
+            let started = now_us();
+            self.live.decode_started_us.fetch_add(started, Relaxed);
+            self.live.decode.fetch_add(1, Relaxed);
+            self.remove_prefill(&self.live.ongoing_prefill);
+            let completed = &self.live.completed_prefill;
+            completed.tokens.fetch_add(self.prompt_done, Relaxed);
+            completed.elapsed_us.fetch_add(self.prefill_us, Relaxed);
+            completed
+                .measured
+                .fetch_add(u64::from(self.prompt_done > 0), Relaxed);
+            self.decode_started = Some(started);
+            self.live.prefill.fetch_sub(1, Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_decode_token(&mut self) {
+        self.generated += 1;
+        self.live.generated_tokens.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn finish(self, timings: &Timings) {
+        self.live.last.store(Some(Arc::new(LastThroughput {
+            prompt_tokens: timings.prompt_n as u64,
+            cached_tokens: timings.cache_n as u64,
+            generated_tokens: timings.predicted_n as u64,
+            prefill_tok_s: rate(timings.prompt_n as u64, timings.prompt_ms),
+            decode_tok_s: rate(timings.predicted_n as u64, timings.predicted_ms),
+        })));
+    }
+
+    fn remove_prefill(&self, prefill: &Prefill) {
+        prefill.tokens.fetch_sub(self.prompt_done, Relaxed);
+        prefill.elapsed_us.fetch_sub(self.prefill_us, Relaxed);
+        prefill
+            .measured
+            .fetch_sub(u64::from(self.prompt_done > 0), Relaxed);
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let live = self.live;
+        live.prompt_tokens.fetch_sub(self.prompt_done, Relaxed);
+        live.prompt_total.fetch_sub(self.prompt_total, Relaxed);
+        live.cached_tokens.fetch_sub(self.cached, Relaxed);
+        if let Some(started) = self.decode_started {
+            self.remove_prefill(&live.completed_prefill);
+            live.decode_started_us.fetch_sub(started, Relaxed);
+            live.generated_tokens.fetch_sub(self.generated, Relaxed);
+            live.decode.fetch_sub(1, Relaxed);
+        } else {
+            self.remove_prefill(&live.ongoing_prefill);
+            live.prefill.fetch_sub(1, Relaxed);
+        }
+        live.active.fetch_sub(1, AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_prefill_decode_and_completed_turn() {
+        let live = Counters::new();
+        let mut first = Turn::new(&live, 2000, Instant::now());
+        first.set_cached(1000);
+        first.update_prefill(1500, 500.0);
+        let prefill = live.snapshot();
+        assert_eq!(prefill.phase, ThroughputPhase::Prefill);
+        assert_eq!(prefill.prompt_tokens, 500);
+        assert_eq!(prefill.prompt_total, 1000);
+        assert_eq!(prefill.cached_tokens, 1000);
+        assert_eq!(prefill.prefill_tok_s, Some(1000.0));
+
+        first.finish_prefill(1000.0, true);
+        first.record_decode_token();
+        let mut second = Turn::new(&live, 500, Instant::now());
+        second.update_prefill(100, 100.0);
+        let mixed = live.snapshot();
+        assert_eq!(mixed.phase, ThroughputPhase::Prefill);
+        assert_eq!(mixed.active_requests, 2);
+        assert_eq!(mixed.prompt_tokens, 1100);
+        assert_eq!(mixed.prompt_total, 1500);
+        assert_eq!(mixed.prefill_tok_s, Some(1000.0));
+        assert_eq!(mixed.generated_tokens, 1);
+
+        second.finish_prefill(500.0, true);
+        second.record_decode_token();
+        second.record_decode_token();
+        let decode = live.snapshot();
+        assert_eq!(decode.phase, ThroughputPhase::Decode);
+        assert_eq!(decode.prefill_tok_s, Some(2000.0));
+        assert_eq!(decode.generated_tokens, 3);
+
+        drop(second);
+        assert_eq!(live.snapshot().generated_tokens, 1);
+        first.finish(&Timings {
+            prompt_n: 1000,
+            cache_n: 1000,
+            predicted_n: 1,
+            prompt_ms: 1000.0,
+            predicted_ms: 4.0,
+            ..Default::default()
+        });
+        let idle = live.snapshot();
+        assert_eq!(idle.phase, ThroughputPhase::Idle);
+        assert_eq!(idle.active_requests, 0);
+        assert_eq!(idle.last.unwrap().decode_tok_s, Some(250.0));
+    }
+
+    #[test]
+    fn unwind_clears_inflight_state_and_prefill_only_never_decodes() {
+        let live = Counters::new();
+        let mut prefill_only = Turn::new(&live, 500, Instant::now());
+        prefill_only.finish_prefill(100.0, false);
+        assert_eq!(live.snapshot().phase, ThroughputPhase::Prefill);
+        prefill_only.finish(&Timings {
+            prompt_n: 500,
+            prompt_ms: 100.0,
+            ..Default::default()
+        });
+        let last = live.snapshot().last.unwrap();
+        assert_eq!(last.decode_tok_s, None);
+
+        let cancelled = std::panic::catch_unwind(|| {
+            let mut turn = Turn::new(&live, 100, Instant::now());
+            turn.finish_prefill(100.0, true);
+            turn.record_decode_token();
+            panic!("test unwind");
+        });
+        assert!(cancelled.is_err());
+        let idle = live.snapshot();
+        assert_eq!(idle.active_requests, 0);
+        assert_eq!(idle.last, Some(last));
+        assert!(rate(1, 0.09).is_none());
+        assert!(rate(0, 500.0).is_none());
+        assert!(rate(100, f64::NAN).is_none());
+        assert!(rate(100, f64::INFINITY).is_none());
+    }
+}

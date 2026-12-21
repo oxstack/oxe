@@ -539,6 +539,7 @@ impl<E: Engine> State<E> {
     fn props(&self) -> Json {
         let adaptive = crate::adaptive_drafter::totals();
         json!({
+            "throughput": crate::telemetry::snapshot(),
             "default_generation_settings": {"params": api::generation_settings(&GenParams { n_predict: self.default_max_tokens, ..GenParams::default() }), "n_ctx": self.n_ctx, "max_output_tokens": self.max_output_json()},
             "thinking_budget": self.tmpl.as_ref().is_some_and(|t| t.supports_thinking
                 && t.format.thinking_markers().iter().all(|m| self.tok.token_id(m).is_some())),
@@ -1265,6 +1266,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
         ("GET", "/health") | ("GET", "/v1/health") => {
             let quantum = st.fair.quantum();
             let mut health = json!({"status":"ok",
+                "throughput": crate::telemetry::snapshot(),
                 "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if let Some(info) = &st.cfg.engine_status {

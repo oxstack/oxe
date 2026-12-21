@@ -8,6 +8,7 @@ use crate::engine::{
     TOKEN_LOCK_TIGHT,
 };
 use crate::sampling::{token_prob, top_probs, Sampler, SamplingParams};
+use crate::telemetry::Turn;
 use std::time::Instant;
 use tokenizer::{StreamDecoder, Token, Tokenizer};
 
@@ -2559,7 +2560,7 @@ impl<E: Engine> Worker<E> {
         base: usize,
         u: usize,
         prompt_len: usize,
-        p: &GenParams,
+        (p, mut telemetry): (&GenParams, Option<&mut Turn<'static>>),
         pause: &mut impl FnMut(&mut Self) -> bool,
     ) -> Result<bool, GenError> {
         let mut i = 0;
@@ -2663,6 +2664,9 @@ impl<E: Engine> Worker<E> {
             self.cache.prompt_len = self.cache.tokens.len();
             i += take;
             p.note_progress(self.cache.tokens.len(), None);
+            if let Some(turn) = telemetry.as_deref_mut() {
+                turn.note_prefill(self.cache.tokens.len());
+            }
             self.persist_progress(p);
         }
         Ok(false)
@@ -2677,7 +2681,7 @@ impl<E: Engine> Worker<E> {
         base: usize,
         u: usize,
         prompt_len: usize,
-        p: &GenParams,
+        (p, mut telemetry): (&GenParams, Option<&mut Turn<'static>>),
         pause: &mut impl FnMut(&mut Self) -> bool,
     ) -> Result<Option<(Vec<f32>, usize)>, GenError> {
         let mut i = 0;
@@ -2800,6 +2804,9 @@ impl<E: Engine> Worker<E> {
             self.cache.prompt_len = self.cache.tokens.len();
             i += take;
             p.note_progress(self.cache.tokens.len(), None);
+            if let Some(turn) = telemetry.as_deref_mut() {
+                turn.note_prefill(self.cache.tokens.len());
+            }
             self.persist_progress(p);
         }
         out_logits
@@ -3113,7 +3120,7 @@ impl<E: Engine> Worker<E> {
     /// Bring the engine to `prompt[..n-1]` (prefix cache, disk stores, grid checkpoints, cancel
     /// checks); returns n_cached. Used by `prefill_idle`.
     fn prefill_head(&mut self, prompt: &[Token], p: &GenParams) -> Result<usize, GenError> {
-        self.prefill_prompt(prompt, p, false).map(|(n, _)| n)
+        self.prefill_prompt(prompt, p, false, None).map(|(n, _)| n)
     }
 
     /// Bring the engine through the prompt prefix (cache/disk restore, scheduled checkpoints,
@@ -3126,14 +3133,25 @@ impl<E: Engine> Worker<E> {
         prompt: &[Token],
         p: &GenParams,
         fold_tail: bool,
+        mut telemetry: Option<&mut Turn<'static>>,
     ) -> Result<(usize, Option<Vec<f32>>), GenError> {
         match self.plan_prompt(prompt, p, fold_tail)? {
             PromptStart::Evaluate(mut plan) => {
+                if let Some(turn) = telemetry.as_deref_mut() {
+                    turn.set_cached(plan.cached);
+                }
                 let logits =
-                    self.execute_prompt(prompt, p, fold_tail, &mut plan, &mut |_| false)?;
+                    self.execute_prompt(prompt, p, fold_tail, &mut plan, telemetry, &mut |_| {
+                        false
+                    })?;
                 Ok((plan.cached, logits))
             }
-            PromptStart::Repeat(logits, cached) => Ok((cached, Some(logits))),
+            PromptStart::Repeat(logits, cached) => {
+                if let Some(turn) = telemetry {
+                    turn.set_cached(cached);
+                }
+                Ok((cached, Some(logits)))
+            }
         }
     }
 
@@ -3509,6 +3527,7 @@ impl<E: Engine> Worker<E> {
         p: &GenParams,
         fold_tail: bool,
         plan: &mut PrefillPlan,
+        mut telemetry: Option<&mut Turn<'static>>,
         pause: &mut impl FnMut(&mut Self) -> bool,
     ) -> Result<Option<Vec<f32>>, GenError> {
         let n = prompt.len();
@@ -3525,7 +3544,9 @@ impl<E: Engine> Worker<E> {
             } else {
                 grid_base
             };
-            if !seg.is_empty() && self.prefill_chunks(seg, base, u, n, p, pause)? {
+            if !seg.is_empty()
+                && self.prefill_chunks(seg, base, u, n, (p, telemetry.as_deref_mut()), pause)?
+            {
                 return Ok(None);
             }
             let clean = aligned && !plan.off_grid && self.cache.strict_taint_pos().is_none();
@@ -3588,7 +3609,7 @@ impl<E: Engine> Worker<E> {
         if can_fold {
             let tail = &prompt[start..n];
             let Some((logits, last_len)) =
-                self.prefill_chunks_logits(tail, base, u, n, p, pause)?
+                self.prefill_chunks_logits(tail, base, u, n, (p, telemetry), pause)?
             else {
                 return Ok(None);
             };
@@ -3616,7 +3637,7 @@ impl<E: Engine> Worker<E> {
         // evaluate up to the last prompt token, checkpoint at len-1, then the last token.
         let head = &prompt[start..n - 1];
         if !head.is_empty() {
-            if self.prefill_chunks(head, base, u, n, p, pause)? {
+            if self.prefill_chunks(head, base, u, n, (p, telemetry), pause)? {
                 return Ok(None);
             }
             let clean = aligned && !plan.off_grid && self.cache.strict_taint_pos().is_none();
@@ -3763,7 +3784,7 @@ impl<E: Engine> Worker<E> {
                 let start = self.cache.tokens.len();
                 let seg = &hist[start..x];
                 if !seg.is_empty() {
-                    self.prefill_chunks(seg, start, u, 0, p, &mut |_| false)?;
+                    self.prefill_chunks(seg, start, u, 0, (p, None), &mut |_| false)?;
                 }
                 self.cache.clean = canonical;
                 if let Some(prio) = prio {
@@ -3773,7 +3794,7 @@ impl<E: Engine> Worker<E> {
             let start = self.cache.tokens.len();
             let tail = &hist[start..];
             if !tail.is_empty() {
-                self.prefill_chunks(tail, start, u, 0, p, &mut |_| false)?;
+                self.prefill_chunks(tail, start, u, 0, (p, None), &mut |_| false)?;
                 self.cache.clean = canonical;
                 self.timed_checkpoint(crate::cache::PRIO_TAIL, canonical)?;
             }
@@ -3830,17 +3851,28 @@ impl<E: Engine> Worker<E> {
         self.engine.set_sam_scope(None);
         let local = self.enter_ephemeral();
         let result = (|| {
-            let first = self.gen_begin(prompt, &params[0])?;
+            let mut first = self.gen_begin(prompt, &params[0])?;
             if let Some(results) = quantum::try_batch(
                 self,
                 tok,
                 prompt,
                 &params,
                 &first.logits,
-                first.prompt_ms,
+                (first.prompt_ms, &mut first.telemetry),
                 counters,
             )? {
                 self.engine.finish_decode();
+                first.telemetry.finish(&Timings {
+                    cache_n: first.n_cached,
+                    prompt_n: prompt.len() - first.n_cached,
+                    prompt_ms: first.prompt_ms,
+                    predicted_n: results
+                        .iter()
+                        .map(|result| result.timings.predicted_n)
+                        .sum(),
+                    predicted_ms: ms_since(first.t1),
+                    ..Default::default()
+                });
                 return Ok(results);
             }
             // Recurrent snapshots rewind in place, while attention KV for
@@ -3858,10 +3890,13 @@ impl<E: Engine> Worker<E> {
                 } else {
                     self.engine.restore(&snapshot)?;
                     self.cache.adopt(prompt, false);
+                    let started = Instant::now();
+                    let mut turn = Turn::start(prompt.len(), started);
+                    turn.set_cached(prompt.len());
                     self.begin_decode(
                         prompt,
                         p,
-                        (Instant::now(), 0.),
+                        (started, 0., turn),
                         self.cache.stats.clone(),
                         prompt.len(),
                         Some(logits.clone()),
@@ -4043,45 +4078,66 @@ impl<E: Engine> Worker<E> {
             .is_some()
             .then(|| sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US));
         let fold = !self.strict_t1_tail;
-        let (mut plan, started, stats, yields, wait_ms) = if let Some(mut pf) = sr.prefill.take() {
-            let held = sr.held.take().expect("paused prefill");
-            pf.wait_ms += ms_since(held.at);
-            self.resume_session(&mut pf.stats, held)
-                .map_err(|e| self.gen_failed(e))?;
-            self.engine.resume_request(prompt.len(), p.n_predict);
-            self.engine.set_cancel(p.cancel.clone());
-            self.engine.set_fast_mode(FastMode::Strict);
-            self.engine.set_sam_scope(p.sam_scope.clone());
-            self.snap_chosen = pf.snap;
-            self.snap_why = pf.why;
-            self.cache.last_src = pf.source;
-            self.last_resume = pf.resume;
-            self.last_preload_ms = pf.preload;
-            self.req_restore_ms = pf.restore_ms;
-            self.req_ckpt_ms = pf.ckpt_ms;
-            (pf.plan, pf.started, pf.stats, pf.yields, pf.wait_ms)
-        } else {
-            let started = Instant::now();
-            let stats = self.cache.stats.clone();
-            match self
-                .plan_prompt(prompt, p, fold)
-                .map_err(|e| self.gen_failed(e))?
-            {
-                PromptStart::Repeat(logits, cached) => {
-                    sr.run = Some(
-                        self.begin_decode(prompt, p, (started, 0.0), stats, cached, Some(logits))
+        let (mut plan, started, stats, yields, wait_ms, mut turn) =
+            if let Some(mut pf) = sr.prefill.take() {
+                let held = sr.held.take().expect("paused prefill");
+                pf.wait_ms += ms_since(held.at);
+                self.resume_session(&mut pf.stats, held)
+                    .map_err(|e| self.gen_failed(e))?;
+                self.engine.resume_request(prompt.len(), p.n_predict);
+                self.engine.set_cancel(p.cancel.clone());
+                self.engine.set_fast_mode(FastMode::Strict);
+                self.engine.set_sam_scope(p.sam_scope.clone());
+                self.snap_chosen = pf.snap;
+                self.snap_why = pf.why;
+                self.cache.last_src = pf.source;
+                self.last_resume = pf.resume;
+                self.last_preload_ms = pf.preload;
+                self.req_restore_ms = pf.restore_ms;
+                self.req_ckpt_ms = pf.ckpt_ms;
+                (
+                    pf.plan,
+                    pf.started,
+                    pf.stats,
+                    pf.yields,
+                    pf.wait_ms,
+                    pf.telemetry,
+                )
+            } else {
+                let started = Instant::now();
+                let mut turn = Turn::start(prompt.len(), started);
+                let stats = self.cache.stats.clone();
+                match self
+                    .plan_prompt(prompt, p, fold)
+                    .map_err(|e| self.gen_failed(e))?
+                {
+                    PromptStart::Repeat(logits, cached) => {
+                        turn.set_cached(cached);
+                        sr.run = Some(
+                            self.begin_decode(
+                                prompt,
+                                p,
+                                (started, 0.0, turn),
+                                stats,
+                                cached,
+                                Some(logits),
+                            )
                             .map_err(|e| self.gen_failed(e))?,
-                    );
-                    return Ok(());
+                        );
+                        return Ok(());
+                    }
+                    PromptStart::Evaluate(plan) => {
+                        turn.set_cached(plan.cached);
+                        (plan, started, stats, 0, 0.0, turn)
+                    }
                 }
-                PromptStart::Evaluate(plan) => (plan, started, stats, 0, 0.0),
-            }
-        };
+            };
+        turn.set_wait_ms(wait_ms);
         // Always complete at least one original engine submission per turn.
         let initial = self.cache.tokens.len();
         let mut enabled = true;
         let logits = self
-            .execute_prompt(prompt, p, fold, &mut plan, &mut |w| {
+            .execute_prompt(prompt, p, fold, &mut plan, Some(&mut turn), &mut |w| {
                 if enabled && w.cache.tokens.len() > initial && want() {
                     enabled = false;
                     if w.can_hold() {
@@ -4094,6 +4150,7 @@ impl<E: Engine> Worker<E> {
         if sr.held.is_some() {
             sr.first_qos = None;
             sr.prefill = Some(PrefillRun {
+                telemetry: turn,
                 plan,
                 started,
                 stats,
@@ -4109,7 +4166,14 @@ impl<E: Engine> Worker<E> {
             });
         } else {
             let mut run = self
-                .begin_decode(prompt, p, (started, wait_ms), stats, plan.cached, logits)
+                .begin_decode(
+                    prompt,
+                    p,
+                    (started, wait_ms, turn),
+                    stats,
+                    plan.cached,
+                    logits,
+                )
                 .map_err(|e| self.gen_failed(e))?;
             run.fair_yields = yields;
             sr.run = Some(run);
@@ -4432,15 +4496,17 @@ impl<E: Engine> Worker<E> {
         let t0 = Instant::now();
         let stats0 = self.cache.stats.clone();
         let fold_tail = !self.strict_t1_tail;
-        let (n_cached, folded_logits) = self.prefill_prompt(prompt, p, fold_tail)?;
-        self.begin_decode(prompt, p, (t0, 0.0), stats0, n_cached, folded_logits)
+        let mut turn = Turn::start(prompt.len(), t0);
+        let (n_cached, folded_logits) =
+            self.prefill_prompt(prompt, p, fold_tail, Some(&mut turn))?;
+        self.begin_decode(prompt, p, (t0, 0.0, turn), stats0, n_cached, folded_logits)
     }
 
     fn begin_decode(
         &mut self,
         prompt: &[Token],
         p: &GenParams,
-        (t0, prefill_wait_ms): (Instant, f64),
+        (t0, prefill_wait_ms, mut turn): (Instant, f64, Turn<'static>),
         stats0: crate::cache::CacheStats,
         n_cached: usize,
         folded_logits: Option<Vec<f32>>,
@@ -4498,6 +4564,7 @@ impl<E: Engine> Worker<E> {
         let prefill_only = p.n_predict == 0;
 
         let t1 = Instant::now();
+        turn.finish_prefill(prompt_ms, !prefill_only);
         let spec0 = self.engine.spec_counters();
         // MTP speculation: rows the engine already computed for tokens it appended
         // speculatively, consumed one by one as the loop reaches them (greedy; sampled too with
@@ -4539,6 +4606,7 @@ impl<E: Engine> Worker<E> {
         let receipt = p.exactness || p.verify;
         let fast = fast && !audit && !receipt;
         Ok(GenRun {
+            telemetry: turn,
             oracle: None,
             receipt: receipt.then(Box::default),
             next_score: None,
@@ -4802,6 +4870,7 @@ impl<E: Engine> Worker<E> {
             }
             run.sampler.accept(ft);
             run.n_decoded += 1;
+            run.telemetry.record_decode_token();
             run.json_ff_tokens += 1;
             let is_eog = tok.is_eog(ft) && !p.ignore_eos;
             run.tokens.push(ft);
@@ -5049,6 +5118,7 @@ impl<E: Engine> Worker<E> {
                 ft.accepted(tok, t);
             }
             run.n_decoded += 1;
+            run.telemetry.record_decode_token();
             if diag {
                 run.dg.sample_ms += lap(&mut run.tk);
             }
@@ -5696,7 +5766,7 @@ impl<E: Engine> Worker<E> {
             (_, Some(why), _) => why,
             _ => "no_slot",
         };
-        Ok(GenResult {
+        let result = GenResult {
             text: run.generated,
             tokens: run.tokens,
             stop,
@@ -5738,7 +5808,9 @@ impl<E: Engine> Worker<E> {
             },
             probs: run.probs_all,
             reasoning_tokens: 0,
-        })
+        };
+        run.telemetry.finish(&result.timings);
+        Ok(result)
     }
 }
 
@@ -5779,6 +5851,7 @@ fn edit_candidate(cached: usize, prompt: usize) -> bool {
 /// One generation between its prefill and its end: every local of the decode loop, so the loop can
 /// stop at a token boundary and go on later with exactly the state an uninterrupted loop has.
 pub struct GenRun {
+    telemetry: Turn<'static>,
     tool_sam: Option<Box<crate::tool_sam::ToolSam>>,
     oracle: Option<Box<crate::compiler_oracle::CompilerOracle>>,
     triple: Option<model::triple::Lookahead>,
@@ -5935,6 +6008,7 @@ struct PrefillPlan {
 }
 
 struct PrefillRun {
+    telemetry: Turn<'static>,
     plan: PrefillPlan,
     started: Instant,
     stats: crate::cache::CacheStats,
@@ -5999,20 +6073,24 @@ mod v055_ttft_tests {
         };
         let bits =
             |row: Option<Vec<f32>>| row.unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        let (_, cold) = open().prefill_prompt(&prompt, &private, true).unwrap();
+        let (_, cold) = open()
+            .prefill_prompt(&prompt, &private, true, None)
+            .unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        let (_, first) = open().prefill_prompt(&prompt, &p, true).unwrap();
+        let (_, first) = open().prefill_prompt(&prompt, &p, true, None).unwrap();
         assert_eq!(bits(first), bits(cold));
         for (k, index) in [(21, None), (16, Some(18)), (8, Some(12))] {
             if let Some(i) = index {
                 prompt[i] ^= 1;
             }
             let mut warm = open();
-            let (cached, row) = warm.prefill_prompt(&prompt, &p, true).unwrap();
+            let (cached, row) = warm.prefill_prompt(&prompt, &p, true, None).unwrap();
             assert_eq!(cached, k);
             assert_eq!(warm.engine.evaluated_tokens(), (21 - k) as u64);
             drop(warm);
-            let (cached, cold) = open().prefill_prompt(&prompt, &private, true).unwrap();
+            let (cached, cold) = open()
+                .prefill_prompt(&prompt, &private, true, None)
+                .unwrap();
             assert_eq!(cached, 0);
             assert_eq!(bits(row), bits(cold));
         }

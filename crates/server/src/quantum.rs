@@ -94,10 +94,19 @@ struct Round<'a> {
 }
 
 impl Round<'_> {
-    fn emit(&self, slot: &mut ActiveSlot, row: &[f32]) -> Result<(), GenError> {
-        let pos = slot.prompt.len() + slot.n_decoded;
-        qwen4_driver::emit(slot, self.tok, row, pos, self.ctx, self.watchdog)?;
-        Ok(())
+    fn emit(
+        &self,
+        slot: &mut ActiveSlot,
+        row: &[f32],
+        telemetry: Option<&mut Turn<'static>>,
+    ) -> Result<(), GenError> {
+        let before = slot.n_decoded;
+        let pos = slot.prompt.len() + before;
+        let result = qwen4_driver::emit(slot, self.tok, row, pos, self.ctx, self.watchdog);
+        if let Some(turn) = telemetry.filter(|_| slot.n_decoded > before) {
+            turn.record_decode_token();
+        }
+        result.map(|_| ())
     }
 
     fn drive<P>(
@@ -105,9 +114,16 @@ impl Round<'_> {
         slots: Vec<ActiveSlot>,
         peers: Vec<P>,
         width: usize,
-        mut step: impl FnMut(&mut [Lane<P>]) -> Result<(), GenError>,
+        telemetry: &mut Turn<'static>,
+        mut step: impl FnMut(&mut [Lane<P>], &mut Turn<'static>) -> Result<(), GenError>,
     ) -> Result<Vec<GenResult>, GenError> {
         let mut results: Vec<_> = (0..slots.len()).map(|_| None).collect();
+        // The initial samples were buffered before committing to a fork.
+        for slot in &slots {
+            if slot.n_decoded > 0 {
+                telemetry.record_decode_token();
+            }
+        }
         let mut live: Vec<_> = slots
             .into_iter()
             .zip(std::iter::once(None).chain(peers.into_iter().map(Some)))
@@ -128,7 +144,7 @@ impl Round<'_> {
                 if group[0].slot.gp.cancelled() {
                     return Err(GenError::Cancelled);
                 }
-                step(group)?;
+                step(group, telemetry)?;
                 if group.len() > 1 {
                     self.counters.steps.fetch_add(1, Ordering::Relaxed);
                 }
@@ -142,6 +158,7 @@ impl Round<'_> {
         engine: &mut E,
         slots: Vec<ActiveSlot>,
         width: usize,
+        telemetry: &mut Turn<'static>,
     ) -> Result<Option<Vec<GenResult>>, GenError> {
         let n = slots.len();
         if !engine.continuous_cpu()
@@ -161,7 +178,7 @@ impl Round<'_> {
         let Ok(peers) = engine.fork_chats(n - 1, limit) else {
             return Ok(None);
         };
-        self.drive(slots, peers, width, |group| {
+        self.drive(slots, peers, width, telemetry, |group, turn| {
             let primary = group[0].peer.is_none().then(|| group[0].token());
             let row = engine.chat_step(
                 primary,
@@ -174,6 +191,7 @@ impl Round<'_> {
                 self.emit(
                     &mut lane.slot,
                     lane.peer.as_ref().map_or(row, ChatState::logits),
+                    Some(turn),
                 )?;
             }
             Ok(())
@@ -188,7 +206,7 @@ pub(crate) fn try_batch<E: Engine>(
     prompt: &[Token],
     params: &[GenParams],
     logits: &[f32],
-    prompt_ms: f64,
+    (prompt_ms, telemetry): (f64, &mut Turn<'static>),
     counters: &Counters,
 ) -> Result<Option<Vec<GenResult>>, GenError> {
     let gp = &params[0];
@@ -237,18 +255,19 @@ pub(crate) fn try_batch<E: Engine>(
                 ..Default::default()
             },
             true,
+            None,
         );
         slot.sampler = Sampler::with_prompt(p.sampling.clone(), prompt);
-        round.emit(&mut slot, logits)?;
+        round.emit(&mut slot, logits, None)?;
         slots.push(slot);
     }
     let engine = &mut w.engine as &mut dyn Any;
     if let Some(nano) = engine.downcast_mut::<crate::nemo::Nano>() {
-        return round.chats(nano, slots, 4);
+        return round.chats(nano, slots, 4, telemetry);
     }
     #[cfg(feature = "flash")]
     if let Some(qwen) = engine.downcast_mut::<crate::qwen4_engine::Qwen4Engine>() {
-        return round.chats(qwen, slots, 8);
+        return round.chats(qwen, slots, 8, telemetry);
     }
     let Some(oxe) = engine.downcast_mut::<OxeEngine>() else {
         return Ok(None);
@@ -275,7 +294,7 @@ pub(crate) fn try_batch<E: Engine>(
         return Ok(None);
     };
     round
-        .drive(slots, peers, width, |group| {
+        .drive(slots, peers, width, telemetry, |group, turn| {
             let len = group.len();
             let mut seqs = Vec::with_capacity(len);
             let mut drafts = Vec::with_capacity(len);
@@ -298,6 +317,7 @@ pub(crate) fn try_batch<E: Engine>(
                 round.emit(
                     &mut lane.slot,
                     oxe.multi_slot_logits_lane(out.lane_starts[i]),
+                    Some(turn),
                 )?;
             }
             Ok(())
