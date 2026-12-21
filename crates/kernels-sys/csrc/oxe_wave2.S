@@ -906,6 +906,7 @@ finish oxe_w2_soft_exp
 #ifdef KERNELS_SYS_WAVE4
 #include "oxe_wave4_fused.S"
 #include "oxe_wave5_megakernel.S"
+#include "oxe_minicpm5_norm.S"
 #endif
 #include "oxe_wave4_oryon.S"
 #include "oxe_wave6_q80.S"

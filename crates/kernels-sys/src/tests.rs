@@ -3731,3 +3731,341 @@ fn sme_scaled_panels_match_neon() {
         }
     }
 }
+
+#[cfg(draft_asm)]
+#[test]
+fn minicpm5_down_expert_strict() {
+    if !split_quant_supported() || !std::arch::is_aarch64_feature_detected!("i8mm") {
+        return;
+    }
+    assert!(minicpm5::expert_supported());
+    let mut rng = Rng::new(773);
+    let mut panel = |ty: QType, n, k| {
+        let mut src = random_rows(ty, n, k, &mut rng);
+        if k == 512 {
+            let off = if ty == QType::Q6K { 208 } else { 0 };
+            for (b, d) in src
+                .chunks_exact_mut(ty.block_bytes())
+                .zip([0u16, 1, 0x8000, 0x7bff, 0x8400])
+            {
+                b[off..off + 2].copy_from_slice(&d.to_le_bytes());
+            }
+        }
+        let mut p = vec![0; src.len()];
+        repack(ty, &src, &mut p, n, k);
+        p
+    };
+    let g = panel(QType::Q4K, 512, 2048);
+    let u = panel(QType::Q4K, 512, 2048);
+    let downs = [panel(QType::Q4K, 2048, 512), panel(QType::Q6K, 2048, 512)];
+    let acts: Vec<_> = (0..16)
+        .map(|_| random_act(ActType::Q8K, 2048, &mut rng))
+        .collect();
+    let a: Vec<_> = acts.iter().map(|x| x.as_ptr()).collect();
+    let mut gate = vec![[0.; 256]; 16];
+    let mut up = gate.clone();
+    let mut q = vec![[0u8; 584]; 16];
+    let gp: Vec<_> = gate.iter_mut().map(|x| x.as_mut_ptr()).collect();
+    let uptr: Vec<_> = up.iter_mut().map(|x| x.as_mut_ptr()).collect();
+    let qp: Vec<_> = q.iter_mut().map(|x| x.as_mut_ptr()).collect();
+    let ap: Vec<_> = qp.iter().map(|x| x.cast_const()).collect();
+    for (ty, d) in [QType::Q4K, QType::Q6K].into_iter().zip(downs) {
+        for m in 1..=16 {
+            let mut want = vec![[0.; 2048]; m];
+            let mut got = vec![[f32::NAN; 2048]; m];
+            let yp: Vec<_> = got.iter_mut().map(|x| x.as_mut_ptr()).collect();
+            let wp: Vec<_> = want.iter_mut().map(|x| x.as_mut_ptr()).collect();
+            // SAFETY: all pointer tables backed by independent full rows above.
+            let reference = |inputs: &[*const u8]| unsafe {
+                assert!(wave10::expert::<512>(
+                    QType::Q4K,
+                    g.as_ptr(),
+                    u.as_ptr(),
+                    inputs,
+                    &gp[..m],
+                    &uptr[..m],
+                    &qp[..m]
+                ));
+                assert!(gemv_lanes_raw(ty, 512, &wp, d.as_ptr(), &ap[..m], 2048));
+            };
+            // SAFETY: same complete matrices and lane count as the reference.
+            let native = |inputs: &[*const u8]| unsafe {
+                if m <= 2 {
+                    assert!(minicpm5::expert(
+                        ty,
+                        g.as_ptr(),
+                        u.as_ptr(),
+                        d.as_ptr(),
+                        inputs,
+                        &yp
+                    ));
+                } else {
+                    assert!(wave10::expert::<512>(
+                        QType::Q4K,
+                        g.as_ptr(),
+                        u.as_ptr(),
+                        inputs,
+                        &gp[..m],
+                        &uptr[..m],
+                        &qp[..m]
+                    ));
+                    assert!(minicpm5::down(ty, d.as_ptr(), &ap[..m], &yp));
+                }
+            };
+            reference(&a[..m]);
+            native(&a[..m]);
+            // Also enter the standalone down ABI at T=1 and T=2.
+            if m <= 2 {
+                let mut single = [0.; 2048];
+                for i in 0..m {
+                    gemv(ty, 512, &mut single, &d, &q[i]);
+                    assert!(single
+                        .iter()
+                        .zip(&got[i])
+                        .all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
+                // SAFETY: same complete Q8_K rows and disjoint outputs.
+                assert!(unsafe { minicpm5::down(ty, d.as_ptr(), &ap[..m], &yp) });
+            }
+            for (i, (v, w)) in got.iter().flatten().zip(want.iter().flatten()).enumerate() {
+                assert_eq!(v.to_bits(), w.to_bits(), "{ty:?} T={m} i={i} {v} {w}");
+            }
+            if !cfg!(debug_assertions) && m.is_power_of_two() {
+                cpm5_times(
+                    &format!("{ty:?} T={m}"),
+                    || reference(&a[..m]),
+                    || native(&a[..m]),
+                    20,
+                );
+                // Compare one residual normalization feeding one complete expert.
+                let mut row = || (0..2048).map(|_| rng.f32() * 2. - 1.).collect::<Vec<_>>();
+                let w = row();
+                let x: Vec<_> = (0..m).map(|_| row()).collect();
+                let r: Vec<_> = (0..m).map(|_| row()).collect();
+                let mut old = vec![[0u8; 2336]; m];
+                let mut new = old.clone();
+                let mut t = row();
+                let mut norm = row();
+                let mut out = row();
+                let mut tile = [0.; 256];
+                cpm5_times(
+                    &format!("{ty:?}+norm T={m}"),
+                    || {
+                        let mut inputs = [std::ptr::null(); 16];
+                        for i in 0..m {
+                            for ((val, &left), &right) in t.iter_mut().zip(&x[i]).zip(&r[i]) {
+                                *val = left + right;
+                            }
+                            ops::rms_norm_mul(&t, &w, &mut norm, 1e-5);
+                            quantize_act(ActType::Q8K, &norm, &mut old[i]);
+                            inputs[i] = old[i].as_ptr();
+                        }
+                        reference(&inputs[..m]);
+                    },
+                    || {
+                        let mut inputs = [std::ptr::null(); 16];
+                        for i in 0..m {
+                            out.copy_from_slice(&x[i]);
+                            assert!(minicpm5::residual(
+                                &mut out,
+                                Some(&r[i]),
+                                &w,
+                                &mut new[i],
+                                &mut tile,
+                                1e-5
+                            ));
+                            inputs[i] = new[i].as_ptr();
+                        }
+                        native(&inputs[..m]);
+                    },
+                    20,
+                );
+                assert_eq!(old, new);
+                assert!(got
+                    .iter()
+                    .flatten()
+                    .zip(want.iter().flatten())
+                    .all(|(x, y)| x.to_bits() == y.to_bits()));
+            }
+        }
+    }
+}
+
+#[cfg(draft_asm)]
+fn cpm5_times(name: &str, mut old: impl FnMut(), mut new: impl FnMut(), reps: u32) {
+    let time = |f: &mut dyn FnMut()| {
+        let start = std::time::Instant::now();
+        for _ in 0..reps {
+            f();
+        }
+        start.elapsed().as_secs_f64() * 1e6 / f64::from(reps)
+    };
+    let mut a = [0.; 7];
+    let mut b = a;
+    for i in 0..7 {
+        a[i] = time(&mut old);
+        b[i] = time(&mut new);
+    }
+    a.sort_by(f64::total_cmp);
+    b.sort_by(f64::total_cmp);
+    eprintln!("{name} {:.3} -> {:.3} us {:.3}x", a[3], b[3], a[3] / b[3]);
+}
+
+#[cfg(draft_asm)]
+#[test]
+fn minicpm5_norm_strict() {
+    if !split_quant_supported() {
+        return;
+    }
+    let mut rng = Rng::new(981);
+    let mut random = |n| (0..n).map(|_| rng.f32() * 2. - 1.).collect::<Vec<_>>();
+    let ep = random(17 * 2048);
+    let p = random(16);
+    let w = random(2048);
+    let mut x = random(2048);
+    let r = random(2048);
+    let mut y = vec![0.; 2048];
+    let mut tile = vec![0.; 2048];
+    let mut want = [0u8; 2336];
+    let mut got = want;
+    let eps = 1e-5;
+    for k in 1..=16 {
+        let mut reference = || {
+            for i in 0..2048 {
+                let mut s = ep[i] * p[0];
+                for j in 1..k {
+                    s += ep[j * 2048 + i] * p[j];
+                }
+                y[i] = (s + ep[16 * 2048 + i] * 0.37) + x[i];
+            }
+            ops::rms_norm_mul_q8k(&y, &w, &mut want, &mut [0.; 256], eps);
+        };
+        let mut out = x.clone();
+        let mut native = || {
+            assert!(minicpm5::reduce(
+                &ep,
+                Some(&x),
+                &p[..k],
+                0.37,
+                &w,
+                &mut got,
+                &mut out,
+                &mut tile,
+                eps
+            ))
+        };
+        reference();
+        native();
+        assert!(out.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(got, want);
+    }
+    for magnitude in [None, Some(0.), Some(1e-18), Some(1.), Some(1e18)] {
+        let mut res = r.clone();
+        if let Some(v) = magnitude {
+            for (i, t) in x.iter_mut().enumerate() {
+                *t = if i % 2 == 0 { -v } else { v };
+            }
+            res.fill(0.);
+        }
+        let w = if magnitude.is_some() {
+            vec![1.; 2048]
+        } else {
+            w.clone()
+        };
+        let mut norm = vec![0.; 2048];
+        for i in 0..2048 {
+            y[i] = x[i] + res[i];
+        }
+        ops::rms_norm_mul(&y, &w, &mut norm, eps);
+        quantize_act(ActType::Q8K, &norm, &mut want);
+        // Route the same adversarial row through the final active slot,
+        // with the residual already resident in the destination.
+        let mut slots = vec![0.; 17 * 2048];
+        slots[15 * 2048..16 * 2048].copy_from_slice(&x);
+        let mut reduced = res.clone();
+        got.fill(0x55);
+        assert!(minicpm5::reduce(
+            &slots,
+            None,
+            &[1.; 16],
+            1.,
+            &w,
+            &mut got,
+            &mut reduced,
+            &mut tile,
+            eps
+        ));
+        assert!(reduced
+            .iter()
+            .zip(&y)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(got, want);
+        for size in [256, 2048] {
+            got.fill(0x55);
+            let mut out = x.clone();
+            assert!(minicpm5::residual(
+                &mut out,
+                Some(&res),
+                &w,
+                &mut got,
+                &mut tile[..size],
+                eps
+            ));
+            assert!(out.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));
+            if size == 2048 {
+                assert!(tile
+                    .iter()
+                    .zip(&norm)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            assert_eq!(got, want);
+        }
+    }
+}
+
+#[cfg(draft_asm)]
+#[test]
+#[ignore = "native timing"]
+fn minicpm5_norm_bench() {
+    assert!(minicpm5::supported());
+    let mut rng = Rng::new(77);
+    let mut random = |n| (0..n).map(|_| rng.f32() * 2. - 1.).collect::<Vec<_>>();
+    let x = random(2048);
+    let r = random(2048);
+    let w = random(2048);
+    let mut y = vec![0.; 2048];
+    let mut norm = y.clone();
+    let mut tile = vec![0.; 256];
+    let mut q = [0; 2336];
+    let mut dst = q;
+    let mut out = x.clone();
+    for m in [1, 2, 4, 8, 16] {
+        cpm5_times(
+            &format!("norm T={m}"),
+            || {
+                for _ in 0..m {
+                    for i in 0..2048 {
+                        y[i] = x[i] + r[i];
+                    }
+                    ops::rms_norm_mul(&y, &w, &mut norm, 1e-5);
+                    quantize_act(ActType::Q8K, &norm, &mut q);
+                }
+            },
+            || {
+                for _ in 0..m {
+                    out.copy_from_slice(&x);
+                    assert!(minicpm5::residual(
+                        &mut out,
+                        Some(&r),
+                        &w,
+                        &mut dst,
+                        &mut tile,
+                        1e-5
+                    ));
+                }
+            },
+            100,
+        );
+        assert_eq!(q, dst);
+    }
+}

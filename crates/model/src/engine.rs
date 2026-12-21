@@ -427,6 +427,7 @@ struct Acts {
     q8k: Vec<u8>,
     q80: Vec<u8>,
     ok: [bool; 2],
+    packed_norm: Option<Tid>,
 }
 impl Acts {
     fn new(n: usize) -> Acts {
@@ -434,10 +435,12 @@ impl Acts {
             q8k: vec![0; ActType::Q8K.bytes(n)],
             q80: vec![0; ActType::Q8_0.bytes(n)],
             ok: [false; 2],
+            packed_norm: None,
         }
     }
     fn invalidate(&mut self) {
         self.ok = [false; 2];
+        self.packed_norm = None;
     }
     /// Activation for weight type `q` from `x` (quantised once per invalidation).
     fn get(&mut self, q: QType, x: &[f32]) -> *const u8 {
@@ -452,6 +455,7 @@ impl Acts {
     }
 }
 
+mod cluster;
 mod witness;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -465,6 +469,8 @@ struct ThreadState {
     xin: Vec<f32>,
     xn: Vec<f32>,
     acts: Acts,
+    // Retain the producer's choice across speculative lane dropping.
+    private_x1: bool,
     /// recurrent: conv input / output channels (global channel index; own channels only)
     qkv: Vec<f32>,
     conv: Vec<f32>,
@@ -1449,6 +1455,7 @@ impl ScratchShape {
             xin: vec![0.0; d.n_embd],
             xn: vec![0.0; d.n_embd],
             acts: Acts::new(wide),
+            private_x1: false,
             qkv: vec![0.0; d.ssm_conv_channels()],
             conv: vec![0.0; d.ssm_conv_channels()],
             z: vec![0.0; d.ssm_d_inner],
@@ -1589,6 +1596,14 @@ pub struct Engine<'a> {
     _kv_arena: Mapping,
     /// Dynamic work-stealing counter for MoeFused (reset by tid 0 before MoeRouter barrier).
     moe_next: AtomicUsize,
+    moe_cluster_next: [cluster::ClusterQueue; 4],
+    moe_placement: [std::sync::OnceLock<cluster::Placement>; 2],
+    cluster_local: bool,
+    cluster_steal: Option<bool>,
+    cpm5_expert: bool,
+    #[cfg(test)]
+    cpm5_dispatch: [AtomicUsize; 2],
+    cpm5_norm: bool,
     /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=0` disables for A/B; default ON).
     moe_fused: bool,
     verify_panels: bool,
@@ -2459,6 +2474,11 @@ impl<'a> Engine<'a> {
         batch_rows: usize,
     ) -> Result<Engine<'a>, String> {
         let d = &plan.desc;
+        let cpm5 = d.arch == "minicpm5_moe"
+            && d.n_embd == 2048
+            && d.ff_exp == 512
+            && d.n_expert_used == 16
+            && d.n_expert == 160;
         let dec_nt = plan.nthreads;
         let n_ctx = validate_n_ctx(cfg.n_ctx, d.n_ctx_train)?;
         let hd = d.head_dim;
@@ -2718,6 +2738,22 @@ impl<'a> Engine<'a> {
             #[cfg(test)]
             pf_degrade: 0.0,
             moe_next: AtomicUsize::new(0),
+            moe_cluster_next: Default::default(),
+            moe_placement: Default::default(),
+            cluster_local: cpm5 && std::env::var("OXE_MOE_CLUSTER_LOCAL").as_deref() != Ok("off"),
+            cluster_steal: match std::env::var("OXE_MOE_CLUSTER_STEAL").as_deref() {
+                Ok("1") => Some(true),
+                Ok("0") => Some(false),
+                _ => None,
+            },
+            #[cfg(test)]
+            cpm5_dispatch: Default::default(),
+            cpm5_expert: cpm5
+                && kernels_sys::minicpm5::expert_supported()
+                && std::env::var("OXE_CPM5_MEGAKERNEL").as_deref() != Ok("off"),
+            cpm5_norm: cpm5
+                && kernels_sys::minicpm5::supported()
+                && std::env::var("OXE_CPM5_FUSED_NORM").as_deref() != Ok("off"),
             moe_fused: moe_fused_default(),
             #[cfg(feature = "llm-vulkan")]
             vulkan: None,
@@ -3650,7 +3686,14 @@ impl<'a> Engine<'a> {
             // Hybrid Wave-1 + Wave-2 cooperative split (k > nt && k % nt != 0) uses 1 internal
             // barrier per MoE layer (net 0 barrier delta vs unfused, full 12-core balance).
             let streaming = self.streams_experts();
-            if !streaming && d.n_expert_used > nt && d.n_expert_used % nt != 0 {
+            if !self.cpm5_expert
+                && !self.moe_placement[0]
+                    .get()
+                    .is_some_and(|p| p.n_l2_clusters > 1)
+                && !streaming
+                && d.n_expert_used > nt
+                && d.n_expert_used % nt != 0
+            {
                 0
             } else {
                 (0..d.n_layer).filter(|&il| !d.layer_is_dense(il)).count()
@@ -6231,7 +6274,7 @@ impl<'a> Engine<'a> {
         };
         if SHARD {
             self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-            pool.run_job(&|ctx| self.thread_run::<true>(ctx, &run, input));
+            pool.run_job(&|ctx| self.thread_run::<true>(ctx, &run, input, None));
             return [u32::MAX; MAX_LANES];
         }
         self.dispatch_run(pool, &run);
@@ -6938,10 +6981,27 @@ impl<'a> Engine<'a> {
             );
         }
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run::<false>(ctx, run, &[]));
+        let placement = if self.cluster_local
+            && run.toks.len() <= 16
+            && pool.pinned_cpus().len() == pool.nthreads()
+        {
+            let slot = usize::from(pool.nthreads() != self.plan.nthreads);
+            let p = self.moe_placement[slot]
+                .get_or_init(|| cluster::Placement::probe(pool.pinned_cpus()));
+            p.matches(pool.pinned_cpus()).then_some(p)
+        } else {
+            None
+        };
+        pool.run_job(&|ctx: &mut Ctx| self.thread_run::<false>(ctx, run, &[], placement));
     }
 
-    fn thread_run<const SHARD: bool>(&self, ctx: &mut Ctx, run: &Run, input: &[f32]) {
+    fn thread_run<const SHARD: bool>(
+        &self,
+        ctx: &mut Ctx,
+        run: &Run,
+        input: &[f32],
+        placement: Option<&cluster::Placement>,
+    ) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.plan.desc.arch == "minicpm5_moe"
             && (1..=16).contains(&run.toks.len())
@@ -6956,6 +7016,9 @@ impl<'a> Engine<'a> {
         // SAFETY: ThreadStates of `tid` are used only by this worker.
         let all = unsafe { &mut *self.threads[tid].get() };
         let mut active = run.toks.len();
+        for ts in &mut all[..active] {
+            ts.acts.packed_norm = None;
+        }
         let prof = self.cfg.profile;
         if run.mtp {
             self.mtp_entry(&mut all[..active], tid, run.toks);
@@ -7050,7 +7113,10 @@ impl<'a> Engine<'a> {
             // Head-split and row-split QKV must consume the same boundary.
             let enter_attention = |tss: &mut [ThreadState], prev: Option<usize>| {
                 if let Some(prev_l) = prev {
-                    self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
+                    let next = self.layer(l);
+                    let norm =
+                        (self.cpm5_norm && self.q8_attention(next)).then_some(next.attn_norm);
+                    self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset, norm);
                 } else if SHARD && !input.is_empty() && run.start_at_layer == Some(l) {
                     for (ts, row) in tss
                         .iter_mut()
@@ -7067,7 +7133,7 @@ impl<'a> Engine<'a> {
             match (phase.kind, w) {
                 (PhaseKind::RecMix, Work::RecMix { kheads }) => {
                     if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
+                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset, None);
                     } else {
                         for (ln, ts) in tss.iter_mut().enumerate() {
                             self.layer_entry(ts, l, run.toks[ln], ln);
@@ -7209,12 +7275,17 @@ impl<'a> Engine<'a> {
                 (PhaseKind::MoeRouter, Work::MoeRouter { rows, sh_rows }) => {
                     if use_moe_fused && tid == 0 {
                         self.moe_next.store(0, Relaxed);
+                        if placement.is_some() {
+                            for queue in &self.moe_cluster_next {
+                                queue.next.store(0, Relaxed);
+                            }
+                        }
                     }
                     self.moe_router(tss, l, tid, ctx.nthreads, rows.clone(), sh_rows.clone())
                 }
                 (PhaseKind::MoeGateUp, Work::MoeGateUp { units }) => {
                     if use_moe_fused {
-                        active = self.moe_fused_run(ctx, tss, l, tid, run);
+                        active = self.moe_fused_run(ctx, tss, l, tid, run, placement);
                         pending_moe_reduce = Some(l);
                     } else {
                         active = self.moe_gate_up(tss, l, tid, ctx.nthreads, units.clone(), run);
@@ -7247,7 +7318,12 @@ impl<'a> Engine<'a> {
                 }
                 (PhaseKind::Head, Work::Head { rows }) => {
                     let xin_ready = if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
+                        let norm = (self.cpm5_norm
+                            && tid != 0
+                            && !run.mtp
+                            && self.only_q8k(self.w(self.plan.output)))
+                        .then_some(run.head_norm);
+                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset, norm);
                         true
                     } else {
                         false
@@ -7538,14 +7614,50 @@ impl<'a> Engine<'a> {
         n
     }
 
-    fn attn_norm(&self, tss: &mut [ThreadState], lt: &LayerTensors) {
+    fn cpm5_post(&self, l: usize, lanes: usize) -> bool {
+        if !self.cpm5_norm || !self.moe_fused || lanes > 16 || self.plan.desc.ff_shexp == 0 {
+            return false;
+        }
+        let Ffn::Moe(m) = &self.layer(l).ffn else {
+            return false;
+        };
+        // The float router (and any scalar shared gate) still sees all of xn.
+        [m.gate_exps, m.up_exps, m.gate_shexp, m.up_shexp]
+            .into_iter()
+            .all(|id| self.only_q8k(self.w(id)))
+    }
+
+    fn q8_attention(&self, lt: &LayerTensors) -> bool {
         let Mixer::Attention { q, k, v, gate, .. } = lt.mixer else {
             unreachable!()
         };
-        let fused = [q, k, v]
+        [q, k, v]
             .into_iter()
             .chain(gate)
-            .all(|id| self.only_q8k(self.w(id)));
+            .all(|id| self.only_q8k(self.w(id)))
+    }
+
+    fn attn_norm(&self, tss: &mut [ThreadState], lt: &LayerTensors) {
+        let Mixer::Attention { q, k, v, .. } = lt.mixer else {
+            unreachable!()
+        };
+        let fused = self.q8_attention(lt);
+        if self.cpm5_norm && fused && tss.len() <= 16 {
+            for ts in tss {
+                if ts.acts.packed_norm.take() != Some(lt.attn_norm) {
+                    assert!(kernels_sys::minicpm5::residual(
+                        &mut ts.xin,
+                        None,
+                        self.w(lt.attn_norm).f32_slice(),
+                        &mut ts.acts.q8k,
+                        &mut ts.xn[..256],
+                        self.plan.desc.rms_eps
+                    ));
+                    ts.acts.ok = [true, false];
+                }
+            }
+            return;
+        }
         if fused && tss.len() <= 16 && kernels_sys::fused::enabled() {
             self.wave5_norm(tss, lt.attn_norm, false, [q, k, v]);
             return;
@@ -8251,6 +8363,7 @@ impl<'a> Engine<'a> {
             // SAFETY: this thread owns rows of x1.
             let x1 = unsafe { self.scratch.x1.at(ln, rows.clone()) };
             if self.defer_dense_add(l, n)
+                || self.cpm5_post(l, n)
                 || self
                     .plan
                     .residual_norms
@@ -8303,7 +8416,7 @@ impl<'a> Engine<'a> {
         ts.acts.invalidate();
         // SAFETY: this thread owns rows of x1[0].
         let x1 = unsafe { self.scratch.x1.at(0, rows.clone()) };
-        if self.defer_dense_add(l, 1) {
+        if self.defer_dense_add(l, 1) || self.cpm5_post(l, 1) {
             x1.copy_from_slice(&ts.tmp[..rows.len()]);
             return;
         }
@@ -11843,7 +11956,7 @@ impl<'a> Engine<'a> {
         users: &[(usize, usize)],
     ) {
         // Common verify batches do not need eight 128-entry pointer tables.
-        if self.verify_panels && users.len() <= 16 {
+        if (self.verify_panels || self.cpm5_expert) && users.len() <= 16 {
             self.expert_panel::<16>(tss, l, e, users);
         } else {
             self.expert_panel::<MAX_BATCH_ROWS>(tss, l, e, users);
@@ -11925,6 +12038,39 @@ impl<'a> Engine<'a> {
         };
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let projected = false;
+        let native = self.cpm5_expert
+            && !projected
+            && panels
+            && self.only_q8k(&wd)
+            && wd.k == 512
+            && wd.rows == 2048
+            && matches!(wd.qtype(), QType::Q4K | QType::Q6K)
+            && wd.layout == crate::weights::Layout::Packed(wd.qtype());
+        #[cfg(test)]
+        if self.cpm5_expert {
+            self.cpm5_dispatch[usize::from(native)].fetch_add(1, Relaxed);
+        }
+        let mut od = [std::ptr::null_mut(); WIDTH];
+        for (i, &(ln, j)) in users.iter().enumerate() {
+            od[i] = self.scratch.epart.ptr_at(ln, j * ne);
+        }
+        if native && wg.qtype() == QType::Q4K && nu <= 2 {
+            // SAFETY: complete packed matrices and distinct routed slots above.
+            assert!(unsafe {
+                kernels_sys::minicpm5::expert(
+                    wd.qtype(),
+                    wg.rows_ptr(e, 0),
+                    wu.rows_ptr(e, 0),
+                    wd.rows_ptr(e, 0),
+                    &ag[..nu],
+                    &od[..nu],
+                )
+            });
+            self.prof_w(&wg, ff_exp);
+            self.prof_w(&wu, ff_exp);
+            self.prof_w(&wd, ne);
+            return;
+        }
         let packed = !projected && panels && self.only_q8k(&wd) && {
             let mut dst = [std::ptr::null_mut(); 16];
             for (i, &(ln, _)) in users.iter().enumerate() {
@@ -11967,10 +12113,9 @@ impl<'a> Engine<'a> {
             self.mv_lanes(&wg, e, 0..ff_exp, nu, &og[..nu], &xs[..nu], &ag[..nu]);
             self.mv_lanes(&wu, e, 0..ff_exp, nu, &ou[..nu], &xs[..nu], &au[..nu]);
         }
-        let mut od = [std::ptr::null_mut(); WIDTH];
         let mut ad = [std::ptr::null(); WIDTH];
         let nulls = [std::ptr::null(); WIDTH];
-        for (i, &(ln, j)) in users.iter().enumerate() {
+        for (i, &(ln, _)) in users.iter().enumerate() {
             let ts = &mut tss[ln];
             if fused && !packed {
                 quantize_act(down_at, &ts.moe_h[..ff_exp], &mut ts.moe_hq[..hq_bytes]);
@@ -11987,7 +12132,14 @@ impl<'a> Engine<'a> {
                 quantize_act(down_at, &ts.moe_h[..ff_exp], &mut ts.moe_hq[..hq_bytes]);
             }
             ad[i] = ts.moe_hq.as_ptr();
-            od[i] = self.scratch.epart.ptr_at(ln, j * ne);
+        }
+        if native {
+            // SAFETY: packed down shape checked above, two Q8_K blocks per user.
+            assert!(unsafe {
+                kernels_sys::minicpm5::down(wd.qtype(), wd.rows_ptr(e, 0), &ad[..nu], &od[..nu])
+            });
+            self.prof_w(&wd, ne);
+            return;
         }
         self.mv_lanes(&wd, e, 0..ne, nu, &od[..nu], &nulls[..nu], &ad[..nu]);
     }
@@ -12115,6 +12267,7 @@ impl<'a> Engine<'a> {
         l: usize,
         tid: usize,
         run: &Run,
+        placement: Option<&cluster::Placement>,
     ) -> usize {
         let d = &self.plan.desc;
         let ne = d.n_embd;
@@ -12175,7 +12328,7 @@ impl<'a> Engine<'a> {
         // shared queue on file-backed, oversubscribed targets even at T=1.
         let streaming = self.streams_experts();
         let k0 = tss[0].k_eff;
-        if n == 1 && !streaming && k0 % nt == 0 {
+        if n == 1 && placement.is_none() && !streaming && k0 % nt == 0 {
             let j0 = k0 * tid / nt;
             let j1 = k0 * (tid + 1) / nt;
             for j in j0..j1 {
@@ -12188,7 +12341,13 @@ impl<'a> Engine<'a> {
             self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized, nt);
             return n;
         }
-        if n == 1 && !streaming && k0 > nt && k0 % nt != 0 {
+        if n == 1
+            && placement.is_none()
+            && !self.cpm5_expert
+            && !streaming
+            && k0 > nt
+            && k0 % nt != 0
+        {
             // Wave 1 (no barrier): each of the `nt` threads runs `full / nt` whole L1-fused experts.
             let rem = k0 % nt;
             let full = k0 - rem;
@@ -12434,28 +12593,49 @@ impl<'a> Engine<'a> {
         let n_exp = tss[0].moe_tasks.len();
         let ng = ne / 8;
         let sh_chunks = (nt * 2).min(ne / 32).max(8).min(ng).max(1);
+        let run_expert = |tss: &mut [ThreadState], task: usize| {
+            let (e, half) = tss[0].moe_tasks[task];
+            let mut users = [(0usize, 0usize); MAX_BATCH_ROWS];
+            let mut nu = 0;
+            for (ln, ts) in tss.iter().enumerate() {
+                if let Some(j) = Self::slot_of(ts, e) {
+                    users[nu] = (ln, j);
+                    nu += 1;
+                }
+            }
+            let slice = match half {
+                1 => &users[..nu / 2],
+                2 => &users[nu / 2..nu],
+                _ => &users[..nu],
+            };
+            self.moe_fused_one_expert(tss, l, e as usize, slice);
+        };
+        if let Some(p) = placement {
+            let tickets = cluster::Tickets::new(&tss[0].moe_tasks);
+            let steal = self
+                .cluster_steal
+                .unwrap_or_else(|| n_exp != 16 || tss.iter().any(|ts| ts.k_eff != 16));
+            tickets.drain(
+                &self.moe_cluster_next[..p.n_l2_clusters],
+                p.cid(tid),
+                steal,
+                |i| {
+                    run_expert(tss, i);
+                    if tss[0].moe_tasks[i].1 == 1 {
+                        run_expert(tss, i + 1);
+                    }
+                },
+            );
+        }
         let total_tasks = n_exp + sh_chunks;
         loop {
-            let task = self.moe_next.fetch_add(1, Relaxed);
+            let task =
+                self.moe_next.fetch_add(1, Relaxed) + if placement.is_some() { n_exp } else { 0 };
             if task >= total_tasks {
                 break;
             }
             if task < n_exp {
-                let (e, half) = tss[0].moe_tasks[task];
-                let mut users = [(0usize, 0usize); MAX_BATCH_ROWS];
-                let mut nu = 0;
-                for (ln, ts) in tss.iter().enumerate() {
-                    if let Some(j) = Self::slot_of(ts, e) {
-                        users[nu] = (ln, j);
-                        nu += 1;
-                    }
-                }
-                let slice = match half {
-                    1 => &users[..nu / 2],
-                    2 => &users[nu / 2..nu],
-                    _ => &users[..nu],
-                };
-                self.moe_fused_one_expert(tss, l, e as usize, slice);
+                run_expert(tss, task);
             } else {
                 let ci = task - n_exp;
                 let r0 = (ng * ci / sh_chunks) * 8;
@@ -12475,7 +12655,9 @@ impl<'a> Engine<'a> {
         l: usize,
         tid: usize,
         lane_offset: usize,
+        norm: Option<Tid>,
     ) {
+        let norm = norm.filter(|_| tss.len() <= 16 && !self.plan.desc.inter_loop_norm_after(l));
         let d = &self.plan.desc;
         let ne = d.n_embd;
         let k = d.n_expert_used;
@@ -12487,42 +12669,61 @@ impl<'a> Engine<'a> {
         };
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: epart[ln][0..(k+1)*ne] complete (MoeFused barrier); x1 read-only here.
-            let ep = unsafe { self.scratch.epart.at(ln, 0..(k + 1) * ne) };
-            let x1 = unsafe { self.scratch.x1.at(ln, 0..ne) };
+            let ep = unsafe {
+                std::slice::from_raw_parts(self.scratch.epart.ptr_at(ln, 0), (k + 1) * ne)
+            };
+            let x1 = unsafe { std::slice::from_raw_parts(self.scratch.x1.ptr_at(ln, 0), ne) };
+            let private = ts.private_x1;
             let sg = ts.sh_gate;
             let k_eff = ts.k_eff;
-            let w0 = ts.w[0];
-            // Strip-mine in 64-float L1 tiles (256 B) so `ts.xin` is written ONCE instead of
-            // `k_eff + 2` times while keeping exact sequential slot-order FP32 accumulation.
-            const STRIP: usize = 64;
-            let mut acc = [0.0f32; STRIP];
-            let mut base = 0usize;
-            while base < ne {
-                let len = STRIP.min(ne - base);
-                let e0 = &ep[base..base + len];
-                for i in 0..len {
-                    acc[i] = e0[i] * w0;
-                }
-                for j in 1..k_eff {
-                    let wj = ts.w[j];
-                    let ej = &ep[j * ne + base..j * ne + base + len];
+            if let Some(id) = norm {
+                assert!(kernels_sys::minicpm5::reduce(
+                    ep,
+                    (!private).then_some(x1),
+                    &ts.w[..k_eff],
+                    if has_sh_gate { sg } else { 1. },
+                    self.w(id).f32_slice(),
+                    &mut ts.acts.q8k,
+                    &mut ts.xin,
+                    &mut ts.xn,
+                    d.rms_eps
+                ));
+                ts.acts.ok = [true, false];
+                ts.acts.packed_norm = Some(id);
+            } else {
+                let w0 = ts.w[0];
+                // Strip-mine in 64-float L1 tiles (256 B) so `ts.xin` is written ONCE instead of
+                // `k_eff + 2` times while keeping exact sequential slot-order FP32 accumulation.
+                const STRIP: usize = 64;
+                let mut acc = [0.0f32; STRIP];
+                let mut base = 0usize;
+                while base < ne {
+                    let len = STRIP.min(ne - base);
+                    let e0 = &ep[base..base + len];
                     for i in 0..len {
-                        acc[i] += ej[i] * wj;
+                        acc[i] = e0[i] * w0;
                     }
+                    for j in 1..k_eff {
+                        let wj = ts.w[j];
+                        let ej = &ep[j * ne + base..j * ne + base + len];
+                        for i in 0..len {
+                            acc[i] += ej[i] * wj;
+                        }
+                    }
+                    let esh = &ep[k * ne + base..k * ne + base + len];
+                    let x1s = &x1[base..base + len];
+                    let dst = &mut ts.xin[base..base + len];
+                    if has_sh_gate {
+                        for i in 0..len {
+                            dst[i] = (acc[i] + esh[i] * sg) + if private { dst[i] } else { x1s[i] };
+                        }
+                    } else {
+                        for i in 0..len {
+                            dst[i] = (acc[i] + esh[i]) + if private { dst[i] } else { x1s[i] };
+                        }
+                    }
+                    base += len;
                 }
-                let esh = &ep[k * ne + base..k * ne + base + len];
-                let x1s = &x1[base..base + len];
-                let dst = &mut ts.xin[base..base + len];
-                if has_sh_gate {
-                    for i in 0..len {
-                        dst[i] = (acc[i] + esh[i] * sg) + x1s[i];
-                    }
-                } else {
-                    for i in 0..len {
-                        dst[i] = (acc[i] + esh[i]) + x1s[i];
-                    }
-                }
-                base += len;
             }
             if let Some(slot) = tap_slot {
                 // SAFETY: tid == 0 is the sole writer for (ln + lane_offset, slot) across the team.
@@ -12833,6 +13034,27 @@ impl<'a> Engine<'a> {
     fn post_norm(&self, tss: &mut [ThreadState], l: usize, tid: usize) {
         let d = &self.plan.desc;
         let wid = self.layer(l).post_norm;
+        let private = self.cpm5_post(l, tss.len());
+        for ts in tss.iter_mut() {
+            ts.private_x1 = private;
+        }
+        if private {
+            for (ln, ts) in tss.iter_mut().enumerate() {
+                // SAFETY: all projection rows published at the mixer barrier.
+                let projection =
+                    unsafe { std::slice::from_raw_parts(self.scratch.x1.ptr_at(ln, 0), d.n_embd) };
+                assert!(kernels_sys::minicpm5::residual(
+                    &mut ts.xin,
+                    Some(projection),
+                    self.w(wid).f32_slice(),
+                    &mut ts.acts.q8k,
+                    &mut ts.xn,
+                    d.rms_eps
+                ));
+                ts.acts.ok = [true, false];
+            }
+            return;
+        }
         if self.defer_dense_add(l, tss.len()) {
             let Ffn::Dense(f) = &self.layer(l).ffn else {
                 unreachable!()
@@ -13364,7 +13586,9 @@ impl<'a> Engine<'a> {
                     .copy_from_slice(unsafe { self.scratch.x2.at(ln, 0..d.n_embd) });
             }
             if fused {
-                self.norm_q8k(ts, None, norm);
+                if ts.acts.packed_norm.take() != Some(norm) {
+                    self.norm_q8k(ts, None, norm);
+                }
             } else {
                 self.norm(ts, None, norm);
             }
@@ -14461,6 +14685,10 @@ mod w4c_oryon_tests {
     /// `n_expert = 32`, `n_expert_used = 16` (`16 > 12 && 16 % 12 = 4 != 0` -> hybrid Wave-1/Wave-2
     /// `MoeFused`), `ff_exp = 256`, `n_embd = 256`, 1 dense + 2 MoE layers.
     pub(super) fn write_minicpm5_12c_model(path: &Path) {
+        write_moe_fixture(path, 256, 32, 256);
+    }
+
+    fn write_moe_fixture(path: &Path, e: u64, n_exp: u64, ff_exp: u64) {
         let mut w = GgufWriter {
             kv: vec![],
             n_kv: 0,
@@ -14468,15 +14696,12 @@ mod w4c_oryon_tests {
         };
         let a = "minicpm5_moe";
         let vocab = 64u64;
-        let e = 256u64;
         let nh = 32u64;
         let nkvh = 4u64;
         let hd = 64u64;
         let aw = nh * hd;
         let kvw = nkvh * hd;
-        let n_exp = 32u64;
         let k_used = 16u64;
-        let ff_exp = 256u64;
 
         w.str("general.architecture", a);
         w.u32("general.alignment", 32);
@@ -14528,7 +14753,12 @@ mod w4c_oryon_tests {
                 w.tensor(&p("exp_probs_b.bias"), &[n_exp], f32_, s + 11);
                 w.tensor(&p("ffn_gate_exps.weight"), &[e, ff_exp, n_exp], q4, s + 12);
                 w.tensor(&p("ffn_up_exps.weight"), &[e, ff_exp, n_exp], q4, s + 13);
-                w.tensor(&p("ffn_down_exps.weight"), &[ff_exp, e, n_exp], q6, s + 14);
+                w.tensor(
+                    &p("ffn_down_exps.weight"),
+                    &[ff_exp, e, n_exp],
+                    if il == 1 && e == 2048 { q4 } else { q6 },
+                    s + 14,
+                );
                 w.tensor(&p("ffn_gate_shexp.weight"), &[e, ff_exp], q4, s + 15);
                 w.tensor(&p("ffn_up_shexp.weight"), &[e, ff_exp], q4, s + 16);
                 w.tensor(&p("ffn_down_shexp.weight"), &[ff_exp, e], q6, s + 17);
@@ -14581,6 +14811,110 @@ mod w4c_oryon_tests {
             logits: true,
             trace: false,
             profile: false,
+        }
+    }
+
+    #[test]
+    fn minicpm5_cluster_logits_match_global_queue() {
+        let (dir, path) = test_dir("cluster-parity");
+        let (plan, ws, pool) = build_parts(&path, &dir, 4);
+        let mut engine = Engine::with_options(
+            &plan,
+            &ws,
+            test_cfg(),
+            EngineOptions {
+                verify_lanes: 16,
+                mtp: None,
+                kv_type: None,
+            },
+        )
+        .unwrap();
+        engine.set_moe_fused(true);
+        let tokens: Vec<u32> = (0..16).map(|i| (i * 7 + 3) % 64).collect();
+        for width in 1..=16 {
+            engine.cluster_local = false;
+            engine.reset();
+            engine.verify(&pool, &tokens[..width]);
+            let expected: Vec<_> = (0..width).map(|i| engine.logits_lane(i).to_vec()).collect();
+            engine.cluster_local = true;
+            for clusters in 1..=4 {
+                engine.moe_placement[0] =
+                    std::sync::OnceLock::from(cluster::Placement::fixture(pool.cpus(), clusters));
+                engine.cluster_steal = Some(width % 2 == 0);
+                engine.reset();
+                engine.verify(&pool, &tokens[..width]);
+                for (i, row) in expected.iter().enumerate() {
+                    assert!(
+                        same_bits(engine.logits_lane(i), row),
+                        "T={width} clusters={clusters} lane={i}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "full 160-expert fixture, about 650 MiB of weights"]
+    fn minicpm5_full_panel_strict() {
+        assert!(kernels_sys::minicpm5::expert_supported());
+        let dir = std::env::temp_dir().join(format!("oxe-full-panel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("panels.gguf");
+        write_moe_fixture(&path, 2048, 160, 512);
+        let (plan, ws, pool) = build_parts(&path, &dir, 8);
+        std::fs::remove_dir_all(dir).unwrap();
+        let mut engine = Engine::with_options(
+            &plan,
+            &ws,
+            test_cfg(),
+            EngineOptions {
+                verify_lanes: 16,
+                mtp: None,
+                kv_type: None,
+            },
+        )
+        .unwrap();
+        assert!(engine.cpm5_norm && engine.cpm5_expert && engine.cluster_local);
+        assert!(engine.cpm5_post(1, 16));
+        assert!(engine.q8_attention(engine.layer(2)));
+        let tokens: Vec<u32> = (0..16).map(|i| (i * 7 + 3) % 64).collect();
+        engine.cpm5_expert = false;
+        engine.cluster_local = false;
+        engine.cpm5_norm = false;
+        let expected: Vec<_> = tokens
+            .iter()
+            .map(|&t| {
+                engine.step(&pool, t);
+                engine.logits().to_vec()
+            })
+            .collect();
+        for (expert, norm, cluster) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            engine.cpm5_expert = expert;
+            engine.cpm5_norm = norm;
+            engine.cluster_local = cluster;
+            for width in 1..=16 {
+                engine.reset();
+                let start = pool.barrier_episodes();
+                let before = engine.cpm5_dispatch[1].load(Relaxed);
+                engine.verify(&pool, &tokens[..width]);
+                if expert {
+                    assert_eq!(engine.cpm5_dispatch[0].load(Relaxed), 0, "native fallback");
+                    assert!(engine.cpm5_dispatch[1].load(Relaxed) > before);
+                }
+                eprintln!(
+                    "expert={expert} norm={norm} cluster={cluster} T={width} barriers={}",
+                    pool.barrier_episodes() - start
+                );
+                for (i, row) in expected.iter().take(width).enumerate() {
+                    assert!(same_bits(engine.logits_lane(i), row), "T={width} lane={i}");
+                }
+            }
         }
     }
 
@@ -15512,7 +15846,7 @@ impl GgufStage<'_> {
             // The next QKV or Head normally performs this deferred reduction.
             // The team has joined, so only its leader needs to finish it.
             let mut leader = std::mem::take(e.threads[0].get_mut());
-            e.moe_reduce_into_xin(&mut leader[..n], end - 1, 0, 0);
+            e.moe_reduce_into_xin(&mut leader[..n], end - 1, 0, 0, None);
             for lane in &leader[..n] {
                 out.extend_from_slice(&lane.xin);
             }
