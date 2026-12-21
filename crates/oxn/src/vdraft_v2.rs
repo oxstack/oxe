@@ -445,7 +445,7 @@ impl Resident {
 #[cfg(feature = "device")]
 pub struct Doorbell {
     ctx: crate::linear::NpuCtx,
-    pack: OxvdPack,
+    pack: std::sync::Arc<OxvdPack>,
     resident: Resident,
     inverse: std::collections::HashMap<u32, u32>,
     staging: Box<[u8]>,
@@ -457,12 +457,16 @@ pub struct Doorbell {
 #[cfg(feature = "device")]
 impl Doorbell {
     pub fn open(path: &Path, vocab: usize) -> Result<Self, String> {
+        Self::lease(std::sync::Arc::new(OxvdPack::from_file(path)?), vocab)
+    }
+
+    /// Every new owner uploads and resets the pack, even after an identical lease.
+    pub fn lease(pack: std::sync::Arc<OxvdPack>, vocab: usize) -> Result<Self, String> {
         use crate::{
             linear::{NpuConfig, NpuCtx},
             wfmt::WFmt,
             Backend,
         };
-        let pack = OxvdPack::from_file(path)?;
         if pack.vocab_map.iter().any(|&t| t as usize >= vocab) {
             return Err("OXVD02 token outside target vocabulary".into());
         }

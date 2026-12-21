@@ -45,7 +45,7 @@ fn prediction_is_single_use_even_on_miss() {
 
 #[cfg(feature = "npu-device")]
 impl Engine<'_> {
-    pub fn enable_cpm5_draft(&mut self, path: &std::path::Path) -> Result<(), String> {
+    fn check_draft_target(&self) -> Result<(), String> {
         let d = &self.plan.desc;
         if d.arch != "minicpm5_moe"
             || d.n_layer != 28
@@ -57,7 +57,37 @@ impl Engine<'_> {
         {
             return Err("OXVD02 requires an independent MiniCPM5 target".into());
         }
-        let port = Doorbell::open(path, d.n_vocab)?;
+        Ok(())
+    }
+
+    pub fn enable_cpm5_draft(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let pack = self.prepare_cpm5_draft(path)?;
+        self.lease_cpm5_draft(pack)
+    }
+
+    pub fn prepare_cpm5_draft(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<std::sync::Arc<oxn::vdraft_v2::OxvdPack>, String> {
+        self.check_draft_target()?;
+        let d = &self.plan.desc;
+        let pack = oxn::vdraft_v2::OxvdPack::from_file(path)?;
+        if pack.vocab_map.iter().any(|&id| id as usize >= d.n_vocab) {
+            return Err("invalid target vocabulary".into());
+        }
+        Ok(std::sync::Arc::new(pack))
+    }
+
+    pub fn release_cpm5_draft(&mut self) {
+        self.cpm5_draft = None;
+    }
+
+    pub fn lease_cpm5_draft(
+        &mut self,
+        pack: std::sync::Arc<oxn::vdraft_v2::OxvdPack>,
+    ) -> Result<(), String> {
+        self.check_draft_target()?;
+        let port = Doorbell::lease(pack, self.plan.desc.n_vocab)?;
         self.cpm5_draft = Some(Draft {
             port: Mutex::new(port),
             depth: 4,
@@ -206,5 +236,55 @@ fn greedy_match_mismatch_and_rewind() {
             .zip(spec.logits())
             .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(test, feature = "npu-prefill", target_arch = "aarch64"))]
+#[test]
+fn npu_prefill_keeps_cpu_projection_available_and_strict_resets_planar() {
+    let dir = std::env::temp_dir().join(format!("oxe-planar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mini.gguf");
+    crate::testkit::mini_minicpm5_model(&path);
+    let (plan, ws, pool) = super::w5c_tests::load_test_parts(&path, 2);
+    let mut engine = Engine::new(
+        &plan,
+        &ws,
+        EngineConfig {
+            n_ctx: 128,
+            logits: true,
+            trace: false,
+            profile: false,
+        },
+    )
+    .unwrap();
+    let g = gguf::Gguf::open(&path).unwrap();
+    let sha = crate::weights::model_sha256_opt(&path, &dir, false).unwrap();
+    engine
+        .enable_npu_prefill(
+            &g,
+            &sha,
+            Box::new(oxn::emu::Emu::new(8 << 20, 1)),
+            Default::default(),
+            &[0, 1],
+        )
+        .unwrap();
+    engine.step(&pool, 3);
+    let expected = engine.logits().to_vec();
+    engine.reset();
+    engine.set_fast_config_v2(FastModeV2Config::fast());
+    assert!(engine.cpu_projection_available());
+    assert!(!engine.expert_panel_input(engine.w(plan.output)));
+    // Simulate a mapped pack on the small fixture. The Q6_K row can use
+    // packed input locally while other consumers still require float rows.
+    engine.planar_active = true;
+    assert!(engine.expert_panel_input(engine.w(plan.output)));
+    assert!(!engine.only_q8k(engine.w(plan.output)));
+    engine.set_fast_config_v2(FastModeV2Config::strict());
+    assert!(!engine.oxq3p_active());
+    assert!(!engine.expert_panel_input(engine.w(plan.output)));
+    assert!(engine.npu_prefill_stats().is_some());
+    engine.step(&pool, 3);
+    assert_eq!(engine.logits(), expected);
     std::fs::remove_dir_all(dir).unwrap();
 }

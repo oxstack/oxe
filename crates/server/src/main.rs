@@ -1725,8 +1725,7 @@ fn main() {
                 std::process::exit(1)
             });
             let draft = std::env::var_os("OXE_CPM5_VTCM_DRAFT").map(std::path::PathBuf::from);
-            let cpm5_pack =
-                server::oxe_engine::cpm5_draft_pack(oxe_npu_prefill.as_deref(), draft.as_deref());
+            let cpm5_pack = draft.as_deref();
             #[allow(unused_mut)]
             let mut eng = server::oxe_engine::OxeEngine::open_for_server(
                 std::path::Path::new(&requested_model),
