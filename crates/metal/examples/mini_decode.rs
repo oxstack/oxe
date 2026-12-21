@@ -117,6 +117,21 @@ fn main() -> Result<(), String> {
     }
     long.truncate(4096);
     assert_eq!(long.len(), 4096);
+    if sidecar.as_os_str() == "--profile" {
+        let mut e = make()?;
+        oxe_metal::moe::attach(&mut e)?;
+        let mut t = oxe_metal::resident_prompt(&mut e, &long).ok_or("resident 4096")?;
+        for step in 0..32 {
+            let start = Instant::now();
+            t = e.step(&pool, t);
+            println!(
+                "step={} wall_ms={:.5}",
+                step,
+                start.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        return Ok(());
+    }
     let mut plain = [Vec::new(), Vec::new()];
     for case in ["prose", "rust", "warm", "linear", "tree", "cold"] {
         let mut cpu = Vec::new();

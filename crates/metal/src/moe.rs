@@ -1,8 +1,8 @@
-//! MiniCPM5 prompt graph and isolated routed-branch probe.
+//! MiniCPM5 prompt graph, resident decode session and projection probes.
 use super::*;
 use model::{desc::ExpertGating, weights::WeightRef};
 
-fn source() -> String {
+fn source(narrow: bool) -> String {
     format!(
         "{}#define MINI_GRAPH 1\n{}{}{}{}\0",
         if cfg!(feature = "mini-shared-gqa") {
@@ -12,7 +12,7 @@ fn source() -> String {
         },
         &SOURCE[..SOURCE.len() - 1],
         include_str!("moe.metal"),
-        if cfg!(feature = "mini-gemv") {
+        if cfg!(feature = "mini-gemv") && (narrow || cfg!(feature = "mini-experimental")) {
             include_str!("mini_gemv.metal")
         } else {
             ""
@@ -28,7 +28,7 @@ fn source() -> String {
 /// Compile model-independent kernels at engine startup.
 pub fn prepare() {
     // SAFETY: preparation consumes the NUL-terminated source synchronously.
-    unsafe { oxe_mini_prepare(source().as_ptr()) }
+    unsafe { oxe_mini_prepare(source(false).as_ptr()) }
 }
 
 unsafe extern "C" {
@@ -168,7 +168,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
             ));
         }
     }
-    let source = source();
+    let source = source(true);
     let x = activations(rows * 2048);
     let mut y = vec![0.; x.len()];
     let mut seconds = [0.; 3];
@@ -481,7 +481,7 @@ pub(super) fn prompt(
     for (&token, row) in tokens.iter().zip(x.as_chunks_mut::<2048>().0) {
         model::dflash::embed_token_from_weights(plan, ws, token, row).ok()?;
     }
-    let source = source();
+    let source = source(false);
     let mut seconds = [0.; 3];
     // SAFETY: all tensor extents, cache strides and output spans checked.
     // The caller exclusively owns the engine until this command finishes.
@@ -553,7 +553,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     }
     model.embedding = offset;
     model.context = engine.n_ctx as u32;
-    let source = source();
+    let source = source(true);
     // SAFETY: source is NUL terminated and compiled synchronously.
     model.session = unsafe { oxe_mini_new(source.as_ptr()) };
     if model.session.is_null() {
@@ -680,7 +680,7 @@ pub fn probe_linear(path: &Path) -> Result<(), String> {
         return Err("missing shared expert".into());
     };
     let arena = &model.ws.arena;
-    let source = source();
+    let source = source(true);
     for (name, id, width, n) in [
         ("query", q, 2048, 4096),
         ("key", k, 2048, 256),
@@ -786,7 +786,7 @@ mod narrow_tests {
             // the exact sizes required by the synchronous projection probe.
             assert!(unsafe {
                 oxe_mini_linear_probe(
-                    source().as_ptr(),
+                    source(true).as_ptr(),
                     w.as_ptr(),
                     w.len(),
                     q,
