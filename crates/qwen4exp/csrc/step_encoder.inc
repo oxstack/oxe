@@ -806,7 +806,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 auto downName=e.down_format==2 ? StepOp::step_down2 :
                     e.down_format==3 ? StepOp::step_down3 :
                     e.down_format==4 ? StepOp::step_down4 :
-                    e.down_format==5 ? (rows<=4 ? StepOp::step_down_small : StepOp::step_expert5) :
+                    e.down_format==5 ? (rows<=6 ? StepOp::step_down_small : StepOp::step_expert5) :
                     e.down_format==42 ? StepOp::step_down42 : StepOp::Count;
                 start(downName,{l.arena,norm,proj,tiles});
                 bytes(4,&e.gate,4);
@@ -823,7 +823,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     [enc setBuffer:inj offset:0 atIndex:7];
                     [enc setBuffer:res offset:0 atIndex:8];
                 }
-                send(2048,1,256);
+                send(512,1,256);
             } else {
                 stage(Post);
                 start(StepOp::expert_post,{res,proj,picks,out,scale,inj}); flat(rows*512);

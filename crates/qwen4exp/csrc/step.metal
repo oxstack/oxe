@@ -403,12 +403,11 @@ inline void step_pair(device const uchar *w,uint n,uint k,uint width,thread half
     auto scales=(device const half2 *)w;
     float2 d=float2(scales[r/2])*float2(sc);
     float2 m=float2(scales[4+r/2])*float2(bias);
-    // Each unsigned code fits in five bits. The FP32 spacing at 2^23
-    // is one, so inserting the code in the significand and subtracting
-    // the bias gives the exact integer before scaling.
+    // At 2^10 the half spacing is one. All five code bits fit in the
+    // significand and subtraction is exact. Widen before scale and bias.
     for(uint i=0;i<2;++i) for(uint h=0;h<2;++h) {
-        uint4 bits=uint4(as_type<uchar4>(code[2*i+h]));
-        float4 value=as_type<float4>(bits|0x4b000000u)-8388608.f;
+        ushort4 bits=ushort4(as_type<uchar4>(code[2*i+h]));
+        float4 value=float4(as_type<half4>(bits|ushort(0x6400))-1024.h);
         v[i][h]=half4(d[i]*value-m[i]);
     }
 }
@@ -482,15 +481,12 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
     }
 }
 
-// For at most four routes, use both channel pairs of a Q5_K half
+// For at most six routes, use both channel pairs of a Q5_K half
 // block. Reuse each activation across four output channels and retain
 // the original two float4 dots per lane in each 256-value K block.
 template<uint W>
-inline void step_down_quad(device const uchar *w,device const float4 *x,device float *out,
-                           device const StepTile *tile,uint row,uint lane) {
-    float2 sums[W][2]={};
-    uint routes[W];
-    for(uint t=0;t<W;++t) routes[t]=tile->route[min(t,tile->count-1)];
+inline void step_down_sums(device const uchar *w,device const float4 *x,uint row,uint lane,
+                           thread const uint (&routes)[W],thread float2 (&sums)[W][2]) {
     for(uint j=lane*2;j<128;j+=64) {
         for(uint r=0;r<2;++r) {
             half4 v[2][2];
@@ -504,6 +500,15 @@ inline void step_down_quad(device const uchar *w,device const float4 *x,device f
             }
         }
     }
+}
+
+template<uint W>
+inline void step_down_quad(device const uchar *w,device const float4 *x,device float *out,
+                           device const StepTile *tile,uint row,uint lane) {
+    float2 sums[W][2]={};
+    uint routes[W];
+    for(uint t=0;t<W;++t) routes[t]=tile->route[min(t,tile->count-1)];
+    step_down_sums<W>(w,x,row,lane,routes,sums);
     for(uint t=0;t<W;++t) if(t<tile->count) for(uint r=0;r<2;++r) {
         float2 val=simd_sum(sums[t][r]);
         if(!lane) *(device float2 *)(out+routes[t]*2048+row+2*r)=val;
@@ -516,9 +521,11 @@ kernel void step_down_small(device const uchar *arena,device const float4 *x,dev
     auto tile=tiles+p.y;
     auto w=arena+tile->offset+2*bytes;
     uint row=p.x/32*4;
+    if(!tile->count) return;
     if(tile->count==1) step_down_quad<1>(w,x,out,tile,row,lane);
     else if(tile->count==2) step_down_quad<2>(w,x,out,tile,row,lane);
-    else if(tile->count) step_down_quad<4>(w,x,out,tile,row,lane);
+    else if(tile->count<=4) step_down_quad<4>(w,x,out,tile,row,lane);
+    else step_down_quad<6>(w,x,out,tile,row,lane);
 }
 
 template<uint Q,bool down=(Q==5)>
@@ -673,7 +680,7 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
 
 
 // At width one each of eight SIMD groups owns a different expert for
-// the same output channel. Fold in ranked order, then inject all streams.
+// the same four channels. Fold in ranked order, then inject all streams.
 kernel void step_down_one(device const uchar *arena,device const float4 *x,
                           device const Pick *picks,constant uint *map,constant uint &bytes,
                           device const float *shared,device const float *scale,
@@ -681,22 +688,22 @@ kernel void step_down_one(device const uchar *arena,device const float4 *x,
                           uint row [[threadgroup_position_in_grid]],
                           uint group [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float values[8];
+    // Project four consecutive channels per expert. After the SIMD
+    // reduction each lane in the first group updates one stream/channel.
+    threadgroup float4 values[8];
     auto w=arena+map[picks[group].expert]+2*bytes;
-    float s=0;
-    for(uint j=lane*2;j<128;j+=64) {
-        half4 v[2];
-        step_stripe<5>(w,row,j*4,512,v);
-        for(uint h=0;h<2;++h) s+=dot(float4(v[h]),x[group*128+j+h]);
-    }
-    s=simd_sum(s);
-    if(!lane) values[group]=s;
+    uint routes[1]={group};
+    float2 sums[1][2]={};
+    step_down_sums<1>(w,x,row*4,lane,routes,sums);
+    float4 result=simd_sum(float4(sums[0][0],sums[0][1]));
+    if(!lane) values[group]=result;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(!group && lane<4) {
+    if(!group && lane<16) {
+        uint channel=row*4+lane%4, stream=lane/4;
         float v=0;
-        for(uint i=0;i<8;++i) v+=values[i]*picks[i].weight;
-        v+=shared[row]*scale[0];
-        res[lane*2048+row]+=v*inject[lane];
+        for(uint i=0;i<8;++i) v+=values[i][lane%4]*picks[i].weight;
+        v+=shared[channel]*scale[0];
+        res[stream*2048+channel]+=v*inject[stream];
     }
 }
 
