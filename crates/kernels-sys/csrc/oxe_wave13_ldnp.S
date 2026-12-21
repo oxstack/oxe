@@ -138,7 +138,7 @@ start \name,\fixed
     add x6,x5,#4
     add x7,x6,#32
 .if \fixed
-    prfm pldl1strm,[x2,#1152]
+    prfm pldl1strm,[x2,#2304]
     .if block13
     mov v0.16b,v13.16b
     .else
@@ -188,8 +188,14 @@ start \name,\fixed
 .if rows == 0
     prfm pldl1strm,[x8,#1152]
 .endif
+.if \fixed
+    prfm pldl1strm,[x8,#2304]
+.endif
     stripe 0
     stripe 64
+.if \fixed
+    prfm pldl1strm,[x8,#2432]
+.endif
     stripe 128
     stripe 192
 .endif
@@ -390,7 +396,8 @@ start \name,\fixed
 .rept (1+\fixed)
 2:
 .if \fixed
-    prfm pldl1strm,[x2,#1680]
+    prfm pldl1strm,[x2,#3360]
+    prfm pldl1strm,[x2,#3488]
 .endif
     add x6,x2,#144
     add x7,x2,#1168
@@ -416,9 +423,23 @@ start \name,\fixed
     // One 512-byte low half shares 256 high bytes. Encode all four
     // displacements in the paired loads and advance only between halves.
     .irp half,0,1
+.if \fixed
+    prfm pldl1strm,[x2,#(3616+768*\half)]
+.endif
     sixgroup 0,0,0
+.if \fixed
+    prfm pldl1strm,[x2,#(3744+768*\half)]
+    prfm pldl1strm,[x2,#(3872+768*\half)]
+.endif
     sixgroup 0,128,128
+.if \fixed
+    prfm pldl1strm,[x2,#(4000+768*\half)]
+.endif
     sixgroup 2,256,0
+.if \fixed
+    prfm pldl1strm,[x2,#(4128+768*\half)]
+    prfm pldl1strm,[x2,#(4256+768*\half)]
+.endif
     sixgroup 2,384,128
     .if \half == 0
     add x6,x6,#512
