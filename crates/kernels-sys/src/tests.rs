@@ -4162,6 +4162,42 @@ mod tsunami {
                 values.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
             );
         }
+        // Compare complete paired projections against the assembly-off
+        // reference, including short K/V partitions and mixed V weights.
+        for (n, vty) in [
+            (16, QType::Q4K),
+            (24, QType::Q6K),
+            (256, QType::Q6K),
+            (4096, QType::Q4K),
+        ] {
+            let (k, x) = weights(QType::Q4K, 2048, n);
+            let (v, _) = weights(vty, 2048, n);
+            let mut ko = vec![0.; n];
+            let mut vo = vec![0.; n];
+            if cfg!(draft_asm) && split_quant_supported() && fused::enabled() && wave14_range() {
+                let kernel = if vty == QType::Q4K {
+                    try_q_gate_q4
+                } else {
+                    try_k4_v6
+                };
+                // SAFETY: whole panels, one packed activation, disjoint destinations.
+                assert!(unsafe {
+                    kernel(
+                        k.as_ptr(),
+                        v.as_ptr(),
+                        x.as_ptr(),
+                        ko.as_mut_ptr(),
+                        vo.as_mut_ptr(),
+                        n,
+                    )
+                });
+            } else {
+                gemv(QType::Q4K, 2048, &mut ko, &k, &x);
+                gemv(vty, 2048, &mut vo, &v, &x);
+            }
+            emit(&ko);
+            emit(&vo);
+        }
         for ty in [QType::Q4K, QType::Q6K] {
             let widths = slice_widths(2048);
             let (w, x) = weights(ty, 2048, *widths.last().unwrap());

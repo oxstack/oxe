@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 
-// Immutable per-model mapping. Source is the existing Q6_K 8x8 repack.
+// Immutable per-model mapping. Keep the Q6_K 8x8 repack alive until close.
 // A null handle or failed selection always means use exhaustive GEMV.
 struct OxePlane;
 struct OxeHit { float score; int id; };
@@ -17,3 +17,7 @@ extern "C" bool oxe_plane_topk(const OxePlane *head, int begin, int end, const v
 // Only the merged top k is exact. Watched scores are always exact.
 extern "C" bool oxe_plane_topk_global(const OxePlane *head, int begin, int end, const void *const *acts,
                                int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw);
+
+// As above, one lane and two hits. Seed is a vocabulary ID or -1.
+extern "C" bool oxe_plane_top2_seeded(const OxePlane *head, int begin, int end, const void *const *acts,
+                                       OxeHit *hits, OxeHit *watch, const int *parents, int nw, int seed);

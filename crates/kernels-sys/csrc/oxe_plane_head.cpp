@@ -17,6 +17,7 @@ using namespace plane_head;
 struct OxePlane {
     Head w;
     size_t bytes;
+    const uint8_t *original = nullptr; // borrowed until close for three-bit refinement
     // One active batch per immutable mapping. A concurrent different
     // batch simply uses local thresholds. No keys survive the last user.
     mutable std::mutex lock;
@@ -54,6 +55,9 @@ class Batch {
 } // namespace
 
 #if defined(__linux__) && defined(O_TMPFILE)
+#ifdef KERNELS_SYS_PLANE3
+#include "oxe_plane3.inc"
+#endif
 // Invert make_block_q6_Kx8 in bounded tiles. Write both streams directly
 // to anonymous memory or an unnamed disk file. Never write through a
 // file mapping (ENOSPC must not deliver SIGBUS).
@@ -172,6 +176,22 @@ OxePlane *oxe_plane_open(const void *packed, size_t bytes, int rows) {
 #if defined(__linux__) && defined(O_TMPFILE)
     if (!packed || (rows != 130560 && rows != 248320) || bytes != size_t(rows) * 1680 || !supported())
         return nullptr;
+#ifdef KERNELS_SYS_PLANE3
+    const char *three = std::getenv("OXE_PLANE_HEAD_3BIT");
+    if (rows == 130560 && three && !std::strcmp(three, "on")) {
+        const size_t len = size_t(rows) * (768 + sizeof(Meta3));
+        if (!room_for_plane(len)) return nullptr;
+        void *buf = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (buf == MAP_FAILED) return nullptr;
+        auto src = static_cast<const uint8_t *>(packed);
+        if (convert3(static_cast<uint8_t *>(buf), src, rows) && !mprotect(buf, len, PROT_READ)) {
+            auto *head = new (std::nothrow) OxePlane{{static_cast<const High *>(buf), nullptr, rows, 8}, len, src};
+            if (head) return head;
+        }
+        munmap(buf, len);
+        return nullptr;
+    }
+#endif
     const char *mode = std::getenv("OXE_PLANE_HEAD_THP");
     void *data = MAP_FAILED;
     if (!mode || std::strcmp(mode, "off") != 0)
@@ -196,7 +216,7 @@ void oxe_plane_close(OxePlane *head) {
 }
 
 static bool topk(bool global, const OxePlane *head, int begin, int end, const void *const *acts,
-                    int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw) {
+                    int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw, int seed = -1) {
     if (!head || !acts || !hits || nl < 1 || nl > max_lanes || k < 1 || k > 256 ||
         nw < 0 || nw > 32 || (nw && (!parents || !watch))) return false;
     struct Work {
@@ -229,6 +249,13 @@ static bool topk(bool global, const OxePlane *head, int begin, int end, const vo
     }();
     if (global && (k == 2 || (v2 && (k == 8 || k == 16 || k == 32 || k == 64))))
         batch.join(head, work->x, work->lanes, nl, k);
+#if defined(KERNELS_SYS_PLANE3) && defined(__linux__) && defined(O_TMPFILE)
+    if (head->original) {
+        if (k != 2) return false;
+        for (int i = 0; i < nl; ++i)
+            if (!select3(head, begin, end, work->lanes[i], global ? seed : -1)) return false;
+    } else
+#endif
     if (global && k == 2 && !v2) {
         // Each lane refines its own survivors. Taking the union across
         // lanes would load and score many unrelated residuals.
@@ -255,4 +282,9 @@ bool oxe_plane_topk(const OxePlane *head, int begin, int end, const void *const 
 bool oxe_plane_topk_global(const OxePlane *head, int begin, int end, const void *const *acts,
                     int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw) {
     return topk(true, head, begin, end, acts, nl, k, hits, watch, parents, nw);
+}
+
+bool oxe_plane_top2_seeded(const OxePlane *head, int begin, int end, const void *const *acts,
+                            OxeHit *hits, OxeHit *watch, const int *parents, int nw, int seed) {
+    return topk(true, head, begin, end, acts, 1, 2, hits, watch, parents, nw, seed);
 }

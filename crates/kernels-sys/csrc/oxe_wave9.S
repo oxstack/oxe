@@ -231,7 +231,10 @@ entry \name
     add x13,x1,32
     add x14,x7,260
     movi v23.16b,15
-.if \pack
+.if \raw && \stream
+    sub sp,sp,112
+.endif
+.if \pack || (\raw && \stream)
     gu_scale x0,0
     stp q16,q17,[sp,48]
     gu_scale x1,0
@@ -240,7 +243,13 @@ entry \name
     mov w16,4
 .endif
 3:
-    .rept 1+3*\pack
+    .rept 1+3*(\pack | (\raw & \stream))
+.if \raw && \stream
+    prfm pldl1strm,[x10,1024]
+    prfm pldl1strm,[x11,1024]
+    prfm pldl1strm,[x10,1152]
+    prfm pldl1strm,[x11,1152]
+.endif
     ld1r {v8.2d},[x9],8
     ld1r {v9.2d},[x9],8
     ld1r {v10.2d},[x9],8
@@ -249,11 +258,15 @@ entry \name
     ld1r {v13.2d},[x9],8
     ld1r {v14.2d},[x9],8
     ld1r {v15.2d},[x9],8
-    gu4_panel x0,x10,x12,24,25,28,29,\pack,48,\stream
-    gu4_panel x1,x11,x13,26,27,30,31,\pack,80,\stream
+    gu4_panel x0,x10,x12,24,25,28,29, (\pack | (\raw & \stream)),48,\stream
+    gu4_panel x1,x11,x13,26,27,30,31, (\pack | (\raw & \stream)),80,\stream
     add x14,x14,8
     .endr
-.if !\pack
+.if \raw && \stream
+    prfm pldl1strm,[x10,1024]
+    prfm pldl1strm,[x11,1024]
+    add sp,sp,112
+.elseif !\pack
     subs w16,w16,1
     bne 3b
 .endif

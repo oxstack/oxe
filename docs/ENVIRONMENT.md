@@ -246,6 +246,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_PLANE_HEAD_3BIT` | kernels-sys/csrc/oxe_plane_head.cpp | `off` (default), `on` | Linux ARM64 assembly builds only. Opt into a 97.12 MiB anonymous 3-bit MiniCPM5 screening index in place of both planes. Requires the original packed Q6_K matrix and 512 MiB headroom. Ignores THP policy. Unsafe scale ranges or unavailable storage use exhaustive GEMV. | experiment |
 | `OXE_PLANE_HEAD_THP` | kernels-sys/csrc/oxe_plane_head.cpp | `on` (default), `off` | Linux requests huge pages for a 2 MiB-aligned anonymous plane head. Actual promotion depends on the kernel. Anonymous pages consume RAM until close on no-swap hosts. Off, insufficient headroom (512 MiB reserve), allocation or advice failure selects a reclaimable unnamed file under HOME. | tuning |
 | `OXE_Q4K_PAIR` | kernels-sys/build.rs | `on` (default), `off` | Build-time switch for adjacent Q4_K row-pair fusion in the 2–8 lane verify kernel. Off retains the single-pair assembly. | tuning |
 | `OXE_W14_RANGE` | kernels-sys/csrc/oxe_vl.inc | `on` (default), `off` | Use Wave 14 for complete Q4_K and Q6_K slices of at least 64 rows at K 2048, 2560, 3072 or 4096 when split arithmetic is supported. Off restores legacy shape selection and Linux paired gate loads. Restart between runs. | tuning |
@@ -329,6 +330,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DSPARK_TRACE` | model/src/dflash.rs | any value enables; unset: off | per-step DSpark acceptance trace on stderr | tuning |
 | `OXE_DSPARK_TREE` | model/src/dflash.rs | `0` disables (linear chain); `1` or unset: on | enables lossless best-first Tree-DSpark speculative verification | experiment |
 | `OXE_EPISODIC_DRAFT` | model/src/episodic.rs | `auto` (default, on for Nano speculation or with horizon mode), `on`/`1`, or `off`/`0` | opt-in lossless session-adapted episodic fast-weights drafter memory (`<= 1 MiB` context-hash + cosine prototype cache) | experiment |
+| `OXE_ATTN_F16_FUSED` | model/src/engine.rs | `auto` (default), `off`, `on` | On opts MiniCPM5 single-lane F16 decode into local tiled PV and output projection below 512 positions when tiled attention and output fusion are enabled. Auto and off preserve existing dispatch. | experiment |
 | `OXE_ATTN_OUT_FUSED` | model/src/engine.rs | `0` disables; `1` enables; unset: on for `minicpm5_moe`/`nanbeige` | fuses `AttnCore + AttnOut` into one barrier-free `T=1` decode phase (`-28`/`-44` barriers/tok) | experiment |
 | `OXE_SAM_TREE_MIN_MATCH` | model/src/dflash.rs | integer `2..=16` or `0`/`off`; default `2` | minimum SAM / N-gram match length merged into unified best-first verify trees | tuning |
 | `OXE_NANBEIGE_SPEC` | model/src/engine.rs | `0` disables; `1`/`sam` or unset: SAM-only; `loop1`: SAM + Loop-1 self-spec | enables zero-RAM lossless SAM (and optional Loop-1-cached self-speculation) for `Arch::Nanbeige` | option |
