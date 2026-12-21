@@ -1,5 +1,18 @@
 use std::env;
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=csrc/oxq2h.metal");
+        println!("cargo:rerun-if-changed=csrc/oxq2h_metal.mm");
+        cc::Build::new()
+            .cpp(true)
+            .flag("-std=c++17")
+            .flag("-fobjc-arc")
+            .flag("-ffp-contract=off")
+            .file("csrc/oxq2h_metal.mm")
+            .compile("oxq2h_metal");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
     println!("cargo:rustc-check-cfg=cfg(oxq2h_asm)");
     println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
     println!("cargo:rerun-if-changed=csrc/oxq2h_arm64.S");

@@ -1,6 +1,8 @@
 //! Standalone, lossy expert codec for bias-free feed-forward layers.
 mod codec;
 mod kernel;
+#[cfg(target_os = "macos")]
+pub mod metal;
 mod trellis;
 pub use codec::Hessian;
 use codec::{encode_row, Metric};
