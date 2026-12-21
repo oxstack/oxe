@@ -235,7 +235,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
-| `OXE_PLANE_HEAD` | kernels-sys/src/lib.rs | auto, `off`, `0` or `false` disables | Exact Q6_K top-two CPU head for Qwen4-35B and MiniCPM5-15B on Linux AArch64. Multi-lane verification prefers the wide GEMV when available. Model load prepares the head (asynchronously for Qwen4, with packed GEMV until ready) using a reclaimable unnamed file under HOME (398 or 210 MiB respectively, removed on model close). Falls back to exhaustive GEMV for full logits, unsupported FP modes or unavailable storage. `OXE_ASM_KERNELS=off` builds the C++ path. | tuning |
+| `OXE_PLANE_HEAD` | kernels-sys/src/lib.rs | auto, `off`, `0` or `false` disables | Exact Q6_K top-two CPU head for Qwen4-35B and MiniCPM5-15B on Linux AArch64. MiniCPM5 greedy verification prefers wide Q6_K by default. Set `on` to select the joint plane scan for 2–16 active lanes. Full logits remain exhaustive. Model load prepares the head (asynchronously for Qwen4, with packed GEMV until ready) using a reclaimable unnamed file under HOME (398 or 210 MiB respectively, removed on model close). Falls back to exhaustive GEMV for full logits, unsupported FP modes or unavailable storage. `OXE_ASM_KERNELS=off` builds the C++ path. | tuning |
 | `OXE_CPM5_OXQ2H_PATH` | model/src/engine/oxq2h_cpm5.rs | unset or immutable archive | Single-request MiniCPM5 `:fast` decode only. Use `cpm5-oxq2h-pack MODEL OUTPUT --profile cpm31 --coding vq --threads 8`. The mapped archive stays resident alongside the native model. Requires ARM64 dotprod and fused CPU MoE. | experiment |
 | `OXE_CPM5_OXQ2H_PANEL` | model/src/engine.rs | on (default), off, 1 or 0 | Use per-256 native VQ SDOT panels. Off selects the original per-16 SDOT kernel for comparison. | experiment |
 | `OXE_MOE_UNION_BUDGET` | model/src/engine.rs | unset or 0 disables, 16–20 sets the limit, on or 1 selects 20 | MiniCPM5 `:fast` verification with survival estimates. Keep the full anchor and truncate before a lane retaining fewer than four experts or 55% mass. | experiment |
@@ -248,7 +248,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DUO_ATTN` | model/src/engine/long_ctx.rs | `off`/`0` (default), `bits:<0/1>`, `hex:<hex>`, `ratio:<0..1>`, or `sink=<N>,local=<M>,<bits\|hex\|ratio>=<...>` | per-`(layer, kv_head)` DuoAttention Retrieval vs Streaming (`O(1)` sink + local ring) head mask; active ONLY in `:fast`/`:turbo` (`:strict` always keeps 100% full retrieval) | experiment |
 | `OXE_ATTN` | model/src/engine.rs | `fused` enables fused decode attention; `legacy` selects the per-head path; unset: tiled | decode attention path | experiment |
 | `OXE_ATTN_OUT` | model/src/engine.rs | `legacy` (default), `pb`, `pb<N>` (N multiple of 32 in 32..=4096); unparsable: `legacy` with a warning | V^T . p kernel of the tiled decode and verify attention (`--attn-out`) | experiment |
-| `OXE_ATTN_TILED_MIN_KV` | model/src/engine.rs | integer, default 4096 (1024 for MiniCPM5 GQA-16 on supported Apple SME2 when enabled) | decode cutoff (padded n_kv) from which the tiled attention is used | experiment |
+| `OXE_ATTN_TILED_MIN_KV` | model/src/engine.rs | integer, default 4096 (512 for MiniCPM5 GQA-16 F16 on Linux ARM64, 1024 for MiniCPM5 GQA-16 on supported Apple SME2 when enabled) | decode cutoff (padded n_kv) from which the tiled attention is used | experiment |
 | `OXE_ATTN_FUSED_MIN_KV` | model/src/engine.rs | integer; unset or unparsable: 4096 | multi-lane cutoff of the fused attention | experiment |
 | `OXE_ATTN_FUSED_1LANE_MIN_KV` | model/src/engine.rs | integer; unset or unparsable: 16384 | single-lane cutoff of the fused attention | experiment |
 | `OXE_ATTN_FUSED_CH` | model/src/engine/fattn.rs | integer, clamped to 128..=4096 and rounded down to a multiple of 32; default 256 | positions per fused attention work item | experiment |
@@ -298,16 +298,16 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DFLASH2_VOCAB` | model/src/dflash.rs | `auto`, `full`, or integer vocab shortlist size; unset/`auto`: `32768+2048` `Q8_0_4x8` hot-vocab when `n_vocab >= 100_000` | draft vocabulary shortlist for Qwen4 DFlash2 | tuning |
 | `OXE_DSPARK_CONF_MODE` | model/src/dflash.rs | `margin`, `prob`, or `off`; default `prob` | confidence gating mode for MiniCPM5 DSpark drafts | tuning |
 | `OXE_DSPARK_CONF_THRESH` | model/src/dflash.rs | float in `0..1`; unset: built-in default | per-token confidence cutoff for DSpark dynamic draft truncation | tuning |
-| `OXE_DSPARK_DEFER_PREFILL` | server/src/oxe_engine.rs | `0` disables; `1` or unset: on | defers DSpark draft KV seeding until after target prefill completes | experiment |
-| `OXE_DSPARK_DRAFT_VOCAB` | model/src/dflash.rs | integer vocab shortlist size; unset: full/auto | optional draft vocabulary shortlist for MiniCPM5 DSpark | tuning |
+| `OXE_DSPARK_DEFER_PREFILL` | server/src/oxe_engine.rs | `0` disables; `1` or unset: on | defers DSpark draft KV projection until decode or a cache checkpoint needs it | experiment |
+| `OXE_DSPARK_DRAFT_VOCAB` | model/src/dflash.rs | integer, `N:q2k`, `auto`, or `0` (full); unset: `16384:q2k` on MiniCPM5, full on other targets | optional draft vocabulary shortlist for MiniCPM5 DSpark | tuning |
 | `OXE_DSPARK_GEMM_MODE` | model/src/dflash.rs | `auto`, `dot`, or `gemm`; default `auto` | matrix kernel selection inside the DSpark drafter | experiment |
 | `OXE_DSPARK_LOG` | model/src/dflash.rs | any value enables; unset: off | per-request DSpark acceptance and timing summary on stderr | tuning |
 | `OXE_DSPARK_MARKOV` | model/src/dflash.rs | `0` disables; `1` or unset: on | Markov transition hint for DSpark draft confidence calibration | experiment |
-| `OXE_DSPARK_MAX_CTX` | model/src/dflash.rs | integer ring-buffer size; unset: built-in default | caps DSpark draft KV cache ring length | tuning |
+| `OXE_DSPARK_MAX_CTX` | model/src/dflash.rs | positive integer, `0` or `unlimited`; default `2048` | bounds the DSpark prompt KV window | tuning |
 | `OXE_DSPARK_MODEL` | server/src/main.rs, server/src/oxe_engine.rs | path to a DSpark GGUF | default DSpark draft model path when `--draft-model` is omitted | option |
 | `OXE_DSPARK_OPT_STOP` | model/src/dflash.rs | `0` disables; `1` or unset: on | enables optimal speculative draft-length stopping in DSpark | experiment |
 | `OXE_DSPARK_PROF` | model/src/dflash.rs | any value enables; unset: off | per-phase DSpark draft timing breakdown on stderr | tuning |
-| `OXE_DSPARK_QUANT` | model/src/dflash.rs | `f16`, `q8`, or `auto`; default `q8` | weight precision of the MiniCPM5 DSpark drafter | experiment |
+| `OXE_DSPARK_QUANT` | model/src/dflash.rs | `q4_k`, `q8_0`, or `bf16`; default `q4_k` | weight precision of the MiniCPM5 DSpark drafter | experiment |
 | `OXE_DSPARK_SAM` | model/src/dflash.rs | `0` disables; `1` or unset: on | O(1) Suffix Automaton (SAM) lossless draft bypass ahead of DSpark | experiment |
 | `OXE_DSPARK_TRACE` | model/src/dflash.rs | any value enables; unset: off | per-step DSpark acceptance trace on stderr | tuning |
 | `OXE_DSPARK_TREE` | model/src/dflash.rs | `0` disables (linear chain); `1` or unset: on | enables lossless best-first Tree-DSpark speculative verification | experiment |
