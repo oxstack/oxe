@@ -14,8 +14,8 @@
     stp x3,x4,[sp,32]
     mov w4,w5
     mov w5,8
-    movi v0.4s,0
-    stp q0,q0,[sp]
+    movi v8.4s,0
+    movi v9.4s,0
 .endif
     mov w15,w5
 1:
@@ -55,18 +55,26 @@
 .else
     poly_init
     movi v31.4s,0
-    silu_pair 24,26
+    // Start the second exp4's range reduction independently of the first.
+    fsub v10.4s,v31.4s,v25.4s
+    mov v11.16b,v19.16b
+    fsub v0.4s,v31.4s,v24.4s
+    fmla v11.4s,v10.4s,v16.s[1]
+    fsub v14.4s,v11.4s,v19.4s
+    exp4
+    fadd v5.4s,v22.4s,v5.4s
+    fdiv v23.4s,v24.4s,v5.4s
+    exp4 0,0,1
+    fadd v5.4s,v22.4s,v5.4s
+    fdiv v5.4s,v25.4s,v5.4s
+    fmul v23.4s,v23.4s,v26.4s
+    fmul v5.4s,v5.4s,v27.4s
+    stp q23,q5,[x3],32
 .if \pack
-    mov v23.16b,v5.16b
-.endif
-    silu_pair 25,27
-.if \pack
-    ldp q0,q1,[sp]
     fmax v2.4s,v23.4s,v5.4s
     fmin v3.4s,v23.4s,v5.4s
-    fmax v0.4s,v0.4s,v2.4s
-    fmin v1.4s,v1.4s,v3.4s
-    stp q0,q1,[sp]
+    fmax v8.4s,v8.4s,v2.4s
+    fmin v9.4s,v9.4s,v3.4s
     and w5,w4,31
     cmp w5,1
     bne .Lnext\@
@@ -76,8 +84,8 @@
     mov x11,x1
     mov w12,w4
     ldp x0,x1,[sp,32]
-    fmaxv s0,v0.4s
-    fminv s1,v1.4s
+    fmaxv s0,v8.4s
+    fminv s1,v9.4s
     mov w6,-127
     scvtf s30,w6
     fmov s31,1.0
@@ -90,8 +98,8 @@
     add x1,x1,292
     str x1,[sp,40]
     ldr x3,[sp,32]
-    movi v0.4s,0
-    stp q0,q0,[sp]
+    movi v8.4s,0
+    movi v9.4s,0
     mov x0,x10
     mov x1,x11
     mov w4,w12
@@ -180,8 +188,20 @@
     movi v5.4s,0
     movi v6.4s,0
     movi v7.4s,0
-    gu4_step \ptr,8,12,\stream
-    gu4_step \ptr,9,13,\stream
+    // Four high stripes stay live. Reload the low stripes for up so
+    // v8/v9 can retain signed extrema across all 32 panels.
+.if \stream
+    prfm pldl1strm,[\ptr,#2304]
+.endif
+    ld1r {v10.2d},[x5],8
+    ld1r {v11.2d},[x5],8
+    gu4_step \ptr,10,12,\stream
+    gu4_step \ptr,11,13,\stream
+.if \stream
+    prfm pldl1strm,[\ptr,#2304]
+.endif
+    ld1r {v10.2d},[x5],8
+    ld1r {v11.2d},[x5],8
     gu4_step \ptr,10,14,\stream
     gu4_step \ptr,11,15,\stream
     addp v0.4s,v0.4s,v1.4s
@@ -225,6 +245,10 @@
 entry \name
     adr x17,.Lgu4_table
     gu_start \pack
+.if \stream
+    prfm pldl1strm,[x0,#2304]
+    prfm pldl1strm,[x1,#2304]
+.endif
     add x10,x0,128
     add x11,x1,128
     add x12,x0,32
@@ -241,15 +265,14 @@ entry \name
 .endif
 3:
     .rept 1+3*\pack
-    ld1r {v8.2d},[x9],8
-    ld1r {v9.2d},[x9],8
-    ld1r {v10.2d},[x9],8
-    ld1r {v11.2d},[x9],8
+    mov x5,x9
+    add x9,x9,32
     ld1r {v12.2d},[x9],8
     ld1r {v13.2d},[x9],8
     ld1r {v14.2d},[x9],8
     ld1r {v15.2d},[x9],8
     gu4_panel x0,x10,x12,24,25,28,29,\pack,48,\stream
+    sub x5,x5,32
     gu4_panel x1,x11,x13,26,27,30,31,\pack,80,\stream
     add x14,x14,8
     .endr
@@ -325,22 +348,22 @@ gu4_kernel oxe_q_gate_q4_base,0,0,1
     movi v5.4s,0
     movi v6.4s,0
     movi v7.4s,0
-    gu6_dot \l,\h,0,0,4,8,10,\shift
-    gu6_dot \l,\h,16,1,5,8,10,\shift
-    gu6_dot \l,\h,32,2,6,8,10,\shift
-    gu6_dot \l,\h,48,3,7,8,10,\shift
-    gu6_dot \l,\h,64,0,4,9,11,\shift
-    gu6_dot \l,\h,80,1,5,9,11,\shift
-    gu6_dot \l,\h,96,2,6,9,11,\shift
-    gu6_dot \l,\h,112,3,7,9,11,\shift
+    gu6_dot \l,\h,0,0,4,14,10,\shift
+    gu6_dot \l,\h,16,1,5,14,10,\shift
+    gu6_dot \l,\h,32,2,6,14,10,\shift
+    gu6_dot \l,\h,48,3,7,14,10,\shift
+    gu6_dot \l,\h,64,0,4,15,11,\shift
+    gu6_dot \l,\h,80,1,5,15,11,\shift
+    gu6_dot \l,\h,96,2,6,15,11,\shift
+    gu6_dot \l,\h,112,3,7,15,11,\shift
     gu6_fold \s,0,0,1,2,3,\i,\j
     gu6_fold \s,32,4,5,6,7,\i,\j
     add \l,\l,128
     add \s,\s,8
 .endm
 .macro gu6_step shift
-    ld1r {v8.2d},[x9],8
-    ld1r {v9.2d},[x9],8
+    ld1r {v14.2d},[x9],8
+    ld1r {v15.2d},[x9],8
     ld1r {v10.2d},[x6],8
     ld1r {v11.2d},[x6],8
     gu6_panel x10,x12,x14,28,29,\shift

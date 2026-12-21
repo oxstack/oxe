@@ -12601,6 +12601,7 @@ impl<'a> Engine<'a> {
                 let last_a_rpc = if let Some(plan_a) = plan_a_use {
                     self.pf_moe_run_dual_waves(
                         ctx, pf, ts, l, npu, banks, plan_a, 0, 0, n_a, wge, wue, wde, 1, ua_w0_rpc,
+                        None,
                     )
                 } else {
                     let fb_a: Vec<(u32, u32)> = unsafe {
@@ -12721,6 +12722,7 @@ impl<'a> Engine<'a> {
                             wde,
                             0,
                             WaveLaunch::default(),
+                            None,
                         );
                         if part == 0 && tails[1].n > 0 {
                             self.pf_route_tail(ctx, pf, ts, l, tails[1]);
@@ -13861,6 +13863,44 @@ impl<'a> Engine<'a> {
             ctx.barrier();
         }
 
+        // Per worker, run the disjoint CPU query range exactly once. Triple MoE
+        // starts it at the first submitted uA wave. Dense and fallback paths
+        // still complete it at the normal GPU join.
+        let mid_done = std::cell::Cell::new(false);
+        let run_cpu_mid = |ts: &mut PfThread| {
+            if is_npu_hybrid_b && q_cpu_b > 0 && !mid_done.replace(true) {
+                let cpu_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+                self.pf_attention_tiled_range(
+                    pf,
+                    ts,
+                    l,
+                    n_a + q_gpu_b,
+                    q_cpu_b,
+                    p0 + n_a + q_gpu_b,
+                    tid,
+                    fa2_b,
+                    |t| {
+                        padded_n_kv(
+                            p0 + n_a + (((q_gpu_b + t) / lub + 1) * lub).min(n_b) - 1,
+                            n_ctx,
+                        )
+                    },
+                );
+                if let (Some(tr), Some(c0)) = (pf_tracer_mut(pf, tid), cpu_t0) {
+                    let dur = tr.now_us() - c0;
+                    tr.record_span(
+                        "cpu_attn_uB_mid",
+                        "cpu",
+                        PF_TRACE_LANE_CPU,
+                        l,
+                        c0,
+                        dur,
+                        Some(format!("\"q_cpu_b\":{q_cpu_b}")),
+                    );
+                }
+            }
+        };
+
         // Helper closure (vk_dual only):
         // - In Legacy mode (`!is_npu_hybrid_b`): run Oryon CPU tail `[q_gpu_b..n_b)` if `q_gpu_b < n_b`,
         //   wait Adreno `slot 1`, copy GPU rows, and pack HMX `uB attn_output` into `act[1]`.
@@ -13872,37 +13912,7 @@ impl<'a> Engine<'a> {
         let finish_vk_b_and_pack_out = |ctx: &mut Ctx, ts: &mut PfThread| {
             let ub_vk_ok = !force_vk_dual_cpu && q_gpu_b > 0 && crate::vk_attn::mt_slot_ok(1);
             if is_npu_hybrid_b {
-                if q_cpu_b > 0 {
-                    let cpu_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
-                    self.pf_attention_tiled_range(
-                        pf,
-                        ts,
-                        l,
-                        n_a + q_gpu_b,
-                        q_cpu_b,
-                        p0 + n_a + q_gpu_b,
-                        tid,
-                        fa2_b,
-                        |t| {
-                            padded_n_kv(
-                                p0 + n_a + (((q_gpu_b + t) / lub + 1) * lub).min(n_b) - 1,
-                                n_ctx,
-                            )
-                        },
-                    );
-                    if let (Some(tr), Some(c0)) = (pf_tracer_mut(pf, tid), cpu_t0) {
-                        let dur = tr.now_us() - c0;
-                        tr.record_span(
-                            "cpu_attn_uB_mid",
-                            "cpu",
-                            PF_TRACE_LANE_CPU,
-                            l,
-                            c0,
-                            dur,
-                            Some(format!("\"q_cpu_b\":{q_cpu_b}")),
-                        );
-                    }
-                }
+                run_cpu_mid(ts);
                 if ub_vk_ok && tid == 0 {
                     unsafe {
                         crate::vk_attn::mt_wait(1);
@@ -14810,6 +14820,11 @@ impl<'a> Engine<'a> {
                             wde,
                             0,
                             WaveLaunch::default(),
+                            if npu.triple_moe && is_npu_hybrid_b && q_cpu_b > 0 {
+                                Some(&run_cpu_mid)
+                            } else {
+                                None
+                            },
                         )
                     } else {
                         let fb_a: Vec<(u32, u32)> = unsafe {
@@ -15104,7 +15119,7 @@ impl<'a> Engine<'a> {
                         if let Some(plan_b) = plan_b_use {
                             let last_b_rpc = self.pf_moe_run_dual_waves(
                                 ctx, pf, ts, l, npu, banks, plan_b, 1, n_a, n_b, wge, wue, wde, 1,
-                                ub_w0_rpc,
+                                ub_w0_rpc, None,
                             );
                             let last_wb = plan_b.waves.len() - 1;
                             self.pf_moe_finish_wave(
@@ -15253,6 +15268,7 @@ impl<'a> Engine<'a> {
                                 wde,
                                 0,
                                 WaveLaunch::default(),
+                                None,
                             );
                             let last_wb = plan_b.waves.len() - 1;
                             self.pf_moe_finish_wave(
@@ -15734,6 +15750,7 @@ impl<'a> Engine<'a> {
                     };
                     self.pf_moe_run_dual_waves(
                         ctx, pf, ts, l, npu, banks, plan_a, 0, 0, n_a, wge, wue, wde, 1, w0_rpc,
+                        None,
                     )
                 } else {
                     WaveLaunch::default()
@@ -15877,7 +15894,7 @@ impl<'a> Engine<'a> {
                     if let Some(plan_b) = plan_b_use {
                         let last_b_rpc = self.pf_moe_run_dual_waves(
                             ctx, pf, ts, l, npu, ub_views, plan_b, 1, offset, n_b, wge, wue, wde,
-                            1, ub_w0_rpc,
+                            1, ub_w0_rpc, None,
                         );
                         if part == 0 && tails[1].n > 0 {
                             self.pf_route_tail(ctx, pf, ts, l, tails[1]);
@@ -16106,6 +16123,7 @@ impl<'a> Engine<'a> {
         wde: WeightRef,
         start_w: usize,
         wave0_rpc: WaveLaunch,
+        mut overlap: Option<&dyn Fn(&mut PfThread)>,
     ) -> WaveLaunch {
         const MAX_MOE_WAVES: usize = 24;
         let d = &self.plan.desc;
@@ -16185,6 +16203,15 @@ impl<'a> Engine<'a> {
                 };
                 rpcs[first] = launch;
                 rpcs[w] = launch;
+            }
+            // A staged pair has no RPC until its second bank is ready. Keep
+            // this branch independent of T0-only RPC success so all workers
+            // advance the same attention work counter, including on fallback.
+            if !pair || w != first {
+                if let Some(run) = overlap.take() {
+                    run(ts);
+                    ctx.barrier();
+                }
             }
             // Overlap CPU tail experts immediately during Wave 0 & Wave 1 (right after Batch A/B
             // launch!) instead of waiting until `w >= 2`!
