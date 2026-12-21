@@ -157,7 +157,7 @@ mod tests {
         let reference = crate::ops::dot_f32(&[1.; 16], &x);
         let mut acc = [0f32; 4];
         let ones = [0x3f80u16; 8];
-        for group in x.chunks_exact(4) {
+        for group in x.as_chunks::<4>().0 {
             let mut a = [0u16; 8];
             for (v, f) in a.iter_mut().zip(group) {
                 *v = (f.to_bits() >> 16) as u16;
