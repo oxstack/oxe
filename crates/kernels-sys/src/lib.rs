@@ -79,31 +79,52 @@ pub struct PlaneHit {
     pub id: i32,
 }
 
-fn plane_policy(mode: Option<&str>) -> bool {
-    !mode.is_some_and(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "off" | "0" | "false"
-        )
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanePolicy {
+    Off,
+    Auto,
+    On,
+}
+
+fn plane_policy(mode: Option<&str>) -> PlanePolicy {
+    match mode
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "off" | "0" | "false" => PlanePolicy::Off,
+        "on" => PlanePolicy::On,
+        _ => PlanePolicy::Auto,
+    }
+}
+
+fn plane_mode() -> PlanePolicy {
+    static MODE: std::sync::OnceLock<PlanePolicy> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| plane_policy(std::env::var("OXE_PLANE_HEAD").ok().as_deref()))
 }
 
 /// Both engines read the process switch once, before the first conversion.
 pub fn plane_head_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(all(
         target_arch = "aarch64",
         target_os = "linux",
         target_endian = "little"
-    )) && *ENABLED.get_or_init(|| plane_policy(std::env::var("OXE_PLANE_HEAD").ok().as_deref()))
+    )) && plane_mode() != PlanePolicy::Off
+}
+
+/// Opt in to a joint MiniCPM5 plane scan even when wide Q6_K is available.
+pub fn plane_head_joint() -> bool {
+    plane_head_enabled() && plane_mode() == PlanePolicy::On
 }
 
 #[test]
 fn plane_head_default_and_opt_out() {
-    assert!(plane_policy(None));
-    assert!(plane_policy(Some("auto")));
+    assert_eq!(plane_policy(None), PlanePolicy::Auto);
+    assert_eq!(plane_policy(Some("auto")), PlanePolicy::Auto);
+    assert_eq!(plane_policy(Some(" ON ")), PlanePolicy::On);
     for mode in ["off", " OFF ", "0", "false"] {
-        assert!(!plane_policy(Some(mode)));
+        assert_eq!(plane_policy(Some(mode)), PlanePolicy::Off);
     }
 }
 
@@ -887,6 +908,46 @@ unsafe fn wave6_decode(
     fused::enabled() && unsafe { kernel(k as i32, &out, w, &a, 1, nc as i32) }
 }
 
+/// Project one Q8_K activation through paired packed Q4_K attention panels.
+/// Returns false without writing if this build or shape is unsupported.
+///
+/// # Safety
+/// Each weight spans rows × 2048 packed elements, the activation spans eight
+/// Q8_K blocks, and each disjoint output owns rows writable floats.
+#[inline]
+#[cfg_attr(not(all(draft_asm, target_os = "linux")), allow(unused_variables))]
+pub unsafe fn try_q_gate_q4(
+    q: *const u8,
+    gate: *const u8,
+    act: *const u8,
+    out: *mut f32,
+    gout: *mut f32,
+    rows: usize,
+) -> bool {
+    #[cfg(all(draft_asm, target_os = "linux"))]
+    if (8..=4096).contains(&rows)
+        && rows.is_multiple_of(8)
+        && fused::enabled()
+        && split_quant_supported()
+    {
+        unsafe extern "C" {
+            fn oxe_q_gate_q4(
+                q: *const u8,
+                gate: *const u8,
+                act: *const u8,
+                out: *mut f32,
+                panels: i32,
+                blocks: i32,
+                gout: *mut f32,
+            );
+        }
+        // SAFETY: complete eight-row panels, fixed eight blocks per row.
+        unsafe { oxe_q_gate_q4(q, gate, act, out, (rows / 8) as i32, 8, gout) };
+        return true;
+    }
+    false
+}
+
 /// Decode one routed expert. Multi-expert tensors approximate the cold streams
 /// measured in Wave 13. Dense projections and shared experts use the usual path.
 ///
@@ -902,8 +963,8 @@ pub unsafe fn gemv_expert_1lane_raw(
     nc: usize,
 ) {
     #[cfg(draft_asm)]
-    if matches!(k, 2048 | 2560 | 3072 | 4096)
-        && matches!(nc, 64 | 256 | 2048)
+    if ((matches!(k, 2048 | 2560 | 3072 | 4096) && matches!(nc, 64 | 256 | 2048))
+        || (cfg!(target_os = "linux") && matches!((k, nc), (512, 2048) | (2048, 512))))
         && fused::enabled()
         && split_quant_supported()
     {
@@ -1559,6 +1620,7 @@ pub fn f32_to_f16(x: &[f32], y: &mut [u16]) {
 
 pub mod draft;
 pub mod fused;
+pub mod minicpm5;
 pub mod wave10;
 pub mod wave5;
 pub mod wave9;
