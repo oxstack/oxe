@@ -86,7 +86,7 @@ pub(super) fn prepare<T, R>(
 mod tests {
     use super::*;
     use crate::npu_prefill::{
-        contiguous_session_for_block, pack_hot_slabs_multi_slice, MAX_HOT_SLAB_BYTES,
+        allocate_hot_pool, contiguous_session_for_block, pack_hot_slabs_multi_slice,
     };
 
     #[test]
@@ -193,10 +193,43 @@ mod tests {
             .iter()
             .all(|&n| n * 161 * expert_bytes > HOT_TIER_PD_CAP));
 
-        // Each PD has 23 hot slots after eight staging/weight mappings and one spare.
-        let slabs = [MAX_HOT_SLAB_BYTES; oxn::MAX_SLOTS - 1 - 8];
-        assert!(slabs.iter().sum::<usize>() + (512 << 20) <= HOT_TIER_PD_CAP);
         for n in layers {
+            let mut attempts = Vec::new();
+            let allocate = |limit: usize, budget, attempts: &mut Vec<usize>| {
+                allocate_hot_pool(
+                    3,
+                    &vec![expert_bytes; n],
+                    161,
+                    oxn::MAX_SLOTS - 1 - 8,
+                    budget,
+                    |size| {
+                        attempts.push(size >> 20);
+                        (size <= limit << 20)
+                            .then_some(size)
+                            .ok_or_else(|| "mock cap".into())
+                    },
+                )
+            };
+            let budget = HOT_TIER_PD_CAP - (512 << 20);
+            let sizes = [512, 384, 256, 128, 64, 32];
+            for (index, limit) in sizes.into_iter().enumerate() {
+                attempts.clear();
+                let pool = allocate(limit, budget, &mut attempts);
+                assert_eq!(&attempts[..=index], &sizes[..=index]);
+                assert!(pool.iter().sum::<usize>() <= budget);
+                assert!(pool.len() + 8 < oxn::MAX_SLOTS);
+                let hot = pack_hot_slabs_multi_slice(&vec![expert_bytes; n], 161, &pool).0;
+                assert_eq!(hot == 161, limit >= 128);
+                if limit >= 256 {
+                    assert!(pool.len() + 8 <= 24);
+                }
+            }
+            let small = allocate(512, 1024 << 20, &mut attempts);
+            assert!(small.iter().sum::<usize>() <= 1024 << 20);
+            assert!((1..161)
+                .contains(&pack_hot_slabs_multi_slice(&vec![expert_bytes; n], 161, &small).0));
+            let slabs = allocate(512, budget, &mut attempts);
+            assert!(slabs.len() + 8 <= 16);
             let (resident, slices) =
                 pack_hot_slabs_multi_slice(&vec![expert_bytes; n], 161, &slabs);
             assert_eq!(resident, 161);
@@ -233,9 +266,9 @@ mod tests {
         let gguf = gguf::Gguf::open(&path).unwrap();
         let cpus = sched::online_allowed_cpus();
         let pool = sched::Pool::new(&cpus[..2], std::time::Duration::from_micros(50)).unwrap();
-        let tokens: Vec<u32> = (0..128).map(|i| (i * 17 + 3) % 64).collect();
+        let tokens: Vec<u32> = (0..256).map(|i| (i * 17 + 3) % 64).collect();
 
-        let run = |sessions| {
+        let run = |sessions, rows, triple| {
             let mut engine = Engine::new(
                 &loaded.plan,
                 &loaded.ws,
@@ -268,7 +301,8 @@ mod tests {
             assert_eq!(stats.moe_w4a8_layers, 0);
             assert_eq!(stats.moe_hot_slots_per_layer, loaded.plan.desc.n_expert + 1);
 
-            let token = engine.prefill(&pool, &tokens, 128).unwrap();
+            engine.set_test_triple_moe(triple);
+            let token = engine.prefill(&pool, &tokens[..rows], rows).unwrap();
             let logits = engine
                 .logits()
                 .iter()
@@ -279,9 +313,13 @@ mod tests {
             assert!(stats.first_error.is_none());
             (token, logits)
         };
-        let reference = run(1);
-        assert_eq!(run(2), reference);
-        assert_eq!(run(3), reference);
+        // Keep the attention and dense projection schedules identical within
+        // each comparison. At 128 rows DualPipe is inactive even when forced.
+        let reference = run(1, 128, false);
+        assert_eq!(run(2, 128, false), reference);
+        assert_eq!(run(3, 128, false), reference);
+        let dual = run(3, 256, false);
+        assert_eq!(run(3, 256, true), dual);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
