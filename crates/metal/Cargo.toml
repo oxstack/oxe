@@ -16,6 +16,7 @@ sha2.workspace = true
 tokenizer = { path = "../tokenizer" }
 
 [features]
+mini-gemv = []
 mini-experimental = []
 mini-shared-gqa = ["mini-experimental"]
 f32-reference = ["model/f32-reference", "dep:gguf"]

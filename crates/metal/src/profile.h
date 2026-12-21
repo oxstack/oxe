@@ -3,8 +3,9 @@
 struct StageTimer {
     bool enabled, ok = true, started = false;
     unsigned last = 0;
-    double ms[32] = {};
-    unsigned calls[32] = {};
+    static constexpr unsigned capacity = 40;
+    double ms[capacity] = {};
+    unsigned calls[capacity] = {};
 
     StageTimer() {
         const char *flag = getenv(PROFILE_ENV);
