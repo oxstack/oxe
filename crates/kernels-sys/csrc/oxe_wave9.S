@@ -255,7 +255,10 @@ entry \name
     add x13,x1,32
     add x14,x7,260
     movi v23.16b,15
-.if \pack
+.if \raw && \stream
+    sub sp,sp,112
+.endif
+.if \pack || (\raw && \stream)
     gu_scale x0,0
     stp q16,q17,[sp,48]
     gu_scale x1,0
@@ -264,19 +267,29 @@ entry \name
     mov w16,4
 .endif
 3:
-    .rept 1+3*\pack
+    .rept 1+3*(\pack | (\raw & \stream))
+.if \raw && \stream
+    prfm pldl1strm,[x10,1024]
+    prfm pldl1strm,[x11,1024]
+    prfm pldl1strm,[x10,1152]
+    prfm pldl1strm,[x11,1152]
+.endif
     mov x5,x9
     add x9,x9,32
     ld1r {v12.2d},[x9],8
     ld1r {v13.2d},[x9],8
     ld1r {v14.2d},[x9],8
     ld1r {v15.2d},[x9],8
-    gu4_panel x0,x10,x12,24,25,28,29,\pack,48,\stream
+    gu4_panel x0,x10,x12,24,25,28,29, (\pack | (\raw & \stream)),48,\stream
     sub x5,x5,32
-    gu4_panel x1,x11,x13,26,27,30,31,\pack,80,\stream
+    gu4_panel x1,x11,x13,26,27,30,31, (\pack | (\raw & \stream)),80,\stream
     add x14,x14,8
     .endr
-.if !\pack
+.if \raw && \stream
+    prfm pldl1strm,[x10,1024]
+    prfm pldl1strm,[x11,1024]
+    add sp,sp,112
+.elseif !\pack
     subs w16,w16,1
     bne 3b
 .endif
@@ -290,7 +303,7 @@ gu4_kernel oxe_w10_gu4,1
 #ifdef __linux__
 gu4_kernel oxe_w13_gu4,1,1
 // x0 Q, x1 gate, x2 activation, x3 Q output, w4 panels, w5 blocks,
-// x6 gate output. Both panels consume the same v8..v15 activation stripe.
+// x6 gate output. Both projections share the same activation stripes.
 gu4_kernel oxe_q_gate_q4,0,1,1
 gu4_kernel oxe_q_gate_q4_base,0,0,1
 #endif
