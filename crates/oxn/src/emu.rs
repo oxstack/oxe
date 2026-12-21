@@ -4995,6 +4995,96 @@ mod tests {
     }
 
     #[test]
+    fn minicpm5_w4a8_packing_matches_independent_float_source() {
+        use crate::wfmt::{
+            pack_moe_w4a8_from_f32, pack_moe_w4a8_from_q45k_8x8, pack_moe_w4a8_from_q6k_8x8,
+        };
+        let mut seed = 0x4532;
+        for (o, k) in [(512, 2048), (2048, 512)] {
+            let (raw, weights) = if o == 512 {
+                build_q4k_matrix(o, k, &mut seed)
+            } else {
+                build_q6k_matrix(o, k, &mut seed)
+            };
+            let mut expected =
+                vec![0; crate::moe_matrix_bytes(crate::MOE_KIND_W4A8, o as u32, k as u32)];
+            let mut packed = expected.clone();
+            pack_moe_w4a8_from_f32(&mut expected, &weights, o, k);
+            if o == 512 {
+                pack_moe_w4a8_from_q45k_8x8(&mut packed, &raw, o, k, false);
+            } else {
+                pack_moe_w4a8_from_q6k_8x8(&mut packed, &raw, o, k);
+            }
+            assert!(packed == expected, "W4A8 packed bytes differ for {o}x{k}");
+        }
+    }
+
+    /// Exact native baseline for the routed expert geometry. Keep the independent
+    /// per-group scale/minimum reference, including the final half rounding.
+    #[test]
+    fn minicpm5_native_expert_tile_parity() {
+        let mut seed = 0x4531;
+        for (o, k, flag) in [(512, 2048, GF_Q4K), (2048, 512, GF_Q6K)] {
+            let (raw, weights) = if flag == GF_Q4K {
+                build_q4k_matrix(o, k, &mut seed)
+            } else {
+                build_q6k_matrix(o, k, &mut seed)
+            };
+            let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+            let w = emu.alloc(0, round_up(raw.len())).unwrap();
+            let words: Vec<_> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_ne_bytes)
+                .collect();
+            write_u16(&w, 0, &words);
+            let x = emu.alloc(0, round_up(224 * k * 2)).unwrap();
+            let y = emu.alloc(0, round_up(224 * o * 2)).unwrap();
+            for rows in [1usize, 8, 32, 64, 205] {
+                let t = rows.next_multiple_of(32);
+                let mut tiles = vec![0u16; t * k];
+                let mut input = vec![0f32; rows * k];
+                for (m, row) in input.chunks_mut(k).enumerate() {
+                    for (i, a) in row.iter_mut().enumerate() {
+                        let h = f32_to_half(rand_f(&mut seed, 1.0));
+                        *a = half_to_f32(h);
+                        tiles[((m / 32) * (k / 32) + i / 32) * TILE_ELMS + tile_idx(m, i)] = h;
+                    }
+                }
+                write_u16(&x, 0, &tiles);
+                emu.gemm(
+                    0,
+                    &GemmArgs {
+                        x_slot: x.slot,
+                        w_slot: w.slot,
+                        y_slot: y.slot,
+                        t: t as u32,
+                        k: k as u32,
+                        o: o as u32,
+                        flags: flag | GF_YCOL,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let output = read_u16(&y, 0, t * o);
+                for (m, row) in input.chunks(k).enumerate() {
+                    for (n, col) in weights.chunks(k).enumerate() {
+                        let expected = row.iter().zip(col).fold(0f32, |acc, (a, b)| acc + a * b);
+                        let got = output[(n / 32 * (t / 32) + m / 32) * TILE_ELMS + tile_idx(m, n)];
+                        assert_eq!(
+                            got,
+                            f32_to_half(expected),
+                            "flag={flag} rows={rows} m={m} n={n}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     #[expect(clippy::needless_range_loop)]
     fn moe_ffn_q4k_q6k_matches_scalar_ref_and_gates_legacy_skel() {
         assert_eq!(crate::moe_strip32_bytes(MOE_KIND_Q6K_8X8, 512), 13440);

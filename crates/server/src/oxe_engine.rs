@@ -726,7 +726,10 @@ impl OxeEngine {
             {
                 if let Some(path) = cpm5_pack {
                     match core.enable_cpm5_draft(path) {
-                        Ok(()) => depth = 4,
+                        Ok(()) => {
+                            depth = 4;
+                            eprintln!("oxe: OXVD02 enabled");
+                        }
                         Err(_) => eprintln!("OXVD02 unavailable, continuing with target decoding"),
                     }
                 }

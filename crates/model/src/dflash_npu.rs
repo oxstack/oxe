@@ -165,7 +165,7 @@ impl DFlashNpuShape {
 /// Empirical auto-enable gate for `OXE_DFLASH_NPU=auto` on Snapdragon Hexagon v73 HMX.
 ///
 /// On Hexagon v73 (`t_pad = 32` row tiles), `block_size <= 8` wastes `75–78%` of HMX tile rows
-/// and pays 15 FastRPC round-trips per draft block (`3` ops/layer × `5` layers). Against Oryon
+/// and without a stream pays 15 FastRPC round-trips per draft block (`3` ops/layer × `5` layers). Against Oryon
 /// CPU's heavily optimized single-job `Q4_K_8x8` / `Q8_0_4x8` `oxe_vl_gemv` path, HMX only wins
 /// automatically when:
 /// - CPU would otherwise run uncompressed BF16 dot-products (`cpu_is_bf16 == true`), OR
@@ -182,6 +182,16 @@ pub fn should_auto_enable(shape: &DFlashNpuShape) -> bool {
         return true;
     }
     shape.block_size >= 16 && shape.layer_params() >= 200_000_000
+}
+
+/// Only an explicit persistent doorbell request opts small blocks into a device
+/// probe. A legacy skeleton must fail this probe before any weights are packed.
+#[cfg(any(feature = "npu-device", test))]
+pub(crate) fn stream_candidate(shape: &DFlashNpuShape, persistent: bool) -> bool {
+    persistent
+        && !shape.target_holds_npu
+        && shape.block_size > 0
+        && shape.layer_params() >= 200_000_000
 }
 
 /// Runtime telemetry counters for [`DFlashNpuEngine`].
@@ -241,6 +251,16 @@ impl ManagedBackend {
 }
 
 impl Backend for ManagedBackend {
+    fn supports_stream(&mut self) -> bool {
+        self.inner.supports_stream()
+    }
+    fn prefill_stream(&mut self, active: bool) {
+        self.inner.prefill_stream(active)
+    }
+    fn stream_ready(&self, session: usize) -> bool {
+        self.inner.stream_ready(session)
+    }
+
     fn name(&self) -> &'static str {
         self.inner.name()
     }
@@ -672,7 +692,25 @@ pub struct DFlashNpuEngine {
     stats: Mutex<DFlashNpuStats>,
 }
 
+/// Keep a single STREAM worker across CPU attention, residual and norm
+/// boundaries. Each dependent projection still waits for its own result.
+pub(crate) struct DraftStream<'a>(&'a NpuCtx);
+
+impl Drop for DraftStream<'_> {
+    fn drop(&mut self) {
+        self.0.prefill_stream(false);
+    }
+}
+
 impl DFlashNpuEngine {
+    pub(crate) fn begin_stream(&self) -> Option<DraftStream<'_>> {
+        if !self.ctx.supports_stream() {
+            return None;
+        }
+        self.ctx.prefill_stream(true);
+        Some(DraftStream(&self.ctx))
+    }
+
     /// Open a live Hexagon v73 CDSP device (`Device::open(1)`) and load the drafter backbone.
     #[cfg(feature = "npu-device")]
     #[allow(clippy::too_many_arguments)]
@@ -688,6 +726,12 @@ impl DFlashNpuEngine {
         layer_q4k: &[DFlashLayerQ4kRefs<'_>],
     ) -> Result<Self, String> {
         let dev = oxn::device::Device::open(1)?;
+        if cfg.mode == DFlashNpuMode::Auto
+            && std::env::var("OXN_DOORBELL").as_deref() == Ok("on")
+            && !dev.stream_ready(0)
+        {
+            return Err("persistent draft stream unavailable".into());
+        }
         Self::from_backend_gguf(
             Box::new(dev),
             g,
@@ -1698,9 +1742,20 @@ mod tests {
         inner: Emu,
         calls: usize,
         fail_after: usize,
+        streaming: bool,
     }
 
     impl Backend for FaultInjectBackend {
+        fn supports_stream(&mut self) -> bool {
+            true
+        }
+        fn prefill_stream(&mut self, active: bool) {
+            self.streaming = active;
+        }
+        fn stream_ready(&self, s: usize) -> bool {
+            s == 0 && self.streaming
+        }
+
         fn name(&self) -> &'static str {
             self.inner.name()
         }
@@ -1739,6 +1794,41 @@ mod tests {
     }
 
     #[test]
+    fn draft_stream_scope_releases_worker() {
+        let inner = FaultInjectBackend {
+            inner: make_emu(),
+            calls: 0,
+            fail_after: 3,
+            streaming: false,
+        };
+        let backend = ManagedBackend::new(Box::new(inner), true, Arc::new(AtomicBool::new(false)));
+        let ctx = NpuCtx::new(
+            Box::new(backend),
+            NpuConfig {
+                budget_bytes: 1 << 20,
+                kc_max: 0,
+                ycol: true,
+                pack_threads: 1,
+                cpu_rows_pct: 0,
+                weights: WFmt::W8,
+                max_blob_bytes: 0,
+                audit: false,
+                act_bytes: 1 << 20,
+                out_bytes: 1 << 20,
+            },
+        )
+        .unwrap();
+        assert!(ctx.supports_stream());
+        assert!(!ctx.stream_ready(0));
+        {
+            ctx.prefill_stream(true);
+            let _guard = DraftStream(&ctx);
+            assert!(ctx.stream_ready(0));
+        }
+        assert!(!ctx.stream_ready(0));
+    }
+
+    #[test]
     fn v0516_dflash_npu_config_parse() {
         assert_eq!(DFlashNpuConfig::parse("").mode, DFlashNpuMode::Auto);
         assert_eq!(DFlashNpuConfig::parse("auto").mode, DFlashNpuMode::Auto);
@@ -1768,6 +1858,15 @@ mod tests {
             target_holds_npu: false,
         };
         assert!(!should_auto_enable(&base));
+        assert!(!stream_candidate(&base, false));
+        assert!(stream_candidate(&base, true));
+        assert!(!stream_candidate(
+            &DFlashNpuShape {
+                target_holds_npu: true,
+                ..base
+            },
+            true
+        ));
         assert!(should_auto_enable(&DFlashNpuShape {
             cpu_is_bf16: true,
             ..base
@@ -1961,6 +2060,7 @@ mod tests {
                     inner: make_emu(),
                     calls: 0,
                     fail_after: 3,
+                    streaming: false,
                 })
             } else {
                 Box::new(make_emu())
