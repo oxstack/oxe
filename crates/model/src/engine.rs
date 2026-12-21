@@ -1569,6 +1569,7 @@ impl ScratchShape {
 pub struct MiniBurst<'b> {
     pub tokens: &'b [u32],
     pub masks: &'b [u32],
+    pub pos_ids: &'b [u32],
     pub base: usize,
     pub stride: usize,
     pub kv: &'b mut [u8],
@@ -5010,7 +5011,10 @@ impl<'a> Engine<'a> {
         let mut backend = self.mini.as_ref().unwrap().lock().unwrap();
         let n = tokens.len();
         let mut masks = [0; MAX_LANES];
+        let mut pos_ids = [0; MAX_LANES];
+        let base = self.pos();
         for (i, m) in masks[..n].iter_mut().enumerate() {
+            pos_ids[i] = (base + tree.map_or(i, |t| t.depth[i] as usize)) as u32;
             *m = tree.map_or_else(|| u32::MAX >> (31 - i), |t| t.mask32[i]);
         }
         let bytes = 2 * (self.kcache.len + self.vcache.len);
@@ -5031,7 +5035,8 @@ impl<'a> Engine<'a> {
             .run(MiniBurst {
                 tokens,
                 masks: &masks[..n],
-                base: self.pos(),
+                pos_ids: &pos_ids[..n],
+                base,
                 stride: self.v_stride,
                 kv,
                 logits,
@@ -6530,16 +6535,11 @@ impl<'a> Engine<'a> {
             self.n_ctx
         );
         self.note_kv(pos + n);
-        if let Some(ref s) = spec {
-            for ln in 0..n {
-                self.rope_init(ln, pos + s.depth[ln] as usize);
-                self.pend_parents[ln].store(s.parents[ln], Relaxed);
-            }
-        } else {
-            for ln in 0..n {
-                self.rope_init(ln, pos + ln);
-                self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
-            }
+        for ln in 0..n {
+            self.pend_parents[ln].store(
+                spec.as_ref().map_or(ln as i32 - 1, |s| s.parents[ln]),
+                Relaxed,
+            );
         }
         self.pend[0].store(pos, Relaxed);
         self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
@@ -6551,6 +6551,9 @@ impl<'a> Engine<'a> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.mini.is_some() {
             return (self.mini_verify(tokens, spec.as_ref()), n);
+        }
+        for ln in 0..n {
+            self.rope_init(ln, pos + spec.as_ref().map_or(ln, |s| s.depth[ln] as usize));
         }
         let tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {

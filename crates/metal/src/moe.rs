@@ -43,7 +43,13 @@ unsafe extern "C" {
         input: *const f32,
         output: *mut f32,
     ) -> bool;
-    fn oxe_mini_new(source: *const u8) -> *mut c_void;
+    fn oxe_mini_new(
+        source: *const u8,
+        mapping: *mut u8,
+        bytes: usize,
+        angles: *const f32,
+        context: u32,
+    ) -> *mut c_void;
     fn oxe_mini_free(session: *mut c_void);
     fn oxe_mini_prepare(source: *const u8);
     fn oxe_moe_probe(
@@ -206,7 +212,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
             check_replay(t, &single, &y[t * 2048..][..2048])?;
         }
         if rows > 8 {
-            // Force every selected expert into both panels, regardless of
+            // Force every selected expert into the wide panel, regardless of
             // the routing distribution for the random inputs.
             let mut skew = vec![0.; x.len()];
             run(&x[..2048].repeat(rows), &mut skew, None)?;
@@ -266,6 +272,18 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct MiniPath {
+    base: u32,
+    first: u32,
+    context: u32,
+    stride: u32,
+    layer: u32,
+    masks: [u32; 16],
+    positions: [u32; 16],
+}
+
+#[repr(C)]
 struct Mini {
     offsets: [[usize; 15]; 28],
     norm: usize,
@@ -282,7 +300,7 @@ struct Mini {
     embedding: usize,
     ids: *const u32,
     hidden: *mut f32,
-    path: [u32; 21],
+    path: MiniPath,
 }
 
 pub(super) type Inject<'a> = &'a mut dyn FnMut(&[f32]);
@@ -363,7 +381,7 @@ fn layout(plan: &model::plan::Plan, ws: &model::weights::WeightStore) -> Option<
         embedding: 0,
         ids: std::ptr::null(),
         hidden: std::ptr::null_mut(),
-        path: [0; 21],
+        path: MiniPath::default(),
     };
     let q4 = Some(QType::Q4K);
     for (l, layer) in plan.layers.iter().enumerate() {
@@ -554,16 +572,24 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     model.embedding = offset;
     model.context = engine.n_ctx as u32;
     let source = source(true);
-    // SAFETY: source is NUL terminated and compiled synchronously.
-    model.session = unsafe { oxe_mini_new(source.as_ptr()) };
+    let angles = rotary(plan, engine.n_ctx);
+    // SAFETY: source and one rotary row per context position are consumed
+    // synchronously. The session borrows the mapped weights through Drop.
+    model.session = unsafe {
+        oxe_mini_new(
+            source.as_ptr(),
+            ws.arena.base(),
+            ws.arena.len(),
+            angles.as_ptr(),
+            model.context,
+        )
+    };
     if model.session.is_null() {
         return Err("MiniCPM5 Metal initialization failed".into());
     }
     let session = MiniMetalSession {
         model,
-        ws,
-        source,
-        angles: rotary(plan, engine.n_ctx),
+        _weights: ws,
         scale: plan.desc.expert_weights_scale,
         batch,
     };
@@ -572,9 +598,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
 
 struct MiniMetalSession<'a> {
     model: Mini,
-    ws: &'a model::weights::WeightStore,
-    source: String,
-    angles: Vec<f32>,
+    _weights: &'a model::weights::WeightStore,
     scale: f32,
     batch: bool,
 }
@@ -606,6 +630,8 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             || b.hidden.len() != n * 2048
             || !b.taps.is_empty() && b.taps.len() != n * 10240
             || b.tokens.iter().any(|&id| id >= 130560)
+            || b.pos_ids.len() != n
+            || b.pos_ids.iter().any(|&p| p >= m.context)
             || b.masks.len() != n
             || b.masks
                 .iter()
@@ -614,15 +640,17 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
         {
             return Err("invalid MiniCPM5 Metal burst".into());
         }
-        let arena = &self.ws.arena;
-        m.rope = self.angles.as_ptr();
         m.stride = b.stride as u32;
         m.kv = b.kv.as_mut_ptr();
         let width = if self.batch { 16 } else { 1 };
         for first in (0..n).step_by(width) {
             let rows = width.min(n - first);
-            m.path[..4].copy_from_slice(&[b.base as u32, first as u32, m.context, m.stride]);
-            m.path[5..5 + rows].copy_from_slice(&b.masks[first..first + rows]);
+            m.path.base = b.base as u32;
+            m.path.first = first as u32;
+            m.path.context = m.context;
+            m.path.stride = m.stride;
+            m.path.masks[..rows].copy_from_slice(&b.masks[first..first + rows]);
+            m.path.positions[..rows].copy_from_slice(&b.pos_ids[first..first + rows]);
             m.ids = b.tokens[first..].as_ptr();
             m.hidden = b.hidden[first * 2048..].as_mut_ptr();
             m.taps = if b.taps.is_empty() {
@@ -634,9 +662,9 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             // ranges above remain borrowed through synchronous completion.
             if !unsafe {
                 oxe_moe_probe(
-                    self.source.as_ptr(),
-                    arena.base(),
-                    arena.len(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
                     std::ptr::null(),
                     4,
                     self.scale,

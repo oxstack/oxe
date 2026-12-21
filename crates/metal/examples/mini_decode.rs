@@ -99,6 +99,30 @@ fn main() -> Result<(), String> {
     eng.commit(2);
     assert!(state(&eng) == reference[4].3);
     println!("tree, restore, copy and partial commit passed");
+    // Cross a softmax workgroup and an unaligned vector boundary. This
+    // compares the prefix vector loads to the provisional path gathers.
+    eng.reset();
+    let prefix: Vec<_> = (1..=255).collect();
+    oxe_metal::resident_prompt(&mut eng, &prefix).ok_or("resident replay prefix")?;
+    let start = eng.save_recurrent();
+    let mut expected = Vec::new();
+    for &id in &ids {
+        eng.step(&pool, id);
+        expected.push(eng.logits().to_vec());
+    }
+    let committed = state(&eng);
+    eng.restore_recurrent(&start);
+    let (_, active) = eng.verify_with_survivals(&pool, &ids, None, &[1.; 16]);
+    assert_eq!(active, 16);
+    for (i, want) in expected.iter().enumerate() {
+        assert!(want
+            .iter()
+            .zip(eng.logits_lane(i))
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    eng.commit(active);
+    assert!(state(&eng) == committed);
+    println!("resident prefix continuation passed");
     let Some(sidecar) = args.next().map(PathBuf::from) else {
         return Ok(());
     };
@@ -108,7 +132,10 @@ fn main() -> Result<(), String> {
     let tokenizer = tokenizer::Tokenizer::from_gguf(&target).map_err(|e| e.to_string())?;
     let encode = |text: &str| tokenizer.encode(text, true, true);
     let prose = encode("A small boat drifted through the morning fog. At the far end of the lake,");
-    let code=encode("/// Return the index of the first duplicate value.\npub fn first_duplicate(values: &[u32]) -> Option<usize> {\n    ");
+    let code = encode(concat!(
+        "/// Return the index of the first duplicate value.\n",
+        "pub fn first_duplicate(values: &[u32]) -> Option<usize> {\n    "
+    ));
     let mut long = Vec::new();
     for i in 0..256 {
         long.extend(encode(&format!(
@@ -143,6 +170,7 @@ fn main() -> Result<(), String> {
                 let mut driver = DsparkDriver::new(&mut e, d, 0)?;
                 driver.sam_enabled = false;
                 driver.tree_enabled = case == "tree";
+                driver.horizon = driver.tree_enabled;
                 Some(driver)
             } else {
                 None
@@ -180,6 +208,7 @@ fn main() -> Result<(), String> {
                     } else {
                         d.step(&e, &pool, next, &mut block);
                     }
+                    assert!(!block.is_empty());
                     ids.extend_from_slice(&block);
                     next = *block.last().unwrap();
                 } else {

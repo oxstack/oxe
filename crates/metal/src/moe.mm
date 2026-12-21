@@ -18,7 +18,7 @@ struct MiniProgram {
 #ifdef MINI_GEMV
     unsigned gemvBase=0;
     enum Gemv { Linear4, Linear6, Router, Routes, Pair, Down4, Down6,
-                DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, GemvCount };
+                DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, GemvCount };
 #endif
     MiniProgram(const char *source, bool narrow) {
         device = MTLCreateSystemDefaultDevice();
@@ -42,7 +42,7 @@ struct MiniProgram {
             names = [names arrayByAddingObjectsFromArray:@[@"mini_linear4", @"mini_linear6",
                     @"narrow_router", @"narrow_routes",
                     @"narrow_pair", @"narrow_down4", @"narrow_down6", @"direct_routes",
-                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values"]];
+                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair"]];
             if (names.count!=gemvBase+GemvCount) return;
         }
 #endif
@@ -88,18 +88,37 @@ extern "C" void oxe_mini_prepare(const char *source) {
 // Fixed scratch is reused in allocation order. The weight arena outlives
 // the session. Rebind KV each burst because Rust can swap the active slot.
 struct MiniMetalSession {
+    const MiniProgram *program;
     id<MTLCommandQueue> queue;
     Buffer weights, angles, scratch[24];
     MiniProfile profile;
 };
 
-extern "C" MiniMetalSession *oxe_mini_new(const char *source) {
+static Buffer mini_weights(id<MTLDevice> device,void *mapping,size_t bytes) {
+    size_t mask=getpagesize()-1;
+    if (!device.hasUnifiedMemory || device.recommendedMaxWorkingSetSize<(16ull<<30) ||
+        !mapping || !bytes || bytes>(16ull<<30) || (uintptr_t(mapping)&mask)) return nil;
+    size_t length=(bytes+mask)&~mask;
+    if (length>device.maxBufferLength) return nil;
+    return [device newBufferWithBytesNoCopy:mapping length:length
+                                     options:MTLResourceStorageModeShared deallocator:nil];
+}
+
+extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, size_t bytes,
+                                           const float *angles, unsigned context) {
     @autoreleasepool {
         auto &program=mini_program(source,true);
-        if (!program.ops) return nullptr;
+        if (!program.ops || !context || context>32768) return nullptr;
         auto session=new MiniMetalSession{};
+        session->program=&program;
         session->queue=[program.device newCommandQueue];
-        if (!session->queue) { delete session; return nullptr; }
+        session->weights=mini_weights(program.device,mapping,bytes);
+        session->angles=[program.device newBufferWithBytes:angles length:context*128*4
+                                                  options:MTLResourceStorageModeShared];
+        if (!session->queue || !session->weights || !session->angles) {
+            delete session;
+            return nullptr;
+        }
         return session;
     }
 }
@@ -109,7 +128,7 @@ extern "C" void oxe_mini_free(MiniMetalSession *session) {
 }
 
 struct MiniPath {
-    uint32_t base, first, ctx, stride, layer, masks[16];
+    uint32_t base, first, ctx, stride, layer, masks[16], positions[16];
 };
 
 // 15 offsets per block: norms and attention, shared/dense FFN, routed FFN.
@@ -128,32 +147,23 @@ struct Mini {
     MiniPath path;
 };
 
-// One fixed-shape routed branch or the complete target prompt. Offsets come from the checked Rust loader.
+// Encode one routed probe, cold prompt or resident target burst using checked offsets.
 // All staging and pipeline creation are outside the command timer.
 extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, const size_t *offset,
                               uint32_t down, float scale, const float *input, float *output,
                               uint32_t rows, double *seconds, const Mini *model) {
     @autoreleasepool {
-        auto device = MTLCreateSystemDefaultDevice();
-        size_t mask = getpagesize() - 1;
-        if (!device.hasUnifiedMemory || device.recommendedMaxWorkingSetSize < (16ull << 30) ||
-            !rows || rows > 4096 || !bytes || bytes > (16ull << 30) || (uintptr_t(mapping) & mask) ||
-            (down != 4 && down != 6))
-            return false;
-        size_t length = (bytes + mask) & ~mask;
-        if (length > device.maxBufferLength)
-            return false;
         auto session=model ? model->session : nullptr;
-        if (session && rows>16) return false;
+        if (!rows || rows>(session ? 16u : 4096u) || (down!=4 && down!=6)) return false;
 #ifndef MINI_GEMV
         if (session) return false;
 #endif
-        auto arena = session && session->weights ? session->weights : [device newBufferWithBytesNoCopy:mapping length:length
-                                             options:MTLResourceStorageModeShared deallocator:nil];
-        if (session) session->weights=arena;
-        auto queue = session ? session->queue : [device newCommandQueue];
-        auto &program = mini_program(source,!model || session);
-        if (program.device!=device || !program.ops) return false;
+        auto &program=session ? *session->program : mini_program(source,!model);
+        if (!program.ops) return false;
+        auto device=program.device;
+        auto arena=session ? session->weights : mini_weights(device,mapping,bytes);
+        auto queue=session ? session->queue : [device newCommandQueue];
+        size_t mask=getpagesize()-1;
         auto names = program.names;
         auto ops = program.ops;
         unsigned tiles = (rows * 16 + 63) / 64 + 160;
@@ -195,10 +205,9 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if ((len & mask) || len > device.maxBufferLength) return false;
             kv = [device newBufferWithBytesNoCopy:model->kv length:len
                                          options:MTLResourceStorageModeShared deallocator:nil];
-            rope = session && session->angles ? session->angles :
-                [device newBufferWithBytes:model->rope length:(session ? model->context : rows)*128*4 options:MTLResourceStorageModeShared];
+            rope = session ? session->angles :
+                [device newBufferWithBytes:model->rope length:rows*128*4 options:MTLResourceStorageModeShared];
             if (session) {
-                session->angles=rope;
                 scores=alloc(16*32*model->context);
                 if (!scores) return false;
             }
@@ -440,13 +449,13 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         send(64,rows);
                         bind(base+MiniProgram::Scores,{query,kv,scores});
                         [enc setBytes:&path length:sizeof(path) atIndex:3];
-                        send(path.base+path.first+rows,rows*32);
+                        send((path.base+path.first+rows+3)/4,rows*8,128);
                         bind(base+MiniProgram::Softmax,{scores});
                         [enc setBytes:&path length:sizeof(path) atIndex:1];
-                        send(rows*32);
+                        send(rows*32,1,128);
                         bind(base+MiniProgram::Values,{scores,kv,b,context});
                         [enc setBytes:&path length:sizeof(path) atIndex:4];
-                        send(128,rows*32);
+                        send(8,rows*8,128);
                     } else
 #endif
                     {
@@ -484,10 +493,23 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     if (!stage(l ? MiniProfile::Shared : MiniProfile::Dense)) return false;
                     rms(w[6]);
                     unsigned width = l ? 512 : 8192;
-                    project(w[7],4,2048,width,norm,a);
-                    project(w[8],4,2048,width,norm,b);
-                    bind(12,{a,b});
-                    send(rows*width/32);
+#ifdef MINI_GEMV
+                    if (session && rows==1) {
+                        bind(program.gemvBase+MiniProgram::SinglePair,{arena,arena,norm,a});
+                        [enc setBufferOffset:w[7] atIndex:0];
+                        [enc setBufferOffset:w[8] atIndex:1];
+                        [enc setBytes:&width length:4 atIndex:4];
+                        // Spread the small shared projection across more cores.
+                        if (l) send(width/8);
+                        else send(width/32,1,128);
+                    } else
+#endif
+                    {
+                        project(w[7],4,2048,width,norm,a);
+                        project(w[8],4,2048,width,norm,b);
+                        bind(12,{a,b});
+                        send(rows*width/32);
+                    }
                     project(w[9],model->types[l][1],width,2048,a,shared);
                     if (l && !stage(MiniProfile::Routed)) return false;
                     if (l) routed(norm,w+10,model->types[l][1],l);

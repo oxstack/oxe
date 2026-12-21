@@ -159,6 +159,15 @@ inline void dual_dot(device const uchar *w, device const uchar *up,
     }
 }
 
+// Shared and dense single-row FFNs have no route indirection. Row
+// zero addresses the same activation for both halves of the fused pair.
+kernel void mini_single_pair(device const uchar *gate,device const uchar *up,
+                             device const float4 *x,device float *y,constant uint &width,
+                             uint i [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint slot=0;
+    dual_dot<4,1,true>(gate,up,x,y,&slot,1,0,i/32,lane,2048,width);
+}
+
 // Wide panels process four outputs at a time to bound register pressure.
 // Eight lanes per output split two adjacent
 // K blocks into four stripes each with a width-independent reduction.
@@ -298,7 +307,7 @@ kernel void mini_embed(device const uchar *matrix, constant uint *ids, device fl
 // Compact before reduction so a sibling never changes a SIMD lane's sum.
 struct MiniPath {
     uint base, first, ctx, stride, layer;
-    uint masks[16];
+    uint masks[16], positions[16];
     uint count(uint t) const constant { return base+popcount(masks[t]); }
     uint physical(uint t, uint i) const constant {
         if (i<base) return i;
@@ -312,7 +321,7 @@ kernel void mini_append(device const float *q, device const float *k, device con
                         device float *query, device half *kv, device const float2 *rope,
                         constant MiniPath &b, uint2 p [[thread_position_in_grid]]) {
     uint t=p.y, h=p.x/64, i=p.x%64;
-    float2 cs=rope[(b.count(t)-1)*64+i];
+    float2 cs=rope[b.positions[t]*64+i];
     uint j=t*4096+h*128+i;
     query[j]=q[j]*cs.x-q[j+64]*cs.y;
     query[j+64]=q[j+64]*cs.x+q[j]*cs.y;
@@ -330,41 +339,87 @@ kernel void mini_append(device const float *q, device const float *k, device con
 
 kernel void mini_scores(device const float4 *query, device const half4 *kv,
                         device float *scores, constant MiniPath &b,
-                        uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint t=p.y/32;
-    if (p.x>=b.count(t)) return;
-    uint head=b.layer*2+p.y%32/16;
-    uint key=head*b.ctx+b.physical(t,p.x);
-    float score=simd_sum(dot(query[p.y*32+lane],float4(kv[key*32+lane])));
-    if (!lane) scores[p.y*b.ctx+p.x]=score*rsqrt(128.f);
+                        uint2 p [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    // Four adjacent query heads share a KV head. Fetch each packed key
+    // once without changing the SIMD reduction on any individual query.
+    uint t=p.y/8, index=p.x/32;
+    if (index>=b.count(t)) return;
+    uint head=b.layer*2+p.y%8/4;
+    uint key=head*b.ctx+b.physical(t,index);
+    float4 k=float4(kv[key*32+lane]);
+    #pragma unroll
+    for (uint h=0;h<4;++h) {
+        uint row=p.y*4+h;
+        float score=simd_sum(dot(query[row*32+lane],k));
+        if (!lane) scores[row*b.ctx+index]=score*rsqrt(128.f);
+    }
 }
 
+// A full threadgroup per query keeps each lane's long-context scan short.
+// Both reductions use only the logical sequence length.
 kernel void mini_softmax(device float *scores, constant MiniPath &b,
-                         uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float maxima[4], masses[4];
     uint n=b.count(row/32);
     scores+=row*b.ctx;
     float peak=-INFINITY;
-    for (uint j=lane;j<n;j+=32) peak=max(peak,scores[j]);
+    for (uint j=tid;j<n;j+=128) peak=max(peak,scores[j]);
     peak=simd_max(peak);
+    if (tid%32==0) maxima[tid/32]=peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak=max(max(maxima[0],maxima[1]),max(maxima[2],maxima[3]));
     float mass=0;
-    for (uint j=lane;j<n;j+=32) {
+    for (uint j=tid;j<n;j+=128) {
         float a=exp(scores[j]-peak);
         scores[j]=a;
         mass+=a;
     }
     mass=simd_sum(mass);
-    for (uint j=lane;j<n;j+=32) scores[j]/=mass;
+    if (tid%32==0) masses[tid/32]=mass;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mass=(masses[0]+masses[1])+(masses[2]+masses[3]);
+    for (uint j=tid;j<n;j+=128) scores[j]/=mass;
 }
 
 kernel void mini_values(device const float *scores, device const half *kv,
                         device const float *gate, device float *out, constant MiniPath &b,
-                        uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint t=p.y/32, head=b.layer*2+p.y%32/16;
-    auto v=kv+28*256*b.ctx+(head*128+p.x)*b.stride;
-    float sum=0;
-    for (uint j=lane;j<b.count(t);j+=32)
-        sum=fma(scores[p.y*b.ctx+j],float(v[b.physical(t,j)]),sum);
-    sum=simd_sum(sum);
-    uint i=p.y*128+p.x;
-    if (!lane) out[i]=sum/(1.f+exp(-gate[i]));
+                        uint2 p [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint t=p.y/8, head=b.layer*2+p.y%8/4, channel=p.x/32*4;
+    auto v=kv+28*256*b.ctx+(head*128+channel)*b.stride;
+    float4 sum[4]={};
+    // Group by logical index, never by prefix length. The vector and
+    // path-gather cases issue exactly the same four FMAs per channel.
+    uint n=b.count(t);
+    for (uint j=lane*4;j<n;j+=128) {
+        if (j+4<=b.base && b.stride%4==0) {
+            float4 values[4];
+            #pragma unroll
+            for (uint c=0;c<4;++c)
+                values[c]=float4(*(device const half4 *)(v+c*b.stride+j));
+            #pragma unroll
+            for (uint h=0;h<4;++h) {
+                float4 prob=*(device const float4 *)(scores+(p.y*4+h)*b.ctx+j);
+                #pragma unroll
+                for (uint k=0;k<4;++k)
+                    sum[h]=fma(float4(prob[k]),float4(values[0][k],values[1][k],values[2][k],values[3][k]),sum[h]);
+            }
+        } else {
+            for (uint k=j;k<min(j+4,n);++k) {
+                uint r=b.physical(t,k);
+                float4 values=float4(v[r],v[r+b.stride],v[r+2*b.stride],v[r+3*b.stride]);
+                #pragma unroll
+                for (uint h=0;h<4;++h)
+                    sum[h]=fma(float4(scores[(p.y*4+h)*b.ctx+k]),values,sum[h]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint h=0;h<4;++h) {
+        float4 result=simd_sum(sum[h]);
+        uint i=(p.y*4+h)*128+channel;
+        if (!lane) {
+            float4 gates=*(device const float4 *)(gate+i);
+            *(device float4 *)(out+i)=result/(1.f+exp(-gates));
+        }
+    }
 }
