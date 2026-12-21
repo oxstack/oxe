@@ -3262,6 +3262,7 @@ impl VerifyHmxModeGate {
         }
     }
 
+    #[cfg(any(feature = "flash-npu", test))]
     #[inline]
     fn resolve(self, configured_min_tokens: usize, fast_active: bool) -> usize {
         if fast_active && self.npu_verify {
@@ -4540,7 +4541,7 @@ impl Qwen4Engine {
                     self.ctx
                         .decode_h_quiet(&ids, n_threads, hidden)
                         .map_err(EngineError)?;
-                } else if n == 1 {
+                } else if n == 1 && pos0 != 0 {
                     // Width-1 verify is graph-cached and runs via ex_run (unlike uncached decode_h).
                     let n_vocab = self.logits.len();
                     self.spec_lbuf.resize(n_vocab, 0.0);
@@ -4569,9 +4570,13 @@ impl Qwen4Engine {
                         self.logits.copy_from_slice(&self.spec_lbuf[..n_vocab]);
                     }
                 } else {
+                    // Verification requires existing state, even for a one-token prompt.
                     self.ctx
                         .decode_h(&ids, n_threads, &mut self.logits, hidden)
                         .map_err(EngineError)?;
+                    if let Some(out) = winner {
+                        *out = crate::sampling::argmax(&self.logits);
+                    }
                 }
                 if !self.pending_history {
                     self.lookup.extend(tokens);
@@ -7691,6 +7696,7 @@ impl Engine for Qwen4Engine {
             || self.vdraft.is_some()
             || self.extent.is_some()
             || std::env::var("OXE_METAL_TOPK").as_deref() != Ok("1")
+            || self.ctx.pos() == 0
         {
             return Ok(None);
         }
@@ -9622,6 +9628,15 @@ mod tests {
             .chain(&second)
             .chain(&third)
             .all(|v| v.is_finite()));
+        // Metal can borrow clean sidecar pages without charging the arena to RSS.
+        // Evict that mapping first so the RSS check measures an anonymous refill.
+        let (warm, layers) = engine._experts.as_ref().unwrap().warm_progress();
+        assert_eq!(warm, layers);
+        engine.on_idle();
+        assert_eq!(
+            engine._experts.as_ref().unwrap().warm_progress(),
+            (0, layers)
+        );
         engine.reset();
         engine.prefill(&prompt).unwrap();
         // Request a lazy verifier row even when the CPU plane head is ineligible.
@@ -9670,10 +9685,15 @@ mod tests {
         };
         let mut plain = Qwen4Engine::open(path, 512, 8, 8).unwrap();
         assert!(qwen4exp::qwen4_experts::metal_qwen_enabled());
+        let first = bits(plain.prefill(&prompt[..1]).unwrap());
+        plain.reset();
         let expected = bits(plain.prefill(&prompt).unwrap());
         drop(plain);
 
         let mut native = Qwen4Engine::open_with_mtp(path, 512, 8, 8, 3, &[]).unwrap();
+        assert!(bits(native.prefill(&prompt[..1]).unwrap()) == first);
+        assert_eq!(native.n_past(), 1);
+        native.reset();
         assert_eq!(bits(native.prefill(&prompt).unwrap()), expected);
         let capture = |engine: &Qwen4Engine| {
             let m = engine.mtp.as_ref().unwrap();
