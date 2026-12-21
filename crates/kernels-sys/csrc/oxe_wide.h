@@ -1,7 +1,7 @@
 #include "oxe_asm_macros.h"
 // x0 packed groups, x1 paired activations, x2 repeated activation deltas,
 // x3 split sums (Q4 only), w4 blocks, w5 groups, x6 output pointers, w7 lanes.
-// x8 output byte offset. Only the ABI save area touches the stack.
+// x8 output byte offset. Q6 also reserves up to 512 bytes for the FP32 fold.
 .macro wide_begin name,np,tail
 .set pairs,\np
 .set odd,\tail
