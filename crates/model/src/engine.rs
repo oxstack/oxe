@@ -12313,17 +12313,29 @@ impl<'a> Engine<'a> {
         for (i, &(ln, j)) in users.iter().enumerate() {
             od[i] = self.scratch.epart.ptr_at(ln, j * ne);
         }
-        if self.planar_active && tss.len() <= 16 {
+        if let Some((format, gate, up, down)) = self
+            .planar
+            .as_ref()
+            .filter(|_| self.planar_active && tss.len() <= 16)
+            .and_then(|p| p.expert(l, e))
+        {
             if self.cfg.profile {
-                prof_add(&PROF_BYTES, (3 * kernels_sys::oxq3p::MATRIX) as u64);
+                prof_add(
+                    &PROF_BYTES,
+                    (up.len() + down.len() + gate.map_or(0, <[u8]>::len)) as u64,
+                );
             }
             assert!(native && self.is_fast_mode());
-            let [gate, up, down] = self.planar.as_ref().unwrap().expert(l, e);
+            if gate.is_none() {
+                self.mv_lanes(&wg, e, 0..ff_exp, nu, &og[..nu], &xs[..nu], &ag[..nu]);
+            }
             // SAFETY: fixed-size projections, native Q8_K inputs, distinct
             // worker-owned 512-float gate and up rows.
             unsafe {
-                kernels_sys::oxq3p::project(gate, ne, &ag[..nu], &og[..nu]);
-                kernels_sys::oxq3p::project(up, ne, &au[..nu], &ou[..nu]);
+                if let Some(gate) = gate {
+                    kernels_sys::oxq3p::project_format(format, gate, ne, &ag[..nu], &og[..nu]);
+                }
+                kernels_sys::oxq3p::project_format(format, up, ne, &au[..nu], &ou[..nu]);
             }
             let mut ad = [std::ptr::null(); 16];
             for (i, &(ln, _)) in users.iter().enumerate() {
@@ -12338,7 +12350,7 @@ impl<'a> Engine<'a> {
             }
             // SAFETY: freshly packed pairs of Q8_K blocks, separate output slots.
             unsafe {
-                kernels_sys::oxq3p::project(down, ff_exp, &ad[..nu], &od[..nu]);
+                kernels_sys::oxq3p::project_format(format, down, ff_exp, &ad[..nu], &od[..nu]);
             }
             return;
         }
