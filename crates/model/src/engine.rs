@@ -476,6 +476,39 @@ enum HeadScan {
     LinearDrop,
 }
 
+// Each queue has one consumer phase. Reset it in a different phase
+// separated by an existing team barrier. Only ownership needs atomicity.
+#[derive(Default)]
+struct TileQueues {
+    rows: usize,
+    qkv: AtomicUsize,
+    out: AtomicUsize,
+    gate: AtomicUsize,
+    down: AtomicUsize,
+    head: AtomicUsize,
+}
+
+impl TileQueues {
+    #[inline]
+    fn ranges<'a>(
+        &'a self,
+        counter: &'a AtomicUsize,
+        total: usize,
+        fallback: Range<usize>,
+        minimum: usize,
+    ) -> impl Iterator<Item = Range<usize>> + 'a {
+        let mut fixed = (self.rows == 0).then_some(fallback);
+        let step = self.rows.max(minimum);
+        std::iter::from_fn(move || {
+            if self.rows == 0 {
+                return fixed.take();
+            }
+            let start = counter.fetch_add(1, Relaxed) * step;
+            (start < total).then_some(start..(start + step).min(total))
+        })
+    }
+}
+
 struct BudgetUnion {
     selected: [bool; 160],
     scores: [f32; 160],
@@ -1730,6 +1763,7 @@ pub struct Engine<'a> {
     cluster_local: bool,
     cluster_steal: Option<bool>,
     split_wave2: Option<bool>,
+    tiles: TileQueues,
     cpm5_expert: bool,
     planar: Option<crate::weights::expert_arena::Planar>,
     planar_active: bool,
@@ -2719,7 +2753,26 @@ impl<'a> Engine<'a> {
             d.n_head_kv * hd * v_stride
         };
 
-        let row_split_qkv = plan.has_row_split_qkv()
+        let tile_rows = if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && cpm5
+            && d.attn_gate_separate
+            && d.has_attn_gate
+            && d.n_head * hd == 4096
+            && d.n_head_kv * hd == 256
+            && !cfg.trace
+            && ws.sidecar.is_none()
+        {
+            match std::env::var("OXE_DYNAMIC_TILES").as_deref() {
+                Ok("on" | "128") => 128,
+                Ok("64") => 64,
+                Ok("256") => 256,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let row_split_qkv = tile_rows != 0
+            || plan.has_row_split_qkv()
             || verify_phases.as_ref().is_some_and(|(_, ph)| {
                 ph.iter()
                     .any(|p| matches!(p.work.first(), Some(Work::AttnQkvRowSplit { .. })))
@@ -2906,6 +2959,10 @@ impl<'a> Engine<'a> {
             moe_cluster_next: Default::default(),
             moe_placement: Default::default(),
             cluster_local: cpm5 && std::env::var("OXE_MOE_CLUSTER_LOCAL").as_deref() != Ok("off"),
+            tiles: TileQueues {
+                rows: tile_rows,
+                ..Default::default()
+            },
             split_wave2: match std::env::var("OXE_MOE_SPLIT_WAVE2").as_deref() {
                 Ok("on") => Some(true),
                 Ok("off") => Some(false),
@@ -5810,8 +5867,8 @@ impl<'a> Engine<'a> {
         let nt = self.last_run_nthreads.load(Relaxed);
         // SAFETY: all writers finished (join barrier).
         let am = unsafe { self.scratch.argmax.at(ln, 0..nt * 16) };
-        // threads own ascending row ranges: the first strict maximum over threads in order is
-        // the first strict maximum in row order; nothing above -inf (all -inf or NaN) -> row 0,
+        // Tile ownership can vary. Resolve ties by token ID across workers.
+        // Nothing above -inf (all -inf or NaN) -> row 0,
         // as sampling::argmax
         let mut best1 = (f32::NEG_INFINITY, u32::MAX);
         let mut best2 = f32::NEG_INFINITY;
@@ -5819,7 +5876,7 @@ impl<'a> Engine<'a> {
             let v1 = am[t * 16];
             let v2 = am[t * 16 + 1];
             if v1.1 != u32::MAX {
-                if v1.0 > best1.0 {
+                if v1.0 > best1.0 || (v1.0 == best1.0 && v1.1 < best1.1) {
                     if best1.0 > best2 {
                         best2 = best1.0;
                     }
@@ -6743,6 +6800,9 @@ impl<'a> Engine<'a> {
         };
         if SHARD {
             self.last_run_nthreads.store(pool.nthreads(), Relaxed);
+            if self.tiles.rows != 0 {
+                self.tiles.head.store(0, Relaxed);
+            }
             pool.run_job(&|ctx| self.thread_run::<true>(ctx, &run, input, None));
             return [u32::MAX; MAX_LANES];
         }
@@ -7460,6 +7520,11 @@ impl<'a> Engine<'a> {
         self.dispatch_run(pool, &run);
     }
 
+    /// Configured coarse row count, or zero for static scheduling.
+    pub fn dynamic_tile_rows(&self) -> usize {
+        self.tiles.rows
+    }
+
     pub fn profile_sum(&self) -> Vec<Prof> {
         // SAFETY: called by the owner thread between runs.
         self.threads
@@ -7501,6 +7566,9 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
+        if self.tiles.rows != 0 {
+            self.tiles.head.store(0, Relaxed);
+        }
         pool.run_job(&|ctx: &mut Ctx| self.thread_run::<false>(ctx, run, &[], placement));
     }
 
@@ -7656,7 +7724,44 @@ impl<'a> Engine<'a> {
                     }
                 }
             };
+            if self.tiles.rows != 0 && tid == 0 {
+                match phase.kind {
+                    PhaseKind::AttnQkv => {
+                        self.tiles.out.store(0, Relaxed);
+                        self.tiles.gate.store(0, Relaxed);
+                        self.tiles.down.store(0, Relaxed);
+                    }
+                    PhaseKind::AttnCore => self.tiles.qkv.store(0, Relaxed),
+                    _ => {}
+                }
+            }
             match (phase.kind, w) {
+                (PhaseKind::AttnQkv, Work::AttnQkv { .. } | Work::AttnQkvRowSplit { .. })
+                    if self.tiles.rows != 0 && !run.mtp && !npu_dense_verify && active <= 16 =>
+                {
+                    enter_attention(tss, pending_moe_reduce.take());
+                    let lt = self.layer(l);
+                    self.attn_norm(tss, lt);
+                    let Mixer::Attention {
+                        q,
+                        gate: Some(gate),
+                        ..
+                    } = lt.mixer
+                    else {
+                        unreachable!()
+                    };
+                    let nq = self.plan.desc.n_head * self.plan.desc.head_dim;
+                    let nk = self.plan.desc.n_head_kv * self.plan.desc.head_dim;
+                    for r in self.tiles.ranges(&self.tiles.qkv, nq + nk, 0..0, 8) {
+                        if r.start < nq {
+                            self.attn_q_gate(tss, self.w(q), self.w(gate), r, true);
+                        } else {
+                            let kv = r.start - nq..r.end - nq;
+                            self.attn_kv(tss, l, run.pos0, kv.clone(), kv, run.multi_slot);
+                        }
+                    }
+                    qkv_row_split = true;
+                }
                 (PhaseKind::RecMix, Work::RecMix { kheads }) => {
                     if let Some(prev_l) = pending_moe_reduce.take() {
                         self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset, None);
@@ -7838,7 +7943,12 @@ impl<'a> Engine<'a> {
                     self.dense_gate_up(tss, l, tid, rows.clone());
                 }
                 (PhaseKind::DenseDown, Work::DenseDown { rows }) => {
-                    self.dense_down(tss, l, rows.clone(), run.lane_offset);
+                    for tile in
+                        self.tiles
+                            .ranges(&self.tiles.down, self.plan.desc.n_embd, rows.clone(), 8)
+                    {
+                        self.dense_down(tss, l, tile, run.lane_offset);
+                    }
                     if self.plan.desc.is_gemma() {
                         self.finish_residual(ctx, tss, l, 1);
                     }
@@ -8888,35 +8998,39 @@ impl<'a> Engine<'a> {
             xs[ln] = o.as_ptr();
             outs[ln] = ts.tmp.as_mut_ptr();
         }
-        self.mv_lanes(&w, 0, rows.clone(), n, &outs[..n], &xs[..n], &acts[..n]);
-        for (ln, ts) in tss.iter_mut().enumerate() {
-            ts.acts.invalidate();
-            // SAFETY: this thread owns rows of x1.
-            let x1 = unsafe { self.scratch.x1.at(ln, rows.clone()) };
-            if self.defer_dense_add(l, n)
-                || self.cpm5_post(l, n)
-                || self
-                    .plan
-                    .residual_norms
-                    .get(l)
-                    .is_some_and(|r| r[0].is_some())
-            {
-                x1.copy_from_slice(&ts.tmp[..rows.len()]);
-                continue;
-            }
-            for (i, r) in rows.clone().enumerate() {
-                x1[i] = ts.tmp[i] + ts.xin[r];
-            }
-            if self.trace.is_some() {
-                self.tr(name, Some(l), d.n_embd, rows.start, &ts.tmp[..rows.len()]);
-                self.tr("attn_residual", Some(l), d.n_embd, rows.start, x1);
-                if tid == 0 {
-                    // SAFETY: as above.
-                    self.tr("attn_out_input", Some(l), width, 0, unsafe {
-                        self.scratch.o.at(ln, 0..width)
-                    });
+        for rows in self.tiles.ranges(&self.tiles.out, d.n_embd, rows, 8) {
+            self.mv_lanes(&w, 0, rows.clone(), n, &outs[..n], &xs[..n], &acts[..n]);
+            for (ln, ts) in tss.iter_mut().enumerate() {
+                // SAFETY: this thread owns rows of x1.
+                let x1 = unsafe { self.scratch.x1.at(ln, rows.clone()) };
+                if self.defer_dense_add(l, n)
+                    || self.cpm5_post(l, n)
+                    || self
+                        .plan
+                        .residual_norms
+                        .get(l)
+                        .is_some_and(|r| r[0].is_some())
+                {
+                    x1.copy_from_slice(&ts.tmp[..rows.len()]);
+                    continue;
+                }
+                for (i, r) in rows.clone().enumerate() {
+                    x1[i] = ts.tmp[i] + ts.xin[r];
+                }
+                if self.trace.is_some() {
+                    self.tr(name, Some(l), d.n_embd, rows.start, &ts.tmp[..rows.len()]);
+                    self.tr("attn_residual", Some(l), d.n_embd, rows.start, x1);
+                    if tid == 0 {
+                        // SAFETY: as above.
+                        self.tr("attn_out_input", Some(l), width, 0, unsafe {
+                            self.scratch.o.at(ln, 0..width)
+                        });
+                    }
                 }
             }
+        }
+        for ts in tss {
+            ts.acts.invalidate();
         }
     }
 
@@ -8929,31 +9043,34 @@ impl<'a> Engine<'a> {
         };
         let width = d.n_head * d.head_dim;
         let w = *self.w(wid);
-        self.prof_w(&w, rows.len());
+
         ts.acts.invalidate();
         let act = if w.is_f32() {
             std::ptr::null()
         } else {
             ts.acts.get(w.qtype(), &ts.o_local[..width])
         };
-        self.mv(
-            &w,
-            0,
-            rows.clone(),
-            ts.tmp.as_mut_ptr(),
-            ts.o_local.as_ptr(),
-            act,
-        );
+        for rows in self.tiles.ranges(&self.tiles.out, d.n_embd, rows, 8) {
+            self.prof_w(&w, rows.len());
+            self.mv(
+                &w,
+                0,
+                rows.clone(),
+                ts.tmp.as_mut_ptr(),
+                ts.o_local.as_ptr(),
+                act,
+            );
+            // SAFETY: this thread owns rows of x1[0].
+            let x1 = unsafe { self.scratch.x1.at(0, rows.clone()) };
+            if self.defer_dense_add(l, 1) || self.cpm5_post(l, 1) {
+                x1.copy_from_slice(&ts.tmp[..rows.len()]);
+                continue;
+            }
+            for (i, r) in rows.enumerate() {
+                x1[i] = ts.tmp[i] + ts.xin[r];
+            }
+        }
         ts.acts.invalidate();
-        // SAFETY: this thread owns rows of x1[0].
-        let x1 = unsafe { self.scratch.x1.at(0, rows.clone()) };
-        if self.defer_dense_add(l, 1) || self.cpm5_post(l, 1) {
-            x1.copy_from_slice(&ts.tmp[..rows.len()]);
-            return;
-        }
-        for (i, r) in rows.enumerate() {
-            x1[i] = ts.tmp[i] + ts.xin[r];
-        }
     }
 
     // ---------------------------------------------------------------- attention
@@ -12207,6 +12324,15 @@ impl<'a> Engine<'a> {
         };
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let projected = false;
+        // Plan rows are scalar F32 partitions. Packed kernels index complete
+        // panels, including for a Q8_0 router (four experts per panel).
+        let rows = if wr.is_f32() {
+            rows
+        } else {
+            let nr = wr.qtype().nr();
+            let edge = |i| (wr.rows / nr * i / nt) * nr;
+            edge(tid)..edge(tid + 1)
+        };
         if !projected {
             // this thread owns router logits `rows`
             self.mv_xn_lanes(tss, &wr, 0, rows.clone(), |ln, _| {
@@ -13203,21 +13329,28 @@ impl<'a> Engine<'a> {
                 ts.acts.get(wu.qtype(), &ts.xn)
             };
             let xp = ts.xn.as_ptr();
-            for ri in 0..rem {
-                let eg0 = ri * exp_groups;
-                let eg1 = eg0 + exp_groups;
-                let a = g0.max(eg0).min(eg1) - eg0;
-                let b = g1.max(eg0).min(eg1) - eg0;
-                if a < b {
-                    let r0 = a * 8;
-                    let r1 = b * 8;
-                    let nr = r1 - r0;
-                    let e = ts.ids[full + ri] as usize;
-                    self.mv_lanes(&wg, e, r0..r1, 1, &[ts.g.as_mut_ptr()], &[xp], &[ag]);
-                    self.mv_lanes(&wu, e, r0..r1, 1, &[ts.u.as_mut_ptr()], &[xp], &[au]);
-                    // SAFETY: thread owns [ri * ff_exp + r0 .. ri * ff_exp + r1) of self.scratch.h[0].
-                    let dst = unsafe { self.scratch.h.at(0, ri * ff_exp + r0..ri * ff_exp + r1) };
-                    ops::swiglu(&ts.g[..nr], &ts.u[..nr], dst);
+            for tile in self
+                .tiles
+                .ranges(&self.tiles.gate, gu_groups * 8, g0 * 8..g1 * 8, 8)
+            {
+                let (g0, g1) = (tile.start / 8, tile.end / 8);
+                for ri in 0..rem {
+                    let eg0 = ri * exp_groups;
+                    let eg1 = eg0 + exp_groups;
+                    let a = g0.max(eg0).min(eg1) - eg0;
+                    let b = g1.max(eg0).min(eg1) - eg0;
+                    if a < b {
+                        let r0 = a * 8;
+                        let r1 = b * 8;
+                        let nr = r1 - r0;
+                        let e = ts.ids[full + ri] as usize;
+                        self.mv_lanes(&wg, e, r0..r1, 1, &[ts.g.as_mut_ptr()], &[xp], &[ag]);
+                        self.mv_lanes(&wu, e, r0..r1, 1, &[ts.u.as_mut_ptr()], &[xp], &[au]);
+                        // SAFETY: thread owns [ri * ff_exp + r0 .. ri * ff_exp + r1) of self.scratch.h[0].
+                        let dst =
+                            unsafe { self.scratch.h.at(0, ri * ff_exp + r0..ri * ff_exp + r1) };
+                        ops::swiglu(&ts.g[..nr], &ts.u[..nr], dst);
+                    }
                 }
             }
             self.ibar(ctx);
@@ -13229,38 +13362,47 @@ impl<'a> Engine<'a> {
             let down_groups = (rem + 1) * ne_groups;
             let d0 = down_groups * tid / nt;
             let d1 = down_groups * (tid + 1) / nt;
-            for ri in 0..rem {
-                let dg0 = ri * ne_groups;
-                let dg1 = dg0 + ne_groups;
-                let a = d0.max(dg0).min(dg1) - dg0;
-                let b = d1.max(dg0).min(dg1) - dg0;
-                if a < b {
-                    let r0 = a * 8;
-                    let r1 = b * 8;
-                    let e = tss[0].ids[full + ri] as usize;
-                    // SAFETY: self.scratch.h[0][ri*ff_exp..(ri+1)*ff_exp] complete since ibar, read-only.
-                    let hrow = unsafe {
-                        std::slice::from_raw_parts(self.scratch.h.ptr_at(0, ri * ff_exp), ff_exp)
-                    };
-                    let ad = if wd.is_f32() {
-                        std::ptr::null()
-                    } else {
-                        quantize_act(down_at, hrow, &mut tss[0].moe_hq[..hq_bytes]);
-                        tss[0].moe_hq.as_ptr()
-                    };
-                    let od = self
-                        .scratch
-                        .epart
-                        .ptr_at(0, (full + ri) * expert_stride(ne) + r0);
-                    self.mv_lanes(&wd, e, r0..r1, 1, &[od], &[hrow.as_ptr()], &[ad]);
+            for tile in self
+                .tiles
+                .ranges(&self.tiles.down, down_groups * 8, d0 * 8..d1 * 8, 8)
+            {
+                let (d0, d1) = (tile.start / 8, tile.end / 8);
+                for ri in 0..rem {
+                    let dg0 = ri * ne_groups;
+                    let dg1 = dg0 + ne_groups;
+                    let a = d0.max(dg0).min(dg1) - dg0;
+                    let b = d1.max(dg0).min(dg1) - dg0;
+                    if a < b {
+                        let r0 = a * 8;
+                        let r1 = b * 8;
+                        let e = tss[0].ids[full + ri] as usize;
+                        // SAFETY: self.scratch.h[0][ri*ff_exp..(ri+1)*ff_exp] complete since ibar, read-only.
+                        let hrow = unsafe {
+                            std::slice::from_raw_parts(
+                                self.scratch.h.ptr_at(0, ri * ff_exp),
+                                ff_exp,
+                            )
+                        };
+                        let ad = if wd.is_f32() {
+                            std::ptr::null()
+                        } else {
+                            quantize_act(down_at, hrow, &mut tss[0].moe_hq[..hq_bytes]);
+                            tss[0].moe_hq.as_ptr()
+                        };
+                        let od = self
+                            .scratch
+                            .epart
+                            .ptr_at(0, (full + ri) * expert_stride(ne) + r0);
+                        self.mv_lanes(&wd, e, r0..r1, 1, &[od], &[hrow.as_ptr()], &[ad]);
+                    }
                 }
-            }
-            let sg0 = rem * ne_groups;
-            let sg1 = sg0 + ne_groups;
-            let sa = d0.max(sg0).min(sg1) - sg0;
-            let sb = d1.max(sg0).min(sg1) - sg0;
-            if sa < sb {
-                self.moe_fused_shexp_chunk(tss, l, sa * 8..sb * 8, &mut sh_quantized, nt);
+                let sg0 = rem * ne_groups;
+                let sg1 = sg0 + ne_groups;
+                let sa = d0.max(sg0).min(sg1) - sg0;
+                let sb = d1.max(sg0).min(sg1) - sg0;
+                if sa < sb {
+                    self.moe_fused_shexp_chunk(tss, l, sa * 8..sb * 8, &mut sh_quantized, nt);
+                }
             }
             return n;
         }
@@ -13941,9 +14083,18 @@ impl<'a> Engine<'a> {
     /// silu(gate) * up into `hsh`, then this thread's h blocks quantised for the down projection
     /// (llama.cpp: ggml_swiglu_split, then the down mul_mat's from_float). The same kernels as
     /// the MoE shared expert, without the router and the sigmoid gate.
-    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn dense_gate_up(&self, tss: &mut [ThreadState], l: usize, tid: usize, rows: Range<usize>) {
         self.post_norm(tss, l, tid);
+        for tile in self
+            .tiles
+            .ranges(&self.tiles.gate, self.plan.desc.ff_dense, rows, QK_K)
+        {
+            self.dense_gate_tile(tss, l, tile);
+        }
+    }
+
+    #[expect(clippy::chunks_exact_to_as_chunks)]
+    fn dense_gate_tile(&self, tss: &mut [ThreadState], l: usize, rows: Range<usize>) {
         if rows.is_empty() {
             return;
         }
@@ -14515,7 +14666,35 @@ impl<'a> Engine<'a> {
             return;
         }
         let mut selected = false;
-        if !linear_drop
+        if self.tiles.rows != 0
+            && scan == HeadScan::Full
+            && !mtp
+            && !alternate
+            && run.stop_after_layer.is_none()
+            && self.relax_delta == 0.
+            && !self.fast_loop1_cascade
+            && mask == lanes_mask(tss.len())
+            && run.multi_slot.is_none()
+        {
+            for tile in self.tiles.ranges(&self.tiles.head, d.n_vocab, 0..0, 8) {
+                self.mv_xn_lanes(tss, &w, 0, tile.clone(), |_, ts| ts.tmp.as_mut_ptr());
+                for (ln, ts) in tss.iter().enumerate() {
+                    let values = &ts.tmp[..tile.len()];
+                    head_top2(values, tile.start, &mut best[ln], &mut best2[ln]);
+                    if self.cfg.logits {
+                        // SAFETY: each claimed tile is exclusive across workers.
+                        unsafe {
+                            self.scratch
+                                .logits
+                                .at(ln + lane_off, tile.clone())
+                                .copy_from_slice(values)
+                        };
+                    }
+                }
+            }
+            selected = true;
+        }
+        if !selected && !linear_drop
             && !alternate
             && d.arch == "minicpm5_moe"
             && (!self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
@@ -15679,6 +15858,78 @@ mod w4c_oryon_tests {
             trace: false,
             profile: false,
         }
+    }
+
+    #[test]
+    fn dynamic_tile_replay_matches_static() {
+        let (dir, path) = test_dir("dynamic-tiles");
+        let (plan, ws, pool) = build_parts(&path, &dir, 11);
+        assert!(plan.has_row_split_qkv());
+        let mut engine = Engine::with_options(
+            &plan,
+            &ws,
+            test_cfg(),
+            EngineOptions {
+                verify_lanes: 16,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        engine.set_moe_fused(true);
+        let tokens: Vec<_> = (0..16).map(|i| (i * 7 + 3) % 64).collect();
+        let mut gold = None;
+        for size in [0, 64, 128, 256] {
+            engine.tiles.rows = size;
+            engine.reset();
+            engine.step(&pool, 3);
+            let mut actual = engine.logits().to_vec();
+            for width in [2, 7, 16] {
+                engine.verify(&pool, &tokens[..width]);
+                for lane in 0..width {
+                    actual.extend_from_slice(engine.logits_lane(lane));
+                }
+            }
+            assert!(actual.iter().all(|x| x.is_finite()));
+            assert!(
+                same_bits(&actual, gold.get_or_insert_with(|| actual.clone())),
+                "size={size}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn diet_router_packed_panels_match_single_worker() {
+        let (dir, path) = test_dir("diet-router");
+        let packed = dir.join("diet.gguf");
+        crate::diet::pack(&path, &packed, false, true).unwrap();
+        let mut gold = None;
+        for nt in [1, 8, 9, 10, 11, 12] {
+            let (plan, ws, pool) = build_parts(&packed, &dir, nt);
+            let engine = Engine::with_options(
+                &plan,
+                &ws,
+                test_cfg(),
+                EngineOptions {
+                    verify_lanes: 4,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(engine.w(engine.layer(1).moe().router).qtype(), QType::Q8_0);
+            engine.step(&pool, 3);
+            let mut actual = engine.logits().to_vec();
+            engine.verify(&pool, &[3, 4, 5, 6]);
+            for i in 0..4 {
+                actual.extend_from_slice(engine.logits_lane(i));
+            }
+            assert!(actual.iter().all(|x| x.is_finite()));
+            assert!(
+                same_bits(&actual, gold.get_or_insert_with(|| actual.clone())),
+                "nt={nt}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

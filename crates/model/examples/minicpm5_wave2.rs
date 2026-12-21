@@ -1,5 +1,5 @@
 //! For tsunami runs use strict or fast with seven workers. In parity mode the draft argument is a new logits output file.
-//! CPU-only F16 MiniCPM5 benchmark for the two four-core clusters on Snapdragon X Plus.
+//! Use 8f for CPUs 4 through 11 on Snapdragon X Elite. Profile reports mean worker wait in ms per token.
 //! Pass target GGUF, DSpark GGUF, worker count and mode. Quality mode checks the active fast layout and strict replay.
 //! Run each sample in a fresh process. Decode timing excludes prefill and charges
 //! the entire last speculative block, even if it passes the 64-token limit.
@@ -19,21 +19,30 @@ fn main() -> Result<(), String> {
         return Err("expected TARGET DRAFT WORKERS MODE".into());
     };
     let (target, draft) = (PathBuf::from(target), PathBuf::from(draft));
+    let fast_cluster = count == "8f";
+    let count = if fast_cluster { "8" } else { count.as_str() };
     let nt = count.parse::<usize>().map_err(|e| e.to_string())?;
-    if !(1..=8).contains(&nt)
+    if !(1..=12).contains(&nt)
         || !matches!(
             mode.as_str(),
-            "att" | "head" | "audit" | "run" | "strict" | "fast" | "parity" | "quality"
+            "profile" | "att" | "head" | "audit" | "run" | "strict" | "fast" | "parity" | "quality"
         )
     {
         return Err(
-            "expected 1–8 workers and att, head, audit, run, strict, fast, quality or parity"
+            "expected 1–12 workers and profile, att, head, audit, run, strict, fast, quality or parity"
                 .into(),
         );
     }
-    let tsunami = matches!(mode.as_str(), "strict" | "fast" | "parity" | "quality");
+    let tsunami = matches!(
+        mode.as_str(),
+        "profile" | "strict" | "fast" | "parity" | "quality"
+    );
     let cpus = if tsunami && nt == 7 {
         &[4, 1, 5, 2, 6, 3, 7][..]
+    } else if nt > 8 {
+        &[4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 0][..nt]
+    } else if fast_cluster {
+        &[4, 5, 6, 7, 8, 9, 10, 11]
     } else {
         &[0, 4, 1, 5, 2, 6, 3, 7][..nt]
     };
@@ -46,9 +55,9 @@ fn main() -> Result<(), String> {
         &loaded.ws,
         EngineConfig {
             n_ctx,
-            logits: !matches!(mode.as_str(), "run" | "strict" | "fast"),
+            logits: !matches!(mode.as_str(), "run" | "profile" | "strict" | "fast"),
             trace: false,
-            profile: false,
+            profile: mode == "profile",
         },
         EngineOptions {
             verify_lanes: 16,
@@ -62,6 +71,7 @@ fn main() -> Result<(), String> {
         e.attn_tiled_min_kv(),
         e.verify_lane_kernels()
     );
+    println!("dynamic rows {}", e.dynamic_tile_rows());
     let enc = |s: &str| tok.encode(s, true, true);
     let code = enc("<|im_start|>user\nWrite a Python function to compute the first n Fibonacci numbers. Include an example.<|im_end|>\n<|im_start|>assistant\n");
     let code = if tsunami {
@@ -282,6 +292,7 @@ fn main() -> Result<(), String> {
             );
         }
         let mut x = seed;
+        e.reset_profile();
         let mut ids = vec![seed];
         let now = Instant::now();
         for _ in 0..64 {
@@ -295,6 +306,14 @@ fn main() -> Result<(), String> {
             pp.as_secs_f64(),
             ids
         );
+        if mode == "profile" {
+            let waits: u64 = e.profile_sum().iter().flat_map(|p| p.phase_wait).sum();
+            println!(
+                "wait {:.6}",
+                waits as f64 * 1000.0 / model::engine::tick_hz() as f64 / nt as f64 / 64.
+            );
+            return Ok(());
+        }
         if label == "short" {
             continue;
         }

@@ -16,5 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "usage: cpm5-diet-pack [--down-q4k] [--head-q4k] [--router-q8] INPUT OUTPUT".into(),
         );
     };
+    if router {
+        eprintln!("Warning: Q8_0 router conversion is lossy and may change expert selection. Omit --router-q8 to preserve router weights.");
+    }
     model::diet::pack(src.as_ref(), dst.as_ref(), head, router)
 }
