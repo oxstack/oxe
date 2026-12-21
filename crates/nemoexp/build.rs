@@ -3,15 +3,20 @@ fn main() {
     if var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=csrc/nemo.metal");
         println!("cargo:rerun-if-changed=csrc/nemo_metal.mm");
+        println!("cargo:rerun-if-changed=csrc/nemo_dsa.mm");
+        println!("cargo:rerun-if-changed=csrc/nemo_dsa.metal");
         let out = std::path::PathBuf::from(var("OUT_DIR").unwrap());
         let src = std::fs::read_to_string("csrc/nemo.metal").unwrap();
         std::fs::write(out.join("nemo.inc"), format!(r#"R"msl({src})msl""#)).unwrap();
+        let dsa = std::fs::read_to_string("csrc/nemo_dsa.metal").unwrap();
+        std::fs::write(out.join("nemo_dsa.inc"), format!(r#"R"msl({dsa})msl""#)).unwrap();
         cc::Build::new()
             .cpp(true)
             .std("c++17")
             .flag("-fobjc-arc")
             .include(out)
             .file("csrc/nemo_metal.mm")
+            .file("csrc/nemo_dsa.mm")
             .compile("nemo_metal");
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=Foundation");
