@@ -28,10 +28,12 @@ pub mod stq;
 #[cfg(test)]
 mod test_alloc;
 pub mod tq4;
+pub mod vq;
 mod weights;
 #[cfg(feature = "testkit")]
 pub use engine::mini::{
     mini_batch_engine, mini_copy_engine, mini_engine, mini_stitch_engine, mini_stq_engine,
+    mini_vq_engine,
 };
 pub use engine::{
     prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, Snapshot, MAX_VERIFY_ROWS,
