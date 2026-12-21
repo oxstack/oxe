@@ -1712,6 +1712,7 @@ pub fn executor_cpus_with_stride(
 /// Lazily constructs a pinned pool large enough for the configured wide step,
 /// saving and restoring caller thread affinity so other thread pools / OpenMP never inherit a 1-core mask.
 pub(crate) struct ExPoolCache {
+    short_phases: std::sync::atomic::AtomicBool,
     cpus: Vec<usize>,
     pools: std::sync::Mutex<Vec<(usize, usize, sched::Pool)>>,
 }
@@ -1721,6 +1722,7 @@ impl ExPoolCache {
         Box::new(Self {
             cpus: Vec::new(),
             pools: std::sync::Mutex::new(Vec::new()),
+            short_phases: Default::default(),
         })
     }
 
@@ -1741,6 +1743,12 @@ impl ExPoolCache {
             }
             return Ok(());
         }
+        let barrier: FgExBarrierFn = if self.short_phases.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            ex_pool_barrier::<true>
+        } else {
+            ex_pool_barrier::<false>
+        };
         let worker_addr = worker as usize;
         let ud_addr = ud as usize;
         self.run(nth, |ctx: &mut sched::Ctx| {
@@ -1751,7 +1759,7 @@ impl ExPoolCache {
                 f(
                     ctx.tid as c_int,
                     ctx.nthreads as c_int,
-                    ex_pool_barrier,
+                    barrier,
                     ctx_ptr,
                     ud_addr as *mut c_void,
                 );
@@ -1801,9 +1809,13 @@ impl ExPoolCache {
 
 unsafe extern "C" fn ex_pool_noop_barrier(_bctx: *mut c_void) {}
 
-unsafe extern "C" fn ex_pool_barrier(bctx: *mut c_void) {
+unsafe extern "C" fn ex_pool_barrier<const SHORT: bool>(bctx: *mut c_void) {
     let ctx = &mut *(bctx as *mut sched::Ctx);
-    ctx.barrier();
+    if SHORT {
+        ctx.short_phase_barrier();
+    } else {
+        ctx.barrier();
+    }
 }
 
 unsafe extern "C" fn ex_pool_run_cb(
@@ -1846,6 +1858,17 @@ pub struct Dump {
 }
 
 impl GraphCtx {
+    // The graph calls the executor synchronously. Choose once per graph,
+    // outside the barrier loop. Wide prefill retains the normal wait policy.
+    pub(crate) fn set_phase_width(&self, rows: usize) {
+        if let Some(cache) = &self._ex_pool {
+            cache.short_phases.store(
+                cfg!(all(target_os = "linux", target_arch = "aarch64")) && rows <= 16,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     /// Configure before the first dispatch so a narrow first token also
     /// allocates the full worker team. ggml keeps width-specific plan state.
     pub fn set_executor_capacity(&mut self, threads: usize) {
@@ -2641,10 +2664,12 @@ impl GraphCtx {
         if !(1..=8).contains(&rows.len()) || !(1..=i32::MAX as usize).contains(&threads) {
             return Err("invalid Qwen4 multi-chat dimensions".into());
         }
+        let rows_len = rows.len();
         for (i, (ctx, token, out)) in rows.iter_mut().enumerate() {
             if *token as usize >= crate::model::N_VOCAB || out.len() < crate::model::N_VOCAB {
                 return Err("invalid Qwen4 multi-chat row".into());
             }
+            ctx.set_phase_width(rows_len);
             contexts[i] = ctx.c;
             tokens[i] = *token as i32;
             outputs[i] = out.as_mut_ptr();
@@ -2695,6 +2720,7 @@ impl GraphCtx {
             std::ptr::null()
         };
         assert!(logits.len() >= crate::model::N_VOCAB);
+        self.set_phase_width(tokens.len());
         // SAFETY: valid context, buffers sized above.
         let r = unsafe {
             fg_decode(
@@ -2726,6 +2752,7 @@ impl GraphCtx {
         fallback: &mut [f32],
     ) -> Result<Option<u32>, String> {
         assert!(fallback.len() >= crate::model::N_VOCAB);
+        self.set_phase_width(1);
         let mut winner = -1;
         // SAFETY: unique context, full fallback row and one writable winner.
         match unsafe {
@@ -2745,6 +2772,7 @@ impl GraphCtx {
 
     /// Quiet prefill ubatch: skips `head_mix` + `output.weight` when caller discards logits.
     pub fn decode_quiet(&mut self, tokens: &[i32], n_threads: usize) -> Result<(), String> {
+        self.set_phase_width(tokens.len());
         // SAFETY: valid context; null logits instructs fg_decode_impl to skip lm_head.
         let r = unsafe {
             fg_decode(

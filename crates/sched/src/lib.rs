@@ -118,6 +118,11 @@ impl Barrier {
     /// starts at 0 and must only be used with this barrier.
     #[inline]
     pub fn wait(&self, local_sense: &mut u32) {
+        self.wait_with_spins::<ACTIVE_SPINS>(local_sense);
+    }
+
+    #[inline]
+    fn wait_with_spins<const SPINS: u32>(&self, local_sense: &mut u32) {
         let s = *local_sense ^ 1;
         *local_sense = s;
         if self.n == 1 {
@@ -134,12 +139,12 @@ impl Barrier {
             }
         } else {
             let events = has_events();
-            let attempts = if events { ACTIVE_SPINS + 2 } else { 1024 };
+            let attempts = if events { SPINS + 2 } else { 1024 };
             for i in 0..attempts {
                 if self.sense.load(Acquire) & 1 == s {
                     return;
                 }
-                if events && i >= ACTIVE_SPINS {
+                if events && i >= SPINS {
                     event_wait(&self.sense, s ^ 1);
                 } else {
                     spin_loop();
@@ -183,6 +188,13 @@ impl Ctx<'_> {
     #[inline]
     pub fn barrier(&mut self) {
         self.barrier.wait(self.sense);
+    }
+
+    /// For short, repeated phases on a pinned team. Allow more active polling
+    /// before monitored waits on Linux AArch64. Delayed participants still park.
+    #[inline]
+    pub fn short_phase_barrier(&mut self) {
+        self.barrier.wait_with_spins::<16_384>(self.sense);
     }
 }
 

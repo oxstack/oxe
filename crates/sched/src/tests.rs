@@ -538,3 +538,25 @@ fn dispatch_and_barrier_with_competing_worker() {
     assert_eq!(visits.load(Relaxed), 1600);
     assert_eq!(pool.barrier_episodes(), 1600);
 }
+
+#[test]
+fn short_phase_and_normal_waits_share_the_same_sense() {
+    let pool = Pool::new(&test_cpus(4), Duration::from_micros(100)).unwrap();
+    let slots = [const { AtomicUsize::new(0) }; 4];
+    let errors = AtomicUsize::new(0);
+    for active in [4, 2, 4] {
+        pool.run_active(active, |ctx| {
+            for round in 1..=256 {
+                slots[ctx.tid].store(round, Relaxed);
+                ctx.short_phase_barrier();
+                for slot in &slots[..active] {
+                    if slot.load(Relaxed) != round {
+                        errors.fetch_add(1, Relaxed);
+                    }
+                }
+                ctx.barrier();
+            }
+        });
+    }
+    assert_eq!(errors.load(Relaxed), 0);
+}
