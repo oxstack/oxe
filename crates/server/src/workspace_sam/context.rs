@@ -197,7 +197,15 @@ impl WorkspaceSamScope {
             return Vec::new();
         };
         entry.last_used = tick;
-        entry.sam.fusion(lex, tail, depth.min(15))
+        let mut hints = entry.sam.fusion(lex, tail, depth.min(15));
+        if let Some(index) = &entry.repo {
+            for (len, tokens) in index.query_tree_branches(tail, 4, 2, depth.min(15)) {
+                if !hints.iter().any(|(_, other)| *other == tokens) {
+                    hints.push((len, tokens))
+                }
+            }
+        }
+        hints
     }
 }
 

@@ -578,6 +578,7 @@ pub struct EngineConfig {
 /// `FastModeV2Config::strict()` (default) sets every lever to zero/false (100% bit-exact strict).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FastModeV2Config {
+    pub adaptive_verify: bool,
     /// Base logit margin delta for Gap12-adaptive relaxed speculative acceptance (`0.0` = strict).
     pub relax_delta: f32,
     /// Logit gap threshold (`pred_val - second_val >= gap_lock`) above which target tokens lock
@@ -616,6 +617,7 @@ impl FastModeV2Config {
     /// 100% strictly-lossless configuration (every fast lever disabled).
     pub const fn strict() -> Self {
         Self {
+            adaptive_verify: false,
             relax_delta: 0.0,
             gap_lock: 0.0,
             moe_prune_tau: 0.0,
@@ -637,6 +639,7 @@ impl FastModeV2Config {
     /// Near-lossless `:fast` preset (2x-4x decode speedup, 0 B extra model RAM).
     pub const fn fast() -> Self {
         Self {
+            adaptive_verify: true,
             relax_delta: 0.25,
             gap_lock: 2.0,
             moe_prune_tau: 0.035,
@@ -658,6 +661,7 @@ impl FastModeV2Config {
     /// Aggressive `:turbo` preset (4x-10x decode speedup, 0 B extra model RAM).
     pub const fn turbo() -> Self {
         Self {
+            adaptive_verify: false,
             relax_delta: 0.45,
             gap_lock: 2.5,
             moe_prune_tau: 0.045,
@@ -1036,6 +1040,7 @@ struct Run<'r> {
     /// Persistent output-lane offset (`hidden_tap`, `logits`, `hout`, `argmax`, `cand_val`) for
     /// Wave B of Two-Wave Split-Loop verify so Wave A lanes `0..lane_offset` remain intact.
     lane_offset: usize,
+    union_budget: usize,
     /// Copy verification uses all experts and exact conditional head decisions.
     exact_copy: bool,
     /// Optional multi-slot packed batch metadata (`verify_multi_slot`); `None` for `B=1` (0 overhead).
@@ -1585,6 +1590,10 @@ pub trait MiniBackend: Send {
 
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
+    pld: bool,
+    peaks: std::sync::Mutex<Option<(usize, [i32; 3])>>,
+    governor: adaptive::Governor,
+    union_core: usize,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     mini: Option<std::sync::Mutex<Box<dyn MiniBackend + 'a>>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2887,6 +2896,10 @@ impl<'a> Engine<'a> {
             moe_edge_first: 0,
             moe_edge_last: 0,
             moe_k_mid: 0,
+            pld: std::env::var("OXE_PLD_PLUS").as_deref() == Ok("on"),
+            peaks: Default::default(),
+            governor: Default::default(),
+            union_core: 12,
             moe_tau_solo: 0.0,
             moe_k_floor: 0,
             npu_verify_req: false,
@@ -2991,6 +3004,24 @@ impl<'a> Engine<'a> {
             0.0
         };
         self.moe_k_floor = cfg.moe_k_floor;
+        let d = &self.plan.desc;
+        if cfg.adaptive_verify
+            && cfg.relax_delta > 0.
+            && d.arch == "minicpm5_moe"
+            && d.n_expert_used == 16
+            && d.n_expert == 160
+            && d.n_layer == 28
+        {
+            self.governor
+                .configure(&std::env::var("OXE_MOE_SPEC_ADAPTIVE").unwrap_or_default());
+            self.union_core = std::env::var("OXE_MOE_SPEC_CORE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(12)
+                .clamp(12, 16);
+        } else {
+            self.governor.configure("off");
+        }
         // Looped dense models (`num_loops >= 2`, e.g. Nanbeige) run Loop-1
         // self-speculative cascade in `:fast`/`:turbo`, which is ~5-6x faster
         // than multi-PD HMX dense verify on small draft batches. Only let
@@ -4010,11 +4041,22 @@ impl<'a> Engine<'a> {
         }
     }
 
+    pub(crate) fn recent_peaks(&self, pos: usize) -> Option<[i32; 3]> {
+        if !self.pld {
+            return None;
+        }
+        let (root, peaks) = self.peaks.lock().unwrap().take()?;
+        (pos > root && pos - root <= MAX_LANES).then_some(peaks)
+    }
+
     /// Forget everything (recurrent state, KV cache, position). Only V^T rows up to the
     /// high-water mark are zeroed (as a fresh cache, finite); K rows at or past the position
     /// are never weighted (the same invariant `restore_recurrent` relies on), so they are
     /// left as they are. A cold request no longer writes (and makes resident) the whole arena.
     pub fn reset(&self) {
+        if self.pld {
+            *self.peaks.lock().unwrap() = None;
+        }
         self.fork_range.end.store(0, Relaxed);
         let hw = self.hw.swap(0, Relaxed).min(self.n_ctx);
         // SAFETY: called between runs by the owner thread.
@@ -5557,6 +5599,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
+            union_budget: 0,
             exact_copy: false,
             multi_slot: None,
         };
@@ -5750,6 +5793,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
+            union_budget: 0,
             exact_copy: false,
             multi_slot: None,
         };
@@ -5866,6 +5910,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
+            union_budget: 0,
             exact_copy: false,
             multi_slot: None,
         };
@@ -6321,6 +6366,7 @@ impl<'a> Engine<'a> {
             start_at_layer: Some(d.n_blocks),
             stop_after_layer: None,
             lane_offset,
+            union_budget: 0,
             exact_copy: false,
             multi_slot: None,
         };
@@ -6414,6 +6460,7 @@ impl<'a> Engine<'a> {
             start_at_layer: blocks.as_ref().map(|b| b.start),
             stop_after_layer: blocks.map(|b| b.end - 1),
             lane_offset: 0,
+            union_budget: 0,
             exact_copy: false,
             multi_slot: None,
         };
@@ -6493,6 +6540,18 @@ impl<'a> Engine<'a> {
         self.last_verify_drop_layer.load(Relaxed)
     }
 
+    pub(crate) fn verify_draft<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+    ) -> [u32; MAX_LANES] {
+        if self.governor.budget.load(Relaxed) > 0 {
+            self.verify_impl(pool, tokens, None, None, false).0
+        } else {
+            self.verify(pool, tokens)
+        }
+    }
+
     fn verify_impl<P: Team + ?Sized>(
         &self,
         pool: &P,
@@ -6554,11 +6613,18 @@ impl<'a> Engine<'a> {
         self.head_live.store(u32::MAX, Relaxed);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.mini.is_some() {
+            self.governor.pending.store(false, Relaxed);
             return (self.mini_verify(tokens, spec.as_ref()), n);
         }
         for ln in 0..n {
             self.rope_init(ln, pos + spec.as_ref().map_or(ln, |s| s.depth[ln] as usize));
         }
+        let union_budget = if !exact_copy && (2..=16).contains(&n) {
+            self.governor.budget.load(Relaxed)
+        } else {
+            0
+        };
+        self.governor.pending.store(union_budget != 0, Relaxed);
         let tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases,
@@ -6575,6 +6641,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            union_budget,
             exact_copy,
             multi_slot: None,
         };
@@ -6699,6 +6766,9 @@ impl<'a> Engine<'a> {
         }
         self.zero_v(pos0 + m, pos0 + hi);
         self.pos.store(pos0 + m, Relaxed);
+        if prev == 0 && self.governor.pending.load(Relaxed) {
+            self.governor.commit(m)
+        }
         self.pend[3].store(m, Relaxed);
     }
 
@@ -6718,6 +6788,9 @@ impl<'a> Engine<'a> {
         self.zero_v(pos0 + m, pos0 + hi);
         self.pos.store(pos0 + m, Relaxed);
         self.cur_slot.store((cur0 + m - 1) % self.n_slots, Relaxed);
+        if prev == 0 && self.governor.pending.load(Relaxed) {
+            self.governor.commit(m)
+        }
         self.pend[3].store(m, Relaxed);
     }
 
@@ -6954,6 +7027,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            union_budget: 0,
             exact_copy: false,
             multi_slot: Some(&ms),
         };
@@ -7048,6 +7122,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            union_budget: 0,
             exact_copy: false,
             multi_slot: None,
         };
@@ -7091,6 +7166,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            union_budget: 0,
             exact_copy: false,
             multi_slot: None,
         };
@@ -10193,8 +10269,11 @@ impl<'a> Engine<'a> {
                                 row[..(pos_ln + 1).saturating_sub(window)].fill(f32::NEG_INFINITY);
                             }
                         }
+                        let mut peaks = [-1; 3];
+                        let capture = self.pld && l + 1 == d.n_layer && ln == 0 && h0 + hi == 0;
+                        // SAFETY: peaks is null or a live three-element output for this call.
                         unsafe {
-                            ffi::oxe_attn_softmax_row_f16(
+                            ffi::oxe_attn_softmax_row_f16_peaks(
                                 ts0.tree_kq.as_ptr().add(col * n32),
                                 pos_ln as i32,
                                 n_kv as i32,
@@ -10203,7 +10282,15 @@ impl<'a> Engine<'a> {
                                 ts0.mask.as_mut_ptr(),
                                 ts0.tree_p16.as_mut_ptr().add(col * n32),
                                 n32 as i32,
+                                if capture {
+                                    peaks.as_mut_ptr()
+                                } else {
+                                    std::ptr::null_mut()
+                                },
                             );
+                        }
+                        if capture {
+                            *self.peaks.lock().unwrap() = Some((pos_ln, peaks));
                         }
                     }
                 }
@@ -10727,8 +10814,11 @@ impl<'a> Engine<'a> {
             let c = self.acol(h, ln);
             // SAFETY: scores of column c complete (barrier); probabilities of column c are
             // written only by this thread; wp / mask are this thread's scratch (>= n_ctx).
+            let mut peaks = [-1; 3];
+            let capture = self.pld && l + 1 == d.n_layer && ln == 0 && h == 0;
+            // SAFETY: peaks is null or a live three-element output for this call.
             unsafe {
-                ffi::oxe_attn_softmax_row_f16(
+                ffi::oxe_attn_softmax_row_f16_peaks(
                     self.scratch.akq.ptr_at(c * self.scratch.acs),
                     pos as i32,
                     padded_n_kv(pos, n_ctx) as i32,
@@ -10737,7 +10827,15 @@ impl<'a> Engine<'a> {
                     ts0.mask.as_mut_ptr(),
                     self.scratch.ap16.ptr_at(c * self.scratch.acs),
                     n32 as i32,
+                    if capture {
+                        peaks.as_mut_ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    },
                 );
+            }
+            if capture {
+                *self.peaks.lock().unwrap() = Some((pos, peaks));
             }
             if let Some(st) = &self.att_stats {
                 // SAFETY: column c's probabilities were just written by this thread.
@@ -11571,9 +11669,9 @@ impl<'a> Engine<'a> {
         // of V^T was written by the V owners before the AttnQkv barrier; all scratch buffers
         // hold n_ctx >= n_kv entries.
         let head_fn = if d.has_qk_norm {
-            ffi::oxe_attn_head_f16
+            ffi::oxe_attn_head_f16_peaks
         } else {
-            ffi::oxe_attn_head_f16_f32
+            ffi::oxe_attn_head_f16_f32_peaks
         };
         if ts.kq.len() < self.n_ctx {
             ts.kq.resize(self.n_ctx, 0.0);
@@ -11581,6 +11679,9 @@ impl<'a> Engine<'a> {
             ts.wp.resize(self.n_ctx, 0.0);
             ts.p16.resize(self.n_ctx, 0);
         }
+        let mut peaks = [-1; 3];
+        let capture = self.pld && l + 1 == d.n_layer && ln == 0 && h == 0;
+        // SAFETY: peaks is null or a live three-element output for this call.
         unsafe {
             head_fn(
                 ts.q[h * hd..].as_ptr(),
@@ -11601,7 +11702,15 @@ impl<'a> Engine<'a> {
                 ts.aout.as_mut_ptr(),
                 d.window(l).min(i32::MAX as usize) as i32,
                 d.transformer.as_ref().map_or(0., |t| t.attention_cap),
+                if capture {
+                    peaks.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
             );
+        }
+        if capture {
+            *self.peaks.lock().unwrap() = Some((pos, peaks));
         }
         // SAFETY: O rows of our query heads.
         let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
@@ -12484,7 +12593,7 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let ne = d.n_embd;
         let nt = ctx.nthreads;
-        self.route_all(tss, l, run.exact_copy);
+        self.route_verify(tss, l, run);
         if tid == 0 {
             if let Some(ms) = run.multi_slot {
                 ms.observe_routes(tss, l);
@@ -12964,7 +13073,7 @@ impl<'a> Engine<'a> {
     ) -> usize {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
-        self.route_all(tss, l, run.exact_copy);
+        self.route_verify(tss, l, run);
         if tid == 0 {
             if let Some(ms) = run.multi_slot {
                 ms.observe_routes(tss, l);
@@ -20653,5 +20762,6 @@ mod w5c_tests {
     }
 }
 
+mod adaptive;
 #[cfg(any(test, feature = "npu-device"))]
 mod cpm5_vdraft;
