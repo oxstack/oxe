@@ -1034,6 +1034,11 @@ impl Drop for MetalExpertView {
     }
 }
 
+// Darwin can report the previous residency set as wired briefly after teardown.
+// Only a new admission consults this timestamp. Never credit pending releases.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+static LAST_METAL_RELEASE: Mutex<Option<Instant>> = Mutex::new(None);
+
 // Owned by layer zero until idle eviction or teardown. The expert arena
 // outlives every pool. No command is submitted by the background worker.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1049,6 +1054,7 @@ impl Drop for MetalResidency {
         if !self.0.is_null() {
             // SAFETY: balance the single retain and residency request from prewarm.
             unsafe { fg_metal_end_residency(self.0) };
+            *LAST_METAL_RELEASE.lock().unwrap() = Some(Instant::now());
         }
     }
 }
@@ -3543,17 +3549,36 @@ impl Qwen4Experts {
         };
 
         let stq = crate::stq::Sidecar::new(weights, model_path)?;
+        let reserve_for = |available: u64| {
+            let os_floor = if available >= (16u64 << 30) {
+                2304u64 << 20
+            } else {
+                2816u64 << 20
+            };
+            os_floor
+                .saturating_add(kv_budget_bytes)
+                .saturating_add(residency::RESERVE)
+        };
         let memory = admission::Memory::read()?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let memory = {
+            // Snapshot once so concurrent teardowns cannot extend the deadline.
+            let released = *LAST_METAL_RELEASE.lock().unwrap();
+            let mut sample = memory;
+            while released.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+                && sample
+                    .headroom()
+                    .saturating_sub(reserve_for(sample.headroom()))
+                    < total_sidecar_bytes
+            {
+                std::thread::sleep(Duration::from_millis(10));
+                sample = admission::Memory::read()?;
+            }
+            sample
+        };
         let avail = memory.available;
         let effective_avail = memory.headroom();
-        let os_floor = if effective_avail >= (16u64 << 30) {
-            2304u64 << 20
-        } else {
-            2816u64 << 20
-        };
-        let reserve = os_floor
-            .saturating_add(kv_budget_bytes)
-            .saturating_add(residency::RESERVE);
+        let reserve = reserve_for(effective_avail);
         let sum_slot: usize = geom.iter().map(|g| g.slot).sum();
         let free_for_experts = memory.experts(reserve, sum_slot as u64)?;
         // A lab ceiling can only reduce the admitted arena, never borrow reserve.
