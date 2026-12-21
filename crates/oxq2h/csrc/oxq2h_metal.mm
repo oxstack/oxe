@@ -20,7 +20,7 @@ struct Context {
     Slot slots[2];
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    Pipeline pack, rotate, up[4][2], down[4];
+    Pipeline pack, rotate, fwht, ordered, rotateHidden, high[4], low[3][4], down[3][4];
     Buffer input, rotated;
 
     Buffer alloc(size_t bytes) {
@@ -65,14 +65,21 @@ extern "C" Context *oxq_create(const char *source) {
         };
         c->pack = pipeline(@"oxq2h_pack", 128);
         c->rotate = pipeline(@"rotate", 32);
+        c->fwht = pipeline(@"fwht", 256);
+        c->ordered = pipeline(@"ordered", 128);
+        c->rotateHidden = pipeline(@"rotate_hidden", 32);
         c->input = c->alloc(8 * 5120 * 4);
         c->rotated = c->alloc(8 * 5120 * 4);
-        bool ok = c->pack && c->rotate && c->input && c->rotated;
+        bool ok = c->pack && c->rotate && c->fwht && c->ordered && c->rotateHidden && c->input &&
+                  c->rotated;
         for (unsigned i = 0; i < 4 && ok; i++) {
-            c->up[i][0] = pipeline([NSString stringWithFormat:@"high%u", 1u << i], 256);
-            c->up[i][1] = pipeline([NSString stringWithFormat:@"low%u", 1u << i], 256);
-            c->down[i] = pipeline([NSString stringWithFormat:@"down%u", 1u << i], 128);
-            ok = c->up[i][0] && c->up[i][1] && c->down[i];
+            c->high[i] = pipeline([NSString stringWithFormat:@"high%u", 1u << i], 256);
+            ok = c->high[i] != nil;
+            for (unsigned j = 0; j < 3 && ok; j++) {
+                c->low[j][i] = pipeline([NSString stringWithFormat:@"low%u%u", j, 1u << i], 256);
+                c->down[j][i] = pipeline([NSString stringWithFormat:@"down%u%u", j, 1u << i], 128);
+                ok = c->low[j][i] && c->down[j][i];
+            }
         }
         if (!ok) {
             delete c;
@@ -97,7 +104,7 @@ static void dispatch(Encoder e, Pipeline p, unsigned count, unsigned threads, un
 // Each slot owns its input and output until completion. No borrowed host
 // pointer escapes this call, even when the other command fails.
 extern "C" bool oxq_pack(Context *c, const float *weights, const unsigned *ids, unsigned k,
-                         unsigned n, bool down, bool q4, unsigned char *dst) {
+                         unsigned n, bool down, bool q4, const float *gains, unsigned char *dst) {
     @autoreleasepool {
         constexpr unsigned batch = 512;
         unsigned width = down ? n : k, total = down ? k : n;
@@ -156,7 +163,7 @@ extern "C" bool oxq_pack(Context *c, const float *weights, const unsigned *ids, 
                       for (unsigned j = 0; j < width; j++) {
                           auto src = weights + ids[j] * k + r;
                           for (unsigned i = begin; i < end; i++)
-                              input[i * blocks * 16 + j] = src[i];
+                              input[i * blocks * 16 + j] = gains ? src[i] / gains[j] : src[i];
                       }
                   }
                   for (unsigned i = begin; i < end; i++) {
@@ -164,6 +171,8 @@ extern "C" bool oxq_pack(Context *c, const float *weights, const unsigned *ids, 
                       if (!down)
                           memcpy(x, weights + ids[r + i] * k, width * 4);
                       std::fill(x + width, x + blocks * 16, 0.f);
+                      if (gains)
+                          continue;
                       float energy = 0;
                       for (unsigned j = 0; j < width; j++)
                           energy += x[j] * x[j];
@@ -172,7 +181,7 @@ extern "C" bool oxq_pack(Context *c, const float *weights, const unsigned *ids, 
                   }
                 });
                 for (unsigned i = 0; i < rows; i++)
-                    if (!std::isfinite(initial[i]))
+                    if (!gains && !std::isfinite(initial[i]))
                         return false;
                 s.command = [c->queue commandBuffer];
                 auto e = [s.command computeCommandEncoder];
@@ -181,10 +190,15 @@ extern "C" bool oxq_pack(Context *c, const float *weights, const unsigned *ids, 
                     return false;
                 }
                 [e setBuffer:s.x offset:0 atIndex:0];
+                if (gains) {
+                    unsigned layout[] = {blocks, blocks};
+                    [e setBytes:layout length:sizeof(layout) atIndex:1];
+                    dispatch(e, c->fwht, rows, 256);
+                }
                 [e setBuffer:s.initial offset:0 atIndex:1];
                 [e setBuffer:s.codes offset:0 atIndex:2];
                 [e setBuffer:s.fit offset:0 atIndex:3];
-                unsigned args[] = {blocks, q4};
+                unsigned args[] = {blocks, gains ? 2u : unsigned(q4)};
                 [e setBytes:args length:sizeof(args) atIndex:4];
                 dispatch(e, c->pack, s.rows, 128);
                 [e endEncoding];
@@ -196,7 +210,7 @@ extern "C" bool oxq_pack(Context *c, const float *weights, const unsigned *ids, 
 }
 
 struct Shape {
-    unsigned k, hi, lo, gated;
+    unsigned k, hi, lo, gated, coding;
 };
 struct Resident {
     Shape shape;
@@ -205,7 +219,7 @@ struct Resident {
     Buffer up[2], down[2], us[2], ds[2];
 };
 
-// Rust supplies validated OXQ2H2 payloads with both rate groups present.
+// Rust supplies validated expert payloads with both rate groups present.
 extern "C" Resident *oxq_load(Context *c, Shape s, const unsigned char *const *sources,
                               unsigned count) {
     @autoreleasepool {
@@ -291,49 +305,146 @@ extern "C" void oxq_unload(Resident *w) {
     }
 }
 
-extern "C" double oxq_run(Context *c, Resident *w, const float *x, unsigned lg, float *out) {
+static double run(Context *c, Resident *w, const float *x, unsigned tokens, bool exact, float *out,
+                  unsigned outputTokens) {
     @autoreleasepool {
-        // Common multiple of 512 Q4 and 1280 SyAv weights per half SIMD group.
-        unsigned m = 1u << lg, k = w->shape.k, pitch = (k + 2559) / 2560 * 2560;
+        // Pad the parallel path to a specialized width, then strip the
+        // extra tokens independently for each expert on readback.
+        unsigned lg = 0;
+        while ((1u << lg) < tokens)
+            ++lg;
+        double firstSeconds = 0;
+        unsigned m = exact ? tokens : 1u << lg, k = w->shape.k, pitch = (k + 2559) / 2560 * 2560;
         for (unsigned i = 0; i < m; i++) {
-            auto row = (float *)c->input.contents + i * pitch;
-            memcpy(row, x + i * k, k * 4);
+            auto row = (float *)(w->shape.coding ? c->rotated : c->input).contents + i * pitch;
+            memcpy(row, x + (i % tokens) * k, k * 4);
             memset(row + k, 0, (pitch - k) * 4);
         }
         Command cmd = [c->queue commandBuffer];
         auto e = [cmd computeCommandEncoder];
         if (!e)
             return -1;
-        [e setBuffer:c->input offset:0 atIndex:0];
-        [e setBuffer:c->rotated offset:0 atIndex:1];
-        [e setComputePipelineState:c->rotate];
-        [e dispatchThreads:MTLSizeMake(m * pitch / 16, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (w->shape.coding) {
+            unsigned args[] = {k / 16, pitch / 16};
+            [e setBuffer:c->rotated offset:0 atIndex:0];
+            [e setBytes:args length:sizeof(args) atIndex:1];
+            dispatch(e, c->fwht, m, 256);
+        } else {
+            [e setBuffer:c->input offset:0 atIndex:0];
+            [e setBuffer:c->rotated offset:0 atIndex:1];
+            [e setComputePipelineState:c->rotate];
+            [e dispatchThreads:MTLSizeMake(m * pitch / 16, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
         {
             auto s = w->shape;
+            auto hiddenPitch = [&](unsigned g) {
+                unsigned span = g ? 80 : 32;
+                return ((g ? s.lo : s.hi) + span - 1) / span * span;
+            };
+            auto ordered = [&](Encoder enc, unsigned g, bool down) {
+                unsigned n = g ? s.lo : s.hi;
+                unsigned args[] = {
+                    k, n, s.gated, s.coding, g, down, m, pitch, w->count * m * hiddenPitch(g)};
+                [enc setBuffer:(down ? w->down[g] : w->up[g]) offset:0 atIndex:0];
+                [enc setBuffer:(down ? w->ds[g] : w->us[g]) offset:0 atIndex:1];
+                [enc setBuffer:(down ? w->hidden[g] : c->rotated) offset:0 atIndex:2];
+                [enc setBuffer:(down ? w->output : w->hidden[g]) offset:0 atIndex:3];
+                [enc setBytes:args length:sizeof(args) atIndex:4];
+                unsigned rows = down ? k : std::max(hiddenPitch(g), n * (1 + s.gated));
+                dispatch(enc, c->ordered, (rows + 127) / 128, 128, w->count * m);
+            };
             for (unsigned g = 0; g < 2; g++) {
+                if (exact) {
+                    ordered(e, g, false);
+                    continue;
+                }
                 [e setBuffer:w->up[g] offset:0 atIndex:0];
                 [e setBuffer:w->us[g] offset:0 atIndex:1];
                 [e setBuffer:c->rotated offset:0 atIndex:2];
                 [e setBuffer:w->hidden[g] offset:0 atIndex:3];
                 [e setBytes:&s length:sizeof(s) atIndex:4];
-                dispatch(e, c->up[lg][g], ((g ? s.lo : s.hi) + 15) / 16, 256, w->count);
+                dispatch(e, g ? c->low[s.coding][lg] : c->high[lg], ((g ? s.lo : s.hi) + 15) / 16,
+                         256, w->count);
             }
-            for (unsigned g = 0; g < 2; g++) {
-                [e setBuffer:w->down[g] offset:0 atIndex:g];
-                [e setBuffer:w->ds[g] offset:0 atIndex:2 + g];
-                [e setBuffer:w->hidden[g] offset:0 atIndex:4 + g];
+            // Metal exp and the host expf differ by ulps. Only the ordered
+            // SwiGLU path synchronizes here for the scalar activation.
+            if (exact && s.gated) {
+                [e endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                if (cmd.status != MTLCommandBufferStatusCompleted)
+                    return -1;
+                firstSeconds = cmd.GPUEndTime - cmd.GPUStartTime;
+                for (unsigned g = 0; g < 2; g++) {
+                    unsigned stride = hiddenPitch(g);
+                    auto gate = (float *)w->hidden[g].contents;
+                    auto up = gate + w->count * m * stride;
+                    for (unsigned t = 0; t < w->count * m; t++) {
+                        for (unsigned i = 0; i < (g ? s.lo : s.hi); i++) {
+                            unsigned j = t * stride + i;
+                            float v = gate[j];
+                            gate[j] = (v / (1.f + std::exp(-v))) * up[j];
+                        }
+                    }
+                }
+                cmd = [c->queue commandBuffer];
+                e = [cmd computeCommandEncoder];
+                if (!e)
+                    return -1;
             }
-            [e setBuffer:w->output offset:0 atIndex:6];
-            [e setBytes:&s length:sizeof(s) atIndex:7];
-            dispatch(e, c->down[lg], k / 32, 128, w->count);
+            if (s.coding || exact) {
+                for (unsigned g = 0; g < 2; g++) {
+                    unsigned n = g ? s.lo : s.hi;
+                    unsigned args[] = {(n + 15) / 16, hiddenPitch(g) / 16};
+                    [e setBuffer:w->hidden[g] offset:0 atIndex:0];
+                    if (!s.coding) {
+                        [e setComputePipelineState:c->rotateHidden];
+                        [e dispatchThreads:MTLSizeMake(w->count * m * args[1], 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        continue;
+                    }
+                    [e setBytes:args length:sizeof(args) atIndex:1];
+                    dispatch(e, c->fwht, w->count * m, 256);
+                }
+            }
+            if (exact) {
+                ordered(e, 0, true);
+                ordered(e, 1, true);
+            } else {
+                for (unsigned g = 0; g < 2; g++) {
+                    [e setBuffer:w->down[g] offset:0 atIndex:g];
+                    [e setBuffer:w->ds[g] offset:0 atIndex:2 + g];
+                    [e setBuffer:w->hidden[g] offset:0 atIndex:4 + g];
+                }
+                [e setBuffer:w->output offset:0 atIndex:6];
+                [e setBytes:&s length:sizeof(s) atIndex:7];
+                dispatch(e, c->down[s.coding][lg], k / 32, 128, w->count);
+            }
         }
         [e endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
         if (cmd.status != MTLCommandBufferStatusCompleted)
             return -1;
-        memcpy(out, w->output.contents, w->count * m * k * 4);
-        return cmd.GPUEndTime - cmd.GPUStartTime;
+        for (unsigned b = 0; b < w->count; b++)
+            memcpy(out + b * outputTokens * k, (float *)w->output.contents + b * m * k,
+                   tokens * k * 4);
+        return firstSeconds + (cmd.GPUEndTime - cmd.GPUStartTime);
     }
+}
+
+extern "C" double oxq_run(Context *c, Resident *w, const float *x, unsigned tokens, bool exact,
+                          float *out) {
+    // Ordered SwiGLU needs separate gate and up planes. Split wider calls
+    // so both fit in the original eight-token hidden allocation.
+    if (exact && w->shape.gated && tokens > 4) {
+        double first = run(c, w, x, 4, true, out, tokens);
+        if (first < 0)
+            return -1;
+        unsigned offset = 4 * w->shape.k;
+        double second = run(c, w, x + offset, tokens - 4, true, out + offset, tokens);
+        return second < 0 ? -1 : first + second;
+    }
+    return run(c, w, x, tokens, exact, out, tokens);
 }

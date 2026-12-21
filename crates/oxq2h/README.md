@@ -82,6 +82,49 @@ FP32 least-squares fit. For block-16 LDLQ, return second moments in this
 rotated basis from the callback. For down, first reorder hidden activations
 using the supplied IDs and multiply by the supplied gains.
 
+## Resident Metal on macOS
+
+Create a `metal::Metal` once and reuse it for packing, uploads and inference.
+`load` accepts all three formats, including CPU records packed with a prior.
+`load_batch` takes up to 256 experts with the same coding, K, live count,
+rate split and gate flag. Both groups must be present. K must be divisible
+by 32 and K and live count must each be at most 4096. The limits are
+128 MiB of input records and 256 MiB of resident buffers per batch.
+
+```rust
+let mut gpu = oxq2h::metal::Metal::new()?;
+let record = gpu.pack_coded(&weights, profile, rank, fingerprint, oxq2h::Coding::Vq)?;
+let expert = oxq2h::Expert::open(&record, fingerprint)?;
+let resident = gpu.load(&expert)?;
+let output = gpu.forward(&resident, &input)?;
+```
+
+Inputs are M contiguous K-element tokens shared by every resident expert.
+Both methods return expert-major, then token-major output for M = 1 through 8.
+
+* `forward` runs the transforms, projections and activation on Metal. Parallel
+  reductions and GPU math can change the last bits. Widths 3, 5, 6 and 7
+  use the next larger kernel and discard extra lanes per expert.
+* `forward_exact` preserves the four ARM64 FMA chains, horizontal reduction
+  order and separate down scales on Metal. For SwiGLU it synchronizes to
+  evaluate SiLU × up with host `expf` and processes up to four tokens at
+  once to stay within the same scratch allocation. The tests compare FP32
+  output bits against `Expert::forward` on finite synthetic fixtures.
+
+`Metal::pack` still produces legacy records. `Metal::pack_coded` supports
+identity metrics and original dimensions up to 4096. VQ uses the CPU for
+ranking, gain balancing and the eight signed Q4 trials. Metal rotates the
+low-rate rows, computes their ordered RMS, searches all 64 centroids and
+fits scales in codec order. The constant table comes from the same Rust
+bytes as the CPU decoder. For Trellis beam search or a covariance prior,
+use `Weights::pack_coded` and upload the result.
+
+Run `cargo test --release --locked -p oxq2h --lib metal::full_experts -- --nocapture`
+on Apple Silicon. The test checks both profiles and activations, compares
+supported packers byte for byte and reports single-expert wall times separately
+from streamed payload GB/s. Throughput counts each packed payload once per
+expert and excludes header, CRC and resident padding.
+
 ## Synthetic measurements
 
 Run `cargo test --locked --release -p oxq2h --test quality full_shapes -- --nocapture`.

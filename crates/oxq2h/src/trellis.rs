@@ -108,6 +108,16 @@ pub(crate) static BOOK: [[i8; 4]; 64] = [
     [14, 20, -50, 17],
 ];
 
+pub(crate) fn block_signs() -> impl Iterator<Item = bool> {
+    let mut state = 0x3ab17219u32;
+    std::iter::from_fn(move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        Some(state >> 31 != 0)
+    })
+}
+
 /// Orthonormal signed FWHT. Split non-power-of-two padded rows into
 /// descending powers of two so that padding never exceeds 15 floats.
 pub fn rotate(row: &[f32]) -> Vec<f32> {
@@ -121,15 +131,11 @@ fn rotate_into(row: &[f32], v: &mut Vec<f32>) {
     v.reserve(row.len().next_multiple_of(16));
     v.extend_from_slice(row);
     v.resize(row.len().next_multiple_of(16), 0.);
-    let mut state = 0x3ab17219u32;
-    for block in v.as_chunks_mut::<16>().0 {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
+    for (block, flip) in v.as_chunks_mut::<16>().0.iter_mut().zip(block_signs()) {
         // A bent 4-bit sign sequence spreads the common component
         // equally over the 16 coordinates of each LDLQ block.
         for (i, a) in block.iter_mut().enumerate() {
-            if (state >> 31 != 0) ^ (0x7888 & (1 << i) != 0) {
+            if flip ^ (0x7888 & (1 << i) != 0) {
                 *a = -*a;
             }
         }
