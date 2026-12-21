@@ -583,17 +583,17 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
       "buyerGroup": "m4",
       "ramBadge": "48 GiB · macOS",
       "title": "Qwen4 UD-Q4_K_S · 16K prefill",
-      "context": "16,320 fresh → 64 · v0.9.4 Metal Strike #6 (0-ULP)",
+      "context": "oxe v0.9.4: 16,384 fresh → 64 (Strike #6, 0-ULP) · archived llama.cpp v1.2.0: 16,320 fresh → 64 (truncation)",
       "metric": "prefill",
       "unit": "tok/s",
       "series": [
         {
-          "label": "oxe v0.9.4",
+          "label": "oxe v0.9.4 (16,384 → 64)",
           "value": 727.23,
           "highlight": true
         },
         {
-          "label": "llama.cpp v1.2.0",
+          "label": "llama.cpp v1.2.0 (16,320 → 64, truncated)",
           "value": 506.49
         }
       ],
