@@ -421,6 +421,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GDN_WY_CHUNK", Kind::Word(&["32", "64"])),
     ("OXE_GDN_PAIRED_GRAM", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
+    ("OXE_QWEN4_OXQ2H_SKIP_R4", Kind::Word(&["auto", "0", "1"])),
     (
         "OXE_QWEN4_OXQ2H",
         Kind::Check(|v| {
@@ -1077,6 +1078,11 @@ fn metal_ple_async_overrides() {
 
 #[test]
 fn qwen4_oxq2h_mode() {
+    let skip = |s: &str| check_env(&[("OXE_QWEN4_OXQ2H_SKIP_R4".into(), s.into())]);
+    for mode in ["0", "1", "auto"] {
+        assert!(skip(mode).errors.is_empty());
+    }
+    assert_eq!(skip("invalid").errors.len(), 1);
     let check = |s: &str| check_env(&[("OXE_QWEN4_OXQ2H".into(), s.into())]);
     for value in ["", "off", "auto", "model.qwen4.oxq2h", "./custom"] {
         assert!(check(value).errors.is_empty());

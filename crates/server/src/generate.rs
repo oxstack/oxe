@@ -2588,6 +2588,7 @@ impl<E: Engine> Worker<E> {
             };
             let take = self.prompt_chunk(cur, take, prompt_len, p);
             let chunk = &seg[i..i + take];
+            let fast_experts = self.engine.prepare_fast_experts(p.fast_mode)?;
             let resident =
                 cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
             let keep_pct_opt = if !resident
@@ -2646,6 +2647,10 @@ impl<E: Engine> Worker<E> {
                     self.engine.clear_prefill_lookahead();
                     return Err(e.into());
                 }
+            }
+            if fast_experts {
+                self.cache.mark_fast_taint(cur);
+                self.cache.clean = false;
             }
             if keep_pct_opt.is_some() || resident {
                 self.cache.mark_prefill_taint(cur);
@@ -2713,6 +2718,7 @@ impl<E: Engine> Worker<E> {
             };
             let take = self.prompt_chunk(cur, take, prompt_len, p);
             let chunk = &seg[i..i + take];
+            let fast_experts = self.engine.prepare_fast_experts(p.fast_mode)?;
             let is_last = i + take == seg.len();
             let resident =
                 cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
@@ -2780,6 +2786,10 @@ impl<E: Engine> Worker<E> {
                     self.engine.clear_prefill_lookahead();
                     return Err(e.into());
                 }
+            }
+            if fast_experts {
+                self.cache.mark_fast_taint(cur);
+                self.cache.clean = false;
             }
             if keep_pct_opt.is_some() || resident {
                 self.cache.mark_prefill_taint(cur);
@@ -3518,7 +3528,7 @@ impl<E: Engine> Worker<E> {
             if !seg.is_empty() && self.prefill_chunks(seg, base, u, n, p, pause)? {
                 return Ok(None);
             }
-            let clean = aligned && !plan.off_grid && self.cache.prefill_taint_pos.is_none();
+            let clean = aligned && !plan.off_grid && self.cache.strict_taint_pos().is_none();
             self.cache.clean = clean;
             if !msg_split && (pos.saturating_sub(grid_base)) % u != 0 {
                 plan.off_grid = true;
@@ -3585,7 +3595,7 @@ impl<E: Engine> Worker<E> {
             let clean = aligned
                 && !plan.off_grid
                 && last_len >= 2
-                && self.cache.prefill_taint_pos.is_none();
+                && self.cache.strict_taint_pos().is_none();
             self.cache.clean = clean;
             self.cache.prompt_len = n;
             if self.cache.strict_taint_pos().is_none() {
@@ -3609,7 +3619,7 @@ impl<E: Engine> Worker<E> {
             if self.prefill_chunks(head, base, u, n, p, pause)? {
                 return Ok(None);
             }
-            let clean = aligned && !plan.off_grid && self.cache.prefill_taint_pos.is_none();
+            let clean = aligned && !plan.off_grid && self.cache.strict_taint_pos().is_none();
             self.cache.clean = clean;
             // H4: the end of the last message is the prompt's last-but-one position (a 1-token opener)
             let prio = if self.snap_chosen == Some(n - 1) {
@@ -3683,6 +3693,7 @@ impl<E: Engine> Worker<E> {
     /// tokens newly evaluated.
     pub fn prefill_idle(&mut self, hist: &[Token], p: &GenParams) -> Result<usize, GenError> {
         let r = self.prefill_idle_inner(hist, p);
+        self.engine.set_fast_mode(FastMode::Strict);
         if let Err(GenError::Engine(e)) = &r {
             // same as `generate`: a failed call may have left the engine ahead of the cache
             eprintln!(
@@ -3703,7 +3714,14 @@ impl<E: Engine> Worker<E> {
         // v0.5.19: never clobber a live `:turbo`-prefilled session during background strict idle
         // re-prefill (`:turbo -> :turbo` keeps 100% instant reuse; `:strict` / `:fast` still clamp
         // cleanly on demand via `prepare_with_taint`).
-        if self.cache.prefill_taint_pos.is_some() {
+        // A fast expert prompt is also unsuitable for native idle
+        // replay. It would discard the live prefix and refill R4.
+        if self.cache.prefill_taint_pos.is_some()
+            || self
+                .cache
+                .fast_taint_pos
+                .is_some_and(|pos| pos < self.cache.prompt_len)
+        {
             return Ok(0);
         }
         if hist.len() < 2 || hist.len() >= self.engine.n_ctx() {
@@ -3897,7 +3915,7 @@ impl<E: Engine> Worker<E> {
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
-        // v0.5.10: prompt prefill ALWAYS runs under FastMode::Strict so strict and fast share 100% of prompt KV.
+        // Prompt controls stay strict. Optional fast experts taint their own KV.
         self.engine.set_fast_mode(FastMode::Strict);
         if p.ephemeral || p.verify {
             self.engine.set_sam_scope(None);
@@ -4434,7 +4452,11 @@ impl<E: Engine> Worker<E> {
             logits
         } else {
             let last = &prompt[n - 1..];
+            let fast_experts = self.engine.prepare_fast_experts(p.fast_mode)?;
             let logits = self.engine.prefill(last)?.to_vec();
+            if fast_experts {
+                self.cache.mark_fast_taint(n - 1);
+            }
             self.cache.appended(last);
             if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {
                 self.engine.checkpoint_prefix(true);
@@ -4660,11 +4682,8 @@ impl<E: Engine> Worker<E> {
             self.engine.set_distill_mode(p.fast_mode);
             self.engine
                 .set_strict_greedy(p.sampling.temperature == 0.0 && !p.fast_mode.is_fast());
-            self.engine.set_decode_mode(if run.copy_until > 0 {
-                FastMode::Strict
-            } else {
-                p.fast_mode
-            });
+            self.engine
+                .select_decode_mode(p.fast_mode, run.copy_until > 0)?;
         }
         if run.auto_horizon {
             self.engine.set_auto_horizon(true);
@@ -5428,7 +5447,7 @@ impl<E: Engine> Worker<E> {
                                 && echoes_prompt(&self.cache.tokens, &run.tokens);
                             if verified_copy || opening_echo {
                                 if run.copy_until == 0 {
-                                    self.engine.set_decode_mode(FastMode::Strict);
+                                    self.engine.select_decode_mode(p.fast_mode, true)?;
                                 }
                                 run.copy_until = copy_deadline(
                                     run.copy_until,
@@ -5437,7 +5456,7 @@ impl<E: Engine> Worker<E> {
                                 );
                             } else if run.copy_until != 0 && run.n_decoded >= run.copy_until {
                                 run.copy_until = 0;
-                                self.engine.set_decode_mode(p.fast_mode);
+                                self.engine.select_decode_mode(p.fast_mode, false)?;
                             }
                             if let (Some(ev), Some((past, before, start)), Some((extra, _))) =
                                 (&mut run.ev, measurement, &result)
@@ -6283,6 +6302,45 @@ mod v055_ttft_tests {
         assert_eq!(&draft[..15], &prompt[18..33]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_expert_prompt_isolated_from_strict_replay() {
+        let tok = synth_tokenizer();
+        let worker = || {
+            Worker::new(
+                StubEngine::new(4096, tok.n_vocab(), tok.eos.unwrap(), vec![20, 21, 22]),
+                12,
+            )
+        };
+        let prompt: Vec<_> = (0..300).map(|i| 30 + i % 180).collect();
+        let mut fast = greedy();
+        fast.fast_mode = FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless());
+        for tail in [true, false] {
+            let mut w = worker();
+            w.engine.fast_experts = true;
+            w.strict_t1_tail = tail;
+            w.ubatch = 64;
+            w.generate(&tok, &prompt, &fast, &mut |_| true).unwrap();
+            assert_eq!(w.cache.fast_taint_pos, Some(0));
+            assert_eq!(w.prefill_idle(&prompt, &greedy()).unwrap(), 0);
+            assert_eq!(w.cache.fast_taint_pos, Some(0));
+            assert!(w
+                .engine
+                .prefill_fast_modes
+                .iter()
+                .all(|m| *m == FastMode::Strict));
+            let strict = w.generate(&tok, &prompt, &greedy(), &mut |_| true).unwrap();
+            assert_eq!(strict.timings.cache_n, 0);
+            assert_eq!(w.cache.strict_taint_pos(), None);
+            assert_eq!(
+                strict.tokens,
+                worker()
+                    .generate(&tok, &prompt, &greedy(), &mut |_| true)
+                    .unwrap()
+                    .tokens
+            );
+        }
     }
 
     #[test]

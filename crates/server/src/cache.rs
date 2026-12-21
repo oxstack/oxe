@@ -60,7 +60,7 @@ fn supports_exact_kv_truncate<E: Engine>(eng: &E) -> bool {
 /// Which KV taint tiers a request is permitted to reuse from the prefix cache.
 ///
 /// Two-tier isolation (`v0.5.19`):
-/// - `fast_taint_pos`: first KV position decoded under `:fast` / `:turbo`.
+/// - `fast_taint_pos`: first KV position using fast experts or decoded under `:fast` / `:turbo`.
 /// - `prefill_taint_pos`: first KV position prefilled under `:turbo` approximation (e.g. Skip-Token MoE).
 /// - `:strict` clamps to `<= min(fast_taint_pos, prefill_taint_pos)`.
 /// - `:fast` allows `:fast`-decoded KV (`fast_taint_pos`), NEVER `:turbo`-prefilled KV (`<= prefill_taint_pos`).
@@ -1431,7 +1431,7 @@ impl<S> PrefixCache<S> {
         }
     }
 
-    /// Record that KV positions `>= pos` were computed under `FastMode::NearLossless` decode.
+    /// Record that KV positions `>= pos` were computed with fast experts or relaxed decode.
     pub fn mark_fast_taint(&mut self, pos: usize) {
         self.fast_taint_pos = Some(match self.fast_taint_pos {
             Some(cur) => cur.min(pos),
@@ -1447,7 +1447,7 @@ impl<S> PrefixCache<S> {
         });
     }
 
-    /// Earliest KV position tainted by either fast decode or turbo prefill (`None` = 100% strict).
+    /// Earliest KV position tainted by fast experts, fast decode or turbo prefill (`None` = 100% strict).
     pub fn strict_taint_pos(&self) -> Option<usize> {
         min_opt(self.fast_taint_pos, self.prefill_taint_pos)
     }

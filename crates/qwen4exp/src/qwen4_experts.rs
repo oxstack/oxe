@@ -3542,6 +3542,7 @@ impl Qwen4Experts {
             None => build_sidecar(weights, &geom, total_sidecar_bytes, &path, &want)?,
         };
 
+        let stq = crate::stq::Sidecar::new(weights, model_path)?;
         let memory = admission::Memory::read()?;
         let avail = memory.available;
         let effective_avail = memory.headroom();
@@ -3579,6 +3580,15 @@ impl Qwen4Experts {
             return Err("qwen4: insufficient RAM for mandatory slots after low-rank bank".into());
         }
 
+        // Keep only the mandatory demand-streaming slots for strict
+        // requests. No registered buffers or hot slabs may pin their pages.
+        let free_for_experts = if stq.stream_r4 {
+            (32 * sum_slot) as u64
+        } else {
+            free_for_experts
+        };
+        #[cfg(feature = "npu-prefill")]
+        let npu_opt = npu_opt.filter(|_| !stq.stream_r4);
         #[cfg(feature = "npu-prefill")]
         let layer_w4a8: Vec<bool> = {
             let active = npu_opt.is_some_and(|npu| npu.moe_w4a8_active());
@@ -3912,7 +3922,10 @@ impl Qwen4Experts {
                     fixed_file: true,
                     fixed_fds: vec![sidecar.as_raw_fd()],
                     defer_taskrun: true,
-                    fixed_buf: arena.as_ref().map(|a| (a.ptr as usize, a.len)),
+                    fixed_buf: arena
+                        .as_ref()
+                        .filter(|_| !stq.stream_r4)
+                        .map(|a| (a.ptr as usize, a.len)),
                     ..Default::default()
                 };
                 if cfg!(target_os = "linux") {
@@ -4030,7 +4043,7 @@ impl Qwen4Experts {
         residency::start(&geom, &pools);
         Ok(Box::new(Self {
             attn: attn::Planner::from_env(),
-            stq: crate::stq::Sidecar::new(weights, model_path),
+            stq,
             lowrank,
             geom,
             pools: UnsafeCell::new(pools),
@@ -4226,7 +4239,7 @@ impl Qwen4Experts {
     /// Spawn the low-priority preemptible background pre-warm thread for a heap-pinned
     /// `Box<Qwen4Experts>`. Yields immediately whenever `pause_prewarm()` is held by inference.
     pub fn start_background_prewarm(exp: &mut Box<Self>) {
-        if exp.prewarm_thread.is_some() || exp.prewarm.stop.load(Acquire) {
+        if exp.stq.stream_r4 || exp.prewarm_thread.is_some() || exp.prewarm.stop.load(Acquire) {
             return;
         }
         let exp_addr = (&**exp as *const Self) as usize;
@@ -4320,7 +4333,8 @@ impl Qwen4Experts {
 
     fn warm_step_bounded(&self, max_reqs: usize, max_inflight: usize) -> WarmStepStatus {
         let _lock = self.prewarm.lock.lock().unwrap();
-        if self.stq.active()
+        if self.stq.stream_r4
+            || self.stq.active()
             || self.prewarm.pauses.load(SeqCst) != 0
             || self.prewarm.stop.load(SeqCst)
         {
@@ -4637,7 +4651,7 @@ impl Qwen4Experts {
     /// non-blocking `io_uring` `Prefetch` burst into empty hot/Main slots (seeding `cnt[e] >= 1`)
     /// and places any remainder at the head of the background pre-warm priority queue.
     pub fn apply_warm_hint_list(&self, pairs: &[(u16, u16)]) -> usize {
-        if self.stq.active() {
+        if self.stq.stream_r4 || self.stq.active() {
             return 0;
         }
         let _pause = self.pause_prewarm();
@@ -5256,6 +5270,9 @@ impl Qwen4Experts {
     /// layer assuming uniform routing. A window wider than per_token_cap
     /// goes through BATCH, which can split oversized unions into waves.
     pub fn speculative_cap(&self) -> usize {
+        if self.stq.active() && self.stq.ox_configured() {
+            return MAX_DECODE_TOKENS;
+        }
         if self.is_fully_resident() || residency::WIDTH.is_some() {
             return self.per_token_cap();
         }
@@ -7094,6 +7111,32 @@ impl Qwen4Experts {
             }
         }
         self.barrier.wait(nth);
+    }
+
+    pub fn oxq2h_configured(&self) -> bool {
+        self.stq.ox_configured()
+    }
+    pub fn stream_r4(&self) -> bool {
+        self.stq.stream_r4
+    }
+
+    /// Activate before any fast graph work. A failed release must fail
+    /// the request rather than silently executing the native callback.
+    pub fn activate_oxq2h(&self) -> Result<(), String> {
+        if !self.oxq2h_configured() {
+            return Err("OXQ2H pack not configured".into());
+        }
+        if self.stq.active() {
+            return Ok(());
+        }
+        if self.stq.loaded() {
+            self.release_cpu_arena(true)?;
+        } else {
+            // Initial validation already releases R4 before faulting the pack.
+            self.prepare_stq(true)?;
+        }
+        self.stq.enable(true);
+        Ok(())
     }
 
     /// Validate and map on the first fast generation, before graph workers start.
@@ -11411,6 +11454,76 @@ mod mid_verify_tests {
                 assert_eq!(exp.warm_progress(), (2, 2));
             }
         }
+    }
+
+    #[test]
+    fn titan_graph_skips_native_io_and_restores_strict_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut exp = prewarm_fixture();
+        let snapshot = |exp: &Qwen4Experts| {
+            drop(exp.pause_for_resident_prefill().unwrap());
+            // SAFETY: fixture has no concurrent warm worker. Compare each
+            // strict record by expert ID regardless of its assigned slot.
+            unsafe {
+                (&*exp.pools.get())
+                    .iter()
+                    .flat_map(|pool| {
+                        pool.map.iter().flat_map(|&slot| {
+                            assert!(slot >= 0);
+                            std::slice::from_raw_parts(pool.slot_ptr(slot as usize), pool.slot)
+                        })
+                    })
+                    .copied()
+                    .collect::<Vec<_>>()
+            }
+        };
+        exp.io.set_trace(true);
+        let strict = snapshot(&exp);
+        assert!(!exp.io.take_stamps().is_empty());
+        exp.stq = crate::oxq2h_store::tests::titan_fixture(&dir.path().join("mini.gguf"));
+        exp.stq.stream_r4 = true;
+        Qwen4Experts::start_background_prewarm(&mut exp);
+        assert!(exp.prewarm_thread.is_none());
+        assert_eq!(exp.apply_warm_hint_list(&[(0, 1)]), 0);
+        exp.activate_oxq2h().unwrap();
+        let ud = (&*exp as *const Qwen4Experts).cast_mut().cast();
+        for m in (1..=8).chain([129]) {
+            let ids = vec![0; m * TOP_K];
+            let input: Vec<_> = (0..m * 256).map(|i| (i % 17) as f32 / 17.).collect();
+            let mut out = vec![f32::NAN; m * TOP_K * 256];
+            let mut call = FgExpertCall {
+                kind: FG_EXP_FETCH,
+                il: 0,
+                ith: 0,
+                nth: 1,
+                n_tokens: m as i32,
+                ids: ids.as_ptr(),
+                ids_nb1: TOP_K * 4,
+                src: input.as_ptr(),
+                src_nb1: 1024,
+                src_nb2: 1024,
+                dst: out.as_mut_ptr(),
+                dst_nb1: 1024,
+                dst_nb2: TOP_K * 1024,
+                router: std::ptr::null(),
+            };
+            // SAFETY: the mini pack has width 256 and every slot is disjoint.
+            unsafe {
+                expert_cb(&call, ud);
+                call.kind = FG_EXP_BATCH;
+                expert_cb(&call, ud);
+            }
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+        assert!(exp.io.take_stamps().is_empty());
+        #[cfg(target_os = "linux")]
+        {
+            let arena = exp._arena.as_ref().unwrap();
+            assert_eq!(mapped_bytes(arena.ptr, arena.len), 0);
+        }
+        exp.set_stq_decode(false);
+        assert_eq!(snapshot(&exp), strict);
+        assert!(!exp.io.take_stamps().is_empty());
     }
 
     #[test]
