@@ -1,0 +1,668 @@
+{
+  "candidate": "36fe1b5c99bee6d0080fed5893fd223d762a5833",
+  "baseline": "c6b97454ca60fa94a4527ce0f4dae936a912a8e6",
+  "hardware": "Apple M4 Pro, 16 GPU cores, 48 GiB",
+  "checkpoint": "Qwen4-35B-A3B UD-Q4_K_S, resident R4",
+  "trial": "OXE_METAL_MOE_TILES=1",
+  "greedy": {
+    "4k": {
+      "prompt_tokens": 4096,
+      "cache_tokens": 0,
+      "output_tokens": 64,
+      "prompt_sha256": "3d245d4dcb6289bda45c03dbae91997e9074999acce64374c21889bbe1257cba",
+      "tokens_le32_sha256": "3d05bc7db3bee9e7df7d27261f331cf70977cce6a106f4a958e0dd0388db3b3c",
+      "plain_score_sha256": "51ba30a200b419b1866f8fb369911dbc0a5743bffd78d9606acfe734262ce4b8",
+      "spec_score_sha256": "51ba30a200b419b1866f8fb369911dbc0a5743bffd78d9606acfe734262ce4b8"
+    },
+    "prose": {
+      "prompt_tokens": 44,
+      "cache_tokens": 0,
+      "output_tokens": 128,
+      "prompt_sha256": "53d6534611b2ed92f2a2af8e8efea977b590746b8d2f7a3498a7402722a38d06",
+      "tokens_le32_sha256": "1661f9bbbfa69d9d00cef2a1b96dbe174a1764b6ea613bc2ee219e6ae303404c",
+      "plain_score_sha256": "10a6edd89baaca46d3ab7fd451c37c93bd5c6d6ad4475d862715cf07ee6a46d9",
+      "spec_score_sha256": "af0f87699e90c13889ee6f03ae6359a52a48745da7d5c6f2d00495a2cfe805cd"
+    },
+    "code": {
+      "prompt_tokens": 53,
+      "cache_tokens": 0,
+      "output_tokens": 160,
+      "prompt_sha256": "1e9a1d7bdb4b7392ee6618862247b2f385d0d2d0c8ffdd87f88f00a5ba24aba5",
+      "tokens_le32_sha256": "3156a1abda8aa4d33259a7e93da414cbb1be8e8aea0085c909f11764781f5637",
+      "plain_score_sha256": "d60a50fa66fcbf7c38dc5bfea7c9eeade0f8ed3236fa7c2e3bb699b855db15c7",
+      "spec_score_sha256": "3d829034dbcfdd315a7a276a7fd468992c56ba0e2ea911657068f14da25c46c6"
+    },
+    "edit": {
+      "prompt_tokens": 985,
+      "cache_tokens": 0,
+      "output_tokens": 192,
+      "prompt_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+      "tokens_le32_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+      "plain_score_sha256": "075da1f217ee13e11b25c1559ddff78c1e98a296be603f8c36cdd665cb422005",
+      "spec_score_sha256": "075da1f217ee13e11b25c1559ddff78c1e98a296be603f8c36cdd665cb422005"
+    },
+    "warm": {
+      "prompt_tokens": 985,
+      "cache_tokens": 985,
+      "output_tokens": 192,
+      "prompt_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+      "tokens_le32_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+      "plain_score_sha256": "075da1f217ee13e11b25c1559ddff78c1e98a296be603f8c36cdd665cb422005",
+      "spec_score_sha256": "075da1f217ee13e11b25c1559ddff78c1e98a296be603f8c36cdd665cb422005"
+    }
+  },
+  "logits": {
+    "Aplain": {
+      "calls": 731,
+      "rows": 731,
+      "accepted": 731,
+      "accepted_row_hashes_sha256": "56f23268936826472a50ec67dfd2b2875f273a019b4143bb421bbf852107b62c"
+    },
+    "Bplain": {
+      "calls": 731,
+      "rows": 731,
+      "accepted": 731,
+      "accepted_row_hashes_sha256": "56f23268936826472a50ec67dfd2b2875f273a019b4143bb421bbf852107b62c"
+    },
+    "Aspec": {
+      "calls": 176,
+      "rows": 950,
+      "accepted": 731,
+      "accepted_row_hashes_sha256": "56f23268936826472a50ec67dfd2b2875f273a019b4143bb421bbf852107b62c"
+    },
+    "Bspec": {
+      "calls": 177,
+      "rows": 952,
+      "accepted": 731,
+      "accepted_row_hashes_sha256": "56f23268936826472a50ec67dfd2b2875f273a019b4143bb421bbf852107b62c"
+    }
+  },
+  "development_profile": {
+    "A": {
+      "1": {
+        "samples": 27,
+        "gpu": 24.3799,
+        "Router": 0.5045,
+        "Select": 0.3872,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 2.2752,
+        "Down": 1.414,
+        "combined": 3.6855,
+        "experts": 320,
+        "rate": 164.4508,
+        "Gdn": 0.4299,
+        "Head": 1.8225
+      },
+      "2": {
+        "samples": 39,
+        "gpu": 27.843,
+        "Router": 0.508,
+        "Select": 0.4265,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 3.4313,
+        "Down": 2.0427,
+        "combined": 5.4814,
+        "experts": 497,
+        "rate": 170.9335,
+        "Gdn": 0.3823,
+        "Head": 1.898
+      },
+      "4": {
+        "samples": 31,
+        "gpu": 34.2312,
+        "Router": 0.5366,
+        "Select": 0.4918,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 5.6745,
+        "Down": 3.4532,
+        "combined": 9.1277,
+        "experts": 752,
+        "rate": 156.04,
+        "Gdn": 0.5109,
+        "Head": 2.4517
+      },
+      "6": {
+        "samples": 30,
+        "gpu": 51.6866,
+        "Router": 0.5708,
+        "Select": 0.074,
+        "Choose": 0.3239,
+        "Tiles": 0.1253,
+        "GateUp": 8.9485,
+        "Down": 5.3879,
+        "combined": 14.3425,
+        "experts": 1252.5,
+        "rate": 165.4541,
+        "Gdn": 0.6392,
+        "Head": 3.9665
+      },
+      "8": {
+        "samples": 23,
+        "gpu": 61.4868,
+        "Router": 0.7736,
+        "Select": 0.0745,
+        "Choose": 0.3251,
+        "Tiles": 0.1265,
+        "GateUp": 11.3885,
+        "Down": 8.5152,
+        "combined": 19.8595,
+        "experts": 1519,
+        "rate": 143.4752,
+        "Gdn": 0.7969,
+        "Head": 5.1446
+      },
+      "16": {
+        "samples": 11,
+        "gpu": 103.6604,
+        "Router": 1.3256,
+        "Select": 0.0743,
+        "Choose": 0.3239,
+        "Tiles": 0.1308,
+        "GateUp": 20.3268,
+        "Down": 15.3149,
+        "combined": 35.6417,
+        "experts": 2385,
+        "rate": 126.7382,
+        "Gdn": 1.4339,
+        "Head": 11.3203
+      },
+      "25": {
+        "samples": 7,
+        "gpu": 157.5604,
+        "Router": 2.4278,
+        "Select": 0.0745,
+        "Choose": 0.3216,
+        "Tiles": 0.1328,
+        "GateUp": 29.5216,
+        "Down": 22.1576,
+        "combined": 51.6792,
+        "experts": 3058,
+        "rate": 112.0726,
+        "Gdn": 2.1784,
+        "Head": 19.3568
+      }
+    },
+    "B": {
+      "1": {
+        "samples": 27,
+        "gpu": 24.8761,
+        "Router": 0.5411,
+        "Select": 0.416,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 2.3531,
+        "Down": 1.4461,
+        "combined": 3.8015,
+        "experts": 320,
+        "rate": 159.4311,
+        "Gdn": 0.4463,
+        "Head": 1.8737
+      },
+      "2": {
+        "samples": 39,
+        "gpu": 27.53,
+        "Router": 0.5082,
+        "Select": 0.4148,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 3.3972,
+        "Down": 2.0558,
+        "combined": 5.455,
+        "experts": 497,
+        "rate": 172.3076,
+        "Gdn": 0.3807,
+        "Head": 1.8989
+      },
+      "4": {
+        "samples": 28,
+        "gpu": 34.161,
+        "Router": 0.4542,
+        "Select": 0.4091,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 5.476,
+        "Down": 3.4364,
+        "combined": 8.9308,
+        "experts": 782.0,
+        "rate": 165.9034,
+        "Gdn": 0.5018,
+        "Head": 2.4475
+      },
+      "6": {
+        "samples": 30,
+        "gpu": 51.2278,
+        "Router": 0.5745,
+        "Select": 0.4109,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 9.0297,
+        "Down": 5.411,
+        "combined": 14.4386,
+        "experts": 1252.5,
+        "rate": 165.3255,
+        "Gdn": 0.6421,
+        "Head": 3.959
+      },
+      "8": {
+        "samples": 23,
+        "gpu": 59.7582,
+        "Router": 0.772,
+        "Select": 0.4155,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 11.414,
+        "Down": 6.9652,
+        "combined": 18.3474,
+        "experts": 1519,
+        "rate": 156.4017,
+        "Gdn": 0.7999,
+        "Head": 5.1425
+      },
+      "16": {
+        "samples": 11,
+        "gpu": 103.3822,
+        "Router": 1.3285,
+        "Select": 0.0746,
+        "Choose": 0.3289,
+        "Tiles": 0.131,
+        "GateUp": 20.42,
+        "Down": 15.4225,
+        "combined": 35.8425,
+        "experts": 2385,
+        "rate": 126.0284,
+        "Gdn": 1.4325,
+        "Head": 11.3155
+      },
+      "25": {
+        "samples": 7,
+        "gpu": 158.146,
+        "Router": 2.419,
+        "Select": 0.0752,
+        "Choose": 0.3258,
+        "Tiles": 0.1366,
+        "GateUp": 29.8043,
+        "Down": 22.2001,
+        "combined": 52.0044,
+        "experts": 3058,
+        "rate": 111.8435,
+        "Gdn": 2.1943,
+        "Head": 19.346
+      }
+    }
+  },
+  "live": {
+    "A1": {
+      "4k": {
+        "tok_s": 708.8814215784528,
+        "ttft_ms": 5789.35,
+        "chain_gpu_ms": 5218.441
+      },
+      "prose": {
+        "tok_s": 74.84305252551557,
+        "ttft_ms": 301.82
+      },
+      "code": {
+        "tok_s": 79.55991927900315,
+        "ttft_ms": 255.0
+      },
+      "edit": {
+        "tok_s": 117.0374499028968,
+        "ttft_ms": 1490.05
+      },
+      "warm": {
+        "tok_s": 152.56420099633272,
+        "ttft_ms": 2.31
+      }
+    },
+    "B1": {
+      "4k": {
+        "tok_s": 652.3978138222526,
+        "ttft_ms": 6285.51,
+        "chain_gpu_ms": 5249.404
+      },
+      "prose": {
+        "tok_s": 75.2552652571221,
+        "ttft_ms": 312.51
+      },
+      "code": {
+        "tok_s": 80.92509862330388,
+        "ttft_ms": 259.95
+      },
+      "edit": {
+        "tok_s": 122.76285147674136,
+        "ttft_ms": 1497.41
+      },
+      "warm": {
+        "tok_s": 152.2256409088371,
+        "ttft_ms": 2.52
+      }
+    },
+    "B2": {
+      "4k": {
+        "tok_s": 705.5029647906914,
+        "ttft_ms": 5812.28,
+        "chain_gpu_ms": 5239.648
+      },
+      "prose": {
+        "tok_s": 77.16435464978537,
+        "ttft_ms": 312.0
+      },
+      "code": {
+        "tok_s": 82.28888771199779,
+        "ttft_ms": 270.82
+      },
+      "edit": {
+        "tok_s": 127.49029736087952,
+        "ttft_ms": 1508.78
+      },
+      "warm": {
+        "tok_s": 152.55337704609983,
+        "ttft_ms": 2.5
+      }
+    },
+    "A2": {
+      "4k": {
+        "tok_s": 708.608115946003,
+        "ttft_ms": 5783.97,
+        "chain_gpu_ms": 5214.584
+      },
+      "prose": {
+        "tok_s": 74.4240187821803,
+        "ttft_ms": 310.94
+      },
+      "code": {
+        "tok_s": 77.5477542451239,
+        "ttft_ms": 664.4
+      },
+      "edit": {
+        "tok_s": 115.74287456858418,
+        "ttft_ms": 1490.97
+      },
+      "warm": {
+        "tok_s": 152.28462123882423,
+        "ttft_ms": 2.46
+      }
+    }
+  },
+  "isolated": {
+    "A": {
+      "1": {
+        "samples": 27,
+        "gpu": 24.6667,
+        "Router": 0.4855,
+        "Select": 0.3975,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 2.2478,
+        "Down": 1.4112,
+        "combined": 3.6562,
+        "experts": 320,
+        "rate": 165.7682,
+        "Gdn": 0.4301,
+        "Head": 1.7954
+      },
+      "2": {
+        "samples": 39,
+        "gpu": 28.4453,
+        "Router": 0.4922,
+        "Select": 0.4538,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 3.3952,
+        "Down": 2.0426,
+        "combined": 5.4378,
+        "experts": 497,
+        "rate": 172.7577,
+        "Gdn": 0.3798,
+        "Head": 1.8736
+      },
+      "4": {
+        "samples": 28,
+        "gpu": 35.784,
+        "Router": 0.5433,
+        "Select": 0.5215,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 5.6937,
+        "Down": 3.4685,
+        "combined": 9.1642,
+        "experts": 782.0,
+        "rate": 161.5139,
+        "Gdn": 0.5067,
+        "Head": 2.4472
+      },
+      "6": {
+        "samples": 30,
+        "gpu": 53.9129,
+        "Router": 0.666,
+        "Select": 0.0834,
+        "Choose": 0.3274,
+        "Tiles": 0.1351,
+        "GateUp": 8.9031,
+        "Down": 5.3882,
+        "combined": 14.289,
+        "experts": 1252.5,
+        "rate": 166.0473,
+        "Gdn": 0.6421,
+        "Head": 3.9695
+      },
+      "8": {
+        "samples": 23,
+        "gpu": 63.0146,
+        "Router": 0.8488,
+        "Select": 0.0809,
+        "Choose": 0.3268,
+        "Tiles": 0.1367,
+        "GateUp": 11.3709,
+        "Down": 8.508,
+        "combined": 19.9165,
+        "experts": 1519,
+        "rate": 144.2281,
+        "Gdn": 0.7988,
+        "Head": 5.1436
+      },
+      "16": {
+        "samples": 11,
+        "gpu": 105.2636,
+        "Router": 1.3901,
+        "Select": 0.0866,
+        "Choose": 0.3276,
+        "Tiles": 0.1368,
+        "GateUp": 20.2716,
+        "Down": 15.3784,
+        "combined": 35.65,
+        "experts": 2385,
+        "rate": 126.7086,
+        "Gdn": 1.4314,
+        "Head": 11.3125
+      },
+      "25": {
+        "samples": 7,
+        "gpu": 158.2448,
+        "Router": 2.4229,
+        "Select": 0.0793,
+        "Choose": 0.3204,
+        "Tiles": 0.1353,
+        "GateUp": 29.4305,
+        "Down": 22.0054,
+        "combined": 51.4358,
+        "experts": 3058,
+        "rate": 112.6029,
+        "Gdn": 2.186,
+        "Head": 19.3128
+      }
+    },
+    "B": {
+      "1": {
+        "samples": 27,
+        "gpu": 24.3264,
+        "Router": 0.4841,
+        "Select": 0.4162,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 2.2348,
+        "Down": 1.4105,
+        "combined": 3.6446,
+        "experts": 320,
+        "rate": 166.2934,
+        "Gdn": 0.4285,
+        "Head": 1.79
+      },
+      "2": {
+        "samples": 39,
+        "gpu": 28.3322,
+        "Router": 0.492,
+        "Select": 0.4322,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 3.3328,
+        "Down": 2.037,
+        "combined": 5.3775,
+        "experts": 497,
+        "rate": 174.8298,
+        "Gdn": 0.3805,
+        "Head": 1.872
+      },
+      "4": {
+        "samples": 28,
+        "gpu": 35.0329,
+        "Router": 0.4801,
+        "Select": 0.4388,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 5.4391,
+        "Down": 3.4319,
+        "combined": 8.8807,
+        "experts": 782.0,
+        "rate": 166.7782,
+        "Gdn": 0.5051,
+        "Head": 2.4468
+      },
+      "6": {
+        "samples": 30,
+        "gpu": 51.9597,
+        "Router": 0.6276,
+        "Select": 0.4263,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 8.9694,
+        "Down": 5.3825,
+        "combined": 14.3611,
+        "experts": 1252.5,
+        "rate": 165.9361,
+        "Gdn": 0.6421,
+        "Head": 3.9652
+      },
+      "8": {
+        "samples": 23,
+        "gpu": 60.1272,
+        "Router": 0.8261,
+        "Select": 0.4309,
+        "Choose": 0.0,
+        "Tiles": 0.0,
+        "GateUp": 11.3264,
+        "Down": 6.9517,
+        "combined": 18.26,
+        "experts": 1519,
+        "rate": 156.2375,
+        "Gdn": 0.8,
+        "Head": 5.1417
+      },
+      "16": {
+        "samples": 11,
+        "gpu": 104.506,
+        "Router": 1.3645,
+        "Select": 0.0796,
+        "Choose": 0.3266,
+        "Tiles": 0.1349,
+        "GateUp": 20.1855,
+        "Down": 15.4367,
+        "combined": 35.6221,
+        "experts": 2385,
+        "rate": 126.8079,
+        "Gdn": 1.4328,
+        "Head": 11.3023
+      },
+      "25": {
+        "samples": 7,
+        "gpu": 157.6383,
+        "Router": 2.438,
+        "Select": 0.0803,
+        "Choose": 0.3231,
+        "Tiles": 0.136,
+        "GateUp": 29.3855,
+        "Down": 22.194,
+        "combined": 51.587,
+        "experts": 3058,
+        "rate": 112.2728,
+        "Gdn": 2.192,
+        "Head": 19.2868
+      }
+    }
+  },
+  "discarded_trial": {
+    "2": {
+      "samples": 40,
+      "gpu": 28.1301,
+      "Router": 0.4898,
+      "Select": 0.4637,
+      "Choose": 0.0,
+      "Tiles": 0.0,
+      "GateUp": 3.318,
+      "Down": 2.0351,
+      "combined": 5.3563,
+      "experts": 496.5,
+      "rate": 175.6281,
+      "Gdn": 0.3752,
+      "Head": 1.8771
+    },
+    "4": {
+      "samples": 29,
+      "gpu": 35.083,
+      "Router": 0.4667,
+      "Select": 0.5167,
+      "Choose": 0.0,
+      "Tiles": 0.0,
+      "GateUp": 6.7472,
+      "Down": 3.4349,
+      "combined": 10.1907,
+      "experts": 781,
+      "rate": 143.5912,
+      "Gdn": 0.5002,
+      "Head": 2.4504
+    },
+    "6": {
+      "samples": 30,
+      "gpu": 55.9035,
+      "Router": 0.5778,
+      "Select": 0.742,
+      "Choose": 0.0,
+      "Tiles": 0.0,
+      "GateUp": 10.6037,
+      "Down": 5.3706,
+      "combined": 15.9487,
+      "experts": 1252.5,
+      "rate": 148.7972,
+      "Gdn": 0.6356,
+      "Head": 6.6395
+    },
+    "8": {
+      "samples": 23,
+      "gpu": 62.2801,
+      "Router": 0.7839,
+      "Select": 0.8879,
+      "Choose": 0.0,
+      "Tiles": 0.0,
+      "GateUp": 14.2455,
+      "Down": 6.9585,
+      "combined": 21.1545,
+      "experts": 1519,
+      "rate": 135.5101,
+      "Gdn": 0.7897,
+      "Head": 5.1451
+    }
+  }
+}
