@@ -65,6 +65,51 @@ entry oxe_w5_conv
 .Lconv_done:
 finish oxe_w5_conv
 
+// x15 input, x16 weights, x12 scratch, x1 destination, x17 blocks.
+// Retain a full normalized row when a float projection needs it.
+.macro weighted_q8_blocks retain
+.Lw5_block\@:
+    mov x3,x12
+    movi v0.4s,#0
+    movi v1.4s,#0
+    mov w7,#16
+.Lw5_weight\@:
+    ldp q4,q5,[x15],#32
+    ldp q6,q7,[x15],#32
+    ldp q16,q17,[x16],#32
+    ldp q18,q19,[x16],#32
+    fmul v4.4s,v4.4s,v23.s[0]
+    fmul v5.4s,v5.4s,v23.s[0]
+    fmul v6.4s,v6.4s,v23.s[0]
+    fmul v7.4s,v7.4s,v23.s[0]
+    fmul v4.4s,v4.4s,v16.4s
+    fmul v5.4s,v5.4s,v17.4s
+    fmul v6.4s,v6.4s,v18.4s
+    fmul v7.4s,v7.4s,v19.4s
+    stp q4,q5,[x3],#32
+    stp q6,q7,[x3],#32
+    fmax v16.4s,v4.4s,v5.4s
+    fmin v17.4s,v4.4s,v5.4s
+    fmax v18.4s,v6.4s,v7.4s
+    fmin v19.4s,v6.4s,v7.4s
+    fmax v16.4s,v16.4s,v18.4s
+    fmin v17.4s,v17.4s,v19.4s
+    fmax v0.4s,v0.4s,v16.4s
+    fmin v1.4s,v1.4s,v17.4s
+    subs w7,w7,#1
+    b.ne .Lw5_weight\@
+    fmaxv s0,v0.4s
+    fminv s1,v1.4s
+    mov x0,x12
+    pack_q8k 1,1
+8:
+    add x1,x1,#292
+.if \retain
+    add x12,x12,#1024
+.endif
+    subs x17,x17,#1
+    b.ne .Lw5_block\@
+.endm
 // x0 descriptors {xin, add, packed}, x1 norm, x2 tile, x3 width,
 // x4 lanes (1..4 or 8), x5 projection pointers, s0 epsilon. Keep one
 // independent ordered double chain per lane. Null add means QKV.
@@ -229,43 +274,7 @@ entry oxe_w5_norm
     add x10,x10,#24
     mov x16,x11
     lsr x17,x13,#8
-.Lw5_block:
-    mov x3,x12
-    movi v0.4s,#0
-    movi v1.4s,#0
-    mov w7,#16
-.Lw5_weight:
-    ldp q4,q5,[x15],#32
-    ldp q6,q7,[x15],#32
-    ldp q16,q17,[x16],#32
-    ldp q18,q19,[x16],#32
-    .irp i,4,5,6,7
-    fmul v\i\().4s,v\i\().4s,v23.s[0]
-    .endr
-    fmul v4.4s,v4.4s,v16.4s
-    fmul v5.4s,v5.4s,v17.4s
-    fmul v6.4s,v6.4s,v18.4s
-    fmul v7.4s,v7.4s,v19.4s
-    stp q4,q5,[x3],#32
-    stp q6,q7,[x3],#32
-    fmax v16.4s,v4.4s,v5.4s
-    fmin v17.4s,v4.4s,v5.4s
-    fmax v18.4s,v6.4s,v7.4s
-    fmin v19.4s,v6.4s,v7.4s
-    fmax v16.4s,v16.4s,v18.4s
-    fmin v17.4s,v17.4s,v19.4s
-    fmax v0.4s,v0.4s,v16.4s
-    fmin v1.4s,v1.4s,v17.4s
-    subs w7,w7,#1
-    b.ne .Lw5_weight
-    fmaxv s0,v0.4s
-    fminv s1,v1.4s
-    mov x0,x12
-    pack_q8k 1,1
-8:
-    add x1,x1,#292
-    subs x17,x17,#1
-    b.ne .Lw5_block
+    weighted_q8_blocks 0
     ext v23.16b,v23.16b,v23.16b,#4
     subs x14,x14,#1
     b.eq .Lw7_done

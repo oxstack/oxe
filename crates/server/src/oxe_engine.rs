@@ -979,10 +979,6 @@ fn dspark_defer_prefill() -> bool {
 /// Cap on lazily queued prompt taps before flushing older chunks so multi-10K prompts stay
 /// bounded in RAM while keeping the final prompt tail deferred past Token #1.
 const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
-/// Chunked-prefill pending flush cap for DSpark: flushes earlier prompt chunks onto the prefill
-/// team into DSpark's full `max_ctx` (default 2048) KV cache so decode step #1 never stalls on
-/// >512 queued tokens while single-chunk prompts up to `max_ctx` stay 100% lazily deferred.
-const DSPARK_CHUNK_DEFER_CAP: usize = 512;
 
 // This identifies the whole scheduling policy, including CPU continuation
 // and fallback. The store opens before the first prompt is submitted.
@@ -1078,15 +1074,12 @@ fn dspark_prefill_batched(
     // No-op when kv_len == p0 && sam.len() == p0; clears any stale speculative rewind state.
     d.sync(p0);
     let t0 = std::time::Instant::now();
-    let max_ctx = model::dflash::dspark_max_ctx_from_env();
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let (g, injected) = if p0 == 0 && oxe_metal::resident_enabled() {
         let mut injected = false;
         let anchor = oxe_metal::resident_dspark(eng, tokens, &mut |features| {
-            let count = tokens.len().min(max_ctx);
-            let skip = tokens.len() - count;
             d.model
-                .push_target_features(team, &features[skip * 10240..], skip, count);
+                .queue_prefill_features(team, features, p0, tokens.len());
             injected = true;
         });
         if let Some(tok) = anchor {
@@ -1116,31 +1109,11 @@ fn dspark_prefill_batched(
     );
     let t1 = std::time::Instant::now();
     if !injected {
-        let tapped = eng.tapped_prefill();
-        let tap_dim = if tokens.is_empty() {
-            0
-        } else {
-            tapped.len() / tokens.len()
-        };
-        // Keep full `max_ctx` (default 2048) tokens in DSpark KV, while flushing older chunks on the
-        // prefill team once pending taps exceed `min(512, max_ctx)` so decode step #1 stays fast.
-        let defer_cap = DSPARK_CHUNK_DEFER_CAP.min(max_ctx);
-        if tokens.len() > max_ctx {
-            let skip = tokens.len() - max_ctx;
-            d.model
-                .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
-        } else if dspark_defer_prefill() && d.model.kv_len() == p0 {
-            let cur_pending = d
-                .model
-                .kv_len()
-                .saturating_sub(d.model.materialized_kv_len());
-            if cur_pending > 0 && cur_pending + tokens.len() > defer_cap {
-                d.model.flush_pending(team);
-            }
-            d.model.queue_target_features(tapped, p0, tokens.len());
-        } else {
-            d.model.push_target_features(team, tapped, p0, tokens.len());
-        }
+        d.model
+            .queue_prefill_features(team, eng.tapped_prefill(), p0, tokens.len());
+    }
+    if !dspark_defer_prefill() {
+        d.model.flush_pending(team);
     }
     d.sam.extend_slice(tokens);
     d.model.observe_tokens(tokens);

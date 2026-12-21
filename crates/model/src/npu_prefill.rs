@@ -258,6 +258,7 @@ pub struct Stats {
     pub moe_enabled: bool,
     pub moe_slab_supported: bool,
     pub moe_q6k_supported: bool,
+    /// Minimum resident slot count across routed layers, including the shared expert.
     pub moe_hot_slots_per_layer: usize,
     pub moe_hot_slabs: usize,
     pub moe_hot_bytes: usize,
@@ -435,10 +436,11 @@ impl Drop for PrefillHmxLeaseGuard<'_> {
     }
 }
 
-// Limit automatic dispatch to the mid-sized passes that benefited on v73.
-// Short edits and full 4K MiniCPM5 passes remain on ordinary FastRPC.
-fn auto_prefill_stream(arch: &str, tokens: usize) -> bool {
-    arch == "minicpm5_moe" && (2048..=3072).contains(&tokens)
+// Keep the single-PD policy for measured mid-sized passes. Multi-PD passes
+// can also use the ring for the full 4K chunk.
+fn auto_prefill_stream(arch: &str, tokens: usize, sessions: usize) -> bool {
+    let max_rows = if sessions > 1 { MAX_PREFILL_ROWS } else { 3072 };
+    arch == "minicpm5_moe" && (2048..=max_rows).contains(&tokens)
 }
 
 struct PdUsage {
@@ -458,6 +460,7 @@ struct PdUsage {
     resmode_releases: AtomicU64,
     lease_depth: AtomicUsize,
     stream_active: AtomicBool,
+    stream_capable: AtomicBool,
 }
 
 impl PdUsage {
@@ -476,6 +479,7 @@ impl PdUsage {
             resmode_releases: AtomicU64::new(0),
             lease_depth: AtomicUsize::new(0),
             stream_active: AtomicBool::new(false),
+            stream_capable: AtomicBool::new(false),
         }
     }
 
@@ -515,6 +519,8 @@ impl PdUsage {
 struct BoundedBackend {
     inner: Box<dyn Backend>,
     usage: Arc<PdUsage>,
+    #[cfg(feature = "npu-device")]
+    guarded_dma: bool,
 }
 
 impl Backend for BoundedBackend {
@@ -546,6 +552,10 @@ impl Backend for BoundedBackend {
             .ok_or("npu prefill: reserved capacity overflow")?;
         if next > MAX_PD_BYTES {
             return Err("npu prefill: local reserved-capacity limit3.5GiB/PD".into());
+        }
+        #[cfg(feature = "npu-device")]
+        if self.guarded_dma && bytes > multipd::live_dma_budget().unwrap_or_default() {
+            return Err("npu prefill: rpcmem_alloc exceeds available host or CMA budget".into());
         }
         let b = self.inner.alloc(s, bytes)?;
         self.usage.reserved[s].store(next, Ordering::Release);
@@ -649,6 +659,12 @@ impl Backend for BoundedBackend {
     }
     fn prefill_stream(&mut self, active: bool) {
         self.inner.prefill_stream(active);
+    }
+    fn supports_stream(&mut self) -> bool {
+        self.inner.supports_stream()
+    }
+    fn session_failed(&self) -> bool {
+        self.inner.session_failed()
     }
     fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
         self.inner.set_resmode(s, hold)?;
@@ -4065,13 +4081,15 @@ unsafe impl Sync for Prefill {}
 
 impl Drop for Prefill {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.async_slot.lock() {
+        {
+            let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
             s.shutdown = true;
             self.async_cv.notify_all();
         }
         if let Some(h) = self.async_thread.take() {
             let _ = h.join();
         }
+        self.stop_prefill_stream();
         let _ = self.ctx.release_resmode();
     }
 }
@@ -4390,7 +4408,10 @@ impl Prefill {
         tokens: usize,
     ) -> PrefillHmxLeaseGuard<'_> {
         let outer = self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel) == 0;
-        if outer && auto_prefill_stream(arch, tokens) {
+        if outer
+            && self.pd_usage.stream_capable.load(Ordering::Acquire)
+            && auto_prefill_stream(arch, tokens, self.ctx.sessions())
+        {
             self.pd_usage.stream_active.store(true, Ordering::Release);
             self.ctx.prefill_stream(true);
         }
@@ -4399,10 +4420,14 @@ impl Prefill {
 
     fn end_prefill_lease(&self) {
         self.drain_async();
+        self.stop_prefill_stream();
+        let _ = self.ctx.release_resmode();
+    }
+
+    fn stop_prefill_stream(&self) {
         if self.pd_usage.stream_active.swap(false, Ordering::AcqRel) {
             self.ctx.prefill_stream(false);
         }
-        let _ = self.ctx.release_resmode();
     }
 
     /// Current multi-session `OXN_RES_HOLD` lease state and acquire/release counts.
@@ -4539,12 +4564,60 @@ impl Prefill {
         }
     }
 
+    pub(crate) fn prepare(
+        plan: &Plan,
+        ws: &WeightStore,
+        g: &gguf::Gguf,
+        model_sha: &str,
+        backend: Box<dyn Backend>,
+        cfg: Config,
+        pack_cpus: &[usize],
+    ) -> Result<Self, String> {
+        #[cfg(feature = "npu-device")]
+        if backend.name() == "device"
+            && plan.desc.arch == "minicpm5_moe"
+            && plan.desc.n_expert == 160
+            && plan.desc.n_embd == 2048
+            && plan.desc.ff_exp == 512
+            && plan.layers.len() == 28
+            && npu_moe_env_enabled()
+        {
+            return Self::prepare_minicpm5_device(plan, ws, g, model_sha, backend, cfg, pack_cpus);
+        }
+        Self::prepare_on_backend(plan, ws, g, model_sha, backend, cfg, pack_cpus)
+    }
+
+    #[cfg(feature = "npu-device")]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_minicpm5_device(
+        plan: &Plan,
+        ws: &WeightStore,
+        g: &gguf::Gguf,
+        model_sha: &str,
+        mut backend: Box<dyn Backend>,
+        cfg: Config,
+        pack_cpus: &[usize],
+    ) -> Result<Self, String> {
+        if !backend.supports_moe_ffn_slab() {
+            return Self::prepare_on_backend(plan, ws, g, model_sha, backend, cfg, pack_cpus);
+        }
+        multipd::prepare(
+            multipd::live_dma_budget(),
+            backend,
+            |backend| backend.sessions(),
+            |sessions| {
+                oxn::device::Device::open(sessions).map(|dev| Box::new(dev) as Box<dyn Backend>)
+            },
+            |backend| Self::prepare_on_backend(plan, ws, g, model_sha, backend, cfg, pack_cpus),
+        )
+    }
+
     #[expect(
         clippy::manual_is_multiple_of,
         clippy::needless_range_loop,
         clippy::type_complexity
     )]
-    pub(crate) fn prepare(
+    fn prepare_on_backend(
         plan: &Plan,
         ws: &WeightStore,
         g: &gguf::Gguf,
@@ -4605,9 +4678,13 @@ impl Prefill {
             return Err("npu prefill: backend session count must be 1..=8".into());
         }
         let pd_usage = Arc::new(PdUsage::new(ns));
+        #[cfg(feature = "npu-device")]
+        let guarded_dma = backend.name() == "device" && plan.desc.arch == "minicpm5_moe";
         let mut backend = Box::new(BoundedBackend {
             inner: backend,
             usage: Arc::clone(&pd_usage),
+            #[cfg(feature = "npu-device")]
+            guarded_dma,
         });
         let act_bytes = if cfg.act_bytes == 0 || cfg.act_bytes == DEFAULT_ACT_BYTES {
             if plan.desc.has_moe_ffn() && plan.desc.n_embd <= 4096 {
@@ -4687,6 +4764,10 @@ impl Prefill {
 
         let native_quant_ok =
             cfg.weights == WFmt::W8 && !w8a8_active && ctx.supports_gemm_native_quant();
+        pd_usage.stream_capable.store(
+            plan.desc.arch == "minicpm5_moe" && ctx.supports_stream(),
+            Ordering::Release,
+        );
         let batch_supported = ctx.supports_batch();
         let swiglu_supported = batch_supported
             && if w8a8_active {
@@ -5958,12 +6039,20 @@ impl Prefill {
             }
         }
         let any_moe_staging = moe.iter().any(Option::is_some);
+        #[cfg(feature = "npu-device")]
+        if guarded_dma
+            && ns > 1
+            && moe_layers.iter().enumerate().any(|(layer, meta)| {
+                meta.is_some() && moe[sess_for_blk(layer % n_phys_blocks)].is_none()
+            })
+        {
+            return Err("npu prefill: rpcmem_alloc could not stage MoE on every PD".into());
+        }
 
         let mut hot_caches: Vec<Option<UnsafeCell<LayerHotCache>>> =
             (0..plan.layers.len()).map(|_| None).collect();
         let mut layer_windows: Vec<Option<UnsafeCell<LayerWindowCache>>> =
             (0..ns).map(|_| None).collect();
-        let mut moe_hot_slots_per_layer = usize::MAX;
         let mut moe_hot_slabs = 0usize;
         let mut moe_hot_bytes = 0usize;
         let mut moe_window_slots = 0usize;
@@ -5996,12 +6085,8 @@ impl Prefill {
                 let reserved = pd_usage.reserved_bytes(s);
                 let used_slots = pd_usage.used_slots(s);
                 let avail_bytes = HOT_TIER_PD_CAP.saturating_sub(reserved);
-                // Reserve 1 FastRPC slot for `OXN_OP_BATCH` command buffer ONLY if not already
-                // allocated (reclaims slot #32 when `cmd_bufs[s]` is already mapped!).
-                let reserve_cmd_slot = usize::from(batch_supported && cmd_bufs[s].is_none());
-                let avail_slots = oxn::MAX_SLOTS
-                    .saturating_sub(reserve_cmd_slot)
-                    .saturating_sub(used_slots);
+                // Leave one slot available even when a command buffer is already mapped.
+                let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
                 let total_need_bytes = sum_slot.saturating_mul(max_slots);
                 let max_useful_bytes = total_need_bytes.min(avail_bytes);
 
@@ -6039,7 +6124,6 @@ impl Prefill {
                         let (fit_n, per_layer_segs) =
                             pack_hot_slabs_multi_slice(&slot_bytes_vec, max_slots, &pool_lens);
                         if fit_n > 0 {
-                            moe_hot_slots_per_layer = moe_hot_slots_per_layer.min(fit_n);
                             moe_hot_slabs += pool_bufs.len();
                             moe_hot_bytes += pool_lens.iter().copied().sum::<usize>();
                             for (ei, segs) in per_layer_segs.into_iter().enumerate() {
@@ -6232,7 +6316,6 @@ impl Prefill {
                         let (fit_n, per_layer_segs) =
                             pack_hot_slabs_multi_slice(&slot_bytes_vec, max_slots, &hot_lens);
                         if fit_n > 0 {
-                            moe_hot_slots_per_layer = moe_hot_slots_per_layer.min(fit_n);
                             moe_hot_slabs += hot_bufs.len();
                             moe_hot_bytes += pool_bytes;
                             for (ei, segs) in per_layer_segs.into_iter().enumerate() {
@@ -6291,8 +6374,8 @@ impl Prefill {
                 }
             }
         }
-        if moe_hot_slots_per_layer == usize::MAX {
-            moe_hot_slots_per_layer = 0;
+        if ctx.session_failed() {
+            return Err("npu prefill: FastRPC table setup left the session unusable".into());
         }
 
         // Wave 12B / v0.5.18: Build `W4a8HostBank` (parallelized across CPU cores) BEFORE
@@ -6368,6 +6451,19 @@ impl Prefill {
                 w4a8_host_bank.as_ref(),
             )));
         }
+
+        let moe_hot_slots_per_layer = plan
+            .layers
+            .iter()
+            .zip(&mut hot_caches)
+            .filter(|(layer, _)| matches!(layer.ffn, Ffn::Moe(_)))
+            .map(|(_, cache)| {
+                cache
+                    .as_mut()
+                    .map_or(0, |cell| cell.get_mut().total_slots())
+            })
+            .min()
+            .unwrap_or(0);
 
         // If any layer wanted `shexp_in_slot0` but did NOT get a hot slice (e.g. staging/hot-tier
         // skipped), clear `shexp_in_slot0` so `pf_moe` runs `shexp` cleanly on CPU!
@@ -9487,6 +9583,8 @@ mod tests {
         let mut b = BoundedBackend {
             inner: Box::new(NoCalls),
             usage: Arc::clone(&usage),
+            #[cfg(feature = "npu-device")]
+            guarded_dma: false,
         };
         assert!(b.alloc(0, 4096).unwrap_err().contains("reserved-capacity"));
         assert!(b.alloc(0, usize::MAX).unwrap_err().contains("overflow"));
@@ -9581,6 +9679,8 @@ mod tests {
                 calls: calls.clone(),
             }),
             usage: Arc::clone(&pd_usage),
+            #[cfg(feature = "npu-device")]
+            guarded_dma: false,
         };
         let mut ctx = NpuCtx::new(
             Box::new(backend),
@@ -10607,6 +10707,8 @@ mod tests {
         let mut bb_on = BoundedBackend {
             inner: Box::new(caps_be),
             usage: Arc::clone(&usage),
+            #[cfg(feature = "npu-device")]
+            guarded_dma: false,
         };
         assert!(bb_on.supports_moe_ffn());
         assert!(bb_on.supports_moe_ffn_slab());
@@ -10687,6 +10789,8 @@ mod tests {
         let mut legacy = BoundedBackend {
             inner: Box::new(oxn::emu::Emu::new(8 << 20, 1)),
             usage: Arc::new(PdUsage::new(1)),
+            #[cfg(feature = "npu-device")]
+            guarded_dma: false,
         };
         assert!(!legacy.supports_moe_ffn());
         assert!(!legacy.supports_hc_pre_gated());
@@ -16625,13 +16729,15 @@ mod tests {
     #[test]
     fn auto_stream_only_for_measured_prefill_sizes() {
         for tokens in [1, 16, 983, 1066, 2047, 3073, 4061] {
-            assert!(!auto_prefill_stream("minicpm5_moe", tokens));
+            assert!(!auto_prefill_stream("minicpm5_moe", tokens, 1));
         }
         for tokens in [2048, 2129, 3072] {
-            assert!(auto_prefill_stream("minicpm5_moe", tokens));
+            assert!(auto_prefill_stream("minicpm5_moe", tokens, 1));
         }
-        assert!(!auto_prefill_stream("nanbeige", 2414));
-        assert!(!auto_prefill_stream("other", 2048));
+        assert!(!auto_prefill_stream("nanbeige", 2414, 3));
+        assert!(!auto_prefill_stream("other", 2048, 3));
+        assert!(auto_prefill_stream("minicpm5_moe", 4096, 3));
+        assert!(!auto_prefill_stream("minicpm5_moe", 4097, 3));
     }
 
     fn make_minimal_prefill_for_dual_test(act_bytes: usize, out_bytes: usize) -> Prefill {
@@ -16640,6 +16746,8 @@ mod tests {
         let bbe = Box::new(BoundedBackend {
             inner: Box::new(be),
             usage: Arc::clone(&pd_usage),
+            #[cfg(feature = "npu-device")]
+            guarded_dma: false,
         });
         let ctx = Arc::new(
             NpuCtx::new(
@@ -17754,3 +17862,6 @@ mod tests {
 
 #[cfg(test)]
 mod wave17;
+
+#[cfg(any(feature = "npu-device", test))]
+mod multipd;
