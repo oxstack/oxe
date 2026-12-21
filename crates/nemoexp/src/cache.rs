@@ -1012,6 +1012,15 @@ impl Cache {
         let arena = &mut self.arena.as_mut().unwrap()[self.base..][..self.capacity * self.stride];
         (self.stq.as_deref_mut().unwrap(), arena)
     }
+    pub(crate) fn stq_resident(&self, fast: bool, b: usize, id: usize) -> bool {
+        let store = if fast {
+            self.fast_ring.as_ref().map(|r| &r.store)
+        } else {
+            self.stq.as_deref()
+        };
+        store.is_some_and(|s| s.is_resident(b, id))
+    }
+
     // Match stq_sum's store selection without allocating or warming a ring.
     pub(crate) fn stq_draft_resident(&self, fast: bool, id: usize) -> bool {
         let store = if fast {

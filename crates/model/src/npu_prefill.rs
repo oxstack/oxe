@@ -1760,9 +1760,9 @@ pub(crate) unsafe fn copy_expert_weights(
     let gb = wge.expert_bytes();
     let db = wde.expert_bytes();
     debug_assert_eq!(gb, wue.expert_bytes());
-    std::ptr::copy_nonoverlapping(wge.rows_ptr(e, 0), dst, gb);
-    std::ptr::copy_nonoverlapping(wue.rows_ptr(e, 0), dst.add(gb), gb);
-    std::ptr::copy_nonoverlapping(wde.rows_ptr(e, 0), dst.add(2 * gb), db);
+    kernels_sys::glue::stage(wge.rows_ptr(e, 0), dst, gb);
+    kernels_sys::glue::stage(wue.rows_ptr(e, 0), dst.add(gb), gb);
+    kernels_sys::glue::stage(wde.rows_ptr(e, 0), dst.add(2 * gb), db);
 }
 
 /// Pack one matrix of expert `e` from `WeightRef` into Wave 12 `OXN_MOE_W_W4A8` format.
@@ -2243,20 +2243,13 @@ pub(crate) fn plan_moe_waves(
     )
 }
 
-/// Resolve the NPU routed-expert pair percentage (`OXE_NPU_MOE_PCT`, 1..=100):
-/// defaults to `95%` (`n >= 1536`) / `92%` (`n < 1536`) for Wave 12 `MOE_KIND_W4A8` (where HMX
-/// is 2.2-3.0x faster than Q4_K so keeping a large CPU tail stalls HMX) and `70%` for Strict
-/// native `Q4_K`/`Q6_K`.
+/// Target share of routed pairs. Staging and wave limits may leave more work on CPU.
 #[inline]
-fn resolve_npu_moe_pct(env_val: Option<&str>, gate_kind: u32, n: usize) -> usize {
-    let default_pct = if gate_kind == oxn::MOE_KIND_W4A8 {
-        if n >= 1536 {
-            95
-        } else {
-            92
-        }
-    } else {
-        70
+fn resolve_npu_moe_pct(env_val: Option<&str>, gate_kind: u32) -> usize {
+    let default_pct = match gate_kind {
+        oxn::MOE_KIND_W4A8 => 100,
+        oxn::MOE_KIND_Q4K_8X8 | oxn::MOE_KIND_Q6K_8X8 => 92,
+        _ => 70,
     };
     env_val
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -2296,33 +2289,22 @@ pub(crate) fn plan_moe_waves_with_window(
         return None;
     }
 
-    // Wave 9 (W9-1): Default 70% HMX + 30% Oryon CPU parallel MoE share for Strict Q4_K/Q6_K.
-    // v0.5.18: Auto-raise default to 92% (95% when `n >= 1536` with `min_np = 6`) for W4A8
-    // INT8-HMX while keeping explicit `OXE_NPU_MOE_PCT` (1..=100) overrides honored.
     let env_pct = std::env::var("OXE_NPU_MOE_PCT").ok();
-    let pct = resolve_npu_moe_pct(env_pct.as_deref(), meta.gate_kind, n);
+    let pct = resolve_npu_moe_pct(env_pct.as_deref(), meta.gate_kind);
     #[cfg(test)]
     let pct = TEST_NPU_MOE_PCT.with(|c| match c.get() {
         Some(Some(v)) => v.clamp(1, 100),
-        Some(None) => resolve_npu_moe_pct(None, meta.gate_kind, n),
+        Some(None) => resolve_npu_moe_pct(None, meta.gate_kind),
         None => pct,
     });
 
     let total_pairs: usize = active_ex.iter().map(|&(c, _)| c as usize).sum();
     let target_pairs = total_pairs * pct / 100;
-    // Allow smaller `min_np` on small batches/models (e.g. synthetic tests with 8 experts).
-    // For W4A8 INT8-HMX (64-row HMX tiles), keep tiny experts on CPU (`min_np = 6` at `n >= 1536`,
-    // `8` below `1536`).
-    let min_np = if active_ex.len() <= 16 {
-        1
-    } else if meta.gate_kind == oxn::MOE_KIND_W4A8 {
-        if n >= 1536 {
-            6
-        } else {
-            8
-        }
-    } else {
-        4
+    let min_np = match meta.gate_kind {
+        oxn::MOE_KIND_W4A8 => 1,
+        oxn::MOE_KIND_Q4K_8X8 | oxn::MOE_KIND_Q6K_8X8 => 2,
+        _ if active_ex.len() <= 16 => 1,
+        _ => 4,
     };
 
     let mut waves: Vec<MoeBatchPlan> = Vec::with_capacity(max_waves);
@@ -2733,6 +2715,9 @@ fn plan_moe_single_wave(
 /// # Safety
 /// `src` must be readable for `k` floats and `dst` must be writable for `k` `u16` elements.
 pub(crate) unsafe fn pack_moe_x_rowmajor_row(src: *const f32, k: usize, dst: *mut u16) -> bool {
+    if kernels_sys::glue::ENABLED && k > 0 && k.is_multiple_of(16) {
+        return kernels_sys::glue::oxe_half_row(src, dst, k) != 0;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::{
@@ -2797,6 +2782,22 @@ pub(crate) unsafe fn pack_moe_x_tile(
     let m_base = rt * 32;
     let tile_rt = dst_x.add(rt * nkt * 1024);
 
+    if kernels_sys::glue::ENABLED && nkt > 0 {
+        let row = |m| {
+            if m < np {
+                src_base.add(tok_of(m) * k)
+            } else {
+                std::ptr::null()
+            }
+        };
+        for p in 0..16 {
+            let m = m_base + 2 * p;
+            if kernels_sys::glue::oxe_half_pair(row(m), row(m + 1), tile_rt.add(p * 64), nkt) == 0 {
+                return false;
+            }
+        }
+        return true;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::{
@@ -2881,35 +2882,17 @@ pub(crate) unsafe fn pack_moe_x_tile(
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let mut h0 = vec![0u16; k];
-        let mut h1 = vec![0u16; k];
-        for p in 0..16 {
-            let m0 = m_base + 2 * p;
-            let m1 = m0 + 1;
-            if m0 < np {
-                let r0 = std::slice::from_raw_parts(src_base.add(tok_of(m0) * k), k);
-                oxn::tiles::f32s_to_halfs(r0, &mut h0);
-                if h0.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
-                    return false;
-                }
-            } else {
-                h0.fill(0);
-            }
-            if m1 < np {
-                let r1 = std::slice::from_raw_parts(src_base.add(tok_of(m1) * k), k);
-                oxn::tiles::f32s_to_halfs(r1, &mut h1);
-                if h1.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
-                    return false;
-                }
-            } else {
-                h1.fill(0);
-            }
+        for local in 0..32 {
+            let m = m_base + local;
+            let src = (m < np).then(|| src_base.add(tok_of(m) * k));
             for kt in 0..nkt {
-                let tile_p = tile_rt.add(kt * 1024 + p * 64);
-                let k0 = kt * 32;
-                for kk in 0..32 {
-                    *tile_p.add(2 * kk) = h0[k0 + kk];
-                    *tile_p.add(2 * kk + 1) = h1[k0 + kk];
+                let pair = tile_rt.add(kt * 1024 + local / 2 * 64 + local % 2);
+                for c in 0..32 {
+                    let h = src.map_or(0, |r| oxn::tiles::f32_to_half(*r.add(kt * 32 + c)));
+                    if h & 0x7c00 == 0x7c00 {
+                        return false;
+                    }
+                    *pair.add(c * 2) = h;
                 }
             }
         }
@@ -3116,6 +3099,16 @@ pub(crate) unsafe fn unpack_moe_y_row_weighted(
     let odd = rm & 1;
     let tile_rt = src_y.add(rt * nkt * 1024);
 
+    if kernels_sys::glue::ENABLED && nkt > 0 {
+        return kernels_sys::glue::oxe_weighted(
+            tile_rt.add(p * 64),
+            dst,
+            nkt,
+            odd,
+            init as usize,
+            weight,
+        ) != 0;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::{
@@ -3163,36 +3156,16 @@ pub(crate) unsafe fn unpack_moe_y_row_weighted(
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let mut h = vec![0u16; k];
         for kt in 0..nkt {
-            let tile_p = tile_rt.add(kt * 1024 + p * 64);
-            let k0 = kt * 32;
-            for kk in 0..32 {
-                h[k0 + kk] = *tile_p.add(2 * kk + odd);
-            }
-        }
-        if h.iter().any(|&v| (v & 0x7c00) == 0x7c00) {
-            return false;
-        }
-        let mut tmp = vec![0.0f32; k];
-        oxn::tiles::halfs_to_f32s(&h, &mut tmp);
-        let d = std::slice::from_raw_parts_mut(dst, k);
-        let unit_w = weight.to_bits() == 1.0f32.to_bits();
-        if init {
-            if unit_w {
-                d.copy_from_slice(&tmp);
-            } else {
-                for c in 0..k {
-                    d[c] = tmp[c] * weight;
+            let pair = tile_rt.add(kt * 1024 + p * 64 + odd);
+            for c in 0..32 {
+                let h = *pair.add(2 * c);
+                if h & 0x7c00 == 0x7c00 {
+                    return false;
                 }
-            }
-        } else if unit_w {
-            for c in 0..k {
-                d[c] += tmp[c];
-            }
-        } else {
-            for c in 0..k {
-                d[c] += tmp[c] * weight;
+                let value = oxn::tiles::half_to_f32(h) * weight;
+                let out = dst.add(kt * 32 + c);
+                *out = if init { value } else { *out + value };
             }
         }
         true
@@ -9957,6 +9930,60 @@ mod tests {
             ..meta
         };
 
+        // Force a single large bank to exercise the wire limit. A 4K shared expert
+        // consumes eight 512-row descriptors, but only one logical entry.
+        let mut large = make_view(0);
+        large.w_len = 512 << 20;
+        large.x_len = 64 << 20;
+        large.y_len = 64 << 20;
+        let w4 = MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_W4A8,
+            down_kind: oxn::MOE_KIND_W4A8,
+            exp_w_bytes: 3 * oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, ff as u32, k as u32),
+            shexp_in_slot0: true,
+        };
+        let tiny: Vec<_> = (0..160).map(|e| (if e < 150 { 2 } else { 1 }, e)).collect();
+        TEST_NPU_MOE_PCT.with(|c| c.set(Some(None)));
+        for n in [512, 4096] {
+            let full = plan_moe_waves(
+                n,
+                k,
+                ff,
+                &tiny,
+                w4,
+                &[large],
+                Some(&hot),
+                true,
+                12,
+                4096,
+                true,
+                1,
+            )
+            .unwrap();
+            assert!(full.cpu_experts.is_empty());
+            let wave = &full.waves[0];
+            assert_eq!(wave.entries.len(), 161);
+            assert_eq!(wave.descs.len(), 160 + n / 512);
+            assert_eq!(wave.routed_experts, (0..160).collect::<Vec<_>>());
+        }
+        let strict = plan_moe_waves(
+            4096,
+            k,
+            ff,
+            &tiny,
+            meta,
+            &[large],
+            Some(&hot),
+            true,
+            12,
+            4096,
+            true,
+            1,
+        )
+        .unwrap();
+        assert_eq!(strict.cpu_experts, tiny[143..]);
+        TEST_NPU_MOE_PCT.with(|c| c.set(None));
+
         // Single wave (old behavior) truncates at bank capacity!
         let one_wave = plan_moe_waves(
             n_a,
@@ -10018,7 +10045,7 @@ mod tests {
         let pct = mw_pairs as f64 * 100.0 / total_pairs as f64;
         assert!(
             pct >= 68.0,
-            "multi-wave HMX pair share {pct:.1}% < 68.0% (default 70% balanced split; 1-wave was {:.1}%)",
+            "multi-wave HMX pair share {pct:.1}% < 68.0% (capacity-limited, 1-wave was {:.1}%)",
             one_pairs as f64 * 100.0 / total_pairs as f64
         );
     }
@@ -11994,7 +12021,7 @@ mod tests {
         let pct16 = pairs16 as f64 * 100.0 / total_pairs as f64;
         assert!(
             pct16 >= 68.0 && pct16 > pct3 + 20.0,
-            "16-wave offload {pct16:.1}% must meet balanced 70% split and beat 3-wave {pct3:.1}%"
+            "16-wave offload {pct16:.1}% must meet capacity floor and beat 3-wave {pct3:.1}%"
         );
 
         // Also verify `continue`-based tile bin-packing: when a 5-tile expert cannot fit in 3
@@ -12823,7 +12850,7 @@ mod tests {
         let banks = [make_half(0), make_half(1)];
         let active_ex: Vec<(u32, u32)> = (0..160u32).map(|e| (32, e)).collect();
 
-        // DualPipe with 10 vs 24 waves (all cold -> 7 experts/wave; default 70% of 160 = 112 -> 16 waves):
+        // DualPipe with 10 vs 24 waves (all cold -> 7 experts/wave; 92% of 160 rounds up to 148 experts):
         let plan10 = plan_moe_waves(
             1152, k, ff, &active_ex, meta, &banks, None, true, 8, 2048, true, 10,
         )
@@ -13237,10 +13264,10 @@ mod tests {
     }
 
     #[test]
-    fn w9_1_default_100_pct_hmx_and_layer_window_single_copy_reuse() {
+    fn w9_1_default_hmx_and_layer_window_single_copy_reuse() {
         // Real MiniCPM5-15B-A2.5B geometry (K=2048, FF=512, Q4_K gate/up + Q6_K down, 160 experts)
         // verifying Wave 9 (W9-1):
-        //  1. Default `OXE_NPU_MOE_PCT` is 100% (only <4-pair tiny experts remain on CPU).
+        //  1. Native HMX defaults to 92% of routed pairs.
         //  2. `LayerWindowCache` copies cold experts ONCE in `uA` (`window_stage_list`), then
         //     `uB` hits 100% of `uA`'s experts ZERO-COPY (`window_hits`), while collapsing wave
         //     count from ~20+ waves down to <=6 waves!
@@ -13300,8 +13327,7 @@ mod tests {
         assert_eq!(wb.slot_bytes(), slot_bytes);
         wb.prepare_layer(3);
 
-        // 1. uA plan on layer 3: default 70% HMX parallel split offloads top >=4-pair experts
-        //    into the layer window while keeping ~30% CPU MoE overlap on Oryon!
+        TEST_NPU_MOE_PCT.with(|c| c.set(Some(None)));
         let plan_a = plan_moe_waves_with_window(
             512,
             k,
@@ -13322,15 +13348,11 @@ mod tests {
         let a_routed: usize = plan_a.waves.iter().map(|w| w.routed_experts.len()).sum();
         let a_win_staged: usize = plan_a.waves.iter().map(|w| w.window_stage_list.len()).sum();
         let a_transient: usize = plan_a.waves.iter().map(|w| w.stage_list.len()).sum();
-        assert!(
-            (80..=120).contains(&a_routed),
-            "default 70% HMX balanced split must offload top ~70% pair share (got {a_routed}/150 experts)"
-        );
-        assert!(
-            plan_a.cpu_experts.len() > 5,
-            "30% CPU tail + 5 tiny <4-pair experts should overlap on Oryon (got {})",
-            plan_a.cpu_experts.len()
-        );
+        let pairs = |ex: &[(u32, u32)]| ex.iter().map(|p| p.0).sum::<u32>();
+        let target = pairs(&active_a) * 92 / 100;
+        assert!(pairs(&active_a[..a_routed]) >= target);
+        assert!(pairs(&active_a[..a_routed - 1]) < target);
+        assert_eq!(plan_a.cpu_experts, active_a[a_routed..]);
         assert_eq!(
             a_win_staged, a_routed,
             "uA stages all HMX cold experts once into layer window"
@@ -13365,6 +13387,7 @@ mod tests {
             24,
         )
         .expect("uB plan");
+        TEST_NPU_MOE_PCT.with(|c| c.set(None));
         let b_routed: usize = plan_b.waves.iter().map(|w| w.routed_experts.len()).sum();
         let b_win_hits: u64 = plan_b.waves.iter().map(|w| w.window_hits).sum();
         let b_win_staged: usize = plan_b.waves.iter().map(|w| w.window_stage_list.len()).sum();
@@ -14875,6 +14898,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn attention_delta(label: &str, a: &[f32], b: &[f32]) {
+        assert!(a.iter().chain(b).all(|v| v.is_finite()));
+        let log_z = |v: &[f32]| {
+            let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            m + v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
+        };
+        let (za, zb) = (log_z(a), log_z(b));
+        let mut max_abs = 0f64;
+        let mut kl = 0.;
+        for (&x, &y) in a.iter().zip(b) {
+            let (x, y) = (x as f64, y as f64);
+            max_abs = max_abs.max((x - y).abs());
+            kl += (x - za).exp() * ((x - za) - (y - zb));
+        }
+        assert!(a.iter().any(|&x| x != 0.) && b.iter().any(|&x| x != 0.));
+        let cos = cosine_sim(a, b);
+        eprintln!("{label} max_abs={max_abs:.9} cosine={cos:.10} KL={kl:.10}");
+        assert!(max_abs < 0.1 && cos >= 0.9999 && (-1e-12..1e-3).contains(&kl));
+    }
+
     fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
         assert_eq!(a.len(), b.len());
         let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
@@ -15084,13 +15127,8 @@ mod tests {
                 "expected 6 OXN_OP_ATTN calls in Only mode, got {}",
                 st_only.attn_calls
             );
-            let cos1 = cosine_sim(&log_w9_c1, &log_only_c1);
-            let cos2 = cosine_sim(&log_w9_c2, &log_only_c2);
-            assert!(cos1 >= 0.9999, "MiniCPM5 Only chunk1 cos={cos1:.6}");
-            assert!(
-                cos2 >= 0.9999,
-                "MiniCPM5 Only chunk2 (p0=256) cos={cos2:.6}"
-            );
+            attention_delta("only chunk 1", &log_w9_c1, &log_only_c1);
+            attention_delta("only chunk 2", &log_w9_c2, &log_only_c2);
             assert_eq!(
                 tok_only_c1, tok_w9_c1,
                 "MiniCPM5 Only chunk1 argmax mismatch"
@@ -15117,13 +15155,8 @@ mod tests {
                 "expected 6 OXN_OP_ATTN calls in Hybrid mode (2L*(uA+uB) + 2L tail), got {}",
                 st_hyb.attn_calls
             );
-            let cos1 = cosine_sim(&log_w9_c1, &log_hyb_c1);
-            let cos2 = cosine_sim(&log_w9_c2, &log_hyb_c2);
-            assert!(cos1 >= 0.9999, "MiniCPM5 Hybrid chunk1 cos={cos1:.6}");
-            assert!(
-                cos2 >= 0.9999,
-                "MiniCPM5 Hybrid chunk2 (p0=256) cos={cos2:.6}"
-            );
+            attention_delta("hyb chunk 1", &log_w9_c1, &log_hyb_c1);
+            attention_delta("hyb chunk 2", &log_w9_c2, &log_hyb_c2);
             assert_eq!(
                 tok_hyb_c1, tok_w9_c1,
                 "MiniCPM5 Hybrid chunk1 argmax mismatch"
@@ -16507,38 +16540,165 @@ mod tests {
     }
 
     #[test]
-    fn v0517_w4a8_npu_moe_pct_default_85_and_env_override() {
-        // 1. Direct resolver checks: v0.5.18 raises W4A8 default to 92% (`n < 1536`) / 95%
-        //    (`n >= 1536`), keeps Strict Q4_K/Q6_K at 70%, and honors explicit env overrides.
-        assert_eq!(resolve_npu_moe_pct(None, oxn::MOE_KIND_W4A8, 1024), 92);
-        assert_eq!(resolve_npu_moe_pct(None, oxn::MOE_KIND_W4A8, 1536), 95);
-        assert_eq!(resolve_npu_moe_pct(None, oxn::MOE_KIND_W4A8, 2048), 95);
-        assert_eq!(resolve_npu_moe_pct(None, oxn::MOE_KIND_Q4K_8X8, 2048), 70);
-        assert_eq!(resolve_npu_moe_pct(None, oxn::MOE_KIND_Q6K_8X8, 2048), 70);
-        assert_eq!(
-            resolve_npu_moe_pct(Some("60"), oxn::MOE_KIND_W4A8, 2048),
-            60
+    #[cfg(target_arch = "aarch64")]
+    fn moe_160_expert_batches_match_individual_emu_calls() {
+        use crate::weights::{Backing, LoadOptions, Verify};
+        let path = std::env::temp_dir().join(format!("moe-160-{}.gguf", std::process::id()));
+        crate::testkit::mini_minicpm5_mixed_model(&path);
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = Plan::build(&g.header, &desc, 2, 1024).unwrap();
+        let ws = WeightStore::load(
+            g,
+            &plan,
+            &LoadOptions {
+                backing: Backing::Anon,
+                verify: Verify::None,
+                threads: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let lt = plan.layers[2].moe();
+        let (gate, up, down) = (
+            *ws.get(lt.gate_exps),
+            *ws.get(lt.up_exps),
+            *ws.get(lt.down_exps),
         );
-        assert_eq!(
-            resolve_npu_moe_pct(Some(" 92 "), oxn::MOE_KIND_Q4K_8X8, 1024),
-            92
-        );
-        assert_eq!(resolve_npu_moe_pct(Some("0"), oxn::MOE_KIND_W4A8, 1024), 1);
-        assert_eq!(
-            resolve_npu_moe_pct(Some("200"), oxn::MOE_KIND_W4A8, 1024),
-            100
-        );
-        assert_eq!(
-            resolve_npu_moe_pct(Some("bad"), oxn::MOE_KIND_W4A8, 1024),
-            92
-        );
-        assert_eq!(
-            resolve_npu_moe_pct(Some("bad"), oxn::MOE_KIND_Q4K_8X8, 1024),
-            70
-        );
+        // Cycle eight real weight triples across 160 independently addressed tiles.
+        let active: Vec<_> = (0..160).map(|e| (if e < 150 { 2 } else { 1 }, e)).collect();
+        // Random block scales in the synthetic GGUF can overflow half outputs
+        // for unit-scale activations. Keep these inputs in the finite range.
+        let x: Vec<_> = (0..320 * 256)
+            .map(|i| ((i % 37) as f32 - 18.0) / 1024.0)
+            .collect();
+        for (gk, dk, count) in [
+            (oxn::MOE_KIND_W4A8, oxn::MOE_KIND_W4A8, 160),
+            (oxn::MOE_KIND_Q4K_8X8, oxn::MOE_KIND_Q6K_8X8, 143),
+        ] {
+            let mut emu = oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL);
+            let view = MoeStaging {
+                x: emu.alloc(0, 4 << 20).unwrap(),
+                w: emu.alloc(0, 32 << 20).unwrap(),
+                y: emu.alloc(0, 4 << 20).unwrap(),
+                d: emu.alloc(0, 8192).unwrap(),
+                x_off: 0,
+                y_off: 0,
+                d_off: 0,
+            }
+            .full_view();
+            let meta = MoeLayerMeta {
+                gate_kind: gk,
+                down_kind: dk,
+                shexp_in_slot0: false,
+                exp_w_bytes: 2 * oxn::moe_matrix_bytes(gk, 256, 256)
+                    + oxn::moe_matrix_bytes(dk, 256, 256),
+            };
+            TEST_NPU_MOE_PCT.with(|c| c.set(Some(None)));
+            let schedule = plan_moe_waves(
+                512,
+                256,
+                256,
+                &active,
+                meta,
+                &[view],
+                None,
+                false,
+                4,
+                512,
+                false,
+                1,
+            )
+            .unwrap();
+            TEST_NPU_MOE_PCT.with(|c| c.set(None));
+            assert_eq!(schedule.cpu_experts, active[count..]);
+            let wave = &schedule.waves[0];
+            assert_eq!(wave.descs.len(), count);
+            // SAFETY: each row tile spans 16 KiB. All mapped buffers live until
+            // the synchronous emulator calls and comparisons have completed.
+            let len = count * 32 * 256;
+            assert!(2 * len <= view.x_len && 2 * len <= view.y_len);
+            for (i, d) in wave.descs.iter().enumerate() {
+                assert_eq!(d.x_off as usize, i * 16384);
+                assert_eq!(d.y_off, d.x_off);
+                assert!(d.w_off as usize + meta.exp_w_bytes <= view.w_len);
+                unsafe {
+                    stage_expert_weights(
+                        gate,
+                        up,
+                        down,
+                        i % 8,
+                        view.w_ptr.add(d.w_off as usize),
+                        gk == oxn::MOE_KIND_W4A8,
+                    );
+                    assert!(pack_moe_x_tile(
+                        x.as_ptr(),
+                        256,
+                        active[i].0 as usize,
+                        0,
+                        |r| 2 * i + r,
+                        view.x_ptr.add(i * 16384).cast()
+                    ));
+                }
+            }
+            let run = |emu: &mut oxn::emu::Emu, args: oxn::MoeFfnArgs, ds: &[oxn::MoeDesc]| {
+                let off = args.d_off as usize;
+                assert!(off + std::mem::size_of_val(ds) <= view.d_len);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ds.as_ptr(),
+                        view.d_ptr.add(off).cast(),
+                        ds.len(),
+                    );
+                }
+                emu.moe_ffn(0, &args).unwrap();
+            };
+            run(&mut emu, wave.args_a, &wave.descs[..wave.da]);
+            run(&mut emu, wave.args_b.unwrap(), &wave.descs[wave.da..]);
+            let expected =
+                unsafe { std::slice::from_raw_parts(view.y_ptr.cast::<u16>(), len).to_vec() };
+            assert!(expected.iter().any(|v| v & 0x7fff != 0));
+            assert!(
+                expected.iter().all(|v| v & 0x7c00 != 0x7c00),
+                "nonfinite kind={gk} layouts={:?} {:?} first={:?}",
+                gate.layout,
+                down.layout,
+                expected.iter().position(|v| v & 0x7c00 == 0x7c00)
+            );
+            unsafe {
+                view.y_ptr.write_bytes(0xff, 2 * len);
+            }
+            for d in &wave.descs {
+                run(
+                    &mut emu,
+                    oxn::MoeFfnArgs {
+                        experts: 1,
+                        ..wave.args_a
+                    },
+                    std::slice::from_ref(d),
+                );
+            }
+            assert_eq!(expected, unsafe {
+                std::slice::from_raw_parts(view.y_ptr.cast::<u16>(), len)
+            });
+        }
+    }
 
-        // 2. Planner integration check: W4A8 auto-raises target to 85% while keeping <8-token
-        //    experts on CPU; Q4_K stays at 70%; explicit override is respected for W4A8.
+    #[test]
+    fn npu_moe_pct_defaults_and_env_override() {
+        for (kind, default) in [
+            (oxn::MOE_KIND_W4A8, 100),
+            (oxn::MOE_KIND_Q4K_8X8, 92),
+            (oxn::MOE_KIND_Q6K_8X8, 92),
+            (oxn::MOE_KIND_Q5K_8X8, 70),
+        ] {
+            assert_eq!(resolve_npu_moe_pct(None, kind), default);
+            assert_eq!(resolve_npu_moe_pct(Some("bad"), kind), default);
+            assert_eq!(resolve_npu_moe_pct(Some(" 60 "), kind), 60);
+            assert_eq!(resolve_npu_moe_pct(Some("0"), kind), 1);
+            assert_eq!(resolve_npu_moe_pct(Some("200"), kind), 100);
+        }
         let k = 2048usize;
         let ff = 512usize;
         let n = 1024usize;
@@ -16617,7 +16777,6 @@ mod tests {
             total_pairs - cpu_p
         };
 
-        // Default (no env override): Q4_K -> ~70%, W4A8 -> ~85% and zero <8-token experts on HMX!
         TEST_NPU_MOE_PCT.with(|c| c.set(Some(None)));
         let plan_q4k = plan_moe_waves_with_window(
             n, k, ff, &active_ex, meta_q4k, &views, None, None, true, None, 8, n, true, 16,
@@ -16633,7 +16792,6 @@ mod tests {
             n, k, ff, &active_ex, meta_w4, &views, None, None, true, None, 8, n, true, 16,
         )
         .expect("W4A8 50% override wave plan");
-        // Explicit override (100%): W4A8 STILL keeps tiny <8-token experts on CPU!
         TEST_NPU_MOE_PCT.with(|c| c.set(Some(Some(100))));
         let plan_w4_100 = plan_moe_waves_with_window(
             n, k, ff, &active_ex, meta_w4, &views, None, None, true, None, 8, n, true, 16,
@@ -16646,45 +16804,15 @@ mod tests {
         let w4_50_pct = 100.0 * hmx_pairs(&plan_w4_50) as f64 / total_pairs as f64;
 
         assert!(
-            (69.0..=75.0).contains(&q4k_pct),
-            "Q4_K default pct should stay ~70%, got {q4k_pct:.1}%"
+            (91.9..=94.0).contains(&q4k_pct),
+            "Q4_K default pct should be ~92%, got {q4k_pct:.1}%"
         );
-        assert!(
-            (91.0..=96.0).contains(&w4_pct),
-            "W4A8 default pct should auto-raise to ~92%, got {w4_pct:.1}%"
-        );
+        assert_eq!(w4_pct, 100.0);
         assert!(
             (49.0..=55.0).contains(&w4_50_pct),
             "W4A8 explicit 50% override should be respected, got {w4_50_pct:.1}%"
         );
-        for &(cnt, e) in &active_ex {
-            if cnt < 8 {
-                assert!(
-                    plan_w4_100.cpu_experts.contains(&(cnt, e)),
-                    "W4A8 must keep tiny <8-token expert e={e} (cnt={cnt}) on CPU even at 100%"
-                );
-            }
-        }
-        // At `n = 2048 >= 1536`, W4A8 lowers `min_np` to 6 and raises default target to 95%!
-        TEST_NPU_MOE_PCT.with(|c| c.set(Some(None)));
-        let plan_w4_2k = plan_moe_waves_with_window(
-            2048, k, ff, &active_ex, meta_w4, &views, None, None, true, None, 8, 2048, true, 16,
-        )
-        .expect("W4A8 2K wave plan");
-        TEST_NPU_MOE_PCT.with(|c| c.set(None));
-        let w4_2k_pct = 100.0 * hmx_pairs(&plan_w4_2k) as f64 / total_pairs as f64;
-        assert!(
-            w4_2k_pct >= 94.0,
-            "W4A8 at n=2048 must target >=95%, got {w4_2k_pct:.1}%"
-        );
-        for &(cnt, e) in &active_ex {
-            if cnt < 6 {
-                assert!(
-                    plan_w4_2k.cpu_experts.contains(&(cnt, e)),
-                    "W4A8 at n=2048 must keep <6-token expert e={e} (cnt={cnt}) on CPU"
-                );
-            }
-        }
+        assert!(plan_w4_100.cpu_experts.is_empty());
     }
 
     #[test]
@@ -16882,6 +17010,67 @@ mod tests {
                 audit: HashMap::new(),
                 stats: Stats::default(),
             }),
+        }
+    }
+
+    #[test]
+    fn glue_layout_bits() {
+        let k = 2048;
+        let x: Vec<_> = (0..31 * k)
+            .map(|i| ((i * 131 % 1009) as f32 - 504.) / 101.)
+            .collect();
+        let mut y = vec![0xffff; 32 * k];
+        let mut row = vec![0xffff; k];
+        let mut acc = vec![0.; k];
+        // SAFETY: all 31 input rows are present and output covers a complete padded tile.
+        unsafe {
+            assert!(pack_moe_x_tile(
+                x.as_ptr(),
+                k,
+                31,
+                0,
+                |i| 30 - i,
+                y.as_mut_ptr()
+            ));
+            for i in 0..32 {
+                if i < 31 {
+                    assert!(pack_moe_x_rowmajor_row(
+                        x.as_ptr().add((30 - i) * k),
+                        k,
+                        row.as_mut_ptr()
+                    ));
+                } else {
+                    row.fill(0);
+                }
+                let w = 0.371257;
+                acc.fill(-0.63);
+                assert!(unpack_moe_y_row_weighted(
+                    y.as_ptr(),
+                    k,
+                    i,
+                    w,
+                    false,
+                    acc.as_mut_ptr()
+                ));
+                for c in 0..k {
+                    let h = if i < 31 {
+                        oxn::tiles::f32_to_half(x[(30 - i) * k + c])
+                    } else {
+                        0
+                    };
+                    assert_eq!(row[c], h);
+                    assert_eq!(y[c / 32 * 1024 + i / 2 * 64 + 2 * (c % 32) + i % 2], h);
+                    assert_eq!(
+                        acc[c].to_bits(),
+                        (-0.63 + oxn::tiles::half_to_f32(h) * w).to_bits()
+                    );
+                }
+            }
+            assert!(!pack_moe_x_rowmajor_row(
+                [1e9; 16].as_ptr(),
+                16,
+                row.as_mut_ptr()
+            ));
         }
     }
 

@@ -316,9 +316,10 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
             .ok()
             .filter(|n| (1..=wide.min(64)).contains(n))
             .ok_or("expected OXE_NEMO_DECODE_THREADS within compute pool size (1..64)")?,
-        Err(std::env::VarError::NotPresent) => cores
-            .as_ref()
-            .map_or_else(|| default_decode_threads(wide, pinned), Vec::len),
+        Err(std::env::VarError::NotPresent) => cores.as_ref().map_or_else(
+            || default_decode_threads(wide, pinned || !cpus.is_empty()),
+            Vec::len,
+        ),
         Err(e) => return Err(format!("OXE_NEMO_DECODE_THREADS: {e}")),
     };
     if let Some(list) = &cores {
@@ -332,6 +333,19 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
             );
         }
     }
+    let quiet = if cpus.is_empty()
+        && cores.is_none()
+        && !pinned
+        && std::env::var_os("OXE_NEMO_DECODE_THREADS").is_none()
+    {
+        sched::placement::quiet_decode_team(wide)
+    } else {
+        None
+    };
+    // Four or more verify rows use the wide pool too.
+    let decode = quiet.as_ref().map_or(decode, |q| q.len().min(9));
+    let cpus = quiet.as_deref().unwrap_or(cpus);
+    let wide = quiet.as_ref().map_or(wide, Vec::len);
     let decode_cpus = cores.as_deref().unwrap_or(cpus);
     let spin =
         std::env::var("OXE_NEMO_SPIN_POOL").as_deref() == Ok("1") && decode > 1 && decode <= 64;
@@ -1170,6 +1184,9 @@ impl NemoSession {
     }
     pub fn set_fast_sigma_decode(&mut self, active: bool) {
         self.graph.stats.fast_sigma = active;
+    }
+    pub fn set_adaptive_verify(&mut self, enabled: bool) {
+        self.graph.stats.governor.configure(enabled, 10);
     }
     pub fn set_fast_stq_decode(&mut self, active: bool) {
         self.graph.stats.fast_stq = active;
@@ -2165,6 +2182,12 @@ impl NemoSession {
         journal.resize_with(40, Vec::new);
         let misses = self.graph.stats.decode_misses;
         self.graph.stats.verify_union = Some(0);
+        self.graph.stats.pruned = false;
+        self.graph.stats.union_budget = if copy.is_empty() && !episodic && t.len() <= 16 {
+            self.graph.stats.governor.budget()
+        } else {
+            0
+        };
         let verified = self
             .graph
             .trunk(
@@ -2201,6 +2224,7 @@ impl NemoSession {
                 crate::graph::check_cancel(self.graph.cancel.as_deref())?;
                 Ok((rows, h))
             });
+        self.graph.stats.union_budget = 0;
         let union = self.graph.stats.verify_union.take().unwrap();
         let delta_misses = self.graph.stats.decode_misses - misses;
         let (mut rows, h) = match verified {
@@ -2231,6 +2255,9 @@ impl NemoSession {
                 }
             })
             .count();
+        if self.graph.stats.pruned {
+            self.graph.stats.governor.commit(keep);
+        }
         let elapsed = verify_start.elapsed();
         self.graph.stats.verify_time += elapsed;
         let verify_ms = elapsed.as_secs_f64() * 1000.;

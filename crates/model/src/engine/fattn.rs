@@ -694,7 +694,13 @@ impl Fa {
     /// # Safety
     /// `self.nl == 1`, `out_local.len() >= self.nkv * self.group * self.hd`, every partial and
     /// gate complete and read-only.
-    pub unsafe fn merge_all_1lane(&self, scr: &mut FaScratch, out_local: &mut [f32]) {
+    pub unsafe fn merge_all_1lane(
+        &self,
+        scr: &mut FaScratch,
+        out_local: &mut [f32],
+        raw: Option<&[f32]>,
+        sigmoid: &mut [f32],
+    ) {
         debug_assert_eq!(self.nl, 1);
         let (hd, group) = (self.hd, self.group);
         let ncol = group;
@@ -707,6 +713,12 @@ impl Fa {
             for g in 0..group {
                 let h = kvh * group + g;
                 let ml = self.ml.add(base * 2 * ncol + g);
+                let gate = if let Some(raw) = raw {
+                    super::ops::sigmoid(&raw[h * hd..(h + 1) * hd], sigmoid);
+                    sigmoid.as_ptr()
+                } else {
+                    self.gate.add((kvh * self.cpk + g) * hd)
+                };
                 ffi::oxe_attn_fmerge_f32(
                     nch as i32,
                     self.part.add(base * ncol * hd + g * hd),
@@ -716,7 +728,7 @@ impl Fa {
                     (2 * ncol) as i64,
                     0,
                     hd as i32,
-                    self.gate.add((kvh * self.cpk + g) * hd),
+                    gate,
                     out_local.as_mut_ptr().add(h * hd),
                     scr.w.as_mut_ptr(),
                 );

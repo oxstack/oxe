@@ -409,6 +409,7 @@ pub const UBATCH: usize = 256;
 const CU: usize = 64;
 /// Columns per MUL_MAT_ID unit of the down projection (gate/up units take a whole expert).
 const DOWN_CU: usize = 512;
+const TAIL_CU: usize = 256;
 /// Query tokens per attention work unit.
 const ATT_TB: usize = 16;
 /// Query tokens per tiled-attention work unit (x 8 heads of a KV head = 32 columns that share
@@ -1099,6 +1100,17 @@ impl Pf {
         let att_tt = att_tt_want(d, mask);
         let att_w = d.n_head * d.head_dim;
         let nch = d.ssm_conv_channels();
+        // Both scheduling paths share the primary table. The regular CPU
+        // path uses at most two gate/up jobs per expert.
+        let per_expert = if cfg!(feature = "npu-prefill") {
+            d.ff_exp.div_ceil(TAIL_CU).max(2) + d.n_embd.div_ceil(TAIL_CU)
+        } else {
+            2 + d.n_embd.div_ceil(DOWN_CU)
+        };
+        let unit_capacity = d
+            .n_expert
+            .checked_mul(per_expert)
+            .expect("MoE unit capacity");
         let ku = d.n_expert_used;
         // the shared expert's FFN row, or the dense FFN's (a model has one of the two)
         let ffs = d.ff_shexp.max(d.ff_dense);
@@ -1165,7 +1177,7 @@ impl Pf {
             sdn: Sb::new(ub * d.n_embd),
             off: Sb::new(d.n_expert + 1),
             order: Sb::new(ub * ku),
-            units: Sb::new(d.n_expert * (2 + d.n_embd.div_ceil(DOWN_CU))),
+            units: Sb::new(unit_capacity),
             n_units: [
                 sched::Padded(AtomicUsize::new(0)),
                 sched::Padded(AtomicUsize::new(0)),
@@ -1173,7 +1185,7 @@ impl Pf {
             off_b: Sb::new(d.n_expert + 1),
             order_b: Sb::new(ub * ku),
             #[cfg(feature = "npu-prefill")]
-            units_b: Sb::new(d.n_expert * (2 + d.n_embd.div_ceil(DOWN_CU))),
+            units_b: Sb::new(unit_capacity),
             #[cfg(feature = "npu-prefill")]
             n_units_b: [
                 sched::Padded(AtomicUsize::new(0)),
@@ -1519,6 +1531,8 @@ fn hybrid_gpu_token_split_aligned(
     }
     let align = if req_align >= 64 && n_q >= 128 {
         64
+    } else if req_align >= 32 && n_q >= 128 {
+        32
     } else {
         16
     };
@@ -3596,7 +3610,10 @@ impl<'a> Engine<'a> {
             } else {
                 mask & PF_TILE_DENSE != 0
             };
-        let cu = if w.is_f32() && mask & PF_F32_CU8 != 0 {
+        let cu = if w.is_f32()
+            && (mask & PF_F32_CU8 != 0
+                || (kernels_sys::glue::ENABLED && w.rows == self.plan.desc.n_expert))
+        {
             8
         } else {
             CU
@@ -3729,6 +3746,23 @@ impl<'a> Engine<'a> {
                 };
                 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
                 let start = 0;
+                let start = if start == 0
+                    && kernels_sys::glue::ENABLED
+                    && w.rows == self.plan.desc.n_expert
+                    && kernels_sys::glue::project(
+                        w.f32().add(c0 * k),
+                        self.router_high.get(&w.ptr).map(|v| &v[c0 * k..]),
+                        op.xin,
+                        op.out.add(c0),
+                        k,
+                        n,
+                        c1 - c0,
+                        op.os,
+                    ) {
+                    n
+                } else {
+                    start
+                };
                 for t in start..n {
                     for c in c0..c1 {
                         *op.out.add(t * op.os + c) =
@@ -4178,7 +4212,10 @@ impl<'a> Engine<'a> {
             } else {
                 mask & PF_TILE_DENSE != 0
             };
-        let cu = if w.is_f32() && mask & PF_F32_CU8 != 0 {
+        let cu = if w.is_f32()
+            && (mask & PF_F32_CU8 != 0
+                || (kernels_sys::glue::ENABLED && w.rows == self.plan.desc.n_expert))
+        {
             8
         } else {
             CU
@@ -9251,7 +9288,6 @@ impl<'a> Engine<'a> {
         &self,
         ctx: &mut Ctx,
         pf: &Pf,
-        ts: &mut PfThread,
         l: usize,
         dst_x: *mut u16,
         slot_idx: usize,
@@ -9265,7 +9301,7 @@ impl<'a> Engine<'a> {
             pf.npu_moe_pack_err[slot_idx].store(false, Relaxed);
         }
         ctx.barrier();
-        for loc in share(pf, ts, n_sub, 1, tid) {
+        for loc in split(n_sub, tid, pf.nth) {
             // SAFETY: disjoint token rows across threads; `pf.xn` read-only; `dst_x` sized >= `n_sub * k`.
             let ok = unsafe {
                 crate::npu_prefill::pack_moe_x_rowmajor_row(
@@ -9373,7 +9409,7 @@ impl<'a> Engine<'a> {
     fn pf_moe_pack_range(
         &self,
         pf: &Pf,
-        ts: &mut PfThread,
+        tid: usize,
         view: crate::npu_prefill::MoeStagingView,
         plan: &crate::npu_prefill::MoeBatchPlan,
         slot_idx: usize,
@@ -9392,18 +9428,9 @@ impl<'a> Engine<'a> {
         } else {
             (&pf.off_b, &pf.order_b)
         };
-        // Claim all padded atomic counters upfront so `ts.step` stays in lockstep even on error.
-        let tile_ctr = step_ctr(pf, ts);
-        let stage_ctr = step_ctr(pf, ts);
-        let win_stage_ctr = step_ctr(pf, ts);
-
         if !plan.gather_rows {
             let n_tiles = tile_r.end.saturating_sub(tile_r.start);
-            loop {
-                let u = tile_ctr.fetch_add(1, Relaxed);
-                if u >= n_tiles {
-                    break;
-                }
+            for u in split(n_tiles, tid, pf.nth) {
                 let ti = tile_r.start + u;
                 let (entry_idx, rt) = plan.tiles[ti];
                 let (is_shexp, e, np, _re, x_off_rel) = plan.entries[entry_idx as usize];
@@ -9448,11 +9475,7 @@ impl<'a> Engine<'a> {
             None
         };
         let n_st = stage_r.end.saturating_sub(stage_r.start);
-        loop {
-            let u = stage_ctr.fetch_add(1, Relaxed);
-            if u >= n_st {
-                break;
-            }
+        for u in split(n_st, tid, pf.nth) {
             let si = stage_r.start + u;
             let (e, w_off_rel) = plan.stage_list[si];
             let ei = e as usize;
@@ -9461,18 +9484,14 @@ impl<'a> Engine<'a> {
                 let dst = view.w_ptr.add(w_off_rel as usize);
                 if let Some((bank, stride, ne)) = w4a8_host {
                     debug_assert!(ei < ne);
-                    std::ptr::copy_nonoverlapping(bank.as_ptr().add(ei * stride), dst, stride);
+                    kernels_sys::glue::stage(bank.as_ptr().add(ei * stride), dst, stride);
                 } else {
                     crate::npu_prefill::stage_expert_weights(wge, wue, wde, ei, dst, is_w4a8);
                 }
             }
         }
         let n_win = win_stage_r.end.saturating_sub(win_stage_r.start);
-        loop {
-            let u = win_stage_ctr.fetch_add(1, Relaxed);
-            if u >= n_win {
-                break;
-            }
+        for u in split(n_win, tid, pf.nth) {
             let wi = win_stage_r.start + u;
             let item = plan.window_stage_list[wi];
             let ei = item.expert as usize;
@@ -9480,11 +9499,7 @@ impl<'a> Engine<'a> {
             unsafe {
                 if let Some((bank, stride, ne)) = w4a8_host {
                     debug_assert!(ei < ne);
-                    std::ptr::copy_nonoverlapping(
-                        bank.as_ptr().add(ei * stride),
-                        item.dst_ptr,
-                        stride,
-                    );
+                    kernels_sys::glue::stage(bank.as_ptr().add(ei * stride), item.dst_ptr, stride);
                 } else {
                     crate::npu_prefill::stage_expert_weights(
                         wge,
@@ -9540,7 +9555,7 @@ impl<'a> Engine<'a> {
             &pf.order_pos_b
         };
         let shexp_acc = pf.npu_moe_shexp_acc[slot_idx].load(Acquire);
-        let tok_iter = share(pf, ts, n_sub, 4, tid);
+        let tok_iter = split(n_sub, tid, pf.nth);
         let acc_buf = &mut ts.moe_acc[..de];
         for tl in tok_iter {
             let t = t_off + tl;
@@ -9607,15 +9622,7 @@ impl<'a> Engine<'a> {
                                 }
                             } else {
                                 let dn = pf.dn.s((t * ku + j) * ds..(t * ku + j) * ds + de);
-                                if first_j {
-                                    for c in 0..de {
-                                        acc_buf[c] = dn[c] * wj;
-                                    }
-                                } else {
-                                    for c in 0..de {
-                                        acc_buf[c] += dn[c] * wj;
-                                    }
-                                }
+                                kernels_sys::glue::weighted(dn, acc_buf, wj, first_j);
                             }
                             first_j = false;
                         }
@@ -9635,9 +9642,7 @@ impl<'a> Engine<'a> {
                         } else {
                             let sdn = pf.sdn.s(t * de..(t + 1) * de);
                             if has_shexp_gate {
-                                for c in 0..de {
-                                    acc_buf[c] += sdn[c] * sg;
-                                }
+                                kernels_sys::glue::weighted(sdn, acc_buf, sg, false);
                             } else {
                                 for c in 0..de {
                                     acc_buf[c] += sdn[c];
@@ -9742,9 +9747,7 @@ impl<'a> Engine<'a> {
                             } else if hmx_exp[e] == 0 {
                                 let dn = pf.dn.s((t * ku + j) * ds..(t * ku + j) * ds + de);
                                 let wj = w[j];
-                                for c in 0..de {
-                                    x[c] += dn[c] * wj;
-                                }
+                                kernels_sys::glue::weighted(dn, x, wj, false);
                             }
                         }
                     }
@@ -9757,9 +9760,7 @@ impl<'a> Engine<'a> {
                     } else if !shexp_acc {
                         let sdn = pf.sdn.s(t * de..(t + 1) * de);
                         if has_shexp_gate {
-                            for c in 0..de {
-                                x[c] += sdn[c] * sg;
-                            }
+                            kernels_sys::glue::weighted(sdn, x, sg, false);
                         } else {
                             for c in 0..de {
                                 x[c] += sdn[c];
@@ -9783,7 +9784,6 @@ impl<'a> Engine<'a> {
         &self,
         ctx: &mut Ctx,
         pf: &Pf,
-        ts: &mut PfThread,
         l: usize,
         npu: &crate::npu_prefill::Prefill,
         view: crate::npu_prefill::MoeStagingView,
@@ -9815,7 +9815,7 @@ impl<'a> Engine<'a> {
         if split_ab && wave.args_b.is_some() {
             self.pf_moe_pack_range(
                 pf,
-                ts,
+                tid,
                 view,
                 wave,
                 slot_idx,
@@ -9855,7 +9855,7 @@ impl<'a> Engine<'a> {
             }
             self.pf_moe_pack_range(
                 pf,
-                ts,
+                tid,
                 view,
                 wave,
                 slot_idx,
@@ -9900,7 +9900,7 @@ impl<'a> Engine<'a> {
         } else {
             self.pf_moe_pack_range(
                 pf,
-                ts,
+                tid,
                 view,
                 wave,
                 slot_idx,
@@ -10113,7 +10113,7 @@ impl<'a> Engine<'a> {
                 ctx.barrier();
             }
             // When `!x_inited`, no pre-scan ran so `npu_moe_unpack_err` starts false; every worker
-            // must enter unconditionally so `share()` advances `ts.step` uniformly even if one
+            // must enter unconditionally to process its own token range even if one
             // worker hits a non-finite lane mid-unpack (when `x_inited`, the barrier above synced).
             if !x_inited || !pf.npu_moe_unpack_err[slot_idx].load(Acquire) {
                 self.pf_moe_unpack_fused_range(
@@ -10224,20 +10224,18 @@ impl<'a> Engine<'a> {
                 let units = units_sb.s(0..units_sb.len);
                 let mut nu = 0usize;
                 for &(cnt, e) in experts {
-                    if cnt >= 16 && ffe % 16 == 0 {
-                        units[nu] = (e, 0, (ffe / 2) as u32);
-                        units[nu + 1] = (e, (ffe / 2) as u32, ffe as u32);
-                        nu += 2;
-                    } else {
-                        units[nu] = (e, 0, ffe as u32);
+                    let chunk = if cnt >= 4 { TAIL_CU } else { ffe };
+                    for c0 in (0..ffe).step_by(chunk) {
+                        units[nu] = (e, c0 as u32, (c0 + chunk).min(ffe) as u32);
                         nu += 1;
                     }
                 }
                 n_units_arr[0].store(nu, Relaxed);
                 let mut nd = 0usize;
-                for c0 in (0..de).step_by(DOWN_CU) {
+                let down = if experts.len() < 8 { TAIL_CU } else { DOWN_CU };
+                for c0 in (0..de).step_by(down) {
                     for &(_, e) in experts {
-                        units[nu + nd] = (e, c0 as u32, (c0 + DOWN_CU).min(de) as u32);
+                        units[nu + nd] = (e, c0 as u32, (c0 + down).min(de) as u32);
                         nd += 1;
                     }
                 }
@@ -10318,6 +10316,8 @@ impl<'a> Engine<'a> {
                 true,
             );
         }
+        // Finish all readers before a subsequent fallback can rebuild the unit table.
+        ctx.barrier();
     }
 
     /// Run CPU shared expert on token range `[t_off..t_off+n_sub)` -> `pf.sdn[t_off..t_off+n_sub]`.
@@ -10471,17 +10471,13 @@ impl<'a> Engine<'a> {
                             if hmx_exp[ids[j] as usize] == 0 {
                                 let wj = w[j];
                                 let dnj = &dn[j * ds..j * ds + de];
-                                for c in 0..de {
-                                    x[c] += dnj[c] * wj;
-                                }
+                                kernels_sys::glue::weighted(dnj, x, wj, false);
                             }
                         }
                     }
                     if !shexp_acc {
                         if lt.shexp_gate.is_some() {
-                            for c in 0..de {
-                                x[c] += sdn[c] * sg;
-                            }
+                            kernels_sys::glue::weighted(sdn, x, sg, false);
                         } else {
                             for c in 0..de {
                                 x[c] += sdn[c];
@@ -10637,17 +10633,8 @@ impl<'a> Engine<'a> {
         let plan_opt = unsafe { &*pf.npu_moe_plans[0].get() };
         let shared_x_ok = if let Some(plan) = plan_opt.as_ref() {
             if plan.waves[0].gather_rows {
-                let ok = self.pf_moe_pack_shared_x(
-                    ctx,
-                    pf,
-                    ts,
-                    l,
-                    staging.x.ptr as *mut u16,
-                    0,
-                    0,
-                    n,
-                    de,
-                );
+                let ok =
+                    self.pf_moe_pack_shared_x(ctx, pf, l, staging.x.ptr as *mut u16, 0, 0, n, de);
                 if !ok && tid == 0 {
                     npu.latch_fault("npu prefill: nonfinite/fp16-range MoE input".into());
                     if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
@@ -10688,13 +10675,6 @@ impl<'a> Engine<'a> {
             }
         };
         let n_waves = plan.waves.len();
-        let n_cpu = plan.cpu_experts.len();
-        let cpu_chunk = if n_cpu == 0 {
-            0
-        } else {
-            n_cpu.div_ceil(n_waves.max(1)).max(1)
-        };
-        let mut cpu_done = 0usize;
         let mut wave_rpcs = [WaveLaunch::default(); MAX_MOE_WAVES];
         for (w, wave) in plan.waves.iter().enumerate() {
             if w >= 2 {
@@ -10727,7 +10707,6 @@ impl<'a> Engine<'a> {
             wave_rpcs[w] = self.pf_moe_pack_and_launch_wave(
                 ctx,
                 pf,
-                ts,
                 l,
                 npu,
                 wave_view(w),
@@ -10743,17 +10722,10 @@ impl<'a> Engine<'a> {
                 join_previous,
                 false,
             );
-            // Overlap CPU tail experts immediately starting from Wave 0 & Wave 1 right after launch!
-            if w + 1 < n_waves && cpu_done < n_cpu {
-                let end = (cpu_done + cpu_chunk).min(n_cpu);
-                self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 0, &plan.cpu_experts[cpu_done..end]);
-                cpu_done = end;
+            // One pass after launching the first one or two banks.
+            if w == 1 || n_waves == 1 {
+                self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 0, &plan.cpu_experts);
             }
-        }
-
-        // Run any remaining CPU cold experts concurrently while Hexagon HMX runs the last wave(s)!
-        if cpu_done < n_cpu {
-            self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 0, &plan.cpu_experts[cpu_done..]);
         }
         if !plan.has_shexp {
             ctx.barrier();
@@ -12519,7 +12491,6 @@ impl<'a> Engine<'a> {
                         let ok = self.pf_moe_pack_shared_x(
                             ctx,
                             pf,
-                            ts,
                             l,
                             banks[0].x_ptr as *mut u16,
                             0,
@@ -12545,7 +12516,7 @@ impl<'a> Engine<'a> {
                     let w0 = &plan_a.waves[0];
                     self.pf_moe_pack_range(
                         pf,
-                        ts,
+                        tid,
                         banks[0],
                         w0,
                         0,
@@ -12682,7 +12653,6 @@ impl<'a> Engine<'a> {
                             let ok = self.pf_moe_pack_shared_x(
                                 ctx,
                                 pf,
-                                ts,
                                 l,
                                 banks[1].x_ptr as *mut u16,
                                 1,
@@ -14779,7 +14749,6 @@ impl<'a> Engine<'a> {
                             let ok = self.pf_moe_pack_shared_x(
                                 ctx,
                                 pf,
-                                ts,
                                 l,
                                 banks[0].x_ptr as *mut u16,
                                 0,
@@ -15011,7 +14980,6 @@ impl<'a> Engine<'a> {
                                 let ok = self.pf_moe_pack_shared_x(
                                     ctx,
                                     pf,
-                                    ts,
                                     l,
                                     banks[1].x_ptr as *mut u16,
                                     1,
@@ -15039,7 +15007,7 @@ impl<'a> Engine<'a> {
                             let w0 = &plan_b.waves[0];
                             self.pf_moe_pack_range(
                                 pf,
-                                ts,
+                                tid,
                                 banks[0],
                                 w0,
                                 1,
@@ -15228,7 +15196,6 @@ impl<'a> Engine<'a> {
                                 let ok = self.pf_moe_pack_shared_x(
                                     ctx,
                                     pf,
-                                    ts,
                                     l,
                                     banks[1].x_ptr as *mut u16,
                                     1,
@@ -15677,7 +15644,6 @@ impl<'a> Engine<'a> {
                         let ok = self.pf_moe_pack_shared_x(
                             ctx,
                             pf,
-                            ts,
                             l,
                             banks[0].x_ptr as *mut u16,
                             0,
@@ -15703,7 +15669,7 @@ impl<'a> Engine<'a> {
                     let w0 = &plan_a.waves[0];
                     self.pf_moe_pack_range(
                         pf,
-                        ts,
+                        tid,
                         banks[0],
                         w0,
                         0,
@@ -15804,7 +15770,6 @@ impl<'a> Engine<'a> {
                             let ok = self.pf_moe_pack_shared_x(
                                 ctx,
                                 pf,
-                                ts,
                                 l,
                                 banks[1].x_ptr as *mut u16,
                                 1,
@@ -15833,7 +15798,6 @@ impl<'a> Engine<'a> {
                         self.pf_moe_pack_and_launch_wave(
                             ctx,
                             pf,
-                            ts,
                             l,
                             npu,
                             ub_views[0],
@@ -16100,9 +16064,8 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Execute DualPipe MoE waves `start_w..n_waves` across ping-pong `views[0..2]`, interleaving
-    /// `1..=3` CPU cold experts into each wave gap before reclaiming completed banks, then run any
-    /// remaining CPU cold experts (+ CPU shexp if not fused) while HMX runs the final wave.
+    /// Launch the first two banks, run the CPU tail once, then reclaim banks
+    /// for subsequent waves. Wave zero may already be in flight.
     /// Returns the RPC count of the still-in-flight final wave (`n_waves - 1`).
     #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
@@ -16131,12 +16094,22 @@ impl<'a> Engine<'a> {
         let n_waves = plan.waves.len();
         debug_assert!((1..=MAX_MOE_WAVES).contains(&n_waves));
         let n_cpu = plan.cpu_experts.len();
-        let cpu_chunk = if n_cpu == 0 {
-            0
-        } else {
-            n_cpu.div_ceil(n_waves.max(1)).max(1)
+        let run_tail = |ctx: &mut Ctx, ts: &mut PfThread| {
+            let tail_t0 = pf_tracer_mut(pf, ctx.tid).map(|tr| tr.now_us());
+            self.pf_moe_run_cpu_subset(ctx, pf, ts, l, slot_idx, &plan.cpu_experts);
+            if let (Some(tr), Some(t0)) = (pf_tracer_mut(pf, ctx.tid), tail_t0) {
+                let dur = tr.now_us() - t0;
+                tr.record_span(
+                    "moe_tail",
+                    "cpu",
+                    PF_TRACE_LANE_CPU,
+                    l,
+                    t0,
+                    dur,
+                    Some(format!("\"n_cpu_ex\":{}", n_cpu)),
+                );
+            }
         };
-        let mut cpu_done = 0usize;
         let mut rpcs = [WaveLaunch::default(); MAX_MOE_WAVES];
         rpcs[0] = wave0_rpc;
         for w in start_w..n_waves {
@@ -16179,7 +16152,6 @@ impl<'a> Engine<'a> {
             rpcs[w] = self.pf_moe_pack_and_launch_wave(
                 ctx,
                 pf,
-                ts,
                 l,
                 npu,
                 views[w % 2],
@@ -16213,32 +16185,9 @@ impl<'a> Engine<'a> {
                     ctx.barrier();
                 }
             }
-            // Overlap CPU tail experts immediately during Wave 0 & Wave 1 (right after Batch A/B
-            // launch!) instead of waiting until `w >= 2`!
-            if cpu_done < n_cpu && (w + 1 < n_waves || w >= 1) {
-                let end = (cpu_done + cpu_chunk).min(n_cpu);
-                let tail_t0 = pf_tracer_mut(pf, ctx.tid).map(|tr| tr.now_us());
-                self.pf_moe_run_cpu_subset(
-                    ctx,
-                    pf,
-                    ts,
-                    l,
-                    slot_idx,
-                    &plan.cpu_experts[cpu_done..end],
-                );
-                if let (Some(tr), Some(t0)) = (pf_tracer_mut(pf, ctx.tid), tail_t0) {
-                    let dur = tr.now_us() - t0;
-                    tr.record_span(
-                        "moe_tail",
-                        "cpu",
-                        PF_TRACE_LANE_CPU,
-                        l,
-                        t0,
-                        dur,
-                        Some(format!("\"n_cpu_ex\":{}", end - cpu_done)),
-                    );
-                }
-                cpu_done = end;
+            // Run once after both banks launch, including paired RPCs.
+            if w == 1 && n_cpu != 0 {
+                run_tail(ctx, ts);
             }
             if w >= 1 && w + 1 == n_waves {
                 let prev_w = w - 1;
@@ -16260,21 +16209,8 @@ impl<'a> Engine<'a> {
                 );
             }
         }
-        if cpu_done < n_cpu {
-            let tail_t0 = pf_tracer_mut(pf, ctx.tid).map(|tr| tr.now_us());
-            self.pf_moe_run_cpu_subset(ctx, pf, ts, l, slot_idx, &plan.cpu_experts[cpu_done..]);
-            if let (Some(tr), Some(t0)) = (pf_tracer_mut(pf, ctx.tid), tail_t0) {
-                let dur = tr.now_us() - t0;
-                tr.record_span(
-                    "moe_tail",
-                    "cpu",
-                    PF_TRACE_LANE_CPU,
-                    l,
-                    t0,
-                    dur,
-                    Some(format!("\"n_cpu_ex\":{}", n_cpu - cpu_done)),
-                );
-            }
+        if n_waves == 1 && n_cpu != 0 {
+            run_tail(ctx, ts);
         }
         if !plan.has_shexp {
             ctx.barrier();
@@ -17175,6 +17111,92 @@ mod tests {
         let cpus: Vec<usize> = (0..nth).map(|i| avail - 1 - (i % avail)).collect();
         let pool = Pool::new(&cpus, Duration::from_micros(50)).unwrap();
         (plan, ws, pool)
+    }
+
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+    #[test]
+    fn cpu_moe_tail_coalesced_bit_exact() {
+        let path = std::env::temp_dir().join(format!("moe-tail-{}.gguf", std::process::id()));
+        crate::testkit::mixed_moe_fixture(&path, 512);
+        let (plan, ws, pool) = load_prefill_test_parts(&path, 4);
+        std::fs::remove_file(path).unwrap();
+        let eng = Engine::new(
+            &plan,
+            &ws,
+            EngineConfig {
+                n_ctx: 1024,
+                logits: false,
+                trace: false,
+                profile: false,
+            },
+        )
+        .unwrap();
+        let pf = Pf::new(
+            &plan.desc,
+            16,
+            4,
+            1024,
+            plan.head_chunk,
+            pf_tiles(),
+            KvType::F16,
+            false,
+            false,
+            false,
+        );
+        let experts = [
+            (9, 0),
+            (6, 1),
+            (5, 2),
+            (4, 3),
+            (3, 4),
+            (2, 5),
+            (2, 6),
+            (1, 7),
+        ];
+        let act = ws.get(plan.layers[1].moe().gate_exps).qtype().act();
+        // SAFETY: the team is idle. Both slots use the same 32 routed rows.
+        unsafe {
+            for t in 0..16 {
+                let x: Vec<_> = (0..512)
+                    .map(|c| ((t * 11 + c) % 17) as f32 * 0.01 - 0.08)
+                    .collect();
+                quantize_row_raw(act, x.as_ptr(), pf.actr.p(t * act.bytes(512)), 512);
+            }
+            for (off, order) in [(&pf.off, &pf.order), (&pf.off_b, &pf.order_b)] {
+                off.s(0..9)
+                    .copy_from_slice(&[0, 9, 15, 20, 24, 27, 29, 31, 32]);
+                for (i, s) in order.s(0..32).iter_mut().enumerate() {
+                    *s = i as u32;
+                }
+            }
+        }
+        for (slot, layer) in [(0, 1), (1, 2)] {
+            let run = |batch| {
+                for c in &pf.ctrs {
+                    c.0.store(0, Relaxed);
+                }
+                let stride = 512 + DN_PAD;
+                unsafe {
+                    pf.dn.s(0..32 * stride).fill(f32::NAN);
+                }
+                pool.run(|ctx| {
+                    // Each worker owns its scratch for the duration of the job.
+                    let ts = unsafe { &mut *pf.th[ctx.tid].get() };
+                    ts.step = 0;
+                    for subset in experts.chunks(batch) {
+                        eng.pf_moe_run_cpu_subset(ctx, &pf, ts, layer, slot, subset);
+                    }
+                });
+                let mut bits = Vec::new();
+                for row in unsafe { pf.dn.s(0..32 * stride) }.chunks_exact(stride) {
+                    assert!(row[..512].iter().all(|v| v.is_finite()));
+                    bits.extend(row[..512].iter().map(|v| v.to_bits()));
+                }
+                assert!(bits.iter().any(|&b| f32::from_bits(b) != 0.0));
+                bits
+            };
+            assert_eq!(run(3), run(8));
+        }
     }
 
     fn snapshot_pf_o(eng: &Engine<'_>, n: usize) -> Vec<f32> {
@@ -18696,6 +18718,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn hybrid_gqa16_4k_gpu_overlap_overrides() {
+        let split =
+            |p| dual_npu_hybrid_splits(2048, 2048, 0, 12, false, 16, true, Some(p), None, None);
+        let (qa, qb, cpu_b, cpu_tail) = split(850);
+        assert_eq!((qa, cpu_b, cpu_tail), (2048, 0, false));
+        assert!(qb > split(600).1 && qb < 2048);
+        assert_eq!(qb % 32, 0);
+        assert_eq!(split(1000), (2048, 2048, 0, false));
     }
 
     #[cfg(feature = "npu-prefill")]

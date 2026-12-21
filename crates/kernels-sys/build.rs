@@ -125,6 +125,8 @@ fn main() {
         cpp.define("KERNELS_SYS_WAVE11", None)
             .file(csrc.join("oxe_wave11_prefill.S"));
         cpp.define("KERNELS_SYS_PLANE_ASM", None)
+            .define("KERNELS_SYS_PLANE3", None)
+            .file(csrc.join("oxe_plane_head3_arm64.S"))
             .file(csrc.join("oxe_plane_head_asm.S"));
     } else {
         cpp.define("NO_ASM_KERNELS", None);
@@ -193,6 +195,9 @@ fn main() {
 
     if use_asm {
         println!("cargo:rustc-cfg=draft_asm");
+        cc::Build::new()
+            .file(csrc.join("prefill_glue.S"))
+            .compile("oxe_prefill_glue");
         cc::Build::new()
             .flag(CPU_ARCH)
             .define("KERNELS_SYS_WAVE2", None)
