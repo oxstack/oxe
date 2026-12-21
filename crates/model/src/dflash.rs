@@ -11493,11 +11493,13 @@ impl DsparkDriver {
         let t0 = Instant::now();
         let history = self.sam.tokens();
         let recent = &history[history.len().saturating_sub(16)..];
-        let route_price = (self.cost_model.expert_bytes() != 0 && eng.relax_delta() == 0.0)
-            .then_some(RoutePrice {
-                cost: &self.cost_model,
-                recent,
-            });
+        // Horizon and fusion use timing-independent proposal schedules.
+        let use_route_price =
+            !adaptive && !fusion && self.cost_model.expert_bytes() != 0 && eng.relax_delta() == 0.0;
+        let route_price = use_route_price.then_some(RoutePrice {
+            cost: &self.cost_model,
+            recent,
+        });
         let mut cand = self.model.draft_candidate_tree_priced(
             pool,
             eng,
@@ -11700,7 +11702,7 @@ impl DsparkDriver {
         let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
         let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
         let drop_layer = eng.last_verify_drop_layer();
-        if !fast && n == active && !eng.streams_experts() {
+        if use_route_price && n == active && !eng.streams_experts() {
             self.cost_model.observe_route_price(
                 &tree.tokens[..n],
                 planned_sibs,
