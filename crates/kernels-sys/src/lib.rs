@@ -355,6 +355,23 @@ pub mod ffi {
             p16: *mut u16,
             out: *mut f32, window:c_int, cap:f32,
         );
+        pub fn oxe_attn_head_f16_peaks(
+            q: *const f32,
+            k: *const u16,
+            k_stride: i64,
+            k_last: *const u16,
+            vt: *const u16,
+            v_stride: i64,
+            n_kv: c_int,
+            pos_last: c_int,
+            head_dim: c_int,
+            scale: f32,
+            q16: *mut u16,
+            kq: *mut f32,
+            mask: *mut f32,
+            wp: *mut f32,
+            p16: *mut u16,
+            out: *mut f32, window:c_int, cap:f32, peaks: *mut c_int);
         /// Same as `oxe_attn_head_f16`, accumulating KQ dot products in f32 (for models without QK-norm).
         pub fn oxe_attn_head_f16_f32(
             q: *const f32,
@@ -374,6 +391,23 @@ pub mod ffi {
             p16: *mut u16,
             out: *mut f32, window:c_int, cap:f32,
         );
+        pub fn oxe_attn_head_f16_f32_peaks(
+            q: *const f32,
+            k: *const u16,
+            k_stride: i64,
+            k_last: *const u16,
+            vt: *const u16,
+            v_stride: i64,
+            n_kv: c_int,
+            pos_last: c_int,
+            head_dim: c_int,
+            scale: f32,
+            q16: *mut u16,
+            kq: *mut f32,
+            mask: *mut f32,
+            wp: *mut f32,
+            p16: *mut u16,
+            out: *mut f32, window:c_int, cap:f32, peaks: *mut c_int);
         /// One binary16 row against eight rows of n halves, n a positive multiple of 32.
         pub fn oxe_cohort_dot8_strided(x: *const u16, y: *const u16, n: c_int, stride: i64, out: *mut f32);
         pub fn oxe_cohort_dot8(x: *const u16, y: *const u16, n: c_int, out: *mut f32);
@@ -457,6 +491,7 @@ pub mod ffi {
             oy: i64,
         );
         pub fn oxe_attn_softmax_row_f16(kq: *const f32, pos: c_int, n_kv: c_int, scale: f32, wp: *mut f32, dp: *mut f32, p16: *mut u16, n_out: c_int);
+        pub fn oxe_attn_softmax_row_f16_peaks(kq: *const f32, pos: c_int, n_kv: c_int, scale: f32, wp: *mut f32, dp: *mut f32, p16: *mut u16, n_out: c_int, peaks: *mut c_int);
         /// O-70 fused attention, one (KV head, chunk) item: chunk-local softmax of the unscaled scores
         /// `s` ([col][ss], overwritten; column c valid on [0, nvalid[c])), f16 weights exp(x - m_c)
         /// into `p16` (ncol * len), partial out[c*hd + d] = V^T[d][0..len) . p (f16 accumulation),
