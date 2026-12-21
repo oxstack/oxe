@@ -782,7 +782,7 @@ impl Cache {
             .iter()
             .enumerate()
             .take(40)
-            .filter(|(_, (_, w))| !w.experts.is_empty())
+            .filter(|(_, (_, w))| w.expert_count() != 0)
             .map(|(b, _)| b)
             .collect();
         let with_worker = self.stq.is_none() && max_ready > 0;
@@ -1035,9 +1035,9 @@ impl Cache {
         } else {
             self.stq_ring()
         };
-        #[cfg(feature = "testkit")]
+        #[cfg(any(test, feature = "testkit"))]
         let padded;
-        #[cfg(feature = "testkit")]
+        #[cfg(any(test, feature = "testkit"))]
         let latent = if latent.first().is_some_and(|x| x.len() < crate::NANO.latent) {
             // Miniature trunks use 32-wide latents. Exercise the unmodified
             // production kernels and retain their first 32 output channels.

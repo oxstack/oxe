@@ -1,6 +1,7 @@
 //! Translate Megatron stage names and GGML block names into one checked plan.
 //! Shapes below are always in file row-major order (GGML dimensions reversed).
 mod batch;
+pub(crate) mod thin;
 use super::{
     cache::{Expert, Source, Span},
     descriptor::{Block, Descriptor, Ffn, Mixer},
@@ -15,6 +16,7 @@ use std::{
     io::Read,
     path::Path,
 };
+pub use thin::write_thin_bundle;
 
 // Nine DSA layers including MTP. Preserve the separate 512-byte allowance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +80,7 @@ enum Kind {
     Mx,
 }
 struct Tensor {
+    dtype: &'static str,
     span: Span,
     kind: Kind,
     shape: Vec<usize>,
@@ -103,7 +106,87 @@ pub(crate) struct Files {
     mtp_q4: bool,
     fingerprint: [u8; 32],
     st: bool,
+    thin: bool,
     map: HashMap<String, Tensor>,
+}
+fn read_shard(
+    src: &std::sync::Arc<Source>,
+    hash: &mut blake3::Hasher,
+    index: Option<(&serde_json::Map<String, Value>, &str)>,
+    map: &mut HashMap<String, Tensor>,
+) -> Result<()> {
+    let mut file = &src.file;
+    let mut len = [0; 8];
+    file.read_exact(&mut len).map_err(|e| e.to_string())?;
+    let n = u64::from_le_bytes(len);
+    if n > 8 << 20 {
+        return Err("oversize safetensors header".into());
+    }
+    let mut buf = vec![0; n as usize];
+    file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    // Preserve the legacy four-shard fingerprint. Thin checksums cover
+    // the entire file, including the boundary between header and data.
+    if index.is_none() {
+        hash.update(&len);
+    }
+    hash.update(&buf);
+    let h: Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+    for (k, v) in h.as_object().ok_or("invalid shard")? {
+        if k == "__metadata__" {
+            continue;
+        }
+        if let Some((names, name)) = index {
+            if names.get(k).and_then(Value::as_str) != Some(name) {
+                return Err(format!("bad index entry {k}"));
+            }
+        } else if thin::routed(k) {
+            return Err("routed tensor in thin bundle".into());
+        }
+        let num = |x: &Value| {
+            x.as_u64()
+                .and_then(|x| usize::try_from(x).ok())
+                .ok_or("bad tensor extent")
+        };
+        let shape = v["shape"]
+            .as_array()
+            .filter(|a| a.len() <= 8)
+            .ok_or("bad shape")?
+            .iter()
+            .map(num)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let start = num(&v["data_offsets"][0])?;
+        let end = num(&v["data_offsets"][1])?;
+        let (kind, dtype) = match v["dtype"].as_str() {
+            Some("BF16") => (Kind::Bfloat, "BF16"),
+            Some("F32") => (Kind::Float, "F32"),
+            Some("F16") => (Kind::Half, "F16"),
+            Some("F8_E4M3") => (Kind::Fp8, "F8_E4M3"),
+            Some("F8_E4M3FN") => (Kind::Fp8, "F8_E4M3FN"),
+            Some("U8") => (Kind::Byte, "U8"),
+            Some("F8_E8M0") => (Kind::Byte, "F8_E8M0"),
+            _ => return Err(format!("unsupported dtype {k}")),
+        };
+        let span = Span::new(
+            src,
+            (8 + n).checked_add(start as u64).ok_or("offset overflow")?,
+            end.checked_sub(start).ok_or("bad range")?,
+        )?;
+        if map
+            .insert(
+                k.clone(),
+                Tensor {
+                    dtype,
+                    span,
+                    kind,
+                    shape,
+                },
+            )
+            .is_some()
+        {
+            return Err("duplicate tensor".into());
+        }
+    }
+    Ok(())
 }
 impl Files {
     pub(crate) fn stq_source(path: &Path) -> Result<Plan> {
@@ -116,6 +199,9 @@ impl Files {
     pub(crate) fn open_with_mtp(path: &Path, mtp_q4: bool) -> Result<(Self, Descriptor)> {
         let mut hash = blake3::Hasher::new();
         if path.is_dir() {
+            if thin::present(path)? {
+                return Err("thin bundle lacks MXFP4 routed shards; open with packed :fast weights via Engine::open_stq or restore the full checkpoint".into());
+            }
             let desc = Descriptor::from_params(&json(&path.join("params.json"), 1 << 20)?)?;
             let index: Value = serde_json::from_slice(&json(
                 &path.join("consolidated.safetensors.index.json"),
@@ -130,58 +216,7 @@ impl Files {
                 let name = format!("consolidated-{i:05}-of-00004.safetensors");
                 let src = Source::open(&path.join(&name))?;
                 identify(&mut hash, &path.join(&name), &src.file)?;
-                let mut file = &src.file;
-                let mut len = [0; 8];
-                file.read_exact(&mut len).map_err(|e| e.to_string())?;
-                let n = u64::from_le_bytes(len);
-                if n > 8 << 20 {
-                    return Err("oversize safetensors header".into());
-                }
-                let mut buf = vec![0; n as usize];
-                file.read_exact(&mut buf).map_err(|e| e.to_string())?;
-                hash.update(&buf);
-                let h: Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
-                for (k, v) in h.as_object().ok_or("invalid shard")? {
-                    if k == "__metadata__" {
-                        continue;
-                    }
-                    if names.get(k).and_then(Value::as_str) != Some(&name[..]) {
-                        return Err(format!("bad index entry {k}"));
-                    }
-                    let num = |x: &Value| {
-                        x.as_u64()
-                            .and_then(|x| usize::try_from(x).ok())
-                            .ok_or("bad tensor extent")
-                    };
-                    let shape = v["shape"]
-                        .as_array()
-                        .filter(|a| a.len() <= 8)
-                        .ok_or("bad shape")?
-                        .iter()
-                        .map(num)
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    let start = num(&v["data_offsets"][0])?;
-                    let end = num(&v["data_offsets"][1])?;
-                    let kind = match v["dtype"].as_str() {
-                        Some("BF16") => Kind::Bfloat,
-                        Some("F32") => Kind::Float,
-                        Some("F16") => Kind::Half,
-                        Some("F8_E4M3" | "F8_E4M3FN") => Kind::Fp8,
-                        Some("U8" | "F8_E8M0") => Kind::Byte,
-                        _ => return Err(format!("unsupported dtype {k}")),
-                    };
-                    let span = Span::new(
-                        &src,
-                        (8 + n).checked_add(start as u64).ok_or("offset overflow")?,
-                        end.checked_sub(start).ok_or("bad range")?,
-                    )?;
-                    if map
-                        .insert(k.clone(), Tensor { span, kind, shape })
-                        .is_some()
-                    {
-                        return Err("duplicate tensor".into());
-                    }
-                }
+                read_shard(&src, &mut hash, Some((names, &name)), &mut map)?;
             }
             if map.len() != names.len() {
                 return Err("incomplete shards".into());
@@ -192,6 +227,7 @@ impl Files {
                     latin: None,
                     fingerprint: *hash.finalize().as_bytes(),
                     st: true,
+                    thin: false,
                     map,
                 },
                 desc,
@@ -234,7 +270,15 @@ impl Files {
                         .map_err(|_| "size overflow")?,
                 )?;
                 if map
-                    .insert(t.name.clone(), Tensor { span, kind, shape })
+                    .insert(
+                        t.name.clone(),
+                        Tensor {
+                            dtype: "",
+                            span,
+                            kind,
+                            shape,
+                        },
+                    )
                     .is_some()
                 {
                     return Err("duplicate tensor".into());
@@ -246,6 +290,7 @@ impl Files {
                     latin: None,
                     fingerprint: *hash.finalize().as_bytes(),
                     st: false,
+                    thin: false,
                     map,
                 },
                 desc,
@@ -1238,6 +1283,13 @@ pub(crate) struct Weights {
     pub m: HashMap<String, Matrix>,
     pub v: HashMap<String, Row>,
     pub experts: Vec<Expert>,
+    // Packed-only blocks retain their routing geometry without MXFP4 spans.
+    packed_only: usize,
+}
+impl Weights {
+    pub(crate) fn expert_count(&self) -> usize {
+        self.packed_only + self.experts.len()
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Accelerator {
@@ -1956,7 +2008,11 @@ impl Files {
                     ] {
                         add(key, src, r, c, Plain)?;
                     }
-                    w.experts = self.experts(&p, b, s)?;
+                    if self.thin {
+                        w.packed_only = s.experts;
+                    } else {
+                        w.experts = self.experts(&p, b, s)?;
+                    }
                 }
                 Ffn::None => {}
             }
@@ -2123,11 +2179,16 @@ pub(crate) fn load(
     avail: u64,
     grow: bool,
     latin: Option<tokenizer::latin::CompactVocab>,
+    packed: bool,
 ) -> Result<(Plan, usize)> {
     if !(1..=1048576).contains(&ctx) {
         return Err("invalid context".into());
     }
-    let (mut files, desc) = Files::open(path)?;
+    let (mut files, desc) = if packed {
+        Files::open_dense_only(path)?
+    } else {
+        Files::open(path)?
+    };
     files.latin = latin.map(std::sync::Arc::new);
     let compact = compact()?;
     let hmx = configured_plan()?;
