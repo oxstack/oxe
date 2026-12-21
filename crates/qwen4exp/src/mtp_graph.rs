@@ -511,6 +511,7 @@ impl GraphCtx {
     ) -> Result<(), String> {
         let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
+        self.set_phase_width(n);
         if n == 0 || n > MAX_VERIFY {
             return Err(format!("verify width {n}: 1..={MAX_VERIFY}"));
         }
@@ -541,6 +542,7 @@ impl GraphCtx {
     ) -> Result<(), String> {
         let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
+        self.set_phase_width(n);
         if n == 0 || n > MAX_VERIFY {
             return Err(format!("verify width {n}: 1..={MAX_VERIFY}"));
         }
@@ -573,6 +575,7 @@ impl GraphCtx {
     ) -> Result<[i32; MAX_VERIFY], String> {
         let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
+        self.set_phase_width(n);
         if !(1..=MAX_VERIFY).contains(&n)
             || parents.is_some_and(|p| p.len() != n)
             || hidden.len() < n * self.h_dim()
@@ -639,6 +642,7 @@ impl GraphCtx {
     ) -> Result<(), String> {
         let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
+        self.set_phase_width(n);
         if n == 0 || n > MAX_VERIFY || parents.len() != n {
             return Err(format!("verify_tree width {n}: 1..={MAX_VERIFY}"));
         }
@@ -670,6 +674,7 @@ impl GraphCtx {
     ) -> Result<Vec<Vec<f32>>, String> {
         let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
+        self.set_phase_width(n);
         if !(1..=16).contains(&n) || n != parents.len() || n != legal.len() {
             return Err("invalid legal tree width".into());
         }
@@ -708,6 +713,7 @@ impl GraphCtx {
     ) -> Result<(), String> {
         let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
+        self.set_phase_width(n);
         if n == 0 || n > MAX_VERIFY || parents.len() != n {
             return Err(format!("verify_tree_argmax width {n}: 1..={MAX_VERIFY}"));
         }
@@ -766,6 +772,7 @@ impl GraphCtx {
         h_all: &mut [f32],
     ) -> Result<(), String> {
         let h_dim = self.h_dim();
+        self.set_phase_width(tokens.len());
         assert!(logits.len() >= N_VOCAB && h_all.len() >= tokens.len() * h_dim);
         // SAFETY: valid context, buffers sized above.
         match unsafe {
@@ -791,6 +798,7 @@ impl GraphCtx {
         h_all: &mut [f32],
     ) -> Result<(), String> {
         let h_dim = self.h_dim();
+        self.set_phase_width(tokens.len());
         assert!(h_all.len() >= tokens.len() * h_dim);
         // SAFETY: valid context, h_all sized above; null logits instructs fg_decode_impl to skip lm_head.
         match unsafe {
@@ -869,6 +877,7 @@ impl GraphCtx {
         h_out: &mut [f32],
     ) -> Result<Option<(i32, f32)>, String> {
         let n = tokens.len();
+        self.set_phase_width(n);
         let h_dim = self.h_dim();
         assert!(n > 0 && h.len() >= n * h_dim && (!want || h_out.len() >= h_dim));
         let (mut tok, mut prob) = (0i32, 0f32);
@@ -906,6 +915,7 @@ impl GraphCtx {
         h_out: &mut [f32],
     ) -> Result<(), String> {
         let n = tokens.len();
+        self.set_phase_width(n);
         let h_dim = self.h_dim();
         assert!(
             n > 0
@@ -957,6 +967,7 @@ impl GraphCtx {
         h_out: &mut [f32],
     ) -> Result<(), String> {
         let n = tokens.len();
+        self.set_phase_width(n);
         let h_dim = self.h_dim();
         assert!(
             n > 0
