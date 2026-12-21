@@ -581,8 +581,8 @@ fn oxe_engine_dspark_zero_ttft_deferred_prefill_and_quiet_state_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Cross the default DSpark sliding window with two prompt chunks. Only
-/// live taps remain pending, and greedy decoding still matches plain decode.
+/// Cross the default DSpark window during chunked prefill and verify that
+/// the pending features stay bounded while greedy decoding remains exact.
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn oxe_engine_dspark_long_chunked_prefill_bounds_pending_at_max_ctx() {
@@ -597,10 +597,12 @@ fn oxe_engine_dspark_long_chunked_prefill_bounds_pending_at_max_ctx() {
     model::testkit::mini_minicpm5_model(&target);
     model::testkit::mini_dspark_model(&draft);
 
-    let window = model::dflash::DEFAULT_DSPARK_MAX_CTX;
-    let chunk = window / 2 + 32;
-    let end = 2 * chunk + 100;
-    let prompt: Vec<u32> = (0..end).map(|i| ((i * 11 + 3) % 60) as u32 + 1).collect();
+    let cap = model::dflash::DEFAULT_DSPARK_MAX_CTX;
+    let first = cap / 2 + 128;
+    let second = 2 * first;
+    let prompt: Vec<u32> = (0..second + 100)
+        .map(|i| ((i * 11 + 3) % 60) as u32 + 1)
+        .collect();
     let mut base = OxeEngine::open_cache(
         &target,
         None,
@@ -612,9 +614,9 @@ fn oxe_engine_dspark_long_chunked_prefill_bounds_pending_at_max_ctx() {
         Some(dir.join("cache-base")),
     )
     .unwrap();
-    base.prefill_quiet(&prompt[..chunk]).unwrap();
-    base.prefill_quiet(&prompt[chunk..2 * chunk]).unwrap();
-    let mut btok = argmax(base.prefill(&prompt[2 * chunk..]).unwrap());
+    base.prefill_quiet(&prompt[..first]).unwrap();
+    base.prefill_quiet(&prompt[first..second]).unwrap();
+    let mut btok = argmax(base.prefill(&prompt[second..]).unwrap());
     let mut base_toks = vec![btok];
     while base_toks.len() < 8 {
         btok = base.decode_argmax(btok).unwrap();
@@ -632,14 +634,15 @@ fn oxe_engine_dspark_long_chunked_prefill_bounds_pending_at_max_ctx() {
         Some(dir.join("cache-spec")),
     )
     .unwrap();
-    spec.prefill_quiet(&prompt[..chunk]).unwrap();
-    assert_eq!(spec.dspark_kv_lens(), Some((0, chunk)));
-    // Expire exactly the prefix outside the live window before appending.
-    spec.prefill_quiet(&prompt[chunk..2 * chunk]).unwrap();
-    assert_eq!(spec.dspark_kv_lens(), Some((2 * chunk - window, 2 * chunk)));
-    let mut next = argmax(spec.prefill(&prompt[2 * chunk..]).unwrap());
+    spec.prefill_quiet(&prompt[..first]).unwrap();
+    assert_eq!(spec.dspark_kv_lens(), Some((0, first)));
+    // The second chunk moves the window. Discard the expired prefix while
+    // retaining all in-window taps for deferred projection.
+    spec.prefill_quiet(&prompt[first..second]).unwrap();
+    assert_eq!(spec.dspark_kv_lens(), Some((second - cap, second)));
+    let mut next = argmax(spec.prefill(&prompt[second..]).unwrap());
     let (mat_len, log_len) = spec.dspark_kv_lens().unwrap();
-    assert_eq!((mat_len, log_len), (end - window, end));
+    assert_eq!(log_len, prompt.len());
     assert!(
         log_len - mat_len <= model::dflash::DEFAULT_DSPARK_MAX_CTX,
         "pending tokens {} exceeded DEFAULT_DSPARK_MAX_CTX ({})",

@@ -12,6 +12,15 @@ unsafe extern "C" {
         dst: *mut u8,
         groups: i32,
     );
+    #[cfg(target_os = "linux")]
+    fn oxe_w13_gu4(
+        g: *const u8,
+        u: *const u8,
+        a: *const u8,
+        tile: *mut f32,
+        dst: *mut u8,
+        groups: i32,
+    );
     fn oxe_w10_gu6(
         g: *const u8,
         u: *const u8,
@@ -79,6 +88,12 @@ pub unsafe fn expert<const ROWS: usize>(
         unsafe {
             if m == 1 {
                 let single = if code == 4 { oxe_w10_gu4 } else { oxe_w10_gu6 };
+                #[cfg(target_os = "linux")]
+                let single = if code == 4 && ROWS == 512 {
+                    oxe_w13_gu4
+                } else {
+                    single
+                };
                 single(gate, up, acts[0], g[0], dst[0], (ROWS / 8) as i32);
             } else {
                 oxe_w10_lanes(

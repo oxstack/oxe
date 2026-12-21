@@ -2608,6 +2608,13 @@ pub(crate) fn stream_outputs(
         }
         Some((layer, ExpertOffload::W8a8(experts, jobs)))
     });
+    // Only compact CPU routes are eligible. Do not contend with a fused sweep.
+    #[cfg(feature = "npu-prefill")]
+    let cert = hmx.filter(|_| {
+        offload.is_none()
+            && latent.len() >= 64
+            && std::env::var("OXE_HMX_CERT_INT").as_deref() == Ok("on")
+    });
     let results_by_route = std::sync::Mutex::new((
         vec![vec![]; ids.len()],
         Stats::default(),
@@ -2638,7 +2645,14 @@ pub(crate) fn stream_outputs(
                     mxfp4::Wide::default()
                 };
                 let mut timing = Stats::default();
-                let (results, zeros) = mxfp4::evaluate(&mut wide, &jobs, s, &mut timing);
+                let (results, zeros) = mxfp4::evaluate_inner(
+                    &mut wide,
+                    &jobs,
+                    s,
+                    &mut timing,
+                    #[cfg(feature = "npu-prefill")]
+                    cert,
+                );
                 let mut collected = results_by_route.lock().unwrap();
                 let (outputs, total, workspace) = &mut *collected;
                 if jobs.len() > 1 {

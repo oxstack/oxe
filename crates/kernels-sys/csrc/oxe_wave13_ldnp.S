@@ -1,21 +1,38 @@
 #include "oxe_asm_macros.h"
 // Wave 13, adapted from Wave 12 (21724c6) Q4_K/Q6_K panel arithmetic.
 // AAPCS64 leaf kernels. Same arguments as oxe_vl_*_1lane.
-// Process complete packed panels only. No activation scratch or saved registers.
+// Fixed K=512 specializations save d12..d15 for activation metadata.
 .text
-.macro start name
+.macro start name,fixed
 .p2align 6
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
+.if \fixed
+    // Fixed down ABI: panels, activation, output, groups.
+    mov w4,w3
+    mov x3,x1
+    mov x1,x2
+    mov x2,x0
+    stp d12,d13,[sp,#-32]!
+    stp d14,d15,[sp,#16]
+    ldr s14,[x3]
+    ldr s15,[x3,#292]
+.else
     cmp w0,#0
     b.lt 9f
     asr w0,w0,#8
     asr w4,w4,#3
     cmp w4,#0
     b.le 9f
+.endif
 .endm
-.macro finish13 name
-9:  ret
+.macro finish13 name,fixed
+9:
+.if \fixed
+    ldp d14,d15,[sp,#16]
+    ldp d12,d13,[sp],#32
+.endif
+    ret
 OXE_FUNC_END(\name)
 .endm
 
@@ -80,8 +97,8 @@ OXE_FUNC_END(\name)
     five 18,20,4,16
 .endm
 
-.macro asymmetric name,bits
-start \name
+.macro asymmetric name,bits,fixed=0
+start \name,\fixed
 .if \bits == 5
     movi v30.16b,#1
     movi v31.16b,#2
@@ -89,19 +106,50 @@ start \name
     movi v30.16b,#15
 .endif
     adr x11,.Ltables
+.if \fixed
+    add x6,x3,#260
+    ldp q12,q0,[x6]
+    addp v12.8h,v12.8h,v0.8h
+    add x6,x6,#292
+    ldp q13,q0,[x6]
+    addp v13.8h,v13.8h,v0.8h
+.endif
 1:  mov x5,x3
+.if !\fixed
     mov w10,w0
+.endif
     movi v26.4s,#0
     movi v27.4s,#0
+.if !\fixed
     cbz w10,4f
+.endif
+.set block13,0
+.rept (1+\fixed)
 2:  ldr q17,[x2]
+.if \fixed
+    .if block13
+    fmov s18,s15
+    .else
+    fmov s18,s14
+    .endif
+.else
     ldr s18,[x5]
+.endif
     add x6,x5,#4
     add x7,x6,#32
+.if \fixed
+    prfm pldl1strm,[x2,#1152]
+    .if block13
+    mov v0.16b,v13.16b
+    .else
+    mov v0.16b,v12.16b
+    .endif
+.else
     ldp q0,q19,[x6,#256]
+    addp v0.8h,v0.8h,v19.8h
+.endif
     fcvtl v28.4s,v17.4h
     fcvtl2 v29.4s,v17.8h
-    addp v0.8h,v0.8h,v19.8h
     fmul v28.4s,v28.4s,v18.s[0]
     fmul v29.4s,v29.4s,v18.s[0]
 .if \bits == 5
@@ -214,7 +262,15 @@ start \name
     subs w12,w12,#1
     b.ne 3b
     ldr q17,[x2,#16]
+.if \fixed
+    .if block13
+    fmov s18,s15
+    .else
+    fmov s18,s14
+    .endif
+.else
     ldr s18,[x5]
+.endif
     scvtf v24.4s,v24.4s
     scvtf v25.4s,v25.4s
     fcvtl v28.4s,v17.4h
@@ -228,12 +284,16 @@ start \name
 .endif
     add x5,x5,#292
     mov x2,x8
+.if !\fixed
     subs w10,w10,#1
     b.ne 2b
+.endif
+.set block13,block13+1
+.endr
 4:  stp q26,q27,[x1],#32
     subs w4,w4,#1
     b.ne 1b
-finish13 \name
+finish13 \name,\fixed
 .endm
 .p2align 4
 .Ltables:
@@ -245,7 +305,7 @@ finish13 \name
 // sign-flipped high plane. This avoids per-byte sign extension.
 // 256 * 128 * 128 * 128 = 2^29 bounds the scaled int32 sum.
 // SCVTF #2 cancels the exact factor before the original FP fold.
-.macro sixpair off,shift,a,b,c,d,lo,hi
+.macro sixpair off,shift,a,b,c,d,lo,hi,paired=0
     cold 16,17,x6,(\lo+\off),28
     ldp q18,q19,[x7,#(\hi+\off)]
     eor v18.16b,v18.16b,v31.16b
@@ -267,10 +327,17 @@ finish13 \name
     sri v19.16b,v17.16b,#2
     and v18.16b,v18.16b,v30.16b
     and v19.16b,v19.16b,v30.16b
+.if \paired
+    smmla v\c\().4s,v18.16b,v23.16b
+    smmla v\d\().4s,v19.16b,v23.16b
+    smmla v\a\().4s,v20.16b,v22.16b
+    smmla v\b\().4s,v21.16b,v22.16b
+.else
     sdot v\c\().4s,v18.16b,v23.16b
     sdot v\d\().4s,v19.16b,v23.16b
     sdot v\a\().4s,v20.16b,v22.16b
     sdot v\b\().4s,v21.16b,v22.16b
+.endif
 .endm
 .macro sixgroup shift,lo=0,hi=0
     ld1r {v22.2d},[x8],#8
@@ -306,16 +373,26 @@ finish13 \name
     add x7,x7,#128
 .endif
 .endm
-.macro six name
-start \name
+.macro six name,fixed=0
+start \name,\fixed
     movi v31.16b,#170
     movi v30.16b,#252
 1:  mov x5,x3
+.if !\fixed
     mov w10,w0
+.endif
     movi v26.4s,#0
     movi v27.4s,#0
+.if !\fixed
     cbz w10,4f
-2:  add x6,x2,#144
+.endif
+.set block13,0
+.rept (1+\fixed)
+2:
+.if \fixed
+    prfm pldl1strm,[x2,#1680]
+.endif
+    add x6,x2,#144
     add x7,x2,#1168
     add x8,x5,#4
     add x9,x8,#64
@@ -353,7 +430,15 @@ start \name
     .endr
 .endif
     ldr q17,[x2]
+.if \fixed
+    .if block13
+    fmov s18,s15
+    .else
+    fmov s18,s14
+    .endif
+.else
     ldr s18,[x5]
+.endif
     add x5,x5,#292
     scvtf v24.4s,v24.4s,#2
     scvtf v25.4s,v25.4s,#2
@@ -366,14 +451,19 @@ start \name
     fadd v26.4s,v26.4s,v24.4s
     fadd v27.4s,v27.4s,v25.4s
     add x2,x2,#1680
+.if !\fixed
     subs w10,w10,#1
     b.ne 2b
+.endif
+.set block13,block13+1
+.endr
 4:  stp q26,q27,[x1],#32
     subs w4,w4,#1
     b.ne 1b
-finish13 \name
+finish13 \name,\fixed
 .endm
 
+#ifndef CPM5_FIXED
 // Width 0 restores the Wave 12 prefetch schedule for Q4/Q6.
 // Q5 has no Wave 12 leaf, so its control changes only LDNP to LDP.
 #ifdef WAVE13_TEST
@@ -388,3 +478,4 @@ finish13 \name
 .endr
 
 OXE_STACK_NOTE
+#endif
