@@ -10,6 +10,7 @@ pub mod desc;
 pub mod dflash;
 #[cfg(feature = "npu-prefill")]
 pub mod dflash_npu;
+pub mod diet;
 pub mod engine;
 pub mod episodic;
 #[cfg(feature = "f32-reference")]

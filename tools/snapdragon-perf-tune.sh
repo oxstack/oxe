@@ -7,6 +7,7 @@
 #   tools/snapdragon-perf-tune.sh --status    Inspect GPU/DDR/LLCC/CPU/CMA/THP state (read-only, no root)
 #   sudo tools/snapdragon-perf-tune.sh --apply   Enable Adreno performance governor & CPU boost (saves state)
 #   sudo tools/snapdragon-perf-tune.sh --revert  Restore saved governor & CPU boost (or safe defaults)
+#   tools/snapdragon-perf-tune.sh --print-persistent   Print desktop tmpfiles.d settings (higher battery drain)
 #   tools/snapdragon-perf-tune.sh --help      Show this help message
 #
 # Notes:
@@ -25,11 +26,12 @@ CMA_RECOMMENDED_TOTAL_KB=262144
 MODE=""
 
 usage() {
-  sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --print-persistent) MODE="persistent"; shift ;;
     --status) MODE="status"; shift ;;
     --apply)  MODE="apply"; shift ;;
     --revert) MODE="revert"; shift ;;
@@ -98,7 +100,9 @@ parse_meminfo_kb() {
 extract_cmdline_cma() {
   if [ -r /proc/cmdline ]; then
     local tok
-    for tok in $(cat /proc/cmdline); do
+    local -a args
+    read -ra args < /proc/cmdline
+    for tok in "${args[@]}"; do
       case "$tok" in
         cma=*)
           echo "$tok"
@@ -365,7 +369,14 @@ cmd_apply() {
       local cur_pb
       cur_pb="$(read_sys "$pol/boost")"
       if [ "$cur_pb" != "1" ]; then
-        echo 1 > "$pol/boost"
+        if ! error="$(LC_ALL=C printf '1\n' 2>&1 > "$pol/boost")"; then
+          if [[ "$error" == *"Invalid argument"* ]]; then
+            echo "${pol##*/} has no hardware boost OPP, skipped"
+            continue
+          fi
+          echo "$error" >&2
+          return 1
+        fi
         echo "CPU cpufreq $(basename "$pol") boost: ${cur_pb} -> $(read_sys "$pol/boost")"
       fi
       boost_applied=1
@@ -457,6 +468,13 @@ cmd_revert() {
 }
 
 case "$MODE" in
+  persistent)
+    echo '# /etc/tmpfiles.d/oxe-snapdragon-perf.conf'
+    echo '# Plugged-in desktops only. Higher power draw reduces laptop battery life.'
+    gpu="$(find_gpu_devfreq || true)"
+    echo "w ${gpu:-$DEFAULT_GPU_DEVFREQ}/governor - - - - performance"
+    echo "w $CPUFREQ_ROOT/boost - - - - 1"
+    ;;
   status) cmd_status ;;
   apply)  cmd_apply ;;
   revert) cmd_revert ;;
