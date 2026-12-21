@@ -162,9 +162,14 @@ fn main() -> Result<(), String> {
     }
     long.truncate(4096);
     assert_eq!(long.len(), 4096);
-    if matches!(sidecar.to_str(), Some("--profile" | "--profile512")) {
+    if matches!(
+        sidecar.to_str(),
+        Some("--profile" | "--profile512" | "--profile2048")
+    ) {
         if sidecar.as_os_str() == "--profile512" {
             long.truncate(512);
+        } else if sidecar.as_os_str() == "--profile2048" {
+            long.truncate(2048);
         }
         let mut e = make()?;
         oxe_metal::moe::attach(&mut e)?;
@@ -188,7 +193,10 @@ fn main() -> Result<(), String> {
         for gpu in [false, true, true, false] {
             let mut e = make()?;
             let mut draft = if matches!(case, "linear" | "tree") {
-                let d = DsparkModel::load(&sidecar, 28, 2048, 130560, 4352, 8)?;
+                let mut d = DsparkModel::load(&sidecar, 28, 2048, 130560, 4352, 8)?;
+                if std::env::var("OXE_MINI_METAL_DSPARK").as_deref() == Ok("on") {
+                    d.apply_draft_vocab_from_env(&target)?;
+                }
                 let mut driver = DsparkDriver::new(&mut e, d, 0)?;
                 driver.sam_enabled = false;
                 driver.tree_enabled = case == "tree";
@@ -240,6 +248,12 @@ fn main() -> Result<(), String> {
                 }
             }
             let sec = start.elapsed().as_secs_f64();
+            if gpu && std::env::var("OXE_MINI_METAL_DSPARK").as_deref() == Ok("on") {
+                if let Some(d) = &draft {
+                    eprintln!("Metal draft rounds={}", d.model.metal_rounds);
+                    assert!(d.model.metal_rounds > 0);
+                }
+            }
             let (accepted, drafted) = draft.map_or((0, 0), |d| (d.stats.accepted, d.stats.drafted));
             if matches!(case, "linear" | "tree") {
                 assert_eq!(plain[gpu as usize], ids[..64], "{case} gpu={gpu}");

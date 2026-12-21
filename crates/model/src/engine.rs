@@ -1589,6 +1589,12 @@ pub struct MiniBurst<'b> {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub trait MiniBackend: Send {
+    fn split_attention(&self) -> bool {
+        false
+    }
+    fn draft(&mut self, _batch: crate::dflash::MiniDraft<'_>) -> bool {
+        false
+    }
     /// Release the no-copy view before moving or replacing its mapping.
     fn unbind(&mut self);
     fn run(&mut self, burst: MiniBurst<'_>) -> Result<(), String>;
@@ -1601,7 +1607,7 @@ pub struct Engine<'a> {
     governor: adaptive::Governor,
     union_core: usize,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    mini: Option<std::sync::Mutex<Box<dyn MiniBackend + 'a>>>,
+    pub(crate) mini: Option<std::sync::Mutex<Box<dyn MiniBackend + 'a>>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ordered_routers: Vec<Option<kernels_sys::ordered::Router>>,
     #[cfg(all(
@@ -4678,8 +4684,11 @@ impl<'a> Engine<'a> {
         // valid); int8 types name themselves (kv=k8|v8|kv8), so no file is read across types
         let mut kv = self.kv.state_tag();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if self.mini.is_some() {
+        if let Some(backend) = &self.mini {
             kv.push_str(" decode=mini-metal-f16-kt-vt-v1");
+            if backend.lock().unwrap().split_attention() {
+                kv.push_str("-split256-v1");
+            }
         }
         if d.rope_attn_factor != 1. {
             kv.push_str(&format!(" rope_attn={}", d.rope_attn_factor));

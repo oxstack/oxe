@@ -8,7 +8,7 @@ kernel void narrow_router(device const float *x, device const float *w, device f
     if (!lane) prob[p.y*160+p.x]=1.f/(1.f+exp(-s));
 }
 
-// One descriptor per sixteen occurrences of an expert. Each route keeps its
+// One descriptor per four occurrences of an expert. Each route keeps its
 // original output slot so scheduling cannot change the final reduction.
 kernel void narrow_routes(device const float *prob, device const float *bias,
                           device Route *routes, device atomic_uint *counts,
@@ -24,10 +24,10 @@ kernel void narrow_routes(device const float *prob, device const float *bias,
         uint base=0;
         for (uint e=lane;e<160;e+=32) {
             uint count=atomic_load_explicit(counts+e,memory_order_relaxed);
-            uint n=(count+15)/16;
+            uint n=(count+3)/4;
             uint index=base+simd_prefix_exclusive_sum(n);
-            starts[e]=index*16;
-            for (uint j=0;j<n;++j) panels[index+j]=e|(min(16u,count-j*16)<<8);
+            starts[e]=index*4;
+            for (uint j=0;j<n;++j) panels[index+j]=e|(min(4u,count-j*4)<<8);
             base+=simd_sum(n);
         }
         if (!tid) {
@@ -36,8 +36,8 @@ kernel void narrow_routes(device const float *prob, device const float *bias,
             starts[161]=512/32; starts[162]=base; starts[163]=1;
             starts[164]=2048/32; starts[165]=base+sharedCount; starts[166]=1;
             if (sharedCount) {
-                panels[base]=rows<<8;
-                for (uint t=0;t<rows;++t) slots[base*16+t]=256+t;
+                for (uint i=0;i<sharedCount;++i) panels[base+i]=min(4u,rows-i*4)<<8;
+                for (uint t=0;t<rows;++t) slots[base*4+t]=256+t;
             }
         }
     }
@@ -193,16 +193,14 @@ kernel void narrow(device const uchar *w, device const uchar *up,
                    uint2 p [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     // The extra down panel has no routed expert. Its independent
     // matrix is bound in the otherwise unused up argument.
-    if (!Pair && p.y==starts[160]) w=up;
+    if (!Pair && p.y>=starts[160]) w=up;
     uint desc=panels[p.y], live=desc>>8;
-    uint slot[16];
-    for (uint t=0;t<16;++t) slot[t]=slots[p.y*16+min(t,live-1)];
+    uint slot[4];
+    for (uint t=0;t<4;++t) slot[t]=slots[p.y*4+min(t,live-1)];
     #define TILE(W) dual_dot<Q,W,Pair>(w,up,x,y,slot,live,desc&255,p.x/32,lane,Pair ? 2048 : 512,Pair ? 512 : 2048)
     if (live==1) TILE(1);
     else if (live==2) TILE(2);
-    else if (live<=4) TILE(4);
-    else if (live<=8) TILE(8);
-    else TILE(16);
+    else TILE(4);
     #undef TILE
 }
 #define NARROW(NAME,Q,PAIR) template [[host_name(NAME)]] kernel void narrow<Q,PAIR>(device const uchar *,device const uchar *,device const float4 *,device float *,device const uint *,device const uint *,device const uint *,uint2,uint);
@@ -494,4 +492,85 @@ kernel void mini_argmax(device const float *logits, device uint4 *output,
         j=tid<8 ? seconds[tid] : ~0u;
         bad=tid<8 ? invalid[tid] : 0;
     }
+}
+
+// One stable (maximum, mass, weighted value) summary per logical 256-key
+// interval and query head. No sibling or physical slot affects the split.
+struct MiniPartial {
+    float4 value[32];
+    float peak, mass;
+};
+
+kernel void mini_flash_decode(device const float4 *query, device const half *kv,
+                              device MiniPartial *partials, constant MiniPath &b,
+                              uint2 p [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    uint t=p.y/8, start=p.x*256, n=b.count(t);
+    if (start>=n) return;
+    uint len=min(256u,n-start), head=b.layer*2+p.y%8/4;
+    uint lane=tid%32, group=tid/32, pitch=(b.ctx+255)/256;
+    threadgroup float4 scores[256], peaks[8], masses[8];
+    auto keys=(device const half4 *)kv+head*b.ctx*32;
+    auto v=kv+28*256*b.ctx+head*128*b.stride;
+    auto dst=partials+p.y*4*pitch+p.x;
+    float4 q[4];
+    for (uint h=0;h<4;++h) q[h]=query[(p.y*4+h)*32+lane];
+    for (uint i=group;i<len;i+=8) {
+        float4 k=float4(keys[b.physical(t,start+i)*32+lane]);
+        float4 s=simd_sum(float4(dot(q[0],k),dot(q[1],k),dot(q[2],k),dot(q[3],k)));
+        if (!lane) scores[i]=s*rsqrt(128.f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 a=tid<len ? scores[tid] : float4(-INFINITY);
+    float4 peak=simd_max(a);
+    if (!lane) peaks[group]=peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak=peaks[0];
+    for (uint i=1;i<8;++i) peak=max(peak,peaks[i]);
+    a=exp(a-peak);
+    scores[tid]=a;
+    float4 mass=simd_sum(a);
+    if (!lane) masses[group]=mass;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!tid) {
+        mass=masses[0];
+        for (uint i=1;i<8;++i) mass+=masses[i];
+        for (uint h=0;h<4;++h) {
+            dst[h*pitch].peak=peak[h];
+            dst[h*pitch].mass=mass[h];
+        }
+    }
+    // Each lane owns eight positions across sixteen transposed channels.
+    float4 sum[16]={};
+    for (uint i=lane;i<len;i+=32) {
+        uint pos=b.physical(t,start+i);
+        float4 prob=scores[i];
+        #pragma unroll
+        for (uint d=0;d<16;++d)
+            sum[d]=fma(prob,float4(v[(group*16+d)*b.stride+pos]),sum[d]);
+    }
+    #pragma unroll
+    for (uint d=0;d<16;++d) {
+        float4 s=simd_sum(sum[d]);
+        if (!lane) for (uint h=0;h<4;++h) dst[h*pitch].value[group*4+d/4][d%4]=s[h];
+    }
+}
+
+kernel void mini_flash_merge(device const MiniPartial *partials, device const float4 *gate,
+                             device float4 *out, constant MiniPath &b,
+                             uint row [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    auto src=partials+row*((b.ctx+255)/256);
+    uint count=(b.count(row/32)+255)/256;
+    float peak=src[0].peak;
+    for (uint i=1;i<count;++i) peak=max(peak,src[i].peak);
+    float4 sum=0;
+    float mass=0;
+    for (uint i=0;i<count;++i) {
+        float w=exp(src[i].peak-peak);
+        mass=fma(w,src[i].mass,mass);
+        sum=fma(float4(w),src[i].value[lane],sum);
+    }
+    uint j=row*32+lane;
+    out[j]=(sum/mass)/(1.f+exp(-gate[j]));
 }

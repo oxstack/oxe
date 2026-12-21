@@ -13,7 +13,11 @@ fn source(narrow: bool) -> String {
         &SOURCE[..SOURCE.len() - 1],
         include_str!("moe.metal"),
         if cfg!(feature = "mini-gemv") && (narrow || cfg!(feature = "mini-experimental")) {
-            include_str!("mini_gemv.metal")
+            concat!(
+                include_str!("mini_gemv.metal"),
+                "\n",
+                include_str!("mini_dspark.metal")
+            )
         } else {
             ""
         },
@@ -49,7 +53,21 @@ unsafe extern "C" {
         bytes: usize,
         angles: *const f32,
         context: u32,
+        flash: bool,
     ) -> *mut c_void;
+    fn oxe_mini_draft(
+        session: *mut c_void,
+        embedding: usize,
+        matrices: *const *const u8,
+        norms: *const *const f32,
+        ids: *const u32,
+        taps: *const f32,
+        k: *mut u16,
+        v: *mut u16,
+        shape: *const u32,
+        hidden: *mut f32,
+        logits: *mut f32,
+    ) -> bool;
     fn oxe_mini_unbind(session: *mut c_void);
     fn oxe_mini_free(session: *mut c_void);
     fn oxe_mini_prepare(source: *const u8);
@@ -576,6 +594,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     model.context = engine.n_ctx as u32;
     let source = source(true);
     let angles = rotary(plan, engine.n_ctx);
+    let flash = std::env::var("OXE_MINI_METAL_FLASH").as_deref() == Ok("on");
     // SAFETY: source and one rotary row per context position are consumed
     // synchronously. The session borrows the mapped weights through Drop.
     model.session = unsafe {
@@ -585,6 +604,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
             ws.arena.len(),
             angles.as_ptr(),
             model.context,
+            flash,
         )
     };
     if model.session.is_null() {
@@ -593,6 +613,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     let session = MiniMetalSession {
         model,
         _weights: ws,
+        flash,
         scale: plan.desc.expert_weights_scale,
         batch,
     };
@@ -600,6 +621,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
 }
 
 struct MiniMetalSession<'a> {
+    flash: bool,
     model: Mini,
     _weights: &'a model::weights::WeightStore,
     scale: f32,
@@ -619,6 +641,80 @@ impl Drop for MiniMetalSession<'_> {
 }
 
 impl model::engine::MiniBackend for MiniMetalSession<'_> {
+    fn split_attention(&self) -> bool {
+        self.flash
+    }
+
+    fn draft(&mut self, b: model::dflash::MiniDraft<'_>) -> bool {
+        let n = b.ids.len();
+        let pending = b.taps.len() / 10240;
+        if !(1..=7).contains(&n)
+            || b.ids.iter().any(|&i| i >= 130560)
+            || pending > 9
+            || b.taps.len() != pending * 10240
+            || b.start > b.end
+            || pending > b.end
+            || b.end > b.context
+            || b.position < b.end
+            || b.position > 32768
+            || !(128..=32768).contains(&b.context)
+            || !(b.context..=65536).contains(&b.stride)
+            || b.end - b.start > 4352
+            || b.k.len() != (b.context * 1280).next_multiple_of(8192)
+            || b.v.len() != (b.stride * 1280).next_multiple_of(8192)
+            || b.hidden.len() != n * 2048
+            || b.logits.len() != n * 16384
+            || b.matrices.len() != 37
+            || b.norms.len() != 22
+        {
+            return false;
+        }
+        // Q4_K x8 stripes have 144 bytes per 256 weights. Each
+        // projection has a 2048 dimension, including transposed O and down.
+        let widths = std::iter::once(10240)
+            .chain(
+                [4096, 256, 256, 4096, 8192, 8192, 8192]
+                    .into_iter()
+                    .cycle()
+                    .take(35),
+            )
+            .chain([16384]);
+        let norms = std::iter::once(2048)
+            .chain([2048, 128, 128, 2048].into_iter().cycle().take(20))
+            .chain([2048]);
+        if b.matrices
+            .iter()
+            .zip(widths)
+            .any(|(m, w)| m.len() != w * 1152)
+            || b.norms.iter().zip(norms).any(|(m, w)| m.len() != w)
+        {
+            return false;
+        }
+        let matrices = b.matrices.iter().map(|x| x.as_ptr()).collect::<Vec<_>>();
+        let norms = b.norms.iter().map(|x| x.as_ptr()).collect::<Vec<_>>();
+        let shape = [
+            n, pending, b.context, b.stride, b.start, b.end, b.position, 0,
+        ]
+        .map(|x| x as u32);
+        // SAFETY: bounds checked above. The synchronous encoder retains no
+        // borrowed buffers beyond command completion. Embedding was validated at install.
+        unsafe {
+            oxe_mini_draft(
+                self.model.session,
+                self.model.embedding,
+                matrices.as_ptr(),
+                norms.as_ptr(),
+                b.ids.as_ptr(),
+                b.taps.as_ptr(),
+                b.k.as_mut_ptr(),
+                b.v.as_mut_ptr(),
+                shape.as_ptr(),
+                b.hidden.as_mut_ptr(),
+                b.logits.as_mut_ptr(),
+            )
+        }
+    }
+
     fn unbind(&mut self) {
         // SAFETY: synchronous queue is idle and the old mapping is still live.
         unsafe { oxe_mini_unbind(self.model.session) };
