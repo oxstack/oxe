@@ -23,15 +23,15 @@ _Static_assert(sizeof(struct fitq_prefix) + 64 * ROW_BYTES <= FITQ_MIN_VTCM, "FI
  * within each little-endian word, with an independent ring per 16x16 tile. */
 static void addresses(uint32_t *ptr, unsigned code) {
     unsigned b = code == 5 ? 10 : code == 7 ? 6 : 8;
-    unsigned f = code == 6 ? 1 : code == 12 ? 4 : 2;
+    /* Only native FQ3.5 gathers fine words. */
     for (unsigned p = 0; p < 4; p++, ptr += 160)
         for (unsigned l = 0; l < 32; l++) {
             unsigned t = (l % 16) * 4 + p, end = (t + 1) * b, w = (end - 1) / 32, base = (l / 16) * code * 16;
             ptr[l] = code == 16 ? 128 * l + 4 * p : base + 4 * w;
             ptr[32 + l] = base + 4 * (w ? w - 1 : 2 * b - 1);
             ptr[64 + l] = 32 * (w + 1) - end;
-            ptr[96 + l] = base + 8 * b + 4 * (t * f / 8);
-            ptr[128 + l] = t * f % 8;
+            ptr[96 + l] = base + 8 * b + 4 * (t / 4);
+            ptr[128 + l] = 2 * t % 8;
         }
 }
 
@@ -45,7 +45,14 @@ static int fetch_weights(dma_queue *dq, unsigned *pending, struct fitq_bank *ban
                          unsigned code, unsigned i, unsigned col, unsigned cols, unsigned k, unsigned n) {
     uint8_t *dst = banks[i & 1].compressed;
     if (code == 16) return push(dq, pending, dst, w + col * k + i * 128, 128, k, 128, cols);
-    return push(dq, pending, dst, w + (i * 8 * n + col) * code, cols * code, n * code, cols * code, 8);
+    const uint8_t *src = w + (i * 8 * n + col) * code;
+    unsigned width = cols * code, stride = n * code;
+    if (stride <= DMA_MAX_2D_STRIDE) return push(dq, pending, dst, src, width, stride, width, 8);
+    /* The previous batch has drained. At most three activation/metadata
+     * descriptors plus eight stripes occupy the 512-entry primary ring. */
+    for (unsigned h = 0; h < 8; h++)
+        if (!push(dq, pending, dst + h * width, src + h * stride, width, width, width, 1)) return 0;
+    return 1;
 }
 static void drain(dma_queue *dq, unsigned *pending) {
     while (*pending) {
@@ -118,8 +125,8 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
     stats[5] = workers;
     stats[6] = fixed + limit * ROW_BYTES;
-    if (!job.packed) addresses(job.indices, code);
-    const uint8_t *sums = x + m * k, *alpha = sums + m * k / 32, *unit = mode == 1 ? alpha + m * k / 32 : 0;
+    if (!job.packed && (code == 5 || code == 7 || code == 16)) addresses(job.indices, code);
+    const uint8_t *sums = x + m * k, *alpha = sums + m * k / 32, *unit = (mode & 1) ? alpha + m * k / 32 : 0;
 #define COPY(dst, src, len) push(dq, &pending, dst, src, len, len, len, 1)
     /* For a fused M64 panel, x already lives in VTCM. Gate/up use the
      * destination panel as their accumulator. Only down has a DDR write. */
@@ -127,7 +134,7 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     for (unsigned col = 0; col < n; col += 256) {
         unsigned cols = job.cols = n - col < 256 ? n - col : 256;
         if (resident_scale && !write_rows) job.acc = (int32_t *)y + col * m;
-        if (mode == 1) {
+        if (mode & 1) {
             if (!COPY(&p->unit, unit, 4) || !COPY(job.scale, unit + 4 + col * 4, cols * 4) ||
                 (job.fused != 1 && !COPY(job.sign, unit + 4 + n * 4 + col / 8, cols / 8)))
                 goto bad;
@@ -177,7 +184,7 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                     if (!resident_scale &&
                         (!COPY(act + (i & 1) * limit * 128, x + offset * 128, rows * 128) ||
                          !COPY(meta[i % 3].sums, sums + offset * 4, rows * 4) ||
-                         (mode == 1 && !COPY(meta[i % 3].alpha, alpha + offset * 4, rows * 4))))
+                         ((mode & 1) && !COPY(meta[i % 3].alpha, alpha + offset * 4, rows * 4))))
                         goto bad;
                     job.bank = b;
                     if (mode == 2 && !i && !row && !col) {

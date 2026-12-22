@@ -69,6 +69,9 @@ pub enum Output<'a> {
     Raw(&'a mut [i32]),
     Probe(&'a mut [i32]),
     Scaled(Scale<'a>, &'a mut [f32]),
+    /// Opt in to HVX QFloat accumulation and rotation. Rounding differs from
+    /// Scaled. Requires DSP support for mode 3. Emulation uses FP32 as reference.
+    ScaledQFloat(Scale<'a>, &'a mut [f32]),
 }
 #[derive(Debug, Default, Copy, Clone)]
 pub struct Stats {
@@ -144,9 +147,10 @@ impl<'a> Staging<'a> {
         let (mode, len) = match &output {
             Output::Raw(o) => (0, o.len()),
             Output::Scaled(_, o) => (1, o.len()),
+            Output::ScaledQFloat(_, o) => (3, o.len()),
             Output::Probe(o) => (2, o.len()),
         };
-        let [xb, wb, yb] = shape.sizes(mode == 1)?;
+        let [xb, wb, yb] = shape.sizes(mode & 1 != 0)?;
         let (x, w, y) = (self.buf[0], self.buf[1 + self.next], self.buf[3]);
         if act.len() != m * k
             || weights.len() != wb
@@ -175,7 +179,7 @@ impl<'a> Staging<'a> {
                 data[off..off + 4].copy_from_slice(&sum.to_le_bytes());
             }
         }
-        if let Output::Scaled(s, _) = &output {
+        if let Output::Scaled(s, _) | Output::ScaledQFloat(s, _) = &output {
             if s.row.len() != n
                 || s.alpha.len() != m * k / 128
                 || s.signs.len() != n / 8
@@ -203,7 +207,7 @@ impl<'a> Staging<'a> {
         self.next ^= 1;
         let dst = match output {
             Output::Raw(o) | Output::Probe(o) => o.as_mut_ptr().cast::<u8>(),
-            Output::Scaled(_, o) => o.as_mut_ptr().cast(),
+            Output::Scaled(_, o) | Output::ScaledQFloat(_, o) => o.as_mut_ptr().cast(),
         };
         // SAFETY: synchronous completion, both slices have yb live bytes.
         unsafe { dst.copy_from_nonoverlapping(y.ptr, yb) };
@@ -722,6 +726,7 @@ mod tests {
             (4, 63),
             (5, 33),
             (6, 9),
+            (7, 4),
             (7, 3),
             (7, 1),
             (3, 128),
