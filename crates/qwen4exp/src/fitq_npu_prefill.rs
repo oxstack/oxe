@@ -78,8 +78,40 @@ pub fn project(
     a: &[Activation128],
     out: &mut [f32],
 ) -> Result<Stats> {
+    project_impl(stage, p, tokens, a, out, false)
+}
+/// Approximate v73 output scaling. Keep its prefill state separate from Scaled.
+pub fn project_qfloat(
+    stage: &mut Staging<'_>,
+    p: &Projection<'_>,
+    tokens: usize,
+    a: &[Activation128],
+    out: &mut [f32],
+) -> Result<Stats> {
+    project_impl(stage, p, tokens, a, out, true)
+}
+fn project_impl(
+    stage: &mut Staging<'_>,
+    p: &Projection<'_>,
+    tokens: usize,
+    a: &[Activation128],
+    out: &mut [f32],
+    qfloat: bool,
+) -> Result<Stats> {
     let s = shape(p, tokens)?;
-    if a.len() != tokens * s.k / 128 || out.len() != tokens * s.n {
+    if !p.plan.unit.is_normal()
+        || p.plan.unit <= 0.
+        || p.scales.len() != s.n
+        || !p.scales.iter().all(|&s| s.is_normal() && s > 0.)
+    {
+        return Err(unsupported());
+    }
+    if a.len() != tokens * s.k / 128
+        || out.len() != tokens * s.n
+        || !a
+            .iter()
+            .all(|v| v.scale.is_normal() && v.scale > 0. && (-16384..=16384).contains(&v.sum))
+    {
         return Err(unsupported());
     }
     HOST.with_borrow_mut(|Host { x, alpha, y }| {
@@ -99,11 +131,27 @@ pub fn project(
             row: p.scales,
             signs: p.out_signs.ok_or_else(unsupported)?,
         };
-        y.resize(s.m * s.n, 0.);
+        let dst = if tokens == s.m {
+            &mut *out
+        } else {
+            y.resize(s.m * s.n, 0.);
+            y.as_mut_slice()
+        };
         let stats = stage
-            .run(s, x, p.weights, Output::Scaled(scale, y))
+            .run(
+                s,
+                x,
+                p.weights,
+                if qfloat {
+                    Output::ScaledQFloat(scale, dst)
+                } else {
+                    Output::Scaled(scale, dst)
+                },
+            )
             .map_err(Error::other)?;
-        out.copy_from_slice(&y[..out.len()]);
+        if tokens != s.m {
+            out.copy_from_slice(&y[..out.len()]);
+        }
         Ok(stats)
     })
 }
@@ -160,6 +208,30 @@ mod tests {
             }
             p.out_signs = Some(&[0x55; 16]);
             let mut out = vec![0.; 2048];
+            for bad in [
+                0.,
+                -1.,
+                f32::from_bits(1),
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ] {
+                let scales = [bad; 128];
+                let invalid = Projection {
+                    scales: &scales,
+                    ..p
+                };
+                assert!(project(stage, &invalid, 16, &a[..16], &mut out).is_err());
+                assert!(project_qfloat(stage, &invalid, 16, &a[..16], &mut out).is_err());
+                let mut bad_a = a[..16].to_vec();
+                bad_a[0].scale = bad;
+                assert!(project(stage, &p, 16, &bad_a, &mut out).is_err());
+                assert!(project_qfloat(stage, &p, 16, &bad_a, &mut out).is_err());
+            }
+            let mut bad_sum = a[..16].to_vec();
+            bad_sum[0].sum = 16385;
+            assert!(project(stage, &p, 16, &bad_sum, &mut out).is_err());
+            assert!(project_qfloat(stage, &p, 16, &bad_sum, &mut out).is_err());
             project(stage, &p, 16, &a[..16], &mut out).unwrap();
             p.project(&a[..16], &mut cpu[..2048], Backend::Sdot)
                 .unwrap();
@@ -167,6 +239,8 @@ mod tests {
                 out.iter().zip(&cpu).all(|(x, y)| (x - y).abs() <= 0.01),
                 "{code:?}"
             );
+            project_qfloat(stage, &p, 16, &a[..16], &mut out).unwrap();
+            assert!(out.iter().zip(&cpu).all(|(x, y)| (x - y).abs() <= 0.1));
         }
         assert_eq!(fitq::counters::scalar_fallbacks(), 0)
     }

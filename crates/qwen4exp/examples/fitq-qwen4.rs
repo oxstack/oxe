@@ -1,4 +1,4 @@
-//! Strict FITQ2 benchmark. `--preverified on` requires immutable, externally
+//! FITQ2 benchmark. QFloat prefill is experimental. `--preverified on` requires immutable, externally
 //! verified shards. Build with `npu-device,fitq-adreno` for the device routes.
 #[cfg(target_os = "linux")]
 mod bench {
@@ -15,7 +15,7 @@ mod bench {
         time::Instant,
     };
     fn usage() -> Error {
-        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --adreno on|off --mtp on|off --draft-k 1..5 --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
+        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --adreno on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
     }
     fn rss() -> Result<f64> {
         let status = std::fs::read_to_string("/proc/self/status")?;
@@ -35,8 +35,11 @@ mod bench {
         spin_us: usize,
         hot: u64,
         npu: bool,
+        qfloat: Option<usize>,
         adreno: bool,
         mtp: bool,
+        draft_head: Option<PathBuf>,
+        rerank: bool,
         k: usize,
         warmup: bool,
         all: bool,
@@ -80,8 +83,11 @@ mod bench {
                     "--streamed-hot-mib" => {
                         opts.hot = (num()? as u64).checked_mul(1 << 20).ok_or_else(usage)?
                     }
+                    "--qfloat-min-n" => opts.qfloat = Some(num()?),
                     "--npu" => opts.npu = toggle()?,
                     "--adreno" => opts.adreno = toggle()?,
+                    "--draft-rerank" => opts.rerank = toggle()?,
+                    "--draft-head" => opts.draft_head = Some(v.into()),
                     "--draft-k" => opts.k = num()?,
                     "--mtp" => opts.mtp = toggle()?,
                     "--preverified" => opts.preverified = toggle()?,
@@ -91,6 +97,9 @@ mod bench {
             if !opts.model.is_dir()
                 || !(1..=5).contains(&opts.k)
                 || (opts.npu && (opts.mtp || opts.hot > 0))
+                || opts.qfloat.is_some_and(|n| !opts.npu || n > 8192)
+                || (opts.draft_head.is_some() && !opts.mtp)
+                || (opts.rerank && opts.draft_head.is_none())
                 || opts.prompt == 0
                 || opts.gen == 0
                 || opts.spin_us > 10000
@@ -149,7 +158,7 @@ mod bench {
             model.active_weights()?,
             mode,
             ctx.next_multiple_of(2048) as u64,
-            (2 << 30) + extra,
+            (2 << 30) + extra + if o.draft_head.is_some() { 68 << 20 } else { 0 },
             o.npu,
         )?;
         plan.admit(
@@ -164,6 +173,9 @@ mod bench {
         };
         let mut engine = FitqQwen4Engine::new(&views, mode, prior.as_deref(), o.mtp)?;
         engine.set_context(ctx, plan.kv + extra)?;
+        if let Some(path) = &o.draft_head {
+            engine.load_draft_head(path, o.rerank)?;
+        }
         if o.adreno {
             engine.enable_adreno()?;
         }
@@ -216,7 +228,11 @@ mod bench {
                             qwen4exp::fitq_npu_prefill::CAPACITY,
                         )
                         .map_err(Error::other)?;
-                        prefill(&mut Executor::Hybrid(&team, &mut stage))
+                        if let Some(n) = o.qfloat {
+                            prefill(&mut Executor::HybridQFloat(&team, &mut stage, n))
+                        } else {
+                            prefill(&mut Executor::Hybrid(&team, &mut stage))
+                        }
                     })();
                     device.close().map_err(Error::other)?;
                     result?
@@ -228,6 +244,7 @@ mod bench {
             };
             let mut generated = vec![first as u32];
             let mut accepted = 0;
+            qwen4exp::fitq_engine::take_draft_ns();
             let t = Instant::now();
             let mut proposals = 0;
             while generated.len() < o.gen {
@@ -249,6 +266,10 @@ mod bench {
                 rss()?
             );
             if o.mtp {
+                println!(
+                    "draft_ms_per_proposal={:.4}",
+                    qwen4exp::fitq_engine::take_draft_ns() as f64 / 1e6 / proposals.max(1) as f64
+                );
                 println!(
                     "mtp_accepted={accepted}/{proposals} mtp_acceptance={:.6}",
                     accepted as f64 / proposals.max(1) as f64

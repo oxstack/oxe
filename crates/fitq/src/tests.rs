@@ -646,3 +646,33 @@ fn disjoint_activation_blocks() {
     assert!(Activation128::prepare_blocks(&x, 384, None, usize::MAX, &mut out).is_err());
     assert!(Activation128::prepare_rows(&x, 384, None, &mut out[..6]).is_err());
 }
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn incomplete_activation_leaves_output_untouched() {
+    use crate::{
+        activation::Activation128,
+        cpu::{Backend, Projection},
+        descriptor::{MatrixPlan, TileOrder},
+    };
+    let plan = MatrixPlan {
+        code: CodeId::Fq6,
+        k: 256,
+        n: 16,
+        order: TileOrder::InputMajor,
+        unit: 1.,
+    };
+    let weights = vec![0; plan.bytes().unwrap()];
+    let mut p = Projection {
+        plan,
+        weights: &weights,
+        scales: &[1.; 16],
+        out_signs: None,
+    };
+    let a = [Activation128::prepare(&[1.; 128], None).unwrap(); 3];
+    let mut out = [42.; 16];
+    assert!(p.project(&a, &mut out, Backend::Sdot).is_err());
+    assert_eq!(out, [42.; 16]);
+    p.weights = &weights[1..];
+    assert!(p.project(&a[..2], &mut out, Backend::Auto).is_err());
+    assert_eq!(out, [42.; 16]);
+}
