@@ -1102,7 +1102,11 @@ fn main() {
                 Ok(None) => (),
                 Ok(Some(folder))
                     if folder.is_dir()
-                        && cfg!(all(target_arch = "aarch64", target_os = "linux")) =>
+                        && cfg!(all(
+                            feature = "flash",
+                            target_arch = "aarch64",
+                            target_os = "linux"
+                        )) =>
                 {
                     engine = "fitq2".into();
                     no_fast_alias = true;
@@ -1118,7 +1122,7 @@ fn main() {
                     kv_quant = None;
                 }
                 Ok(Some(_)) => {
-                    eprintln!("FITQ inference backend requires a FITQ2 directory on Linux ARM64");
+                    eprintln!("FITQ inference backend requires a FITQ2 directory on Linux ARM64 with feature flash");
                     std::process::exit(2)
                 }
                 Err(e) => {
@@ -1396,13 +1400,21 @@ fn main() {
         enable_thinking = *b;
     }
     let mut tok = if engine == "fitq2" {
-        engine_status = Some(
-            serde_json::json!({"format":"fitq2","precision":"a8_verified","streamed_experts":fitq_streamed,"kv":"q4_0"}),
-        );
-        qwen4exp::fitq_tokenizer::load(model.as_ref()).unwrap_or_else(|e| {
-            eprintln!("FITQ inference backend tokenizer: {e}");
-            std::process::exit(1)
-        })
+        #[cfg(all(feature = "flash", target_os = "linux", target_arch = "aarch64"))]
+        {
+            engine_status = Some(
+                serde_json::json!({"format":"fitq2","precision":"a8_verified","streamed_experts":fitq_streamed,"kv":"q4_0"}),
+            );
+            qwen4exp::fitq_tokenizer::load(model.as_ref()).unwrap_or_else(|e| {
+                eprintln!("FITQ inference backend tokenizer: {e}");
+                std::process::exit(1)
+            })
+        }
+        #[cfg(not(all(feature = "flash", target_os = "linux", target_arch = "aarch64")))]
+        {
+            eprintln!("FITQ inference backend requires Linux ARM64 with feature flash");
+            std::process::exit(2)
+        }
     } else {
         tokenizer::Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
             eprintln!("tokenizer: {e}");
@@ -1537,7 +1549,7 @@ fn main() {
         turbo_alias,
     };
     match engine.as_str() {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(all(feature = "flash", target_os = "linux", target_arch = "aarch64"))]
         "fitq2" => {
             use qwen4exp::fitq_admission::FitqExpertResidency::*;
             let mode = if fitq_streamed {

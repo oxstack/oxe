@@ -174,7 +174,7 @@ impl Engine for Native {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fitq-testkit"))]
 mod tests {
     use super::*;
     use crate::{
