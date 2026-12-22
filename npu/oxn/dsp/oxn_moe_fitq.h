@@ -9,7 +9,7 @@ struct fitq_mid {
     const int32_t *dots;
     const float *alpha;
     float *scales;
-    float *scratch;
+    unsigned refine_cycles[OXN_POOL_MAX_WORKERS];
     unsigned refined[OXN_POOL_MAX_WORKERS];
 };
 void oxn_hvx_w8a8_fitq_mid(void *, uint32_t, uint32_t);

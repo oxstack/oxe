@@ -1196,10 +1196,12 @@ static __attribute__((noinline)) int op_fitq2(const struct oxn_cmd *c, struct ox
     int moe = c->op == OXN_OP_FITQ2_MOE;
     unsigned need[3];
     if (moe) {
-        if (!m || m > 32 || !k || k > 2048 || (k & 127) || !n || n > 512 || (n & 127) || code || mode)
+        if (!m || m > 32 || !k || k > 2048 || (k & 127) || !n || n > 512 || (n & 127) ||
+            (code & 3) || code >= (64u << 20) || mode > 7)
             return fail(r, OXN_E_MODE_ARGS, 3);
         need[0] = 256;
-        need[1] = need[2] = 1;
+        need[1] = code + 1;
+        need[2] = 1;
     } else {
         /* Bounds also keep twice the centred raw result within signed 32 bits. */
         if (!m || (m & 63) || m > 2048 || !k || (k & 127) || k > 8192 || !n || (n & 31) || n > 8192 ||
@@ -1230,13 +1232,13 @@ static __attribute__((noinline)) int op_fitq2(const struct oxn_cmd *c, struct ox
     if (moe) {
         rc = oxn_moe_fitq_run(
             g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool, (const uint8_t *)(uintptr_t)g.slot[a[0]].va,
-            (const uint8_t *)(uintptr_t)g.slot[a[1]].va, (uint8_t *)(uintptr_t)g.slot[a[2]].va, a, r->v,
-            g.slot[a[0]].bytes, g.slot[a[1]].bytes, g.slot[a[2]].bytes);
+            (const uint8_t *)(uintptr_t)g.slot[a[1]].va + code, (uint8_t *)(uintptr_t)g.slot[a[2]].va, a, r->v,
+            g.slot[a[0]].bytes, g.slot[a[1]].bytes - code, g.slot[a[2]].bytes);
     } else {
         rc = oxn_fitq_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
                           (const uint8_t *)(uintptr_t)g.slot[a[0]].va,
                           (const uint8_t *)(uintptr_t)g.slot[a[1]].va, (uint8_t *)(uintptr_t)g.slot[a[2]].va,
-                          a, r->v, 0, 0, 0);
+                          a, r->v, 0, 0, 0, 0);
     }
     HAP_compute_res_hmx_unlock(g.res.rctx);
     if (g.perop) oxn_res_op_end(&g.res);

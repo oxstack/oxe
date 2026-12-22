@@ -102,13 +102,24 @@ enum oxn_op {
 #define OXN_CAPS_ALL                 0xffffffffu
 
 /* FITQ2_MOE: x,w,y distinct slots, experts (1..32), K (<=2048), I (<=512),
- * reserved zero. K,I multiples of 128. x starts with 32 pairs of u32:
+ * a[6] = 4-byte aligned w byte offset (<64 MiB); a[7] = flags: bit 0 profile,
+ * bit 1 FP16 output, bit 2 resident transpose. Other arguments zero.
+ * K,I multiples of 128. x starts with 32 pairs of u32:
  * real M (1..2048), gate/up/down code bytes low first, high byte zero.
  * Then per expert ceil(M/64) M64 FITQ2 panels (activation, sums, alpha;
  * padded rows zero). w concatenates per expert gate, up, down (each
  * compressed bytes then unit, row scales, output sign bits), then I input
  * sign bits for down. y concatenates unpadded M*K FP32 expert outputs.
- * v as GEMM, no probe; v[7] counts A8 half-step refinements. Each mapping payload <=64 MiB. */
+ * FP16 mode packs halves contiguously in the same FP32-sized mapping.
+ * Transpose changes only codes 5 and 7, in groups of 128 columns x 16 K:
+ * 4 tiles of 32 lanes. First vector packs each tile's high coarse byte per
+ * lane, followed by 4 low word vectors (5) or 2 paired low halfword vectors
+ * and 4 fine vectors (7). Original per-16-column ring order is unchanged.
+ * v[0:2] DSP us/cycles, v[2:4] exposed weight wait/HMX cycles, v[4:7] as
+ * GEMM, v[7] A8 refinements, v[8:11] worker-zero gate/up/down decode cycles,
+ * v[11] mid cycles. Profile replaces v[4:7] with worker-zero combine, output
+ * DMA and slowest-worker refinement cycles. Intervals overlap. Each mapping
+ * payload <=64 MiB. */
 
 /* FITQ2: a[0..5] = x,w,y slots (distinct, offset zero), M,K,N.
  * a[6] = twice bits per weight (4,5,6,7,8,12,16); a[7] = mode:

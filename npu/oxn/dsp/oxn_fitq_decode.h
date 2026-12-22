@@ -5,7 +5,7 @@
 struct fitq_bank {
     uint8_t compressed[32768];
     int8_t weights[32768];
-    int32_t bias[256];
+    int32_t bias[8][6][32];
 } __attribute__((aligned(2048)));
 struct fitq_meta {
     int32_t sums[2048];
@@ -14,15 +14,16 @@ struct fitq_meta {
 struct fitq_job {
     const int32_t *sums;
     const float *alpha;
-    uint32_t decode, combine;
+    uint32_t decode, combine, decode_cycles, combine_cycles;
     /* 0: standalone GEMM, 1: gate/up (defer H128 to mid), 2: down. */
-    uint32_t fused;
+    uint32_t fused, packed;
     struct fitq_bank *bank;
     uint32_t code, rows, cols, mode, first, last, repeats;
     int32_t centre_delta2;
     uint32_t *indices, *gather;
     uint8_t *out;
     int32_t *acc, *totals, *dots;
+    uint16_t *half;
     float *scale;
     uint8_t *sign;
     float unit;

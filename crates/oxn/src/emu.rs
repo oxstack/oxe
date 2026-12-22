@@ -741,7 +741,9 @@ impl crate::fitq::sealed::Engine for Emu {
         use crate::fitq::{moe_sizes, reference_step, Code::*, Shape};
         let [x, w, y, count, k, ff, z, t] = a.map(|v| v as usize);
         let tab = &self.sessions[0];
-        if z | t != 0
+        if z & 3 != 0
+            || z >= 64 << 20
+            || t > 7
             || count > 32
             || x == y
             || x == w
@@ -772,6 +774,9 @@ impl crate::fitq::sealed::Engine for Emu {
         let sizes = moe_sizes(k, ff, &desc)?;
         let vtcm = crate::fitq::moe_vtcm(k, ff);
         if vtcm > self.vtcm as usize
+            || tab
+                .get(w)
+                .is_none_or(|b| z > b.len.saturating_sub(sizes[1]))
             || [x, w, y]
                 .into_iter()
                 .zip(sizes)
@@ -784,7 +789,7 @@ impl crate::fitq::sealed::Engine for Emu {
         let (input, weights, output) = unsafe {
             (
                 std::slice::from_raw_parts(tab[x].ptr, sizes[0]),
-                std::slice::from_raw_parts(tab[w].ptr, sizes[1]),
+                std::slice::from_raw_parts(tab[w].ptr.add(z), sizes[1]),
                 std::slice::from_raw_parts_mut(tab[y].ptr.cast::<f32>(), sizes[2] / 4),
             )
         };
@@ -819,10 +824,18 @@ impl crate::fitq::sealed::Engine for Emu {
                 .map(|(i, code)| {
                     let (k, n) = if i == 2 { (ff, k) } else { (k, ff) };
                     let shape = Shape { m: 64, k, n, code };
+                    let len = k * n / 16 * code as usize;
+                    let mut stream = &weights[wp..wp + len];
+                    let mut original;
+                    if t & 4 != 0 && matches!(code, Fq2p5 | Fq3p5) {
+                        original = vec![0; len];
+                        crate::fitq::transpose::<true>(stream, &mut original, code);
+                        stream = &original;
+                    }
                     let mut matrix = Vec::with_capacity(k * n);
                     for col in 0..n {
                         for l in (0..k).step_by(4) {
-                            matrix.extend(reference_step(shape, &weights[wp..], col, l))
+                            matrix.extend(reference_step(shape, stream, col, l))
                         }
                     }
                     wp += k * n / 16 * code as usize;
@@ -899,6 +912,14 @@ impl crate::fitq::sealed::Engine for Emu {
                 yp += k;
             }
             xp += m.div_ceil(64) * 68 * k;
+        }
+        if t & 2 != 0 {
+            // Compact in place after all FP32 results are final, low indices first.
+            for i in 0..output.len() / 2 {
+                let lo = crate::tiles::f32_to_half(output[2 * i]);
+                let hi = crate::tiles::f32_to_half(output[2 * i + 1]);
+                output[i] = f32::from_bits(u32::from(lo) | (u32::from(hi) << 16));
+            }
         }
         let mut stats = [0; 12];
         stats[6] = vtcm as u32;
