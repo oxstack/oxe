@@ -8203,13 +8203,19 @@ impl CopyLadder {
         if cap == 0 {
             return &self.draft;
         }
-        let remaining = (cap + 1) * 3 / 4;
+        let remaining = 1;
         if sam
             .try_draft_with_match_len(anchor, 6, remaining, cap, &mut self.draft)
             .is_none()
         {
             sam.try_draft_reanchored(anchor, 3, 3, 8, remaining, cap, &mut self.draft);
         }
+        let avail = self.draft.len();
+        let width = Self::WIDTHS[..=self.level]
+            .iter()
+            .rev()
+            .find(|&&w| avail >= w * 3 / 4);
+        self.draft.truncate(width.map_or(15, |w| w - 1));
         &self.draft
     }
 
@@ -8220,6 +8226,32 @@ impl CopyLadder {
             self.level = (self.level + 1).min(Self::WIDTHS.len() - 1);
         }
         self.draft.clear();
+    }
+}
+
+#[test]
+fn copy_ladder_keeps_tails_at_max_width() {
+    let mut sam = SuffixAutomaton::new();
+    sam.extend_slice(&(0..200).collect::<Vec<_>>());
+    sam.extend_slice(&[0, 1, 2, 3, 4]);
+    let mut c = CopyLadder {
+        level: 4,
+        ..Default::default()
+    };
+    for (limit, n) in [
+        (1, 1),
+        (11, 11),
+        (23, 15),
+        (47, 31),
+        (77, 63),
+        (95, 95),
+        (127, 127),
+    ] {
+        assert_eq!(
+            c.propose(&sam, 5, limit),
+            (6..6 + n as u32).collect::<Vec<_>>()
+        );
+        c.observe(n);
     }
 }
 
@@ -8475,7 +8507,7 @@ impl SuffixAutomaton {
             // match if it can supply at least three quarters of the window.
             // Keep the nearest match for short bursts and short histories.
             let mut ends = [st.latest_end_pos, st.first_end_pos];
-            if max_draft >= 24 {
+            if max_draft >= CopyLadder::WIDTHS[0] - 1 {
                 let remaining = max_draft - max_draft / 4;
                 let available = |end: u32| n.saturating_sub(end as usize).saturating_sub(1);
                 if available(ends[0]) < remaining && available(ends[1]) >= remaining {

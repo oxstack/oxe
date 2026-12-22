@@ -3,6 +3,54 @@ use super::*;
 use load::{Expert, Router};
 use std::sync::Mutex;
 
+impl<'a> Groups<'a> {
+    // Share a single prepared input across every expert with the same
+    // signs. Partition K128 blocks in the same order used by prepare.
+    fn parallel_get(
+        &mut self,
+        m: &Matrix<'a>,
+        x: &[f32],
+        parallel: &mut Parallel<'_>,
+    ) -> Result<usize> {
+        if let Some(i) = self.entries.iter().position(|s| *s == m.signs) {
+            return Ok(i);
+        }
+        let k = m.plan.k;
+        let groups = k / 128;
+        let active = parallel.workers.len().min(groups);
+        if active <= 1 || x.len() < 4096 {
+            return self.get(m, x);
+        }
+        ensure(m.signs.is_empty() || m.signs.len() == k / 8)?;
+        parallel.dispatch(active, |tid, w| {
+            w.tile.clear();
+            for b in groups * tid / active..groups * (tid + 1) / active {
+                let signs =
+                    (!m.signs.is_empty()).then(|| m.signs[b * 16..][..16].try_into().unwrap());
+                for row in x.chunks_exact(k) {
+                    w.tile.push(Activation128::prepare(
+                        row[b * 128..][..128].try_into().unwrap(),
+                        signs,
+                    )?);
+                }
+            }
+            Ok(())
+        })?;
+        let i = self.entries.len();
+        if self.blocks.len() == i {
+            self.blocks.push(Vec::new());
+        }
+        let dst = &mut self.blocks[i];
+        dst.clear();
+        dst.try_reserve(x.len() / 128).map_err(Error::other)?;
+        for w in &mut parallel.workers[..active] {
+            dst.append(&mut w.get_mut().unwrap().tile);
+        }
+        self.entries.push(m.signs);
+        Ok(i)
+    }
+}
+
 #[derive(Default)]
 struct Worker {
     output: Vec<f32>,
@@ -331,8 +379,8 @@ impl<'a> Team<'a> {
             let j = &mut self.jobs[id];
             let e = &experts[id];
             j.cost = (cost(&e.gate) + cost(&e.up) + cost(&e.down)) * j.rows.len() as u64;
-            j.gate = self.groups.get(&e.gate, x)?;
-            j.up = self.groups.get(&e.up, x)?;
+            j.gate = self.groups.parallel_get(&e.gate, x, &mut self.parallel)?;
+            j.up = self.groups.parallel_get(&e.up, x, &mut self.parallel)?;
             #[cfg(any(test, feature = "npu-prefill"))]
             if let Some((st, buf)) = &mut device {
                 let output = j.output.get_mut().unwrap();

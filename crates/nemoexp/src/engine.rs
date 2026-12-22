@@ -2012,7 +2012,7 @@ impl NemoSession {
                 self.wide_charge = bytes;
                 break;
             }
-            room = [103, 63, 31, 23, 15, 7]
+            room = [103, 87, 71, 55, 39, 23, 7]
                 .into_iter()
                 .find(|&n| n < room)
                 .unwrap();

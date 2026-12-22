@@ -5,6 +5,9 @@
 // rows. Reload diff in quarters instead of spilling it to the stack.
 .text
 .p2align 4
+#ifdef __ELF__
+.hidden nemo_reflect64
+#endif
 OXE_FUNC_BEGIN(nemo_reflect64)
 OXE_SYM(nemo_reflect64):
     stp d8, d9, [sp, #-16]!

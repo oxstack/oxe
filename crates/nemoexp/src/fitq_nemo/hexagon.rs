@@ -113,7 +113,7 @@ fn query(
     stage: &mut Staging<'_>,
     qfloat: bool,
     work: &mut Workspace,
-    rows: &mut Batch,
+    rows: &mut [f32],
 ) -> Result<()> {
     let d = store.descriptors[id];
     if d.order != TileOrder::InputMajor {
@@ -243,7 +243,7 @@ fn query(
         if !out.iter().all(|v| v.is_finite()) {
             return Err(invalid());
         }
-        for (dst, y) in rows.iter_mut().zip(out.chunks_exact(n)) {
+        for (dst, y) in rows.chunks_exact_mut(shape.n).zip(out.chunks_exact(n)) {
             dst[start..][..n].copy_from_slice(y);
         }
     }
@@ -347,7 +347,7 @@ pub(super) fn check_allocations(model: &NemoFitq, stage: &mut Staging<'_>) {
     let id = model.layers[0].1.m["up"];
     let d = model.store.descriptors[id];
     let x = vec![vec![1.; d.k as usize]; 64];
-    let mut rows = vec![vec![0.; d.n as usize]; 64];
+    let mut rows = vec![0.; d.n as usize * 64];
     let mut work = Workspace::new(model, true).unwrap();
     let mut run = || query(&model.store, id, &x, stage, false, &mut work, &mut rows).unwrap();
     let before = crate::test_alloc::local_count();

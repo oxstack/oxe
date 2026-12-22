@@ -107,7 +107,23 @@ pub fn gemv_i8(w: &[u8], x: &[i8], multipliers: &[f32], y: &mut [f32]) -> Result
     #[cfg(nemo_block_asm)]
     if x.len().is_multiple_of(32) && std::arch::is_aarch64_feature_detected!("dotprod") {
         let stride = multipliers.len() * 17;
-        for (src, dst) in w.chunks(stride * 4).zip(y.chunks_mut(4)) {
+        let bulk = y.len() / 8 * 8;
+        for (src, dst) in w.chunks_exact(stride * 8).zip(y.as_chunks_mut::<8>().0) {
+            // SAFETY: eight complete rows share the checked input and scale arrays.
+            unsafe {
+                nemo_mx_i8_planar8(
+                    src.as_ptr(),
+                    x.as_ptr(),
+                    stride,
+                    dst.as_mut_ptr(),
+                    multipliers.as_ptr(),
+                );
+            }
+        }
+        for (src, dst) in w[bulk * stride..]
+            .chunks(stride * 4)
+            .zip(y[bulk..].chunks_mut(4))
+        {
             if let Ok(full) = <&mut [f32; 4]>::try_from(&mut *dst) {
                 // SAFETY: checked K/32 scales, K input bytes and four complete rows.
                 unsafe {
@@ -1079,6 +1095,14 @@ unsafe extern "C" {
     fn nemo_mx_down_group2_fp16(args: *const DownGroupArgs) -> u32;
     fn nemo_mx_down_group3_fp16(args: *const DownGroupArgs) -> u32;
     fn nemo_mx_down_group4_fp16(args: *const DownGroupArgs) -> u32;
+    fn nemo_mx_i8_planar8(
+        w: *const u8,
+        x: *const i8,
+        stride: usize,
+        y: *mut f32,
+        scales: *const f32,
+    );
+    fn nemo_mx_up_i8_1_8r(w: *const u8, x: *const crate::q8::Block, stride: usize, y: *mut f32);
     fn nemo_mx_i8_planar(
         w: *const u8,
         x: *const i8,
@@ -1105,6 +1129,10 @@ unsafe extern "C" {
     fn nemo_mxfp4_up2_4r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32) -> u32;
     fn nemo_mxfp4_up3_2r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32) -> u32;
     fn nemo_mxfp4_up3_4r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32) -> u32;
+    fn nemo_mxfp4_up5_2r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
+    fn nemo_mxfp4_up6_2r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
+    fn nemo_mxfp4_up7_2r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
+    fn nemo_mxfp4_up8_2r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
     fn nemo_mxfp4_up4_2r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32) -> u32;
 }
 
@@ -1242,6 +1270,31 @@ fn up_rows_shared_asm(
             }
             i += 2;
         }
+    } else {
+        let kernel = [
+            nemo_mxfp4_up5_2r,
+            nemo_mxfp4_up6_2r,
+            nemo_mxfp4_up7_2r,
+            nemo_mxfp4_up8_2r,
+        ][n - 5];
+        while i + 2 <= rows {
+            let mut sums = [0.; 16];
+            // SAFETY: the pointer table has eight slots, the first n valid.
+            // Both weight rows and each input cover all blocks.
+            unsafe {
+                kernel(
+                    up[i * stride..].as_ptr(),
+                    ptrs.as_ptr(),
+                    blocks,
+                    sums.as_mut_ptr(),
+                );
+            }
+            for (l, lane) in a[..n].iter_mut().enumerate() {
+                lane[i] = squared_relu(sums[l]);
+                lane[i + 1] = squared_relu(sums[8 + l]);
+            }
+            i += 2;
+        }
     }
     while i < rows {
         single_row(&up[i * stride..][..stride], i, a);
@@ -1291,9 +1344,18 @@ fn up_rows_i8_asm(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut
     }
     if n == 1 {
         let bx = inputs[0].blocks.as_ptr();
-        for (w, dst) in up
+        let bulk = rows / 8 * 8;
+        for (w, dst) in up.chunks_exact(8 * stride).zip(a[0].as_chunks_mut::<8>().0) {
+            let mut sums = [0.; 8];
+            // SAFETY: eight full rows, stride/17 blocks and eight writable sums.
+            unsafe {
+                nemo_mx_up_i8_1_8r(w.as_ptr(), bx, stride, sums.as_mut_ptr());
+            }
+            *dst = sums.map(squared_relu);
+        }
+        for (w, dst) in up[bulk * stride..]
             .chunks_exact(4 * stride)
-            .zip(a[0].as_chunks_mut::<4>().0.iter_mut())
+            .zip(a[0][bulk..].as_chunks_mut::<4>().0.iter_mut())
         {
             let mut sums = [0.; 4];
             // SAFETY: four full rows, stride/17 complete q8::Blocks, four output floats.
@@ -1451,10 +1513,15 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
             }
             sums
         });
-        for (i, tile) in sums.enumerate() {
+        for (i, tile) in sums
+            .take(a.first().map_or(0, |lane| lane.len().div_ceil(4)))
+            .enumerate()
+        {
             for (lane, v) in a.iter_mut().zip(tile) {
-                let n = (lane.len() - i * 4).min(4);
-                lane[i * 4..][..n].copy_from_slice(&v.map(squared_relu)[..n])
+                if let Some(dst) = lane.get_mut(i * 4..) {
+                    let n = dst.len().min(4);
+                    dst[..n].copy_from_slice(&v.map(squared_relu)[..n]);
+                }
             }
         }
     } else {
@@ -1720,8 +1787,8 @@ impl DecodeScratch {
             let active = &mut self.active[..n];
             if shared {
                 // Gather interleaved tiles for W2 and transpose inline masks without Barrier #2.
-                for (i, slot) in active.iter_mut().enumerate() {
-                    let (row, masks) = slot;
+                crate::dispatch::chunks(active, 1, 1, |i, slot| {
+                    let (row, masks) = &mut slot[0];
                     for (tile, mask) in masks.iter_mut().enumerate() {
                         let offset = (tile * n + i) * 32;
                         row[tile * 32..][..32].copy_from_slice(&hidden[offset..][..32]);
@@ -1731,7 +1798,7 @@ impl DecodeScratch {
                             activity(&hidden[offset..][..32])
                         };
                     }
-                }
+                });
             } else if !inline_masks {
                 crate::dispatch::chunks(active, 1, 1, |i, slot| {
                     let (_, masks) = &mut slot[0];

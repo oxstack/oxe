@@ -5975,15 +5975,17 @@ fn ultra_wide_copy_replay() {
         tokens.push(winner(&row));
         logits.push(bits(&row));
     }
-    for width in [16, 32, 64, 104, 128] {
+    for width in [16, 24, 32, 64, 104, 128] {
         spec.reset();
-        for rung in [16, 32, 64, 104] {
+        for rung in [24, 32, 64, 104] {
             if rung >= width {
                 break;
             }
             spec.control.observe_copy(rung - 1, rung - 1);
         }
-        let (extra, rows) = spec.burst(tokens[0], &tokens[1..128], 127).unwrap();
+        // Cover a short seam as well as every full controller rung.
+        let end = if width == 16 { 16 } else { 128 };
+        let (extra, rows) = spec.burst(tokens[0], &tokens[1..end], 127).unwrap();
         assert_eq!(extra, tokens[1..width]);
         assert_eq!(rows.iter().map(bits).collect::<Vec<_>>(), logits[..width]);
         let keep = width / 2 + 1;

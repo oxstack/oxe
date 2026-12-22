@@ -279,6 +279,7 @@ impl Store {
             columns,
             up,
             output,
+            ..
         } = &mut *workspace;
         let mut keys = [None; 10];
         let mut sum = vec![0.; r.z.len()];

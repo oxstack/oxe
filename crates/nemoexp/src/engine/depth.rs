@@ -36,7 +36,7 @@ fn update(slot: &mut f64, sample: f64) {
     };
 }
 
-const COPY_WIDTHS: [usize; 5] = [16, 32, 64, 104, 128];
+const COPY_WIDTHS: [usize; 5] = [24, 32, 64, 104, 128];
 impl Controller {
     // Only strong SAM spans train this estimate. A seven-token probe
     // continues to train it after a miss, independently of MTP confidence.
@@ -62,7 +62,7 @@ impl Controller {
         } else {
             // Preserve existing short proposals. At a seam choose a
             // smaller rung if less than three quarters remain.
-            if available <= 23 {
+            if available < COPY_WIDTHS[0] {
                 return available;
             }
             COPY_WIDTHS[..=self.copy_level]
@@ -446,4 +446,17 @@ fn wide_copy_ladder_and_seam() {
     assert_eq!(c.copy_cap(47), 31);
     c.observe_copy(127, 0);
     assert_eq!(c.copy_cap(127), 7);
+}
+
+#[test]
+fn monotone_copy_caps() {
+    for copy_level in 0..COPY_WIDTHS.len() {
+        let c = Controller {
+            copy_level,
+            ..Default::default()
+        };
+        for n in 1..=127 {
+            assert!(c.copy_cap(n) >= c.copy_cap(n - 1));
+        }
+    }
 }

@@ -13,42 +13,34 @@
 // Signed E2M1 doubled values (matches mxfp4::LUT).
 .byte 0,1,2,3,4,6,8,12,0,255,254,253,252,250,248,244
 
+// E8M0 divided by two, including the two subnormal encodings.
+.p2align 6
+90:
+.word 0x200000, 0x400000
+.set mx_exp, 1
+.rept 254
+.word mx_exp << 23
+.set mx_exp, mx_exp + 1
+.endr
 .macro build_scales_v17
-    sub w12, w8, #1
-    lsl w12, w12, #23
-    lsl w13, w14, w8
-    cmp w8, #2
-    csel w12, w13, w12, lo
-    fmov s17, w12
-    sub w12, w9, #1
-    lsl w12, w12, #23
-    lsl w13, w14, w9
-    cmp w9, #2
-    csel w12, w13, w12, lo
-    ins v17.s[1], w12
-    sub w12, w10, #1
-    lsl w12, w12, #23
-    lsl w13, w14, w10
-    cmp w10, #2
-    csel w12, w13, w12, lo
-    ins v17.s[2], w12
-    sub w12, w11, #1
-    lsl w12, w12, #23
-    lsl w13, w14, w11
-    cmp w11, #2
-    csel w12, w13, w12, lo
-    ins v17.s[3], w12
+    ldr s17, [x14, x8, lsl #2]
+    ldr s16, [x14, x9, lsl #2]
+    ldr s18, [x14, x10, lsl #2]
+    ldr s19, [x14, x11, lsl #2]
+    ins v17.s[1], v16.s[0]
+    ins v17.s[2], v18.s[0]
+    ins v17.s[3], v19.s[0]
 .endm
 
-.macro sdot_unpack_4rows
-    ldrb w8, [x0], #1
-    ldr q16, [x0], #16
-    ldrb w9, [x4], #1
-    ldr q17, [x4], #16
-    ldrb w10, [x5], #1
-    ldr q18, [x5], #16
-    ldrb w11, [x6], #1
-    ldr q19, [x6], #16
+.macro sdot_unpack_4rows a=x0, b=x4, c=x5, d=x6
+    ldrb w8, [\a], #1
+    ldr q16, [\a], #16
+    ldrb w9, [\b], #1
+    ldr q17, [\b], #16
+    ldrb w10, [\c], #1
+    ldr q18, [\c], #16
+    ldrb w11, [\d], #1
+    ldr q19, [\d], #16
     and v20.16b, v16.16b, v31.16b
     ushr v21.16b, v16.16b, #4
     and v22.16b, v17.16b, v31.16b
@@ -72,6 +64,9 @@
 // into acc using unpacked weights v20..v27 and scales v17.
 // Exact separate fmul (by weight scale), fmul (by input scale), fadd ordering.
 .macro sdot_blk_low bptr, acc, planar=0
+.if \planar == 2
+    mov v16.16b, v3.16b
+.else
     ldp q28, q29, [\bptr]
 .if \planar
     ldr s16, [x7], #4
@@ -79,6 +74,7 @@
 .else
     ldr s16, [\bptr, #32]
     add \bptr, \bptr, #36
+.endif
 .endif
     movi v4.4s, #0
     movi v5.4s, #0
@@ -126,6 +122,75 @@
     fadd \acc\().4s, \acc\().4s, v8.4s
 .endm
 
+// Two four-row panels share one activation cursor. Decode the
+// second panel while the first reduction is in flight.
+.macro double_panel planar
+    sdot_unpack_4rows
+    ldp q28, q29, [x1]
+.if \planar
+    ldr s3, [x7], #4
+    add x1, x1, #32
+.else
+    ldr s3, [x1, #32]
+    add x1, x1, #36
+.endif
+    movi v4.4s, #0
+    movi v5.4s, #0
+    movi v6.4s, #0
+    movi v7.4s, #0
+    sdot v4.4s, v20.16b, v28.16b
+    sdot v4.4s, v21.16b, v29.16b
+    sdot v5.4s, v22.16b, v28.16b
+    sdot v5.4s, v23.16b, v29.16b
+    sdot v6.4s, v24.16b, v28.16b
+    sdot v6.4s, v25.16b, v29.16b
+    sdot v7.4s, v26.16b, v28.16b
+    sdot v7.4s, v27.16b, v29.16b
+    addp v4.4s, v4.4s, v5.4s
+    addp v6.4s, v6.4s, v7.4s
+    addp v4.4s, v4.4s, v6.4s
+    scvtf v4.4s, v4.4s
+    fmul v2.4s, v4.4s, v17.4s
+    sdot_unpack_4rows x12, x13, x15, x16
+    fmul v2.4s, v2.4s, v3.s[0]
+    fadd v0.4s, v0.4s, v2.4s
+    sdot_blk_low x1, v1, 2
+.endm
+
+.macro mx_eight name, planar
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
+    adr x12, 1b
+    ldr q30, [x12]
+    movi v31.16b, #15
+    adr x14, 90b
+    mov x7, x4
+    add x4, x0, x2
+    add x5, x4, x2
+    add x6, x5, x2
+    add x12, x6, x2
+    add x13, x12, x2
+    add x15, x13, x2
+    add x16, x15, x2
+    movi v0.4s, #0
+    movi v1.4s, #0
+    tbz x2, #0, 4f
+    double_panel \planar
+    subs x2, x2, #17
+    b.eq 5f
+4:
+    double_panel \planar
+    double_panel \planar
+    subs x2, x2, #34
+    b.ne 4b
+5:
+    stp q0, q1, [x3]
+    ret
+OXE_FUNC_END(\name)
+.endm
+mx_eight nemo_mx_i8_planar8, 1
+mx_eight nemo_mx_up_i8_1_8r, 0
+
 // Public GEMV takes separate byte and multiplier slices. Keep their
 // cursors independent instead of repacking them into 36-byte blocks.
 // x0 weights, x1 bytes, x2 stride, x3 sums, x4 scales, x5 row pitch
@@ -135,7 +200,7 @@ OXE_SYM(nemo_mx_i8_planar):
     adr x12, 1b
     ldr q30, [x12]
     movi v31.16b, #15
-    mov w14, #0x200000
+    adr x14, 90b
     mov x7, x4
     add x4, x0, x5
     add x6, x5, x5, lsl #1
@@ -160,7 +225,7 @@ OXE_SYM(nemo_mx_up_i8_1_tail):
     adr x12, 1b
     ldr q30, [x12]
     movi v31.16b, #15
-    mov w14, #0x200000
+    adr x14, 90b
     mov x4, x0
     mov x5, x0
     mov x6, x0
@@ -172,7 +237,7 @@ OXE_SYM(nemo_mx_up_i8_1):
     adr x12, 1b
     ldr q30, [x12]
     movi v31.16b, #15
-    mov w14, #0x200000
+    adr x14, 90b
     add x4, x0, x2
     add x5, x4, x2
     add x6, x5, x2
@@ -208,7 +273,7 @@ OXE_SYM(\name):
     adr x12, 1b
     ldr q30, [x12]
     movi v31.16b, #15
-    mov w14, #0x200000
+    adr x14, 90b
     add x4, x0, x2
     add x5, x4, x2
     add x6, x5, x2
@@ -275,7 +340,7 @@ OXE_SYM(\name):
     adr x12, 1b
     ldr q30, [x12]
     movi v31.16b, #15
-    mov w14, #0x200000
+    adr x14, 90b
     add x4, x0, x2
     add x5, x4, x2
     add x6, x5, x2

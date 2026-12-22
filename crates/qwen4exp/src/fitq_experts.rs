@@ -346,6 +346,7 @@ impl Executor<'_, '_> {
             self.run(m, m.projection(), a, t, out)
         })
     }
+    #[cfg(feature = "npu-prefill")]
     pub(super) fn dense_prepared(
         &mut self,
         m: &Matrix<'_>,

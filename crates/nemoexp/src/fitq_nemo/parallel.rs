@@ -13,6 +13,10 @@ pub(super) struct Scratch {
     pub scales: Row,
     pub blocks: Vec<Activation128>,
     pub output: Row,
+    // Attention output and FFN down share the residual width. FFN up
+    // remains live until the down projection has read all of its rows.
+    pub residual: Batch,
+    pub hidden: Batch,
     pub groups: [Vec<Activation128>; 10],
     pub up: Row,
     pub columns: Row,
@@ -146,6 +150,9 @@ impl Team {
     // Sort by expert to share weight reads across up to 16 routed rows.
     // Restore top-10 order before adding any contributions.
     pub fn routed(&self, store: &Store, first: usize, routes: &[Routes]) -> Result<Batch> {
+        if routes.is_empty() {
+            return Ok(vec![]);
+        }
         let mut guard = self.experts.lock().unwrap();
         let Work {
             jobs,

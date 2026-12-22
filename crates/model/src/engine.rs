@@ -355,6 +355,13 @@ struct LBuf<T> {
     raw: Raw<T>,
     stride: usize,
 }
+// With more workers than experts the entire bank enters the two
+// cooperative phases. There is no whole-expert phase in this case.
+fn expert_waves(k: usize, nt: usize) -> (usize, usize) {
+    let rem = k % nt;
+    (k - rem, rem)
+}
+
 // Offset consecutive MiniCPM5 slots by one extra cache line.
 fn expert_stride(ne: usize) -> usize {
     if ne == 2048 {
@@ -5506,6 +5513,10 @@ impl<'a> Engine<'a> {
     /// exhaustive dispatch on every return, including speculative early exits.
     #[must_use]
     pub fn argmax_head_scope(&mut self) -> impl Drop + 'static {
+        self.enter_argmax_scope()
+    }
+
+    fn enter_argmax_scope(&self) -> impl Drop + 'static {
         struct Scope(std::sync::Arc<AtomicUsize>);
         impl Drop for Scope {
             fn drop(&mut self) {
@@ -7039,7 +7050,10 @@ impl<'a> Engine<'a> {
             // boundaries at each tile even within a single proposal.
             let tile = self.verify_lanes().min(draft.len() + 1 - base);
             let n = self.speculative_lanes_at(self.pos(), tile);
-            let winners = self.verify(pool, &inputs[base..base + n]);
+            let winners = {
+                let _head = self.enter_argmax_scope();
+                self.verify(pool, &inputs[base..base + n])
+            };
             for (i, &id) in winners[..n].iter().enumerate() {
                 out.push(id);
                 if stop(id) || draft.get(base + i) != Some(&id) {
@@ -13845,18 +13859,17 @@ impl<'a> Engine<'a> {
             && n == 1
             && ((!self.cpm5_expert && placement.is_none())
                 || (self.cpm5_expert
-                    && self.split_wave2.unwrap_or((9..=12).contains(&nt))
+                    && self.split_wave2.unwrap_or(matches!(nt, 7 | 9..=12))
                     && !self.planar_active
                     && self.expert_arena.is_none()
                     && self.ws.sidecar.is_none()))
             && !streaming
-            && k0 > nt
+            && (self.cpm5_expert || k0 > nt)
             && k0 % nt != 0
         {
             // Wave 1 (no barrier): each of the `nt` threads runs `full / nt` whole L1-fused experts.
             let tid = placement.map_or(tid, |p| p.rank(tid));
-            let rem = k0 % nt;
-            let full = k0 - rem;
+            let (full, rem) = expert_waves(k0, nt);
             let per = full / nt;
             let j0 = tid * per;
             for j in j0..j0 + per {
@@ -15204,7 +15217,7 @@ impl<'a> Engine<'a> {
             && w.rows == 130560
             && !self.ws.streams(&w, self.n_slots)
             && w.n_expert == 1
-            && (1..=16).contains(&mask.count_ones())
+            && (1..=32).contains(&mask.count_ones())
             // Wide Q6_K won the DSpark sweep. The joint scan is opt-in.
             && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0 || kernels_sys::plane_head_joint());
         let plane = plane_eligible
@@ -15229,7 +15242,7 @@ impl<'a> Engine<'a> {
                     nl += 1;
                 }
             }
-            let mut hits = [kernels_sys::PlaneHit::default(); 32];
+            let mut hits = [kernels_sys::PlaneHit::default(); 64];
             let mut watch = [kernels_sys::PlaneHit::default(); MAX_LANES];
             let mut parents = [0; MAX_LANES];
             for (j, &(par, _, tok)) in cand_hits[..n_cand_hits].iter().enumerate() {
@@ -16519,6 +16532,19 @@ mod w4c_oryon_tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cooperative_waves() {
+        for nt in 6..=12 {
+            for k in [8, 16] {
+                let (full, rem) = expert_waves(k, nt);
+                assert_eq!(full + rem, k);
+                assert_eq!(full % nt, 0);
+                assert!(rem < nt);
+                assert_eq!(full == 0, nt > k);
+            }
+        }
     }
 
     #[test]
@@ -21033,10 +21059,26 @@ mod w5c_tests {
         )
         .unwrap();
         let mut tokens = vec![7];
+        let mut gold = Vec::with_capacity(128);
         for i in 0..129 {
             tokens.push(eng.step(&pool, tokens[i]));
+            if i < 128 {
+                gold.push(eng.logits().to_vec());
+            }
         }
         let last = eng.logits().to_vec();
+        // Argmax-only calls leave stale logit buffers. Compare exhaustive
+        // rows separately, then require every copy winner and replay state.
+        eng.reset();
+        for start in (0..128).step_by(MAX_LANES) {
+            let got = eng.verify(&pool, &tokens[start..start + MAX_LANES]);
+            for lane in 0..MAX_LANES {
+                assert_eq!(got[lane], tokens[start + lane + 1]);
+                assert!(same_bits(eng.logits_lane(lane), &gold[start + lane]));
+            }
+            eng.commit(MAX_LANES);
+        }
+        drop(gold);
         // Isolate verification throughput with a known perfect proposal.
         // Time the same trajectory and include the full vocabulary head.
         let mut samples: [Vec<f64>; 5] = Default::default();
@@ -21044,6 +21086,7 @@ mod w5c_tests {
             for index in 0..samples.len() {
                 let j = (pass + index) % samples.len();
                 eng.reset();
+                let before = eng.plane_partitions[1].load(Relaxed);
                 let start = std::time::Instant::now();
                 match j {
                     0 | 1 => {
@@ -21067,6 +21110,10 @@ mod w5c_tests {
                     ),
                 }
                 let elapsed = start.elapsed().as_secs_f64();
+                if j == 4 && kernels_sys::plane_head_joint() {
+                    assert_eq!(eng.plane_partitions[0].load(Relaxed), 0);
+                    assert!(eng.plane_partitions[1].load(Relaxed) > before);
+                }
                 if pass > 0 {
                     samples[j].push(elapsed);
                 }

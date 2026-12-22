@@ -162,10 +162,44 @@ mod native {
     }
 
     #[test]
+    fn placed_reuses_output_after_warmup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = fixture(tmp.path(), 2);
+        let model = NemoFitq::load(&path, Resident, 64, 8 << 30, MINI, &BLOCKS).unwrap();
+        let x = vec![vec![1.; MINI.d]; 64];
+        let run = || {
+            let y = model.layers[0]
+                .1
+                .placed(
+                    &model.store,
+                    "up",
+                    &x,
+                    &mut Some(&mut |_, _, _, out| {
+                        out.fill(3.);
+                        Ok(())
+                    }),
+                )
+                .unwrap();
+            assert!(y.iter().flatten().all(|&v| v == 3.));
+            model.store.team.scratch.lock().unwrap().hidden = y;
+        };
+        run();
+        let before = crate::test_alloc::local_count();
+        run();
+        assert_eq!(crate::test_alloc::local_count(), before);
+    }
+
+    #[test]
     fn copy_replay_restores_teacher() {
         let tmp = tempfile::tempdir().unwrap();
         let path = fixture(tmp.path(), 2);
         let mut model = NemoFitq::load(&path, Resident, 132, 8 << 30, MINI, &BLOCKS).unwrap();
+        assert!(model
+            .store
+            .team
+            .routed(&model.store, 0, &[])
+            .unwrap()
+            .is_empty());
         let mut tokens = vec![1];
         for i in 0..128 {
             tokens.push(crate::engine::winner_row(&model.decode(tokens[i]).unwrap()));

@@ -276,7 +276,29 @@ static bool topk(bool global, const OxePlane *head, int begin, int end, const vo
 
 bool oxe_plane_topk(const OxePlane *head, int begin, int end, const void *const *acts,
                     int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw) {
-    return topk(false, head, begin, end, acts, nl, k, hits, watch, parents, nw);
+    if (nl <= 16)
+        return topk(false, head, begin, end, acts, nl, k, hits, watch, parents, nw);
+    if (nl > 32 || !acts || !hits || k < 1 || k > 256 || nw < 0 || nw > 32 ||
+        (nw && (!parents || !watch))) return false;
+    // Keep both halves on the 16-lane assembly scan. A watched child
+    // belongs to its parent's panel even when child order is interleaved.
+    for (int j = 0; j < nw; ++j)
+        if (parents[j] < 0 || parents[j] >= nl) return false;
+    for (int first = 0; first < nl; first += 16) {
+        const int width = std::min(16, nl - first);
+        int local[32], index[32], count = 0;
+        OxeHit selected[32];
+        for (int j = 0; j < nw; ++j) {
+            if (parents[j] < first || parents[j] >= first + width) continue;
+            local[count] = parents[j] - first;
+            index[count] = j;
+            selected[count++] = watch[j];
+        }
+        if (!topk(false, head, begin, end, acts + first, width, k, hits + first * k,
+                  selected, local, count)) return false;
+        for (int j = 0; j < count; ++j) watch[index[j]].score = selected[j].score;
+    }
+    return true;
 }
 
 bool oxe_plane_topk_global(const OxePlane *head, int begin, int end, const void *const *acts,
