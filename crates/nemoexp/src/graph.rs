@@ -1950,7 +1950,7 @@ impl Kv {
                 src.len(s)
             };
             if src.mode == crate::KvMode::Tq4 {
-                src.decode_attention_tq4(s, row, iq.get(t), proj.get(t), n, stats);
+                src.decode_attention_tq4::<false>(s, row, iq.get(t), proj.get(t), n, stats);
                 continue;
             }
             let (head, tail) = src.parts(false, stored);
@@ -2067,7 +2067,7 @@ impl Kv {
         }
     }
 
-    fn decode_attention_tq4(
+    pub(crate) fn decode_attention_tq4<const OUTER_PARALLEL: bool>(
         &self,
         s: Shape,
         row: &mut [f32],
@@ -2076,6 +2076,19 @@ impl Kv {
         n: usize,
         stats: &mut Stats,
     ) {
+        // FITQ prefill distributes causal rows over a pinned team. Avoid
+        // waking an additional Rayon team inside every such worker.
+        fn chunks<const OUTER: bool, T: Send>(
+            v: &mut [T],
+            width: usize,
+            f: impl Fn((usize, &mut [T])) + Sync + Send,
+        ) {
+            if OUTER {
+                v.chunks_mut(width).enumerate().for_each(f)
+            } else {
+                v.par_chunks_mut(width).enumerate().for_each(f)
+            }
+        }
         let stored = 2 * self.words(s.att);
         let row_stride = stored * 2;
         let k_bytes = self.words(s.att) * 2;
@@ -2101,50 +2114,47 @@ impl Kv {
             }
             let norm_scale = 1.0 / ((s.idx * s.ih) as f32).sqrt();
             let mut ranked = vec![(0.0f32, 0usize); n];
-            ranked
-                .par_chunks_mut(256)
-                .enumerate()
-                .for_each(|(chunk_idx, out)| {
-                    let base = chunk_idx * 256;
-                    let len = out.len();
-                    let head_len = shared.saturating_sub(base).min(len);
-                    let tail_len = len - head_len;
-                    let tail_base = base.saturating_sub(shared);
-                    let mut dots = [0.0f32; 256];
-                    let mut acc = [0.0f32; 256];
-                    for (h, q_rot) in iq_rot.chunks_exact(idx_rot_dim).enumerate() {
-                        let p_scale = proj[h] * norm_scale;
-                        if head_len > 0 {
-                            crate::tq4::qk_dots(
-                                q_rot,
-                                &idx_head_raw[base * idx_stride..],
-                                head_len,
-                                idx_blocks,
-                                idx_stride,
-                                &mut dots[..head_len],
-                            );
-                            for j in 0..head_len {
-                                acc[j] += dots[j].max(0.0) * p_scale;
-                            }
-                        }
-                        if tail_len > 0 {
-                            crate::tq4::qk_dots(
-                                q_rot,
-                                &idx_tail_raw[tail_base * idx_stride..],
-                                tail_len,
-                                idx_blocks,
-                                idx_stride,
-                                &mut dots[..tail_len],
-                            );
-                            for j in 0..tail_len {
-                                acc[head_len + j] += dots[j].max(0.0) * p_scale;
-                            }
+            chunks::<OUTER_PARALLEL, _>(&mut ranked, 256, |(chunk_idx, out)| {
+                let base = chunk_idx * 256;
+                let len = out.len();
+                let head_len = shared.saturating_sub(base).min(len);
+                let tail_len = len - head_len;
+                let tail_base = base.saturating_sub(shared);
+                let mut dots = [0.0f32; 256];
+                let mut acc = [0.0f32; 256];
+                for (h, q_rot) in iq_rot.chunks_exact(idx_rot_dim).enumerate() {
+                    let p_scale = proj[h] * norm_scale;
+                    if head_len > 0 {
+                        crate::tq4::qk_dots(
+                            q_rot,
+                            &idx_head_raw[base * idx_stride..],
+                            head_len,
+                            idx_blocks,
+                            idx_stride,
+                            &mut dots[..head_len],
+                        );
+                        for j in 0..head_len {
+                            acc[j] += dots[j].max(0.0) * p_scale;
                         }
                     }
-                    for (j, slot) in out.iter_mut().enumerate() {
-                        *slot = (acc[j], base + j);
+                    if tail_len > 0 {
+                        crate::tq4::qk_dots(
+                            q_rot,
+                            &idx_tail_raw[tail_base * idx_stride..],
+                            tail_len,
+                            idx_blocks,
+                            idx_stride,
+                            &mut dots[..tail_len],
+                        );
+                        for j in 0..tail_len {
+                            acc[head_len + j] += dots[j].max(0.0) * p_scale;
+                        }
                     }
-                });
+                }
+                for (j, slot) in out.iter_mut().enumerate() {
+                    *slot = (acc[j], base + j);
+                }
+            });
             top_ids(ranked, s.top)
         } else {
             (0..n).collect()
@@ -2160,16 +2170,15 @@ impl Kv {
             rows_tail_raw
         } else {
             let mut buf = vec![0u8; ids.len() * row_stride];
-            buf.par_chunks_mut(row_stride)
-                .zip(&ids)
-                .for_each(|(dst, &i)| {
-                    let src_row = if i < shared {
-                        &rows_head_raw[i * row_stride..][..row_stride]
-                    } else {
-                        &rows_tail_raw[(i - shared) * row_stride..][..row_stride]
-                    };
-                    dst.copy_from_slice(src_row);
-                });
+            chunks::<OUTER_PARALLEL, _>(&mut buf, row_stride, |(j, dst)| {
+                let i = ids[j];
+                let src_row = if i < shared {
+                    &rows_head_raw[i * row_stride..][..row_stride]
+                } else {
+                    &rows_tail_raw[(i - shared) * row_stride..][..row_stride]
+                };
+                dst.copy_from_slice(src_row);
+            });
             gathered = buf;
             &gathered
         };
@@ -2182,7 +2191,7 @@ impl Kv {
         let att_scale = 1.0 / (s.att as f32).sqrt();
         let n_sel = ids.len();
         let rot_dim = n_blocks * crate::tq4::BLOCK_DIM;
-        row.par_chunks_mut(s.att).for_each(|head| {
+        chunks::<OUTER_PARALLEL, _>(row, s.att, |(_, head)| {
             let mut q_rot = vec![0.0f32; rot_dim];
             crate::tq4::rotate_query(head, &mut q_rot);
             let mut scores = vec![0.0f32; n_sel];

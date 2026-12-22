@@ -1103,6 +1103,9 @@ mod tests {
                 )
                 .is_err());
         }
+        // Invalid activation probes latch the process-wide failure flag.
+        // Restore it while this test still owns TEST_LOCK.
+        clear_failure();
     }
 
     #[test]

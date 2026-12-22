@@ -18,6 +18,7 @@ enum Mapping {
     Folder(Folder, HashMap<usize, Shard>),
 }
 pub(super) struct Store {
+    pub team: parallel::Team,
     map: Mapping,
     files: HashMap<usize, File>,
     streamed: Option<std::path::PathBuf>,
@@ -127,6 +128,7 @@ impl Store {
             })?)
         };
         Ok(Self {
+            team: parallel::Team::new()?,
             map,
             files: HashMap::new(),
             streamed,
@@ -173,6 +175,9 @@ impl Store {
             .to_owned();
         if !sign.is_empty() {
             self.part(&sign, "bits")?;
+        }
+        if (d.rot_in == 128) == sign.is_empty() {
+            return Err(invalid());
         }
         let group = self
             .signs
@@ -243,6 +248,9 @@ impl Store {
         assert_eq!(arena.reads, count as u64);
         Ok(())
     }
+    pub fn resident(&self) -> bool {
+        self.streamed.is_none()
+    }
     pub fn group(&self, id: usize) -> usize {
         self.groups[id]
     }
@@ -254,38 +262,76 @@ impl Store {
             self.part(&self.signs[g], "bits")
         }
     }
-    pub fn apply(
+
+    // Direct reads serialize access to the bounded arena. Each projection
+    // parallelizes columns while its weight slice is pinned by the borrow.
+    pub fn streamed_row(
         &self,
-        id: usize,
-        x: &[f32],
-        cache: &mut ActivationCache,
-        arena: Option<&mut Arena>,
+        first: usize,
+        r: &parallel::Routes,
+        arena: &mut Arena,
     ) -> Result<Row> {
-        let d = self.descriptors[id];
-        let mut scales = vec![];
-        let mut p = self.projection(id, &mut scales)?;
-        if let Some(a) = arena.filter(|_| !self.files.is_empty()) {
-            p.weights = a.get(
-                id,
-                &self.files[&(d.shard as usize)],
-                d.weights,
-                p.weights.len(),
+        let mut workspace = self.team.scratch.lock().unwrap();
+        let parallel::Scratch {
+            groups,
+            blocks,
+            scales,
+            columns,
+            up,
+            output,
+        } = &mut *workspace;
+        let mut keys = [None; 10];
+        let mut sum = vec![0.; r.z.len()];
+        for (i, (&expert, &weight)) in r.ids.iter().zip(&r.weights).enumerate() {
+            if weight == 0. {
+                continue;
+            }
+            let id = first + 2 * expert;
+            let key = Some(self.group(id));
+            let index = if let Some(existing) = keys[..i].iter().position(|&k| k == key) {
+                existing
+            } else {
+                parallel::prepare(
+                    &mut groups[i],
+                    std::slice::from_ref(&r.z),
+                    r.z.len(),
+                    self.signs(id)?,
+                )?;
+                keys[i] = key;
+                i
+            };
+            let mut run =
+                |id: usize, a: &[fitq::activation::Activation128], dst: &mut Row| -> Result<()> {
+                    let d = self.descriptors[id];
+                    let mut p = self.projection(id, scales)?;
+                    p.weights = arena.get(
+                        id,
+                        &self.files[&(d.shard as usize)],
+                        d.weights,
+                        p.weights.len(),
+                    )?;
+                    self.team.project(&p, a, dst, columns)?;
+                    if !dst.iter().all(|x| x.is_finite()) {
+                        return Err(invalid());
+                    }
+                    Ok(())
+                };
+            run(id, &groups[index], up)?;
+            for x in &mut *up {
+                *x = crate::mxfp4::squared_relu(*x);
+            }
+            parallel::prepare(
+                blocks,
+                std::slice::from_ref(up),
+                up.len(),
+                self.signs(id + 1)?,
             )?;
+            run(id + 1, blocks, output)?;
+            for (dst, &v) in sum.iter_mut().zip(output.iter()) {
+                *dst += weight * v;
+            }
         }
-        let key = ActivationKey {
-            activation_id: 0,
-            dim: p.plan.k,
-            sign_group_id: self.groups[id] as u64,
-            rot: d.rot_in as usize,
-            block_size: 128,
-        };
-        if !x.len().is_multiple_of(key.dim) {
-            return Err(invalid());
-        }
-        let blocks = cache.prepare(key, x, self.signs(id)?)?;
-        let mut out = vec![0.; p.plan.n * (x.len() / key.dim)];
-        p.project(blocks, &mut out, fitq::cpu::Backend::Auto)?;
-        finite(out)
+        finite(sum)
     }
 }
 

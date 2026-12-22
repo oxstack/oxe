@@ -1,24 +1,43 @@
-//! Explicit 64-row mixer-Q placement. Staging owns the four checked mappings;
+//! Explicit 64-row dense placement. Staging owns the four checked mappings;
 //! no automatic selection and no retry on the CPU after submission failure.
 use super::*;
 use fitq::{activation::Activation128, code::CodeId, descriptor::TileOrder};
 use oxn::fitq::{Code, Output, Scale, Shape as HmxShape, Staging};
 
 impl NemoFitq {
-    /// Submit each mixer's query projection to a caller-owned v73 session.
-    /// Other projections retain their native CPU placement. Requires FITQ2
-    /// input-major Q with 128-wide inverse rotations and an HMX code.
-    pub fn prefill_hexagon(
-        &mut self,
-        tokens: &[u32; 64],
-        stage: &mut Staging<'_>,
-    ) -> Result<Batch> {
-        self.run(tokens, Some(&mut |store, id, x| query(store, id, x, stage)))
+    /// Bounded-output counterpart for long prompts. A 64 x 4096 x 8192
+    /// Plain8 staging envelope covers all Nano panels, including dense down
+    /// (submitted as K128 partials).
+    pub fn prefill_hexagon_last(&mut self, tokens: &[u32], stage: &mut Staging<'_>) -> Result<Row> {
+        let qfloat = self.qfloat;
+        self.run(
+            tokens,
+            Some(&mut |store, id, x| query(store, id, x, stage, qfloat)),
+            true,
+        )?
+        .pop()
+        .ok_or_else(invalid)
+    }
+    /// Submit input-major Q/K/V/O and FFN matrices. The caller
+    /// supplies staging for the largest panel. Short tails run on CPU.
+    pub fn prefill_hexagon(&mut self, tokens: &[u32], stage: &mut Staging<'_>) -> Result<Batch> {
+        let qfloat = self.qfloat;
+        self.run(
+            tokens,
+            Some(&mut |store, id, x| query(store, id, x, stage, qfloat)),
+            false,
+        )
     }
 }
-fn query(store: &Store, id: usize, x: &Batch, stage: &mut Staging<'_>) -> Result<Batch> {
+fn query(
+    store: &Store,
+    id: usize,
+    x: &Batch,
+    stage: &mut Staging<'_>,
+    qfloat: bool,
+) -> Result<Batch> {
     let d = store.descriptors[id];
-    if d.order != TileOrder::InputMajor || d.rot_out != 128 {
+    if d.order != TileOrder::InputMajor {
         return Err(invalid());
     }
     let code = match d.code {
@@ -37,7 +56,8 @@ fn query(store: &Store, id: usize, x: &Batch, stage: &mut Staging<'_>) -> Result
         k: d.k as usize,
         code,
     };
-    shape.sizes(true).map_err(Error::other)?;
+    // An input-major matrix is a sequence of K16 strips. Split wide
+    // GDP keys (9216) and dense up (12288) only at rotation boundaries.
     let mut scratch = vec![];
     let p = store.projection(id, &mut scratch)?;
     let signs = store.signs(id)?.as_chunks::<16>().0;
@@ -50,31 +70,129 @@ fn query(store: &Store, id: usize, x: &Batch, stage: &mut Staging<'_>) -> Result
             alpha.push(a.scale);
         }
     }
-    // Match fitq_scale's multiplication order (unit * row before output).
     let row: Row = p.scales.iter().map(|s| s * d.unit).collect();
-    let mut out = vec![0.; shape.m * shape.n];
-    stage
-        .run(
-            shape,
-            &act,
-            p.weights,
-            Output::Scaled(
-                Scale {
-                    alpha: &alpha,
-                    unit: 1.,
-                    row: &row,
-                    signs: p.out_signs.ok_or_else(invalid)?,
-                },
-                &mut out,
-            ),
-        )
-        .map_err(Error::other)?;
-    Ok(finite(out)?
-        .chunks_exact(shape.n)
-        .map(<[f32]>::to_vec)
-        .collect())
+    let mut rows = vec![vec![0.; shape.n]; shape.m];
+    let mut packed = Vec::new();
+    let mut out = Vec::new();
+    for start in (0..shape.n).step_by(8192) {
+        let n = (shape.n - start).min(8192);
+        let panel = HmxShape { n, ..shape };
+        let weights = if n == shape.n {
+            p.weights
+        } else if code == Code::Plain8 {
+            &p.weights[start * shape.k..][..n * shape.k]
+        } else {
+            packed.clear();
+            let stride = code as usize;
+            for strip in p.weights.chunks_exact(shape.n * stride) {
+                packed.extend_from_slice(&strip[start * stride..][..n * stride]);
+            }
+            &packed
+        };
+        let scales = &row[start..][..n];
+        out.resize(shape.m * n, 0.);
+        if let Some(bits) = p.out_signs.filter(|_| shape.k <= 8192) {
+            let scale = Scale {
+                alpha: &alpha,
+                unit: 1.,
+                row: scales,
+                signs: &bits[start / 8..][..n / 8],
+            };
+            stage
+                .run(
+                    panel,
+                    &act,
+                    weights,
+                    if qfloat {
+                        Output::ScaledQFloat(scale, &mut out)
+                    } else {
+                        Output::Scaled(scale, &mut out)
+                    },
+                )
+                .map_err(Error::other)?;
+        } else {
+            // Dense down has K=12288. Preserve the exact K128 reduction
+            // order and perform the inverse rotation once after the sum.
+            let blocks = shape.k / 128;
+            let mut input = Vec::with_capacity(shape.m * 128);
+            let mut plain = Vec::with_capacity(n * 128);
+            let mut raw = vec![0; out.len()];
+            out.fill(0.);
+            for b in 0..blocks {
+                input.clear();
+                for x in act.chunks_exact(shape.k) {
+                    input.extend_from_slice(&x[b * 128..][..128]);
+                }
+                let w = if code == Code::Plain8 {
+                    plain.clear();
+                    for w in weights.chunks_exact(shape.k) {
+                        plain.extend_from_slice(&w[b * 128..][..128]);
+                    }
+                    &plain[..]
+                } else {
+                    let stride = weights.len() / blocks;
+                    &weights[b * stride..][..stride]
+                };
+                stage
+                    .run(
+                        HmxShape { k: 128, ..panel },
+                        &input,
+                        w,
+                        Output::Raw(&mut raw),
+                    )
+                    .map_err(Error::other)?;
+                for ((dst, src), a) in out
+                    .chunks_exact_mut(n)
+                    .zip(raw.chunks_exact(n))
+                    .zip(alpha.chunks_exact(blocks))
+                {
+                    for (y, &v) in dst.iter_mut().zip(src) {
+                        *y += v as f32 * (0.5 * a[b]);
+                    }
+                }
+            }
+            for dst in out.chunks_exact_mut(n) {
+                for (y, s) in dst.iter_mut().zip(scales) {
+                    *y *= s;
+                }
+                if let Some(bits) = p.out_signs {
+                    inverse(dst, &bits[start / 8..]);
+                }
+            }
+        }
+        if !out.iter().all(|v| v.is_finite()) {
+            return Err(invalid());
+        }
+        for (dst, y) in rows.iter_mut().zip(out.chunks_exact(n)) {
+            dst[start..][..n].copy_from_slice(y);
+        }
+    }
+    Ok(rows)
 }
 
+fn inverse(dst: &mut [f32], bits: &[u8]) {
+    for (block, signs) in dst
+        .as_chunks_mut::<128>()
+        .0
+        .iter_mut()
+        .zip(bits.as_chunks::<16>().0)
+    {
+        for step in [1, 2, 4, 8, 16, 32, 64] {
+            for pair in block.chunks_exact_mut(step * 2) {
+                let (l, r) = pair.split_at_mut(step);
+                for (a, b) in l.iter_mut().zip(r) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+        }
+        for (i, x) in block.iter_mut().enumerate() {
+            *x *= 1. / 128f32.sqrt();
+            if signs[i / 8] & (1 << (i % 8)) != 0 {
+                *x = -*x;
+            }
+        }
+    }
+}
 #[cfg(all(test, target_arch = "aarch64"))]
 #[test]
 fn integer_equivalence() {

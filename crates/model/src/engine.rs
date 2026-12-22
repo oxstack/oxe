@@ -1809,6 +1809,7 @@ pub struct Engine<'a> {
     cpm5_expert: bool,
     planar: Option<crate::weights::expert_arena::Planar>,
     planar_active: bool,
+    cpm_source: Option<std::path::PathBuf>,
     expert_arena: Option<crate::weights::expert_arena::ExpertArena>,
     #[cfg(test)]
     cpm5_dispatch: [AtomicUsize; 2],
@@ -2521,7 +2522,47 @@ fn metal_cold_prompt_bounds() {
     assert!(!metal_prompt_rows("other", 256));
 }
 
+fn cpm_sidecar(path: &std::path::Path, extension: &str) -> Option<std::path::PathBuf> {
+    let mut appended = path.as_os_str().to_owned();
+    appended.push(".");
+    appended.push(extension);
+    [path.with_extension(extension), appended.into()]
+        .into_iter()
+        .find(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+}
+#[test]
+fn cpm_sidecars_are_model_specific() {
+    let dir = std::env::temp_dir().join(format!("oxe-sidecars-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("target.gguf");
+    let side = dir.join("target.gguf.oxq2h");
+    std::fs::write(&side, []).unwrap();
+    assert_eq!(cpm_sidecar(&path, "oxq2h"), Some(side));
+    assert_eq!(cpm_sidecar(&path, "oxq3p"), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 impl<'a> Engine<'a> {
+    /// Register the source GGUF when constructing from a standalone plan.
+    /// Expert stores retain their normal fast-mode and model hash checks.
+    pub fn discover_cpm5_sidecars(&mut self, path: &std::path::Path) {
+        if !self.cpm_shape() {
+            return;
+        }
+        self.cpm_source = Some(path.to_owned());
+        #[cfg(feature = "npu-device")]
+        if self.cpm5_draft.is_none() && std::env::var_os("OXE_CPM5_VTCM_DRAFT").is_none() {
+            if let Some(pack) = cpm_sidecar(path, "oxvd01") {
+                // An optional sibling still has to pass the current OXVD02 parser.
+                if let Err(e) = self.enable_cpm5_draft(&pack) {
+                    eprintln!("MiniCPM5 draft disabled: {e}");
+                }
+            }
+        }
+    }
+    fn cpm_sibling(&self, ext: &str) -> Option<std::ffi::OsString> {
+        cpm_sidecar(self.cpm_source.as_deref()?, ext).map(Into::into)
+    }
     /// Experimental opt-in. The caller independently verifies `source_sha` for
     /// `g.path`; it must match this engine's loaded CPU model. Exclusive access
     /// prevents changing the work-unit registry while a team is running.
@@ -2549,6 +2590,7 @@ impl<'a> Engine<'a> {
         )?;
         let stats = p.stats();
         self.npu_prefill = Some(p);
+        self.discover_cpm5_sidecars(&g.path);
         Ok(stats)
     }
 
@@ -3056,6 +3098,7 @@ impl<'a> Engine<'a> {
             cpm5_dispatch: Default::default(),
             planar: None,
             planar_active: false,
+            cpm_source: None,
             expert_arena: if cfg!(target_os = "linux")
                 && cpm5
                 && std::env::var("OXE_EXPERT_THP_ARENA").as_deref() == Ok("on")
@@ -3347,7 +3390,9 @@ impl<'a> Engine<'a> {
         self.planar_active = false;
         if cfg.allow_oxq3p && self.is_fast_mode() && self.plan.desc.arch == "minicpm5_moe" {
             if self.planar.is_none() {
-                if let Some(path) = std::env::var_os("OXE_CPM5_OXQ3P_PATH") {
+                if let Some(path) =
+                    std::env::var_os("OXE_CPM5_OXQ3P_PATH").or_else(|| self.cpm_sibling("oxq3p"))
+                {
                     if !self.cpm5_expert
                         || !self.moe_fused
                         || self.exact_delta
@@ -3407,15 +3452,28 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
-        if let Some(path) = std::env::var_os("OXE_CPM5_OXQ2H_PATH") {
+        let explicit = std::env::var_os("OXE_CPM5_OXQ2H_PATH");
+        let automatic = explicit.is_none();
+        if let Some(path) = explicit.or_else(|| self.cpm_sibling("oxq2h")) {
             if !self.moe_fused || self.trace.is_some() || !oxq2h::native_panel_available() {
+                if automatic {
+                    self.tq4 = tq4;
+                    return Ok(());
+                }
                 return Err("MiniCPM5 expert store requires fused CPU MoE and native SDOT".into());
             }
             if self.cpm_store.is_none() {
-                self.cpm_store = Some(oxq2h_cpm5::Store::open(
-                    path.as_ref(),
-                    &self.ws.info.model_sha256,
-                )?);
+                self.cpm_store = Some(
+                    match oxq2h_cpm5::Store::open(path.as_ref(), &self.ws.info.model_sha256) {
+                        Ok(store) => store,
+                        Err(e) if automatic => {
+                            eprintln!("OXQ2H disabled: {e}");
+                            self.tq4 = tq4;
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    },
+                );
             }
             self.cpm_panel = !matches!(
                 std::env::var("OXE_CPM5_OXQ2H_PANEL").as_deref(),
@@ -5715,6 +5773,7 @@ impl<'a> Engine<'a> {
             return Err("incompatible KV size".into());
         }
         self.replace_prompt_arena(mapped, plane);
+        self.discover_cpm5_sidecars(path);
         Ok(())
     }
 
@@ -16995,6 +17054,7 @@ mod w4c_oryon_tests {
 
 /// A stage owns its packed arena. The borrowed engine cannot outlive the mapping.
 pub struct GgufWeights {
+    source: std::path::PathBuf,
     plan: Plan,
     ws: WeightStore,
     cpus: Vec<usize>,
@@ -17123,6 +17183,7 @@ impl GgufWeights {
             )?
         };
         Ok(Self {
+            source: path.to_owned(),
             plan,
             ws,
             cpus,
@@ -17137,7 +17198,7 @@ impl GgufWeights {
     pub fn stage(&self) -> Result<GgufStage<'_>, String> {
         let pool = sched::Pool::new(&self.cpus, std::time::Duration::from_micros(50))
             .map_err(|e| e.to_string())?;
-        let engine = Engine::with_options(
+        let mut engine = Engine::with_options(
             &self.plan,
             &self.ws,
             EngineConfig {
@@ -17152,6 +17213,9 @@ impl GgufWeights {
                 mtp: None,
             },
         )?;
+        if self.range.has_embed && self.range.has_head {
+            engine.discover_cpm5_sidecars(&self.source);
+        }
         Ok(GgufStage {
             owner: self,
             split: None,

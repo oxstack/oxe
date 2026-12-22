@@ -5000,6 +5000,7 @@ fn certified_panel(
 #[cfg(all(test, feature = "npu-prefill"))]
 #[test]
 fn certified_w1_matches_integer_cpu_bits() {
+    let _guard = crate::hmx::TEST_LOCK.lock().unwrap();
     use crate::{
         hmx::{HmxRuntime, Layer, Slot},
         weights::HmxPolicy,

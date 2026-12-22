@@ -58,11 +58,14 @@ mod native {
         },
     ];
     fn fixture(dir: &Path, version: u8) -> std::path::PathBuf {
-        let specs = schema(MINI, None, 0, false)
+        fixture_shape(dir, version, MINI)
+    }
+    fn fixture_shape(dir: &Path, version: u8, shape: Shape) -> std::path::PathBuf {
+        let specs = schema(shape, None, 0, false)
             .into_iter()
-            .chain(schema(MINI, Some(BLOCKS[0]), 0, false))
-            .chain(schema(MINI, Some(BLOCKS[1]), 2, false))
-            .chain(schema(MINI, Some(BLOCKS[1]), 4, true))
+            .chain(schema(shape, Some(BLOCKS[0]), 0, false))
+            .chain(schema(shape, Some(BLOCKS[1]), 2, false))
+            .chain(schema(shape, Some(BLOCKS[1]), 4, true))
             .map(|s| {
                 (
                     s.name,
@@ -157,6 +160,25 @@ mod native {
         }
         assert_eq!(fitq::counters::scalar_fallbacks(), 0);
     }
+
+    #[test]
+    fn chunked_prefix_and_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = fixture(tmp.path(), 2);
+        let mut model = NemoFitq::load(&path, Resident, 72, 8 << 30, MINI, &BLOCKS).unwrap();
+        let tokens: [u32; 67] = std::array::from_fn(|i| i as u32);
+        let rows = model.prefill(&tokens).unwrap();
+        assert!(model.set_qfloat(true).is_err());
+        let next = model.decode(7).unwrap();
+        model.reset();
+        assert_eq!(model.prefill_last(&tokens).unwrap(), rows[66]);
+        assert_eq!(model.decode(7).unwrap(), next);
+        model.reset();
+        for (t, row) in tokens.into_iter().zip(rows) {
+            assert_eq!(model.decode(t).unwrap(), row);
+        }
+        assert_eq!(model.decode(7).unwrap(), next);
+    }
     #[test]
     fn frozen_t3_t6() {
         parity(1)
@@ -166,7 +188,86 @@ mod native {
         parity(2)
     }
 
-    #[cfg(feature = "oxn")]
+    #[cfg(any(feature = "oxn", feature = "npu-prefill"))]
+    #[test]
+    fn oversized_dense_panels() {
+        use oxn::fitq::{Code, Shape as DeviceShape, Staging};
+        let shape = Shape {
+            dense: 8320,
+            ..MINI
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = fixture_shape(tmp.path(), 2, shape);
+        let mut model = NemoFitq::load(&path, Resident, 65, 8 << 30, shape, &BLOCKS).unwrap();
+        let tokens = [7; 65];
+        let cpu = model.prefill_last(&tokens).unwrap();
+        model.reset();
+        let mut emu = oxn::emu::Emu::new(8 << 20, 1);
+        let mut stage = Staging::new(
+            &mut emu,
+            DeviceShape {
+                m: 64,
+                n: 8192,
+                k: 384,
+                code: Code::Plain8,
+            },
+        )
+        .unwrap();
+        let dsp = model.prefill_hexagon_last(&tokens, &mut stage).unwrap();
+        assert_eq!(cpu, dsp);
+        assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+    }
+    #[cfg(feature = "npu-device")]
+    #[test]
+    #[ignore = "requires attended v73 hardware"]
+    fn live_tile() -> Result<()> {
+        let mut device = oxn::device::Device::open(1).map_err(Error::other)?;
+        let tokens = [1u32; 64];
+
+        use oxn::fitq::{Code, Shape as DeviceShape, Staging};
+        let tmp = tempfile::tempdir()?;
+        let path = fixture(tmp.path(), 2);
+        let mut model = NemoFitq::load(&path, Resident, 64, 8 << 30, MINI, &BLOCKS)?;
+        let mut stage = Staging::new(
+            &mut device,
+            DeviceShape {
+                m: 64,
+                n: 768,
+                k: 512,
+                code: Code::Plain8,
+            },
+        )
+        .map_err(Error::other)?;
+        let mut run = || {
+            model.reset();
+            model.prefill_hexagon(&tokens, &mut stage)
+        };
+
+        let expected = run()?;
+        let mut times = [0.; 5];
+        for ms in &mut times {
+            let start = std::time::Instant::now();
+            let row = run()?;
+            *ms = start.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(row, expected);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "64 rows median {:.3} ms, scalar fallbacks {}",
+            times[2],
+            fitq::counters::scalar_fallbacks()
+        );
+        model.reset();
+        let native = model.prefill(&tokens)?;
+        assert!(bits(&expected) == bits(&native));
+        model.reset();
+        model.set_qfloat(true)?;
+        let approximate = model.prefill_hexagon(&tokens, &mut stage)?;
+        assert!(approximate.iter().flatten().all(|v| v.is_finite()));
+        assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+        Ok(())
+    }
+    #[cfg(any(feature = "oxn", feature = "npu-prefill"))]
     #[test]
     fn hexagon_tile_matches_native() {
         use oxn::fitq::{Code, Shape as DeviceShape, Staging};
@@ -175,14 +276,14 @@ mod native {
         let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
         let path = fixture(tmp.path(), 2);
         let mut model = NemoFitq::load(&path, Resident, 64, 8 << 30, MINI, &BLOCKS).unwrap();
-        let tokens = std::array::from_fn(|i| i as u32);
+        let tokens: [u32; 64] = std::array::from_fn(|i| i as u32);
         let cpu = model.prefill(&tokens).unwrap();
         model.reset();
         let mut emu = oxn::emu::Emu::new(1 << 20, 1);
         let shape = DeviceShape {
             m: 64,
-            n: 256,
-            k: 256,
+            n: 768,
+            k: 384,
             code: Code::Fq6,
         };
         let mut stage = Staging::new(&mut emu, shape).unwrap();
