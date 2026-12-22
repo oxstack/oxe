@@ -150,11 +150,10 @@ impl Engine for Native {
                 tokens: tokens.to_vec(),
             })
             .map_err(|_| stopped())?;
-        self.logits = self
-            .rx
-            .recv()
-            .map_err(|_| stopped())?
-            .map_err(|e| EngineError(e.to_string()))?;
+        self.logits = self.rx.recv().map_err(|_| stopped())?.map_err(|e| {
+            self.reset();
+            EngineError(e.to_string())
+        })?;
         self.tokens.extend_from_slice(tokens);
         Ok(&self.logits)
     }
@@ -189,6 +188,30 @@ mod tests {
         time::Duration,
     };
     use tokenizer::gguf_meta::Meta;
+
+    #[test]
+    fn failed_prefill_resets_next_batch() {
+        let mut engine = Native::launch(16, 1, |requests, replies| {
+            replies.send(Ok(vec![])).unwrap();
+            for (i, reset) in [true, false, true].into_iter().enumerate() {
+                assert_eq!(requests.recv().unwrap().reset, reset);
+                replies
+                    .send(if i == 1 {
+                        Err(io::Error::other("failed prefill"))
+                    } else {
+                        Ok(vec![1.])
+                    })
+                    .unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        engine.prefill(&[0]).unwrap();
+        assert!(engine.prefill(&[0]).is_err());
+        assert_eq!(engine.n_past(), 0);
+        assert!(engine.logits.is_empty());
+        assert_eq!(engine.prefill(&[0]).unwrap(), &[1.]);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_fitq_http() {

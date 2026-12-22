@@ -4,48 +4,8 @@ use oxe_control::checkpoint::{Checkpoint, MANIFEST};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// The published FITQ2 layout nests the architecture and identity in meta.model
-/// and calls the PLE group `tables`. Only interpret these after the ordinary
-/// checkpoint reader has authenticated the manifest and checked all file sizes.
-pub(crate) fn inspect(path: &Path) -> std::io::Result<Option<Checkpoint>> {
-    use std::io::{Error, Read};
-    let Some(mut target) = oxe_control::checkpoint::inspect(path)? else {
-        return Ok(None);
-    };
-    if target.format == "fitq2" && target.architecture == "unknown" {
-        #[derive(serde::Deserialize)]
-        struct Header {
-            meta: Metadata,
-        }
-        #[derive(serde::Deserialize)]
-        struct Metadata {
-            model: Option<Value>,
-            shards: Vec<Value>,
-        }
-        let mut data = Vec::new();
-        std::fs::File::open(path.join(MANIFEST))?
-            .take(64 << 20)
-            .read_to_end(&mut data)?;
-        let meta = serde_json::from_slice::<Header>(&data)?.meta;
-        if let Some(model) = meta.model {
-            if model["model_type"] == "qwen4_moe" {
-                target.architecture = "qwen4_moe".into();
-                let hash = model["config_sha256"]
-                    .as_str()
-                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .ok_or_else(|| Error::other("invalid FITQ model identity"))?;
-                target.config_sha256 = Some(hash.to_ascii_lowercase());
-                for sh in meta.shards.iter().filter(|sh| sh["group"] == "tables") {
-                    target.ple_bytes = sh["bytes"]
-                        .as_u64()
-                        .and_then(|b| target.ple_bytes.checked_add(b))
-                        .ok_or_else(|| Error::other("invalid FITQ table bytes"))?;
-                }
-            }
-        }
-    }
-    Ok(Some(target))
-}
+pub(crate) use oxe_control::checkpoint::inspect;
+
 fn companion(
     path: &Path,
     target: &Checkpoint,
@@ -143,8 +103,8 @@ pub(super) fn report(
     {
         return Err("unsupported FITQ architecture, context or launch options".into());
     }
-    // Live native table-backed serving has no draft or persistent KV backend.
-    let text_only = target.format == "fitq2" && target.ple_bytes != 0;
+    // Native FITQ2 serving has no draft or persistent KV backend.
+    let text_only = target.format == "fitq2";
     if text_only
         && (p.spec_mtp == Some(true)
             || p.draft_model.as_deref().is_some_and(|s| s != "none")

@@ -282,3 +282,28 @@ fn eager_group_selection_and_preverified_payloads() {
     fs::write(&manifest, signed(bad)).unwrap();
     assert!(open(fast).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn links_cannot_supply_manifest_sidecars_or_shards() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let (root, data) = v2_fixture(1.);
+    let manifest = path.join("fitq_manifest.json");
+    let source = path.join("source");
+    fs::write(&source, signed(root)).unwrap();
+    symlink(&source, &manifest).unwrap();
+    assert!(Folder::open(path).is_err());
+    fs::remove_file(&manifest).unwrap();
+    fs::rename(&source, &manifest).unwrap();
+    let side = path.join("cuteafd.json");
+    symlink(&source, &side).unwrap();
+    assert!(Folder::open(path).is_err());
+    fs::write(&source, "{}").unwrap();
+    assert!(Folder::open(path).is_err());
+    fs::remove_file(side).unwrap();
+    fs::write(&source, data).unwrap();
+    symlink(&source, path.join("core.safetensors")).unwrap();
+    assert!(Folder::open(path).unwrap().load(0).is_err());
+}

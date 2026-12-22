@@ -55,6 +55,8 @@ pub fn download_shards(data: &[u8]) -> io::Result<Vec<DownloadShard>> {
         || shards.len() > 4096
         || shards.iter().any(|s| {
             !s.file.ends_with(".safetensors")
+                || s.file.starts_with('-')
+                || matches!(s.file.as_str(), ".safetensors" | "..safetensors")
                 || !s
                     .file
                     .bytes()
@@ -106,7 +108,7 @@ impl Checkpoint {
         let counter = match group {
             "expert" | "experts" | "routed_experts" => &mut self.experts_bytes,
             "vision" | "vision_tower" => &mut self.vision_bytes,
-            "ple" | "ngram" => &mut self.ple_bytes,
+            "tables" | "ple" | "ngram" => &mut self.ple_bytes,
             "mtp" => &mut self.mtp_bytes,
             _ => return Ok(()), // Unknown groups are always resident.
         };
@@ -161,6 +163,15 @@ pub fn inspect(path: &Path) -> io::Result<Option<Checkpoint>> {
         let f = Folder::open(&path)?;
         let meta = &f.manifest()["meta"];
         let mut model = Checkpoint::new(meta, "fitq2")?;
+        // Some published manifests nest identity alongside the model config.
+        if model.architecture == "unknown" && meta["model"]["model_type"] == "qwen4_moe" {
+            let nested = Checkpoint::new(&meta["model"], "fitq2")?;
+            if nested.config_sha256.is_none() {
+                return Err(io::Error::other("invalid FITQ model identity"));
+            }
+            model.architecture = nested.architecture;
+            model.config_sha256 = nested.config_sha256;
+        }
         model.a8_block_size = f.a8_block_size();
         for record in meta["shards"].as_array().unwrap() {
             let s: DownloadShard = serde_json::from_value(record.clone())?;
@@ -189,4 +200,24 @@ pub fn inspect(path: &Path) -> io::Result<Option<Checkpoint>> {
         }
     }
     Ok(Some(model))
+}
+
+#[test]
+fn table_accounting_and_shard_names() {
+    let mut target =
+        Checkpoint::new(&serde_json::json!({"architecture":"qwen4_moe"}), "fitq2").unwrap();
+    target.classify("tables", 20 << 30).unwrap();
+    assert_eq!(target.ple_bytes, 20 << 30);
+    for file in [
+        ".safetensors",
+        "..safetensors",
+        "-bad.safetensors",
+        "core.safetensors",
+    ] {
+        let data = serde_json::json!({"meta":{"shards":[{"file":file,"bytes":1,"sha256":"0".repeat(64)}]}});
+        assert_eq!(
+            download_shards(data.to_string().as_bytes()).is_ok(),
+            file == "core.safetensors"
+        );
+    }
 }

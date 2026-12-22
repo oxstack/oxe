@@ -92,6 +92,24 @@ mod native {
             dir.join("text.fitq")
         }
     }
+    #[test]
+    fn admission_precedes_payload_validation() {
+        for version in [1, 2] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = fixture(tmp.path(), version);
+            if version == 2 {
+                std::fs::remove_file(path.join("text.safetensors")).unwrap();
+            } else {
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+            }
+            for mode in [Resident, Streamed { hot_bytes: 0 }] {
+                let load = |available| NemoFitq::load(&path, mode, 8, available, MINI, &BLOCKS);
+                assert_eq!(load(0).err().unwrap().kind(), ErrorKind::OutOfMemory);
+                assert_ne!(load(8 << 30).err().unwrap().kind(), ErrorKind::OutOfMemory);
+            }
+        }
+    }
     fn bits(rows: &Batch) -> Vec<u32> {
         rows.iter().flatten().map(|x| x.to_bits()).collect()
     }

@@ -42,10 +42,11 @@ impl Shard {
     }
 }
 fn optional(path: &Path) -> Result<Option<Value>> {
-    if !path.try_exists()? {
-        return Ok(None);
+    match map(path) {
+        Ok(data) => parse(&data).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    parse(&map(path)?).map(Some)
 }
 impl Folder {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
@@ -190,7 +191,6 @@ impl Folder {
         let meta = &self.root["meta"];
         let sh = meta["shards"].get(index).ok_or_else(invalid)?;
         let path = self.dir.join(string(&sh["file"])?);
-        check(!path.symlink_metadata()?.is_symlink())?;
         let map = map(&path)?;
         check(map.len() == num(&sh["bytes"])?)?;
         if verify {

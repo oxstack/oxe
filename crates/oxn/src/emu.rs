@@ -894,16 +894,27 @@ impl crate::fitq::sealed::Engine for Emu {
                 projections[0](&a, &sums, &alpha, &mut g);
                 projections[1](&a, &sums, &alpha, &mut u);
                 for (i, (v, &up)) in g.iter_mut().zip(&u).enumerate() {
-                    *v = *v / (1. + (-*v).exp()) * up * sign(signs, i);
+                    *v = if !v.is_finite() || !up.is_finite() {
+                        f32::NAN
+                    } else if *v < -87. {
+                        0.
+                    } else {
+                        *v / (1. + (-*v).exp()) * up * sign(signs, i)
+                    };
                 }
                 transform(&mut g);
                 for (b, block) in g.as_chunks::<128>().0.iter().enumerate() {
-                    let scale = block.iter().map(|v| v.abs()).fold(0., f32::max) / 127.;
-                    alpha[b] = scale;
+                    let peak = block.iter().map(|v| v.abs()).fold(0., f32::max);
                     sums[b] = 0;
-                    let inv = if scale > 0. { scale.recip() } else { 0. };
+                    if peak < 127. * f32::MIN_POSITIVE || !block.iter().all(|x| x.is_finite()) {
+                        alpha[b] = 0.;
+                        a[b * 128..][..128].fill(0);
+                        continue;
+                    }
+                    alpha[b] = peak / 127.;
+                    let inv = 127. / peak;
                     for (l, v) in block.iter().enumerate() {
-                        let q = (v * inv).round() as i8;
+                        let q = (v * inv).round().clamp(-127., 127.) as i8;
                         a[b * 128 + l] = q;
                         sums[b] += q as i32;
                     }

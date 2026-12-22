@@ -12,6 +12,7 @@
 .p2align 4
 .globl INV
 INV:
+ cbz x1,Ldone
  mov x2,x0
  mov w3,#1
  b Ltransform
@@ -149,6 +150,7 @@ Lquant:
  str s0,[x2,#4]
 Lreturn:
  add sp,sp,#512
+Ldone:
  ret
 .p2align 4
 Lshifts: .long 31,30,29,28
