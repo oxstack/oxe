@@ -8228,6 +8228,12 @@ fn copy_ladder_skips_short_seam() {
     let mut sam = SuffixAutomaton::new();
     sam.extend_slice(&(0..200).collect::<Vec<_>>());
     sam.extend_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 900, 0, 1, 2, 3, 4]);
+    let mut wide = Vec::new();
+    assert_eq!(
+        sam.try_draft_with_match_len(5, 5, 3, 127, &mut wide),
+        Some(6)
+    );
+    assert_eq!(wide, (6..133).collect::<Vec<_>>());
     let mut c = CopyLadder::default();
     for n in [15, 31, 63, 103, 127] {
         assert_eq!(
@@ -8464,7 +8470,19 @@ impl SuffixAutomaton {
         let mut cur_len = l;
         while cur != 0 && cur_len >= min_match {
             let st = &self.states[cur];
-            for ep_u32 in [st.latest_end_pos, st.first_end_pos] {
+            // Wide callers can request a long window with a small
+            // minimum. At an edit seam prefer an equally long earlier
+            // match if it can supply at least three quarters of the window.
+            // Keep the nearest match for short bursts and short histories.
+            let mut ends = [st.latest_end_pos, st.first_end_pos];
+            if max_draft >= 24 {
+                let remaining = max_draft - max_draft / 4;
+                let available = |end: u32| n.saturating_sub(end as usize).saturating_sub(1);
+                if available(ends[0]) < remaining && available(ends[1]) >= remaining {
+                    ends.swap(0, 1);
+                }
+            }
+            for ep_u32 in ends {
                 if ep_u32 == u32::MAX {
                     continue;
                 }
