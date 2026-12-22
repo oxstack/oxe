@@ -25,6 +25,16 @@ pub(super) fn load(m: &Matrix<'_>) -> Result<Plan> {
     })
     .map_err(Error::other)
 }
+#[derive(Default)]
+struct Staging {
+    row: Vec<fitq::activation::Activation128>,
+    bytes: Vec<i8>,
+    sums: Vec<i32>,
+    scales: Vec<f32>,
+}
+thread_local! {
+    static STAGING: std::cell::RefCell<Staging> = Default::default();
+}
 pub(super) fn run(plan: &mut Plan, m: &Matrix<'_>, x: &[f32]) -> Result<Vec<f32>> {
     // One resident weight allocation. The shader reads token-major
     // activations, while CPU batched preparation is block-major.
@@ -32,25 +42,44 @@ pub(super) fn run(plan: &mut Plan, m: &Matrix<'_>, x: &[f32]) -> Result<Vec<f32>
     if !(1..=4).contains(&rows) || !x.len().is_multiple_of(m.plan.k) {
         return Err(invalid());
     }
-    let mut a = Vec::with_capacity(4 * m.plan.k / 128);
-    for row in x.chunks_exact(m.plan.k) {
-        a.extend(crate::fitq_experts::prepare(m, row)?);
-    }
-    a.resize(4 * m.plan.k / 128, a[0]);
-    let input = Input {
-        a_i8: &a.iter().flat_map(|b| b.q).collect::<Vec<_>>(),
-        sum_a: &a.iter().map(|b| b.sum).collect::<Vec<_>>(),
-        alpha_b: &a.iter().map(|b| b.scale).collect::<Vec<_>>(),
-        s_row: &m.scales,
-        unit: m.plan.unit,
-    };
-    let mut out = vec![0.; 4 * m.plan.n];
     let signs = m.out_signs.ok_or_else(invalid)?;
     if !m.plan.n.is_multiple_of(128) || signs.len() != m.plan.n / 8 {
         return Err(invalid());
     }
-    plan.run(&input, Output::Scaled(&mut out))
-        .map_err(Error::other)?;
+    let mut out = vec![0.; 4 * m.plan.n];
+    STAGING.with_borrow_mut(|stage| -> Result<()> {
+        let Staging {
+            row,
+            bytes,
+            sums,
+            scales,
+        } = stage;
+        bytes.clear();
+        sums.clear();
+        scales.clear();
+        for src in x.chunks_exact(m.plan.k) {
+            crate::fitq_experts::prepare_into(m, src, row)?;
+            for block in row.iter() {
+                bytes.extend_from_slice(&block.q);
+                sums.push(block.sum);
+                scales.push(block.scale);
+            }
+        }
+        while bytes.len() < 4 * m.plan.k {
+            bytes.extend_from_within(..128);
+            sums.push(sums[0]);
+            scales.push(scales[0]);
+        }
+        let input = Input {
+            a_i8: bytes,
+            sum_a: sums,
+            alpha_b: scales,
+            s_row: &m.scales,
+            unit: m.plan.unit,
+        };
+        plan.run(&input, Output::Scaled(&mut out))
+            .map_err(Error::other)
+    })?;
     unsafe extern "C" {
         fn fitq_inverse(x: *mut f32, s: *const u8);
     }

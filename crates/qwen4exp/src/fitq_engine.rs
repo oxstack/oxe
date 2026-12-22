@@ -1,6 +1,7 @@
 //! Native Qwen4 causal text graph. Bounded ubatches with independent session KV.
 #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
 mod adreno;
+mod context_copy;
 mod exact;
 mod qsa;
 mod schema;
@@ -293,14 +294,16 @@ fn project_group(
                     if wide == 4 {
                         return device();
                     }
-                    crate::fitq_experts::overlap(team, device, || loop {
-                        let next = pending.lock().unwrap().next();
-                        let Some((l, src, dst)) = next else {
-                            return Ok(());
-                        };
+                    crate::fitq_experts::overlap(team, device, || {
                         let mut y = Vec::new();
-                        l.run_into(&mut Executor::Cpu, src, &mut y)?;
-                        dst.copy_from_slice(&y);
+                        loop {
+                            let next = pending.lock().unwrap().next();
+                            let Some((l, src, dst)) = next else {
+                                return Ok(());
+                            };
+                            l.run_into(&mut Executor::Cpu, src, &mut y)?;
+                            dst.copy_from_slice(&y);
+                        }
                     })
                 });
             }
@@ -785,37 +788,36 @@ impl<'a> Ple<'a> {
             prev: [eos; 2],
         })
     }
+    fn indices(&mut self, tokens: &[u32]) -> Vec<[u64; 16]> {
+        tokens
+            .iter()
+            .map(|&token| {
+                let mix = (token as u64).wrapping_mul(self.mult[0])
+                    ^ (self.prev[0] as u64).wrapping_mul(self.mult[1]);
+                let long = mix ^ (self.prev[1] as u64).wrapping_mul(self.mult[2]);
+                let ids = std::array::from_fn(|h| {
+                    self.offset[h] + (if h < 8 { mix } else { long }) % self.vocab[h]
+                });
+                self.prev = [
+                    token,
+                    if token == self.eos {
+                        self.eos
+                    } else {
+                        self.prev[0]
+                    },
+                ];
+                ids
+            })
+            .collect()
+    }
     fn run(
         &mut self,
         exec: &mut Executor<'_, '_>,
-        tokens: &[u32],
+        emb: Vec<f32>,
         hidden: &mut [f32],
     ) -> Result<()> {
         let _timer = Timer::start(5);
         let d = self.cn.len() / 4;
-        let mut emb = vec![0.; tokens.len() * 2048];
-        for (&token, out) in tokens.iter().zip(emb.as_chunks_mut::<2048>().0) {
-            let mix = (token as u64).wrapping_mul(self.mult[0])
-                ^ (self.prev[0] as u64).wrapping_mul(self.mult[1]);
-            let long = mix ^ (self.prev[1] as u64).wrapping_mul(self.mult[2]);
-            let ids = std::array::from_fn(|h| {
-                self.offset[h] + (if h < 8 { mix } else { long }) % self.vocab[h]
-            });
-            self.io.gather(ids, out)?;
-            if self.scale != 1. {
-                for x in out {
-                    *x *= self.scale;
-                }
-            }
-            self.prev = [
-                token,
-                if token == self.eos {
-                    self.eos
-                } else {
-                    self.prev[0]
-                },
-            ];
-        }
         let mut key = self.key.run(exec, &emb)?;
         let val = self.value.run(exec, &emb)?;
         let mut query = hidden.to_vec();
@@ -1097,6 +1099,7 @@ pub struct FitqQwen4Engine<'a> {
     #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
     gpu: Option<oxe_gpu::fitq2::Plan>,
     mtp: Option<Mtp<'a>>,
+    copy: Option<context_copy::ContextCopy>,
     rollback: Vec<(Vec<f32>, Vec<f32>)>,
     last: Vec<f32>,
     pos: usize,
@@ -1178,6 +1181,7 @@ impl<'a> FitqQwen4Engine<'a> {
                 .map(str::to_owned),
             draft_head: None,
             mtp: if mtp { Some(Mtp::load(v, s)?) } else { None },
+            copy: None,
             rollback: Vec::new(),
             last: Vec::new(),
             pos: 0,
@@ -1202,6 +1206,9 @@ impl<'a> FitqQwen4Engine<'a> {
     }
     pub fn reset(&mut self) {
         self.pos = 0;
+        if let Some(copy) = &mut self.copy {
+            *copy = Default::default();
+        }
         self.identity = None;
         self.broken = false;
         self.last.clear();
@@ -1270,7 +1277,11 @@ impl<'a> FitqQwen4Engine<'a> {
     }
     /// Return full logits for the final position. Decode always uses ARM64 A8.
     pub fn prefill(&mut self, exec: &mut Executor<'_, '_>, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.forward(exec, tokens, false)
+        let logits = self.forward(exec, tokens, false)?;
+        if let Some(copy) = &mut self.copy {
+            copy.history.extend_from_slice(tokens);
+        }
+        Ok(logits)
     }
     fn forward(
         &mut self,
@@ -1312,10 +1323,14 @@ impl<'a> FitqQwen4Engine<'a> {
                 h.copy_within(..d, i * d)
             }
         }
-        for (i, layer) in self.layers.iter_mut().enumerate() {
-            if i == 1 {
-                self.ple.run(exec, tokens, &mut x)?
-            }
+        // Layer zero does not read the n-gram table. Join before PLE
+        // injection, including on failure, so DMA never outlives the reader.
+        let indices = self.ple.indices(tokens);
+        let emb = self.ple.io.gather_during(&indices, self.ple.scale, || {
+            self.layers[0].run(exec, &mut x, &mut self.experts, 0, None)
+        })?;
+        self.ple.run(exec, emb, &mut x)?;
+        for (i, layer) in self.layers.iter_mut().enumerate().skip(1) {
             layer.run(exec, &mut x, &mut self.experts, i, None)?;
         }
         if let Some(mtp) = self.mtp.as_mut() {
@@ -1328,6 +1343,59 @@ impl<'a> FitqQwen4Engine<'a> {
         self.pos += tokens.len();
         self.broken = false;
         Ok(logits)
+    }
+    /// Enable prompt and generated suffix lookup before the first prefill.
+    pub fn set_context_copy(&mut self, enabled: bool) -> Result<()> {
+        if self.pos != 0 || self.broken {
+            return Err(invalid());
+        }
+        self.copy = enabled.then(Default::default);
+        Ok(())
+    }
+
+    /// Attempts at each ladder level and total accepted copy proposals.
+    pub fn context_copy_stats(&self) -> Option<([usize; 4], usize)> {
+        self.copy.as_ref().map(|c| (c.bursts, c.accepted))
+    }
+
+    /// Consume a pending winner and return at most max_emit greedy IDs.
+    /// On a lookup miss use native MTP when loaded, otherwise one plain step.
+    /// As with speculative_step_with, the final returned ID is pending.
+    pub fn context_copy_step_with(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        token: u32,
+        max_emit: usize,
+        draft_k: usize,
+    ) -> Result<Vec<u32>> {
+        let limit = max_emit.min(self.capacity - self.pos);
+        if self.broken
+            || self.last.is_empty()
+            || limit == 0
+            || !(1..=5).contains(&draft_k)
+            || token as usize >= self.s.vocab
+        {
+            return Err(invalid());
+        }
+        // QFloat has a distinct numerical identity. Greedy copy verification
+        // must use the same A8 graph as the committed prefix.
+        if !matches!(
+            self.identity,
+            Some(PrefillIdentity::OryonA8_128 | PrefillIdentity::HexagonA8_128)
+        ) {
+            return Err(invalid());
+        }
+        let copy = self.copy.as_mut().ok_or_else(invalid)?;
+        if let Some(ids) = copy.draft(token, limit) {
+            let emitted = self.verify_burst(exec, &ids)?;
+            self.copy.as_mut().unwrap().record(ids.len(), emitted.len());
+            return Ok(emitted);
+        }
+        copy.miss();
+        if self.mtp.is_some() && limit > 1 && matches!(exec, Executor::Cpu | Executor::CpuTeam(_)) {
+            return self.speculative_step_with(exec, token, draft_k.min(limit - 1));
+        }
+        Ok(vec![greedy(&self.prefill(exec, &[token])?)? as u32])
     }
     /// Verify K recursive proposals plus a bonus in one causal target pass.
     /// Returned IDs include the correction or bonus. The last ID is unconsumed.
@@ -1385,6 +1453,9 @@ impl<'a> FitqQwen4Engine<'a> {
         self.verify_burst(exec, &draft?)
     }
     fn verify_burst(&mut self, exec: &mut Executor<'_, '_>, ids: &[u32]) -> Result<Vec<u32>> {
+        if !(1..=128).contains(&ids.len()) {
+            return Err(invalid());
+        }
         let pos = self.pos;
         let prev = self.ple.prev;
         let history = self.ple.conv.history.clone();
@@ -1416,6 +1487,7 @@ impl<'a> FitqQwen4Engine<'a> {
                 break;
             }
         }
+        drop(logits);
         if emitted.len() < ids.len() {
             let mut states = self.rollback.iter_mut();
             let mut pending = pending.into_iter();
@@ -1439,6 +1511,8 @@ impl<'a> FitqQwen4Engine<'a> {
             self.pos = pos;
             self.broken = false;
             self.prefill(exec, &ids[..emitted.len()])?;
+        } else if let Some(copy) = &mut self.copy {
+            copy.history.extend_from_slice(ids);
         }
         self.broken = false;
         Ok(emitted)

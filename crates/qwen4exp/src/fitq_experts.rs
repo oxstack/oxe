@@ -13,13 +13,8 @@ use fitq::{
 };
 use std::io::Result;
 
-pub fn backend(code: CodeId, t: usize) -> Backend {
-    #[cfg(target_arch = "aarch64")]
-    if code == CodeId::Fq2p5 && t >= 16 && std::arch::is_aarch64_feature_detected!("i8mm") {
-        return Backend::I8mm;
-    }
-    let _ = (code, t);
-    Backend::Sdot
+pub fn backend(_code: CodeId, _t: usize) -> Backend {
+    Backend::Auto
 }
 fn cost(m: &Matrix<'_>) -> u64 {
     m.weights.len() as u64
@@ -28,12 +23,6 @@ fn cost(m: &Matrix<'_>) -> u64 {
             CodeId::Fq6 => 7848,
             _ => 9490,
         }
-}
-#[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
-pub(crate) fn prepare(m: &Matrix<'_>, x: &[f32]) -> Result<Vec<Activation128>> {
-    let mut out = Vec::new();
-    prepare_into(m, x, &mut out)?;
-    Ok(out)
 }
 pub(super) fn prepare_into(m: &Matrix<'_>, x: &[f32], out: &mut Vec<Activation128>) -> Result<()> {
     prepare_team(None, m, x, out)
@@ -522,6 +511,86 @@ pub struct Route {
     pub expert: usize,
     pub weight: f32,
 }
+
+// Keep the shared expert (256) in a separate lane. Clear buckets lazily
+// on first use. Inactive buckets are never visited by the scheduler.
+fn scatter_routes(
+    routes: &[&[Route]],
+    buckets: &mut [Vec<(usize, usize)>],
+    order: &mut Vec<usize>,
+) -> Result<usize> {
+    let mut active = [0u64; 5];
+    let mut slots = 0;
+    for (token, route) in routes.iter().enumerate() {
+        if !(1..=9).contains(&route.len()) {
+            return Err(invalid());
+        }
+        for r in *route {
+            if !r.weight.is_finite() || r.weight < 0. || r.expert > 256 {
+                return Err(invalid());
+            }
+            let bucket = buckets.get_mut(r.expert).ok_or_else(invalid)?;
+            let lane = &mut active[r.expert / 64];
+            let bit = 1u64 << (r.expert % 64);
+            if *lane & bit == 0 {
+                bucket.clear();
+                *lane |= bit;
+            } else if bucket.last().is_some_and(|&(i, _)| i == token) {
+                return Err(invalid());
+            }
+            bucket.push((token, slots));
+            slots += 1;
+        }
+    }
+    order.clear();
+    order.reserve(active.iter().map(|m| m.count_ones() as usize).sum());
+    for (lane, mut mask) in active.into_iter().enumerate() {
+        while mask != 0 {
+            order.push(lane * 64 + mask.trailing_zeros() as usize);
+            mask &= mask - 1;
+        }
+    }
+    Ok(slots)
+}
+
+#[test]
+fn bitmap_matches_naive_scatter() {
+    let mut buckets = vec![vec![]; 257];
+    let mut order = Vec::new();
+    for n in [128, 1, 17, 64] {
+        let rows: Vec<[Route; 9]> = (0..n)
+            .map(|t| {
+                std::array::from_fn(|i| Route {
+                    expert: if i == 8 { 256 } else { (t * 31 + i * 63) % 256 },
+                    weight: 0.125,
+                })
+            })
+            .collect();
+        let routes: Vec<_> = rows.iter().map(|r| r.as_slice()).collect();
+        let mut expected = vec![vec![]; 257];
+        for (slot, r) in rows.iter().flatten().enumerate() {
+            expected[r.expert].push((slot / 9, slot));
+        }
+        assert_eq!(
+            scatter_routes(&routes, &mut buckets, &mut order).unwrap(),
+            n * 9
+        );
+        assert_eq!(
+            order,
+            (0..257)
+                .filter(|&e| !expected[e].is_empty())
+                .collect::<Vec<_>>()
+        );
+        for &e in &order {
+            assert_eq!(buckets[e], expected[e]);
+        }
+    }
+    let r = Route {
+        expert: 256,
+        weight: 1.,
+    };
+    assert!(scatter_routes(&[&[r, r]], &mut buckets, &mut order).is_err());
+}
 impl<'a> Experts<'a> {
     pub fn open(
         views: &'a Views<'_>,
@@ -682,31 +751,10 @@ impl<'a> Experts<'a> {
         }
         let buckets = &mut self.buckets;
         buckets.resize_with(rows.len().min(self.stride), Vec::new);
-        for b in buckets.iter_mut() {
-            b.clear();
-        }
-        let mut slots = 0;
-        for (token, route) in routes.iter().enumerate() {
-            if !(1..=9).contains(&route.len()) {
-                return Err(invalid());
-            }
-            for r in *route {
-                if !r.weight.is_finite() || r.weight < 0. {
-                    return Err(invalid());
-                }
-                let bucket = buckets.get_mut(r.expert).ok_or_else(invalid)?;
-                if bucket.last().is_some_and(|&(i, _)| i == token) {
-                    return Err(invalid());
-                }
-                bucket.push((token, slots));
-                slots += 1;
-            }
-        }
+        let order = &mut self.order;
+        let slots = scatter_routes(routes, buckets, order)?;
         let contributions = &mut self.contributions;
         contributions.resize(slots * k, 0.);
-        let order = &mut self.order;
-        order.clear();
-        order.extend((0..buckets.len()).filter(|&i| !buckets[i].is_empty()));
         let groups = &mut self.groups;
         let mut used = 0;
         for &e in order.iter() {
@@ -762,7 +810,7 @@ impl<'a> Experts<'a> {
                 .copied()
                 .filter(|&e| k >= 1024 && buckets[e].len() >= 64)
                 .collect();
-            hot.sort_unstable_by_key(|&e| std::cmp::Reverse(buckets[e].len()));
+            hot.sort_unstable_by_key(|&e| (std::cmp::Reverse(buckets[e].len()), e));
             if let Some(limit) = limit {
                 budget_routed(&mut hot, self.stride - 1, limit, |e| buckets[e].len());
             }
@@ -894,33 +942,31 @@ impl<'a> Experts<'a> {
                     std::cmp::Reverse(cost(&rows[e][0]) * buckets[e].len() as u64)
                 });
                 inputs.sharded(team, order, rows, contributions)?;
-            } else {
+            } else if !order.is_empty() {
                 team.shard(order, rows, buckets, tasks);
                 let output = std::sync::Mutex::new(scatter);
                 let error = std::sync::Mutex::new(Ok(()));
-                if !order.is_empty() {
-                    team.pool.run(|ctx| {
-                        #[cfg(target_os = "linux")]
-                        let mut pager = workers.get(ctx.tid).map(|p| p.lock().unwrap());
-                        for &e in &tasks[ctx.tid] {
-                            if let Err(err) = inputs.run(
-                                &mut Executor::Cpu,
-                                e,
-                                &rows[e],
-                                |y| output.lock().unwrap()(e, y),
-                                #[cfg(target_os = "linux")]
-                                pager
-                                    .as_deref_mut()
-                                    .filter(|_| e + 1 != buckets.len())
-                                    .map(|p| (p, start + e)),
-                            ) {
-                                *error.lock().unwrap() = Err(err);
-                                break;
-                            }
+                team.pool.run(|ctx| {
+                    #[cfg(target_os = "linux")]
+                    let mut pager = workers.get(ctx.tid).map(|p| p.lock().unwrap());
+                    for &e in &tasks[ctx.tid] {
+                        if let Err(err) = inputs.run(
+                            &mut Executor::Cpu,
+                            e,
+                            &rows[e],
+                            |y| output.lock().unwrap()(e, y),
+                            #[cfg(target_os = "linux")]
+                            pager
+                                .as_deref_mut()
+                                .filter(|_| e + 1 != buckets.len())
+                                .map(|p| (p, start + e)),
+                        ) {
+                            *error.lock().unwrap() = Err(err);
+                            break;
                         }
-                    });
-                    error.into_inner().unwrap()?;
-                }
+                    }
+                });
+                error.into_inner().unwrap()?;
             }
         } else {
             for &e in order.iter() {

@@ -186,6 +186,37 @@ impl FitqPle {
         };
         self.slots.insert(id, slot);
     }
+    pub(crate) fn gather_during(
+        &mut self,
+        indices: &[[u64; 16]],
+        scale: f32,
+        compute: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<f32>> {
+        if !(1..=2048).contains(&indices.len()) {
+            return Err(invalid());
+        }
+        std::thread::scope(|scope| {
+            let worker =
+                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+                    let mut emb = vec![0.; indices.len() * 2048];
+                    for (&ids, out) in indices.iter().zip(emb.as_chunks_mut::<2048>().0) {
+                        self.gather(ids, out)?;
+                        if scale != 1. {
+                            for x in out {
+                                *x *= scale;
+                            }
+                        }
+                    }
+                    Ok(emb)
+                })?;
+            let result = compute();
+            let data = worker
+                .join()
+                .map_err(|_| Error::other("PLE gather failed"))?;
+            result?;
+            data
+        })
+    }
     /// Concatenate heads in model order; the PLE key/value projections consume all 2048 lanes.
     pub fn gather(&mut self, ids: [u64; 16], out: &mut [f32; 2048]) -> Result<()> {
         // Capture hits before any eviction, including caches smaller than a gather.
@@ -331,4 +362,31 @@ fn fp8_all_codes_across_files_and_pages() {
             f32::from((b & 7) + if e == 0 { 0 } else { 8 }) * 2f32.powi(i32::from(e.max(1)) - 10);
         assert_eq!(x.to_bits(), (if b >= 128 { -v } else { v }).to_bits());
     }
+}
+
+#[test]
+fn overlapped_gather_matches_serial_with_evictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows");
+    std::fs::write(
+        &path,
+        (0..4096).map(|v| (v % 120) as u8).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let open = || FitqPle::open_rows(&[(&path, 0, 32)], 1024, true).unwrap();
+    let mut serial = open();
+    let mut concurrent = open();
+    let indices: Vec<[u64; 16]> = (0..8)
+        .map(|i| std::array::from_fn(|j| (i + j as u64) % 19))
+        .collect();
+    let mut expected = vec![0.; indices.len() * 2048];
+    for (&ids, out) in indices.iter().zip(expected.as_chunks_mut::<2048>().0) {
+        serial.gather(ids, out).unwrap();
+        for x in out {
+            *x *= 0.25;
+        }
+    }
+    let actual = concurrent.gather_during(&indices, 0.25, || Ok(())).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(concurrent.reads(), serial.reads());
 }
