@@ -24,6 +24,9 @@ pub fn darwin_omp_defaults(
     defaults
 }
 
+/// DualPipe prompt batch for the oxe engine after successful offload setup.
+pub const OXE_NPU_UBATCH: usize = 1024;
+
 pub fn default_qwen4_ubatch(npu_active: bool, is_macos_arm64: bool) -> usize {
     if npu_active || is_macos_arm64 {
         2048

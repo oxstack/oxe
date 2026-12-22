@@ -855,17 +855,24 @@ pub fn resident_enabled() -> bool {
 }
 
 fn resident_policy(metal: Option<&std::ffi::OsStr>, resident: Option<&std::ffi::OsStr>) -> bool {
-    metal.is_none_or(|s| s == "auto") && resident.is_none_or(|s| s == "1")
+    kernels_sys::metal::enabled(metal)
+        && resident.is_none_or(|s| {
+            s.to_str().is_some_and(|value| {
+                value.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b') == "1"
+            })
+        })
 }
 
 #[test]
 fn resident_defaults_and_explicit_opt_out() {
     use std::ffi::OsStr;
     assert!(resident_policy(None, None));
-    assert!(resident_policy(
-        Some(OsStr::new("auto")),
-        Some(OsStr::new("1"))
-    ));
+    for raw in ["auto", "on", "1", "true", " ON "] {
+        let mode = Some(OsStr::new(raw));
+        assert!(resident_policy(mode, Some(OsStr::new("1"))));
+        assert!(!resident_policy(mode, Some(OsStr::new("0"))));
+    }
+    assert!(!resident_policy(Some(OsStr::new("0")), None));
     assert!(!resident_policy(None, Some(OsStr::new("0"))));
     assert!(!resident_policy(
         Some(OsStr::new("off")),

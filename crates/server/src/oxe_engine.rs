@@ -355,7 +355,7 @@ impl OxeEngine {
         prefill: Option<&str>,
     ) -> std::result::Result<OxeEngine, String> {
         #[cfg(not(feature = "npu-device"))]
-        let _ = cpm5_pack;
+        let _ = (cpm5_pack, prefill);
         // OXE_WEIGHTS / OXE_WEIGHTS_BACKING=file|anon override; otherwise when OXE_THP != 0 and
         // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
         // (chunked copy + MADV_HUGEPAGE -> 2 MiB AnonHugePages); else Backing::File + thp_collapse.
@@ -373,17 +373,21 @@ impl OxeEngine {
         // rpcmem pools. Keep the CPU mapping reclaimable before PD admission.
         let automatic = std::env::var_os("OXE_WEIGHTS").is_none()
             && std::env::var_os("OXE_WEIGHTS_BACKING").is_none();
-        let triple_device = cfg!(feature = "npu-device")
-            && automatic
+        #[cfg(feature = "npu-device")]
+        let multi_pd = automatic
             && reserves_fastrpc(prefill)
-            && std::env::var("OXE_NPU_TRIPLE_MOE").as_deref() == Ok("1")
-            && gguf::Gguf::open(model)
-                .is_ok_and(|g| g.header.architecture() == Some("minicpm5_moe"));
-        let backing = if automatic && (pressure_sam || triple_device) {
-            model::weights::Backing::File
-        } else {
-            backing
-        };
+            && gguf::Gguf::open(model).is_ok_and(|g| {
+                model::desc::ModelDesc::from_header(&g.header).is_ok_and(|desc| {
+                    multi_pd_prefill(
+                        &desc,
+                        oxn::wfmt::w4a8_moe_env_mode(),
+                        std::env::var("OXE_NPU_TRIPLE_MOE").as_deref() == Ok("1"),
+                    )
+                })
+            });
+        #[cfg(not(feature = "npu-device"))]
+        let multi_pd = false;
+        let backing = launch_backing(backing, automatic, pressure_sam || multi_pd);
         let opt = LoadOptions {
             tight_mini,
             threads: cpus.len().max(1),
@@ -846,6 +850,17 @@ impl OxeEngine {
             sampled_tree_steps: 0,
         })
     }
+    /// Both SAM variants and companion drafts leave the native MTP slot empty.
+    pub fn npu_prefill_compatible(&self) -> bool {
+        self.mtp.is_none()
+    }
+
+    /// Match the worker's prompt schedule once offload initialization succeeds.
+    #[cfg(feature = "npu-prefill")]
+    pub fn set_prefill_ubatch(&mut self, size: usize) {
+        self.ubatch = size.max(1);
+    }
+
     /// Opt-in Hexagon HMX prefill offload (`device`, `device:w8`, `device:fp16`, `emu`, `emu:w8`, `emu:fp16`).
     /// For `device`, `--oxe-npu-go-file` is optional when `OXN_ATTENDED=1` is set (kept working if passed).
     #[cfg(feature = "npu-prefill")]
@@ -856,8 +871,8 @@ impl OxeEngine {
         go: Option<&Path>,
         pack_cpus: &[usize],
     ) -> std::result::Result<(), String> {
-        if self.mtp.is_some() {
-            return Err("W2 initial proof requires --spec-type none".into());
+        if !self.npu_prefill_compatible() {
+            return Err("NPU prefill is incompatible with native MTP".into());
         }
         let (backend_mode, fmt_override) = match mode.split_once(':') {
             Some((m, f)) => (m, Some(f)),
@@ -1182,7 +1197,7 @@ fn metal_state_id(
 ) -> String {
     if enabled && matches!(arch, "nanbeige" | "minicpm5_moe") {
         let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
-        format!("{id} prefill=metal-resident-v4:{arch}:{kv:?}:ubatch={ubatch}:profile={profile}")
+        format!("{id} prefill=metal-resident-v5:{arch}:{kv:?}:ubatch={ubatch}:profile={profile}")
     } else {
         id
     }
@@ -1211,6 +1226,34 @@ fn resident_dense_tail_keeps_full_tiles_and_long_prompts() {
         assert_eq!(metal_first_chunk("nanbeige", 448 + tail), 448);
         assert_eq!(metal_first_chunk("minicpm5_moe", 128 + tail), 128 + tail);
     }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn cold_resident_prompt_uses_graph_capacity_independent_of_cpu_ubatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mini.gguf");
+    model::testkit::mini_minicpm5_context(&path, 256, 4096);
+    let engine = OxeEngine::open_cache(
+        &path,
+        None,
+        &[0],
+        None,
+        256,
+        4096,
+        0,
+        Some(dir.path().join("cache")),
+    )
+    .unwrap();
+    assert_eq!(engine.ubatch, 256);
+    for rows in [257, 512, 2048, 4096] {
+        assert_eq!(
+            engine.strict_resident_prompt(rows),
+            oxe_metal::resident_enabled()
+        );
+        assert_eq!(engine.strict_resident_chunk(rows), rows);
+    }
+    assert!(!engine.strict_resident_prompt(4097));
 }
 
 #[test]
@@ -3437,7 +3480,6 @@ impl Engine for OxeEngine {
         oxe_metal::resident_enabled()
             && self.eng.pos() == 0
             && self.mtp.is_none()
-            && rows <= self.ubatch
             && model::engine::metal_prompt_rows(&self.eng.plan.desc.arch, rows)
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -4544,6 +4586,29 @@ fn dma_fd_bytes() -> Option<u64> {
     Some(bytes)
 }
 
+fn launch_backing(
+    backing: model::weights::Backing,
+    automatic: bool,
+    reclaimable: bool,
+) -> model::weights::Backing {
+    if automatic && reclaimable {
+        model::weights::Backing::File
+    } else {
+        backing
+    }
+}
+
+#[cfg(any(feature = "npu-device", all(test, feature = "npu-prefill")))]
+fn multi_pd_prefill(
+    desc: &model::desc::ModelDesc,
+    mode: oxn::wfmt::W4a8MoeMode,
+    triple_moe: bool,
+) -> bool {
+    model::npu_prefill::native_multi_pd_eligible(desc)
+        || (desc.arch == "minicpm5_moe" && (mode != oxn::wfmt::W4a8MoeMode::Off || triple_moe))
+}
+
+#[cfg(any(feature = "npu-device", all(test, feature = "npu-prefill")))]
 fn reserves_fastrpc(prefill: Option<&str>) -> bool {
     prefill.is_some_and(|mode| {
         let backend = mode.split(':').next().unwrap_or_default().trim();
@@ -5190,6 +5255,71 @@ HugePages_Total:       0
 #[cfg(all(test, feature = "npu-prefill"))]
 mod npu_tests {
     use super::*;
+
+    #[test]
+    fn multi_pd_prefill_keeps_automatic_weights_reclaimable() {
+        use model::weights::Backing::{Anon, File};
+        use oxn::wfmt::W4a8MoeMode::{Auto, Off, On};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mini.gguf");
+        model::testkit::mini_minicpm5_model(&path);
+        let header = gguf::Gguf::open(&path).unwrap().header;
+        let mut desc = model::desc::ModelDesc::from_header(&header).unwrap();
+        for backend in [Some("auto"), Some("device"), Some("device:w8")] {
+            assert!(reserves_fastrpc(backend));
+            for (mode, triple) in [(Auto, false), (On, false), (Off, true)] {
+                let multi = multi_pd_prefill(&desc, mode, triple);
+                assert_eq!(launch_backing(Anon, true, multi), File);
+                assert_eq!(launch_backing(Anon, false, multi), Anon);
+            }
+            assert!(!multi_pd_prefill(&desc, Off, false));
+        }
+        for backend in [None, Some("emu:fp16"), Some("none")] {
+            assert!(!reserves_fastrpc(backend));
+        }
+        desc.n_expert = 160;
+        desc.n_embd = 2048;
+        desc.ff_exp = 512;
+        desc.n_layer = 28;
+        assert_eq!(
+            multi_pd_prefill(&desc, Off, false),
+            !std::env::var("OXE_NPU_MOE").is_ok_and(|v| v.trim() == "0")
+        );
+        desc.arch = "nanbeige".into();
+        assert!(!multi_pd_prefill(&desc, On, true));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn nanbeige_and_pressure_sam_allow_prefill_but_native_mtp_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mini.gguf");
+        model::testkit::mini_model_ext(&path, true);
+        let mut engine = OxeEngine::open_cache(
+            &path,
+            None,
+            &[0],
+            None,
+            256,
+            256,
+            3,
+            Some(dir.path().join("cache")),
+        )
+        .unwrap();
+        assert!(!engine.npu_prefill_compatible());
+        engine.mtp = None;
+        for depth in [3, 15] {
+            engine.nanbeige_spec = Some(NanbeigeSpecDriver::new(
+                engine.eng.plan.desc.n_embd,
+                depth,
+                depth,
+            ));
+            assert!(engine.npu_prefill_compatible());
+        }
+        engine.set_prefill_ubatch(1024);
+        assert_eq!(engine.ubatch, 1024);
+    }
+
     #[cfg(all(feature = "npu-device", target_arch = "aarch64", target_os = "linux"))]
     #[test]
     fn failed_draft_lease_restores_prompt_identity_and_strict_logits() {

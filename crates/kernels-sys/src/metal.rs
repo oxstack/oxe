@@ -10,21 +10,21 @@ const SOURCE: &str = concat!(
     "\0"
 );
 
+pub use crate::metal_policy::enabled;
+use crate::metal_policy::{mode, Mode};
+
 /// Permit bulk prompt projections without changing decode or verification.
 pub fn prefill() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("OXE_METAL_PREFILL").as_deref() == Ok("1")
-            && matches!(
-                std::env::var("OXE_METAL").as_deref(),
-                Err(std::env::VarError::NotPresent) | Ok("auto")
-            )
+            && enabled(std::env::var_os("OXE_METAL").as_deref())
     })
 }
 
 pub fn forced() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
-    *FORCE.get_or_init(|| std::env::var("OXE_METAL").as_deref() == Ok("on"))
+    *FORCE.get_or_init(|| mode(std::env::var_os("OXE_METAL").as_deref()) == Mode::On)
 }
 
 #[repr(C)]

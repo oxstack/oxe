@@ -45,6 +45,35 @@ const QWEN4_SNAP_MTP_UNSYNCED: u8 = 1;
 const QWEN4_SNAP_MTP_COMPACT: u8 = 2;
 const QWEN4_WARM_MAGIC: &[u8; 4] = b"QW4H";
 const PL_MAX_DEPTH: usize = 7; // n-grams and short SAM matches
+
+/// A depth beyond one neural block opts into chaining. The root occupies
+/// one verify lane. Each individual draft still fits the model's fixed block.
+pub fn dflash2_depth(pin: Option<usize>) -> usize {
+    pin.unwrap_or(model::dflash::DFLASH2_MAX_DRAFT)
+        .clamp(1, model::dflash::SPEC_TREE_MAX_VERIFY - 1)
+}
+
+fn dflash2_limits(requested: usize, single: usize, two_block: &str) -> (usize, bool) {
+    let enabled = matches!(two_block, "1" | "true" | "on" | "yes");
+    let disabled = matches!(two_block, "0" | "false" | "off" | "no");
+    let chain = requested > model::dflash::DFLASH2_MAX_DRAFT && !disabled;
+    let depth = dflash2_depth(Some(requested));
+    (
+        if chain { depth } else { depth.min(single) },
+        enabled || chain,
+    )
+}
+
+fn requested_chain_cap(depth: usize, single: usize, budget: usize, survival: f32) -> Option<usize> {
+    // A requested 8..10 drafts has fewer rows than the automatic cost
+    // model's 12-row threshold. Keep its strict confidence requirement.
+    let rows = budget.min(depth.saturating_add(1));
+    (depth > model::dflash::DFLASH2_MAX_DRAFT
+        && rows > single + 1
+        && (model::dflash::DEFAULT_SPEC_2BLOCK_MIN_S7..=1.0).contains(&survival))
+    .then_some(rows)
+}
+
 /// Runtime verify-graph slot cap supported by `qwen4exp::GraphCtx` (`FG_GRAPH_SLOTS = 25`).
 const DEFAULT_GRAPH_VERIFY_SLOTS: usize = qwen4exp::mtp_graph::MAX_VERIFY;
 const PL_HISTORY_CAP: usize = 32_768;
@@ -2405,6 +2434,18 @@ struct Qwen4DFlash2 {
     total_lanes_active: u64,
 }
 
+impl Qwen4DFlash2 {
+    fn verify_depth(&self, hw_max: usize) -> usize {
+        if self.max_depth <= model::dflash::DFLASH2_MAX_DRAFT
+            && (self.sam_enabled || self.two_block_enabled)
+        {
+            hw_max
+        } else {
+            self.max_depth.min(hw_max)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Qwen4DFlash2Stats {
     pub steps: u64,
@@ -3783,12 +3824,13 @@ impl Qwen4Engine {
                 .find(|(_, t)| t.name == "output.weight")
                 .and_then(|(shard, _)| weights.files.get(*shard))
                 .ok_or_else(|| EngineError("missing Qwen4 output shard".into()))?;
-            let df_model = model::dflash::DFlash2Model::load(
+            let df_model = model::dflash::DFlash2Model::load_with_ctx(
                 draft_path,
                 &output_file.path,
                 qwen4exp::qwen4_experts::LAYERS,
                 qwen4exp::qwen4_experts::N_EMBD,
                 qwen4exp::model::N_VOCAB,
+                Some(context),
                 threads_batch,
                 model.repacked_output_weight().is_some(),
                 |tok, out| model.embed_token(tok, out),
@@ -3799,11 +3841,6 @@ impl Qwen4Engine {
             ctx.set_dflash_taps_mode(&tap_layers_i32, df_model.cfg.tap_hc_mixed)
                 .map_err(EngineError)?;
             qwen4exp::mtp_graph::set_verify_cache(true);
-            let max_d = df_model
-                .cfg
-                .max_draft_tokens()
-                .min(PL_MAX_DEPTH)
-                .min(spec_depth.max(1));
             let conf_thresh = std::env::var("OXE_DFLASH2_CONF_THRESH")
                 .ok()
                 .and_then(|s| s.trim().parse::<f32>().ok())
@@ -3814,12 +3851,13 @@ impl Qwen4Engine {
             let hybrid_tree_enabled = dflash2_hybrid_tree_from_env();
             // On 256-expert Qwen4-35B-A3B, 2-block chaining (`T = 9..15`) activates ~2x more
             // unique experts per verify step than 1-block (`T <= 8`) and hurts code decode; keep
-            // 2-block opt-in via explicit `OXE_SPEC_2BLOCK=1` on Qwen4 (SAM-15 still uses T <= 16).
+            // 2-block opt-in via an explicit depth or OXE_SPEC_2BLOCK on Qwen4.
             let two_block_env = std::env::var("OXE_SPEC_2BLOCK")
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            let two_block_enabled = matches!(two_block_env.as_str(), "1" | "true" | "on" | "yes");
+            let (max_d, two_block_enabled) =
+                dflash2_limits(spec_depth, df_model.cfg.max_draft_tokens(), &two_block_env);
             let two_block_disabled_by_env =
                 matches!(two_block_env.as_str(), "0" | "false" | "off" | "no");
             let hot_vocab = DFlash2HotVocab::from_env(qwen4exp::model::N_VOCAB);
@@ -4835,16 +4873,15 @@ impl Qwen4Engine {
             self.context
         };
         let avail = end.saturating_sub(pos + 1);
-        let (df_depth, single_cap) = {
-            let df = self.dflash2.as_ref().unwrap();
-            (
-                df.depth,
-                df.model
-                    .cfg
-                    .max_draft_tokens()
-                    .min(PL_MAX_DEPTH)
-                    .min(model::dflash::DFLASH2_MAX_DRAFT),
-            )
+        let df = self.dflash2.as_ref().unwrap();
+        let df_depth = df.depth;
+        let single_cap = df.model.cfg.max_draft_tokens();
+        // Preserve the adaptive copy policy for the default one-block launch.
+        // A larger user-specified maximum also bounds the chained verify tree.
+        let depth_limit = if df.max_depth > model::dflash::DFLASH2_MAX_DRAFT {
+            df_depth.min(df.max_depth) + 1
+        } else {
+            usize::MAX
         };
         let fusion = !need_all_logits
             && choose.is_none()
@@ -4858,6 +4895,7 @@ impl Qwen4Engine {
         let verify_max_nodes = self
             .verify_cap()
             .min(self.adaptive_limit.saturating_add(1))
+            .min(depth_limit)
             // The sampled walker imports linear SAM bursts too. Its child
             // masks fit 16 lanes, while greedy copy graphs can use 25.
             .min(if fusion || choose.is_some() {
@@ -5549,7 +5587,7 @@ impl Qwen4Engine {
                             if adaptive {
                                 df.episodic.filter_tree(ep_hist_tail, &mut cand);
                             }
-                            let b1_depth = single_cap.min(7) as u8;
+                            let b1_depth = single_cap as u8;
                             if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
                                 let mut b1_exp_toks = 1.0f64;
                                 let mut walk = d7_idx;
@@ -5562,7 +5600,9 @@ impl Qwen4Engine {
                                     }
                                     walk = par as usize;
                                 }
-                                let cap = if adaptive {
+                                let cap = if df.max_depth > model::dflash::DFLASH2_MAX_DRAFT {
+                                    requested_chain_cap(df.max_depth, single_cap, budget, s7)
+                                } else if adaptive {
                                     // A second neural pass on the resident eight-core path
                                     // cost more than it saved. Preserve explicit opt-in.
                                     (!df.two_block_disabled_by_env
@@ -8280,11 +8320,7 @@ impl Engine for Qwen4Engine {
         }
         if let Some(df) = &self.dflash2 {
             let hw_max = self.verify_cap().saturating_sub(1);
-            return if df.sam_enabled || df.two_block_enabled {
-                hw_max
-            } else {
-                df.max_depth.min(hw_max)
-            };
+            return df.verify_depth(hw_max);
         }
         match &self.mtp {
             Some(m) => m.max_depth,
@@ -8294,11 +8330,7 @@ impl Engine for Qwen4Engine {
     fn spec_set_depth(&mut self, depth: usize) {
         let hw_max = self.verify_cap().saturating_sub(1).max(1);
         if let Some(df) = &mut self.dflash2 {
-            let cap = if df.sam_enabled || df.two_block_enabled {
-                hw_max
-            } else {
-                df.max_depth.min(hw_max)
-            };
+            let cap = df.verify_depth(hw_max);
             df.depth = depth.clamp(1, cap.max(1));
         }
         if let Some(m) = &mut self.mtp {
@@ -10320,6 +10352,23 @@ mod tests {
             .iter()
             .map(|v| v.to_bits())
             .eq(next_logits));
+    }
+
+    #[test]
+    fn explicit_dflash2_depth_chains_bounded_blocks() {
+        assert_eq!(dflash2_depth(None), 7);
+        assert_eq!(dflash2_limits(7, 7, ""), (7, false));
+        assert_eq!(dflash2_limits(3, 7, "on"), (3, true));
+        assert_eq!(dflash2_limits(10, 7, ""), (10, true));
+        assert_eq!(dflash2_limits(15, 7, "off"), (7, false));
+        assert_eq!(dflash2_limits(usize::MAX, 7, ""), (15, true));
+        for depth in 8..=15 {
+            assert_eq!(requested_chain_cap(depth, 7, 16, 0.8), Some(depth + 1));
+        }
+        assert_eq!(requested_chain_cap(15, 7, 10, 0.8), Some(10));
+        assert_eq!(requested_chain_cap(15, 7, 8, 0.8), None);
+        assert_eq!(requested_chain_cap(15, 7, 16, 0.1), None);
+        assert_eq!(requested_chain_cap(7, 7, 16, 0.8), None);
     }
 
     #[test]

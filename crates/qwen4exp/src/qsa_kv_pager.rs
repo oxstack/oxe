@@ -470,6 +470,46 @@ struct BackingFile {
     dir: PathBuf,
 }
 
+fn open_with_fallback<T>(
+    want_direct: bool,
+    open: impl Fn(bool) -> io::Result<T>,
+    warn: impl FnOnce(io::Error),
+) -> io::Result<T> {
+    if want_direct {
+        let direct = if crate::uring::DIRECT_FLAG == 0 {
+            Err(io::ErrorKind::Unsupported.into())
+        } else {
+            open(true)
+        };
+        match direct {
+            Ok(file) => return Ok(file),
+            Err(error) => warn(error),
+        }
+    }
+    open(false)
+}
+
+#[test]
+fn direct_probe_reports_buffered_fallback_only_when_requested() {
+    let open = |direct| {
+        if direct {
+            Err(io::ErrorKind::InvalidInput.into())
+        } else {
+            Ok(false)
+        }
+    };
+    let mut failure = None;
+    assert!(!open_with_fallback(true, open, |e| failure = Some(e.kind())).unwrap());
+    assert!(matches!(
+        failure,
+        Some(io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported)
+    ));
+    assert!(!open_with_fallback(false, open, |_| panic!("no direct probe requested")).unwrap());
+    if crate::uring::DIRECT_FLAG != 0 {
+        assert!(open_with_fallback(true, Ok, |_| panic!("probe succeeded")).unwrap());
+    }
+}
+
 impl BackingFile {
     fn open(dir: &Path, want_direct: bool) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -497,33 +537,24 @@ impl BackingFile {
             Ok(fd)
         };
 
-        if want_direct {
-            if let Ok(fd) = try_open(true) {
-                // Probe a real 4 KiB aligned O_DIRECT write+read to verify filesystem support
-                // (tmpfs / overlayfs / some CI sandboxes allow open(O_DIRECT) or fail on pwrite).
+        let open = |direct| -> io::Result<Self> {
+            let file = Self {
+                fd: try_open(direct)?,
+                direct_io: direct,
+                dir: dir.to_path_buf(),
+            };
+            if direct {
+                // Some filesystems accept O_DIRECT but fail on the first
+                // aligned transfer. Drop closes the unlinked file on error.
                 let probe = AlignedBuf::new(PAGE_ALIGN)?;
-                let w_ok = pwrite_all(fd, probe.ptr, PAGE_ALIGN, 0).is_ok();
-                let r_ok = w_ok && pread_all(fd, probe.ptr, PAGE_ALIGN, 0).is_ok();
-                if r_ok {
-                    // Reset file size to 0 cleanly.
-                    // SAFETY: valid open fd.
-                    unsafe { libc::ftruncate(fd, 0) };
-                    return Ok(Self {
-                        fd,
-                        direct_io: true,
-                        dir: dir.to_path_buf(),
-                    });
-                }
-                // SAFETY: closing failed probe fd.
-                unsafe { libc::close(fd) };
+                pwrite_all(file.fd, probe.ptr, PAGE_ALIGN, 0)?;
+                pread_all(file.fd, probe.ptr, PAGE_ALIGN, 0)?;
+                file.truncate_bytes(0)?;
             }
-        }
-
-        let fd = try_open(false)?;
-        Ok(Self {
-            fd,
-            direct_io: false,
-            dir: dir.to_path_buf(),
+            Ok(file)
+        };
+        open_with_fallback(want_direct, open, |err| {
+            eprintln!("qwen4: QSA KV O_DIRECT probe failed ({err}), falling back to buffered I/O");
         })
     }
 

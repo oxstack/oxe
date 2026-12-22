@@ -1878,7 +1878,10 @@ impl W4a8HostBank {
             return None;
         }
         const SAFETY_FLOOR_BYTES: usize = 4usize << 30;
-        if let Some(avail) = read_mem_available_bytes() {
+        let available = read_mem_available_bytes();
+        #[cfg(test)]
+        let available = TEST_W4A8_BANK_AVAILABLE.get().or(available);
+        if let Some(avail) = available {
             if avail < total_bytes.saturating_add(SAFETY_FLOOR_BYTES) {
                 eprintln!(
                     "oxe: W4A8 host bank skipped (need {:.2} GiB + 4.00 GiB floor, MemAvailable {:.2} GiB); using fast 1-pass on-the-fly pack",
@@ -4154,11 +4157,24 @@ fn npu_moe_env_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// The native loader may open three sessions even without W4A8 or triple
+/// scheduling. Use the same eligibility rule before mapping CPU weights.
+pub fn native_multi_pd_eligible(desc: &crate::desc::ModelDesc) -> bool {
+    desc.arch == "minicpm5_moe"
+        && desc.n_expert == 160
+        && desc.n_embd == 2048
+        && desc.ff_exp == 512
+        && desc.n_layer == 28
+        && npu_moe_env_enabled()
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_W8A8_CFG: std::cell::Cell<Option<oxn::wfmt::W8a8Config>> =
         const { std::cell::Cell::new(None) };
     static TEST_W4A8_MOE_MODE: std::cell::Cell<Option<oxn::wfmt::W4a8MoeMode>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_W4A8_BANK_AVAILABLE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static TEST_NPU_MOE_PCT: std::cell::Cell<Option<Option<usize>>> =
         const { std::cell::Cell::new(None) };
@@ -4620,14 +4636,7 @@ impl Prefill {
         pack_cpus: &[usize],
     ) -> Result<Self, String> {
         #[cfg(feature = "npu-device")]
-        if backend.name() == "device"
-            && plan.desc.arch == "minicpm5_moe"
-            && plan.desc.n_expert == 160
-            && plan.desc.n_embd == 2048
-            && plan.desc.ff_exp == 512
-            && plan.layers.len() == 28
-            && npu_moe_env_enabled()
-        {
+        if backend.name() == "device" && native_multi_pd_eligible(&plan.desc) {
             return Self::prepare_minicpm5_device(plan, ws, g, model_sha, backend, cfg, pack_cpus);
         }
         Self::prepare_on_backend(plan, ws, g, model_sha, backend, cfg, pack_cpus)
@@ -14457,6 +14466,23 @@ mod tests {
     }
 
     #[test]
+    fn hot_pool_uses_a_compact_final_slab() {
+        // Two layers need just over 40 MiB. Once the first 32 MiB fits,
+        // the remaining experts fit in 16 MiB without a second 32 MiB try.
+        let mut attempts = Vec::new();
+        let slabs = allocate_hot_pool(1, &[128 << 10; 2], 161, 3, 256 << 20, |bytes| {
+            let mib = bytes >> 20;
+            attempts.push(mib);
+            if mib > 32 {
+                return Err("simulated allocation limit".into());
+            }
+            Ok(mib)
+        });
+        assert_eq!(attempts, [128, 64, 32, 16]);
+        assert_eq!(slabs, [32, 16]);
+    }
+
+    #[test]
     fn v0513_t1c_minicpm5_slot32_reclaim_128mib_stepdown_and_coalesced_moe_staging_parity() {
         use crate::engine::{Engine, EngineConfig};
         use crate::testkit::{mini_minicpm5_mixed_model, GgufWriter};
@@ -14630,10 +14656,8 @@ mod tests {
             "coalesced MoeStaging Emu parity cos {cos:.6} < 0.999"
         );
 
-        // 3. Verify `128 MiB -> 64 -> 32 -> 16 MiB` hot-tier slab step-down AND Slot #32 reclaim
-        //    (`pd_used_slots == 32 == oxn::MAX_SLOTS`, NOT capped at 31/32!).
-        //    Build a tiny 2-layer MoE model with `n_expert = 160` so `max_useful_bytes > 32 MiB`,
-        //    triggering the large-model power-of-2 hot-slab pool at `L3966`!
+        // 3. Three layers leave more than 16 MiB after the first 32 MiB
+        // slab, so the allocator must retry 32 MiB before stepping down.
         let path_pool = dir.join("minicpm5_160exp_pool.gguf");
         {
             let mut w = GgufWriter {
@@ -14642,13 +14666,14 @@ mod tests {
                 tensors: vec![],
             };
             let a = "minicpm5_moe";
+            let layers = 3u32;
             let (vocab, e, nh, nkvh, hd, ff, n_exp, k_used) =
                 (64u64, 256u64, 4u64, 2u64, 128u64, 256u64, 160u64, 2u64);
             let (aw, kvw) = (nh * hd, nkvh * hd);
             w.str("general.architecture", a);
             w.u32("general.alignment", 32);
             for (k, v) in [
-                ("block_count", 2u32),
+                ("block_count", layers),
                 ("leading_dense_block_count", 0u32),
                 ("embedding_length", e as u32),
                 ("feed_forward_length", ff as u32),
@@ -14673,7 +14698,7 @@ mod tests {
             w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q4_K, 1);
             w.tensor("output_norm.weight", &[e], GgmlType::F32, 2);
             w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 3);
-            for il in 0..2u64 {
+            for il in 0..u64::from(layers) {
                 let p = |s: &str| format!("blk.{il}.{s}");
                 let s = 500 * (il + 1);
                 w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
@@ -14875,6 +14900,8 @@ mod tests {
             (16 << 20, true),
             "hot-tier slab pool must step down 32 -> 16 MiB and succeed, got {att:?}"
         );
+        // Hot slabs must preserve headroom before the test fills the table.
+        assert!(prep_step.pd_usage.used_slots(0) < oxn::MAX_SLOTS);
         // Verify `cmd_bufs[0]` is populated AND shared with `NpuCtx::alloc_batch_cmd_buf(0)`,
         // so filling all 32/32 FastRPC slots still succeeds and never needs a 33rd slot!
         let cmd_slot = prep_step.cmd_bufs[0]
@@ -16494,22 +16521,29 @@ mod tests {
         let g = gguf::Gguf::open(&path).unwrap();
         let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
 
-        TEST_W4A8_MOE_MODE.with(|c| c.set(Some(oxn::wfmt::W4a8MoeMode::On)));
-        let prep = Prefill::prepare(
-            plan,
-            ws,
-            &g,
-            &ws.info.model_sha256,
-            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
-            Config {
-                pack_threads: 2,
-                weights: WFmt::W8,
-                ..Default::default()
-            },
-            pool.cpus(),
-        )
-        .expect("Prefill::prepare W4A8");
-        TEST_W4A8_MOE_MODE.with(|c| c.set(None));
+        // Exercise both sides of the 4 GiB reserve independently of host load.
+        let prepare = |available| {
+            TEST_W4A8_MOE_MODE.set(Some(oxn::wfmt::W4a8MoeMode::On));
+            TEST_W4A8_BANK_AVAILABLE.set(Some(available));
+            let result = Prefill::prepare(
+                plan,
+                ws,
+                &g,
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            );
+            TEST_W4A8_BANK_AVAILABLE.set(None);
+            TEST_W4A8_MOE_MODE.set(None);
+            result.expect("Prefill::prepare W4A8")
+        };
+        assert!(prepare(4usize << 30).w4a8_host_bank().is_none());
+        let prep = prepare(5usize << 30);
 
         assert!(
             prep.w4a8_host_bank().is_some(),

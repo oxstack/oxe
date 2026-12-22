@@ -219,6 +219,9 @@ sh install.sh --prefix "$root/my prefix" --model 'my % model.gguf' >out
 unit=$XDG_CONFIG_HOME/systemd/user/oxe.service
 contains "$unit" 'my %% model.gguf'
 contains "$unit" 'SendSIGKILL=no'
+for setting in MemorySwapMax=0 LimitMEMLOCK=infinity TimeoutStopSec=15 NoNewPrivileges=true; do
+    contains "$unit" "$setting"
+done
 contains systemctl.log 'restart oxe.service'
 if command -v systemd-analyze >/dev/null; then XDG_RUNTIME_DIR="$root" systemd-analyze --user verify "$unit" "$units/oxe-update.timer" "$units/oxe-update.service"; fi
 # Serve tiny weights over loopback and exercise a real HTTP Range transfer.

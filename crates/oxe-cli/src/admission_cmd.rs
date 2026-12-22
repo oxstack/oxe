@@ -40,13 +40,13 @@ Print JSON allocation bounds from the model header without loading model weights
   --session-ram-bytes N            RAM for parked sessions (default: 0/256/512 MiB by host RAM; 0 turns it off)
   --state-cache DIR|default        Disk state store (default: on, `default` directory)
   --prefix-cache DIR|default       Disk prefix cache (default: on, `default` directory)
-  --ctx-checkpoints N              Context checkpoints kept per session (default 8)
+  --ctx-checkpoints N              Context checkpoints kept per session (default 12, Qwen4 2)
   --json                           Request JSON output (the default)
   -h, --help                       Show this help
 
 The cache options are part of the product launch: when none is given the report adds
 --state-cache default, --session-ram-bytes (counted in the budget), --prefix-cache default and
---ctx-checkpoints 8, so a second request (a subagent child, a worker) does not wipe the first
+--ctx-checkpoints 12 for oxe, so a second request (a subagent child, a worker) does not wipe the first
 session. A value you pass wins.
 
 Also accepted from server launch arguments: --alias/-a, --host, --port,
@@ -119,6 +119,31 @@ struct Parsed {
     ctx_checkpoints: Option<usize>,
 }
 
+impl Parsed {
+    fn launch_args(&self, engine: &str, ctx: usize) -> Vec<String> {
+        vec![
+            "--engine".into(),
+            engine.into(),
+            "--ctx-size".into(),
+            ctx.to_string(),
+            "--state-cache".into(),
+            self.state_cache.as_deref().unwrap_or("default").into(),
+            "--prefix-cache".into(),
+            self.prefix_cache.as_deref().unwrap_or("default").into(),
+        ]
+    }
+
+    fn nemo_depth(&self) -> usize {
+        if self.spec_mtp == Some(false) {
+            0
+        } else {
+            self.draft_n_max
+                .unwrap_or(15)
+                .min(nemoexp::MAX_VERIFY_ROWS - 1)
+        }
+    }
+}
+
 use server::cache::{default_session_ram_bytes, meminfo};
 
 fn number<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String> {
@@ -187,7 +212,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--draft-model" | "-md" | "--oxe-dspark" => p.draft_model = Some(v),
             "--oxe-npu-prefill" => {
                 validate_npu_prefill_mode(&v)?;
-                p.npu_prefill = Some(v);
+                p.npu_prefill = Some(v.trim().to_ascii_lowercase());
             }
             "--ubatch-size" | "-ub" => p.ubatch = Some(number(flag, &v)?),
             "--oxe-kv-quant" => {
@@ -276,6 +301,8 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
             | "--draft"
             | "--draft-max"
             | "--draft-n"
+            | "--state-cache"
+            | "--prefix-cache"
             | "--session-ram-bytes" => {
                 options.next();
             }
@@ -294,7 +321,7 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
                     .next()
                     .ok_or_else(|| format!("{flag} needs a value"))?;
                 validate_npu_prefill_mode(raw)?;
-                npu_prefill = Some(raw.clone());
+                npu_prefill = Some(raw.trim().to_ascii_lowercase());
             }
             "--ctx-checkpoints" => {
                 if options.next().map(String::as_str) != Some("2") {
@@ -342,15 +369,29 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
     let session_ram = parsed
         .session_ram
         .unwrap_or_else(|| default_session_ram_bytes(meminfo().0));
+    // The original workspace allowance covers the 2048-row fallback.
+    // Charge the additional ring bytes when a full-attention draft grows.
+    let extra_kv = if let Some(path) = companion_draft.as_deref().filter(|_| has_dflash2) {
+        let g = gguf::Gguf::open(path).map_err(|e| format!("DFlash2: {e}"))?;
+        let bytes = |rows| {
+            model::dflash::draft_kv_bytes(&g.header, rows).ok_or("invalid DFlash2 KV dimensions")
+        };
+        bytes(ctx)?.saturating_sub(bytes(2048)?)
+    } else {
+        0
+    };
     let workspace = qwen4_workspace_bytes(ctx, has_dflash2, has_mtp)
         .checked_add(gguf::qwen4::draft_budget(
             std::env::var_os("OXE_QWEN4_VTCM_DRAFTER").is_some(),
             std::env::var("OXE_QWEN4_ONLINE_DISTILL").ok().as_deref(),
         ))
+        .and_then(|n| n.checked_add(extra_kv))
         .and_then(|n| n.checked_add(session_ram))
         .ok_or("Qwen4 session budget overflow")?;
     let admission_weights = weights.admission_resident_bytes();
-    let weights_note = if has_dflash2 && !has_mtp {
+    let weights_note = if extra_kv > 0 {
+        "DFlash2 includes a 160 MiB base allowance and the larger KV ring. Any MTP head is skipped."
+    } else if has_dflash2 && !has_mtp {
         "DFlash2 adds 160 MiB to the workspace budget. This model has no MTP head."
     } else if has_dflash2 {
         "oxe serve counts dense backbone tensors plus the minimum routed-expert LFU cache (32 page-rounded packed slots per layer); DFlash2 skips blk.40 MTP (-593 MiB) and adds +160 MiB DFlash2 (net -433 MiB RSS)"
@@ -359,18 +400,15 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
     } else {
         "oxe serve counts the backbone tensors across all shards; the n-gram table is read by row"
     };
-    let mut arguments = vec![
-        "--engine".to_string(),
-        "qwen4".to_string(),
-        "--ctx-size".to_string(),
-        ctx.to_string(),
+    let mut arguments = parsed.launch_args("qwen4", ctx);
+    arguments.extend([
         "--ubatch-size".to_string(),
         ubatch.to_string(),
         "--ctx-checkpoints".to_string(),
         "2".to_string(),
         "--session-ram-bytes".to_string(),
         session_ram.to_string(),
-    ];
+    ]);
     if let Some(v) = kv_quant {
         arguments.extend(["--oxe-kv-quant".into(), v.into()]);
     }
@@ -467,11 +505,20 @@ fn report_with_memory(
         if tok.n_vocab() != 262144 {
             return Err("invalid Nano vocabulary".into());
         }
-        let depth = if p.spec_mtp == Some(false) {
-            0
-        } else {
-            p.draft_n_max.unwrap_or(7).min(7)
-        };
+        let session_ram = p.session_ram.unwrap_or(256 << 20);
+        let scratch = nemoexp::RESERVE
+            .checked_add(session_ram)
+            .ok_or("Nano session budget overflow")?;
+        let mut arguments = p.launch_args("nemochonk", ctx);
+        arguments.extend([
+            "--spec-draft-n-max".into(),
+            p.nemo_depth().to_string(),
+            "--session-ram-bytes".into(),
+            session_ram.to_string(),
+        ]);
+        if let Some(n) = p.ctx_checkpoints {
+            arguments.extend(["--ctx-checkpoints".into(), n.to_string()]);
+        }
         return Ok(json!({
             "schema": SCHEMA,
             "engine": "nemochonk",
@@ -490,17 +537,14 @@ fn report_with_memory(
                     nemoexp::KvMode::F16 => "f16",
                 },
             },
-            "arguments": [
-                "--engine", "nemochonk", "--ctx-size", ctx.to_string(),
-                "--spec-draft-n-max", depth.to_string(), "--session-ram-bytes", "268435456"
-            ],
+            "arguments": arguments,
             "warnings": [],
             "limits": {
                 "context_window":ctx,
                 "max_output":ctx.min(4096),
                 "allocation_budget": {
                     "kv_bytes_per_position":nemoexp::kv_budget_mode(kv_mode),
-                    "scratch_bytes":nemoexp::RESERVE,
+                    "scratch_bytes":scratch,
                     "mtp_state_bytes":0,
                     "margin_bytes":p.margin.unwrap_or(512<<20)
                 }
@@ -521,6 +565,17 @@ fn report_with_memory(
         tokenizer::Tokenizer::from_hf(&model).map_err(|e| e.to_string())?;
         let ctx = p.ctx.unwrap_or_else(|| weights.default_context());
         weights.validate_context(ctx)?;
+        let scratch = (256u64 << 20)
+            .checked_add(p.session_ram.unwrap_or_default())
+            .ok_or("MLX session budget overflow")?;
+        let mut arguments = p.launch_args("oxe", ctx);
+        arguments.extend([
+            "--ctx-checkpoints".into(),
+            p.ctx_checkpoints.unwrap_or(12).to_string(),
+        ]);
+        if let Some(bytes) = p.session_ram {
+            arguments.extend(["--session-ram-bytes".into(), bytes.to_string()]);
+        }
         return Ok(json!({
             "schema": SCHEMA,
             "engine": "oxe",
@@ -532,14 +587,14 @@ fn report_with_memory(
                 "n_ctx_train": weights.desc.n_ctx_train,
             },
             "launch": {"context":ctx, "kv_type":"f32", "decode_threads":1, "prefill_threads":1},
-            "arguments": ["--engine", "oxe", "--ctx-size", ctx.to_string()],
+            "arguments": arguments,
             "warnings": [],
             "limits": {
                 "context_window": ctx,
                 "max_output": ctx.min(4096),
                 "allocation_budget": {
                     "kv_bytes_per_position": weights.kv_bytes(),
-                    "scratch_bytes": 256u64 << 20,
+                    "scratch_bytes": scratch,
                     "mtp_state_bytes": 0,
                     "margin_bytes": p.margin.unwrap_or(512 << 20),
                 }
@@ -574,8 +629,8 @@ fn report_with_memory(
         Some(list) => cpu_count("--oxe-prefill-cpus", list)?,
         None => default_prefill,
     };
-    let cache_k = p.cache_k.unwrap_or_else(|| "f16".into());
-    let cache_v = p.cache_v.unwrap_or_else(|| "f16".into());
+    let cache_k = p.cache_k.clone().unwrap_or_else(|| "f16".into());
+    let cache_v = p.cache_v.clone().unwrap_or_else(|| "f16".into());
     let kv = match p.kv_quant.as_deref() {
         Some(v) => KvType::parse(v).ok_or("invalid --oxe-kv-quant")?,
         None if cache_k == "f16" && cache_v == "f16" => {
@@ -597,6 +652,7 @@ fn report_with_memory(
     let model_default = model::mtp::default_mtp_depth(&model, head_path.as_deref());
     let tune = p
         .mtp_tune
+        .as_ref()
         .map(PathBuf::from)
         .or_else(|| Some(model.with_extension("mtp-tune.json")).filter(|t| t.exists()));
     if let Some(path) = tune.filter(|_| p.spec_mtp != Some(false) && p.draft_n_max.is_none()) {
@@ -612,6 +668,27 @@ fn report_with_memory(
             .unwrap_or(if model_default > 0 { model_default } else { 2 }),
         None if model_default > 0 => p.draft_n_max.unwrap_or(model_default),
         None => 0,
+    };
+    let companion_draft = if p.mtp_head.is_none()
+        && !(p.spec_mtp == Some(true) && p.draft_model.is_none() && depth > 0)
+    {
+        model::dflash::resolve_companion_draft(
+            &model,
+            p.draft_model.as_deref(),
+            p.spec_mtp == Some(false),
+        )
+    } else {
+        None
+    };
+
+    // Companion drafts use the target's verify lanes, not an MTP head.
+    let depth = if companion_draft.is_some() {
+        if p.draft_n_max.is_some_and(|d| d >= model::engine::MAX_LANES) {
+            return Err("draft depth exceeds available verify lanes".into());
+        }
+        0
+    } else {
+        depth
     };
     if depth > 3 {
         return Err("--spec-draft-n-max must be 1..3 for draft-mtp".into());
@@ -637,18 +714,6 @@ fn report_with_memory(
         margin_bytes: p.margin.unwrap_or(DEFAULT_MARGIN_BYTES),
     };
     let mut r = admission::report(&g.header, &rq)?;
-
-    let companion_draft = if p.mtp_head.is_none()
-        && !(p.spec_mtp == Some(true) && p.draft_model.is_none() && r.mtp_depth > 0)
-    {
-        model::dflash::resolve_companion_draft(
-            &model,
-            p.draft_model.as_deref(),
-            p.spec_mtp == Some(false),
-        )
-    } else {
-        None
-    };
 
     let session_ram = p
         .session_ram
@@ -694,19 +759,30 @@ fn report_with_memory(
         }
     }
 
-    let mut arguments: Vec<String> = ["--engine", "oxe", "--ctx-size"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    arguments.push(r.n_ctx_requested.to_string());
+    let mut arguments = p.launch_args("oxe", r.n_ctx_requested);
     if let Some(list) = p.cpus {
         arguments.extend(["--oxe-cpus".into(), list]);
     }
     if let Some(l) = &p.prefill_cpus {
         arguments.extend(["--oxe-prefill-cpus".into(), l.clone()]);
     }
+    let desc = model::desc::ModelDesc::from_header(&g.header)?;
     if let Some(draft) = &companion_draft {
-        arguments.extend(["--draft-model".into(), draft.display().to_string()]);
+        // Keep automatic discovery automatic for MiniCPM5. The server can
+        // exchange a companion for SAM if memory is tight at load time.
+        let allow_pressure_sam = p.draft_model.is_none()
+            && p.spec_mtp.is_none()
+            && p.draft_n_max.is_none()
+            && model::weights::TightMiniCpm5::detect(&desc, &g).is_some()
+            && gguf::Gguf::open(draft).is_ok_and(|d| {
+                model::dflash::draft_kv_bytes(&d.header, r.n_ctx_requested).is_some()
+            });
+        if !allow_pressure_sam {
+            arguments.extend(["--draft-model".into(), draft.display().to_string()]);
+        }
+        if let Some(depth) = p.draft_n_max {
+            arguments.extend(["--spec-draft-n-max".into(), depth.to_string()]);
+        }
     } else if r.mtp_depth > 0 {
         arguments.extend([
             "--spec-type".into(),
@@ -718,12 +794,13 @@ fn report_with_memory(
             arguments.extend(["--mtp-head".into(), h.display().to_string()]);
         }
     } else if p.spec_mtp == Some(false)
-        || model::desc::ModelDesc::from_header(&g.header)?
-            .transformer
-            .is_none()
+        || (desc.transformer.is_none() && !(desc.arch == "nanbeige" && desc.num_loops >= 2))
     {
         arguments.extend(["--spec-type".into(), "none".into()]);
     } else {
+        if p.draft_model.is_some() {
+            arguments.extend(["--draft-model".into(), "none".into()]);
+        }
         // Preserve the server's suffix-only default without probing for an MTP head.
         arguments.extend([
             "--spec-draft-n-max".into(),
@@ -750,7 +827,10 @@ fn report_with_memory(
     if let Some(ub) = p.ubatch {
         arguments.extend(["--ubatch-size".into(), ub.to_string()]);
     } else if resolved_npu.is_some() {
-        arguments.extend(["--ubatch-size".into(), "2048".into()]);
+        arguments.extend([
+            "--ubatch-size".into(),
+            server::defaults::OXE_NPU_UBATCH.to_string(),
+        ]);
     }
     if let Some(v) = p.kv_quant {
         arguments.extend(["--oxe-kv-quant".into(), v]);
@@ -767,14 +847,10 @@ fn report_with_memory(
     // parked session: any other request (a subagent child, a worker) resets the live sequence and
     // the parent re-prefills its whole context.
     arguments.extend([
-        "--state-cache".into(),
-        p.state_cache.unwrap_or_else(|| "default".into()),
         "--session-ram-bytes".into(),
         session_ram.to_string(),
-        "--prefix-cache".into(),
-        p.prefix_cache.unwrap_or_else(|| "default".into()),
         "--ctx-checkpoints".into(),
-        p.ctx_checkpoints.unwrap_or(8).to_string(),
+        p.ctx_checkpoints.unwrap_or(12).to_string(),
     ]);
     let mut warnings: Vec<String> = Vec::new();
     {
@@ -826,7 +902,7 @@ fn report_with_memory(
             "max_output": r.n_ctx_requested,
             "allocation_budget": {
                 "kv_bytes_per_position": b.kv_bytes_per_position,
-                "scratch_bytes": b.scratch_bytes + session_ram,
+                "scratch_bytes": b.scratch_bytes.checked_add(session_ram).ok_or("session budget overflow")?,
                 "mtp_state_bytes": b.mtp_state_bytes,
                 "margin_bytes": b.margin_bytes,
             },
@@ -873,6 +949,74 @@ mod tests {
         default_cpu_list, default_session_ram_bytes as ram, qwen4_workspace_bytes,
         validate_npu_prefill_mode, QWEN4_DFLASH2_NET_SAVINGS_BYTES,
     };
+
+    #[test]
+    fn disk_caches_and_nemo_depth_respect_launch_overrides() {
+        let mut p = super::Parsed::default();
+        for engine in ["qwen4", "nemochonk", "oxe"] {
+            assert_eq!(
+                p.launch_args(engine, 4096),
+                [
+                    "--engine",
+                    engine,
+                    "--ctx-size",
+                    "4096",
+                    "--state-cache",
+                    "default",
+                    "--prefix-cache",
+                    "default"
+                ]
+            );
+        }
+        assert_eq!(p.nemo_depth(), 15);
+        p.state_cache = Some("state".into());
+        p.prefix_cache = Some("prefix".into());
+        assert_eq!(
+            p.launch_args("qwen4", 4096)[4..],
+            ["--state-cache", "state", "--prefix-cache", "prefix"]
+        );
+        p.draft_n_max = Some(32);
+        assert_eq!(p.nemo_depth(), nemoexp::MAX_VERIFY_ROWS - 1);
+        p.draft_n_max = Some(9);
+        assert_eq!(p.nemo_depth(), 9);
+        p.spec_mtp = Some(false);
+        assert_eq!(p.nemo_depth(), 0);
+    }
+
+    #[test]
+    fn mlx_launch_includes_both_disk_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        model::testkit::mlx_fixture(dir.path(), "qwen2", 4, true);
+        let args = ["--model".into(), dir.path().display().to_string()];
+        let r = super::report_with_memory(&args, (None, None)).unwrap();
+        for flag in ["--prefix-cache", "--state-cache"] {
+            assert!(r["arguments"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == "default"));
+        }
+        let mut overrides = args.to_vec();
+        overrides.extend([
+            "--session-ram-bytes".into(),
+            "8192".into(),
+            "--ctx-checkpoints".into(),
+            "4".into(),
+        ]);
+        let r = super::report_with_memory(&overrides, (None, None)).unwrap();
+        assert_eq!(
+            r["limits"]["allocation_budget"]["scratch_bytes"],
+            (256u64 << 20) + 8192
+        );
+        assert!(r["arguments"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|pair| pair[0] == "--ctx-checkpoints" && pair[1] == "4"));
+        *overrides.last_mut().unwrap() = "12".into();
+        overrides[3] = u64::MAX.to_string();
+        assert!(super::report_with_memory(&overrides, (None, None)).is_err());
+    }
 
     #[test]
     fn session_ram_tiers() {

@@ -268,7 +268,7 @@ fn admission_launch_carries_cache_capacity_and_counts_session_ram() {
     let a = words(&r);
     assert_eq!(value_of(&a, "--state-cache").as_deref(), Some("default"));
     assert_eq!(value_of(&a, "--prefix-cache").as_deref(), Some("default"));
-    assert_eq!(value_of(&a, "--ctx-checkpoints").as_deref(), Some("8"));
+    assert_eq!(value_of(&a, "--ctx-checkpoints").as_deref(), Some("12"));
     let ram: u64 = value_of(&a, "--session-ram-bytes")
         .unwrap()
         .parse()
@@ -370,11 +370,19 @@ fn admission_discovers_companion_draft_and_handles_auto_npu() {
     assert!(!a.windows(2).any(|w| w == ["--spec-type", "none"]));
     if model::dflash::probe_npu_device().is_some() {
         assert_eq!(value_of(&a, "--oxe-npu-prefill").as_deref(), Some("auto"));
-        assert_eq!(value_of(&a, "--ubatch-size").as_deref(), Some("2048"));
+        assert_eq!(value_of(&a, "--ubatch-size").as_deref(), Some("1024"));
     } else {
         assert_eq!(value_of(&a, "--oxe-npu-prefill"), None);
     }
 
+    let device = report(
+        &model_path,
+        &["--ctx", "512", "--oxe-npu-prefill", "device"],
+    );
+    assert_eq!(
+        value_of(&words(&device), "--ubatch-size").as_deref(),
+        Some("1024")
+    );
     let explicit = report(
         &model_path,
         &[
@@ -383,13 +391,36 @@ fn admission_discovers_companion_draft_and_handles_auto_npu() {
             "--oxe-npu-prefill",
             "auto",
             "--ubatch-size",
-            "1024",
+            "256",
         ],
     );
     assert_eq!(
         value_of(&words(&explicit), "--ubatch-size").as_deref(),
-        Some("1024")
+        Some("256")
     );
+
+    let pinned = report(
+        &model_path,
+        &[
+            "--ctx",
+            "512",
+            "--spec-type",
+            "draft-dspark",
+            "--draft-model",
+            draft_path.to_str().unwrap(),
+            "--spec-draft-n-max",
+            "7",
+            "--oxe-npu-prefill",
+            " Device ",
+        ],
+    );
+    let args = words(&pinned);
+    assert_eq!(value_of(&args, "--spec-draft-n-max").as_deref(), Some("7"));
+    assert_eq!(
+        value_of(&args, "--oxe-npu-prefill").as_deref(),
+        Some("device")
+    );
+    assert_eq!(pinned["launch"]["mtp_depth"], 0);
 
     // Opt-out via --draft-model none or --spec-type none suppresses auto-discovery.
     let r_optout = report(&model_path, &["--ctx", "512", "--draft-model", "none"]);

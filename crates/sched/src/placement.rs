@@ -492,7 +492,8 @@ pub fn read_cpu_tree(root: &Path) -> std::io::Result<Vec<CpuData>> {
     Ok(out)
 }
 
-/// Only change automatic teams on full homogeneous Linux masks.
+/// Only change placement on full homogeneous Linux masks. A thread count
+/// still permits placement, while explicit CPU lists bypass this selector.
 pub fn quiet_decode_team(width: usize) -> Option<Vec<usize>> {
     if !cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         return None;
@@ -528,7 +529,8 @@ fn quiet_team(
 ) -> Option<Vec<usize>> {
     if !matches!(cpus.len(), 8 | 12)
         || !cpus.contains(&0)
-        || avoid == Some("off")
+        || width >= cpus.len()
+        || matches!(avoid, Some("off" | "0"))
         || allow == Some("1")
     {
         return None;
@@ -776,7 +778,7 @@ mod tests {
     }
     #[test]
     fn quiet_cluster_teams() {
-        for (n, width) in [(8, 7), (12, 9), (12, 11)] {
+        for (n, width) in [(8, 6), (8, 7), (12, 8), (12, 9), (12, 11)] {
             let order: Vec<_> = (0..4).flat_map(|i| (i..n).step_by(4)).collect();
             let data: Vec<_> = (0..n)
                 .map(|id| CpuData {
@@ -789,6 +791,8 @@ mod tests {
             let placed = select_with_stride(&data, None, None, n, true).unwrap();
             let team = quiet_team(placed.cpus, width, None, None).unwrap();
             assert_eq!(team, order[1..=width]);
+            assert!(quiet_team(order.clone(), n, None, None).is_none());
+            assert!(quiet_team(order.clone(), width, Some("0"), None).is_none());
             assert!(quiet_team(order.clone(), width, Some("off"), None).is_none());
             assert!(quiet_team(order, width, None, Some("1")).is_none());
         }
