@@ -1,5 +1,9 @@
 //! Native Qwen4 causal text graph. Bounded ubatches with independent session KV.
+#[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+mod adreno;
+mod exact;
 mod qsa;
+mod schema;
 use crate::{
     fitq_admission::FitqExpertResidency,
     fitq_draft::{greedy, PrefillIdentity},
@@ -38,6 +42,16 @@ const QWEN: Shape = Shape {
     values: 32,
     rank: 256,
 };
+fn validate_config(c: &serde_json::Value) -> Result<()> {
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("fitq_engine/text_35b.json"))?;
+    for (name, value) in expected.as_object().ok_or_else(invalid)? {
+        if c.get(name) != Some(value) {
+            return Err(Error::other(format!("unsupported FITQ text_config.{name}")));
+        }
+    }
+    Ok(())
+}
 fn sigmoid(x: f32) -> f32 {
     1. / (1. + (-x).exp())
 }
@@ -104,6 +118,15 @@ fn vector(v: &Views<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
     Exact::load(v, name, shape)?.expand(0, &mut y);
     Ok(y)
 }
+// FITQ stores the original zero-centred RMSNorm deltas. Only the
+// gated DeltaNet norm stores its multiplicative gamma directly.
+fn gamma(v: &Views<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    let mut w = vector(v, name, shape)?;
+    for a in &mut w {
+        *a += 1.;
+    }
+    Ok(w)
+}
 enum Weight<'a> {
     Packed(Matrix<'a>),
     Exact(Exact<'a>),
@@ -134,15 +157,7 @@ impl<'a> Linear<'a> {
         let mut y = vec![0.; t * self.n];
         match &self.weight {
             Weight::Packed(m) => exec.dense(m, x, &mut y)?,
-            Weight::Exact(w) => {
-                let mut row = vec![0.; self.k];
-                for j in 0..self.n {
-                    w.expand(j * self.k, &mut row);
-                    for (src, dst) in x.chunks_exact(self.k).zip(y.chunks_exact_mut(self.n)) {
-                        dst[j] = dot(src, &row);
-                    }
-                }
-            }
+            Weight::Exact(w) => w.project(exec, x, self.k, self.n, &mut y)?,
         }
         Ok(y)
     }
@@ -157,7 +172,7 @@ impl<'a> Mix<'a> {
     fn load(v: &'a Views<'_>, p: &str, s: Shape, inject: bool) -> Result<Self> {
         let h = 4 * s.d;
         Ok(Self {
-            norm: vector(v, &format!("{p}.hc_norm.weight"), &[h])?,
+            norm: gamma(v, &format!("{p}.hc_norm.weight"), &[h])?,
             down: Linear::load(v, &format!("{p}.input_mix_weight_down.weight"), h, s.rank)?,
             up: Linear::load(v, &format!("{p}.input_mix_weight_up.weight"), s.rank, h)?,
             inject: if inject {
@@ -276,7 +291,8 @@ impl<'a> Gdn<'a> {
                 }
             }
             for (h, state) in self.state.as_chunks_mut::<16384>().0.iter_mut().enumerate() {
-                let off = h % self.s.keys * 128;
+                // Source V rows are grouped by key head, not tiled as in GGUF.
+                let off = h / (self.s.values / self.s.keys) * 128;
                 let q = &row[off..][..128];
                 let k = &row[nk + off..][..128];
                 let v = &row[2 * nk + 128 * h..];
@@ -312,6 +328,7 @@ fn rope(x: &mut [f32], pos: usize) {
 }
 struct Ple<'a> {
     io: FitqPle,
+    scale: f32,
     key: Linear<'a>,
     value: Linear<'a>,
     qn: Vec<f32>,
@@ -336,7 +353,7 @@ impl<'a> Ple<'a> {
     fn load(v: &'a Views<'_>, s: Shape, budget: usize) -> Result<Self> {
         let p = format!("{ROOT}.layers.1.ple");
         let h = s.d * 4;
-        let norm = |name: &str| vector(v, &format!("{p}.norm_{name}.weight"), &[h]);
+        let norm = |name: &str| gamma(v, &format!("{p}.norm_{name}.weight"), &[h]);
         let eos = v.model.config["text_config"]["eos_token_id"]
             .as_u64()
             .and_then(|x| x.try_into().ok())
@@ -344,24 +361,45 @@ impl<'a> Ple<'a> {
         let vocab = integers(v, &format!("{p}.ple_embedding.ngram_heads_vocab_sizes"))?;
         let offset = integers(v, &format!("{p}.ple_embedding.ngram_heads_offsets"))?;
         let io = v.ple(budget)?;
+        // The published FP8 shards share one scalar in the core file. There
+        // are no per-row or per-shard scales.
+        let scale_name = format!("{p}.ple_embedding.ngram_embedding.weight_scale");
+        let scale =
+            if v.fp8 == Some(true) && v.model.manifest()["tensors"].get(&scale_name).is_some() {
+                let scale = vector(v, &scale_name, &[1])?[0];
+                if !scale.is_normal() || scale < 0. {
+                    return Err(invalid());
+                }
+                scale
+            } else {
+                1.
+            };
+        let mult = integers(v, &format!("{p}.ple_embedding.layer_multipliers"))?;
+        if mult.contains(&0) {
+            return Err(invalid());
+        }
+        let mut cursor = 0;
         for i in 0..16 {
-            if vocab[i] == 0
+            if offset[i] != cursor
+                || vocab[i] == 0
                 || offset[i]
                     .checked_add(vocab[i])
                     .is_none_or(|end| end > io.rows())
             {
                 return Err(invalid());
             }
+            cursor = offset[i] + vocab[i];
         }
         Ok(Self {
             io,
+            scale,
             key: Linear::load(v, &format!("{p}.key_proj.weight"), 2048, h)?,
             value: Linear::load(v, &format!("{p}.value_proj.weight"), 2048, s.d)?,
             qn: norm("query")?,
             kn: norm("key")?,
             cn: norm("conv")?,
             conv: Conv::load(v, &p, h, 3)?,
-            mult: integers(v, &format!("{p}.ple_embedding.layer_multipliers"))?,
+            mult,
             vocab,
             offset,
             eos,
@@ -384,6 +422,11 @@ impl<'a> Ple<'a> {
                 self.offset[h] + (if h < 8 { mix } else { long }) % self.vocab[h]
             });
             self.io.gather(ids, out)?;
+            if self.scale != 1. {
+                for x in out {
+                    *x *= self.scale;
+                }
+            }
             self.prev = [
                 token,
                 if token == self.eos {
@@ -558,8 +601,8 @@ impl<'a> Mtp<'a> {
         Ok(Self {
             layer: Layer::load(v, p, s, true)?,
             head: Mix::load(v, "mtp.hyper_connection_mixer", s, false)?,
-            en: vector(v, "mtp.pre_fc_norm_embedding.weight", &[s.d])?,
-            hn: vector(v, "mtp.pre_fc_norm_hidden.weight", &[4 * s.d])?,
+            en: gamma(v, "mtp.pre_fc_norm_embedding.weight", &[s.d])?,
+            hn: gamma(v, "mtp.pre_fc_norm_hidden.weight", &[4 * s.d])?,
             e: Linear::load(v, "mtp.fc_embedding.weight", s.d, s.d)?,
             h: Linear::load(v, "mtp.fc_hidden.weight", s.d, s.d)?,
             experts: Experts::from_rows(
@@ -639,6 +682,8 @@ pub struct FitqQwen4Engine<'a> {
     ple: Ple<'a>,
     head: Mix<'a>,
     output: Linear<'a>,
+    #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+    gpu: Option<oxe_gpu::fitq2::Plan>,
     mtp: Option<Mtp<'a>>,
     last: Vec<f32>,
     pos: usize,
@@ -655,25 +700,32 @@ impl<'a> FitqQwen4Engine<'a> {
         mtp: bool,
     ) -> Result<Self> {
         let c = &v.model.config["text_config"];
-        for (name, value) in [
-            ("num_hidden_layers", 40),
-            ("num_experts", 256),
-            ("num_experts_per_tok", 8),
-            ("moe_intermediate_size", 512),
-            ("hidden_size", 2048),
-            ("vocab_size", 248320),
-            ("num_attention_heads", 16),
-            ("num_key_value_heads", 2),
-            ("head_dim", 256),
-            ("full_attention_interval", 4),
-            ("linear_num_key_heads", 16),
-            ("linear_num_value_heads", 32),
-            ("hc_count", 4),
-            ("hc_lowrank", 256),
-            ("indexer_budget", 2048),
-        ] {
-            if c[name] != value {
-                return Err(invalid());
+        if v.model.manifest()["version"] == 2 {
+            validate_config(c)?;
+            if v.fp8 == Some(true) {
+                schema::validate(&v.model.manifest()["tensors"], mtp)?;
+            }
+        } else {
+            for (name, value) in [
+                ("num_hidden_layers", 40),
+                ("num_experts", 256),
+                ("num_experts_per_tok", 8),
+                ("moe_intermediate_size", 512),
+                ("hidden_size", 2048),
+                ("vocab_size", 248320),
+                ("num_attention_heads", 16),
+                ("num_key_value_heads", 2),
+                ("head_dim", 256),
+                ("full_attention_interval", 4),
+                ("linear_num_key_heads", 16),
+                ("linear_num_value_heads", 32),
+                ("hc_count", 4),
+                ("hc_lowrank", 256),
+                ("indexer_budget", 2048),
+            ] {
+                if c[name] != value {
+                    return Err(invalid());
+                }
             }
         }
         let budget = match mode {
@@ -705,6 +757,8 @@ impl<'a> FitqQwen4Engine<'a> {
             experts: Experts::build(v, mode, prior, s.layers, s.experts, s.d, s.ff)?,
             ple: Ple::load(v, s, budget)?,
             head: Mix::load(v, &format!("{ROOT}.hyper_connection_mixer"), s, false)?,
+            #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+            gpu: None,
             output: Linear::load(v, "lm_head.weight", s.d, s.vocab)?,
             mtp: if mtp { Some(Mtp::load(v, s)?) } else { None },
             last: Vec::new(),
@@ -727,6 +781,51 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         self.capacity = tokens;
         Ok(())
+    }
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        self.identity = None;
+        self.broken = false;
+        self.last.clear();
+        self.ple.prev = [self.ple.eos; 2];
+        self.ple.conv.history.fill(0.);
+        for l in self
+            .layers
+            .iter_mut()
+            .chain(self.mtp.iter_mut().map(|m| &mut m.layer))
+        {
+            match &mut l.attention {
+                Attention::Qsa(q) => q.reset(),
+                Attention::Gdn(g) => {
+                    g.state.fill(0.);
+                    g.conv.history.fill(0.);
+                }
+            }
+        }
+    }
+    pub fn enable_adreno(&mut self) -> Result<()> {
+        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+        {
+            let Weight::Packed(m) = &self.output.weight else {
+                return Err(invalid());
+            };
+            self.gpu = Some(adreno::load(m)?);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "fitq-adreno", target_arch = "aarch64")))]
+        Err(Error::other(
+            "Adreno requires ARM64 and feature fitq-adreno",
+        ))
+    }
+    fn logits(&mut self, x: &[f32]) -> Result<Vec<f32>> {
+        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+        if let Some(gpu) = &mut self.gpu {
+            let Weight::Packed(m) = &self.output.weight else {
+                return Err(invalid());
+            };
+            return adreno::run(gpu, m, x);
+        }
+        self.output.run(&mut Executor::Cpu, x)
     }
     pub fn identity(&self) -> Option<PrefillIdentity> {
         self.identity
@@ -776,7 +875,7 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         self.last = x[x.len() - 4 * d..].to_vec();
         let y = self.head.mix(&mut Executor::Cpu, &self.last)?.0;
-        let logits = self.output.run(&mut Executor::Cpu, &y)?;
+        let logits = self.logits(&y)?;
         greedy(&logits)?;
         self.pos += tokens.len();
         self.broken = false;
@@ -785,7 +884,14 @@ impl<'a> FitqQwen4Engine<'a> {
     /// Propose from a separate MTP KV, then verify against the target. Feed only
     /// the target winner into the next step, never an unverified proposal.
     pub fn verified_step(&mut self, token: u32) -> Result<(usize, bool)> {
-        let (target, draft) = self.verify_logits(token)?;
+        self.verified_step_with(&mut Executor::Cpu, token)
+    }
+    pub fn verified_step_with(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        token: u32,
+    ) -> Result<(usize, bool)> {
+        let (target, draft) = self.verify_logits(exec, token)?;
         let winner = greedy(&target)?;
         Ok((winner, winner == greedy(&draft)?))
     }
@@ -797,7 +903,7 @@ impl<'a> FitqQwen4Engine<'a> {
         {
             return Err(invalid());
         }
-        let (target, draft) = self.verify_logits(token)?;
+        let (target, draft) = self.verify_logits(&mut Executor::Cpu, token)?;
         let masses = |z: &[f32]| -> Result<Vec<f64>> {
             let max = f64::from(z[greedy(z)?]);
             Ok(z.iter()
@@ -825,7 +931,11 @@ impl<'a> FitqQwen4Engine<'a> {
             draws[2],
         )
     }
-    fn verify_logits(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>)> {
+    fn verify_logits(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        token: u32,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         if self.broken
             || self.last.is_empty()
             || self.pos >= self.capacity
@@ -838,15 +948,17 @@ impl<'a> FitqQwen4Engine<'a> {
         let mut e = vec![0.; self.s.d];
         self.embed.expand(token as usize * self.s.d, &mut e);
         let h = mtp.run(&mut e, &mut self.last.clone())?;
-        let draft = self.output.run(&mut Executor::Cpu, &h)?;
+        let draft = self.logits(&h)?;
         greedy(&draft)?;
         self.broken = false;
         // The MTP row was already written by run; do not prime it a second time.
-        let result = self.step(token);
+        let result = self.prefill(exec, &[token]);
         self.mtp = Some(mtp);
         Ok((result?, draft))
     }
 }
 
+#[cfg(any(all(test, target_arch = "aarch64"), feature = "fitq-testkit"))]
+pub mod testkit;
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests;

@@ -649,3 +649,48 @@ fn fitq_admission_replaces_mtp_with_matching_external_draft() {
             .contains(&json!(if external { "draft-dflash2" } else { "mtp" })));
     }
 }
+
+#[test]
+fn fitq_published_model_identity_and_tables_are_not_resident() {
+    let home = Home::new();
+    let (manifest, shard) = fitq::grouped("target", "tables");
+    let mut doc: Value = serde_json::from_slice(&manifest).unwrap();
+    let meta = &mut doc["meta"];
+    let arch = meta
+        .as_object_mut()
+        .unwrap()
+        .remove("architecture")
+        .unwrap();
+    let hash = meta
+        .as_object_mut()
+        .unwrap()
+        .remove("config_sha256")
+        .unwrap();
+    meta["model"] = json!({"model_type":arch,"config_sha256":hash});
+    meta["signature"] = json!("0".repeat(64));
+    doc.sort_all_objects();
+    doc["meta"]["signature"] = json!(sha(doc.to_string().as_bytes()));
+    fs::write(home.0.join("fitq_manifest.json"), doc.to_string()).unwrap();
+    fs::write(home.0.join("core.safetensors"), shard).unwrap();
+    let out = home
+        .cli()
+        .args(["admission", "--model"])
+        .arg(&home.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["model"]["architecture"], "qwen4_moe");
+    assert_eq!(report["model"]["config_sha256"], hash);
+    assert_eq!(report["model"]["ple_disk_bytes"], 16384);
+    assert_eq!(report["model"]["active_bytes"], 0);
+    assert_eq!(report["speculative"], false);
+    assert!(report["arguments"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("q4_0")));
+}

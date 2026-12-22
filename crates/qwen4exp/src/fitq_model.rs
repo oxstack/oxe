@@ -65,27 +65,55 @@ pub fn reply_prior(path: &Path) -> Result<Vec<f64>> {
         .ok_or_else(invalid)?
         .values()
         .filter(|v| v["dtype"] == "F32" && v["shape"] == serde_json::json!([40, 256, 512]));
-    let v = matches.next().ok_or_else(invalid)?;
     let len = usize::try_from(file.metadata()?.len()).map_err(|_| invalid())?;
-    let range = bounds(v, base, len)?;
-    if matches.next().is_some() || range.len() != 40 * 256 * 512 * 4 {
-        return Err(invalid());
-    }
-    use std::io::{Seek, SeekFrom};
-    file.seek(SeekFrom::Start(range.start as u64))?;
-    let mut buf = [0; 2048];
-    let mut norms = Vec::with_capacity(40 * 256);
-    for _ in 0..40 * 256 {
-        file.read_exact(&mut buf)?;
-        let mut norm = 0.;
-        for x in buf.as_chunks::<4>().0 {
-            let x = f64::from(f32::from_le_bytes(*x));
-            norm += x * x
-        }
-        if !norm.is_finite() {
+    let mut ranges = Vec::with_capacity(40);
+    if let Some(v) = matches.next() {
+        let range = bounds(v, base, len)?;
+        if matches.next().is_some()
+            || range.len() != 40 * 256 * 512 * 4
+            || h.get("model.layers.0.mlp.experts.reply_ref.down_input_mean")
+                .is_some()
+        {
             return Err(invalid());
         }
-        norms.push(norm.sqrt())
+        ranges.push(range);
+    } else {
+        // Published sidecars interleave F32 means and I32 counts per layer.
+        // Only the means enter the cache priority, always in layer order.
+        for layer in 0..40 {
+            let key = format!("model.layers.{layer}.mlp.experts.reply_ref");
+            let means = &h[format!("{key}.down_input_mean")];
+            let rows = &h[format!("{key}.rows")];
+            let range = bounds(means, base, len)?;
+            if means["dtype"] != "F32"
+                || means["shape"] != serde_json::json!([256, 512])
+                || range.len() != 256 * 512 * 4
+                || rows["dtype"] != "I32"
+                || rows["shape"] != serde_json::json!([256])
+                || bounds(rows, base, len)?.len() != 256 * 4
+            {
+                return Err(invalid());
+            }
+            ranges.push(range);
+        }
+    }
+    use std::io::{Seek, SeekFrom};
+    let mut buf = [0; 2048];
+    let mut norms = Vec::with_capacity(40 * 256);
+    for range in ranges {
+        file.seek(SeekFrom::Start(range.start as u64))?;
+        for _ in 0..range.len() / buf.len() {
+            file.read_exact(&mut buf)?;
+            let mut norm = 0.;
+            for x in buf.as_chunks::<4>().0 {
+                let x = f64::from(f32::from_le_bytes(*x));
+                norm += x * x
+            }
+            if !norm.is_finite() {
+                return Err(invalid());
+            }
+            norms.push(norm.sqrt())
+        }
     }
     Ok(norms)
 }
@@ -98,6 +126,7 @@ pub struct FitqModel {
     dir: PathBuf,
     frozen: Option<(PathBuf, u64)>,
     external: bool,
+    preverified: bool,
     pub(crate) config: Value,
 }
 fn skip(name: &str, r: &Value, external: bool) -> bool {
@@ -108,9 +137,33 @@ fn skip(name: &str, r: &Value, external: bool) -> bool {
 impl FitqModel {
     /// FITQ 2 opens manifest only. The frozen v1 API checks all payloads on open.
     pub fn open(path: &Path, external: bool) -> Result<Self> {
+        Self::open_inner(path, external, false)
+    }
+    /// Only for immutable FITQ2 folders whose payloads have already been verified.
+    pub fn open_preverified(path: &Path, skip_mtp: bool) -> Result<Self> {
+        if !path.is_dir() {
+            return Err(invalid());
+        }
+        Self::open_inner(path, skip_mtp, true)
+    }
+    fn open_inner(path: &Path, external: bool, fast: bool) -> Result<Self> {
         let mut frozen = None;
         let (dir, source) = if path.is_dir() {
-            let folder = Folder::open(path)?;
+            let folder = if fast {
+                // Expert streams interleave scales with hundreds of KiB of
+                // weights. Eager scale checks would fault every expert on SSD.
+                // Resolve those ranges without touching payloads in load().
+                let groups = ["core"];
+                Folder::open_with_options(
+                    path,
+                    fitq::container_v2::OpenOptions {
+                        groups: Some(&groups),
+                        preverified: true,
+                    },
+                )?
+            } else {
+                Folder::open(path)?
+            };
             if folder.a8_block_size() != Some(128) {
                 return Err(invalid());
             }
@@ -160,6 +213,7 @@ impl FitqModel {
             source,
             config,
             external,
+            preverified: fast,
         })
     }
     /// Attach only after checking the external descriptor against the signed target identity.
@@ -244,6 +298,7 @@ impl FitqModel {
             maps: BTreeMap::new(),
             parts: BTreeMap::new(),
             tables: Vec::new(),
+            fp8: None,
         };
         let Source::V2(folder) = &self.source else {
             let (path, base) = self.frozen.as_ref().ok_or_else(invalid)?;
@@ -251,7 +306,7 @@ impl FitqModel {
                 if r["role"] != "table" {
                     continue;
                 }
-                let index = table_index(name, r)?;
+                let index = views.table_index(name, r)?;
                 let offset = base
                     .checked_add(r["parts"]["data"][0].as_u64().ok_or_else(invalid)?)
                     .ok_or_else(invalid)?;
@@ -267,7 +322,9 @@ impl FitqModel {
         for (name, r) in root["tensors"].as_object().ok_or_else(invalid)? {
             if !skip(name, r, self.external) {
                 if r["role"] == "table" {
-                    table_index(name, r)?;
+                    views.table_index(name, r)?;
+                } else if folder.mapped(number(&r["shard"])?).is_some() {
+                    continue;
                 }
                 grouped
                     .entry(number(&r["shard"])?)
@@ -299,7 +356,9 @@ impl FitqModel {
                 // SAFETY: immutable checkpoint, read-only mapping. No populate or WILLNEED.
                 let map = unsafe { Mmap::map(&file)? };
                 #[cfg(target_os = "linux")]
-                map.advise(memmap2::Advice::Random)?;
+                if sh["group"] != "experts" {
+                    map.advise(memmap2::Advice::Random)?;
+                }
                 views.maps.insert(i, map);
             }
             // Validate the entire directory before touching any payload. An
@@ -366,18 +425,21 @@ impl FitqModel {
                         return Err(invalid());
                     }
                     if r["role"] == "table" {
-                        let index = table_index(name, r)?;
+                        let index = views.table_index(name, r)?;
                         views.tables.push((
                             index,
                             path.clone(),
                             range.start as u64,
-                            len as u64 / 256,
+                            number(&r["shape"][0])? as u64,
                         ));
                         continue;
                     }
                     let data = &views.maps[&i][range.clone()];
-                    digest.update(data);
-                    if key == "s_row"
+                    if !self.preverified {
+                        digest.update(data);
+                    }
+                    if !self.preverified
+                        && key == "s_row"
                         && !data.as_chunks::<4>().0.iter().all(|b| {
                             let f = f32::from_le_bytes(*b);
                             f.is_normal() && f > 0.
@@ -388,7 +450,9 @@ impl FitqModel {
                     parts.insert(key.as_str(), range);
                 }
                 if r["role"] != "table" {
-                    if format!("{:x}", digest.finalize()) != root["meta"]["tensor_sha256"][name] {
+                    if !self.preverified
+                        && format!("{:x}", digest.finalize()) != root["meta"]["tensor_sha256"][name]
+                    {
                         return Err(invalid());
                     }
                     views.parts.insert(name.as_str(), (i, parts));
@@ -399,23 +463,28 @@ impl FitqModel {
         Ok(views)
     }
 }
-fn table_index(name: &str, r: &Value) -> Result<usize> {
-    if r["kind"] != "exact"
-        || r["dtype"] != "BF16"
-        || r["shape"] != serde_json::json!([number(&r["shape"][0])?, 128])
-    {
-        return Err(Error::other("FITQ PLE requires BF16 [rows,128]"));
+impl Views<'_> {
+    fn table_index(&mut self, name: &str, r: &Value) -> Result<usize> {
+        let fp8 = r["dtype"] == "F8_E4M3";
+        if r["kind"] != "exact"
+            || (!fp8 && r["dtype"] != "BF16")
+            || self.fp8.replace(fp8).is_some_and(|v| v != fp8)
+            || r["shape"] != serde_json::json!([number(&r["shape"][0])?, 128])
+        {
+            return Err(Error::other("FITQ PLE requires F8_E4M3 or BF16 [rows,128]"));
+        }
+        name.rsplit_once("shard_")
+            .and_then(|(_, s)| s.strip_suffix(".weight"))
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or_else(invalid)
     }
-    name.rsplit_once("shard_")
-        .and_then(|(_, s)| s.strip_suffix(".weight"))
-        .and_then(|s| s.parse::<usize>().ok())
-        .ok_or_else(invalid)
 }
 fn exact_size(r: &Value) -> Result<usize> {
     if r["kind"] == "signs" {
         return Ok(number(&r["n"])?.div_ceil(32) * 4);
     }
     let width: usize = match text(&r["dtype"])? {
+        "F8_E4M3" => 1,
         "BF16" | "F16" => 2,
         "F32" | "I32" => 4,
         "I64" => 8,
@@ -432,6 +501,7 @@ pub struct Views<'a> {
     pub(crate) model: &'a FitqModel,
     maps: BTreeMap<usize, Mmap>,
     parts: Parts<'a>,
+    pub(crate) fp8: Option<bool>,
     tables: Vec<(usize, PathBuf, u64, u64)>,
 }
 impl Views<'_> {
@@ -463,7 +533,10 @@ impl Views<'_> {
         }
         match &self.model.source {
             Source::V1(c) => c.part(name, key).ok_or_else(invalid),
-            Source::V2(_) => {
+            Source::V2(f) => {
+                if let Some(sh) = f.shard_for(name).and_then(|i| f.mapped(i)) {
+                    return sh.part(name, key).ok_or_else(invalid);
+                }
                 let (i, m) = self.parts.get(name).ok_or_else(invalid)?;
                 Ok(&self.maps[i][m.get(key).ok_or_else(invalid)?.clone()])
             }
@@ -471,13 +544,14 @@ impl Views<'_> {
     }
     #[cfg(target_os = "linux")]
     pub fn ple(&self, budget: usize) -> Result<crate::fitq_ple::FitqPle> {
-        crate::fitq_ple::FitqPle::open(
+        crate::fitq_ple::FitqPle::open_rows(
             &self
                 .tables
                 .iter()
                 .map(|(_, p, b, n)| (p.as_path(), *b, *n))
                 .collect::<Vec<_>>(),
             budget,
+            self.fp8.ok_or_else(invalid)?,
         )
     }
     pub fn descriptor(&self, name: &str) -> Result<ExpertProjDesc> {
@@ -487,6 +561,11 @@ impl Views<'_> {
         }
         if let Source::V1(c) = &self.model.source {
             return c.descriptor(name);
+        }
+        if let Source::V2(f) = &self.model.source {
+            if let Some(sh) = f.shard_for(name).and_then(|i| f.mapped(i)) {
+                return sh.descriptor(name).copied().ok_or_else(invalid);
+            }
         }
         let p = self.model.plan(name).ok_or_else(invalid)?;
         let (i, m) = self.parts.get(name).ok_or_else(invalid)?;
@@ -532,18 +611,17 @@ impl Views<'_> {
         };
         let raw = self.part(name, "s_row")?;
         let scales = match self.model.source {
-            Source::V1(_) => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| half::f16::from_le_bytes(*b).to_f32())
-                .collect(),
-            Source::V2(_) => raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect(),
+            Source::V1(_) => std::borrow::Cow::Owned(
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| half::f16::from_le_bytes(*b).to_f32())
+                    .collect(),
+            ),
+            Source::V2(_) if cfg!(target_endian = "little") => {
+                std::borrow::Cow::Borrowed(bytemuck::try_cast_slice(raw).map_err(|_| invalid())?)
+            }
+            Source::V2(_) => return Err(invalid()),
         };
         Ok(Matrix {
             desc,
@@ -578,7 +656,7 @@ impl Views<'_> {
 pub struct Matrix<'a> {
     pub(crate) desc: ExpertProjDesc,
     pub(crate) plan: MatrixPlan,
-    pub(crate) scales: Vec<f32>,
+    pub(crate) scales: std::borrow::Cow<'a, [f32]>,
     pub(crate) signs: &'a [u8],
     pub(crate) weights: &'a [u8],
     pub(crate) out_signs: Option<&'a [u8]>,

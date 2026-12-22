@@ -11,6 +11,9 @@ build = "build.rs"
 model = { path = "../model", optional = true, features = ["hyperdrive"] }
 gguf = { path = "../gguf" }
 fitq = { path = "../fitq" }
+base64 = "0.22"
+bytemuck = "1"
+oxe-gpu = { path = "../gpu", optional = true, features = ["hyperdrive"] }
 oxq2h = { path = "../oxq2h" }
 crc32fast = "1"
 self_cell = "1"
@@ -30,6 +33,8 @@ tempfile = "3"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 
 [features]
+fitq-testkit = []
+fitq-adreno = ["dep:oxe-gpu"]
 # Offline v2 packing only. Allocate trellis searches by down-column energy.
 stq-fisher = []
 hyperdrive = ["dep:model", "npu-prefill"]

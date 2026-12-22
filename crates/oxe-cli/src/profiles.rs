@@ -121,13 +121,13 @@ impl Hardware {
             && !m.arguments.windows(2).any(|a| a == ["--engine", "stub"])
         {
             if let Some(target) =
-                oxe_control::checkpoint::inspect(&m.model).map_err(|e| format!("FITQ: {e}"))?
+                crate::admission_cmd::inspect_fitq(&m.model).map_err(|e| format!("FITQ: {e}"))?
             {
                 return Ok(Self {
                     qwen4: true,
                     moe: target.experts_bytes > 0 || target.architecture.contains("moe"),
                     trained: 1_048_576,
-                    quant: true,
+                    quant: target.ple_bytes == 0,
                     fitq: Some(target),
                     ..Default::default()
                 });

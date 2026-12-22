@@ -329,6 +329,7 @@ fn checkpoint(
                     | "cuteafd.json"
                     | "special_tokens_map.json"
                     | "tokenizer.model"
+                    | "tiktoken.model"
                     | "added_tokens.json"
                     | "vocab.json"
                     | "merges.txt"
@@ -382,6 +383,7 @@ pub fn prepare_checkpoint(
         INDEX,
         MANIFEST,
         "cuteafd.json",
+        "tiktoken.model",
         "tokenizer_config.json",
         "chat_template.jinja",
         "generation_config.json",
