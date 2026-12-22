@@ -78,7 +78,6 @@ impl Mixed {
                     std::slice::from_raw_parts_mut(q.buffers[0].mapped.unwrap().as_ptr(), X_BYTES)
                 });
             }
-            #[cfg(feature = "suffix")]
             _ => unreachable!(),
         }
         q.write(1, weights);
