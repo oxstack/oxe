@@ -5,6 +5,8 @@ use crate::{check, code::CodeId, invalid, Result};
 pub enum TileOrder {
     InputMajor,
     OutputMajor,
+    /// Ultra trellises interleave 16-byte planes across up to 32 K tiles.
+    Grouped32,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct MatrixPlan {
@@ -24,10 +26,13 @@ impl MatrixPlan {
                 && self.unit > 0.
                 && self.unit.is_finite(),
         )?;
-        check(if self.code == CodeId::Plain8 {
+        check(if self.order == TileOrder::Grouped32 {
+            matches!(self.code, CodeId::T1p5 | CodeId::T2 | CodeId::T2p5)
+        } else if self.code == CodeId::Plain8 {
             self.unit == 1.
         } else {
-            self.code.name().starts_with('t') == (self.order == TileOrder::OutputMajor)
+            self.code == CodeId::T1p5
+                || self.code.name().starts_with('t') == (self.order == TileOrder::OutputMajor)
         })?;
         (self.n / 16)
             .checked_mul(self.k / 16)
@@ -41,7 +46,7 @@ impl MatrixPlan {
         }
         let i = match self.order {
             TileOrder::InputMajor => k * (self.n / 16) + n,
-            TileOrder::OutputMajor => n * (self.k / 16) + k,
+            TileOrder::OutputMajor | TileOrder::Grouped32 => n * (self.k / 16) + k,
         };
         i * self.code.spec().tile_bytes
     }

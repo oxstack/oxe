@@ -115,7 +115,9 @@ mod arm {
                 libc::mprotect(mid, page, libc::PROT_WRITE | libc::PROT_READ),
                 0
             );
-            let a = acts(16);
+            let mut a = acts(16);
+            a[0].q.fill(i8::MIN);
+            a[1].q.fill(i8::MAX);
             for &id in CodeId::ALL {
                 let c = id.spec();
                 let len = c.tile_bytes;
@@ -160,11 +162,20 @@ mod arm {
     #[test]
     fn shapes() {
         for &code in CodeId::ALL {
-            for (n, k) in [(2048, 512), (512, 2048), (2048, 2048)] {
+            for (n, k) in [(48, 384), (2048, 512), (512, 2048), (2048, 2048)] {
                 let p = plan(code, n, k);
                 let c = code.spec();
                 let w = bytes(p.bytes().unwrap());
-                let a = acts(k / 128 * 16);
+                let mut a = acts(k / 128 * 16);
+                // A logical 47 x 383 uses complete physical tiles. The last
+                // input lane is zero and the last output lane is discarded.
+                if n == 48 {
+                    for x in &mut a[32..] {
+                        x.sum -= i32::from(x.q[127]);
+                        x.q[127] = 0;
+                    }
+                    assert!(plan(code, 47, 383).bytes().is_err());
+                }
                 let mut expected = vec![0i32; k / 128 * 16 * n];
                 for r in 0..n / 16 {
                     for col in 0..k / 16 {
@@ -195,7 +206,7 @@ mod arm {
                         }
                     }
                 }
-                for t in [1, 2, 3, 4, 5, 7, 8, 12, 16] {
+                for t in 1..=16 {
                     let batch: Vec<_> = a
                         .as_chunks::<16>()
                         .0
@@ -203,6 +214,33 @@ mod arm {
                         .flat_map(|x| x[..t].iter().copied())
                         .collect();
                     for backend in backends() {
+                        if n == 48 {
+                            let m = Projection {
+                                plan: p,
+                                weights: &w,
+                                scales: &[1.; 48],
+                                out_signs: None,
+                            };
+                            let mut y = vec![0.; n * t];
+                            m.project(&batch, &mut y, backend).unwrap();
+                            for token in 0..t {
+                                for lane in 0..47 {
+                                    let mut value = 0.;
+                                    for b in 0..3 {
+                                        let x = &batch[b * t + token];
+                                        let dot = expected[(b * 16 + token) * n + lane];
+                                        value += (dot as f32
+                                            + (c.offset as f32 - c.centre) * x.sum as f32)
+                                            * x.scale;
+                                    }
+                                    assert_eq!(
+                                        y[token * n + lane],
+                                        value * p.unit,
+                                        "{code:?} {backend:?} T={t}"
+                                    );
+                                }
+                            }
+                        }
                         cpu::blocks(p, &w, &batch, backend, |b, j, r, part| {
                             assert_eq!(
                                 part,
@@ -286,6 +324,11 @@ mod arm {
             for t in 1..=16 {
                 let mut out = vec![0.; 16 * t];
                 m.project(&a[..2 * t], &mut out, Backend::Auto).unwrap();
+                for backend in backends() {
+                    let mut actual = vec![0.; 16 * t];
+                    m.project(&a[..2 * t], &mut actual, backend).unwrap();
+                    assert_eq!(actual, out, "{code:?} T={t} {backend:?}");
+                }
                 for (j, &got) in out.iter().enumerate() {
                     let mut y = 0.;
                     for b in 0..2 {
@@ -537,7 +580,7 @@ fn v2_vectors() {
         assert_eq!(crate::validate::sha(&q), digest, "{name}");
         count += 1;
     }
-    assert_eq!(count, 10);
+    assert_eq!(count, 11);
     for code in [CodeId::T2p5, CodeId::T3p5] {
         let mut ring = vec![0; code.spec().tile_bytes.div_ceil(32) * 4];
         let last = (code.spec().b * 8).div_ceil(32) - 1;
@@ -582,4 +625,24 @@ fn shared_cache_and_rejection() {
     );
     key.rot = 64;
     assert!(cache.prepare(key, &[1.; 128], &[0; 16]).is_err());
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn disjoint_activation_blocks() {
+    use crate::activation::Activation128;
+    let x: Vec<_> = (0..384 * 3).map(|i| (i % 87) as f32 - 42.).collect();
+    let signs = [67; 48];
+    let mut out = [Activation128::prepare(&[0.; 128], None).unwrap(); 9];
+    let (left, right) = out.split_at_mut(3);
+    Activation128::prepare_blocks(&x, 384, Some(&signs), 1, right).unwrap();
+    Activation128::prepare_blocks(&x, 384, Some(&signs), 0, left).unwrap();
+    for (i, b) in out.iter().enumerate() {
+        let start = (i % 3) * 384 + (i / 3) * 128;
+        let a =
+            Activation128::prepare(x[start..][..128].try_into().unwrap(), Some(&[67; 16])).unwrap();
+        assert_eq!((a.q, a.scale, a.sum), (b.q, b.scale, b.sum));
+    }
+    assert!(Activation128::prepare_blocks(&x, 384, None, usize::MAX, &mut out).is_err());
+    assert!(Activation128::prepare_rows(&x, 384, None, &mut out[..6]).is_err());
 }

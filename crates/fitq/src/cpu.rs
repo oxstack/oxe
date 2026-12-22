@@ -10,28 +10,62 @@ pub enum Backend {
 mod native {
     use super::*;
     use crate::{check, code::CodeId, invalid};
-    type Kernel = unsafe extern "C" fn(*const u8, *const i8, *mut i32, usize, CodeId, usize);
+    #[repr(C)]
+    struct Strip {
+        count: usize,
+        column_bytes: usize,
+        phase_bytes: usize,
+        output_bytes: usize,
+        denom: i32,
+        correction: i32,
+    }
+    const _: () = assert!(std::mem::size_of::<Strip>() == 40);
     unsafe extern "C" {
-        fn fitq_sdot(w: *const u8, a: *const i8, y: *mut i32, t: usize, c: CodeId, stride: usize);
-        fn fitq_i8mm(w: *const u8, a: *const i8, y: *mut i32, t: usize, c: CodeId, stride: usize);
-        fn fitq_accumulate(
-            part: *const i32,
+        fn fitq_strip_sdot(
+            w: *const u8,
+            a: *const Activation128,
             out: *mut f32,
-            denom: i32,
-            correction: i32,
-            alpha: f32,
+            t: usize,
+            c: u32,
+            k: usize,
+            strip: &Strip,
+            panel: *mut i32,
         );
+        #[cfg(test)]
+        fn fitq_sdot(w: *const u8, a: *const i8, y: *mut i32, t: usize, c: CodeId, stride: usize);
+        fn fitq_strip_i8mm(
+            w: *const u8,
+            a: *const Activation128,
+            out: *mut f32,
+            t: usize,
+            c: u32,
+            k: usize,
+            strip: &Strip,
+            panel: *mut i32,
+        );
+        #[cfg(test)]
+        fn fitq_i8mm(w: *const u8, a: *const i8, y: *mut i32, t: usize, c: CodeId, stride: usize);
         fn fitq_scale(x: *mut f32, scales: *const f32, n: usize, unit: f32);
         fn fitq_inverse(x: *mut f32, s: *const u8);
     }
-    fn kernel(backend: Backend, t: usize, code: CodeId) -> Result<Kernel> {
+    // Conservative crossovers from repeated full projections on X Plus.
+    // Fq6 did not show a sustained advantage at the larger batch sizes.
+    fn faster_mm(code: CodeId, t: usize) -> bool {
+        match code {
+            CodeId::Fq2p5 | CodeId::Fq3p5 => t >= 8,
+            CodeId::Fq2 | CodeId::Fq3 | CodeId::Fq4 | CodeId::T1p5 => t >= 4,
+            CodeId::Plain8 => t >= 3,
+            _ => false,
+        }
+    }
+    fn use_mm(backend: Backend, t: usize, code: CodeId) -> Result<bool> {
         check(std::arch::is_aarch64_feature_detected!("dotprod"))?;
         let mm = std::arch::is_aarch64_feature_detected!("i8mm");
         match backend {
             Backend::I8mm if !mm => Err(invalid()),
-            Backend::I8mm => Ok(fitq_i8mm),
-            Backend::Auto if mm && code == CodeId::Fq2p5 && t >= 8 => Ok(fitq_i8mm),
-            _ => Ok(fitq_sdot),
+            Backend::I8mm => Ok(true),
+            Backend::Auto if mm && faster_mm(code, t) => Ok(true),
+            _ => Ok(false),
         }
     }
     #[cfg(test)]
@@ -43,9 +77,11 @@ mod native {
     ) -> Result<[[i32; 16]; 16]> {
         check(w.len() == code.spec().tile_bytes && (1..=16).contains(&a.len()))?;
         let mut out = [[0; 16]; 16];
+        let mm = use_mm(backend, a.len(), code)?;
+        let run = if mm { fitq_i8mm } else { fitq_sdot };
         // SAFETY: exactly one tile, one 16-byte activation per token, T bounded above.
         unsafe {
-            kernel(backend, a.len(), code)?(
+            run(
                 w.as_ptr(),
                 a.as_ptr().cast(),
                 out.as_mut_ptr().cast(),
@@ -66,6 +102,7 @@ mod native {
     ) -> Result<()> {
         strip(p, w, a, backend, 0..p.n, visit)
     }
+    #[cfg(test)]
     fn strip(
         p: MatrixPlan,
         w: &[u8],
@@ -78,7 +115,8 @@ mod native {
         let nb = p.k / 128;
         let t = a.len() / nb;
         check((1..=16).contains(&t) && a.len() == nb * t)?;
-        let run = kernel(backend, t, p.code)?;
+        let mm = use_mm(backend, t, p.code)?;
+        let run = if mm { fitq_i8mm } else { fitq_sdot };
         // Fixed 8 KiB panel. At decode this streams 128 adjacent tiles per phase.
         let mut panel = [[0i32; 16]; 128];
         let width = panel.len() / t;
@@ -124,8 +162,7 @@ mod native {
         validated: Option<&ValidatedScales<'_>>,
     ) -> Result<()> {
         let p = m.plan;
-        p.bytes()?;
-        check(p.k.is_multiple_of(128))?;
+        check(p.bytes()? == m.weights.len() && p.k.is_multiple_of(128))?;
         let t = a.len() / (p.k / 128);
         check(
             (1..=16).contains(&t)
@@ -159,28 +196,58 @@ mod native {
             256
         };
         let correction = ((spec.offset as f32 - spec.centre) * denom as f32) as i32;
+        check(a.len() == t * (p.k / 128))?;
+        let run = if use_mm(backend, t, p.code)? {
+            fitq_strip_i8mm
+        } else {
+            fitq_strip_sdot
+        };
+        // Grouped dispatch entries gather a tile from the original row base.
+        let grouped = p.order == crate::descriptor::TileOrder::Grouped32;
+        let dispatch = match (grouped, p.code) {
+            (true, CodeId::T1p5) => 18,
+            (true, CodeId::T2) => 19,
+            (true, CodeId::T2p5) => 20,
+            _ => p.code as u32,
+        };
+        let (column_bytes, phase_bytes) = if grouped {
+            (p.k / 16 * spec.tile_bytes, 0)
+        } else if p.code == CodeId::Plain8 {
+            (16 * p.k, 16)
+        } else if p.order == crate::descriptor::TileOrder::InputMajor {
+            (spec.tile_bytes, p.n / 16 * spec.tile_bytes)
+        } else {
+            (p.k / 16 * spec.tile_bytes, spec.tile_bytes)
+        };
         out.fill(0.);
-        strip(
-            p,
-            m.weights,
-            a,
-            backend,
-            start..start + len,
-            |b, token, n, part| {
-                let x = &a[b * t + token];
-                let y = &mut out[token * len + (n - start)..][..16];
-                // SAFETY: one complete 16-lane partial/output pair.
-                unsafe {
-                    fitq_accumulate(
-                        part.as_ptr(),
-                        y.as_mut_ptr(),
-                        denom,
-                        correction * x.sum,
-                        x.scale / denom as f32,
-                    )
-                };
-            },
-        )?;
+        let mut panel = [[0i32; 16]; 128];
+        let width = panel.len() / t;
+        for col in (0..len / 16).step_by(width) {
+            let strip = Strip {
+                count: width.min(len / 16 - col),
+                column_bytes,
+                phase_bytes,
+                output_bytes: len * 4,
+                denom,
+                correction,
+            };
+            let off = p.tile(start / 16 + col, 0);
+            // SAFETY: the validated tile grid spans the full weight slice. Each
+            // of K/128 blocks reads T contiguous activations and uses count*T
+            // scratch rows. Each output row has len/16 complete tiles.
+            unsafe {
+                run(
+                    m.weights[off..].as_ptr(),
+                    a.as_ptr(),
+                    out[col * 16..].as_mut_ptr(),
+                    t,
+                    dispatch,
+                    p.k,
+                    &strip,
+                    panel.as_mut_ptr().cast(),
+                )
+            };
+        }
         for row in out.chunks_exact_mut(len) {
             // SAFETY: both slices have N lanes, a positive multiple of 16.
             unsafe { fitq_scale(row.as_mut_ptr(), m.scales[start..].as_ptr(), len, p.unit) };

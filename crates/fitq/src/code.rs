@@ -74,4 +74,22 @@ codes! {
  T4 "t4" 8 2 3 1 4 28.5 0x3DF62ACF 0;
  T5 "t5" 8 3 3 4 7 114.5 0x3D073D59 128;
  T6 "t6" 8 4 3 4 3 112.5 0x3D16A4F8 128;
+ T1p5 "t1p5" 6 0 0 1 0 126.35547 0x3C99E99B 128;
+}
+
+impl CodeId {
+    /// Trellis wire numbers are independent of the native dispatch table.
+    pub fn code_id(self) -> Option<u32> {
+        Some(match self {
+            Self::T1p5 => 7,
+            Self::T2 => 0,
+            Self::T2p5 => 1,
+            Self::T3 => 2,
+            Self::T3p5 => 3,
+            Self::T4 => 4,
+            Self::T5 => 5,
+            Self::T6 => 6,
+            _ => return None,
+        })
+    }
 }

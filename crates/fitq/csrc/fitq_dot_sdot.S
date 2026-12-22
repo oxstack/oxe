@@ -91,3 +91,9 @@ Ldual_four:
 Ldual_one:
  dual_single
  br x15
+#ifdef __APPLE__
+#define STRIP _fitq_strip_sdot
+#else
+#define STRIP fitq_strip_sdot
+#endif
+#include "fitq_strip.inc"

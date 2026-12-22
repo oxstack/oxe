@@ -7,7 +7,17 @@ use fitq::{
 };
 use std::time::Instant;
 fn main() -> std::io::Result<()> {
-    for code in [CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6] {
+    println!("codec T SDOT_GB/s I8MM_GB/s");
+    for code in [
+        CodeId::Fq2p5,
+        CodeId::Fq3p5,
+        CodeId::Fq6,
+        CodeId::Fq4,
+        CodeId::Plain8,
+        CodeId::Fq2,
+        CodeId::Fq3,
+        CodeId::T1p5,
+    ] {
         let k = 2048;
         let n = if code == CodeId::Fq6 { 4096 } else { 512 };
         let plan = MatrixPlan {
@@ -23,7 +33,7 @@ fn main() -> std::io::Result<()> {
             scales: &vec![1.; n],
             out_signs: Some(&vec![37; n / 8]),
         };
-        for t in [4, 5, 8, 16] {
+        for t in 1..=16 {
             let a = vec![Activation128::prepare(&[0.125; 128], None)?; k / 128 * t];
             let mut y = vec![0.; t * n];
             p.project(&a, &mut y, Backend::Sdot)?;
@@ -41,7 +51,11 @@ fn main() -> std::io::Result<()> {
                 v.sort_by(f64::total_cmp);
                 v[v.len() / 2]
             });
-            println!("{code:?} {t} SDOT={dot:.1}us I8MM={mm:.1}us");
+            println!(
+                "{code:?} {t} {:.4} {:.4}",
+                p.weights.len() as f64 / dot / 1000.,
+                p.weights.len() as f64 / mm / 1000.
+            );
         }
     }
     Ok(())

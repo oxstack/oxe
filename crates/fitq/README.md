@@ -23,12 +23,39 @@ inconsistency; they do not authenticate the publisher.
   A8. Use a new activation ID for each batch and a distinct group ID for each
   sign vector. One cache entry can serve all experts sharing those inputs.
   Native projection requires K divisible by 128, N divisible by 16, T=1–16,
-  identity or 128-wide rotations, and ARM64 dot product. `Backend::Auto`
-  selects SMMLA for fq2p5 at T >= 8 with I8MM, otherwise SDOT. Both can be forced.
+  and ARM64 dot product. `Activation128::prepare_rows` writes caller storage.
+  Workers can use `prepare_blocks` with disjoint slices of T entries per K
+  block. Both accept identity or 128-wide input rotations.
+  On I8MM cores, `Backend::Auto` selects SMMLA from T=3 for plain8, T=4
+  for fq2, fq3, fq4 and t1p5, and T=8 for fq2p5 and fq3p5. Other cases
+  use SDOT. Both paths can be forced. See [dispatch measurements](dispatch.md).
   Plain8 uses raw row-major bytes, not a packed trellis. SyAv uses denominator
   256 rather than 2 so the fractional centre survives integer accumulation.
 * `reference-decode` exposes the offline decoder and FP64 inverse rotations;
   production dispatch never calls them. Unsupported execution returns an error.
+
+## Ultra safetensors
+
+T1p5 uses trellis wire ID 7. The Rust enum discriminant indexes the existing
+native dispatch table separately. A 16 × 16 tile occupies 12 little-endian
+words. Each step advances six bits around the ring and decodes four bytes
+from a 24-bit window using the SyAv multiply and mask. The centre is
+32347/256. The codec works in output-major v1 and input-major v2 manifests.
+
+Use `mmap_vq::UltraShard::open(path, sha256)` with a trusted lowercase
+whole-file digest for standalone ultra shards. Keep each shard immutable.
+`expert(prefix, index)` selects one grouped matrix from the four `tq_*`
+tensors. Pass index zero for a single matrix. Call the expert's
+`prepare_rows` with at least `rotation` scratch floats and then call
+`projection.project_range`. The native kernel gathers one tile at a time
+from groups of up to 32 tiles. The packed row scales include the unit.
+
+`vq(prefix)` borrows the mapped PLE codes, centroids and optional FP16
+gains. `MmapVq::open` also works directly on a standalone shard. Call
+`lookup(row, out)` with `dim()` FP32 slots. The 32 × 4 book uses eight
+LSB-first indices per five bytes. The 256 × 8 book uses byte indices.
+
+## Verification
 
 Run `cargo test -p fitq --release` and `crates/fitq/check-asm.sh` on ARM64.
 For the Linux PMU benchmark, pin to a single core and run
@@ -53,3 +80,7 @@ copyright notice: [original specification and its credited author](https://api.g
 The specification's reference code is Apache-2.0. The native implementation
 is independent. FITQ 2.0 layout and code IDs follow the
 [2.0 format writer and code table](https://api.github.com/repositories/1325923153/contents/gptqmodel/exllamav3/modules/quant/exl3_lib/fitq2.py?ref=bc982122b6f787bc1579e30c86780741a9597f91).
+
+The [ultra format extension](https://api.github.com/repositories/1494263296/commits/2c12de2a9485c7ad4407811bf0d7776ce2c5c967)
+defines the trellis and PLE layouts. Its implementation is Apache-2.0.
+The readers and kernels here were written independently.
