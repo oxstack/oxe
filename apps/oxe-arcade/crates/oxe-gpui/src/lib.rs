@@ -1,4 +1,6 @@
 //! Mount inside a gpui_component::Root after gpui_component::init.
+mod advertise;
+use advertise::AdvertiseDraft;
 mod autostart;
 #[cfg(target_os = "macos")]
 mod cli_path;
@@ -119,7 +121,20 @@ fn choices(rows: &[Json]) -> impl Iterator<Item = (&str, Mode)> {
     rows.iter().filter_map(move |row| {
         let id = row["id"].as_str().filter(|id| !id.is_empty())?;
         let mode = kind(row);
-        if mode == Mode::Chat && !oxe_control::catalog::visible_text(id, row["mode"].as_str()) {
+        if row["advertised"] == false {
+            return None;
+        }
+        if mode == Mode::Chat
+            && !match row["mode"].as_str() {
+                Some(mode) if row["base_id"].is_string() => oxe_control::catalog::ModelRoute {
+                    base_id: row["base_id"].as_str().unwrap_or(id),
+                    mode,
+                    kind: row["kind"].as_str().unwrap_or("text"),
+                }
+                .selectable_text(),
+                legacy => oxe_control::catalog::visible_text(id, legacy),
+            }
+        {
             return None;
         }
         if mode != Mode::Create {
@@ -245,6 +260,7 @@ pub struct OxeArcadeView {
     overlay: Option<Overlay>,
     mode: Mode,
     snapshot: Option<Snapshot>,
+    advertise: Option<AdvertiseDraft>,
     status_revision: u64,
     model: String,
     node: usize,
@@ -491,6 +507,7 @@ impl OxeArcadeView {
             events: None,
             chat: Chat::default(),
             snapshot: None,
+            advertise: None,
             status_revision: 0,
             model: String::new(),
             node: 0,
@@ -763,9 +780,20 @@ impl OxeArcadeView {
                 // Serialize refreshes with this subscription. Switching endpoints
                 // drops the task, so an old response cannot replace the new catalog.
                 if matches!(update, control::Update::Catalog) {
-                    let result = cx
+                    let refresh = this
+                        .read_with(cx, |v, _| {
+                            v.snapshot.as_ref().is_some_and(|s| s.advertise_config)
+                                && v.advertise.as_ref().is_none_or(AdvertiseDraft::can_refresh)
+                        })
+                        .unwrap_or(false);
+                    let (result, editor) = cx
                         .background_executor()
-                        .spawn(async move { client::catalog(addr) })
+                        .spawn(async move {
+                            (
+                                client::catalog(addr),
+                                refresh.then(|| client::get_advertise(addr).ok()).flatten(),
+                            )
+                        })
                         .await;
                     if this
                         .update(cx, |v, cx| {
@@ -778,6 +806,9 @@ impl OxeArcadeView {
                                         && !p.active()
                                     {
                                         p.catalog_loaded(&models);
+                                    }
+                                    if let Some(editor) = editor {
+                                        AdvertiseDraft::refresh(&mut v.advertise, editor);
                                     }
                                     s.models = models;
                                     s.integrations = integrations;
@@ -948,7 +979,15 @@ impl OxeArcadeView {
                 self.start_engine(cx);
                 self.check_reload_started();
             }
-            Event::Snapshot(data) => {
+            Event::Snapshot(mut data) => {
+                if self.snapshot.as_ref().and_then(|s| s.control) != data.control
+                    || !data.advertise_config
+                {
+                    self.advertise = None;
+                }
+                if let Some(editor) = data.advertise.take() {
+                    AdvertiseDraft::refresh(&mut self.advertise, editor);
+                }
                 if let Some(addr) = data.control {
                     self.listen(addr, cx);
                 }
@@ -1363,13 +1402,15 @@ fn text_choices_hide_legacy_aliases_and_image_modes_stay_addressable() {
         json!({"id":"qwen4:fast"}),
         json!({"id":"qwen4:turbo"}),
         json!({"id":"custom","kind":"text","mode":"fast"}),
+        json!({"id":"quick","base_id":"qwen4","kind":"text","mode":"fast"}),
+        json!({"id":"hidden","kind":"text","advertised":false}),
     ];
     for mode in QUALITY {
         rows.push(json!({"id":format!("art:{mode}"),"base_id":"art","kind":"image","mode":mode}));
     }
     assert_eq!(
         choices(&rows).map(|(s, _)| s).collect::<Vec<_>>(),
-        ["qwen4", "art"]
+        ["qwen4", "quick", "art"]
     );
     for mode in QUALITY {
         assert_eq!(

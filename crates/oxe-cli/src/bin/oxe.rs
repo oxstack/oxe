@@ -3601,6 +3601,13 @@ fn build_version() -> &'static str {
 }
 
 fn main() {
+    // A supervisor launched outside a no-swap scope re-enters here before
+    // exec. Wait for the parent to verify the child policy before loading.
+    if let Some(result) =
+        oxe_supervisor::platform::child_entry(&std::env::args_os().skip(1).collect::<Vec<_>>())
+    {
+        return result.unwrap_or_else(|e| die(&format!("local child: {e}")));
+    }
     sched::cli::exit_zero_on_epipe(); // F-CI9: `| head` ends with status 0, not a core dump
     if std::env::args().skip(1).collect::<Vec<_>>() == ["--version"] {
         println!("oxe {}", build_version());

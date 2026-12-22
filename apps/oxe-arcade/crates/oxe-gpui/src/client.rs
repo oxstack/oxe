@@ -2,6 +2,7 @@
 use crate::fleet::Master;
 use async_channel::Sender;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use oxe_control::advertise::{AdvertiseApplyResponse, AdvertiseConfigResponse, AdvertisePatch};
 use serde_json::{Value as Json, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -31,6 +32,8 @@ pub struct Snapshot {
     pub control: Option<std::net::SocketAddr>,
     pub jobs: Json,
     pub integrations: Json,
+    pub advertise_config: bool,
+    pub advertise: Option<AdvertiseConfigResponse>,
     pub launcher: Option<std::path::PathBuf>,
     pub curated: Vec<Json>,
     pub single_file_qwen4_mtp: bool,
@@ -58,6 +61,34 @@ fn agent(timeout: u64) -> ureq::Agent {
         .build()
         .into()
 }
+pub fn get_advertise(addr: std::net::SocketAddr) -> Result<AdvertiseConfigResponse> {
+    if !addr.ip().is_loopback() {
+        return Err("Choose a loopback engine".into());
+    }
+    Ok(serde_json::from_value(get_json(
+        &agent(10),
+        &format!("http://{addr}/_control/v1/advertise"),
+    )?)?)
+}
+
+pub fn save_advertise(
+    addr: std::net::SocketAddr,
+    patch: &AdvertisePatch,
+) -> Result<AdvertiseApplyResponse> {
+    if !addr.ip().is_loopback() {
+        return Err("Choose a loopback engine".into());
+    }
+    let bytes = agent(25)
+        .put(format!("http://{addr}/_control/v1/advertise"))
+        .header("Content-Type", "application/json")
+        .send(serde_json::to_vec(patch)?)?
+        .body_mut()
+        .with_config()
+        .limit(4 << 20)
+        .read_to_vec()?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 pub fn reload(addr: std::net::SocketAddr) -> Result<()> {
     if !addr.ip().is_loopback() {
         return Err("Reload requires a local engine".into());
@@ -135,6 +166,10 @@ pub fn discover(base: &str) -> Result<Snapshot> {
                 .map(std::mem::take)
                 .unwrap_or_default(),
             control: Some(addr),
+            advertise_config: caps["advertise_config"] == true,
+            advertise: (caps["advertise_config"] == true)
+                .then(|| get_advertise(addr).ok())
+                .flatten(),
             jobs: jobs.get_mut("jobs").map(Json::take).unwrap_or_default(),
             integrations: get("/_control/v1/integrations").unwrap_or_default(),
             launcher,

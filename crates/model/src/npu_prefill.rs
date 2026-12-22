@@ -101,6 +101,16 @@ pub enum NpuAttnMode {
     Off,
 }
 
+static NPU_ATTN_OVERRIDE: std::sync::OnceLock<NpuAttnMode> = std::sync::OnceLock::new();
+
+pub fn set_npu_attn_override(mode: NpuAttnMode) {
+    let _ = NPU_ATTN_OVERRIDE.set(mode);
+}
+
+pub fn npu_attn_override() -> Option<NpuAttnMode> {
+    NPU_ATTN_OVERRIDE.get().copied()
+}
+
 impl NpuAttnMode {
     pub fn name(self) -> &'static str {
         match self {
@@ -124,6 +134,9 @@ impl NpuAttnMode {
         #[cfg(test)]
         if let Some(m) = TEST_NPU_ATTN_MODE.with(|c| c.get()) {
             return m;
+        }
+        if let Some(mode) = npu_attn_override() {
+            return mode;
         }
         std::env::var("OXE_NPU_ATTN")
             .map(|v| Self::parse(&v))

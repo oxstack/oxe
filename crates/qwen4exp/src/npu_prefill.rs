@@ -1637,11 +1637,22 @@ struct QsaAttnState {
     tile_ok: AtomicBool,
 }
 
+// QSA uses the same on/off gate for all enabled policies. Keep the requested
+// policy in the arithmetic identity even on devices with only QSA v2.
+static NPU_ATTN_OVERRIDE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+pub fn set_npu_attn_override(mode: &'static str) {
+    let _ = NPU_ATTN_OVERRIDE.set(mode);
+}
+
 /// Read `OXE_NPU_ATTN` env toggle (`off|0|false|no` disables Wave 10B QSA HMX; default enabled).
 fn qsa_npu_attn_env_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_QSA_NPU_ATTN_ENABLED.with(|c| c.get()) {
         return v;
+    }
+    if let Some(mode) = NPU_ATTN_OVERRIDE.get() {
+        return *mode != "off";
     }
     std::env::var("OXE_NPU_ATTN")
         .map(|v| {
@@ -3902,7 +3913,11 @@ impl Qwen4NpuPrefill {
     /// `OXE_NPU_ATTN=off` / Wave 9-10A fallback with Wave 10B QSA HMX attention.
     pub fn qsa_attn_identity(&self) -> &'static str {
         if self.qsa_attn_active() {
-            "qsa-v2"
+            match NPU_ATTN_OVERRIDE.get().copied() {
+                Some("hybrid") => "qsa-v2-hybrid",
+                Some("only") => "qsa-v2-only",
+                _ => "qsa-v2",
+            }
         } else {
             "qsa-off"
         }

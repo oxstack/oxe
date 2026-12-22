@@ -56,6 +56,13 @@ with migration guidance. Missing/unknown fields, invalid values and anonymous-bu
 overflow fail closed during discovery. Full-size addition is checked at cold launch
 before authentication or process creation.
 
+An enabled `fast` or `turbo` profile that changes context, KV mode, prefill or
+CPU placement launches a separate child. Supply a full `oxa.local.limits` entry
+under its resolved alias (for example, `synthetic:fast`), with the matching
+`context_window`, `max_output` and an `allocation_budget` qualified for that
+child's arguments. Scratch space can grow with context even after accounting
+for KV. Profiles that share the base launch use its limits.
+
 Admission requires `MemAvailable >= weights file size + KV + scratch + MTP state + margin`:
 
 - `C = ceil(context_window / 256) * 256` matches native context allocation rounding.

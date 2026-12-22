@@ -1,6 +1,8 @@
 //! oxe-server CLI. Flags mirror llama-server's where they mean the same thing; llama-only
 //! flags that the controller passes are accepted and ignored (listed in IGNORED).
 
+mod prepare_flags;
+
 use serde_json::{Map, Value as Json};
 use server::engine::{Engine, StubEngine};
 use server::generate::Worker;
@@ -11,6 +13,8 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
+  [--oxe-w4a8-moe off|auto|on] [--oxe-w8a8 off|auto|on|2pass|3pass|nofwht]
+  [--oxe-npu-attn auto|hybrid|only|off] [--oxe-placement auto|quiet|all]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--oxe-kv-quant f16|q8_0|q4_0 (f16 only on oxe, q4_0 uses Q8_0 K + Q4_0 V, lossy)]
@@ -296,6 +300,7 @@ fn main() {
     let mut stub_decode_us: u64 = 0;
     let mut oxe_cpus: Option<String> = None;
     let mut oxe_prefill_cpus: Option<String> = None;
+    let mut prepare = prepare_flags::Flags::default();
     let mut oxe_npu_prefill: Option<String> = None;
     #[cfg(feature = "npu-prefill")]
     let mut oxe_npu_go_file: Option<String> = None;
@@ -752,6 +757,11 @@ fn main() {
                 let _ = v;
                 flash_cache_pref_set = true;
             }
+            "--oxe-w4a8-moe" | "--oxe-w8a8" | "--oxe-npu-attn" | "--oxe-placement" => {
+                prepare
+                    .parse(a, &need(i))
+                    .unwrap_or_else(prepare_flags::invalid);
+            }
             "--oxe-npu-prefill" => {
                 let v = need(i);
                 if matches!(v.trim().to_ascii_lowercase().as_str(), "none" | "off") {
@@ -1002,6 +1012,9 @@ fn main() {
         }
         i += used;
     }
+    prepare
+        .apply(oxe_npu_prefill.is_some(), &mut oxe_cpus)
+        .unwrap_or_else(prepare_flags::invalid);
     if let Some(mode) = oxe_npu_prefill.as_deref() {
         if !mode.eq_ignore_ascii_case("auto") && engine != "oxe" && engine != "qwen4" {
             eprintln!(
@@ -1978,13 +1991,19 @@ fn main() {
             } else {
                 None
             };
-            let (qwen4_threads, qwen4_threads_batch) =
-                if let Some(t) = team.as_ref().filter(|_| !explicit && oxe_cpus.is_none()) {
-                    let n = t.len().min(9);
-                    (n, n)
+            let (qwen4_threads, qwen4_threads_batch) = if let Some(t) = team
+                .as_ref()
+                .filter(|_| !explicit && (oxe_cpus.is_none() || prepare.placed))
+            {
+                let n = if prepare.placed {
+                    t.len()
                 } else {
-                    (qwen4_threads, qwen4_threads_batch)
+                    t.len().min(9)
                 };
+                (n, n)
+            } else {
+                (qwen4_threads, qwen4_threads_batch)
+            };
             let eng = match server::qwen4_engine::Qwen4Engine::open_placed(
                 std::path::Path::new(&model),
                 n_ctx,
