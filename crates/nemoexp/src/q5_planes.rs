@@ -499,7 +499,7 @@ impl Q5Planes {
         }
     }
 
-    /// Exact `0-ULP` `4+1` argmax screen for `M=1` (`2-pass` with top-`K` exact warm start).
+    /// Exact `0-ULP` `4+1` argmax screen for `M=1` (one exact seed tile per partition).
     /// Returns `(best_id, best_score)` and `b0_rows_evaluated`.
     pub(crate) fn argmax_m1(
         &self,
@@ -550,7 +550,7 @@ impl Q5Planes {
             .collect();
 
         // Pass 1: Straight-line 4-bit high-plane scan (453 MB at 262K×3072, exact q4.S layout!).
-        // Reuse thread-local `mids` scratch and fuse per-chunk top-K directly into Pass 1
+        // Reuse thread-local `mids` scratch and score per-chunk seeds directly in Pass 1
         // (eliminates 1.05 MB zero-init alloc + single-threaded 262K-row scan per token).
         use std::cell::RefCell;
         thread_local! {
@@ -566,8 +566,8 @@ impl Q5Planes {
             let mut mids = cell.borrow_mut();
             mids.resize(n_hi * width, 0.0);
             let mids = &mut mids[..n_hi * width];
-            let mut local_tops: Vec<Vec<(f32, usize)>> = if width == 1 {
-                (0..n_chunks).map(|_| Vec::with_capacity(cap)).collect()
+            let mut seeds = if width == 1 {
+                vec![(f32::NEG_INFINITY, 0usize); n_chunks]
             } else {
                 Vec::new()
             };
@@ -578,7 +578,7 @@ impl Q5Planes {
                 let use_asm = false;
                 crate::dispatch::chunks_pair(
                     mids,
-                    &mut local_tops,
+                    &mut seeds,
                     (per_tiles * 4, 1),
                     1,
                     |ci, md, top_slot| {
@@ -614,21 +614,26 @@ impl Q5Planes {
                                 md[t * 4..t * 4 + 4].copy_from_slice(&out);
                             }
                         }
-                        let top = &mut top_slot[0];
-                        top.clear();
-                        let base_id = t_start * 4;
-                        for (i, &m) in md.iter().enumerate() {
-                            if top.len() == cap && m <= top[cap - 1].0 {
-                                continue;
-                            }
-                            let pos = top.partition_point(|&(v, _)| v >= m);
-                            if pos < cap {
-                                if top.len() == cap {
-                                    top.pop();
-                                }
-                                top.insert(pos, (m, base_id + i));
+                        // Use the strongest midpoint in each partition to
+                        // seed the cutoff. Four exact scores in one native
+                        // tile replace the serial top-K scalar rescan. All
+                        // other rows still face the same conservative bound.
+                        let mut winner = 0;
+                        for i in 1..md.len() {
+                            if md[i] > md[winner] {
+                                winner = i;
                             }
                         }
+                        let tile = t_start + winner / 4;
+                        let mut scores = [0.; 4];
+                        self.exact_tile_m1(tile, blocks, &mut scores);
+                        let mut best = (scores[0], tile * 4);
+                        for (r, score) in scores.into_iter().enumerate() {
+                            if score.is_nan() || score > best.0 {
+                                best = (score, tile * 4 + r);
+                            }
+                        }
+                        top_slot[0] = best;
                     },
                 );
             } else {
@@ -654,23 +659,9 @@ impl Q5Planes {
             for lane in 0..width {
                 let bx = &blocks[lane * k..][..k];
                 let l2_hi = x_l2[lane].unwrap();
-                let mut top: Vec<(f32, usize)> = Vec::with_capacity(cap);
-                if width == 1 {
-                    for part in &local_tops {
-                        for &(m, id) in part {
-                            if top.len() == cap && m <= top[cap - 1].0 {
-                                break;
-                            }
-                            let pos = top.partition_point(|&(v, _)| v >= m);
-                            if pos < cap {
-                                if top.len() == cap {
-                                    top.pop();
-                                }
-                                top.insert(pos, (m, id));
-                            }
-                        }
-                    }
-                } else {
+                let mut top: Vec<(f32, usize)> = Vec::new();
+                if width != 1 {
+                    top.reserve(cap);
                     for t in 0..full_tiles {
                         let base = (t * width + lane) * 4;
                         for r in 0..4 {
@@ -691,9 +682,12 @@ impl Q5Planes {
                 let best_bits = AtomicU32::new(f32_to_ord(f32::NEG_INFINITY));
                 let mut best = (f32::NEG_INFINITY, 0usize);
                 let mut nan_hit = false;
-                for &(_, id) in &top {
-                    let s = self.row_dot_exact(id, bx);
-                    total_b0 += 1;
+                total_b0 += (4 * seeds.len() + top.len()) as u64;
+                for (s, id) in seeds
+                    .iter()
+                    .copied()
+                    .chain(top.iter().map(|&(_, id)| (self.row_dot_exact(id, bx), id)))
+                {
                     if s.is_nan() {
                         nan_hit = true;
                         break;

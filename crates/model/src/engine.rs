@@ -7035,10 +7035,9 @@ impl<'a> Engine<'a> {
         let mut out = Vec::with_capacity(draft.len() + 1);
         loop {
             let base = out.len();
-            // On the eight-core CPU a 32-row run lost throughput to
-            // two 16-row runs. Keep the logical window independent of the
-            // kernel tile and recheck attention boundaries at every step.
-            let tile = self.verify_lanes().min(16).min(draft.len() + 1 - base);
+            // The engine owns the physical lane budget. Recheck attention
+            // boundaries at each tile even within a single proposal.
+            let tile = self.verify_lanes().min(draft.len() + 1 - base);
             let n = self.speculative_lanes_at(self.pos(), tile);
             let winners = self.verify(pool, &inputs[base..base + n]);
             for (i, &id) in winners[..n].iter().enumerate() {
