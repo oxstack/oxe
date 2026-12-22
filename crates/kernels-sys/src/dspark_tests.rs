@@ -41,9 +41,28 @@ fn gu7_matches_separate_projections() {
             tmp.as_mut_ptr(),
         )
     };
-    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-        assert_eq!(*a, b, "byte {i}");
+    for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(a, b, "byte {i}");
     }
+
+    // Compact staging writes exactly seven adjacent blocks.
+    let mut compact = [0x77; 7 * 292 + 4];
+    // SAFETY: same input and scratch spans and seven complete output blocks.
+    unsafe {
+        draft::gu7_strided(
+            gate.as_ptr(),
+            up.as_ptr(),
+            input.as_ptr(),
+            compact.as_mut_ptr(),
+            packed.as_mut_ptr(),
+            tmp.as_mut_ptr(),
+            292,
+        );
+    }
+    for (lane, block) in compact[..7 * 292].as_chunks::<292>().0.iter().enumerate() {
+        assert_eq!(block, &expected[lane * 9344..][..292], "lane {lane}");
+    }
+    assert_eq!(compact[7 * 292..], [0x77; 4]);
 }
 
 #[test]

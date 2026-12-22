@@ -12578,6 +12578,7 @@ impl<'a> Engine<'a> {
         wg: &WeightRef,
         wu: &WeightRef,
         rows: Range<usize>,
+        lane_start: usize,
     ) -> bool {
         let row = rows.start;
         let run = match rows.len() {
@@ -12610,7 +12611,10 @@ impl<'a> Engine<'a> {
             acts[i] = ts.acts.get(wg.qtype(), &ts.xn);
             g[i] = ts.g[..256].as_mut_ptr();
             u[i] = ts.u[..256].as_mut_ptr();
-            dst[i] = self.scratch.hsh_q.ptr_at(i, ActType::Q8K.bytes(row));
+            dst[i] = self
+                .scratch
+                .hsh_q
+                .ptr_at(lane_start + i, ActType::Q8K.bytes(row));
         }
         // SAFETY: shared_packed and split_rows give this thread exclusive
         // ownership of complete blocks per lane. Each scratch row and
@@ -12647,10 +12651,8 @@ impl<'a> Engine<'a> {
         let lt = self.layer(l).moe();
         let wr = *self.w(lt.router);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let (rows, projected) = if let Some(Some(panel)) = self
-            .ordered_routers
-            .get(l)
-            .filter(|_| self.trace.is_none() && tss.len() <= 16)
+        let (rows, projected) = if let Some(Some(panel)) =
+            self.ordered_routers.get(l).filter(|_| self.trace.is_none())
         {
             // Split 160 experts by whole panels. Every worker uses the same
             // partition even if a streaming width check fails on one core.
@@ -12658,16 +12660,18 @@ impl<'a> Engine<'a> {
             let owned = edge(tid)..edge(tid + 1);
             let done = owned.is_empty()
                 || (owned.len() <= 256
-                    && panel.with_output(
-                        owned.start,
-                        owned.len(),
-                        tss.iter().map(|ts| ts.xn.as_slice()),
-                        |lane, src| {
-                            // SAFETY: this worker owns the complete panel until the router barrier.
-                            unsafe { self.scratch.router.at(lane, owned.clone()) }
-                                .copy_from_slice(src);
-                        },
-                    ));
+                    && tss.chunks(16).enumerate().all(|(tile, group)| {
+                        panel.with_output(
+                            owned.start,
+                            owned.len(),
+                            group.iter().map(|ts| ts.xn.as_slice()),
+                            |lane, src| {
+                                // SAFETY: this worker owns the complete panel until the router barrier.
+                                unsafe { self.scratch.router.at(tile * 16 + lane, owned.clone()) }
+                                    .copy_from_slice(src);
+                            },
+                        )
+                    }));
             (owned, done)
         } else {
             (rows, false)
@@ -12729,32 +12733,40 @@ impl<'a> Engine<'a> {
         if !sh_rows.is_empty() {
             let (wg, wu) = (*self.w(lt.gate_shexp), *self.w(lt.up_shexp));
             let n = sh_rows.len();
-            if self.shared_packed(l, nt) && self.try_shared_expert(tss, &wg, &wu, sh_rows.clone()) {
-                // shared_packed excludes tracing and float consumers.
-                return;
-            }
-            self.mv_xn_lanes(tss, &wg, 0, sh_rows.clone(), |_, ts| ts.g.as_mut_ptr());
-            self.mv_xn_lanes(tss, &wu, 0, sh_rows.clone(), |_, ts| ts.u.as_mut_ptr());
-            for (ln, ts) in tss.iter_mut().enumerate() {
-                if self.shared_packed(l, nt) {
-                    let at = ActType::Q8K;
-                    // SAFETY: split_rows assigns complete disjoint blocks in this case.
-                    let q = unsafe {
-                        self.scratch
-                            .hsh_q
-                            .at(ln, at.bytes(sh_rows.start)..at.bytes(sh_rows.end))
-                    };
-                    assert!(kernels_sys::wave5::gate(
-                        &ts.g[..n],
-                        &ts.u[..n],
-                        q,
-                        &mut ts.moe_h
-                    ));
+            let packed = self.shared_packed(l, nt);
+            let width = if packed { 16 } else { MAX_BATCH_ROWS };
+            for (tile, group) in tss.chunks_mut(width).enumerate() {
+                let lane_start = tile * width;
+                if packed && self.try_shared_expert(group, &wg, &wu, sh_rows.clone(), lane_start) {
                     continue;
                 }
-                // SAFETY: this thread owns h_shared rows `sh_rows`.
-                let hs = unsafe { self.scratch.hsh.at(ln, sh_rows.clone()) };
-                ops::swiglu(&ts.g[..n], &ts.u[..n], hs);
+                self.mv_xn_lanes(group, &wg, 0, sh_rows.clone(), |_, ts| ts.g.as_mut_ptr());
+                self.mv_xn_lanes(group, &wu, 0, sh_rows.clone(), |_, ts| ts.u.as_mut_ptr());
+                for (ln, ts) in group.iter_mut().enumerate() {
+                    let lane = lane_start + ln;
+                    if packed {
+                        let at = ActType::Q8K;
+                        // SAFETY: split_rows assigns complete disjoint blocks in this case.
+                        let q = unsafe {
+                            self.scratch
+                                .hsh_q
+                                .at(lane, at.bytes(sh_rows.start)..at.bytes(sh_rows.end))
+                        };
+                        assert!(kernels_sys::wave5::gate(
+                            &ts.g[..n],
+                            &ts.u[..n],
+                            q,
+                            &mut ts.moe_h
+                        ));
+                    } else {
+                        // SAFETY: this thread owns h_shared rows `sh_rows`.
+                        let hs = unsafe { self.scratch.hsh.at(lane, sh_rows.clone()) };
+                        ops::swiglu(&ts.g[..n], &ts.u[..n], hs);
+                    }
+                }
+            }
+            if packed {
+                return;
             }
         }
         if self.trace.is_some() {
@@ -13178,8 +13190,10 @@ impl<'a> Engine<'a> {
             return;
         }
         // Common verify batches do not need eight 128-entry pointer tables.
-        if (self.verify_panels || self.cpm5_expert) && users.len() <= 16 {
-            self.expert_panel::<16>(tss, l, e, users);
+        if self.verify_panels || self.cpm5_expert {
+            for group in users.chunks(16) {
+                self.expert_panel::<16>(tss, l, e, group);
+            }
         } else {
             self.expert_panel::<MAX_BATCH_ROWS>(tss, l, e, users);
         }
@@ -13678,8 +13692,8 @@ impl<'a> Engine<'a> {
                 let e = tss[0].ids[j] as usize;
                 self.moe_fused_one_expert(tss, l, e, &[(0, j)], store);
             }
-            // Wave 2 Part A: all `nt` cores cooperate on `(rem * ff_exp) / 8` 8-row groups of
-            // `gate+up` for experts `full..k`, writing SwiGLU into L2-hot `self.scratch.h[0][0..rem*ff_exp]`.
+            // Wave 2A: cooperate on the remainder's gate/up rows. Assign whole
+            // cache lines of SwiGLU scratch when the expert width allows it.
             let lt = self.layer(l).moe();
             let (wg, wu, wd) = (
                 *self.w(lt.gate_exps),
@@ -13687,10 +13701,20 @@ impl<'a> Engine<'a> {
                 *self.w(lt.down_exps),
             );
             let ff_exp = d.ff_exp;
-            let exp_groups = ff_exp / 8;
-            let gu_groups = rem * exp_groups;
-            let g0 = gu_groups * tid / nt;
-            let g1 = gu_groups * (tid + 1) / nt;
+            let group = if ff_exp.is_multiple_of(16) { 16 } else { 8 };
+            let gu_groups = rem * (ff_exp / group);
+            let edge = |i| gu_groups * i / nt * group;
+            let paired = self.cpm5_expert
+                && ff_exp == 512
+                && wg.k == 2048
+                && wu.k == 2048
+                && matches!(
+                    wg.layout,
+                    crate::weights::Layout::Packed(QType::Q4K | QType::Q6K)
+                )
+                && wu.layout == wg.layout
+                && self.only_q8k(&wg)
+                && self.only_q8k(&wu);
             let ts = &mut tss[0];
             let ag = if wg.is_f32() {
                 std::ptr::null()
@@ -13703,80 +13727,86 @@ impl<'a> Engine<'a> {
                 ts.acts.get(wu.qtype(), &ts.xn)
             };
             let xp = ts.xn.as_ptr();
-            for tile in self
-                .tiles
-                .ranges(&self.tiles.gate, gu_groups * 8, g0 * 8..g1 * 8, 8)
-            {
-                let (g0, g1) = (tile.start / 8, tile.end / 8);
-                for ri in 0..rem {
-                    let eg0 = ri * exp_groups;
-                    let eg1 = eg0 + exp_groups;
-                    let a = g0.max(eg0).min(eg1) - eg0;
-                    let b = g1.max(eg0).min(eg1) - eg0;
-                    if a < b {
-                        let r0 = a * 8;
-                        let r1 = b * 8;
-                        let nr = r1 - r0;
-                        let e = ts.ids[full + ri] as usize;
+            for tile in self.tiles.ranges(
+                &self.tiles.gate,
+                gu_groups * group,
+                edge(tid)..edge(tid + 1),
+                group,
+            ) {
+                if tile.is_empty() {
+                    continue;
+                }
+                for ri in tile.start / ff_exp..tile.end.div_ceil(ff_exp) {
+                    let offset = ri * ff_exp;
+                    let r0 = tile.start.saturating_sub(offset);
+                    let r1 = (tile.end - offset).min(ff_exp);
+                    let nr = r1 - r0;
+                    let e = ts.ids[full + ri] as usize;
+                    // SAFETY: each claimed tile exclusively owns its SwiGLU rows.
+                    let dst = unsafe { self.scratch.h.at(0, offset + r0..offset + r1) };
+                    // SAFETY: both packed matrices start at a complete panel
+                    // and share the same cached Q8_K input.
+                    if paired
+                        && unsafe {
+                            kernels_sys::wave9::expert_slice(
+                                wg.qtype(),
+                                wg.rows_ptr(e, r0),
+                                wu.rows_ptr(e, r0),
+                                ag,
+                                dst.as_mut_ptr(),
+                                nr,
+                            )
+                        }
+                    {
+                        self.prof_w(&wg, nr);
+                        self.prof_w(&wu, nr);
+                    } else {
                         self.mv_lanes(&wg, e, r0..r1, 1, &[ts.g.as_mut_ptr()], &[xp], &[ag]);
                         self.mv_lanes(&wu, e, r0..r1, 1, &[ts.u.as_mut_ptr()], &[xp], &[au]);
-                        // SAFETY: thread owns [ri * ff_exp + r0 .. ri * ff_exp + r1) of self.scratch.h[0].
-                        let dst =
-                            unsafe { self.scratch.h.at(0, ri * ff_exp + r0..ri * ff_exp + r1) };
                         ops::swiglu(&ts.g[..nr], &ts.u[..nr], dst);
                     }
                 }
             }
             self.ibar(ctx);
-            // Wave 2 Part B: all `nt` cores split `((rem + 1) * n_embd) / 8` 8-row groups across
-            // `down_exps[full..k]` + `down_shexp`, quantizing only the `rem` rows they touch.
+            // Wave 2B: keep contiguous down panels. Each worker quantizes an
+            // expert only once for all the rows it owns.
             let down_at = wd.qtype().act();
             let hq_bytes = down_at.bytes(ff_exp);
             let ne_groups = ne / 8;
             let down_groups = (rem + 1) * ne_groups;
             let d0 = down_groups * tid / nt;
             let d1 = down_groups * (tid + 1) / nt;
-            for tile in self
-                .tiles
-                .ranges(&self.tiles.down, down_groups * 8, d0 * 8..d1 * 8, 8)
-            {
-                let (d0, d1) = (tile.start / 8, tile.end / 8);
-                for ri in 0..rem {
-                    let dg0 = ri * ne_groups;
-                    let dg1 = dg0 + ne_groups;
-                    let a = d0.max(dg0).min(dg1) - dg0;
-                    let b = d1.max(dg0).min(dg1) - dg0;
-                    if a < b {
-                        let r0 = a * 8;
-                        let r1 = b * 8;
-                        let e = tss[0].ids[full + ri] as usize;
-                        // SAFETY: self.scratch.h[0][ri*ff_exp..(ri+1)*ff_exp] complete since ibar, read-only.
-                        let hrow = unsafe {
-                            std::slice::from_raw_parts(
-                                self.scratch.h.ptr_at(0, ri * ff_exp),
-                                ff_exp,
-                            )
-                        };
-                        let ad = if wd.is_f32() {
-                            std::ptr::null()
-                        } else {
-                            quantize_act(down_at, hrow, &mut tss[0].moe_hq[..hq_bytes]);
-                            tss[0].moe_hq.as_ptr()
-                        };
-                        let od = self
-                            .scratch
-                            .epart
-                            .ptr_at(0, (full + ri) * expert_stride(ne) + r0);
-                        self.mv_lanes(&wd, e, r0..r1, 1, &[od], &[hrow.as_ptr()], &[ad]);
-                    }
+            for ri in 0..rem {
+                let offset = ri * ne_groups;
+                let a = d0.saturating_sub(offset).min(ne_groups);
+                let b = d1.saturating_sub(offset).min(ne_groups);
+                if a == b {
+                    continue;
                 }
-                let sg0 = rem * ne_groups;
-                let sg1 = sg0 + ne_groups;
-                let sa = d0.max(sg0).min(sg1) - sg0;
-                let sb = d1.max(sg0).min(sg1) - sg0;
-                if sa < sb {
-                    self.moe_fused_shexp_chunk(tss, l, sa * 8..sb * 8, &mut sh_quantized, nt);
-                }
+                let r0 = a * 8;
+                let r1 = b * 8;
+                let e = tss[0].ids[full + ri] as usize;
+                // SAFETY: the barrier published this complete read-only SwiGLU row.
+                let hrow = unsafe {
+                    std::slice::from_raw_parts(self.scratch.h.ptr_at(0, ri * ff_exp), ff_exp)
+                };
+                let ad = if wd.is_f32() {
+                    std::ptr::null()
+                } else {
+                    quantize_act(down_at, hrow, &mut tss[0].moe_hq[..hq_bytes]);
+                    tss[0].moe_hq.as_ptr()
+                };
+                let od = self
+                    .scratch
+                    .epart
+                    .ptr_at(0, (full + ri) * expert_stride(ne) + r0);
+                self.mv_lanes(&wd, e, r0..r1, 1, &[od], &[hrow.as_ptr()], &[ad]);
+            }
+            let shared = rem * ne_groups;
+            let sa = d0.saturating_sub(shared);
+            let sb = d1.saturating_sub(shared);
+            if sa < sb {
+                self.moe_fused_shexp_chunk(tss, l, sa * 8..sb * 8, &mut sh_quantized, nt);
             }
             return n;
         }
@@ -15039,8 +15069,106 @@ impl<'a> Engine<'a> {
             }
             return;
         }
+        let plane_eligible = !linear_drop
+            && !alternate
+            && d.arch == "minicpm5_moe"
+            && (!self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
+            && self.trace.is_none()
+            && !mtp
+            && draft.is_none()
+            && w.layout == crate::weights::Layout::Packed(QType::Q6K)
+            && w.k == 2048
+            && w.rows == 130560
+            && !self.ws.streams(&w, self.n_slots)
+            && w.n_expert == 1
+            && (1..=16).contains(&mask.count_ones())
+            // Wide Q6_K won the DSpark sweep. The joint scan is opt-in.
+            && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0 || kernels_sys::plane_head_joint());
+        let plane = plane_eligible
+            .then(|| {
+                self.planes.get_or_init(|| {
+                    // SAFETY: validated packed output spans w.bytes for the lifetime of self.
+                    PlaneHead(unsafe {
+                        kernels_sys::open_plane_head(w.rows_ptr(0, 0), w.bytes, w.rows as i32)
+                    } as usize)
+                })
+            })
+            .filter(|head| head.0 != 0);
         let mut selected = false;
-        if self.tiles.rows != 0
+        if let Some(head) = plane.filter(|_| rows.end <= w.rows && rows.len() >= 2) {
+            let mut acts = [std::ptr::null(); MAX_LANES];
+            let mut dense = [0; MAX_LANES];
+            let mut nl = 0;
+            for (ln, ts) in tss.iter_mut().enumerate() {
+                if mask & (1 << ln) != 0 {
+                    dense[ln] = nl;
+                    acts[nl] = ts.acts.get(QType::Q6K, &ts.xn);
+                    nl += 1;
+                }
+            }
+            let mut hits = [kernels_sys::PlaneHit::default(); 32];
+            let mut watch = [kernels_sys::PlaneHit::default(); MAX_LANES];
+            let mut parents = [0; MAX_LANES];
+            for (j, &(par, _, tok)) in cand_hits[..n_cand_hits].iter().enumerate() {
+                watch[j].id = tok as i32;
+                parents[j] = dense[par as usize] as i32;
+            }
+            // Shared thresholds scan each lane separately. Use local top-two
+            // lists for the joint assembly scan and merge them at gather.
+            // SAFETY: each activation covers eight blocks. Watch and parent
+            // arrays have one entry per child. Gather merges all partitions.
+            selected = unsafe {
+                if nl == 1 {
+                    let seed = run
+                        .toks
+                        .get(mask.trailing_zeros() as usize)
+                        .copied()
+                        .unwrap_or(u32::MAX);
+                    ffi::oxe_plane_top2_seeded(
+                        head.0 as *const _,
+                        rows.start as i32,
+                        rows.end as i32,
+                        acts.as_ptr(),
+                        hits.as_mut_ptr(),
+                        watch.as_mut_ptr(),
+                        parents.as_ptr(),
+                        n_cand_hits as i32,
+                        seed as i32,
+                    )
+                } else {
+                    ffi::oxe_plane_topk(
+                        head.0 as *const _,
+                        rows.start as i32,
+                        rows.end as i32,
+                        acts.as_ptr(),
+                        nl as i32,
+                        2,
+                        hits.as_mut_ptr(),
+                        watch.as_mut_ptr(),
+                        parents.as_ptr(),
+                        n_cand_hits as i32,
+                    )
+                }
+            };
+            if selected {
+                self.prof_w(&w, rows.len());
+                for ln in 0..tss.len() {
+                    if mask & (1 << ln) != 0 {
+                        let i = dense[ln] * 2;
+                        best[ln] = (hits[i].score, hits[i].id as u32);
+                        best2[ln] = (hits[i + 1].score, hits[i + 1].id as u32);
+                    }
+                }
+                for (j, &(_, child, _)) in cand_hits[..n_cand_hits].iter().enumerate() {
+                    self.cand_val[child as usize + lane_off]
+                        .store(watch[j].score.to_bits(), Relaxed);
+                }
+            }
+        }
+        // Plane partitions have fixed owners. A failed partition must fall back
+        // on its own rows, so it cannot join the dynamic head queue.
+        if plane.is_none()
+            && self.tiles.rows != 0
             && scan == HeadScan::Full
             && !mtp
             && !alternate
@@ -15067,101 +15195,6 @@ impl<'a> Engine<'a> {
                 }
             }
             selected = true;
-        }
-        if !selected && !linear_drop
-            && !alternate
-            && d.arch == "minicpm5_moe"
-            && (!self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
-            && self.trace.is_none()
-            && !mtp
-            && draft.is_none()
-            && w.layout == crate::weights::Layout::Packed(QType::Q6K)
-            && w.k == 2048
-            && w.rows == 130560
-            && !self.ws.streams(&w, self.n_slots)
-            && w.n_expert == 1
-            && rows.end <= w.rows
-            && rows.len() >= 2
-            && (1..=16).contains(&mask.count_ones())
-            // Wide Q6_K won the DSpark sweep. The joint scan is opt-in.
-            && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0 || kernels_sys::plane_head_joint())
-        {
-            let head = self.planes.get_or_init(|| {
-                // SAFETY: validated packed output spans w.bytes for the lifetime of self.
-                PlaneHead(unsafe {
-                    kernels_sys::open_plane_head(w.rows_ptr(0, 0), w.bytes, w.rows as i32)
-                } as usize)
-            });
-            if head.0 != 0 {
-                let mut acts = [std::ptr::null(); MAX_LANES];
-                let mut dense = [0; MAX_LANES];
-                let mut nl = 0;
-                for (ln, ts) in tss.iter_mut().enumerate() {
-                    if mask & (1 << ln) != 0 {
-                        dense[ln] = nl;
-                        acts[nl] = ts.acts.get(QType::Q6K, &ts.xn);
-                        nl += 1;
-                    }
-                }
-                let mut hits = [kernels_sys::PlaneHit::default(); 32];
-                let mut watch = [kernels_sys::PlaneHit::default(); MAX_LANES];
-                let mut parents = [0; MAX_LANES];
-                for (j, &(par, _, tok)) in cand_hits[..n_cand_hits].iter().enumerate() {
-                    watch[j].id = tok as i32;
-                    parents[j] = dense[par as usize] as i32;
-                }
-                // Shared thresholds scan each lane separately. Use local top-two
-                // lists for the joint assembly scan and merge them at gather.
-                // SAFETY: each activation covers eight blocks. Watch and parent
-                // arrays have one entry per child. Gather merges all partitions.
-                selected = unsafe {
-                    if nl == 1 {
-                        let seed = run
-                            .toks
-                            .get(mask.trailing_zeros() as usize)
-                            .copied()
-                            .unwrap_or(u32::MAX);
-                        ffi::oxe_plane_top2_seeded(
-                            head.0 as *const _,
-                            rows.start as i32,
-                            rows.end as i32,
-                            acts.as_ptr(),
-                            hits.as_mut_ptr(),
-                            watch.as_mut_ptr(),
-                            parents.as_ptr(),
-                            n_cand_hits as i32,
-                            seed as i32,
-                        )
-                    } else {
-                        ffi::oxe_plane_topk(
-                            head.0 as *const _,
-                            rows.start as i32,
-                            rows.end as i32,
-                            acts.as_ptr(),
-                            nl as i32,
-                            2,
-                            hits.as_mut_ptr(),
-                            watch.as_mut_ptr(),
-                            parents.as_ptr(),
-                            n_cand_hits as i32,
-                        )
-                    }
-                };
-                if selected {
-                    self.prof_w(&w, rows.len());
-                    for ln in 0..tss.len() {
-                        if mask & (1 << ln) != 0 {
-                            let i = dense[ln] * 2;
-                            best[ln] = (hits[i].score, hits[i].id as u32);
-                            best2[ln] = (hits[i + 1].score, hits[i + 1].id as u32);
-                        }
-                    }
-                    for (j, &(_, child, _)) in cand_hits[..n_cand_hits].iter().enumerate() {
-                        self.cand_val[child as usize + lane_off]
-                            .store(watch[j].score.to_bits(), Relaxed);
-                    }
-                }
-            }
         }
         // T=1 unchunked LM-head fast path: eliminates head_chunk=256 fragmentation (36-120x
         // redundant q8_pre hoisting + prefetch stalls per thread) and streams directly into

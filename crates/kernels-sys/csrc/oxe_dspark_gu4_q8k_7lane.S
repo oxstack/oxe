@@ -1,9 +1,10 @@
 // One 256-row tile, three SMMLA pairs followed by an SDOT lane.
 // x0 gate, x1 up, x2 contiguous Q8_K input, x3 strided Q8_K output,
-// x4 packed pair scratch (4416 bytes), x5 projection scratch (5120 bytes).
+// x4 packed pair scratch (4416 bytes), x5 projection scratch (5120 bytes),
+// x6 output lane stride in bytes.
 // The caller reuses the draft scratch, keeping the worker frame small.
-OXE_FUNC_BEGIN(oxe_dspark_gu4_q8k_7lane)
-OXE_SYM(oxe_dspark_gu4_q8k_7lane):
+OXE_FUNC_BEGIN(oxe_dspark_gu4_q8k_7lane_strided)
+OXE_SYM(oxe_dspark_gu4_q8k_7lane_strided):
     stp x29,x30,[sp,#-80]!
     mov x29,sp
     stp x19,x20,[sp,#16]
@@ -17,7 +18,7 @@ OXE_SYM(oxe_dspark_gu4_q8k_7lane):
     mov x23,x4
     mov x24,x5
     mov w25,#3
-    mov x26,#9344
+    mov x26,x6
 1:
     mov x7,x21
     add x8,x7,#2336
@@ -93,4 +94,4 @@ OXE_SYM(oxe_dspark_gu4_q8k_7lane):
     ldp x25,x26,[sp,#64]
     ldp x29,x30,[sp],#80
     ret
-OXE_FUNC_END(oxe_dspark_gu4_q8k_7lane)
+OXE_FUNC_END(oxe_dspark_gu4_q8k_7lane_strided)

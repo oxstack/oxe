@@ -4325,6 +4325,87 @@ mod tsunami {
 
     #[cfg(draft_asm)]
     #[test]
+    fn minicpm5_projection_slices_have_no_wave12_fallbacks() {
+        if !wave14_range() || !minicpm5::expert_supported() {
+            return;
+        }
+        let mut shapes = std::collections::BTreeSet::new();
+        for (expert, k, rows) in [
+            (false, 2048, 4096usize), // Q and gate
+            (false, 2048, 256),       // K and V
+            (false, 4096, 2048),      // O
+            (true, 2048, 512),        // routed gate and up
+            (true, 512, 2048),        // routed down
+        ] {
+            for nt in [7, 8, 10, 11, 12] {
+                for tid in 0..nt {
+                    let edge = |i| rows / 8 * i / nt;
+                    shapes.insert((expert, k, 8 * (edge(tid + 1) - edge(tid))));
+                }
+            }
+        }
+        for nt in [7, 8, 10, 11, 12] {
+            let rem = 16 % nt;
+            for (k, expert_rows, group, experts) in
+                [(2048usize, 512usize, 16usize, rem), (512, 2048, 8, rem + 1)]
+            {
+                let total = expert_rows * experts / group;
+                for tid in 0..nt {
+                    let start = total * tid / nt * group;
+                    let end = total * (tid + 1) / nt * group;
+                    for e in 0..rem {
+                        let base = e * expert_rows;
+                        let rows = (base + expert_rows)
+                            .min(end)
+                            .saturating_sub(base.max(start));
+                        if rows != 0 {
+                            shapes.insert((true, k, rows));
+                        }
+                    }
+                }
+            }
+        }
+        for nc in [8, 16, 24, 32] {
+            shapes.insert((false, 2048, nc));
+        }
+        for nc in [8, 16, 24, 64, 256, 512, 2048] {
+            shapes.insert((true, 2048, nc));
+            shapes.insert((true, 512, nc));
+        }
+        let mut rng = Rng::new(0x0870_015b);
+        for (expert, k, nc) in shapes {
+            for (ty, code) in [(QType::Q4K, 4), (QType::Q6K, 6)] {
+                let act = random_act(ActType::Q8K, k, &mut rng);
+                let src = random_rows(ty, nc, k, &mut rng);
+                let mut w = vec![0; src.len()];
+                repack(ty, &src, &mut w, nc, k);
+                let mut want = vec![0.; nc];
+                gemv(ty, k, &mut want, &w, &act);
+                let mut out = vec![f32::NAN; nc + 2];
+                // SAFETY: exactly nc packed weight rows, one activation and
+                // nc separate output floats between two sentinels.
+                let used = unsafe {
+                    let y = out[1..].as_mut_ptr();
+                    if expert {
+                        try_gemv_expert_1lane(ty, k, y, w.as_ptr(), act.as_ptr(), nc)
+                    } else {
+                        oxe_w14_slice(code, k as i32, y, w.as_ptr(), act.as_ptr(), nc as i32)
+                    }
+                };
+                assert!(
+                    used,
+                    "missing native dispatch: {ty:?} {k}x{nc} expert={expert}"
+                );
+                assert!(out[0].is_nan() && out[nc + 1].is_nan());
+                for (i, (a, b)) in out[1..=nc].iter().zip(want).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{ty:?} {k}x{nc} row {i}");
+                }
+            }
+        }
+    }
+
+    #[cfg(draft_asm)]
+    #[test]
     fn wave14_slices() {
         if !wave14_range() || !split_quant_supported() {
             return;

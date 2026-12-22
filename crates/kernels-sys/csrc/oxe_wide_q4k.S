@@ -89,7 +89,7 @@
     add x9,x14,#128
     add x9,x9,x10,lsl #5
     add x16,x14,x10,lsl #3
-    prfm pldl1strm,[x14,#2304]
+    prfm pldl1keep,[x14,#2304]
     // v28..31 are free through three pairs. Hoist both row
     // products for the first two pairs across the four steps.
 .if pairs <= 3
@@ -133,11 +133,9 @@
     movi v30.4s,#0
     movi v31.4s,#0
 .endif
-    prfm pldl1strm,[x9,#2304]
-    prfm pldl1strm,[x9,#2432]
     .rept 4
     movi v14.16b,#15
-    ldnp q9,q11,[x9]
+    ldp q9,q11,[x9]
     add x9,x9,#64
     and v8.16b,v9.16b,v14.16b
     and v10.16b,v11.16b,v14.16b
