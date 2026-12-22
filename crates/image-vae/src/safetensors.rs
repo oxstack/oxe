@@ -179,6 +179,32 @@ impl SafeTensors {
         self.metadata.as_ref()
     }
 
+    /// Read native BF16 for row-wise HMX packing without expanding a whole
+    /// projection to F32. Only streamed files use this bounded window.
+    pub fn streamed_bf16(&self, name: &str, shape: &[usize]) -> Result<Option<Vec<u8>>, String> {
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        let Some(info) = self.info(name) else {
+            return Ok(None);
+        };
+        if info.dtype != "BF16" {
+            return Ok(None);
+        }
+        let len = info.data_end - info.data_start;
+        if info.shape != shape
+            || len > 128 << 20
+            || shape.iter().try_fold(2usize, |s, &d| s.checked_mul(d)) != Some(len)
+        {
+            return Err(format!("invalid BF16 projection {name}"));
+        }
+        use std::os::unix::fs::FileExt;
+        let mut bytes = vec![0; len];
+        file.read_exact_at(&mut bytes, (self.data_base + info.data_start) as u64)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(bytes))
+    }
+
     /// Returns `(shape, values)` for a tensor converted to f32.
     #[expect(clippy::chunks_exact_to_as_chunks)]
     pub fn tensor_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {

@@ -816,14 +816,14 @@ pub struct IdeogramHmx<'a> {
     open: &'a dyn Fn() -> Result<Box<dyn oxn::Backend>, String>,
     format: crate::plan::ImageFormat,
     current: std::cell::RefCell<Option<crate::backend::HmxWindow>>,
+    disk_cache: bool,
     cache: std::cell::Cell<Option<oxn::linear::stream::Cache>>,
 }
 impl<'a> IdeogramHmx<'a> {
-    pub fn with_cache(self, model: &std::path::Path) -> Self {
-        self.cache.set(oxn::linear::stream::Cache::open(
-            model,
-            &format!("dit-{:?}", self.format),
-        ));
+    pub fn with_cache(mut self, model: &std::path::Path) -> Self {
+        let cache = oxn::linear::stream::Cache::open(model, &format!("dit-{:?}", self.format));
+        self.disk_cache = cache.is_some();
+        self.cache.set(cache);
         self
     }
 
@@ -837,14 +837,38 @@ impl<'a> IdeogramHmx<'a> {
             open,
             format,
             current: Default::default(),
+            disk_cache: false,
             cache: Default::default(),
             cancel: None,
         }
     }
 }
+struct Bf16Rows(Vec<u8>, usize);
+impl oxn::linear::WeightRows for Bf16Rows {
+    fn shape(&self) -> (usize, usize) {
+        (self.0.len() / (2 * self.1), self.1)
+    }
+    fn read_row(&self, i: usize, out: &mut [f32]) -> Result<(), String> {
+        let row = self
+            .0
+            .chunks_exact(2 * self.1)
+            .nth(i)
+            .ok_or("BF16 row outside matrix")?;
+        if out.len() != self.1 {
+            return Err("invalid BF16 row width".into());
+        }
+        for (d, &b) in out.iter_mut().zip(row.as_chunks::<2>().0) {
+            *d = f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16);
+        }
+        Ok(())
+    }
+}
 impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
     fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>, String> {
-        if std::env::var("OXE_IDEOGRAM_SWIGLU").as_deref() != Ok("1") {
+        if !self.disk_cache
+            || self.format != crate::plan::ImageFormat::W4A8
+            || std::env::var("OXE_IDEOGRAM_SWIGLU").as_deref() != Ok("1")
+        {
             return Ok(None);
         }
         match self.current.borrow_mut().as_mut() {
@@ -878,9 +902,22 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
                 self.cache.take(),
             )?);
         }
-        current
-            .as_mut()
-            .unwrap()
+        let window = current.as_mut().unwrap();
+        // Keep the packed disk cache lazy. Without one, expand BF16 rows
+        // directly into the pack workers' scratch, never a full F32 matrix.
+        if !self.disk_cache {
+            if let Some(bytes) = self.source.bf16_rows(key, &[o, k])? {
+                if bytes.len() != 2 * k * o {
+                    return Err("invalid BF16 matrix size".into());
+                }
+                window.hint(key);
+                return window
+                    .window
+                    .project(key, x, k, o, || Ok(Bf16Rows(bytes, k)), self.cancel)
+                    .map(Some);
+            }
+        }
+        window
             .project(key, x, k, o, || self.tensor(key, &[o, k]), self.cancel)
             .map(Some)
     }
@@ -1322,4 +1359,20 @@ mod tests {
         assert!(between(&t, "submit:C", "wait:C").is_empty());
         assert!(between(&t, "submit:D", "wait:D").is_empty());
     }
+}
+
+#[test]
+fn bf16_pack_rows_preserve_bits() {
+    use oxn::linear::WeightRows;
+    let words = [0u16, 0x8000, 0x3f80, 0xbf80, 1, 0x7f7f];
+    let rows = Bf16Rows(words.into_iter().flat_map(u16::to_le_bytes).collect(), 3);
+    let mut out = [0.; 3];
+    for i in 0..2 {
+        rows.read_row(i, &mut out).unwrap();
+        assert_eq!(
+            out.map(f32::to_bits),
+            std::array::from_fn(|j| u32::from(words[i * 3 + j]) << 16)
+        );
+    }
+    assert!(rows.read_row(2, &mut out).is_err());
 }

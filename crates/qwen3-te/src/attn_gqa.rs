@@ -61,7 +61,7 @@ pub fn attention_gqa(
         2 => run::<2, 0>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
         // Keep the head width constant inside each worker so the compiler
         // can vectorize the 128-wide dot and value loops without tail checks.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(target_arch = "aarch64")]
         4 if hd == 128 => run::<4, 128>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
         4 => run::<4, 0>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
         8 => run::<8, 0>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),

@@ -22,6 +22,10 @@ mod apple;
 pub use apple::ImageWeights;
 
 pub trait Weights {
+    /// Optional output-major BF16 rows for direct accelerator packing.
+    fn bf16_rows(&self, _name: &str, _shape: &[usize]) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     fn cancellation(&self) -> Option<&std::sync::atomic::AtomicBool> {
         None
     }

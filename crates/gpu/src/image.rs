@@ -194,10 +194,66 @@ impl Queue {
     }
 }
 
-/// One bounded set of reusable staging buffers per decode.
+// Queue owns the instance, device, descriptors, staging buffers and
+// prerecorded dispatch. Keep one high-water allocation across calls. Shape
+// headers bound the active workgroups when a smaller dispatch follows.
+struct Resident {
+    shader: &'static [u8],
+    groups: [u32; 2],
+    lengths: [usize; 3],
+    queue: Queue,
+}
+
+fn resident() -> std::sync::MutexGuard<'static, Option<Resident>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Resident>>> =
+        std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn acquire<'a>(
+    slot: &'a mut Option<Resident>,
+    shader: &'static [u8],
+    coop: Option<&'static [u8]>,
+    mut lengths: [usize; 3],
+    mut groups: [u32; 2],
+) -> Option<&'a mut Queue> {
+    if let Some(old) = slot
+        .as_ref()
+        .filter(|r| r.shader == shader && !r.queue.failed)
+    {
+        for (x, y) in lengths.iter_mut().zip(old.lengths) {
+            *x = (*x).max(y);
+        }
+        for (x, y) in groups.iter_mut().zip(old.groups) {
+            *x = (*x).max(y);
+        }
+        if lengths == old.lengths && groups == old.groups {
+            return Some(&mut slot.as_mut()?.queue);
+        }
+    }
+    // Drop before replacement to keep simultaneous mappings bounded.
+    *slot = None;
+    let queue = coop
+        .and_then(|c| open(c, lengths, groups))
+        .or_else(|| open(shader, lengths, groups))?;
+    Some(
+        &mut slot
+            .insert(Resident {
+                shader,
+                groups,
+                lengths,
+                queue,
+            })
+            .queue,
+    )
+}
+
+/// A failed dispatch disables the remainder of this decode.
 #[derive(Default)]
 pub struct Convolver {
-    cached: Option<([usize; 3], Queue)>,
     unavailable: bool,
     pub calls: usize,
 }
@@ -244,24 +300,22 @@ impl Convolver {
             4 * (weights.len() + n),
             4 * rows * w * n,
         ];
-        if self.cached.as_ref().is_none_or(|(l, _)| *l != lengths) {
-            self.cached = None;
-            let Some(q) = open(
-                CONV,
-                lengths,
-                [n.div_ceil(32) as u32, (w * rows).div_ceil(32) as u32],
-            ) else {
-                self.unavailable = true;
-                return false;
-            };
-            self.cached = Some((lengths, q));
-        }
-        let q = &mut self.cached.as_mut().unwrap().1;
+        let mut slot = resident();
+        let Some(q) = acquire(
+            &mut slot,
+            CONV,
+            None,
+            lengths,
+            [n.div_ceil(32) as u32, (w * rows).div_ceil(32) as u32],
+        ) else {
+            self.unavailable = true;
+            return false;
+        };
         // SAFETY: exact lengths checked above. No dispatch is pending.
         unsafe {
             let b = q.mapped::<f32>(1);
             b[..n].copy_from_slice(bias);
-            b[n..].copy_from_slice(weights);
+            b[n..n + weights.len()].copy_from_slice(weights);
         }
         for start in (0..h).step_by(rows - 2) {
             let end = (start + rows - 2).min(h);
@@ -274,7 +328,7 @@ impl Convolver {
                     .copy_from_slice(&x[lo * w * k..hi * w * k]);
             }
             if q.dispatch().is_err() {
-                self.cached = None;
+                *slot = None;
                 self.unavailable = true;
                 return false;
             }
@@ -293,7 +347,7 @@ pub fn project(x: &[f32], weights: &[f32], k: usize, n: usize) -> Option<Vec<f32
     gemm(x, k, n, 0, |q| {
         // SAFETY: exactly k*n half values, before submission.
         unsafe {
-            q.mapped::<f16>(1).convert_from_f32_slice(weights);
+            q.mapped::<f16>(1)[..weights.len()].convert_from_f32_slice(weights);
         }
     })
 }
@@ -352,8 +406,9 @@ fn gemm(
     };
     let lengths = [16 + 2 * rows * k, len, 4 * rows * n];
     let groups = [(n / 32) as u32, (rows / 32) as u32];
-    let mut q = open(coop, lengths, groups).or_else(|| open(tile, lengths, groups))?;
-    pack(&mut q);
+    let mut slot = resident();
+    let q = acquire(&mut slot, tile, Some(coop), lengths, groups)?;
+    pack(q);
     let mut out = Vec::new();
     out.try_reserve_exact(m * n).ok()?;
     out.resize(m * n, 0.);
@@ -385,8 +440,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires hardware Vulkan FP16"]
+    fn reuse_across_shapes_and_weight_changes() {
+        for (m, k, n, w) in [
+            (545, 512, 256, 0.25),
+            (257, 256, 64, 0.125),
+            (257, 256, 64, -0.25),
+        ] {
+            let result = project(&vec![0.5; m * k], &vec![w; k * n], k, n).unwrap();
+            assert!(result.iter().all(|&y| y == 0.5 * w * k as f32));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires hardware Vulkan"]
+    fn convolution_transitions() {
+        let mut conv = Convolver::default();
+        for (w, k, n) in [(64, 64, 64), (32, 32, 32), (128, 32, 16)] {
+            let mut out = vec![0.; w * 67 * n];
+            assert!(conv.run(
+                &vec![0.5; w * 67 * k],
+                w,
+                k,
+                &vec![0.25; 9 * k * n],
+                &vec![1.; n],
+                &mut out
+            ));
+            for (i, px) in out.chunks_exact(n).enumerate() {
+                let taps = (if i % w == 0 || i % w == w - 1 { 2 } else { 3 })
+                    * (if i / w == 0 || i / w == 66 { 2 } else { 3 });
+                assert!(px.iter().all(|&v| v == 1. + (k * taps) as f32 / 8.));
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires cooperative matrix and tiled Vulkan"]
     fn packed_projections() {
+        check_projections(QCOOP);
+        check_projections(QTILE);
+    }
+
+    #[test]
+    #[ignore = "requires tiled Vulkan"]
+    fn tiled_projections() {
+        check_projections(QTILE);
+    }
+
+    fn check_projections(shader: &'static [u8]) {
         // Identity input exposes each scale, minimum and code independently.
         let (m, k, n) = (256, 256, 32);
         for format in [4, 8] {
@@ -417,7 +518,7 @@ mod tests {
                     }
                 }
             }
-            for shader in [QTILE, QCOOP] {
+            {
                 let mut q = open(shader, [16 + 2 * m * k, bytes.len(), 4 * m * n], [1, 8]).unwrap();
                 q.shape([m, k, n, format]);
                 q.write(1, &bytes);
@@ -440,8 +541,19 @@ mod tests {
     #[test]
     #[ignore = "requires hardware Vulkan FP16"]
     fn throughput() {
+        measure("tile", TILE);
+        measure("coop", COOP);
+    }
+
+    #[test]
+    #[ignore = "requires hardware Vulkan FP16"]
+    fn tiled_throughput() {
+        measure("tile", TILE);
+    }
+
+    fn measure(name: &str, code: &'static [u8]) {
         let (m, k, n) = (1152, 4608, 4608);
-        for (name, code) in [("tile", TILE), ("coop", COOP)] {
+        {
             let mut q = open(
                 code,
                 [16 + 2 * m * k, 2 * k * n, 4 * m * n],

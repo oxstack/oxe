@@ -26,7 +26,7 @@ int8-gemm = { path = "../int8-gemm" }
 name = "qwen3-te"
 path = "src/bin/qwen3-te.rs"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 sched = { path = "../sched" }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]

@@ -45,7 +45,7 @@ layout(binding=2,std430) writeonly buffer C { float c[]; };
 #define ACC coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseAccumulator>
 void main(){
     int i=int(gl_WorkGroupID.y)*32,j=int(gl_WorkGroupID.x)*32;
-    if(i>=m)return;
+    if(i>=m || j>=n)return;
     ACC acc[4][4];
     for(int r=0;r<4;r++)for(int s=0;s<4;s++)acc[r][s]=ACC(0.);
     for(int z=0;z<k;z+=8){
@@ -75,19 +75,35 @@ layout(binding=0,std430) readonly buffer A { int m,k,n,pad; f16vec4 a[]; };
 layout(binding=1,std430) readonly buffer B { f16vec4 b[]; };
 #endif
 layout(binding=2,std430) writeonly buffer C { vec4 c[]; };
+// Each workgroup consumes one 32x32 output tile. Load and decode
+// each input vector once per tile, sharing it across eight invocations.
+shared f16vec4 leftTile[256];
+shared f16vec4 rightTile[256];
 void main(){
+    int row=int(gl_WorkGroupID.y)*32,col=int(gl_WorkGroupID.x)*32;
+    if(row>=m || col>=n)return;
     int i=int(gl_GlobalInvocationID.y)*4,j=int(gl_GlobalInvocationID.x);
-    if(i>=m)return;
+    int lane=int(gl_LocalInvocationIndex);
     vec4 acc[4]=vec4[4](vec4(0),vec4(0),vec4(0),vec4(0));
-    for(int z=0;z<k/4;z++){
-        mat4 v;
+    for(int z=0;z<k/4;z+=8){
+        for(int idx=lane;idx<256;idx+=64){
+            int r=idx/8,t=z+idx%8;
+            leftTile[idx]=a[(row+r)*(k/4)+t];
 #ifdef QUANT
-        for(int s=0;s<4;s++)for(int t=0;t<4;t++)
-            v[s][t]=float(float16_t(weight((j*4+s)*k+z*4+t,pad)));
+            f16vec4 v;
+            for(int u=0;u<4;u++)v[u]=float16_t(weight((col+r)*k+t*4+u,pad));
+            rightTile[idx]=v;
 #else
-        for(int s=0;s<4;s++)v[s]=vec4(b[(j*4+s)*(k/4)+z]);
+            rightTile[idx]=b[(col+r)*(k/4)+t];
 #endif
-        for(int r=0;r<4;r++)acc[r]+=vec4(a[(i+r)*(k/4)+z])*v;
+        }
+        barrier();
+        for(int t=0;t<8;t++){
+            mat4 v;
+            for(int s=0;s<4;s++)v[s]=vec4(rightTile[(j*4-col+s)*8+t]);
+            for(int r=0;r<4;r++)acc[r]+=vec4(leftTile[(i-row+r)*8+t])*v;
+        }
+        if(z+8<k/4)barrier();
     }
     for(int r=0;r<4;r++)c[(i+r)*(n/4)+j]=acc[r];
 }

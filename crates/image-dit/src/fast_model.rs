@@ -23,7 +23,10 @@ use crate::fast::{exp_fast, FastConfig};
 use crate::model::{DitBackend, ModelInput};
 use crate::npu::{AuditLine, NpuAct, NpuConfig, NpuCtx, NpuLinear, NpuOut, NpuStats, Q8PackBatch};
 use int8_gemm::{gemm, gemm_rows1, raw, sinks, AlignedBytes, Order, Packed, G};
+#[cfg(test)]
 use sched::Pool;
+type Workers = dyn sched::Team + Sync;
+const HMX_ROWS: usize = 2048;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
@@ -359,7 +362,7 @@ fn unit_layout(
 /// for the unit's rows; `scratch` has `scratch_len` elements.
 #[allow(clippy::too_many_arguments)]
 fn run_units<F>(
-    pool: &Pool,
+    pool: &Workers,
     clk: &StageClock,
     tune: &LinTune,
     x: &Packed,
@@ -383,7 +386,7 @@ fn run_units<F>(
     let t_run = Instant::now();
     let busy_max = AtomicU64::new(0);
     let share = Share::new(ul.units.len(), (groups - g_lo).div_ceil(bg));
-    pool.run(|_ctx| {
+    pool.run_job(&|_ctx| {
         let t_me = Instant::now();
         let mut block_buf: Vec<f32> = Vec::new();
         let mut vals = vec![0.0f32; scratch_len];
@@ -436,7 +439,7 @@ struct PlainLinear {
 /// that range is delivered exactly once.
 #[allow(clippy::too_many_arguments)]
 fn run_plain<F>(
-    pool: &Pool,
+    pool: &Workers,
     clk: &StageClock,
     tune: &LinTune,
     x: &Packed,
@@ -461,7 +464,7 @@ fn run_plain<F>(
     let t_run = Instant::now();
     let busy_max = AtomicU64::new(0);
     let share = Share::new(row_groups.div_ceil(rb), (groups - g_lo).div_ceil(bg));
-    pool.run(|_ctx| {
+    pool.run_job(&|_ctx| {
         let t_me = Instant::now();
         let mut block_buf: Vec<f32> = Vec::new();
         share.work(|o, b| {
@@ -582,7 +585,7 @@ fn row_split(pct: u32, n: usize) -> Option<(usize, usize)> {
 /// Requantize disjoint groups of rows in the already pinned inference pool.
 /// The 32-element mode preserves original Q8 codes, including -128.
 fn pack_rows(
-    pool: &Pool,
+    pool: &Workers,
     src: &[u8],
     rows: usize,
     k: usize,
@@ -597,7 +600,7 @@ fn pack_rows(
     let n = perm.map_or(rows, |p| p.len());
     let packed = Packed::zeroed(n, k, chunk);
     let plan = even_split(n.div_ceil(G), pool.nthreads());
-    pool.run(|ctx| {
+    pool.run_job(&|ctx| {
         let mut values = vec![0.; k];
         for group in plan[ctx.tid].clone() {
             for v in group * G..n.min((group + 1) * G) {
@@ -652,7 +655,7 @@ fn scan_values(vals: &[f32], nonfinite: &mut u64, max_abs: &mut f32) {
 /// LayerNorm (no affine, eps 1e-6) + modulation of the `n` rows of `x` (`[n][h]`), into `dst`.
 #[expect(clippy::too_many_arguments)]
 fn norm_mod_quant(
-    pool: &Pool,
+    pool: &Workers,
     clk: &StageClock,
     x: &[f32],
     n: usize,
@@ -663,7 +666,7 @@ fn norm_mod_quant(
 ) {
     let t_run = Instant::now();
     let plan = even_split(n.div_ceil(G), pool.nthreads());
-    pool.run(|ctx| {
+    pool.run_job(&|ctx| {
         let mut buf = vec![0.0f32; h];
         for g in plan[ctx.tid].clone() {
             for t in g * G..((g + 1) * G).min(n) {
@@ -696,7 +699,7 @@ fn layer_norm_modulate(x: &[f32], shift: &[f32], scale: &[f32], out: &mut [f32])
 /// Quantise rows `src[(off + t) * width ..][..width]`, t in 0..n, into columns `k0..k0+width` of `dst`.
 #[expect(clippy::too_many_arguments)]
 fn quant_rows(
-    pool: &Pool,
+    pool: &Workers,
     clk: &StageClock,
     src: &[f32],
     off: usize,
@@ -707,7 +710,7 @@ fn quant_rows(
 ) {
     let t_run = Instant::now();
     let plan = even_split(n.div_ceil(G), pool.nthreads());
-    pool.run(|ctx| {
+    pool.run_job(&|ctx| {
         for g in plan[ctx.tid].clone() {
             for t in g * G..((g + 1) * G).min(n) {
                 // SAFETY: token t belongs to exactly one thread; no one else touches these columns now.
@@ -855,7 +858,7 @@ impl AttnStore {
 
 /// int8 flash attention; writes `out[t * h + head * hd + d]` for all tokens (`h = heads * hd`).
 #[expect(clippy::needless_range_loop)]
-fn attention(pool: &Pool, store: &AttnStore, key_chunk: usize, out: &mut [f32]) {
+fn attention(pool: &Workers, store: &AttnStore, key_chunk: usize, out: &mut [f32]) {
     if let Some(fs) = &store.float {
         return attention_float(pool, fs, store.hd, key_chunk, out);
     }
@@ -868,7 +871,7 @@ fn attention(pool: &Pool, store: &AttnStore, key_chunk: usize, out: &mut [f32]) 
     // a step = QB query groups of one head (work-shared like the linears: see `Share`)
     const QB: usize = 4;
     let share = Share::new(store.heads.len(), groups.div_ceil(QB));
-    pool.run(|_ctx| {
+    pool.run_job(&|_ctx| {
         let mut scores = vec![0.0f32; G * kc_max];
         let mut pcodes = vec![0u8; (kc_max / G) * 64];
         let mut o = vec![0.0f32; G * hd];
@@ -970,7 +973,7 @@ fn attention(pool: &Pool, store: &AttnStore, key_chunk: usize, out: &mut [f32]) 
 }
 
 /// f16/f32 flash attention (F-IMG-ATTN), work-shared like [`attention`]: a step is QB query groups of one head.
-fn attention_float(pool: &Pool, fs: &FloatStore, hd: usize, key_chunk: usize, out: &mut [f32]) {
+fn attention_float(pool: &Workers, fs: &FloatStore, hd: usize, key_chunk: usize, out: &mut [f32]) {
     let n = fs.n();
     let h = fs.heads() * hd;
     assert_eq!(out.len(), n * h);
@@ -978,7 +981,7 @@ fn attention_float(pool: &Pool, fs: &FloatStore, hd: usize, key_chunk: usize, ou
     let out_ptr = SyncPtr(out.as_mut_ptr());
     const QB: usize = 4;
     let share = Share::new(fs.heads(), groups.div_ceil(QB));
-    pool.run(|_ctx| {
+    pool.run_job(&|_ctx| {
         let mut sc = fs.scratch(key_chunk);
         share.work(|head, qb| {
             for g in qb * QB..((qb + 1) * QB).min(groups) {
@@ -1028,27 +1031,55 @@ impl Mat {
         let (w, rows, k) = src.f32(name)?;
         Ok(Mat { w, rows, k })
     }
-    fn apply(&self, x: &[f32]) -> Vec<f32> {
+    fn apply(&self, pool: &Workers, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.k);
-        (0..self.rows)
-            .map(|r| dot(&self.w[r * self.k..(r + 1) * self.k], x))
-            .collect()
+        let mut out = vec![0.; self.rows];
+        let ptr = SyncPtr(out.as_mut_ptr());
+        let plan = even_split(self.rows, pool.nthreads());
+        pool.run_job(&|ctx| {
+            for r in plan[ctx.tid].clone() {
+                let value = dot(&self.w[r * self.k..(r + 1) * self.k], x);
+                // SAFETY: even_split assigns each in-bounds row to one worker.
+                unsafe { ptr.get().add(r).write(value) };
+            }
+        });
+        out
     }
     /// `[n][k] -> [n][rows]`, parallel over tokens.
-    fn apply_tokens(&self, pool: &Pool, x: &[f32], n: usize) -> Vec<f32> {
+    fn apply_tokens(&self, pool: &Workers, x: &[f32], n: usize) -> Vec<f32> {
         assert_eq!(x.len(), n * self.k);
-        let mut out = vec![0.0f32; n * self.rows];
+        let mut out = vec![0.0f32; n.checked_mul(self.rows).expect("embedding shape overflow")];
         let ptr = SyncPtr(out.as_mut_ptr());
-        let plan = even_split(n, pool.nthreads());
-        pool.run(|ctx| {
-            for t in plan[ctx.tid].clone() {
-                let xt = &x[t * self.k..(t + 1) * self.k];
-                // SAFETY: row t of out is written by one thread.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(ptr.get().add(t * self.rows), self.rows)
-                };
-                for r in 0..self.rows {
-                    dst[r] = dot(&self.w[r * self.k..(r + 1) * self.k], xt);
+        // Share each weight load among four tokens. Preserve the same eight
+        // independent accumulators and final reduction as dot().
+        let plan = even_split(n.div_ceil(4), pool.nthreads());
+        pool.run_job(&|ctx| {
+            for g in plan[ctx.tid].clone() {
+                let first = g * 4;
+                let count = (n - first).min(4);
+                let input = &x[first * self.k..];
+                for (r, w) in self.w.chunks_exact(self.k).take(self.rows).enumerate() {
+                    let mut sums = [[0f32; 8]; 4];
+                    if count == 4 && self.k.is_multiple_of(8) {
+                        for (i, block) in w.as_chunks::<8>().0.iter().enumerate() {
+                            for (t, sum) in sums.iter_mut().enumerate() {
+                                let offset = t * self.k + i * 8;
+                                let row = &input[offset..offset + 8];
+                                for l in 0..8 {
+                                    sum[l] += block[l] * row[l];
+                                }
+                            }
+                        }
+                    }
+                    for (t, sum) in sums.iter().enumerate().take(count) {
+                        let value = if count == 4 && self.k.is_multiple_of(8) {
+                            sum.iter().sum::<f32>() + 0.
+                        } else {
+                            dot(w, &input[t * self.k..(t + 1) * self.k])
+                        };
+                        // SAFETY: each token group is assigned once and r < rows.
+                        unsafe { ptr.get().add((first + t) * self.rows + r).write(value) };
+                    }
                 }
             }
         });
@@ -1133,7 +1164,7 @@ pub struct ModelTimes {
 
 /// The whole DiT, int8 fast path.
 pub struct FastModel<'p> {
-    pool: &'p Pool,
+    pool: &'p Workers,
     cfg: FastConfig,
     hidden: usize,
     heads: usize,
@@ -1162,11 +1193,15 @@ pub struct FastModel<'p> {
     cancel: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     legacy_delivery: bool,
+    #[cfg(test)]
+    test_panel: Option<usize>,
 }
 
-/// CPU weights only. Worker affinity, cancellation, accelerator sessions and
+/// Keep packed weights and their owning session together. Worker affinity, cancellation and
 /// per-prompt state belong to a single invocation.
 pub struct PackedKlein {
+    npu: Option<NpuCtx>,
+    npu_check: bool,
     cfg: FastConfig,
     hidden: usize,
     heads: usize,
@@ -1190,7 +1225,12 @@ impl FastModel<'_> {
         if self.npu.is_some() {
             return None;
         }
-        Some(PackedKlein {
+        Some(self.into_packed())
+    }
+    pub fn into_packed(self) -> PackedKlein {
+        PackedKlein {
+            npu: self.npu,
+            npu_check: self.npu_check,
             cfg: self.cfg,
             hidden: self.hidden,
             heads: self.heads,
@@ -1207,12 +1247,12 @@ impl FastModel<'_> {
             final_lin: self.final_lin,
             doubles: self.doubles,
             singles: self.singles,
-        })
+        }
     }
 }
 
 impl PackedKlein {
-    pub fn bind(self, pool: &Pool) -> FastModel<'_> {
+    pub fn bind(self, pool: &Workers) -> FastModel<'_> {
         FastModel {
             pool,
             cfg: self.cfg,
@@ -1235,11 +1275,13 @@ impl PackedKlein {
             clk: StageClock::default(),
             tune: LinTune::from_cfg(&self.cfg),
             last_times: ModelTimes::default(),
-            npu: None,
-            npu_check: false,
+            npu: self.npu,
+            npu_check: self.npu_check,
             cancel: None,
             #[cfg(test)]
             legacy_delivery: false,
+            #[cfg(test)]
+            test_panel: None,
         }
     }
 }
@@ -1256,7 +1298,7 @@ impl<'p> FastModel<'p> {
     /// Map a klein GGUF and pack every block (int8 codes + chunk scales stay resident).
     pub fn open(
         gguf_path: &Path,
-        pool: &'p Pool,
+        pool: &'p Workers,
         cfg: FastConfig,
     ) -> Result<FastModel<'p>, String> {
         FastModel::open_npu(gguf_path, pool, cfg, None)
@@ -1265,7 +1307,7 @@ impl<'p> FastModel<'p> {
     /// As [`FastModel::open`], with an optional accelerator (see [`FastModel::from_source_npu`]).
     pub fn open_npu(
         gguf_path: &Path,
-        pool: &'p Pool,
+        pool: &'p Workers,
         cfg: FastConfig,
         npu: Option<(Box<dyn oxn::Backend>, NpuConfig)>,
     ) -> Result<FastModel<'p>, String> {
@@ -1275,7 +1317,7 @@ impl<'p> FastModel<'p> {
 
     pub fn from_source(
         src: &dyn WeightSource,
-        pool: &'p Pool,
+        pool: &'p Workers,
         cfg: FastConfig,
     ) -> Result<FastModel<'p>, String> {
         FastModel::from_source_npu(src, pool, cfg, None)
@@ -1287,7 +1329,7 @@ impl<'p> FastModel<'p> {
     /// and gets no CPU copy; every other linear is packed for the CPU as before.
     pub fn from_source_npu(
         src: &dyn WeightSource,
-        pool: &'p Pool,
+        pool: &'p Workers,
         cfg: FastConfig,
         npu: Option<(Box<dyn oxn::Backend>, NpuConfig)>,
     ) -> Result<FastModel<'p>, String> {
@@ -1299,13 +1341,15 @@ impl<'p> FastModel<'p> {
     #[expect(clippy::manual_is_multiple_of)]
     pub fn from_source_hmx<'a>(
         src: &'a dyn WeightSource,
-        pool: &'p Pool,
+        pool: &'p Workers,
         cfg: FastConfig,
         npu: Option<(Box<dyn oxn::Backend>, NpuConfig)>,
         prefer_int8: bool,
     ) -> Result<FastModel<'p>, String> {
         let npu = match npu {
-            Some((backend, ncfg)) => Some(NpuCtx::new(backend, ncfg)?.with_pack_cpus(pool.cpus())),
+            Some((backend, ncfg)) => {
+                Some(NpuCtx::new(backend, ncfg)?.with_pack_cpus(pool.pinned_cpus()))
+            }
             None => None,
         };
         // dims from the first block that exists (klein always has both kinds; tests may have one)
@@ -1477,6 +1521,8 @@ impl<'p> FastModel<'p> {
             cancel: None,
             #[cfg(test)]
             legacy_delivery: false,
+            #[cfg(test)]
+            test_panel: None,
         };
         let h = hidden;
         for (name, mat, rows, k) in [
@@ -1500,6 +1546,13 @@ impl<'p> FastModel<'p> {
         Ok(m)
     }
 
+    fn panel_rows(&self) -> usize {
+        #[cfg(test)]
+        if let Some(rows) = self.test_panel {
+            return rows;
+        }
+        HMX_ROWS
+    }
     pub fn n_blocks(&self) -> (usize, usize) {
         (self.doubles.len(), self.singles.len())
     }
@@ -1724,7 +1777,7 @@ impl<'p> FastModel<'p> {
         let check = self.npu_check;
         let t_run = Instant::now();
         let busy_max = AtomicU64::new(0);
-        self.pool.run(|pc| {
+        self.pool.run_job(&|pc| {
             let t_me = Instant::now();
             let mut block = vec![0.0f32; TILE * max_nr];
             let mut vals = vec![0.0f32; scratch_len];
@@ -1799,7 +1852,7 @@ impl<'p> FastModel<'p> {
         let check = self.npu_check;
         let t_run = Instant::now();
         let busy_max = AtomicU64::new(0);
-        self.pool.run(|pc| {
+        self.pool.run_job(&|pc| {
             let t_me = Instant::now();
             let mut block = vec![0.0f32; TILE * pw];
             // the whole rows of the audited tokens, assembled from the pieces (audit only)
@@ -1867,7 +1920,7 @@ impl<'p> FastModel<'p> {
         let check = self.npu_check;
         let t_run = Instant::now();
         let busy_max = AtomicU64::new(0);
-        self.pool.run(|pc| {
+        self.pool.run_job(&|pc| {
             let t_me = Instant::now();
             let mut row = vec![0.0f32; max_nr];
             let mut vals = vec![0.0f32; scratch_len];
@@ -1925,7 +1978,7 @@ impl<'p> FastModel<'p> {
         let check = self.npu_check;
         let t_run = Instant::now();
         let busy_max = AtomicU64::new(0);
-        self.pool.run(|pc| {
+        self.pool.run_job(&|pc| {
             let t_me = Instant::now();
             let mut row = vec![0.0f32; o];
             let (mut nonfinite, mut max_abs) = (0u64, 0.0f32);
@@ -1968,6 +2021,21 @@ impl<'p> FastModel<'p> {
         store: &AttnStore,
     ) {
         let (h, hd) = (self.hidden, self.hd);
+        if self.npu.is_some() && n_s > self.panel_rows() {
+            for (i, rows) in x.chunks(self.panel_rows() * h).enumerate() {
+                self.stream_qkv(
+                    st,
+                    rows,
+                    rows.len() / h,
+                    off + i * self.panel_rows(),
+                    shift,
+                    scale,
+                    pe,
+                    store,
+                );
+            }
+            return;
+        }
         let x1 = self.act_for(st.qkv.npu.as_ref(), 0, n_s, h, self.cfg.chunk1);
         norm_mod_quant(self.pool, &self.clk, x, n_s, h, shift, scale, &x1);
         let pe_w = (hd / 2) * 4;
@@ -2033,6 +2101,19 @@ impl<'p> FastModel<'p> {
         m: &[f32],
     ) {
         let (h, mlp) = (self.hidden, self.mlp);
+        if self.npu.is_some() && n_s > self.panel_rows() {
+            for (i, rows) in x.chunks_mut(self.panel_rows() * h).enumerate() {
+                self.stream_post(
+                    st,
+                    rows,
+                    rows.len() / h,
+                    off + i * self.panel_rows(),
+                    attn,
+                    m,
+                );
+            }
+            return;
+        }
         let (gate1, shift2, scale2, gate2) = (
             &m[2 * h..3 * h],
             &m[3 * h..4 * h],
@@ -2070,54 +2151,87 @@ impl<'p> FastModel<'p> {
         let (shift, scale, gate) = (&m[..h], &m[h..2 * h], &m[2 * h..3 * h]);
         let t_al = Instant::now();
         // buffer 0: linear1's input; buffer 1: linear2's input (filled during linear1)
-        let x1 = self.act_for(sb.lin1.npu.as_ref(), 0, n, h, self.cfg.chunk1);
+        // Only linears are panelled. All rows share one attention store.
+        // Preserve the gated MLP branch across reuse of the DMA buffers.
+        let panel = if self.npu.is_some() {
+            self.panel_rows().min(n)
+        } else {
+            n
+        };
+        let mut gated = if panel < n {
+            vec![0f32; n.checked_mul(mlp).expect("MLP scratch overflow")]
+        } else {
+            Vec::new()
+        };
+        let scratch = SyncPtr(gated.as_mut_ptr());
         let store = AttnStore::new(self.heads, hd, n, self.cfg.attn_prec);
-        let x2 = self.act_for(sb.lin2.npu.as_ref(), 1, n, h + mlp, self.cfg.chunk2);
+        let x2 = self.act_for(sb.lin2.npu.as_ref(), 1, panel, h + mlp, self.cfg.chunk2);
         let mut attn = vec![0.0f32; n * h];
         clk_add(&self.clk.alloc, t_al);
-        norm_mod_quant(self.pool, &self.clk, x, n, h, shift, scale, &x1);
-        let u_len = sb.lin1.mlp_unit;
-        let pe_w = (hd / 2) * 4;
-        self.run_units_any(&sb.lin1, &x1, n, hd.max(u_len), |kind, t, row, vals| {
-            // SAFETY: every (unit, token) is delivered exactly once (`Share`); MLP unit u
-            // covers whole chunks of columns h + u*U.. of token t.
-            unsafe {
-                match kind {
-                    UnitKind::Q(head) => store.put_qk(
-                        head,
-                        t,
-                        true,
-                        row,
-                        &sb.q_scale,
-                        &pe[t * pe_w..(t + 1) * pe_w],
-                        vals,
-                    ),
-                    UnitKind::K(head) => store.put_qk(
-                        head,
-                        t,
-                        false,
-                        row,
-                        &sb.k_scale,
-                        &pe[t * pe_w..(t + 1) * pe_w],
-                        vals,
-                    ),
-                    UnitKind::V(head) => store.put_v(head, t, row),
-                    UnitKind::Mlp(u) => {
-                        sinks::silu_gate(&row[..2 * u_len], &mut vals[..u_len]);
-                        x2.put(t, h + u * u_len, &vals[..u_len]);
+        for (i, rows) in x.chunks(panel * h).enumerate() {
+            let count = rows.len() / h;
+            let x1 = self.act_for(sb.lin1.npu.as_ref(), 0, count, h, self.cfg.chunk1);
+            norm_mod_quant(self.pool, &self.clk, rows, count, h, shift, scale, &x1);
+            let u_len = sb.lin1.mlp_unit;
+            let pe_w = (hd / 2) * 4;
+            self.run_units_any(&sb.lin1, &x1, count, hd.max(u_len), |kind, t, row, vals| {
+                let t = i * panel + t;
+                // SAFETY: every (unit, token) is delivered exactly once (`Share`); MLP unit u
+                // covers whole chunks of columns h + u*U.. of token t.
+                unsafe {
+                    match kind {
+                        UnitKind::Q(head) => store.put_qk(
+                            head,
+                            t,
+                            true,
+                            row,
+                            &sb.q_scale,
+                            &pe[t * pe_w..(t + 1) * pe_w],
+                            vals,
+                        ),
+                        UnitKind::K(head) => store.put_qk(
+                            head,
+                            t,
+                            false,
+                            row,
+                            &sb.k_scale,
+                            &pe[t * pe_w..(t + 1) * pe_w],
+                            vals,
+                        ),
+                        UnitKind::V(head) => store.put_v(head, t, row),
+                        UnitKind::Mlp(u) => {
+                            sinks::silu_gate(&row[..2 * u_len], &mut vals[..u_len]);
+                            if panel == n {
+                                x2.put(t, h + u * u_len, &vals[..u_len]);
+                            } else {
+                                // Each delivered token/unit owns this distinct in-bounds slice.
+                                scratch
+                                    .get()
+                                    .add(t * mlp + u * u_len)
+                                    .copy_from_nonoverlapping(vals.as_ptr(), u_len);
+                            }
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         let t0 = Instant::now();
         attention(self.pool, &store, self.cfg.key_chunk, &mut attn);
         *attn_secs += t0.elapsed().as_secs_f64();
         let t_al = Instant::now();
         drop(store);
-        drop(x1);
         clk_add(&self.clk.alloc, t_al);
-        quant_rows(self.pool, &self.clk, &attn, 0, h, n, &x2, 0);
-        self.plain_residual(&sb.lin2, &x2, n, gate, x);
+        for (i, rows) in x.chunks_mut(panel * h).enumerate() {
+            let count = rows.len() / h;
+            let tail = (count != panel)
+                .then(|| self.act_for(sb.lin2.npu.as_ref(), 1, count, h + mlp, self.cfg.chunk2));
+            let dst = tail.as_ref().unwrap_or(&x2);
+            quant_rows(self.pool, &self.clk, &attn, i * panel, h, count, dst, 0);
+            if panel < n {
+                quant_rows(self.pool, &self.clk, &gated, i * panel, mlp, count, dst, h);
+            }
+            self.plain_residual(&sb.lin2, dst, count, gate, rows);
+        }
     }
 }
 
@@ -2163,13 +2277,13 @@ impl DitBackend for FastModel<'_> {
         }
         let mut txt = self.txt_cache.as_ref().expect("set above").1.clone();
         let emb = timestep_embedding(input.timestep, 256, 10000.0, 1000.0);
-        let mut vec = self.time_in.apply(&emb);
+        let mut vec = self.time_in.apply(self.pool, &emb);
         vec.iter_mut().for_each(|v| *v = silu_exact(*v));
-        let vec = self.time_out.apply(&vec);
+        let vec = self.time_out.apply(self.pool, &vec);
         let sv: Vec<f32> = vec.iter().map(|&v| silu_exact(v)).collect();
-        let m_img = self.mod_img.apply(&sv);
-        let m_txt = self.mod_txt.apply(&sv);
-        let m_single = self.mod_single.apply(&sv);
+        let m_img = self.mod_img.apply(self.pool, &sv);
+        let m_txt = self.mod_txt.apply(self.pool, &sv);
+        let m_single = self.mod_single.apply(self.pool, &sv);
         times.embed = t0.elapsed().as_secs_f64();
 
         // double blocks
@@ -2224,7 +2338,7 @@ impl DitBackend for FastModel<'_> {
 
         // final layer on the image tokens (f32)
         let t0 = Instant::now();
-        let ada = self.final_ada.apply(&sv);
+        let ada = self.final_ada.apply(self.pool, &sv);
         let (shift, scale) = (&ada[..h], &ada[h..2 * h]);
         let mut xm = vec![0.0f32; n_img * h];
         for t in 0..n_img {
@@ -2366,7 +2480,7 @@ mod tests {
 
     fn tiny_npu<'p>(
         src: &MemSource,
-        pool: &'p Pool,
+        pool: &'p Workers,
         cpu_rows_pct: u32,
         audit: bool,
     ) -> FastModel<'p> {
@@ -2437,6 +2551,14 @@ mod tests {
             got.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
         assert!(tiny_npu(&src, &pool, 0, false).into_cpu_weights().is_none());
+        let mut device = tiny_npu(&src, &pool, 0, false);
+        let expected = device.forward(&inp);
+        let mut rebound = device
+            .with_cancel(Arc::new(AtomicBool::new(true)))
+            .into_packed()
+            .bind(&pool);
+        assert!(rebound.npu.is_some() && rebound.txt_cache.is_none() && !rebound.cancelled());
+        assert_eq!(expected, rebound.forward(&inp));
     }
 
     #[test]
@@ -2450,6 +2572,11 @@ mod tests {
                 let mut old = tiny_npu(&src, &pool, cpu_pct, audit);
                 old.legacy_delivery = true;
                 let mut new = tiny_npu(&src, &pool, cpu_pct, audit);
+                // Compare multiple full panels and a partial tail against
+                // an unpanelled reference without changing the split points.
+                if cpu_pct == 0 && !audit {
+                    new.test_panel = Some(32);
+                }
                 let mut rng = Rng(0x369f_25ab_1122_3344);
                 for (nt, ni) in [(1, 3), (13, 21), (17, 34), (32, 64)] {
                     let mut inp = ModelInput {
