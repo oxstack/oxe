@@ -242,6 +242,8 @@ pub struct ModelPatch {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostCapabilities {
     pub npu_available: bool,
+    #[serde(default)]
+    pub npu_fitq_supported: bool,
     pub w4a8_moe_supported: bool,
     pub w8a8_supported: bool,
     pub kv_quant_supported: bool,
@@ -259,7 +261,18 @@ pub struct AdvertiseConfigResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FitqDetails {
+    pub format: String,
+    pub active_bytes: u64,
+    pub disk_bytes: u64,
+    pub residency_mode: String,
+    pub default_precision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdvertisedModel {
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub fitq: Option<FitqDetails>,
     pub id: String,
     pub kind: String,
     pub advertised: bool,
@@ -313,6 +326,13 @@ mod tests {
     #[test]
     fn older_capabilities_do_not_enable_the_editor() {
         use crate::capabilities::ControlCapabilities;
+        let mut legacy = json!(HostCapabilities::default());
+        legacy.as_object_mut().unwrap().remove("npu_fitq_supported");
+        assert!(
+            !serde_json::from_value::<HostCapabilities>(legacy)
+                .unwrap()
+                .npu_fitq_supported
+        );
         let mut caps = json!(ControlCapabilities::default());
         assert_eq!(caps["advertise_config"], true);
         caps.as_object_mut().unwrap().remove("advertise_config");

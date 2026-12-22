@@ -10,11 +10,13 @@ pub(super) struct Route {
     pub mode: &'static str,
     pub launch: LaunchProfile,
     pub bank_bytes: u64,
+    pub fitq_weights: Option<u64>,
 }
 
 #[derive(Default)]
 pub(super) struct Hardware {
     pub qwen4: bool,
+    pub fitq: Option<oxe_control::checkpoint::Checkpoint>,
     pub moe: bool,
     pub trained: u32,
     pub npu: bool,
@@ -88,18 +90,23 @@ pub(super) fn capabilities(cfg: &Config) -> HostCapabilities {
     let npu = cfg!(all(target_os = "linux", feature = "npu-device"))
         && model::dflash::probe_npu_device().is_some();
     #[cfg(all(target_os = "linux", feature = "npu-device"))]
-    let (w4, w8) = {
+    let (w4, w8, fitq) = {
         let caps = if npu { device_caps(cfg) } else { 0 };
         let w4 = oxn::MOE_CAP_FFN | oxn::CAP_W4A8_MOE;
-        (caps & w4 == w4, caps & oxn::CAP_GEMM_W8A8 != 0)
+        (
+            caps & w4 == w4,
+            caps & oxn::CAP_GEMM_W8A8 != 0,
+            caps & oxn::CAP_FITQ2_GEMM != 0,
+        )
     };
     #[cfg(not(all(target_os = "linux", feature = "npu-device")))]
-    let (w4, w8) = {
+    let (w4, w8, fitq) = {
         let _ = cfg;
-        (false, false)
+        (false, false, false)
     };
     HostCapabilities {
         npu_available: npu,
+        npu_fitq_supported: fitq,
         w4a8_moe_supported: w4,
         w8a8_supported: w8,
         kv_quant_supported: true,
@@ -108,7 +115,27 @@ pub(super) fn capabilities(cfg: &Config) -> HostCapabilities {
 }
 
 impl Hardware {
-    pub fn inspect(m: &ModelConfig, caps: &HostCapabilities) -> Self {
+    pub fn inspect(m: &ModelConfig, caps: &HostCapabilities) -> Result<Self, String> {
+        if !m.image()
+            && m.audio_kind().is_none()
+            && !m.arguments.windows(2).any(|a| a == ["--engine", "stub"])
+        {
+            if let Some(target) =
+                oxe_control::checkpoint::inspect(&m.model).map_err(|e| format!("FITQ: {e}"))?
+            {
+                return Ok(Self {
+                    qwen4: true,
+                    moe: target.experts_bytes > 0 || target.architecture.contains("moe"),
+                    trained: 1_048_576,
+                    quant: true,
+                    fitq: Some(target),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(Self::legacy(m, caps))
+    }
+    fn legacy(m: &ModelConfig, caps: &HostCapabilities) -> Self {
         let engine = m
             .arguments
             .windows(2)
@@ -167,7 +194,7 @@ impl Hardware {
     pub fn can_pack_w4a8(&self) -> bool {
         // Qwen4 uses its fixed 2048 x 512 expert layout and a bounded
         // on-demand arena instead of a whole-model prepacked bank.
-        self.qwen4 || self.w4_bytes > 0
+        self.fitq.is_none() && (self.qwen4 || self.w4_bytes > 0)
     }
 
     pub fn automatic(&self, m: &ModelConfig, caps: &HostCapabilities) -> bool {
@@ -205,11 +232,11 @@ impl Hardware {
     }
 }
 
-fn configure(m: &mut ModelConfig, launch: LaunchProfile, qwen4: bool) -> Result<(), String> {
+fn configure(m: &mut ModelConfig, launch: LaunchProfile, hw: &Hardware) -> Result<(), String> {
     let had_placement = m.arguments.iter().any(|a| a == "--oxe-placement");
     let changed = m.context_window != launch.context_window
         || matches!(launch.kv_mode, KvMode::Q4 | KvMode::Q8)
-        || (!qwen4 && (launch.placement != CpuPlacement::Auto || had_placement));
+        || (!hw.qwen4 && (launch.placement != CpuPlacement::Auto || had_placement));
     let args = &mut m.arguments;
     remove_flags(args, &["--fast-alias", "--no-fast-alias", "--turbo-alias"]);
     launch.configure(args);
@@ -224,16 +251,20 @@ fn configure(m: &mut ModelConfig, launch: LaunchProfile, qwen4: bool) -> Result<
                 .checked_add(u64::from(extra) * 2048)
                 .ok_or("1M workspace overflow")?;
         } else if !args.windows(2).any(|p| p == ["--engine", "stub"]) {
-            // Preserve explicit reserves. Recompute geometry and workspace from
-            // the same header-only admission path used for registration.
-            let mut opts = crate::admission_cmd::profile_args(args, qwen4)?;
-            opts.extend([
-                "--model".into(),
-                m.model.display().to_string(),
-                "--ctx".into(),
-                ctx.to_string(),
-            ]);
-            let report = crate::admission_cmd::report_json(&opts)?;
+            // Use the same physical ceiling for all FITQ catalogue variants.
+            // Only the supervisor knows how much an active child can release.
+            let report = if let Some(target) = &hw.fitq {
+                crate::admission_cmd::fitq_profile(&m.model, target, ctx, args)?
+            } else {
+                let mut opts = crate::admission_cmd::profile_args(args, hw.qwen4)?;
+                opts.extend([
+                    "--model".into(),
+                    m.model.display().to_string(),
+                    "--ctx".into(),
+                    ctx.to_string(),
+                ]);
+                crate::admission_cmd::report_json(&opts)?
+            };
             let mut budget = models_cmd::model_from_admission(&m.model, &report)?.allocation_budget;
             budget.margin_bytes = budget.margin_bytes.max(m.allocation_budget.margin_bytes);
             m.allocation_budget = budget;
@@ -250,7 +281,62 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
         if !m.advertised {
             continue;
         }
-        let hw = Hardware::inspect(m, caps);
+        let hw = Hardware::inspect(m, caps)?;
+        let fitq_weights = if let Some(target) = hw.fitq.as_ref() {
+            if m.long_ctx_1m
+                || [&m.strict_profile, &m.fast_profile, &m.turbo_profile]
+                    .iter()
+                    .any(|p| {
+                        p.prefill.is_some_and(|v| v != PrefillMode::Auto)
+                            || p.kv_mode == Some(KvMode::NvmePaged)
+                    })
+            {
+                return Err("unsupported FITQ profile".into());
+            }
+            let report = crate::admission_cmd::fitq_profile(
+                &m.model,
+                target,
+                m.context_window,
+                &m.arguments,
+            )?;
+            let resolved = models_cmd::model_from_admission(&m.model, &report)?;
+            if report["speculative"] == false {
+                m.fast_profile.enabled = Some(false);
+                m.turbo_profile.enabled = Some(false);
+            }
+            m.allocation_budget.margin_bytes = m
+                .allocation_budget
+                .margin_bytes
+                .max(resolved.allocation_budget.margin_bytes);
+            m.allocation_budget.kv_bytes_per_position =
+                resolved.allocation_budget.kv_bytes_per_position;
+            m.allocation_budget.scratch_bytes = m
+                .allocation_budget
+                .scratch_bytes
+                .max(resolved.allocation_budget.scratch_bytes);
+            // Freeze automatic pairing across all variants and child launches.
+            for flag in [
+                "--draft-model",
+                "--spec-type",
+                "--session-ram-bytes",
+                "--oxe-kv-quant",
+            ] {
+                if let Some(pair) = resolved.arguments.windows(2).find(|w| w[0] == flag) {
+                    remove_flags(&mut m.arguments, &[flag]);
+                    if flag == "--draft-model" {
+                        remove_flags(&mut m.arguments, &["-md"]);
+                    }
+                    m.arguments.extend_from_slice(pair);
+                }
+            }
+            Some(
+                report["model"]["resident_weight_bytes"]
+                    .as_u64()
+                    .ok_or("missing FITQ weights")?,
+            )
+        } else {
+            None
+        };
         let auto = hw.automatic(m, caps);
         let base = m.strict_profile.resolve(m.context_window, false);
         let chat = m.audio_kind().is_none() && !m.image();
@@ -280,7 +366,7 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                 sister.turbo_alias = None;
                 sister.fast_mode = false;
                 sister.turbo_mode = false;
-                configure(&mut sister, launch, hw.qwen4)?;
+                configure(&mut sister, launch, &hw)?;
                 sisters.push((alias.clone(), sister));
                 match mode {
                     "fast" => m.fast_profile.enabled = Some(false),
@@ -296,10 +382,11 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                 mode,
                 launch,
                 bank_bytes: hw.bank_bytes(launch),
+                fitq_weights,
             });
         }
         if chat {
-            configure(m, base, hw.qwen4)?;
+            configure(m, base, &hw)?;
         }
     }
     for (alias, sister) in sisters {

@@ -169,6 +169,8 @@ pub struct HubCandidates {
     pub spec: String,
     pub gguf: Vec<String>,
     pub mlx: Option<String>,
+    pub fitq2: Option<String>,
+    pub fitq1: Vec<String>,
 }
 
 /// Inspect a Hub file listing without trusting URLs, revisions or path traversal.
@@ -195,12 +197,25 @@ pub fn inspect(url: &str, files: &[&str]) -> Option<HubCandidates> {
         .filter(|f| f.ends_with(".gguf") && f.split('/').all(valid))
         .map(|f| format!("{spec}:{f}"))
         .collect();
-    let mlx = (files.contains(&"config.json")
-        && files
-            .iter()
-            .any(|f| valid(f) && f.ends_with(".safetensors")))
-    .then(|| format!("{spec}:mlx"));
-    Some(HubCandidates { spec, gguf, mlx })
+    let tensors = files
+        .iter()
+        .any(|f| valid(f) && f.ends_with(".safetensors"));
+    let manifest = files.contains(&crate::checkpoint::MANIFEST);
+    let mlx =
+        (tensors && !manifest && files.contains(&"config.json")).then(|| format!("{spec}:mlx"));
+    let fitq2 = (manifest && tensors).then(|| format!("{spec}:fitq2"));
+    let fitq1 = files
+        .iter()
+        .filter(|f| valid(f) && f.ends_with(".fitq"))
+        .map(|f| format!("{spec}:{f}"))
+        .collect();
+    Some(HubCandidates {
+        spec,
+        gguf,
+        mlx,
+        fitq1,
+        fitq2,
+    })
 }
 
 #[test]
@@ -280,4 +295,25 @@ fn sidecar_metadata_prefers_qwen_file_and_skips_directories() {
     std::fs::remove_file(model.with_extension("oxqstq")).unwrap();
     assert_eq!(stq_sidecar_bytes(&model), Some(1));
     assert_eq!(stq_sidecar_bytes(dir.path()), Some(1));
+}
+
+#[test]
+fn fitq_hub_candidates_do_not_masquerade_as_mlx() {
+    let entry = inspect(
+        "hf:org/model",
+        &[
+            "fitq_manifest.json",
+            "core.safetensors",
+            "config.json",
+            "tokenizer.json",
+            "model.fitq",
+            "../bad.fitq",
+            "cuteafd.json",
+            "reply-ref-1.safetensors",
+        ],
+    )
+    .unwrap();
+    assert_eq!(entry.fitq2.as_deref(), Some("hf:org/model:fitq2"));
+    assert_eq!(entry.fitq1, ["hf:org/model:model.fitq"]);
+    assert_eq!(entry.mlx, None);
 }

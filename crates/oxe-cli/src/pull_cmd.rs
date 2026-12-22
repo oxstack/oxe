@@ -7,7 +7,8 @@ const HELP: &str =
        oxe pull --list
 Preview presets include qwen4-gsq-q3-k, qwen4-gsq-q3-k-xxs and qwen4-gsq-q4-k-s.
 Options: --dir DIR (model root), --config PATH (models.toml), --base-url URL (Hub mirror)
-Use hf:owner/repo:mlx to select a checkpoint even when a GGUF matches.
+Use :mlx, :fitq2, :fitq1 or :filename.fitq to override GGUF selection.
+FITQ: --streamed-experts [--hot-experts-bytes N], --multimodal, --draft-model PATH.
 auto picks the largest preset for detected RAM. Rerun interrupted pulls to resume.";
 const HUB: &str = "https://huggingface.co";
 const WEIGHTS: &[(&str, &str, &str, u64)] = include!(concat!(env!("OUT_DIR"), "/weights.rs"));
@@ -194,6 +195,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut spec = None;
     let mut list = false;
     let mut dry = false;
+    let mut extra = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -204,6 +206,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--list" => list = true,
             "--dry-run" => dry = true,
+            "--streamed-experts" | "--multimodal" => extra.push(arg.clone()),
+            "--hot-experts-bytes" | "--draft-model" => {
+                extra.extend([arg.clone(), value()?.clone()])
+            }
             "--base-url" => base = value()?.trim_end_matches('/'),
             "--config" => config = value()?.into(),
             "--dir" => dir = value()?.into(),
@@ -225,11 +231,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "flux" | "flux-klein" => "flux2-klein",
         other => alias(other)?,
     };
-    pull(spec, base, dir, &config, dry, None)
+    pull(spec, base, dir, &config, dry, None, extra)
 }
 
 pub fn install(id: &str, config: &Path) -> Result<(), String> {
-    pull(id, HUB, root(), config, false, Some(id))
+    pull(id, HUB, root(), config, false, Some(id), vec![])
 }
 
 fn pull(
@@ -239,6 +245,7 @@ fn pull(
     config: &Path,
     dry: bool,
     run_id: Option<&str>,
+    mut extra: Vec<String>,
 ) -> Result<(), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(base.starts_with("https://"))
@@ -262,8 +269,12 @@ fn pull(
         return Ok(());
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let checkpoint = files.iter().any(|w| w.name() == "config.json");
-    if checkpoint {
+    let v1 = files.iter().any(|w| w.name().ends_with(".fitq"));
+    let v2 = files
+        .iter()
+        .any(|w| w.name() == oxe_control::checkpoint::MANIFEST);
+    let checkpoint = v2 || (!v1 && files.iter().any(|w| w.name() == "config.json"));
+    if checkpoint || v1 {
         hf::prepare_checkpoint(&agent, &dir, &mut files)?;
     }
     let paired = matches!(spec, "minicpm5" | "nanbeige");
@@ -298,6 +309,14 @@ fn pull(
     } else {
         (run_id.unwrap_or(&id), target)
     };
+    if (v1 || v2)
+        && oxe_control::checkpoint::inspect(&target)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|c| c.dflash2)
+    {
+        eprintln!("Installed FITQ DFlash2 companion; register the matching target to pair it");
+        return Ok(());
+    }
     let draft = draft
         .as_ref()
         .map(|p| p.to_str().ok_or("invalid draft path"))
@@ -310,7 +329,8 @@ fn pull(
         _ => None,
     };
     eprintln!("Registering {id}");
-    models_cmd::register(config, id, &target, ctx, Some("auto"), draft, None)?;
+    extra.extend(["--oxe-npu-prefill".into(), "auto".into()]);
+    models_cmd::register(config, id, &target, ctx, &extra, draft, None)?;
     eprintln!(
         "Registered {id} in {}. Chat with: oxe run {id}",
         config.display()

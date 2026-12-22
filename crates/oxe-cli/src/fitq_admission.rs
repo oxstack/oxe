@@ -1,0 +1,293 @@
+//! Qwen4 FITQ memory bounds. Use the same padded context calculation as serve.
+use super::{default_session_ram_bytes, qwen4_workspace_bytes, Parsed, SCHEMA};
+use oxe_control::checkpoint::{inspect, Checkpoint, MANIFEST};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+fn companion(
+    path: &Path,
+    target: &Checkpoint,
+    p: &Parsed,
+) -> Result<Option<(PathBuf, u64)>, String> {
+    if p.spec_mtp == Some(false) || p.draft_model.as_deref() == Some("none") {
+        return Ok(None);
+    }
+    if let Some(name) = &p.draft_model {
+        let path = std::fs::canonicalize(name).map_err(|e| format!("FITQ drafter: {e}"))?;
+        let draft = inspect(&path)
+            .map_err(|e| e.to_string())?
+            .ok_or("expected a FITQ drafter")?;
+        if !target.matches_draft(&draft) {
+            return Err("FITQ DFlash2 config_sha256 mismatch".into());
+        }
+        return Ok(Some((path, draft.disk_bytes)));
+    }
+    if target.config_sha256.is_none() {
+        return Ok(None);
+    }
+    // Hub pulls are sibling directories. Never guess among several matches.
+    let mut found = None;
+    let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+    // A single-file Hub pull lives one level below the repository root.
+    let absolute = if absolute.is_file()
+        && absolute
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.to_string_lossy().contains("--"))
+    {
+        absolute.parent().unwrap().to_owned()
+    } else {
+        absolute
+    };
+    if let Some(parent) = absolute.parent() {
+        for entry in std::fs::read_dir(parent)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let candidate = entry.path();
+            if candidate == absolute || entry.file_type().map_or(true, |t| t.is_symlink()) {
+                continue;
+            }
+            if !candidate.join(MANIFEST).is_file()
+                && !candidate.extension().is_some_and(|ext| ext == "fitq")
+                && !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("dflash")
+            {
+                continue;
+            }
+            if let Ok(Some(draft)) = inspect(&candidate) {
+                if target.matches_draft(&draft)
+                    && found.replace((candidate, draft.disk_bytes)).is_some()
+                {
+                    return Err("multiple FITQ companions; specify --draft-model".into());
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn report(
+    path: &Path,
+    target: &Checkpoint,
+    p: &Parsed,
+    total: Option<u64>,
+    available: Option<u64>,
+) -> Result<Value, String> {
+    if target.dflash2 {
+        return Err("DFlash2 is a companion, not a target".into());
+    }
+    let ctx = p.ctx.unwrap_or(16384);
+    if !(1..=1_048_576).contains(&ctx)
+        || !matches!(
+            target.architecture.as_str(),
+            "qwen4_moe" | "qwen4" | "qwen4exp"
+        )
+        || p.engine.as_deref() == Some("nemochonk")
+        || p.cache_k.is_some()
+        || p.cache_v.is_some()
+        || p.mtp_head.is_some()
+        || p.mtp_tune.is_some()
+        || p.cpus.is_some()
+        || p.prefill_cpus.is_some()
+        || p.ctx_checkpoints.is_some_and(|n| n != 2)
+        || p.ubatch.is_some_and(|n| !(1..=4096).contains(&n))
+        || p.npu_prefill
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "auto" | "none" | "off"))
+    {
+        return Err("unsupported FITQ architecture, context or launch options".into());
+    }
+    let draft = companion(path, target, p)?;
+    let mtp = draft.is_none() && target.mtp_bytes != 0 && p.spec_mtp != Some(false);
+    if p.spec_mtp == Some(true) && draft.is_none() && !mtp {
+        return Err("no matching FITQ speculative head".into());
+    }
+    let active = target
+        .disk_bytes
+        .checked_sub(target.ple_bytes)
+        .and_then(|n| n.checked_sub(if p.multimodal { 0 } else { target.vision_bytes }))
+        .and_then(|n| n.checked_sub(if mtp { 0 } else { target.mtp_bytes }))
+        .ok_or("invalid FITQ groups")?;
+    let hot = if p.streamed {
+        let limit = p.hot.unwrap_or(4 << 30);
+        if limit == 0 || limit > 6 << 30 || target.experts_bytes == 0 {
+            return Err("FITQ streaming requires experts and a positive cache up to 6 GiB".into());
+        }
+        limit.min(target.experts_bytes)
+    } else {
+        if p.hot.is_some() {
+            return Err("--hot-experts-bytes requires --streamed-experts".into());
+        }
+        0
+    };
+    let ple_cache = target.ple_bytes.min(256 << 20);
+    let draft_bytes = draft.as_ref().map_or(0, |d| d.1);
+    let resident = active
+        .checked_sub(if p.streamed { target.experts_bytes } else { 0 })
+        .and_then(|n| n.checked_add(hot))
+        .and_then(|n| n.checked_add(ple_cache))
+        .and_then(|n| n.checked_add(draft_bytes))
+        .ok_or("FITQ weight overflow")?;
+    let session = p
+        .session_ram
+        .unwrap_or_else(|| default_session_ram_bytes(total));
+    // MTP and the draft are counted at their actual sizes, not GGUF estimates.
+    let scratch = qwen4_workspace_bytes(ctx, false, false)
+        .checked_add(session)
+        .ok_or("FITQ workspace overflow")?;
+    let quant = p.kv_quant.as_deref().unwrap_or("q8_0");
+    let v = match quant {
+        "q8_0" => 34,
+        "q4_0" => 18,
+        _ => return Err("FITQ requires q8_0 or q4_0 KV".into()),
+    };
+    // Ten attention layers, each with 16 K/V blocks of 32 scalars
+    // and one 128-wide pooled F16 key per four positions.
+    let kv = 10 * (16 * (34 + v) + 64);
+    let budget = json!({
+        "kv_bytes_per_position": kv,
+        "scratch_bytes": scratch,
+        "mtp_state_bytes": 0,
+        "margin_bytes": p.margin.unwrap_or(1 << 30),
+    });
+    let required = oxe_supervisor::admission::required(&budget, ctx as u32, resident)
+        .map_err(|e| e.to_string())?;
+    let mode = if p.streamed {
+        "streamed-experts"
+    } else {
+        "resident"
+    };
+    if let Some(limit) = total
+        .into_iter()
+        .chain(available)
+        .min()
+        .filter(|limit| *limit < required)
+    {
+        return Err(format!("FITQ {mode} requires {required} bytes, only {limit} available; use --streamed-experts with a bounded --hot-experts-bytes or reduce context"));
+    }
+    let mut arguments = p.launch_args("qwen4", ctx);
+    let spec = if draft.is_some() {
+        "draft-dflash2"
+    } else if mtp {
+        "mtp"
+    } else {
+        "none"
+    };
+    arguments.extend([
+        "--spec-type".into(),
+        spec.into(),
+        "--session-ram-bytes".into(),
+        session.to_string(),
+        "--oxe-kv-quant".into(),
+        quant.into(),
+        "--ctx-checkpoints".into(),
+        "2".into(),
+    ]);
+    if let Some((path, _)) = &draft {
+        arguments.extend(["--draft-model".into(), path.display().to_string()]);
+    }
+    if let Some(depth) = p.draft_n_max {
+        arguments.extend(["--spec-draft-n-max".into(), depth.to_string()]);
+    }
+    if let Some(size) = p.ubatch {
+        arguments.extend(["--ubatch-size".into(), size.to_string()]);
+    }
+    if p.streamed {
+        arguments.extend([
+            "--streamed-experts".into(),
+            "--hot-experts-bytes".into(),
+            hot.to_string(),
+        ]);
+    }
+    if p.multimodal {
+        arguments.push("--multimodal".into());
+    }
+    Ok(json!({
+        "schema": SCHEMA,
+        "engine": "qwen4",
+        "engine_version": env!("CARGO_PKG_VERSION"),
+        "model": {
+            "path": path,
+            "architecture": target.architecture,
+            "format": target.format,
+            "file_bytes": target.disk_bytes,
+            "disk_bytes": target.disk_bytes,
+            "config_sha256": target.config_sha256,
+            "active_bytes": active,
+            "resident_weight_bytes": resident,
+            "ple_disk_bytes": target.ple_bytes,
+            "ple_cache_bytes": ple_cache,
+            "vision_bytes": if p.multimodal { target.vision_bytes } else { 0 },
+            "mtp_bytes": if mtp { target.mtp_bytes } else { 0 },
+            "expert_bytes": target.experts_bytes,
+            "hot_experts_bytes": hot,
+            "draft_bytes": draft_bytes,
+            "n_ctx_train": 1048576,
+        },
+        "residency_mode": mode,
+        "required_bytes": required,
+        "speculative": spec != "none",
+        "arguments": arguments,
+        "warnings": [],
+        "limits": {
+            "context_window": ctx,
+            "max_output": ctx.min(4096),
+            "allocation_budget": budget,
+        }
+    }))
+}
+
+#[test]
+fn resident_and_streamed_tiers() {
+    let gib = 1u64 << 30;
+    let active = 1439 * gib / 100;
+    let target = Checkpoint {
+        architecture: "qwen4_moe".into(),
+        disk_bytes: active + 21 * gib,
+        ple_bytes: 20 * gib,
+        vision_bytes: gib,
+        experts_bytes: 12 * gib,
+        ..Default::default()
+    };
+    for ctx in [131072, 262144] {
+        let run =
+            |p: &Parsed, ram: u64| report(Path::new("target"), &target, p, Some(ram * gib), None);
+        let mut p = Parsed {
+            ctx: Some(ctx),
+            ..Default::default()
+        };
+        let resident = run(&p, 32).unwrap();
+        assert_eq!(
+            resident["model"]["resident_weight_bytes"],
+            active + (256 << 20)
+        );
+        assert!(run(&p, 16).unwrap_err().contains("--streamed-experts"));
+        p.streamed = true;
+        let streamed = run(&p, 16).unwrap();
+        assert_eq!(
+            streamed["model"]["resident_weight_bytes"],
+            active - 8 * gib + (256 << 20)
+        );
+        let required = streamed["required_bytes"].as_u64().unwrap();
+        assert_eq!(
+            required,
+            active - 8 * gib + (256 << 20) + (256 << 20) + 3 * gib + ctx as u64 * (2048 + 11520)
+        );
+        assert!(report(
+            Path::new("target"),
+            &target,
+            &p,
+            Some(16 * gib),
+            Some(required - 1)
+        )
+        .is_err());
+        p.multimodal = true;
+        assert_eq!(run(&p, 16).unwrap()["model"]["active_bytes"], active + gib);
+        p.hot = Some(7 * gib);
+        assert!(run(&p, 16).is_err());
+    }
+}

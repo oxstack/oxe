@@ -1981,3 +1981,40 @@ fn advertise_editor_rejects_cross_site_and_unbounded_input() {
         413
     );
 }
+
+#[path = "support/fitq.rs"]
+mod fitq;
+
+#[test]
+fn fitq_advertise_round_trip_preserves_legacy_fields() {
+    let f = Fixture::new(&[("fitq", "")]);
+    let (manifest, shard) = fitq::v2("target");
+    std::fs::write(f.root.join("fitq_manifest.json"), manifest).unwrap();
+    std::fs::write(f.root.join("core.safetensors"), shard).unwrap();
+    std::fs::write(f.root.join("draft.fitq"), fitq::v1()).unwrap();
+    let cfg = std::fs::read_to_string(&f.config)
+        .unwrap()
+        .replace("/synthetic.gguf", "")
+        .replace("\"stub\"", "\"qwen4\"");
+    std::fs::write(&f.config, cfg).unwrap();
+    let _serve = f.start();
+    let editor = "/_control/v1/advertise";
+    let state = read_local(f.listen, editor);
+    let row = &state["models"][0];
+    assert_eq!(row["format"], "fitq2");
+    assert_eq!(row["active_bytes"], 16384);
+    assert_eq!(row["disk_bytes"], 16384);
+    assert_eq!(row["residency_mode"], "resident");
+    assert_eq!(row["default_precision"], "a8_verified");
+    assert!(state["host_capabilities"]["npu_fitq_supported"].is_boolean());
+    assert_eq!(row["variants"]["strict"]["enabled"], true);
+    assert!(row["variants"].get("fast").is_none());
+    let (code, result) = put_editor(
+        f.listen,
+        &json!({"revision":state["revision"],"models":[{"id":"fitq","advertised":false}]}),
+    );
+    assert_eq!(code, 200, "{result}");
+    let after = read_local(f.listen, editor);
+    assert_eq!(after["models"][0]["format"], "fitq2");
+    assert_eq!(after["models"][0]["advertised"], false);
+}

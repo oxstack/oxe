@@ -473,6 +473,12 @@ fn main() {
         let mut used = 2;
         match a {
             "--model" | "-m" => model = Some(need(i)),
+            "--streamed-experts" | "--hot-experts-bytes" | "--multimodal" => {
+                eprintln!(
+                    "oxe-server: {a} requires a FITQ inference backend, unavailable in this build"
+                );
+                std::process::exit(2)
+            }
             "--alias" | "-a" => alias = Some(need(i)),
             "--image-strict-default" => {
                 image_fast = false;
@@ -1068,6 +1074,23 @@ fn main() {
             },
         }
         i += used;
+    }
+    // The container readers support inspection, not a full decoder. Never
+    // reinterpret FITQ as an MLX directory or pass it to a GGUF-only engine.
+    if matches!(engine.as_str(), "oxe" | "qwen4") {
+        if let Some(path) = model.as_deref() {
+            match oxe_control::checkpoint::locate(path.as_ref()) {
+                Ok(None) => (),
+                Ok(Some(_)) => {
+                    eprintln!("oxe-server: FITQ inference backend unavailable in this build; use oxe admission for inspection");
+                    std::process::exit(2)
+                }
+                Err(e) => {
+                    eprintln!("oxe-server: checkpoint discovery failed: {e}");
+                    std::process::exit(2)
+                }
+            }
+        }
     }
     prepare
         .apply(oxe_npu_prefill.is_some(), &mut oxe_cpus)

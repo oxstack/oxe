@@ -2768,6 +2768,7 @@ dependencies = [
 name = "oxe-control"
 version = "0.9.8"
 dependencies = [
+ "fitq",
  "serde",
  "serde_json",
  "serde_yaml_ng",
