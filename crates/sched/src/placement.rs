@@ -495,6 +495,16 @@ pub fn read_cpu_tree(root: &Path) -> std::io::Result<Vec<CpuData>> {
 /// Only change placement on full homogeneous Linux masks. A thread count
 /// still permits placement, while explicit CPU lists bypass this selector.
 pub fn quiet_decode_team(width: usize) -> Option<Vec<usize>> {
+    quiet_team_for_host(Some(width))
+}
+
+/// The quiet launch profile uses every eligible core except CPU 0.
+/// Admission and server startup must resolve the same mask.
+pub fn quiet_profile_team() -> Option<Vec<usize>> {
+    quiet_team_for_host(None)
+}
+
+fn quiet_team_for_host(width: Option<usize>) -> Option<Vec<usize>> {
     if !cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         return None;
     }
@@ -523,20 +533,22 @@ pub fn quiet_decode_team(width: usize) -> Option<Vec<usize>> {
 
 fn quiet_team(
     mut cpus: Vec<usize>,
-    width: usize,
+    width: Option<usize>,
     avoid: Option<&str>,
     allow: Option<&str>,
 ) -> Option<Vec<usize>> {
     if !matches!(cpus.len(), 8 | 12)
         || !cpus.contains(&0)
-        || width >= cpus.len()
+        || width.is_some_and(|n| n >= cpus.len())
         || matches!(avoid, Some("off" | "0"))
         || allow == Some("1")
     {
         return None;
     }
     cpus.retain(|&cpu| cpu != 0);
-    cpus.truncate(width);
+    if let Some(n) = width {
+        cpus.truncate(n);
+    }
     Some(cpus)
 }
 
@@ -789,9 +801,12 @@ mod tests {
                 })
                 .collect();
             let placed = select_with_stride(&data, None, None, n, true).unwrap();
-            let team = quiet_team(placed.cpus, width, None, None).unwrap();
+            let profile = quiet_team(placed.cpus.clone(), None, None, None).unwrap();
+            assert_eq!(profile, order[1..]);
+            let team = quiet_team(placed.cpus, Some(width), None, None).unwrap();
             assert_eq!(team, order[1..=width]);
-            assert!(quiet_team(order.clone(), n, None, None).is_none());
+            assert!(quiet_team(order.clone(), Some(n), None, None).is_none());
+            let width = Some(width);
             assert!(quiet_team(order.clone(), width, Some("0"), None).is_none());
             assert!(quiet_team(order.clone(), width, Some("off"), None).is_none());
             assert!(quiet_team(order, width, None, Some("1")).is_none());

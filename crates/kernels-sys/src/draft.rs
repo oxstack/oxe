@@ -204,11 +204,7 @@ pub unsafe fn q2_head(
 }
 
 /// # Safety
-/// Requires minicpm5::expert_supported(), two packed Q4_K 256x2048
-/// tiles and seven contiguous Q8_K input rows. Each scratch has at least
-/// 5120 writable bytes. Output spans seven 292-byte blocks at stride 9344.
-/// Inputs, outputs and scratch must be disjoint.
-#[cfg_attr(not(draft_asm), allow(unused_variables))]
+/// Same buffers as [gu7_strided], with a 9344-byte output lane stride.
 pub unsafe fn gu7(
     gate: *const u8,
     up: *const u8,
@@ -217,23 +213,44 @@ pub unsafe fn gu7(
     pack: *mut f32,
     tmp: *mut f32,
 ) {
+    // SAFETY: supplied storage meets the fixed output layout.
+    unsafe { gu7_strided(gate, up, x, y, pack, tmp, 9344) }
+}
+
+/// # Safety
+/// Requires minicpm5::expert_supported(), two packed Q4_K 256x2048
+/// tiles and seven contiguous Q8_K input rows. Each scratch has at least
+/// 5120 writable bytes. Output spans seven 292-byte blocks at a byte
+/// stride of at least 292.
+/// Inputs, outputs and scratch must be disjoint.
+#[cfg_attr(not(draft_asm), allow(unused_variables))]
+pub unsafe fn gu7_strided(
+    gate: *const u8,
+    up: *const u8,
+    x: *const u8,
+    y: *mut u8,
+    pack: *mut f32,
+    tmp: *mut f32,
+    stride: usize,
+) {
     #[cfg(draft_asm)]
     {
         unsafe extern "C" {
             #[cfg_attr(
                 target_os = "macos",
-                link_name = "oxe_ggml_cpp_v86_oxe_dspark_gu4_q8k_7lane"
+                link_name = "oxe_ggml_cpp_v86_oxe_dspark_gu4_q8k_7lane_strided"
             )]
-            fn oxe_dspark_gu4_q8k_7lane(
+            fn oxe_dspark_gu4_q8k_7lane_strided(
                 gate: *const u8,
                 up: *const u8,
                 x: *const u8,
                 y: *mut u8,
                 pack: *mut f32,
                 tmp: *mut f32,
+                stride: usize,
             );
         }
-        unsafe { oxe_dspark_gu4_q8k_7lane(gate, up, x, y, pack, tmp) };
+        unsafe { oxe_dspark_gu4_q8k_7lane_strided(gate, up, x, y, pack, tmp, stride) };
     }
     #[cfg(not(draft_asm))]
     unreachable!()

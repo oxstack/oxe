@@ -75,6 +75,26 @@ fn expert_matches_production_and_packed_down() {
                     "{ty:?} row {i} scale {scale}"
                 );
             }
+            if used {
+                for rows in [0..16, 16..80, 80..R - 24, R - 24..R] {
+                    let offset = rows.start * ty.row_bytes(K);
+                    let mut tile = vec![f32::NAN; rows.len()];
+                    // SAFETY: complete packed panels and an exclusive tile output.
+                    assert!(unsafe {
+                        wave9::expert_slice(
+                            ty,
+                            gate[2 + offset..].as_ptr(),
+                            up[2 + offset..].as_ptr(),
+                            a[4..].as_ptr(),
+                            tile.as_mut_ptr(),
+                            rows.len(),
+                        )
+                    });
+                    for (&actual, &expected) in tile.iter().zip(&reference[rows]) {
+                        assert_eq!(actual.to_bits(), expected.to_bits());
+                    }
+                }
+            }
             let mut packed = vec![0; ActType::Q8K.bytes(R)];
             let mut expected = packed.clone();
             quantize_act(ActType::Q8K, &out[1..=R], &mut packed);

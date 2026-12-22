@@ -1,5 +1,7 @@
 //! Local-only supervisor API.
 use super::*;
+#[path = "advertise.rs"]
+mod advertise;
 use oxe_control::{
     admission::Fit,
     capabilities::ControlCapabilities,
@@ -42,6 +44,9 @@ pub(super) async fn route(
     let Some(path) = req.uri().path().strip_prefix("/_control/v1/") else {
         return error_body(StatusCode::NOT_FOUND, "unknown protocol");
     };
+    if path == "advertise" && matches!(*req.method(), Method::GET | Method::PUT) {
+        return advertise::handle(req, live).await;
+    }
     if req.method() == Method::POST && path == "reload" {
         return reload(live).await;
     }
@@ -129,61 +134,97 @@ async fn reload(live: Arc<LiveHost>) -> Response<ServeBody> {
             let current = live.current.blocking_read();
             (current.cfg.path.clone(), current.fair_ms)
         };
-        let mut next = match Config::load(&path).and_then(|cfg| Host::with_quantum(cfg, fair_ms)) {
+        let next = match Config::load(&path).and_then(|cfg| Host::with_quantum(cfg, fair_ms)) {
             Ok(host) => host,
             Err(e) => return error_body(StatusCode::BAD_REQUEST, &e),
         };
-        let mut current = live.current.blocking_write();
-        // Requests pin their generation through admission and streaming. Never
-        // launch a second supervisor alongside an active or queued turn.
-        next.jobs = current.jobs.clone();
-        let previous = std::mem::replace(&mut *current, Arc::new(next));
-        let mut old = match Arc::try_unwrap(previous) {
-            Ok(host) => host,
-            Err(busy) => {
-                *current = busy;
-                return error_body(StatusCode::CONFLICT, "engine busy, retry reload when idle");
-            }
-        };
-        if let Err(e) = old.evict_image() {
-            *current = Arc::new(old);
-            return error_body(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
-        let resident = old
-            .lifecycle
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .status()
-            .model
-            .map(str::to_owned);
-        if let Some(id) = resident.filter(|id| old.can_retain(&current, id)) {
-            let next = Arc::get_mut(&mut current).expect("unpublished catalog");
-            next.models
-                .insert(id.clone(), old.models.remove(&id).unwrap());
-            next.endpoints
-                .insert(id.clone(), old.endpoints.remove(&id).unwrap());
-            next.auths
-                .insert(id.clone(), old.auths.remove(&id).unwrap());
-            std::mem::swap(&mut old.cfg, &mut next.cfg);
-            std::mem::swap(&mut old.models, &mut next.models);
-            std::mem::swap(&mut old.routes, &mut next.routes);
-            std::mem::swap(&mut old.endpoints, &mut next.endpoints);
-            std::mem::swap(&mut old.auths, &mut next.auths);
-            std::mem::swap(&mut old, next);
-            // The old ticker held a Weak to the retired Arc.
-            current.ticker.store(false, Ordering::Release);
-            current.start_ticker();
-        } else if let Err(e) = old.shutdown() {
-            *current = Arc::new(old);
-            return error_body(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
-        let catalog = current.catalog();
-        current.jobs.notify(Event::Catalog);
-        current.jobs.notify(Event::Status);
-        json_response(StatusCode::OK, catalog)
+        reload_host(&live, next, false)
     })
     .await
     .unwrap_or_else(|_| error_body(StatusCode::INTERNAL_SERVER_ERROR, "reload failed"))
+}
+
+fn reload_host(live: &LiveHost, mut next: Host, saved: bool) -> Response<ServeBody> {
+    let applied = |reloaded: bool, restarted_active: bool, models: Vec<String>| {
+        json_response(
+            StatusCode::OK,
+            json!(oxe_control::advertise::AdvertiseApplyResponse {
+                saved: true,
+                reloaded,
+                restarted_active,
+                needs_reload: !reloaded,
+                models,
+                reason: (!reloaded).then(|| "engine busy".into()),
+            }),
+        )
+    };
+    let mut current = live.current.blocking_write();
+    if saved {
+        live.pending_reload.store(true, Ordering::Release);
+    }
+    // Requests pin their generation through admission and streaming. Never
+    // launch a second supervisor alongside an active or queued turn.
+    next.jobs = current.jobs.clone();
+    let previous = std::mem::replace(&mut *current, Arc::new(next));
+    let mut old = match Arc::try_unwrap(previous) {
+        Ok(host) => host,
+        Err(busy) => {
+            *current = busy;
+            if saved {
+                return applied(false, false, Vec::new());
+            }
+            return error_body(StatusCode::CONFLICT, "engine busy, retry reload when idle");
+        }
+    };
+    if let Err(e) = old.evict_image() {
+        *current = Arc::new(old);
+        return error_body(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    let resident = old
+        .lifecycle
+        .get_mut()
+        .unwrap_or_else(|e| e.into_inner())
+        .status()
+        .model
+        .map(str::to_owned);
+    let mut restarted = resident.is_some();
+    if let Some(id) = resident.filter(|id| old.can_retain(&current, id)) {
+        restarted = false;
+        let next = Arc::get_mut(&mut current).expect("unpublished catalog");
+        next.models
+            .insert(id.clone(), old.models.remove(&id).unwrap());
+        next.endpoints
+            .insert(id.clone(), old.endpoints.remove(&id).unwrap());
+        next.auths
+            .insert(id.clone(), old.auths.remove(&id).unwrap());
+        std::mem::swap(&mut old.cfg, &mut next.cfg);
+        std::mem::swap(&mut old.models, &mut next.models);
+        std::mem::swap(&mut old.routes, &mut next.routes);
+        std::mem::swap(&mut old.public, &mut next.public);
+        std::mem::swap(&mut old.declarative_images, &mut next.declarative_images);
+        std::mem::swap(&mut old.endpoints, &mut next.endpoints);
+        std::mem::swap(&mut old.auths, &mut next.auths);
+        std::mem::swap(&mut old, next);
+        // The old ticker held a Weak to the retired Arc.
+        current.ticker.store(false, Ordering::Release);
+        current.start_ticker();
+    } else if let Err(e) = old.shutdown() {
+        *current = Arc::new(old);
+        return error_body(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    live.pending_reload.store(false, Ordering::Release);
+    let catalog = current.catalog();
+    current.jobs.notify(Event::Catalog);
+    current.jobs.notify(Event::Status);
+    if saved {
+        applied(
+            true,
+            restarted,
+            current.public.iter().map(|r| r.alias.clone()).collect(),
+        )
+    } else {
+        json_response(StatusCode::OK, catalog)
+    }
 }
 
 impl LiveHost {
@@ -269,13 +310,13 @@ impl ModelConfig {
 }
 
 impl Host {
-    fn strict_text_routes(&self) -> impl Iterator<Item = &str> {
+    fn selectable_text_routes(&self) -> impl Iterator<Item = &str> {
         self.routes.iter().filter_map(|(id, (base, mode))| {
             self.cfg
                 .models
                 .get(base)?
                 .route_metadata(base, mode)
-                .strict_text()
+                .selectable_text()
                 .then_some(id.as_str())
         })
     }
@@ -288,15 +329,23 @@ impl Host {
         let preferred = matches!(cache.state, ModelState::Ready | ModelState::Busy)
             .then_some(cache.model.as_deref())
             .flatten();
-        self.strict_text_routes()
-            .find(|id| Some(*id) == preferred)
-            .or_else(|| self.strict_text_routes().next())
+        self.selectable_text_routes()
+            .find(|id| Some(*id) == self.cfg.recommended_model.as_deref())
+            .or_else(|| {
+                self.selectable_text_routes()
+                    .find(|id| Some(*id) == preferred)
+            })
+            .or_else(|| {
+                self.selectable_text_routes()
+                    .find(|id| self.routes[*id].1 == "strict")
+            })
+            .or_else(|| self.selectable_text_routes().next())
             .map(str::to_owned)
     }
 
     fn integrations(&self, address: SocketAddr, keyed: bool) -> Value {
         let model = self.recommended();
-        let text: Vec<_> = self.strict_text_routes().collect();
+        let text: Vec<_> = self.selectable_text_routes().collect();
         let plan = |tool: Integration| {
             if !keyed {
                 if let Some(p) = model
@@ -378,6 +427,11 @@ impl Host {
                     Fit::ExceedsMemory
                 }
             }));
+        }
+        for (id, m) in &self.cfg.models {
+            if !m.advertised {
+                installed["data"].as_array_mut().unwrap().push(json!({"id":id,"base_id":id,"kind":m.route_metadata(id,"strict").kind,"advertised":false}));
+            }
         }
         let curated: Vec<_> = CATALOG
             .iter()

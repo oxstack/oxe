@@ -345,6 +345,16 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_HMX_2PASS", Kind::Word(&["0", "1"])),
     ("OXE_NEMO_MIXER_TILE", Kind::Word(&["512", "1024"])),
     ("OXE_NEMO_HMX_EXPERTS", Kind::Word(&["0", "1"])),
+    (
+        "OXN_W4A8_MOE",
+        Kind::Word(&["off", "auto", "on", "0", "1", "true", "false"]),
+    ),
+    (
+        "OXN_W8A8",
+        Kind::Word(&[
+            "off", "auto", "on", "0", "1", "true", "false", "2pass", "3pass", "nofwht",
+        ]),
+    ),
     ("OXN_NEMO_MXFP4_HMX", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_HMX_EXPERT_MIN_ROWS", Kind::Uint(64, u64::MAX)),
     ("OXE_NEMO_HMX_EXPERT_FRAC", Kind::Uint(1, 100)),

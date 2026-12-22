@@ -877,10 +877,10 @@ static void oxe_vl_gemv_q4_K(int n, float * const * s, const void * vx, const vo
 #if defined(KERNELS_SYS_WIDE) && defined(KERNELS_SYS_Q4K_PAIR)
     if (nl > 8 && n >= QK_K && n <= 48*QK_K) {
         // Leave at least two lanes in the second tile. Bound the distance
-        // to the second read of each weight panel to 512 KiB per worker.
+        // to the second read of each weight panel to 256 KiB per worker.
         const int first = nl == 9 ? 6 : 8;
         const size_t nb = n / QK_K;
-        const int step = int((512 * 1024) / (nb * sizeof(block_q4_Kx8))) * 8;
+        const int step = int((256 * 1024) / (nb * sizeof(block_q4_Kx8))) * 8;
         for (int row = 0; row < nc; ) {
             const int rows = nc - row < step ? nc - row : step;
             const auto *w = static_cast<const block_q4_Kx8 *>(vx) + (row/8) * nb;

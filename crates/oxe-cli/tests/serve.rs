@@ -15,6 +15,17 @@ use nix::unistd::Pid;
 
 const OXE: &str = env!("CARGO_BIN_EXE_oxe");
 
+#[test]
+fn owned_child_requires_supervisor_release() {
+    let result = Command::new(OXE)
+        .args([oxe_supervisor::platform::CHILD_GATE, OXE, "--version"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(result.stdout, [0x6b]);
+    assert!(!result.status.success());
+}
+
 const FAKE: &str = r#"#!/usr/bin/env python3
 import json, os, signal, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1772,5 +1783,201 @@ fn codex_models_discovery_and_responses_fast_hot_switch_zero_reload() {
         args.windows(2)
             .any(|w| w[0] == "--fast-alias" && w[1] == "nano:fast"),
         "expected --fast-alias nano:fast in {args:?}"
+    );
+}
+
+fn read_local(port: u16, path: &str) -> Value {
+    let mut r = agent()
+        .get(format!("http://127.0.0.1:{port}{path}"))
+        .call()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap()
+}
+
+fn put_editor(port: u16, body: &Value) -> (u16, Value) {
+    let mut r = agent()
+        .put(format!("http://127.0.0.1:{port}/_control/v1/advertise"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .unwrap();
+    let status = r.status().as_u16();
+    let raw = r.body_mut().read_to_string().unwrap();
+    (
+        status,
+        serde_json::from_str(&raw).unwrap_or(Value::String(raw)),
+    )
+}
+
+#[test]
+fn advertise_recalculates_admission_with_runtime_options_in_toml_and_editor() {
+    let f = Fixture::new(&[(
+        "tiny",
+        r#", "--chat-template-kwargs", '{"enable_thinking":false}', "--reasoning-format", "auto", "--session-ram-bytes", "0""#,
+    )]);
+    model::testkit::mini_model_ctx(&f.root.join("synthetic.gguf"), false, 8192);
+    let mut text = std::fs::read_to_string(&f.config)
+        .unwrap()
+        .replace("\"stub\"", "\"oxe\"");
+    text.push_str("\n[models.tiny.fast]\ncontext_window = 8192\nkv_mode = 'q8'\n");
+    std::fs::write(&f.config, text).unwrap();
+    let _serve = f.start();
+    let editor = "/_control/v1/advertise";
+    let before = read_local(f.listen, editor);
+    let fast = &before["models"][0]["variants"]["fast"];
+    assert_eq!(fast["context_window"], 8192);
+    let q8_bytes = fast["required_available_bytes"].as_u64().unwrap();
+    let patch =
+        json!({"revision":before["revision"], "models":[{"id":"tiny","fast":{"kv_mode":"q4"}}]});
+    let (code, result) = put_editor(f.listen, &patch);
+    assert_eq!(code, 200, "{result}");
+    assert_eq!(result["reloaded"], true);
+    let after = read_local(f.listen, editor);
+    let fast = &after["models"][0]["variants"]["fast"];
+    assert!(fast["required_available_bytes"].as_u64().unwrap() < q8_bytes);
+    assert_eq!(chat(f.listen, "tiny:fast").0, 200);
+    let launch: Value =
+        serde_json::from_slice(&std::fs::read(f.marker("tiny:fast", ".args")).unwrap()).unwrap();
+    let args = launch[0].as_array().unwrap();
+    for (flag, value) in [
+        ("--chat-template-kwargs", r#"{"enable_thinking":false}"#),
+        ("--reasoning-format", "auto"),
+        ("--oxe-kv-quant", "q4_0"),
+        ("--ctx-size", "8192"),
+    ] {
+        assert!(
+            args.windows(2).any(|p| p[0] == flag && p[1] == value),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
+fn advertise_transaction_sisters_and_hidden_routes() {
+    let f = Fixture::new(&[("tiny", ""), ("other", "")]);
+    let _serve = f.start();
+    let port = f.listen;
+    let editor = "/_control/v1/advertise";
+    let state = read_local(port, editor);
+    assert!(state.get("binary").is_none());
+    let rev = &state["revision"];
+    assert_eq!(rev.as_str().unwrap().len(), 71);
+    let file = std::fs::read(&f.config).unwrap();
+    for edit in [
+        json!({"id":"tiny","fast":{"alias":"other"}}),
+        json!({"id":"tiny","fast":{"alias":"-bad"}}),
+        json!({"id":"tiny","strict":{"context_window":1}}),
+        json!({"id":"tiny","strict":{"prefill":"w4a8_hmx"}}),
+        json!({"id":"tiny","fast":{"prefill":"w4a8_hmx"}}),
+        json!({"id":"tiny","fast":{"arguments":[]}}),
+        json!({"id":"tiny","environment":{}}),
+        json!({"id":"unknown","advertised":true}),
+    ] {
+        let bad = json!({"revision":rev,"models":[edit]});
+        assert_eq!(put_editor(port, &bad).0, 400, "{bad}");
+    }
+    assert_eq!(std::fs::read(&f.config).unwrap(), file);
+    let body = json!({"revision":rev,"recommended_client_model":"quick","models":[
+        {"id":"tiny","fast":{"enabled":true,"context_window":8192,"alias":"quick"},
+         "turbo":{"enabled":true,"placement":"all_cores"}},
+        {"id":"other","advertised":false}]});
+    let (code, result) = put_editor(port, &body);
+    assert_eq!(code, 200, "{result}");
+    assert_eq!(result["reloaded"], true);
+    assert_eq!(put_editor(port, &body).0, 409);
+    let rows = read_local(port, "/v1/models");
+    assert_eq!(rows["data"].as_array().unwrap().len(), 3);
+    assert_eq!(rows["data"][1]["context_length"], 8192);
+    assert_eq!(rows["data"][1]["reload_on_switch"], true);
+    assert_eq!(
+        read_local(port, "/_control/v1/integrations")["model"],
+        "quick"
+    );
+    assert_eq!(read_local(port, editor)["models"][0]["advertised"], false);
+    assert_eq!(chat(port, "other").0, 404);
+    assert_eq!(chat(port, "other:fast").0, 404);
+    assert_eq!(chat(port, "tiny").0, 200);
+    let pid = f.pid("tiny").unwrap();
+    for (id, mode) in [("quick", "fast"), ("tiny:turbo", "turbo")] {
+        assert_eq!(chat(port, id).0, 200);
+        let header = std::fs::read_to_string(f.marker(id, ".headers")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&header).unwrap()["x-oxe-mode"],
+            mode
+        );
+    }
+    assert!(exited(pid));
+    assert_eq!(chat(port, "tiny").0, 200);
+    assert_ne!(pid, f.pid("tiny").unwrap());
+}
+
+#[test]
+fn advertise_busy_save_finishes_stream_before_apply() {
+    let f = Fixture::new(&[("held", "")]);
+    let _serve = f.start();
+    let port = f.listen;
+    let state = read_local(port, "/_control/v1/advertise");
+    let active = std::thread::spawn(move || chat_message(port, "held", "edit"));
+    assert!(wait_for(&f.marker("held", ".edit"), Duration::from_secs(8)));
+    let (code, saved) = put_editor(
+        port,
+        &json!({"revision":state["revision"],"models":[{"id":"held","advertised":false}]}),
+    );
+    std::fs::write(f.marker("release.", "edit"), "").unwrap();
+    assert!(active.join().unwrap().1.contains("[DONE]"));
+    assert_eq!(code, 200);
+    assert_eq!(saved["needs_reload"], true);
+    assert_eq!(saved["saved"], true);
+    assert_eq!(saved["reloaded"], false);
+    let pending = read_local(port, "/_control/v1/advertise");
+    assert_eq!(pending["needs_reload"], true);
+    assert!(pending["recommended_client_model"].is_null());
+    assert_eq!(read_local(port, "/v1/models")["data"][0]["id"], "held");
+    let r = agent()
+        .post(format!("http://127.0.0.1:{port}/_control/v1/reload"))
+        .send_empty()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(chat(port, "held").0, 404);
+    assert_eq!(
+        read_local(port, "/_control/v1/advertise")["needs_reload"],
+        false
+    );
+}
+
+#[test]
+fn advertise_editor_rejects_cross_site_and_unbounded_input() {
+    let f = Fixture::new(&[("tiny", "")]);
+    let _serve = f.start();
+    let url = format!("http://127.0.0.1:{}/_control/v1/advertise", f.listen);
+    for (key, value) in [
+        ("Origin", "https://example.invalid"),
+        ("Sec-Fetch-Site", "cross-site"),
+    ] {
+        let r = agent()
+            .put(&url)
+            .header(key, value)
+            .header("Content-Type", "application/json")
+            .send("{}")
+            .unwrap();
+        assert_eq!(r.status(), 403);
+    }
+    assert_eq!(
+        agent()
+            .put(&url)
+            .header("Content-Type", "text/plain")
+            .send("{}")
+            .unwrap()
+            .status(),
+        415
+    );
+    assert_eq!(
+        agent()
+            .put(&url)
+            .header("Content-Type", "application/json")
+            .send(vec![b' '; 65537])
+            .unwrap()
+            .status(),
+        413
     );
 }

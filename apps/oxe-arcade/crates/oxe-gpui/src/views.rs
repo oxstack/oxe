@@ -1,4 +1,6 @@
 use super::*;
+#[path = "board.rs"]
+mod board;
 use oxe_control::agent_setup as setup;
 #[derive(Clone, Copy, Debug)]
 enum AgentAction {
@@ -632,7 +634,7 @@ impl OxeArcadeView {
             let line = self.snapshot.as_ref().and_then(|s| {
                 let addr = control::address(&self.settings.endpoint)?;
                 if self.mode != Mode::Chat
-                    || self.selected()["mode"] != "strict"
+                    || !matches!(self.selected()["mode"].as_str(), Some("strict" | "fast"))
                     || s.integrations[integration]["reason"] == "keyless loopback required"
                 {
                     return None;
@@ -650,7 +652,7 @@ impl OxeArcadeView {
                     move |v, _, cx| {
                         let Some(command) = line.clone() else {
                             v.note =
-                                "Select a confirmed strict text route on a local keyless listener."
+                                "Select a strict or fast text route on a local keyless listener."
                                     .into();
                             return;
                         };
@@ -1180,6 +1182,7 @@ impl OxeArcadeView {
             grid = grid.child(cards);
         }
         col()
+            .children(self.advertise_board(cx))
             .children(self.unload_button("Unload", cx).map(|button| {
                 panel(p).child(
                     row()
@@ -1763,7 +1766,7 @@ impl OxeArcadeView {
         if matches!(action, Some((_, AgentAction::Connect))) {
             let Some(model) = agent_model(
                 self.models(),
-                &self.model,
+                self.client_default(),
                 self.local()["active_model"].as_str(),
             ) else {
                 self.agent_busy = false;
@@ -1812,15 +1815,18 @@ impl OxeArcadeView {
         .detach();
     }
 
+    fn client_default(&self) -> &str {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.integrations["model"].as_str())
+            .unwrap_or(&self.model)
+    }
     fn agent_settings(&self, cx: &Cx) -> Div {
         let p = self.p;
-        let model = if self.model.is_empty() {
-            "qwen4"
-        } else {
-            &self.model
-        };
+        let model = self.client_default();
         col()
             .child(title("Connect Coding Agents").text_size(px(18.)))
+            .child(self.client_routes(cx))
             .child(label(
                 format!("{model} · {} · MCP enabled", self.settings.endpoint),
                 p.secondary,
@@ -1870,22 +1876,22 @@ impl OxeArcadeView {
                     .child(label("Run in background after closing Arcade. Starts the engine now and at login.", p.secondary))
                     .child(key(p, toggle(Item::Arcade.title(), d.login), d.login, cx, |v, _, cx| v.toggle_login(Item::Arcade, cx)))
             }))
-            .child(key(p, toggle("Multi-stream concurrency", self.settings.multi_stream), self.settings.multi_stream, cx, |v, _, _| {
-                let _ = v.save(|s| s.multi_stream = !s.multi_stream);
+            .child(key(p, toggle("Multi-stream concurrency", self.settings.multi_stream), self.settings.multi_stream, cx, |v, _, cx| {
+                if v.save(|s| s.multi_stream = !s.multi_stream).is_ok() {v.apply_server_settings(cx);}
             }))
-            .child(label("Let local chats and agents take turns. Applies on the next engine start.", p.secondary))
-            .child(key(p, toggle("Latin-Only Fast Vocab", self.settings.latin_vocab_only), self.settings.latin_vocab_only, cx, |v, _, _| {
-                let _ = v.save(|s| s.latin_vocab_only = !s.latin_vocab_only);
+            .child(label("Let local chats and agents take turns.", p.secondary))
+            .child(key(p, toggle("Latin-Only Fast Vocab", self.settings.latin_vocab_only), self.settings.latin_vocab_only, cx, |v, _, cx| {
+                if v.save(|s| s.latin_vocab_only = !s.latin_vocab_only).is_ok() {v.apply_server_settings(cx);}
             }))
-            .child(label("Skip non-Latin tokens for faster Qwen4 and Nemo CPU decode and lower RAM use. Restricts output even in strict mode. Restart or reload serving to apply.", p.secondary))
+            .child(label("Skip non-Latin tokens for faster Qwen4 and Nemo CPU decode and lower RAM use. Restricts output even in strict mode.", p.secondary))
             .children(latin_status(self.local()).map(|s| label(s, p.secondary)))
             .child(label("Self-training drafter · NemoChonk and Qwen4", p.secondary))
             .child(row().children([("Auto (fast only)", None), ("On", Some(true)), ("Off", Some(false))].map(|(name, choice)| {
-                key(p, name, self.settings.online_distill == choice, cx, move |v, _, _| {
-                    let _ = v.save(|s| s.online_distill = choice);
+                key(p, name, self.settings.online_distill == choice, cx, move |v, _, cx| {
+                    if v.save(|s| s.online_distill = choice).is_ok() {v.apply_server_settings(cx);}
                 })
             })))
-            .child(label("Requires a VTCM pack. Restart serving to apply. Stop serving before reset.", p.secondary))
+            .child(label("Requires a VTCM pack. Stop serving before reset.", p.secondary))
             .child(key(p, "Reset learned drafter", false, cx, |v, _, _| {
                 v.note = match oxe_control::settings::reset_drafter() {
                     Ok(n) => format!("Removed {n} cached drafter packs."),
@@ -1954,6 +1960,14 @@ impl OxeArcadeView {
                 },
             )))
     }
+    fn apply_server_settings(&mut self, cx: &mut Cx) {
+        if self.busy.is_none() && self.snapshot.as_ref().is_some_and(|s| s.control.is_some()) {
+            self.reload_catalog(cx);
+        } else {
+            self.note = "Saved. Reload the local catalogue when idle to apply.".into();
+        }
+    }
+
     pub(super) fn save(&mut self, edit: impl FnOnce(&mut Settings)) -> std::io::Result<()> {
         commit_settings(&mut self.settings, edit, preferences::save)
             .inspect_err(|e| self.note = e.to_string())
@@ -2081,6 +2095,7 @@ impl OxeArcadeView {
             Overlay::Pair=>self.pair(cx),
             Overlay::Integrations=>col()
                 .child(title("Local API"))
+                .child(self.client_routes(cx))
                 .child(self.settings.endpoint.clone())
                 .child("Claude Code    /    POST /v1/messages")
                 .child("Codex    /    POST /v1/responses")

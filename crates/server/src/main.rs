@@ -1,6 +1,8 @@
 //! oxe-server CLI. Flags mirror llama-server's where they mean the same thing; llama-only
 //! flags that the controller passes are accepted and ignored (listed in IGNORED).
 
+mod prepare_flags;
+
 use serde_json::{Map, Value as Json};
 use server::engine::{Engine, StubEngine};
 use server::generate::Worker;
@@ -11,6 +13,8 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size N (oxe prefill defaults to 256 on CPU, 1024 with NPU)]
+  [--oxe-w4a8-moe off|auto|on] [--oxe-w8a8 off|auto|on|2pass|3pass|nofwht]
+  [--oxe-npu-attn auto|hybrid|only|off] [--oxe-placement auto|quiet|all]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--oxe-kv-quant f16|q8_0|q4_0 (f16 only on oxe, q4_0 uses Q8_0 K + Q4_0 V, lossy)]
@@ -185,17 +189,23 @@ fn qwen4_thread_count(value: &str) -> Option<usize> {
 #[cfg(any(test, feature = "flash"))]
 fn qwen4_thread_settings(
     defaults: (usize, usize),
+    profile_width: Option<usize>,
     cli_decode: Option<usize>,
     cli_batch: Option<usize>,
     env: impl Fn(&str) -> Option<usize>,
 ) -> (usize, usize) {
     let pin = env("OXE_QWEN4_THREADS").or_else(|| env("OXE_THREADS"));
+    let decode_pin = env("OXE_QWEN4_DECODE_THREADS");
+    // Only a placement profile without thread pins sets both widths.
+    if let (Some(n), None, None, None, None) =
+        (profile_width, cli_decode, cli_batch, pin, decode_pin)
+    {
+        return (n, n);
+    }
     let wide = cli_batch.or(pin).unwrap_or(defaults.1);
-    let decode = cli_decode.or(pin).unwrap_or_else(|| {
-        env("OXE_QWEN4_DECODE_THREADS")
-            .unwrap_or(defaults.0)
-            .min(wide)
-    });
+    let decode = cli_decode
+        .or(pin)
+        .unwrap_or_else(|| decode_pin.unwrap_or(defaults.0).min(wide));
     (decode, wide)
 }
 
@@ -347,6 +357,7 @@ fn main() {
     let mut stub_decode_us: u64 = 0;
     let mut oxe_cpus: Option<String> = None;
     let mut oxe_prefill_cpus: Option<String> = None;
+    let mut prepare = prepare_flags::Flags::default();
     let mut oxe_npu_prefill: Option<String> = None;
     #[cfg(feature = "npu-prefill")]
     let mut oxe_npu_go_file: Option<String> = None;
@@ -803,6 +814,11 @@ fn main() {
                 let _ = v;
                 flash_cache_pref_set = true;
             }
+            "--oxe-w4a8-moe" | "--oxe-w8a8" | "--oxe-npu-attn" | "--oxe-placement" => {
+                prepare
+                    .parse(a, &need(i))
+                    .unwrap_or_else(prepare_flags::invalid);
+            }
             "--oxe-npu-prefill" => {
                 let v = need(i).trim().to_ascii_lowercase();
                 if matches!(v.as_str(), "none" | "off") {
@@ -1053,6 +1069,9 @@ fn main() {
         }
         i += used;
     }
+    prepare
+        .apply(oxe_npu_prefill.is_some(), &mut oxe_cpus)
+        .unwrap_or_else(prepare_flags::invalid);
     if let Some(mode) = oxe_npu_prefill.as_deref() {
         if !mode.eq_ignore_ascii_case("auto") && engine != "oxe" && engine != "qwen4" {
             eprintln!(
@@ -1969,14 +1988,6 @@ fn main() {
                 cpus,
                 std::path::Path::new("/sys/devices/system/cpu"),
             );
-            let (qwen4_threads, qwen4_threads_batch) = qwen4_thread_settings(
-                (decode, prefill),
-                flash_threads_set.then_some(flash_threads).or(qwen4_decode),
-                flash_threads_batch_set
-                    .then_some(flash_threads_batch)
-                    .or(qwen4_batch),
-                |key| qwen4_thread_count(&std::env::var(key).ok()?),
-            );
             let qwen4_npu_auto = oxe_npu_prefill
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("auto"));
@@ -2028,17 +2039,27 @@ fn main() {
                 extra_vocab_ids.push(eos as i32);
             }
             let npu_strict = server::oxe_engine::npu_strict_enabled();
-            let team = if let Some(spec) = oxe_cpus.as_deref() {
+            let team = oxe_cpus.as_deref().map(|spec| {
                 let mask = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
                     eprintln!("--oxe-cpus: {e}");
                     std::process::exit(2)
                 });
-                Some(sched::clamp_to_allowed(&mask).0)
-            } else {
+                sched::clamp_to_allowed(&mask).0
+            });
+            let (qwen4_threads, qwen4_threads_batch) = qwen4_thread_settings(
+                (decode, prefill),
+                team.as_ref().filter(|_| prepare.placed).map(Vec::len),
+                flash_threads_set.then_some(flash_threads).or(qwen4_decode),
+                flash_threads_batch_set
+                    .then_some(flash_threads_batch)
+                    .or(qwen4_batch),
+                |key| qwen4_thread_count(&std::env::var(key).ok()?),
+            );
+            let team = team.or_else(|| {
                 // Placement follows the resolved widths, including --threads.
                 // A full-width request or explicit CPU list keeps CPU 0.
                 sched::placement::quiet_decode_team(qwen4_threads.max(qwen4_threads_batch))
-            };
+            });
             let eng = match server::qwen4_engine::Qwen4Engine::open_placed(
                 std::path::Path::new(&model),
                 n_ctx,
@@ -2965,7 +2986,7 @@ mod default_pool_tests {
         assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
         let defaults = super::default_qwen4_threads_from(12, &empty);
         let settings = |decode, batch, env: &[(&str, usize)]| {
-            super::qwen4_thread_settings(defaults, decode, batch, |key| {
+            super::qwen4_thread_settings(defaults, None, decode, batch, |key| {
                 env.iter().find(|e| e.0 == key).map(|e| e.1)
             })
         };
@@ -2985,5 +3006,23 @@ mod default_pool_tests {
         assert_eq!(settings(None, None, &pins), (10, 10));
         assert_eq!(settings(Some(3), Some(7), &pins), (3, 7));
         assert_eq!(settings(None, Some(4), &pins[..1]), (4, 4));
+    }
+
+    #[test]
+    fn qwen4_placement_profiles_respect_thread_pins() {
+        let settings = |width, decode, batch, pin: Option<(&str, usize)>| {
+            super::qwen4_thread_settings((8, 8), Some(width), decode, batch, |key| {
+                pin.filter(|(k, _)| *k == key).map(|(_, n)| n)
+            })
+        };
+        assert_eq!(settings(11, None, None, None), (11, 11));
+        assert_eq!(settings(12, None, None, None), (12, 12));
+        assert_eq!(settings(11, Some(6), None, None), (6, 8));
+        assert_eq!(settings(12, None, Some(10), None), (8, 10));
+        assert_eq!(settings(11, None, None, Some(("OXE_THREADS", 7))), (7, 7));
+        assert_eq!(
+            settings(12, None, None, Some(("OXE_QWEN4_DECODE_THREADS", 5))),
+            (5, 8)
+        );
     }
 }

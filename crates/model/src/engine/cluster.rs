@@ -66,10 +66,7 @@ impl Placement {
     }
 
     fn quotas(&self, tasks: usize) -> [usize; 4] {
-        let mut scaled = [0; 4];
-        for tid in 0..self.cpus.len() {
-            scaled[self.cid(tid)] += tasks;
-        }
+        let scaled = self.core_counts().map(|cores| cores * tasks);
         let n = self.cpus.len();
         let mut quota = scaled.map(|v| v / n);
         let mut remainder = scaled.map(|v| v % n);
@@ -81,6 +78,14 @@ impl Placement {
             remainder[c] = 0;
         }
         quota
+    }
+
+    fn core_counts(&self) -> [usize; 4] {
+        let mut cores = [0; 4];
+        for tid in 0..self.cpus.len() {
+            cores[self.cid(tid)] += 1;
+        }
+        cores
     }
 
     pub fn cid(&self, tid: usize) -> usize {
@@ -109,7 +114,7 @@ impl Tickets {
                 t.len += 1;
             }
         }
-        // Stripe descending fan-out work until each cluster fills its quota.
+        // Place descending fan-out work where the remaining quota per core is highest.
         let mut quota = placement.quotas(t.len);
         let mut next = 0;
         let mut cursor = quota.map(|count| {
@@ -119,15 +124,24 @@ impl Tickets {
         });
         t.ranges = std::array::from_fn(|i| cursor[i]..cursor[i] + quota[i]);
         let ordered = t.indices;
-        let mut c = 0;
+        let cores = placement.core_counts();
         for &task in &ordered[..t.len] {
-            while quota[c] == 0 {
-                c = (c + 1) % placement.n_l2_clusters;
-            }
+            let c = (0..placement.n_l2_clusters)
+                .filter(|&i| quota[i] != 0)
+                .max_by(|&a, &b| {
+                    (quota[a] * cores[b])
+                        .cmp(&(quota[b] * cores[a]))
+                        .then_with(|| cores[a].cmp(&cores[b]))
+                        .then_with(|| {
+                            let assigned = |i: usize| cursor[i] - t.ranges[i].start;
+                            assigned(b).cmp(&assigned(a))
+                        })
+                        .then_with(|| b.cmp(&a))
+                })
+                .expect("one quota per ticket");
             t.indices[cursor[c]] = task;
             cursor[c] += 1;
             quota[c] -= 1;
-            c = (c + 1) % placement.n_l2_clusters;
         }
         t
     }
@@ -153,7 +167,7 @@ impl Tickets {
 }
 
 #[test]
-fn cluster_round_robin_and_slot_parity() {
+fn cluster_tickets_preserve_slots() {
     for n in 1..=4 {
         for lanes in 1..=16 {
             let mut tasks = Vec::new();
@@ -178,9 +192,6 @@ fn cluster_round_robin_and_slot_parity() {
                             let (e, h) = tasks[i];
                             let e = e as usize;
                             assert!(owners[e].replace(cid).is_none());
-                            if !steal {
-                                assert_eq!(e % n, cid);
-                            }
                             for part in 0..if h == 1 { 2 } else { 1 } {
                                 assert_eq!(tasks[i + part].0 as usize, e);
                                 let range = match tasks[i + part].1 {
@@ -210,6 +221,14 @@ fn cluster_round_robin_and_slot_parity() {
 fn asymmetric_quotas() {
     let p = Placement::fixture(&[0; 11], 3);
     assert_eq!(p.quotas(16), [6, 6, 4, 0]);
+    let mut p10 = Placement::fixture(&[0; 10], 3);
+    p10.l2_cluster_of_tid[..10].copy_from_slice(&[0, 0, 0, 0, 1, 1, 1, 1, 2, 2]);
+    let tasks = std::array::from_fn::<_, 16, _>(|i| (i as u32, 0));
+    let tickets = Tickets::new(&tasks, &p10);
+    assert_eq!(tickets.ranges, [0..7, 7..13, 13..16, 16..16]);
+    assert_eq!(tickets.indices[0], 0);
+    assert_eq!(tickets.indices[7], 1);
+    assert_eq!(tickets.indices[13], 3);
     let mut ranks: Vec<_> = (0..11).map(|i| p.rank(i)).collect();
     ranks.sort();
     assert_eq!(ranks, (0..11).collect::<Vec<_>>());

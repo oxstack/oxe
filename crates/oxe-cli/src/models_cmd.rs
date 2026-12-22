@@ -3,6 +3,7 @@
 //! The catalog is the only place `oxe serve` looks for models. Adds and imports never load
 //! weights: `oxe admission` reads the GGUF header and prints the launch arguments and
 //! allocation bounds, which are stored verbatim.
+use oxe_control::advertise::VariantProfile;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,10 @@ pub struct ModelConfig {
     /// When `true` and `turbo_alias` is `None`, auto-derives `"{id}:turbo"`.
     pub turbo_mode: bool,
     pub long_ctx_1m: bool,
+    pub advertised: bool,
+    pub strict_profile: VariantProfile,
+    pub fast_profile: VariantProfile,
+    pub turbo_profile: VariantProfile,
 }
 
 pub const DEFAULT_CHAT_CONCURRENCY: usize = 2;
@@ -73,7 +78,16 @@ impl ModelConfig {
         if self.image() {
             return image_flow::images::routes(id, self.fast_mode, fast, turbo);
         }
-        let mut routes = vec![(id.to_owned(), "strict")];
+        let mut routes = Vec::new();
+        if self.strict_profile.enabled.unwrap_or(true) {
+            routes.push((
+                self.strict_profile
+                    .alias
+                    .clone()
+                    .unwrap_or_else(|| id.to_owned()),
+                "strict",
+            ));
+        }
         routes.extend(fast.map(|alias| (alias, "fast")));
         routes.extend(turbo.map(|alias| (alias, "turbo")));
         routes
@@ -81,24 +95,22 @@ impl ModelConfig {
 
     /// Resolve the effective `:fast` alias for model `id`, if enabled.
     pub fn resolved_fast_alias(&self, id: &str) -> Option<String> {
-        if let Some(alias) = self.fast_alias.as_deref().filter(|s| !s.is_empty()) {
-            Some(alias.to_string())
-        } else if self.fast_mode {
-            Some(format!("{id}:fast"))
-        } else {
-            None
-        }
+        let profile = &self.fast_profile;
+        let alias = profile.alias.as_ref().or(self.fast_alias.as_ref());
+        profile
+            .enabled
+            .unwrap_or(self.fast_mode || alias.is_some())
+            .then(|| alias.cloned().unwrap_or_else(|| format!("{id}:fast")))
     }
 
     /// Resolve the effective `:turbo` alias for model `id`, if enabled.
     pub fn resolved_turbo_alias(&self, id: &str) -> Option<String> {
-        if let Some(alias) = self.turbo_alias.as_deref().filter(|s| !s.is_empty()) {
-            Some(alias.to_string())
-        } else if self.turbo_mode {
-            Some(format!("{id}:turbo"))
-        } else {
-            None
-        }
+        let profile = &self.turbo_profile;
+        let alias = profile.alias.as_ref().or(self.turbo_alias.as_ref());
+        profile
+            .enabled
+            .unwrap_or(self.turbo_mode || alias.is_some())
+            .then(|| alias.cloned().unwrap_or_else(|| format!("{id}:turbo")))
     }
 }
 
@@ -106,6 +118,7 @@ impl ModelConfig {
 pub struct Config {
     pub path: PathBuf,
     pub binary: Option<PathBuf>,
+    pub recommended_model: Option<String>,
     pub listen: String,
     pub allow_remote: bool,
     pub idle_unload_seconds: u64,
@@ -120,6 +133,7 @@ impl Config {
         Config {
             path,
             binary: None,
+            recommended_model: None,
             listen: "127.0.0.1:8090".into(),
             allow_remote: false,
             idle_unload_seconds: 600,
@@ -148,6 +162,14 @@ impl Config {
             }
         }
         let mut cfg = Config::empty(path.to_path_buf());
+        cfg.recommended_model = doc
+            .get("recommended_model")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or("recommended_model must be a route ID")
+            })
+            .transpose()?;
         cfg.binary = doc
             .get("binary")
             .and_then(|v| v.as_str())
@@ -362,6 +384,23 @@ impl Config {
             {
                 return Err(format!("models.{id}: set kind for audio"));
             }
+            let profile = |name: &str| -> Result<VariantProfile, String> {
+                let Some(item) = table.get(name) else {
+                    return Ok(VariantProfile::default());
+                };
+                if kind != "chat" {
+                    return Err(format!("models.{id}: profiles require text models"));
+                }
+                let t = item
+                    .clone()
+                    .into_table()
+                    .map_err(|_| format!("models.{id}.{name} must be a table"))?;
+                let v: VariantProfile =
+                    toml_edit::de::from_document(toml_edit::DocumentMut::from(t))
+                        .map_err(|e| format!("models.{id}.{name}: {e}"))?;
+                v.validate(name == "strict", max_output)?;
+                Ok(v)
+            };
             cfg.models.insert(
                 id.to_string(),
                 ModelConfig {
@@ -388,6 +427,14 @@ impl Config {
                     turbo_alias,
                     turbo_mode: turbo_mode && !audio,
                     long_ctx_1m,
+                    advertised: table
+                        .get("advertised")
+                        .map(|v| v.as_bool().ok_or("advertised must be a boolean"))
+                        .transpose()?
+                        .unwrap_or(true),
+                    strict_profile: profile("strict")?,
+                    fast_profile: profile("fast")?,
+                    turbo_profile: profile("turbo")?,
                 },
             );
         }
@@ -401,7 +448,10 @@ impl Config {
                     ));
                 }
             }
-            for (alias, mode) in model.routes(id).into_iter().skip(1) {
+            for (index, (alias, mode)) in model.routes(id).into_iter().enumerate() {
+                if alias == *id && (mode == "strict" || (model.image() && index == 0)) {
+                    continue;
+                }
                 if alias.len() > 128
                     || cfg.models.contains_key(&alias)
                     || !seen_aliases.insert(alias.clone())
@@ -420,6 +470,9 @@ impl Config {
     pub fn to_toml(&self) -> String {
         let mut doc = toml_edit::DocumentMut::new();
         doc["version"] = toml_edit::value(CONFIG_VERSION as i64);
+        if let Some(id) = &self.recommended_model {
+            doc["recommended_model"] = toml_edit::value(id.as_str());
+        }
         if let Some(binary) = &self.binary {
             doc["binary"] = toml_edit::value(binary.display().to_string());
         }
@@ -480,6 +533,22 @@ impl Config {
             if model.image() || model.turbo_mode {
                 table["turbo_mode"] = toml_edit::value(model.turbo_mode);
             }
+            if !model.advertised {
+                table["advertised"] = toml_edit::value(false);
+            }
+            for (name, profile) in [
+                ("strict", &model.strict_profile),
+                ("fast", &model.fast_profile),
+                ("turbo", &model.turbo_profile),
+            ] {
+                if profile != &VariantProfile::default() {
+                    table[name] = toml_edit::Item::Table(
+                        toml_edit::ser::to_document(profile)
+                            .expect("typed profile")
+                            .into_table(),
+                    );
+                }
+            }
             models[id] = toml_edit::Item::Table(table);
         }
         doc["models"] = toml_edit::Item::Table(models);
@@ -499,6 +568,21 @@ fn update_catalogue(
     path: &Path,
     edit: impl FnOnce(&mut Config) -> Result<(), String>,
 ) -> Result<Config, String> {
+    update_revision(path, None, edit)
+}
+
+pub(crate) fn revision(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+pub(crate) const STALE: &str = "models.toml changed on disk, refresh";
+
+pub(crate) fn update_revision(
+    path: &Path,
+    expected: Option<&str>,
+    edit: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<Config, String> {
     use std::fs::{self, File};
     use std::io::Write;
 
@@ -516,7 +600,19 @@ fn update_catalogue(
         .map_err(error)?;
     lock.lock().map_err(error)?;
 
-    let mut cfg = load_or_empty(path)?;
+    let mut cfg = if let Some(expected) = expected {
+        let text = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(error(e)),
+        };
+        if revision(text.as_bytes()) != expected {
+            return Err(STALE.into());
+        }
+        Config::parse(path, &text)?
+    } else {
+        load_or_empty(path)?
+    };
     edit(&mut cfg)?;
     let candidate = cfg.candidate()?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
@@ -722,6 +818,10 @@ pub(super) fn image_config(
         turbo_alias: None,
         turbo_mode: !manifest.is_declarative(),
         long_ctx_1m: false,
+        advertised: true,
+        strict_profile: Default::default(),
+        fast_profile: Default::default(),
+        turbo_profile: Default::default(),
     }
 }
 pub fn image_setup(args: &[String]) -> Result<(), String> {
@@ -1017,13 +1117,17 @@ pub fn register(
 fn save_model(path: &Path, id: &str, mut model: ModelConfig) -> Result<ModelConfig, String> {
     update_catalogue(path, |cfg| {
         if let Some(previous) = cfg.models.get(id) {
-            // Reinstalling a preset should keep the user's explicit alias choices.
+            // Reinstalling a preset preserves visibility and the chosen profiles.
+            model.advertised = previous.advertised;
             if previous.image() == model.image()
                 && previous.audio_kind().is_none()
                 && model.audio_kind().is_none()
             {
                 if !model.image() {
                     model.long_ctx_1m = previous.long_ctx_1m;
+                    model.strict_profile.clone_from(&previous.strict_profile);
+                    model.fast_profile.clone_from(&previous.fast_profile);
+                    model.turbo_profile.clone_from(&previous.turbo_profile);
                 }
                 model.max_concurrent = previous.max_concurrent;
                 model.fast_mode = previous.fast_mode;
@@ -1154,6 +1258,10 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
         fast_alias: None,
         fast_mode: true,
         long_ctx_1m: false,
+        advertised: true,
+        strict_profile: Default::default(),
+        fast_profile: Default::default(),
+        turbo_profile: Default::default(),
         turbo_alias: None,
         turbo_mode: false,
     })
@@ -1404,6 +1512,10 @@ fn import_value(value: &Value) -> Result<Config, String> {
                 turbo_alias,
                 turbo_mode,
                 long_ctx_1m: false,
+                advertised: true,
+                strict_profile: Default::default(),
+                fast_profile: Default::default(),
+                turbo_profile: Default::default(),
             },
         );
     }

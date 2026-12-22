@@ -150,6 +150,75 @@ fn number<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String> {
     v.parse().map_err(|_| format!("{flag} {v}: not a number"))
 }
 
+/// Project a server launch onto the inputs used to size a profile. The caller
+/// binds the model and context separately. Keep direct CLI parsing strict.
+pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, String> {
+    let mut opts = Vec::new();
+    let mut words = args.iter();
+    let mut has_cpus = false;
+    let mut placement: Option<String> = None;
+    while let Some(flag) = words.next() {
+        match flag.as_str() {
+            "--engine"
+            | "--spec-type"
+            | "--spec-draft-n-max"
+            | "--draft"
+            | "--draft-max"
+            | "--draft-n"
+            | "--draft-model"
+            | "-md"
+            | "--oxe-dspark"
+            | "--oxe-npu-prefill"
+            | "--ubatch-size"
+            | "-ub"
+            | "--oxe-kv-quant"
+            | "--margin-bytes"
+            | "--session-ram-bytes"
+            | "--ctx-checkpoints" => {}
+            "--oxe-cpus" | "--oxe-prefill-cpus" | "--cache-type-k" | "-ctk" | "--cache-type-v"
+            | "-ctv" | "--mtp-head" | "--mtp-tune"
+                if !qwen4 =>
+            {
+                if flag == "--oxe-cpus" {
+                    has_cpus = true;
+                }
+            }
+            "--oxe-placement" => {
+                let value = words
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                placement = Some(value.clone());
+                continue;
+            }
+            "--mtp" => {
+                opts.extend(["--spec-type".into(), "draft-mtp".into()]);
+                continue;
+            }
+            _ => continue,
+        }
+        let value = words
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value"))?;
+        opts.extend([flag.clone(), value.clone()]);
+    }
+    if !qwen4 && !has_cpus {
+        let team = match placement.as_deref() {
+            Some("quiet") => sched::placement::quiet_profile_team(),
+            Some("all") => Some(sched::online_allowed_cpus()),
+            _ => None,
+        };
+        if let Some(team) = team.filter(|t| !t.is_empty()) {
+            let csv = team
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            opts.extend(["--oxe-cpus".into(), csv]);
+        }
+    }
+    Ok(opts)
+}
+
 fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut p = Parsed::default();
     let mut i = 0;
@@ -1021,6 +1090,45 @@ mod tests {
         *overrides.last_mut().unwrap() = "12".into();
         overrides[3] = u64::MAX.to_string();
         assert!(super::report_with_memory(&overrides, (None, None)).is_err());
+    }
+
+    #[test]
+    fn profile_options_preserve_sizing_inputs_for_each_engine() {
+        let args = [
+            "--kv-grow",
+            "--oxe-cpus",
+            "0-3",
+            "--mtp",
+            "--prefix-cache",
+            "default",
+            "--session-ram-bytes",
+            "1234",
+            "-ub",
+            "512",
+            "--ctx-checkpoints",
+            "2",
+        ]
+        .map(String::from);
+        let native = super::profile_args(&args, false).unwrap();
+        let parsed = super::parse(&native).unwrap();
+        assert_eq!(parsed.cpus.as_deref(), Some("0-3"));
+        assert_eq!(parsed.spec_mtp, Some(true));
+        assert_eq!(parsed.session_ram, Some(1234));
+        assert_eq!(parsed.ubatch, Some(512));
+        assert_eq!(
+            super::profile_args(&args, true).unwrap(),
+            [
+                "--spec-type",
+                "draft-mtp",
+                "--session-ram-bytes",
+                "1234",
+                "-ub",
+                "512",
+                "--ctx-checkpoints",
+                "2"
+            ]
+        );
+        assert!(super::profile_args(&["--session-ram-bytes".into()], false).is_err());
     }
 
     #[test]
