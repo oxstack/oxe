@@ -20,7 +20,7 @@ mod aarch64 {
         match v {
             Value::Object(m) => {
                 let mut sorted: Vec<_> = m.iter().collect();
-                sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+                sorted.sort_by_key(|(a, _)| *a);
                 let inner: Vec<_> = sorted
                     .into_iter()
                     .map(|(k, x)| format!("{}:{}", serde_json::to_string(k).unwrap(), canon(x)))
