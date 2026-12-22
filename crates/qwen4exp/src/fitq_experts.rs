@@ -36,6 +36,14 @@ pub(crate) fn prepare(m: &Matrix<'_>, x: &[f32]) -> Result<Vec<Activation128>> {
     Ok(out)
 }
 pub(super) fn prepare_into(m: &Matrix<'_>, x: &[f32], out: &mut Vec<Activation128>) -> Result<()> {
+    prepare_team(None, m, x, out)
+}
+pub(super) fn prepare_team(
+    team: Option<&CpuTeam<'_>>,
+    m: &Matrix<'_>,
+    x: &[f32],
+    out: &mut Vec<Activation128>,
+) -> Result<()> {
     let k = m.plan.k;
     if k == 0
         || !k.is_multiple_of(128)
@@ -46,18 +54,79 @@ pub(super) fn prepare_into(m: &Matrix<'_>, x: &[f32], out: &mut Vec<Activation12
     {
         return Err(invalid());
     }
-    out.clear();
-    out.reserve(x.len() / 128);
-    for b in 0..k / 128 {
-        let signs = m.signs.as_chunks::<16>().0.get(b);
-        for row in x.chunks_exact(k) {
-            out.push(Activation128::prepare(
-                row[128 * b..][..128].try_into().unwrap(),
-                signs,
-            )?);
+    let t = x.len() / k;
+    out.resize(
+        x.len() / 128,
+        Activation128 {
+            q: [0; 128],
+            scale: 0.,
+            sum: 0,
+        },
+    );
+    parallel(team.filter(|_| t >= 64), out, t, |off, dst| {
+        for (i, blocks) in dst.chunks_exact_mut(t).enumerate() {
+            let b = off / t + i;
+            let signs = m.signs.as_chunks::<16>().0.get(b);
+            for (a, row) in blocks.iter_mut().zip(x.chunks_exact(k)) {
+                *a = Activation128::prepare(row[128 * b..][..128].try_into().unwrap(), signs)?;
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "npu-prefill")]
+#[derive(Default)]
+struct MoeBuffers {
+    act: Vec<i8>,
+    alpha: Vec<f32>,
+    result: Vec<f32>,
+}
+#[cfg(feature = "npu-prefill")]
+thread_local! {
+    static FUSED:std::cell::Cell<[usize;3]>=const{std::cell::Cell::new([0;3])};
+}
+/// Successful fused commands, expert instances and unpadded rows since last read.
+#[cfg(feature = "npu-prefill")]
+pub fn take_fused_counts() -> [usize; 3] {
+    FUSED.take()
+}
+
+/// Slot zero is the calling thread. Keep the non-Send FastRPC borrow
+/// there while the other slots consume CPU jobs. Neither side may re-enter
+/// the team during this dispatch.
+#[cfg(feature = "npu-prefill")]
+pub(super) fn overlap(
+    team: &CpuTeam<'_>,
+    device: impl FnOnce() -> Result<()>,
+    cpu: impl Fn() -> Result<()> + Sync,
+) -> Result<()> {
+    use std::sync::{Mutex, OnceLock};
+    use std::thread::{current, ThreadId};
+    struct Caller<F>(ThreadId, Mutex<Option<F>>);
+    // SAFETY: the only accessor checks thread identity before touching F.
+    // The wrapper stays on the stack of the creating thread until join.
+    unsafe impl<F> Sync for Caller<F> {}
+    impl<F: FnOnce() -> Result<()>> Caller<F> {
+        fn invoke(&self) -> Result<()> {
+            if current().id() != self.0 {
+                return Err(invalid());
+            }
+            self.1.lock().unwrap().take().ok_or_else(invalid)?()
         }
     }
-    Ok(())
+    let caller = Caller(current().id(), Mutex::new(Some(device)));
+    let error = OnceLock::new();
+    team.pool.run(|ctx| {
+        let result = if ctx.tid == 0 {
+            caller.invoke().and_then(|_| cpu())
+        } else {
+            cpu()
+        };
+        if let Err(e) = result {
+            let _ = error.set(e);
+        }
+    });
+    error.into_inner().map_or(Ok(()), Err)
 }
 /// Persistent pinned team supplied by the caller. Sysfs is consulted once, not per layer.
 pub struct CpuTeam<'a> {
@@ -96,6 +165,27 @@ fn reserve(space: &mut u64, bytes: u64) -> bool {
     }
     *space -= bytes;
     true
+}
+
+#[cfg(feature = "npu-prefill")]
+fn budget_routed(
+    hot: &mut Vec<usize>,
+    shared: usize,
+    mut stripes: usize,
+    count: impl Fn(usize) -> usize,
+) {
+    // A deterministic CPU/DSP split keeps placement independent of timing.
+    hot.retain(|&e| {
+        if e == shared {
+            return true;
+        }
+        let needed = count(e).div_ceil(64);
+        if needed > stripes {
+            return false;
+        }
+        stripes -= needed;
+        true
+    });
 }
 
 #[cfg(feature = "npu-prefill")]
@@ -342,7 +432,7 @@ impl Executor<'_, '_> {
             return Err(invalid());
         }
         ACTIVATIONS.with_borrow_mut(|a| {
-            prepare_into(m, x, a)?;
+            prepare_team(self.team(), m, x, a)?;
             self.run(m, m.projection(), a, t, out)
         })
     }
@@ -419,6 +509,7 @@ pub struct Experts<'a> {
     tasks: Vec<Vec<usize>>,
     groups: Vec<(&'a [u8], Vec<Activation128>)>,
     stride: usize,
+    pub(super) routed_stripes: Option<usize>,
     descriptors: Vec<[ExpertProjDesc; 3]>,
     matrices: Vec<[Matrix<'a>; 3]>,
     #[cfg(target_os = "linux")]
@@ -490,6 +581,7 @@ impl<'a> Experts<'a> {
             tasks: Vec::new(),
             groups: Vec::new(),
             stride,
+            routed_stripes: None,
             descriptors,
             matrices,
             #[cfg(target_os = "linux")]
@@ -627,7 +719,7 @@ impl<'a> Experts<'a> {
                         groups.push((m.signs, Vec::new()));
                     }
                     groups[used].0 = m.signs;
-                    prepare_into(m, x, &mut groups[used].1)?;
+                    prepare_team(exec.team(), m, x, &mut groups[used].1)?;
                     used += 1;
                 }
             }
@@ -653,6 +745,12 @@ impl<'a> Experts<'a> {
             }
         };
         #[cfg(feature = "npu-prefill")]
+        let limit = if matches!(exec, Executor::HybridQFloat(..)) {
+            self.routed_stripes
+        } else {
+            None
+        };
+        #[cfg(feature = "npu-prefill")]
         if let Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) = exec {
             if !resident {
                 return Err(invalid());
@@ -665,87 +763,111 @@ impl<'a> Experts<'a> {
                 .filter(|&e| k >= 1024 && buckets[e].len() >= 64)
                 .collect();
             hot.sort_unstable_by_key(|&e| std::cmp::Reverse(buckets[e].len()));
-            let mut space = 2048;
-            let mut w_space = 64 << 20;
-            hot.retain(|&e| {
-                reserve_expert(
-                    &mut space,
-                    &mut w_space,
-                    buckets[e].len(),
-                    rows[e].iter().map(|m| m.weights.len()).sum(),
-                    k,
-                    rows[e][0].plan.n,
-                )
-            });
+            if let Some(limit) = limit {
+                budget_routed(&mut hot, self.stride - 1, limit, |e| buckets[e].len());
+            }
+            // Each command has independent row and weight budgets. A full
+            // shared expert occupies its own command at LIMIT.
+            let mut batches = Vec::new();
+            let mut start = 0;
+            while start < hot.len() {
+                let mut space = 2048;
+                let mut w_space = 64 << 20;
+                let mut end = start;
+                for &e in &hot[start..] {
+                    if !reserve_expert(
+                        &mut space,
+                        &mut w_space,
+                        buckets[e].len(),
+                        rows[e].iter().map(|m| m.weights.len()).sum(),
+                        k,
+                        rows[e][0].plan.n,
+                    ) {
+                        break;
+                    }
+                    end += 1;
+                }
+                if start == end {
+                    return Err(invalid());
+                }
+                batches.push(&hot[start..end]);
+                start = end;
+            }
             if !hot.is_empty() {
                 order.retain(|e| !hot.contains(e));
-                let tasks = &mut self.tasks;
-                team.shard(order, rows, buckets, tasks);
                 let output = std::sync::Mutex::new(&mut scatter);
-                let error = std::sync::OnceLock::new();
-                std::thread::scope(|scope| -> Result<()> {
-                    let worker = std::thread::Builder::new().spawn_scoped(scope, || {
-                        team.pool.run(|ctx| {
-                            for &e in &tasks[ctx.tid] {
-                                if let Err(err) = inputs.run(
-                                    &mut Executor::Cpu,
-                                    e,
-                                    &rows[e],
-                                    |y| output.lock().unwrap()(e, y),
-                                    #[cfg(target_os = "linux")]
-                                    None,
-                                ) {
-                                    let _ = error.set(err);
-                                    break;
+                let pending = std::sync::Mutex::new(order.iter());
+                overlap(
+                    team,
+                    || {
+                        // Reuse one command's worth of staging across the
+                        // ubatch. Per-expert slices stay token-major.
+                        thread_local! {static MOE:std::cell::RefCell<MoeBuffers>=Default::default();}
+                        MOE.with_borrow_mut(|MoeBuffers { act, alpha, result }| {
+                            for batch in batches {
+                                act.clear();
+                                alpha.clear();
+                                let mut spans = Vec::with_capacity(batch.len());
+                                for &e in batch {
+                                    let m = &rows[e][0];
+                                    if m.signs != rows[e][1].signs {
+                                        return Err(invalid());
+                                    }
+                                    let (_, group) = inputs
+                                        .groups
+                                        .iter()
+                                        .find(|(s, _)| *s == m.signs)
+                                        .ok_or_else(invalid)?;
+                                    let start = act.len();
+                                    for &(token, _) in &buckets[e] {
+                                        for block in group.chunks_exact(t) {
+                                            act.extend_from_slice(&block[token].q);
+                                            alpha.push(block[token].scale);
+                                        }
+                                    }
+                                    spans.push(start..act.len());
+                                }
+                                let experts = batch
+                                    .iter()
+                                    .zip(spans)
+                                    .map(|(&e, span)| {
+                                        let scales = &alpha[span.start / 128..span.end / 128];
+                                        crate::fitq_npu_prefill::expert(
+                                            &rows[e], &act[span], scales,
+                                        )
+                                    })
+                                    .collect::<Result<Vec<_>>>()?;
+                                result.resize(act.len(), 0.);
+                                stage
+                                    .moe(k, rows[0][0].plan.n, &experts, result)
+                                    .map_err(std::io::Error::other)?;
+                                let [calls, experts, rows] = FUSED.get();
+                                FUSED.set([calls + 1, experts + batch.len(), rows + act.len() / k]);
+                                let mut off = 0;
+                                for &e in batch {
+                                    let len = buckets[e].len() * k;
+                                    output.lock().unwrap()(e, &result[off..off + len]);
+                                    off += len;
                                 }
                             }
-                        });
-                    })?;
-                    let batch = &hot[..];
-                    let mut data = Vec::new();
-                    for &e in batch {
-                        let m = &rows[e][0];
-                        if m.signs != rows[e][1].signs {
-                            return Err(invalid());
-                        }
-                        let (_, group) = inputs
-                            .groups
-                            .iter()
-                            .find(|(s, _)| *s == m.signs)
-                            .ok_or_else(invalid)?;
-                        let mut act = Vec::with_capacity(k * buckets[e].len());
-                        let mut alpha = Vec::with_capacity(act.capacity() / 128);
-                        for &(token, _) in &buckets[e] {
-                            for block in group.chunks_exact(t) {
-                                act.extend_from_slice(&block[token].q);
-                                alpha.push(block[token].scale);
-                            }
-                        }
-                        data.push((act, alpha));
-                    }
-                    let experts = batch
-                        .iter()
-                        .zip(&data)
-                        .map(|(&e, (act, alpha))| {
-                            crate::fitq_npu_prefill::expert(&rows[e], act, alpha)
+                            Ok(())
                         })
-                        .collect::<Result<Vec<_>>>()?;
-                    let mut result = vec![0.; data.iter().map(|(a, _)| a.len()).sum()];
-                    stage
-                        .moe(k, rows[0][0].plan.n, &experts, &mut result)
-                        .map_err(std::io::Error::other)?;
-                    let mut off = 0;
-                    for &e in batch {
-                        let len = buckets[e].len() * k;
-                        output.lock().unwrap()(e, &result[off..off + len]);
-                        off += len;
-                    }
-                    worker.join().map_err(|_| invalid())?;
-                    Ok(())
-                })?;
-                if let Some(e) = error.into_inner() {
-                    return Err(e);
-                }
+                    },
+                    || loop {
+                        let next = pending.lock().unwrap().next();
+                        let Some(&e) = next else {
+                            return Ok(());
+                        };
+                        inputs.run(
+                            &mut Executor::Cpu,
+                            e,
+                            &rows[e],
+                            |y| output.lock().unwrap()(e, y),
+                            #[cfg(target_os = "linux")]
+                            None,
+                        )?;
+                    },
+                )?;
                 order.clear();
             }
         }
@@ -1173,4 +1295,18 @@ fn hybrid_weight_limit() {
     ));
     assert_eq!(space, 256);
     assert_eq!(bytes, (64 << 20) - 28 * (2359296 + 12 + 12672 + 64));
+}
+
+#[cfg(feature = "npu-prefill")]
+#[test]
+fn shared_does_not_spend_routed_stripes() {
+    let mut hot = vec![256, 7, 12, 0, 255];
+    budget_routed(&mut hot, 256, 6, |e| match e {
+        256 => 2048,
+        7 => 193,
+        12 => 129,
+        0 => 127,
+        _ => 64,
+    });
+    assert_eq!(hot, [256, 7, 0]);
 }

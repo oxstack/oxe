@@ -15,7 +15,7 @@ mod bench {
         time::Instant,
     };
     fn usage() -> Error {
-        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --adreno on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
+        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
     }
     fn rss() -> Result<f64> {
         let status = std::fs::read_to_string("/proc/self/status")?;
@@ -36,6 +36,7 @@ mod bench {
         hot: u64,
         npu: bool,
         qfloat: Option<usize>,
+        stripes: Option<usize>,
         adreno: bool,
         mtp: bool,
         draft_head: Option<PathBuf>,
@@ -83,6 +84,7 @@ mod bench {
                     "--streamed-hot-mib" => {
                         opts.hot = (num()? as u64).checked_mul(1 << 20).ok_or_else(usage)?
                     }
+                    "--routed-stripes" => opts.stripes = Some(num()?),
                     "--qfloat-min-n" => opts.qfloat = Some(num()?),
                     "--npu" => opts.npu = toggle()?,
                     "--adreno" => opts.adreno = toggle()?,
@@ -97,6 +99,9 @@ mod bench {
             if !opts.model.is_dir()
                 || !(1..=5).contains(&opts.k)
                 || (opts.npu && (opts.mtp || opts.hot > 0))
+                || opts
+                    .stripes
+                    .is_some_and(|n| opts.qfloat.is_none() || !(1..=256).contains(&n))
                 || opts.qfloat.is_some_and(|n| !opts.npu || n > 8192)
                 || (opts.draft_head.is_some() && !opts.mtp)
                 || (opts.rerank && opts.draft_head.is_none())
@@ -110,6 +115,12 @@ mod bench {
             }
             Ok(opts)
         }
+    }
+    fn minor_faults() -> Result<u64> {
+        std::fs::read_to_string("/proc/self/stat")?
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(7)?.parse().ok())
+            .ok_or_else(|| Error::other("missing process minor fault counter"))
     }
     fn profile(tokens: usize) {
         let ms =
@@ -176,6 +187,9 @@ mod bench {
         if let Some(path) = &o.draft_head {
             engine.load_draft_head(path, o.rerank)?;
         }
+        if let Some(n) = o.stripes {
+            engine.set_routed_stripes(n)?;
+        }
         if o.adreno {
             engine.enable_adreno()?;
         }
@@ -205,6 +219,9 @@ mod bench {
             engine.reset();
             let mut prefill = |exec: &mut Executor<'_, '_>| -> Result<usize> {
                 qwen4exp::fitq_engine::take_profile();
+                #[cfg(feature = "npu-prefill")]
+                qwen4exp::fitq_experts::take_fused_counts();
+                let faults = minor_faults()?;
                 let t = Instant::now();
                 let mut logits = Vec::new();
                 for chunk in prompt.chunks(2048) {
@@ -216,6 +233,16 @@ mod bench {
                     prompt.len() as f64 / t.elapsed().as_secs_f64()
                 );
                 profile(prompt.len());
+                println!(
+                    "prefill_minor_faults={}",
+                    minor_faults()?.saturating_sub(faults)
+                );
+                #[cfg(feature = "npu-prefill")]
+                if o.npu {
+                    let [calls, instances, rows] = qwen4exp::fitq_experts::take_fused_counts();
+                    println!("fused_commands={calls} fused_experts={instances} fused_rows={rows}");
+                }
+                assert_eq!(fitq::counters::scalar_fallbacks(), 0);
                 greedy(&logits)
             };
             let first = if o.npu {

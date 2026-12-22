@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT
+// Four FP32 queries (512 floats apart) by four transposed keys.
+// Accumulate along K in source order. Integer dot products would round Q.
+.text
+.p2align 5
+.global fitq_qk4
+.hidden fitq_qk4
+fitq_qk4:
+    add x3, x0, #2048
+    add x4, x3, #2048
+    add x5, x4, #2048
+    mov w6, #64
+    movi v16.4s, #0
+    movi v17.4s, #0
+    movi v18.4s, #0
+    movi v19.4s, #0
+.macro qk key, lane
+    fmul v20.4s, v\key\().4s, v0.s[\lane]
+    fmul v21.4s, v\key\().4s, v1.s[\lane]
+    fmul v22.4s, v\key\().4s, v2.s[\lane]
+    fmul v23.4s, v\key\().4s, v3.s[\lane]
+    fadd v16.4s, v16.4s, v20.4s
+    fadd v17.4s, v17.4s, v21.4s
+    fadd v18.4s, v18.4s, v22.4s
+    fadd v19.4s, v19.4s, v23.4s
+.endm
+1:
+    ldr q0, [x0], #16
+    ldr q1, [x3], #16
+    ldr q2, [x4], #16
+    ldr q3, [x5], #16
+    ldp q4, q5, [x1], #32
+    ldp q6, q7, [x1], #32
+    qk 4, 0
+    qk 5, 1
+    qk 6, 2
+    qk 7, 3
+    subs w6, w6, #1
+    b.ne 1b
+    stp q16, q17, [x2]
+    stp q18, q19, [x2, #32]
+    ret
+.purgem qk
+
+// x0 = state[128][128], x1 = K, x2 = Q, x3 = V, x4 = output
+// s0 = decay, s1 = beta. Tile 32 independent value lanes in registers.
+.p2align 5
+.global fitq_delta
+.hidden fitq_delta
+fitq_delta:
+    mov x5, #0
+2:
+    add x6, x0, x5
+    mov x7, #0
+.irp i,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    movi v\i\().4s, #0
+.endr
+3:
+    ldr s2, [x1,x7]
+.macro dot4 off, a,b,c,d
+    ldp q4,q5,[x6,#\off]
+    ldp q6,q7,[x6,#(\off+32)]
+    fmul v4.4s,v4.4s,v2.s[0]
+    fmul v5.4s,v5.4s,v2.s[0]
+    fmul v6.4s,v6.4s,v2.s[0]
+    fmul v7.4s,v7.4s,v2.s[0]
+    fadd v\a\().4s,v\a\().4s,v4.4s
+    fadd v\b\().4s,v\b\().4s,v5.4s
+    fadd v\c\().4s,v\c\().4s,v6.4s
+    fadd v\d\().4s,v\d\().4s,v7.4s
+.endm
+    dot4 0,16,17,18,19
+    dot4 64,20,21,22,23
+    add x6,x6,#512
+    add x7,x7,#4
+    cmp x7,#512
+    b.ne 3b
+    add x6,x3,x5
+.irp i,16,17,18,19,20,21,22,23
+    ldr q4,[x6],#16
+    fmul v\i\().4s,v\i\().4s,v0.s[0]
+    fsub v\i\().4s,v4.4s,v\i\().4s
+    fmul v\i\().4s,v\i\().4s,v1.s[0]
+.endr
+    add x6,x0,x5
+    mov x7,#0
+4:
+    ldr s2,[x1,x7]
+    ldr s3,[x2,x7]
+.macro update off,a,b,c,d
+    ldp q4,q5,[x6,#\off]
+    fmul v6.4s,v\a\().4s,v2.s[0]
+    fmul v7.4s,v\b\().4s,v2.s[0]
+    fmul v4.4s,v4.4s,v0.s[0]
+    fmul v5.4s,v5.4s,v0.s[0]
+    fadd v4.4s,v4.4s,v6.4s
+    fadd v5.4s,v5.4s,v7.4s
+    stp q4,q5,[x6,#\off]
+    fmul v4.4s,v4.4s,v3.s[0]
+    fmul v5.4s,v5.4s,v3.s[0]
+    fadd v\c\().4s,v\c\().4s,v4.4s
+    fadd v\d\().4s,v\d\().4s,v5.4s
+.endm
+    update 0,16,17,24,25
+    update 32,18,19,26,27
+    update 64,20,21,28,29
+    update 96,22,23,30,31
+    add x6,x6,#512
+    add x7,x7,#4
+    cmp x7,#512
+    b.ne 4b
+    add x6,x4,x5
+    stp q24,q25,[x6]
+    stp q26,q27,[x6,#32]
+    stp q28,q29,[x6,#64]
+    stp q30,q31,[x6,#96]
+    add x5,x5,#128
+    cmp x5,#512
+    b.ne 2b
+    ret
+.purgem update
+.purgem dot4
+
+// Ordered PV for four heads and four values. Load the output tile once
+// per pool. x0 = Y[4][256], x1 = V[4][256], x2 = probabilities[4][4].
+.p2align 5
+.global fitq_pv4
+.hidden fitq_pv4
+fitq_pv4:
+    ldp q0,q1,[x2]
+    ldp q2,q3,[x2,#32]
+    add x3,x0,#1024
+    add x4,x3,#1024
+    add x5,x4,#1024
+    mov w6,#64
+.macro pv lane
+    ldr q4,[x1,#(1024*\lane)]
+    fmul v20.4s,v4.4s,v0.s[\lane]
+    fmul v21.4s,v4.4s,v1.s[\lane]
+    fmul v22.4s,v4.4s,v2.s[\lane]
+    fmul v23.4s,v4.4s,v3.s[\lane]
+    fadd v16.4s,v16.4s,v20.4s
+    fadd v17.4s,v17.4s,v21.4s
+    fadd v18.4s,v18.4s,v22.4s
+    fadd v19.4s,v19.4s,v23.4s
+.endm
+5:
+    ldr q16,[x0]
+    ldr q17,[x3]
+    ldr q18,[x4]
+    ldr q19,[x5]
+    pv 0
+    pv 1
+    pv 2
+    pv 3
+    str q16,[x0],#16
+    str q17,[x3],#16
+    str q18,[x4],#16
+    str q19,[x5],#16
+    add x1,x1,#16
+    subs w6,w6,#1
+    b.ne 5b
+    ret
+.purgem pv

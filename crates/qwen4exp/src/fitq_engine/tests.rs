@@ -452,3 +452,57 @@ fn ordered_bf16_panels_match_across_token_tails() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn delta_preserves_ordered_state_and_output() {
+    unsafe extern "C" {
+        fn fitq_delta(
+            state: *mut f32,
+            k: *const f32,
+            q: *const f32,
+            v: *const f32,
+            y: *mut f32,
+            decay: f32,
+            b: f32,
+        );
+    }
+    let sample = |i: usize| ((i * 73) % 257) as f32 / 181. - 0.8;
+    let mut state: Vec<_> = (0..16384).map(sample).collect();
+    let mut want = state.clone();
+    let mut y = [0f32; 128];
+    for t in 0..3 {
+        let k: [f32; 128] = std::array::from_fn(|i| sample(i + t));
+        let q: [f32; 128] = std::array::from_fn(|i| sample(23 * i + t));
+        let v: [f32; 128] = std::array::from_fn(|i| sample(5 * i + t));
+        let (decay, b) = (0.97, 0.22);
+        // SAFETY: disjoint full state and fixed-width input/output rows.
+        unsafe {
+            fitq_delta(
+                state.as_mut_ptr(),
+                k.as_ptr(),
+                q.as_ptr(),
+                v.as_ptr(),
+                y.as_mut_ptr(),
+                decay,
+                b,
+            );
+        }
+        for j in 0..128 {
+            let mut delta = 0.;
+            for i in 0..128 {
+                delta += want[i * 128 + j] * k[i];
+            }
+            delta = b * (v[j] - decay * delta);
+            let mut sum = 0.;
+            for i in 0..128 {
+                let s = &mut want[i * 128 + j];
+                *s = *s * decay + delta * k[i];
+                sum += *s * q[i];
+            }
+            assert_eq!(sum.to_bits(), y[j].to_bits());
+        }
+        assert_eq!(state, want);
+    }
+    assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+}
