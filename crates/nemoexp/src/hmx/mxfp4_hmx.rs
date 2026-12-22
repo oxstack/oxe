@@ -20,7 +20,7 @@ pub(crate) enum Mode {
 impl Mode {
     pub fn read(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         match get("OXN_NEMO_MXFP4_HMX")
-            .unwrap_or_else(|| "auto".into())
+            .unwrap_or_else(|| "off".into())
             .trim()
             .to_ascii_lowercase()
             .as_str()
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn mode_parsing_and_thresholds() {
-        assert_eq!(Mode::read(|_| None).unwrap(), Mode::Auto);
+        assert_eq!(Mode::read(|_| None).unwrap(), Mode::Off);
         assert_eq!(Mode::read(|_| Some("off".into())).unwrap(), Mode::Off);
         assert_eq!(Mode::read(|_| Some(" AUTO ".into())).unwrap(), Mode::Auto);
         assert_eq!(Mode::read(|_| Some("on".into())).unwrap(), Mode::On);
