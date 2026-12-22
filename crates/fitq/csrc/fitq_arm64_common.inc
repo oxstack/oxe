@@ -189,6 +189,7 @@
 Lk0: .long 0xA4B0A0D3,0x56A38BFB,0x67BC822D,0xED744423
 Lk1: .long 0xCA260199,0xE0A3BAE7,0x30541CA5,0x6764AA37
 Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
+#include "fitq_dual.inc"
 .macro entry name
 .globl \name
 \name:
@@ -214,14 +215,14 @@ Ldispatch:
  b Lfq5
  b Lt6
  kernel Lfq2,8,0,3,1,0,0
- kernel Lfq25,10,0,3,1,0,0
+ dual_kernel Lfq25,10,32
  kernel Lfq3,8,1,2,1,8,0
- kernel Lfq35,6,2,2,1,4,0
+ dual_kernel Lfq35,6,24
  kernel Lfq4,8,2,3,1,4,0
  kernel Lfq45,10,2,3,1,4,0
  kernel Lfq5,8,3,3,4,7,128
  kernel Lfq55,6,4,3,3,4,128
- kernel Lfq6,8,4,4,3,4,120
+ dual_kernel Lfq6,8,32
  kernel Lt2,8,0,0,1,0,128
  kernel Lt25,10,0,0,1,0,128
  kernel Lt3,12,0,0,1,0,128

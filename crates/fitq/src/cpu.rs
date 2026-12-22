@@ -24,13 +24,13 @@ mod native {
         fn fitq_scale(x: *mut f32, scales: *const f32, n: usize, unit: f32);
         fn fitq_inverse(x: *mut f32, s: *const u8);
     }
-    fn kernel(backend: Backend, t: usize) -> Result<Kernel> {
+    fn kernel(backend: Backend, t: usize, code: CodeId) -> Result<Kernel> {
         check(std::arch::is_aarch64_feature_detected!("dotprod"))?;
         let mm = std::arch::is_aarch64_feature_detected!("i8mm");
         match backend {
             Backend::I8mm if !mm => Err(invalid()),
             Backend::I8mm => Ok(fitq_i8mm),
-            Backend::Auto if mm && t >= 4 => Ok(fitq_i8mm),
+            Backend::Auto if mm && code == CodeId::Fq2p5 && t >= 8 => Ok(fitq_i8mm),
             _ => Ok(fitq_sdot),
         }
     }
@@ -45,7 +45,7 @@ mod native {
         let mut out = [[0; 16]; 16];
         // SAFETY: exactly one tile, one 16-byte activation per token, T bounded above.
         unsafe {
-            kernel(backend, a.len())?(
+            kernel(backend, a.len(), code)?(
                 w.as_ptr(),
                 a.as_ptr().cast(),
                 out.as_mut_ptr().cast(),
@@ -67,7 +67,7 @@ mod native {
         let nb = p.k / 128;
         let t = a.len() / nb;
         check((1..=16).contains(&t) && a.len() == nb * t)?;
-        let run = kernel(backend, t)?;
+        let run = kernel(backend, t, p.code)?;
         // 8 KiB panel of integer accumulators at T=16. Keep k16 outermost
         // within a panel so adjacent input-major tiles stream in file order.
         for b in 0..nb {

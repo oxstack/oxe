@@ -123,7 +123,7 @@ mod arm {
                     let w = std::slice::from_raw_parts_mut(mid.add(off).cast(), len);
                     w.copy_from_slice(&bytes(len));
                     let q = reference::decode(id, w, 256).unwrap();
-                    for backend in backends() {
+                    for backend in backends().into_iter().chain([Backend::Auto]) {
                         for t in 1..=16 {
                             let y = cpu::one(id, w, &a[..t], backend).unwrap();
                             for j in 0..t {
@@ -329,10 +329,8 @@ mod arm {
         }
     }
     #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires Linux userspace cycle PMU access"]
-    fn microbench() {
-        use std::{hint::black_box, io::Read, os::fd::FromRawFd, time::Instant};
+    fn cycle_reader() -> impl FnMut() -> u64 {
+        use std::{io::Read, os::fd::FromRawFd};
         // perf_event_attr: PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES,
         // exclude_kernel + exclude_hv. Thread-local count, not the timer frequency.
         let mut attr = [0u64; 16];
@@ -343,12 +341,19 @@ mod arm {
         assert!(fd >= 0, "{}", std::io::Error::last_os_error());
         // SAFETY: unique ownership of the successful perf_event_open result.
         let mut file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
-        let mut cycles = || {
+        move || {
             let mut data = [0; 8];
             file.read_exact(&mut data).unwrap();
             u64::from_ne_bytes(data)
-        };
-        for id in [CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6] {
+        }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux userspace cycle PMU access"]
+    fn microbench() {
+        use std::{hint::black_box, time::Instant};
+        let mut cycles = cycle_reader();
+        for &id in CodeId::ALL {
             let p = plan(id, 2048, 512);
             let w = bytes(p.bytes().unwrap());
             for t in [1, 4, 8, 16] {
@@ -382,6 +387,102 @@ mod arm {
                         w.len() as f64 * 32. / time.as_secs_f64() / 1e9
                     );
                 }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires eight available cores and Linux userspace cycle PMU access"]
+    fn expert_scaling() {
+        use std::{hint::black_box, sync::Barrier, thread, time::Instant};
+        // Keep the single-thread counter on one PMU even on heterogeneous CPUs.
+        let size = size_of::<libc::cpu_set_t>();
+        // SAFETY: the Linux CPU mask is a bitset; syscall buffer size matches
+        // its type, and all CPU indices are bounded by CPU_SETSIZE.
+        let cpus: Vec<_> = unsafe {
+            let mut mask: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(libc::sched_getaffinity(0, size, &mut mask), 0);
+            (0..libc::CPU_SETSIZE as usize)
+                .rev()
+                .filter(|&i| libc::CPU_ISSET(i, &mask))
+                .take(8)
+                .collect()
+        };
+        assert_eq!(cpus.len(), 8);
+        // SAFETY: only called with indices from the bounded mask above.
+        let pin = |cpu| unsafe {
+            let mut mask: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut mask);
+            libc::sched_setaffinity(0, size, &mask)
+        };
+        const PASSES: usize = 32;
+        for id in [CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6] {
+            let k = if id == CodeId::Fq6 { 2048 } else { 512 };
+            let p = plan(id, 2048, k);
+            let len = p.bytes().unwrap();
+            // Independent experts, not eight readers of one shared cache line.
+            let weights: Vec<_> = (0..8).map(|_| bytes(len)).collect();
+            for t in [1, 4, 8, 16] {
+                let a = acts(t * k / 128);
+                let run = |w: &[u8]| {
+                    cpu::blocks(p, w, &a, Backend::Auto, |_, _, _, part| {
+                        black_box(part);
+                    })
+                    .unwrap();
+                };
+                let (cy, single) = thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            assert_eq!(pin(cpus[0]), 0);
+                            let mut cycles = cycle_reader();
+                            run(&weights[0]);
+                            let start = Instant::now();
+                            let before = cycles();
+                            for _ in 0..PASSES {
+                                run(&weights[0]);
+                            }
+                            let cy = cycles() - before;
+                            let single = start.elapsed();
+                            (cy, single)
+                        })
+                        .join()
+                        .unwrap()
+                });
+                assert!(cy > 0);
+                let ready = Barrier::new(9);
+                let go = Barrier::new(9);
+                let done = Barrier::new(9);
+                let multi = thread::scope(|scope| {
+                    let worker = |(w, cpu): (&[u8], usize)| {
+                        let status = pin(cpu);
+                        run(w);
+                        ready.wait();
+                        for _ in 0..7 {
+                            go.wait();
+                            for _ in 0..PASSES {
+                                run(w);
+                            }
+                            done.wait();
+                        }
+                        assert_eq!(status, 0);
+                    };
+                    for pair in weights.iter().map(Vec::as_slice).zip(cpus.iter().copied()) {
+                        scope.spawn(move || worker(pair));
+                    }
+                    ready.wait();
+                    let mut times = std::array::from_fn::<_, 7, _>(|_| {
+                        let start = Instant::now();
+                        go.wait();
+                        done.wait();
+                        start.elapsed()
+                    });
+                    times.sort();
+                    times[3]
+                });
+                let gb = (len * PASSES) as f64 / 1e9;
+                println!("{id:?} 2048x{k} T={t:2} Auto: {:.2} cycles/tile, 1 thread {:.3} GB/s, 8 threads {:.3} GB/s",
+                    cy as f64 / (PASSES * p.n * k / 256) as f64, gb / single.as_secs_f64(), 8. * gb / multi.as_secs_f64());
             }
         }
     }

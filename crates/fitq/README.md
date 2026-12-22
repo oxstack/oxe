@@ -12,12 +12,19 @@ inconsistency; they do not authenticate the publisher.
   borrows both streams and scales. Load the input signs record separately if
   `sign_in` is non-null. Unknown required features are rejected. Null A8 block
   size permits inspection but not A8 execution.
+* `Folder::open_with_options(path, OpenOptions { groups: Some(&["core",
+  "experts"]), preverified: false })` maps and verifies matching groups.
+  `mapped(index)` borrows a selected shard. All files must be present with
+  the declared sizes; skipped shards are only statted. Only set `preverified`
+  for immutable checkpoints already verified externally: it omits both body
+  hashes, **not** manifest signature, mapped tensor bounds, alignment, scale
+  and padding checks. Explicit `load(index)` always rechecks both hashes.
 * `ActivationCache::prepare` takes token-major FP32 and produces block-major
   A8. Use a new activation ID for each batch and a distinct group ID for each
   sign vector. One cache entry can serve all experts sharing those inputs.
   Native projection requires K divisible by 128, N divisible by 16, T=1–16,
   identity or 128-wide rotations, and ARM64 dot product. `Backend::Auto`
-  selects SMMLA for T >= 4 with I8MM, otherwise SDOT. Both can be forced.
+  selects SMMLA for fq2p5 at T >= 8 with I8MM, otherwise SDOT. Both can be forced.
   Plain8 uses raw row-major bytes, not a packed trellis. SyAv uses denominator
   256 rather than 2 so the fractional centre survives integer accumulation.
 * `reference-decode` exposes the offline decoder and FP64 inverse rotations;
@@ -30,6 +37,12 @@ The median of seven warm 32-pass runs measures a 2048 × 512 packed matrix,
 including integer panel setup and dispatch but not FWHT or FP32 epilogue.
 Cycles count user-mode CPU cycles per 256-weight tile across all T tokens;
 effective decimal GB/s counts packed weight bytes once, not physical DRAM traffic.
+
+Run `cargo test -p fitq --release expert_scaling -- --ignored --nocapture`
+with eight CPUs available for separate expert buffers and Auto dispatch.
+This pins the single-thread PMU measurement to the highest allowed CPU and
+reports median aggregate bandwidth over seven synchronized 32-pass runs on
+the highest eight allowed CPUs (2048 × 512 for fq2p5/fq3p5, 2048 × 2048 for fq6).
 
 ## Format credit
 

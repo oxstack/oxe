@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Manifest-only open. Shard I/O and payload verification are explicit, per shard.
+//! Manifest-only or explicit group-selective open of immutable checkpoints.
 use crate::{check, descriptor::MatrixPlan, invalid, validate::*, Result};
 use memmap2::Mmap;
 use serde_json::Value;
@@ -13,7 +13,18 @@ struct Record {
     shard: usize,
     layout: Layout,
 }
+/// Policy for eager mapping. Defaults to all groups with full integrity checks.
+#[derive(Clone, Copy, Default)]
+pub struct OpenOptions<'a> {
+    /// Exact manifest group names. `None` selects every shard.
+    pub groups: Option<&'a [&'a str]>,
+    /// Only for immutable files already verified externally. Skips both shard
+    /// and tensor body hashes, not manifest, layout or payload validation.
+    pub preverified: bool,
+}
+
 pub struct Folder {
+    mapped: BTreeMap<usize, Shard>,
     dir: PathBuf,
     root: Value,
     records: BTreeMap<String, Record>,
@@ -126,11 +137,38 @@ impl Folder {
             }
         }
         Ok(Self {
+            mapped: BTreeMap::new(),
             dir,
             root,
             records,
             a8,
         })
+    }
+    /// Validate the manifest and all file sizes, mapping only selected groups.
+    /// Skipped shards are stat-only: their headers and payloads are not read
+    /// or validated until an explicit `load`. Keep all files immutable.
+    pub fn open_with_options(dir: impl AsRef<Path>, opts: OpenOptions<'_>) -> Result<Self> {
+        let mut folder = Self::open(dir)?;
+        let shards = folder.root["meta"]["shards"]
+            .as_array()
+            .ok_or_else(invalid)?;
+        for (index, sh) in shards.iter().enumerate() {
+            let path = folder.dir.join(string(&sh["file"])?);
+            let info = path.symlink_metadata()?;
+            check(info.is_file() && info.len() == num(&sh["bytes"])? as u64)?;
+            if let Some(groups) = opts.groups {
+                if !groups.contains(&string(&sh["group"])?) {
+                    continue;
+                }
+            }
+            let shard = folder.load_inner(index, !opts.preverified)?;
+            folder.mapped.insert(index, shard);
+        }
+        Ok(folder)
+    }
+    /// Borrow an eagerly mapped shard without further I/O.
+    pub fn mapped(&self, index: usize) -> Option<&Shard> {
+        self.mapped.get(&index)
     }
     pub fn manifest(&self) -> &Value {
         &self.root
@@ -146,12 +184,18 @@ impl Folder {
     }
     /// Validate the selected shard and return borrowed views into its immutable mapping.
     pub fn load(&self, index: usize) -> Result<Shard> {
+        self.load_inner(index, true)
+    }
+    fn load_inner(&self, index: usize, verify: bool) -> Result<Shard> {
         let meta = &self.root["meta"];
         let sh = meta["shards"].get(index).ok_or_else(invalid)?;
         let path = self.dir.join(string(&sh["file"])?);
         check(!path.symlink_metadata()?.is_symlink())?;
         let map = map(&path)?;
-        check(map.len() == num(&sh["bytes"])? && sha(&map) == hash(&sh["sha256"])?)?;
+        check(map.len() == num(&sh["bytes"])?)?;
+        if verify {
+            check(sha(&map) == hash(&sh["sha256"])?)?;
+        }
         let base = num(&sh["data_offset"])?;
         check(u64::from_le_bytes(map[..8].try_into().unwrap()) == (base - 8) as u64)?;
         let h = parse(&map[8..base])?;
@@ -209,10 +253,14 @@ impl Folder {
                 }
                 let data = &map[range.clone()];
                 payload(r, key, data, true)?;
-                digest.update(data);
+                if verify {
+                    digest.update(data);
+                }
                 local.insert(key.clone(), range);
             }
-            check(format!("{:x}", digest.finalize()) == meta["tensor_sha256"][name])?;
+            if verify {
+                check(format!("{:x}", digest.finalize()) == meta["tensor_sha256"][name])?;
+            }
             if let Some(plan) = rec.layout.plan {
                 descriptors.insert(
                     name.clone(),
