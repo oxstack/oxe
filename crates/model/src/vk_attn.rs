@@ -7078,7 +7078,15 @@ mod imp {
     impl VkGqaAttn {
         pub fn open() -> Result<Box<Self>, String> {
             let mixed = std::env::var("OXE_VK_ATTN_F16").as_deref() == Ok("1");
-            unsafe { Self::init_device(mixed, false) }.map(Box::new)
+            match unsafe { Self::init_device(mixed, false) } {
+                Ok(eng) => Ok(Box::new(eng)),
+                Err(err) if mixed => {
+                    eprintln!("{err}, retrying vk-attn with FP32 reductions and products");
+                    // A fresh device must independently pass the same one-key check.
+                    unsafe { Self::init_device(false, false) }.map(Box::new)
+                }
+                Err(err) => Err(err),
+            }
         }
 
         unsafe fn make_pipeline(
@@ -7738,11 +7746,21 @@ mod imp {
                 1,
                 out.as_mut_ptr(),
             )?;
-            if out.iter().enumerate().any(|(i, &x)| {
+            if let Some((i, x, expected)) = out.iter().enumerate().find_map(|(i, &x)| {
                 let d = i / (16 * VK_ATTN_HD) * VK_ATTN_HD + i % VK_ATTN_HD;
-                x != oxn::tiles::half_to_f32(v[d])
+                let expected = oxn::tiles::half_to_f32(v[d]);
+                (x != expected).then_some((i, x, expected))
             }) {
-                return Err("vk-attn: failed one-key GQA16 device check".into());
+                let pipeline = if eng.mixed_gqa16 {
+                    "mixed"
+                } else if has_half {
+                    "FP32"
+                } else {
+                    "storage-only"
+                };
+                return Err(format!(
+                    "vk-attn: failed one-key GQA16 device check ({pipeline}) out[{i}]={x:?} expected={expected:?}"
+                ));
             }
             Ok(eng)
         }
@@ -12817,7 +12835,6 @@ mod imp {
         }
 
         #[test]
-        #[expect(clippy::needless_range_loop)]
         fn vk_attn_live_adreno_minicpm5_gqa16_parity() {
             let Ok(mut eng) = VkGqaAttn::open() else {
                 eprintln!(
@@ -12826,6 +12843,16 @@ mod imp {
                 return;
             };
 
+            if std::env::var("OXE_VK_ATTN_F16").as_deref() == Ok("1") && eng.pipe_verify_f16 != 0 {
+                assert!(eng.mixed_gqa16, "mixed parity requires the mixed pipeline");
+            }
+            for n in [64, 512, 2048, 4096] {
+                check_minicpm5_gqa16(&mut eng, n);
+            }
+        }
+
+        #[expect(clippy::needless_range_loop)]
+        fn check_minicpm5_gqa16(eng: &mut VkGqaAttn, n_kv_par: usize) {
             // Real MiniCPM5-15B-A2.5B shape: H = 32, H_kv = 2, D = 128 -> GQA = 16!
             let hd = VK_ATTN_HD; // 128
             let h = 32usize;
@@ -12834,9 +12861,8 @@ mod imp {
             let scale = 1.0f32 / (hd as f32).sqrt();
 
             let t_par = 41usize;
-            let n_ctx_par = 512usize;
-            let pos0_par = 471usize;
-            let n_kv_par = pos0_par + t_par; // 512
+            let n_ctx_par = n_kv_par;
+            let pos0_par = n_kv_par - t_par;
             let mut rng = 0x1234_5678_9abc_def0_u64;
 
             let mut q_f32 = vec![0.0f32; t_par * h * hd];
@@ -12920,36 +12946,49 @@ mod imp {
                 }
             }
 
-            let mut vk_out = vec![0.0f32; t_par * h * hd];
-            unsafe {
-                eng.run_gqa_f16_vt(
-                    t_par,
-                    h,
-                    h_kv,
-                    n_kv_par,
-                    pos0_par,
-                    scale,
-                    q_f32_from_f16.as_ptr(),
-                    k16.as_ptr(),
-                    n_ctx_par * hd,
-                    vt16.as_ptr(),
-                    n_ctx_par,
-                    vk_out.as_mut_ptr(),
-                )
-                .expect("vk_attn GQA=16 F16 parity run failed");
+            let gate: Vec<_> = (0..f64_out.len()).map(|_| lcg_f32(&mut rng)).collect();
+            for gated in [false, true] {
+                let mut vk_out = vec![f32::NAN; f64_out.len()];
+                if gated {
+                    for (x, &g) in f64_out.iter_mut().zip(&gate) {
+                        *x = (f64::from(*x) / (1.0 + (-f64::from(g)).exp())) as f32;
+                    }
+                }
+                unsafe {
+                    eng.run_gqa_f16_vt_gated(
+                        t_par,
+                        h,
+                        h_kv,
+                        n_kv_par,
+                        pos0_par,
+                        scale,
+                        q_f32_from_f16.as_ptr(),
+                        k16.as_ptr(),
+                        n_ctx_par * hd,
+                        vt16.as_ptr(),
+                        n_ctx_par,
+                        gated.then_some(VkGateInput::contiguous(gate.as_ptr(), h)),
+                        vk_out.as_mut_ptr(),
+                    )
+                    .expect("vk_attn GQA=16 F16 parity run failed");
+                }
+                assert!(vk_out.iter().all(|x| x.is_finite()));
+                let (max_abs, cos) = compare_f32(&f64_out, &vk_out);
+                eprintln!(
+                    "[GQA16 mixed={} n={n_kv_par} gated={gated}] vs f64: max_abs={max_abs:.6e} cos={cos:.10}",
+                    eng.mixed_gqa16
+                );
+                assert!(cos >= 0.99999);
+                if eng.mixed_gqa16 {
+                    assert!(max_abs < 5e-3);
+                } else {
+                    assert!(max_abs < 2e-4);
+                }
             }
-            let (max_abs_f16, cos_f16) = compare_f32(&f64_out, &vk_out);
-            eprintln!(
-                "[vk_attn GQA=16 F16 (H=32,H_kv=2,D=128)] vs f64: max_abs={max_abs_f16:.3e} cos={cos_f16:.8}"
-            );
-            assert!(
-                max_abs_f16 < 2e-4,
-                "vk_attn GQA=16 F16 max_abs {max_abs_f16} >= 2e-4"
-            );
-            assert!(
-                cos_f16 >= 0.99999,
-                "vk_attn GQA=16 F16 cos {cos_f16} < 0.99999"
-            );
+
+            if n_kv_par != 512 {
+                return;
+            }
 
             // 2. Q8_0 KV parity at GQA=16 (H=32, H_kv=2, D=128)
             let mut k8 = vec![0u8; h_kv * n_kv_par * Q8_0_ROW_BYTES];

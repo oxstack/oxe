@@ -30,7 +30,10 @@ shared Tile kv[1024];
 shared Tile prob[rows * 16][8];
 
 void main() {
-    uint id = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    // Turnip can report subgroup size 128 for waves of 64. Reconstructing
+    // the index from subgroup IDs then skips teams and overruns shared tiles.
+    // Adreno shuffles operate on contiguous groups of 16 local lanes.
+    uint id = gl_LocalInvocationIndex;
     uint lane = id % 16, team = id / 16;
     uint g = gl_WorkGroupID.y / pc.groups;
     uint start = gl_WorkGroupID.x * bq;
