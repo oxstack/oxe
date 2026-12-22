@@ -3,14 +3,16 @@
 // Wave 10 passes a 256-float tile in x3, packed output in x4 and
 // 32 or 64 row groups in w5. K is always 2048 on those entry points.
 // v24..27 FP32 gate/up, v28..31 integer bias (Q4) or block sum (Q6).
-.macro gu_start pack
+.macro gu_start pack,workspace=0
     stp d8,d9,[sp,-64]!
     stp d10,d11,[sp,16]
     stp d12,d13,[sp,32]
     stp d14,d15,[sp,48]
+.if \pack || \workspace
+    sub sp,sp,112
+.endif
 .if \pack
     // x3 is a reusable 256-float tile, x4 the Q8_K destination.
-    sub sp,sp,112
     stp x3,x4,[sp,32]
     mov w4,w5
     mov w5,8
@@ -42,7 +44,7 @@
     str q5,[x3],16
 .endm
 
-.macro gu_end bytes,pack,raw=0
+.macro gu_end bytes,pack,raw=0,workspace=0
     add x0,x0,\bytes
     add x1,x1,\bytes
     add x7,x7,292
@@ -108,7 +110,7 @@
 .endif
     subs w4,w4,1
     bne 1b
-.if \pack
+.if \pack || \workspace
     add sp,sp,112
 .endif
     ldp d10,d11,[sp,16]
@@ -244,7 +246,7 @@
 .macro gu4_kernel name,pack,stream=0,raw=0
 entry \name
     adr x17,.Lgu4_table
-    gu_start \pack
+    gu_start \pack,(\raw & \stream)
 .if \stream
     prfm pldl1strm,[x0,#2304]
     prfm pldl1strm,[x1,#2304]
@@ -255,9 +257,6 @@ entry \name
     add x13,x1,32
     add x14,x7,260
     movi v23.16b,15
-.if \raw && \stream
-    sub sp,sp,112
-.endif
 .if \pack || (\raw && \stream)
     gu_scale x0,0
     stp q16,q17,[sp,48]
@@ -268,12 +267,6 @@ entry \name
 .endif
 3:
     .rept 1+3*(\pack | (\raw & \stream))
-.if \raw && \stream
-    prfm pldl1strm,[x10,1024]
-    prfm pldl1strm,[x11,1024]
-    prfm pldl1strm,[x10,1152]
-    prfm pldl1strm,[x11,1152]
-.endif
     mov x5,x9
     add x9,x9,32
     ld1r {v12.2d},[x9],8
@@ -285,17 +278,13 @@ entry \name
     gu4_panel x1,x11,x13,26,27,30,31, (\pack | (\raw & \stream)),80,\stream
     add x14,x14,8
     .endr
-.if \raw && \stream
-    prfm pldl1strm,[x10,1024]
-    prfm pldl1strm,[x11,1024]
-    add sp,sp,112
-.elseif !\pack
+.if !(\pack || (\raw && \stream))
     subs w16,w16,1
     bne 3b
 .endif
     gu_block x0,24,25,28,29,1
     gu_block x1,26,27,30,31,1
-    gu_end 1152,\pack,\raw
+    gu_end 1152,\pack,\raw,(\raw & \stream)
 finish \name
 .endm
 gu4_kernel oxe_w9_gu4,0

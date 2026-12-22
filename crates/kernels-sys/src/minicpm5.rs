@@ -4,8 +4,8 @@ use crate::QType;
 
 #[cfg(draft_asm)]
 unsafe extern "C" {
-    fn oxe_cpm5_down_q4k_k512_1(w: *const u8, a: *const u8, y: *mut f32, groups: usize);
-    fn oxe_cpm5_down_q6k_k512_1(w: *const u8, a: *const u8, y: *mut f32, groups: usize);
+    fn oxe_cpm5_down_q4k_k512_1(w: *const u8, a: *const u8, y: *mut f32, groups: u32);
+    fn oxe_cpm5_down_q6k_k512_1(w: *const u8, a: *const u8, y: *mut f32, groups: u32);
     fn oxe_cpm5_down_q4k_k512_np(w: *const u8, a: *const *const u8, y: *const *mut f32, m: usize);
     fn oxe_cpm5_down_q6k_k512_np(w: *const u8, a: *const *const u8, y: *const *mut f32, m: usize);
     fn oxe_cpm5_exp_q444_1(
@@ -93,6 +93,32 @@ pub fn expert_supported() -> bool {
     return supported() && std::arch::is_aarch64_feature_detected!("i8mm");
     #[cfg(not(all(draft_asm, target_arch = "aarch64")))]
     false
+}
+
+/// # Safety
+/// w and y cover rows in complete eight-row panels and a holds two Q8_K blocks.
+#[cfg(all(draft_asm, target_os = "linux"))]
+pub(crate) unsafe fn down_1lane_slice(
+    ty: QType,
+    w: *const u8,
+    a: *const u8,
+    y: *mut f32,
+    rows: usize,
+) -> bool {
+    let leaf = match ty {
+        QType::Q4K => oxe_cpm5_down_q4k_k512_1,
+        QType::Q6K => oxe_cpm5_down_q6k_k512_1,
+        _ => return false,
+    };
+    if rows < 8 || !rows.is_multiple_of(8) || !expert_supported() {
+        return false;
+    }
+    let Ok(groups) = u32::try_from(rows / 8) else {
+        return false;
+    };
+    // SAFETY: the caller supplies complete panels and a two-block activation.
+    unsafe { leaf(w, a, y, groups) };
+    true
 }
 
 /// # Safety

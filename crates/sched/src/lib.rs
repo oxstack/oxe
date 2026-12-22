@@ -64,6 +64,7 @@ const PARKED: u32 = 2;
 // A monitor notification covers publication, but an idle worker also needs
 // periodic events to reach the futex timeout check without any publisher.
 const ACTIVE_SPINS: u32 = 32;
+const SHORT_PHASE_SPINS: u32 = 16_384;
 
 #[inline]
 fn has_events() -> bool {
@@ -118,11 +119,11 @@ impl Barrier {
     /// starts at 0 and must only be used with this barrier.
     #[inline]
     pub fn wait(&self, local_sense: &mut u32) {
-        self.wait_with_spins(local_sense, ACTIVE_SPINS, 1024);
+        self.wait_with_spins(local_sense, ACTIVE_SPINS, 1024, true);
     }
 
     #[inline]
-    fn wait_with_spins(&self, local_sense: &mut u32, spins: u32, polling: u32) {
+    fn wait_with_spins(&self, local_sense: &mut u32, spins: u32, polling: u32, yield_first: bool) {
         let s = *local_sense ^ 1;
         *local_sense = s;
         if self.n == 1 {
@@ -157,14 +158,16 @@ impl Barrier {
                 }
             }
             if self.sense.load(Acquire) & 1 != s {
-                self.park(s);
+                self.park(s, yield_first);
             }
         }
     }
 
     #[cold]
-    fn park(&self, target: u32) {
-        std::thread::yield_now();
+    fn park(&self, target: u32, yield_first: bool) {
+        if yield_first {
+            std::thread::yield_now();
+        }
         let old = target ^ 1;
         let parked = old | PARKED;
         // Registration and release race on one word. If release wins, the CAS
@@ -217,9 +220,10 @@ impl Ctx<'_> {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|&v| v <= 1_000_000)
-                .unwrap_or(16_384)
+                .unwrap_or(SHORT_PHASE_SPINS)
         });
-        self.barrier.wait_with_spins(self.sense, spins, spins);
+        self.barrier
+            .wait_with_spins(self.sense, spins, spins, false);
     }
 }
 

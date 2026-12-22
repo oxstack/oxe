@@ -3193,6 +3193,7 @@ impl DsparkModel {
                         let all_kv_ptr = all_kv_buf.as_mut_ptr() as usize;
                         let total_items = n_layer * n * n_head_kv;
                         pool.run_job(&|ctx: &mut Ctx| {
+                            ctx.use_short_phase_barriers();
                             let tid = ctx.tid;
                             let mut idx = tid;
                             while idx < total_items {
@@ -3249,6 +3250,7 @@ impl DsparkModel {
 
             if !npu_inj_done {
                 pool.run_job(&|ctx: &mut Ctx| {
+                    ctx.use_short_phase_barriers();
                     // SAFETY: all pointers are live for the duration of `run_job`, and every phase
                     // writes strictly disjoint slices separated by `ctx.barrier()`.
                     unsafe {
@@ -4424,23 +4426,46 @@ impl DsparkModel {
                             _ => None,
                         };
                         let down_input = if let Some((g, u)) = fused {
-                            for tile in (tid..32).step_by(nth) {
-                                // SAFETY: tile owns 256 weight rows and 7*256 floats in
-                                // each scratch. Unused act4 holds the seven down rows,
-                                // disjoint from the live gate inputs in act1.
+                            const TILES: usize = 32;
+                            const LANES: usize = 7;
+                            const BLOCK_BYTES: usize = 292;
+                            const TILE_BYTES: usize = (LANES * BLOCK_BYTES).next_multiple_of(64);
+                            const ROW_BYTES: usize = TILES * BLOCK_BYTES;
+                            let staged = swiglu_ptr.next_multiple_of(64) as *mut u8;
+                            let packed = act4_ptr.next_multiple_of(64) as *mut u8;
+                            for tile in TILES * tid / nth..TILES * (tid + 1) / nth {
+                                // SAFETY: this worker owns complete cache lines of the
+                                // temporary SwiGLU storage and disjoint gate/up scratch.
+                                // The live Q8_K inputs are in act1.
                                 unsafe {
                                     let offset = tile * 256 * QType::Q4K.row_bytes(2048);
-                                    kernels_sys::draft::gu7(
+                                    kernels_sys::draft::gu7_strided(
                                         g.as_ptr().add(offset),
                                         u.as_ptr().add(offset),
                                         act1_ptr as *const u8,
-                                        (act4_ptr as *mut u8).add(tile * 292),
-                                        (gate_ptr as *mut f32).add(tile * 7 * 256),
-                                        (up_ptr as *mut f32).add(tile * 7 * 256),
+                                        staged.add(tile * TILE_BYTES),
+                                        (gate_ptr as *mut f32).add(tile * LANES * 256),
+                                        (up_ptr as *mut f32).add(tile * LANES * 256),
+                                        BLOCK_BYTES,
                                     );
                                 }
                             }
-                            act4_ptr
+                            ctx.barrier();
+                            for lane in (tid..LANES).step_by(nth) {
+                                for tile in 0..TILES {
+                                    // SAFETY: all staged tiles were published at the barrier.
+                                    // This worker owns one cache-line-aligned packed row,
+                                    // and both preallocated buffers cover all seven rows.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            staged.add(tile * TILE_BYTES + lane * BLOCK_BYTES),
+                                            packed.add(lane * ROW_BYTES + tile * BLOCK_BYTES),
+                                            BLOCK_BYTES,
+                                        );
+                                    }
+                                }
+                            }
+                            packed as usize
                         } else {
                             let (g_range, u_range) = if gu_same_act {
                                 unsafe {
@@ -4778,6 +4803,7 @@ impl DsparkModel {
                 (s0, s1, d0, d1, t_p3)
             };
             pool.run_job(&|ctx: &mut Ctx| {
+                ctx.use_short_phase_barriers();
                 let tid = ctx.tid;
                 let (s0, s1, d0, d1, t_p3) = if gpu_done {
                     (0, 0, 0, 0, None)
@@ -5833,6 +5859,7 @@ pub fn exact_markov_argmax_parallel<P: Team + ?Sized>(
     let mut thread_seeds = vec![(0usize, f32::NEG_INFINITY, 0usize); nth];
     let seeds_ptr = thread_seeds.as_mut_ptr() as usize;
     pool.run_job(&|ctx: &mut Ctx| {
+        ctx.use_short_phase_barriers();
         let tid = ctx.tid;
         let v0 = tid * n / nth;
         let v1 = (tid + 1) * n / nth;
@@ -5888,6 +5915,7 @@ pub fn exact_markov_argmax_parallel<P: Team + ?Sized>(
     let mut partials = vec![(seed_idx, seed_score, 0usize); nth];
     let part_ptr = partials.as_mut_ptr() as usize;
     pool.run_job(&|ctx: &mut Ctx| {
+        ctx.use_short_phase_barriers();
         let tid = ctx.tid;
         let v0 = tid * n / nth;
         let v1 = (tid + 1) * n / nth;

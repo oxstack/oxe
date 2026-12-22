@@ -39,15 +39,36 @@ pub unsafe fn expert(
     act: *const u8,
     out: *mut f32,
 ) -> bool {
+    // SAFETY: this entry always receives the complete expert.
+    unsafe { expert_slice(ty, gate, up, act, out, 512) }
+}
+
+/// Paired gate/up and SwiGLU for a slice of a 512 × 2048 expert.
+///
+/// # Safety
+/// Both packed inputs and the exclusive float output cover `rows` rows
+/// starting at a panel boundary. The activation holds eight Q8_K blocks.
+pub unsafe fn expert_slice(
+    ty: QType,
+    gate: *const u8,
+    up: *const u8,
+    act: *const u8,
+    out: *mut f32,
+    rows: usize,
+) -> bool {
     #[cfg(draft_asm)]
-    if crate::fused::enabled() && crate::split_quant_supported() {
+    if (8..=512).contains(&rows)
+        && rows.is_multiple_of(8)
+        && crate::fused::enabled()
+        && crate::split_quant_supported()
+    {
         let kernel = match ty {
             QType::Q4K => oxe_w9_gu4,
             QType::Q6K => oxe_w9_gu6,
             _ => return false,
         };
         // SAFETY: fixed dimensions and caller-provided complete spans.
-        unsafe { kernel(gate, up, act, out, 64, 8) };
+        unsafe { kernel(gate, up, act, out, (rows / 8) as i32, 8) };
         return true;
     }
     false

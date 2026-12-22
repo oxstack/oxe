@@ -1076,8 +1076,31 @@ pub unsafe fn gemv_expert_1lane_raw(
     nc: usize,
 ) {
     #[cfg(draft_asm)]
-    if ((matches!(k, 2048 | 2560 | 3072 | 4096) && matches!(nc, 64 | 256 | 2048))
-        || (cfg!(target_os = "linux") && matches!((k, nc), (512, 2048) | (2048, 512))))
+    if unsafe { try_gemv_expert_1lane(ty, k, out, w, a, nc) } {
+        return;
+    }
+    unsafe { gemv_1lane_raw(ty, k, out, w, a, nc) }
+}
+
+#[cfg(draft_asm)]
+#[inline]
+unsafe fn try_gemv_expert_1lane(
+    ty: QType,
+    k: usize,
+    out: *mut f32,
+    w: *const u8,
+    a: *const u8,
+    nc: usize,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    if k == 512 {
+        return unsafe { minicpm5::down_1lane_slice(ty, w, a, out, nc) };
+    }
+    let Ok(rows) = i32::try_from(nc) else {
+        return false;
+    };
+    let expert_slice = cfg!(target_os = "linux") && k == 2048 && nc >= 8 && nc.is_multiple_of(8);
+    if (expert_slice || (matches!(k, 2048 | 2560 | 3072 | 4096) && matches!(nc, 64 | 256 | 2048)))
         && fused::enabled()
         && split_quant_supported()
     {
@@ -1085,20 +1108,17 @@ pub unsafe fn gemv_expert_1lane_raw(
             fn oxe_w13_q4_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
             fn oxe_w13_q6_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
         }
-        type Leaf = unsafe extern "C" fn(i32, *mut f32, *const u8, *const u8, i32);
-        let kernel: Option<Leaf> = match ty {
-            QType::Q4K => Some(oxe_w13_q4_4),
+        let kernel = match ty {
+            QType::Q4K => oxe_w13_q4_4,
             // These two shapes beat v0.6.0 but trailed the Wave 12 schedule.
-            QType::Q6K if !matches!((k, nc), (2560, 256) | (4096, 2048)) => Some(oxe_w13_q6_4),
-            _ => None,
+            QType::Q6K if !matches!((k, nc), (2560, 256) | (4096, 2048)) => oxe_w13_q6_4,
+            _ => return false,
         };
-        if let Some(kernel) = kernel {
-            // SAFETY: the measured sizes fit i32 and consist entirely of
-            // 256-element blocks and eight-row panels. No extra padding read.
-            return unsafe { kernel(k as i32, out, w, a, nc as i32) };
-        }
+        // SAFETY: both dimensions fit i32 and consist of complete blocks and panels.
+        unsafe { kernel(k as i32, out, w, a, rows) };
+        return true;
     }
-    unsafe { gemv_1lane_raw(ty, k, out, w, a, nc) }
+    false
 }
 
 /// Fast single-lane GEMV: dispatches Q4_K / Q5_K / Q6_K / Q8_0 to the dedicated streaming-prefetch

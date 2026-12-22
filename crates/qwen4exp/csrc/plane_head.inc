@@ -335,10 +335,16 @@ static bool select(const Head &w, int begin, int end, Lane *lanes, int nl, int k
         };
         traffic.high_blocks = uint64_t(end - begin) * w.blocks;
         constexpr float limit = std::numeric_limits<float>::max();
+        float shared_floor = -INFINITY;
+        int next_exchange = begin;
         for (int base = begin; base < end;) {
             float floor = lane.best[k - 1].score;
             const bool seed = floor == -INFINITY;
-            if (!seed && lane.shared) floor = lane.shared->exchange_max(floor);
+            if (!seed && lane.shared && base >= next_exchange) {
+                shared_floor = lane.shared->exchange_max(floor);
+                next_exchange = base + std::min(256, end - base);
+            }
+            floor = std::max(floor, shared_floor);
             // nextafter(upper,+inf) >= floor iff upper >= predecessor(floor).
             const float cutoff = std::nextafter(floor, -INFINITY);
             const int stop = base + std::min(seed ? k : 32, end - base);
@@ -426,7 +432,7 @@ static bool select(const Head &w, int begin, int end, Lane *lanes, int nl, int k
     for (int base = begin; base < end;) {
         for (int i = 0; i < nl; i++)
             if (lanes[i].shared) floor[i] = lanes[i].shared->exchange_max(lanes[i].best[k - 1].score);
-        const int stop = base + std::min(32, end - base);
+        const int stop = base + std::min(256, end - base);
         for (int id = base; id < stop; id++)
             if (id != draft && id != recent && !visit(id, false)) return false;
         base = stop;

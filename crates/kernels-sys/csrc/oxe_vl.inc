@@ -120,10 +120,17 @@ extern "C" bool oxe_w14_range() {
 }
 // Shared by production dispatch and the slice coverage test. Leave Q5 unchanged.
 extern "C" bool oxe_w14_slice(int type, int k, float *out, const void *w, const void *x, int nc) {
-    if (nc < 64 || nc % 8 || (k != 2048 && k != 2560 && k != 3072 && k != 4096) ||
+    if (nc < 8 || nc % 8 || (k != 2048 && k != 2560 && k != 3072 && k != 4096) ||
         !oxe_w14_range() || !oxe_w6_split_quant()) return false;
+#ifdef __linux__
+    // Short K/V slices use the same assembly fold without streaming
+    // prefetch hints past the final record.
+    if (type == 4) (nc < 64 ? oxe_w14_q4_base : oxe_w14_q4)(k, out, w, x, nc);
+    else if (type == 6) (nc < 64 ? oxe_w14_q6_base : oxe_w14_q6)(k, out, w, x, nc);
+#else
     if (type == 4) oxe_w14_q4(k, out, w, x, nc);
     else if (type == 6) oxe_w14_q6(k, out, w, x, nc);
+#endif
     else return false;
     return true;
 }
