@@ -45,6 +45,11 @@ impl Cache {
         match self {
             Self::Float(v) => v[start..][..x.len()].copy_from_slice(x),
             Self::Packed(mode, v) => {
+                ensure(
+                    start.is_multiple_of(32)
+                        && x.len().is_multiple_of(32)
+                        && x.iter().all(|v| v.is_finite()),
+                )?;
                 let bytes = mode.bytes();
                 for (dst, row) in v[start / 32 * bytes..]
                     .chunks_exact_mut(bytes)
@@ -123,5 +128,10 @@ fn packed_heads() {
             .zip(x)
             .all(|(a, b)| (a - b).abs() <= tolerance));
         assert!(cache.head(0, &mut [0.; HEAD]).iter().all(|&x| x == 0.));
+        let mut nan = x;
+        nan[7] = f32::NAN;
+        assert!(cache.write(0, &nan).is_err());
+        let all_nan = [f32::NAN; HEAD];
+        assert!(cache.write(0, &all_nan).is_err());
     }
 }

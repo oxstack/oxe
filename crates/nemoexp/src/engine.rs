@@ -430,7 +430,8 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
     let spin = match std::env::var("OXE_NEMO_SPIN_POOL") {
         Ok(value) => value == "1",
         Err(std::env::VarError::NotPresent) => {
-            cfg!(target_arch = "aarch64") && (quiet.is_some() || quiet_decode.is_some())
+            cfg!(target_arch = "aarch64")
+                && ((!pinned && quiet.is_some()) || quiet_decode.is_some())
         }
         Err(_) => false,
     } && decode > 1

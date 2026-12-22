@@ -46,8 +46,26 @@ pub struct Routes {
 }
 impl Team {
     pub fn new() -> Result<Self> {
-        let mut cpus = sched::online_allowed_cpus();
-        cpus.truncate(18);
+        let env_threads = std::env::var("OXE_NEMO_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| (1..=64).contains(&n));
+        let cpus = match env_threads {
+            Some(n) => {
+                let mut list = sched::online_allowed_cpus();
+                list.truncate(n);
+                list
+            }
+            None => {
+                let allowed = sched::online_allowed_cpus();
+                let width = allowed.len().min(18);
+                sched::placement::quiet_decode_team(width).unwrap_or_else(|| {
+                    let mut list = allowed;
+                    list.truncate(width);
+                    list
+                })
+            }
+        };
         if cpus.is_empty() {
             return Err(invalid());
         }

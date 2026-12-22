@@ -2551,7 +2551,10 @@ impl<'a> Engine<'a> {
         }
         self.cpm_source = Some(path.to_owned());
         #[cfg(feature = "npu-device")]
-        if self.cpm5_draft.is_none() && std::env::var_os("OXE_CPM5_VTCM_DRAFT").is_none() {
+        if self.is_fast_mode()
+            && self.cpm5_draft.is_none()
+            && std::env::var_os("OXE_CPM5_VTCM_DRAFT").is_none()
+        {
             if let Some(pack) = cpm_sidecar(path, "oxvd01") {
                 // An optional sibling still has to pass the current OXVD02 parser.
                 if let Err(e) = self.enable_cpm5_draft(&pack) {
