@@ -5,6 +5,7 @@ mod exact;
 mod qsa;
 mod schema;
 mod svd;
+use crate::fitq_experts::parallel;
 use crate::{
     fitq_admission::FitqExpertResidency,
     fitq_draft::{greedy, PrefillIdentity},
@@ -13,6 +14,16 @@ use crate::{
     fitq_ple::FitqPle,
 };
 use qsa::Qsa;
+
+// One set per calling thread, shared across layers. Each slab is bounded by
+// LIMIT and the validated model shape. No recurrent or KV state lives here.
+type Slabs<const N: usize> = std::cell::RefCell<[Vec<f32>; N]>;
+thread_local! {
+    static MIX: Slabs<3> = Default::default();
+    static ATTENTION: Slabs<6> = Default::default();
+    static FFN: Slabs<2> = Default::default();
+}
+
 use std::io::{Error, Result};
 const ROOT: &str = "model.language_model";
 thread_local! {
@@ -244,42 +255,53 @@ fn project_group(
                         && (*min_n..=8192).contains(&l.n)
                 })
                 .count();
-            if (1..4).contains(&wide) && layers[wide..].iter().all(|l| l.n < *min_n) {
+            if wide > 0 && layers[wide..].iter().all(|l| l.n < *min_n) {
                 let _timer = Timer::start(3);
                 let (dense, narrow) = dst.split_at_mut(wide);
                 let team = *team;
-                return std::thread::scope(|scope| {
-                    let cpu =
-                        std::thread::Builder::new().spawn_scoped(scope, || -> Result<()> {
-                            let mut cpu = Executor::CpuTeam(team);
-                            if let Some(Weight::Packed(first)) =
-                                layers[wide..].first().map(|l| &l.weight)
-                            {
-                                if layers[wide..].iter().all(|l| {
-                                    matches!(&l.weight, Weight::Packed(m) if m.signs == first.signs)
-                                }) {
-                                    let mut a = Vec::new();
-                                    crate::fitq_experts::prepare_into(first, x, &mut a)?;
-                                    for (l, y) in layers[wide..].iter().zip(narrow) {
-                                        let Weight::Packed(m) = &l.weight else {
-                                            unreachable!();
-                                        };
-                                        y.resize(l.n * tokens, 0.);
-                                        cpu.dense_prepared(m, &a, tokens, y)?;
-                                    }
-                                    return Ok(());
-                                }
-                            }
-                            for (l, y) in layers[wide..].iter().zip(narrow) {
-                                l.run_into(&mut cpu, x, y)?;
-                            }
-                            Ok(())
-                        })?;
-                    let mut npu = Executor::HybridQFloat(team, stage, *min_n);
-                    for (l, y) in layers[..wide].iter().zip(dense) {
-                        l.run_into(&mut npu, x, y)?;
+                let Weight::Packed(first) = &layers[0].weight else {
+                    unreachable!()
+                };
+                // Share the activation only across identical rotations.
+                thread_local! {static GROUP:std::cell::RefCell<[Vec<fitq::activation::Activation128>;2]>=Default::default();}
+                return GROUP.with_borrow_mut(|[a, other]| {
+                    crate::fitq_experts::prepare_team(Some(team), first, x, a)?;
+                    let mut jobs = Vec::new();
+                    for (l, y) in layers[wide..].iter().zip(narrow) {
+                        y.resize(l.n * tokens, 0.);
+                        for (src, dst) in x.chunks(64 * l.k).zip(y.chunks_mut(64 * l.n)) {
+                            jobs.push((*l, src, dst));
+                        }
                     }
-                    cpu.join().map_err(|_| invalid())?
+                    let pending = std::sync::Mutex::new(jobs.into_iter());
+                    let device = || {
+                        let mut npu = Executor::HybridQFloat(team, stage, *min_n);
+                        for (l, y) in layers[..wide].iter().zip(dense) {
+                            let Weight::Packed(m) = &l.weight else {
+                                unreachable!()
+                            };
+                            y.resize(l.n * tokens, 0.);
+                            if first.signs == m.signs && m.plan.k == first.plan.k {
+                                npu.dense_prepared(m, a, tokens, y)?;
+                            } else {
+                                crate::fitq_experts::prepare_into(m, x, other)?;
+                                npu.dense_prepared(m, other, tokens, y)?;
+                            }
+                        }
+                        Ok(())
+                    };
+                    if wide == 4 {
+                        return device();
+                    }
+                    crate::fitq_experts::overlap(team, device, || loop {
+                        let next = pending.lock().unwrap().next();
+                        let Some((l, src, dst)) = next else {
+                            return Ok(());
+                        };
+                        let mut y = Vec::new();
+                        l.run_into(&mut Executor::Cpu, src, &mut y)?;
+                        dst.copy_from_slice(&y);
+                    })
                 });
             }
             for (l, y) in layers.iter().zip(dst.iter_mut()) {
@@ -426,28 +448,50 @@ impl<'a> Mix<'a> {
     }
     fn mix(&self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
         let d = self.norm.len() / 4;
-        let mut xn = x.to_vec();
-        grouped(&mut xn, &self.norm, d);
-        let (mut lo, inject) = self.projections(exec, &xn)?;
-        for z in &mut lo {
-            *z = silu(*z * 0.25)
-        }
-        let gate = self.up.run(exec, &lo)?;
-        let mut out = vec![0.; x.len() / 4];
-        for (i, (a, b)) in xn.iter().zip(gate).enumerate() {
-            out[i / (4 * d) * d + i % d] += a * sigmoid(b) * 0.25;
-        }
-        Ok((out, inject))
+        MIX.with_borrow_mut(|[xn, gate, out]| {
+            xn.resize(x.len(), 0.);
+            parallel(exec.team(), xn, 4 * d, |off, part| {
+                part.copy_from_slice(&x[off..off + part.len()]);
+                grouped(part, &self.norm, d);
+                Ok(())
+            })?;
+            let (mut lo, inject) = self.projections(exec, xn)?;
+            parallel(exec.team(), &mut lo, 4096, |_, part| {
+                for z in part {
+                    *z = silu(*z * 0.25);
+                }
+                Ok(())
+            })?;
+            self.up.run_into(exec, &lo, gate)?;
+            out.resize(x.len() / 4, 0.);
+            parallel(exec.team(), out, d, |off, part| {
+                part.fill(0.);
+                for (r, dst) in part.chunks_exact_mut(d).enumerate() {
+                    for stream in 0..4 {
+                        let base = (off + r * d) * 4 + stream * d;
+                        for ((y, a), &b) in dst.iter_mut().zip(&xn[base..]).zip(&gate[base..]) {
+                            *y += a * sigmoid(b) * 0.25;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            Ok((std::mem::take(out), inject))
+        })
     }
 }
-fn combine(x: &mut [f32], block: &[f32], inject: &[f32]) {
+fn combine(exec: &Executor<'_, '_>, x: &mut [f32], block: &[f32], inject: &[f32]) -> Result<()> {
     let d = x.len() / inject.len();
-    for (i, row) in x.chunks_exact_mut(d).enumerate() {
-        let gate = 2. * sigmoid(inject[i] * 0.25);
-        for (a, b) in row.iter_mut().zip(&block[i / 4 * d..]) {
-            *a += gate * b
+    parallel(exec.team(), x, 4 * d, |off, part| {
+        for (r, row) in part.chunks_exact_mut(d).enumerate() {
+            let i = off / d + r;
+            let gate = 2. * sigmoid(inject[i] * 0.25);
+            for (a, b) in row.iter_mut().zip(&block[i / 4 * d..]) {
+                *a += gate * b
+            }
         }
-    }
+        Ok(())
+    })
 }
 struct Conv {
     w: Vec<f32>,
@@ -464,18 +508,46 @@ impl Conv {
     }
     fn step(&mut self, x: &mut [f32]) {
         let n = x.len();
-        for (i, z) in x.iter_mut().enumerate() {
+        #[cfg(not(target_arch = "aarch64"))]
+        let start = 0;
+        #[cfg(target_arch = "aarch64")]
+        let start = {
+            use core::arch::aarch64::*;
+            let stride = n * self.dilation;
+            assert_eq!(self.w.len(), 4 * n);
+            assert_eq!(self.history.len(), 3 * stride);
+            for i in (0..n / 4 * 4).step_by(4) {
+                // SAFETY: four lanes fit in each history row and input,
+                // with four interleaved coefficients per input lane.
+                unsafe {
+                    let w = vld4q_f32(self.w.as_ptr().add(i * 4));
+                    let h = self.history.as_mut_ptr().add(i);
+                    let z = vld1q_f32(x.as_ptr().add(i));
+                    let mut a = vmulq_f32(w.3, z);
+                    for (j, c) in [w.0, w.1, w.2].into_iter().enumerate() {
+                        a = vaddq_f32(a, vmulq_f32(c, vld1q_f32(h.add(j * stride))));
+                    }
+                    vst1q_f32(h, z);
+                    vst1q_f32(x.as_mut_ptr().add(i), a);
+                }
+            }
+            n / 4 * 4
+        };
+        for (i, z) in x.iter_mut().enumerate().skip(start) {
             let w = &self.w[4 * i..];
             let mut a = w[3] * *z;
             for (j, &c) in w[..3].iter().enumerate() {
                 a += c * self.history[i + j * n * self.dilation]
             }
             self.history[i] = *z;
-            *z = silu(a)
+            *z = a
         }
         self.history.rotate_left(n);
     }
 }
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+core::arch::global_asm!(include_str!("fitq_engine/fitq_ordered.S"));
+
 struct Gdn<'a> {
     qkv: Linear<'a>,
     z: Linear<'a>,
@@ -507,33 +579,45 @@ impl<'a> Gdn<'a> {
             s,
         })
     }
-    fn run(&mut self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<Vec<f32>> {
+    fn run(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        x: &[f32],
+        [qkv, z, alpha, beta, _, out]: &mut [Vec<f32>; 6],
+    ) -> Result<()> {
         let _timer = Timer::start(0);
-        let [mut qkv, mut z, mut alpha, mut beta] = Default::default();
         project_group(
             exec,
             x,
             [&self.qkv, &self.z, &self.alpha, &self.beta],
-            [&mut qkv, &mut z, &mut alpha, &mut beta],
+            [qkv, z, alpha, beta],
         )?;
         let nk = 128 * self.s.keys;
         let nv = 128 * self.s.values;
         for row in qkv.chunks_exact_mut(2 * nk + nv) {
             self.conv.step(row);
-            for v in row[..2 * nk].as_chunks_mut::<128>().0 {
-                let scale = (dot(v, v) + 1e-6).sqrt().recip();
-                for a in v {
-                    *a *= scale
+        }
+        parallel(exec.team(), qkv, 2 * nk + nv, |_, part| {
+            for row in part.chunks_exact_mut(2 * nk + nv) {
+                for z in row.iter_mut() {
+                    *z = silu(*z);
+                }
+                for v in row[..2 * nk].as_chunks_mut::<128>().0 {
+                    let scale = (dot(v, v) + 1e-6).sqrt().recip();
+                    for a in v {
+                        *a *= scale
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         // The column scheduler gives each head one owner for the full batch.
         // Take each disjoint state slice once, outside the recurrence.
         let mut heads = self.state.as_chunks_mut::<16384>().0.iter_mut();
         let states: [std::sync::Mutex<Option<&mut [f32; 16384]>>; 32] =
             std::array::from_fn(|_| std::sync::Mutex::new(heads.next()));
         let tokens = x.len() / self.s.d;
-        crate::fitq_experts::columns(exec.team(), &mut z, 128, tokens, true, |base, part| {
+        crate::fitq_experts::columns(exec.team(), z, 128, tokens, true, |base, part| {
             let width = part.len() / tokens;
             for local in 0..width / 128 {
                 let h = base / 128 + local;
@@ -549,23 +633,53 @@ impl<'a> Gdn<'a> {
                     let decay = (-self.a[h].exp() * (a.max(0.) + (-a.abs()).exp().ln_1p())).exp();
                     let b = sigmoid(beta[idx]);
                     let mut y = [0.; 128];
-                    // State is key-major. Independent value lanes vectorize without
-                    // changing the reduction order or contracting multiply and add.
-                    let mut delta = [0.; 128];
-                    for (st, &key) in state.as_chunks::<128>().0.iter().zip(k) {
-                        for j in 0..128 {
-                            delta[j] += st[j] * key;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        unsafe extern "C" {
+                            fn fitq_delta(
+                                state: *mut f32,
+                                k: *const f32,
+                                q: *const f32,
+                                v: *const f32,
+                                y: *mut f32,
+                                decay: f32,
+                                b: f32,
+                            );
+                        }
+                        // SAFETY: one exclusive 128x128 state, three complete
+                        // input rows and one disjoint 128-float output.
+                        unsafe {
+                            fitq_delta(
+                                state.as_mut_ptr(),
+                                k.as_ptr(),
+                                q.as_ptr(),
+                                v[..128].as_ptr(),
+                                y.as_mut_ptr(),
+                                decay,
+                                b,
+                            );
                         }
                     }
-                    for j in 0..128 {
-                        delta[j] = b * (v[j] - decay * delta[j]);
-                    }
-                    for ((st, &key), &query) in
-                        state.as_chunks_mut::<128>().0.iter_mut().zip(k).zip(q)
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     {
+                        // State is key-major. Independent value lanes vectorize without
+                        // changing the reduction order or contracting multiply and add.
+                        let mut delta = [0.; 128];
+                        for (st, &key) in state.as_chunks::<128>().0.iter().zip(k) {
+                            for j in 0..128 {
+                                delta[j] += st[j] * key;
+                            }
+                        }
                         for j in 0..128 {
-                            st[j] = st[j] * decay + delta[j] * key;
-                            y[j] += st[j] * query;
+                            delta[j] = b * (v[j] - decay * delta[j]);
+                        }
+                        for ((st, &key), &query) in
+                            state.as_chunks_mut::<128>().0.iter_mut().zip(k).zip(q)
+                        {
+                            for j in 0..128 {
+                                st[j] = st[j] * decay + delta[j] * key;
+                                y[j] += st[j] * query;
+                            }
                         }
                     }
                     for a in &mut y {
@@ -579,7 +693,7 @@ impl<'a> Gdn<'a> {
             }
             Ok(())
         })?;
-        self.out.run(exec, &z)
+        self.out.run_into(exec, z, out)
     }
 }
 fn rope(x: &mut [f32], pos: usize) {
@@ -727,7 +841,10 @@ impl<'a> Ple<'a> {
         }
         grouped(&mut key, &self.cn, d);
         for row in key.chunks_exact_mut(4 * d) {
-            self.conv.step(row)
+            self.conv.step(row);
+            for a in row {
+                *a = silu(*a);
+            }
         }
         for (dst, c) in hidden.iter_mut().zip(key) {
             *dst += c
@@ -773,70 +890,77 @@ impl<'a> Layer<'a> {
         shared: Option<&[Linear<'_>; 3]>,
     ) -> Result<()> {
         let (a, inj) = self.attn_mix.mix(exec, x)?;
-        match &mut self.attention {
-            Attention::Qsa(m) => combine(x, m.run(exec, &a)?, &inj),
-            Attention::Gdn(m) => combine(x, &m.run(exec, &a)?, &inj),
-        }
+        ATTENTION.with_borrow_mut(|scratch| {
+            match &mut self.attention {
+                Attention::Qsa(m) => m.run(exec, &a, scratch)?,
+                Attention::Gdn(m) => m.run(exec, &a, scratch)?,
+            }
+            combine(exec, x, &scratch[5], &inj)
+        })?;
+        MIX.with_borrow_mut(|w| w[2] = a);
         let (f, inj) = self.ffn_mix.mix(exec, x)?;
-        let logits = self.router.run(exec, &f)?;
-        let gates = self.shared_gate.run(exec, &f)?;
-        let routes = &mut self.routes;
-        routes.clear();
-        for (row, &g) in logits.chunks_exact(self.s.experts).zip(&gates) {
-            if !row.iter().all(|a| a.is_finite()) || !g.is_finite() {
-                return Err(invalid());
+        FFN.with_borrow_mut(|[logits, y]| {
+            self.router.run_into(exec, &f, logits)?;
+            let gates = self.shared_gate.run(exec, &f)?;
+            let routes = &mut self.routes;
+            routes.clear();
+            for (row, &g) in logits.chunks_exact(self.s.experts).zip(&gates) {
+                if !row.iter().all(|a| a.is_finite()) || !g.is_finite() {
+                    return Err(invalid());
+                }
+                let mut all: [usize; 256] = std::array::from_fn(|i| i);
+                let ids = &mut all[..row.len()];
+                ids.select_nth_unstable_by(self.s.active - 1, |&i, &j| {
+                    row[j].total_cmp(&row[i]).then(i.cmp(&j))
+                });
+                ids[..self.s.active]
+                    .sort_unstable_by(|&i, &j| row[j].total_cmp(&row[i]).then(i.cmp(&j)));
+                let max = row[ids[0]];
+                let start = routes.len();
+                routes.extend(ids[..self.s.active].iter().map(|&expert| Route {
+                    expert,
+                    weight: (row[expert] - max).exp(),
+                }));
+                let top = &mut routes[start..];
+                let sum = top.iter().map(|r| r.weight).sum::<f32>();
+                for r in top {
+                    r.weight /= sum
+                }
+                if shared.is_none() {
+                    routes.push(Route {
+                        expert: self.s.experts,
+                        weight: sigmoid(g),
+                    })
+                }
             }
-            let mut all: [usize; 256] = std::array::from_fn(|i| i);
-            let ids = &mut all[..row.len()];
-            ids.select_nth_unstable_by(self.s.active - 1, |&i, &j| {
-                row[j].total_cmp(&row[i]).then(i.cmp(&j))
-            });
-            ids[..self.s.active]
-                .sort_unstable_by(|&i, &j| row[j].total_cmp(&row[i]).then(i.cmp(&j)));
-            let max = row[ids[0]];
-            let start = routes.len();
-            routes.extend(ids[..self.s.active].iter().map(|&expert| Route {
-                expert,
-                weight: (row[expert] - max).exp(),
-            }));
-            let top = &mut routes[start..];
-            let sum = top.iter().map(|r| r.weight).sum::<f32>();
-            for r in top {
-                r.weight /= sum
+            y.resize(f.len(), 0.);
+            let timer = Timer::start(4);
+            if gates.len() == 1 {
+                experts.forward(exec, l, &f, &[routes], y)?;
+            } else {
+                let len = self.s.active + usize::from(shared.is_none());
+                experts.forward(
+                    exec,
+                    l,
+                    &f,
+                    &routes.chunks_exact(len).collect::<Vec<_>>(),
+                    y,
+                )?;
             }
-            if shared.is_none() {
-                routes.push(Route {
-                    expert: self.s.experts,
-                    weight: sigmoid(g),
-                })
+            drop(timer);
+            if let Some([gate, up, down]) = shared {
+                let mut z = gate.run(exec, &f)?;
+                for (a, b) in z.iter_mut().zip(up.run(exec, &f)?) {
+                    *a = silu(*a) * b
+                }
+                for (i, (a, b)) in y.iter_mut().zip(down.run(exec, &z)?).enumerate() {
+                    *a += sigmoid(gates[i / self.s.d]) * b
+                }
             }
-        }
-        let mut y = vec![0.; f.len()];
-        let timer = Timer::start(4);
-        if gates.len() == 1 {
-            experts.forward(exec, l, &f, &[routes], &mut y)?;
-        } else {
-            let len = self.s.active + usize::from(shared.is_none());
-            experts.forward(
-                exec,
-                l,
-                &f,
-                &routes.chunks_exact(len).collect::<Vec<_>>(),
-                &mut y,
-            )?;
-        }
-        drop(timer);
-        if let Some([gate, up, down]) = shared {
-            let mut z = gate.run(exec, &f)?;
-            for (a, b) in z.iter_mut().zip(up.run(exec, &f)?) {
-                *a = silu(*a) * b
-            }
-            for (i, (a, b)) in y.iter_mut().zip(down.run(exec, &z)?).enumerate() {
-                *a += sigmoid(gates[i / self.s.d]) * b
-            }
-        }
-        combine(x, &y, &inj);
-        Ok(())
+            combine(exec, x, y, &inj)?;
+            MIX.with_borrow_mut(|w| w[2] = f);
+            Ok(())
+        })
     }
 }
 struct Mtp<'a> {
@@ -1119,12 +1243,21 @@ impl<'a> FitqQwen4Engine<'a> {
             };
             let _timer = Timer::start(6);
             let mut result = Vec::new();
-            for row in x.chunks_exact(self.s.d) {
-                result.extend(adreno::run(gpu, m, row)?);
+            for batch in x.chunks(4 * self.s.d) {
+                result.extend(adreno::run(gpu, m, batch)?);
             }
             return Ok(result);
         }
         self.output.run(exec, x)
+    }
+    /// Optional QFloat-only limit on routed M64 stripes per layer.
+    /// The shared expert has independent space and is never charged here.
+    pub fn set_routed_stripes(&mut self, stripes: usize) -> Result<()> {
+        if self.pos != 0 || !(1..=256).contains(&stripes) {
+            return Err(invalid());
+        }
+        self.experts.routed_stripes = Some(stripes);
+        Ok(())
     }
     pub fn identity(&self) -> Option<PrefillIdentity> {
         self.identity
@@ -1156,7 +1289,13 @@ impl<'a> FitqQwen4Engine<'a> {
         let backend = match exec {
             Executor::Cpu | Executor::CpuTeam(_) => PrefillIdentity::OryonA8_128,
             #[cfg(feature = "npu-prefill")]
-            Executor::HybridQFloat(_, _, n) => PrefillIdentity::HexagonQFloat(*n),
+            Executor::HybridQFloat(_, _, n) => match self.experts.routed_stripes {
+                Some(routed_stripes) => PrefillIdentity::HexagonQFloatBudget {
+                    min_n: *n,
+                    routed_stripes,
+                },
+                None => PrefillIdentity::HexagonQFloat(*n),
+            },
             #[cfg(feature = "npu-prefill")]
             Executor::Hexagon(_) | Executor::Hybrid(..) => PrefillIdentity::HexagonA8_128,
         };

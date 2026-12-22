@@ -113,6 +113,25 @@ impl DraftHead {
                 .zip(self.basis[off * D..].as_chunks::<D>().0)
             {
                 let mut sums = [0f32; 8];
+                #[cfg(target_arch = "aarch64")]
+                {
+                    use core::arch::aarch64::*;
+                    // SAFETY: D is divisible by eight and both inputs have D
+                    // elements. Keep both chains and the scalar final reduction.
+                    unsafe {
+                        let mut lo = vdupq_n_f32(0.);
+                        let mut hi = lo;
+                        for (a, b) in row.as_chunks::<8>().0.iter().zip(h.as_chunks::<8>().0) {
+                            let a = vld1q_f32_x2(a.as_ptr());
+                            let b = vld1q_f32_x2(b.as_ptr());
+                            lo = vaddq_f32(lo, vmulq_f32(a.0, b.0));
+                            hi = vaddq_f32(hi, vmulq_f32(a.1, b.1));
+                        }
+                        vst1q_f32(sums.as_mut_ptr(), lo);
+                        vst1q_f32(sums.as_mut_ptr().add(4), hi);
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for (a, b) in row.as_chunks::<8>().0.iter().zip(h.as_chunks::<8>().0) {
                     for i in 0..8 {
                         sums[i] += a[i] * b[i];
