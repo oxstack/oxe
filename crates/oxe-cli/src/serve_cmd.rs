@@ -2272,8 +2272,12 @@ fn ignored_names(
             "OXE_SERVE_FAKE_MEMORY"
                 | "OXE_AUDIO_EXCLUSIVE"
                 | "OXE_UPDATE_CHANNEL"
-                | "OXE_ARCADE_UPDATE_READY_FILE"
-        ) || key.starts_with("OXE_CLUSTER_");
+                | "OXE_CLUSTER_GATE_URL"
+                | "OXE_CLUSTER_IROH_KEY"
+                | "OXE_CLUSTER_IROH_LOCAL"
+                | "OXE_CLUSTER_RELAY_URL"
+                | "OXE_CLUSTER_JOIN_KEY_FILE"
+        );
         if (key.starts_with("OXE_") || key.starts_with("OXN_"))
             && !parent_only
             && !forwarded.contains_key(key.as_ref())
