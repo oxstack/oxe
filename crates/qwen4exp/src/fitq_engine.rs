@@ -238,7 +238,11 @@ fn project_group(
     mut dst: [&mut Vec<f32>; 4],
 ) -> Result<()> {
     #[cfg(feature = "npu-prefill")]
-    if let Executor::HybridQFloat(team, stage, min_n) = exec {
+    if let Some((team, qfloat)) = match exec {
+        Executor::Hybrid(team, _) => Some((*team, None)),
+        Executor::HybridQFloat(team, _, min_n) => Some((*team, Some(*min_n))),
+        _ => None,
+    } {
         let tokens = x.len() / layers[0].k;
         if tokens >= 64 {
             // QSA has one wide projection and three narrow ones. GDN
@@ -249,17 +253,12 @@ fn project_group(
                     let Weight::Packed(m) = &l.weight else {
                         return false;
                     };
-                    m.plan.code == fitq::code::CodeId::Fq6
-                        && m.plan.order == fitq::descriptor::TileOrder::InputMajor
-                        && l.n.is_multiple_of(128)
-                        && m.out_signs.is_some()
-                        && (*min_n..=8192).contains(&l.n)
+                    crate::fitq_experts::hmx_wide(&m.projection(), qfloat)
                 })
                 .count();
-            if wide > 0 && layers[wide..].iter().all(|l| l.n < *min_n) {
+            if wide > 0 && layers[wide..].iter().all(|l| l.n < qfloat.unwrap_or(4096)) {
                 let _timer = Timer::start(3);
                 let (dense, narrow) = dst.split_at_mut(wide);
-                let team = *team;
                 let Weight::Packed(first) = &layers[0].weight else {
                     unreachable!()
                 };
@@ -276,17 +275,16 @@ fn project_group(
                     }
                     let pending = std::sync::Mutex::new(jobs.into_iter());
                     let device = || {
-                        let mut npu = Executor::HybridQFloat(team, stage, *min_n);
                         for (l, y) in layers[..wide].iter().zip(dense) {
                             let Weight::Packed(m) = &l.weight else {
                                 unreachable!()
                             };
                             y.resize(l.n * tokens, 0.);
                             if first.signs == m.signs && m.plan.k == first.plan.k {
-                                npu.dense_prepared(m, a, tokens, y)?;
+                                exec.dense_prepared(m, a, tokens, y)?;
                             } else {
                                 crate::fitq_experts::prepare_into(m, x, other)?;
-                                npu.dense_prepared(m, other, tokens, y)?;
+                                exec.dense_prepared(m, other, tokens, y)?;
                             }
                         }
                         Ok(())
@@ -710,6 +708,7 @@ fn rope(x: &mut [f32], pos: usize) {
 }
 struct Ple<'a> {
     io: FitqPle,
+    scratch: [Vec<f32>; 4],
     scale: f32,
     key: Linear<'a>,
     value: Linear<'a>,
@@ -774,6 +773,7 @@ impl<'a> Ple<'a> {
         }
         Ok(Self {
             io,
+            scratch: Default::default(),
             scale,
             key: Linear::load(v, &format!("{p}.key_proj.weight"), 2048, h)?,
             value: Linear::load(v, &format!("{p}.value_proj.weight"), 2048, s.d)?,
@@ -810,19 +810,16 @@ impl<'a> Ple<'a> {
             })
             .collect()
     }
-    fn run(
-        &mut self,
-        exec: &mut Executor<'_, '_>,
-        emb: Vec<f32>,
-        hidden: &mut [f32],
-    ) -> Result<()> {
+    fn run(&mut self, exec: &mut Executor<'_, '_>, hidden: &mut [f32]) -> Result<()> {
         let _timer = Timer::start(5);
         let d = self.cn.len() / 4;
-        let mut key = self.key.run(exec, &emb)?;
-        let val = self.value.run(exec, &emb)?;
-        let mut query = hidden.to_vec();
-        grouped(&mut key, &self.kn, d);
-        grouped(&mut query, &self.qn, d);
+        let [emb, key, val, query] = &mut self.scratch;
+        self.key.run_into(exec, emb, key)?;
+        self.value.run_into(exec, emb, val)?;
+        query.clear();
+        query.extend_from_slice(hidden);
+        grouped(key, &self.kn, d);
+        grouped(query, &self.qn, d);
         for (i, (k, q)) in key
             .chunks_exact_mut(d)
             .zip(query.chunks_exact(d))
@@ -838,17 +835,17 @@ impl<'a> Ple<'a> {
                 *a = g * b
             }
         }
-        for (dst, &g) in hidden.iter_mut().zip(&key) {
+        for (dst, &g) in hidden.iter_mut().zip(key.iter()) {
             *dst += g
         }
-        grouped(&mut key, &self.cn, d);
+        grouped(key, &self.cn, d);
         for row in key.chunks_exact_mut(4 * d) {
             self.conv.step(row);
             for a in row {
                 *a = silu(*a);
             }
         }
-        for (dst, c) in hidden.iter_mut().zip(key) {
+        for (dst, &c) in hidden.iter_mut().zip(key.iter()) {
             *dst += c
         }
         Ok(())
@@ -1085,6 +1082,35 @@ impl<'a> Mtp<'a> {
         Ok((self.head.mix(exec, &h)?.0, h))
     }
 }
+fn validate_forward(logits: &[f32], all: bool) -> Result<()> {
+    // Burst verification validates only the rows reached before rejection.
+    if !all {
+        greedy(logits)?;
+    }
+    Ok(())
+}
+
+fn burst_winners(logits: &[f32], vocab: usize, ids: &[u32]) -> Result<Vec<u32>> {
+    let mut emitted = Vec::with_capacity(ids.len());
+    for (i, row) in logits.chunks_exact(vocab).enumerate() {
+        let winner = greedy(row)? as u32;
+        emitted.push(winner);
+        if ids.get(i + 1) != Some(&winner) {
+            break;
+        }
+    }
+    Ok(emitted)
+}
+
+#[test]
+fn speculative_nan_only_fails_when_reached() {
+    let logits = [0., 1., f32::NAN, 0.];
+    validate_forward(&logits, true).unwrap();
+    assert_eq!(burst_winners(&logits, 2, &[1, 0]).unwrap(), [1]);
+    assert!(burst_winners(&logits, 2, &[1, 1]).is_err());
+    assert!(validate_forward(&logits[2..], false).is_err());
+}
+
 /// One strict causal session. State is private to this instance, never persisted.
 /// A failed execution poisons the session since some layers may have advanced.
 pub struct FitqQwen4Engine<'a> {
@@ -1101,6 +1127,9 @@ pub struct FitqQwen4Engine<'a> {
     mtp: Option<Mtp<'a>>,
     copy: Option<context_copy::ContextCopy>,
     rollback: Vec<(Vec<f32>, Vec<f32>)>,
+    saved_history: Vec<f32>,
+    saved_last: Vec<f32>,
+    pending: Vec<[f32; 128]>,
     last: Vec<f32>,
     pos: usize,
     capacity: usize,
@@ -1183,6 +1212,9 @@ impl<'a> FitqQwen4Engine<'a> {
             mtp: if mtp { Some(Mtp::load(v, s)?) } else { None },
             copy: None,
             rollback: Vec::new(),
+            saved_history: Vec::new(),
+            saved_last: Vec::new(),
+            pending: Vec::new(),
             last: Vec::new(),
             pos: 0,
             capacity: LIMIT,
@@ -1257,7 +1289,7 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         self.output.run(exec, x)
     }
-    /// Optional QFloat-only limit on routed M64 stripes per layer.
+    /// Optional Hybrid limit on routed M64 stripes per layer.
     /// The shared expert has independent space and is never charged here.
     pub fn set_routed_stripes(&mut self, stripes: usize) -> Result<()> {
         if self.pos != 0 || !(1..=256).contains(&stripes) {
@@ -1283,6 +1315,21 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         Ok(logits)
     }
+    fn backend(&self, exec: &Executor<'_, '_>) -> PrefillIdentity {
+        match exec {
+            Executor::Cpu | Executor::CpuTeam(_) => PrefillIdentity::OryonA8_128,
+            #[cfg(feature = "npu-prefill")]
+            Executor::HybridQFloat(_, _, n) => match self.experts.routed_stripes {
+                Some(routed_stripes) => PrefillIdentity::HexagonQFloatBudget {
+                    min_n: *n,
+                    routed_stripes,
+                },
+                None => PrefillIdentity::HexagonQFloat(*n),
+            },
+            #[cfg(feature = "npu-prefill")]
+            Executor::Hexagon(_) | Executor::Hybrid(..) => PrefillIdentity::HexagonA8_128,
+        }
+    }
     fn forward(
         &mut self,
         exec: &mut Executor<'_, '_>,
@@ -1297,19 +1344,7 @@ impl<'a> FitqQwen4Engine<'a> {
         {
             return Err(Error::other("FITQ session invalid or capacity exceeded"));
         }
-        let backend = match exec {
-            Executor::Cpu | Executor::CpuTeam(_) => PrefillIdentity::OryonA8_128,
-            #[cfg(feature = "npu-prefill")]
-            Executor::HybridQFloat(_, _, n) => match self.experts.routed_stripes {
-                Some(routed_stripes) => PrefillIdentity::HexagonQFloatBudget {
-                    min_n: *n,
-                    routed_stripes,
-                },
-                None => PrefillIdentity::HexagonQFloat(*n),
-            },
-            #[cfg(feature = "npu-prefill")]
-            Executor::Hexagon(_) | Executor::Hybrid(..) => PrefillIdentity::HexagonA8_128,
-        };
+        let backend = self.backend(exec);
         if tokens.len() > 1 && self.identity.is_some_and(|id| id != backend) {
             return Err(invalid());
         }
@@ -1326,20 +1361,23 @@ impl<'a> FitqQwen4Engine<'a> {
         // Layer zero does not read the n-gram table. Join before PLE
         // injection, including on failure, so DMA never outlives the reader.
         let indices = self.ple.indices(tokens);
-        let emb = self.ple.io.gather_during(&indices, self.ple.scale, || {
-            self.layers[0].run(exec, &mut x, &mut self.experts, 0, None)
-        })?;
-        self.ple.run(exec, emb, &mut x)?;
+        self.ple
+            .io
+            .gather_during(&indices, self.ple.scale, &mut self.ple.scratch[0], || {
+                self.layers[0].run(exec, &mut x, &mut self.experts, 0, None)
+            })?;
+        self.ple.run(exec, &mut x)?;
         for (i, layer) in self.layers.iter_mut().enumerate().skip(1) {
             layer.run(exec, &mut x, &mut self.experts, i, None)?;
         }
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.prime(exec, &self.embed, tokens, &self.last, &x)?;
         }
-        self.last = x[x.len() - 4 * d..].to_vec();
+        self.last.clear();
+        self.last.extend_from_slice(&x[x.len() - 4 * d..]);
         let y = self.head.mix(exec, if all { &x } else { &self.last })?.0;
         let logits = self.logits(exec, &y)?;
-        greedy(&logits)?;
+        validate_forward(&logits, all)?;
         self.pos += tokens.len();
         self.broken = false;
         Ok(logits)
@@ -1356,6 +1394,13 @@ impl<'a> FitqQwen4Engine<'a> {
     /// Attempts at each ladder level and total accepted copy proposals.
     pub fn context_copy_stats(&self) -> Option<([usize; 4], usize)> {
         self.copy.as_ref().map(|c| (c.bursts, c.accepted))
+    }
+
+    /// Accepted and proposed MTP tokens on context lookup misses only.
+    pub fn context_copy_mtp_stats(&self) -> Option<(usize, usize)> {
+        self.copy
+            .as_ref()
+            .map(|c| (c.mtp_accepted, c.mtp_proposals))
     }
 
     /// Consume a pending winner and return at most max_emit greedy IDs.
@@ -1379,10 +1424,12 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         // QFloat has a distinct numerical identity. Greedy copy verification
         // must use the same A8 graph as the committed prefix.
-        if !matches!(
-            self.identity,
-            Some(PrefillIdentity::OryonA8_128 | PrefillIdentity::HexagonA8_128)
-        ) {
+        if self.identity != Some(self.backend(exec))
+            || !matches!(
+                self.identity,
+                Some(PrefillIdentity::OryonA8_128 | PrefillIdentity::HexagonA8_128)
+            )
+        {
             return Err(invalid());
         }
         let copy = self.copy.as_mut().ok_or_else(invalid)?;
@@ -1391,9 +1438,16 @@ impl<'a> FitqQwen4Engine<'a> {
             self.copy.as_mut().unwrap().record(ids.len(), emitted.len());
             return Ok(emitted);
         }
-        copy.miss();
+        if limit > 1 {
+            copy.miss();
+        }
         if self.mtp.is_some() && limit > 1 && matches!(exec, Executor::Cpu | Executor::CpuTeam(_)) {
-            return self.speculative_step_with(exec, token, draft_k.min(limit - 1));
+            let k = draft_k.min(limit - 1);
+            let emitted = self.speculative_step_with(exec, token, k)?;
+            let copy = self.copy.as_mut().unwrap();
+            copy.mtp_proposals += k;
+            copy.mtp_accepted += emitted.len() - 1;
+            return Ok(emitted);
         }
         Ok(vec![greedy(&self.prefill(exec, &[token])?)? as u32])
     }
@@ -1458,56 +1512,53 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         let pos = self.pos;
         let prev = self.ple.prev;
-        let history = self.ple.conv.history.clone();
-        let last = self.last.clone();
-        let mut state_count = 0;
-        let mut pending = Vec::new();
-        for layer in self.layers.iter().chain(self.mtp.iter().map(|m| &m.layer)) {
-            match &layer.attention {
-                Attention::Qsa(q) => pending.push(q.mark()),
-                Attention::Gdn(g) => {
-                    if self.rollback.len() == state_count {
-                        self.rollback.push(Default::default());
-                    }
-                    let (state, conv) = &mut self.rollback[state_count];
-                    state.clone_from(&g.state);
-                    conv.clone_from(&g.conv.history);
-                    state_count += 1;
-                }
+        self.saved_history.clone_from(&self.ple.conv.history);
+        self.saved_last.clone_from(&self.last);
+        self.pending.clear();
+        let layers = &self.layers;
+        let mtp = self.mtp.as_ref().map(|m| &m.layer);
+        self.rollback
+            .resize_with(layers.len() + usize::from(mtp.is_some()), Default::default);
+        for layer in layers.iter().chain(mtp) {
+            if let Attention::Qsa(q) = &layer.attention {
+                self.pending.push(q.mark());
             }
         }
+        // Index by layer so workers can snapshot disjoint states in one join.
+        parallel(exec.team(), &mut self.rollback, 1, |off, part| {
+            for ((state, conv), layer) in part.iter_mut().zip(layers.iter().chain(mtp).skip(off)) {
+                if let Attention::Gdn(g) = &layer.attention {
+                    state.clone_from(&g.state);
+                    conv.clone_from(&g.conv.history);
+                }
+            }
+            Ok(())
+        })?;
         self.broken = false;
         let logits = self.forward(exec, ids, true)?;
         self.broken = true;
-        let mut emitted = Vec::new();
-        for (i, row) in logits.chunks_exact(self.s.vocab).enumerate() {
-            let winner = greedy(row)? as u32;
-            emitted.push(winner);
-            if ids.get(i + 1) != Some(&winner) {
-                break;
-            }
-        }
+        let emitted = burst_winners(&logits, self.s.vocab, ids)?;
         drop(logits);
         if emitted.len() < ids.len() {
-            let mut states = self.rollback.iter_mut();
-            let mut pending = pending.into_iter();
-            for layer in self
+            // Restore by swapping ownership, without copying the state back.
+            let mut pending = self.pending.iter().copied();
+            for (layer, (state, conv)) in self
                 .layers
                 .iter_mut()
                 .chain(self.mtp.iter_mut().map(|m| &mut m.layer))
+                .zip(&mut self.rollback)
             {
                 match &mut layer.attention {
                     Attention::Qsa(q) => q.rewind(pos, pending.next().unwrap()),
                     Attention::Gdn(g) => {
-                        let (state, conv) = states.next().unwrap();
                         std::mem::swap(&mut g.state, state);
                         std::mem::swap(&mut g.conv.history, conv);
                     }
                 }
             }
             self.ple.prev = prev;
-            self.ple.conv.history = history;
-            self.last = last;
+            std::mem::swap(&mut self.ple.conv.history, &mut self.saved_history);
+            std::mem::swap(&mut self.last, &mut self.saved_last);
             self.pos = pos;
             self.broken = false;
             self.prefill(exec, &ids[..emitted.len()])?;

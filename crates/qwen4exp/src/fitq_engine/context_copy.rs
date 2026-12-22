@@ -9,6 +9,8 @@ pub(super) struct ContextCopy {
     level: usize,
     pub bursts: [usize; 4],
     pub accepted: usize,
+    pub mtp_proposals: usize,
+    pub mtp_accepted: usize,
 }
 
 impl ContextCopy {

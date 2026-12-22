@@ -190,25 +190,35 @@ impl FitqPle {
         &mut self,
         indices: &[[u64; 16]],
         scale: f32,
+        emb: &mut Vec<f32>,
         compute: impl FnOnce() -> Result<()>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
         if !(1..=2048).contains(&indices.len()) {
             return Err(invalid());
         }
-        std::thread::scope(|scope| {
-            let worker =
-                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                    let mut emb = vec![0.; indices.len() * 2048];
-                    for (&ids, out) in indices.iter().zip(emb.as_chunks_mut::<2048>().0) {
-                        self.gather(ids, out)?;
-                        if scale != 1. {
-                            for x in out {
-                                *x *= scale;
-                            }
-                        }
+        let cached = indices.len() <= 4
+            && indices
+                .iter()
+                .flatten()
+                .all(|id| self.slots.contains_key(id));
+        let mut gather = move || -> Result<()> {
+            emb.resize(indices.len() * 2048, 0.);
+            for (&ids, out) in indices.iter().zip(emb.as_chunks_mut::<2048>().0) {
+                self.gather(ids, out)?;
+                if scale != 1. {
+                    for x in out {
+                        *x *= scale;
                     }
-                    Ok(emb)
-                })?;
+                }
+            }
+            Ok(())
+        };
+        if cached {
+            compute()?;
+            return gather();
+        }
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, gather)?;
             let result = compute();
             let data = worker
                 .join()
@@ -386,7 +396,27 @@ fn overlapped_gather_matches_serial_with_evictions() {
             *x *= 0.25;
         }
     }
-    let actual = concurrent.gather_during(&indices, 0.25, || Ok(())).unwrap();
+    let mut actual = Vec::new();
+    concurrent
+        .gather_during(&indices, 0.25, &mut actual, || Ok(()))
+        .unwrap();
     assert_eq!(actual, expected);
     assert_eq!(concurrent.reads(), serial.reads());
+
+    let cached = [indices.last().unwrap()[15]; 16];
+    let mut row = [0.; 2048];
+    concurrent.gather(cached, &mut row).unwrap();
+    let reads = concurrent.reads();
+    let ptr = actual.as_ptr();
+    for t in [1, 4] {
+        concurrent
+            .gather_during(&[cached; 4][..t], 0.25, &mut actual, || Ok(()))
+            .unwrap();
+        assert_eq!(actual.as_ptr(), ptr);
+        assert_eq!(concurrent.reads(), reads);
+        assert_eq!(actual.len(), t * 2048);
+        for part in actual.as_chunks::<2048>().0 {
+            assert!(part.iter().zip(row).all(|(a, b)| *a == b * 0.25));
+        }
+    }
 }

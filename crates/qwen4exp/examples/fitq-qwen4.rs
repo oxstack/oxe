@@ -104,7 +104,7 @@ mod bench {
                 || (opts.npu && (opts.mtp || opts.hot > 0))
                 || opts
                     .stripes
-                    .is_some_and(|n| opts.qfloat.is_none() || !(1..=256).contains(&n))
+                    .is_some_and(|n| !opts.npu || !(1..=256).contains(&n))
                 || opts.qfloat.is_some_and(|n| !opts.npu || n > 8192)
                 || (opts.draft_head.is_some() && !opts.mtp)
                 || (opts.rerank && opts.draft_head.is_none())
@@ -282,7 +282,11 @@ mod bench {
                 );
                 if let Some((bursts, copied)) = engine.context_copy_stats() {
                     println!("copy_bursts={bursts:?} copy_accepted={copied}");
-                } else if o.mtp {
+                }
+                if o.mtp {
+                    if let Some(stats) = engine.context_copy_mtp_stats() {
+                        (accepted, proposals) = stats;
+                    }
                     println!(
                         "draft_ms_per_proposal={:.4}",
                         qwen4exp::fitq_engine::take_draft_ns() as f64
