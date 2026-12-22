@@ -59,6 +59,7 @@ enum oxn_op {
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
     OXN_OP_DSA    = 25, /* FP16 HMX DeepSeek Sparse Attention (resident <=4096, streaming <=65535); see common/oxn_dsa_check.h */
     OXN_OP_CERT_INT = 29, /* ACT, OUT, count of independent 64x32x32 integer tiles */
+    OXN_OP_FITQ2_GEMM = 30, /* see FITQ2 wire contract below */
     OXN_OP_VTCM_DRAFT = 26, /* 100%-VTCM-resident INT8 2-layer Transformer micro-drafter; see common/oxn_vtcm_draft_check.h */
     OXN_OP_NEMO_MXFP4_MOE = 27, /* Exact in-VTCM HVX E2M1->FP16 + FP16 HMX ReLU^2 MoE; see common/oxn_nemo_mxfp4_check.h */
     OXN_OP_NEMO_GDP = 28, /* In-VTCM HVX FP32/qf32 NemoChonk-Nano-95B Gated Delta Product recurrence; see common/oxn_nemo_gdp_check.h */
@@ -95,7 +96,19 @@ enum oxn_op {
 #define OXN_CAP_NEMO_GDP             (1u << 27) /* OXN_OP_NEMO_GDP in-VTCM HVX Gated Delta Product recurrence */
 #define OXN_CAP_VTCM_DRAFT_INT4      (1u << 28) /* bit 24 is MULTI_FFN */
 #define OXN_CAP_CERT_INT             (1u << 29)
-#define OXN_CAPS_ALL                 0x3fffffffu
+#define OXN_CAP_FITQ2_GEMM           (1u << 30)
+#define OXN_CAPS_ALL                 0x7fffffffu
+
+/* FITQ2: a[0..5] = x,w,y slots (distinct, offset zero), M,K,N.
+ * a[6] = twice bits per weight (4,5,6,7,8,12,16); a[7] = mode:
+ * 0 exact i32 twice-centred dot, 1 scaled FP32 + signed H128,
+ * 2 exact plus isolated decode timing. a[8..13] reserved zero.
+ * x: [K/128,M/64,4] activation.ub croutons, then [K/128,M] i32
+ * sums, then (scaled only) same shape f32 alpha, f32 unit, N f32
+ * row scales, N sign bits (LSB first). w: input-major packed tiles
+ * or plain8 unsigned [N,K]. y: row-major [M,N]. d and c fixed by code.
+ * v: elapsed us, panel pcycles, decode probe pcycles, probe stripes,
+ * total GEMM stripes, workers, VTCM bytes. */
 
 /* OXN_OP_BATCH arguments */
 enum {

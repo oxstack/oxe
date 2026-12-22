@@ -1333,6 +1333,22 @@ impl Drop for Device {
     }
 }
 
+impl crate::fitq::sealed::Engine for Device {
+    fn fitq_slots(&mut self) -> Result<usize, String> {
+        if self.query_info_caps() & crate::CAP_FITQ2_GEMM == 0 {
+            return Err("FITQ2 unsupported".into());
+        }
+        Ok(self.diagnostic(None)?.v[2] as usize)
+    }
+    fn execute_fitq(&mut self, a: [u32; 8]) -> Result<[u32; 12], String> {
+        if self.query_info_caps() & crate::CAP_FITQ2_GEMM == 0 || self.imports.is_readonly(0, a[2])
+        {
+            return Err("FITQ2 unsupported or read-only output".into());
+        }
+        self.tile_cmd(0, crate::OP_FITQ2_GEMM, &a).map(|r| r.0)
+    }
+}
+
 impl Backend for Device {
     fn prefill_stream(&mut self, active: bool) {
         // SAFETY: exclusive access to the live host serializes entry and stream teardown.

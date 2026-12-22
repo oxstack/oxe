@@ -35,6 +35,7 @@ fn fastrpc_library_path_separators() {
 }
 
 pub mod emu;
+pub mod fitq;
 pub mod tiles;
 pub mod vdraft;
 pub mod vdraft_v2;
@@ -141,8 +142,10 @@ pub const CAP_NEMO_MXFP4_MOE: u32 = 1 << 26;
 pub const CAP_NEMO_GDP: u32 = 1 << 27;
 pub const CAP_CERT_INT: u32 = 1 << 29;
 pub const OP_CERT_INT: u32 = 29;
+pub const OP_FITQ2_GEMM: u32 = 30;
+pub const CAP_FITQ2_GEMM: u32 = 1 << 30;
 pub const CAP_VTCM_DRAFT_INT4: u32 = 1 << 28;
-pub const CAPS_ALL: u32 = 0x3fffffff;
+pub const CAPS_ALL: u32 = 0x7fffffff;
 
 /// `OXN_OP_NEMO_MXFP4_MOE = 27` constants (mirrors `npu/oxn/common/oxn_nemo_mxfp4_check.h`).
 pub const NEMO_MOE_MAX_K: u32 = 1024;
@@ -2059,7 +2062,7 @@ mod attn_wire_tests {
         assert!(nemo_mxfp4_vtcm_min(768, 4096) <= 8 * 1024 * 1024);
         assert_eq!(CAP_NEMO_MXFP4_MOE, 1 << 26);
         assert_eq!(CAP_NEMO_GDP, 1 << 27);
-        assert_eq!(CAPS_ALL, 0x3fffffff);
+        assert_eq!(CAPS_ALL, 0x7fffffff);
 
         let stream_base = DsaParams {
             nkv: 8192,

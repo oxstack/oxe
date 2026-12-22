@@ -253,6 +253,8 @@ SRCS=(
   oxn_entry
   oxn_gemm
   oxn_hmx_w8a8
+  oxn_hmx_fitq
+  oxn_fitq_decode
   oxn_dmatest
   oxn_k1
   oxn_native

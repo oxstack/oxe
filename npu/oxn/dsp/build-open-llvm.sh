@@ -62,7 +62,7 @@ if [[ $words != 'a6e0c011 921f40e0 9201fee0 a6fcc30e a6e5c606 a6e7e80b a6e9ea04'
     exit 1
 fi
 objects=()
-for src in oxn_entry oxn_gemm oxn_hmx_w8a8 oxn_dmatest oxn_k1 oxn_native oxn_moe_ffn oxn_hc_chain oxn_attn oxn_hmx_dsa oxn_vtcm_draft oxn_nemo_mxfp4 oxn_nemo_gdp ggml/dma-queue; do
+for src in oxn_entry oxn_hmx_fitq oxn_fitq_decode oxn_gemm oxn_hmx_w8a8 oxn_dmatest oxn_k1 oxn_native oxn_moe_ffn oxn_hc_chain oxn_attn oxn_hmx_dsa oxn_vtcm_draft oxn_nemo_mxfp4 oxn_nemo_gdp ggml/dma-queue; do
     base=$work/${src##*/}
     "${cc[@]}" -S -fno-integrated-as "$here/$src.c" -o "$base.s"
     python3 -I "$abi/lower.py" "$base.s" | "${mc[@]}" -o "$base.o"
@@ -106,6 +106,14 @@ unknown=$(comm -23 "$work/imports" <(sort "$work/allowed"))
 awk '$7!="UND" && $5=="GLOBAL" {print $8}' "$work/symbols" | grep -x oxn_skel_handle_invoke
 "$bin/llvm-objdump" -d --mcpu=hexagonv73 --mattr=+hvxv73,+hvx-length128b,+hmx "$so" |
     python3 -I "$abi/audit.py"
+# Require the FITQ driver in the linked image, including a complete scalar
+# disassembly. Only the separate W8A8 pool jobs may issue vector instructions.
+"$bin/llvm-objdump" -d --mcpu=hexagonv73 --mattr=+hvxv73,+hvx-length128b,+hmx \
+    --disassemble-symbols=oxn_fitq_run,op_fitq2 "$so" >"$work/fitq-t0"
+for symbol in op_fitq2 oxn_fitq_run; do grep -Fq "<$symbol>:" "$work/fitq-t0"; done
+if grep -E '<unknown>|\b(v[0-9]+|q[0-3]|vmem[a-z]*|vgather|vscatter)\b' "$work/fitq-t0"; then
+    echo "Unsafe FITQ T0 instruction" >&2; exit 1
+fi
 if ((lab)); then
     # Never replace an installed skeleton, even if --out points at it.
     ln -T "$so" "$out/$name"

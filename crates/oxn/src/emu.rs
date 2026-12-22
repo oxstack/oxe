@@ -733,6 +733,104 @@ fn gf_native_to_moe_kind(wf: u32) -> Option<u32> {
     }
 }
 
+impl crate::fitq::sealed::Engine for Emu {
+    fn fitq_slots(&mut self) -> Result<usize, String> {
+        Ok(self.sessions[0].len())
+    }
+    fn execute_fitq(&mut self, a: [u32; 8]) -> Result<[u32; 12], String> {
+        use crate::fitq::{reference_step, Code::*, Shape};
+        let [x, w, y, m, k, n, c, mode] = a.map(|v| v as usize);
+        let code = match c {
+            4 => Fq2,
+            5 => Fq2p5,
+            6 => Fq3,
+            7 => Fq3p5,
+            8 => Fq4,
+            12 => Fq6,
+            16 => Plain8,
+            _ => return Err("FITQ2: code".into()),
+        };
+        let shape = Shape { m, k, n, code };
+        let sizes = shape.sizes(mode == 1)?;
+        let tab = self.sessions.first().ok_or("FITQ2: session")?;
+        if mode > 2
+            || self.vtcm < 512 * 1024
+            || x == w
+            || x == y
+            || w == y
+            || [x, w, y]
+                .into_iter()
+                .zip(sizes)
+                .any(|(i, s)| tab.get(i).is_none_or(|b| b.len < s))
+        {
+            return Err("FITQ2: bounds".into());
+        }
+        self.vdraft = None;
+        // SAFETY: distinct live, page-aligned allocations checked against all wire sizes.
+        let (act, wt, dst) = unsafe {
+            (
+                std::slice::from_raw_parts(tab[x].ptr, sizes[0]),
+                std::slice::from_raw_parts(tab[w].ptr, sizes[1]),
+                std::slice::from_raw_parts_mut(tab[y].ptr.cast::<i32>(), m * n),
+            )
+        };
+        let read = |pos| i32::from_le_bytes(act[pos..pos + 4].try_into().unwrap());
+        let float = |pos| f32::from_bits(read(pos) as u32);
+        let scales = m * k + m * k / 16;
+        for (r, row) in dst.chunks_exact_mut(n).enumerate() {
+            for (col, out) in row.iter_mut().enumerate() {
+                let mut raw = 0;
+                let mut scaled = 0.0;
+                for b in 0..k / 128 {
+                    let mut dot = 0;
+                    for l in (0..128).step_by(4) {
+                        let weights = reference_step(shape, wt, col, b * 128 + l);
+                        let i = (b * m + r / 64 * 64) * 128
+                            + l / 32 * 2048
+                            + r % 64 / 4 * 128
+                            + l % 32 * 4
+                            + r % 4;
+                        for (p, v) in weights.into_iter().enumerate() {
+                            dot += (act[i + p * 4] as i32 - 128) * v as i32;
+                        }
+                    }
+                    let pos = m * k + (b * m + r) * 4;
+                    let twice = 2 * dot + code.centre_delta2() * read(pos);
+                    raw += twice;
+                    if mode == 1 {
+                        scaled += twice as f32 * (0.5 * float(pos + m * k / 32));
+                    }
+                }
+                *out = if mode == 1 {
+                    (scaled * float(scales) * float(scales + 4 + col * 4)).to_bits() as i32
+                } else {
+                    raw
+                };
+            }
+            if mode == 1 {
+                for group in row.as_chunks_mut::<128>().0 {
+                    for d in [1, 2, 4, 8, 16, 32, 64] {
+                        for pair in group.chunks_exact_mut(2 * d) {
+                            let (a, b) = pair.split_at_mut(d);
+                            for (a, b) in a.iter_mut().zip(b) {
+                                let (x, y) = (f32::from_bits(*a as _), f32::from_bits(*b as _));
+                                *a = (x + y).to_bits() as _;
+                                *b = (x - y).to_bits() as _;
+                            }
+                        }
+                    }
+                }
+                for (i, o) in row.iter_mut().enumerate() {
+                    let sign = act[scales + 4 + 4 * n + i / 8] >> (i % 8) & 1;
+                    *o = (f32::from_bits(*o as _)
+                        * if sign == 0 { 0.088388346 } else { -0.088388346 })
+                    .to_bits() as _;
+                }
+            }
+        }
+        Ok([0; 12])
+    }
+}
 impl Backend for Emu {
     fn name(&self) -> &'static str {
         "emu"
