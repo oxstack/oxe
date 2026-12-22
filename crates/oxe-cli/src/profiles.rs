@@ -42,7 +42,10 @@ fn device_caps(cfg: &Config) -> u32 {
         || !cfg.models.values().any(|m| {
             m.arguments.windows(2).any(|a| {
                 a[0] == "--oxe-npu-prefill"
-                    && matches!(a[1].as_str(), "auto" | "device" | "device:w8")
+                    && matches!(
+                        a[1].as_str(),
+                        "auto" | "device" | "device:w8" | "device:fp16"
+                    )
             }) && !m.arguments.windows(2).any(|a| a == ["--engine", "stub"])
         })
     {

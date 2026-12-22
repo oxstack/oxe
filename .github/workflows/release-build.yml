@@ -111,7 +111,7 @@ jobs:
           FASTRPC_INC: ${{ runner.temp }}/fastrpc/inc
         run: |
           cargo build --release --locked -p server --bin oxe-server --features flash,flash-npu-device
-          cargo build --release --locked -p oxe-cli --bin oxe
+          cargo build --release --locked -p oxe-cli --bin oxe --features npu-device
           cargo build --release --locked --bin local-ai-memlat-boot
       - name: Binaries report the packaged version
         env:

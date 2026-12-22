@@ -36,6 +36,10 @@ On Snapdragon X Elite Linux with 32 GiB, Qwen4 on the oxe v0.9.1 preview answere
 | **Apple M2** · Nanbeige4.3-3B Q6_K | **oxe v0.9.1** | **45.98** (1.79×) | **9.01** (1.30×) | **17.44** (2.40×) | **9.45** (1.40×) | **37.77** (5.55×) | — |
 | *Omarchy Linux · 16 GiB* | llama.cpp 1.2.0 | 25.70 | 6.95 | 7.27 | 6.76 | 6.80 | — |
 
+### What’s new in v0.9.8
+
+- **Linux AArch64 release `oxe` now ships with `npu-device`:** Enables live Hexagon v73 & W4A8/W8A8 capability probing in `oxe serve` / `GET /_control/v1/advertise` so OXE Arcade's **Advertise to Clients** UI and automatic reloadable `:fast` / `:turbo` W4A8 routes work out of the box on Snapdragon X Linux (matching `oxe-server`'s `npu-device` build, and adding `"device:fp16"` parity to the capability probe).
+
 ### What’s new in v0.9.7
 
 - **OXE Arcade "Advertise to Clients" UI & Zero-Env Reloadable `:fast` / `:turbo` W4A8:** Choose advertised routes (`:strict`, `:fast`, `:turbo`, `:1m`), client default, context window, prefill mode, CPU placement, and KV mode directly from OXE Arcade's **Models** page (with live `/v1/models` preview and loopback-only `GET`/`PUT /_control/v1/advertise` atomic writes — zero manual JSON or environment variables). On Hexagon v73 MoE hosts, `:fast` / `:turbo` automatically reload into 27-layer W4A8 HMX prefill (**760.40 tok/s** median / **854.66** peak in v0.9.7 preview `298d51e3` on Snapdragon X Elite, **0 B** process DMA-BUF after release, 3/3 real-prompt functional smoke checks; lossy accuracy trade-off vs lossless `:strict`), while `:strict` remains 100% lossless ([PR #597](https://github.com/oxstack/oxe/pull/597), [v0.9.7 preview lab note](https://github.com/oxstack/oxe/blob/v0.9.7/docs/lab-notes/V097-SNAPDRAGON-X-ELITE.md)).
