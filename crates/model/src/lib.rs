@@ -15,6 +15,7 @@ pub mod engine;
 pub mod episodic;
 #[cfg(feature = "f32-reference")]
 pub mod f32_reference;
+pub mod fitq_minicpm5;
 /// Long-context fused-attention numeric reference (bench / tests only: `oxe fused-ref`).
 #[cfg(any(test, feature = "f32-reference"))]
 pub mod fused_ref;
