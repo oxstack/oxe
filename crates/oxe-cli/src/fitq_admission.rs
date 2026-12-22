@@ -86,15 +86,9 @@ pub(super) fn report(
     if !(1..=1_048_576).contains(&ctx)
         || !matches!(
             target.architecture.as_str(),
-            "qwen4_moe"
-                | "qwen4"
-                | "qwen4exp"
-                | "minicpm"
-                | "minicpm5"
-                | "minicpm5_moe"
-                | "nemochonk"
+            "qwen4_moe" | "qwen4" | "qwen4exp"
         )
-        || (p.engine.as_deref() == Some("nemochonk") && target.architecture != "nemochonk")
+        || p.engine.as_deref() == Some("nemochonk")
         || p.cache_k.is_some()
         || p.cache_v.is_some()
         || p.mtp_head.is_some()
@@ -300,46 +294,52 @@ pub(super) fn report(
 
 #[test]
 fn recursive_and_hybrid_budgets() {
-    for architecture in ["qwen4_moe", "minicpm", "minicpm5", "nemochonk"] {
+    for unsupported in ["minicpm", "minicpm5", "nemochonk"] {
         let target = Checkpoint {
-            architecture: architecture.into(),
+            architecture: unsupported.into(),
             format: "fitq2".into(),
             disk_bytes: 1 << 30,
             mtp_bytes: 1 << 20,
             attention_shape: Some((24, 4, 128)),
             ..Default::default()
         };
-        for backend in ["auto", "device", "emu", "off", "none"] {
-            let mut p = Parsed {
-                ctx: Some(4096),
-                session_ram: Some(0),
-                npu_prefill: Some(backend.into()),
-                ..Default::default()
-            };
-            let run = |p: &Parsed| report(Path::new("model"), &target, p, None, None).unwrap();
-            let r = run(&p);
-            assert_eq!(r["speculative"], true);
-            let budget = &r["limits"]["allocation_budget"];
-            assert_eq!(
-                budget["scratch_bytes"],
-                (2u64 << 30) + (68 << 20) + 896 * 4096
-            );
-            if architecture.starts_with("minicpm") {
-                assert_eq!(budget["kv_bytes_per_position"], 24 * 4 * 4 * 52);
-            }
-            p.spec_mtp = Some(false);
-            let r = run(&p);
-            assert_eq!(r["speculative"], false);
-            let staging = if matches!(backend, "none" | "off") {
-                0
-            } else {
-                (209 << 20) + 40960
-            };
-            assert_eq!(
-                r["limits"]["allocation_budget"]["scratch_bytes"],
-                (2u64 << 30) + staging
-            );
-        }
+        assert!(report(Path::new("model"), &target, &Parsed::default(), None, None).is_err());
+    }
+    let target = Checkpoint {
+        architecture: "qwen4_moe".into(),
+        format: "fitq2".into(),
+        disk_bytes: 1 << 30,
+        mtp_bytes: 1 << 20,
+        attention_shape: Some((24, 4, 128)),
+        ..Default::default()
+    };
+    for backend in ["auto", "device", "emu", "off", "none"] {
+        let mut p = Parsed {
+            ctx: Some(4096),
+            session_ram: Some(0),
+            npu_prefill: Some(backend.into()),
+            ..Default::default()
+        };
+        let run = |p: &Parsed| report(Path::new("model"), &target, p, None, None).unwrap();
+        let r = run(&p);
+        assert_eq!(r["speculative"], true);
+        let budget = &r["limits"]["allocation_budget"];
+        assert_eq!(
+            budget["scratch_bytes"],
+            (2u64 << 30) + (68 << 20) + 896 * 4096
+        );
+        p.spec_mtp = Some(false);
+        let r = run(&p);
+        assert_eq!(r["speculative"], false);
+        let staging = if matches!(backend, "none" | "off") {
+            0
+        } else {
+            (209 << 20) + 40960
+        };
+        assert_eq!(
+            r["limits"]["allocation_budget"]["scratch_bytes"],
+            (2u64 << 30) + staging
+        );
     }
 }
 #[test]
