@@ -311,3 +311,39 @@ are medians in milliseconds per call.
 
 These measurements cover individual operations. End-to-end generation,
 encrypted-storage latency and profile hit rates require checkpoint runs.
+
+## Native FITQ text engine (library only)
+
+`fitq_nemo::NemoFitq::open(path, residency, context, available_bytes)`
+accepts a verified FITQ 2.0 manifest directory or a frozen FITQ 1.0 file.
+Keep the checkpoint immutable while open. The loader binds the 72 text
+stages, wide residuals and optional MTP layer by name and shape. It skips
+vision-only shards. This entry point does not change CLI or server selection.
+
+* Use `NemoFitqResidency::Resident` for mapped projections, or Linux
+  `Streamed { hot_bytes }` for a bounded FIFO of compressed expert matrices.
+  The latter requires direct I/O. It reads aligned pages on misses and does
+  not retry with buffered I/O. Both modes verify payloads at open, so a cold
+  start still scans every selected shard.
+* `budget()` charges mapped file bytes, excluding only complete cold weight
+  pages in streamed mode, plus the hot limit, TQ4 capacity and a 1 GiB
+  workspace allowance. Admission also leaves the normal 3 GiB reserve.
+  This is capacity planning, not a measurement of peak RSS. Pass available
+  memory after accounting for other workloads and any external device buffers.
+* Pass token IDs to `prefill` in chunks of 1–64 or call `decode` for one
+  row. `draft` predicts from a candidate without committing its MTP state;
+  always verify drafts against target logits. `reset` clears recurrent and
+  attention state. A failed forward pass resets the sequence.
+* Packed and plain8 projections require ARM64 dot product, A8 blocks of
+  128 and identity or 128-wide rotations. Exact controls, norms and lookup
+  embeddings retain their own storage semantics. Loose expert binaries,
+  pruned widths and 64-wide rotations are not frozen `.fitq` inputs.
+* The `oxn` feature exposes `prefill_hexagon` for a 64-row tile. Supply
+  `oxn::fitq::Staging` sized for the largest query (M=64, K=3072, N=4096,
+  plain8 capacity). All mixer queries must be supported input-major FITQ2
+  projections with 128-wide output rotation. Other projections stay on ARM64.
+
+Run `cargo test -p nemoexp --release fitq_nemo` on ARM64 Linux. The signed
+miniatures use Python 3's standard library. Add `--features oxn` for emulator
+integer and full-tile parity. These tests do not certify a full checkpoint or
+physical device performance.

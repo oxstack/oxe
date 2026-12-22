@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+oxn = ["dep:oxn"]
 # Offline v2 packing only. Allocate trellis searches by down-column energy.
 stq-fisher = []
 portable-stq = []
@@ -15,6 +16,7 @@ npu-prefill = ["vdraft"]
 npu-device = ["npu-prefill", "oxn/device"]
 
 [dependencies]
+fitq = { path = "../fitq" }
 oxe-tq4 = { path = "../tq4" }
 tokenizer = { path = "../tokenizer" }
 oxn = { path = "../oxn", optional = true }
