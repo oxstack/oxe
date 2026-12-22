@@ -1,19 +1,157 @@
 //! Expert-major gather and scatter. Work placement never determines sum order.
 use super::*;
 use load::{Expert, Router};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
-pub(super) struct Team<'a> {
-    pool: Option<&'a sched::Pool>,
-    domains: Vec<Vec<usize>>,
+#[derive(Default)]
+struct Worker {
+    output: Vec<f32>,
+    scores: Vec<f32>,
+    mlp: Mlp,
+    error: Option<Error>,
 }
-struct Job<'a> {
-    expert: &'a Expert<'a>,
+
+pub(super) struct Parallel<'a> {
+    pool: Option<&'a sched::Pool>,
+    workers: Vec<Mutex<Worker>>,
+}
+impl Parallel<'_> {
+    fn dispatch(
+        &mut self,
+        active: usize,
+        f: impl Fn(usize, &mut Worker) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let run = |tid: usize| {
+            let mut w = self.workers[tid].lock().unwrap();
+            w.error = f(tid, &mut w).err();
+        };
+        if active == 1 {
+            run(0)
+        } else if let Some(pool) = self.pool {
+            pool.run_active(active, |ctx| run(ctx.tid));
+        }
+        for w in &mut self.workers[..active] {
+            if let Some(e) = w.get_mut().unwrap().error.take() {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    // Each worker owns compact token-major rows. Merge only after the pool joins.
+    pub(super) fn columns(
+        &mut self,
+        rows: usize,
+        n: usize,
+        tile: usize,
+        out: &mut Vec<f32>,
+        f: impl Fn(usize, usize, &mut Vec<f32>, &mut Vec<f32>) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let tiles = n / tile;
+        let active = tiles.min(self.workers.len());
+        if active == 1 {
+            return f(0, n, out, &mut self.workers[0].get_mut().unwrap().scores);
+        }
+        let boundary = |i| tiles * i / active * tile;
+        self.dispatch(active, |tid, w| {
+            let start = boundary(tid);
+            f(
+                start,
+                boundary(tid + 1) - start,
+                &mut w.output,
+                &mut w.scores,
+            )
+        })?;
+        out.resize(rows * n, 0.);
+        for (i, w) in self.workers[..active].iter_mut().enumerate() {
+            let start = boundary(i);
+            let len = boundary(i + 1) - start;
+            for (row, src) in out
+                .chunks_exact_mut(n)
+                .zip(w.get_mut().unwrap().output.chunks_exact(len))
+            {
+                row[start..][..len].copy_from_slice(src);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn project(
+        &mut self,
+        m: &Matrix<'_>,
+        a: &[Activation128],
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
+        let tile = if m.out_signs.is_some() { 128 } else { 16 };
+        self.columns(
+            a.len() / (m.plan.k / 128),
+            m.plan.n,
+            tile,
+            out,
+            |start, len, y, _| m.project(a, start, len, y),
+        )
+    }
+}
+
+#[derive(Default)]
+struct Mlp {
+    blocks: Vec<Activation128>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+}
+impl Mlp {
+    fn execute(
+        &mut self,
+        e: &Expert<'_>,
+        job: &Job,
+        inputs: &[Vec<Activation128>],
+        batch: usize,
+        mut parallel: Option<&mut Parallel<'_>>,
+    ) -> Result<()> {
+        let mut project =
+            |m: &Matrix<'_>, a: &[Activation128], out: &mut Vec<f32>| match &mut parallel {
+                Some(p) => p.project(m, a, out),
+                None => m.project(a, 0, m.plan.n, out),
+            };
+        for (m, i, out) in [
+            (&e.gate, job.gate, &mut self.gate),
+            (&e.up, job.up, &mut self.up),
+        ] {
+            let input = &inputs[i];
+            if job.rows.len() == batch {
+                project(m, input, out)?;
+            } else {
+                self.blocks.clear();
+                for group in input.chunks_exact(batch) {
+                    self.blocks.extend(job.rows.iter().map(|&(t, _)| group[t]));
+                }
+                project(m, &self.blocks, out)?;
+            }
+        }
+        for (a, b) in self.gate.iter_mut().zip(&self.up) {
+            *a = *a * sigmoid(*a) * b;
+        }
+        prepare(&e.down, &self.gate, &mut self.blocks)?;
+        project(&e.down, &self.blocks, &mut job.output.lock().unwrap())
+    }
+}
+
+#[derive(Default)]
+struct Job {
     rows: Vec<(usize, f32)>,
     gate: usize,
     up: usize,
     worker: usize,
-    result: OnceLock<Result<Vec<f32>>>,
+    cost: u64,
+    output: Mutex<Vec<f32>>,
+}
+pub(super) struct Team<'a> {
+    pub(super) parallel: Parallel<'a>,
+    domains: Vec<Vec<usize>>,
+    groups: Groups<'a>,
+    jobs: Vec<Job>,
+    order: Vec<usize>,
+    logits: Vec<f32>,
+    ids: Vec<usize>,
+    dense: Mlp,
 }
 fn cost(m: &Matrix<'_>) -> u64 {
     // Relative decoder work: raw bytes, coarse trellis, then fine bitplanes.
@@ -24,30 +162,6 @@ fn cost(m: &Matrix<'_>) -> u64 {
         2 + spec.fine as u64
     };
     m.weights.len() as u64 * factor
-}
-impl Job<'_> {
-    fn cost(&self) -> u64 {
-        let e = self.expert;
-        (cost(&e.gate) + cost(&e.up) + cost(&e.down)) * self.rows.len() as u64
-    }
-    fn execute(&self, inputs: &[&[Activation128]], batch: usize) -> Result<Vec<f32>> {
-        let project = |m: &Matrix<'_>, i: usize| {
-            if self.rows.len() == batch {
-                return m.cpu(inputs[i]);
-            }
-            let mut blocks = Vec::with_capacity(self.rows.len() * m.plan.k / 128);
-            for group in inputs[i].chunks_exact(batch) {
-                blocks.extend(self.rows.iter().map(|&(t, _)| group[t]));
-            }
-            m.cpu(&blocks)
-        };
-        let mut y = project(&self.expert.gate, self.gate)?;
-        let up = project(&self.expert.up, self.up)?;
-        for (a, b) in y.iter_mut().zip(up) {
-            *a = *a * sigmoid(*a) * b;
-        }
-        self.expert.down.apply(&y)
-    }
 }
 impl<'a> Team<'a> {
     pub(super) fn new(pool: Option<&'a sched::Pool>) -> Result<Self> {
@@ -64,135 +178,154 @@ impl<'a> Team<'a> {
         } else {
             domains.insert(None, vec![0]);
         }
+        let count = pool.map_or(1, sched::Pool::nthreads);
         Ok(Self {
-            pool,
+            parallel: Parallel {
+                pool,
+                workers: (0..count).map(|_| Mutex::default()).collect(),
+            },
             domains: domains.into_values().collect(),
+            groups: Groups::default(),
+            jobs: Vec::new(),
+            order: Vec::new(),
+            logits: Vec::new(),
+            ids: Vec::new(),
+            dense: Mlp::default(),
         })
     }
-    fn place(&self, jobs: &mut [Job<'_>]) {
+    fn place(&mut self, experts: &[Expert<'_>]) {
         let mut loads = [0u64; 64];
         let mut total = [0u64; 64];
-        for j in jobs.iter_mut() {
+        self.order
+            .sort_unstable_by_key(|&i| (std::cmp::Reverse(self.jobs[i].cost), i));
+        for &i in &self.order {
             let (d, workers) = self
                 .domains
                 .iter()
                 .enumerate()
                 .min_by_key(|(d, w)| total[*d] / w.len() as u64)
                 .unwrap();
-            j.worker = *workers.iter().min_by_key(|&&i| loads[i]).unwrap();
-            let work = j.cost();
-            total[d] += work;
-            loads[j.worker] += work;
+            let worker = *workers.iter().min_by_key(|&&i| loads[i]).unwrap();
+            let amount = self.jobs[i].cost;
+            total[d] += amount;
+            loads[worker] += amount;
+            self.jobs[i].worker = worker;
         }
-    }
-    pub(super) fn run(
-        &self,
-        g: Geometry,
-        l: &Layer<'_>,
-        experts: &[Expert<'_>],
-        x: &[f32],
-        residual: &mut [f32],
-    ) -> Result<()> {
-        let batch = x.len() / g.hidden;
-        let mut groups = Groups::default();
-        let mut routes = vec![Vec::new(); if l.router.is_some() { g.experts + 1 } else { 1 }];
-        if let Some((router, bias)) = &l.router {
-            let logits = match router {
-                Router::Exact(w) => x
-                    .chunks_exact(g.hidden)
-                    .flat_map(|r| {
-                        w.chunks_exact(g.hidden)
-                            .map(move |weights| weights.iter().zip(r).map(|(a, b)| a * b).sum())
-                    })
-                    .collect(),
-                Router::Native(m) => m.cpu(groups.get(m, x)?)?,
-            };
-            ensure(logits.iter().all(|v| v.is_finite()))?;
-            for (t, row) in logits.chunks_exact(g.experts).enumerate() {
-                let scores: Vec<_> = row.iter().copied().map(sigmoid).collect();
-                let mut ids: Vec<_> = (0..g.experts).collect();
-                ids.sort_by(|&a, &b| (scores[b] + bias[b]).total_cmp(&(scores[a] + bias[a])));
-                let top = &ids[..g.top];
-                let sum = top.iter().map(|&id| scores[id]).sum::<f32>() + 1e-20;
-                for &id in top {
-                    routes[id].push((t, scores[id] / sum * 3.66));
-                }
-            }
-        }
-        routes
-            .last_mut()
-            .unwrap()
-            .extend((0..batch).map(|i| (i, 1.)));
-        let mut jobs: Vec<_> = routes
-            .into_iter()
-            .zip(experts)
-            .enumerate()
-            .filter(|(_, (r, _))| !r.is_empty())
-            .map(|(id, (rows, expert))| {
-                let gate = groups.add(&expert.gate);
-                let up = groups.add(&expert.up);
-                (
-                    id,
-                    Job {
-                        expert,
-                        rows,
-                        gate,
-                        up,
-                        worker: 0,
-                        result: OnceLock::new(),
-                    },
-                )
-            })
-            .collect();
-        let inputs = groups
-            .entries
-            .iter_mut()
-            .enumerate()
-            .map(|(i, (s, c))| {
-                c.prepare(
-                    ActivationKey {
-                        activation_id: 0,
-                        dim: g.hidden,
-                        sign_group_id: i as u64,
-                        rot: if s.is_empty() { 1 } else { 128 },
-                        block_size: 128,
-                    },
-                    x,
-                    s,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // Keep original indices for the deterministic scatter after LPT placement.
-        jobs.sort_by_key(|(_, j)| std::cmp::Reverse(j.cost()));
-        let (ids, mut work): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
-        self.place(&mut work);
-        let mut order: Vec<_> = (0..work.len()).collect();
-        order.sort_by_key(|&i| {
-            let e = work[i].expert;
+        self.order.sort_unstable_by_key(|&i| {
+            let e = &experts[i];
             (
                 e.gate.plan.code as u32,
                 e.up.plan.code as u32,
                 e.down.plan.code as u32,
+                i,
             )
         });
-        let run = |tid| {
-            for &i in &order {
-                let job = &work[i];
-                if job.worker == tid {
-                    let _ = job.result.set(job.execute(&inputs, batch));
+    }
+    pub(super) fn run(
+        &mut self,
+        g: Geometry,
+        l: &Layer<'a>,
+        experts: &[Expert<'a>],
+        x: &[f32],
+        residual: &mut [f32],
+    ) -> Result<()> {
+        let batch = x.len() / g.hidden;
+        self.groups.entries.clear();
+        let count = if l.router.is_some() { g.experts + 1 } else { 1 };
+        if self.jobs.len() < count {
+            self.jobs.resize_with(count, Job::default);
+        }
+        for j in &mut self.jobs[..count] {
+            j.rows.clear();
+        }
+        if let Some((router, bias)) = &l.router {
+            match router {
+                Router::Exact(w) => self.parallel.columns(
+                    batch,
+                    g.experts,
+                    1,
+                    &mut self.logits,
+                    |start, len, out, _| {
+                        out.clear();
+                        for row in x.chunks_exact(g.hidden) {
+                            for weights in w[start * g.hidden..].chunks_exact(g.hidden).take(len) {
+                                out.push(dot(weights, row));
+                            }
+                        }
+                        Ok(())
+                    },
+                )?,
+                Router::Native(m) => {
+                    let i = self.groups.get(m, x)?;
+                    self.parallel
+                        .project(m, &self.groups.blocks[i], &mut self.logits)?;
                 }
             }
-        };
-        if let Some(pool) = self.pool {
-            pool.run(|ctx| run(ctx.tid));
-        } else {
-            run(0);
+            ensure(self.logits.iter().all(|x| x.is_finite()))?;
+            for (t, scores) in self.logits.chunks_exact_mut(g.experts).enumerate() {
+                for s in &mut *scores {
+                    *s = sigmoid(*s);
+                }
+                self.ids.clear();
+                self.ids.extend(0..g.experts);
+                self.ids.sort_unstable_by(|&a, &b| {
+                    (scores[b] + bias[b])
+                        .total_cmp(&(scores[a] + bias[a]))
+                        .then(a.cmp(&b))
+                });
+                let top = &self.ids[..g.top];
+                let sum = top.iter().map(|&id| scores[id]).sum::<f32>() + 1e-20;
+                for &id in top {
+                    self.jobs[id].rows.push((t, scores[id] / sum * 3.66));
+                }
+            }
         }
-        order.sort_by_key(|&i| ids[i]);
-        for i in order {
-            let job = &mut work[i];
-            let values = job.result.take().ok_or_else(invalid)??;
-            for (&(t, weight), row) in job.rows.iter().zip(values.chunks_exact(g.hidden)) {
+        self.jobs[count - 1]
+            .rows
+            .extend((0..batch).map(|i| (i, 1.)));
+        self.order.clear();
+        for (id, j) in self.jobs[..count].iter_mut().enumerate() {
+            if j.rows.is_empty() {
+                continue;
+            }
+            let e = &experts[id];
+            j.cost = (cost(&e.gate) + cost(&e.up) + cost(&e.down)) * j.rows.len() as u64;
+            j.gate = self.groups.get(&e.gate, x)?;
+            j.up = self.groups.get(&e.up, x)?;
+            self.order.push(id);
+        }
+        if count == 1 {
+            self.dense.execute(
+                &experts[0],
+                &self.jobs[0],
+                &self.groups.blocks,
+                batch,
+                Some(&mut self.parallel),
+            )?;
+        } else {
+            self.place(experts);
+            self.parallel
+                .dispatch(self.parallel.workers.len(), |tid, w| {
+                    for &i in &self.order {
+                        let j = &self.jobs[i];
+                        if j.worker == tid {
+                            w.mlp
+                                .execute(&experts[i], j, &self.groups.blocks, batch, None)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+        }
+        // Always accumulate in expert index order, including the shared expert last.
+        for j in &mut self.jobs[..count] {
+            if j.rows.is_empty() {
+                continue;
+            }
+            for (&(t, weight), row) in j
+                .rows
+                .iter()
+                .zip(j.output.get_mut().unwrap().chunks_exact(g.hidden))
+            {
                 for (a, b) in residual[t * g.hidden..].iter_mut().zip(row) {
                     *a += weight * b;
                 }

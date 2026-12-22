@@ -2,6 +2,7 @@ use super::*;
 #[cfg(target_arch = "aarch64")]
 mod aarch64 {
     use super::*;
+    use fitq::activation::{ActivationCache, ActivationKey};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeMap, fs, time::Duration};
@@ -13,7 +14,7 @@ mod aarch64 {
         experts: 4,
         top: 2,
         ff: 128,
-        dense: 128,
+        dense: 384, // Three independently rotated output blocks in the up projection.
         vocab: 128,
     };
     fn canon(v: &Value) -> String {
@@ -140,8 +141,11 @@ mod aarch64 {
             );
             self.records.insert(name, (r, parts));
         }
-        fn tensors(&mut self) {
-            for k in [128, 256] {
+        fn tensors(&mut self, g: Geometry) {
+            let d = g.hidden;
+            let q = g.heads * HEAD;
+            let kv = g.kv * HEAD;
+            for k in [d, q, g.ff, g.dense] {
                 let bits = Part {
                     dtype: "U32",
                     shape: vec![k / 32],
@@ -155,22 +159,17 @@ mod aarch64 {
                     ),
                 );
             }
-            self.exact("model.embed_tokens.weight", vec![128, 128], true);
-            self.exact("model.norm.weight", vec![128], false);
-            self.matrix("lm_head.weight".into(), 128, 128, 2);
+            self.exact("model.embed_tokens.weight", vec![g.vocab, d], true);
+            self.exact("model.norm.weight", vec![d], false);
+            self.matrix("lm_head.weight".into(), g.vocab, d, 2);
             for l in 0..2 {
                 let p = format!("model.layers.{l}");
                 for norm in ["input", "post_attention"] {
-                    self.exact(&format!("{p}.{norm}_layernorm.weight"), vec![128], false);
+                    self.exact(&format!("{p}.{norm}_layernorm.weight"), vec![d], false);
                 }
-                for (i, (proj, n, k)) in [
-                    ("q", 512, 128),
-                    ("k", 128, 128),
-                    ("v", 128, 128),
-                    ("o", 128, 256),
-                ]
-                .into_iter()
-                .enumerate()
+                for (i, (proj, n, k)) in [("q", 2 * q, d), ("k", kv, d), ("v", kv, d), ("o", d, q)]
+                    .into_iter()
+                    .enumerate()
                 {
                     self.matrix(format!("{p}.self_attn.{proj}_proj.weight"), n, k, i);
                 }
@@ -178,26 +177,28 @@ mod aarch64 {
                 let names = if l == 0 {
                     vec![mlp]
                 } else {
-                    self.exact(&format!("{mlp}.gate.weight"), vec![4, 128], true);
+                    self.exact(&format!("{mlp}.gate.weight"), vec![g.experts, d], true);
                     self.exact(
                         &format!("{mlp}.gate.e_score_correction_bias"),
-                        vec![4],
+                        vec![g.experts],
                         true,
                     );
-                    (0..4)
+                    (0..g.experts)
                         .map(|i| format!("{mlp}.experts.{i}"))
                         .chain([format!("{mlp}.shared_experts")])
                         .collect()
                 };
                 for (e, name) in names.iter().enumerate() {
                     for (i, proj) in ["gate", "up", "down"].iter().enumerate() {
-                        self.matrix(format!("{name}.{proj}_proj.weight"), 128, 128, i + e);
+                        let ff = if l == 0 { g.dense } else { g.ff };
+                        let (n, k) = if i == 2 { (d, ff) } else { (ff, d) };
+                        self.matrix(format!("{name}.{proj}_proj.weight"), n, k, i + e);
                     }
                 }
             }
         }
-        fn write(mut self, path: &Path) {
-            self.tensors();
+        fn write(mut self, path: &Path, g: Geometry) {
+            self.tensors(g);
             let v2 = self.v2;
             let snapshot = if v2 { "2.0" } else { "1.0" };
             let mut root = json!({"format":"FITQ","version":if v2{2}else{1},"tensors":{},"meta":{"snapshot":snapshot,"names":{"head":"lm_head","embedding":"model.embed_tokens","experts":"experts","layers":"model.layers"},"tensor_sha256":{}}});
@@ -275,6 +276,52 @@ mod aarch64 {
             assert_eq!(x.to_bits(), y.to_bits(), "lane {i}: {x} vs {y}");
         }
     }
+    #[test]
+    #[ignore = "release timing on seven available cores"]
+    fn synthetic_decode() -> Result<()> {
+        let g = Geometry {
+            layers: 2,
+            experts: 24,
+            vocab: 8192,
+            ..MODEL
+        };
+        let dir = std::env::temp_dir().join(format!("fitq-timing-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        Writer {
+            v2: true,
+            records: BTreeMap::new(),
+            seed: 321,
+        }
+        .write(&dir, g);
+        let checkpoint = Checkpoint::open(&dir, 1 << 30);
+        fs::remove_dir_all(dir)?;
+        let checkpoint = checkpoint?;
+        let cpus = sched::online_allowed_cpus();
+        let mut reference = None;
+        for threads in [1, 7] {
+            let pool = sched::Pool::new(&cpus[..threads], Duration::ZERO)?;
+            let mut engine = Engine::bind(&checkpoint, g, 32, Some(&pool))?;
+            let mut times = Vec::new();
+            for _ in 0..6 {
+                engine.rewind(0, None)?;
+                let start = std::time::Instant::now();
+                for i in 0..16 {
+                    std::hint::black_box(engine.decode(i)?);
+                }
+                times.push(start.elapsed().as_secs_f64() * 1000. / 16.);
+            }
+            let row = engine.decode(16)?;
+            assert_eq!(reference.get_or_insert_with(|| row.clone()), &row);
+            times[1..].sort_by(f64::total_cmp);
+            println!(
+                "{threads} threads median {:.3} ms/token, scalar fallbacks {}",
+                times[3],
+                fitq::counters::scalar_fallbacks()
+            );
+            assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+        }
+        Ok(())
+    }
     fn exercise(v2: bool) -> Result<()> {
         let dir = std::env::temp_dir().join(format!("fitq-mini-{}-{v2}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -283,12 +330,13 @@ mod aarch64 {
             records: BTreeMap::new(),
             seed: 321,
         }
-        .write(&dir);
+        .write(&dir, MINI);
         let path = if v2 {
             dir.clone()
         } else {
             dir.join("mini.fitq")
         };
+        assert!(Checkpoint::open(&path, 1).is_err());
         let checkpoint = Checkpoint::open(&path, 1 << 25);
         fs::remove_dir_all(dir)?;
         let checkpoint = checkpoint?;
@@ -303,14 +351,30 @@ mod aarch64 {
         let cpus = sched::online_allowed_cpus();
         let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], Duration::ZERO)?;
         let mut engine = Engine::bind(&checkpoint, MINI, 32, Some(&pool))?;
+        let input = [1.; MINI.hidden];
         let mut groups = Groups::default();
-        for e in &engine.w.experts[1..] {
-            groups.add(&e.gate);
-            groups.add(&e.up);
+        for expert in &engine.w.experts[1..] {
+            assert_eq!(groups.get(&expert.gate, &input)?, 0);
+            assert_eq!(groups.get(&expert.up, &input)?, 0);
         }
-        assert_eq!(groups.entries.len(), 1);
+        assert_eq!(groups.blocks.len(), 1);
+        for (i, &token) in tokens.iter().enumerate() {
+            equal(&engine.decode(token)?, &expected[i]);
+        }
+        engine.rewind(0, None)?;
         let mut emu = oxn::emu::Emu::new(1 << 20, 1);
         if v2 {
+            let prompt: Vec<_> = tokens.iter().copied().cycle().take(32).collect();
+            serial.rewind(0, None)?;
+            let mut last = Vec::new();
+            for &token in &prompt {
+                serial.prefill_into(&[token], &mut Prefill::Cpu, &mut last)?;
+            }
+            equal(
+                &engine.prefill(&prompt, &mut Prefill::Emulator(&mut emu))?,
+                &last,
+            );
+            engine.rewind(0, None)?;
             equal(
                 &engine.prefill(&tokens[..16], &mut Prefill::Emulator(&mut emu))?,
                 &expected[15],
@@ -322,8 +386,9 @@ mod aarch64 {
             assert_eq!(engine.position(), 0);
         }
         engine.rewind(0, None)?;
-        let batched = engine.forward(&tokens[..16], 0, &mut Prefill::Cpu)?;
-        let logits = engine.w.head.apply(&norm(&batched, &engine.w.norm))?;
+        engine.forward(&tokens[..16], 0, None)?;
+        let mut logits = Vec::new();
+        engine.head(false, &mut logits)?;
         for (row, target) in logits.as_chunks::<128>().0.iter().zip(&expected) {
             equal(row, target);
         }
@@ -353,8 +418,55 @@ mod aarch64 {
             assert_eq!(engine.position(), 2);
             equal(&engine.decode(second)?, &serial.decode(second)?);
         }
+        let before = engine.kv.clone();
+        let mut excessive = [0.; 128];
+        excessive[0] = 1. + 5e-11;
+        let invalid_dense = Proposal::Dense {
+            token: 0,
+            probs: &excessive,
+        };
+        let bad = Proposal::Sparse {
+            token: 0,
+            probs: &[(0, 1. + 5e-11)],
+        };
+        for temperature in [0., 0.8] {
+            assert!(engine
+                .verify_burst(7, &[invalid_dense], temperature, || panic!())
+                .is_err());
+            assert!(engine
+                .verify_burst(
+                    7,
+                    &[Proposal::Point { token: 0 }, bad],
+                    temperature,
+                    || panic!()
+                )
+                .is_err());
+        }
+        assert!(engine.verify_burst(7, &[], f32::NAN, || panic!()).is_err());
+        assert_eq!(engine.kv, before);
         assert!(engine.decode(128).is_err());
         assert_eq!(engine.position(), 3);
+        let mut dense = [0.; 128];
+        dense[3] = 1.;
+        let sparse = [(3, 1.)];
+        for draft in [
+            Proposal::Dense {
+                token: 3,
+                probs: &dense,
+            },
+            Proposal::Sparse {
+                token: 3,
+                probs: &sparse,
+            },
+        ] {
+            engine.rewind(0, None)?;
+            let first = verify(&expected[0], 1., draft, || 0.).unwrap();
+            assert!(first.accepted);
+            let result = engine.verify_burst(0, &[draft], 1., || 0.)?;
+            assert_eq!(result.len(), 2);
+            assert_eq!(result[0], 3);
+            assert_eq!(engine.position(), 2);
+        }
         assert_eq!(fitq::counters::scalar_fallbacks(), 0);
         Ok(())
     }
@@ -423,12 +535,14 @@ mod aarch64 {
                 signs: &[0x96; 16],
                 out_signs: None,
             };
-            let expected = m.cpu(&blocks)?;
+            let mut expected = Vec::new();
+            m.project(&blocks, 0, 128, &mut expected)?;
+            let mut actual = Vec::new();
+            let mut backend = Prefill::Emulator(&mut emu);
+            let mut stage = npu::staging(&mut backend, MINI)?;
+            npu::Buffers::default().project(&mut stage, &mut actual, &m, &blocks)?;
             assert!(expected.iter().all(|x| x.fract() == 0.));
-            equal(
-                &expected,
-                &Prefill::Emulator(&mut emu).project(&m, &blocks)?,
-            );
+            equal(&expected, &actual);
         }
         assert_eq!(fitq::counters::scalar_fallbacks(), 0);
         Ok(())
@@ -440,6 +554,7 @@ fn admission() -> Result<()> {
     let b = Minicpm5FitqBudget::three_bpw(8192)?;
     assert!(((11 << 29)..=(13 << 29)).contains(&b.resident));
     assert_eq!(b.kv, 448 << 20);
+    assert_eq!(Minicpm5FitqBudget::new(0, 524288)?.kv, 28u64 << 30);
     for gb in [16, 32] {
         b.admit(gb << 30)?;
     }
@@ -473,4 +588,43 @@ fn strict_drafts() -> Result<()> {
     assert!(!d.accepted);
     assert_eq!(d.token, 2);
     Ok(())
+}
+
+#[test]
+fn finite_large_norm() {
+    let mut out = Vec::new();
+    norm(&[1e20, -1e20], &[1., 1.], &mut out);
+    assert_eq!(out, [1., -1.]);
+}
+#[test]
+fn reject_excess_probability() {
+    for t in [0., 1.] {
+        for d in [
+            Proposal::Dense {
+                token: 0,
+                probs: &[1. + 5e-11],
+            },
+            Proposal::Sparse {
+                token: 0,
+                probs: &[(0, 1. + 5e-11)],
+            },
+        ] {
+            assert!(verify(&[0.], t, d, || panic!()).is_err());
+        }
+    }
+}
+
+#[test]
+fn ordered_neon_arithmetic() {
+    let x: [f32; 2048] = std::array::from_fn(|i| (i as f32 * 0.731).sin());
+    let w: [f32; 2048] = std::array::from_fn(|i| (i as f32 * 0.243).cos());
+    for n in [HEAD, 2048] {
+        let expected = x[..n].iter().zip(&w).map(|(x, w)| x * w).sum::<f32>();
+        assert_eq!(dot(&x[..n], &w[..n]).to_bits(), expected.to_bits());
+    }
+    let mut out = x;
+    add_value(&mut out[..HEAD], &w[..HEAD], 0.271);
+    for i in 0..HEAD {
+        assert_eq!(out[i].to_bits(), (x[i] + w[i] * 0.271).to_bits());
+    }
 }

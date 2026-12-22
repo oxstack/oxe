@@ -1,12 +1,16 @@
 //! All name resolution and shape checks happen before a session can execute.
 use super::*;
-use fitq::{container_v1::Container, container_v2::Folder, descriptor::MatrixPlan};
+use fitq::{
+    container_v1::Container,
+    container_v2::{Folder, Shard},
+    descriptor::MatrixPlan,
+};
 use serde_json::Value;
 use std::borrow::Cow;
 
 enum Mapping {
     V1(Container),
-    V2(Folder),
+    V2(Folder, Vec<Shard>),
 }
 /// Backing files must remain immutable until the last session is dropped.
 pub struct Checkpoint {
@@ -18,17 +22,19 @@ impl Checkpoint {
     pub fn open(path: &Path, available: u64) -> Result<Self> {
         if path.is_dir() {
             let folder = Folder::open(path)?;
-            let bytes = folder.manifest()["meta"]["shards"]
+            let records = folder.manifest()["meta"]["shards"]
                 .as_array()
-                .ok_or_else(invalid)?
+                .ok_or_else(invalid)?;
+            let bytes = records
                 .iter()
                 .try_fold(0u64, |s, v| s.checked_add(v["bytes"].as_u64()?))
                 .ok_or_else(invalid)?;
             ensure(bytes <= available && folder.a8_block_size() == Some(128))?;
-            drop(folder);
-            let folder = Folder::open_with_options(path, Default::default())?;
+            let shards = (0..records.len())
+                .map(|i| folder.load(i))
+                .collect::<Result<_>>()?;
             Ok(Self {
-                map: Mapping::V2(folder),
+                map: Mapping::V2(folder, shards),
                 bytes,
             })
         } else {
@@ -46,7 +52,7 @@ impl Checkpoint {
     fn root(&self) -> &Value {
         match &self.map {
             Mapping::V1(f) => f.header(),
-            Mapping::V2(f) => f.manifest(),
+            Mapping::V2(f, _) => f.manifest(),
         }
     }
     fn record(&self, name: &str) -> &Value {
@@ -55,9 +61,9 @@ impl Checkpoint {
     fn part(&self, name: &str, key: &str) -> Result<&[u8]> {
         match &self.map {
             Mapping::V1(f) => f.part(name, key),
-            Mapping::V2(f) => f
+            Mapping::V2(f, shards) => f
                 .shard_for(name)
-                .and_then(|i| f.mapped(i))
+                .and_then(|i| shards.get(i))
                 .and_then(|s| s.part(name, key)),
         }
         .ok_or_else(invalid)
@@ -85,10 +91,10 @@ impl Checkpoint {
                 f.projection(name, &mut scales)?;
                 (plan, Cow::Owned(scales))
             }
-            Mapping::V2(f) => {
+            Mapping::V2(f, shards) => {
                 let s = f
                     .shard_for(name)
-                    .and_then(|i| f.mapped(i))
+                    .and_then(|i| shards.get(i))
                     .ok_or_else(invalid)?;
                 let p = s.projection(name)?;
                 ensure((p.plan.n, p.plan.k) == (n, k))?;
@@ -209,22 +215,30 @@ pub(super) enum Exact<'a> {
 }
 impl Exact<'_> {
     pub(super) fn row(&self, id: usize, n: usize) -> Result<Vec<f32>> {
-        let values: Vec<_> = match self {
-            Self::Float(b) => b.as_chunks::<4>().0[id * n..][..n]
-                .iter()
-                .map(|&x| f32::from_le_bytes(x))
-                .collect(),
-            Self::Brain(b) => b.as_chunks::<2>().0[id * n..][..n]
-                .iter()
-                .map(|&x| f32::from_bits((u16::from_le_bytes(x) as u32) << 16))
-                .collect(),
-            Self::Half(b) => b.as_chunks::<2>().0[id * n..][..n]
-                .iter()
-                .map(|&x| oxn::tiles::half_to_f32(u16::from_le_bytes(x)))
-                .collect(),
-        };
-        ensure(values.iter().all(|x| x.is_finite()))?;
+        let mut values = Vec::with_capacity(n);
+        self.append(id, n, &mut values)?;
         Ok(values)
+    }
+    pub(super) fn append(&self, id: usize, n: usize, values: &mut Vec<f32>) -> Result<()> {
+        let start = values.len();
+        match self {
+            Self::Float(b) => values.extend(
+                b.as_chunks::<4>().0[id * n..][..n]
+                    .iter()
+                    .map(|&x| f32::from_le_bytes(x)),
+            ),
+            Self::Brain(b) => values.extend(
+                b.as_chunks::<2>().0[id * n..][..n]
+                    .iter()
+                    .map(|&x| f32::from_bits((u16::from_le_bytes(x) as u32) << 16)),
+            ),
+            Self::Half(b) => values.extend(
+                b.as_chunks::<2>().0[id * n..][..n]
+                    .iter()
+                    .map(|&x| oxn::tiles::half_to_f32(u16::from_le_bytes(x))),
+            ),
+        };
+        ensure(values[start..].iter().all(|x| x.is_finite()))
     }
 }
 #[repr(C, align(64))]
