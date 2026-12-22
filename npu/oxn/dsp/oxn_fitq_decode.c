@@ -36,20 +36,34 @@ static inline __attribute__((always_inline)) void decode_packed(struct fitq_job 
         V sum = Q6_V_vzero();
         V *dst = (V *)j->bank->weights + 32 * tile;
         for (unsigned h = 0; h < 8; h++) {
-            const V *src = (const V *)j->bank->compressed + (h * (j->cols / 128) + tile / 4) * code;
-            V hi = Q6_Vuw_vlsr_VuwR(src[0], 8 * t) & Q6_V_vsplat_R(255);
-            V lo = src[1 + (code == 5 ? t : t / 2)];
-            V fine = Q6_V_vzero();
-            if (code == 7) {
-                lo = (Q6_Vuw_vlsr_VuwR(lo, 16 * (t % 2)) & Q6_V_vsplat_R(65535)) | Q6_Vw_vasl_VwR(hi, 16);
-                fine = src[3 + t];
+            V hi = Q6_V_vzero(), lo, fine = Q6_V_vzero(), odd = Q6_V_vzero();
+            if (code == 12) {
+                /* Native FQ6 has two 192-byte rings per tile. Splice the
+                 * two 64-byte coarse halves and deinterleave fine words.
+                 * No gather scratch or resident wire-format change. */
+                const V *pair = (const V *)j->bank->compressed + 3 * (h * (j->cols / 32) + tile);
+                lo = Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), pair[0], pair[1]);
+                HVX_VectorPair planes = Q6_W_vdeal_VVR(pair[2], Q6_V_valign_VVR(pair[1], pair[0], 64), -4);
+                fine = Q6_V_lo_W(planes);
+                odd = Q6_V_hi_W(planes);
+            } else {
+                const V *src = (const V *)j->bank->compressed + (h * (j->cols / 128) + tile / 4) * code;
+                hi = Q6_Vuw_vlsr_VuwR(src[0], 8 * t) & Q6_V_vsplat_R(255);
+                lo = src[1 + (code == 5 ? t : t / 2)];
+                if (code == 7) {
+                    lo = (Q6_Vuw_vlsr_VuwR(lo, 16 * (t % 2)) & Q6_V_vsplat_R(65535)) | Q6_Vw_vasl_VwR(hi, 16);
+                    fine = src[3 + t];
+                }
             }
             V prev = Q6_V_vdelta_VV(Q6_V_vror_VR(lo, 124), *(const V *)wrap);
 #pragma unroll
             for (unsigned p = 0; p < 4; p++) {
                 V x = lo;
                 if (p != 3) {
-                    if (code == 5) {
+                    if (code == 12) {
+                        unsigned shift = 8 * (3 - p);
+                        x = Q6_Vuw_vlsr_VuwR(lo, shift) | Q6_Vw_vasl_VwR(prev, 32 - shift);
+                    } else if (code == 5) {
                         unsigned shift = 10 * (3 - p);
                         x = Q6_Vuw_vlsr_VuwR(lo, shift) | Q6_Vw_vasl_VwR(hi, 32 - shift) |
                             Q6_Vw_vasl_VwR(prev, 40 - shift);
@@ -60,7 +74,12 @@ static inline __attribute__((always_inline)) void decode_packed(struct fitq_job 
                     }
                 }
                 V q = nib(mul32(x, k0[p]));
-                if (code == 5)
+                if (code == 12) {
+                    q += nib(mul32(x, k1[p]));
+                    V f = Q6_Vuw_vlsr_VuwR(p < 2 ? fine : odd, 4 * (p % 2)) & Q6_V_vsplat_R(0x0f0f0f0f);
+                    q = Q6_Vb_vadd_VbVb(q, Q6_Vb_vadd_VbVb(q, q));
+                    q = Q6_Vb_vsub_VbVb(Q6_Vb_vadd_VbVb(q, Q6_Vw_vasl_VwR(f, 2)), Q6_V_vsplat_R(0x78787878));
+                } else if (code == 5)
                     q += mul32(x, k1[p]) & Q6_V_vsplat_R(0x0f0f0f0f);
                 else
                     q += Q6_Vw_vasl_VwR(Q6_Vuw_vlsr_VuwR(fine, 2 * p) & Q6_V_vsplat_R(0x03030303), 2);
@@ -109,17 +128,13 @@ static inline __attribute__((always_inline)) void decode_stripes(struct fitq_job
                         q = nib(mul32(x, k0[p]));
                         if (code != 6 && code != 7) {
                             V b = mul32(x, k1[p]);
-                            q += code == 12 ? nib(b) : b & Q6_V_vsplat_R(0x0f0f0f0f);
+                            q += b & Q6_V_vsplat_R(0x0f0f0f0f);
                         }
-                        if (code == 12) q = Q6_Vb_vadd_VbVb(q, Q6_Vb_vadd_VbVb(q, q));
                         if (code > 5) {
                             V f = Q6_Vw_vlsr_VwVw(tmp[8 + p], ix[5 * p + 4]) &
-                                  Q6_V_vsplat_R(code == 6    ? 0x01010101
-                                                : code == 12 ? 0x0f0f0f0f
-                                                             : 0x03030303);
+                                  Q6_V_vsplat_R(code == 6 ? 0x01010101 : 0x03030303);
                             q = Q6_Vb_vadd_VbVb(q, Q6_Vw_vasl_VwR(f, code == 6 ? 3 : 2));
                         }
-                        if (code == 12) q = Q6_Vb_vsub_VbVb(q, Q6_V_vsplat_R(0x78787878));
                     }
                     dst[4 * h + p] = q;
                     sum = Q6_Vw_vrmpyacc_VwVbVb(sum, q, Q6_V_vsplat_R(0x01010101));
@@ -149,7 +164,7 @@ void oxn_hvx_w8a8_fitq_decode(void *ctx, uint32_t tid, uint32_t nw) {
         decode_stripes(j, tid, nw, 7);
         break;
     case 12:
-        decode_stripes(j, tid, nw, 12);
+        for (unsigned rep = 0; rep < j->repeats; rep++) decode_packed(j, tid, nw, 12);
         break;
     default:
         decode_stripes(j, tid, nw, j->code);
@@ -159,14 +174,14 @@ void oxn_hvx_w8a8_fitq_decode(void *ctx, uint32_t tid, uint32_t nw) {
 /* Each pass interleaves four rows. Separate even/odd bytes then even/odd
  * halfwords to avoid serial vdeal chains. Sign-extend only the high byte. */
 static inline void unpack(V lo, V mid, V hi, V *a, V *b, V *c, V *d) {
-    V z = Q6_V_vzero();
-    V sign = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VbVb(z, hi), Q6_V_vsplat_R(-1), z);
-    V h02 = Q6_Vb_vshuffe_VbVb(sign, hi), h13 = Q6_Vb_vshuffo_VbVb(sign, hi);
-    V l02 = Q6_Vb_vshuffe_VbVb(mid, lo), l13 = Q6_Vb_vshuffo_VbVb(mid, lo);
-    *a = Q6_Vh_vshuffe_VhVh(h02, l02);
-    *b = Q6_Vh_vshuffe_VhVh(h13, l13);
-    *c = Q6_Vh_vshuffo_VhVh(h02, l02);
-    *d = Q6_Vh_vshuffo_VhVh(h13, l13);
+    HVX_VectorPair high = Q6_Wh_vsxt_Vb(hi);
+    HVX_VectorPair low = Q6_Wb_vshuffoe_VbVb(mid, lo);
+    HVX_VectorPair even = Q6_Wh_vshuffoe_VhVh(Q6_V_lo_W(high), Q6_V_lo_W(low));
+    HVX_VectorPair odd = Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(high), Q6_V_hi_W(low));
+    *a = Q6_V_lo_W(even);
+    *b = Q6_V_lo_W(odd);
+    *c = Q6_V_hi_W(even);
+    *d = Q6_V_hi_W(odd);
 }
 static inline V fp(float f) { return Q6_V_vsplat_R(__builtin_bit_cast(int, f)); }
 static inline V mul(V a, V b) { return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b)); }
@@ -179,8 +194,7 @@ static inline V signs(const uint8_t *bits) {
     V lanes_v = *(const V *)lanes;
     return Q6_Vw_vasl_VwR(Q6_Vw_vlsr_VwVw(Q6_V_vsplat_R(*(const int32_t *)bits), lanes_v), 31);
 }
-static inline void oxn_hvx_w8a8_fitq_rotate(float *row, const uint8_t *sign) {
-    V *v = (V *)row;
+static inline __attribute__((always_inline)) void oxn_hvx_w8a8_fitq_rotate(V *v, const uint8_t *sign) {
     V a = v[0], b = v[1], c = v[2], d = v[3];
     /* XOR exchange pairs at each distance. Upper lanes negate their own
      * operand; lower lanes take the sum. Finish across four registers. */
@@ -309,13 +323,15 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_fitq_scaled(struct fitq_job *
     }
 }
 
-static inline __attribute__((always_inline)) void fused_combine(struct fitq_job *j, unsigned tid, unsigned nw,
-                                                                unsigned first, unsigned last,
-                                                                unsigned history) {
-    unsigned cols = j->cols, rows = j->rows, stride = rows * cols / 128;
+static inline __attribute__((always_inline)) void
+fused_combine(struct fitq_job *j, unsigned tid, unsigned nw, unsigned first, unsigned last, unsigned cols) {
+    /* Fused jobs always consume one M64 panel. Between K blocks
+     * acc holds QFloat words. Only the final pass exposes IEEE data. */
+    const unsigned rows = j->rows, stride = rows * cols / 128;
     const V *restrict out = (const V *)j->out;
     V *restrict acc = (V *)j->acc;
-
+    const V *restrict weights = (const V *)j->scale;
+    const unsigned step = cols / 32;
     V unit = fp(j->unit);
     /* Scalar loads out of VTCM serialize the four workers. Fetch the whole
      * row group once and broadcast individual corrections with vdelta. */
@@ -331,25 +347,26 @@ static inline __attribute__((always_inline)) void fused_combine(struct fitq_job 
             bias[r] = Q6_V_vdelta_VV(correction, perm);
             scale[r] = Q6_V_vdelta_VV(alpha, perm);
         }
-        for (unsigned n = 0; n < cols; n += 32) {
-            unsigned i = (n / 32 * rows + m) / 4;
+#pragma unroll 2
+        for (unsigned n = 0; n < step; n++) {
+            unsigned i = n * (rows / 4) + m / 4;
             V dots[4];
             unpack(out[i], out[stride + i], out[2 * stride + i], dots, dots + 1, dots + 2, dots + 3);
 #pragma unroll
             for (unsigned r = 0; r < 4; r++) {
                 V dot = dots[r] + dots[r] + bias[r];
-                V *y = acc + ((m + r) * cols + n) / 32;
-                if (history) *(V *)(j->dots + (m + r) * cols + n) = dot;
-                V val = mul(Q6_Vsf_equals_Vw(dot), scale[r]);
-                V result = first ? val : add(*y, val);
-                if (last) result = mul(mul(result, unit), *(V *)(j->scale + n));
+                unsigned offset = (m + r) * step + n;
+                V *y = acc + offset;
+                V val = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dot), scale[r]);
+                V result = first ? val : Q6_Vqf32_vadd_Vqf32Vqf32(*y, val);
+                if (last) result = mul(mul(Q6_Vsf_equals_Vqf32(result), unit), weights[n]);
                 *y = result;
             }
         }
         if (last && j->fused == 2)
             for (unsigned r = 0; r < 4; r++)
                 for (unsigned n = 0; n < cols; n += 128)
-                    oxn_hvx_w8a8_fitq_rotate((float *)acc + (m + r) * cols + n, j->sign + n / 8);
+                    oxn_hvx_w8a8_fitq_rotate(acc + (m + r) * step + n / 32, j->sign + n / 8);
         if (last && j->half) {
             V z = Q6_V_vzero();
             for (unsigned i = m * cols; i < (m + 4) * cols; i += 64) {
@@ -385,24 +402,18 @@ void oxn_hvx_w8a8_fitq_combine(void *ctx, uint32_t tid, uint32_t nw) {
         oxn_hvx_w8a8_fitq_scaled(j, tid, nw);
         return;
     }
-    /* Specialize outside the inner loop: otherwise each of the four
-     * unpacked rows branches separately for every retained dot. */
-    if (!j->first && !j->last) {
-        if (j->dots)
-            fused_combine(j, tid, nw, 0, 0, 1);
-        else
-            fused_combine(j, tid, nw, 0, 0, 0);
-    } else if (j->first && !j->last) {
-        if (j->dots)
-            fused_combine(j, tid, nw, 1, 0, 1);
-        else
-            fused_combine(j, tid, nw, 1, 0, 0);
-    } else {
-        if (j->dots)
-            fused_combine(j, tid, nw, j->first, 1, 1);
-        else
-            fused_combine(j, tid, nw, j->first, 1, 0);
+    if (!j->last && !j->first && j->cols == 256) {
+        fused_combine(j, tid, nw, 0, 0, 256);
+        return;
     }
+    if (j->last && j->first)
+        fused_combine(j, tid, nw, 1, 1, j->cols);
+    else if (j->last)
+        fused_combine(j, tid, nw, 0, 1, j->cols);
+    else if (j->first)
+        fused_combine(j, tid, nw, 1, 0, j->cols);
+    else
+        fused_combine(j, tid, nw, 0, 0, j->cols);
 }
 
 void oxn_hvx_w8a8_fitq_worker(void *ctx, uint32_t tid, uint32_t nw) {
@@ -463,18 +474,138 @@ static inline float exp_small(float x) {
     double p = 1.0 + r * (1.0 + r * (double)tail);
     return (float)(p * exp2_tab[n & 31]) * __builtin_bit_cast(float, ((n >> 5) + 127) << 23);
 }
+/* Replay uses integer HVX for round-to-nearest-even binary32. Qfloat
+ * conversion loses low bits even on a single product. Each lane carries
+ * an exception flag so unusual exponents can take the scalar path. */
+static inline V fraction(V x) { return (x & Q6_V_vsplat_R(0x7fffff)) | Q6_V_vsplat_R(0x800000); }
+static inline V exponent(V x) { return Q6_Vuw_vlsr_VuwR(x & Q6_V_vsplat_R(0x7fffffff), 23); }
+static inline V nonzero(V x) {
+    return Q6_V_vand_QR(Q6_Q_vcmp_eq_VwVw(x, Q6_V_vzero()), -1) ^ Q6_V_vsplat_R(-1);
+}
+static inline V checked_input(V x, V *bad) {
+    V mag = x & Q6_V_vsplat_R(0x7fffffff);
+    *bad |= nonzero(mag) &
+            Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(mag - Q6_V_vsplat_R(0x800000), Q6_V_vsplat_R(0x7effffff)), -1);
+    return x;
+}
+/* Bit 31 is the leading one. The low byte contains guard and sticky
+ * bits. Keep the hidden one in the sum to carry rounding into exp. */
+static inline V rounded(V sig, V exp, V sign, V *bad) {
+    V one = Q6_V_vsplat_R(1);
+    V top = Q6_Vuw_vlsr_VuwR(sig, 8);
+    V carry = Q6_Vuw_vlsr_VuwR((sig & Q6_V_vsplat_R(255)) + Q6_V_vsplat_R(127) + (top & one), 8);
+    V e = exp - one;
+    *bad |= nonzero(sig) & Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(e, Q6_V_vsplat_R(253)), -1);
+    V mag = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(e, 23), top + carry);
+    *bad |= nonzero(sig) & Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(mag, Q6_V_vsplat_R(0x7f7fffff)), -1);
+    return (mag & nonzero(sig)) | (sign & Q6_V_vsplat_R(0x80000000));
+}
+static inline V replay_mul(V a, V b, V *bad) {
+    /* 24 by 24 product via 16-bit partial products. Keep the
+     * upper 32 bits and jam the bottom 16 into the sticky bit. */
+    V x = fraction(a), y = fraction(b);
+    V lo = Q6_Vw_vmpyie_VwVuh(x & Q6_V_vsplat_R(65535), y);
+    V hi = Q6_Vw_vmpyieacc_VwVwVuh(Q6_Vuw_vlsr_VuwR(lo, 16), Q6_Vuw_vlsr_VuwR(x, 16), y);
+    hi = Q6_Vw_vmpyieacc_VwVwVuh(hi, x, Q6_Vuw_vlsr_VuwR(y, 16));
+    V shift = Q6_Vuw_vcl0_Vuw(hi);
+    V sig = Q6_Vw_vasl_VwVw(hi, shift) | (nonzero(lo & Q6_V_vsplat_R(65535)) & Q6_V_vsplat_R(1));
+    V ea = exponent(a), eb = exponent(b);
+    return rounded(sig & nonzero(ea) & nonzero(eb), ea + eb - Q6_V_vsplat_R(126) - shift, a ^ b, bad);
+}
+static inline V replay_add(V a, V b, V *bad) {
+    V mask = Q6_V_vsplat_R(0x7fffffff);
+    HVX_VectorPred swap = Q6_Q_vcmp_gt_VwVw(b & mask, a & mask);
+    V x = Q6_V_vmux_QVV(swap, b, a), y = Q6_V_vmux_QVV(swap, a, b);
+    /* Keep four extra fraction bits. At a gap of 28 or more only
+     * the sticky bit can affect rounding. Cancellation at close
+     * exponents is exact before left normalization. */
+    V ex = exponent(x), ey = exponent(y);
+    V delta = Q6_Vw_vmin_VwVw(ex - ey, Q6_V_vsplat_R(28));
+    V lhs = Q6_Vw_vasl_VwR(fraction(x), 4) & nonzero(ex);
+    V rhs = Q6_Vw_vasl_VwR(fraction(y), 4) & nonzero(ey);
+    V aligned = Q6_Vw_vlsr_VwVw(rhs, delta);
+    aligned |= nonzero(rhs ^ Q6_Vw_vasl_VwVw(aligned, delta)) & Q6_V_vsplat_R(1);
+    V sum = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), x ^ y), lhs - aligned, lhs + aligned);
+    V shift = Q6_Vuw_vcl0_Vuw(sum);
+    return rounded(Q6_Vw_vasl_VwVw(sum, shift), ex + Q6_V_vsplat_R(4) - shift, x & nonzero(sum), bad);
+}
+static inline int exceptional(V bad) {
+    for (unsigned i = 64; i >= 4; i /= 2) bad |= Q6_V_vror_VR(bad, i);
+    return bad[0];
+}
+/* A replay needs just one of the four interleaved rows. Restore
+ * sign extension and the row correction before converting to float. */
+static inline V replay_dot(struct fitq_mid *j, unsigned p, unsigned b, unsigned col, unsigned row,
+                           unsigned l) {
+    unsigned start = col & ~255u;
+    unsigned width = j->width - start < 256 ? j->width - start : 256;
+    const V *base = (const V *)(j->history + ((p * j->blocks + b) * j->width + start) * 64 * 3);
+    unsigned i = ((col - start) / 32 + l) * 16 + row / 4;
+    unsigned shift = (row % 4) * 8, stride = width / 2;
+    V mask = Q6_V_vsplat_R(255);
+    V lo = Q6_Vuw_vlsr_VuwR(base[i], shift) & mask;
+    V mid = Q6_Vuw_vlsr_VuwR(base[i + stride], shift) & mask;
+    V hi = Q6_Vw_vasr_VwR(Q6_Vw_vasl_VwR(base[i + 2 * stride], 24 - shift), 24);
+    V dot = lo | Q6_Vw_vasl_VwR(mid, 8) | Q6_Vw_vasl_VwR(hi, 16);
+    return dot + dot + Q6_V_vsplat_R((uint32_t)j->delta[p] * j->sums[b * 64 + row]);
+}
+static __attribute__((noinline)) int oxn_hvx_w8a8_replay_projection(struct fitq_mid *j, unsigned p,
+                                                                    unsigned col, unsigned row, float *acc) {
+    const float *meta = j->scales + p * (j->width + 1);
+    V bad = Q6_V_vzero(), zero = Q6_V_vzero();
+    V y[4] = {zero, zero, zero, zero};
+    for (unsigned b = 0; b < j->blocks; b++) {
+        V a = checked_input(fp(.5f * j->alpha[b * 64 + row]), &bad);
+#pragma unroll 1
+        for (unsigned l = 0; l < 4; l++) {
+            V prod = replay_mul(Q6_Vsf_equals_Vw(replay_dot(j, p, b, col, row, l)), a, &bad);
+            y[l] = replay_add(y[l], prod, &bad);
+        }
+    }
+    V unit = checked_input(fp(meta[0]), &bad);
+    for (unsigned l = 0; l < 4; l++) {
+        V weight = checked_input(*(const HVX_UVector *)(meta + 1 + col + 32 * l), &bad);
+        V value = replay_mul(y[l], unit, &bad);
+        ((V *)acc)[l] = replay_mul(value, weight, &bad);
+    }
+    return !exceptional(bad);
+}
+static __attribute__((noinline)) void oxn_hvx_w8a8_replay_rotate(float *row, const uint8_t *sign) {
+    V bad = Q6_V_vzero(), v[4];
+    for (unsigned i = 0; i < 4; i++) v[i] = checked_input(((V *)row)[i], &bad);
+    for (unsigned l = 0; l < 5; l++) {
+        V perm = Q6_Vb_vsplat_R(4 << l);
+        V mask = Q6_Vw_vasl_VwR(*(const V *)lanes, 31 - l) & Q6_V_vsplat_R(0x80000000);
+#pragma unroll
+        for (unsigned i = 0; i < 4; i++) v[i] = replay_add(v[i] ^ mask, Q6_V_vdelta_VV(v[i], perm), &bad);
+    }
+    for (unsigned d = 1; d <= 2; d *= 2)
+        for (unsigned i = 0; i < 4; i++)
+            if (!(i & d)) {
+                V a = v[i], b = v[i + d];
+                v[i] = replay_add(a, b, &bad);
+                v[i + d] = replay_add(a, b ^ Q6_V_vsplat_R(0x80000000), &bad);
+            }
+    for (unsigned i = 0; i < 4; i++)
+        v[i] = replay_mul(v[i], fp(0.08838834764831845f), &bad) ^ signs(sign + i * 4);
+    if (exceptional(bad)) {
+        rotate_exact(row, sign);
+        return;
+    }
+    for (unsigned i = 0; i < 4; i++) ((V *)row)[i] = v[i];
+}
 static __attribute__((noinline)) float oxn_hvx_w8a8_refine(float *tmp, const uint8_t *sign, unsigned step,
                                                            int32_t *dst, int32_t *sum) {
     float *up = tmp + 128;
-    rotate_exact(tmp, sign + step);
-    rotate_exact(up, sign + 2 * step);
+    oxn_hvx_w8a8_replay_rotate(tmp, sign + step);
+    oxn_hvx_w8a8_replay_rotate(up, sign + 2 * step);
     for (unsigned i = 0; i < 128; i++) {
         float g = tmp[i], u = up[i];
         float x = (g / (1.f + exp_small(-g))) * u;
         tmp[i] = (sign[i / 8] >> (i % 8)) & 1 ? -x : x;
     }
     static const uint8_t pos[16] = {0};
-    rotate_exact(tmp, pos);
+    oxn_hvx_w8a8_replay_rotate(tmp, pos);
     float peak = 0;
     for (unsigned i = 0; i < 128; i++)
         if (__builtin_fabsf(tmp[i]) > peak) peak = __builtin_fabsf(tmp[i]);
@@ -489,88 +620,105 @@ static __attribute__((noinline)) float oxn_hvx_w8a8_refine(float *tmp, const uin
     *sum = total;
     return scale;
 }
+static __attribute__((noinline)) float oxn_hvx_w8a8_replay_block(struct fitq_mid *j, unsigned col,
+                                                                 unsigned row_id, float *dst, int32_t *sum) {
+    /* Match the separate product and sum rounding of the scalar oracle. */
+#pragma clang fp contract(off)
+    _Alignas(128) float tmp[256];
+    const unsigned ff = j->width;
+    for (unsigned p = 0; p < 2; p++) {
+        const float *meta = j->scales + p * (ff + 1);
+        float *acc = tmp + 128 * p;
+        if (oxn_hvx_w8a8_replay_projection(j, p, col, row_id, acc)) continue;
+        for (unsigned l = 0; l < 128; l += 32) *(V *)(acc + l) = Q6_V_vzero();
+        for (unsigned b = 0; b < j->blocks; b++) {
+            float a = .5f * j->alpha[b * 64 + row_id];
+            _Alignas(128) int32_t dot[128];
+            for (unsigned l = 0; l < 128; l += 32) *(V *)(dot + l) = replay_dot(j, p, b, col, row_id, l / 32);
+#pragma unroll 8
+            for (unsigned l = 0; l < 128; l++) acc[l] += (float)dot[l] * a;
+        }
+        float unit = meta[0];
+        _Alignas(128) float row[128];
+        for (unsigned l = 0; l < 128; l += 32) *(V *)(row + l) = *(const HVX_UVector *)(meta + 1 + col + l);
+#pragma unroll 8
+        for (unsigned l = 0; l < 128; l++) acc[l] = acc[l] * unit * row[l];
+    }
+    _Alignas(128) int32_t rounded[128];
+    uint64_t masks[6];
+    for (unsigned p = 0; p < 3; p++) {
+        const uint64_t *bits = (const uint64_t *)(j->sign + (col + p * ff) / 8);
+        masks[2 * p] = bits[0];
+        masks[2 * p + 1] = bits[1];
+    }
+    float scale = oxn_hvx_w8a8_refine(tmp, (uint8_t *)masks, 16, rounded, sum);
+    for (unsigned l = 0; l < 128; l += 32) *(V *)(dst + l) = *(V *)(rounded + l);
+    return scale;
+}
+
 void oxn_hvx_w8a8_fitq_mid(void *ctx, uint32_t tid, uint32_t nw) {
     struct fitq_mid *j = ctx;
+    (void)nw;
     unsigned ff = j->width;
     int32_t *sums = (int32_t *)(j->panel + 64 * ff);
     float *alpha = (float *)(sums + ff / 2);
-    _Alignas(128) float tmp[256];
     unsigned refined = 0, refine_cycles = 0;
-    for (unsigned m = tid * 4; m < 64; m += nw * 4)
-        for (unsigned col = 0; col < ff; col += 128) {
-            unsigned start = col & ~255u, width = ff - start < 256 ? ff - start : 256;
-            for (unsigned r = 0; r < 4; r++) {
-                unsigned off = start * 64 + (m + r) * width + col - start;
-                float *g = j->gate + off;
-                float *u = j->up + off;
-                oxn_hvx_w8a8_fitq_rotate(g, j->sign + ff / 8 + col / 8);
-                oxn_hvx_w8a8_fitq_rotate(u, j->sign + 2 * ff / 8 + col / 8);
-                for (unsigned l = 0; l < 128; l += 32)
-                    *(V *)(g + l) = swiglu(*(V *)(g + l), *(V *)(u + l)) ^ signs(j->sign + (col + l) / 8);
-                oxn_hvx_w8a8_fitq_rotate(g, 0);
-                V mx = Q6_V_vzero();
-                for (unsigned l = 0; l < 128; l += 32)
-                    mx = Q6_Vsf_vmax_VsfVsf(mx, *(V *)(g + l) & Q6_V_vsplat_R(0x7fffffff));
-                for (unsigned i = 64; i >= 4; i /= 2) mx = Q6_Vsf_vmax_VsfVsf(mx, Q6_V_vror_VR(mx, i));
-                float max = __builtin_bit_cast(float, mx[0]);
-                float scale = max / 127.f, inv = scale > 0 ? 1.f / scale : 0;
-                V sum = Q6_V_vzero(), err = Q6_V_vzero();
-                for (unsigned l = 0; l < 128; l += 32) {
-                    V x = mul(*(V *)(g + l), fp(inv));
-                    V q = Q6_Vw_equals_Vsf(add(x, fp(.5f) | (x & Q6_V_vsplat_R(0x80000000))));
-                    err = Q6_Vsf_vmax_VsfVsf(err, sub(x, Q6_Vsf_equals_Vw(q)) & Q6_V_vsplat_R(0x7fffffff));
-                    sum += q;
-                    *(V *)(g + l) = q;
-                }
-                for (unsigned i = 64; i >= 4; i /= 2) sum += Q6_V_vror_VR(sum, i);
-                for (unsigned i = 64; i >= 4; i /= 2) err = Q6_Vsf_vmax_VsfVsf(err, Q6_V_vror_VR(err, i));
-                if (__builtin_bit_cast(float, err[0]) > .4999f) {
-                    unsigned stamp = HAP_perf_get_pcycles();
-                    /* A refined block must start before FP conversion, not
-                     * at the rounded HVX gate/up accumulators. */
-                    for (unsigned p = 0; p < 2; p++) {
-                        const float *meta = j->scales + p * (ff + 1);
-                        float *acc = tmp + 128 * p;
-                        for (unsigned l = 0; l < 128; l += 32) *(V *)(acc + l) = Q6_V_vzero();
-                        for (unsigned b = 0; b < j->blocks; b++) {
-                            const int32_t *src = j->dots + (p * j->blocks + b) * 64 * ff + off;
-                            float a = .5f * j->alpha[b * 64 + m + r];
-                            _Alignas(128) int32_t dot[128];
-                            for (unsigned l = 0; l < 128; l += 32) *(V *)(dot + l) = *(const V *)(src + l);
-#pragma unroll 8
-                            for (unsigned l = 0; l < 128; l++) acc[l] += (float)dot[l] * a;
-                        }
-                        float unit = meta[0];
-                        _Alignas(128) float row[128];
-                        for (unsigned l = 0; l < 128; l += 32)
-                            *(V *)(row + l) = *(const HVX_UVector *)(meta + 1 + col + l);
-#pragma unroll 8
-                        for (unsigned l = 0; l < 128; l++) acc[l] = acc[l] * unit * row[l];
-                    }
-                    _Alignas(128) int32_t rounded[128];
-                    uint64_t masks[6];
-                    for (unsigned p = 0; p < 3; p++) {
-                        const uint64_t *bits = (const uint64_t *)(j->sign + (col + p * ff) / 8);
-                        masks[2 * p] = bits[0];
-                        masks[2 * p + 1] = bits[1];
-                    }
-                    scale = oxn_hvx_w8a8_refine(tmp, (uint8_t *)masks, 16, rounded,
-                                                sums + col / 128 * 64 + m + r);
-                    for (unsigned l = 0; l < 128; l += 32) *(V *)(g + l) = *(V *)(rounded + l);
-                    refined++;
-                    refine_cycles += (unsigned)HAP_perf_get_pcycles() - stamp;
-                } else
-                    sums[col / 128 * 64 + m + r] = sum[0];
-                alpha[col / 128 * 64 + m + r] = scale;
+    /* Each ticket owns four interleaved rows of a 128-column block.
+     * Workers finishing easy blocks can pick up more while peers replay. */
+    for (;;) {
+        unsigned ticket = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
+        if (ticket >= ff / 8) break;
+        unsigned m = (ticket % 16) * 4, col = (ticket / 16) * 128;
+        unsigned start = col & ~255u, width = ff - start < 256 ? ff - start : 256;
+        for (unsigned r = 0; r < 4; r++) {
+            unsigned off = start * 64 + (m + r) * width + col - start;
+            V g[4], u[4];
+#pragma unroll
+            for (unsigned l = 0; l < 128; l += 32) {
+                g[l / 32] = *(const V *)(j->gate + off + l);
+                u[l / 32] = *(const V *)(j->up + off + l);
             }
-            V *q = (V *)(j->gate + start * 64 + m * width + col - start);
-            for (unsigned l = 0; l < 4; l++) {
-                V lo = Q6_Vb_vshuffe_VbVb(q[l + width / 32], q[l]);
-                V hi = Q6_Vb_vshuffe_VbVb(q[l + 3 * width / 32], q[l + 2 * width / 32]);
-                *(V *)(j->panel + col * 64 + l * 2048 + m / 4 * 128) =
-                    Q6_Vh_vshuffe_VhVh(hi, lo) ^ Q6_V_vsplat_R(0x80808080);
+            oxn_hvx_w8a8_fitq_rotate(g, j->sign + ff / 8 + col / 8);
+            oxn_hvx_w8a8_fitq_rotate(u, j->sign + 2 * ff / 8 + col / 8);
+            for (unsigned l = 0; l < 128; l += 32)
+                g[l / 32] = swiglu(g[l / 32], u[l / 32]) ^ signs(j->sign + (col + l) / 8);
+            oxn_hvx_w8a8_fitq_rotate(g, 0);
+            V mx = Q6_V_vzero();
+            for (unsigned l = 0; l < 128; l += 32)
+                mx = Q6_Vsf_vmax_VsfVsf(mx, g[l / 32] & Q6_V_vsplat_R(0x7fffffff));
+            for (unsigned i = 64; i >= 4; i /= 2) mx = Q6_Vsf_vmax_VsfVsf(mx, Q6_V_vror_VR(mx, i));
+            float max = __builtin_bit_cast(float, mx[0]);
+            float scale = max / 127.f, inv = scale > 0 ? 1.f / scale : 0;
+            V sum = Q6_V_vzero(), err = Q6_V_vzero();
+            for (unsigned l = 0; l < 128; l += 32) {
+                V x = mul(g[l / 32], fp(inv));
+                V q = Q6_Vw_equals_Vsf(add(x, fp(.5f) | (x & Q6_V_vsplat_R(0x80000000))));
+                err = Q6_Vsf_vmax_VsfVsf(err, sub(x, Q6_Vsf_equals_Vw(q)) & Q6_V_vsplat_R(0x7fffffff));
+                sum += q;
+                *(V *)(j->gate + off + l) = q;
             }
+            for (unsigned i = 64; i >= 4; i /= 2) sum += Q6_V_vror_VR(sum, i);
+            for (unsigned i = 64; i >= 4; i /= 2) err = Q6_Vsf_vmax_VsfVsf(err, Q6_V_vror_VR(err, i));
+            /* The measured peak error nearly spans the original
+             * half-step guard. Do not narrow it on fixture statistics. */
+            if (__builtin_bit_cast(float, err[0]) > .4999f) {
+                unsigned stamp = HAP_perf_get_pcycles();
+                scale =
+                    oxn_hvx_w8a8_replay_block(j, col, m + r, j->gate + off, sums + col / 128 * 64 + m + r);
+                refined++;
+                refine_cycles += (unsigned)HAP_perf_get_pcycles() - stamp;
+            } else
+                sums[col / 128 * 64 + m + r] = sum[0];
+            alpha[col / 128 * 64 + m + r] = scale;
         }
+        V *q = (V *)(j->gate + start * 64 + m * width + col - start);
+        for (unsigned l = 0; l < 4; l++) {
+            V lo = Q6_Vb_vshuffe_VbVb(q[l + width / 32], q[l]);
+            V hi = Q6_Vb_vshuffe_VbVb(q[l + 3 * width / 32], q[l + 2 * width / 32]);
+            *(V *)(j->panel + col * 64 + l * 2048 + m / 4 * 128) =
+                Q6_Vh_vshuffe_VhVh(hi, lo) ^ Q6_V_vsplat_R(0x80808080);
+        }
+    }
     j->refined[tid] = refined;
     j->refine_cycles[tid] = refine_cycles;
 }
