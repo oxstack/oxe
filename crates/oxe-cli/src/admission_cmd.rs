@@ -130,6 +130,8 @@ fn number<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String> {
 pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, String> {
     let mut opts = Vec::new();
     let mut words = args.iter();
+    let mut has_cpus = false;
+    let mut placement: Option<String> = None;
     while let Some(flag) = words.next() {
         match flag.as_str() {
             "--engine"
@@ -150,7 +152,19 @@ pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, 
             | "--ctx-checkpoints" => {}
             "--oxe-cpus" | "--oxe-prefill-cpus" | "--cache-type-k" | "-ctk" | "--cache-type-v"
             | "-ctv" | "--mtp-head" | "--mtp-tune"
-                if !qwen4 => {}
+                if !qwen4 =>
+            {
+                if flag == "--oxe-cpus" {
+                    has_cpus = true;
+                }
+            }
+            "--oxe-placement" => {
+                let value = words
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                placement = Some(value.clone());
+                continue;
+            }
             "--mtp" => {
                 opts.extend(["--spec-type".into(), "draft-mtp".into()]);
                 continue;
@@ -161,6 +175,24 @@ pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, 
             .next()
             .ok_or_else(|| format!("{flag} needs a value"))?;
         opts.extend([flag.clone(), value.clone()]);
+    }
+    if !qwen4 && !has_cpus {
+        let team = match placement.as_deref() {
+            Some("quiet") => {
+                let all = sched::online_allowed_cpus();
+                sched::placement::quiet_decode_team(all.len())
+            }
+            Some("all") => Some(sched::online_allowed_cpus()),
+            _ => None,
+        };
+        if let Some(team) = team.filter(|t| !t.is_empty()) {
+            let csv = team
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            opts.extend(["--oxe-cpus".into(), csv]);
+        }
     }
     Ok(opts)
 }

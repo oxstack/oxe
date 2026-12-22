@@ -203,8 +203,10 @@ impl Hardware {
 }
 
 fn configure(m: &mut ModelConfig, launch: LaunchProfile, qwen4: bool) -> Result<(), String> {
+    let had_placement = m.arguments.iter().any(|a| a == "--oxe-placement");
     let changed = m.context_window != launch.context_window
-        || matches!(launch.kv_mode, KvMode::Q4 | KvMode::Q8);
+        || matches!(launch.kv_mode, KvMode::Q4 | KvMode::Q8)
+        || (!qwen4 && (launch.placement != CpuPlacement::Auto || had_placement));
     let args = &mut m.arguments;
     remove_flags(args, &["--fast-alias", "--no-fast-alias", "--turbo-alias"]);
     launch.configure(args);
@@ -334,5 +336,48 @@ mod tests {
             launch.prefill = mode;
             assert_eq!(hw.bank_bytes(launch), hw.w4_bytes as u64);
         }
+    }
+
+    #[test]
+    fn placement_resolves_explicit_cpus_for_native_admission() {
+        let all = sched::online_allowed_cpus();
+        let expected_all = all
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let args: Vec<String> = [
+            "--engine",
+            "oxe",
+            "--oxe-placement",
+            "all",
+            "--chat-template-kwargs",
+            "{}",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let native = crate::admission_cmd::profile_args(&args, false).unwrap();
+        assert!(native
+            .windows(2)
+            .any(|w| w == ["--oxe-cpus", &expected_all]));
+        assert!(!native.iter().any(|a| a == "--oxe-placement"));
+
+        let explicit_args: Vec<String> = [
+            "--engine",
+            "oxe",
+            "--oxe-cpus",
+            "1,2",
+            "--oxe-placement",
+            "all",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let explicit = crate::admission_cmd::profile_args(&explicit_args, false).unwrap();
+        assert!(explicit.windows(2).any(|w| w == ["--oxe-cpus", "1,2"]));
+
+        let qwen = crate::admission_cmd::profile_args(&args, true).unwrap();
+        assert!(!qwen.iter().any(|a| a == "--oxe-cpus"));
     }
 }
