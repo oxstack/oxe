@@ -9,5 +9,8 @@ for file in csrc/*.S; do
 done
 "${OBJDUMP:-objdump}" -d "$d"/*.o > "$d/asm"
 if grep -Ei '[[:space:]](tbl|tbx)[[:space:]]' "$d/asm"; then exit 1; fi
+# Both dot entry points (including the dual-bank loops) are stack-free.
+"${OBJDUMP:-objdump}" -d "$d"/fitq_dot_*.o > "$d/dot"
+if grep -Ei '\[sp' "$d/dot"; then exit 1; fi
 for op in sdot smmla fcvtns; do grep -q "[[:space:]]$op[[:space:]]" "$d/asm"; done
 echo 'ARM64 FITQ: SDOT SMMLA FCVTNS present; 0 TBL/TBX'

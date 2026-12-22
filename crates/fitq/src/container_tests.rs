@@ -210,3 +210,75 @@ fn padding_and_duplicates() {
         .is_err());
     }
 }
+
+#[test]
+fn eager_group_selection_and_preverified_payloads() {
+    use crate::container_v2::OpenOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let manifest = path.join("fitq_manifest.json");
+    let core = path.join("core.safetensors");
+    let vision = path.join("vision.safetensors");
+    let (root, data) = v2_fixture(1.);
+    fs::write(&manifest, signed(root.clone())).unwrap();
+    fs::write(&core, &data).unwrap();
+    // A sparse, invalid shard: selected open must not even parse its header.
+    let skipped = fs::File::create(&vision).unwrap();
+    skipped.set_len(16384).unwrap();
+    let opts = OpenOptions {
+        groups: Some(&["core", "experts"]),
+        preverified: false,
+    };
+    let open = |opts| Folder::open_with_options(path, opts);
+    assert!(open(OpenOptions::default()).is_err());
+    // Stat still succeeds but an attempted read-only open fails for non-root.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&vision, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    {
+        let f = open(opts).unwrap();
+        assert!(f.mapped(1).is_none());
+        assert_eq!(
+            f.mapped(0).unwrap().part("w", "streams").unwrap(),
+            [42; 640]
+        );
+    }
+    skipped.set_len(16383).unwrap();
+    assert!(open(opts).is_err());
+    skipped.set_len(16384).unwrap();
+    let fast = OpenOptions {
+        preverified: true,
+        ..opts
+    };
+    let mut dirty = data.clone();
+    dirty[1024] ^= 1;
+    fs::write(&core, dirty).unwrap();
+    assert!(open(opts).is_err());
+    assert!(open(fast).unwrap().load(0).is_err()); // explicit load stays strict
+    fs::write(&core, &data[..16383]).unwrap();
+    assert!(open(fast).is_err());
+    let mut invalid = data.clone();
+    invalid[1792..1796].copy_from_slice(&f32::NAN.to_le_bytes());
+    fs::write(&core, invalid).unwrap();
+    assert!(open(fast).is_err());
+    let mut invalid = data.clone();
+    invalid[..8].fill(0);
+    fs::write(&core, invalid).unwrap();
+    assert!(open(fast).is_err());
+    fs::write(&core, data).unwrap();
+    let text = signed(root.clone());
+    for bad in [
+        text[..text.len() - 1].to_owned(),
+        text.replace("\"group\":\"vision\"", "\"group\":\"other\""),
+        "{}".into(),
+    ] {
+        fs::write(&manifest, bad).unwrap();
+        assert!(open(fast).is_err());
+    }
+    let mut bad = root;
+    bad["meta"]["shards"][1]["data_offset"] = json!(1025);
+    fs::write(&manifest, signed(bad)).unwrap();
+    assert!(open(fast).is_err());
+}
