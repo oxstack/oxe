@@ -7675,6 +7675,8 @@ impl Engine for Qwen4Engine {
                 .configure(controls.is_fast() && !controls.is_turbo(), 8);
         } else {
             self.set_decode_mode(controls);
+            // Copy probes temporarily tighten token controls only.
+            self.fast_w4a8 = request.is_fast() && self.w4a8_prepared();
         }
         Ok(())
     }
@@ -7688,7 +7690,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
-        self.fast_w4a8 = false;
+        self.fast_w4a8 = mode.is_fast() && self.w4a8_prepared();
         self.governor.configure(false, 8);
         if let Some(exp) = &self._experts {
             exp.set_stq_decode(false);

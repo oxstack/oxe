@@ -16,7 +16,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size N (oxe prefill defaults to 256 on CPU, 1024 with NPU)]
   [--oxe-w4a8-moe off|auto|on] [--oxe-w8a8 off|auto|on|2pass|3pass|nofwht]
   [--oxe-npu-attn auto|hybrid|only|off] [--oxe-placement auto|quiet|all]
-  [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
+  [--oxe-npu-prefill auto|device|emu|none|off --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--oxe-kv-quant f16|q8_0|q4_0 (oxe: all three, q4_0 uses Q8_0 K + Q4_0 V. Qwen4 with flash: q8_0 or q4_0. Both compressed formats are lossy)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
@@ -78,7 +78,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
    attention; pb = position-blocked oxe_dot_f16_tile_pb, bit-identical, not in the state identity]
   (per request: \"speculative\": false turns speculation off, \"spec_draft_n_max\": n sets the depth)
   [--oxe-weights file|anon (anon: weights copied in chunks into a huge-page anonymous arena)] [--mlock (lock weights or fail)]
-  [--prefill-split grid|messages (default messages: split the prefill at message starts, anchor exactly at the first user message; grid: ubatch-grid schedule)]
+  [--prefill-split grid|messages (FITQ2 defaults to grid, other engines split at message starts by default)]
   [--flash-hotset FILE|default (Nano profiles on by default, off disables; Flash off unless given; default = ~/.cache/local-ai/snapdragon-engine/flash/hotset.bin: expert ids, written after requests and at shutdown)]
   [--flash-warmup 0|1 (0: the hot-set file is written but never read back; 1: re-read the expert hot set at start and on state resume)]
   [--flash-attn-tile 0|1] [--flash-dense-gemm 0|1] [--flash-expert-tile 0|1] (flash prefill compute, fast path; default 1 each)
@@ -287,9 +287,9 @@ fn resolved_turn_checkpoints(checkpoints: usize, turn_checkpoints: usize) -> usi
     turn_checkpoints.min(checkpoints.saturating_sub(4))
 }
 
-/// Default `--prefill-split` (`messages` by default; explicit `--prefill-split grid` opts out).
-fn resolved_msg_split(prefill_split: Option<bool>) -> bool {
-    prefill_split.unwrap_or(true)
+/// FITQ2 disables prompt caching, so message boundaries add work without reuse.
+fn resolved_msg_split(prefill_split: Option<bool>, engine: &str) -> bool {
+    prefill_split.unwrap_or(engine != "fitq2")
 }
 
 /// Parse `--idle-reprefill [on|off|true|false|1|0]` or `--no-idle-reprefill`.
@@ -321,6 +321,15 @@ fn nano_prefill(mode: Option<&str>) -> Result<&'static str, String> {
         _ => Err("invalid Nano prefill backend".into()),
     }
 }
+fn nano_prefill_override(
+    flag: Option<&str>,
+    inherited: bool,
+) -> Result<Option<&'static str>, String> {
+    if inherited && !matches!(flag, Some("none" | "off")) {
+        return Ok(None);
+    }
+    nano_prefill(flag).map(Some)
+}
 #[test]
 fn nano_prefill_modes() {
     for (flag, value) in [
@@ -330,6 +339,13 @@ fn nano_prefill_modes() {
         ("emu", "emu"),
     ] {
         assert_eq!(nano_prefill(Some(flag)).unwrap(), value);
+    }
+    assert_eq!(nano_prefill_override(None, true).unwrap(), None);
+    for flag in ["off", "none"] {
+        assert_eq!(
+            nano_prefill_override(Some(flag), true).unwrap(),
+            Some("off")
+        );
     }
     assert!(nano_prefill(Some("bad")).is_err());
 }
@@ -384,7 +400,7 @@ fn main() {
     let mut oxe_cpus: Option<String> = None;
     let mut oxe_prefill_cpus: Option<String> = None;
     let mut prepare = prepare_flags::Flags::default();
-    let mut oxe_npu_prefill: Option<String> = None;
+    let mut prefill_flag: Option<String> = None;
     #[cfg(feature = "npu-prefill")]
     let mut oxe_npu_go_file: Option<String> = None;
     let mut oxe_gpu_prefill: Option<String> = None;
@@ -864,12 +880,7 @@ fn main() {
                     .unwrap_or_else(prepare_flags::invalid);
             }
             "--oxe-npu-prefill" => {
-                let v = need(i).trim().to_ascii_lowercase();
-                if matches!(v.as_str(), "none" | "off") {
-                    oxe_npu_prefill = None;
-                } else {
-                    oxe_npu_prefill = Some(v);
-                }
+                prefill_flag = Some(need(i).trim().to_ascii_lowercase());
             }
             "--oxe-npu-go-file" => {
                 let path = need(i);
@@ -1159,10 +1170,13 @@ fn main() {
         eprintln!("invalid FITQ launch options");
         std::process::exit(2)
     }
+    let oxe_npu_prefill = prefill_flag
+        .as_deref()
+        .filter(|s| !matches!(*s, "none" | "off"));
     prepare
         .apply(oxe_npu_prefill.is_some(), &mut oxe_cpus)
         .unwrap_or_else(prepare_flags::invalid);
-    if let Some(mode) = oxe_npu_prefill.as_deref() {
+    if let Some(mode) = oxe_npu_prefill {
         if !mode.eq_ignore_ascii_case("auto")
             && !matches!(engine.as_str(), "oxe" | "qwen4" | "nemochonk" | "fitq2")
         {
@@ -1362,7 +1376,7 @@ fn main() {
         eprintln!("Qwen4-35B-A3B needs oxe-server built with --features flash");
         std::process::exit(1);
     }
-    if let Some(mode) = oxe_npu_prefill.as_deref() {
+    if let Some(mode) = oxe_npu_prefill {
         if !mode.eq_ignore_ascii_case("auto") {
             let ok = (matches!(engine.as_str(), "oxe" | "nemochonk" | "fitq2")
                 && cfg!(feature = "npu-prefill"))
@@ -1546,7 +1560,7 @@ fn main() {
         max_bytes: session_max,
         ttl_h: session_ttl_h,
         model: std::path::PathBuf::from(&model),
-        msg_split: resolved_msg_split(prefill_split),
+        msg_split: resolved_msg_split(prefill_split, &engine),
         warm,
         ledger: ledger.map(std::path::PathBuf::from),
         state_dir: state_dir.map(|d| {
@@ -1583,7 +1597,7 @@ fn main() {
             } else {
                 Resident
             };
-            let npu = match oxe_npu_prefill.as_deref() {
+            let npu = match oxe_npu_prefill {
                 Some("auto") => {
                     if cfg!(feature = "npu-device")
                         && model::dflash::probe_npu_device().is_some_and(|info| {
@@ -1647,9 +1661,12 @@ fn main() {
             )
         }
         "nemochonk" => {
-            if std::env::var_os("OXE_NEMO_HMX_PREFILL").is_none() {
-                let value =
-                    nano_prefill(oxe_npu_prefill.as_deref()).unwrap_or_else(prepare_flags::invalid);
+            if let Some(value) = nano_prefill_override(
+                prefill_flag.as_deref(),
+                std::env::var_os("OXE_NEMO_HMX_PREFILL").is_some(),
+            )
+            .unwrap_or_else(prepare_flags::invalid)
+            {
                 std::env::set_var("OXE_NEMO_HMX_PREFILL", value);
             }
             // Resolve auto before loading or budgeting any HMX weights. The
@@ -2025,7 +2042,7 @@ fn main() {
                 None,
                 pressure,
                 cpm5_pack,
-                oxe_npu_prefill.as_deref(),
+                oxe_npu_prefill,
             )
             .unwrap_or_else(|e| {
                 eprintln!("oxe engine: {e}");
@@ -2061,7 +2078,7 @@ fn main() {
             );
             #[cfg_attr(not(feature = "npu-prefill"), allow(unused_mut))]
             let mut oxe_ubatch = ubatch;
-            if let Some(mode) = oxe_npu_prefill.as_deref() {
+            if let Some(mode) = oxe_npu_prefill {
                 let npu_strict = server::oxe_engine::npu_strict_enabled();
                 let resolved = resolve_oxe_npu(
                     mode,
@@ -2179,9 +2196,7 @@ fn main() {
                 cpus,
                 std::path::Path::new("/sys/devices/system/cpu"),
             );
-            let qwen4_npu_auto = oxe_npu_prefill
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("auto"));
+            let qwen4_npu_auto = oxe_npu_prefill.is_some_and(|m| m.eq_ignore_ascii_case("auto"));
             let qwen4_npu_mode: Option<&str> = if qwen4_npu_auto {
                 if !cfg!(feature = "flash-npu") {
                     None
@@ -2192,7 +2207,7 @@ fn main() {
                     None
                 }
             } else {
-                oxe_npu_prefill.as_deref()
+                oxe_npu_prefill
             };
             let qwen4_draft_owned = model::dflash::resolve_companion_draft(
                 std::path::Path::new(&model),
@@ -3058,10 +3073,12 @@ mod default_pool_tests {
         assert_eq!(resolved_turn_checkpoints(8, DEFAULT_TURN_CHECKPOINTS), 4);
         assert_eq!(resolved_turn_checkpoints(16, 10), 10);
 
-        // --prefill-split defaults to messages; explicit grid opts out.
-        assert!(resolved_msg_split(None));
-        assert!(!resolved_msg_split(Some(false)));
-        assert!(resolved_msg_split(Some(true)));
+        // Explicit split settings take precedence on every engine.
+        assert!(resolved_msg_split(None, "oxe"));
+        assert!(!resolved_msg_split(Some(false), "oxe"));
+        assert!(resolved_msg_split(Some(true), "oxe"));
+        assert!(!resolved_msg_split(None, "fitq2"));
+        assert!(resolved_msg_split(Some(true), "fitq2"));
 
         // --idle-reprefill defaults ON and supports bare flag, explicit bool, and --no-idle-reprefill.
         assert_eq!(

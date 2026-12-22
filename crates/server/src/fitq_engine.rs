@@ -14,17 +14,15 @@ use std::{
 };
 
 enum Op {
-    Prompt(bool),
+    Prompt,
     Decode,
     Greedy(usize),
-    VerifyOne,
     Sample(f64, [f64; 3]),
 }
 enum Output {
     Ready(bool),
     Row(Vec<f32>),
     Tokens(Vec<u32>),
-    Verified(u32, bool),
 }
 type Replies = SyncSender<io::Result<Output>>;
 struct Batch {
@@ -36,7 +34,6 @@ pub struct Native {
     tx: Option<SyncSender<Batch>>,
     owner: Option<std::thread::JoinHandle<()>>,
     accelerated: bool,
-    qfloat: bool,
     max_depth: usize,
     depth: usize,
     spec_start: usize,
@@ -51,7 +48,7 @@ pub struct Native {
 fn stopped() -> EngineError {
     EngineError("FITQ inference thread stopped".into())
 }
-// Both hybrid executors require direct access to resident expert rows.
+// Hybrid prefill requires direct access to resident expert rows.
 fn hybrid_backend(
     mode: FitqExpertResidency,
     backend: Option<&'static str>,
@@ -84,7 +81,13 @@ impl Native {
         if depth > 5 {
             return Err(io::Error::other("FITQ MTP depth exceeds five"));
         }
+        // Recursive MTP requires an Oryon prefill identity in every request mode.
         let backend = hybrid_backend(mode, backend)?;
+        if depth != 0 && backend.is_some() {
+            eprintln!("FITQ recursive MTP uses CPU prefill. Disable MTP for hybrid prefill.");
+        }
+        let backend = backend.filter(|_| depth == 0);
+
         let path = path.to_owned();
         let mtp = depth > 0;
         let mut native = Self::launch(ctx, 248320, move |requests, replies| {
@@ -121,7 +124,7 @@ impl Native {
             };
             let mut session = FitqQwen4Engine::new(&views, mode, prior.as_deref(), mtp)?;
             session.set_context(ctx, plan.kv + extra)?;
-            if mtp && discover_head(&path, &mut session) {
+            if mtp && discover_head(&path, |p| session.load_draft_head(p, true).is_ok()) {
                 eprintln!("FITQ validated FQSV2561 reranking head");
             }
             let data = sched::placement::read_cpu_tree(Path::new("/sys/devices/system/cpu"))?;
@@ -169,7 +172,6 @@ impl Native {
                             cpu,
                             prompt,
                             Some((&pt, stage)),
-                            mtp,
                         );
                         return Ok(());
                     }
@@ -185,7 +187,6 @@ impl Native {
                 prompt,
                 #[cfg(feature = "npu-prefill")]
                 None,
-                mtp,
             );
             Ok(())
         })?;
@@ -214,7 +215,6 @@ impl Native {
             tx: Some(tx),
             owner: Some(owner),
             accelerated,
-            qfloat: false,
             max_depth: 0,
             depth: 0,
             spec_start: 0,
@@ -278,29 +278,43 @@ impl Native {
 
 // The engine validates the length, magic, payload SHA-256 and lm_head
 // digest before installing any candidate. Bound work in shared directories.
-fn discover_head(dir: &Path, session: &mut FitqQwen4Engine<'_>) -> bool {
-    for root in [Some(dir), dir.parent()].into_iter().flatten() {
-        let canonical = root.join("lm_head.svd256.fqsv");
-        if canonical.is_file() && session.load_draft_head(&canonical, true).is_ok() {
-            return true;
-        }
-        if let Ok(entries) = std::fs::read_dir(root) {
-            for entry in entries
-                .flatten()
-                .filter(|e| {
-                    e.path().extension().is_some_and(|x| x == "fqsv")
-                        && e.path() != canonical
-                        && e.file_type().is_ok_and(|t| t.is_file())
-                })
-                .take(16)
-            {
-                if session.load_draft_head(&entry.path(), true).is_ok() {
-                    return true;
-                }
+fn discover_head(dir: &Path, mut load: impl FnMut(&Path) -> bool) -> bool {
+    let regular = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_file());
+    let canonical = dir.join("lm_head.svd256.fqsv");
+    if regular(&canonical) && load(&canonical) {
+        return true;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for path in entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|path| {
+                path.extension().is_some_and(|x| x == "fqsv") && path != &canonical && regular(path)
+            })
+            .take(16)
+        {
+            if load(&path) {
+                return true;
             }
         }
     }
     false
+}
+
+#[test]
+fn fitq_head_discovery_stays_in_checkpoint_and_skips_links() {
+    use std::{fs, os::unix::fs::symlink};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("checkpoint");
+    fs::create_dir(&dir).unwrap();
+    let outside = root.path().join("lm_head.svd256.fqsv");
+    fs::write(&outside, []).unwrap();
+    symlink(&outside, dir.join("lm_head.svd256.fqsv")).unwrap();
+    symlink(&outside, dir.join("other.fqsv")).unwrap();
+    assert!(!discover_head(&dir, |_| panic!("unexpected candidate")));
+    let local = dir.join("draft.fqsv");
+    fs::write(&local, []).unwrap();
+    assert!(discover_head(&dir, |p| p == local));
 }
 
 fn run<'a>(
@@ -310,7 +324,6 @@ fn run<'a>(
     mut cpu: Executor<'_, '_>,
     mut prompt: Executor<'_, '_>,
     #[cfg(feature = "npu-prefill")] mut npu: Option<(&CpuTeam<'a>, oxn::fitq::Staging<'a>)>,
-    mtp: bool,
 ) {
     #[cfg(feature = "npu-prefill")]
     let active = npu.is_some();
@@ -319,8 +332,6 @@ fn run<'a>(
     if replies.send(Ok(Output::Ready(active))).is_err() {
         return;
     }
-    #[cfg(feature = "npu-prefill")]
-    let mut min_n = 512;
     for batch in requests {
         if batch.reset {
             session.reset();
@@ -328,36 +339,18 @@ fn run<'a>(
         let tokens = &batch.tokens;
         let result = (|| {
             Ok(match batch.op {
-                Op::Prompt(fast) => {
+                Op::Prompt => {
                     #[cfg(feature = "npu-prefill")]
                     if let Some((team, stage)) = &mut npu {
-                        if fast {
-                            if batch.reset {
-                                min_n = if tokens.len() == 1024 { 1024 } else { 512 };
-                                session
-                                    .set_routed_stripes(tokens.len().div_ceil(32).clamp(8, 64))?;
-                            }
-                            return session
-                                .prefill(&mut Executor::HybridQFloat(team, stage, min_n), tokens)
-                                .map(Output::Row);
-                        }
-                        // Recursive MTP accepts only an Oryon prefill identity.
-                        if !mtp {
-                            return session
-                                .prefill(&mut Executor::Hybrid(team, stage), tokens)
-                                .map(Output::Row);
-                        }
+                        return session
+                            .prefill(&mut Executor::Hybrid(team, stage), tokens)
+                            .map(Output::Row);
                     }
-                    let _ = (fast, mtp);
                     Output::Row(session.prefill(&mut prompt, tokens)?)
                 }
                 Op::Decode => Output::Row(session.prefill(&mut cpu, tokens)?),
                 Op::Greedy(k) => {
                     Output::Tokens(session.speculative_step_with(&mut cpu, tokens[0], k)?)
-                }
-                Op::VerifyOne => {
-                    let (winner, matched) = session.verified_step_with(&mut cpu, tokens[0])?;
-                    Output::Verified(winner as u32, matched)
                 }
                 Op::Sample(t, draws) => {
                     Output::Tokens(vec![session.sampled_step(tokens[0], t, draws)? as u32])
@@ -378,7 +371,6 @@ fn run<'a>(
 #[derive(Clone)]
 pub struct Snapshot {
     spec_start: usize,
-    qfloat: bool,
     tokens: Vec<u32>,
     chunks: Vec<usize>,
 }
@@ -394,21 +386,8 @@ impl Engine for Native {
             .unwrap_or(usize::MAX)
             .saturating_sub(decoded.saturating_add(1))
     }
-    fn prepare_request_mode(&mut self, mode: crate::engine::FastMode) -> Result<()> {
-        let fast = self.accelerated && mode.is_fast();
-        if fast != self.qfloat {
-            self.reset();
-            self.qfloat = fast;
-        }
-        Ok(())
-    }
-    fn prepare_fast_experts(&mut self, _: crate::engine::FastMode) -> Result<bool> {
-        Ok(self.qfloat)
-    }
     fn arith_id(&self) -> String {
-        if self.qfloat {
-            "fitq2-qfloat-balanced-v1"
-        } else if self.accelerated && self.max_depth == 0 {
+        if self.accelerated {
             "fitq2-hybrid-a8"
         } else {
             "fitq2-oryon-a8"
@@ -436,7 +415,7 @@ impl Engine for Native {
         if tokens.is_empty() || tokens.len() > 2048 || tokens.len() > self.ctx - self.tokens.len() {
             return Err(EngineError("invalid FITQ batch".into()));
         }
-        self.row(Op::Prompt(self.qfloat), tokens)?;
+        self.row(Op::Prompt, tokens)?;
         self.chunks.push(self.tokens.len());
         Ok(&self.logits)
     }
@@ -460,14 +439,6 @@ impl Engine for Native {
             return Ok(None);
         }
         self.spec_start = self.tokens.len();
-        if self.qfloat {
-            let Output::Verified(winner, matched) = self.request(Op::VerifyOne, &[token])? else {
-                return Err(stopped());
-            };
-            self.counters.0 += 1;
-            self.counters.1 += u64::from(matched);
-            return Ok(Some((vec![], vec![winner])));
-        }
         let Output::Tokens(ids) = self.request(Op::Greedy(k), &[token])? else {
             return Err(stopped());
         };
@@ -514,7 +485,6 @@ impl Engine for Native {
         else {
             return Err(stopped());
         };
-        sampler.accept(ids[0]);
         Ok(Some((ids, vec![vec![]])))
     }
     fn snapshot(&mut self) -> Result<Snapshot> {
@@ -522,16 +492,12 @@ impl Engine for Native {
             spec_start: self.spec_start,
             tokens: self.tokens.clone(),
             chunks: self.chunks.clone(),
-            qfloat: self.qfloat,
         })
     }
     fn snapshot_bytes(s: &Snapshot) -> usize {
         s.tokens.len() * 4 + s.chunks.len() * size_of::<usize>()
     }
     fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        if self.qfloat != s.qfloat {
-            return Err(EngineError("FITQ prefill identity mismatch".into()));
-        }
         self.spec_start = s.spec_start;
         self.replay(&s.tokens, &s.chunks)
     }
@@ -543,7 +509,7 @@ fn fitq_verified_bonus_and_rewind() {
         replies.send(Ok(Output::Ready(false))).unwrap();
         for batch in requests {
             let reply = match batch.op {
-                Op::Prompt(false) => {
+                Op::Prompt => {
                     assert!(batch.reset);
                     assert_eq!(batch.tokens, [0, 1]);
                     Output::Row(vec![0.; 8])
@@ -580,9 +546,15 @@ fn fitq_verified_bonus_and_rewind() {
     sampler.p.top_k = 0;
     sampler.p.top_p = 1.;
     sampler.p.min_p = 0.;
+    sampler.p.presence_penalty = 0.5;
+    assert!(
+        crate::generate::sample_tree(&mut engine, &mut sampler, 4, false)
+            .unwrap()
+            .is_none()
+    );
+    sampler.p.presence_penalty = 0.;
     assert_eq!(
-        engine
-            .sample_verified_tree(4, false, &mut sampler)
+        crate::generate::sample_tree(&mut engine, &mut sampler, 4, false)
             .unwrap()
             .unwrap()
             .0,
@@ -594,31 +566,40 @@ fn fitq_verified_bonus_and_rewind() {
 }
 
 #[test]
-fn fitq_identity_isolation() {
+fn fitq_modes_keep_exact_prefill_and_recursive_mtp() {
     use crate::engine::{FastConfig, FastMode};
-    let mut engine = Native::launch(16, 1, |requests, replies| {
-        replies.send(Ok(Output::Ready(true))).unwrap();
+    let mut engine = Native::launch(16, 8, |requests, replies| {
+        replies.send(Ok(Output::Ready(false))).unwrap();
         for batch in requests {
-            assert!(batch.reset);
-            replies.send(Ok(Output::Row(vec![1.]))).unwrap();
+            let output = match batch.op {
+                Op::Prompt => Output::Row(vec![0.; 8]),
+                Op::Greedy(5) => Output::Tokens(vec![3]),
+                _ => panic!("unexpected operation"),
+            };
+            replies.send(Ok(output)).unwrap();
         }
         Ok(())
     })
     .unwrap();
-    engine.prefill(&[0]).unwrap();
-    let strict = engine.snapshot().unwrap();
-    let strict_id = engine.arith_id();
-    engine
-        .prepare_request_mode(FastMode::NearLossless(FastConfig::default_near_lossless()))
-        .unwrap();
-    assert_eq!(engine.n_past(), 0);
-    assert_ne!(strict_id, engine.arith_id());
-    assert!(engine.restore(&strict).is_err());
-    engine.prefill(&[0]).unwrap();
-    let fast = engine.snapshot().unwrap();
-    engine.prepare_request_mode(FastMode::Strict).unwrap();
-    assert!(engine.restore(&fast).is_err());
-    assert_eq!(engine.n_past(), 0);
+    engine.max_depth = 5;
+    engine.spec_set_depth(5);
+    for mode in [
+        FastMode::NearLossless(FastConfig::default_near_lossless()),
+        FastMode::Turbo(FastConfig::default_turbo()),
+        FastMode::Strict,
+    ] {
+        engine.prepare_request_mode(mode).unwrap();
+        engine.set_fast_mode(FastMode::Strict);
+        assert!(!engine.prepare_fast_experts(mode).unwrap());
+        assert_eq!(engine.arith_id(), "fitq2-oryon-a8");
+        engine.prefill(&[1]).unwrap();
+        engine.select_decode_mode(mode, false).unwrap();
+        assert_eq!(
+            engine.decode_spec_argmax(2).unwrap(),
+            Some((vec![], vec![3]))
+        );
+    }
+    assert_eq!(engine.spec_counters(), (15, 0));
 }
 
 #[cfg(all(test, feature = "fitq-testkit"))]
@@ -678,7 +659,6 @@ mod tests {
                 Executor::Cpu,
                 #[cfg(feature = "npu-prefill")]
                 None,
-                false,
             );
             Ok(())
         })

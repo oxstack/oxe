@@ -360,6 +360,10 @@ impl Engine for Nano {
         Ok(())
     }
     fn set_fast_mode(&mut self, _mode: FastMode) {
+        #[cfg(feature = "npu-prefill")]
+        if !_mode.is_fast() {
+            self.inner.set_distill_fast(false);
+        }
         self.inner.set_adaptive_verify(false);
         self.inner.set_fast_sigma_decode(false);
         self.inner.set_fast_stq_decode(false);

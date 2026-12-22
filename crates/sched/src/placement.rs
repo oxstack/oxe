@@ -852,10 +852,10 @@ pub fn fitq_pools(
     decode: Option<usize>,
     batch: Option<usize>,
 ) -> Result<(Vec<usize>, Vec<usize>), PlacementError> {
-    let peak = data.iter().filter_map(|c| c.capacity).max();
-    let eligible: Vec<_> = data
-        .iter()
-        .filter(|c| c.capacity == peak && allowed.contains(&c.id))
+    let available = data.iter().filter(|c| c.online && allowed.contains(&c.id));
+    let peak = available.clone().filter_map(|c| c.capacity).max();
+    let eligible: Vec<_> = available
+        .filter(|c| c.capacity == peak)
         .map(|c| c.id)
         .collect();
     let mut cores = select(data, None, Some(&eligible), 64)?.cpus;
@@ -885,5 +885,25 @@ fn fitq_capacity_pools() {
         assert!(!d.contains(&0));
         assert_eq!(d, p[..width]);
         assert!(p.iter().all(|&id| id >= first));
+    }
+}
+
+#[test]
+fn fitq_peak_respects_affinity_and_offline_cpus() {
+    let data = [512, 750, 1024, 1024]
+        .into_iter()
+        .enumerate()
+        .map(|(id, capacity)| CpuData {
+            id,
+            online: id != 2,
+            capacity: Some(capacity),
+            l2_cluster: None,
+        })
+        .collect::<Vec<_>>();
+    for allowed in [&[0, 1][..], &[0, 1, 2]] {
+        assert_eq!(
+            fitq_pools(&data, allowed, None, None).unwrap(),
+            (vec![1], vec![1])
+        );
     }
 }
