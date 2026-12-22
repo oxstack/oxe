@@ -10,7 +10,7 @@ mod npu;
 mod tests;
 use crate::spec_tree::{leviathan_verify, Decision, Proposal};
 use fitq::{
-    activation::{Activation128, ActivationCache, ActivationKey},
+    activation::Activation128,
     code::CodeId,
     cpu::{Backend, Projection},
 };
@@ -73,35 +73,40 @@ impl Minicpm5FitqBudget {
     /// routing/norm tensors. Use `Checkpoint::budget` for actual shard lengths
     /// including mixed codes, scales, signs, headers and alignment padding.
     pub fn three_bpw(context: usize) -> Result<Self> {
-        let g = MODEL;
-        let attention = g.layers * g.hidden * HEAD * (3 * g.heads + 2 * g.kv);
-        let experts = 3 * g.hidden * (g.dense + (g.layers - 1) * (g.experts + 1) * g.ff);
-        let head = g.hidden * g.vocab;
-        let exact = 2 * head
-            + 4 * ((2 * g.layers + 1) * g.hidden + (g.layers - 1) * g.experts * (g.hidden + 1));
-        Self::new(
-            (attention as u64 + experts as u64 + head as u64) * 3 / 8 + exact as u64,
-            context,
-        )
+        let layers = MODEL.layers as u64;
+        let hidden = MODEL.hidden as u64;
+        let experts = MODEL.experts as u64;
+        let attention =
+            layers * hidden * HEAD as u64 * (3 * MODEL.heads as u64 + 2 * MODEL.kv as u64);
+        let mlp =
+            3 * hidden * (MODEL.dense as u64 + (layers - 1) * (experts + 1) * MODEL.ff as u64);
+        let head = hidden * MODEL.vocab as u64;
+        let exact =
+            2 * head + 4 * ((2 * layers + 1) * hidden + (layers - 1) * experts * (hidden + 1));
+        Self::new((attention + mlp + head) * 3 / 8 + exact, context)
     }
     pub fn new(resident: u64, context: usize) -> Result<Self> {
         ensure((1..=524288).contains(&context))?;
-        let kv = (context * MODEL.layers * 2 * MODEL.kv * HEAD) as u64 * 4;
+        let layers = MODEL.layers as u64;
+        let hidden = MODEL.hidden as u64;
+        let experts = MODEL.experts as u64;
+        let dense = MODEL.dense as u64;
+        let vocab = MODEL.vocab as u64;
+        let kv_width = MODEL.kv as u64 * HEAD as u64;
+        let kv = context as u64 * layers * 2 * kv_width * 4;
         // Worst-case V1 expanded scales, exact routers, aligned descriptors,
         // live microbatch scratch, and manifest/allocator headroom.
-        let projections = (MODEL.layers - 1) * (MODEL.experts + 1);
-        let scales = projections * (2 * MODEL.ff + MODEL.hidden)
-            + MODEL.layers
-                * (2 * MODEL.heads * HEAD + 2 * MODEL.kv * HEAD + MODEL.hidden + MODEL.experts)
-            + MODEL.vocab
-            + 2 * MODEL.dense
-            + MODEL.hidden;
-        let routers = (MODEL.layers - 1) * MODEL.hidden * MODEL.experts;
-        let tables =
-            (projections + 1) * size_of::<load::Expert>() + MODEL.layers * size_of::<Layer>();
-        let batch =
-            BATCH * (MODEL.vocab + 8 * MODEL.dense + MODEL.hidden * (MODEL.top + 1) * 4) * 4;
-        let workspace = (4 * (scales + routers) + tables + batch) as u64 + (512 << 20);
+        let projections = (layers - 1) * (experts + 1);
+        let scales = projections * (2 * MODEL.ff as u64 + hidden)
+            + layers * (2 * MODEL.heads as u64 * HEAD as u64 + 2 * kv_width + hidden + experts)
+            + vocab
+            + 2 * dense
+            + hidden;
+        let routers = (layers - 1) * hidden * experts;
+        let tables = (projections + 1) * size_of::<load::Expert>() as u64
+            + layers * size_of::<Layer>() as u64;
+        let batch = BATCH as u64 * (vocab + 8 * dense + hidden * (MODEL.top as u64 + 1) * 4) * 4;
+        let workspace = 4 * (scales + routers) + tables + batch + (512 << 20);
         let b = Self {
             resident,
             kv,
@@ -125,71 +130,75 @@ impl Minicpm5FitqBudget {
 }
 
 impl Matrix<'_> {
-    fn prepare<'a>(
+    fn project(
         &self,
-        x: &[f32],
-        cache: &'a mut ActivationCache,
-        group: usize,
-    ) -> Result<&'a [Activation128]> {
-        cache.prepare(
-            ActivationKey {
-                activation_id: 0,
-                dim: self.plan.k,
-                sign_group_id: group as u64,
-                rot: if self.signs.is_empty() { 1 } else { 128 },
-                block_size: 128,
-            },
-            x,
-            self.signs,
-        )
-    }
-    fn cpu(&self, a: &[Activation128]) -> Result<Vec<f32>> {
-        let mut out = vec![0.; a.len() / (self.plan.k / 128) * self.plan.n];
+        a: &[Activation128],
+        start: usize,
+        len: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
+        out.resize(a.len() / (self.plan.k / 128) * len, 0.);
         Projection {
             plan: self.plan,
             weights: self.weights,
             scales: &self.scales,
             out_signs: self.out_signs,
         }
-        .project(a, &mut out, Backend::Auto)?;
-        ensure(out.iter().all(|x| x.is_finite()))?;
-        Ok(out)
-    }
-    fn apply(&self, x: &[f32]) -> Result<Vec<f32>> {
-        self.cpu(self.prepare(x, &mut ActivationCache::default(), 0)?)
+        .project_range(start, len, a, out, Backend::Auto)?;
+        ensure(out.iter().all(|x| x.is_finite()))
     }
 }
-// Scoped to one immutable layer input; identical signs even in distinct
-// records share one transform. Down projections have private inputs.
+// Each slot retains its allocation but its contents belong to one input only.
 #[derive(Default)]
 struct Groups<'a> {
-    entries: Vec<(&'a [u8], ActivationCache)>,
+    entries: Vec<&'a [u8]>,
+    blocks: Vec<Vec<Activation128>>,
 }
 impl<'a> Groups<'a> {
-    fn add(&mut self, m: &Matrix<'a>) -> usize {
-        if let Some(i) = self.entries.iter().position(|(s, _)| *s == m.signs) {
-            return i;
+    fn get(&mut self, m: &Matrix<'a>, x: &[f32]) -> Result<usize> {
+        if let Some(i) = self.entries.iter().position(|s| *s == m.signs) {
+            return Ok(i);
         }
-        self.entries.push((m.signs, ActivationCache::default()));
-        self.entries.len() - 1
+        let i = self.entries.len();
+        if i == self.blocks.len() {
+            self.blocks.push(Vec::new());
+        }
+        prepare(m, x, &mut self.blocks[i])?;
+        self.entries.push(m.signs);
+        Ok(i)
     }
-    fn get(&mut self, m: &Matrix<'a>, x: &[f32]) -> Result<&[Activation128]> {
-        let i = self.add(m);
-        m.prepare(x, &mut self.entries[i].1, i)
+}
+fn prepare(m: &Matrix<'_>, x: &[f32], out: &mut Vec<Activation128>) -> Result<()> {
+    let k = m.plan.k;
+    ensure(m.signs.is_empty() || m.signs.len() == k / 8)?;
+    out.clear();
+    out.try_reserve(x.len() / 128).map_err(Error::other)?;
+    for b in 0..k / 128 {
+        let signs = if m.signs.is_empty() {
+            None
+        } else {
+            Some(m.signs[b * 16..][..16].try_into().unwrap())
+        };
+        for row in x.chunks_exact(k) {
+            out.push(Activation128::prepare(
+                row[b * 128..][..128].try_into().unwrap(),
+                signs,
+            )?);
+        }
     }
+    Ok(())
 }
 fn sigmoid(x: f32) -> f32 {
     1. / (1. + (-x).exp())
 }
-fn norm(x: &[f32], w: &[f32]) -> Vec<f32> {
-    let mut y = Vec::with_capacity(x.len());
+fn norm(x: &[f32], w: &[f32], y: &mut Vec<f32>) {
+    y.clear();
     for row in x.chunks_exact(w.len()) {
-        let r = (row.iter().map(|v| v * v).sum::<f32>() / w.len() as f32 + 1e-6)
+        let r = (row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / w.len() as f64 + 1e-6)
             .sqrt()
-            .recip();
+            .recip() as f32;
         y.extend(row.iter().zip(w).map(|(a, b)| a * r * b));
     }
-    y
 }
 type Angles = [(f32, f32); HEAD / 2];
 fn rope(x: &mut [f32], angles: &Angles) {
@@ -200,57 +209,137 @@ fn rope(x: &mut [f32], angles: &Angles) {
         }
     }
 }
-fn attention(
-    g: Geometry,
-    kv: &mut [f32],
-    pos: usize,
-    qg: &mut [f32],
-    k: &mut [f32],
-    v: &[f32],
-    angles: &[Angles],
-) -> Vec<f32> {
-    let width = g.kv * HEAD;
-    let mut y = vec![0.; v.len() / width * g.heads * HEAD];
-    let mut scores = Vec::with_capacity(pos + v.len() / width);
-    for (i, (key, value)) in k
-        .chunks_exact_mut(width)
-        .zip(v.chunks_exact(width))
-        .enumerate()
+// Round each product before adding it in source order. FMA or a horizontal
+// reduction would change strict logits (and potentially router winners).
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert!(a.len().is_multiple_of(4));
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        rope(key, &angles[i]);
-        let end = (pos + i + 1) * 2 * width;
-        kv[end - 2 * width..end - width].copy_from_slice(key);
-        kv[end - width..end].copy_from_slice(value);
-        for h in 0..g.heads {
-            let offset = (i * g.heads + h) * HEAD;
-            let out = &mut y[offset..][..HEAD];
-            let (q, gate) = qg[2 * offset..][..2 * HEAD].split_at_mut(HEAD);
-            rope(q, &angles[i]);
-            let col = h * g.kv / g.heads * HEAD;
-            scores.clear();
-            for pair in kv[..end].chunks_exact(2 * width) {
-                scores.push(
-                    q.iter().zip(&pair[col..]).map(|(a, b)| a * b).sum::<f32>()
-                        / (HEAD as f32).sqrt(),
+        use std::arch::aarch64::*;
+        let mut sum = 0.;
+        for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+            // SAFETY: both input arrays and the local destination have four lanes.
+            let mut products = [0.; 4];
+            unsafe {
+                vst1q_f32(
+                    products.as_mut_ptr(),
+                    vmulq_f32(vld1q_f32(a.as_ptr()), vld1q_f32(b.as_ptr())),
                 );
             }
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.;
-            for s in &mut scores {
-                *s = (*s - max).exp();
-                sum += *s;
+            for p in products {
+                sum += p;
             }
-            for (pair, &s) in kv[..end].chunks_exact(2 * width).zip(&scores) {
-                for (o, v) in out.iter_mut().zip(&pair[width + col..]) {
-                    *o += v * (s / sum);
-                }
-            }
-            for (o, z) in out.iter_mut().zip(gate) {
-                *o *= sigmoid(*z);
+        }
+        sum
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+fn add_value(out: &mut [f32], v: &[f32], p: f32) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        for (o, v) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(v.as_chunks::<4>().0)
+        {
+            // SAFETY: the chunks cover four lanes each and the output is exclusive.
+            unsafe {
+                let y = vaddq_f32(vld1q_f32(o.as_ptr()), vmulq_n_f32(vld1q_f32(v.as_ptr()), p));
+                vst1q_f32(o.as_mut_ptr(), y);
             }
         }
     }
-    y
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    for (o, v) in out.iter_mut().zip(v) {
+        *o += v * p;
+    }
+}
+
+#[derive(Default)]
+struct Scratch<'a> {
+    x: Vec<f32>,
+    a: Vec<f32>,
+    angles: Vec<Angles>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    y: Vec<f32>,
+    z: Vec<f32>,
+    groups: Groups<'a>,
+    blocks: Vec<Activation128>,
+    logits: Vec<f32>,
+}
+impl Scratch<'_> {
+    fn attention(
+        &mut self,
+        g: Geometry,
+        kv: &mut [f32],
+        pos: usize,
+        p: &mut moe::Parallel<'_>,
+    ) -> Result<()> {
+        let width = g.kv * HEAD;
+        let rows = self.angles.len();
+        for (i, (key, value)) in self
+            .k
+            .chunks_exact_mut(width)
+            .zip(self.v.chunks_exact(width))
+            .enumerate()
+        {
+            rope(key, &self.angles[i]);
+            let end = (pos + i + 1) * 2 * width;
+            kv[end - 2 * width..end - width].copy_from_slice(key);
+            kv[end - width..end].copy_from_slice(value);
+            for head in self.q[i * g.heads * 2 * HEAD..]
+                .as_chunks_mut::<{ 2 * HEAD }>()
+                .0
+                .iter_mut()
+                .take(g.heads)
+            {
+                rope(&mut head[..HEAD], &self.angles[i]);
+            }
+        }
+        // Publish all KV first, then restrict each query to its causal prefix.
+        p.columns(
+            rows,
+            g.heads * HEAD,
+            HEAD,
+            &mut self.y,
+            |start, len, y, scores| {
+                y.clear();
+                y.resize(rows * len, 0.);
+                for (i, row) in y.chunks_exact_mut(len).enumerate() {
+                    let end = (pos + i + 1) * 2 * width;
+                    for (local, out) in row.as_chunks_mut::<HEAD>().0.iter_mut().enumerate() {
+                        let h = start / HEAD + local;
+                        let offset = (i * g.heads + h) * 2 * HEAD;
+                        let (q, gate) = self.q[offset..][..2 * HEAD].split_at(HEAD);
+                        let col = h * g.kv / g.heads * HEAD;
+                        scores.clear();
+                        for pair in kv[..end].chunks_exact(2 * width) {
+                            scores.push(dot(q, &pair[col..][..HEAD]) / (HEAD as f32).sqrt());
+                        }
+                        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.;
+                        for s in &mut *scores {
+                            *s = (*s - max).exp();
+                            sum += *s;
+                        }
+                        for (pair, &s) in kv[..end].chunks_exact(2 * width).zip(scores.iter()) {
+                            add_value(out, &pair[width + col..][..HEAD], s / sum);
+                        }
+                        for (o, z) in out.iter_mut().zip(gate) {
+                            *o *= sigmoid(*z);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
 }
 /// Explicit acceleration policy for full 16-row attention projections. Short
 /// tails, experts and vocabulary are native ARM64 jobs, never retry paths.
@@ -266,15 +355,11 @@ pub enum Prefill<'a> {
     #[doc(hidden)]
     Disabled(&'a std::convert::Infallible),
 }
-impl Prefill<'_> {
-    fn project(&mut self, m: &Matrix<'_>, a: &[Activation128]) -> Result<Vec<f32>> {
-        #[cfg(any(test, feature = "npu-prefill"))]
-        if a.len() == BATCH * (m.plan.k / 128) && !matches!(self, Self::Cpu) {
-            return npu::project(self, m, a);
-        }
-        m.cpu(a)
-    }
-}
+
+#[cfg(any(test, feature = "npu-prefill"))]
+type Stage<'a> = oxn::fitq::Staging<'a>;
+#[cfg(not(any(test, feature = "npu-prefill")))]
+type Stage<'a> = &'a std::convert::Infallible;
 /// A private strict prefix. No speculative candidate is appended by verify;
 /// only feed the returned target token. There is no fast KV import or export.
 pub struct Engine<'a> {
@@ -284,6 +369,9 @@ pub struct Engine<'a> {
     pos: usize,
     context: usize,
     team: moe::Team<'a>,
+    scratch: Scratch<'a>,
+    #[cfg(any(test, feature = "npu-prefill"))]
+    npu: npu::Buffers,
 }
 impl<'a> Engine<'a> {
     pub fn new(
@@ -303,7 +391,9 @@ impl<'a> Engine<'a> {
     ) -> Result<Self> {
         let w = c.bind(g)?;
         let team = moe::Team::new(pool)?;
-        let len = context * g.layers * 2 * g.kv * HEAD;
+        let len = context
+            .checked_mul(g.layers * 2 * g.kv * HEAD)
+            .ok_or_else(invalid)?;
         let mut kv = Vec::new();
         kv.try_reserve_exact(len).map_err(Error::other)?;
         kv.resize(len, 0.);
@@ -314,6 +404,9 @@ impl<'a> Engine<'a> {
             pos: 0,
             context,
             team,
+            scratch: Scratch::default(),
+            #[cfg(any(test, feature = "npu-prefill"))]
+            npu: npu::Buffers::default(),
         })
     }
     pub fn position(&self) -> usize {
@@ -330,25 +423,53 @@ impl<'a> Engine<'a> {
     }
     /// Append a prompt, returning the final row. Failed requests commit no KV.
     pub fn prefill(&mut self, tokens: &[u32], backend: &mut Prefill<'_>) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.prefill_into(tokens, backend, &mut out)?;
+        Ok(out)
+    }
+    /// Reuse caller-owned logits across appends, including single-token decode.
+    pub fn prefill_into(
+        &mut self,
+        tokens: &[u32],
+        backend: &mut Prefill<'_>,
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
         ensure(
             !tokens.is_empty()
                 && tokens.len() <= self.context - self.pos
                 && tokens.iter().all(|&t| (t as usize) < self.g.vocab),
         )?;
-        let mut last = Vec::new();
+
+        let mut stage: Option<Stage<'_>> = None;
+        #[cfg(any(test, feature = "npu-prefill"))]
+        if tokens.len() >= BATCH && !matches!(backend, Prefill::Cpu) {
+            stage = Some(npu::staging(backend, self.g)?);
+        }
+        #[cfg(not(any(test, feature = "npu-prefill")))]
+        let _ = backend;
         let mut pos = self.pos;
         for chunk in tokens.chunks(BATCH) {
-            let x = self.forward(chunk, pos, backend)?;
+            self.forward(
+                chunk,
+                pos,
+                if chunk.len() == BATCH {
+                    stage.as_mut()
+                } else {
+                    None
+                },
+            )?;
             pos += chunk.len();
-            if pos == self.pos + tokens.len() {
-                last = self
-                    .w
-                    .head
-                    .apply(&norm(&x[x.len() - self.g.hidden..], &self.w.norm))?;
-            }
         }
+        self.head(true, out)?;
         self.pos = pos;
-        Ok(last)
+        Ok(())
+    }
+    fn head(&mut self, last: bool, out: &mut Vec<f32>) -> Result<()> {
+        let s = &mut self.scratch;
+        let start = if last { s.x.len() - self.g.hidden } else { 0 };
+        norm(&s.x[start..], &self.w.norm, &mut s.a);
+        prepare(&self.w.head, &s.a, &mut s.blocks)?;
+        self.team.parallel.project(&self.w.head, &s.blocks, out)
     }
     /// Score a linear DSpark burst in one native batch. `pending` is already
     /// verified, but not yet in KV. Return accepted drafts followed by the
@@ -366,20 +487,24 @@ impl<'a> Engine<'a> {
                 && drafts.len() < self.context - self.pos
                 && (pending as usize) < self.g.vocab,
         )?;
-        let mut input = vec![pending];
-        for &draft in drafts {
-            let token = candidate(draft).ok_or_else(invalid)?;
-            ensure((token as usize) < self.g.vocab)?;
-            input.push(token);
+
+        ensure(temperature.is_finite() && temperature >= 0.)?;
+        let mut input = [pending; BATCH];
+        for (i, &draft) in drafts.iter().enumerate() {
+            input[i + 1] = validate(self.g.vocab, draft)?.ok_or_else(invalid)?;
         }
-        let hidden = self.forward(&input, self.pos, &mut Prefill::Cpu)?;
-        let logits = self.w.head.apply(&norm(&hidden, &self.w.norm))?;
-        let mut result = Vec::new();
+        self.forward(&input[..drafts.len() + 1], self.pos, None)?;
+        let mut logits = std::mem::take(&mut self.scratch.logits);
+        let status = self.head(false, &mut logits);
+        self.scratch.logits = logits;
+        status?;
+        let logits = &self.scratch.logits;
+        let mut result = Vec::with_capacity(drafts.len() + 1);
         for (row, draft) in logits
             .chunks_exact(self.g.vocab)
             .zip(drafts.iter().copied().chain([Proposal::None]))
         {
-            let decision = verify(row, temperature, draft, &mut uniform)?;
+            let decision = decide(row, temperature, draft, &mut uniform)?;
             result.push(decision.token);
             if !decision.accepted {
                 break;
@@ -388,46 +513,58 @@ impl<'a> Engine<'a> {
         self.pos += result.len();
         Ok(result)
     }
+
     fn forward(
         &mut self,
         tokens: &[u32],
         pos: usize,
-        backend: &mut Prefill<'_>,
-    ) -> Result<Vec<f32>> {
+        mut stage: Option<&mut Stage<'_>>,
+    ) -> Result<()> {
         let g = self.g;
-        let mut x = Vec::with_capacity(tokens.len() * g.hidden);
-        for &id in tokens {
-            x.extend(self.w.embedding.row(id as usize, g.hidden)?);
+        let s = &mut self.scratch;
+        s.x.clear();
+        s.angles.clear();
+        for (p, &id) in (pos..).zip(tokens) {
+            self.w.embedding.append(id as usize, g.hidden, &mut s.x)?;
+            s.angles.push(std::array::from_fn(|i| {
+                (p as f32 * 5_000_000f32.powf(-(2. * i as f32) / HEAD as f32)).sin_cos()
+            }));
         }
-        let angles: Vec<Angles> = (pos..pos + tokens.len())
-            .map(|p| {
-                std::array::from_fn(|i| {
-                    (p as f32 * 5_000_000f32.powf(-(2. * i as f32) / HEAD as f32)).sin_cos()
-                })
-            })
-            .collect();
         for (l, kv) in self
             .w
             .layers
             .iter()
             .zip(self.kv.chunks_exact_mut(self.context * 2 * g.kv * HEAD))
         {
-            let a = norm(&x, &l.input);
-            let mut groups = Groups::default();
-            let mut q = backend.project(&l.q, groups.get(&l.q, &a)?)?;
-            let mut k = backend.project(&l.k, groups.get(&l.k, &a)?)?;
-            let v = backend.project(&l.v, groups.get(&l.v, &a)?)?;
-            let y = attention(g, kv, pos, &mut q, &mut k, &v, &angles);
-            let mut cache = ActivationCache::default();
-            let z = backend.project(&l.o, l.o.prepare(&y, &mut cache, 0)?)?;
-            for (a, b) in x.iter_mut().zip(z) {
+            let mut project = |p: &mut moe::Parallel<'_>,
+                               m: &Matrix<'_>,
+                               a: &[Activation128],
+                               out: &mut Vec<f32>| {
+                #[cfg(any(test, feature = "npu-prefill"))]
+                if let Some(stage) = stage.as_deref_mut() {
+                    return self.npu.project(stage, out, m, a);
+                }
+                #[cfg(not(any(test, feature = "npu-prefill")))]
+                let _ = &mut stage;
+                p.project(m, a, out)
+            };
+            norm(&s.x, &l.input, &mut s.a);
+            s.groups.entries.clear();
+            for (m, out) in [(&l.q, &mut s.q), (&l.k, &mut s.k), (&l.v, &mut s.v)] {
+                let i = s.groups.get(m, &s.a)?;
+                project(&mut self.team.parallel, m, &s.groups.blocks[i], out)?;
+            }
+            s.attention(g, kv, pos, &mut self.team.parallel)?;
+            prepare(&l.o, &s.y, &mut s.blocks)?;
+            project(&mut self.team.parallel, &l.o, &s.blocks, &mut s.z)?;
+            for (a, b) in s.x.iter_mut().zip(&s.z) {
                 *a += b;
             }
-            let input = norm(&x, &l.post);
+            norm(&s.x, &l.post, &mut s.a);
             self.team
-                .run(g, l, &self.w.experts[l.start..], &input, &mut x)?;
+                .run(g, l, &self.w.experts[l.start..], &s.a, &mut s.x)?;
         }
-        Ok(x)
+        Ok(())
     }
 }
 fn candidate(draft: Proposal<'_>) -> Option<u32> {
@@ -453,41 +590,65 @@ pub fn verify(
             && temperature.is_finite()
             && temperature >= 0.,
     )?;
-    let winner = (0..logits.len())
-        .reduce(|a, b| if logits[b] > logits[a] { b } else { a })
-        .ok_or_else(invalid)?;
-    let candidate = candidate(draft);
-    ensure(candidate.is_none_or(|t| (t as usize) < logits.len()))?;
-    if temperature == 0. {
-        return Ok(Decision {
-            token: winner as _,
-            accepted: candidate == Some(winner as _),
-        });
-    }
+    validate(logits.len(), draft)?;
+    decide(logits, temperature, draft, uniform)
+}
+fn validate(vocab: usize, draft: Proposal<'_>) -> Result<Option<u32>> {
+    let token = candidate(draft);
+    ensure(token.is_none_or(|t| (t as usize) < vocab))?;
     let valid_mass = |mass: f64| (mass - 1.).abs() <= 1e-10;
     match draft {
         Proposal::Dense { token, probs } => ensure(
-            probs.len() == logits.len()
+            probs.len() == vocab
                 && probs[token as usize] > 0.
-                && probs.iter().all(|&p| p >= 0.)
+                && probs.iter().all(|&p| (0.0..=1.0).contains(&p))
                 && valid_mass(probs.iter().sum()),
         )?,
         Proposal::Sparse { token, probs } => {
-            ensure(probs.len() <= logits.len())?;
-            let mut seen = vec![false; logits.len()];
-            for &(id, p) in probs {
-                ensure(
-                    (id as usize) < logits.len()
-                        && p >= 0.
-                        && !std::mem::replace(&mut seen[id as usize], true),
-                )?;
+            ensure(probs.len() <= vocab)?;
+            // Standalone verification has no engine to hold scratch. Release the
+            // borrow before calling user-supplied sampling code.
+            thread_local! {
+                static SEEN: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
             }
+            SEEN.with_borrow_mut(|seen| -> Result<()> {
+                seen.clear();
+                seen.resize(vocab.div_ceil(64), 0);
+                for &(id, p) in probs {
+                    let index = id as usize;
+                    ensure(index < vocab && (0.0..=1.0).contains(&p))?;
+                    let bit = 1u64 << (index % 64);
+                    let word = &mut seen[index / 64];
+                    ensure(*word & bit == 0)?;
+                    *word |= bit;
+                }
+                Ok(())
+            })?;
             ensure(
                 probs.iter().any(|&(id, p)| id == token && p > 0.)
                     && valid_mass(probs.iter().map(|&(_, p)| p).sum()),
             )?;
         }
         _ => {}
+    }
+    Ok(token)
+}
+fn decide(
+    logits: &[f32],
+    temperature: f32,
+    draft: Proposal<'_>,
+    uniform: impl FnMut() -> f64,
+) -> Result<Decision> {
+    let winner = (0..logits.len())
+        .reduce(|a, b| if logits[b] > logits[a] { b } else { a })
+        .ok_or_else(invalid)?;
+    let candidate = candidate(draft);
+
+    if temperature == 0. {
+        return Ok(Decision {
+            token: winner as _,
+            accepted: candidate == Some(winner as _),
+        });
     }
     let max = logits[winner] as f64;
     let weights = logits
