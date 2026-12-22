@@ -59,6 +59,7 @@ enum oxn_op {
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
     OXN_OP_DSA    = 25, /* FP16 HMX DeepSeek Sparse Attention (resident <=4096, streaming <=65535); see common/oxn_dsa_check.h */
     OXN_OP_CERT_INT = 29, /* ACT, OUT, count of independent 64x32x32 integer tiles */
+    OXN_OP_FITQ2_MOE = 31,
     OXN_OP_FITQ2_GEMM = 30, /* see FITQ2 wire contract below */
     OXN_OP_VTCM_DRAFT = 26, /* 100%-VTCM-resident INT8 2-layer Transformer micro-drafter; see common/oxn_vtcm_draft_check.h */
     OXN_OP_NEMO_MXFP4_MOE = 27, /* Exact in-VTCM HVX E2M1->FP16 + FP16 HMX ReLU^2 MoE; see common/oxn_nemo_mxfp4_check.h */
@@ -97,7 +98,17 @@ enum oxn_op {
 #define OXN_CAP_VTCM_DRAFT_INT4      (1u << 28) /* bit 24 is MULTI_FFN */
 #define OXN_CAP_CERT_INT             (1u << 29)
 #define OXN_CAP_FITQ2_GEMM           (1u << 30)
-#define OXN_CAPS_ALL                 0x7fffffffu
+#define OXN_CAP_FITQ2_MOE            (1u << 31)
+#define OXN_CAPS_ALL                 0xffffffffu
+
+/* FITQ2_MOE: x,w,y distinct slots, experts (1..32), K (<=2048), I (<=512),
+ * reserved zero. K,I multiples of 128. x starts with 32 pairs of u32:
+ * real M (1..2048), gate/up/down code bytes low first, high byte zero.
+ * Then per expert ceil(M/64) M64 FITQ2 panels (activation, sums, alpha;
+ * padded rows zero). w concatenates per expert gate, up, down (each
+ * compressed bytes then unit, row scales, output sign bits), then I input
+ * sign bits for down. y concatenates unpadded M*K FP32 expert outputs.
+ * v as GEMM, no probe; v[7] counts A8 half-step refinements. Each mapping payload <=64 MiB. */
 
 /* FITQ2: a[0..5] = x,w,y slots (distinct, offset zero), M,K,N.
  * a[6] = twice bits per weight (4,5,6,7,8,12,16); a[7] = mode:

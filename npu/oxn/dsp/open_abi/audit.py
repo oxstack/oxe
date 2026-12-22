@@ -5,7 +5,7 @@ import re
 import sys
 
 drivers = re.compile(
-    r"oxn_native_batch|oxn_skel_handle_invoke|op_.*|probe_copy|exec_.*_locked|session_stop|power_(vote|release)|"
+    r"oxn_moe_fitq_run|oxn_fitq_run|oxn_native_batch|oxn_skel_handle_invoke|op_.*|probe_copy|exec_.*_locked|session_stop|power_(vote|release)|"
     r"oxn_gemm_hmx[23]?|oxn_hmx_.*dot_block.*|oxn_gemm_w8a8_hmx|"
     r"oxn_(attn|dsa|hc_chain|moe_ffn|moe_w4a8|k1|nemo_mxfp4)_run|oxn_dsa_run_stream|oxn_dmatest|"
     r"nemo_mxfp4_(dot_block|validate_descs|wait_seq|push_1d)|"

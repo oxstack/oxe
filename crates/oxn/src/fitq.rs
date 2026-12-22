@@ -79,12 +79,15 @@ pub struct Stats {
     pub vectors: u32,
     pub workers: u32,
     pub vtcm: u32,
+    /// MoE only: A8 blocks refined at a half-step on the device.
+    pub refined: u32,
 }
 
 pub(crate) mod sealed {
     use super::*;
     pub trait Engine: Backend {
         fn fitq_slots(&mut self) -> Result<usize, String>;
+        fn execute_moe(&mut self, a: [u32; 8]) -> Result<[u32; 12], String>;
         fn execute_fitq(&mut self, a: [u32; 8]) -> Result<[u32; 12], String>;
     }
 }
@@ -106,7 +109,12 @@ impl Drop for Staging<'_> {
 }
 impl<'a> Staging<'a> {
     pub fn new(backend: &'a mut impl sealed::Engine, shape: Shape) -> Result<Self, String> {
-        let [x, w, y] = shape.sizes(shape.n & 127 == 0)?;
+        Self::allocate(backend, shape.sizes(shape.n & 127 == 0)?)
+    }
+    fn allocate(
+        backend: &'a mut impl sealed::Engine,
+        [x, w, y]: [usize; 3],
+    ) -> Result<Self, String> {
         if backend.vtcm_bytes() < 512 * 1024 || backend.fitq_slots()? > MAX_SLOTS - 1 - 4 {
             return Err("FITQ2: insufficient VTCM or mapping slots".into());
         }
@@ -207,6 +215,225 @@ impl<'a> Staging<'a> {
             vectors: v[4],
             workers: v[5],
             vtcm: v[6],
+            refined: v[7],
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Projection<'a> {
+    pub code: Code,
+    pub weights: &'a [u8],
+    pub unit: f32,
+    pub row: &'a [f32],
+    /// LSB first. None means all positive, not an identity transform.
+    pub out_signs: Option<&'a [u8]>,
+}
+#[derive(Clone, Copy)]
+pub struct Expert<'a> {
+    /// Signed pre-rotated rows, and one FP32 scale per 128 values.
+    pub act: &'a [i8],
+    pub alpha: &'a [f32],
+    pub gate: Projection<'a>,
+    pub up: Projection<'a>,
+    pub down: Projection<'a>,
+    pub down_signs: Option<&'a [u8]>,
+}
+/// Fixed workspace, M64 panels and exact gate/up dot history for A8 refinement.
+/// Reuse x only when the down panel cannot overwrite x's preserved alpha.
+pub(crate) fn moe_vtcm(k: usize, ff: usize) -> usize {
+    let panels = if 68 * ff > 66 * k {
+        (68 * k).next_multiple_of(2048) + 68 * ff
+    } else {
+        68 * k
+    };
+    (512 << 10) + panels + 512 * ff + 4 * k * ff
+}
+
+pub(crate) fn moe_sizes(
+    k: usize,
+    ff: usize,
+    descs: &[(usize, [Code; 3])],
+) -> Result<[usize; 3], String> {
+    if !(1..=32).contains(&descs.len())
+        || !(128..=2048).contains(&k)
+        || !(128..=512).contains(&ff)
+        || (k | ff) & 127 != 0
+    {
+        return Err("FITQ2_MOE: unsupported shape".into());
+    }
+    let (mut x, mut w, mut y) = (256, 0, 0);
+    for &(m, codes) in descs {
+        if !(1..=2048).contains(&m) {
+            return Err("FITQ2_MOE: rows".into());
+        }
+        x += m.div_ceil(64) * 68 * k;
+        w += codes
+            .iter()
+            .map(|&c| k * ff / 16 * c as usize)
+            .sum::<usize>()
+            + 12
+            + (2 * ff + k) * 33 / 8
+            + ff / 8;
+        y += m * k * 4;
+    }
+    if x.max(w).max(y) > 64 << 20 {
+        return Err("FITQ2_MOE: staging cap".into());
+    }
+    Ok([x, w, y])
+}
+fn layout(k: usize, ff: usize, experts: &[Expert]) -> Result<[usize; 3], String> {
+    if k == 0 || experts.len() > 32 {
+        return Err("FITQ2_MOE: dimensions".into());
+    }
+    let descs: Vec<_> = experts
+        .iter()
+        .map(|e| (e.act.len() / k, [e.gate.code, e.up.code, e.down.code]))
+        .collect();
+    let sizes = moe_sizes(k, ff, &descs)?;
+    for e in experts {
+        if e.act.len() % k != 0
+            || e.alpha.len() != e.act.len() / 128
+            || !e.alpha.iter().all(|x| x.is_finite())
+            || e.down_signs.is_some_and(|s| s.len() != ff / 8)
+        {
+            return Err("FITQ2_MOE: invalid input".into());
+        }
+        for (p, n) in [(e.gate, ff), (e.up, ff), (e.down, k)] {
+            if p.weights.len() != k * ff / 16 * p.code as usize
+                || p.row.len() != n
+                || !p.unit.is_finite()
+                || !p.row.iter().all(|x| x.is_finite())
+                || p.out_signs.is_some_and(|s| s.len() != n / 8)
+            {
+                return Err("FITQ2_MOE: invalid projection".into());
+            }
+        }
+    }
+    Ok(sizes)
+}
+fn put_signs(dst: &mut [u8], src: Option<&[u8]>) {
+    if let Some(s) = src {
+        dst.copy_from_slice(s)
+    } else {
+        dst.fill(0)
+    }
+}
+impl<'a> Staging<'a> {
+    /// Size two reusable weight mappings to this batch (at most 64 MiB each).
+    pub fn for_moe(
+        backend: &'a mut impl sealed::Engine,
+        k: usize,
+        ff: usize,
+        experts: &[Expert],
+    ) -> Result<Self, String> {
+        let sizes = layout(k, ff, experts)?;
+        if (backend.vtcm_bytes() as usize) < moe_vtcm(k, ff) {
+            return Err("FITQ2_MOE: insufficient VTCM".into());
+        }
+        Self::allocate(backend, sizes)
+    }
+    /// One synchronous command. Results are concatenated without padded rows.
+    /// K and FF are multiples of 128 up to 2048 and 512. Each of up to 32
+    /// experts supplies 1..=2048 rows. The DSP uses FP32 HVX arithmetic and
+    /// refines blocks near A8 half-steps; unlike raw GEMM this is not a
+    /// bit-exact FP32 contract across backends.
+    pub fn moe(
+        &mut self,
+        k: usize,
+        ff: usize,
+        experts: &[Expert],
+        dst: &mut [f32],
+    ) -> Result<Stats, String> {
+        let [xb, wb, yb] = layout(k, ff, experts)?;
+        let (x, w, y) = (self.buf[0], self.buf[1 + self.next], self.buf[3]);
+        if xb > x.len
+            || wb > w.len
+            || yb > y.len
+            || dst.len() != yb / 4
+            || (self.backend.vtcm_bytes() as usize) < moe_vtcm(k, ff)
+        {
+            return Err("FITQ2_MOE: buffer or VTCM size".into());
+        }
+        // SAFETY: exclusive borrow of distinct live mappings, validated payloads above.
+        let (data, weights) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(x.ptr, xb),
+                std::slice::from_raw_parts_mut(w.ptr, wb),
+            )
+        };
+        data[..256].fill(0);
+        let (mut pos, mut wp) = (256, 0);
+        for (i, e) in experts.iter().enumerate() {
+            let m = e.act.len() / k;
+            data[i * 8..i * 8 + 4].copy_from_slice(&(m as u32).to_le_bytes());
+            data[i * 8 + 4..i * 8 + 7].copy_from_slice(&[
+                e.gate.code as _,
+                e.up.code as _,
+                e.down.code as _,
+            ]);
+            for r in (0..m).step_by(64) {
+                let panel = &mut data[pos..pos + 68 * k];
+                pos += 68 * k;
+                if m - r < 64 {
+                    panel[..64 * k].fill(128);
+                    panel[64 * k..].fill(0)
+                }
+                for row in 0..64.min(m - r) {
+                    for b in 0..k / 128 {
+                        let index = (r + row) * (k / 128) + b;
+                        let mut sum = 0i32;
+                        for (l, &a) in e.act[index * 128..][..128].iter().enumerate() {
+                            panel
+                                [b * 8192 + l / 32 * 2048 + row / 4 * 128 + l % 32 * 4 + row % 4] =
+                                a as u8 ^ 128;
+                            sum += a as i32;
+                        }
+                        let off = 64 * k + (b * 64 + row) * 4;
+                        panel[off..off + 4].copy_from_slice(&sum.to_le_bytes());
+                        panel[off + 2 * k..off + 2 * k + 4]
+                            .copy_from_slice(&e.alpha[index].to_le_bytes());
+                    }
+                }
+            }
+            for p in [e.gate, e.up, e.down] {
+                weights[wp..wp + p.weights.len()].copy_from_slice(p.weights);
+                wp += p.weights.len();
+                for val in std::iter::once(&p.unit).chain(p.row) {
+                    weights[wp..wp + 4].copy_from_slice(&val.to_le_bytes());
+                    wp += 4;
+                }
+                put_signs(&mut weights[wp..wp + p.row.len() / 8], p.out_signs);
+                wp += p.row.len() / 8;
+            }
+            put_signs(&mut weights[wp..wp + ff / 8], e.down_signs);
+            wp += ff / 8;
+        }
+        let v = self.backend.execute_moe([
+            x.slot,
+            w.slot,
+            y.slot,
+            experts.len() as _,
+            k as _,
+            ff as _,
+            0,
+            0,
+        ])?;
+        self.next ^= 1;
+        // SAFETY: synchronous completion and exactly yb live bytes on each side.
+        unsafe {
+            dst.as_mut_ptr()
+                .cast::<u8>()
+                .copy_from_nonoverlapping(y.ptr, yb)
+        };
+        Ok(Stats {
+            us: v[0],
+            cycles: v[1],
+            vectors: v[4],
+            workers: v[5],
+            vtcm: v[6],
+            refined: v[7],
+            ..Default::default()
         })
     }
 }
@@ -291,6 +518,42 @@ mod tests {
             let mut bad = good;
             bad[i] = value;
             assert!(emu.execute_fitq(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn moe_wire_bounds() {
+        let mut e = Emu::new(1 << 20, 1);
+        let d = (1, [Code::Fq2p5; 3]);
+        let sizes = moe_sizes(128, 128, &[d]).unwrap();
+        assert!(moe_sizes(2048, 512, &[(2048, [Code::Fq6; 3]); 32]).is_err());
+        assert!(moe_sizes(2048, 512, &[(1, [Code::Plain8; 3]); 32]).is_err());
+        let x = e.alloc(0, sizes[0].next_multiple_of(4096)).unwrap();
+        for size in &sizes[1..] {
+            e.alloc(0, size.next_multiple_of(4096)).unwrap();
+        }
+        let cmd = [0, 1, 2, 1, 128, 128, 0, 0];
+
+        assert!(e.execute_moe(cmd).is_err());
+        let short = [0, 1, 2, 2, 128, 128, 0, 0];
+        for (m, c) in [
+            (0, 0x050505),
+            (1, 0x050905),
+            (1, 0x01050505),
+            (2049, 0x050505),
+            (1, 0x050505),
+        ] {
+            // SAFETY: first eight bytes of a fresh, page-aligned allocation.
+            unsafe {
+                x.ptr.cast::<u32>().write(m);
+                x.ptr.cast::<u32>().add(1).write(c);
+            }
+            if m == 1 && c == 0x050505 {
+                e.execute_moe(cmd).unwrap();
+            } else {
+                assert!(e.execute_moe(cmd).is_err());
+            }
+            assert!(e.execute_moe(short).is_err());
         }
     }
 
