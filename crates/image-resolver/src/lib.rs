@@ -249,12 +249,12 @@ fn prepare_manifest(
         }
         if manifest.is_null() {
             let root = transformer.parent().ok_or("missing parent")?;
-            manifest = json!({
+            manifest = image_flow::images::klein_manifest(json!({
                 "architecture":"flux2-klein",
                 "transformer":transformer,
                 "text_encoder":root.join("qwen3.gguf"),
                 "vae":root.join("vae.safetensors")
-            });
+            }));
         }
     } else if manifest.is_null()
         || !transformer.is_dir()

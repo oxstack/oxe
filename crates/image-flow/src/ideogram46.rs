@@ -86,6 +86,32 @@ impl Shards {
     }
 }
 impl Weights for Shards {
+    fn bf16_rows(&self, key: &str, shape: &[usize]) -> Result<Option<Vec<u8>>, String> {
+        for shard in &self.0 {
+            if let Some(bytes) = shard.streamed_bf16(key, shape)? {
+                return Ok(Some(bytes));
+            }
+        }
+        if let Some(base) = key.strip_suffix(".attention.o.weight") {
+            return self.bf16_rows(&format!("{base}.attention.to_out.0.weight"), shape);
+        }
+        if let Some(base) = key.strip_suffix(".attention.qkv.weight") {
+            if shape != [13824, 4608] {
+                return Ok(None);
+            }
+            let mut bytes = Vec::with_capacity(13824 * 4608 * 2);
+            for part in ["q", "k", "v"] {
+                let Some(rows) =
+                    self.bf16_rows(&format!("{base}.attention.to_{part}.weight"), &[4608, 4608])?
+                else {
+                    return Ok(None);
+                };
+                bytes.extend_from_slice(&rows);
+            }
+            return Ok(Some(bytes));
+        }
+        Ok(None)
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>, String> {
         Ok(self.2.ffn(self, layer, x))

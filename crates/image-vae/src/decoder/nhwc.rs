@@ -2205,7 +2205,14 @@ impl VaeDecoder {
         let x = conv_f32(&self.post_quant, &x, false, None, &cx);
         tm.push("unpatchify+post_quant", t0);
         let t0 = Instant::now();
-        let mut x = conv_f32(&self.conv_in, &x, false, None, &cx);
+        // The 32-channel input is too narrow for the 64-channel INT8
+        // kernel. On large accelerated frames use Winograd here only,
+        // leaving global normalization and the banded tail unchanged.
+        let mut x = if options.int8 && options.stream && wino_ok(&self.conv_in, x.h, x.w) {
+            conv_wino(&self.conv_in, &x, None, &cx)
+        } else {
+            conv_f32(&self.conv_in, &x, false, None, &cx)
+        };
         tm.push("conv_in", t0);
         let t0 = Instant::now();
         x = resblock(&self.mid1, x, &cx);
@@ -2226,7 +2233,7 @@ impl VaeDecoder {
                     x = resblock(b, x, &cx);
                 }
                 tm.push(&format!("up_level{li}_resnets ({}x{})", x.h, x.w), t0);
-                if li == 0 && options.stream && !cx.int8 && !cx.wino {
+                if li == 0 && options.stream && !cx.wino {
                     let start = Instant::now();
                     let out = stream::finish(self, x, &cx)
                         .map_err(|e| format!("VAE stripe scratch: {e}"))?;

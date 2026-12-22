@@ -429,6 +429,8 @@ pub fn ideogram46_with_precision(
         )?,
         TeBackend::CpuAuto => encoder.encode(
             &ideogram::Stream {
+                #[cfg(target_arch = "aarch64")]
+                pool: ideogram::panel_pool(threads),
                 w: &w,
                 device: None,
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -455,6 +457,8 @@ pub fn ideogram46_with_precision(
             device.limit_workers(opts.pack_threads, opts.io_threads);
             encoder.encode(
                 &ideogram::Stream {
+                    #[cfg(target_arch = "aarch64")]
+                    pool: None,
                     w: &w,
                     device: Some(std::sync::Mutex::new(device)),
                     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

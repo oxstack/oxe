@@ -1721,7 +1721,7 @@ impl VaeDecoder {
         threads: usize,
     ) -> Result<Vec<f32>, String> {
         self.check_latent(z, channels, h, w)?;
-        if h * w > 8192 {
+        if h * w > 8192 && !self.fits_flux2_budget() {
             return self.decode(z, channels, h, w, threads);
         }
         self.decode_nhwc(
@@ -1734,7 +1734,7 @@ impl VaeDecoder {
                 winograd: winograd(),
                 int8: true,
                 vulkan: false,
-                stream: false,
+                stream: h * w > 8192,
             },
         )
         .map(|(out, _)| out)
@@ -2402,6 +2402,7 @@ mod tests {
         let mut seed = 0x0bad_cafe_1234_5678u64;
         for (cin, cout, h, w) in [
             (32usize, 32usize, 2usize, 2usize),
+            (32, 512, 18, 16),
             (32, 8, 4, 6),
             (64, 20, 6, 2),
             (36, 48, 10, 14),
@@ -2440,6 +2441,21 @@ mod tests {
             let a = t::to_planes(&t::conv_winograd(&conv, &xn, None, 1));
             let e = rel_rmse(&a.d, &want.d);
             assert!(e < 3e-6, "cin={cin} cout={cout} {h}x{w}: rel RMSE {e:e}");
+            let peak = want.d.iter().copied().map(f32::abs).fold(0., f32::max);
+            let max =
+                a.d.iter()
+                    .zip(&want.d)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0., f32::max);
+            let mse =
+                a.d.iter()
+                    .zip(&want.d)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum::<f64>()
+                    / a.d.len() as f64;
+            let psnr = 20. * (f64::from(peak) / mse.sqrt()).log10();
+            eprintln!("Winograd {cin}x{cout} {h}x{w} max={max} PSNR={psnr}");
+            assert!(psnr > 100. && max < 1e-4 * peak);
             let b = t::to_planes(&t::conv_winograd(&conv, &xn, None, 7));
             assert!(
                 same_bits(&a.d, &b.d),

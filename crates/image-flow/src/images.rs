@@ -329,6 +329,17 @@ pub enum Hmx {
     W4A8,
 }
 
+// Row sharing keeps CPU copies of up to 3090 MiB of device weights,
+// plus quantization scales and alignment.
+const SPLIT_RESERVE: u64 = 4 << 30;
+fn klein_cpu_rows() -> u32 {
+    std::env::var("OXE_KLEIN_CPU_ROWS_PCT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n <= 35)
+        .unwrap_or(0)
+}
+
 fn klein_hmx_budget(meminfo: &str) -> usize {
     // Leave 6 GiB for SMMLA weights, device I/O, slab rounding, scratch and
     // the OS. Preserve the original placement on missing or tight estimates.
@@ -354,6 +365,28 @@ fn klein_hmx_budget_tracks_available_memory() {
     for info in ["", "MemAvailable: 1024 kB", "MemAvailable: invalid kB"] {
         assert_eq!(klein_hmx_budget(info), 768 << 20);
     }
+}
+
+/// Leave unattended or CPU-only installations on the portable path.
+pub fn klein_npu_default() -> bool {
+    cfg!(all(
+        feature = "npu-device",
+        target_os = "linux",
+        target_arch = "aarch64"
+    )) && Path::new("/dev/fastrpc-cdsp").exists()
+        && std::env::var("OXN_ATTENDED").as_deref() == Ok("1")
+}
+
+/// Omission keeps a portable manifest eligible for later device upgrades.
+pub fn klein_manifest(mut manifest: Value) -> Value {
+    if klein_npu_default() {
+        for key in ["npu_encoder", "npu_dit"] {
+            if manifest.get(key).is_none() {
+                manifest[key] = json!(true);
+            }
+        }
+    }
+    manifest
 }
 
 fn open_hmx() -> Result<Box<dyn oxn::Backend>> {
@@ -402,9 +435,9 @@ pub enum Manifest {
         transformer: PathBuf,
         text_encoder: PathBuf,
         vae: PathBuf,
-        #[serde(default)]
+        #[serde(default = "klein_npu_default")]
         npu_encoder: bool,
-        #[serde(default)]
+        #[serde(default = "klein_npu_default")]
         npu_dit: bool,
     },
     #[cfg(debug_assertions)]
@@ -684,17 +717,23 @@ impl Job {
                 let planes = if mode == "strict" { 8 } else { 12 };
                 (3 << 30) + rows * 4608 * 4 * planes
             }
-            Manifest::Klein { .. } => {
+            Manifest::Klein { npu_dit, .. } => {
                 // Fast load overlaps mapped Q8_0, packed rows, float embedders and DMA.
                 let floor = if mode == "strict" { 8 } else { 10 };
-                base.max(floor << 30) + rows * 3072 * 4 * 20
+                base.max(floor << 30)
+                    + rows * 3072 * 4 * 20
+                    + if *npu_dit && mode != "strict" && klein_cpu_rows() > 0 {
+                        SPLIT_RESERVE
+                    } else {
+                        0
+                    }
             }
             #[cfg(debug_assertions)]
             Manifest::Test => return Ok(base),
         };
         // A single image queue is live at a time. Allow two 32 MiB VAE
         // stripes plus packed weights, or one panel of DiT activations,
-        // FP16 weights and FP32 output. No device cache survives the stage.
+        // FP16 weights and FP32 output. The shared queue replaces incompatible kernels.
         let (vae_scratch, dit_scratch) = image_dit::ideogram46::vulkan_scratch(mode == "strict");
         Ok(base
             .max(decode + vae_scratch)
@@ -724,6 +763,7 @@ impl Job {
     }
     fn sample_steps(&self, manifest: &Manifest, mode: &str) -> usize {
         self.steps.unwrap_or(match manifest {
+            Manifest::Klein { .. } if mode == "turbo" => 3,
             Manifest::Klein { .. } => 4,
             Manifest::Schnell { .. } | Manifest::ZImageTurbo { .. } | Manifest::Dev { .. } => {
                 manifest.pipeline().unwrap().steps()
@@ -783,6 +823,9 @@ impl Job {
             .map(|b| decode(b))
             .collect::<Result<Vec<_>>>()?;
         let mask = self.mask.as_deref().map(decode).transpose()?;
+        if !matches!(manifest, Manifest::Klein{npu_dit:true,..} if packed_cpu) {
+            stages.release_npu();
+        }
         for sample in 0..self.n {
             if cancel.load(Ordering::Relaxed) {
                 return Err("image job cancelled".into());
@@ -813,17 +856,18 @@ impl Job {
                     } else {
                         None
                     };
-                    let use_hmx = device
-                        .as_mut()
-                        .is_some_and(|dev| matches!(hmx, Some(Hmx::Fp16)) || dev.supports_w8a8());
-                    let backend = if let Some(backend) = device.filter(|_| {
-                        // FP16-only devices can still accelerate the transformer.
-                        use_hmx && !matches!(hmx, Some(Hmx::Fp16))
-                    }) {
+                    let supports_w8 = device.as_mut().is_some_and(|dev| dev.supports_w8a8());
+                    let use_hmx =
+                        supports_w8 || (device.is_some() && matches!(hmx, Some(Hmx::Fp16)));
+                    let backend = if let Some(backend) = device.filter(|_| use_hmx) {
                         qwen3_te::TeBackend::NpuGgml {
                             backend,
                             opts: qwen3_te::npu::NpuOpts {
-                                weights: oxn::wfmt::WFmt::W8,
+                                weights: if matches!(hmx, Some(Hmx::Fp16)) {
+                                    oxn::wfmt::WFmt::Fp16
+                                } else {
+                                    oxn::wfmt::WFmt::W8
+                                },
                                 budget_bytes: 320 << 20,
                                 kc_max: 0,
                                 pack_threads: threads,
@@ -1040,34 +1084,54 @@ impl Job {
                     };
                     let z = if packed_cpu {
                         use image_dit::fast_model::{FastModel, GgufSource};
-                        let mut cpus = sched::online_allowed_cpus();
+                        let mut cpus =
+                            sched::placement::cluster_strided_cpus(&sched::online_allowed_cpus());
                         cpus.truncate(threads);
                         if cpus.is_empty() {
                             return Err("no available image CPUs".into());
                         }
-                        let pool = sched::Pool::new(&cpus, std::time::Duration::from_micros(200))
-                            .map_err(|e| e.to_string())?;
+                        if stages.pool.as_ref().is_none_or(|p| p.cpus() != cpus) {
+                            stages.pool = Some(
+                                sched::DetachedPool::new(
+                                    &cpus,
+                                    std::time::Duration::from_micros(200),
+                                )
+                                .map_err(|e| e.to_string())?,
+                            );
+                        }
+                        let cpu_rows_pct = if *npu_dit { klein_cpu_rows() } else { 0 };
+                        let retain = if cpu_rows_pct > 0 {
+                            stages.can_keep_split()
+                        } else {
+                            stages.can_keep_transformer()
+                        };
+                        let pool = stages.pool.as_ref().unwrap();
                         let key = Stamp::read(transformer)?;
                         let cached = match stages.transformer.take() {
-                            Some(Transformer::Packed(k, dim, weights))
-                                if k == key
-                                    && dim == te.ctx_dim
-                                    && !(*npu_dit && count + te.n <= 2048) =>
+                            Some(Transformer::Packed(k, dim, w))
+                                if !*npu_dit && k == key && dim == te.ctx_dim =>
                             {
-                                Some(weights)
+                                Some(w)
+                            }
+                            Some(Transformer::NpuPacked(k, dim, pct, w))
+                                if *npu_dit
+                                    && pct == cpu_rows_pct
+                                    && k == key
+                                    && dim == te.ctx_dim =>
+                            {
+                                Some(w)
                             }
                             _ => None,
                         };
                         let hit = cached.is_some();
                         let mut model = if let Some(weights) = cached {
-                            weights.bind(&pool)
+                            weights.bind(pool)
                         } else {
                             let g = gguf::Gguf::open(transformer).map_err(|e| e.0)?;
                             let src = GgufSource(&g);
                             crate::full_ref::check_klein(&src, te.ctx_dim)?;
-                            // Two 64 MiB inputs and one 128 MiB output. Keep larger grids
-                            // on SMMLA so a device buffer can never overflow at forward.
-                            let device = if *npu_dit && count + te.n <= 2048 {
+                            // FastModel panels the linears while preserving global attention.
+                            let device = if *npu_dit {
                                 Some((
                                     open_hmx()?,
                                     image_dit::npu::NpuConfig {
@@ -1079,7 +1143,7 @@ impl Job {
                                         kc_max: 3072,
                                         ycol: true,
                                         pack_threads: threads,
-                                        cpu_rows_pct: 0,
+                                        cpu_rows_pct,
                                         weights: oxn::wfmt::WFmt::W8,
                                         max_blob_bytes: 0,
                                         audit: false,
@@ -1092,23 +1156,30 @@ impl Job {
                             };
                             FastModel::from_source_hmx(
                                 &src,
-                                &pool,
+                                pool,
                                 Default::default(),
                                 device,
                                 true,
                             )?
                         }
                         .with_cancel(cancel.clone());
-                        stages.record("dit", hit, load);
+                        let load_ms = load.elapsed().as_secs_f64() * 1000.;
                         let result = sample(&mut model)?;
                         if let Some(stats) = model.npu_stats() {
                             eprintln!("klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.6} reserve_s={:.6} slots={} last_step_calls={} dsp_us={}",
                                 stats.linears,stats.w8a8_linears,stats.cpu_linears,stats.weights_bytes,stats.pack_s,stats.reserve_s,stats.mapped_slots,stats.calls,stats.dsp_us);
                         }
-                        if stages.can_keep_transformer() {
-                            stages.transformer = model
-                                .into_cpu_weights()
-                                .map(|w| Transformer::Packed(key, te.ctx_dim, Box::new(w)));
+                        let packed = model.into_packed();
+                        stages
+                            .events
+                            .push(json!({"stage":"dit","hit":hit,"ms":load_ms}));
+                        if retain {
+                            let packed = Box::new(packed);
+                            stages.transformer = Some(if *npu_dit {
+                                Transformer::NpuPacked(key, te.ctx_dim, cpu_rows_pct, packed)
+                            } else {
+                                Transformer::Packed(key, te.ctx_dim, packed)
+                            });
                         }
                         result
                     } else {
@@ -1373,4 +1444,44 @@ fn memory_budget_scales_with_output_and_reference() {
     assert_eq!(job.required(&manifest, "strict").unwrap(), 6 << 30);
     job.biggest_reference = 4096 * 4096;
     assert_eq!(job.required(&manifest, "strict").unwrap(), 18 << 30);
+}
+
+#[test]
+fn klein_manifest_defaults_and_opt_out() {
+    let mut raw =
+        json!({"architecture":"flux2-klein","transformer":"d","vae":"v","text_encoder":"t"});
+    for value in [raw.clone(), klein_manifest(raw.clone())] {
+        let Manifest::Klein {
+            npu_encoder,
+            npu_dit,
+            ..
+        } = serde_json::from_value(value).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (npu_encoder, npu_dit),
+            (klein_npu_default(), klein_npu_default())
+        );
+    }
+    raw["npu_encoder"] = json!(false);
+    raw["npu_dit"] = json!(false);
+    let m: Manifest = serde_json::from_value(klein_manifest(raw)).unwrap();
+    assert!(matches!(
+        m,
+        Manifest::Klein {
+            npu_encoder: false,
+            npu_dit: false,
+            ..
+        }
+    ));
+    let job = parse(
+        "application/json",
+        br#"{"model":"art","prompt":"blue","size":"512x512"}"#,
+        false,
+    )
+    .unwrap();
+    assert_eq!(job.sample_steps(&m, "turbo"), 3);
+    assert_eq!(job.sample_steps(&m, "fast"), 4);
+    assert_eq!(job.sample_steps(&m, "strict"), 4);
 }

@@ -14,6 +14,8 @@ pub(super) struct Stream<'w, 'a> {
     pub w: &'w TeWeights<'a>,
     pub device: Option<Mutex<Window>>,
     pub threads: usize,
+    #[cfg(target_arch = "aarch64")]
+    pub pool: Option<sched::DetachedPool>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub file: Option<&'w std::fs::File>,
 }
@@ -50,7 +52,7 @@ impl Linears for Stream<'_, '_> {
     ) -> Result<(), String> {
         // These projections consume the same input. Pack once per call,
         // never across layers, prompts or encoder instances.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(target_arch = "aarch64")]
         let mut packed = None;
         for (&kind, out) in kinds.iter().zip(outs) {
             let m = self.w.layers[layer].mat(kind);
@@ -78,7 +80,7 @@ impl Linears for Stream<'_, '_> {
                 }
                 *out = dev.project(&name, x, m.k(), m.o(), || Ok(Borrowed(m)), None)?;
             } else {
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                #[cfg(target_arch = "aarch64")]
                 if matches!((m.k(), m.o()), (4096, 1024 | 4096 | 12288) | (12288, 4096))
                     && (1..=2048).contains(&n)
                     && std::arch::is_aarch64_feature_detected!("i8mm")
@@ -86,10 +88,12 @@ impl Linears for Stream<'_, '_> {
                     if x.len() != n * m.k() {
                         return Err("encoder projection input shape mismatch".into());
                     }
-                    let a =
-                        packed.get_or_insert_with(|| int8_gemm::Packed::from_f32(x, n, m.k(), 256));
-                    project_panels(m, a, out, self.threads)?;
-                    continue;
+                    if let Some(pool) = &self.pool {
+                        let a = packed
+                            .get_or_insert_with(|| int8_gemm::Packed::from_f32(x, n, m.k(), 256));
+                        project_panels(m, a, out, pool)?;
+                        continue;
+                    }
                 }
                 cpu(m, x, n, out, self.threads)?;
             }
@@ -98,64 +102,85 @@ impl Linears for Stream<'_, '_> {
     }
 }
 
-/// A single worker can use SME while others take SMMLA tiles. Give
-/// workers more panels as they finish and reuse bounded scratch, so a
-/// fast worker need not wait for a whole static shard on a slower core.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
+pub(super) fn panel_pool(threads: usize) -> Option<sched::DetachedPool> {
+    let mut cpus = sched::placement::cluster_strided_cpus(&sched::online_allowed_cpus());
+    cpus.truncate(threads.clamp(1, 16));
+    if cpus.is_empty() {
+        return None;
+    }
+    sched::DetachedPool::new(&cpus, std::time::Duration::from_micros(100)).ok()
+}
+
+/// Quantize each weight panel once. Workers own disjoint output columns
+/// and reuse their tile scratch for the entire projection.
+#[cfg(target_arch = "aarch64")]
 fn project_panels(
     m: &Mat,
     a: &int8_gemm::Packed,
     out: &mut Vec<f32>,
-    threads: usize,
+    pool: &sched::DetachedPool,
 ) -> Result<(), String> {
     use int8_gemm::{gemm, Order, Packed};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sched::Team;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    };
     const WIDTH: usize = 64;
     let (o, k) = m.shape();
-    debug_assert!(o.is_multiple_of(WIDTH));
+    assert!(o.is_multiple_of(WIDTH));
     out.resize(a.n() * o, 0.);
-    let output = Mutex::new(out);
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let mut workers = Vec::new();
-        for _ in 0..threads.clamp(1, 16).min(o / WIDTH) {
-            workers.push(scope.spawn(|| -> Result<(), String> {
-                let mut w = Packed::zeroed(WIDTH, k, 256);
-                let mut row = vec![0.; k];
-                let mut tile = vec![0.; a.n().next_multiple_of(8) * WIDTH];
-                loop {
-                    let start = next.fetch_add(WIDTH, Ordering::Relaxed);
-                    if start >= o {
-                        return Ok(());
-                    }
-                    for i in 0..WIDTH {
-                        m.read_row(start + i, &mut row)?;
-                        w.quantize(i, 0, &row);
-                    }
-                    gemm(
-                        a,
-                        &w,
-                        0..a.groups(),
-                        0..w.groups(),
-                        &mut tile,
-                        WIDTH,
-                        Order::Fma,
-                        false,
-                    );
-                    // Only scatter holds the lock. Each panel overwrites
-                    // disjoint columns and discards padded token rows.
-                    let mut dst = output.lock().map_err(|_| "encoder output unavailable")?;
-                    for (d, t) in dst.chunks_mut(o).zip(tile.as_chunks::<WIDTH>().0) {
-                        d[start..start + WIDTH].copy_from_slice(t);
-                    }
+    struct Output(*mut f32);
+    // SAFETY: the allocation is fixed until the synchronous team joins.
+    // Only the worker claiming a panel can write those columns.
+    unsafe impl Sync for Output {}
+    impl Output {
+        fn scatter(&self, start: usize, stride: usize, n: usize, tile: &[f32]) {
+            for (i, row) in tile.as_chunks::<WIDTH>().0.iter().take(n).enumerate() {
+                // SAFETY: start is a multiple of WIDTH below stride, n*stride
+                // elements are allocated and the tile is worker-local.
+                unsafe {
+                    self.0
+                        .add(i * stride + start)
+                        .copy_from_nonoverlapping(row.as_ptr(), WIDTH);
                 }
-            }));
+            }
         }
-        for worker in workers {
-            worker.join().map_err(|_| "encoder projection failed")??;
+    }
+    let dst = Output(out.as_mut_ptr());
+    let next = AtomicUsize::new(0);
+    let error = OnceLock::new();
+    pool.run_job(&|_| {
+        let mut w = Packed::zeroed(WIDTH, k, 256);
+        let mut row = vec![0.; k];
+        let mut tile = vec![0.; a.n().next_multiple_of(8) * WIDTH];
+        loop {
+            let start = next.fetch_add(WIDTH, Ordering::Relaxed);
+            if start >= o || error.get().is_some() {
+                break;
+            }
+            for i in 0..WIDTH {
+                if let Err(e) = m.read_row(start + i, &mut row) {
+                    let _ = error.set(e);
+                    return;
+                }
+                w.quantize(i, 0, &row);
+            }
+            gemm(
+                a,
+                &w,
+                0..a.groups(),
+                0..w.groups(),
+                &mut tile,
+                WIDTH,
+                Order::Fma,
+                false,
+            );
+            dst.scatter(start, o, a.n(), &tile);
         }
-        Ok(())
-    })
+    });
+    error.into_inner().map_or(Ok(()), Err)
 }
 
 fn cpu(m: &Mat, x: &[f32], n: usize, out: &mut Vec<f32>, threads: usize) -> Result<(), String> {
@@ -225,7 +250,7 @@ fn encoder_bf16_projection_handles_partial_token_tiles() {
     assert!(out.iter().all(|v| (v - 16.).abs() < 0.001));
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn shared_input_panels_match_static_shards() {
     if !std::arch::is_aarch64_feature_detected!("i8mm") {
@@ -251,7 +276,7 @@ fn shared_input_panels_match_static_shards() {
             cpu(&mat, x, n, &mut expected, 1).unwrap();
             for threads in [1, 3, 8] {
                 let mut got = vec![f32::NAN; n * o];
-                project_panels(&mat, &a, &mut got, threads).unwrap();
+                project_panels(&mat, &a, &mut got, &panel_pool(threads).unwrap()).unwrap();
                 assert!(got
                     .iter()
                     .zip(&expected)

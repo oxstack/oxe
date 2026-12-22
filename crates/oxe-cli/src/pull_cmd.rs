@@ -296,12 +296,12 @@ fn pull(
         eprintln!("Registering {id}");
         return models_cmd::register_klein(
             config,
-            serde_json::json!({
+            image_flow::images::klein_manifest(serde_json::json!({
                 "architecture": "flux2-klein",
                 "transformer": target,
                 "text_encoder": dir.join(files[1].name()),
                 "vae": dir.join(files[2].name()),
-            }),
+            })),
         );
     }
     let (id, target) = if checkpoint {

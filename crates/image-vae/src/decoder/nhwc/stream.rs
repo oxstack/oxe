@@ -1,4 +1,4 @@
-//! Spill large direct-FP32 feature maps to anonymous disk files. Only the
+//! Spill large NHWC feature maps to anonymous disk files. Only the
 //! current bands and whole-frame row sums are resident. Never spill to tmpfs.
 use super::*;
 #[cfg(not(target_os = "macos"))]
@@ -11,6 +11,19 @@ struct Plane {
     h: usize,
     w: usize,
     c: usize,
+}
+
+// The input already includes the source halo and uses whole-frame
+// normalization. Quantization is local to each pixel and channel group.
+fn band_conv(conv: &Conv, x: &F, up: bool, cx: &Ctx) -> F {
+    if cx.int8 && i8_ok(conv, x.w) {
+        let q = quantize(x, None, cx);
+        let out = conv_i8(conv, &q, up, None, cx);
+        q.release(cx);
+        out
+    } else {
+        conv_f32(conv, x, up, None, cx)
+    }
 }
 
 impl Plane {
@@ -79,7 +92,7 @@ impl Plane {
         let lo = y.saturating_sub(1);
         let x = self.rows(lo, (end + 1).min(self.h))?;
         let a = apply_global(&x, co, true, cx, Instant::now());
-        let b = conv_f32(conv, &a, false, None, cx);
+        let b = band_conv(conv, &a, false, cx);
         Ok(band_copy(&b, y - lo, end - lo))
     }
     // Generate an upsampled view with a source halo, retaining exactly
@@ -90,7 +103,7 @@ impl Plane {
         };
         let lo = (y / 2).saturating_sub(1);
         let x = self.rows(lo, (end.div_ceil(2) + 1).min(self.h))?;
-        let b = conv_f32(conv, &x, true, None, cx);
+        let b = band_conv(conv, &x, true, cx);
         Ok(band_copy(&b, y - 2 * lo, end - 2 * lo))
     }
     fn block(self, up: Option<&Conv>, b: &ResBlock, cx: &Ctx) -> io::Result<Self> {
@@ -110,7 +123,7 @@ impl Plane {
             let lo = y.saturating_sub(1);
             let x = self.view(up, lo, (end + 1).min(h), cx)?;
             let a = apply_global(&x, &co, true, cx, Instant::now());
-            let branch = conv_f32(&b.conv1, &a, false, None, cx);
+            let branch = band_conv(&b.conv1, &a, false, cx);
             let skip = if let Some(sc) = &b.shortcut {
                 conv_f32(sc, &x, false, None, cx)
             } else {
@@ -207,5 +220,34 @@ fn wide_halos() {
         let a = out.rows(y, end).unwrap();
         let reference = &expected.data()[y * out.w * out.c..end * out.w * out.c];
         assert!(a.data() == reference, "different band {y}..{end}");
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn packed_halo_matches_full_frame() {
+    if !std::arch::is_aarch64_feature_detected!("i8mm") {
+        return;
+    }
+    let cx = Ctx::new(3, 32, true, false);
+    let c = Conv::new(
+        (0..64 * 64 * 9).map(|i| (i as f32).sin() * 0.01).collect(),
+        vec![0.01; 64],
+        64,
+        64,
+        3,
+    );
+    let x = F {
+        h: 19,
+        w: 24,
+        c: 64,
+        d: (0..19 * 24 * 64).map(|i| (i as f32).cos()).collect(),
+    };
+    let plane = Plane::new(x.h, x.w, x.c).unwrap();
+    plane.write(0, x.data()).unwrap();
+    let expected = upsample_conv(&c, x, &cx);
+    for (lo, hi) in [(0, 17), (15, 34), (31, 38)] {
+        let band = plane.view(Some(&c), lo, hi, &cx).unwrap();
+        assert_eq!(band.data(), &expected.data()[lo * 48 * 64..hi * 48 * 64]);
     }
 }

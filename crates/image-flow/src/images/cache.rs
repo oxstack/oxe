@@ -45,6 +45,7 @@ pub(super) struct Conditioning {
 pub(super) enum Transformer {
     Universal(Stamp, image_spec::Variant, bool, universal::Engine),
     Packed(Stamp, usize, Box<image_dit::fast_model::PackedKlein>),
+    NpuPacked(Stamp, usize, u32, Box<image_dit::fast_model::PackedKlein>),
     Reference(Stamp, usize, Box<crate::RefModel>),
     Streamed(Vec<Stamp>, Box<Shards>),
 }
@@ -72,12 +73,18 @@ type DecoderKey = (Stamp, &'static str, bool);
 pub(super) struct Stages {
     text: VecDeque<(TextKey, Conditioning)>,
     decoder: Option<(DecoderKey, Box<image_vae::VaeDecoder>)>,
+    pub pool: Option<sched::DetachedPool>,
     pub transformer: Option<Transformer>,
     pub budget: u64,
     pub events: Vec<Value>,
 }
 
 impl Stages {
+    pub fn release_npu(&mut self) {
+        if matches!(self.transformer, Some(Transformer::NpuPacked(..))) {
+            self.transformer = None;
+        }
+    }
     pub fn record(&mut self, stage: &str, hit: bool, start: Instant) {
         self.events
             .push(json!({"stage":stage,"hit":hit,"ms":start.elapsed().as_secs_f64()*1000.}));
@@ -95,6 +102,8 @@ impl Stages {
             self.record("encoder", true, start);
             return Ok(value);
         }
+        // FastRPC permits one live session. A new prompt may open the encoder.
+        self.release_npu();
         let value = load()?;
         let size = |k: &TextKey, v: &Conditioning| {
             v.ctx.len() * 4
@@ -136,6 +145,9 @@ impl Stages {
                 .map(|v| (key, Box::new(v)));
         }
     }
+    pub fn can_keep_split(&self) -> bool {
+        self.budget >= TEXT + VAE + DIT + SPLIT_RESERVE
+    }
     pub fn can_keep_transformer(&self) -> bool {
         self.budget >= TEXT + VAE + DIT
     }
@@ -161,12 +173,18 @@ impl ImageStageCache {
         let mut stages = std::mem::take(&mut *guard);
         stages.budget = surplus;
         if surplus < TEXT {
+            stages.pool = None;
             stages.text.clear();
         }
         if surplus < TEXT + VAE {
             stages.decoder = None;
         }
-        if !stages.can_keep_transformer() {
+        if !stages.can_keep_transformer()
+            || (matches!(
+                stages.transformer,
+                Some(Transformer::NpuPacked(_, _, 1.., _))
+            ) && !stages.can_keep_split())
+        {
             stages.transformer = None;
         }
         let result = job.run_stages(manifest, mode, cancel, &mut stages)?;
