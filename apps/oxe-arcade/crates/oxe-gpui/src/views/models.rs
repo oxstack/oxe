@@ -41,7 +41,7 @@ impl OxeArcadeView {
                     .snapshot
                     .iter()
                     .flat_map(|s| s.models.iter().chain(&s.curated))
-                    .find(|row| row["id"] == id)
+                    .find(|row| row["id"] == id || row["base_id"] == id)
                     .and_then(|row| row["fit"].as_str());
                 match fit {
                     Some("FitsComfortably") => ("Fits available RAM", GREEN),
@@ -80,7 +80,7 @@ impl OxeArcadeView {
                 self.snapshot
                     .iter()
                     .flat_map(|s| &s.models)
-                    .find(|r| r["id"] == id)
+                    .find(|r| r["id"] == id || r["base_id"] == id)
                     .and_then(stq_badge)
                     .map(|s| label(s, p.secondary)),
             );

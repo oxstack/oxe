@@ -367,9 +367,15 @@ impl OxeArcadeView {
             }
             let key = &event.keystroke;
             if key.key == "escape" {
+                if v.overlay == Some(Overlay::Pair) {
+                    v.join_key.update(cx, |s, cx| s.set_value("", w, cx));
+                }
                 v.overlay = None;
                 v.alias_edit = None;
-            } else if key.modifiers.platform || key.modifiers.control {
+            } else if (key.modifiers.platform || key.modifiers.control)
+                && !key.modifiers.alt
+                && !key.modifiers.shift
+            {
                 match key.key.as_str() {
                     "1" => v.open(Page::Home, cx),
                     "2" => v.open(Page::Models, cx),
@@ -431,8 +437,9 @@ impl OxeArcadeView {
     }
     fn switch_model(&mut self, id: String, mode: Mode) {
         if self.model != id || self.mode != mode {
+            self.stop();
+            self.note.clear();
             if self.mode != mode || self.base_id(&id) != self.base_id(&self.model) {
-                self.stop();
                 self.clear_chat();
                 self.png = None;
                 self.source = None;

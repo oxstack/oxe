@@ -129,15 +129,21 @@ impl OxeArcadeView {
         };
         let toggle = format!("{} {}", if v.enabled { "✓" } else { "○" }, info.title);
         let subtitle = v.alias.clone();
+        let model_toggle = m.id.clone();
         let mut header = row()
             .flex_wrap()
             .child(key(p, toggle, v.enabled, cx, move |view, _, _| {
                 if let Some(d) = &mut view.advertise {
+                    let mut disabled = false;
                     d.update(i, |m| {
                         if let Some(v) = m.variants.get_mut(mode) {
                             v.enabled = !v.enabled;
+                            disabled = !v.enabled;
                         }
                     });
+                    if disabled && view.alias_edit.as_ref() == Some(&(model_toggle.clone(), mode)) {
+                        view.alias_edit = None;
+                    }
                 }
             }))
             .child(label(
@@ -160,7 +166,9 @@ impl OxeArcadeView {
                             view.note = "Use a short name without spaces or slashes.".into();
                             return;
                         }
-                        if let Some(d) = &mut view.advertise {
+                        if let Some(d) = &mut view.advertise
+                            && !d.saving
+                        {
                             let was_default = d.data.recommended_client_model.as_ref()
                                 == Some(&d.data.models[i].variants[mode].alias);
                             d.update(i, |m| {
@@ -172,8 +180,8 @@ impl OxeArcadeView {
                             if was_default {
                                 d.data.recommended_client_model = Some(alias);
                             }
+                            view.alias_edit = None;
                         }
-                        view.alias_edit = None;
                     },
                 ))
                 .child(key_id(

@@ -149,9 +149,9 @@ impl OxeArcadeView {
                 .child("Launch keys apply only to the new terminal process. Your shell profile stays unchanged."),
             Overlay::Explain=>col()
                 .child(title("Explain Speedup"))
-                .child("Exact checks each guess against the full model. Higher temperature adds variety.")
-                .child("TOK/S measures how fast text appears. TTFT is the wait for the first word.")
-                .child("KV CACHE shows how much of your prompt the engine remembers. Reuse shortens the wait."),
+                .child("Exact checks each guess against the full model. Higher Creativity adds variety.")
+                .child("Speed shows how fast words appear. First word is the wait before the reply starts.")
+                .child("Reused shows how much of your prompt the engine remembered from earlier turns."),
             Overlay::Selector=>self.model_list(cx),
         };
         let scroll_id = match which {

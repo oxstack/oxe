@@ -16,6 +16,7 @@ pub(super) struct Route {
 #[derive(Default)]
 pub(super) struct Hardware {
     pub qwen4: bool,
+    pub nemo: bool,
     pub fitq: Option<oxe_control::checkpoint::Checkpoint>,
     pub moe: bool,
     pub trained: u32,
@@ -153,6 +154,7 @@ impl Hardware {
             };
         }
         let nano = || Self {
+            nemo: true,
             trained: 1_048_576,
             moe: true,
             npu: caps.npu_available,
@@ -266,9 +268,7 @@ fn configure(m: &mut ModelConfig, launch: LaunchProfile, hw: &Hardware) -> Resul
         remove_flags(args, &["--spec-type", "--spec-draft-n-max", "--draft-max"]);
         args.extend(["--spec-type".into(), "none".into()]);
     }
-    if launch.prefill == PrefillMode::CpuOnly
-        && args.windows(2).any(|w| w == ["--engine", "nemochonk"])
-    {
+    if launch.prefill == PrefillMode::CpuOnly && hw.nemo {
         args.extend(["--oxe-npu-prefill".into(), "off".into()]);
     }
 
@@ -320,8 +320,11 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                     .iter()
                     .any(|p| {
                         p.prefill.is_some_and(|v| {
-                            !matches!(v, PrefillMode::Auto | PrefillMode::CpuOnly) && !hw.npu
-                        }) || p.kv_mode == Some(KvMode::NvmePaged)
+                            matches!(v, PrefillMode::W4a8Hmx | PrefillMode::W4a8W8a8Hmx)
+                                || (!matches!(v, PrefillMode::Auto | PrefillMode::CpuOnly)
+                                    && !hw.npu)
+                        }) || p.placement.is_some_and(|v| v != CpuPlacement::Auto)
+                            || p.kv_mode == Some(KvMode::NvmePaged)
                             || (target.format == "fitq2" && p.kv_mode == Some(KvMode::Q8))
                             || (!hw.quant && p.kv_mode == Some(KvMode::Q4))
                     })

@@ -54,7 +54,7 @@ fn describe(
         if !hw.qwen4 || fitq.is_some() {
             prefill.push(StrictHybrid);
         }
-        if (hw.can_pack_w4a8() || fitq.is_some()) && caps.w4a8_moe_supported {
+        if hw.can_pack_w4a8() && caps.w4a8_moe_supported {
             prefill.push(W4a8Hmx);
             if caps.w8a8_supported {
                 prefill.push(W4a8W8a8Hmx);
@@ -70,7 +70,7 @@ fn describe(
         kv.push(KvMode::NvmePaged);
     }
     let mut placement = vec![CpuPlacement::Auto];
-    if chat && !m.arguments.iter().any(|a| a == "--oxe-cpus") {
+    if chat && fitq.is_none() && !m.arguments.iter().any(|a| a == "--oxe-cpus") {
         if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             placement.push(CpuPlacement::Quiet);
         }
