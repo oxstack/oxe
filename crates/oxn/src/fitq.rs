@@ -88,14 +88,299 @@ pub struct Stats {
     pub refined: u32,
 }
 
+/// A session-0 command. Complete it on the same backend before reusing its slots.
+#[must_use]
+pub struct Submission(pub(crate) Completion);
+pub(crate) enum Completion {
+    Completed([u32; 12]),
+    #[cfg(feature = "device")]
+    InFlight(u32),
+}
+/// Low-level FITQ/BF16 doorbell. Prefer the typed staging methods, which
+/// retain the mappings and drain outstanding work on drop.
+pub trait Stream {
+    fn stream_submit_bf16(&mut self, a: [u32; 8]) -> Result<Submission, String>;
+    fn stream_submit_fitq(&mut self, a: [u32; 8]) -> Result<Submission, String>;
+    fn stream_submit_moe(&mut self, a: [u32; 8]) -> Result<Submission, String>;
+    fn stream_wait_u32_rsp(&mut self, p: Submission) -> Result<[u32; 12], String>;
+}
+pub(crate) fn check_slots(a: &[u32; 8]) -> Result<(), String> {
+    if a[..3].iter().any(|&slot| slot as usize >= MAX_SLOTS - 1) {
+        return Err("FITQ2: reserved slot".into());
+    }
+    Ok(())
+}
 pub(crate) mod sealed {
     use super::*;
-    pub trait Engine: Backend {
+    pub trait Engine: Backend + Stream {
         fn fitq_slots(&mut self) -> Result<usize, String>;
         fn execute_bf16(&mut self, a: [u32; 8]) -> Result<u32, String>;
         fn execute_moe(&mut self, a: [u32; 8]) -> Result<[u32; 12], String>;
         fn execute_fitq(&mut self, a: [u32; 8]) -> Result<[u32; 12], String>;
     }
+}
+fn pack_rows(data: &mut [u8], act: &[i8], m: usize, k: usize) {
+    for r in (0..m).step_by(4) {
+        for b in 0..k / 128 {
+            let off = (b * m + r / 64 * 64) * 128 + r % 64 / 4 * 128;
+            let mut sums = [0i32; 4];
+            for lane in 0..8 {
+                let at = off + lane / 2 * 2048 + lane % 2 * 64;
+                let quad = &mut data[at..][..64];
+                let rows: [&[i8]; 4] =
+                    std::array::from_fn(|i| &act[(r + i) * k + b * 128 + lane * 16..][..16]);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    use std::arch::aarch64::*;
+                    // SAFETY: each row spans 16 bytes, the interleaved
+                    // destination spans 4*16 bytes. Signed partial sums fit i16.
+                    unsafe {
+                        let [a, b, c, d] = std::array::from_fn(|i| {
+                            let v = vld1q_s8(rows[i].as_ptr());
+                            sums[i] += i32::from(vaddlvq_s8(v));
+                            veorq_u8(vreinterpretq_u8_s8(v), vdupq_n_u8(128))
+                        });
+                        vst4q_u8(quad.as_mut_ptr(), uint8x16x4_t(a, b, c, d));
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for (j, dst) in quad.chunks_exact_mut(4).enumerate() {
+                    for i in 0..4 {
+                        sums[i] += i32::from(rows[i][j]);
+                        dst[i] = rows[i][j] as u8 ^ 128;
+                    }
+                }
+            }
+            for (i, sum) in sums.iter().enumerate() {
+                let pos = m * k + (b * m + r + i) * 4;
+                data[pos..pos + 4].copy_from_slice(&sum.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Binary-compatible with fitq::activation::Activation128.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BlockAct {
+    pub q: [i8; 128],
+    pub scale: f32,
+    pub sum: i32,
+}
+const _: () = {
+    assert!(std::mem::size_of::<BlockAct>() == 136);
+    assert!(std::mem::offset_of!(BlockAct, scale) == 128);
+    assert!(std::mem::offset_of!(BlockAct, sum) == 132);
+};
+
+/// One independent K block. Pass an empty alpha slice for raw projections.
+/// Signed zero pads to 0x80 in the HMX unsigned activation format.
+pub fn pack_crouton_k_block(
+    croutons: &mut [u8],
+    sums: &mut [i32],
+    alphas: &mut [f32],
+    src: &[BlockAct],
+    m_pad: usize,
+) -> Result<(), String> {
+    if !(64..=2048).contains(&m_pad)
+        || !m_pad.is_multiple_of(64)
+        || src.len() > m_pad
+        || croutons.len() != 128 * m_pad
+        || sums.len() != m_pad
+        || (!alphas.is_empty() && alphas.len() != m_pad)
+    {
+        return Err("FITQ2: block size".into());
+    }
+    const ZERO: BlockAct = BlockAct {
+        q: [0; 128],
+        scale: 0.,
+        sum: 0,
+    };
+    for r in (0..m_pad).step_by(4) {
+        let rows: [_; 4] = std::array::from_fn(|i| src.get(r + i).unwrap_or(&ZERO));
+        for (i, row) in rows.iter().enumerate() {
+            sums[r + i] = row.sum;
+            if !alphas.is_empty() {
+                alphas[r + i] = row.scale;
+            }
+        }
+        let off = r / 64 * 8192 + r % 64 / 4 * 128;
+        for lane in 0..8 {
+            let at = off + lane / 2 * 2048 + lane % 2 * 64;
+            let quad = &mut croutons[at..at + 64];
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                // SAFETY: each 128-byte row covers eight lanes and quad covers four interleaved lanes.
+                unsafe {
+                    let [a, b, c, d] = rows.map(|row| {
+                        veorq_u8(
+                            vreinterpretq_u8_s8(vld1q_s8(row.q.as_ptr().add(lane * 16))),
+                            vdupq_n_u8(128),
+                        )
+                    });
+                    vst4q_u8(quad.as_mut_ptr(), uint8x16x4_t(a, b, c, d));
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for (j, dst) in quad.chunks_exact_mut(4).enumerate() {
+                for i in 0..4 {
+                    dst[i] = rows[i].q[lane * 16 + j] as u8 ^ 128;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+/// Split the first three slices into K/128 independent chunks for parallel packing.
+/// On reuse these slices are empty. Tail contains unit, row scales and signs.
+pub struct PreparedSlot<'a> {
+    pub croutons: &'a mut [u8],
+    pub sums: &'a mut [i32],
+    pub alphas: &'a mut [f32],
+    pub tail: &'a mut [u8],
+    pub weights: &'a mut [u8],
+}
+pub enum PreparedOutput<'a> {
+    Raw(&'a mut [i32]),
+    Scaled(&'a mut [f32]),
+}
+
+impl<'a> Staging<'a> {
+    fn idle(&self) -> Result<(), String> {
+        if self.pending.is_some() || self.backend.session_failed() {
+            Err("FITQ2: busy or failed".into())
+        } else {
+            Ok(())
+        }
+    }
+    /// Allocate BF16 banks above this staging area, preserving LIFO teardown.
+    pub fn bf16(
+        &mut self,
+        shapes: &[crate::bf16::Shape],
+        mode: crate::bf16::Mode,
+    ) -> Result<crate::bf16::Staging<'_>, String> {
+        self.idle()?;
+        crate::bf16::Staging::new(self.backend, shapes, mode)
+    }
+    /// Reuse requires a successfully completed projection with the same M, K
+    /// and scaling format. The caller is responsible for input identity.
+    pub fn prepare_buffers(
+        &mut self,
+        shape: Shape,
+        scaled: bool,
+        reuse_x: bool,
+    ) -> Result<PreparedSlot<'_>, String> {
+        self.idle()?;
+        self.prepared = None;
+        let [xb, wb, yb] = shape.sizes(scaled)?;
+        let [x, w, y] = [self.buf[0], self.buf[1 + self.next], self.buf[3]];
+        let Shape { m, k, .. } = shape;
+        if xb > x.len
+            || wb > w.len
+            || yb > y.len
+            || reuse_x && self.reusable != Some((m, k, scaled))
+        {
+            return Err("FITQ2: capacity or reuse".into());
+        }
+        self.prepared = Some((shape, scaled));
+        self.reusable = None;
+        // SAFETY: distinct exclusive live mappings checked against the validated sizes.
+        let (data, weights) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(x.ptr, xb),
+                std::slice::from_raw_parts_mut(w.ptr, wb),
+            )
+        };
+        let (croutons, rest) = data.split_at_mut(m * k);
+        let (sums, rest) = rest.split_at_mut(m * k / 32);
+        let (alphas, tail) = rest.split_at_mut(if scaled { m * k / 32 } else { 0 });
+        let len = if reuse_x { 0 } else { m * k / 128 };
+        // SAFETY: the mappings are page aligned, offsets are multiples of four,
+        // all bit patterns valid and the three regions disjoint.
+        unsafe {
+            Ok(PreparedSlot {
+                croutons: &mut croutons[..len * 128],
+                sums: std::slice::from_raw_parts_mut(sums.as_mut_ptr().cast(), len),
+                alphas: std::slice::from_raw_parts_mut(
+                    alphas.as_mut_ptr().cast(),
+                    if scaled { len } else { 0 },
+                ),
+                tail,
+                weights,
+            })
+        }
+    }
+    /// Submit the current direct buffers after all packing workers have joined.
+    /// Call wait_prepared before modifying any slot.
+    pub fn submit_prepared(&mut self) -> Result<(), String> {
+        self.idle()?;
+        let (shape, scaled) = self.prepared.take().ok_or("FITQ2: no buffers")?;
+        let Shape { m, k, n, code } = shape;
+        let cmd = self.backend.stream_submit_fitq([
+            self.buf[0].slot,
+            self.buf[1 + self.next].slot,
+            self.buf[3].slot,
+            m as _,
+            k as _,
+            n as _,
+            code as _,
+            scaled as _,
+        ])?;
+        self.pending = Some(Pending {
+            command: cmd,
+            elements: m * n,
+            scaled,
+            dense_input: Some((m, k)),
+        });
+        self.next ^= 1;
+        Ok(())
+    }
+    /// Stage native expert weights. Finish with wait_prepared and Scaled output.
+    pub fn submit_moe(&mut self, k: usize, ff: usize, experts: &[Expert]) -> Result<(), String> {
+        let batch = self.prepare_moe_native(k, ff, experts, 0)?;
+        batch.check_vtcm(0)?;
+        let len = batch.yb / 4;
+        let cmd = batch.backend.stream_submit_moe(batch.cmd)?;
+        self.pending = Some(Pending {
+            command: cmd,
+            elements: len,
+            scaled: true,
+            dense_input: None,
+        });
+        Ok(())
+    }
+    /// Drain a dense or MoE submission and copy exactly its logical output.
+    pub fn wait_prepared(&mut self, out: PreparedOutput<'_>) -> Result<Stats, String> {
+        let Pending {
+            command: cmd,
+            elements: len,
+            scaled,
+            dense_input,
+        } = self.pending.take().ok_or("FITQ2: no submission")?;
+        let v = self.backend.stream_wait_u32_rsp(cmd)?;
+        self.reusable = dense_input.map(|(m, k)| (m, k, scaled));
+        let dst = match out {
+            PreparedOutput::Raw(o) if !scaled && o.len() == len => o.as_mut_ptr().cast::<u8>(),
+            PreparedOutput::Scaled(o) if scaled && o.len() == len => o.as_mut_ptr().cast::<u8>(),
+            _ => return Err("FITQ2: output".into()),
+        };
+        // SAFETY: completed command and exact validated output byte count.
+        unsafe { dst.copy_from_nonoverlapping(self.buf[3].ptr, len * 4) };
+        Ok(Stats::from_response(v))
+    }
+    pub fn dispatch(&mut self, out: PreparedOutput<'_>) -> Result<Stats, String> {
+        self.submit_prepared()?;
+        self.wait_prepared(out)
+    }
+}
+
+struct Pending {
+    command: Submission,
+    elements: usize,
+    scaled: bool,
+    // Only a dense projection leaves the activation layout intact.
+    dense_input: Option<(usize, usize)>,
 }
 /// Four exclusive session-0 mappings, including two weight slots capped at 64 MiB each.
 /// The backend borrow prevents remapping or releasing a slot during execution.
@@ -103,9 +388,15 @@ pub struct Staging<'a> {
     backend: &'a mut dyn sealed::Engine,
     buf: Vec<Buf>,
     next: usize,
+    prepared: Option<(Shape, bool)>,
+    reusable: Option<(usize, usize, bool)>,
+    pending: Option<Pending>,
 }
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            let _ = self.backend.stream_wait_u32_rsp(pending.command);
+        }
         while let Some(b) = self.buf.pop() {
             if self.backend.free_last(b).is_err() {
                 break;
@@ -128,6 +419,9 @@ impl<'a> Staging<'a> {
             backend,
             buf: Vec::with_capacity(4),
             next: 0,
+            prepared: None,
+            reusable: None,
+            pending: None,
         };
         for size in [x, w, w, y] {
             let b = s.backend.alloc(0, size.next_multiple_of(4096))?;
@@ -147,6 +441,9 @@ impl<'a> Staging<'a> {
         output: Output<'_>,
     ) -> Result<Stats, String> {
         let Shape { m, k, n, code } = shape;
+        self.idle()?;
+        self.prepared = None;
+        self.reusable = None;
         let (mode, len) = match &output {
             Output::Raw(o) => (0, o.len()),
             Output::Scaled(_, o) => (1, o.len()),
@@ -166,43 +463,7 @@ impl<'a> Staging<'a> {
         }
         // SAFETY: sealed backends allocate distinct live mappings; bounds checked above.
         let data = unsafe { std::slice::from_raw_parts_mut(x.ptr, xb) };
-        for r in (0..m).step_by(4) {
-            for b in 0..k / 128 {
-                let off = (b * m + r / 64 * 64) * 128 + r % 64 / 4 * 128;
-                let mut sums = [0i32; 4];
-                for lane in 0..8 {
-                    let at = off + lane / 2 * 2048 + lane % 2 * 64;
-                    let quad = &mut data[at..][..64];
-                    let rows: [&[i8]; 4] =
-                        std::array::from_fn(|i| &act[(r + i) * k + b * 128 + lane * 16..][..16]);
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        use std::arch::aarch64::*;
-                        // SAFETY: each row spans 16 bytes, the interleaved
-                        // destination spans 4*16 bytes. Signed partial sums fit i16.
-                        unsafe {
-                            let [a, b, c, d] = std::array::from_fn(|i| {
-                                let v = vld1q_s8(rows[i].as_ptr());
-                                sums[i] += i32::from(vaddlvq_s8(v));
-                                veorq_u8(vreinterpretq_u8_s8(v), vdupq_n_u8(128))
-                            });
-                            vst4q_u8(quad.as_mut_ptr(), uint8x16x4_t(a, b, c, d));
-                        }
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    for (j, dst) in quad.chunks_exact_mut(4).enumerate() {
-                        for i in 0..4 {
-                            sums[i] += i32::from(rows[i][j]);
-                            dst[i] = rows[i][j] as u8 ^ 128;
-                        }
-                    }
-                }
-                for (i, sum) in sums.iter().enumerate() {
-                    let pos = m * k + (b * m + r + i) * 4;
-                    data[pos..pos + 4].copy_from_slice(&sum.to_le_bytes());
-                }
-            }
-        }
+        pack_rows(data, act, m, k);
         if let Output::Scaled(s, _) | Output::ScaledQFloat(s, _) = &output {
             if s.row.len() != n
                 || s.alpha.len() != m * k / 128
@@ -235,7 +496,12 @@ impl<'a> Staging<'a> {
         };
         // SAFETY: synchronous completion, both slices have yb live bytes.
         unsafe { dst.copy_from_nonoverlapping(y.ptr, yb) };
-        Ok(Stats {
+        Ok(Stats::from_response(v))
+    }
+}
+impl Stats {
+    fn from_response(v: [u32; 12]) -> Self {
+        Self {
             us: v[0],
             cycles: v[1],
             probe_cycles: v[2],
@@ -244,7 +510,7 @@ impl<'a> Staging<'a> {
             workers: v[5],
             vtcm: v[6],
             refined: v[7],
-        })
+        }
     }
 }
 
@@ -443,6 +709,9 @@ impl<'a> Staging<'a> {
         offset: usize,
         packed: bool,
     ) -> Result<ResidentMoe<'_>, String> {
+        self.idle()?;
+        self.prepared = None;
+        self.reusable = None;
         let [xb, wb, yb] = layout(k, ff, experts)?;
         let (x, w, y) = (self.buf[0], self.buf[1 + self.next], self.buf[3]);
         if xb > x.len
@@ -867,4 +1136,52 @@ mod tests {
         assert!(Staging::new(&mut emu, s).is_err());
         assert_eq!(emu.fitq_slots().unwrap(), MAX_SLOTS - 4);
     }
+}
+
+#[test]
+#[ignore = "release-mode host packing benchmark"]
+fn pack_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    let (m, k) = (1024, 2048);
+    let a: Vec<_> = (0..m * k).map(|i| (i * 37 + i / 128) as i8).collect();
+    let blocks: Vec<_> = (0..m * k / 128)
+        .map(|i| {
+            let q: [i8; 128] = a[(i % m) * k + i / m * 128..][..128].try_into().unwrap();
+            BlockAct {
+                q,
+                sum: q.iter().map(|&v| i32::from(v)).sum(),
+                scale: 1.,
+            }
+        })
+        .collect();
+    let mut legacy = vec![0; m * k + m * k / 32];
+    let mut direct = vec![0; m * k];
+    let mut sums = vec![0; m * k / 128];
+    let mut times = [vec![], vec![]];
+    for _ in 0..51 {
+        let t = Instant::now();
+        pack_rows(black_box(&mut legacy), &a, m, k);
+        times[0].push(t.elapsed());
+        let t = Instant::now();
+        for ((src, c), s) in blocks
+            .chunks_exact(m)
+            .zip(black_box(&mut direct).chunks_exact_mut(m * 128))
+            .zip(black_box(&mut sums).chunks_exact_mut(m))
+        {
+            pack_crouton_k_block(c, s, &mut [], src, m).unwrap();
+        }
+        times[1].push(t.elapsed());
+    }
+    assert_eq!(legacy[..m * k], direct);
+    assert!(legacy[m * k..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(sums)
+        .all(|(b, v)| *b == v.to_le_bytes()));
+    let [before, after] = times.map(|mut t| {
+        t.sort();
+        t[25]
+    });
+    eprintln!("pack M={m} K={k} row-major={before:?} block-major={after:?}");
 }

@@ -15,38 +15,16 @@ entry fitq_sdot
  sdot v1.4s,v19.16b,v0.4b[3]
  str q1,[x9],64
 .endm
-Ldot:
- mov x8,x1
- mov x9,x2
- cmp x3,#1
- b.eq Lsingle
- cmp x3,#4
- b.eq Lfour
- cmp x3,#8
- b.eq Leight
- cmp x3,#16
- b.eq Lsixteen
- mov x10,x3
-1: single
- subs x10,x10,#1
- b.ne 1b
+ .irp count,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1
+Ldot_\count:
+ single
+ .endr
+Ldot_0:
  br x15
-Lsixteen:
- .rept 8
- single
+Ldot_offsets:
+ .irp count,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16
+ .long Ldot_\count-Ldot_offsets
  .endr
-Leight:
- .rept 4
- single
- .endr
-Lfour:
- .rept 3
- single
- .endr
-Lsingle:
- single
- br x15
-
 .macro dual_single
  ldr q0,[x8],136
  ldp q1,q2,[x9]
@@ -60,37 +38,16 @@ Lsingle:
  sdot v2.4s,v23.16b,v0.4b[3]
  stp q1,q2,[x9],64
 .endm
-Ldual_dot:
- mov x8,x1
- mov x9,x2
- cmp x3,#1
- b.eq Ldual_one
- cmp x3,#4
- b.eq Ldual_four
- cmp x3,#8
- b.eq Ldual_eight
- cmp x3,#16
- b.eq Ldual_sixteen
- mov x10,x3
-1: dual_single
- subs x10,x10,#1
- b.ne 1b
+ .irp count,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,dot
+Ldual_\count:
+ dual_single
+ .endr
+Ldual_0:
  br x15
-Ldual_sixteen:
- .rept 8
- dual_single
+Ldual_offsets:
+ .irp count,0,dot,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16
+ .long Ldual_\count-Ldual_offsets
  .endr
-Ldual_eight:
- .rept 4
- dual_single
- .endr
-Ldual_four:
- .rept 3
- dual_single
- .endr
-Ldual_one:
- dual_single
- br x15
 #ifdef __APPLE__
 #define STRIP _fitq_strip_sdot
 #else

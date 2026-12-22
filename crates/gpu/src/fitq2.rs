@@ -18,10 +18,12 @@ pub enum CodeId {
     Fq3p5,
     Fq4,
     Fq6,
+    T1p5,
 }
 impl CodeId {
     pub fn tile_words(self) -> usize {
         match self {
+            Self::T1p5 => 12,
             Self::Fq2 => 16,
             Self::Fq2p5 => 20,
             Self::Fq3 => 24,
@@ -43,6 +45,7 @@ impl CodeId {
             };
         }
         match self {
+            Self::T1p5 => shader!("t1p5"),
             Self::Fq2 => shader!("fq2"),
             Self::Fq2p5 => shader!("fq2p5"),
             Self::Fq3 => shader!("fq3"),
@@ -91,7 +94,7 @@ pub enum Mode {
     Scaled,
 }
 pub enum Output<'a> {
-    /// Doubled centre-corrected integers [M,K/128,N].
+    /// Centre-corrected integers (x256 for T1p5, x2 otherwise) [M,K/128,N].
     Raw(&'a mut [i32]),
     /// FP32 [M,N].
     Scaled(&'a mut [f32]),
@@ -104,7 +107,7 @@ pub struct Plan {
     shape: Shape,
     mode: Mode,
     panels: Vec<Panel>,
-    input: Vec<u32>,
+    width: usize,
 }
 
 impl Plan {
@@ -164,63 +167,96 @@ impl Plan {
         if host.is_some() && n > max_cols {
             return Err("FITQ host import exceeds single descriptor limit".into());
         }
-        let mut panels = Vec::new();
-        // Wide panels share 8 x 32 activation words in workgroup memory.
-        // All lanes load that tile, including the padded rows of a tail.
-        // Small expert panels lose occupancy with eight accumulators.
-        let rows = if m == 1 {
-            1
-        } else if m >= 8 && n >= 65536 {
-            8
-        } else {
-            4
-        };
-        let input = vec![0; 5 + n.min(max_cols) + m.next_multiple_of(rows) * blocks * 34];
+        let mut panels: Vec<Panel> = Vec::new();
+        let width = n.min(max_cols);
+        let capacity = bucket(m);
+        let input_words = 6 + n + capacity * blocks * 34;
         for start in (0..n).step_by(max_cols) {
             let cols = (n - start).min(max_cols);
-            let kernel = Kernel {
-                lengths: [
-                    k / 16 * (cols / 16) * code.tile_words() * 4,
-                    input.len() * 4,
-                    m * stripes * cols * 4,
-                ],
-                code: code.shader(rows),
-                groups: Some([
-                    cols.div_ceil(64) as u32,
-                    (m.div_ceil(rows) * stripes) as u32,
-                ]),
-                cache_readback: true,
-                ffn: false,
+            let kernel_for = |batch: usize| {
+                let rows = if batch == 1 {
+                    1
+                } else if batch >= 8 && n >= 65536 {
+                    8
+                } else {
+                    4
+                };
+                Kernel {
+                    lengths: [
+                        k / 16 * (cols / 16) * code.tile_words() * 4,
+                        input_words * 4,
+                        m * stripes * cols * 4,
+                    ],
+                    code: code.shader(rows),
+                    groups: Some([
+                        cols.div_ceil(64) as u32,
+                        (batch.div_ceil(rows) * stripes) as u32,
+                    ]),
+                    cache_readback: true,
+                    ffn: false,
+                }
             };
             // SAFETY: validated sizes and dispatch match fitq2.comp. Queue
             // retains any imported allocation until vkFreeMemory completes.
-            let queue =
-                unsafe { Queue::init(Some(External::Fitq(host.take())), kernel) }.map_err(|e| {
-                    format!(
-                        "FITQ requires Adreno Vulkan 1.3, accelerated packed mixed \
+            let mut queue = unsafe {
+                if let Some(first) = panels.first() {
+                    Queue::on_device(
+                        first.queue.owner.clone(),
+                        Some(External::Fitq(None)),
+                        kernel_for(1),
+                        Some(first.queue.buffers[1].handle),
+                        start as u32,
+                    )
+                } else {
+                    Queue::init(Some(External::Fitq(host.take())), kernel_for(1))
+                }
+            }
+            .map_err(|e| {
+                format!(
+                    "FITQ requires Adreno Vulkan 1.3, accelerated packed mixed \
                     shaderIntegerDotProduct and HOST_CACHED coherent memory \
                     (import requires VK_EXT_external_memory_host): {e:?}"
-                    )
-                })?;
+                )
+            })?;
+            for batch in BUCKETS.into_iter().skip(1).take_while(|&b| b <= capacity) {
+                // SAFETY: stable bindings and shader guards every store by actual row count.
+                unsafe { queue.record(kernel_for(batch)) }
+                    .map_err(|e| format!("FITQ pipeline: {e:?}"))?;
+            }
             panels.push(Panel { queue, cols });
         }
+        // SAFETY: only the first panel owns binding 1. Initialize its entire
+        // capacity before creating typed slices for any batch size.
+        let input = &panels[0].queue.buffers[1];
+        unsafe { input.mapped.unwrap().as_ptr().write_bytes(0, input.len) };
         Ok(Self {
             shape,
             mode,
             panels,
-            input,
+            width,
         })
     }
-    pub fn run(&mut self, x: &Input<'_>, mut out: Output<'_>) -> R<()> {
+    pub fn run(&mut self, x: &Input<'_>, out: Output<'_>) -> R<()> {
+        self.submit_async(self.shape.m, x, false)?.finish(out)
+    }
+    pub fn weight_bytes(&self) -> usize {
+        self.panels.iter().map(|p| p.queue.buffers[0].len).sum()
+    }
+    /// Use a plan with shape.m=64 for all six dispatch sizes. Prechecked
+    /// callers guarantee exact per-block sums (verified in debug builds).
+    pub fn submit_async(
+        &mut self,
+        rows: usize,
+        x: &Input<'_>,
+        prechecked: bool,
+    ) -> R<PendingBatch<'_>> {
         let Shape { m, k, n, .. } = self.shape;
+        if rows == 0 || rows > m {
+            return Err("FITQ row capacity".into());
+        }
         let blocks = k / 128;
-        let mb = m * blocks;
-        let valid = match &out {
-            Output::Raw(y) => self.mode == Mode::Raw && y.len() == mb * n,
-            Output::Scaled(y) => self.mode == Mode::Scaled && y.len() == m * n,
-        };
-        if !valid
-            || x.a_i8.len() != m * k
+        let mb = rows * blocks;
+        if x.a_i8.len() != rows * k
             || x.sum_a.len() != mb
             || x.alpha_b.len() != mb
             || x.s_row.len() != n
@@ -228,49 +264,118 @@ impl Plan {
             || !x.alpha_b.iter().chain(x.s_row).all(|v| v.is_finite())
             || self.panels.iter().any(|p| p.queue.failed)
         {
-            return Err("invalid FITQ input, output or failed queue".into());
+            return Err("invalid FITQ input or failed queue".into());
         }
-        if x.a_i8
-            .as_chunks::<128>()
-            .0
-            .iter()
-            .zip(x.sum_a)
-            .any(|(a, &s)| a.iter().map(|&v| i32::from(v)).sum::<i32>() != s)
-        {
+        let sums_valid = || {
+            x.a_i8
+                .as_chunks::<128>()
+                .0
+                .iter()
+                .zip(x.sum_a)
+                .all(|(a, &s)| a.iter().map(|&v| i32::from(v)).sum::<i32>() == s)
+        };
+        if prechecked {
+            debug_assert!(sums_valid())
+        } else if !sums_valid() {
             return Err("FITQ activation sum mismatch".into());
         }
+        let batch = bucket(rows);
+        let index = BUCKETS.iter().position(|&b| b == batch).unwrap();
+        let input = &self.panels[0].queue.buffers[1];
+        // SAFETY: exclusive initialized coherent mapping. All prior fences completed.
+        let data = unsafe {
+            let p = input.mapped.unwrap().as_ptr().cast::<u32>();
+            let len = 6 + n + batch * blocks * 34;
+            debug_assert!(len * 4 <= input.len);
+
+            std::slice::from_raw_parts_mut(p, len)
+        };
+        data[6 + n + mb * 34..].fill(0);
+        data[..6].copy_from_slice(&[
+            n as _,
+            blocks as _,
+            rows as _,
+            (self.mode == Mode::Raw) as _,
+            x.unit.to_bits(),
+            self.width as _,
+        ]);
+        for (dst, s) in data[6..6 + n].iter_mut().zip(x.s_row) {
+            *dst = s.to_bits()
+        }
+        for (i, a) in x.a_i8.as_chunks::<128>().0.iter().enumerate() {
+            let d = &mut data[6 + n + 34 * i..];
+            d[0] = x.sum_a[i] as u32;
+            d[1] = x.alpha_b[i].to_bits();
+            for (dst, w) in d[2..].iter_mut().zip(a.as_chunks::<4>().0) {
+                *dst = u32::from_le_bytes(w.map(|v| v as u8))
+            }
+        }
+        let mut pending = PendingBatch {
+            plan: self,
+            rows,
+            submitted: 0,
+        };
+        for panel in &mut pending.plan.panels {
+            let q = &mut panel.queue;
+            let cmd = q.variants.get(index).map_or(q.cmd, |slot| slot.1);
+            q.submit_cmd(cmd)?;
+            pending.submitted += 1;
+        }
+        Ok(pending)
+    }
+}
+const BUCKETS: [usize; 6] = [1, 4, 8, 16, 32, 64];
+fn bucket(m: usize) -> usize {
+    BUCKETS.into_iter().find(|&b| b >= m).unwrap()
+}
+pub struct PendingBatch<'a> {
+    plan: &'a mut Plan,
+    rows: usize,
+    submitted: usize,
+}
+impl Drop for PendingBatch<'_> {
+    fn drop(&mut self) {
+        let _ = self.drain();
+    }
+}
+impl PendingBatch<'_> {
+    fn drain(&mut self) -> R<()> {
+        let mut status = Ok(());
+        for p in &mut self.plan.panels[..self.submitted] {
+            if let Err(e) = p.queue.wait() {
+                status = Err(e)
+            }
+        }
+        self.submitted = 0;
+        status
+    }
+    pub fn finish(mut self, mut out: Output<'_>) -> R<()> {
+        self.drain()?;
+        let m = self.rows;
+        let Shape { k, n, .. } = self.plan.shape;
+        let stripes = if self.plan.mode == Mode::Raw {
+            k / 128
+        } else {
+            1
+        };
+        let valid = match &out {
+            Output::Raw(y) => self.plan.mode == Mode::Raw && y.len() == m * stripes * n,
+            Output::Scaled(y) => self.plan.mode == Mode::Scaled && y.len() == m * n,
+        };
+        if !valid {
+            return Err("FITQ output".into());
+        }
         let mut start = 0;
-        for Panel { queue, cols } in &mut self.panels {
+        for Panel { queue, cols } in &self.plan.panels {
             let cols = *cols;
-            let data = &mut self.input;
-            data[..5].copy_from_slice(&[
-                cols as u32,
-                blocks as u32,
-                m as u32,
-                (self.mode == Mode::Raw) as u32,
-                x.unit.to_bits(),
-            ]);
-            for (dst, s) in data[5..5 + cols].iter_mut().zip(&x.s_row[start..]) {
-                *dst = s.to_bits();
-            }
-            for (i, a) in x.a_i8.as_chunks::<128>().0.iter().enumerate() {
-                let d = &mut data[5 + cols + 34 * i..];
-                d[0] = x.sum_a[i] as u32;
-                d[1] = x.alpha_b[i].to_bits();
-                for (dst, w) in d[2..].iter_mut().zip(a.as_chunks::<4>().0) {
-                    *dst = u32::from_le_bytes(w.map(|v| v as u8));
-                }
-            }
-            // SAFETY: initialized u32 words have no padding, binding 1 is exactly this size.
-            queue.write(1, unsafe {
-                std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 4)
-            });
-            queue.dispatch()?;
             let b = &queue.buffers[2];
             // SAFETY: host barrier + completed fence, coherent aligned mapping;
             // every output word was written, and this borrow ends before reuse.
             let src = unsafe {
-                std::slice::from_raw_parts(b.mapped.unwrap().as_ptr().cast::<u32>(), b.len / 4)
+                std::slice::from_raw_parts(
+                    b.mapped.unwrap().as_ptr().cast::<u32>(),
+                    m * stripes * cols,
+                )
             };
             for (i, row) in src.chunks_exact(cols).enumerate() {
                 let pos = i * n + start;

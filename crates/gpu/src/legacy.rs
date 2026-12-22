@@ -98,9 +98,26 @@ struct Kernel {
     ffn: bool,
 }
 
+// A FITQ plan's panels share one logical device and one Vulkan queue.
+// Plan serializes all submissions and waits before writing the shared input.
+struct LogicalDevice {
+    context: Context,
+    device: Device,
+    pd: vk::PhysicalDevice,
+    family: u32,
+}
+impl Drop for LogicalDevice {
+    fn drop(&mut self) {
+        // SAFETY: each queue waited idle and released its resources before the last owner.
+        unsafe { self.device.destroy_device(None) }
+    }
+}
 struct Queue {
     failed: bool,
-    context: Context,
+    owner: std::sync::Arc<LogicalDevice>,
+    variants: Vec<(vk::Pipeline, vk::CommandBuffer)>,
+    set: vk::DescriptorSet,
+    panel_start: u32,
     device: Device,
     queue: vk::Queue,
     buffers: [Buffer; 3],
@@ -127,6 +144,9 @@ impl Drop for Queue {
             d.destroy_fence(self.done, None);
             d.destroy_command_pool(self.pool, None);
             d.destroy_pipeline(self.pipeline, None);
+            for &(pipeline, _) in &self.variants {
+                d.destroy_pipeline(pipeline, None);
+            }
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_pool(self.sets, None);
             d.destroy_descriptor_set_layout(self.bindings, None);
@@ -137,7 +157,6 @@ impl Drop for Queue {
                 d.destroy_buffer(b.handle, None);
                 d.free_memory(b.memory, None);
             }
-            d.destroy_device(None);
         }
     }
 }
@@ -328,10 +347,34 @@ impl Queue {
         shared: Option<External>,
         kernel: Kernel,
     ) -> Result<Self, vk::Result> {
-        let queue = device.get_device_queue(family, 0);
+        Self::on_device(
+            std::sync::Arc::new(LogicalDevice {
+                context,
+                device,
+                pd,
+                family,
+            }),
+            shared,
+            kernel,
+            None,
+            0,
+        )
+    }
+    unsafe fn on_device(
+        owner: std::sync::Arc<LogicalDevice>,
+        shared: Option<External>,
+        kernel: Kernel,
+        input: Option<vk::Buffer>,
+        panel_start: u32,
+    ) -> Result<Self, vk::Result> {
+        let device = owner.device.clone();
+        let queue = device.get_device_queue(owner.family, 0);
         let mut s = Self {
             failed: false,
-            context,
+            owner,
+            variants: vec![],
+            set: Default::default(),
+            panel_start,
             device,
             queue,
             buffers: Default::default(),
@@ -344,7 +387,7 @@ impl Queue {
             cmd: Default::default(),
             done: Default::default(),
         };
-        s.prepare(pd, family, kernel)?;
+        s.prepare(s.owner.pd, s.owner.family, kernel, input)?;
         Ok(s)
     }
 
@@ -353,9 +396,10 @@ impl Queue {
         pd: vk::PhysicalDevice,
         family: u32,
         kernel: Kernel,
+        input: Option<vk::Buffer>,
     ) -> Result<(), vk::Result> {
         let d = &self.device;
-        let i = &self.context.instance;
+        let i = &self.owner.context.instance;
         let types = i.get_physical_device_memory_properties(pd);
         let lengths = kernel.lengths;
         let dma = self.shared.as_ref().and_then(External::dma_fd);
@@ -371,6 +415,13 @@ impl Queue {
         for (n, b) in self.buffers.iter_mut().enumerate() {
             b.len = lengths[n];
             let size = b.len as u64;
+            if let (1, Some(handle)) = (n, input) {
+                // Binding only. The first panel owns this coherent allocation.
+                desc[n] = vk::DescriptorBufferInfo::default()
+                    .buffer(handle)
+                    .range(size);
+                continue;
+            }
             let external = dma.filter(|_| n == 0);
             let host = host_ptr.filter(|_| n == 0);
             let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
@@ -486,8 +537,13 @@ impl Queue {
             None,
         )?;
         let layouts = [self.bindings];
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(4)];
         self.layout = d.create_pipeline_layout(
-            &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&layouts)
+                .push_constant_ranges(if fitq { &push } else { &[] }),
             None,
         )?;
         let size = vk::DescriptorPoolSize::default()
@@ -512,6 +568,24 @@ impl Queue {
                 .buffer_info(std::slice::from_ref(&desc[n]))
         });
         d.update_descriptor_sets(&writes, &[]);
+        self.pool = d.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+            None,
+        )?;
+        self.done = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+        self.set = sets[0];
+        self.record(kernel)
+    }
+    unsafe fn record(&mut self, kernel: Kernel) -> Result<(), vk::Result> {
+        let d = &self.device;
+        let family = self.owner.family;
+        let dma = self.shared.as_ref().and_then(External::dma_fd);
+        let lengths = kernel.lengths;
+        let sets = [self.set];
+        if self.pipeline != vk::Pipeline::null() {
+            self.variants
+                .push((std::mem::take(&mut self.pipeline), self.cmd));
+        }
         let code = ash::util::read_spv(&mut std::io::Cursor::new(kernel.code))
             .map_err(|_| vk::Result::ERROR_INVALID_SHADER_NV)?;
         let shader =
@@ -529,16 +603,11 @@ impl Queue {
         );
         d.destroy_shader_module(shader, None);
         self.pipeline = pipeline.map_err(|(_, err)| err)?[0];
-        self.pool = d.create_command_pool(
-            &vk::CommandPoolCreateInfo::default().queue_family_index(family),
-            None,
-        )?;
         self.cmd = d.allocate_command_buffers(
             &vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool)
                 .command_buffer_count(1),
         )?[0];
-        self.done = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
         d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default())?;
         let weight = vk::BufferMemoryBarrier::default()
             .buffer(self.buffers[0].handle)
@@ -560,6 +629,15 @@ impl Queue {
         let bind = vk::PipelineBindPoint::COMPUTE;
         d.cmd_bind_pipeline(self.cmd, bind, self.pipeline);
         d.cmd_bind_descriptor_sets(self.cmd, bind, self.layout, 0, &sets, &[]);
+        if self.shared.is_some() && dma.is_none() {
+            d.cmd_push_constants(
+                self.cmd,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &self.panel_start.to_ne_bytes(),
+            );
+        }
         if let Some([x, y]) = kernel.groups {
             d.cmd_dispatch(self.cmd, x, y, 1);
         } else {
@@ -621,12 +699,15 @@ impl Queue {
         self.wait()
     }
     fn submit(&mut self) -> R<()> {
+        self.submit_cmd(self.cmd)
+    }
+    fn submit_cmd(&mut self, cmd: vk::CommandBuffer) -> R<()> {
         // SAFETY: single owner, prerecording fixes all bindings. Poison on
         // failure so a failed fence wait can never lead to host reuse.
         self.failed = true;
         unsafe {
             let d = &self.device;
-            let cmds = [self.cmd];
+            let cmds = [cmd];
             let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
             d.reset_fences(&[self.done])
                 .and_then(|_| d.queue_submit(self.queue, &submits, self.done))

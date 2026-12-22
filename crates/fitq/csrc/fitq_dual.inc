@@ -165,7 +165,20 @@ Lprev:  .long 24,16,8,0
  dual_phase \b,18,22,2,5,7
  dual_phase \b,19,23,3,5,7
  adr x15,2f
- b Ldual_dot
+ mov x8,x1
+ mov x9,x2
+#ifdef PACKED_MM
+ // Use the previous pair's dead low register to avoid four moves.
+ zip1 v7.4s,v16.4s,v17.4s
+ zip2 v17.4s,v16.4s,v17.4s
+ zip1 v16.4s,v18.4s,v19.4s
+ zip2 v19.4s,v18.4s,v19.4s
+ zip1 v18.4s,v20.4s,v21.4s
+ zip2 v21.4s,v20.4s,v21.4s
+ zip1 v20.4s,v22.4s,v23.4s
+ zip2 v23.4s,v22.4s,v23.4s
+#endif
+ br x14
 2:
  add x2,x2,#32
  subs w4,w4,#1

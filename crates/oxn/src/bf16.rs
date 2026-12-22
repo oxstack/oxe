@@ -88,9 +88,13 @@ pub struct Staging<'a> {
     backend: &'a mut dyn Engine,
     buffers: Vec<Buf>,
     matrices: Vec<Matrix>,
+    pending: Option<(crate::fitq::Submission, usize, usize, Mode)>,
 }
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
+        if let Some((cmd, ..)) = self.pending.take() {
+            let _ = self.backend.stream_wait_u32_rsp(cmd);
+        }
         while let Some(b) = self.buffers.pop() {
             if self.backend.free_last(b).is_err() {
                 break;
@@ -102,7 +106,7 @@ impl<'a> Staging<'a> {
     /// Allocate scratch for the largest input and output, preflight the selected
     /// mode, and assign tile-aligned offsets in order. Upload each index once
     /// before running it. Other modes are checked against the grant at run time.
-    pub fn new(backend: &'a mut impl Engine, shapes: &[Shape], mode: Mode) -> Result<Self, String> {
+    pub fn new(backend: &'a mut dyn Engine, shapes: &[Shape], mode: Mode) -> Result<Self, String> {
         const CAP: usize = 64 << 20;
         let available = (MAX_SLOTS - 1).saturating_sub(backend.fitq_slots()?);
         if shapes.is_empty() || available < 3 {
@@ -136,6 +140,7 @@ impl<'a> Staging<'a> {
             backend,
             buffers: Vec::with_capacity(sizes.len()),
             matrices,
+            pending: None,
         };
         for bytes in sizes {
             let b = stage.backend.alloc(0, bytes.next_multiple_of(4096))?;
@@ -153,9 +158,29 @@ impl<'a> Staging<'a> {
     }
     /// Pack row-major [N,K] BF16 bits directly into this matrix's slot range.
     pub fn upload(&mut self, index: usize, w: &[u16]) -> Result<(), String> {
+        self.upload_from(index, w.len(), |i| w[i])
+    }
+    /// Accept unaligned little-endian mmap spans without a conversion buffer.
+    pub fn upload_le_bytes(&mut self, index: usize, raw_bf16_le: &[u8]) -> Result<(), String> {
+        if !raw_bf16_le.len().is_multiple_of(2) {
+            return Err("BF16: partial word".into());
+        }
+        self.upload_from(index, raw_bf16_le.len() / 2, |i| {
+            u16::from_le_bytes([raw_bf16_le[2 * i], raw_bf16_le[2 * i + 1]])
+        })
+    }
+    fn upload_from(
+        &mut self,
+        index: usize,
+        len: usize,
+        read: impl Fn(usize) -> u16,
+    ) -> Result<(), String> {
+        if self.pending.is_some() || self.backend.session_failed() {
+            return Err("BF16: busy or failed".into());
+        }
         let entry = self.matrices.get_mut(index).ok_or("BF16: matrix index")?;
         let shape = entry.shape;
-        if w.len() != shape.k * shape.n {
+        if len != shape.k * shape.n {
             return Err("BF16: weights".into());
         }
         // SAFETY: the layout reserves exactly 2*N*K bytes at a tile-aligned
@@ -163,12 +188,12 @@ impl<'a> Staging<'a> {
         let packed = unsafe {
             std::slice::from_raw_parts_mut(
                 self.buffers[entry.bank].ptr.add(entry.offset).cast::<u16>(),
-                w.len(),
+                len,
             )
         };
-        for (c, row) in w.chunks_exact(shape.k).enumerate() {
-            for (i, &v) in row.iter().enumerate() {
-                packed[weight(c, i, shape.k)] = v;
+        for c in 0..shape.n {
+            for i in 0..shape.k {
+                packed[weight(c, i, shape.k)] = read(c * shape.k + i);
             }
         }
         entry.loaded = true;
@@ -182,22 +207,63 @@ impl<'a> Staging<'a> {
         out: &mut [f32],
         mode: Mode,
     ) -> Result<Stats, String> {
+        let rows = self
+            .matrices
+            .get(index)
+            .ok_or("BF16: matrix index")?
+            .shape
+            .m;
+        self.run_rows(index, rows, x, out, mode)
+    }
+    /// Run a prefix of up to shape.m rows. Only the DSP sees zero padding.
+    pub fn run_rows(
+        &mut self,
+        index: usize,
+        rows: usize,
+        x: &[f32],
+        out: &mut [f32],
+        mode: Mode,
+    ) -> Result<Stats, String> {
+        let shape = self.matrices.get(index).ok_or("BF16: matrix index")?.shape;
+        if rows > shape.m || out.len() != rows * shape.n {
+            return Err("BF16: output size".into());
+        }
+        self.submit_rows(index, rows, x, mode)?;
+        self.wait_rows(out)
+    }
+    /// Copy the input and submit. Without a doorbell the computation finishes
+    /// synchronously and wait_rows still performs host readback.
+    pub fn submit_rows(
+        &mut self,
+        index: usize,
+        rows: usize,
+        x: &[f32],
+        mode: Mode,
+    ) -> Result<(), String> {
+        if self.pending.is_some() || self.backend.session_failed() {
+            return Err("BF16: busy or failed".into());
+        }
         let entry = self.matrices.get(index).ok_or("BF16: matrix index")?;
         let Shape { m, k, n } = entry.shape;
         if !entry.loaded || (self.backend.vtcm_bytes() as usize) < minimum(k, mode == Mode::Hmx) {
             return Err("BF16: missing weights or insufficient VTCM".into());
         }
-        if x.len() != m * k || out.len() != m * n {
+        if rows == 0 || rows > m || x.len() != rows * k {
             return Err("BF16: input or output size".into());
         }
+        let m = rows.next_multiple_of(32);
         let (a, b, y) = (self.buffers[0], self.buffers[entry.bank], self.buffers[1]);
         // SAFETY: exclusive mapping of M*K floats, disjoint from caller slices.
         unsafe {
             a.ptr
                 .cast::<f32>()
-                .copy_from_nonoverlapping(x.as_ptr(), x.len())
+                .copy_from_nonoverlapping(x.as_ptr(), x.len());
+            a.ptr
+                .cast::<f32>()
+                .add(x.len())
+                .write_bytes(0, (m - rows) * k)
         };
-        let us = self.backend.execute_bf16([
+        let cmd = self.backend.stream_submit_bf16([
             a.slot,
             b.slot,
             y.slot,
@@ -207,6 +273,21 @@ impl<'a> Staging<'a> {
             entry.offset as u32,
             mode as _,
         ])?;
+        self.pending = Some((cmd, index, rows, mode));
+        Ok(())
+    }
+    /// Complete the pending command, replaying exceptional Exact lanes.
+    pub fn wait_rows(&mut self, out: &mut [f32]) -> Result<Stats, String> {
+        let (cmd, index, m, mode) = self.pending.take().ok_or("BF16: no submission")?;
+        let us = self.backend.stream_wait_u32_rsp(cmd)?[0];
+        let entry = &self.matrices[index];
+        let Shape { k, n, .. } = entry.shape;
+        if out.len() != m * n {
+            return Err("BF16: output size".into());
+        }
+        let (a, b, y) = (self.buffers[0], self.buffers[entry.bank], self.buffers[1]);
+        // SAFETY: the submission copied m*k values and has completed.
+        let x = unsafe { std::slice::from_raw_parts(a.ptr.cast::<f32>(), m * k) };
         let mut replayed = 0;
         // SAFETY: all mappings remain live after synchronous completion. HMX
         // initializes only the first 2*M*N bytes, accessed as row-major halves.

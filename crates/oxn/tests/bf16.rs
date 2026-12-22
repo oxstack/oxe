@@ -365,3 +365,110 @@ fn live_hc_residency() {
         );
     }
 }
+
+macro_rules! variable_rows {
+    ($d:expr,$banks:expr) => {{
+        use oxn::fitq;
+        let mut packed = fitq::Staging::new(
+            $d,
+            fitq::Shape {
+                m: 64,
+                k: 128,
+                n: 128,
+                code: fitq::Code::Fq2,
+            },
+        )
+        .unwrap();
+        let shape = Shape {
+            m: 1024,
+            k: 256,
+            n: 256,
+        };
+        let mut shapes = vec![shape];
+        if $banks > 1 {
+            // 162 x 4 MiB, 40 x 1 MiB and 60 x 128 KiB including the probe.
+            shapes.extend(
+                [Shape {
+                    m: 32,
+                    k: 8192,
+                    n: 256,
+                }; 162],
+            );
+            shapes.extend(
+                [Shape {
+                    m: 32,
+                    k: 2048,
+                    n: 256,
+                }; 40],
+            );
+            shapes.extend(
+                [Shape {
+                    m: 32,
+                    k: 2048,
+                    n: 32,
+                }; 59],
+            );
+        }
+        let mut plan = packed.bf16(&shapes, Mode::Hmx).unwrap();
+        assert_eq!(plan.location(shapes.len() - 1).unwrap().0, 5 + $banks);
+        if shapes.len() > 1 {
+            let bank = vec![0u8; 4 << 20];
+            for (i, s) in shapes.iter().enumerate().skip(1) {
+                plan.upload_le_bytes(i, &bank[..2 * s.n * s.k]).unwrap();
+            }
+        }
+        let w = data(256 * 256, 123);
+        let bytes: Vec<_> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        plan.upload_le_bytes(0, &bytes).unwrap();
+        assert!(plan.submit_rows(0, 0, &[], Mode::Exact).is_err());
+        assert!(plan.submit_rows(0, usize::MAX, &[], Mode::Exact).is_err());
+        let x = activations(1024 * 256);
+        for rows in [1, 17, 32, 64, 128, 1024] {
+            let x = &x[..rows * 256];
+            let mut out = vec![0.; rows * 256];
+            for mode in [Mode::Exact, Mode::Hmx] {
+                let mut reference = vec![0.; rows * 256];
+                let start = std::time::Instant::now();
+                plan.run_rows(0, rows, x, &mut reference, mode).unwrap();
+                let sync = start.elapsed();
+                let start = std::time::Instant::now();
+                plan.submit_rows(0, rows, x, mode).unwrap();
+                let submitted = start.elapsed();
+                assert!(plan.submit_rows(0, rows, x, mode).is_err());
+                let oracle = dot(&x[..256], &w[..256]);
+                let stats = plan.wait_rows(&mut out).unwrap();
+                eprintln!(
+                    "BF16 {mode:?} M={rows} sync={sync:?} submit={submitted:?} total={:?} dsp={}us",
+                    start.elapsed(),
+                    stats.us
+                );
+                assert_eq!(reference, out);
+                if mode == Mode::Exact {
+                    assert_eq!(oracle, out[0])
+                } else {
+                    assert!((oracle - out[0]).abs() < 0.0002)
+                }
+            }
+        }
+    }};
+}
+#[test]
+fn variable_rows_emulator() {
+    let mut d = oxn::emu::Emu::new(8 << 20, 1);
+    variable_rows!(&mut d, 1);
+}
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "Hexagon v73, 11 banks"]
+fn variable_rows_live() {
+    use oxn::Backend;
+    let mut d = oxn::device::Device::open(1).unwrap();
+    eprintln!("FastRPC baseline");
+    variable_rows!(&mut d, 1);
+    d.prefill_stream(true);
+    assert!(d.stream_ready(0));
+    eprintln!("Doorbell with 695.5 MiB of weights");
+    variable_rows!(&mut d, 11);
+    d.prefill_stream(false);
+    d.close().unwrap();
+}

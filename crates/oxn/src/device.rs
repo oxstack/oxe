@@ -1333,6 +1333,45 @@ impl Drop for Device {
     }
 }
 
+use crate::fitq::{Completion, Submission};
+impl Device {
+    fn submit_tile(&mut self, op: u32, a: [u32; 8], cap: u32) -> Result<Submission, String> {
+        crate::fitq::check_slots(&a)?;
+        if self.query_info_caps() & cap == 0 || self.imports.is_readonly(0, a[2]) {
+            return Err("unsupported FITQ2 operation or read-only output".into());
+        }
+        if self.stream_ready(0) {
+            self.stream_submit_raw(0, op, &a, Some(a[2]))?;
+            Ok(Submission(Completion::InFlight(op)))
+        } else {
+            let (v, _) = self.tile_cmd(0, op, &a)?;
+            Ok(Submission(Completion::Completed(v)))
+        }
+    }
+}
+impl crate::fitq::Stream for Device {
+    fn stream_submit_bf16(&mut self, a: [u32; 8]) -> Result<Submission, String> {
+        self.submit_tile(crate::OP_BF16_GEMM, a, crate::CAP_FITQ2_GEMM)
+    }
+    fn stream_submit_fitq(&mut self, a: [u32; 8]) -> Result<Submission, String> {
+        self.submit_tile(crate::OP_FITQ2_GEMM, a, crate::CAP_FITQ2_GEMM)
+    }
+    fn stream_submit_moe(&mut self, a: [u32; 8]) -> Result<Submission, String> {
+        self.submit_tile(crate::OP_FITQ2_MOE, a, crate::CAP_FITQ2_MOE)
+    }
+    fn stream_wait_u32_rsp(&mut self, p: Submission) -> Result<[u32; 12], String> {
+        match p.0 {
+            Completion::Completed(v) => Ok(v),
+            Completion::InFlight(expected) => {
+                let (op, v, _) = self.stream_wait_raw(0)?;
+                if op != expected {
+                    return Err("stream response opcode".into());
+                }
+                Ok(v)
+            }
+        }
+    }
+}
 impl crate::fitq::sealed::Engine for Device {
     fn fitq_slots(&mut self) -> Result<usize, String> {
         if self.query_info_caps() & crate::CAP_FITQ2_GEMM == 0 {

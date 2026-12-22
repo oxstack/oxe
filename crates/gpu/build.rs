@@ -68,6 +68,7 @@ fn fitq_shaders() {
     use std::process::Command;
     println!("cargo:rerun-if-changed=src/fitq2.comp");
     for (id, b, f, q, c) in [
+        ("t1p5", 6, 0, 0, 32347),
         ("fq2", 8, 0, 3, 45),
         ("fq2p5", 10, 0, 3, 45),
         ("fq3", 8, 1, 2, 38),
