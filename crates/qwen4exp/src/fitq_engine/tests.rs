@@ -338,6 +338,11 @@ fn miniature() {
         );
     }
     assert!(logits.iter().any(|x| *x != 0.));
+    let mtp_len = |e: &FitqQwen4Engine<'_>| match &e.mtp.as_ref().unwrap().layer.attention {
+        Attention::Qsa(qsa) => qsa.len(),
+        Attention::Gdn(_) => unreachable!(),
+    };
+    assert_eq!(mtp_len(&draft), draft.position());
     assert_eq!(draft.experts.cold_reads(), 24);
     for _ in 0..4 {
         let token = greedy(&logits).unwrap() as u32;
@@ -346,6 +351,7 @@ fn miniature() {
             draft.verified_step(token).unwrap().0,
             greedy(&logits).unwrap()
         );
+        assert_eq!(mtp_len(&draft), draft.position());
     }
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
     let sampled = draft.sampled_step(3, 0.7, [0.5, 0.25, 0.75]).unwrap();

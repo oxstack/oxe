@@ -596,15 +596,19 @@ impl<'a> Mtp<'a> {
         states: &[f32],
     ) -> Result<()> {
         let d = self.en.len();
-        let start = usize::from(prev.is_empty());
-        for (chunk, ids) in tokens[start..].chunks(LIMIT / 4).enumerate() {
+        let zero = vec![0.; 4 * d];
+        for (chunk, ids) in tokens.chunks(LIMIT / 4).enumerate() {
             let mut e = vec![0.; ids.len() * d];
             let mut h = Vec::with_capacity(ids.len() * d * 4);
             for (i, &id) in ids.iter().enumerate() {
                 embed.expand(id as usize * d, &mut e[i * d..][..d]);
-                let pos = start + chunk * (LIMIT / 4) + i;
+                let pos = chunk * (LIMIT / 4) + i;
                 h.extend_from_slice(if pos == 0 {
-                    prev
+                    if prev.is_empty() {
+                        &zero
+                    } else {
+                        prev
+                    }
                 } else {
                     &states[(pos - 1) * 4 * d..][..4 * d]
                 });

@@ -155,6 +155,10 @@ impl<'a> Qsa<'a> {
             s,
         })
     }
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.cells.len() / self.s.kv
+    }
     fn reserve(&mut self, t: usize) -> Result<()> {
         let cap = (self.cells.len() / self.s.kv + t).next_multiple_of(LIMIT);
         self.cells
