@@ -2221,6 +2221,7 @@ name = "model"
 version = "0.9.8"
 dependencies = [
  "cc",
+ "fitq",
  "flate2",
  "gguf",
  "kernels-sys",

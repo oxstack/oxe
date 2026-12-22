@@ -19,6 +19,7 @@ testkit = []
 
 [dependencies]
 oxq2h = { path = "../oxq2h" }
+fitq = { path = "../fitq" }
 memmap2.workspace = true
 self_cell = "1"
 sha2.workspace = true
