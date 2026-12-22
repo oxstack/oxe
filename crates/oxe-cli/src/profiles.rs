@@ -127,7 +127,8 @@ impl Hardware {
                     qwen4: true,
                     moe: target.experts_bytes > 0 || target.architecture.contains("moe"),
                     trained: 1_048_576,
-                    quant: target.ple_bytes == 0,
+                    // FITQ2 has a fixed mixed 4-bit cache.
+                    quant: target.format != "fitq2" && target.ple_bytes == 0,
                     fitq: Some(target),
                     ..Default::default()
                 });

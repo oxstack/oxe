@@ -11,7 +11,7 @@ pub(super) struct AdvertiseDraft {
 }
 
 impl AdvertiseDraft {
-    fn new(data: AdvertiseConfigResponse) -> Self {
+    pub(crate) fn new(data: AdvertiseConfigResponse) -> Self {
         Self {
             needs_reload: data.needs_reload,
             original: data.clone(),
@@ -24,6 +24,13 @@ impl AdvertiseDraft {
     pub fn refresh(draft: &mut Option<Self>, data: AdvertiseConfigResponse) {
         if draft.as_ref().is_none_or(Self::can_refresh) {
             *draft = Some(Self::new(data));
+        }
+    }
+
+    pub fn revert(&mut self) {
+        if !self.saving {
+            self.data = self.original.clone();
+            self.error = None;
         }
     }
 
@@ -78,12 +85,12 @@ impl AdvertiseDraft {
         let mut ids = Vec::new();
         for m in self.data.models.iter().filter(|m| m.advertised) {
             ids.extend(m.other_routes.iter().cloned());
-            for mode in ["strict", "fast", "turbo"] {
+            for mode in oxe_control::opt_ins::MODES.iter().map(|d| d.id) {
                 if let Some(v) = m.variants.get(mode).filter(|v| v.enabled) {
                     ids.push(v.alias.clone());
                 }
             }
-            if m.long_ctx_1m.enabled {
+            if m.supports_long_memory() && m.long_ctx_1m.enabled {
                 ids.push(format!("{}:1m", m.id));
             }
         }
@@ -174,6 +181,7 @@ mod tests {
             host_capabilities: HostCapabilities::default(),
             recommended_client_model: None,
             models: vec![AdvertisedModel {
+                fitq: None,
                 id: "voice".into(),
                 kind: "audio".into(),
                 advertised: true,

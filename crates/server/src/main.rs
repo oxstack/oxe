@@ -18,7 +18,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--oxe-npu-attn auto|hybrid|only|off] [--oxe-placement auto|quiet|all]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
-  [--oxe-kv-quant f16|q8_0|q4_0 (f16 only on oxe, q4_0 uses Q8_0 K + Q4_0 V, lossy)]
+  [--oxe-kv-quant f16|q8_0|q4_0 (oxe: all three, q4_0 uses Q8_0 K + Q4_0 V. Qwen4 with flash: q8_0 or q4_0. Both compressed formats are lossy)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
   [--spec-type mtp|draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, up to 5 Qwen4 MTP, 1-7 dspark, up to 15 Qwen4 dflash2 with chaining)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--threads N] [--threads-batch N] (oxe or qwen4 decode, qwen4 verification/prefill, 1–64)

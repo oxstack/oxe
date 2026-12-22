@@ -1,0 +1,292 @@
+use super::*;
+
+impl OxeArcadeView {
+    pub(super) fn cartridge(&self, i: usize, cx: &Cx) -> Div {
+        let p = self.p;
+        let (name, id, color, ram) = PRESETS[i];
+        let found = self
+            .models()
+            .find(|(s, mode)| {
+                if id == "flux2-klein" {
+                    *mode == Mode::Create && matches!(*s, "flux2-klein" | "flux" | "flux-klein")
+                } else if ram == 0 {
+                    *mode == Mode::Create && s.to_lowercase().contains(id)
+                } else {
+                    *mode == Mode::Chat && s.eq_ignore_ascii_case(id)
+                }
+            })
+            .map(|(s, m)| (s.to_owned(), m));
+        let available = self.local()["available_memory_bytes"]
+            .as_u64()
+            .map(|b| b as f32 / 1073741824.);
+        let fit = match available {
+            _ if ram == 0 => ("Image model", color),
+            _ if self.snapshot.as_ref().is_some_and(|s| s.control.is_some()) => {
+                let fit = self
+                    .snapshot
+                    .iter()
+                    .flat_map(|s| s.models.iter().chain(&s.curated))
+                    .find(|row| row["id"] == id)
+                    .and_then(|row| row["fit"].as_str());
+                match fit {
+                    Some("FitsComfortably") => ("Fits available RAM", GREEN),
+                    Some("FitsSmallerContext") => ("Fits with shorter context", AMBER),
+                    Some("SwapActiveModel") => ("Unload active model first", AMBER),
+                    Some("ExceedsMemory") => ("Full residency exceeds RAM", AMBER),
+                    _ => ("Check available RAM", p.muted),
+                }
+            }
+            _ if id == "qwen4-gsq-q3-k-xxs" => ("Check available RAM", p.muted),
+            Some(g) if g >= ram as f32 => ("Fits available RAM", GREEN),
+            Some(_) => ("Check available RAM", AMBER),
+            None => ("Fit unknown", NIGHT.muted),
+        };
+        let active = self
+            .transfer
+            .as_ref()
+            .filter(|t| t.active() && t.spec == id);
+        let mut cart = panel(p)
+            .min_w_0()
+            .flex_1()
+            .border_t_4()
+            .border_color(rgb(if active.is_some() { p.accent } else { color }))
+            .child(
+                row()
+                    .justify_between()
+                    .child(label(format!("MODEL   /   0{}", i + 1), p.muted))
+                    .child(row().gap_1().children(
+                        (0..8).map(|_| div().w(px(3.)).h(px(14.)).bg(rgb(p.line)).rounded_sm()),
+                    ))
+                    .child(div().w(px(26.)).h(px(9.)).bg(rgb(p.canvas)).rounded_sm()),
+            )
+            .child(title(name).text_size(px(18.)))
+            .child(row().child(led(fit.1)).child(label(fit.0, p.secondary)))
+            .children(
+                self.snapshot
+                    .iter()
+                    .flat_map(|s| &s.models)
+                    .find(|r| r["id"] == id)
+                    .and_then(stq_badge)
+                    .map(|s| label(s, p.secondary)),
+            );
+        if ram > 0 {
+            cart = cart
+                .child(
+                    row()
+                        .rounded_md()
+                        .bg(rgb(p.raised))
+                        .px_2()
+                        .py_1()
+                        .child(label(layout(self.snapshot.as_ref(), id), p.secondary)),
+                )
+                .child(meter(available.unwrap_or_default() / ram as f32, color))
+                .child(label(
+                    match id {
+                        "flux2-klein" => "8.92 GB disk · ~13 GiB RAM".to_owned(),
+                        "qwen4" => "34.18 GB · 32 GiB+ recommended".to_owned(),
+                        "qwen4-gsq-q3-k-xxs" => "16 GiB streamed · Preview".to_owned(),
+                        _ => format!("{ram} GiB recommended minimum"),
+                    },
+                    p.muted,
+                ))
+        }
+        if id == "qwen4-gsq-q3-k-xxs" {
+            cart = cart.child(label("14.46 GB + 40.96 GB shared files", p.secondary));
+        }
+        if let Some(t) = active {
+            return cart.child(self.transfer_panel(t, true, cx));
+        }
+        if let Some((model, mode)) = found {
+            cart.child(key(p, format!("Open {name}"), true, cx, move |v, _, cx| {
+                v.model = model.clone();
+                v.select_mode(mode);
+                v.open(Page::Playground, cx)
+            }))
+        } else if self
+            .transfer
+            .as_ref()
+            .is_some_and(|t| t.spec == id && t.phase == Phase::NeedsReload)
+        {
+            cart.child(label("Installed locally · Reload catalog", p.secondary))
+        } else if ram > 0 {
+            cart.child(self.pull_button(format!("Download {name}"), id, cx))
+        } else {
+            cart.child(label("Register with oxe models add", p.muted))
+        }
+    }
+    pub(super) fn image_card(&self, cx: &Cx) -> Div {
+        let p = self.p;
+        let busy = self.transfer.as_ref().is_some_and(ActivePull::active);
+        let inspect = if busy || self.image_pending {
+            muted_key(p, "Inspect Image")
+        } else {
+            div().child(key(p, "Inspect Image", false, cx, |v, _, cx| {
+                v.image_setup(false, cx)
+            }))
+        };
+        let mut card = panel(p)
+            .child(title("Add / Inspect Image Model").text_size(px(17.)))
+            .child(row().child(field(p, &self.image_pointer)).child(inspect));
+        if self.image_pending {
+            return card.child(label("Working…", p.secondary));
+        }
+        let Some((source, report)) = self
+            .image_result
+            .as_ref()
+            .filter(|(source, _)| source == self.image_pointer.read(cx).value().trim())
+        else {
+            return card.child(label(
+                "Local checkpoint or Hugging Face repository · headers only",
+                p.muted,
+            ));
+        };
+        if let Some(family) = report["family"].as_str() {
+            let badge = |text: String| {
+                label(text, p.accent)
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(p.raised))
+            };
+            let mut info = row()
+                .child(badge(format!(
+                    "{} · {}",
+                    family,
+                    report["variant"].as_str().unwrap_or("variant ambiguous")
+                )))
+                .child(badge(
+                    report["readiness"].as_str().unwrap_or("Unknown").into(),
+                ))
+                .child(label(
+                    format!("~{} GiB RAM", report["recommended_ram_gib"]),
+                    p.text,
+                ));
+            if !busy && report["local"] == true && report["readiness"] == "RunnableNow" {
+                info = info.child(key(p, "Register", true, cx, |v, _, cx| {
+                    v.image_setup(true, cx)
+                }));
+            }
+            card = card.child(info);
+        }
+        if report["local"] != true
+            && (report["family"] == "Flux2Klein" || source.contains("unsloth/FLUX.2-klein-4B-GGUF"))
+        {
+            if self
+                .models()
+                .any(|(id, m)| m == Mode::Create && id == "flux2-klein")
+            {
+                return card.child(key(p, "Open in Image Studio", true, cx, |v, _, cx| {
+                    v.model = "flux2-klein".into();
+                    v.select_mode(Mode::Create);
+                    v.open(Page::Playground, cx);
+                }));
+            }
+            return card
+                .child(label(
+                    "Get the verified Q8_0 bundle with Qwen3 and VAE · 8.92 GB",
+                    p.secondary,
+                ))
+                .child(div().id("inspect-klein").child(self.pull_button(
+                    "Download FLUX.2 Klein".into(),
+                    "flux2-klein",
+                    cx,
+                )));
+        }
+        if report["local"] == false && report["readiness"] == "NeedsSetup" {
+            card=card.child(label("Download this checkpoint and its companions locally, then inspect the local path to register.",p.secondary));
+        }
+        card.child(label(
+            report["next_step"].as_str().unwrap_or_default().to_owned(),
+            p.secondary,
+        ))
+    }
+    pub(super) fn cartridges(&self, cx: &Cx) -> Div {
+        let p = self.p;
+        let mut grid = col();
+        for first in (0..PRESETS.len()).step_by(2) {
+            let mut cards = row().items_stretch().child(self.cartridge(first, cx));
+            if first + 1 < PRESETS.len() {
+                cards = cards.child(self.cartridge(first + 1, cx));
+            }
+            grid = grid.child(cards);
+        }
+        col()
+            .children(self.advertise_board(cx))
+            .children(self.unload_button("Unload", cx).map(|button| {
+                panel(p).child(
+                    row()
+                        .justify_between()
+                        .child(label(
+                            self.local()["active_model"]
+                                .as_str()
+                                .unwrap_or("Model")
+                                .to_owned(),
+                            p.text,
+                        ))
+                        .child(button),
+                )
+            }))
+            .children(
+                self.transfer
+                    .as_ref()
+                    .map(|t| self.transfer_panel(t, false, cx)),
+            )
+            .child(self.image_card(cx))
+            .child(
+                panel(p)
+                    .child(
+                        row()
+                            .child(title("Download a model").text_size(px(17.)))
+                            .child(field(p, &self.hub))
+                            .children([("Inspect", true), ("Download", false)].map(
+                                |(name, dry)| {
+                                    if self.busy.is_some() {
+                                        let active = self.transfer.as_ref().filter(|t| {
+                                            t.active() && t.spec.starts_with("hf:") && t.dry == dry
+                                        });
+                                        return muted_key(
+                                            p,
+                                            active.map_or(name, ActivePull::label),
+                                        );
+                                    }
+                                    div().child(key(p, name, false, cx, move |v, _, cx| {
+                                        if let Some(spec) = client::hf_spec(&v.hub.read(cx).value())
+                                        {
+                                            v.pull(spec, dry, cx)
+                                        } else {
+                                            v.note =
+                                                "Enter a Hugging Face repository or main file URL."
+                                                    .into()
+                                        }
+                                    }))
+                                },
+                            )),
+                    )
+                    .children(
+                        self.transfer
+                            .as_ref()
+                            .filter(|t| t.active() && t.spec.starts_with("hf:"))
+                            .map(|t| self.transfer_panel(t, true, cx)),
+                    )
+                    .children(
+                        self.snapshot
+                            .iter()
+                            .filter_map(|s| s.jobs.as_array())
+                            .flatten()
+                            .take(32)
+                            .map(|j| {
+                                label(
+                                    format!(
+                                        "Engine download · {} · {} · {} MiB",
+                                        j["model"].as_str().unwrap_or("—"),
+                                        j["state"].as_str().unwrap_or("—"),
+                                        j["downloaded"].as_u64().unwrap_or_default() >> 20
+                                    ),
+                                    p.secondary,
+                                )
+                            }),
+                    ),
+            )
+            .child(grid)
+    }
+}

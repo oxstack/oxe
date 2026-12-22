@@ -1,18 +1,19 @@
 use crate::preferences;
+use oxe_control::opt_ins::{globals, set_switch, LATIN};
 
 use oxe_control::settings::{index_help, TERMINALS, THEMES};
 
 fn help() -> String {
     format!(
-        "usage: oxe settings [set endpoint|theme|terminal|multi_stream|online_distill|latin_vocab_only|auto_check|login_hint_dismissed VALUE]
-endpoint uses a local HTTP origin. {} Switches use true or false. multi_stream (default on), online_distill and latin_vocab_only accept on or off.
-latin_vocab_only restricts Qwen4 and Nemo CPU output even in strict mode.
+        "usage: oxe settings [set endpoint|theme|terminal|{} VALUE]
+endpoint uses a local HTTP origin. {} Switches accept true, false, on or off. Sharing is on by default.
 oxe settings unset latin_vocab_only restores the default (off).
-online_distill defaults to auto (fast only) for configured NemoChonk and Qwen4 VTCM packs.
+online_distill defaults to auto (Fast only).
+{}
 oxe settings reset-drafter clears both managed caches. Stop serving first to prevent a running trainer from saving again.
-Restart oxe serve to apply these changes. Run oxe status to see effective settings, live Hexagon capabilities and STQ siblings.
+Restart oxe serve to apply these changes. Run oxe status to see effective settings, hardware support and installed model files.
 Use oxe update --channel stable|dev for release selection.",
-        index_help()
+        globals().map(|d|d.id).collect::<Vec<_>>().join("|"),index_help(), globals().map(|d|d.to_string()).collect::<Vec<_>>().join("\n")
     )
 }
 
@@ -23,7 +24,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if matches!(args,[cmd] if cmd=="reset-drafter") {
         let n = oxe_control::settings::reset_drafter().map_err(|e| e.to_string())?;
-        println!("Removed {n} cached drafter packs. Restart serving to discard in-memory weights.");
+        println!("Removed {n} local learning files. Restart the engine to clear its memory.");
         return Ok(());
     }
     let old = preferences::load().map_err(|e| e.to_string())?;
@@ -48,30 +49,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "endpoint" => {
                     new.endpoint = format!("http://{}", oxe_control::launch::endpoint(value)?)
                 }
-                "multi_stream" | "latin_vocab_only" | "online_distill" => {
-                    let choice = match value.as_str() {
-                        "true" | "on" => Some(true),
-                        "false" | "off" => Some(false),
-                        "auto" if key == "online_distill" => None,
-                        _ => return Err(help()),
-                    };
-                    if key == "multi_stream" {
-                        new.multi_stream = choice.ok_or_else(help)?;
-                    } else if key == "latin_vocab_only" {
-                        new.latin_vocab_only = choice.ok_or_else(help)?;
-                    } else {
-                        new.online_distill = choice;
-                    }
-                }
-                "auto_check" => new.auto_check = value.parse().map_err(|_| help())?,
-                "login_hint_dismissed" => {
-                    new.login_hint_dismissed = value.parse().map_err(|_| help())?
-                }
-                _ => return Err(help()),
+                _ => set_switch(&mut new, key, value).map_err(|e| format!("{e}\n{}", help()))?,
             }
             preferences::save(&old, &new).map_err(|e| e.to_string())?;
         }
         _ => return Err(help()),
+    }
+    if !old.latin_vocab_only && new.latin_vocab_only {
+        eprintln!("{LATIN}");
     }
     println!(
         "{}",

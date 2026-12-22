@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod checkpoint;
 pub mod jobs;
 pub mod launch;
+pub mod opt_ins;
 pub mod settings;
 pub mod status;
 

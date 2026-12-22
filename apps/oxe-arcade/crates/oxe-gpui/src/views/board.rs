@@ -1,9 +1,8 @@
 //! The editor renders only capabilities reported by the connected supervisor.
 use super::*;
 use oxe_control::admission::Fit;
-use oxe_control::advertise::{
-    AdvertisedModel, CpuPlacement, HostCapabilities, KvMode, PrefillMode, VariantState,
-};
+use oxe_control::advertise::{AdvertisedModel, CpuPlacement, KvMode, PrefillMode, VariantState};
+use oxe_control::opt_ins::supports_prefill;
 
 #[derive(Clone, Copy)]
 enum Choice {
@@ -13,25 +12,20 @@ enum Choice {
     Kv(KvMode),
 }
 impl Choice {
-    fn label(self) -> String {
-        use PrefillMode::*;
+    fn descriptor(self) -> Descriptor {
         match self {
-            Self::Context(n) if n.is_multiple_of(1024) => return format!("{}K", n / 1024),
-            Self::Context(n) => return n.to_string(),
-            Self::Prefill(Auto) | Self::Placement(CpuPlacement::Auto) => "Auto",
-            Self::Prefill(CpuOnly) => "CPU",
-            Self::Prefill(StrictHmx) => "Strict HMX",
-            Self::Prefill(StrictHybrid) => "Hybrid",
-            Self::Prefill(W4a8Hmx) => "W4A8",
-            Self::Prefill(W4a8W8a8Hmx) => "W4A8 + W8A8",
-            Self::Placement(CpuPlacement::Quiet) => "Quiet",
-            Self::Placement(CpuPlacement::AllCores) => "All",
-            Self::Kv(KvMode::Default) => "Default",
-            Self::Kv(KvMode::Q8) => "Q8",
-            Self::Kv(KvMode::Q4) => "Q4",
-            Self::Kv(KvMode::NvmePaged) => "SSD",
+            Self::Context(_) => opt_ins::CONTEXT,
+            Self::Prefill(p) => p.descriptor(),
+            Self::Placement(p) => p.descriptor(),
+            Self::Kv(k) => k.descriptor(),
         }
-        .into()
+    }
+    fn label(self) -> String {
+        match self {
+            Self::Context(n) if n.is_multiple_of(1024) => format!("{}K", n / 1024),
+            Self::Context(n) => n.to_string(),
+            other => other.descriptor().title.to_owned(),
+        }
     }
 
     fn selected(self, v: &VariantState) -> bool {
@@ -90,31 +84,29 @@ impl Choice {
     }
 }
 
-fn supports_prefill(caps: &HostCapabilities, mode: &str, prefill: PrefillMode) -> bool {
-    use PrefillMode::*;
-    match prefill {
-        Auto | CpuOnly => true,
-        StrictHmx | StrictHybrid => caps.npu_available,
-        W4a8Hmx | W4a8W8a8Hmx => {
-            mode != "strict"
-                && caps.npu_available
-                && caps.w4a8_moe_supported
-                && (prefill != W4a8W8a8Hmx || caps.w8a8_supported)
-        }
-    }
+fn weight_sizes(details: &oxe_control::advertise::FitqDetails) -> String {
+    let gib = |n: u64| n as f64 / 1_073_741_824.;
+    format!(
+        "{:.2} GiB active weights · {:.2} GiB on disk",
+        gib(details.active_bytes),
+        gib(details.disk_bytes)
+    )
 }
 
 fn fit_label(v: &VariantState) -> String {
     let size = |n: u64, unit: &str| format!("~{:.1} GiB {unit} · ", n as f64 / 1_073_741_824.);
     let memory = v
-        .prefill_dma_estimate_bytes
-        .map(|n| size(n, "DMA"))
-        .or_else(|| v.required_available_bytes.map(|n| size(n, "RAM")))
+        .required_available_bytes
+        .map(|n| size(n, "RAM needed"))
+        .or_else(|| {
+            v.prefill_dma_estimate_bytes
+                .map(|n| size(n, "chip buffers"))
+        })
         .unwrap_or_default();
     let fit = match v.fit {
         Some(Fit::FitsComfortably) => "Fits",
-        Some(Fit::SwapActiveModel) => "Swap model",
-        Some(Fit::ExceedsMemory) => "Over budget",
+        Some(Fit::SwapActiveModel) => "Unload current model first",
+        Some(Fit::ExceedsMemory) => "Needs more RAM",
         Some(Fit::FitsSmallerContext) => "Reduce context",
         Some(Fit::AvailableOnFleet) => "Fleet",
         None => "Check on save",
@@ -132,13 +124,11 @@ impl OxeArcadeView {
         cx: &Cx,
     ) -> Div {
         let p = self.p;
-        let toggle = format!("{} :{mode}", if v.enabled { "✓" } else { "○" });
-        let subtitle = match mode {
-            "strict" => "Lossless reference",
-            "fast" if v.effective_prefill.w4a8() => "W4A8 NPU prefill · relaxed verification",
-            "fast" => "Faster replies · relaxed verification",
-            _ => "Aggressive speed · lower fidelity",
+        let Some(info) = opt_ins::mode(mode) else {
+            return div();
         };
+        let toggle = format!("{} {}", if v.enabled { "✓" } else { "○" }, info.title);
+        let subtitle = v.alias.clone();
         let mut header = row()
             .flex_wrap()
             .child(key(p, toggle, v.enabled, cx, move |view, _, _| {
@@ -155,9 +145,9 @@ impl OxeArcadeView {
                 if v.enabled { p.secondary } else { p.muted },
             ));
         if v.reload_on_switch {
-            header = header.child(label("↻ Reload", AMBER));
+            header = header.child(badge(p, "Reload on switch"));
         }
-        if v.enabled && mode != "turbo" {
+        if v.enabled && matches!(mode, "strict" | "fast") {
             let alias = v.alias.clone();
             let selected = self
                 .advertise
@@ -188,7 +178,7 @@ impl OxeArcadeView {
         }
         let mut section = col().gap_2().border_t_1().border_color(rgb(p.line)).pt_3();
         if !v.enabled {
-            return section.child(header);
+            return section.child(header).child(explanation(p, *info));
         }
         header = header.child(label(
             fit_label(v),
@@ -198,11 +188,11 @@ impl OxeArcadeView {
                 _ => p.secondary,
             },
         ));
-        section = section.child(header);
-        let mut controls = row().flex_wrap().gap_3();
+        section = section.child(header).child(explanation(p, *info));
+        let mut controls = col().gap_3();
         let groups: [(&str, Vec<Choice>); 4] = [
             (
-                "Context",
+                opt_ins::CONTEXT.title,
                 m.context_presets
                     .iter()
                     .copied()
@@ -210,7 +200,7 @@ impl OxeArcadeView {
                     .collect(),
             ),
             (
-                "Prefill",
+                "Read prompts",
                 m.prefill_choices
                     .iter()
                     .copied()
@@ -223,26 +213,33 @@ impl OxeArcadeView {
                     .collect(),
             ),
             (
-                "Cores",
+                "CPU and power",
                 m.placement_choices
                     .iter()
                     .copied()
                     .map(Choice::Placement)
                     .collect(),
             ),
-            ("KV", m.kv_choices.iter().copied().map(Choice::Kv).collect()),
+            (
+                "Chat memory",
+                m.kv_choices.iter().copied().map(Choice::Kv).collect(),
+            ),
         ];
         for (group, options) in groups {
             if options.len() < 2 {
                 continue;
             }
+            let selected = options
+                .iter()
+                .find(|choice| choice.selected(v))
+                .map(|choice| choice.descriptor());
             let pills = row()
                 .id(group)
                 .gap_1()
                 .flex_wrap()
                 .child(label(group, p.muted))
                 .children(options.into_iter().map(|choice| {
-                    key(
+                    pill(
                         p,
                         choice.label(),
                         choice.selected(v),
@@ -253,14 +250,39 @@ impl OxeArcadeView {
                             }
                         },
                     )
-                    .px_2()
-                    .py_1()
-                    .text_size(px(12.))
-                    .rounded_full()
                 }));
-            controls = controls.child(pills);
+            controls = controls.child(
+                col()
+                    .gap_1()
+                    .child(pills)
+                    .children(selected.map(|d| explanation(p, d))),
+            );
         }
         section.child(controls)
+    }
+
+    // Keep save and undo reachable even at the bottom of a long catalogue.
+    pub(super) fn draft_actions(&self, cx: &Cx) -> Option<Div> {
+        let d = self.advertise.as_ref()?;
+        let p = self.p;
+        if d.saving {
+            return Some(muted_key(p, "Saving…"));
+        }
+        d.dirty().then(|| {
+            row()
+                .flex_wrap()
+                .child(key(p, "Review names", false, cx, |v, _, _| {
+                    v.scroll.set_offset(point(px(0.), px(0.)))
+                }))
+                .child(key(p, "Revert", false, cx, |v, _, _| {
+                    if let Some(d) = &mut v.advertise {
+                        d.revert();
+                    }
+                }))
+                .child(key(p, "Save & Reload", true, cx, |v, _, cx| {
+                    v.save_advertise(cx)
+                }))
+        })
     }
 
     pub(super) fn advertise_board(&self, cx: &Cx) -> Option<Div> {
@@ -273,55 +295,46 @@ impl OxeArcadeView {
                 .map(|_| {
                     col().child(title("Advertise to Clients")).child(
                         row()
-                            .child(label("Could not load the catalogue.", AMBER))
+                            .child(warning("Could not load the catalogue."))
                             .child(key(p, "Retry", true, cx, |v, _, cx| v.refresh(cx))),
                     )
                 });
         };
         let preview = d.preview();
-        let mut header = row()
+        let header = row()
             .flex_wrap()
             .child(title("Advertise to Clients").text_size(px(21.)))
+            .child(label(format!("{} selected", preview.len()), p.secondary));
+        let live: Vec<_> = self
+            .snapshot
+            .iter()
+            .flat_map(|s| &s.models)
+            .filter(|r| r["advertised"] != false)
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        let state = if d.dirty() {
+            Some("Preview after saving")
+        } else if d.needs_reload {
+            Some("Pending reload")
+        } else {
+            None
+        };
+        let mut board = col()
+            .child(header)
+            .child(explanation(p, opt_ins::ADVERTISE))
             .child(
-                label(
-                    format!("{} routes on /v1/models", preview.len()),
-                    p.secondary,
-                )
-                .flex_1(),
+                screen(p)
+                    .p_3()
+                    .child(route_names("Available now   /v1/models", &live))
+                    .children(state.map(|name| route_names(name, &preview))),
             );
-        header = if d.saving {
-            header.child(muted_key(p, "Saving…"))
-        } else if d.dirty() {
-            header
-                .child(key(p, "Revert", false, cx, |v, _, _| {
-                    if let Some(d) = &mut v.advertise {
-                        d.data = d.original.clone();
-                        d.error = None;
-                    }
-                }))
-                .child(key(p, "Save & Reload", true, cx, |v, _, cx| {
-                    v.save_advertise(cx)
-                }))
-        } else {
-            header.child(muted_key(p, "Save & Reload"))
-        };
-        let ids = if preview.is_empty() {
-            "No routes advertised".into()
-        } else {
-            preview.join("  ·  ")
-        };
-        let mut board = col().child(header).child(
-            screen(p)
-                .p_3()
-                .child(label(format!("/v1/models  →  {ids}"), GREEN).font_family("monospace")),
-        );
         if let Some(error) = &d.error {
-            board = board.child(label(error.clone(), AMBER));
+            board = board.child(warning(error.clone()));
         }
         if d.needs_reload {
             board = board.child(
                 row()
-                    .child(label("Engine busy — Apply when idle", AMBER))
+                    .child(warning("Engine busy. Apply when idle."))
                     .child(key(p, "Apply now", true, cx, |v, _, cx| {
                         v.reload_catalog(cx)
                     })),
@@ -355,7 +368,7 @@ impl OxeArcadeView {
                     .flex_wrap()
                     .child(led(tint))
                     .child(title(name).text_size(px(16.)).flex_1())
-                    .child(label("Advertise on /v1/models", p.secondary))
+                    .child(label(opt_ins::ADVERTISE.title, p.secondary))
                     .child(key(
                         p,
                         if m.advertised {
@@ -372,43 +385,74 @@ impl OxeArcadeView {
                         },
                     )),
             );
+            if let Some(f) = &m.fitq {
+                card = card.child(
+                    row()
+                        .flex_wrap()
+                        .child(badge(p, f.format.to_ascii_uppercase()))
+                        .child(label(weight_sizes(f), p.secondary)),
+                );
+                if f.residency_mode == "streamed-experts" {
+                    card = card
+                        .child(row().child(badge(p, opt_ins::STREAM.title)))
+                        .child(explanation(p, opt_ins::STREAM));
+                }
+                if f.default_precision == opt_ins::PROMPT.id {
+                    card = card
+                        .child(row().child(badge(p, opt_ins::PROMPT.title)))
+                        .child(explanation(p, opt_ins::PROMPT));
+                }
+            }
+            if let Some(record) = self
+                .snapshot
+                .iter()
+                .flat_map(|s| &s.models)
+                .find(|r| r["base_id"] == m.id || r["id"] == m.id)
+                && m.fitq.is_none()
+                && let Some(format) = format_name(record)
+            {
+                card = card.child(row().child(badge(p, format)));
+            }
             if d.changed(&m.id)
                 && self.local()["active_model"]
                     .as_str()
                     .is_some_and(|a| a == m.id || m.variants.values().any(|v| v.alias == a))
             {
-                card = card.child(label(
+                card = card.child(warning(
                     "Saving may reload this model after the current response finishes.",
-                    AMBER,
                 ));
             }
             if m.advertised {
-                for mode in ["strict", "fast", "turbo"] {
+                for mode in opt_ins::MODES.iter().map(|d| d.id) {
                     if let Some(v) = m.variants.get(mode) {
                         card =
                             card.child(div().id(mode).child(self.variant_row(i, m, mode, v, cx)));
                     }
                 }
-                if m.long_ctx_1m.supported {
+                if m.supports_long_memory()
+                    && let Some(info) = opt_ins::mode("1m")
+                {
                     let enabled = m.long_ctx_1m.enabled;
-                    card = card.child(
-                        row()
-                            .child(key(
-                                p,
-                                if enabled { "✓ :1m" } else { "○ :1m" },
-                                enabled,
-                                cx,
-                                move |v, _, _| {
-                                    if let Some(d) = &mut v.advertise {
-                                        d.update(i, |m| {
-                                            m.long_ctx_1m.enabled = !m.long_ctx_1m.enabled
-                                        });
-                                    }
-                                },
-                            ))
-                            .child(label("1M-token context · cache on SSD", p.secondary))
-                            .child(label("↻ Reload", AMBER)),
-                    );
+                    card = card
+                        .child(
+                            row()
+                                .child(key(
+                                    p,
+                                    format!("{} {}", if enabled { "✓" } else { "○" }, info.title),
+                                    enabled,
+                                    cx,
+                                    move |v, _, _| {
+                                        if let Some(d) = &mut v.advertise {
+                                            d.update(i, |m| {
+                                                m.long_ctx_1m.enabled = !m.long_ctx_1m.enabled
+                                            });
+                                        }
+                                    },
+                                ))
+                                .child(label(format!("{}:1m", m.id), p.secondary))
+                                .child(badge(p, "Reload on switch")),
+                        )
+                        .child(explanation(p, *info));
                 }
             }
             board = board.child(card);
@@ -463,10 +507,93 @@ impl OxeArcadeView {
 mod tests {
     use super::*;
 
+    fn fixture() -> AdvertisedModel {
+        let variant = json!({
+            "enabled":true, "alias":"custom", "profile":{},
+            "effective_prefill":"auto", "effective_placement":"auto", "effective_kv_mode":"default",
+            "context_window":8192, "reload_on_switch":false,"required_available_bytes":4096
+        });
+        serde_json::from_value(json!({
+            "id":"demo","kind":"chat","advertised":true,"is_moe":true,
+            "base_context_window":8192,"context_presets":[8192,16384],
+            "prefill_choices":["auto","cpu_only"],"placement_choices":["auto","quiet"],
+            "kv_choices":["default","q8"],"variants":{"strict":variant},
+            "long_ctx_1m":{"supported":true,"enabled":true}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn fitq2_weight_sizes_are_distinct_from_ram_and_long_memory_is_unavailable() {
+        let mut data = json!(fixture());
+        data.as_object_mut().unwrap().extend(
+            json!({
+                "format":"fitq2","active_bytes":3_u64<<30,"disk_bytes":5_u64<<30,
+                "residency_mode":"streamed-experts","default_precision":"a8_verified"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let m: AdvertisedModel = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(format_name(&data), Some("FITQ2"));
+        assert_eq!(format_name(&json!({"format":"mlx"})), Some("MLX"));
+        assert_eq!(format_name(&json!({"format":"gguf"})), Some("GGUF"));
+        assert!(format_name(&json!({"id":"fitq2"})).is_none());
+        assert!(!m.supports_long_memory());
+        assert_eq!(
+            weight_sizes(m.fitq.as_ref().unwrap()),
+            "3.00 GiB active weights · 5.00 GiB on disk"
+        );
+    }
+
+    #[test]
+    fn changes_invalidate_estimates_and_mark_only_different_launches() {
+        let mut m = fixture();
+        m.variants
+            .insert("fast".into(), m.variants["strict"].clone());
+        Choice::Placement(CpuPlacement::Quiet).apply(&mut m, "fast");
+        assert!(m.variants["fast"].reload_on_switch);
+        assert_eq!(m.variants["fast"].required_available_bytes, Some(4096));
+        Choice::Placement(CpuPlacement::Quiet).apply(&mut m, "strict");
+        assert!(!m.variants["fast"].reload_on_switch);
+        Choice::Context(16384).apply(&mut m, "fast");
+        assert_eq!(m.variants["fast"].required_available_bytes, None);
+        assert!(m.variants["fast"].reload_on_switch);
+        assert_eq!(m.variants["fast"].profile.context_window, Some(16384));
+        assert_eq!(Choice::Kv(KvMode::Q8).label(), "Compact (8-bit)");
+    }
+
+    #[test]
+    fn draft_preserves_aliases_and_freezes_during_save() {
+        let mut draft = AdvertiseDraft::new(oxe_control::advertise::AdvertiseConfigResponse {
+            needs_reload: false,
+            revision: "one".into(),
+            host_capabilities: Default::default(),
+            models: vec![fixture()],
+            recommended_client_model: Some("custom".into()),
+        });
+        assert_eq!(draft.preview(), ["custom", "demo:1m"]);
+        draft.update(0, |m| m.variants.get_mut("strict").unwrap().enabled = false);
+        assert!(draft.data.recommended_client_model.is_none());
+        assert_eq!(draft.preview(), ["demo:1m"]);
+        draft.saving = true;
+        draft.update(0, |m| m.advertised = false);
+        draft.revert();
+        assert_eq!(draft.preview(), ["demo:1m"]);
+        draft.saving = false;
+        draft.revert();
+        assert!(!draft.dirty());
+        assert_eq!(
+            draft.data.recommended_client_model.as_deref(),
+            Some("custom")
+        );
+    }
+
     #[test]
     fn strict_and_incompatible_hardware_hide_quantized_prefill() {
         use PrefillMode::*;
-        let mut caps = HostCapabilities::default();
+        let mut caps = oxe_control::advertise::HostCapabilities::default();
         assert!(!supports_prefill(&caps, "fast", StrictHybrid));
         caps.npu_available = true;
         assert!(supports_prefill(&caps, "strict", StrictHmx));

@@ -649,7 +649,7 @@ mod http_tests {
         assert_eq!(snap.local["silicon"], "M4");
         assert_eq!(snap.models[0]["mode"], "fast");
         assert!(snap.single_file_qwen4_mtp);
-        assert!(crate::layout(Some(&snap), "qwen4").contains("blk.40"));
+        assert!(crate::layout(Some(&snap), "qwen4").contains("built-in helper"));
         assert_eq!(snap.jobs[0]["id"], 1);
         assert_eq!(snap.integrations["claude"]["available"], true);
         use crate::control::{Update, subscribe};

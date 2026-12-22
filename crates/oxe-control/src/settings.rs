@@ -182,3 +182,14 @@ fn legacy_booleans_and_auto_respect_explicit_modes() {
         }
     }
 }
+
+#[test]
+fn arcade_json_round_trip_preserves_legacy_keys() {
+    let legacy = serde_json::json!({
+        "theme":2,"terminal":3,"endpoint":"http://127.0.0.1:8091",
+        "auto_check":false,"multi_stream":false,"online_distill":null,
+        "latin_vocab_only":true,"login_hint_dismissed":true
+    });
+    let settings: Settings = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(settings).unwrap(), legacy);
+}

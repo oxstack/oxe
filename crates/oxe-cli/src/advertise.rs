@@ -233,7 +233,7 @@ fn edit(cfg: &mut Config, patch: AdvertisePatch) -> Result<(), String> {
             m.advertised = show;
         }
         if let Some(long) = change.long_ctx_1m {
-            if long && !options.long_ctx_1m.supported {
+            if long && !options.supports_long_memory() {
                 return Err("1M context unavailable".into());
             }
             m.long_ctx_1m = long;
@@ -280,7 +280,7 @@ fn edit(cfg: &mut Config, patch: AdvertisePatch) -> Result<(), String> {
     };
     if let Some(id) = patch.recommended_client_model {
         if !selectable(&id) {
-            return Err("default must be an advertised strict or fast text route".into());
+            return Err("Choose a shared Exact or Fast text model as the default".into());
         }
         cfg.recommended_model = Some(id);
     } else if cfg

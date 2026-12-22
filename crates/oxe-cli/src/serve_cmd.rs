@@ -69,7 +69,8 @@ Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible list
 Use --allow-empty to start before installing models. POST /_control/v1/reload refreshes the local catalog.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
-LLMs default to strict. Images default to fast. Use MODEL:strict for reference images.
+Text defaults to Exact. Images default to Fast. Use MODEL:strict for reference images.
+See oxe models --help for speed, memory and quality trade-offs.
 GET /props and /_local/status expose the catalog and resident state.
 Audio models serve POST /v1/audio/speech and realtime models also serve WS /v1/realtime.
 POST /v1/audio/transcriptions supports fixture signals only.
@@ -208,7 +209,8 @@ pub fn run(args: &[String]) -> ! {
             "--allow-empty" => allow_empty = true,
             "--allow-remote" => allow_remote = true,
             "-h" | "--help" => {
-                println!("{USAGE}");
+                use oxe_control::opt_ins::{STREAM, TRUST};
+                println!("{USAGE}\n\nDirect FITQ launches\n{STREAM}\n{TRUST}");
                 std::process::exit(0)
             }
             path if !path.starts_with('-') && direct.is_none() => direct = Some(path),
@@ -2256,6 +2258,26 @@ struct Host {
     ticker: AtomicBool,
 }
 
+// Compare names against the resolved child environment so prefix rules and
+// models.toml entries stay in sync. Never format parent values.
+fn ignored_names(
+    names: impl IntoIterator<Item = OsString>,
+    forwarded: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut ignored = Vec::new();
+    for name in names {
+        let key = name.to_string_lossy();
+        if (key.starts_with("OXE_") || key.starts_with("OXN_"))
+            && !forwarded.contains_key(key.as_ref())
+            && !(cfg!(target_os = "macos") && key == "OXE_METAL")
+        {
+            ignored.push(key.escape_default().to_string());
+        }
+    }
+    ignored.sort_unstable();
+    ignored
+}
+
 impl Host {
     fn new(cfg: Config) -> Result<Host, String> {
         Self::with_quantum(cfg, None)
@@ -2562,6 +2584,13 @@ impl Host {
                         .or_insert_with(|| root.join(path).display().to_string());
                 }
             }
+        }
+        let ignored = ignored_names(std::env::vars_os().map(|(name, _)| name), &base_environment);
+        if !ignored.is_empty() {
+            eprintln!(
+                "oxe serve warning: child engines ignore {}. Use oxe settings or models.toml for supported options.",
+                ignored.join(", ")
+            );
         }
         let mut declarative_images = BTreeSet::new();
         let mut image_bytes = BTreeMap::new();
@@ -4175,11 +4204,28 @@ fn silicon() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{audio_fits, inject_npu_env_if_needed};
+    use super::{audio_fits, ignored_names, inject_npu_env_if_needed};
     use model::dflash::NpuDeviceInfo;
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[test]
+    fn reports_only_dropped_names() {
+        let forwarded = BTreeMap::from([
+            ("OXE_METAL_TEST".into(), "1".into()),
+            ("OXN_CONFIG".into(), "1".into()),
+        ]);
+        let names = ["HOME", "OXE_METAL_TEST", "OXN_CONFIG", "PATH"].map(OsString::from);
+        assert!(ignored_names(names, &forwarded).is_empty());
+        assert_eq!(
+            ignored_names(
+                ["OXN_UNKNOWN", "OXE_LINE\nBREAK", "OTHER"].map(OsString::from),
+                &forwarded
+            ),
+            ["OXE_LINE\\nBREAK", "OXN_UNKNOWN"]
+        );
+    }
 
     #[test]
     fn registered_image_routes_match_manifest() {
