@@ -5,7 +5,7 @@ use super::*;
 
 #[cfg(target_arch = "aarch64")]
 impl Exact<'_> {
-    fn columns(&self, x: &[f32], k: usize, start: usize, width: usize, y: &mut [f32]) {
+    pub(super) fn columns(&self, x: &[f32], k: usize, start: usize, width: usize, y: &mut [f32]) {
         use std::arch::aarch64::*;
         // Each SIMD lane holds an independent output. Keep up to eight
         // tokens in registers across the ordered reduction.
@@ -125,5 +125,96 @@ impl Exact<'_> {
         _out: &mut [f32],
     ) -> Result<()> {
         Err(Error::other("FITQ requires ARM64"))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+core::arch::global_asm!(include_str!("fitq_bf16.S"));
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) struct Panels(Vec<u16>);
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Panels {
+    pub(super) fn new(w: &Exact<'_>, k: usize) -> Result<Self> {
+        let mut packed = Vec::new();
+        packed
+            .try_reserve_exact(w.bytes.len() / 2)
+            .map_err(|_| invalid())?;
+        for panel in w.bytes.chunks_exact(16 * k) {
+            for i in 0..k {
+                for row in panel.chunks_exact(2 * k) {
+                    packed.push(u16::from_le_bytes([row[i * 2], row[i * 2 + 1]]));
+                }
+            }
+        }
+        Ok(Self(packed))
+    }
+    pub(super) fn columns(&self, x: &[f32], k: usize, start: usize, width: usize, y: &mut [f32]) {
+        unsafe extern "C" {
+            fn fitq_bf16_ordered(
+                w: *const u16,
+                x: *const f32,
+                y: *mut f32,
+                k: usize,
+                stride: usize,
+                t: usize,
+            );
+            fn fitq_bf16_decode(w: *const u16, x: *const f32, y: *mut f32, k: usize);
+        }
+        assert!(
+            k > 0
+                && start.is_multiple_of(8)
+                && width.is_multiple_of(8)
+                && x.len().is_multiple_of(k)
+        );
+        assert_eq!(y.len(), x.len() / k * width);
+        let w = &self.0[start * k..][..width * k];
+        for (src, dst) in x.chunks(8 * k).zip(y.chunks_mut(8 * width)) {
+            let t = src.len() / k;
+            let mut j = 0;
+            while j < width {
+                let ptr = w[j * k..].as_ptr();
+                let out = dst[j..].as_mut_ptr();
+                // SAFETY: each tile has 8 or 32 complete K-wide rows. The
+                // output spans T rows of width columns and src has T*K values.
+                unsafe {
+                    if t == 1 && width - j >= 32 {
+                        fitq_bf16_decode(ptr, src.as_ptr(), out, k);
+                        j += 32;
+                    } else {
+                        fitq_bf16_ordered(ptr, src.as_ptr(), out, k, width * 4, t);
+                        j += 8;
+                    }
+                }
+            }
+        }
+    }
+    pub(super) fn project(
+        &self,
+        exec: &Executor<'_, '_>,
+        x: &[f32],
+        k: usize,
+        n: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let t = x.len() / k;
+        if t >= 56 {
+            crate::fitq_experts::parallel(exec.team(), out, 8 * n, |off, dst| {
+                self.columns(&x[off / n * k..][..dst.len() / n * k], k, 0, n, dst);
+                Ok(())
+            })
+        } else {
+            crate::fitq_experts::columns(
+                exec.team(),
+                out,
+                if t == 1 && n >= 256 { 32 } else { 8 },
+                t,
+                false,
+                |off, dst| {
+                    self.columns(x, k, off, dst.len() / t, dst);
+                    Ok(())
+                },
+            )
+        }
     }
 }

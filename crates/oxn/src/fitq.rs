@@ -163,20 +163,41 @@ impl<'a> Staging<'a> {
         }
         // SAFETY: sealed backends allocate distinct live mappings; bounds checked above.
         let data = unsafe { std::slice::from_raw_parts_mut(x.ptr, xb) };
-        for (r, row) in act.chunks_exact(k).enumerate() {
-            for (b, block) in row.as_chunks::<128>().0.iter().enumerate() {
-                let mut sum = 0i32;
-                for (l, &a) in block.iter().enumerate() {
-                    let i = (b * m + r / 64 * 64) * 128
-                        + l / 32 * 2048
-                        + r % 64 / 4 * 128
-                        + l % 32 * 4
-                        + r % 4;
-                    data[i] = a as u8 ^ 128;
-                    sum += a as i32;
+        for r in (0..m).step_by(4) {
+            for b in 0..k / 128 {
+                let off = (b * m + r / 64 * 64) * 128 + r % 64 / 4 * 128;
+                let mut sums = [0i32; 4];
+                for lane in 0..8 {
+                    let at = off + lane / 2 * 2048 + lane % 2 * 64;
+                    let quad = &mut data[at..][..64];
+                    let rows: [&[i8]; 4] =
+                        std::array::from_fn(|i| &act[(r + i) * k + b * 128 + lane * 16..][..16]);
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::*;
+                        // SAFETY: each row spans 16 bytes, the interleaved
+                        // destination spans 4*16 bytes. Signed partial sums fit i16.
+                        unsafe {
+                            let [a, b, c, d] = std::array::from_fn(|i| {
+                                let v = vld1q_s8(rows[i].as_ptr());
+                                sums[i] += i32::from(vaddlvq_s8(v));
+                                veorq_u8(vreinterpretq_u8_s8(v), vdupq_n_u8(128))
+                            });
+                            vst4q_u8(quad.as_mut_ptr(), uint8x16x4_t(a, b, c, d));
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    for (j, dst) in quad.chunks_exact_mut(4).enumerate() {
+                        for i in 0..4 {
+                            sums[i] += i32::from(rows[i][j]);
+                            dst[i] = rows[i][j] as u8 ^ 128;
+                        }
+                    }
                 }
-                let off = m * k + (b * m + r) * 4;
-                data[off..off + 4].copy_from_slice(&sum.to_le_bytes());
+                for (i, sum) in sums.iter().enumerate() {
+                    let pos = m * k + (b * m + r + i) * 4;
+                    data[pos..pos + 4].copy_from_slice(&sum.to_le_bytes());
+                }
             }
         }
         if let Output::Scaled(s, _) | Output::ScaledQFloat(s, _) = &output {

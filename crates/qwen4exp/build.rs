@@ -250,8 +250,19 @@ fn record_git_commit() {
         s.push_str("-dirty");
     }
     println!("cargo:rustc-env=OXE_GIT_COMMIT={s}");
-    println!("cargo:rerun-if-changed=../../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../../.git/index");
+    for item in ["HEAD", "index"] {
+        if let Ok(path) = Command::new("git")
+            .args(["rev-parse", "--git-path", item])
+            .output()
+        {
+            if path.status.success() {
+                println!(
+                    "cargo:rerun-if-changed={}",
+                    String::from_utf8_lossy(&path.stdout).trim()
+                );
+            }
+        }
+    }
 }
 
 fn graph_object(

@@ -5,7 +5,7 @@ mod bench {
     use qwen4exp::{
         fitq_admission::{FitqAdmissionEstimate, FitqExpertResidency},
         fitq_draft::greedy,
-        fitq_experts::{quiet_pool, CpuTeam, Executor},
+        fitq_experts::{quiet_pool_with_spin, CpuTeam, Executor},
         fitq_model::FitqModel,
         fitq_tokenizer, FitqQwen4Engine,
     };
@@ -15,7 +15,7 @@ mod bench {
         time::Instant,
     };
     fn usage() -> Error {
-        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --npu on|off --adreno on|off --mtp on|off --draft-k 1..5 --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
+        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --adreno on|off --mtp on|off --draft-k 1..5 --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
     }
     fn rss() -> Result<f64> {
         let status = std::fs::read_to_string("/proc/self/status")?;
@@ -32,6 +32,7 @@ mod bench {
         prompt: usize,
         gen: usize,
         threads: usize,
+        spin_us: usize,
         hot: u64,
         npu: bool,
         adreno: bool,
@@ -49,6 +50,7 @@ mod bench {
                 k: 3,
                 gen: 8,
                 threads: 6,
+                spin_us: 2000,
                 ..Self::default()
             };
             let mut args = std::env::args().skip(1);
@@ -73,6 +75,7 @@ mod bench {
                     "--model" => opts.model = PathBuf::from(&v),
                     "--prompt-tokens" => opts.prompt = num()?,
                     "--gen-tokens" => opts.gen = num()?,
+                    "--spin-us" => opts.spin_us = num()?,
                     "--threads" => opts.threads = num()?,
                     "--streamed-hot-mib" => {
                         opts.hot = (num()? as u64).checked_mul(1 << 20).ok_or_else(usage)?
@@ -90,6 +93,7 @@ mod bench {
                 || (opts.npu && (opts.mtp || opts.hot > 0))
                 || opts.prompt == 0
                 || opts.gen == 0
+                || opts.spin_us > 10000
                 || opts.prompt.saturating_add(opts.gen) > 1 << 20
                 || !(1..=64).contains(&opts.threads)
             {
@@ -163,22 +167,21 @@ mod bench {
         if o.adreno {
             engine.enable_adreno()?;
         }
+        let spin = std::time::Duration::from_micros(o.spin_us as u64);
         let pool = if o.all {
             let cpus = sched::online_allowed_cpus();
-            sched::Pool::new(
-                cpus.get(..o.threads).ok_or_else(usage)?,
-                std::time::Duration::from_micros(50),
-            )?
+            sched::Pool::new(cpus.get(..o.threads).ok_or_else(usage)?, spin)?
         } else {
-            quiet_pool(o.threads)?
+            quiet_pool_with_spin(o.threads, spin)?
         };
         let team = CpuTeam::new(&pool)?;
         let mut cpu = Executor::CpuTeam(&team);
         let prompt: Vec<_> = seed.into_iter().cycle().take(o.prompt).collect();
         println!(
-            "load_ms={:.3} rss_mib={:.3}",
+            "load_ms={:.3} rss_mib={:.3} spin_us={}",
             start.elapsed().as_secs_f64() * 1000.,
-            rss()?
+            rss()?,
+            o.spin_us
         );
         for pass in 0..=usize::from(o.warmup) {
             println!(

@@ -27,14 +27,18 @@ text. No checkpoint, tokenizer, or device binary is bundled.
    verify the whole checkpoint independently before deployment. An optional
    `model.reply_prior()` provides L2 norms for hot placement only.
 4. Create a session with `FitqQwen4Engine::new(&views, mode, prior.as_deref(),
-   mtp)`. A streamed session copies the highest-ranked complete expert triples
-   that fit; the fixed hot set does not grow. Cold reads are aligned direct
-   reads of the original file. Use `Executor::CpuTeam` with a
+   mtp)`. A streamed session reads the highest-ranked complete expert
+   triples that fit with aligned direct I/O. Cold reads use the same path.
+   When FITQ 2 scales immediately follow a stream, its first direct read
+   includes them. The validated scales remain in the fixed metadata budget.
+   The weight cache does not grow. Use `Executor::CpuTeam` with a
    persistent pinned pool for either residency mode. For resident Hexagon
    prefill, create one `oxn::fitq::Staging` with `fitq_npu_prefill::CAPACITY`
-   and use `Executor::Hybrid(&team, &mut stage)`. The team handles sparse
-   buckets. Hot buckets use fused MoE commands of up to 32 experts with
-   at most 2,048 padded rows per command. RPC failures abort execution.
+   and use `Executor::Hybrid(&team, &mut stage)`. The team runs dense
+   projections and sparse experts. For each layer, Hybrid overlaps a fused
+   MoE command with CPU expert work. It takes the largest buckets with at
+   least 64 tokens and a down projection of at least 1,024 outputs, up to
+   2,048 padded rows in total. RPC failures abort execution.
 5. `prefill` accepts at most 2,048 IDs per call and returns last-position
    logits. `step` consumes one token. `verified_step` and `sampled_step`
    consume a confirmed token and return the next verified token. The MTP
@@ -66,14 +70,33 @@ continues to use the single-step API.
   payloads, row-coded tables and wider rotations are rejected before full
   validation. FP8 tables are not BF16 and are rejected. A successful metadata
   estimate alone does not imply executable payload compatibility.
-- Hexagon projection buckets require FITQ 2 input-major `fq2p5`, `fq3p5`
+- Explicit `Executor::Hexagon` projection buckets require FITQ 2 input-major `fq2p5`, `fq3p5`
   or `fq6`, output rotation and supported dimensions. Physical stripes are
   padded to 64 rows for logical batches of 16 or more. Small buckets use
   native ARM64. Integer parity does not imply identical FP32 reductions.
 
+## ARM64 execution
+
+On Linux, BF16 linear maps with at least 32 outputs divisible by eight
+are interleaved once into eight-output panels. The assembly assigns a
+separate lane to each output and accumulates products in K order. It
+handles up to eight tokens per pass. The FITQ 2 loader discards full
+source pages after interleaving. Budget one BF16 panel copy per session
+when sharing a checkpoint across sessions.
+
+GDN and QSA share A8 preparation across compatible projections and join
+the CPU team once per 16-token block. The down and inject projections
+of a 256-output hyperconnection also join once for batches of up to
+eight tokens. The packed timer includes both GDN
+BF16 gates in this group. For resident 2,048 by 512 experts and up to
+eight tokens, teams with fewer than two active experts per worker claim
+256-output gate and up tiles, then 1,024-output down tiles. Larger sets
+use whole experts. Contributions still sum in route order.
+
 ## Reproducible checks
 
 ```sh
+cargo run --release -p fitq --example dispatch
 cargo test --release -p qwen4exp --lib fitq_
 cargo test -p qwen4exp --features npu-prefill --lib fitq_npu_prefill
 # With the attended device environment and matching FITQ skeleton:
@@ -82,7 +105,9 @@ cargo run --release -p qwen4exp --example fitq-qwen4 -- --model MODEL --threads 
 cargo run --release -p qwen4exp --example fitq-qwen4 -- --model MODEL --threads 7 --prompt-tokens 256 --gen-tokens 32 --warmup on --mtp on --draft-k 4
 ```
 
-The default run uses quiet placement and one pass. Use `--placement all`
+The default run uses quiet placement and one pass. FITQ workers spin for
+up to 2 ms before parking. Use `--spin-us 50`, `--spin-us 500` and
+`--spin-us 2000` to measure the effect of parking on short projections. Use `--placement all`
 for eight workers on an eight-core device. With `--warmup on`, pass 0
 measures first use and pass 1 repeats the same workload after a session
 reset. Neither pass flushes the filesystem cache. The first generated ID

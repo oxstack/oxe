@@ -505,6 +505,35 @@ pub struct Views<'a> {
     tables: Vec<(usize, PathBuf, u64, u64)>,
 }
 impl Views<'_> {
+    // Reclaim the file-backed source after interleaving BF16 panels.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn release_pages(&self, name: &str) -> Result<()> {
+        if matches!(self.model.source, Source::V2(_)) {
+            let data = self.part(name, "data")?;
+            // SAFETY: sysconf has no pointer arguments.
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+                .map_err(|_| invalid())?;
+            if page == 0 {
+                return Err(invalid());
+            }
+            let skip = (page - data.as_ptr().addr() % page) % page;
+            let len = data.len().saturating_sub(skip) / page * page;
+            // SAFETY: V2 parts are immutable read-only file mappings. Only
+            // full pages in this slice are discarded. Refaults see identical bytes.
+            if len > 0
+                && unsafe {
+                    libc::madvise(
+                        data[skip..].as_ptr().cast_mut().cast(),
+                        len,
+                        libc::MADV_DONTNEED,
+                    )
+                } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
     fn check_tables(&mut self) -> Result<()> {
         self.tables.sort_by_key(|t| t.0);
         if self.tables.len() > 128 || self.tables.iter().enumerate().any(|(i, t)| i != t.0) {
@@ -624,6 +653,7 @@ impl Views<'_> {
             Source::V2(_) => return Err(invalid()),
         };
         Ok(Matrix {
+            checked: Default::default(),
             desc,
             plan,
             scales,
@@ -654,6 +684,7 @@ impl Views<'_> {
     }
 }
 pub struct Matrix<'a> {
+    pub(crate) checked: std::sync::OnceLock<Option<fitq::cpu::ValidatedScales<'a>>>,
     pub(crate) desc: ExpertProjDesc,
     pub(crate) plan: MatrixPlan,
     pub(crate) scales: std::borrow::Cow<'a, [f32]>,
@@ -662,11 +693,31 @@ pub struct Matrix<'a> {
     pub(crate) out_signs: Option<&'a [u8]>,
 }
 impl Matrix<'_> {
+    pub(crate) fn checked(&self) -> Result<Option<&fitq::cpu::ValidatedScales<'_>>> {
+        if self.plan.order != fitq::descriptor::TileOrder::InputMajor {
+            return Ok(None);
+        }
+        let std::borrow::Cow::Borrowed(scales) = self.scales else {
+            return Err(invalid());
+        };
+        // A split projection can reach its first touch concurrently.
+        // Cache rejection too, so no worker can use invalid scales.
+        self.checked
+            .get_or_init(|| fitq::cpu::ValidatedScales::positive(scales).ok())
+            .as_ref()
+            .map(Some)
+            .ok_or_else(invalid)
+    }
+
     pub fn projection(&self) -> Projection<'_> {
         Projection {
             plan: self.plan,
             weights: self.weights,
-            scales: &self.scales,
+            scales: self
+                .checked
+                .get()
+                .and_then(Option::as_ref)
+                .map_or(self.scales.as_ref(), |v| v.values()),
             out_signs: self.out_signs,
         }
     }

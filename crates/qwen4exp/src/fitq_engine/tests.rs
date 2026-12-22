@@ -412,3 +412,33 @@ fn burst_rejects_at_each_depth() {
         }
     }
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn ordered_bf16_panels_match_across_token_tails() {
+    let (n, k) = (72, 256);
+    let bytes: Vec<_> = (0..n * k)
+        .flat_map(|i| half::bf16::from_f32(((i * 71 % 137) as f32 - 68.) / 73.).to_le_bytes())
+        .collect();
+    let w = Exact {
+        dtype: "BF16",
+        width: 2,
+        bytes: &bytes,
+    };
+    let panels = exact::Panels::new(&w, k).unwrap();
+    for t in (1..=9).chain([15, 16, 57]) {
+        let x: Vec<_> = (0..t * k)
+            .map(|i| ((i * 13 % 79) as f32 - 39.) / 41.)
+            .collect();
+        let mut reference = vec![0.; n * t];
+        let mut actual = reference.clone();
+        w.project(&Executor::Cpu, &x, k, n, &mut reference).unwrap();
+        panels
+            .project(&Executor::Cpu, &x, k, n, &mut actual)
+            .unwrap();
+        assert_eq!(
+            bytemuck::cast_slice::<_, u32>(&actual),
+            bytemuck::cast_slice::<_, u32>(&reference)
+        );
+    }
+}
