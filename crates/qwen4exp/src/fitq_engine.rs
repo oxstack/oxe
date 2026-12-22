@@ -4,6 +4,7 @@ mod adreno;
 mod exact;
 mod qsa;
 mod schema;
+mod svd;
 use crate::{
     fitq_admission::FitqExpertResidency,
     fitq_draft::{greedy, PrefillIdentity},
@@ -15,12 +16,17 @@ use qsa::Qsa;
 use std::io::{Error, Result};
 const ROOT: &str = "model.language_model";
 thread_local! {
+    static DRAFT_TIME:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};
     static PROFILE:std::cell::Cell<[u64;7]>=const {std::cell::Cell::new([0;7])};
 }
 /// Exclusive wall time on the calling thread, including joined workers.
 /// GDN, QSA, exact, packed, experts, PLE, vocabulary projection (nanoseconds).
 pub fn take_profile() -> [u64; 7] {
     PROFILE.take()
+}
+/// Aggregate vocabulary projection and selection time for recursive drafts.
+pub fn take_draft_ns() -> u64 {
+    DRAFT_TIME.take()
 }
 struct Timer(usize, std::time::Instant, u64);
 impl Timer {
@@ -219,6 +225,69 @@ fn project_group(
     layers: [&Linear<'_>; 4],
     mut dst: [&mut Vec<f32>; 4],
 ) -> Result<()> {
+    #[cfg(feature = "npu-prefill")]
+    if let Executor::HybridQFloat(team, stage, min_n) = exec {
+        let tokens = x.len() / layers[0].k;
+        if tokens >= 64 {
+            // QSA has one wide projection and three narrow ones. GDN
+            // has two wide projections followed by the two BF16 gates.
+            let wide = layers
+                .iter()
+                .take_while(|l| {
+                    let Weight::Packed(m) = &l.weight else {
+                        return false;
+                    };
+                    m.plan.code == fitq::code::CodeId::Fq6
+                        && m.plan.order == fitq::descriptor::TileOrder::InputMajor
+                        && l.n.is_multiple_of(128)
+                        && m.out_signs.is_some()
+                        && (*min_n..=8192).contains(&l.n)
+                })
+                .count();
+            if (1..4).contains(&wide) && layers[wide..].iter().all(|l| l.n < *min_n) {
+                let _timer = Timer::start(3);
+                let (dense, narrow) = dst.split_at_mut(wide);
+                let team = *team;
+                return std::thread::scope(|scope| {
+                    let cpu =
+                        std::thread::Builder::new().spawn_scoped(scope, || -> Result<()> {
+                            let mut cpu = Executor::CpuTeam(team);
+                            if let Some(Weight::Packed(first)) =
+                                layers[wide..].first().map(|l| &l.weight)
+                            {
+                                if layers[wide..].iter().all(|l| {
+                                    matches!(&l.weight, Weight::Packed(m) if m.signs == first.signs)
+                                }) {
+                                    let mut a = Vec::new();
+                                    crate::fitq_experts::prepare_into(first, x, &mut a)?;
+                                    for (l, y) in layers[wide..].iter().zip(narrow) {
+                                        let Weight::Packed(m) = &l.weight else {
+                                            unreachable!();
+                                        };
+                                        y.resize(l.n * tokens, 0.);
+                                        cpu.dense_prepared(m, &a, tokens, y)?;
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                            for (l, y) in layers[wide..].iter().zip(narrow) {
+                                l.run_into(&mut cpu, x, y)?;
+                            }
+                            Ok(())
+                        })?;
+                    let mut npu = Executor::HybridQFloat(team, stage, *min_n);
+                    for (l, y) in layers[..wide].iter().zip(dense) {
+                        l.run_into(&mut npu, x, y)?;
+                    }
+                    cpu.join().map_err(|_| invalid())?
+                });
+            }
+            for (l, y) in layers.iter().zip(dst.iter_mut()) {
+                l.run_into(exec, x, y)?;
+            }
+            return Ok(());
+        }
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let (Some(team), Weight::Packed(first)) = (exec.team(), &layers[0].weight) {
         let k = first.plan.k;
@@ -899,6 +968,8 @@ pub struct FitqQwen4Engine<'a> {
     ple: Ple<'a>,
     head: Mix<'a>,
     output: Linear<'a>,
+    head_digest: Option<String>,
+    draft_head: Option<svd::DraftHead>,
     #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
     gpu: Option<oxe_gpu::fitq2::Plan>,
     mtp: Option<Mtp<'a>>,
@@ -978,6 +1049,10 @@ impl<'a> FitqQwen4Engine<'a> {
             #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
             gpu: None,
             output: Linear::load(v, "lm_head.weight", s.d, s.vocab)?,
+            head_digest: v.model.manifest()["meta"]["tensor_sha256"]["lm_head.weight"]
+                .as_str()
+                .map(str::to_owned),
+            draft_head: None,
             mtp: if mtp { Some(Mtp::load(v, s)?) } else { None },
             rollback: Vec::new(),
             last: Vec::new(),
@@ -1081,6 +1156,8 @@ impl<'a> FitqQwen4Engine<'a> {
         let backend = match exec {
             Executor::Cpu | Executor::CpuTeam(_) => PrefillIdentity::OryonA8_128,
             #[cfg(feature = "npu-prefill")]
+            Executor::HybridQFloat(_, _, n) => PrefillIdentity::HexagonQFloat(*n),
+            #[cfg(feature = "npu-prefill")]
             Executor::Hexagon(_) | Executor::Hybrid(..) => PrefillIdentity::HexagonA8_128,
         };
         if tokens.len() > 1 && self.identity.is_some_and(|id| id != backend) {
@@ -1146,7 +1223,17 @@ impl<'a> FitqQwen4Engine<'a> {
                 self.embed.expand(ids[i] as usize * self.s.d, &mut e);
                 let (h, next) = mtp.run(exec, &mut e, &mut hidden)?;
                 hidden = next;
-                ids.push(greedy(&self.logits(exec, &h)?)? as u32);
+                let start = std::time::Instant::now();
+                let id = match &self.draft_head {
+                    Some(head) => head.propose(exec, &h, &self.output)?,
+                    None => greedy(&self.logits(exec, &h)?)?,
+                };
+                DRAFT_TIME.set(
+                    DRAFT_TIME
+                        .get()
+                        .saturating_add(start.elapsed().as_nanos() as u64),
+                );
+                ids.push(id as u32);
             }
             // Prime from verified hidden states, never recursive draft states.
             let Attention::Qsa(q) = &mut mtp.layer.attention else {
@@ -1281,16 +1368,18 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         let mut mtp = self.mtp.take().ok_or_else(invalid)?;
         self.broken = true;
-        let mut e = vec![0.; self.s.d];
-        self.embed.expand(token as usize * self.s.d, &mut e);
-        let (h, _) = mtp.run(exec, &mut e, &mut self.last.clone())?;
-        let draft = self.logits(exec, &h)?;
-        greedy(&draft)?;
-        self.broken = false;
-        // The MTP row was already written by run; do not prime it a second time.
-        let result = self.prefill(exec, &[token]);
+        let result = (|| {
+            let mut e = vec![0.; self.s.d];
+            self.embed.expand(token as usize * self.s.d, &mut e);
+            let (h, _) = mtp.run(exec, &mut e, &mut self.last.clone())?;
+            let draft = self.logits(exec, &h)?;
+            greedy(&draft)?;
+            self.broken = false;
+            // The MTP row was already written by run; do not prime it a second time.
+            Ok((self.prefill(exec, &[token])?, draft))
+        })();
         self.mtp = Some(mtp);
-        Ok((result?, draft))
+        result
     }
 }
 

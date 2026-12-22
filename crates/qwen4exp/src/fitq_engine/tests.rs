@@ -137,6 +137,16 @@ fn miniature() {
     }
     let sampled = draft.sampled_step(3, 0.7, [0.5, 0.25, 0.75]).unwrap();
     assert!(sampled < MINI.vocab);
+    // Fail after taking the MTP, specifically in draft vocabulary scoring.
+    let width = draft.output.k;
+    draft.output.k = width + 1;
+    assert!(draft.verified_step(3).is_err());
+    assert!(draft.mtp.is_some());
+    draft.output.k = width;
+    draft.reset();
+    assert_eq!(mtp_len(&draft), 0);
+    draft.step(1).unwrap();
+    draft.verified_step(2).unwrap();
     let weights = model.active_weights().unwrap();
     drop(draft);
     drop(plain);

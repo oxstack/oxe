@@ -83,8 +83,42 @@ pub fn quiet_pool_with_spin(threads: usize, spin: std::time::Duration) -> Result
     }
     sched::Pool::new(&cpus, spin)
 }
+fn check_threads(n: usize) -> Result<()> {
+    if !(1..=64).contains(&n) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn reserve(space: &mut u64, bytes: u64) -> bool {
+    if bytes > *space {
+        return false;
+    }
+    *space -= bytes;
+    true
+}
+
+#[cfg(feature = "npu-prefill")]
+fn reserve_expert(
+    space: &mut usize,
+    w_space: &mut u64,
+    tokens: usize,
+    packed: usize,
+    k: usize,
+    ff: usize,
+) -> bool {
+    // Same three units, row scales, output signs and down input signs as oxn moe_sizes.
+    let bytes = packed + 12 + (2 * ff + k) * 33 / 8 + ff / 8;
+    let size = tokens.next_multiple_of(64);
+    if size > *space || !reserve(w_space, bytes as u64) {
+        return false;
+    }
+    *space -= size;
+    true
+}
 impl<'a> CpuTeam<'a> {
     pub fn new(pool: &'a sched::Pool) -> Result<Self> {
+        check_threads(pool.nthreads())?;
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
         for (slot, &cpu) in pool.cpus().iter().enumerate() {
             let id = sched::placement::read_l2_cluster_from_sysfs(
@@ -229,6 +263,9 @@ pub enum Executor<'s, 'b> {
     #[cfg(feature = "npu-prefill")]
     Hybrid(&'s CpuTeam<'b>, &'s mut oxn::fitq::Staging<'b>),
     #[cfg(feature = "npu-prefill")]
+    /// FQ6 prefill at or above the specified output width, with fused hot MoE.
+    HybridQFloat(&'s CpuTeam<'b>, &'s mut oxn::fitq::Staging<'b>, usize),
+    #[cfg(feature = "npu-prefill")]
     Hexagon(&'s mut oxn::fitq::Staging<'b>),
 }
 impl Executor<'_, '_> {
@@ -236,7 +273,7 @@ impl Executor<'_, '_> {
         match self {
             Self::CpuTeam(t) => Some(t),
             #[cfg(feature = "npu-prefill")]
-            Self::Hybrid(t, _) => Some(t),
+            Self::Hybrid(t, _) | Self::HybridQFloat(t, _, _) => Some(t),
             _ => None,
         }
     }
@@ -253,6 +290,19 @@ impl Executor<'_, '_> {
         if let Self::Hexagon(stage) = self {
             if tokens >= 16 {
                 return crate::fitq_npu_prefill::project(stage, &p, tokens, a, out).map(|_| ());
+            }
+        }
+        #[cfg(feature = "npu-prefill")]
+        if let Self::HybridQFloat(_, stage, min_n) = self {
+            if tokens >= 64
+                && p.plan.code == CodeId::Fq6
+                && p.plan.order == fitq::descriptor::TileOrder::InputMajor
+                && p.plan.n.is_multiple_of(128)
+                && p.out_signs.is_some()
+                && (*min_n..=8192).contains(&p.plan.n)
+            {
+                return crate::fitq_npu_prefill::project_qfloat(stage, &p, tokens, a, out)
+                    .map(|_| ());
             }
         }
         let mut batch = Vec::new();
@@ -295,6 +345,18 @@ impl Executor<'_, '_> {
             prepare_into(m, x, a)?;
             self.run(m, m.projection(), a, t, out)
         })
+    }
+    pub(super) fn dense_prepared(
+        &mut self,
+        m: &Matrix<'_>,
+        a: &[Activation128],
+        tokens: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if tokens > 2048 || out.len() != tokens * m.plan.n {
+            return Err(invalid());
+        }
+        self.run(m, m.projection(), a, tokens, out)
     }
 }
 #[cfg(target_os = "linux")]
@@ -467,18 +529,18 @@ impl<'a> Experts<'a> {
             for i in order {
                 let row = &result.matrices[i];
                 let bytes = row.iter().map(|m| m.weights.len() as u64).sum::<u64>();
+                let cache = reserve(&mut hot_bytes, bytes);
                 for (j, m) in row.iter().enumerate() {
                     let slot = &mut files[m.desc.shard as usize];
                     if slot.is_none() {
                         *slot = Some(direct(&views.path(m.desc.shard)?)?)
                     }
-                    if bytes <= hot_bytes {
+                    if cache {
                         hot[i * 3 + j] = Some(
                             Pager::load(&mut reader, slot.as_ref().ok_or_else(invalid)?, m)?.into(),
                         )
                     }
                 }
-                hot_bytes = hot_bytes.saturating_sub(bytes);
             }
             result.pager = Some(Pager {
                 files: files.into(),
@@ -591,12 +653,11 @@ impl<'a> Experts<'a> {
             }
         };
         #[cfg(feature = "npu-prefill")]
-        if let Executor::Hybrid(team, stage) = exec {
+        if let Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) = exec {
             if !resident {
                 return Err(invalid());
             }
-            // Dense FQ6 is slower on v73 even without staging. Overlap a
-            // bounded fused batch with the remaining CPU experts. Keep
+            // Overlap a bounded fused batch with the remaining CPU experts. Keep
             // partially occupied M64 stripes and small projections on CPU.
             let mut hot: Vec<_> = order
                 .iter()
@@ -605,13 +666,16 @@ impl<'a> Experts<'a> {
                 .collect();
             hot.sort_unstable_by_key(|&e| std::cmp::Reverse(buckets[e].len()));
             let mut space = 2048;
+            let mut w_space = 64 << 20;
             hot.retain(|&e| {
-                let size = buckets[e].len().next_multiple_of(64);
-                if size > space {
-                    return false;
-                }
-                space -= size;
-                true
+                reserve_expert(
+                    &mut space,
+                    &mut w_space,
+                    buckets[e].len(),
+                    rows[e].iter().map(|m| m.weights.len()).sum(),
+                    k,
+                    rows[e][0].plan.n,
+                )
             });
             if !hot.is_empty() {
                 order.retain(|e| !hot.contains(e));
@@ -686,9 +750,6 @@ impl<'a> Experts<'a> {
             }
         }
         if let Some(team) = exec.team() {
-            if team.pool.nthreads() > 64 {
-                return Err(invalid());
-            }
             #[cfg(target_os = "linux")]
             if let Some(pager) = &self.pager {
                 // A private bounded DMA buffer/ring per worker; immutable hot
@@ -907,6 +968,12 @@ impl Inputs<'_> {
         for &e in order {
             let ids = &self.buckets[e];
             let m = &rows[e][0];
+            let down = &rows[e][2];
+            if !matches!(down.desc.rot_in, 1 | 128)
+                || down.signs.len() != if down.desc.rot_in == 128 { n / 8 } else { 0 }
+            {
+                return Err(invalid());
+            }
             offsets.push(packed.len());
             let (_, group) = self
                 .groups
@@ -1012,7 +1079,7 @@ fn sharded_experts_preserve_sparse_slots() {
             out_signs: Some(&signs[..n / 8]),
         }
     };
-    let rows: Vec<_> = [CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6]
+    let mut rows: Vec<_> = [CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6]
         .map(|code| {
             [
                 matrix(code, 2048, 512),
@@ -1054,6 +1121,12 @@ fn sharded_experts_preserve_sparse_slots() {
             t,
         };
         let mut actual = vec![0.; slots * 2048];
+        let signs = rows[2][2].signs;
+        rows[2][2].signs = &signs[..48];
+        assert!(inputs
+            .sharded(&team, &[2, 0, 1], &rows, &mut actual)
+            .is_err());
+        rows[2][2].signs = signs;
         inputs
             .sharded(&team, &[2, 0, 1], &rows, &mut actual)
             .unwrap();
@@ -1073,4 +1146,31 @@ fn sharded_experts_preserve_sparse_slots() {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn expert_budgets() {
+    let mut remaining = 100;
+    assert!(!reserve(&mut remaining, 101));
+    assert!(reserve(&mut remaining, 100));
+    assert_eq!(remaining, 0);
+    assert!(check_threads(64).is_ok());
+    assert!(check_threads(65).is_err());
+}
+#[cfg(feature = "npu-prefill")]
+#[test]
+fn hybrid_weight_limit() {
+    let mut space = 2048;
+    let mut bytes = 64 << 20;
+    let packed = 3 * 2048 * 512 * 6 / 8;
+    for _ in 0..28 {
+        assert!(reserve_expert(
+            &mut space, &mut bytes, 64, packed, 2048, 512
+        ));
+    }
+    assert!(!reserve_expert(
+        &mut space, &mut bytes, 64, packed, 2048, 512
+    ));
+    assert_eq!(space, 256);
+    assert_eq!(bytes, (64 << 20) - 28 * (2359296 + 12 + 12672 + 64));
 }

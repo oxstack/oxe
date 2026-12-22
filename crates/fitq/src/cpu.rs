@@ -166,6 +166,7 @@ mod native {
         let t = a.len() / (p.k / 128);
         check(
             (1..=16).contains(&t)
+                && a.len() == (p.k / 128) * t
                 && len > 0
                 && start <= p.n
                 && len <= p.n - start

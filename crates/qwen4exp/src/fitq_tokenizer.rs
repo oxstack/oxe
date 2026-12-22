@@ -16,7 +16,7 @@ pub const CHAT: &str = r#"{%- if tools -%}{{ raise_exception('FITQ text chat doe
 {%- for m in messages -%}
 {%- if m.role not in ('system','assistant','user') or m.tool_calls or m.content is not string -%}{{ raise_exception('expected a text message') }}{%- endif -%}
 {{- '<|im_start|>' ~ m.role ~ '\n' -}}
-{%- if m.role == 'assistant' -%}{{- '<think>' ~ (m.reasoning_content|default('')|trim) ~ '</think>' ~ (m.content|trim) -}}{%- else -%}{{- m.content -}}{%- endif -%}
+{%- if m.role == 'assistant' -%}{{- '<think>' ~ (m.reasoning_content|default('', true)|trim) ~ '</think>' ~ (m.content|trim) -}}{%- else -%}{{- m.content -}}{%- endif -%}
 {{- '<|im_end|>\n' -}}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}"#;
