@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT
+//! FITQ containers and native ARM64 A8 projections. Mapped files must remain immutable.
+pub mod activation;
+pub mod code;
+pub mod container_v1;
+pub mod container_v2;
+pub mod cpu;
+pub mod descriptor;
+#[cfg(any(test, feature = "reference-decode"))]
+pub mod reference;
+#[cfg(any(test, feature = "reference-decode"))]
+pub mod rotation;
+mod validate;
+pub mod counters {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SCALAR_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+    pub fn scalar_fallbacks() -> u64 {
+        SCALAR_FALLBACKS.load(Ordering::Relaxed)
+    }
+}
+pub type Result<T> = std::io::Result<T>;
+fn invalid() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "invalid or unsupported FITQ data",
+    )
+}
+fn check(ok: bool) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+#[cfg(test)]
+mod container_tests;
+#[cfg(test)]
+mod tests;
