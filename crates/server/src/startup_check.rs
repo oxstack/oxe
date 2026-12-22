@@ -339,7 +339,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     (
         "OXE_NEMO_HMX_PREFILL",
-        Kind::Word(&["0", "false", "off", "1", "true", "on", "emu"]),
+        Kind::Word(&["0", "false", "off", "1", "true", "on", "emu", "auto"]),
     ),
     ("OXE_NEMO_HMX_WIDE_KBLK", Kind::Word(&["0", "1"])),
     ("OXE_NEMO_HMX_2PASS", Kind::Word(&["0", "1"])),
@@ -503,7 +503,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_QWEN_LONG", Kind::Bool01),
     ("OXE_METAL_QWEN_WINDOW", Kind::Bool01),
     ("OXE_METAL_GROUPED_AUDIT", Kind::Bool01),
-    ("OXE_METAL", Kind::Word(&["auto", "off", "on", "sme"])),
+    (
+        "OXE_METAL",
+        Kind::Word(&["auto", "off", "on", "sme", "0", "1", "true", "false"]),
+    ),
     ("OXE_WEIGHTS", Kind::Word(&["file", "anon"])),
     ("OXE_THP_COLLAPSE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_WEIGHTS_BACKING", Kind::Word(&["file", "anon"])),
@@ -553,16 +556,27 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_ATTN_OUT", Kind::Word(&["legacy", "pb"])),
     ("OXE_ATTN_OUT_FUSED", Kind::Any),
     ("OXE_CLUSTER_STRIDE", Kind::Any),
-    ("OXE_CPU_AVOID_IRQ0", Kind::Word(&["on", "off"])),
+    ("OXE_CPU_AVOID_IRQ0", Kind::Word(&["on", "off", "0"])),
+    ("OXE_ALLOW_CPU0", Kind::Bool01),
+    ("OXE_QWEN4_EXPERT_LIMIT_MIB", Kind::Uint(0, u64::MAX >> 20)),
     ("OXE_DECODE_CPUS", Kind::Any),
     ("OXE_PLANE_HEAD_THP", Kind::Word(&["on", "off"])),
     ("OXE_SPIN_CAP", Kind::Uint(0, 1_000_000)),
     ("OXE_W14_RANGE", Kind::Word(&["on", "off"])),
     ("OXE_DFLASH2_CAUSAL", Kind::Any),
-    ("OXE_DFLASH2_CONF_THRESH", Kind::Any),
+    ("OXE_DFLASH2_CONF_THRESH", MTP_CONFIDENCE),
     ("OXE_DFLASH2_HOT_PREFIX", Kind::Any),
     ("OXE_DFLASH2_HYBRID_TREE", Kind::Any),
-    ("OXE_DFLASH2_MAX_CTX", Kind::Any),
+    (
+        "OXE_DFLASH2_MAX_CTX",
+        Kind::Check(|v| {
+            if v.eq_ignore_ascii_case("unlimited") || v.parse::<usize>().is_ok() {
+                Ok(())
+            } else {
+                Err("expected a context length, 0 or unlimited".into())
+            }
+        }),
+    ),
     ("OXE_DFLASH2_MODEL", Kind::Any),
     ("OXE_ANE", Kind::Word(&["0", "off", "1", "on", "auto"])),
     ("OXE_DFLASH2_QUANT", Kind::Any),
@@ -655,7 +669,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_ROUTE_REPAIR", Kind::Word(&["auto", "0", "1"])),
     ("OXE_SPEC_TREE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_SPEC_HORIZON", Kind::Word(&["auto", "0", "1"])),
-    ("OXE_SPEC_2BLOCK", Kind::Any),
+    (
+        "OXE_SPEC_2BLOCK",
+        Kind::Word(&["0", "1", "true", "false", "yes", "no", "on", "off"]),
+    ),
     ("OXE_SPEC_COPYRO", Kind::Any),
     ("OXE_STATE_BUDGET_SCOPE", Kind::Any),
     ("OXE_STRICT_T1_TAIL", Kind::Any),
@@ -946,6 +963,9 @@ fn m1_baseline_is_sufficient_only_on_macos() {
 #[test]
 fn metal_policy_normalizes_case_and_padding() {
     let check = |key: &str, v: &str| check_env(&[(key.into(), v.into())]);
+    for v in ["on", "off", "0", "1", "true", "false"] {
+        assert!(check("OXE_METAL", v).errors.is_empty());
+    }
     for v in ["AUTO", "  AuTo\t"] {
         let report = check("OXE_METAL", v);
         assert!(report.errors.is_empty() && report.warnings.is_empty());
@@ -1264,5 +1284,29 @@ fn vk_attn_f16_opt_in() {
     for value in ["0", "1"] {
         let report = check_env(&[("OXE_VK_ATTN_F16".into(), value.into())]);
         assert!(report.errors.is_empty() && report.warnings.is_empty());
+    }
+}
+
+#[test]
+fn launch_policy_values_pass_startup_validation() {
+    for (key, values) in [
+        ("OXE_CPU_AVOID_IRQ0", &["0", "off"][..]),
+        ("OXE_ALLOW_CPU0", &["0", "1"][..]),
+        ("OXE_NEMO_HMX_PREFILL", &["auto"][..]),
+        ("OXE_DFLASH2_MAX_CTX", &["0", "8192", "unlimited"][..]),
+        ("OXE_DFLASH2_CONF_THRESH", &["0", "0.5", "1"][..]),
+        ("OXE_SPEC_2BLOCK", &["on", "OFF", "yes", "0"][..]),
+        ("OXE_QWEN4_EXPERT_LIMIT_MIB", &["16384"][..]),
+    ] {
+        for &value in values {
+            let report = check_env(&[(key.into(), value.into())]);
+            assert!(report.errors.is_empty() && report.warnings.is_empty());
+        }
+        assert!(!check_env(&[(key.into(), "bad".into())]).errors.is_empty());
+    }
+    for v in ["-1", "NaN", "1.1"] {
+        assert!(!check_env(&[("OXE_DFLASH2_CONF_THRESH".into(), v.into())])
+            .errors
+            .is_empty());
     }
 }

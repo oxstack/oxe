@@ -64,10 +64,9 @@ impl Flags {
             }
         }
         if cpus.is_none() && self.placement != CpuPlacement::Auto {
-            let all = sched::online_allowed_cpus();
             let team = match self.placement {
-                CpuPlacement::Quiet => sched::placement::quiet_decode_team(all.len()),
-                _ => Some(all),
+                CpuPlacement::Quiet => sched::placement::quiet_profile_team(),
+                _ => Some(sched::online_allowed_cpus()),
             };
             if let Some(team) = team.filter(|t| !t.is_empty()) {
                 *cpus = Some(

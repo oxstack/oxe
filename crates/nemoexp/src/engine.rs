@@ -292,6 +292,22 @@ fn default_decode_threads(wide: usize, pinned: bool) -> usize {
     }
 }
 
+fn quiet_width(wide: usize, explicit: bool) -> usize {
+    match (wide, explicit) {
+        (12, false) => 8,
+        (8, false) => 6,
+        _ => wide,
+    }
+}
+
+#[test]
+fn quiet_decode_and_prefill_share_the_benchmarked_width() {
+    for (online, width) in [(12, 8), (8, 6)] {
+        assert_eq!(quiet_width(online, false), width);
+        assert_eq!(quiet_width(online, true), online);
+    }
+}
+
 fn pool(cpus: &[usize]) -> Result<Pools> {
     let threads = std::env::var("OXE_NEMO_THREADS");
     let pinned = threads.is_ok();
@@ -333,20 +349,28 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
             );
         }
     }
-    let quiet = if cpus.is_empty()
-        && cores.is_none()
-        && !pinned
-        && std::env::var_os("OXE_NEMO_DECODE_THREADS").is_none()
-    {
-        sched::placement::quiet_decode_team(wide)
+    // A CPU list fixes placement. A thread count fixes width only.
+    let explicit_decode = std::env::var_os("OXE_NEMO_DECODE_THREADS").is_some();
+    let automatic = cpus.is_empty() && cores.is_none();
+    let quiet = if automatic {
+        sched::placement::quiet_decode_team(quiet_width(wide, pinned || explicit_decode))
     } else {
         None
     };
     // Four or more verify rows use the wide pool too.
-    let decode = quiet.as_ref().map_or(decode, |q| q.len().min(9));
-    let cpus = quiet.as_deref().unwrap_or(cpus);
     let wide = quiet.as_ref().map_or(wide, Vec::len);
-    let decode_cpus = cores.as_deref().unwrap_or(cpus);
+    let decode = if quiet.is_some() && !explicit_decode {
+        wide
+    } else {
+        decode
+    };
+    let cpus = quiet.as_deref().unwrap_or(cpus);
+    let quiet_decode = if automatic && cpus.is_empty() && explicit_decode {
+        sched::placement::quiet_decode_team(decode)
+    } else {
+        None
+    };
+    let decode_cpus = cores.as_deref().or(quiet_decode.as_deref()).unwrap_or(cpus);
     let spin =
         std::env::var("OXE_NEMO_SPIN_POOL").as_deref() == Ok("1") && decode > 1 && decode <= 64;
     let allowed = sched::online_allowed_cpus();

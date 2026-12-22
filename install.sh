@@ -295,8 +295,10 @@ ${pager:+Environment=$pager}
 ExecStart=:$(unit_arg "$prefix/bin/oxe-server") --model $(unit_arg "$model")${draft:+ --draft-model $(unit_arg "$draft")} $args
 MemoryMax=$limit
 MemorySwapMax=0
-TimeoutStopSec=120
+LimitMEMLOCK=infinity
+TimeoutStopSec=15
 SendSIGKILL=no
+NoNewPrivileges=true
 
 [Install]
 WantedBy=default.target

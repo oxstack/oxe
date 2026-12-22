@@ -3838,13 +3838,13 @@ fn prepare_model(
         let weights = model::mlx::Model::open(&model.model)?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let upload = if weights.metal_eligible()
-            && environment
-                .get("OXE_METAL")
-                .cloned()
-                .or_else(|| std::env::var("OXE_METAL").ok())
-                .as_deref()
-                == Some("on")
-        {
+            && kernels_sys::metal::enabled(
+                environment
+                    .get("OXE_METAL")
+                    .map(std::ffi::OsString::from)
+                    .or_else(|| std::env::var_os("OXE_METAL"))
+                    .as_deref(),
+            ) {
             // The shared upload overlaps the file-backed mapping at startup.
             weights.bytes()
         } else {

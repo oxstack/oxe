@@ -26,6 +26,9 @@ pub fn engine_args(addr: SocketAddr) -> [String; 4] {
     ]
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+const ENGINE_LIMITS: &str = "MemorySwapMax=0\nLimitMEMLOCK=infinity\nTimeoutStopSec=15\nSendSIGKILL=no\nNoNewPrivileges=true";
+
 const MARK: &str = "Managed by OXE Arcade";
 impl Item {
     pub fn title(self) -> &'static str {
@@ -171,7 +174,7 @@ fn linux_entry(item: Item, exe: &Path, addr: SocketAddr) -> Result<String> {
     let path = literal(exe)?.replace('%', "%%");
     Ok(match item {
         Engine => format!(
-            "# {MARK}\n[Unit]\nDescription=OXE local engine\n[Service]\nExecStart=:\"{}\" {}\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
+            "# {MARK}\n[Unit]\nDescription=OXE local engine\n[Service]\nExecStart=:\"{}\" {}\nRestart=on-failure\nRestartSec=5\n{ENGINE_LIMITS}\n[Install]\nWantedBy=default.target\n",
             path.replace('\\', "\\\\").replace('"', "\\\""),
             engine_args(addr).join(" ")
         ),
@@ -187,6 +190,13 @@ fn linux_entry(item: Item, exe: &Path, addr: SocketAddr) -> Result<String> {
             )
         }
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn engine_limits_current(text: &str) -> bool {
+    ENGINE_LIMITS
+        .lines()
+        .all(|setting| text.lines().any(|line| line == setting))
 }
 
 fn run(cmd: &mut Command) -> Result<()> {
@@ -351,7 +361,13 @@ pub fn change(
         if !enable || item != Engine {
             return Ok(());
         }
-        if configured(addr) {
+        // Re-enabling a managed unit written by an earlier release must
+        // also upgrade its service limits, even when the address matches.
+        #[cfg(not(target_os = "macos"))]
+        let current = engine_limits_current(&fs::read_to_string(&path)?);
+        #[cfg(target_os = "macos")]
+        let current = true;
+        if current && configured(addr) {
             if !item.enabled() {
                 drop(child.take());
                 return service(true, &path);
@@ -454,6 +470,36 @@ mod tests {
         assert_eq!(settings.quantum_override(None, None), Some(0));
         assert_eq!(settings.quantum_override(None, Some("125")), None);
         assert_eq!(settings.quantum_override(Some(50), None), Some(50));
+    }
+
+    #[test]
+    fn engine_unit_has_no_swap_and_dma_limits() {
+        let addr = "127.0.0.1:8090".parse().unwrap();
+        let path = Path::new("/bin/oxe");
+        let unit = linux_entry(Engine, path, addr).unwrap();
+        let desktop = linux_entry(Arcade, path, addr).unwrap();
+        let service = unit
+            .split_once("[Service]\n")
+            .unwrap()
+            .1
+            .split_once("[Install]")
+            .unwrap()
+            .0;
+        for setting in [
+            "MemorySwapMax=0",
+            "LimitMEMLOCK=infinity",
+            "TimeoutStopSec=15",
+            "SendSIGKILL=no",
+            "NoNewPrivileges=true",
+        ] {
+            assert!(service.lines().any(|line| line == setting));
+            assert!(!desktop.contains(setting));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(engine_limits_current(&unit));
+            assert!(!engine_limits_current(&unit.replace("MemorySwapMax=0", "")));
+        }
     }
 
     #[test]

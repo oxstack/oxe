@@ -97,13 +97,13 @@ impl Graph {
         if model.scalar {
             return Ok(None);
         }
-        if std::env::var("OXE_METAL").as_deref() != Ok("on") {
+        if !kernels_sys::metal::enabled(std::env::var_os("OXE_METAL").as_deref()) {
             return Ok(None);
         }
-        Self::open(model, capacity)
+        Self::open(model, capacity, kernels_sys::metal::forced())
     }
 
-    fn open<'a>(model: &'a Model, capacity: usize) -> Result<Option<Self>> {
+    fn open<'a>(model: &'a Model, capacity: usize, required: bool) -> Result<Option<Self>> {
         let d = &model.desc;
         let h = d.n_embd;
         let q = d.n_head.saturating_mul(d.head_dim);
@@ -125,6 +125,18 @@ impl Graph {
             return Err("invalid Metal dimensions".into());
         }
         model.validate()?;
+        // Direct launches may bypass admission. Allow for simultaneous
+        // mapped and uploaded weights, KV and the launcher's scratch budget.
+        if !required {
+            let peak = model
+                .bytes()
+                .saturating_mul(2)
+                .saturating_add(256 << 20)
+                .saturating_add((capacity as u64).saturating_mul(model.kv_bytes() as u64));
+            if crate::weights::mem_available_bytes().is_none_or(|free| free < peak) {
+                return Ok(None);
+            }
+        }
         let config = Config {
             h: h as _,
             q: q as _,
@@ -216,8 +228,14 @@ impl Graph {
         const SOURCE: &str = concat!(include_str!("../../../metal/src/mlx.metal"), "\0");
         // SAFETY: validated matrices supply four descriptors in w/s/b/bias order.
         // Vectors and checkpoint slices stay live until open finishes copying them.
-        let ptr = NonNull::new(unsafe { oxe_mlx_open(&config, tensors.as_ptr(), SOURCE.as_ptr()) })
-            .ok_or("Metal MLX initialization or working-set allocation failed")?;
+        let Some(ptr) =
+            NonNull::new(unsafe { oxe_mlx_open(&config, tensors.as_ptr(), SOURCE.as_ptr()) })
+        else {
+            if required {
+                return Err("Metal MLX initialization or working-set allocation failed".into());
+            }
+            return Ok(None);
+        };
         Ok(Some(Self {
             ptr,
             vocab: d.n_vocab,
@@ -299,6 +317,18 @@ mod tests {
         }
     }
     #[test]
+    fn ineligible_model_skips_metal_before_graph_creation() {
+        let dir = std::env::temp_dir().join(format!("mlx-ineligible-{}", std::process::id()));
+        crate::testkit::mlx_fixture(&dir, "qwen2", 4, true);
+        let mut model = Model::open(&dir).unwrap();
+        assert!(model.metal_eligible());
+        model.bits = 0;
+        assert!(!model.metal_eligible());
+        assert!(Graph::select(&model, 128).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires a physical Apple Silicon GPU"]
     fn mlx_metal_scalar_and_replay() {
         for (arch, bits) in [("qwen2", 4), ("qwen3", 8)] {
@@ -306,7 +336,7 @@ mod tests {
                 std::env::temp_dir().join(format!("mlx-metal-{arch}-{}", std::process::id()));
             crate::testkit::mlx_fixture(&path, arch, bits, true);
             let mut model = Model::open(&path).unwrap();
-            let mut graph = Graph::open(&model, 128).unwrap().unwrap();
+            let mut graph = Graph::open(&model, 128, true).unwrap().unwrap();
             let mat = model.matrix("model.embed_tokens", 64, 64).unwrap();
             for m in [1, 7, 8, 9, 12, 13, 15, 16, 35] {
                 let x: Vec<_> = (0..m * 64)

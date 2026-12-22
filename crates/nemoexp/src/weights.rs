@@ -1333,9 +1333,20 @@ impl Accelerator {
     }
 }
 fn accelerator(value: Option<&str>) -> Result<Option<Accelerator>> {
+    accelerator_with_probe(value, || {
+        cfg!(all(feature = "npu-device", target_os = "linux"))
+            && Path::new("/dev/fastrpc-cdsp").exists()
+    })
+}
+
+fn accelerator_with_probe(
+    value: Option<&str>,
+    probe: impl FnOnce() -> bool,
+) -> Result<Option<Accelerator>> {
     match value.unwrap_or("off").trim().to_ascii_lowercase().as_str() {
         "0" | "false" | "off" => Ok(None),
         "1" | "true" | "on" => Ok(Some(Accelerator::Device)),
+        "auto" => Ok(probe().then_some(Accelerator::Device)),
         "emu" => Ok(Some(Accelerator::Emu)),
         _ => Err("invalid OXE_NEMO_HMX_PREFILL".into()),
     }
@@ -1355,7 +1366,14 @@ fn hmx_flag_values() {
         accelerator(Some("emu")),
         Ok(Some(Accelerator::Emu))
     ));
-    assert!(accelerator(Some("auto")).is_err());
+    assert!(accelerator_with_probe(Some("auto"), || false)
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        accelerator_with_probe(Some(" Auto "), || true),
+        Ok(Some(Accelerator::Device))
+    ));
+    assert!(accelerator(Some("invalid")).is_err());
 }
 
 pub(crate) fn configured() -> Result<Option<Accelerator>> {

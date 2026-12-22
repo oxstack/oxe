@@ -12,19 +12,19 @@ use std::sync::Arc;
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME | --no-fast-alias] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
-  [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
+  [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size N (oxe prefill defaults to 256 on CPU, 1024 with NPU)]
   [--oxe-w4a8-moe off|auto|on] [--oxe-w8a8 off|auto|on|2pass|3pass|nofwht]
   [--oxe-npu-attn auto|hybrid|only|off] [--oxe-placement auto|quiet|all]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--oxe-kv-quant f16|q8_0|q4_0 (f16 only on oxe, q4_0 uses Q8_0 K + Q4_0 V, lossy)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
-  [--spec-type mtp|draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, up to 5 Qwen4 MTP, 1-7 dspark/dflash2)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
+  [--spec-type mtp|draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, up to 5 Qwen4 MTP, 1-7 dspark, up to 15 Qwen4 dflash2 with chaining)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--threads N] [--threads-batch N] (oxe or qwen4 decode, qwen4 verification/prefill, 1–64)
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prompt-cache on|off (off disables prompt reuse and disk stores)]
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
-  [--prefix-cache-max-bytes N (4 GiB)] [--prefix-cache-min-tokens N (1024)] [--prefix-cache-save-floor-mib N (flash 1024, else 0: save an entry only while MemAvailable >= N MiB + 2 x the entry)] [--prefix-cache-ttl-h N (0 = off; at start, delete this store's entries and the same model's older-build orphans unused for N hours)]
+  [--prefix-cache-max-bytes N (4 GiB)] [--prefix-cache-min-tokens N (1024)] [--prefix-cache-save-floor-mib N (qwen4/flash 1024, else 0: save an entry only while MemAvailable >= N MiB + 2 x the entry)] [--prefix-cache-ttl-h N (0 = off; at start, delete this store's entries and the same model's older-build orphans unused for N hours)]
   [--turn-checkpoints N (8; only checkpoint slots beyond 4 are used for them)]
   [--session-ram-bytes N (0 = off, default 0/256/512 MiB by host RAM)] [--park-min-tokens N (512)]
   [--park-disk-min-bytes N (0 = off; LONG-CTX: a session whose state is >= N bytes parks to the --session-cache,
@@ -72,7 +72,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--pf-pfg-fold 16|32|QK:PV (16:32) --pf-pfg-ch N (128; 32..256, multiple of 32) --pf-pfg-tb 8|16|32 (16)
    --pf-pfg-mk ld1r|elem (ld1r): pfg kernel parameters (env OXE_PF_PFG_FOLD / _CH / _TB / _MK)]
   [--mtp-max-ctx N (no MTP speculation at or beyond context position N; decided per verify)]
-  [--mtp-sampled | --no-mtp-sampled (sampled speculation, Nano opt-in, otherwise default on)]
+  [--mtp-sampled | --no-mtp-sampled (sampled speculation, default on for supported engines including Nano)]
   [--attn-out legacy|pb (env OXE_ATTN_OUT; default legacy): V^T . p kernel of the tiled decode / verify
    attention; pb = position-blocked oxe_dot_f16_tile_pb, bit-identical, not in the state identity]
   (per request: \"speculative\": false turns speculation off, \"spec_draft_n_max\": n sets the depth)
@@ -189,17 +189,23 @@ fn qwen4_thread_count(value: &str) -> Option<usize> {
 #[cfg(any(test, feature = "flash"))]
 fn qwen4_thread_settings(
     defaults: (usize, usize),
+    profile_width: Option<usize>,
     cli_decode: Option<usize>,
     cli_batch: Option<usize>,
     env: impl Fn(&str) -> Option<usize>,
 ) -> (usize, usize) {
     let pin = env("OXE_QWEN4_THREADS").or_else(|| env("OXE_THREADS"));
+    let decode_pin = env("OXE_QWEN4_DECODE_THREADS");
+    // Only a placement profile without thread pins sets both widths.
+    if let (Some(n), None, None, None, None) =
+        (profile_width, cli_decode, cli_batch, pin, decode_pin)
+    {
+        return (n, n);
+    }
     let wide = cli_batch.or(pin).unwrap_or(defaults.1);
-    let decode = cli_decode.or(pin).unwrap_or_else(|| {
-        env("OXE_QWEN4_DECODE_THREADS")
-            .unwrap_or(defaults.0)
-            .min(wide)
-    });
+    let decode = cli_decode
+        .or(pin)
+        .unwrap_or_else(|| decode_pin.unwrap_or(defaults.0).min(wide));
     (decode, wide)
 }
 
@@ -215,6 +221,57 @@ fn apply_npu_env_defaults(info: &model::dflash::NpuDeviceInfo) {
     if std::env::var_os("DSP_LIBRARY_PATH").is_none() {
         std::env::set_var("DSP_LIBRARY_PATH", &info.dsp_library_path);
     }
+}
+
+// Only the native MTP driver conflicts with Hexagon. DSpark and both
+// self-speculation drivers can prefill independently of draft depth.
+fn resolve_oxe_npu(
+    mode: &str,
+    auto_compatible: bool,
+    explicit_ubatch: Option<usize>,
+    probe: impl FnOnce() -> bool,
+) -> Option<(&str, usize)> {
+    let backend = if mode.eq_ignore_ascii_case("auto") {
+        if !auto_compatible || !probe() {
+            return None;
+        }
+        "device"
+    } else {
+        mode
+    };
+    Some((
+        backend,
+        explicit_ubatch.unwrap_or(server::defaults::OXE_NPU_UBATCH),
+    ))
+}
+
+fn flash_cache_policy(engine: &str, auto: bool, floor_mib: Option<u64>) -> (bool, u64) {
+    let flash = matches!(engine, "qwen4" | "flash");
+    (
+        flash && auto,
+        floor_mib.unwrap_or(if flash { 1024 } else { 0 }),
+    )
+}
+
+#[cfg(any(test, feature = "flash"))]
+fn qwen4_cache_limit_mib(gib: f64, existing: Option<&str>) -> Result<u64, &'static str> {
+    let mib = (gib * 1024.0) as u64;
+    if mib == 0 || mib.checked_mul(1 << 20).is_none() {
+        return Err("Qwen4 cache must fit in bytes and be at least 1 MiB");
+    }
+    let Some(value) = existing else {
+        return Ok(mib);
+    };
+    let limit = value
+        .parse::<u64>()
+        .ok()
+        .filter(|n| n.checked_mul(1 << 20).is_some())
+        .ok_or("invalid OXE_QWEN4_EXPERT_LIMIT_MIB")?;
+    Ok(mib.min(limit))
+}
+
+fn sampled_speculation(enabled: Option<bool>) -> bool {
+    enabled.unwrap_or(true)
 }
 
 /// Default `--ctx-checkpoints` (v0.5.5: raised from 4 to 12 so 8 turn checkpoints survive cleanly
@@ -763,8 +820,8 @@ fn main() {
                     .unwrap_or_else(prepare_flags::invalid);
             }
             "--oxe-npu-prefill" => {
-                let v = need(i);
-                if matches!(v.trim().to_ascii_lowercase().as_str(), "none" | "off") {
+                let v = need(i).trim().to_ascii_lowercase();
+                if matches!(v.as_str(), "none" | "off") {
                     oxe_npu_prefill = None;
                 } else {
                     oxe_npu_prefill = Some(v);
@@ -1229,8 +1286,12 @@ fn main() {
     // the engine then opens the chosen size, and /props reports the decision as engine_status.flash_cache
     #[allow(unused_mut)]
     let mut engine_status: Option<Json> = None;
+    let (tier_cache, save_floor_mib) =
+        flash_cache_policy(&engine, flash_cache_auto, prefix_save_floor_mib);
+    #[cfg(not(feature = "flash"))]
+    let _ = tier_cache;
     #[cfg(feature = "flash")]
-    if engine == "flash" && flash_cache_auto {
+    if tier_cache {
         let (d, line) = server::flash_engine::cache_decide_now(
             n_ctx,
             flash_admit_harness,
@@ -1253,6 +1314,18 @@ fn main() {
                 std::process::exit(74)
             }
         }
+    }
+    // Qwen4 admits its own arena from live headroom. Apply the requested
+    // ceiling before starting workers, preserving any tighter operator cap.
+    #[cfg(feature = "flash")]
+    if engine == "qwen4" && (tier_cache || flash_cache_gib_set) {
+        let key = "OXE_QWEN4_EXPERT_LIMIT_MIB";
+        let limit = qwen4_cache_limit_mib(flash_cache_gib, std::env::var(key).ok().as_deref())
+            .unwrap_or_else(|e| {
+                eprintln!("oxe-server: {e}");
+                std::process::exit(2)
+            });
+        std::env::set_var(key, limit.to_string());
     }
     if let Some(Json::Bool(b)) = kwargs.get("enable_thinking") {
         enable_thinking = *b;
@@ -1315,9 +1388,6 @@ fn main() {
         } else {
             std::path::PathBuf::from(d)
         };
-        // FLASH-PREFIX-2: Flash saves only with MemAvailable >= this + 2 x entry (default = the controller's 1 GiB host floor)
-        let save_floor_mib =
-            prefix_save_floor_mib.unwrap_or(if engine == "flash" { 1024 } else { 0 });
         PrefixOpts {
             dir,
             max_bytes: prefix_max,
@@ -1393,6 +1463,17 @@ fn main() {
     };
     match engine.as_str() {
         "nemochonk" => {
+            // Resolve auto before loading or budgeting any HMX weights. The
+            // shared probe checks the device, host library and DSP artifacts.
+            if std::env::var("OXE_NEMO_HMX_PREFILL")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+            {
+                if let Some(info) = model::dflash::probe_npu_device() {
+                    apply_npu_env_defaults(&info);
+                } else {
+                    std::env::set_var("OXE_NEMO_HMX_PREFILL", "off");
+                }
+            }
             let n_ctx = if context_explicit { n_ctx } else { 8192 };
             let depth = if spec_mtp == Some(false) {
                 0
@@ -1418,7 +1499,8 @@ fn main() {
             }
             if let Some(width) = qwen4_decode {
                 if cpus.is_empty() {
-                    cpus = sched::online_allowed_cpus();
+                    cpus = sched::placement::quiet_decode_team(width)
+                        .unwrap_or_else(sched::online_allowed_cpus);
                 }
                 cpus.truncate(width);
             }
@@ -1448,7 +1530,7 @@ fn main() {
                 None,
                 // Nano proposes point tokens. Draw each target row with the
                 // serial sampler and rewind at the first mismatch.
-                mtp_sampled.unwrap_or(false),
+                sampled_speculation(mtp_sampled),
                 access,
             )
         }
@@ -1539,7 +1621,8 @@ fn main() {
                     }
                     (None, Some(threads)) => {
                         let all = sched::online_allowed_cpus();
-                        let mut cpus = sched::placement::cluster_strided_cpus(&all);
+                        let mut cpus = sched::placement::quiet_decode_team(threads)
+                            .unwrap_or_else(|| sched::placement::cluster_strided_cpus(&all));
                         cpus.truncate(threads);
                         (cpus, None)
                     }
@@ -1785,26 +1868,21 @@ fn main() {
                 "oxe-server: decode attention output kernel {}",
                 eng.attn_out().name()
             );
+            #[cfg_attr(not(feature = "npu-prefill"), allow(unused_mut))]
             let mut oxe_ubatch = ubatch;
             if let Some(mode) = oxe_npu_prefill.as_deref() {
-                let is_auto = mode.eq_ignore_ascii_case("auto");
                 let npu_strict = server::oxe_engine::npu_strict_enabled();
-                let resolved_mode: Option<&str> = if is_auto {
-                    if !cfg!(feature = "npu-prefill") || (depth > 0 && !is_dspark) {
-                        None
-                    } else if let Some(info) = model::dflash::probe_npu_device() {
-                        apply_npu_env_defaults(&info);
-                        if !ubatch_set {
-                            oxe_ubatch = 1024;
-                        }
-                        Some("device")
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(mode)
-                };
-                if let Some(eff_mode) = resolved_mode {
+                let resolved = resolve_oxe_npu(
+                    mode,
+                    cfg!(feature = "npu-device") && eng.npu_prefill_compatible(),
+                    ubatch_set.then_some(ubatch),
+                    || {
+                        model::dflash::probe_npu_device()
+                            .inspect(apply_npu_env_defaults)
+                            .is_some()
+                    },
+                );
+                if let Some((eff_mode, size)) = resolved {
                     #[cfg(feature = "npu-prefill")]
                     match eng.enable_npu_prefill(
                         std::path::Path::new(&model),
@@ -1812,7 +1890,10 @@ fn main() {
                         oxe_npu_go_file.as_deref().map(std::path::Path::new),
                         pcpus.as_deref().unwrap_or(&cpus),
                     ) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            eng.set_prefill_ubatch(size);
+                            oxe_ubatch = size;
+                        }
                         Err(e) if npu_strict => {
                             let cma = server::oxe_engine::read_proc_cma_meminfo();
                             if let Some(c) = cma {
@@ -1828,9 +1909,6 @@ fn main() {
                             std::process::exit(1)
                         }
                         Err(e) => {
-                            if !ubatch_set {
-                                oxe_ubatch = ubatch;
-                            }
                             let cma = server::oxe_engine::read_proc_cma_meminfo();
                             eprintln!(
                                 "{}",
@@ -1840,7 +1918,7 @@ fn main() {
                     }
                     #[cfg(not(feature = "npu-prefill"))]
                     {
-                        let _ = (eff_mode, npu_strict);
+                        let _ = (eff_mode, npu_strict, size);
                         eprintln!(
                             "oxe-server: build with npu-prefill/npu-device for this opt-in proof"
                         );
@@ -1895,7 +1973,7 @@ fn main() {
                 repeat_watchdog,
                 table,
                 mtp_max_ctx,
-                mtp_sampled.unwrap_or(true),
+                sampled_speculation(mtp_sampled),
                 access,
             )
         }
@@ -1909,14 +1987,6 @@ fn main() {
                 &sched::online_allowed_cpus(),
                 cpus,
                 std::path::Path::new("/sys/devices/system/cpu"),
-            );
-            let (qwen4_threads, qwen4_threads_batch) = qwen4_thread_settings(
-                (decode, prefill),
-                flash_threads_set.then_some(flash_threads).or(qwen4_decode),
-                flash_threads_batch_set
-                    .then_some(flash_threads_batch)
-                    .or(qwen4_batch),
-                |key| qwen4_thread_count(&std::env::var(key).ok()?),
             );
             let qwen4_npu_auto = oxe_npu_prefill
                 .as_deref()
@@ -1950,7 +2020,7 @@ fn main() {
             let qwen4_is_dflash2 = qwen4_draft_path.is_some_and(model::dflash::is_dflash2_gguf);
             let qwen4_spec_depth = match spec_mtp {
                 Some(false) => 0,
-                _ if qwen4_is_dflash2 => draft_n_max.unwrap_or(7).clamp(1, 7),
+                _ if qwen4_is_dflash2 => server::qwen4_engine::dflash2_depth(draft_n_max),
                 _ => server::qwen4_engine::native_mtp_depth(draft_n_max),
             };
             let mut extra_vocab_ids = Vec::<i32>::new();
@@ -1969,41 +2039,27 @@ fn main() {
                 extra_vocab_ids.push(eos as i32);
             }
             let npu_strict = server::oxe_engine::npu_strict_enabled();
-            let explicit = flash_threads_set
-                || flash_threads_batch_set
-                || qwen4_decode.is_some()
-                || qwen4_batch.is_some()
-                || [
-                    "OXE_THREADS",
-                    "OXE_QWEN4_THREADS",
-                    "OXE_QWEN4_DECODE_THREADS",
-                ]
-                .iter()
-                .any(|k| std::env::var_os(k).is_some());
-            let team = if let Some(spec) = oxe_cpus.as_deref() {
+            let team = oxe_cpus.as_deref().map(|spec| {
                 let mask = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
                     eprintln!("--oxe-cpus: {e}");
                     std::process::exit(2)
                 });
-                Some(sched::clamp_to_allowed(&mask).0)
-            } else if !explicit {
-                sched::placement::quiet_decode_team(cpus)
-            } else {
-                None
-            };
-            let (qwen4_threads, qwen4_threads_batch) = if let Some(t) = team
-                .as_ref()
-                .filter(|_| !explicit && (oxe_cpus.is_none() || prepare.placed))
-            {
-                let n = if prepare.placed {
-                    t.len()
-                } else {
-                    t.len().min(9)
-                };
-                (n, n)
-            } else {
-                (qwen4_threads, qwen4_threads_batch)
-            };
+                sched::clamp_to_allowed(&mask).0
+            });
+            let (qwen4_threads, qwen4_threads_batch) = qwen4_thread_settings(
+                (decode, prefill),
+                team.as_ref().filter(|_| prepare.placed).map(Vec::len),
+                flash_threads_set.then_some(flash_threads).or(qwen4_decode),
+                flash_threads_batch_set
+                    .then_some(flash_threads_batch)
+                    .or(qwen4_batch),
+                |key| qwen4_thread_count(&std::env::var(key).ok()?),
+            );
+            let team = team.or_else(|| {
+                // Placement follows the resolved widths, including --threads.
+                // A full-width request or explicit CPU list keeps CPU 0.
+                sched::placement::quiet_decode_team(qwen4_threads.max(qwen4_threads_batch))
+            });
             let eng = match server::qwen4_engine::Qwen4Engine::open_placed(
                 std::path::Path::new(&model),
                 n_ctx,
@@ -2083,7 +2139,7 @@ fn main() {
                 repeat_watchdog,
                 None,
                 mtp_max_ctx,
-                mtp_sampled.unwrap_or(true),
+                sampled_speculation(mtp_sampled),
                 access,
             )
         }
@@ -2172,7 +2228,7 @@ fn main() {
                 repeat_watchdog,
                 None,
                 None,
-                mtp_sampled.unwrap_or(true),
+                sampled_speculation(mtp_sampled),
                 access,
             )
         }
@@ -2700,6 +2756,60 @@ mod default_pool_tests {
     use super::default_oxe_cpu_pools_from;
 
     #[test]
+    fn auto_prefill_allows_self_spec_and_keeps_dualpipe_batches() {
+        use super::resolve_oxe_npu;
+        for mode in [
+            "auto",
+            "device",
+            "device:w8",
+            "device:fp16",
+            "emu",
+            "emu:w8",
+            "emu:fp16",
+        ] {
+            let expected = if mode == "auto" { "device" } else { mode };
+            assert_eq!(
+                resolve_oxe_npu(mode, true, None, || true),
+                Some((expected, 1024))
+            );
+            assert_eq!(
+                resolve_oxe_npu(mode, true, Some(256), || true),
+                Some((expected, 256))
+            );
+        }
+        assert_eq!(
+            resolve_oxe_npu("auto", false, None, || panic!("incompatible MTP")),
+            None
+        );
+        assert_eq!(resolve_oxe_npu("auto", true, None, || false), None);
+    }
+
+    #[test]
+    fn qwen4_shares_flash_cache_tiering_and_prefix_floor() {
+        for engine in ["qwen4", "flash"] {
+            assert_eq!(super::flash_cache_policy(engine, true, None), (true, 1024));
+            assert_eq!(
+                super::flash_cache_policy(engine, false, None),
+                (false, 1024)
+            );
+            assert_eq!(super::flash_cache_policy(engine, true, Some(0)), (true, 0));
+        }
+        assert_eq!(super::flash_cache_policy("oxe", true, None), (false, 0));
+        assert_eq!(super::qwen4_cache_limit_mib(14., None), Ok(14336));
+        assert_eq!(super::qwen4_cache_limit_mib(16., Some("4096")), Ok(4096));
+        assert_eq!(super::qwen4_cache_limit_mib(14., Some("20480")), Ok(14336));
+        assert!(super::qwen4_cache_limit_mib(14., Some("bad")).is_err());
+        assert!(super::qwen4_cache_limit_mib(f64::MAX, None).is_err());
+    }
+
+    #[test]
+    fn nemo_sampled_speculation_defaults_on_and_respects_opt_out() {
+        assert!(super::sampled_speculation(None));
+        assert!(super::sampled_speculation(Some(true)));
+        assert!(!super::sampled_speculation(Some(false)));
+    }
+
+    #[test]
     fn explicit_parking_budget_wins() {
         assert_eq!(super::session_ram_bytes(Some(0)), 0);
         assert_eq!(super::session_ram_bytes(Some(12345)), 12345);
@@ -2876,7 +2986,7 @@ mod default_pool_tests {
         assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
         let defaults = super::default_qwen4_threads_from(12, &empty);
         let settings = |decode, batch, env: &[(&str, usize)]| {
-            super::qwen4_thread_settings(defaults, decode, batch, |key| {
+            super::qwen4_thread_settings(defaults, None, decode, batch, |key| {
                 env.iter().find(|e| e.0 == key).map(|e| e.1)
             })
         };
@@ -2896,5 +3006,23 @@ mod default_pool_tests {
         assert_eq!(settings(None, None, &pins), (10, 10));
         assert_eq!(settings(Some(3), Some(7), &pins), (3, 7));
         assert_eq!(settings(None, Some(4), &pins[..1]), (4, 4));
+    }
+
+    #[test]
+    fn qwen4_placement_profiles_respect_thread_pins() {
+        let settings = |width, decode, batch, pin: Option<(&str, usize)>| {
+            super::qwen4_thread_settings((8, 8), Some(width), decode, batch, |key| {
+                pin.filter(|(k, _)| *k == key).map(|(_, n)| n)
+            })
+        };
+        assert_eq!(settings(11, None, None, None), (11, 11));
+        assert_eq!(settings(12, None, None, None), (12, 12));
+        assert_eq!(settings(11, Some(6), None, None), (6, 8));
+        assert_eq!(settings(12, None, Some(10), None), (8, 10));
+        assert_eq!(settings(11, None, None, Some(("OXE_THREADS", 7))), (7, 7));
+        assert_eq!(
+            settings(12, None, None, Some(("OXE_QWEN4_DECODE_THREADS", 5))),
+            (5, 8)
+        );
     }
 }

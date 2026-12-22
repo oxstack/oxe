@@ -47,11 +47,21 @@ fn select_pools(
                     }
                 }
                 if let Some(irq) = interrupts.filter(|_| cluster_stride) {
-                    if let Some(decode) = sched::placement::quiet_decode_pool(&data, all_cpus, irq)
+                    if let Some(mut quiet) =
+                        sched::placement::quiet_decode_pool(&data, all_cpus, irq)
                     {
-                        let prefill = (all_cpus.len() > DEFAULT_DECODE_MAX)
-                            .then(|| all_cpus[..desktop_prefill].to_vec());
-                        return (decode, prefill);
+                        // Keep a wider team for prefill and wide verification
+                        // on both two- and three-cluster hosts. The decode
+                        // team shares its leader and L2 order.
+                        let decode = if all_cpus.len() == 8 {
+                            6
+                        } else {
+                            DEFAULT_DECODE_MAX
+                        };
+                        let prefill = (quiet.len() > decode)
+                            .then(|| quiet[..quiet.len().min(DEFAULT_PREFILL_MAX)].to_vec());
+                        quiet.truncate(decode);
+                        return (quiet, prefill);
                     }
                 }
                 // Leave headroom for desktop tasks during spin barriers.
@@ -101,7 +111,11 @@ pub fn default_oxe_cpu_pools() -> (Vec<usize>, Option<Vec<usize>>) {
         && !apple
         && stride
         && all.len() >= 8
-        && std::env::var("OXE_CPU_AVOID_IRQ0").as_deref() != Ok("off")
+        && !matches!(
+            std::env::var("OXE_CPU_AVOID_IRQ0").as_deref(),
+            Ok("off" | "0")
+        )
+        && std::env::var("OXE_ALLOW_CPU0").as_deref() != Ok("1")
         && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|s| {
             s.lines().any(|line| {
                 line.split_once(':')
@@ -113,4 +127,34 @@ pub fn default_oxe_cpu_pools() -> (Vec<usize>, Option<Vec<usize>>) {
         None
     };
     select_pools(&all, root, stride, apple, interrupts.as_deref())
+}
+
+#[test]
+fn quiet_pools_keep_wider_verification_on_two_and_three_clusters() {
+    let dir = tempfile::tempdir().unwrap();
+    let all: Vec<_> = (0..12).collect();
+    for cpu in &all {
+        let p = dir.path().join(format!("cpu{cpu}/cache/index2"));
+        std::fs::create_dir_all(&p).unwrap();
+        let start = cpu / 4 * 4;
+        std::fs::write(p.join("shared_cpu_list"), format!("{start}-{}", start + 3)).unwrap();
+    }
+    let irq =
+        "CPU0 CPU1 CPU2 CPU3 CPU4 CPU5 CPU6 CPU7 CPU8 CPU9 CPU10 CPU11\n1: 9 7 6 8 9 8 9 7 8 9 1 7";
+    for counters in ["", irq] {
+        let (decode, prefill) = select_pools(&all, dir.path(), true, false, Some(counters));
+        let prefill = prefill.unwrap();
+        assert_eq!((decode.len(), prefill.len()), (8, 11));
+        assert!(prefill.starts_with(&decode));
+        assert!(!prefill.contains(&0));
+        assert!(prefill.len() > decode.len());
+        assert_eq!(16 % decode.len(), 0);
+        assert_eq!(decode[0], if counters.is_empty() { 4 } else { 10 });
+        for cluster in 0..3 {
+            assert!((2..=3).contains(&decode.iter().filter(|&&id| id / 4 == cluster).count()));
+        }
+    }
+    let (decode, prefill) = select_pools(&all[..8], dir.path(), true, false, Some(""));
+    assert_eq!(decode, [4, 1, 5, 2, 6, 3]);
+    assert_eq!(prefill.unwrap(), [4, 1, 5, 2, 6, 3, 7]);
 }

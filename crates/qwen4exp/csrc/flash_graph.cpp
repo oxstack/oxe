@@ -146,6 +146,7 @@ extern "C" bool ggml_cpu_extra_compute_forward(ggml_compute_params *, ggml_tenso
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <vector>
 #include <array>
@@ -9763,6 +9764,14 @@ static void fg_gdn_chunked_head_128(
 // ud: either small integer <= 64 (legacy K_snaps = 1 or T, writes attn_out + snapshots to dst),
 //     or pointer to fg_ctx::GdnOpUd (2-bank zero-copy mode: dst holds attn_out ONLY; updates bank in-place
 //     for normal decode/prefill, or writes final state to alt bank + saves (q,k,v,g,b) for verify).
+// Keep the global switch in sync with kernels_sys::metal::enabled.
+static constexpr bool metal_backend_enabled(std::string_view mode) {
+    return mode.empty() || mode == "auto" || mode == "on" || mode == "1" || mode == "true";
+}
+static_assert(metal_backend_enabled("") && metal_backend_enabled("auto") &&
+              metal_backend_enabled("on") && metal_backend_enabled("1") && metal_backend_enabled("true"));
+static_assert(!metal_backend_enabled("off") && !metal_backend_enabled("0") && !metal_backend_enabled("sme"));
+
 #if defined(__APPLE__)
 extern "C" bool fg_metal_wy(const ggml_tensor *, const float *, float *, int, bool);
 // Match startup_check's ASCII whitespace and case rules once at startup.
@@ -9790,7 +9799,7 @@ extern "C" bool fg_metal_qwen_enabled() {
         const bool requested = s && metal_option(s) == "1";
 #endif
         return requested &&
-            (backend.empty() || backend == "auto") &&
+            metal_backend_enabled(backend) &&
             (!resident || metal_option(resident) == "1");
     }();
     return enabled;
