@@ -3163,6 +3163,7 @@ dependencies = [
  "blake3",
  "cc",
  "crc32fast",
+ "fitq",
  "gguf",
  "half",
  "kernels-sys",

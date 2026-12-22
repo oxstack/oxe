@@ -1,0 +1,852 @@
+//! Native Qwen4 causal text graph. Bounded ubatches with independent session KV.
+mod qsa;
+use crate::{
+    fitq_admission::FitqExpertResidency,
+    fitq_draft::{greedy, PrefillIdentity},
+    fitq_experts::{Executor, Experts, Route},
+    fitq_model::{invalid, Matrix, Views},
+    fitq_ple::FitqPle,
+};
+use qsa::Qsa;
+use std::io::{Error, Result};
+const ROOT: &str = "model.language_model";
+const LIMIT: usize = 2048;
+#[derive(Clone, Copy)]
+struct Shape {
+    layers: usize,
+    d: usize,
+    ff: usize,
+    experts: usize,
+    active: usize,
+    vocab: usize,
+    heads: usize,
+    kv: usize,
+    keys: usize,
+    values: usize,
+    rank: usize,
+}
+const QWEN: Shape = Shape {
+    layers: 40,
+    d: 2048,
+    ff: 512,
+    experts: 256,
+    active: 8,
+    vocab: 248320,
+    heads: 16,
+    kv: 2,
+    keys: 16,
+    values: 32,
+    rank: 256,
+};
+fn sigmoid(x: f32) -> f32 {
+    1. / (1. + (-x).exp())
+}
+fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+fn dot(x: &[f32], y: &[f32]) -> f32 {
+    x.iter().zip(y).map(|(a, b)| a * b).sum()
+}
+fn rms(x: &mut [f32], w: &[f32]) {
+    let scale = (dot(x, x) / x.len() as f32 + 1e-6).sqrt().recip();
+    for (v, a) in x.iter_mut().zip(w) {
+        *v *= scale * a
+    }
+}
+fn grouped(x: &mut [f32], w: &[f32], d: usize) {
+    for (i, row) in x.chunks_exact_mut(d).enumerate() {
+        rms(row, &w[(i % (w.len() / d)) * d..])
+    }
+}
+struct Exact<'a> {
+    bytes: &'a [u8],
+    dtype: &'a str,
+    width: usize,
+}
+impl<'a> Exact<'a> {
+    fn load(v: &'a Views<'_>, name: &str, shape: &[usize]) -> Result<Self> {
+        let r = &v.model.manifest()["tensors"][name];
+        if r["shape"] != serde_json::json!(shape) {
+            return Err(invalid());
+        }
+        let dtype = r["dtype"].as_str().ok_or_else(invalid)?;
+        let width = match dtype {
+            "BF16" | "F16" => 2,
+            "F32" => 4,
+            _ => return Err(invalid()),
+        };
+        let bytes = v.part(name, "data")?;
+        if bytes.len() != shape.iter().product::<usize>() * width {
+            return Err(invalid());
+        }
+        Ok(Self {
+            bytes,
+            dtype,
+            width,
+        })
+    }
+    fn expand(&self, offset: usize, out: &mut [f32]) {
+        let start = offset * self.width;
+        for (x, b) in out
+            .iter_mut()
+            .zip(self.bytes[start..].chunks_exact(self.width))
+        {
+            *x = match self.dtype {
+                "BF16" => half::bf16::from_le_bytes([b[0], b[1]]).to_f32(),
+                "F16" => half::f16::from_le_bytes([b[0], b[1]]).to_f32(),
+                _ => f32::from_le_bytes(b.try_into().unwrap()),
+            }
+        }
+    }
+}
+fn vector(v: &Views<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    let mut y = vec![0.; shape.iter().product()];
+    Exact::load(v, name, shape)?.expand(0, &mut y);
+    Ok(y)
+}
+enum Weight<'a> {
+    Packed(Matrix<'a>),
+    Exact(Exact<'a>),
+}
+struct Linear<'a> {
+    weight: Weight<'a>,
+    k: usize,
+    n: usize,
+}
+impl<'a> Linear<'a> {
+    fn load(v: &'a Views<'_>, name: &str, k: usize, n: usize) -> Result<Self> {
+        let weight = if v.model.plan(name).is_some() {
+            let m = v.matrix(name)?;
+            if (m.plan.k, m.plan.n) != (k, n) {
+                return Err(invalid());
+            }
+            Weight::Packed(m)
+        } else {
+            Weight::Exact(Exact::load(v, name, &[n, k])?)
+        };
+        Ok(Self { weight, k, n })
+    }
+    fn run(&self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<Vec<f32>> {
+        let t = x.len() / self.k;
+        if t == 0 || t > LIMIT || t * self.k != x.len() {
+            return Err(invalid());
+        }
+        let mut y = vec![0.; t * self.n];
+        match &self.weight {
+            Weight::Packed(m) => exec.dense(m, x, &mut y)?,
+            Weight::Exact(w) => {
+                let mut row = vec![0.; self.k];
+                for j in 0..self.n {
+                    w.expand(j * self.k, &mut row);
+                    for (src, dst) in x.chunks_exact(self.k).zip(y.chunks_exact_mut(self.n)) {
+                        dst[j] = dot(src, &row);
+                    }
+                }
+            }
+        }
+        Ok(y)
+    }
+}
+struct Mix<'a> {
+    norm: Vec<f32>,
+    down: Linear<'a>,
+    up: Linear<'a>,
+    inject: Option<Linear<'a>>,
+}
+impl<'a> Mix<'a> {
+    fn load(v: &'a Views<'_>, p: &str, s: Shape, inject: bool) -> Result<Self> {
+        let h = 4 * s.d;
+        Ok(Self {
+            norm: vector(v, &format!("{p}.hc_norm.weight"), &[h])?,
+            down: Linear::load(v, &format!("{p}.input_mix_weight_down.weight"), h, s.rank)?,
+            up: Linear::load(v, &format!("{p}.input_mix_weight_up.weight"), s.rank, h)?,
+            inject: if inject {
+                Some(Linear::load(
+                    v,
+                    &format!("{p}.block_inject_weight.weight"),
+                    h,
+                    4,
+                )?)
+            } else {
+                None
+            },
+        })
+    }
+    fn mix(&self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        let d = self.norm.len() / 4;
+        let mut xn = x.to_vec();
+        grouped(&mut xn, &self.norm, d);
+        let mut lo = self.down.run(exec, &xn)?;
+        for z in &mut lo {
+            *z = silu(*z * 0.25)
+        }
+        let gate = self.up.run(exec, &lo)?;
+        let mut out = vec![0.; x.len() / 4];
+        for (i, (a, b)) in xn.iter().zip(gate).enumerate() {
+            out[i / (4 * d) * d + i % d] += a * sigmoid(b) * 0.25;
+        }
+        let inject = if let Some(w) = &self.inject {
+            w.run(exec, &xn)?
+        } else {
+            vec![]
+        };
+        Ok((out, inject))
+    }
+}
+fn combine(x: &mut [f32], block: &[f32], inject: &[f32]) {
+    let d = x.len() / inject.len();
+    for (i, row) in x.chunks_exact_mut(d).enumerate() {
+        let gate = 2. * sigmoid(inject[i] * 0.25);
+        for (a, b) in row.iter_mut().zip(&block[i / 4 * d..]) {
+            *a += gate * b
+        }
+    }
+}
+struct Conv {
+    w: Vec<f32>,
+    history: Vec<f32>,
+    dilation: usize,
+}
+impl Conv {
+    fn load(v: &Views<'_>, p: &str, n: usize, dilation: usize) -> Result<Self> {
+        Ok(Self {
+            w: vector(v, &format!("{p}.conv1d.weight"), &[n, 1, 4])?,
+            history: vec![0.; 3 * n * dilation],
+            dilation,
+        })
+    }
+    fn step(&mut self, x: &mut [f32]) {
+        let n = x.len();
+        for (i, z) in x.iter_mut().enumerate() {
+            let w = &self.w[4 * i..];
+            let mut a = w[3] * *z;
+            for (j, &c) in w[..3].iter().enumerate() {
+                a += c * self.history[i + j * n * self.dilation]
+            }
+            self.history[i] = *z;
+            *z = silu(a)
+        }
+        self.history.rotate_left(n);
+    }
+}
+struct Gdn<'a> {
+    qkv: Linear<'a>,
+    z: Linear<'a>,
+    alpha: Linear<'a>,
+    beta: Linear<'a>,
+    out: Linear<'a>,
+    conv: Conv,
+    dt: Vec<f32>,
+    a: Vec<f32>,
+    norm: Vec<f32>,
+    state: Vec<f32>,
+    s: Shape,
+}
+impl<'a> Gdn<'a> {
+    fn load(v: &'a Views<'_>, p: &str, s: Shape) -> Result<Self> {
+        let c = 128 * (2 * s.keys + s.values);
+        let mat = |name: &str, n| Linear::load(v, &format!("{p}.in_proj_{name}.weight"), s.d, n);
+        Ok(Self {
+            qkv: mat("qkv", c)?,
+            z: mat("z", 128 * s.values)?,
+            alpha: mat("a", s.values)?,
+            beta: mat("b", s.values)?,
+            out: Linear::load(v, &format!("{p}.out_proj.weight"), 128 * s.values, s.d)?,
+            conv: Conv::load(v, p, c, 1)?,
+            dt: vector(v, &format!("{p}.dt_bias"), &[s.values])?,
+            a: vector(v, &format!("{p}.A_log"), &[s.values])?,
+            norm: vector(v, &format!("{p}.norm.weight"), &[128])?,
+            state: vec![0.; 128 * 128 * s.values],
+            s,
+        })
+    }
+    fn run(&mut self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<Vec<f32>> {
+        let mut qkv = self.qkv.run(exec, x)?;
+        let mut z = self.z.run(exec, x)?;
+        let alpha = self.alpha.run(exec, x)?;
+        let beta = self.beta.run(exec, x)?;
+        let nk = 128 * self.s.keys;
+        let nv = 128 * self.s.values;
+        for (t, row) in qkv.chunks_exact_mut(2 * nk + nv).enumerate() {
+            self.conv.step(row);
+            for v in row[..2 * nk].as_chunks_mut::<128>().0 {
+                let scale = (dot(v, v) + 1e-6).sqrt().recip();
+                for a in v {
+                    *a *= scale
+                }
+            }
+            for (h, state) in self.state.as_chunks_mut::<16384>().0.iter_mut().enumerate() {
+                let off = h % self.s.keys * 128;
+                let q = &row[off..][..128];
+                let k = &row[nk + off..][..128];
+                let v = &row[2 * nk + 128 * h..];
+                let idx = t * self.s.values + h;
+                let a = alpha[idx] + self.dt[h];
+                let decay = (-self.a[h].exp() * (a.max(0.) + (-a.abs()).exp().ln_1p())).exp();
+                let b = sigmoid(beta[idx]);
+                let mut y = [0.; 128];
+                for (j, st) in state.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+                    let delta = b * (v[j] - decay * dot(st, k));
+                    for (cell, key) in st.iter_mut().zip(k) {
+                        *cell = *cell * decay + delta * key
+                    }
+                    y[j] = dot(st, q) / 128f32.sqrt();
+                }
+                rms(&mut y, &self.norm);
+                for (g, value) in z[idx * 128..].iter_mut().zip(y) {
+                    *g = sigmoid(*g) * value
+                }
+            }
+        }
+        self.out.run(exec, &z)
+    }
+}
+fn rope(x: &mut [f32], pos: usize) {
+    for i in 0..32 {
+        let (s, c) = (pos as f32 * 10000000f32.powf(-(i as f32) / 32.)).sin_cos();
+        let a = x[i];
+        let b = x[32 + i];
+        x[i] = a * c - b * s;
+        x[32 + i] = b * c + a * s;
+    }
+}
+struct Ple<'a> {
+    io: FitqPle,
+    key: Linear<'a>,
+    value: Linear<'a>,
+    qn: Vec<f32>,
+    kn: Vec<f32>,
+    cn: Vec<f32>,
+    conv: Conv,
+    mult: [u64; 3],
+    offset: [u64; 16],
+    vocab: [u64; 16],
+    eos: u32,
+    prev: [u32; 2],
+}
+fn integers<const N: usize>(v: &Views<'_>, p: &str) -> Result<[u64; N]> {
+    let r = &v.model.manifest()["tensors"][p];
+    if r["dtype"] != "I64" || r["shape"] != serde_json::json!([N]) {
+        return Err(invalid());
+    }
+    let b = v.part(p, "data")?.as_chunks::<8>().0;
+    Ok(std::array::from_fn(|i| u64::from_le_bytes(b[i])))
+}
+impl<'a> Ple<'a> {
+    fn load(v: &'a Views<'_>, s: Shape, budget: usize) -> Result<Self> {
+        let p = format!("{ROOT}.layers.1.ple");
+        let h = s.d * 4;
+        let norm = |name: &str| vector(v, &format!("{p}.norm_{name}.weight"), &[h]);
+        let eos = v.model.config["text_config"]["eos_token_id"]
+            .as_u64()
+            .and_then(|x| x.try_into().ok())
+            .ok_or_else(invalid)?;
+        let vocab = integers(v, &format!("{p}.ple_embedding.ngram_heads_vocab_sizes"))?;
+        let offset = integers(v, &format!("{p}.ple_embedding.ngram_heads_offsets"))?;
+        let io = v.ple(budget)?;
+        for i in 0..16 {
+            if vocab[i] == 0
+                || offset[i]
+                    .checked_add(vocab[i])
+                    .is_none_or(|end| end > io.rows())
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Self {
+            io,
+            key: Linear::load(v, &format!("{p}.key_proj.weight"), 2048, h)?,
+            value: Linear::load(v, &format!("{p}.value_proj.weight"), 2048, s.d)?,
+            qn: norm("query")?,
+            kn: norm("key")?,
+            cn: norm("conv")?,
+            conv: Conv::load(v, &p, h, 3)?,
+            mult: integers(v, &format!("{p}.ple_embedding.layer_multipliers"))?,
+            vocab,
+            offset,
+            eos,
+            prev: [eos; 2],
+        })
+    }
+    fn run(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        tokens: &[u32],
+        hidden: &mut [f32],
+    ) -> Result<()> {
+        let d = self.cn.len() / 4;
+        let mut emb = vec![0.; tokens.len() * 2048];
+        for (&token, out) in tokens.iter().zip(emb.as_chunks_mut::<2048>().0) {
+            let mix = (token as u64).wrapping_mul(self.mult[0])
+                ^ (self.prev[0] as u64).wrapping_mul(self.mult[1]);
+            let long = mix ^ (self.prev[1] as u64).wrapping_mul(self.mult[2]);
+            let ids = std::array::from_fn(|h| {
+                self.offset[h] + (if h < 8 { mix } else { long }) % self.vocab[h]
+            });
+            self.io.gather(ids, out)?;
+            self.prev = [
+                token,
+                if token == self.eos {
+                    self.eos
+                } else {
+                    self.prev[0]
+                },
+            ];
+        }
+        let mut key = self.key.run(exec, &emb)?;
+        let val = self.value.run(exec, &emb)?;
+        let mut query = hidden.to_vec();
+        grouped(&mut key, &self.kn, d);
+        grouped(&mut query, &self.qn, d);
+        for (i, (k, q)) in key
+            .chunks_exact_mut(d)
+            .zip(query.chunks_exact(d))
+            .enumerate()
+        {
+            let score = dot(k, q) / (d as f32).sqrt();
+            let g = sigmoid(if score == 0. {
+                0.
+            } else {
+                score.signum() * score.abs().max(1e-6).sqrt()
+            });
+            for (a, b) in k.iter_mut().zip(&val[i / 4 * d..]) {
+                *a = g * b
+            }
+        }
+        for (dst, &g) in hidden.iter_mut().zip(&key) {
+            *dst += g
+        }
+        grouped(&mut key, &self.cn, d);
+        for row in key.chunks_exact_mut(4 * d) {
+            self.conv.step(row)
+        }
+        for (dst, c) in hidden.iter_mut().zip(key) {
+            *dst += c
+        }
+        Ok(())
+    }
+}
+enum Attention<'a> {
+    Qsa(Box<Qsa<'a>>),
+    Gdn(Box<Gdn<'a>>),
+}
+struct Layer<'a> {
+    attention: Attention<'a>,
+    attn_mix: Mix<'a>,
+    ffn_mix: Mix<'a>,
+    router: Linear<'a>,
+    shared_gate: Linear<'a>,
+    s: Shape,
+}
+impl<'a> Layer<'a> {
+    fn load(v: &'a Views<'_>, p: &str, s: Shape, full: bool) -> Result<Self> {
+        Ok(Self {
+            attention: if full {
+                Attention::Qsa(Box::new(Qsa::load(v, &format!("{p}.self_attn"), s)?))
+            } else {
+                Attention::Gdn(Box::new(Gdn::load(v, &format!("{p}.linear_attn"), s)?))
+            },
+            attn_mix: Mix::load(v, &format!("{p}.attn_hyper_connection"), s, true)?,
+            ffn_mix: Mix::load(v, &format!("{p}.mlp_hyper_connection"), s, true)?,
+            router: Linear::load(v, &format!("{p}.mlp.gate.weight"), s.d, s.experts)?,
+            shared_gate: Linear::load(v, &format!("{p}.mlp.shared_expert_gate.weight"), s.d, 1)?,
+            s,
+        })
+    }
+    fn run(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        x: &mut [f32],
+        experts: &mut Experts<'_>,
+        l: usize,
+        shared: Option<&[Linear<'_>; 3]>,
+    ) -> Result<()> {
+        let (a, inj) = self.attn_mix.mix(exec, x)?;
+        let block = match &mut self.attention {
+            Attention::Qsa(m) => m.run(exec, &a)?,
+            Attention::Gdn(m) => m.run(exec, &a)?,
+        };
+        combine(x, &block, &inj);
+        let (f, inj) = self.ffn_mix.mix(exec, x)?;
+        let logits = self.router.run(exec, &f)?;
+        let gates = self.shared_gate.run(exec, &f)?;
+        let mut routes = Vec::new();
+        for (row, &g) in logits.chunks_exact(self.s.experts).zip(&gates) {
+            if !row.iter().all(|a| a.is_finite()) || !g.is_finite() {
+                return Err(invalid());
+            }
+            let mut ids: Vec<_> = (0..row.len()).collect();
+            ids.sort_by(|&i, &j| row[j].total_cmp(&row[i]));
+            ids.truncate(self.s.active);
+            let max = row[ids[0]];
+            let mut top: Vec<_> = ids
+                .into_iter()
+                .map(|expert| Route {
+                    expert,
+                    weight: (row[expert] - max).exp(),
+                })
+                .collect();
+            let sum = top.iter().map(|r| r.weight).sum::<f32>();
+            for r in &mut top {
+                r.weight /= sum
+            }
+            if shared.is_none() {
+                top.push(Route {
+                    expert: self.s.experts,
+                    weight: sigmoid(g),
+                })
+            }
+            routes.push(top);
+        }
+        let mut y = vec![0.; f.len()];
+        experts.forward(
+            exec,
+            l,
+            &f,
+            &routes.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            &mut y,
+        )?;
+        if let Some([gate, up, down]) = shared {
+            let mut z = gate.run(exec, &f)?;
+            for (a, b) in z.iter_mut().zip(up.run(exec, &f)?) {
+                *a = silu(*a) * b
+            }
+            for (i, (a, b)) in y.iter_mut().zip(down.run(exec, &z)?).enumerate() {
+                *a += sigmoid(gates[i / self.s.d]) * b
+            }
+        }
+        combine(x, &y, &inj);
+        Ok(())
+    }
+}
+struct Mtp<'a> {
+    layer: Layer<'a>,
+    head: Mix<'a>,
+    en: Vec<f32>,
+    hn: Vec<f32>,
+    e: Linear<'a>,
+    h: Linear<'a>,
+    experts: Experts<'a>,
+    shared: [Linear<'a>; 3],
+}
+impl<'a> Mtp<'a> {
+    fn load(v: &'a Views<'_>, s: Shape) -> Result<Self> {
+        let p = "mtp.layers.0";
+        let mut rows = Vec::new();
+        for id in 0..s.experts {
+            let m = |name: &str, k, n| {
+                let m = v.matrix(&format!("{p}.mlp.experts.{id}.{name}_proj.weight"))?;
+                if (m.plan.k, m.plan.n) != (k, n) {
+                    return Err(invalid());
+                }
+                Ok(m)
+            };
+            rows.push([
+                m("gate", s.d, s.ff)?,
+                m("up", s.d, s.ff)?,
+                m("down", s.ff, s.d)?,
+            ]);
+        }
+        let shared = |name: &str, k, n| {
+            Linear::load(
+                v,
+                &format!("{p}.mlp.shared_expert.{name}_proj.weight"),
+                k,
+                n,
+            )
+        };
+        Ok(Self {
+            layer: Layer::load(v, p, s, true)?,
+            head: Mix::load(v, "mtp.hyper_connection_mixer", s, false)?,
+            en: vector(v, "mtp.pre_fc_norm_embedding.weight", &[s.d])?,
+            hn: vector(v, "mtp.pre_fc_norm_hidden.weight", &[4 * s.d])?,
+            e: Linear::load(v, "mtp.fc_embedding.weight", s.d, s.d)?,
+            h: Linear::load(v, "mtp.fc_hidden.weight", s.d, s.d)?,
+            experts: Experts::from_rows(
+                v,
+                rows,
+                FitqExpertResidency::Resident,
+                None,
+                s.experts + 1,
+            )?,
+            shared: [
+                shared("gate", s.d, s.ff)?,
+                shared("up", s.d, s.ff)?,
+                shared("down", s.ff, s.d)?,
+            ],
+        })
+    }
+    fn project(&self, embed: &mut [f32], hidden: &mut [f32]) -> Result<Vec<f32>> {
+        let mut exec = Executor::Cpu;
+        let d = self.en.len();
+        grouped(embed, &self.en, d);
+        grouped(hidden, &self.hn, d);
+        let e = self.e.run(&mut exec, embed)?;
+        let mut h = self.h.run(&mut exec, hidden)?;
+        for (i, x) in h.iter_mut().enumerate() {
+            *x += e[i / (4 * d) * d + i % d]
+        }
+        Ok(h)
+    }
+    fn prime(
+        &mut self,
+        embed: &Exact<'_>,
+        tokens: &[u32],
+        prev: &[f32],
+        states: &[f32],
+    ) -> Result<()> {
+        let d = self.en.len();
+        let zero = vec![0.; 4 * d];
+        for (chunk, ids) in tokens.chunks(LIMIT / 4).enumerate() {
+            let mut e = vec![0.; ids.len() * d];
+            let mut h = Vec::with_capacity(ids.len() * d * 4);
+            for (i, &id) in ids.iter().enumerate() {
+                embed.expand(id as usize * d, &mut e[i * d..][..d]);
+                let pos = chunk * (LIMIT / 4) + i;
+                h.extend_from_slice(if pos == 0 {
+                    if prev.is_empty() {
+                        &zero
+                    } else {
+                        prev
+                    }
+                } else {
+                    &states[(pos - 1) * 4 * d..][..4 * d]
+                });
+            }
+            let h = self.project(&mut e, &mut h)?;
+            let (x, _) = self.layer.attn_mix.mix(&mut Executor::Cpu, &h)?;
+            let Attention::Qsa(qsa) = &mut self.layer.attention else {
+                return Err(invalid());
+            };
+            qsa.prime(&x)?;
+        }
+        Ok(())
+    }
+    fn run(&mut self, embed: &mut [f32], hidden: &mut [f32]) -> Result<Vec<f32>> {
+        let mut exec = Executor::Cpu;
+        let mut h = self.project(embed, hidden)?;
+        self.layer
+            .run(&mut exec, &mut h, &mut self.experts, 0, Some(&self.shared))?;
+        Ok(self.head.mix(&mut exec, &h)?.0)
+    }
+}
+/// One strict causal session. State is private to this instance, never persisted.
+/// A failed execution poisons the session since some layers may have advanced.
+pub struct FitqQwen4Engine<'a> {
+    embed: Exact<'a>,
+    layers: Vec<Layer<'a>>,
+    experts: Experts<'a>,
+    ple: Ple<'a>,
+    head: Mix<'a>,
+    output: Linear<'a>,
+    mtp: Option<Mtp<'a>>,
+    last: Vec<f32>,
+    pos: usize,
+    capacity: usize,
+    broken: bool,
+    identity: Option<PrefillIdentity>,
+    s: Shape,
+}
+impl<'a> FitqQwen4Engine<'a> {
+    pub fn new(
+        v: &'a Views<'_>,
+        mode: FitqExpertResidency,
+        prior: Option<&[f64]>,
+        mtp: bool,
+    ) -> Result<Self> {
+        let c = &v.model.config["text_config"];
+        for (name, value) in [
+            ("num_hidden_layers", 40),
+            ("num_experts", 256),
+            ("num_experts_per_tok", 8),
+            ("moe_intermediate_size", 512),
+            ("hidden_size", 2048),
+            ("vocab_size", 248320),
+            ("num_attention_heads", 16),
+            ("num_key_value_heads", 2),
+            ("head_dim", 256),
+            ("full_attention_interval", 4),
+            ("linear_num_key_heads", 16),
+            ("linear_num_value_heads", 32),
+            ("hc_count", 4),
+            ("hc_lowrank", 256),
+            ("indexer_budget", 2048),
+        ] {
+            if c[name] != value {
+                return Err(invalid());
+            }
+        }
+        let budget = match mode {
+            FitqExpertResidency::Resident => 256 << 20,
+            FitqExpertResidency::Streamed { .. } => 64 << 20,
+        };
+        Self::load(v, mode, prior, mtp, QWEN, budget)
+    }
+    fn load(
+        v: &'a Views<'_>,
+        mode: FitqExpertResidency,
+        prior: Option<&[f64]>,
+        mtp: bool,
+        s: Shape,
+        budget: usize,
+    ) -> Result<Self> {
+        let mut layers = Vec::new();
+        for i in 0..s.layers {
+            layers.push(Layer::load(
+                v,
+                &format!("{ROOT}.layers.{i}"),
+                s,
+                i % 4 == 3,
+            )?)
+        }
+        Ok(Self {
+            embed: Exact::load(v, &format!("{ROOT}.embed_tokens.weight"), &[s.vocab, s.d])?,
+            layers,
+            experts: Experts::build(v, mode, prior, s.layers, s.experts, s.d, s.ff)?,
+            ple: Ple::load(v, s, budget)?,
+            head: Mix::load(v, &format!("{ROOT}.hyper_connection_mixer"), s, false)?,
+            output: Linear::load(v, "lm_head.weight", s.d, s.vocab)?,
+            mtp: if mtp { Some(Mtp::load(v, s)?) } else { None },
+            last: Vec::new(),
+            pos: 0,
+            capacity: LIMIT,
+            broken: false,
+            identity: None,
+            s,
+        })
+    }
+    /// Increase the default 2048-token context only after checking the explicit
+    /// KV budget. Native MTP owns one additional independent QSA cache.
+    pub fn set_context(&mut self, tokens: usize, kv_budget: u64) -> Result<()> {
+        if self.pos != 0 || !(1..=1 << 20).contains(&tokens) {
+            return Err(invalid());
+        }
+        let stride = 8960 + if self.mtp.is_some() { 896 } else { 0 };
+        if tokens.next_multiple_of(LIMIT) as u64 * stride > kv_budget {
+            return Err(Error::other("FITQ KV budget exceeded"));
+        }
+        self.capacity = tokens;
+        Ok(())
+    }
+    pub fn identity(&self) -> Option<PrefillIdentity> {
+        self.identity
+    }
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+    pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.prefill(&mut Executor::Cpu, &[token])
+    }
+    /// Return full logits for the final position. Decode always uses ARM64 A8.
+    pub fn prefill(&mut self, exec: &mut Executor<'_, '_>, tokens: &[u32]) -> Result<Vec<f32>> {
+        if self.broken
+            || tokens.is_empty()
+            || tokens.len() > LIMIT
+            || tokens.len() > self.capacity - self.pos
+            || tokens.iter().any(|&t| t as usize >= self.s.vocab)
+        {
+            return Err(Error::other("FITQ session invalid or capacity exceeded"));
+        }
+        let backend = match exec {
+            Executor::Cpu | Executor::CpuTeam(_) => PrefillIdentity::OryonA8_128,
+            #[cfg(feature = "npu-prefill")]
+            Executor::Hexagon(_) => PrefillIdentity::HexagonA8_128,
+        };
+        if tokens.len() > 1 && self.identity.is_some_and(|id| id != backend) {
+            return Err(invalid());
+        }
+        self.identity.get_or_insert(backend);
+        self.broken = true;
+        let d = self.s.d;
+        let mut x = vec![0.; tokens.len() * 4 * d];
+        for (&tok, h) in tokens.iter().zip(x.chunks_exact_mut(4 * d)) {
+            self.embed.expand(tok as usize * d, &mut h[..d]);
+            for i in 1..4 {
+                h.copy_within(..d, i * d)
+            }
+        }
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            if i == 1 {
+                self.ple.run(exec, tokens, &mut x)?
+            }
+            layer.run(exec, &mut x, &mut self.experts, i, None)?;
+        }
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.prime(&self.embed, tokens, &self.last, &x)?;
+        }
+        self.last = x[x.len() - 4 * d..].to_vec();
+        let y = self.head.mix(&mut Executor::Cpu, &self.last)?.0;
+        let logits = self.output.run(&mut Executor::Cpu, &y)?;
+        greedy(&logits)?;
+        self.pos += tokens.len();
+        self.broken = false;
+        Ok(logits)
+    }
+    /// Propose from a separate MTP KV, then verify against the target. Feed only
+    /// the target winner into the next step, never an unverified proposal.
+    pub fn verified_step(&mut self, token: u32) -> Result<(usize, bool)> {
+        let (target, draft) = self.verify_logits(token)?;
+        let winner = greedy(&target)?;
+        Ok((winner, winner == greedy(&draft)?))
+    }
+    /// Three independent uniforms for draft sampling, acceptance and residual sampling.
+    pub fn sampled_step(&mut self, token: u32, temperature: f64, draws: [f64; 3]) -> Result<usize> {
+        if !temperature.is_finite()
+            || temperature <= 0.
+            || draws.iter().any(|u| !(0.0..1.).contains(u))
+        {
+            return Err(invalid());
+        }
+        let (target, draft) = self.verify_logits(token)?;
+        let masses = |z: &[f32]| -> Result<Vec<f64>> {
+            let max = f64::from(z[greedy(z)?]);
+            Ok(z.iter()
+                .map(|x| ((f64::from(*x) - max) / temperature).exp())
+                .collect())
+        };
+        let p = masses(&target)?;
+        let q = masses(&draft)?;
+        let mut r = draws[0] * q.iter().sum::<f64>();
+        let mut candidate = None;
+        for (i, &v) in q.iter().enumerate() {
+            if v > 0. {
+                candidate = Some(i);
+                if r < v {
+                    break;
+                }
+                r -= v
+            }
+        }
+        crate::fitq_draft::verify_sampled(
+            &p,
+            &q,
+            candidate.ok_or_else(invalid)?,
+            draws[1],
+            draws[2],
+        )
+    }
+    fn verify_logits(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>)> {
+        if self.broken
+            || self.last.is_empty()
+            || self.pos >= self.capacity
+            || token as usize >= self.s.vocab
+        {
+            return Err(invalid());
+        }
+        let mut mtp = self.mtp.take().ok_or_else(invalid)?;
+        self.broken = true;
+        let mut e = vec![0.; self.s.d];
+        self.embed.expand(token as usize * self.s.d, &mut e);
+        let h = mtp.run(&mut e, &mut self.last.clone())?;
+        let draft = self.output.run(&mut Executor::Cpu, &h)?;
+        greedy(&draft)?;
+        self.broken = false;
+        // The MTP row was already written by run; do not prime it a second time.
+        let result = self.step(token);
+        self.mtp = Some(mtp);
+        Ok((result?, draft))
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests;

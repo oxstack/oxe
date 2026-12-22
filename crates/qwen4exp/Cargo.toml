@@ -10,6 +10,7 @@ build = "build.rs"
 [dependencies]
 model = { path = "../model", optional = true, features = ["hyperdrive"] }
 gguf = { path = "../gguf" }
+fitq = { path = "../fitq" }
 oxq2h = { path = "../oxq2h" }
 crc32fast = "1"
 self_cell = "1"

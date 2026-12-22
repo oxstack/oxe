@@ -1,0 +1,75 @@
+# Qwen4 FITQ text execution
+
+The Linux ARM64 entry point is `qwen4exp::FitqQwen4Engine`. It is separate
+from the GGUF graph, expert sidecars, and Vault. It consumes token IDs, not
+text. No checkpoint, tokenizer, or device binary is bundled.
+
+## Admission and execution
+
+1. `FitqModel::open(path, false)` reads a FITQ 2 folder manifest and
+   `config.json`, or validates a frozen FITQ 1 file with adjacent config.
+   For an external draft descriptor use `FitqModel::with_dflash2` instead:
+   its `config_sha256` must match the target manifest. This validates the
+   binding; it does not run a DFlash2 network.
+2. Pass `model.active_weights()?` and `FitqExpertResidency` to
+   `FitqAdmissionEstimate::new`. Call `admit` with the **available process
+   budget**, not installed RAM. Allow workspace for JSON and descriptors,
+   expanded scale vectors, recurrent state, graph intermediates, host staging
+   and direct I/O scratch. The KV line is the trunk: 8,960 bytes/token.
+   Budget another 896 bytes/token for MTP and round the requested context up
+   to 2,048 tokens for allocation. `set_context` checks that separate KV
+   allowance before extending the initial 2,048-token session. The estimator
+   does not measure free memory or reserve it on the caller's behalf.
+3. Keep checkpoint files immutable. `model.load()` validates active tensor
+   spans and hashes, including expert payloads even in streamed mode. This
+   incurs an initial payload validation pass, not a cold-start speedup.
+   Table headers and bounds are checked without scanning PLE payloads;
+   verify the whole checkpoint independently before deployment. An optional
+   `model.reply_prior()` provides L2 norms for hot placement only.
+4. Create a session with `FitqQwen4Engine::new(&views, mode, prior.as_deref(),
+   mtp)`. A streamed session copies the highest-ranked complete expert triples
+   that fit; the fixed hot set does not grow. Cold reads are aligned direct
+   reads of the original file. Use `Executor::Cpu` or, for resident weights,
+   `Executor::CpuTeam` with a pre-created pinned `sched::Pool`. For Hexagon
+   prefill, create one `oxn::fitq::Staging` with `fitq_npu_prefill::CAPACITY`
+   and use `Executor::Hexagon`. Keep one or two cores outside compute pools
+   for the submitting thread and I/O. No RPC failure retries on CPU.
+5. `prefill` accepts at most 2,048 IDs per call and returns last-position
+   logits. `step` consumes one token. `verified_step` and `sampled_step`
+   consume a confirmed token and return the next verified token. The MTP
+   layer has independent KV. Only the confirmed input advances target state.
+   The session is strict-only and has no disk state or shared prefix cache.
+   Discard it after execution errors. Do not share state across backend
+   identities; any future relaxed cache must clamp both reuse and writes at
+   `StrictBoundary::reusable`.
+
+## Supported layouts
+
+- Native A8-128 matrix projections with identity or 128-wide rotations;
+  BF16, FP16 and FP32 exact views; 128-wide **BF16** n-gram tables.
+  FITQ 2 supports vision and MTP exclusion by record, including mixed core
+  shards. File numbers are not semantic identifiers.
+- Frozen FITQ 1 uses the full-file validator. Mixed files requiring skipped
+  payloads, row-coded tables and wider rotations are rejected before full
+  validation. FP8 tables are not BF16 and are rejected. A successful metadata
+  estimate alone does not imply executable payload compatibility.
+- Hexagon projection buckets require FITQ 2 input-major `fq2p5`, `fq3p5`
+  or `fq6`, output rotation and supported dimensions. Physical stripes are
+  padded to 64 rows for logical batches of 16 or more. Small buckets use
+  native ARM64. Integer parity does not imply identical FP32 reductions.
+
+## Reproducible checks
+
+```sh
+cargo test --release -p qwen4exp --lib fitq_
+cargo test -p qwen4exp --features npu-prefill --lib fitq_npu_prefill
+# With the attended device environment and matching FITQ skeleton:
+cargo test -p qwen4exp --features npu-device --lib live_fitq -- --ignored --test-threads=1
+# Estimate only, then execute a prompt followed by eight greedy steps:
+cargo run --release -p qwen4exp --example fitq-qwen4 -- MODEL streamed 12
+cargo run --release -p qwen4exp --example fitq-qwen4 -- MODEL resident 24 12 34 56
+```
+
+The test checkpoints are generated, not trained models. They check execution,
+cache isolation by session, native routing and verification parity. They do not
+establish production checkpoint quality or end-to-end hardware throughput.

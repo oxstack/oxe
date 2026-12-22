@@ -386,7 +386,7 @@ kernel_decls! {
     fn fg_model_prepare_metal_ple(m: *mut FgModel, available: u64) -> bool;
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
     #[allow(dead_code)]
-    fn fg_ple_dequant_rows(
+    pub(crate) fn fg_ple_dequant_rows(
         ggml_ty: i32,
         ne0: i64,
         src: *const u8,

@@ -2,6 +2,18 @@
 //! real weights and kernels, static per-thread plan, expert streaming from an R4 sidecar
 //! through an io_uring cache, replayed routing; activations are dummy.
 
+pub mod fitq_admission;
+pub mod fitq_draft;
+#[cfg(target_os = "linux")]
+pub mod fitq_engine;
+pub mod fitq_experts;
+#[cfg(target_os = "linux")]
+pub use fitq_engine::FitqQwen4Engine;
+pub mod fitq_model;
+#[cfg(feature = "npu-prefill")]
+pub mod fitq_npu_prefill;
+#[cfg(target_os = "linux")]
+pub mod fitq_ple;
 pub mod overlap;
 /// Declares kernel entry points of the Flash C/C++ side: `extern "C"` on aarch64 (the objects
 /// `build.rs` builds and links); on any other target a stub of the same signature that refuses by
