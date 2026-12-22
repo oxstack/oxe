@@ -312,6 +312,40 @@ fn layout(k: usize, ff: usize, experts: &[Expert]) -> Result<[usize; 3], String>
     }
     Ok(sizes)
 }
+// Transpose the coarse ring into four columns of 32 lanes per group.
+// The MSB-first coarse stream uses little-endian words; fine bytes do not.
+pub(crate) fn transpose<const INVERSE: bool>(src: &[u8], dst: &mut [u8], code: Code) {
+    let c = code as usize;
+    if !matches!(code, Code::Fq2p5 | Code::Fq3p5) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let bytes = if c == 5 { 5 } else { 3 };
+    for (s, d) in src.chunks_exact(128 * c).zip(dst.chunks_exact_mut(128 * c)) {
+        for tile in 0..4 {
+            for lane in 0..32 {
+                let base = (tile * 2 + lane / 16) * 16 * c;
+                let col = lane % 16;
+                let mut put = |i: usize, j: usize| if INVERSE { d[i] = s[j] } else { d[j] = s[i] };
+                put(base + ((col * bytes) ^ 3), 4 * lane + tile);
+                let low = 128
+                    + if c == 5 {
+                        128 * tile + 4 * lane
+                    } else {
+                        128 * (tile / 2) + 4 * lane + 2 * (tile % 2)
+                    };
+                for l in 0..bytes - 1 {
+                    put(base + (((col + 1) * bytes - 1 - l) ^ 3), low + l);
+                }
+                if c == 7 {
+                    for l in 0..4 {
+                        put(base + 48 + 4 * col + l, 128 * (3 + tile) + 4 * lane + l);
+                    }
+                }
+            }
+        }
+    }
+}
 fn put_signs(dst: &mut [u8], src: Option<&[u8]>) {
     if let Some(s) = src {
         dst.copy_from_slice(s)
@@ -345,12 +379,47 @@ impl<'a> Staging<'a> {
         experts: &[Expert],
         dst: &mut [f32],
     ) -> Result<Stats, String> {
+        self.prepare_moe_native(k, ff, experts, 0)?.run(dst)
+    }
+    /// As `prepare_moe`, but copies native FITQ streams without transposing them.
+    /// Prefer this for a single invocation rather than a reused batch.
+    pub fn prepare_moe_native(
+        &mut self,
+        k: usize,
+        ff: usize,
+        experts: &[Expert],
+        offset: usize,
+    ) -> Result<ResidentMoe<'_>, String> {
+        self.stage_moe(k, ff, experts, offset, false)
+    }
+    /// Upload once at a four-byte aligned byte offset in the selected weight slot.
+    /// Transpose FQ2.5/FQ3.5 into vector planes without expanding either stream.
+    /// The returned borrow pins all three mappings until the batch is dropped.
+    pub fn prepare_moe(
+        &mut self,
+        k: usize,
+        ff: usize,
+        experts: &[Expert],
+        offset: usize,
+    ) -> Result<ResidentMoe<'_>, String> {
+        self.stage_moe(k, ff, experts, offset, true)
+    }
+    fn stage_moe(
+        &mut self,
+        k: usize,
+        ff: usize,
+        experts: &[Expert],
+        offset: usize,
+        packed: bool,
+    ) -> Result<ResidentMoe<'_>, String> {
         let [xb, wb, yb] = layout(k, ff, experts)?;
         let (x, w, y) = (self.buf[0], self.buf[1 + self.next], self.buf[3]);
         if xb > x.len
-            || wb > w.len
+            || offset & 3 != 0
+            || offset >= 64 << 20
+            || offset > w.len
+            || wb > w.len - offset
             || yb > y.len
-            || dst.len() != yb / 4
             || (self.backend.vtcm_bytes() as usize) < moe_vtcm(k, ff)
         {
             return Err("FITQ2_MOE: buffer or VTCM size".into());
@@ -359,9 +428,10 @@ impl<'a> Staging<'a> {
         let (data, weights) = unsafe {
             (
                 std::slice::from_raw_parts_mut(x.ptr, xb),
-                std::slice::from_raw_parts_mut(w.ptr, wb),
+                std::slice::from_raw_parts_mut(w.ptr.add(offset), wb),
             )
         };
+        let mut upload = std::time::Duration::ZERO;
         data[..256].fill(0);
         let (mut pos, mut wp) = (256, 0);
         for (i, e) in experts.iter().enumerate() {
@@ -372,32 +442,15 @@ impl<'a> Staging<'a> {
                 e.up.code as _,
                 e.down.code as _,
             ]);
-            for r in (0..m).step_by(64) {
-                let panel = &mut data[pos..pos + 68 * k];
-                pos += 68 * k;
-                if m - r < 64 {
-                    panel[..64 * k].fill(128);
-                    panel[64 * k..].fill(0)
-                }
-                for row in 0..64.min(m - r) {
-                    for b in 0..k / 128 {
-                        let index = (r + row) * (k / 128) + b;
-                        let mut sum = 0i32;
-                        for (l, &a) in e.act[index * 128..][..128].iter().enumerate() {
-                            panel
-                                [b * 8192 + l / 32 * 2048 + row / 4 * 128 + l % 32 * 4 + row % 4] =
-                                a as u8 ^ 128;
-                            sum += a as i32;
-                        }
-                        let off = 64 * k + (b * 64 + row) * 4;
-                        panel[off..off + 4].copy_from_slice(&sum.to_le_bytes());
-                        panel[off + 2 * k..off + 2 * k + 4]
-                            .copy_from_slice(&e.alpha[index].to_le_bytes());
-                    }
-                }
-            }
+            pack_panels(data, &mut pos, k, e.act, e.alpha);
+            let start = std::time::Instant::now();
             for p in [e.gate, e.up, e.down] {
-                weights[wp..wp + p.weights.len()].copy_from_slice(p.weights);
+                let stream = &mut weights[wp..wp + p.weights.len()];
+                if packed {
+                    transpose::<false>(p.weights, stream, p.code);
+                } else {
+                    stream.copy_from_slice(p.weights);
+                }
                 wp += p.weights.len();
                 for val in std::iter::once(&p.unit).chain(p.row) {
                     weights[wp..wp + 4].copy_from_slice(&val.to_le_bytes());
@@ -408,24 +461,165 @@ impl<'a> Staging<'a> {
             }
             put_signs(&mut weights[wp..wp + ff / 8], e.down_signs);
             wp += ff / 8;
+            upload += start.elapsed();
         }
-        let v = self.backend.execute_moe([
-            x.slot,
-            w.slot,
-            y.slot,
-            experts.len() as _,
-            k as _,
-            ff as _,
-            0,
-            0,
-        ])?;
         self.next ^= 1;
-        // SAFETY: synchronous completion and exactly yb live bytes on each side.
+        Ok(ResidentMoe {
+            backend: self.backend,
+            cmd: [
+                x.slot,
+                w.slot,
+                y.slot,
+                experts.len() as _,
+                k as _,
+                ff as _,
+                offset as _,
+                if packed { 4 } else { 0 },
+            ],
+            x,
+            y,
+            yb,
+            upload,
+        })
+    }
+}
+fn pack_panels(data: &mut [u8], pos: &mut usize, k: usize, act: &[i8], alpha: &[f32]) {
+    let m = act.len() / k;
+    for r in (0..m).step_by(64) {
+        let panel = &mut data[*pos..*pos + 68 * k];
+        *pos += 68 * k;
+        if m - r < 64 {
+            panel[..64 * k].fill(128);
+            panel[64 * k..].fill(0)
+        }
+        let rows = 64.min(m - r);
+        let full = rows / 4 * 4;
+        // Write complete four-row croutons contiguously instead of walking
+        // the output at byte stride four once per source row.
+        for row in (0..full).step_by(4) {
+            for b in 0..k / 128 {
+                let base = (r + row) * k + b * 128;
+                let a: [&[i8]; 4] = std::array::from_fn(|i| &act[base + i * k..][..128]);
+                let mut sums = [0i32; 4];
+                for l in 0..4 {
+                    let off = b * 8192 + l * 2048 + row / 4 * 128;
+                    for (j, quad) in panel[off..off + 128]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        for i in 0..4 {
+                            let v = a[i][l * 32 + j];
+                            sums[i] += i32::from(v);
+                            quad[i] = v as u8 ^ 128;
+                        }
+                    }
+                }
+                for (i, sum) in sums.iter().enumerate() {
+                    let off = 64 * k + (b * 64 + row + i) * 4;
+                    panel[off..off + 4].copy_from_slice(&sum.to_le_bytes());
+                    panel[off + 2 * k..off + 2 * k + 4]
+                        .copy_from_slice(&alpha[(r + row + i) * (k / 128) + b].to_le_bytes());
+                }
+            }
+        }
+        for row in full..rows {
+            for b in 0..k / 128 {
+                let index = (r + row) * (k / 128) + b;
+                let mut sum = 0i32;
+                for (l, &a) in act[index * 128..][..128].iter().enumerate() {
+                    panel[b * 8192 + l / 32 * 2048 + row / 4 * 128 + l % 32 * 4 + row % 4] =
+                        a as u8 ^ 128;
+                    sum += a as i32;
+                }
+                let off = 64 * k + (b * 64 + row) * 4;
+                panel[off..off + 4].copy_from_slice(&sum.to_le_bytes());
+                panel[off + 2 * k..off + 2 * k + 4].copy_from_slice(&alpha[index].to_le_bytes());
+            }
+        }
+    }
+}
+/// A fixed routing layout with replaceable inputs and resident compressed weights.
+pub struct ResidentMoe<'a> {
+    backend: &'a mut dyn sealed::Engine,
+    cmd: [u32; 8],
+    x: Buf,
+    y: Buf,
+    yb: usize,
+    /// One-time stream transpose and metadata upload, excluding activation packing.
+    pub upload: std::time::Duration,
+}
+impl ResidentMoe<'_> {
+    pub fn update(&mut self, inputs: &[(&[i8], &[f32])]) -> Result<(), String> {
+        let k = self.cmd[4] as usize;
+        // SAFETY: resident borrow keeps this exclusive input mapping live between RPCs.
+        let data = unsafe { std::slice::from_raw_parts_mut(self.x.ptr, self.x.len) };
+        if inputs.len() != self.cmd[3] as usize
+            || inputs.iter().enumerate().any(|(i, (a, b))| {
+                let m = u32::from_le_bytes(data[i * 8..][..4].try_into().unwrap()) as usize;
+                a.len() != m * k || b.len() != m * k / 128 || !b.iter().all(|v| v.is_finite())
+            })
+        {
+            return Err("FITQ2_MOE: resident input layout".into());
+        }
+        let mut pos = 256;
+        for &(a, b) in inputs {
+            pack_panels(data, &mut pos, k, a, b);
+        }
+        Ok(())
+    }
+    /// Profile a resident FP32 invocation. Cycle intervals overlap across T0 and HVX.
+    pub fn profile(&mut self, dst: &mut [f32]) -> Result<MoeProfile, String> {
+        if dst.len() != self.yb / 4 {
+            return Err("FITQ2_MOE: output size".into());
+        }
+        let mut cmd = self.cmd;
+        cmd[7] |= 1;
+        let t = std::time::Instant::now();
+        let v = self.backend.execute_moe(cmd)?;
+        let rpc = t.elapsed();
+        let t = std::time::Instant::now();
+        // SAFETY: completed RPC, live exclusive output, length checked above.
         unsafe {
             dst.as_mut_ptr()
                 .cast::<u8>()
-                .copy_from_nonoverlapping(y.ptr, yb)
+                .copy_from_nonoverlapping(self.y.ptr, self.yb)
         };
+        Ok(MoeProfile {
+            copy: t.elapsed(),
+            rpc,
+            refine_cycles: v[6],
+            us: v[0],
+            cycles: v[1],
+            weight_wait: v[2],
+            hmx: v[3],
+            combine: v[4],
+            write: v[5],
+            refined: v[7],
+            decode: [v[8], v[9], v[10]],
+            mid: v[11],
+        })
+    }
+    pub fn run(&mut self, dst: &mut [f32]) -> Result<Stats, String> {
+        if dst.len() != self.yb / 4 {
+            return Err("FITQ2_MOE: output size".into());
+        }
+        self.invoke(dst.as_mut_ptr().cast(), self.yb, 0)
+    }
+    /// Opt-in FP16 writeback; the FFN itself still uses refined A8 and FP32.
+    pub fn run_half(&mut self, dst: &mut [u16]) -> Result<Stats, String> {
+        if dst.len() != self.yb / 4 {
+            return Err("FITQ2_MOE: output size".into());
+        }
+        self.invoke(dst.as_mut_ptr().cast(), self.yb / 2, 2)
+    }
+    fn invoke(&mut self, dst: *mut u8, bytes: usize, flags: u32) -> Result<Stats, String> {
+        let mut cmd = self.cmd;
+        cmd[7] |= flags;
+        let v = self.backend.execute_moe(cmd)?;
+        // SAFETY: synchronous completion, exclusive output mapping, exact checked size.
+        unsafe { dst.copy_from_nonoverlapping(self.y.ptr, bytes) };
         Ok(Stats {
             us: v[0],
             cycles: v[1],
@@ -438,6 +632,25 @@ impl<'a> Staging<'a> {
     }
 }
 
+#[derive(Debug)]
+pub struct MoeProfile {
+    pub copy: std::time::Duration,
+    pub rpc: std::time::Duration,
+    /// Sum over panels of the longest worker's refinement time in cycles (part of mid).
+    pub refine_cycles: u32,
+    pub us: u32,
+    pub cycles: u32,
+    /// Exposed wait only, excluding overlapped transfer time.
+    pub weight_wait: u32,
+    pub hmx: u32,
+    /// Worker zero, including the final down butterfly.
+    pub combine: u32,
+    pub write: u32,
+    pub refined: u32,
+    /// Worker zero cycles for gate, up and down (not the sum across workers).
+    pub decode: [u32; 3],
+    pub mid: u32,
+}
 /// Scalar oracle for four consecutive signed HMX weights. Not a device fallback.
 pub fn reference_step(shape: Shape, w: &[u8], n: usize, k: usize) -> [i8; 4] {
     let code = shape.code as usize;
@@ -550,6 +763,12 @@ mod tests {
             }
             if m == 1 && c == 0x050505 {
                 e.execute_moe(cmd).unwrap();
+                for (offset, flags) in [(1, 0), (4096, 0), (u32::MAX - 3, 0), (0, 8)] {
+                    let mut invalid = cmd;
+                    invalid[6] = offset;
+                    invalid[7] = flags;
+                    assert!(e.execute_moe(invalid).is_err());
+                }
             } else {
                 assert!(e.execute_moe(cmd).is_err());
             }

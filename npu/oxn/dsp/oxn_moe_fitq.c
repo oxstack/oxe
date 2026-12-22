@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "oxn_moe_fitq.h"
+#include "oxn_fitq_decode.h"
 #include "HAP_perf.h"
 
 static int load(dma_queue *dq, void *dst, const void *src, unsigned len) {
@@ -13,6 +14,7 @@ static int load(dma_queue *dq, void *dst, const void *src, unsigned len) {
 int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool *pool, const uint8_t *x,
                      const uint8_t *w, uint8_t *y, const uint32_t *a, uint32_t *stats, unsigned xb,
                      unsigned wb, unsigned yb) {
+    unsigned elem = a[7] & 2 ? 2 : 4;
     unsigned count = a[3], k = a[4], ff = a[5], panel = 68 * k;
     /* Retain the two sets of exact M64 centred dots through A8 rounding.
      * Per projection: K/128 blocks x 64 rows x FF columns x sizeof(i32).
@@ -48,9 +50,8 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
     }
     uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
     uint8_t *act = v + FITQ_MIN_VTCM, *gate = act + cap, *up = gate + 256 * ff;
-    /* 1 KiB of refinement scratch per worker in the inactive weight banks.
-     * Keep the sign masks beyond all worker scratch, not on the T0 stack. */
-    _Static_assert(OXN_POOL_MAX_WORKERS * 1024 <= 8192, "FITQ mid scratch");
+    /* Only bank one is free: bank zero holds prefetched down weights. */
+    uint8_t *idle = v + sizeof(struct fitq_bank);
     int32_t *dots = (int32_t *)(up + 256 * ff);
     struct fitq_mid mid = {.gate = (float *)gate,
                            .up = (float *)up,
@@ -58,12 +59,14 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                            .blocks = k / 128,
                            .dots = dots,
                            .alpha = (const float *)(act + 66 * k),
-                           .scales = (float *)(v + 16384),
-                           .sign = v + 8192,
-                           .width = ff,
-                           .scratch = (float *)v};
-    unsigned vectors = 0, refined = 0;
+                           .scales = (float *)(idle + 16384),
+                           .sign = idle + 8192,
+                           .width = ff};
+    unsigned vectors = 0, refined = 0, refine_cycles = 0;
+    unsigned dma = 0, hmx = 0, store = 0, combine = 0, middle = 0;
+    stats[8] = stats[9] = stats[10] = 0;
     int rc = 4;
+    struct fitq_prefetch next = {0};
     x += 256;
     for (unsigned e = 0; e < count; e++) {
         unsigned m = desc[2 * e], codes = desc[2 * e + 1];
@@ -82,30 +85,55 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
             unsigned rows = m - r < 64 ? m - r : 64;
             for (unsigned p = 0; p < 3; p++) {
                 if (p == 2) {
-                    /* Mid owns the now idle projection banks. */
+                    /* Only bank one is idle during the epilogue. */
                     if (!load(dq, mid.scales, scale[0], 4 + 4 * ff) ||
                         !load(dq, mid.scales + ff + 1, scale[1], 4 + 4 * ff) ||
                         !load(dq, mid.sign, in_sign, ff / 8) ||
                         !load(dq, mid.sign + ff / 8, scale[0] + 4 + ff * 4, ff / 8) ||
                         !load(dq, mid.sign + 2 * ff / 8, scale[1] + 4 + ff * 4, ff / 8))
                         goto done;
+                    unsigned stamp = HAP_perf_get_pcycles();
                     oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_mid, &mid);
                     oxn_hvx_pool_wait(pool);
-                    for (unsigned t = 0; t < workers; t++)
+                    middle += (unsigned)HAP_perf_get_pcycles() - stamp;
+                    unsigned longest = 0;
+                    for (unsigned t = 0; t < workers; t++) {
                         refined += mid.refined[t];
+                        if (mid.refine_cycles[t] > longest) longest = mid.refine_cycles[t];
+                    }
+                    refine_cycles += longest;
                 }
-                uint32_t args[8] = {0, 0, 0, 64, p == 2 ? ff : k, p == 2 ? k : ff, (codes >> (8 * p)) & 255,
-                                    1};
-                uint32_t st[7];
+                uint32_t args[8] = {
+                    a[7], 0, 0, 64, p == 2 ? ff : k, p == 2 ? k : ff, (codes >> (8 * p)) & 255, 1};
+                uint32_t st[10];
+                next.k = p == 1 ? ff : k;
+                next.n = p == 1 ? k : ff;
+                if (p < 2) {
+                    next.stream = stream[p + 1];
+                    next.code = (codes >> (8 * (p + 1))) & 255;
+                } else if (r + 64 < m) {
+                    next.stream = stream[0];
+                    next.code = codes & 255;
+                } else if (e + 1 < count) {
+                    next.stream = w;
+                    next.code = desc[2 * (e + 1) + 1] & 255;
+                } else
+                    next.stream = 0;
                 if (oxn_fitq_run(v, FITQ_MIN_VTCM, dq, pool, p == 2 ? mid.panel : act, stream[p],
                                  p == 0   ? gate
                                  : p == 1 ? up
                                           : y,
-                                 args, st, scale[p], p == 2 ? rows : 0, p == 2 ? 0 : dots + p * (k * ff / 2)))
+                                 args, st, scale[p], p == 2 ? rows : 0, p == 2 ? 0 : dots + p * (k * ff / 2),
+                                 &next))
                     goto done;
                 vectors += st[4];
+                stats[8 + p] += st[2];
+                combine += st[3];
+                dma += st[7];
+                hmx += st[8];
+                store += st[9];
             }
-            y += rows * k * 4;
+            y += rows * k * elem;
         }
     }
     rc = 0;
@@ -116,6 +144,14 @@ done:
     stats[5] = workers;
     stats[6] = need;
     stats[7] = refined;
+    stats[2] = dma;
+    stats[3] = hmx;
+    stats[11] = middle;
+    if (a[7] & 1) {
+        stats[4] = combine;
+        stats[5] = store;
+        stats[6] = refine_cycles;
+    }
     oxn_hvx_pool_leave(pool);
     return rc;
 }

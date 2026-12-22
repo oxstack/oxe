@@ -342,6 +342,31 @@ fn moe_ragged() {
     stage.moe(128, 128, &[first], &mut one).unwrap();
     assert_eq!(one, y[..128]);
     assert!(stage.moe(128, 128, &experts, &mut one).is_err());
+    assert!(stage.prepare_moe(128, 128, &experts, 3).is_err());
+    assert!(stage
+        .prepare_moe(128, 128, &experts, usize::MAX - 3)
+        .is_err());
+    {
+        let mut resident = stage.prepare_moe(128, 128, &experts, 4).unwrap();
+        let mut replay = vec![0.; y.len()];
+        resident.run(&mut replay).unwrap();
+        assert_eq!(replay, y);
+        let mut half = vec![0; y.len()];
+        resident.run_half(&mut half).unwrap();
+        assert!(half
+            .iter()
+            .zip(&y)
+            .all(|(&h, &v)| h == oxn::tiles::f32_to_half(v)));
+        assert!(resident.run_half(&mut half[1..]).is_err());
+        assert!(resident.update(&[]).is_err());
+        let zeros = vec![0i8; 128];
+        resident
+            .update(&[(&zeros, first.alpha), (experts[1].act, experts[1].alpha)])
+            .unwrap();
+        resident.run(&mut replay).unwrap();
+        assert_eq!(replay[..128], [0.; 128]);
+        assert_eq!(replay[128..], y[128..]);
+    }
     first.down_signs = Some(&[]);
     assert!(stage.moe(128, 128, &[first], &mut one).is_err());
 }
@@ -361,7 +386,11 @@ fn live_moe() {
         cpu.moe(k, ff, &[f.expert(256)], &mut want).unwrap();
         for m in [16, 64, 128, 256] {
             let mut got = vec![0.; m * k];
-            let st = dev.moe(k, ff, &[f.expert(m)], &mut got).unwrap();
+            let st = dev
+                .prepare_moe(k, ff, &[f.expert(m)], 4)
+                .unwrap()
+                .run(&mut got)
+                .unwrap();
             let (mut abs, mut rel, mut peak) = (0f32, 0f32, 0f32);
             assert_eq!(st.vectors, (24576 * m.div_ceil(64)) as u32);
             for (&x, &y) in got.iter().zip(&want) {
@@ -369,7 +398,7 @@ fn live_moe() {
                 abs = abs.max(err);
                 peak = peak.max(y.abs());
                 rel = rel.max(err / y.abs().max(1e-6));
-                if !err.is_finite() || err > 1e-5 + 1e-5 * y.abs() {
+                if !err.is_finite() || err >= 1e-5 {
                     bad += 1
                 }
             }
@@ -399,7 +428,9 @@ fn live_moe() {
         let mut got = vec![0.; 256 * k];
         Staging::for_moe(&mut d, k, ff, &[probe])
             .unwrap()
-            .moe(k, ff, &[probe], &mut got)
+            .prepare_moe(k, ff, &[probe], 0)
+            .unwrap()
+            .run(&mut got)
             .unwrap();
         Staging::for_moe(&mut e, k, ff, &[probe])
             .unwrap()
@@ -670,6 +701,31 @@ mod moe_bench {
             let mut y = vec![0.; count * M * K];
             let mut ref_y = y.clone();
             median("fused", || stage.moe(K, I, &experts, &mut y).unwrap().us);
+            {
+                eprintln!(
+                    "native stream upload {:?}",
+                    stage.prepare_moe_native(K, I, &experts, 0).unwrap().upload
+                );
+                let mut resident = stage.prepare_moe(K, I, &experts, 0).unwrap();
+                median("resident", || resident.run(&mut y).unwrap().us);
+                let mut half = vec![0u16; y.len()];
+                median("resident FP16 output", || {
+                    resident.run_half(&mut half).unwrap().us
+                });
+                assert!(half.iter().zip(&y).all(
+                    |(&h, &v)| (oxn::tiles::half_to_f32(h) - v).abs() <= 0.001 * v.abs() + 1e-6
+                ));
+                let inputs: Vec<_> = experts.iter().map(|e| (e.act, e.alpha)).collect();
+                median("resident including activation pack", || {
+                    resident.update(&inputs).unwrap();
+                    resident.run(&mut y).unwrap().us
+                });
+                let mut profiles: Vec<_> =
+                    (0..9).map(|_| resident.profile(&mut y).unwrap()).collect();
+                profiles.sort_by_key(|p| p.cycles);
+                let profile = &profiles[4];
+                eprintln!("upload {:?} {:?}", resident.upload, profile);
+            }
             median("separate", || {
                 experts
                     .iter()
@@ -685,7 +741,7 @@ mod moe_bench {
                 .fold(0., f32::max);
             eprintln!("vs separate max abs {max:e}");
             baselines(&mut d, count);
-            assert!(max < 1e-4);
+            assert!(max < 1e-5);
         }
         d.close().unwrap();
     }
@@ -752,6 +808,17 @@ fn live_ragged_moe() {
             .unwrap()
             .moe(k, ff, &experts, &mut got)
             .unwrap();
+        let mut replay = vec![0.; got.len()];
+        let mut half = vec![0u16; got.len()];
+        let mut stage = Staging::for_moe(&mut d, k, ff, &experts).unwrap();
+        let mut batch = stage.prepare_moe(k, ff, &experts, 0).unwrap();
+        batch.run(&mut replay).unwrap();
+        assert_eq!(replay, got);
+        batch.run_half(&mut half).unwrap();
+        assert!(half
+            .iter()
+            .zip(&got)
+            .all(|(&h, &v)| (oxn::tiles::half_to_f32(h) - v).abs() <= 0.001 * v.abs() + 1e-6));
         for (a, b) in got.iter().zip(want) {
             assert!((a - b).abs() < 1e-5 + 1e-5 * b.abs());
         }
