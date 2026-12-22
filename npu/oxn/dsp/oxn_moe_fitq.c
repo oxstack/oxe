@@ -16,13 +16,11 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                      unsigned wb, unsigned yb) {
     unsigned elem = a[7] & 2 ? 2 : 4;
     unsigned count = a[3], k = a[4], ff = a[5], panel = 68 * k;
-    /* Retain the two sets of exact M64 centred dots through A8 rounding.
-     * Per projection: K/128 blocks x 64 rows x FF columns x sizeof(i32).
-     * Recycle x unless down would clobber its alpha tail. */
-    /* Both HMX activation bases must be 2 KiB aligned. */
-    unsigned down_off = 68 * ff > 66 * k ? (panel + 2047) & ~2047u : 0;
-    unsigned cap = down_off ? down_off + 68 * ff : panel;
-    unsigned need = FITQ_MIN_VTCM + cap + 512 * ff + 4 * k * ff;
+    /* Preserve sums and alpha for replay. Align HMX bases to 2 KiB.
+     * Two projections x K/128 blocks x 64 rows x FF x three bytes. */
+    unsigned down_off = 68 * ff > 64 * k ? (panel + 2047) & ~2047u : 0;
+    unsigned cap = ((down_off ? down_off + 68 * ff : panel) + 2047) & ~2047u;
+    unsigned need = FITQ_MIN_VTCM + cap + 512 * ff + 3 * k * ff;
     if (bytes < need) return 1;
     /* Snapshot untrusted descriptors once. All sums are bounded by 32
      * experts x 2048 rows x 2048 columns x 4 bytes. */
@@ -52,12 +50,13 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
     uint8_t *act = v + FITQ_MIN_VTCM, *gate = act + cap, *up = gate + 256 * ff;
     /* Only bank one is free: bank zero holds prefetched down weights. */
     uint8_t *idle = v + sizeof(struct fitq_bank);
-    int32_t *dots = (int32_t *)(up + 256 * ff);
+    uint8_t *history = up + 256 * ff;
     struct fitq_mid mid = {.gate = (float *)gate,
                            .up = (float *)up,
                            .panel = act + down_off,
                            .blocks = k / 128,
-                           .dots = dots,
+                           .history = history,
+                           .sums = (const int32_t *)(act + 64 * k),
                            .alpha = (const float *)(act + 66 * k),
                            .scales = (float *)(idle + 16384),
                            .sign = idle + 8192,
@@ -73,6 +72,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
         const uint8_t *stream[3], *scale[3];
         for (unsigned p = 0; p < 3; p++) {
             unsigned n = p == 2 ? k : ff;
+            if (p < 2) mid.delta[p] = fitq_delta((codes >> (8 * p)) & 255);
             stream[p] = w;
             scale[p] = w + k * ff / 16 * ((codes >> (8 * p)) & 255);
             w = scale[p] + 4 + n * 4 + n / 8;
@@ -92,6 +92,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                         !load(dq, mid.sign + ff / 8, scale[0] + 4 + ff * 4, ff / 8) ||
                         !load(dq, mid.sign + 2 * ff / 8, scale[1] + 4 + ff * 4, ff / 8))
                         goto done;
+                    atomic_init(&mid.next, 0);
                     unsigned stamp = HAP_perf_get_pcycles();
                     oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_mid, &mid);
                     oxn_hvx_pool_wait(pool);
@@ -123,7 +124,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                                  p == 0   ? gate
                                  : p == 1 ? up
                                           : y,
-                                 args, st, scale[p], p == 2 ? rows : 0, p == 2 ? 0 : dots + p * (k * ff / 2),
+                                 args, st, scale[p], p == 2 ? rows : 0, p == 2 ? 0 : history + p * (3 * k * ff / 2),
                                  &next))
                     goto done;
                 vectors += st[4];

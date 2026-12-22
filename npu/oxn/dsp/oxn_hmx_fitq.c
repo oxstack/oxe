@@ -80,7 +80,7 @@ static __attribute__((noinline)) void oxn_hmx_fitq_dot(const struct fitq_bank *b
 
 int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool *pool, const uint8_t *x,
                  const uint8_t *w, uint8_t *y, const uint32_t *a, uint32_t *stats,
-                 const uint8_t *resident_scale, unsigned write_rows, int32_t *dots,
+                 const uint8_t *resident_scale, unsigned write_rows, uint8_t *history,
                  struct fitq_prefetch *next) {
     unsigned m = a[3], k = a[4], n = a[5], code = a[6], mode = a[7], pending = 0;
     unsigned elem = write_rows && (a[0] & 2) ? 2 : 4;
@@ -112,11 +112,7 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                            .totals = p->totals,
                            .out = out,
                            .repeats = 1,
-                           .centre_delta2 = code <= 5   ? -45
-                                            : code == 6 ? -38
-                                            : code == 7 ? -42
-                                            : code == 8 ? -57
-                                                        : 0};
+                           .centre_delta2 = fitq_delta(code)};
     stats[4] = 0;
     unsigned dma = 0, hmx = 0, store = 0;
     uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
@@ -154,7 +150,9 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                 job.alpha =
                     resident_scale && job.combine ? (const float *)alpha + (i - 2) * 64 : readout->alpha;
                 job.out = out + (i & 1) * 3 * rows * cols;
-                job.dots = dots && job.combine ? dots + ((i - 2) * n + col) * 64 : 0;
+                /* Gate/up retain HMX's three byte planes directly. At
+                 * iteration i the workers consume i-2 while HMX writes i-1. */
+                if (history && job.combine) job.out = history + ((i - 2) * n + col) * 64 * 3;
                 job.first = i == 2;
                 job.last = i == blocks + 1;
                 unsigned stamp = HAP_perf_get_pcycles();
@@ -206,6 +204,7 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                     unsigned prev = (i - 1) & 1;
                     struct fitq_bank *b = banks + prev;
                     uint8_t *o = out + prev * 3 * rows * cols;
+                    if (history) o = history + ((i - 1) * n + col) * 64 * 3;
                     stamp = HAP_perf_get_pcycles();
                     const uint8_t *a0 = resident_scale ? x + (i - 1) * 8192 : act + prev * limit * 128;
                     oxn_hmx_fitq_dot(b, a0, o, rows, cols);

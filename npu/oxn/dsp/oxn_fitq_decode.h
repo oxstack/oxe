@@ -22,7 +22,7 @@ struct fitq_job {
     int32_t centre_delta2;
     uint32_t *indices, *gather;
     uint8_t *out;
-    int32_t *acc, *totals, *dots;
+    int32_t *acc, *totals;
     uint16_t *half;
     float *scale;
     uint8_t *sign;

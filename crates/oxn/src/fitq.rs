@@ -240,14 +240,14 @@ pub struct Expert<'a> {
     pub down_signs: Option<&'a [u8]>,
 }
 /// Fixed workspace, M64 panels and exact gate/up dot history for A8 refinement.
-/// Reuse x only when the down panel cannot overwrite x's preserved alpha.
+/// Reuse x only when the down panel cannot overwrite x's preserved sums and alpha.
 pub(crate) fn moe_vtcm(k: usize, ff: usize) -> usize {
-    let panels = if 68 * ff > 66 * k {
+    let panels = if 68 * ff > 64 * k {
         (68 * k).next_multiple_of(2048) + 68 * ff
     } else {
         68 * k
     };
-    (512 << 10) + panels + 512 * ff + 4 * k * ff
+    (512 << 10) + panels.next_multiple_of(2048) + 512 * ff + 3 * k * ff
 }
 
 pub(crate) fn moe_sizes(
@@ -732,6 +732,22 @@ mod tests {
             bad[i] = value;
             assert!(emu.execute_fitq(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn moe_history_budget() {
+        for k in (128..=2048).step_by(128) {
+            for ff in (128..=512).step_by(128) {
+                let history = 2 * (k / 128) * 64 * ff * 3;
+                let panel_bytes = moe_vtcm(k, ff) - (512 << 10) - 512 * ff - history;
+                assert_eq!(panel_bytes % 2048, 0);
+                assert!(panel_bytes >= 68 * k);
+                if 68 * ff > 64 * k {
+                    assert!(panel_bytes >= (68 * k).next_multiple_of(2048) + 68 * ff);
+                }
+            }
+        }
+        assert_eq!(moe_vtcm(2048, 512), 4_071_424);
     }
 
     #[test]

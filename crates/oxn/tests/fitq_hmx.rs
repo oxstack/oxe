@@ -177,29 +177,33 @@ fn rotation() {
 #[test]
 #[ignore = "requires Hexagon v73"]
 fn live_scaled() {
-    let s = Shape {
-        m: 64,
-        k: 512,
-        n: 384,
-        code: Fq3p5,
-    };
-    let mut e = Emu::new(1 << 20, 1);
+    let mut e = Emu::new(8 << 20, 1);
     let mut d = oxn::device::Device::open(1).unwrap();
-    let want = scaled(&mut Staging::new(&mut e, s).unwrap(), s);
-    let got = scaled(&mut Staging::new(&mut d, s).unwrap(), s);
-    d.close().unwrap();
-    for (i, (x, y)) in got.iter().zip(want).enumerate() {
-        assert_eq!(*x, y, "{i}")
+    for m in [64, 128, 256, 512, 1024, 2048] {
+        for code in CODES {
+            let s = Shape {
+                m,
+                k: 512,
+                n: 384,
+                code,
+            };
+            let want = scaled(&mut Staging::new(&mut e, s).unwrap(), s);
+            let got = scaled(&mut Staging::new(&mut d, s).unwrap(), s);
+            for (i, (x, y)) in got.iter().zip(want).enumerate() {
+                assert_eq!(*x, y, "{s:?} lane {i}");
+            }
+        }
     }
+    d.close().unwrap();
 }
 #[cfg(feature = "device")]
 #[test]
 #[ignore = "full Hexagon v73 parity sweep"]
 fn live_sweep() {
     let mut d = oxn::device::Device::open(1).unwrap();
-    for m in [64, 512, 2048] {
+    for m in [64, 128, 256, 512, 1024, 2048] {
         for (k, n) in [(2048, 512), (512, 2048), (2048, 2048)] {
-            for code in [Fq2p5, Fq3, Fq3p5, Fq4, Fq6] {
+            for code in CODES {
                 let s = Shape { m, k, n, code };
                 parity(s, &mut Staging::new(&mut d, s).unwrap());
             }
@@ -307,7 +311,7 @@ impl Fixture {
         let p = |i: usize, n: usize| Projection {
             code: self.codes[i],
             weights: &self.w[i],
-            unit: if self.codes[i] == Fq6 {
+            unit: if matches!(self.codes[i], Fq6 | Plain8) {
                 1. / 512.
             } else {
                 1. / 128.
@@ -690,6 +694,24 @@ mod moe_bench {
         }
     }
     #[test]
+    #[ignore = "Hexagon v73, FQ6 down projection"]
+    fn live_mixed_bench() {
+        let mut d = Device::open(1).unwrap();
+        let f = Fixture::new(M, K, I, [Fq2p5, Fq3p5, Fq6]);
+        for count in [1, 8] {
+            let experts = vec![f.expert(M); count];
+            let mut stage = Staging::for_moe(&mut d, K, I, &experts).unwrap();
+            let mut batch = stage.prepare_moe(K, I, &experts, 0).unwrap();
+            let mut y = vec![0.; count * M * K];
+            batch.run(&mut y).unwrap();
+            let mut profiles: Vec<_> = (0..9).map(|_| batch.profile(&mut y).unwrap()).collect();
+            profiles.sort_by_key(|p| p.cycles);
+            eprintln!("FQ6 down experts={count} {:?}", profiles[4]);
+        }
+        d.close().unwrap();
+    }
+
+    #[test]
     #[ignore = "Hexagon v73, M64 per expert, median of nine warm iterations"]
     fn live_ffn_bench() {
         let mut d = Device::open(1).unwrap();
@@ -824,4 +846,84 @@ fn live_ragged_moe() {
         }
     }
     d.close().unwrap();
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "Hexagon v73 resident MoE output sweep"]
+fn live_moe_outputs() {
+    let mut device = oxn::device::Device::open(1).unwrap();
+    let mut cpu = Emu::new(8 << 20, 1);
+    let (k, ff) = (512, 384);
+    for code in CODES {
+        let f = Fixture::new(2048, k, ff, [code; 3]);
+        let all = [f.expert(2048)];
+        let mut want = vec![0.; 2048 * k];
+        Staging::for_moe(&mut cpu, k, ff, &all)
+            .unwrap()
+            .moe(k, ff, &all, &mut want)
+            .unwrap();
+        let mut stage = Staging::for_moe(&mut device, k, ff, &all).unwrap();
+        for m in [64, 128, 256, 512, 1024, 2048] {
+            let mut batch = stage.prepare_moe(k, ff, &[f.expert(m)], 0).unwrap();
+            let mut got = vec![0.; m * k];
+            let mut half = vec![0; m * k];
+            batch.run(&mut got).unwrap();
+            batch.run_half(&mut half).unwrap();
+            for (i, ((&x, &h), &y)) in got.iter().zip(&half).zip(&want).enumerate() {
+                assert!(
+                    (x - y).abs() < 1e-5 + 1e-5 * y.abs(),
+                    "{code:?} m={m} i={i} {x} vs {y}"
+                );
+                assert!(
+                    (oxn::tiles::half_to_f32(h) - x).abs() <= 0.001 * x.abs() + 1e-6,
+                    "{code:?} m={m} i={i}"
+                );
+            }
+        }
+    }
+    device.close().unwrap();
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "Hexagon v73 high dynamic range Plain8 and non-dyadic scales"]
+fn live_moe_range() {
+    let mut device = oxn::device::Device::open(1).unwrap();
+    let mut cpu = Emu::new(8 << 20, 1);
+    let (m, k, ff) = (2048, 512, 384);
+    for (unit, non_dyadic) in [(1. / 128., false), (1. / 517., true)] {
+        let mut f = Fixture::new(m, k, ff, [Plain8; 3]);
+        if non_dyadic {
+            f.alpha.iter_mut().for_each(|a| *a *= 0.93713);
+            f.row.iter_mut().for_each(|s| *s *= 1.0017);
+        }
+        let mut expert = f.expert(m);
+        expert.gate.unit = unit;
+        expert.up.unit = unit;
+        expert.down.unit = unit;
+        let batch = [expert];
+        let mut want = vec![0.; m * k];
+        let mut got = vec![0.; m * k];
+        let mut half = vec![0; m * k];
+        Staging::for_moe(&mut cpu, k, ff, &batch)
+            .unwrap()
+            .moe(k, ff, &batch, &mut want)
+            .unwrap();
+        let mut stage = Staging::for_moe(&mut device, k, ff, &batch).unwrap();
+        let mut resident = stage.prepare_moe(k, ff, &batch, 0).unwrap();
+        resident.run(&mut got).unwrap();
+        resident.run_half(&mut half).unwrap();
+        // A large unit amplifies cancellation. Measure the absolute error
+        // relative to the peak reference amplitude of each individual row.
+        for (a, b) in got.chunks_exact(k).zip(want.chunks_exact(k)) {
+            let peak = b.iter().map(|x| x.abs()).fold(0., f32::max);
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= peak * 2e-6));
+        }
+        assert!(half
+            .iter()
+            .zip(&got)
+            .all(|(&h, &x)| (oxn::tiles::half_to_f32(h) - x).abs() <= 0.001 * x.abs() + 1e-6));
+    }
+    device.close().unwrap();
 }

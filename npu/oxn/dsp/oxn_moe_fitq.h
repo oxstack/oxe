@@ -6,7 +6,10 @@ struct fitq_mid {
     float *gate, *up;
     uint8_t *panel, *sign;
     unsigned width, blocks;
-    const int32_t *dots;
+    atomic_uint next;
+    const uint8_t *history;
+    const int32_t *sums;
+    int32_t delta[2];
     const float *alpha;
     float *scales;
     unsigned refine_cycles[OXN_POOL_MAX_WORKERS];
