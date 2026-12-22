@@ -8,6 +8,25 @@ use std::{
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
 };
+// E4M3FN: exponent 15 is finite except for the two signed NaNs.
+const FP8: [f32; 256] = {
+    let mut out = [0.; 256];
+    let mut i = 0;
+    while i < 256 {
+        let e = (i >> 3) & 15;
+        let m = i & 7;
+        let magnitude = if e == 0 {
+            m as f32 / 512.
+        } else if e == 15 && m == 7 {
+            f32::NAN
+        } else {
+            f32::from_bits(((e as u32 + 120) << 23) | ((m as u32) << 20))
+        };
+        out[i] = if i >= 128 { -magnitude } else { magnitude };
+        i += 1;
+    }
+    out
+};
 const PAGE: usize = 4096;
 fn invalid() -> Error {
     Error::other("invalid FITQ direct range")
@@ -88,6 +107,7 @@ struct Table {
 }
 pub struct FitqPle {
     tables: Vec<Table>,
+    row_bytes: usize,
     reader: Reader,
     cache: Vec<Row>,
     slots: HashMap<u64, usize>,
@@ -98,6 +118,10 @@ pub struct FitqPle {
 impl FitqPle {
     /// Consecutive logical row ranges, each specified by (file, absolute offset, row count).
     pub fn open(parts: &[(&Path, u64, u64)], budget: usize) -> Result<Self> {
+        Self::open_rows(parts, budget, false)
+    }
+    pub fn open_rows(parts: &[(&Path, u64, u64)], budget: usize, fp8: bool) -> Result<Self> {
+        let row_bytes = if fp8 { 128 } else { 256 };
         if !(1..=128).contains(&parts.len()) || !(512..=512 << 20).contains(&budget) {
             return Err(invalid());
         }
@@ -106,7 +130,8 @@ impl FitqPle {
         for &(path, base, count) in parts {
             let file = direct(path)?;
             let len = file.metadata()?.len();
-            if count == 0 || base % 64 != 0 || base > len || count > (len - base) / 256 {
+            if count == 0 || base % 64 != 0 || base > len || count > (len - base) / row_bytes as u64
+            {
                 return Err(invalid());
             }
             let end = first.checked_add(count).ok_or_else(invalid)?;
@@ -122,6 +147,7 @@ impl FitqPle {
         let capacity = budget / 384;
         Ok(Self {
             tables,
+            row_bytes,
             reader: Reader::new()?,
             cache: Vec::with_capacity(capacity),
             slots: HashMap::with_capacity(capacity),
@@ -146,11 +172,13 @@ impl FitqPle {
             .iter()
             .find(|t| id >= t.first && id < t.end)
             .ok_or_else(invalid)?;
-        let data = self
-            .reader
-            .read(&t.file, t.base + (id - t.first) * 256, 256)?
-            .try_into()
-            .unwrap();
+        let mut data = [0; 256];
+        let n = self.row_bytes;
+        data[..n].copy_from_slice(self.reader.read(
+            &t.file,
+            t.base + (id - t.first) * n as u64,
+            n,
+        )?);
         self.reads += 1;
         let row = Row {
             id,
@@ -185,6 +213,12 @@ impl FitqPle {
             }
             let data = self.row(id)?;
             let dst = &mut out[i * 128..][..128];
+            if self.row_bytes == 128 {
+                for (d, byte) in dst.iter_mut().zip(data) {
+                    *d = FP8[byte as usize];
+                }
+                continue;
+            }
             #[cfg(target_arch = "aarch64")]
             for (src, d) in data
                 .as_chunks::<8>()
@@ -209,5 +243,35 @@ impl FitqPle {
             }
         }
         Ok(())
+    }
+}
+
+#[test]
+fn fp8_all_codes_across_files_and_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("a"), dir.path().join("b")];
+    for (i, p) in paths.iter().enumerate() {
+        let mut bytes = vec![0; 4032];
+        bytes.extend((0..128).map(|j| (i * 128 + j) as u8));
+        std::fs::write(p, bytes).unwrap();
+    }
+    let mut ple =
+        FitqPle::open_rows(&[(&paths[0], 4032, 1), (&paths[1], 4032, 1)], 1024, true).unwrap();
+    let mut out = [0.; 2048];
+    for _ in 0..2 {
+        ple.gather(std::array::from_fn(|i| (i % 2) as u64), &mut out)
+            .unwrap();
+    }
+    assert_eq!(ple.reads(), 2);
+    for (i, x) in out.into_iter().enumerate() {
+        let b = i as u8;
+        if b & 127 == 127 {
+            assert!(x.is_nan());
+            continue;
+        }
+        let e = (b >> 3) & 15;
+        let v =
+            f32::from((b & 7) + if e == 0 { 0 } else { 8 }) * 2f32.powi(i32::from(e.max(1)) - 10);
+        assert_eq!(x.to_bits(), (if b >= 128 { -v } else { v }).to_bits());
     }
 }

@@ -142,15 +142,15 @@ impl<'a> Qsa<'a> {
             k: mat("k", s.d, s.kv * 256)?,
             v: mat("v", s.d, s.kv * 256)?,
             out: mat("o", s.heads * 256, s.d)?,
-            qn: vector(v, &format!("{p}.q_norm.weight"), &[256])?,
-            kn: vector(v, &format!("{p}.k_norm.weight"), &[256])?,
+            qn: gamma(v, &format!("{p}.q_norm.weight"), &[256])?,
+            kn: gamma(v, &format!("{p}.k_norm.weight"), &[256])?,
             index: Index {
                 keys: Vec::new(),
                 pending: [0.; 128],
             },
             iqk: mat("indexer.index_qk", s.d, 640)?,
-            iqn: vector(v, &format!("{p}.indexer.q_layernorm.weight"), &[128])?,
-            ikn: vector(v, &format!("{p}.indexer.k_layernorm.weight"), &[128])?,
+            iqn: gamma(v, &format!("{p}.indexer.q_layernorm.weight"), &[128])?,
+            ikn: gamma(v, &format!("{p}.indexer.k_layernorm.weight"), &[128])?,
             cells: Vec::new(),
             s,
         })
@@ -158,6 +158,11 @@ impl<'a> Qsa<'a> {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.cells.len() / self.s.kv
+    }
+    pub(super) fn reset(&mut self) {
+        self.cells.clear();
+        self.index.keys.clear();
+        self.index.pending.fill(0.);
     }
     fn reserve(&mut self, t: usize) -> Result<()> {
         let cap = (self.cells.len() / self.s.kv + t).next_multiple_of(LIMIT);

@@ -13,6 +13,7 @@
 
 #[path = "fitq_admission.rs"]
 mod fitq_admission;
+pub(crate) use fitq_admission::inspect as inspect_fitq;
 use model::admission::{self, HeadSource, Request, DEFAULT_MARGIN_BYTES, MARGIN_RULE, SCHEMA};
 use model::engine::KvType;
 use serde_json::{json, Value};
@@ -590,9 +591,7 @@ fn report_with_memory(
 ) -> Result<Value, String> {
     let p = parse(args)?;
     let model = PathBuf::from(p.model.as_deref().ok_or("--model is required")?);
-    if let Some(target) =
-        oxe_control::checkpoint::inspect(&model).map_err(|e| format!("FITQ: {e}"))?
-    {
+    if let Some(target) = inspect_fitq(&model).map_err(|e| format!("FITQ: {e}"))? {
         return fitq_admission::report(&model, &target, &p, mem_total, mem_available);
     }
     if p.streamed || p.multimodal || p.hot.is_some() {

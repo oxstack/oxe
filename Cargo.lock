@@ -3161,7 +3161,9 @@ dependencies = [
 name = "qwen4exp"
 version = "0.9.8"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
+ "bytemuck",
  "cc",
  "crc32fast",
  "fitq",
@@ -3172,6 +3174,7 @@ dependencies = [
  "lz4_flex",
  "memmap2",
  "model",
+ "oxe-gpu",
  "oxe2",
  "oxn",
  "oxq2h",

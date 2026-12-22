@@ -1103,14 +1103,12 @@ fn add(args: &[String]) -> ! {
 }
 
 pub fn direct_config(path: &str) -> Result<Config, String> {
+    direct_config_with_args(path, Vec::new())
+}
+pub fn direct_config_with_args(path: &str, mut args: Vec<String>) -> Result<Config, String> {
+    args.extend(["--oxe-npu-prefill".into(), "auto".into()]);
     let path = absolute(Path::new(path))?;
-    let report = admission_report_with_opts(
-        &path,
-        None,
-        &["--oxe-npu-prefill".into(), "auto".into()],
-        None,
-        None,
-    )?;
+    let report = admission_report_with_opts(&path, None, &args, None, None)?;
     let mut cfg = Config::empty(default_config_path());
     cfg.models
         .insert("local".into(), model_from_admission(&path, &report)?);

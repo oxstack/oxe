@@ -16,7 +16,7 @@ fn unsupported() -> Error {
 fn shape(p: &Projection<'_>, tokens: usize) -> Result<Shape> {
     let plan = p.plan;
     if plan.order != TileOrder::InputMajor
-        || !(16..=UBATCH).contains(&tokens)
+        || !(1..=UBATCH).contains(&tokens)
         || plan.bytes()? != p.weights.len()
     {
         return Err(unsupported());

@@ -10,6 +10,7 @@ use server::service::{Config, State};
 use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME | --no-fast-alias] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
+  [--fitq-preverified (immutable FITQ2 folders with externally verified payloads only)] [--streamed-experts [--hot-experts-bytes N]]
   [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size N (oxe prefill defaults to 256 on CPU, 1024 with NPU)]
@@ -351,6 +352,9 @@ fn main() {
     // #23: the stub is a protocol fixture, never a silent default. Without --engine, the native
     // engine is selected and an absent or unsupported architecture refuses before any weights
     // are mapped.
+    let mut fitq_streamed = false;
+    let mut fitq_hot = None;
+    let mut fitq_preverified = false;
     let mut engine = "oxe".to_string();
     let mut stub_reply = "Hello from the oxe stub engine.".to_string();
     let mut stub_prefill_us: u64 = 0;
@@ -473,10 +477,22 @@ fn main() {
         let mut used = 2;
         match a {
             "--model" | "-m" => model = Some(need(i)),
-            "--streamed-experts" | "--hot-experts-bytes" | "--multimodal" => {
-                eprintln!(
-                    "oxe-server: {a} requires a FITQ inference backend, unavailable in this build"
-                );
+            "--streamed-experts" => {
+                fitq_streamed = true;
+                used = 1;
+            }
+            "--fitq-preverified" => {
+                fitq_preverified = true;
+                used = 1;
+            }
+            "--hot-experts-bytes" => {
+                fitq_hot = Some(need(i).parse::<u64>().unwrap_or_else(|_| {
+                    eprintln!("invalid FITQ cache size");
+                    std::process::exit(2)
+                }))
+            }
+            "--multimodal" => {
+                eprintln!("FITQ inference backend supports text only");
                 std::process::exit(2)
             }
             "--alias" | "-a" => alias = Some(need(i)),
@@ -1075,14 +1091,38 @@ fn main() {
         }
         i += used;
     }
-    // The container readers support inspection, not a full decoder. Never
-    // reinterpret FITQ as an MLX directory or pass it to a GGUF-only engine.
+    if engine == "fitq2" {
+        eprintln!("FITQ inference backend is selected by directory discovery, not --engine");
+        std::process::exit(2);
+    }
+    // Claim a FITQ directory before generic directory or GGUF discovery.
     if matches!(engine.as_str(), "oxe" | "qwen4") {
         if let Some(path) = model.as_deref() {
             match oxe_control::checkpoint::locate(path.as_ref()) {
                 Ok(None) => (),
+                Ok(Some(folder))
+                    if folder.is_dir()
+                        && cfg!(all(
+                            feature = "flash",
+                            target_arch = "aarch64",
+                            target_os = "linux"
+                        )) =>
+                {
+                    engine = "fitq2".into();
+                    no_fast_alias = true;
+                    turbo_alias = None;
+                    prompt_cache = false;
+                    if draft_model.as_deref().is_some_and(|s| s != "none")
+                        || spec_mtp == Some(true)
+                        || kv_quant.as_deref().is_some_and(|s| s != "q4_0")
+                    {
+                        eprintln!("FITQ inference backend requires strict text serving with --spec-type none and mixed Q4_0 KV");
+                        std::process::exit(2);
+                    }
+                    kv_quant = None;
+                }
                 Ok(Some(_)) => {
-                    eprintln!("oxe-server: FITQ inference backend unavailable in this build; use oxe admission for inspection");
+                    eprintln!("FITQ inference backend requires a FITQ2 directory on Linux ARM64 with feature flash");
                     std::process::exit(2)
                 }
                 Err(e) => {
@@ -1091,6 +1131,12 @@ fn main() {
                 }
             }
         }
+    }
+    if (fitq_hot.is_some() && !fitq_streamed)
+        || ((fitq_streamed || fitq_preverified) && engine != "fitq2")
+    {
+        eprintln!("invalid FITQ launch options");
+        std::process::exit(2)
     }
     prepare
         .apply(oxe_npu_prefill.is_some(), &mut oxe_cpus)
@@ -1353,10 +1399,28 @@ fn main() {
     if let Some(Json::Bool(b)) = kwargs.get("enable_thinking") {
         enable_thinking = *b;
     }
-    let mut tok = tokenizer::Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
-        eprintln!("tokenizer: {e}");
-        std::process::exit(1)
-    });
+    let mut tok = if engine == "fitq2" {
+        #[cfg(all(feature = "flash", target_os = "linux", target_arch = "aarch64"))]
+        {
+            engine_status = Some(
+                serde_json::json!({"format":"fitq2","precision":"a8_verified","streamed_experts":fitq_streamed,"kv":"q4_0"}),
+            );
+            qwen4exp::fitq_tokenizer::load(model.as_ref()).unwrap_or_else(|e| {
+                eprintln!("FITQ inference backend tokenizer: {e}");
+                std::process::exit(1)
+            })
+        }
+        #[cfg(not(all(feature = "flash", target_os = "linux", target_arch = "aarch64")))]
+        {
+            eprintln!("FITQ inference backend requires Linux ARM64 with feature flash");
+            std::process::exit(2)
+        }
+    } else {
+        tokenizer::Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
+            eprintln!("tokenizer: {e}");
+            std::process::exit(1)
+        })
+    };
     if engine == "nemochonk" {
         if tok.n_vocab() != nemoexp::descriptor::Descriptor::VOCAB {
             eprintln!("wrong Nano tokenizer size");
@@ -1485,6 +1549,53 @@ fn main() {
         turbo_alias,
     };
     match engine.as_str() {
+        #[cfg(all(feature = "flash", target_os = "linux", target_arch = "aarch64"))]
+        "fitq2" => {
+            use qwen4exp::fitq_admission::FitqExpertResidency::*;
+            let mode = if fitq_streamed {
+                Streamed {
+                    hot_bytes: fitq_hot.unwrap_or(4 << 30),
+                }
+            } else {
+                Resident
+            };
+            let threads = qwen4_decode.unwrap_or_else(|| match sched::allowed_cpus() {
+                12 => 8,
+                n => n.saturating_sub(2).clamp(1, 11),
+            });
+            let eng = server::fitq_engine::Native::open(
+                model.as_ref(),
+                n_ctx,
+                threads,
+                mode,
+                fitq_preverified,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("FITQ inference backend: {e}");
+                std::process::exit(1)
+            });
+            serve(
+                cfg,
+                tok,
+                eng,
+                sess,
+                if ubatch_set {
+                    ubatch.clamp(1, 2048)
+                } else {
+                    2048
+                },
+                None,
+                host,
+                port,
+                engine,
+                n_ctx,
+                repeat_watchdog,
+                None,
+                None,
+                false,
+                access,
+            )
+        }
         "nemochonk" => {
             // Resolve auto before loading or budgeting any HMX weights. The
             // shared probe checks the device, host library and DSP artifacts.

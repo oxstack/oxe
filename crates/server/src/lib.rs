@@ -15,6 +15,8 @@ pub mod echo;
 pub mod engine;
 mod ev_depth;
 pub mod fair;
+#[cfg(all(feature = "flash", target_os = "linux", target_arch = "aarch64"))]
+pub mod fitq_engine;
 #[cfg(feature = "flash")]
 pub mod flash_engine;
 pub mod flash_switches;

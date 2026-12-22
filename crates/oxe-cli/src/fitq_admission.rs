@@ -1,9 +1,51 @@
 //! Qwen4 FITQ memory bounds. Use the same padded context calculation as serve.
 use super::{default_session_ram_bytes, qwen4_workspace_bytes, Parsed, SCHEMA};
-use oxe_control::checkpoint::{inspect, Checkpoint, MANIFEST};
+use oxe_control::checkpoint::{Checkpoint, MANIFEST};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// The published FITQ2 layout nests the architecture and identity in meta.model
+/// and calls the PLE group `tables`. Only interpret these after the ordinary
+/// checkpoint reader has authenticated the manifest and checked all file sizes.
+pub(crate) fn inspect(path: &Path) -> std::io::Result<Option<Checkpoint>> {
+    use std::io::{Error, Read};
+    let Some(mut target) = oxe_control::checkpoint::inspect(path)? else {
+        return Ok(None);
+    };
+    if target.format == "fitq2" && target.architecture == "unknown" {
+        #[derive(serde::Deserialize)]
+        struct Header {
+            meta: Metadata,
+        }
+        #[derive(serde::Deserialize)]
+        struct Metadata {
+            model: Option<Value>,
+            shards: Vec<Value>,
+        }
+        let mut data = Vec::new();
+        std::fs::File::open(path.join(MANIFEST))?
+            .take(64 << 20)
+            .read_to_end(&mut data)?;
+        let meta = serde_json::from_slice::<Header>(&data)?.meta;
+        if let Some(model) = meta.model {
+            if model["model_type"] == "qwen4_moe" {
+                target.architecture = "qwen4_moe".into();
+                let hash = model["config_sha256"]
+                    .as_str()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| Error::other("invalid FITQ model identity"))?;
+                target.config_sha256 = Some(hash.to_ascii_lowercase());
+                for sh in meta.shards.iter().filter(|sh| sh["group"] == "tables") {
+                    target.ple_bytes = sh["bytes"]
+                        .as_u64()
+                        .and_then(|b| target.ple_bytes.checked_add(b))
+                        .ok_or_else(|| Error::other("invalid FITQ table bytes"))?;
+                }
+            }
+        }
+    }
+    Ok(Some(target))
+}
 fn companion(
     path: &Path,
     target: &Checkpoint,
@@ -101,8 +143,22 @@ pub(super) fn report(
     {
         return Err("unsupported FITQ architecture, context or launch options".into());
     }
-    let draft = companion(path, target, p)?;
-    let mtp = draft.is_none() && target.mtp_bytes != 0 && p.spec_mtp != Some(false);
+    // Live native table-backed serving has no draft or persistent KV backend.
+    let text_only = target.format == "fitq2" && target.ple_bytes != 0;
+    if text_only
+        && (p.spec_mtp == Some(true)
+            || p.draft_model.as_deref().is_some_and(|s| s != "none")
+            || p.multimodal
+            || p.kv_quant.as_deref().is_some_and(|s| s != "q4_0"))
+    {
+        return Err("FITQ2 text serving requires --spec-type none and mixed Q4_0 KV".into());
+    }
+    let draft = if text_only {
+        None
+    } else {
+        companion(path, target, p)?
+    };
+    let mtp = !text_only && draft.is_none() && target.mtp_bytes != 0 && p.spec_mtp != Some(false);
     if p.spec_mtp == Some(true) && draft.is_none() && !mtp {
         return Err("no matching FITQ speculative head".into());
     }
@@ -139,7 +195,10 @@ pub(super) fn report(
     let scratch = qwen4_workspace_bytes(ctx, false, false)
         .checked_add(session)
         .ok_or("FITQ workspace overflow")?;
-    let quant = p.kv_quant.as_deref().unwrap_or("q8_0");
+    let quant = p
+        .kv_quant
+        .as_deref()
+        .unwrap_or(if text_only { "q4_0" } else { "q8_0" });
     let v = match quant {
         "q8_0" => 34,
         "q4_0" => 18,

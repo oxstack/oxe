@@ -62,7 +62,7 @@ pub(crate) const FORWARD_HEADERS: &[(&str, &str)] = &[
 ];
 
 const USAGE: &str = "\
-usage: oxe serve [--model GGUF_OR_CHECKPOINT] [--fair-quantum-ms N] [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
+usage: oxe serve [[--model] GGUF_OR_CHECKPOINT] [--fitq-preverified] [--streamed-experts [--hot-experts-bytes N]] [--fair-quantum-ms N] [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 
 Concurrent chats take turns every 250 ms by default. Use --fair-quantum-ms 0 for FIFO.
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
@@ -160,6 +160,8 @@ pub fn run(args: &[String]) -> ! {
     let mut mesh_spec = None;
     let mut fair_ms = None;
     let mut direct = None;
+    let mut fitq_args = Vec::new();
+    let mut preverified = false;
     let mut allow_empty = false;
     let mut allow_remote = false;
     let mut api_key_file = None;
@@ -188,7 +190,14 @@ pub fn run(args: &[String]) -> ! {
                         .unwrap_or_else(|| fail("--fair-quantum-ms expects 0..=600000")),
                 );
             }
-            "--model" => {
+            "--fitq-preverified" => preverified = true,
+            "--streamed-experts" => fitq_args.push(args[i].clone()),
+            "--hot-experts-bytes" => {
+                fitq_args.push(args[i].clone());
+                i += 1;
+                fitq_args.push(value(args, i, "--hot-experts-bytes").to_owned());
+            }
+            "--model" if direct.is_none() => {
                 i += 1;
                 direct = Some(value(args, i, "--model"));
             }
@@ -202,9 +211,15 @@ pub fn run(args: &[String]) -> ! {
                 println!("{USAGE}");
                 std::process::exit(0)
             }
+            path if !path.starts_with('-') && direct.is_none() => direct = Some(path),
             flag => fail(&format!("unknown argument {flag}\n\n{USAGE}")),
         }
         i += 1;
+    }
+    if (preverified || !fitq_args.is_empty())
+        && !direct.is_some_and(|p| std::path::Path::new(p).join("fitq_manifest.json").is_file())
+    {
+        fail("FITQ options require a direct FITQ2 folder");
     }
     let migration = if direct.is_none() && config == models_cmd::default_config_path() {
         server::upgrade::prepare_models()
@@ -218,7 +233,16 @@ pub fn run(args: &[String]) -> ! {
         Config::load
     };
     let mut cfg = if let Some(path) = direct {
-        models_cmd::direct_config(path).unwrap_or_else(|e| fail(&e))
+        let mut cfg =
+            models_cmd::direct_config_with_args(path, fitq_args).unwrap_or_else(|e| fail(&e));
+        if preverified {
+            cfg.models
+                .get_mut("local")
+                .unwrap()
+                .arguments
+                .push("--fitq-preverified".into());
+        }
+        cfg
     } else {
         let loaded = match &migration {
             Some(change) => Config::parse(&config, change.migrated()),
@@ -256,7 +280,9 @@ pub fn run(args: &[String]) -> ! {
             address
         ));
     }
-    let host = Arc::new(Host::with_quantum(cfg, fair_ms).unwrap_or_else(|e| fail(&e)));
+    let mut host = Host::with_quantum(cfg, fair_ms).unwrap_or_else(|e| fail(&e));
+    host.direct = direct.is_some();
+    let host = Arc::new(host);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2193,6 +2219,7 @@ struct ImageChild {
 }
 
 struct Host {
+    direct: bool,
     idle_image: Mutex<Option<ImageChild>>,
     closing: AtomicBool,
     mesh_worker: std::sync::OnceLock<Arc<mesh_worker::Worker>>,
@@ -2618,6 +2645,7 @@ impl Host {
             auths.insert(id.clone(), auth);
         }
         Ok(Host {
+            direct: false,
             jobs: Arc::default(),
             image_active: Mutex::default(),
             declarative_images,

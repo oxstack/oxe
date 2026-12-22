@@ -14,6 +14,7 @@ pub mod fitq_model;
 pub mod fitq_npu_prefill;
 #[cfg(target_os = "linux")]
 pub mod fitq_ple;
+pub mod fitq_tokenizer;
 pub mod overlap;
 /// Declares kernel entry points of the Flash C/C++ side: `extern "C"` on aarch64 (the objects
 /// `build.rs` builds and links); on any other target a stub of the same signature that refuses by

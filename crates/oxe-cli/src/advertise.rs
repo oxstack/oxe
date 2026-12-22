@@ -70,7 +70,7 @@ fn describe(
         kv.push(KvMode::NvmePaged);
     }
     let mut placement = vec![CpuPlacement::Auto];
-    if chat && !m.arguments.iter().any(|a| a == "--oxe-cpus") {
+    if chat && fitq.is_none() && !m.arguments.iter().any(|a| a == "--oxe-cpus") {
         if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             placement.push(CpuPlacement::Quiet);
         }
@@ -174,12 +174,21 @@ fn describe(
 fn snapshot(live: &LiveHost) -> Result<AdvertiseConfigResponse, String> {
     let host = live.current.blocking_read();
     let path = &host.cfg.path;
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound && host.cfg.models.is_empty() => String::new(),
-        Err(_) => return Err("cannot read catalogue".into()),
+    // A direct model has no backing catalogue. Never expose or edit an
+    // unrelated models.toml through a temporary listener.
+    let (text, cfg) = if host.direct {
+        (host.cfg.to_toml(), host.cfg.clone())
+    } else {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound && host.cfg.models.is_empty() => {
+                String::new()
+            }
+            Err(_) => return Err("cannot read catalogue".into()),
+        };
+        let cfg = Config::parse(path, &text).map_err(|_| "invalid models.toml")?;
+        (text, cfg)
     };
-    let cfg = Config::parse(path, &text).map_err(|_| "invalid models.toml")?;
     let caps = profiles::capabilities(&cfg);
     let installed = &host.catalog()["installed"];
     let mut models: Vec<_> = cfg
@@ -287,6 +296,12 @@ fn edit(cfg: &mut Config, patch: AdvertisePatch) -> Result<(), String> {
 fn save(live: &LiveHost, patch: AdvertisePatch) -> Response<ServeBody> {
     let (path, fair) = {
         let h = live.current.blocking_read();
+        if h.direct {
+            return error_body(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "direct models are read-only",
+            );
+        }
         (h.cfg.path.clone(), h.fair_ms)
     };
     let mut prepared = None;

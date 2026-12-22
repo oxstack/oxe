@@ -29,7 +29,7 @@ fn cost(m: &Matrix<'_>) -> u64 {
             _ => 9490,
         }
 }
-fn prepare(m: &Matrix<'_>, x: &[f32]) -> Result<Vec<Activation128>> {
+pub(crate) fn prepare(m: &Matrix<'_>, x: &[f32]) -> Result<Vec<Activation128>> {
     let k = m.plan.k;
     let tokens = x.len() / k;
     if !(1..=2048).contains(&tokens) || tokens * k != x.len() {
@@ -58,8 +58,24 @@ fn prepare(m: &Matrix<'_>, x: &[f32]) -> Result<Vec<Activation128>> {
 }
 /// Persistent pinned team supplied by the caller. Sysfs is consulted once, not per layer.
 pub struct CpuTeam<'a> {
-    pool: &'a sched::Pool,
+    pub(super) pool: &'a sched::Pool,
     domains: Vec<Vec<usize>>,
+}
+pub fn quiet_pool(threads: usize) -> Result<sched::Pool> {
+    if !(1..=64).contains(&threads) {
+        return Err(invalid());
+    }
+    let cpus = sched::placement::quiet_decode_team(threads).unwrap_or_else(|| {
+        sched::online_allowed_cpus()
+            .into_iter()
+            .filter(|&id| id != 0)
+            .take(threads)
+            .collect()
+    });
+    if cpus.len() != threads || cpus.contains(&0) {
+        return Err(std::io::Error::other("insufficient quiet compute cores"));
+    }
+    sched::Pool::new(&cpus, std::time::Duration::from_micros(50))
 }
 impl<'a> CpuTeam<'a> {
     pub fn new(pool: &'a sched::Pool) -> Result<Self> {
@@ -117,9 +133,16 @@ impl Executor<'_, '_> {
         tokens: usize,
         out: &mut [f32],
     ) -> Result<()> {
+        // Preverified expert views are demand-paged. Retain the v2 scale
+        // contract before dispatch, including the Hexagon path.
+        if p.plan.order == fitq::descriptor::TileOrder::InputMajor
+            && !p.scales.iter().all(|&s| s.is_normal() && s > 0.)
+        {
+            return Err(invalid());
+        }
         #[cfg(feature = "npu-prefill")]
         if let Self::Hexagon(stage) = self {
-            if tokens >= 16 {
+            if tokens >= 16 || p.plan.code == CodeId::Fq6 {
                 return crate::fitq_npu_prefill::project(stage, &p, tokens, a, out).map(|_| ());
             }
         }
@@ -149,9 +172,9 @@ impl Executor<'_, '_> {
 }
 #[cfg(target_os = "linux")]
 struct Pager {
-    files: Vec<Option<std::fs::File>>,
+    files: std::sync::Arc<Vec<Option<std::fs::File>>>,
     reader: Reader,
-    hot: Vec<Option<Box<[u8]>>>,
+    hot: std::sync::Arc<Vec<Option<Box<[u8]>>>>,
     reads: u64,
 }
 #[cfg(target_os = "linux")]
@@ -172,6 +195,8 @@ pub struct Experts<'a> {
     matrices: Vec<[Matrix<'a>; 3]>,
     #[cfg(target_os = "linux")]
     pager: Option<Pager>,
+    #[cfg(target_os = "linux")]
+    workers: Vec<std::sync::Mutex<Pager>>,
 }
 #[derive(Clone, Copy)]
 pub struct Route {
@@ -236,6 +261,8 @@ impl<'a> Experts<'a> {
             matrices,
             #[cfg(target_os = "linux")]
             pager: None,
+            #[cfg(target_os = "linux")]
+            workers: vec![],
         };
         let FitqExpertResidency::Streamed { mut hot_bytes } = mode else {
             return Ok(result);
@@ -252,12 +279,8 @@ impl<'a> Experts<'a> {
             if count > 256 || hot_bytes > 6 << 30 || hot_bytes == 0 {
                 return Err(invalid());
             }
-            let mut pager = Pager {
-                files: (0..count).map(|_| None).collect(),
-                reader: Reader::new()?,
-                hot: vec![None; result.matrices.len() * 3],
-                reads: 0,
-            };
+            let mut files: Vec<_> = (0..count).map(|_| None).collect();
+            let mut hot = vec![None; result.matrices.len() * 3];
             let mut order: Vec<_> = (0..result.matrices.len())
                 .filter(|i| i % stride != stride - 1)
                 .collect();
@@ -273,17 +296,22 @@ impl<'a> Experts<'a> {
                 let row = &result.matrices[i];
                 let bytes = row.iter().map(|m| m.weights.len() as u64).sum::<u64>();
                 for (j, m) in row.iter().enumerate() {
-                    let slot = &mut pager.files[m.desc.shard as usize];
+                    let slot = &mut files[m.desc.shard as usize];
                     if slot.is_none() {
                         *slot = Some(direct(&views.path(m.desc.shard)?)?)
                     }
                     if bytes <= hot_bytes {
-                        pager.hot[i * 3 + j] = Some(m.weights.into())
+                        hot[i * 3 + j] = Some(m.weights.into())
                     }
                 }
                 hot_bytes = hot_bytes.saturating_sub(bytes);
             }
-            result.pager = Some(pager);
+            result.pager = Some(Pager {
+                files: files.into(),
+                hot: hot.into(),
+                reader: Reader::new()?,
+                reads: 0,
+            });
             Ok(result)
         }
     }
@@ -293,6 +321,11 @@ impl<'a> Experts<'a> {
     #[cfg(target_os = "linux")]
     pub fn cold_reads(&self) -> u64 {
         self.pager.as_ref().map_or(0, |p| p.reads)
+            + self
+                .workers
+                .iter()
+                .map(|p| p.lock().unwrap().reads)
+                .sum::<u64>()
     }
     /// Expert-first execution and logical-order reduction. Route rows include
     /// the shared gate as a separate final contribution, not a top-k probability.
@@ -370,24 +403,43 @@ impl<'a> Experts<'a> {
         };
         if let Executor::CpuTeam(team) = exec {
             #[cfg(target_os = "linux")]
-            if self.pager.is_some() {
-                return Err(std::io::Error::other(
-                    "pinned expert team requires resident streams",
-                ));
+            if let Some(pager) = &self.pager {
+                // A private bounded DMA buffer/ring per worker; immutable hot
+                // weights and file descriptors are shared across the team.
+                if team.pool.nthreads() > 64 {
+                    return Err(invalid());
+                }
+                while self.workers.len() < team.pool.nthreads() {
+                    self.workers.push(std::sync::Mutex::new(Pager {
+                        files: pager.files.clone(),
+                        hot: pager.hot.clone(),
+                        reader: Reader::new()?,
+                        reads: 0,
+                    }));
+                }
             }
+            #[cfg(target_os = "linux")]
+            let workers = &self.workers;
             let tasks = team.shard(&order, rows);
             let results: Vec<_> = (0..buckets.len())
                 .map(|_| std::sync::OnceLock::new())
                 .collect();
             team.pool.run(|ctx| {
+                #[cfg(target_os = "linux")]
+                let mut pager = workers.get(ctx.tid).map(|p| p.lock().unwrap());
                 for &e in &tasks[ctx.tid] {
-                    let _ = results[e].set(inputs.run(
-                        &mut Executor::Cpu,
-                        e,
-                        &rows[e],
-                        #[cfg(target_os = "linux")]
-                        None,
-                    ));
+                    let _ = results[e].set(
+                        inputs.run(
+                            &mut Executor::Cpu,
+                            e,
+                            &rows[e],
+                            #[cfg(target_os = "linux")]
+                            pager
+                                .as_deref_mut()
+                                .filter(|_| e + 1 != buckets.len())
+                                .map(|p| (p, start + e)),
+                        ),
+                    );
                 }
             });
             for (e, slot) in results.into_iter().enumerate() {
