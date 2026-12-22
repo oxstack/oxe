@@ -544,7 +544,7 @@ mod moe_bench {
                 *v = -*v;
             }
         }
-        for (b, row) in g.chunks_exact_mut(128).enumerate() {
+        for (b, row) in g.as_chunks_mut::<128>().0.iter_mut().enumerate() {
             for d in [1, 2, 4, 8, 16, 32, 64] {
                 for pair in row.chunks_exact_mut(2 * d) {
                     let (a, b) = pair.split_at_mut(d);
@@ -751,7 +751,7 @@ mod moe_bench {
             median("separate", || {
                 experts
                     .iter()
-                    .zip(ref_y.chunks_exact_mut(K * M))
+                    .zip(ref_y.as_chunks_mut::<{ K * M }>().0.iter_mut())
                     .map(|(&e, out)| separate(&mut stage, e, out))
                     .sum()
             });

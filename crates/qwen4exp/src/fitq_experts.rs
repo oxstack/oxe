@@ -15,7 +15,7 @@ use std::io::Result;
 
 pub fn backend(code: CodeId, t: usize) -> Backend {
     #[cfg(target_arch = "aarch64")]
-    if code == CodeId::Fq2p5 && t >= 8 && std::arch::is_aarch64_feature_detected!("i8mm") {
+    if code == CodeId::Fq2p5 && t >= 16 && std::arch::is_aarch64_feature_detected!("i8mm") {
         return Backend::I8mm;
     }
     let _ = (code, t);
@@ -35,7 +35,7 @@ pub(crate) fn prepare(m: &Matrix<'_>, x: &[f32]) -> Result<Vec<Activation128>> {
     prepare_into(m, x, &mut out)?;
     Ok(out)
 }
-fn prepare_into(m: &Matrix<'_>, x: &[f32], out: &mut Vec<Activation128>) -> Result<()> {
+pub(super) fn prepare_into(m: &Matrix<'_>, x: &[f32], out: &mut Vec<Activation128>) -> Result<()> {
     let k = m.plan.k;
     if k == 0
         || !k.is_multiple_of(128)
@@ -65,6 +65,9 @@ pub struct CpuTeam<'a> {
     domains: Vec<Vec<usize>>,
 }
 pub fn quiet_pool(threads: usize) -> Result<sched::Pool> {
+    quiet_pool_with_spin(threads, std::time::Duration::from_millis(2))
+}
+pub fn quiet_pool_with_spin(threads: usize, spin: std::time::Duration) -> Result<sched::Pool> {
     if !(1..=64).contains(&threads) {
         return Err(invalid());
     }
@@ -78,7 +81,7 @@ pub fn quiet_pool(threads: usize) -> Result<sched::Pool> {
     if cpus.len() != threads || cpus.contains(&0) {
         return Err(std::io::Error::other("insufficient quiet compute cores"));
     }
-    sched::Pool::new(&cpus, std::time::Duration::from_micros(50))
+    sched::Pool::new(&cpus, spin)
 }
 impl<'a> CpuTeam<'a> {
     pub fn new(pool: &'a sched::Pool) -> Result<Self> {
@@ -129,6 +132,15 @@ impl<'a> CpuTeam<'a> {
         }
     }
 }
+struct Parts<T>(*mut T);
+// SAFETY: access only via the unique worker index below, until join.
+unsafe impl<T: Send> Sync for Parts<T> {}
+impl<T> Parts<T> {
+    fn ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
 /// Divide a mutable slice into disjoint whole groups, borrowing only until the pool joins.
 pub(super) fn parallel<T: Send>(
     team: Option<&CpuTeam<'_>>,
@@ -136,31 +148,27 @@ pub(super) fn parallel<T: Send>(
     unit: usize,
     f: impl Fn(usize, &mut [T]) -> Result<()> + Sync,
 ) -> Result<()> {
-    use std::sync::Mutex;
+    use std::sync::OnceLock;
     let Some(team) = team.filter(|t| t.pool.nthreads() > 1 && data.len() > unit) else {
         return f(0, data);
     };
     let count = data.len().div_ceil(unit);
     let active = count.min(team.pool.nthreads()).min(64);
-    type Partition<'a, T> = Mutex<Option<(usize, &'a mut [T])>>;
-    let mut chunks: [Partition<'_, T>; 64] = std::array::from_fn(|_| Mutex::new(None));
-    let mut rest = data;
-    let mut off = 0;
-    for (i, slot) in chunks[..active].iter_mut().enumerate() {
-        let len = ((count / active + usize::from(i < count % active)) * unit).min(rest.len());
-        let (part, tail) = rest.split_at_mut(len);
-        *slot.get_mut().unwrap() = Some((off, part));
-        off += len;
-        rest = tail;
-    }
-    let error = Mutex::new(Ok(()));
+    let size = data.len();
+    let parts = Parts(data.as_mut_ptr());
+    let error = OnceLock::new();
     team.pool.run_active(active, |ctx| {
-        let (start, part) = chunks[ctx.tid].lock().unwrap().take().unwrap();
-        if let Err(e) = f(start, part) {
-            *error.lock().unwrap() = Err(e);
+        let boundary = |i: usize| ((count / active * i + i.min(count % active)) * unit).min(size);
+        let start = boundary(ctx.tid);
+        let end = boundary(ctx.tid + 1);
+        // SAFETY: run_active calls once for each distinct tid below active.
+        // Boundaries partition data and the synchronous join ends all borrows.
+        let dst = unsafe { std::slice::from_raw_parts_mut(parts.ptr().add(start), end - start) };
+        if let Err(e) = f(start, dst) {
+            let _ = error.set(e);
         }
     });
-    error.into_inner().unwrap()
+    error.into_inner().map_or(Ok(()), Err)
 }
 
 thread_local! {
@@ -234,25 +242,16 @@ impl Executor<'_, '_> {
     }
     fn run(
         &mut self,
+        m: &Matrix<'_>,
         p: Projection<'_>,
         a: &[Activation128],
         tokens: usize,
         out: &mut [f32],
     ) -> Result<()> {
-        // Preverified expert views are demand-paged. Retain the v2 scale
-        // contract before dispatch, including the Hexagon path.
-        let validate = |scales: &[f32]| {
-            if p.plan.order == fitq::descriptor::TileOrder::InputMajor
-                && !scales.iter().all(|&s| s.is_normal() && s > 0.)
-            {
-                return Err(invalid());
-            }
-            Ok(())
-        };
+        let checked = m.checked()?;
         #[cfg(feature = "npu-prefill")]
-        if let Self::Hexagon(stage) | Self::Hybrid(_, stage) = self {
+        if let Self::Hexagon(stage) = self {
             if tokens >= 16 {
-                validate(p.scales)?;
                 return crate::fitq_npu_prefill::project(stage, &p, tokens, a, out).map(|_| ());
             }
         }
@@ -269,20 +268,21 @@ impl Executor<'_, '_> {
                 &batch
             };
             let be = backend(p.plan.code, t);
-            if p.plan.n < 256 || self.team().is_none() {
-                if i == 0 {
-                    validate(p.scales)?;
-                }
-                p.project(rows, y, be)?;
-                continue;
-            }
             let unit = if p.out_signs.is_some() { 128 } else { 16 };
-            columns(self.team(), y, unit, t, false, |start, dst| {
-                if i == 0 {
-                    validate(&p.scales[start..][..dst.len() / t])?;
-                }
-                p.project_range(start, dst.len() / t, rows, dst, be)
-            })?;
+            columns(
+                self.team().filter(|_| p.plan.n >= 256),
+                y,
+                unit,
+                t,
+                false,
+                |start, dst| {
+                    if let Some(v) = checked {
+                        v.project_range(&p, start, rows, dst, be)
+                    } else {
+                        p.project_range(start, dst.len() / t, rows, dst, be)
+                    }
+                },
+            )?;
         }
         Ok(())
     }
@@ -293,7 +293,7 @@ impl Executor<'_, '_> {
         }
         ACTIVATIONS.with_borrow_mut(|a| {
             prepare_into(m, x, a)?;
-            self.run(m.projection(), a, t, out)
+            self.run(m, m.projection(), a, t, out)
         })
     }
 }
@@ -306,13 +306,47 @@ struct Pager {
 }
 #[cfg(target_os = "linux")]
 impl Pager {
-    fn read(&mut self, index: usize, d: ExpertProjDesc, len: usize) -> Result<&[u8]> {
+    // FITQ2 interleaves scales and streams. Fetch adjacent scales with
+    // the first direct read to avoid faulting neighboring weights into RSS.
+    fn load<'r>(reader: &'r mut Reader, file: &std::fs::File, m: &Matrix<'_>) -> Result<&'r [u8]> {
+        let len = m.weights.len();
+        let adjacent = m.plan.order == fitq::descriptor::TileOrder::InputMajor
+            && m.desc.weights.checked_add(len as u64) == Some(m.desc.scales)
+            && m.checked.get().is_none();
+        let bytes = reader.read(
+            file,
+            m.desc.weights,
+            if adjacent {
+                len.checked_add(std::mem::size_of_val(m.scales.as_ref()))
+                    .ok_or_else(invalid)?
+            } else {
+                len
+            },
+        )?;
+        if adjacent {
+            let values = bytes[len..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect();
+            let _ = m
+                .checked
+                .set(Some(fitq::cpu::ValidatedScales::owned(values)?));
+        }
+        Ok(&bytes[..len])
+    }
+
+    fn read(&mut self, index: usize, m: &Matrix<'_>) -> Result<&[u8]> {
         if let Some(data) = &self.hot[index] {
             return Ok(data);
         }
-        let file = self.files[d.shard as usize].as_ref().ok_or_else(invalid)?;
+        let file = self.files[m.desc.shard as usize]
+            .as_ref()
+            .ok_or_else(invalid)?;
         self.reads += 1;
-        self.reader.read(file, d.weights, len)
+        Self::load(&mut self.reader, file, m)
     }
 }
 /// Each row is gate, up, down. Expert 256 (when present) is the shared expert.
@@ -417,6 +451,7 @@ impl<'a> Experts<'a> {
                 return Err(invalid());
             }
             let mut files: Vec<_> = (0..count).map(|_| None).collect();
+            let mut reader = Reader::new()?;
             let mut hot = vec![None; result.matrices.len() * 3];
             let mut order: Vec<_> = (0..result.matrices.len())
                 .filter(|i| i % stride != stride - 1)
@@ -438,7 +473,9 @@ impl<'a> Experts<'a> {
                         *slot = Some(direct(&views.path(m.desc.shard)?)?)
                     }
                     if bytes <= hot_bytes {
-                        hot[i * 3 + j] = Some(m.weights.into())
+                        hot[i * 3 + j] = Some(
+                            Pager::load(&mut reader, slot.as_ref().ok_or_else(invalid)?, m)?.into(),
+                        )
                     }
                 }
                 hot_bytes = hot_bytes.saturating_sub(bytes);
@@ -446,7 +483,7 @@ impl<'a> Experts<'a> {
             result.pager = Some(Pager {
                 files: files.into(),
                 hot: hot.into(),
-                reader: Reader::new()?,
+                reader,
                 reads: 0,
             });
             Ok(result)
@@ -538,73 +575,114 @@ impl<'a> Experts<'a> {
             buckets,
             t,
         };
+        #[cfg(target_os = "linux")]
+        let resident = self.pager.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let resident = true;
+        let shard = resident
+            && t <= 8
+            && order.len() < 2 * exec.team().map_or(0, |team| team.pool.nthreads())
+            && k == 2048
+            && rows[0][0].plan.n == 512
+            && order.iter().all(|&e| rows[e][0].signs == rows[e][1].signs);
         let mut scatter = |e: usize, y: &[f32]| {
             for (&(_, slot), v) in buckets[e].iter().zip(y.chunks_exact(k)) {
                 contributions[slot * k..][..k].copy_from_slice(v);
             }
         };
         #[cfg(feature = "npu-prefill")]
-        if let Executor::Hybrid(_, stage) = exec {
-            #[cfg(target_os = "linux")]
-            if self.pager.is_some() {
+        if let Executor::Hybrid(team, stage) = exec {
+            if !resident {
                 return Err(invalid());
             }
-            let hot: Vec<_> = order
+            // Dense FQ6 is slower on v73 even without staging. Overlap a
+            // bounded fused batch with the remaining CPU experts. Keep
+            // partially occupied M64 stripes and small projections on CPU.
+            let mut hot: Vec<_> = order
                 .iter()
                 .copied()
-                .filter(|&e| buckets[e].len() >= 16)
+                .filter(|&e| k >= 1024 && buckets[e].len() >= 64)
                 .collect();
-            order.retain(|&e| buckets[e].len() < 16);
-            // Bound both padded input panels and concatenated output by staging capacity.
-            let mut rest = &hot[..];
-            while !rest.is_empty() {
-                let mut count = 0;
-                let mut padded = 0;
-                for &e in rest.iter().take(32) {
-                    padded += buckets[e].len().next_multiple_of(64);
-                    if padded > 2048 {
-                        break;
-                    }
-                    count += 1;
+            hot.sort_unstable_by_key(|&e| std::cmp::Reverse(buckets[e].len()));
+            let mut space = 2048;
+            hot.retain(|&e| {
+                let size = buckets[e].len().next_multiple_of(64);
+                if size > space {
+                    return false;
                 }
-                let batch = &rest[..count];
-                let mut data = Vec::new();
-                for &e in batch {
-                    let m = &rows[e][0];
-                    if m.signs != rows[e][1].signs {
-                        return Err(invalid());
-                    }
-                    let (_, group) = inputs
-                        .groups
-                        .iter()
-                        .find(|(s, _)| *s == m.signs)
-                        .ok_or_else(invalid)?;
-                    let mut act = Vec::with_capacity(k * buckets[e].len());
-                    let mut alpha = Vec::with_capacity(act.capacity() / 128);
-                    for &(token, _) in &buckets[e] {
-                        for block in group.chunks_exact(t) {
-                            act.extend_from_slice(&block[token].q);
-                            alpha.push(block[token].scale);
+                space -= size;
+                true
+            });
+            if !hot.is_empty() {
+                order.retain(|e| !hot.contains(e));
+                let tasks = &mut self.tasks;
+                team.shard(order, rows, buckets, tasks);
+                let output = std::sync::Mutex::new(&mut scatter);
+                let error = std::sync::OnceLock::new();
+                std::thread::scope(|scope| -> Result<()> {
+                    let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                        team.pool.run(|ctx| {
+                            for &e in &tasks[ctx.tid] {
+                                if let Err(err) = inputs.run(
+                                    &mut Executor::Cpu,
+                                    e,
+                                    &rows[e],
+                                    |y| output.lock().unwrap()(e, y),
+                                    #[cfg(target_os = "linux")]
+                                    None,
+                                ) {
+                                    let _ = error.set(err);
+                                    break;
+                                }
+                            }
+                        });
+                    })?;
+                    let batch = &hot[..];
+                    let mut data = Vec::new();
+                    for &e in batch {
+                        let m = &rows[e][0];
+                        if m.signs != rows[e][1].signs {
+                            return Err(invalid());
                         }
+                        let (_, group) = inputs
+                            .groups
+                            .iter()
+                            .find(|(s, _)| *s == m.signs)
+                            .ok_or_else(invalid)?;
+                        let mut act = Vec::with_capacity(k * buckets[e].len());
+                        let mut alpha = Vec::with_capacity(act.capacity() / 128);
+                        for &(token, _) in &buckets[e] {
+                            for block in group.chunks_exact(t) {
+                                act.extend_from_slice(&block[token].q);
+                                alpha.push(block[token].scale);
+                            }
+                        }
+                        data.push((act, alpha));
                     }
-                    data.push((act, alpha));
+                    let experts = batch
+                        .iter()
+                        .zip(&data)
+                        .map(|(&e, (act, alpha))| {
+                            crate::fitq_npu_prefill::expert(&rows[e], act, alpha)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut result = vec![0.; data.iter().map(|(a, _)| a.len()).sum()];
+                    stage
+                        .moe(k, rows[0][0].plan.n, &experts, &mut result)
+                        .map_err(std::io::Error::other)?;
+                    let mut off = 0;
+                    for &e in batch {
+                        let len = buckets[e].len() * k;
+                        output.lock().unwrap()(e, &result[off..off + len]);
+                        off += len;
+                    }
+                    worker.join().map_err(|_| invalid())?;
+                    Ok(())
+                })?;
+                if let Some(e) = error.into_inner() {
+                    return Err(e);
                 }
-                let experts = batch
-                    .iter()
-                    .zip(&data)
-                    .map(|(&e, (act, alpha))| crate::fitq_npu_prefill::expert(&rows[e], act, alpha))
-                    .collect::<Result<Vec<_>>>()?;
-                let mut result = vec![0.; data.iter().map(|(a, _)| a.len()).sum()];
-                stage
-                    .moe(k, rows[0][0].plan.n, &experts, &mut result)
-                    .map_err(std::io::Error::other)?;
-                let mut off = 0;
-                for &e in batch {
-                    let len = buckets[e].len() * k;
-                    scatter(e, &result[off..off + len]);
-                    off += len;
-                }
-                rest = &rest[count..];
+                order.clear();
             }
         }
         if let Some(team) = exec.team() {
@@ -627,31 +705,39 @@ impl<'a> Experts<'a> {
             #[cfg(target_os = "linux")]
             let workers = &self.workers;
             let tasks = &mut self.tasks;
-            team.shard(order, rows, buckets, tasks);
-            let output = std::sync::Mutex::new(scatter);
-            let error = std::sync::Mutex::new(Ok(()));
-            if !order.is_empty() {
-                team.pool.run(|ctx| {
-                    #[cfg(target_os = "linux")]
-                    let mut pager = workers.get(ctx.tid).map(|p| p.lock().unwrap());
-                    for &e in &tasks[ctx.tid] {
-                        if let Err(err) = inputs.run(
-                            &mut Executor::Cpu,
-                            e,
-                            &rows[e],
-                            |y| output.lock().unwrap()(e, y),
-                            #[cfg(target_os = "linux")]
-                            pager
-                                .as_deref_mut()
-                                .filter(|_| e + 1 != buckets.len())
-                                .map(|p| (p, start + e)),
-                        ) {
-                            *error.lock().unwrap() = Err(err);
-                            break;
-                        }
-                    }
+            if shard && !order.is_empty() {
+                // Start with the heaviest (usually shared) expert.
+                order.sort_unstable_by_key(|&e| {
+                    std::cmp::Reverse(cost(&rows[e][0]) * buckets[e].len() as u64)
                 });
-                error.into_inner().unwrap()?;
+                inputs.sharded(team, order, rows, contributions)?;
+            } else {
+                team.shard(order, rows, buckets, tasks);
+                let output = std::sync::Mutex::new(scatter);
+                let error = std::sync::Mutex::new(Ok(()));
+                if !order.is_empty() {
+                    team.pool.run(|ctx| {
+                        #[cfg(target_os = "linux")]
+                        let mut pager = workers.get(ctx.tid).map(|p| p.lock().unwrap());
+                        for &e in &tasks[ctx.tid] {
+                            if let Err(err) = inputs.run(
+                                &mut Executor::Cpu,
+                                e,
+                                &rows[e],
+                                |y| output.lock().unwrap()(e, y),
+                                #[cfg(target_os = "linux")]
+                                pager
+                                    .as_deref_mut()
+                                    .filter(|_| e + 1 != buckets.len())
+                                    .map(|p| (p, start + e)),
+                            ) {
+                                *error.lock().unwrap() = Err(err);
+                                break;
+                            }
+                        }
+                    });
+                    error.into_inner().unwrap()?;
+                }
             }
         } else {
             for &e in order.iter() {
@@ -721,8 +807,8 @@ impl Inputs<'_> {
                 #[cfg(target_os = "linux")]
                 let p = if let Some((pager, index)) = &mut cold {
                     Projection {
-                        weights: pager.read(*index * 3 + j, m.desc, m.weights.len())?,
-                        ..p
+                        weights: pager.read(*index * 3 + j, m)?,
+                        ..m.projection()
                     }
                 } else {
                     p
@@ -732,7 +818,7 @@ impl Inputs<'_> {
                         *g = *g / (1. + (-*g).exp()) * u
                     }
                     prepare_into(m, gate, a)?;
-                    exec.run(p, a, count, y)?;
+                    exec.run(m, p, a, count, y)?;
                     continue;
                 }
                 if j == 0 || m.signs != row[0].signs {
@@ -746,10 +832,245 @@ impl Inputs<'_> {
                         a.extend(ids.iter().map(|&(token, _)| block[token]));
                     }
                 }
-                exec.run(p, a, count, if j == 0 { gate } else { up })?;
+                exec.run(m, p, a, count, if j == 0 { gate } else { up })?;
             }
             scatter(y);
             Ok(())
         })
+    }
+}
+/// Consume disjoint fixed-size jobs dynamically. The queue index also owns
+/// the corresponding output slice until the synchronous pool join.
+pub(super) fn steal<T: Send>(
+    team: &CpuTeam<'_>,
+    data: &mut [T],
+    unit: usize,
+    f: impl Fn(usize, &mut [T]) -> Result<()> + Sync,
+) -> Result<()> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    };
+    let next = AtomicUsize::new(0);
+    let error = OnceLock::new();
+    let parts = Parts(data.as_mut_ptr());
+    let jobs = data.len() / unit;
+    assert!(jobs > 0 && data.len().is_multiple_of(unit));
+    team.pool
+        .run_active(jobs.min(team.pool.nthreads()), |_| loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= jobs {
+                break;
+            }
+            // SAFETY: fetch_add returns one unique in-bounds index per job.
+            let dst = unsafe { std::slice::from_raw_parts_mut(parts.ptr().add(i * unit), unit) };
+            if let Err(e) = f(i, dst) {
+                let _ = error.set(e);
+                break;
+            }
+        });
+    error.into_inner().map_or(Ok(()), Err)
+}
+
+impl Matrix<'_> {
+    pub(super) fn tile(
+        &self,
+        start: usize,
+        a: &[Activation128],
+        t: usize,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        let be = backend(self.plan.code, t);
+        let p = self.projection();
+        if let Some(v) = self.checked()? {
+            v.project_range(&p, start, a, dst, be)
+        } else {
+            p.project_range(start, dst.len() / t, a, dst, be)
+        }
+    }
+}
+
+impl Inputs<'_> {
+    /// Gate and up feed independent 128-lane rotations. Produce down's
+    /// block-major input directly, then shard down over output columns.
+    fn sharded(
+        &self,
+        team: &CpuTeam<'_>,
+        order: &[usize],
+        rows: &[[Matrix<'_>; 3]],
+        contributions: &mut [f32],
+    ) -> Result<()> {
+        let (k, n) = (rows[0][0].plan.k, rows[0][0].plan.n);
+        let t = self.t;
+        let mut packed = Vec::with_capacity(order.len() * k / 128 * t);
+        let mut offsets = Vec::with_capacity(order.len());
+        for &e in order {
+            let ids = &self.buckets[e];
+            let m = &rows[e][0];
+            offsets.push(packed.len());
+            let (_, group) = self
+                .groups
+                .iter()
+                .find(|(s, _)| *s == m.signs)
+                .ok_or_else(invalid)?;
+            for block in group.chunks_exact(t) {
+                packed.extend(ids.iter().map(|&(token, _)| block[token]));
+            }
+        }
+        let mut hidden = vec![packed[0]; order.len() * n / 128 * t];
+        steal(team, &mut hidden, t * 2, |job, dst| {
+            let i = job / 2;
+            let b = job % 2;
+            let e = order[i];
+            let count = self.buckets[e].len();
+            let a = &packed[offsets[i]..][..count * k / 128];
+            let [gate, up, down] = &rows[e];
+            WORK.with_borrow_mut(|scratch| {
+                scratch.gate.resize(count * 256, 0.);
+                scratch.up.resize(count * 256, 0.);
+                gate.tile(b * 256, a, count, &mut scratch.gate)?;
+                up.tile(b * 256, a, count, &mut scratch.up)?;
+                for (g, u) in scratch.gate.iter_mut().zip(&scratch.up) {
+                    *g = *g / (1. + (-*g).exp()) * u;
+                }
+                for part in 0..2 {
+                    let signs = down.signs.as_chunks::<16>().0.get(2 * b + part);
+                    for (d, g) in dst[part * count..]
+                        .iter_mut()
+                        .zip(scratch.gate.as_chunks::<256>().0)
+                    {
+                        *d = Activation128::prepare(
+                            g.as_chunks::<128>().0.get(part).unwrap(),
+                            signs,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        })?;
+        for (i, &e) in order.iter().enumerate() {
+            let count = self.buckets[e].len();
+            let base = i * 4 * t;
+            if count < t {
+                hidden.copy_within(base + 2 * t..base + 2 * t + 2 * count, base + 2 * count);
+            }
+        }
+        let mut y = vec![0.; order.len() * k * t];
+        steal(team, &mut y, 1024 * t, |job, dst| {
+            let i = job / (k / 1024);
+            let e = order[i];
+            let count = self.buckets[e].len();
+            let a = &hidden[i * n / 128 * t..][..n / 128 * count];
+            rows[e][2].tile(job % (k / 1024) * 1024, a, count, &mut dst[..1024 * count])
+        })?;
+        for (i, &e) in order.iter().enumerate() {
+            for (b, block) in y[i * k * t..][..k * t].chunks_exact(1024 * t).enumerate() {
+                for (&(_, slot), src) in self.buckets[e].iter().zip(block.as_chunks::<1024>().0) {
+                    contributions[slot * k + b * 1024..][..1024].copy_from_slice(src);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn sharded_experts_preserve_sparse_slots() {
+    use fitq::descriptor::{MatrixPlan, TileOrder};
+    let weights: Vec<u8> = (0..1_048_576).map(|i| (i * 73 + i / 111) as u8).collect();
+    let signs = [0x35; 256];
+    let scales = [0.001; 2048];
+    let matrix = |code: CodeId, k: usize, n: usize| {
+        let order = TileOrder::InputMajor;
+        let plan = MatrixPlan {
+            code,
+            k,
+            n,
+            order,
+            unit: 1.,
+        };
+        Matrix {
+            desc: ExpertProjDesc {
+                weights: 0,
+                scales: 0,
+                out_signs: 0,
+                n: n as u64,
+                k: k as u64,
+                code,
+                order,
+                unit: 1.,
+                rot_in: 128,
+                rot_out: 128,
+                shard: 0,
+            },
+            checked: Default::default(),
+            plan,
+            weights: &weights[..plan.bytes().unwrap()],
+            scales: std::borrow::Cow::Borrowed(&scales[..n]),
+            signs: &signs[..k / 8],
+            out_signs: Some(&signs[..n / 8]),
+        }
+    };
+    let rows: Vec<_> = [CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6]
+        .map(|code| {
+            [
+                matrix(code, 2048, 512),
+                matrix(code, 2048, 512),
+                matrix(code, 512, 2048),
+            ]
+        })
+        .into();
+    let cpus = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(
+        &cpus[..cpus.len().min(3)],
+        std::time::Duration::from_micros(50),
+    )
+    .unwrap();
+    let team = CpuTeam {
+        pool: &pool,
+        domains: vec![],
+    };
+    for t in [1, 2, 4, 5, 8] {
+        let x: Vec<_> = (0..t * 2048)
+            .map(|i| ((i * 71 % 137) as f32 - 68.) / 73.)
+            .collect();
+        let mut a = Vec::new();
+        prepare_into(&rows[0][0], &x, &mut a).unwrap();
+        let groups = [(rows[0][0].signs, a)];
+        let mut buckets = vec![vec![]; 3];
+        let mut slots = 0;
+        for token in 0..t {
+            for (e, b) in buckets.iter_mut().enumerate() {
+                if token == 0 || e == 2 || token % 2 == e {
+                    b.push((token, slots));
+                    slots += 1;
+                }
+            }
+        }
+        let inputs = Inputs {
+            groups: &groups,
+            buckets: &buckets,
+            t,
+        };
+        let mut actual = vec![0.; slots * 2048];
+        inputs
+            .sharded(&team, &[2, 0, 1], &rows, &mut actual)
+            .unwrap();
+        for (e, row) in rows.iter().enumerate() {
+            inputs
+                .run(
+                    &mut Executor::Cpu,
+                    e,
+                    row,
+                    |y| {
+                        for (&(_, slot), src) in buckets[e].iter().zip(y.as_chunks::<2048>().0) {
+                            assert_eq!(src, &actual[slot * 2048..][..2048]);
+                        }
+                    },
+                    None,
+                )
+                .unwrap();
+        }
     }
 }

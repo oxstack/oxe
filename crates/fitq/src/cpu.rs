@@ -121,6 +121,7 @@ mod native {
         a: &[Activation128],
         out: &mut [f32],
         backend: Backend,
+        validated: Option<&ValidatedScales<'_>>,
     ) -> Result<()> {
         let p = m.plan;
         p.bytes()?;
@@ -135,9 +136,10 @@ mod native {
                 && len.is_multiple_of(16)
                 && len.checked_mul(t) == Some(out.len())
                 && m.scales.len() == p.n
-                && m.scales[start..start + len]
-                    .iter()
-                    .all(|s| s.is_finite() && *s != 0.)
+                && (validated.is_some_and(|v| std::ptr::eq(v.values(), m.scales))
+                    || m.scales[start..start + len]
+                        .iter()
+                        .all(|s| s.is_finite() && *s != 0.))
                 && m.out_signs.is_none_or(|s| {
                     start.is_multiple_of(128)
                         && len.is_multiple_of(128)
@@ -221,7 +223,7 @@ impl Projection<'_> {
     ) -> Result<()> {
         #[cfg(target_arch = "aarch64")]
         {
-            native::project(start, len, self, a, out, backend)
+            native::project(start, len, self, a, out, backend, None)
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -229,4 +231,75 @@ impl Projection<'_> {
             Err(crate::invalid())
         }
     }
+}
+
+/// Proof tied to an immutable scale slice. Other slices still take the
+/// ordinary validation path even if they have the same length.
+pub struct ValidatedScales<'a>(std::borrow::Cow<'a, [f32]>);
+impl<'a> ValidatedScales<'a> {
+    pub fn positive(scales: &'a [f32]) -> Result<Self> {
+        crate::check(scales.iter().all(|&s| s.is_normal() && s > 0.))?;
+        Ok(Self(scales.into()))
+    }
+    pub fn values(&self) -> &[f32] {
+        &self.0
+    }
+    pub fn owned(scales: Vec<f32>) -> Result<Self> {
+        crate::check(scales.iter().all(|&s| s.is_normal() && s > 0.))?;
+        Ok(Self(scales.into()))
+    }
+    pub fn project_range(
+        &self,
+        p: &Projection<'_>,
+        start: usize,
+        a: &[Activation128],
+        out: &mut [f32],
+        backend: Backend,
+    ) -> Result<()> {
+        let blocks = p.plan.k / 128;
+        let t = a.len().checked_div(blocks).ok_or_else(crate::invalid)?;
+        let len = out.len().checked_div(t).ok_or_else(crate::invalid)?;
+        #[cfg(target_arch = "aarch64")]
+        {
+            native::project(start, len, p, a, out, backend, Some(self))
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            p.project_range(start, len, a, out, backend)
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn scale_proof_is_bound_to_slice() {
+    use crate::{code::CodeId, descriptor::TileOrder};
+    let plan = MatrixPlan {
+        code: CodeId::Fq6,
+        k: 128,
+        n: 16,
+        order: TileOrder::InputMajor,
+        unit: 1.,
+    };
+    let scales = [1.; 16];
+    let proof = ValidatedScales::positive(&scales).unwrap();
+    let mut bad = scales;
+    bad[1] = f32::NAN;
+    assert!(ValidatedScales::positive(&bad).is_err());
+    let mut p = Projection {
+        plan,
+        weights: &vec![0; plan.bytes().unwrap()],
+        scales: &scales,
+        out_signs: None,
+    };
+    let a = [Activation128::prepare(&[1.; 128], None).unwrap()];
+    let mut out = [0.; 16];
+    proof
+        .project_range(&p, 0, &a, &mut out, Backend::Sdot)
+        .unwrap();
+    p.scales = &bad;
+    assert!(proof
+        .project_range(&p, 0, &a, &mut out, Backend::Sdot)
+        .is_err());
+    assert!(p.project(&a, &mut out, Backend::Sdot).is_err());
 }

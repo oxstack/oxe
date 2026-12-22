@@ -150,8 +150,10 @@ fn gamma(v: &Views<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
     Ok(w)
 }
 enum Weight<'a> {
-    Packed(Matrix<'a>),
+    Packed(Box<Matrix<'a>>),
     Exact(Exact<'a>),
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    Panels(exact::Panels),
 }
 struct Linear<'a> {
     weight: Weight<'a>,
@@ -165,9 +167,20 @@ impl<'a> Linear<'a> {
             if (m.plan.k, m.plan.n) != (k, n) {
                 return Err(invalid());
             }
-            Weight::Packed(m)
+            Weight::Packed(Box::new(m))
         } else {
-            Weight::Exact(Exact::load(v, name, &[n, k])?)
+            let w = Exact::load(v, name, &[n, k])?;
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            if w.dtype == "BF16" && n.is_multiple_of(8) && n >= 32 && k > 0 {
+                let panels = exact::Panels::new(&w, k)?;
+                v.release_pages(name)?;
+                return Ok(Self {
+                    weight: Weight::Panels(panels),
+                    k,
+                    n,
+                });
+            }
+            Weight::Exact(w)
         };
         Ok(Self { weight, k, n })
     }
@@ -183,7 +196,7 @@ impl<'a> Linear<'a> {
         }
         let _timer = Timer::start(if self.n == QWEN.vocab {
             6
-        } else if matches!(self.weight, Weight::Exact(_)) {
+        } else if !matches!(self.weight, Weight::Packed(_)) {
             2
         } else {
             3
@@ -191,10 +204,83 @@ impl<'a> Linear<'a> {
         y.resize(t * self.n, 0.);
         match &self.weight {
             Weight::Packed(m) => exec.dense(m, x, y)?,
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            Weight::Panels(p) => p.project(exec, x, self.k, self.n, y)?,
             Weight::Exact(w) => w.project(exec, x, self.k, self.n, y)?,
         }
         Ok(())
     }
+}
+/// One activation per input block, one pool join for all four projections.
+/// Charge the entire mixed GDN group (including both BF16 gates) to packed.
+fn project_group(
+    exec: &mut Executor<'_, '_>,
+    x: &[f32],
+    layers: [&Linear<'_>; 4],
+    mut dst: [&mut Vec<f32>; 4],
+) -> Result<()> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let (Some(team), Weight::Packed(first)) = (exec.team(), &layers[0].weight) {
+        let k = first.plan.k;
+        let t = x.len() / k;
+        if t > 0
+            && t <= LIMIT
+            && x.len() == t * k
+            && layers.iter().all(|l| {
+                l.k == k
+                    && match &l.weight {
+                        Weight::Packed(m) => m.signs == first.signs && m.plan.n.is_multiple_of(128),
+                        Weight::Panels(_) => l.n <= 128,
+                        _ => false,
+                    }
+            })
+        {
+            let _timer = Timer::start(3);
+            // A narrow strip walks K with a multi-KiB stride. Keep
+            // enough adjacent tiles in each job to stream complete lines.
+            let tile = if t <= 8 { 640 } else { 256 };
+            let mut jobs = Vec::new();
+            for (i, l) in layers.iter().enumerate() {
+                dst[i].resize(l.n * t, 0.);
+                for start in (0..l.n).step_by(tile) {
+                    jobs.push((i, start));
+                }
+            }
+            let mut a = Vec::new();
+            let mut tmp = Vec::new();
+            for (batch, src) in x.chunks(16 * k).enumerate() {
+                let count = src.len() / k;
+                crate::fitq_experts::prepare_into(first, src, &mut a)?;
+                tmp.resize(jobs.len() * count * tile, 0.);
+                crate::fitq_experts::steal(team, &mut tmp, count * tile, |idx, out| {
+                    let (i, start) = jobs[idx];
+                    let l = layers[i];
+                    match &l.weight {
+                        Weight::Packed(m) => {
+                            m.tile(start, &a, count, &mut out[..count * tile.min(l.n - start)])
+                        }
+                        Weight::Panels(p) => {
+                            p.columns(src, k, 0, l.n, &mut out[..count * l.n]);
+                            Ok(())
+                        }
+                        _ => Err(invalid()),
+                    }
+                })?;
+                for (&(i, start), block) in jobs.iter().zip(tmp.chunks_exact(count * tile)) {
+                    let n = layers[i].n;
+                    let width = tile.min(n - start);
+                    for (r, chunk) in block[..count * width].chunks_exact(width).enumerate() {
+                        dst[i][(batch * 16 + r) * n + start..][..width].copy_from_slice(chunk);
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    for (l, y) in layers.iter().zip(dst.iter_mut()) {
+        l.run_into(exec, x, y)?;
+    }
+    Ok(())
 }
 struct Mix<'a> {
     norm: Vec<f32>,
@@ -221,11 +307,59 @@ impl<'a> Mix<'a> {
             },
         })
     }
+    fn projections(&self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let (
+            Some(team),
+            Weight::Panels(down),
+            Some(Linear {
+                weight: Weight::Exact(inject),
+                k,
+                n: 4,
+            }),
+        ) = (exec.team(), &self.down.weight, &self.inject)
+        {
+            let t = x.len() / self.down.k;
+            if (1..=8).contains(&t) && *k == self.down.k && self.down.n == 256 && x.len() == t * k {
+                let _timer = Timer::start(2);
+                // Schedule the four inject outputs alongside the down panels.
+                let mut tmp = vec![0.; 9 * 32 * t];
+                crate::fitq_experts::steal(team, &mut tmp, 32 * t, |job, y| {
+                    if job == 0 {
+                        inject.columns(x, *k, 0, 4, &mut y[..4 * t]);
+                    } else {
+                        down.columns(x, *k, (job - 1) * 32, 32, y);
+                    }
+                    Ok(())
+                })?;
+                let mut lo = vec![0.; 256 * t];
+                for (j, part) in tmp[32 * t..].chunks_exact(32 * t).enumerate() {
+                    for (dst, src) in lo
+                        .as_chunks_mut::<256>()
+                        .0
+                        .iter_mut()
+                        .zip(part.as_chunks::<32>().0)
+                    {
+                        dst[j * 32..][..32].copy_from_slice(src);
+                    }
+                }
+                tmp.truncate(4 * t);
+                return Ok((lo, tmp));
+            }
+        }
+        let lo = self.down.run(exec, x)?;
+        let inject = if let Some(w) = &self.inject {
+            w.run(exec, x)?
+        } else {
+            vec![]
+        };
+        Ok((lo, inject))
+    }
     fn mix(&self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
         let d = self.norm.len() / 4;
         let mut xn = x.to_vec();
         grouped(&mut xn, &self.norm, d);
-        let mut lo = self.down.run(exec, &xn)?;
+        let (mut lo, inject) = self.projections(exec, &xn)?;
         for z in &mut lo {
             *z = silu(*z * 0.25)
         }
@@ -234,11 +368,6 @@ impl<'a> Mix<'a> {
         for (i, (a, b)) in xn.iter().zip(gate).enumerate() {
             out[i / (4 * d) * d + i % d] += a * sigmoid(b) * 0.25;
         }
-        let inject = if let Some(w) = &self.inject {
-            w.run(exec, &xn)?
-        } else {
-            vec![]
-        };
         Ok((out, inject))
     }
 }
@@ -311,10 +440,13 @@ impl<'a> Gdn<'a> {
     }
     fn run(&mut self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<Vec<f32>> {
         let _timer = Timer::start(0);
-        let mut qkv = self.qkv.run(exec, x)?;
-        let mut z = self.z.run(exec, x)?;
-        let alpha = self.alpha.run(exec, x)?;
-        let beta = self.beta.run(exec, x)?;
+        let [mut qkv, mut z, mut alpha, mut beta] = Default::default();
+        project_group(
+            exec,
+            x,
+            [&self.qkv, &self.z, &self.alpha, &self.beta],
+            [&mut qkv, &mut z, &mut alpha, &mut beta],
+        )?;
         let nk = 128 * self.s.keys;
         let nv = 128 * self.s.values;
         for row in qkv.chunks_exact_mut(2 * nk + nv) {

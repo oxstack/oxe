@@ -231,10 +231,12 @@ impl<'a> Qsa<'a> {
         } else {
             &mut prompt
         };
-        self.q.run_into(exec, x, q)?;
-        self.k.run_into(exec, x, k)?;
-        self.v.run_into(exec, x, v)?;
-        self.iqk.run_into(exec, x, index)?;
+        project_group(
+            exec,
+            x,
+            [&self.q, &self.k, &self.v, &self.iqk],
+            [q, k, v, index],
+        )?;
         let kv = self.s.kv;
         let stride = kv * 256;
         out.resize(q.len() / 2, 0.);

@@ -43,7 +43,7 @@ pub(super) fn expert<'a>(
 ) -> Result<oxn::fitq::Expert<'a>> {
     let projection = |i: usize| -> Result<oxn::fitq::Projection<'a>> {
         let p = row[i].projection();
-        if p.out_signs.is_none() || !p.scales.iter().all(|s| s.is_normal() && *s > 0.) {
+        if p.out_signs.is_none() || row[i].checked()?.is_none() {
             return Err(unsupported());
         }
         Ok(oxn::fitq::Projection {
@@ -63,6 +63,13 @@ pub(super) fn expert<'a>(
         down_signs: Some(row[2].signs),
     })
 }
+#[derive(Default)]
+struct Host {
+    x: Vec<i8>,
+    alpha: Vec<f32>,
+    y: Vec<f32>,
+}
+thread_local! {static HOST:std::cell::RefCell<Host>=std::cell::RefCell::default();}
 /// Input is block-major A8; zero rows pad the last physical HMX stripe.
 pub fn project(
     stage: &mut Staging<'_>,
@@ -75,26 +82,30 @@ pub fn project(
     if a.len() != tokens * s.k / 128 || out.len() != tokens * s.n {
         return Err(unsupported());
     }
-    let mut x = vec![0; s.m * s.k];
-    let mut alpha = vec![1.; s.m * s.k / 128];
-    for (b, block) in a.chunks_exact(tokens).enumerate() {
-        for (r, v) in block.iter().enumerate() {
-            x[r * s.k + b * 128..][..128].copy_from_slice(&v.q);
-            alpha[r * (s.k / 128) + b] = v.scale;
+    HOST.with_borrow_mut(|Host { x, alpha, y }| {
+        x.resize(s.m * s.k, 0);
+        alpha.resize(s.m * s.k / 128, 1.);
+        x[tokens * s.k..].fill(0);
+        alpha[tokens * s.k / 128..].fill(1.);
+        for (b, block) in a.chunks_exact(tokens).enumerate() {
+            for (r, v) in block.iter().enumerate() {
+                x[r * s.k + b * 128..][..128].copy_from_slice(&v.q);
+                alpha[r * (s.k / 128) + b] = v.scale;
+            }
         }
-    }
-    let scale = Scale {
-        alpha: &alpha,
-        unit: p.plan.unit,
-        row: p.scales,
-        signs: p.out_signs.ok_or_else(unsupported)?,
-    };
-    let mut y = vec![0.; s.m * s.n];
-    let stats = stage
-        .run(s, &x, p.weights, Output::Scaled(scale, &mut y))
-        .map_err(Error::other)?;
-    out.copy_from_slice(&y[..out.len()]);
-    Ok(stats)
+        let scale = Scale {
+            alpha,
+            unit: p.plan.unit,
+            row: p.scales,
+            signs: p.out_signs.ok_or_else(unsupported)?,
+        };
+        y.resize(s.m * s.n, 0.);
+        let stats = stage
+            .run(s, x, p.weights, Output::Scaled(scale, y))
+            .map_err(Error::other)?;
+        out.copy_from_slice(&y[..out.len()]);
+        Ok(stats)
+    })
 }
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
