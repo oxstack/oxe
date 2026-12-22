@@ -5,7 +5,7 @@ impl OxeArcadeView {
         let p = self.p;
         let (state, color) = self.status();
         let chip = match self.local()["silicon"].as_str() {
-            Some(name) => format!("{name}   ·   {state}"),
+            Some(_) => format!("{}   ·   {state}", silicon_name(self.local())),
             None => state.to_owned(),
         };
         let drag = row()
@@ -101,7 +101,14 @@ impl OxeArcadeView {
             _ => ("UNKNOWN", NIGHT.muted),
         }
     }
-    pub(super) fn open(&mut self, page: Page, cx: &mut Cx) {
+    pub(crate) fn show_settings(&mut self, cx: &mut Cx) {
+        self.agent_action(None, cx);
+        self.sync_desktop();
+        self.cli_on_path = terminal::on_path();
+        self.cli_binary = terminal::resolve_sibling_oxe();
+        self.overlay = Some(Overlay::Settings);
+    }
+    pub(crate) fn open(&mut self, page: Page, cx: &mut Cx) {
         self.overlay = None;
         self.page = page;
         if page == Page::Home && self.model.is_empty() {
@@ -175,13 +182,7 @@ impl OxeArcadeView {
                 "Settings",
                 self.overlay == Some(Overlay::Settings),
                 cx,
-                |v, _, cx| {
-                    v.agent_action(None, cx);
-                    v.sync_desktop();
-                    v.cli_on_path = terminal::on_path();
-                    v.cli_binary = terminal::resolve_sibling_oxe();
-                    v.overlay = Some(Overlay::Settings)
-                },
+                |v, _, cx| v.show_settings(cx),
             ))
             .child(
                 col()
@@ -195,6 +196,10 @@ impl OxeArcadeView {
                             AMBER
                         };
                         label(text, color)
+                            .bg(rgb(p.display))
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
                     })),
             )
     }

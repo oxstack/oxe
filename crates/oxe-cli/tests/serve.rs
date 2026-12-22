@@ -1429,13 +1429,19 @@ fn local_control_and_use_match_ready_text_model() {
     };
     let text = cli_status(&[]);
     assert!(
-        text.contains("latin_vocab_only  Qwen4=false  Nemo=false"),
+        text.contains("English-only boost  Qwen4 off  Nano off"),
         "{text}"
     );
+    assert!(text.contains("AI chip detected"));
+    assert!(text.contains("tiny  Speed helper attached"));
+    for tag in ["W4A8", "VTCM", ".oxstq"] {
+        assert!(!text.contains(tag), "{text}");
+    }
+    let text = cli_status(&["--verbose"]);
     assert!(text.contains("Hexagon v73  HMX W4A8=true  DSA=false  VTCM Draft=true"));
     assert!(text.contains("tiny  [.oxstq sibling, 7 bytes]"));
     std::fs::write(fixture.root.join("synthetic.oxqstq"), b"qwen").unwrap();
-    let text = cli_status(&[]);
+    let text = cli_status(&["--verbose"]);
     assert!(text.contains("tiny  [.oxqstq sibling, 4 bytes]"), "{text}");
     assert!(!text.contains("accelerated"));
     let live: Value = serde_json::from_str(&cli_status(&["--json"])).unwrap();
@@ -1985,6 +1991,27 @@ fn advertise_editor_rejects_cross_site_and_unbounded_input() {
 #[path = "support/fitq.rs"]
 mod fitq;
 
+#[test]
+fn turbo_default_is_available_to_playground_but_not_coding_agents() {
+    let f = Fixture::new(&[("tiny", "")]);
+    let _serve = f.start();
+    let editor = "/_control/v1/advertise";
+    let state = read_local(f.listen, editor);
+    let (code, result) = put_editor(
+        f.listen,
+        &json!({"revision":state["revision"],"recommended_client_model":"sprint","models":[{"id":"tiny","turbo":{"enabled":true,"alias":"sprint"}}]}),
+    );
+    assert_eq!(code, 200, "{result}");
+    assert_eq!(
+        read_local(f.listen, editor)["recommended_client_model"],
+        "sprint"
+    );
+    assert_eq!(read_local(f.listen, "/v1/models")["recommended"], "sprint");
+    assert_ne!(
+        read_local(f.listen, "/_control/v1/integrations")["model"],
+        "sprint"
+    );
+}
 #[test]
 fn fitq_advertise_round_trip_preserves_legacy_fields() {
     let f = Fixture::new(&[("fitq", "")]);

@@ -40,7 +40,15 @@ impl Item {
     #[cfg(any(target_os = "macos", test))]
     fn label(self) -> &'static str {
         match self {
-            Engine => "eu.oxstack.oxe.serve",
+            Engine
+                if std::env::home_dir().is_some_and(|h| {
+                    h.join("Library/LaunchAgents/eu.oxstack.oxe.serve.plist")
+                        .is_file()
+                }) =>
+            {
+                "eu.oxstack.oxe.serve"
+            }
+            Engine => "eu.oxstack.oxe",
             Arcade => "eu.oxstack.oxe.arcade",
         }
     }
@@ -111,7 +119,10 @@ fn owned(path: &Path) -> Result<bool> {
                 && fs::read_to_string(path)?.lines().any(|s| {
                     matches!(
                         s,
-                        "<!-- Managed by OXE Arcade -->" | "# Managed by OXE Arcade"
+                        "<!-- Managed by OXE Arcade -->"
+                            | "# Managed by OXE Arcade"
+                            | "# Managed by oxe install.sh"
+                            | "<!-- Managed by oxe install.sh -->"
                     )
                 }) =>
         {
@@ -306,6 +317,13 @@ fn disable(path: &Path, stop: impl FnOnce() -> Result<()>) -> Result<()> {
 
 fn matches_address(text: &str, addr: SocketAddr) -> bool {
     let default = addr == SocketAddr::from(([127, 0, 0, 1], 8090));
+    let compact = text.lines().map(str::trim).collect::<String>();
+    let router = format!(
+        "<string>serve</string><string>--allow-empty</string><string>--listen</string><string>{addr}</string></array>"
+    );
+    if compact.contains(&router) {
+        return true;
+    }
     text.lines().any(|line| {
         (line.starts_with("ExecStart=")
             && (line.ends_with(&format!(" serve --allow-empty --listen {addr}"))

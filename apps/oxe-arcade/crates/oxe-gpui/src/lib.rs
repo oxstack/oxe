@@ -2,7 +2,6 @@
 mod advertise;
 use advertise::AdvertiseDraft;
 mod autostart;
-#[cfg(target_os = "macos")]
 mod cli_path;
 mod client;
 mod control;
@@ -50,19 +49,7 @@ enum Mode {
 }
 const RESOLUTIONS: [usize; 4] = [512, 1024, 2048, 4096];
 const QUALITY: [&str; 3] = ["fast", "turbo", "strict"];
-const PRESETS: [(&str, &str, u32, u64); 6] = [
-    ("Qwen4 35B A3B · UD-Q4_K_S", "qwen4", theme::GREEN, 32),
-    (
-        "Qwen4 35B A3B · Q3_K_XXS",
-        "qwen4-gsq-q3-k-xxs",
-        theme::CYAN,
-        16,
-    ),
-    ("MiniCPM5 15B", "minicpm5", theme::CYAN, 15),
-    ("Nanbeige 3B", "nanbeige", theme::GREEN, 8),
-    ("FLUX.2 Klein", "flux2-klein", theme::MAGENTA, 13),
-    ("Ideogram 4.6", "ideogram", theme::MAGENTA, 0),
-];
+use oxe_control::catalog::CATALOG;
 fn kind(row: &Json) -> Mode {
     match row["kind"].as_str() {
         Some("image") => Mode::Create,
@@ -132,7 +119,7 @@ fn choices(rows: &[Json]) -> impl Iterator<Item = (&str, Mode)> {
                     mode,
                     kind: row["kind"].as_str().unwrap_or("text"),
                 }
-                .selectable_text(),
+                .playground_text(),
                 legacy => oxe_control::catalog::visible_text(id, legacy),
             }
         {
@@ -145,29 +132,6 @@ fn choices(rows: &[Json]) -> impl Iterator<Item = (&str, Mode)> {
         (!base.is_empty() && QUALITY.contains(&row["mode"].as_str()?) && images.insert(base))
             .then_some((base, mode))
     })
-}
-
-fn layout(snapshot: Option<&Snapshot>, preset: &str) -> &'static str {
-    if preset == "flux2-klein" {
-        return "4B Q8_0 · Qwen3 encoder + VAE";
-    }
-    let draft = snapshot
-        .and_then(|s| {
-            s.curated
-                .iter()
-                .find(|r| r["id"] == preset && r["kind"] == "text")
-        })
-        .and_then(|r| r["draft"].as_str());
-    match draft {
-        Some("single-file built-in blk.40 MTP + SAM")
-            if preset == "qwen4" && snapshot.is_some_and(|s| s.single_file_qwen4_mtp) =>
-        {
-            "One file with a built-in helper"
-        }
-        Some("built-in MTP + SAM, shared BF16 PLE") => "Built-in helper and shared files",
-        Some("DSpark" | "DFlash2") => "Separate helper file",
-        _ => "File details unavailable",
-    }
 }
 
 struct Engine(std::process::Child);
@@ -196,7 +160,6 @@ fn route_badge(row: &Json) -> &'static str {
 struct Desktop {
     background: bool,
     login: bool,
-    #[cfg(target_os = "macos")]
     terminal_installed: bool,
     channel_valid: bool,
     checking: bool,
@@ -225,6 +188,13 @@ struct Chat {
     ttft: Option<u128>,
     // Dropping the task closes the callback receiver, including queued failures.
     generation: Option<gpui::Task<()>>,
+    request: Option<Generation>,
+}
+struct Generation(ureq::Agent);
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.0.clone().shutdown();
+    }
 }
 
 impl Chat {
@@ -242,6 +212,18 @@ impl Chat {
     }
 }
 
+enum Source {
+    File(std::path::PathBuf),
+    Generated(Arc<Image>),
+}
+fn dimensions(side: usize, aspect: usize) -> (usize, usize) {
+    match aspect {
+        1 => (side, side * 9 / 16),
+        2 => (side, side * 3 / 4),
+        3 => (side * 3 / 4, side),
+        _ => (side, side),
+    }
+}
 pub struct OxeArcadeView {
     fleet: Fleet,
     join_key: Entity<InputState>,
@@ -268,13 +250,21 @@ pub struct OxeArcadeView {
     agent_busy: bool,
     agent_note: String,
     endpoint: Entity<InputState>,
-    prompt: Entity<InputState>,
+    prompt: Entity<gpui_component::input::TextareaState>,
+    alias_input: Entity<InputState>,
+    alias_edit: Option<(String, &'static str)>,
+    focused: std::collections::HashMap<String, &'static str>,
+    thinking: bool,
+    aspect: usize,
+    render_info: String,
+    reset_composer: bool,
+
     image_pointer: Entity<InputState>,
     image_result: Option<(String, Json)>,
     image_pending: bool,
     hub: Entity<InputState>,
     mesh: Entity<InputState>,
-    source: Entity<InputState>,
+    source: Option<Source>,
     temperature: u8,
     wave: Vec<f32>,
     png: Option<Arc<Image>>,
@@ -298,7 +288,13 @@ impl OxeArcadeView {
         let mut view = Self {
             desktop: None,
             endpoint: input("API origin", settings.endpoint.clone()),
-            prompt: input("Type a message or prompt…", String::new()),
+            alias_input: input("Custom name", String::new()),
+            alias_edit: None,
+            focused: Default::default(),
+            thinking: false,
+            aspect: 0,
+            render_info: String::new(),
+            reset_composer: false,
             fleet: Fleet::default(),
             mesh: input("oxe://… or http://IP:port", String::new()),
             peer: input("Master oxe:// ID", String::new()),
@@ -306,7 +302,13 @@ impl OxeArcadeView {
             image_result: None,
             image_pending: false,
             hub: input("https://huggingface.co/owner/repository", String::new()),
-            source: input("Optional edit source · local PNG path", String::new()),
+            source: None,
+            prompt: cx.new(|cx| {
+                gpui_component::input::TextareaState::new(window, cx)
+                    .auto_grow(1, 5)
+                    .submit_on_enter(true)
+                    .placeholder("Enter to send · Shift+Enter for a new line")
+            }),
             join_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -349,13 +351,38 @@ impl OxeArcadeView {
         })
         .detach();
         cx.subscribe_in(&view.prompt, window, |v, _, event: &InputEvent, w, cx| {
-            if matches!(event, InputEvent::PressEnter { .. })
+            if matches!(event, InputEvent::PressEnter { shift: false, .. })
                 && v.page == Page::Playground
                 && v.overlay.is_none()
             {
                 v.submit(w, cx);
                 cx.notify();
             }
+        })
+        .detach();
+        let handle = window.window_handle();
+        cx.observe_keystrokes(move |v, event, w, cx| {
+            if w.window_handle() != handle {
+                return;
+            }
+            let key = &event.keystroke;
+            if key.key == "escape" {
+                v.overlay = None;
+                v.alias_edit = None;
+            } else if key.modifiers.platform || key.modifiers.control {
+                match key.key.as_str() {
+                    "1" => v.open(Page::Home, cx),
+                    "2" => v.open(Page::Models, cx),
+                    "3" => v.open(Page::Playground, cx),
+                    "4" => v.open(Page::Fleet, cx),
+                    "," => v.show_settings(cx),
+                    "r" => v.refresh(cx),
+                    _ => return,
+                }
+            } else {
+                return;
+            }
+            cx.notify();
         })
         .detach();
         cx.observe_window_activation(window, |v, w, cx| {
@@ -386,13 +413,43 @@ impl OxeArcadeView {
         choices(self.snapshot.as_ref().map_or(&[], |s| s.models.as_slice()))
     }
     fn select_mode(&mut self, mode: Mode) {
-        self.mode = mode;
-        if !self.models().any(|(id, m)| m == mode && id == self.model) {
-            let id = self
-                .models()
-                .find(|(_, m)| *m == mode)
-                .map(|(id, _)| id.to_owned())
-                .unwrap_or_default();
+        let id = self
+            .models()
+            .filter(|(_, m)| *m == mode)
+            .min_by_key(|(id, _)| *id != self.model)
+            .map(|(id, _)| id.to_owned())
+            .unwrap_or_default();
+        self.switch_model(id, mode);
+    }
+    fn base_id<'b>(&'b self, id: &'b str) -> &'b str {
+        self.snapshot
+            .iter()
+            .flat_map(|s| &s.models)
+            .find(|r| r["id"] == id)
+            .and_then(|r| r["base_id"].as_str())
+            .unwrap_or(id)
+    }
+    fn switch_model(&mut self, id: String, mode: Mode) {
+        if self.model != id || self.mode != mode {
+            if self.mode != mode || self.base_id(&id) != self.base_id(&self.model) {
+                self.stop();
+                self.clear_chat();
+                self.png = None;
+                self.source = None;
+                self.seed = None;
+                self.aspect = 0;
+                self.resolution = 0;
+                self.render_info.clear();
+                self.reset_composer = true;
+                self.quality = self
+                    .snapshot
+                    .iter()
+                    .flat_map(|s| &s.models)
+                    .find(|r| r["id"] == id)
+                    .and_then(|r| QUALITY.iter().position(|q| r["mode"] == *q))
+                    .unwrap_or(0);
+            }
+            self.mode = mode;
             self.model = id;
         }
         if mode == Mode::Create
@@ -403,6 +460,45 @@ impl OxeArcadeView {
                 .min(image_resolutions(self.selected()).len() - 1);
             self.quality = image_quality(&s.models, &self.model, self.quality);
         }
+    }
+    fn generating(&self) -> bool {
+        matches!(
+            self.busy,
+            Some("Generating" | "Developing" | "Reading aloud")
+        )
+    }
+    fn stop(&mut self) {
+        if !self.generating() {
+            return;
+        }
+        if self.busy == Some("Generating")
+            && self
+                .chat
+                .turns
+                .last()
+                .is_some_and(|row| row["content"] == "")
+        {
+            self.chat.turns.pop();
+            self.chat.retry = self
+                .chat
+                .turns
+                .pop()
+                .and_then(|r| r["content"].as_str().map(str::to_owned));
+        }
+        self.chat.generation = None;
+        self.chat.request = None;
+        self.busy = None;
+        self.wave.clear();
+        self.note = "Stopped".into();
+    }
+    fn supports_edit(&self) -> bool {
+        self.selected()["supports_edit"]
+            .as_bool()
+            .unwrap_or_else(|| {
+                CATALOG
+                    .iter()
+                    .any(|c| c.id == self.model && c.supports_edit)
+            })
     }
     // Discovery of the managed master is independent of local control/SSE.
     // Refresh membership while the radar is open without reconnecting SSE.
@@ -628,11 +724,7 @@ impl OxeArcadeView {
                                     }
                                     s.models = models;
                                     s.integrations = integrations;
-                                    let previous = v.model.clone();
                                     v.select_mode(v.mode);
-                                    if v.model != previous {
-                                        v.clear_chat();
-                                    }
                                 }
                                 Err(e) => v.note = format!("Catalog refresh failed: {e}"),
                             }
@@ -768,6 +860,7 @@ impl OxeArcadeView {
             }
             let _ = this.update(cx, |v, cx| {
                 v.busy = None;
+                v.chat.request = None;
                 v.wave.clear();
                 if let Some(event) = follow_up {
                     v.receive(event, cx);
@@ -775,7 +868,7 @@ impl OxeArcadeView {
                 cx.notify()
             });
         });
-        if label == "Generating" {
+        if self.generating() {
             self.chat.generation = Some(callbacks);
         } else {
             callbacks.detach();
@@ -813,17 +906,17 @@ impl OxeArcadeView {
                 }
                 self.snapshot = Some(*data);
                 if self.model.is_empty() && self.page != Page::Playground {
-                    self.model = self.local()["active_model"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let mode = self
+                    let recommended = self
+                        .advertise
+                        .as_ref()
+                        .and_then(|draft| draft.original.recommended_client_model.as_deref())
+                        .or_else(|| self.local()["active_model"].as_str());
+                    let selection = self
                         .models()
-                        .find(|(id, _)| *id == self.model)
-                        .or_else(|| self.models().next())
-                        .map(|(_, m)| m);
-                    if let Some(mode) = mode {
-                        self.mode = mode
+                        .min_by_key(|(id, _)| Some(*id) != recommended)
+                        .map(|(id, mode)| (id.to_owned(), mode));
+                    if let Some((id, mode)) = selection {
+                        self.switch_model(id, mode);
                     }
                 }
                 self.select_mode(self.mode);
@@ -870,7 +963,7 @@ impl OxeArcadeView {
                 if self.busy == Some("Connecting") {
                     self.snapshot = None;
                     self.advertise = None;
-                    self.model.clear()
+                    self.switch_model(String::new(), self.mode)
                 }
                 self.note = if self.busy == Some("Connecting") && msg.contains("Connection refused")
                 {
@@ -913,7 +1006,8 @@ impl OxeArcadeView {
             }
             Event::Timings(t) => self.chat.timings = t,
             Event::Wave(samples) => self.wave = samples,
-            Event::Image(png) => {
+            Event::Image(png, summary) => {
+                self.render_info = summary;
                 self.png = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
             }
         }
@@ -1002,7 +1096,7 @@ impl OxeArcadeView {
                     .turns
                     .push(json!({"role":"user","content":prompt}));
                 let mut body = json!({
-                    "model":model,"messages":self.chat.turns,"temperature":self.temperature as f32/10.,
+                    "model":model,"messages":self.chat.turns,"chat_template_kwargs":{"enable_thinking":self.thinking},"temperature":self.temperature as f32/10.,
                     "stream":true,"stream_options":{"include_usage":true}
                 });
                 if self.selected()["mode"] == "strict" {
@@ -1040,20 +1134,33 @@ impl OxeArcadeView {
                     );
                     return;
                 };
+                let (width, height) = dimensions(side, self.aspect);
                 let mut body = json!({
-                    "model":route,"prompt":prompt,"size":format!("{side}x{side}"),
+                    "model":route,"prompt":prompt,"size":format!("{width}x{height}"),
                     "response_format":"b64_json","output_format":"png"
                 });
                 if let Some(seed) = self.seed {
                     body["seed"] = json!(seed)
                 }
-                let source = self.source.read(cx).value();
-                let path = if source.trim().is_empty() {
-                    "images/generations"
-                } else {
-                    body["source_path"] = json!(source.trim());
-                    "images/edits"
-                };
+                let path =
+                    if let Some(input) = self.source.as_ref().filter(|_| self.supports_edit()) {
+                        match input {
+                            Source::File(file) => body["source_path"] = json!(file),
+                            Source::Generated(image) => {
+                                use base64::Engine;
+                                if image.bytes.len() > 24 << 20 {
+                                    self.note = "Choose a smaller edit image.".into();
+                                    return;
+                                }
+                                body["image"] =
+                                    json!([base64::engine::general_purpose::STANDARD
+                                        .encode(&image.bytes)]);
+                            }
+                        }
+                        "images/edits"
+                    } else {
+                        "images/generations"
+                    };
                 (path, body, "Developing")
             }
         };
@@ -1063,8 +1170,10 @@ impl OxeArcadeView {
             .master
             .clone()
             .filter(|_| self.mode == Mode::Chat && self.fleet.route_chat);
+        let http = client::generation_agent();
+        self.chat.request = Some(Generation(http.clone()));
         self.work(label, cx, move |tx| {
-            client::submit(&base, master.as_deref(), path, payload, tx)
+            client::submit_with_agent(&http, &base, master.as_deref(), path, payload, tx)
         });
     }
     fn image_setup(&mut self, register: bool, cx: &mut Context<Self>) {
@@ -1192,22 +1301,6 @@ fn owned_listener_receives_term_on_drop() {
     assert_eq!(lines.next().unwrap().unwrap(), "started");
     drop(Engine(child));
     assert_eq!(lines.next().unwrap().unwrap(), "stopped");
-}
-
-#[test]
-fn layouts_need_catalog_evidence() {
-    let mut s = Snapshot {
-        curated: vec![
-            json!({"id":"qwen4","kind":"text","draft":"single-file built-in blk.40 MTP + SAM"}),
-            json!({"id":"minicpm5","kind":"text","draft":"DSpark"}),
-        ],
-        ..Default::default()
-    };
-    assert_eq!(layout(Some(&s), "qwen4"), "File details unavailable");
-    s.single_file_qwen4_mtp = true;
-    assert!(layout(Some(&s), "qwen4").contains("built-in helper"));
-    assert!(layout(Some(&s), "minicpm5").contains("Separate helper"));
-    assert_eq!(layout(Some(&s), "custom"), "File details unavailable");
 }
 
 #[test]

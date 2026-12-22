@@ -85,8 +85,9 @@ impl OxeArcadeView {
             }
             count += 1;
             let name = id.to_owned();
-            list = list.child(key(
+            list = list.child(key_id(
                 self.p,
+                ("model-selector", count as usize),
                 if mode == Mode::Chat {
                     let row = self
                         .snapshot
@@ -123,8 +124,7 @@ impl OxeArcadeView {
                 id == self.model,
                 cx,
                 move |v, _, _| {
-                    v.model = name.clone();
-                    v.select_mode(mode);
+                    v.switch_model(name.clone(), mode);
                     v.overlay = None;
                 },
             ))

@@ -1,18 +1,33 @@
 use super::*;
 
 impl OxeArcadeView {
-    pub(super) fn cartridge(&self, i: usize, cx: &Cx) -> Div {
+    pub(super) fn cartridge(&self, i: usize, spec: &Json, cx: &Cx) -> Div {
         let p = self.p;
-        let (name, id, color, ram) = PRESETS[i];
+        let Some(id) = spec["id"].as_str() else {
+            return div();
+        };
+        let name = spec["name"].as_str().unwrap_or(id).to_owned();
+        let ram = spec["estimate"]["resident_mib"]
+            .as_u64()
+            .unwrap_or_default()
+            .div_ceil(1024);
+        let color = if spec["kind"] == "image" {
+            MAGENTA
+        } else if ram >= 16 {
+            CYAN
+        } else {
+            GREEN
+        };
+
         let found = self
             .models()
             .find(|(s, mode)| {
                 if id == "flux2-klein" {
                     *mode == Mode::Create && matches!(*s, "flux2-klein" | "flux" | "flux-klein")
-                } else if ram == 0 {
+                } else if spec["kind"] == "image" {
                     *mode == Mode::Create && s.to_lowercase().contains(id)
                 } else {
-                    *mode == Mode::Chat && s.eq_ignore_ascii_case(id)
+                    *mode == Mode::Chat && self.base_id(s).eq_ignore_ascii_case(id)
                 }
             })
             .map(|(s, m)| (s.to_owned(), m));
@@ -59,7 +74,7 @@ impl OxeArcadeView {
                     ))
                     .child(div().w(px(26.)).h(px(9.)).bg(rgb(p.canvas)).rounded_sm()),
             )
-            .child(title(name).text_size(px(18.)))
+            .child(title(name.clone()).text_size(px(18.)))
             .child(row().child(led(fit.1)).child(label(fit.0, p.secondary)))
             .children(
                 self.snapshot
@@ -77,29 +92,23 @@ impl OxeArcadeView {
                         .bg(rgb(p.raised))
                         .px_2()
                         .py_1()
-                        .child(label(layout(self.snapshot.as_ref(), id), p.secondary)),
+                        .child(label(
+                            spec["summary"].as_str().unwrap_or("Local model").to_owned(),
+                            p.secondary,
+                        )),
                 )
                 .child(meter(available.unwrap_or_default() / ram as f32, color))
                 .child(label(
-                    match id {
-                        "flux2-klein" => "8.92 GB disk · ~13 GiB RAM".to_owned(),
-                        "qwen4" => "34.18 GB · 32 GiB+ recommended".to_owned(),
-                        "qwen4-gsq-q3-k-xxs" => "16 GiB streamed · Preview".to_owned(),
-                        _ => format!("{ram} GiB recommended minimum"),
-                    },
+                    format!("Estimated model memory · {ram} GiB"),
                     p.muted,
                 ))
-        }
-        if id == "qwen4-gsq-q3-k-xxs" {
-            cart = cart.child(label("14.46 GB + 40.96 GB shared files", p.secondary));
         }
         if let Some(t) = active {
             return cart.child(self.transfer_panel(t, true, cx));
         }
         if let Some((model, mode)) = found {
             cart.child(key(p, format!("Open {name}"), true, cx, move |v, _, cx| {
-                v.model = model.clone();
-                v.select_mode(mode);
+                v.switch_model(model.clone(), mode);
                 v.open(Page::Playground, cx)
             }))
         } else if self
@@ -108,10 +117,17 @@ impl OxeArcadeView {
             .is_some_and(|t| t.spec == id && t.phase == Phase::NeedsReload)
         {
             cart.child(label("Installed locally · Reload catalog", p.secondary))
-        } else if ram > 0 {
-            cart.child(self.pull_button(format!("Download {name}"), id, cx))
+        } else if let Some(pull) = spec["pull_spec"].as_str() {
+            cart.child(self.pull_button(format!("Download {name}"), pull, cx))
         } else {
-            cart.child(label("Register with oxe models add", p.muted))
+            cart.child(label(
+                if spec["kind"] == "image" {
+                    "Inspect the local folder below to add it."
+                } else {
+                    "Register a local model folder in Terminal."
+                },
+                p.muted,
+            ))
         }
     }
     pub(super) fn image_card(&self, cx: &Cx) -> Div {
@@ -149,13 +165,29 @@ impl OxeArcadeView {
                     .bg(rgb(p.raised))
             };
             let mut info = row()
-                .child(badge(format!(
-                    "{} · {}",
-                    family,
-                    report["variant"].as_str().unwrap_or("variant ambiguous")
-                )))
                 .child(badge(
-                    report["readiness"].as_str().unwrap_or("Unknown").into(),
+                    match report["variant"].as_str().unwrap_or(family) {
+                        "Klein4B" | "Flux2Klein" => "FLUX.2 Klein",
+                        "Ideogram46" | "Ideogram" => "Ideogram 4.6",
+                        "ZImageTurbo" => "Z-Image Turbo",
+                        "ZImage" => "Z-Image",
+                        "QwenImage" => "Qwen Image",
+                        "QwenImageEdit" => "Qwen Image Edit",
+                        "Flux1" => "FLUX.1",
+                        "Schnell" => "FLUX.1 Schnell",
+                        "Dev" => "FLUX.1 Dev",
+                        "Kontext" => "FLUX.1 Kontext",
+                        "FLUX.2 Dev" => "FLUX.2 Dev",
+                        "Chroma1-HD" => "Chroma HD",
+                        _ => "Check model version",
+                    }
+                    .into(),
+                ))
+                .child(badge(
+                    opt_ins::image_readiness_label(
+                        report["readiness"].as_str().unwrap_or_default(),
+                    )
+                    .into(),
                 ))
                 .child(label(
                     format!("~{} GiB RAM", report["recommended_ram_gib"]),
@@ -176,14 +208,13 @@ impl OxeArcadeView {
                 .any(|(id, m)| m == Mode::Create && id == "flux2-klein")
             {
                 return card.child(key(p, "Open in Image Studio", true, cx, |v, _, cx| {
-                    v.model = "flux2-klein".into();
-                    v.select_mode(Mode::Create);
+                    v.switch_model("flux2-klein".into(), Mode::Create);
                     v.open(Page::Playground, cx);
                 }));
             }
             return card
                 .child(label(
-                    "Get the verified Q8_0 bundle with Qwen3 and VAE · 8.92 GB",
+                    "Download the model and its required files · 8.92 GB",
                     p.secondary,
                 ))
                 .child(div().id("inspect-klein").child(self.pull_button(
@@ -203,12 +234,27 @@ impl OxeArcadeView {
     pub(super) fn cartridges(&self, cx: &Cx) -> Div {
         let p = self.p;
         let mut grid = col();
-        for first in (0..PRESETS.len()).step_by(2) {
-            let mut cards = row().items_stretch().child(self.cartridge(first, cx));
-            if first + 1 < PRESETS.len() {
-                cards = cards.child(self.cartridge(first + 1, cx));
-            }
-            grid = grid.child(cards);
+        let offline;
+        let specs = if let Some(s) = self
+            .snapshot
+            .as_ref()
+            .filter(|s| s.curated.iter().any(|r| r["summary"].is_string()))
+        {
+            &s.curated
+        } else {
+            offline = CATALOG.iter().map(|c| json!(c)).collect::<Vec<_>>();
+            &offline
+        };
+        for (i, chunk) in specs.chunks(2).enumerate() {
+            grid = grid.child(row().items_stretch().flex_wrap().children(
+                chunk.iter().enumerate().map(|(n, spec)| {
+                    div()
+                        .id(("cartridge", 2 * i + n))
+                        .min_w(px(275.))
+                        .flex_1()
+                        .child(self.cartridge(2 * i + n, spec, cx))
+                }),
+            ));
         }
         col()
             .children(self.advertise_board(cx))

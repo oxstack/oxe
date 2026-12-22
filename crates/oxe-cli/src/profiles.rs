@@ -124,7 +124,11 @@ impl Hardware {
                 crate::admission_cmd::inspect_fitq(&m.model).map_err(|e| format!("FITQ: {e}"))?
             {
                 return Ok(Self {
-                    qwen4: true,
+                    qwen4: target.architecture.starts_with("qwen4"),
+                    npu: caps.npu_available
+                        && caps.npu_fitq_supported
+                        && target.format == "fitq2"
+                        && !m.arguments.iter().any(|a| a == "--streamed-experts"),
                     moe: target.experts_bytes > 0 || target.architecture.contains("moe"),
                     trained: 1_048_576,
                     // FITQ2 has a fixed mixed 4-bit cache.
@@ -148,12 +152,25 @@ impl Hardware {
                 ..Self::default()
             };
         }
+        let nano = || Self {
+            trained: 1_048_576,
+            moe: true,
+            npu: caps.npu_available,
+            quant: true,
+            ..Default::default()
+        };
+        if engine == "nemochonk" || nemoexp::is_directory(&m.model) {
+            return nano();
+        }
         if !matches!(engine, "oxe" | "qwen4") {
             return Self::default();
         }
         let Ok(g) = gguf::Gguf::open(&m.model) else {
             return Self::default();
         };
+        if g.header.architecture() == Some("nemochonk") {
+            return nano();
+        }
         if gguf::qwen4::is_35b(&g.header) {
             return Self {
                 qwen4: true,
@@ -235,12 +252,26 @@ impl Hardware {
 
 fn configure(m: &mut ModelConfig, launch: LaunchProfile, hw: &Hardware) -> Result<(), String> {
     let had_placement = m.arguments.iter().any(|a| a == "--oxe-placement");
-    let changed = m.context_window != launch.context_window
+    let hybrid =
+        hw.fitq.is_some() && !matches!(launch.prefill, PrefillMode::Auto | PrefillMode::CpuOnly);
+    let changed = hybrid
+        || m.context_window != launch.context_window
         || matches!(launch.kv_mode, KvMode::Q4 | KvMode::Q8)
         || (!hw.qwen4 && (launch.placement != CpuPlacement::Auto || had_placement));
     let args = &mut m.arguments;
     remove_flags(args, &["--fast-alias", "--no-fast-alias", "--turbo-alias"]);
     launch.configure(args);
+    if hybrid {
+        // Native hybrid prefill cannot run alongside recursive verification.
+        remove_flags(args, &["--spec-type", "--spec-draft-n-max", "--draft-max"]);
+        args.extend(["--spec-type".into(), "none".into()]);
+    }
+    if launch.prefill == PrefillMode::CpuOnly
+        && args.windows(2).any(|w| w == ["--engine", "nemochonk"])
+    {
+        args.extend(["--oxe-npu-prefill".into(), "off".into()]);
+    }
+
     if changed {
         remove_flags(args, &["-c", "--ctx-size"]);
         let ctx = launch.context_window;
@@ -288,14 +319,15 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                 || [&m.strict_profile, &m.fast_profile, &m.turbo_profile]
                     .iter()
                     .any(|p| {
-                        p.prefill.is_some_and(|v| v != PrefillMode::Auto)
-                            || p.kv_mode == Some(KvMode::NvmePaged)
+                        p.prefill.is_some_and(|v| {
+                            !matches!(v, PrefillMode::Auto | PrefillMode::CpuOnly) && !hw.npu
+                        }) || p.kv_mode == Some(KvMode::NvmePaged)
                             || (target.format == "fitq2" && p.kv_mode == Some(KvMode::Q8))
                             || (!hw.quant && p.kv_mode == Some(KvMode::Q4))
                     })
             {
                 return Err(
-                    "unsupported FITQ profile option (only Auto prefill and default chat memory are supported for FITQ2)"
+                    "This model or device cannot use the selected prompt or chat memory setting"
                         .into(),
                 );
             }

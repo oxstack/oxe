@@ -44,7 +44,13 @@ pub fn change(enable: bool) -> Result<()> {
 fn configure(home: &Path, exe: &Path, enable: bool, on_path: bool) -> Result<()> {
     let bin = home.join(".local/bin");
     let link = bin.join("oxe");
-    if enable && (!exe.ends_with(BUNDLE) || exe.starts_with("/Volumes") || !exe.is_file()) {
+    if enable && !exe.is_file() {
+        return Err("The bundled oxe command is missing.".into());
+    }
+    if enable
+        && cfg!(target_os = "macos")
+        && (!exe.ends_with(BUNDLE) || exe.starts_with("/Volumes"))
+    {
         return Err("Move OXE Arcade.app to Applications first.".into());
     }
     let exists = match link.symlink_metadata() {
@@ -59,6 +65,9 @@ fn configure(home: &Path, exe: &Path, enable: bool, on_path: bool) -> Result<()>
     // Validate both profiles before changing either. Strip only our exact block.
     let mut edits = vec![];
     for name in [".zprofile", ".bash_profile"] {
+        if cfg!(target_os = "linux") {
+            break;
+        }
         if enable && on_path {
             break;
         }
@@ -147,6 +156,22 @@ mod tests {
         assert_eq!(fs::read_link(link).unwrap(), other);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sibling_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let exe = home.join("bundle/bin/oxe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "").unwrap();
+        let link = home.join(".local/bin/oxe");
+        configure(home, &exe, true, false).unwrap();
+        assert!(managed(&link, &exe));
+        assert!(!home.join(".zprofile").exists());
+        configure(home, &exe, false, false).unwrap();
+        assert!(!link.is_symlink());
+    }
+    #[cfg(target_os = "macos")]
     #[test]
     fn terminal_round_trip() {
         let tmp = tempfile::tempdir().unwrap();
@@ -220,7 +245,10 @@ mod tests {
         assert_eq!(fs::read_link(&link).unwrap(), Path::new("/another/oxe"));
         fs::remove_file(link).unwrap();
         symlink(&exe, home.join(".bash_profile")).unwrap();
-        assert!(configure(home, &exe, true, false).is_err());
+        assert_eq!(
+            configure(home, &exe, true, false).is_err(),
+            cfg!(target_os = "macos")
+        );
         assert!(!home.join(".zprofile").exists());
     }
 }

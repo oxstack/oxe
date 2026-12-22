@@ -60,7 +60,7 @@ fn add_asks_the_engine_for_arguments_and_limits_then_lists_and_removes() {
     );
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(text.contains("[models.demo]"), "{text}");
-    assert!(text.contains("fast_mode = true"), "{text}");
+    assert!(text.contains("fast_mode = false"), "{text}");
     for key in ["turbo_mode", "fast_alias", "turbo_alias"] {
         assert!(!text.contains(key), "{text}");
     }
@@ -70,7 +70,7 @@ fn add_asks_the_engine_for_arguments_and_limits_then_lists_and_removes() {
     assert!(text.contains("margin_bytes"), "{text}");
 
     let opted_out = text.replace(
-        "fast_mode = true",
+        "fast_mode = false",
         "fast_mode = false\nturbo_alias = 'custom'",
     );
     std::fs::write(&config, opted_out).unwrap();

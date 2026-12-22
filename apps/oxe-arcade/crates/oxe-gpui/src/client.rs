@@ -20,7 +20,7 @@ pub enum Event {
     Delta(String, u128),
     Timings(Json),
     Wave(Vec<f32>),
-    Image(Vec<u8>),
+    Image(Vec<u8>, String),
     Progress(String),
     Note(String),
     Failed(String),
@@ -36,7 +36,6 @@ pub struct Snapshot {
     pub advertise: Option<AdvertiseConfigResponse>,
     pub launcher: Option<std::path::PathBuf>,
     pub curated: Vec<Json>,
-    pub single_file_qwen4_mtp: bool,
     pub models: Vec<Json>,
 }
 pub fn endpoint(s: &str) -> Result<String> {
@@ -160,7 +159,6 @@ pub fn discover(base: &str) -> Result<Snapshot> {
         return Ok(Snapshot {
             local: crate::control::status(&status),
             models: std::mem::take(models),
-            single_file_qwen4_mtp: caps["single_file_qwen4_mtp"] == true,
             curated: catalog["curated"]
                 .as_array_mut()
                 .map(std::mem::take)
@@ -226,7 +224,21 @@ fn stream(reader: impl Read, start: Instant, tx: &Sender<Event>) -> Result<()> {
     }
     Err("Chat stream interrupted before [DONE]".into())
 }
-pub fn submit(
+pub fn generation_agent() -> ureq::Agent {
+    agent(7200)
+}
+#[cfg(test)]
+fn submit(
+    base: &str,
+    master: Option<&Master>,
+    path: &str,
+    payload: Json,
+    tx: &Sender<Event>,
+) -> Result<()> {
+    submit_with_agent(&generation_agent(), base, master, path, payload, tx)
+}
+pub fn submit_with_agent(
+    http: &ureq::Agent,
     base: &str,
     master: Option<&Master>,
     path: &str,
@@ -244,8 +256,8 @@ pub fn submit(
         payload.as_object_mut().unwrap().remove("source_path");
         payload["image"] = json!([STANDARD.encode(bytes)]);
     }
+    let size = payload["size"].as_str().unwrap_or_default();
     let start = Instant::now();
-    let http = agent(7200);
     let request = if let Some(master) = master {
         http.post(format!("{}/v1/{path}", master.origin))
             .header("Authorization", format!("Bearer {}", master.key))
@@ -279,7 +291,26 @@ pub fn submit(
             {
                 return Err("Invalid or oversized PNG".into());
             }
-            tx.send_blocking(Event::Image(png))?;
+            let detail = &reply["oxe"];
+            let mode = detail["mode"]
+                .as_str()
+                .and_then(|id| {
+                    oxe_control::opt_ins::IMAGE_MODES
+                        .iter()
+                        .find(|d| d.id == id)
+                })
+                .map_or("Image", |d| d.title);
+            let seed = detail["seed"]
+                .as_u64()
+                .map(|s| format!(" · Seed {s}"))
+                .unwrap_or_default();
+            tx.send_blocking(Event::Image(
+                png,
+                format!(
+                    "{mode} · {size}{seed} · {:.1} seconds",
+                    start.elapsed().as_secs_f32()
+                ),
+            ))?;
             Ok(())
         }
     }
@@ -320,6 +351,7 @@ fn play(wav: Vec<u8>, tx: &Sender<Event>) -> Result<()> {
             .map(|v| i16::from_le_bytes([v[0], v[1]]) as f32 / 32768.)
             .collect();
         if tx.send_blocking(Event::Wave(wave)).is_err() {
+            let _ = player.kill();
             let _ = player.wait();
             break;
         }
@@ -648,8 +680,7 @@ mod http_tests {
         assert_eq!(snap.local["active_model"], "demo");
         assert_eq!(snap.local["silicon"], "M4");
         assert_eq!(snap.models[0]["mode"], "fast");
-        assert!(snap.single_file_qwen4_mtp);
-        assert!(crate::layout(Some(&snap), "qwen4").contains("built-in helper"));
+
         assert_eq!(snap.jobs[0]["id"], 1);
         assert_eq!(snap.integrations["claude"]["available"], true);
         use crate::control::{Update, subscribe};
@@ -695,6 +726,27 @@ mod http_tests {
         assert_eq!(worker.join().unwrap()[0]["model"], "demo");
     }
     #[test]
+    fn shutdown_interrupts_an_idle_render() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let http = generation_agent();
+        let worker = http.clone();
+        let (tx, _rx) = async_channel::bounded(1);
+        let handle = std::thread::spawn(move || {
+            submit_with_agent(&worker, &base, None, "images/generations", json!({}), &tx)
+        });
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).unwrap() > 0);
+        http.shutdown();
+        assert!(std::io::copy(&mut socket, &mut std::io::sink()).is_ok_and(|n| n < 1024));
+        assert!(handle.join().unwrap().is_err());
+    }
+    #[test]
     fn png_generation_and_edit() {
         let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
         let reply = json!({"data":[{"b64_json":STANDARD.encode(&png)}]}).to_string();
@@ -722,7 +774,7 @@ mod http_tests {
         )
         .unwrap();
         for _ in 0..2 {
-            assert!(matches!(rx.try_recv(),Ok(Event::Image(bytes)) if bytes==png))
+            assert!(matches!(rx.try_recv(),Ok(Event::Image(bytes,_)) if bytes==png))
         }
         let edits = &worker.join().unwrap()[1];
         assert!(edits.get("source_path").is_none());

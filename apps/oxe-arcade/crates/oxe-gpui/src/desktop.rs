@@ -15,10 +15,7 @@ impl OxeArcadeView {
         let Some(d) = &mut self.desktop else { return };
         d.background = Item::Engine.enabled();
         d.login = Item::Arcade.enabled();
-        #[cfg(target_os = "macos")]
-        {
-            d.terminal_installed = cli_path::installed();
-        }
+        d.terminal_installed = cli_path::installed();
         let channel = updater::channel();
         d.channel_valid = channel.is_ok();
         match channel {
@@ -35,7 +32,6 @@ impl OxeArcadeView {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;

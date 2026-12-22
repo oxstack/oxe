@@ -17,10 +17,10 @@ impl OxeArcadeView {
                 "Start oxe serve"
             }
         } else {
-            PRESETS
+            CATALOG
                 .iter()
-                .find(|(_, id, _, _)| *id == self.model)
-                .map(|p| p.0)
+                .find(|c| c.id == self.base_id(&self.model))
+                .map(|c| c.name)
                 .unwrap_or(&self.model)
         };
         let silicon = silicon_name(local);

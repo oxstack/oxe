@@ -52,8 +52,7 @@ impl OxeArcadeView {
         {
             let id = id.to_owned();
             header = header.child(key(p, "Open in Playground", true, cx, move |v, _, cx| {
-                v.model = id.clone();
-                v.select_mode(mode);
+                v.switch_model(id.clone(), mode);
                 v.open(Page::Playground, cx);
             }));
         }
@@ -124,12 +123,13 @@ impl OxeArcadeView {
         content.child(stats)
     }
 
-    pub(super) fn pull_button(&self, name: String, id: &'static str, cx: &Cx) -> Div {
+    pub(super) fn pull_button(&self, name: String, id: &str, cx: &Cx) -> Div {
         if self.busy.is_some() {
             return muted_key(self.p, name);
         }
+        let id = id.to_owned();
         div().child(key(self.p, name, false, cx, move |v, _, cx| {
-            v.pull(id.into(), false, cx)
+            v.pull(id.clone(), false, cx)
         }))
     }
 }

@@ -321,13 +321,10 @@ fn pull(
         .as_ref()
         .map(|p| p.to_str().ok_or("invalid draft path"))
         .transpose()?;
-    let ctx = match id {
-        "qwen4" => Some(65536),
-        _ if gsq_id(spec).is_some() => Some(65536),
-        "minicpm5" => Some(16384),
-        "nanbeige" => Some(4096),
-        _ => None,
-    };
+    let ctx = oxe_control::catalog::CATALOG
+        .iter()
+        .find(|entry| entry.kind == "text" && entry.pull_spec == Some(id))
+        .map(|entry| entry.estimate.context);
     eprintln!("Registering {id}");
     extra.extend(["--oxe-npu-prefill".into(), "auto".into()]);
     models_cmd::register(config, id, &target, ctx, &extra, draft, None)?;

@@ -51,10 +51,10 @@ fn describe(
     let mut prefill = vec![Auto];
     if hw.npu {
         prefill.extend([CpuOnly, StrictHmx]);
-        if !hw.qwen4 {
+        if !hw.qwen4 || fitq.is_some() {
             prefill.push(StrictHybrid);
         }
-        if hw.can_pack_w4a8() && caps.w4a8_moe_supported {
+        if (hw.can_pack_w4a8() || fitq.is_some()) && caps.w4a8_moe_supported {
             prefill.push(W4a8Hmx);
             if caps.w8a8_supported {
                 prefill.push(W4a8W8a8Hmx);
@@ -70,7 +70,7 @@ fn describe(
         kv.push(KvMode::NvmePaged);
     }
     let mut placement = vec![CpuPlacement::Auto];
-    if chat && fitq.is_none() && !m.arguments.iter().any(|a| a == "--oxe-cpus") {
+    if chat && !m.arguments.iter().any(|a| a == "--oxe-cpus") {
         if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             placement.push(CpuPlacement::Quiet);
         }
@@ -78,7 +78,11 @@ fn describe(
     }
     let base = m.strict_profile.resolve(m.context_window, false);
     let mut variants = BTreeMap::new();
-    if chat {
+    let image = m.image();
+    let turbo_allowed = !image
+        || image_flow::images::Manifest::open(&m.model)
+            .is_ok_and(|manifest| !manifest.is_declarative());
+    if chat || image {
         for (mode, p, enabled, legacy) in [
             (
                 "strict",
@@ -99,11 +103,11 @@ fn describe(
                 m.turbo_alias.as_ref(),
             ),
         ] {
-            if mode != "strict" && !speculate {
+            if (mode != "strict" && !speculate) || (mode == "turbo" && !turbo_allowed) {
                 continue;
             }
             let alias = p.alias.as_ref().or(legacy).cloned().unwrap_or_else(|| {
-                if mode == "strict" {
+                if mode == "strict" && !image {
                     id.to_owned()
                 } else {
                     format!("{id}:{mode}")
@@ -124,7 +128,11 @@ fn describe(
             variants.insert(
                 mode.into(),
                 VariantState {
-                    enabled,
+                    enabled: if image && mode == "fast" {
+                        m.fast_mode
+                    } else {
+                        enabled
+                    },
                     alias,
                     profile: p.clone(),
                     effective_prefill: launch.prefill,
@@ -151,7 +159,9 @@ fn describe(
             "audio"
         }
         .into(),
-        other_routes: if chat {
+        other_routes: if image {
+            vec![id.to_owned()]
+        } else if chat {
             Vec::new()
         } else {
             m.routes(id).into_iter().map(|r| r.0).collect()
@@ -203,7 +213,8 @@ fn snapshot(live: &LiveHost) -> Result<AdvertiseConfigResponse, String> {
             .filter(|alias| {
                 models.iter().any(|m| {
                     m.advertised
-                        && ["strict", "fast"].iter().any(|&mode| {
+                        && m.kind == "chat"
+                        && ["strict", "fast", "turbo"].iter().any(|&mode| {
                             m.variants
                                 .get(mode)
                                 .is_some_and(|v| v.enabled && v.alias == *alias)
@@ -219,6 +230,53 @@ fn snapshot(live: &LiveHost) -> Result<AdvertiseConfigResponse, String> {
     })
 }
 
+#[test]
+fn image_defaults_round_trip_without_text_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("image.json");
+    let weights = dir.path().join("weights");
+    std::fs::write(&weights, b"stub").unwrap();
+    let raw = json!({"architecture":"flux2-klein","transformer":weights,"text_encoder":weights,"vae":weights});
+    std::fs::write(&manifest, raw.to_string()).unwrap();
+    let mut cfg = Config::empty(dir.path().join("models.toml"));
+    cfg.models.insert(
+        "art".into(),
+        models_cmd::image_config(manifest, &serde_json::from_value(raw).unwrap()),
+    );
+    for enabled in [false, true] {
+        let change = ModelPatch {
+            id: "art".into(),
+            fast: Some(VariantProfile {
+                enabled: Some(enabled),
+                ..Default::default()
+            }),
+            turbo: Some(VariantProfile {
+                enabled: Some(enabled),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        edit(
+            &mut cfg,
+            AdvertisePatch {
+                revision: String::new(),
+                apply_mode: Default::default(),
+                models: vec![change],
+                recommended_client_model: None,
+            },
+        )
+        .unwrap();
+        cfg = Config::parse(&cfg.path, &cfg.to_toml()).unwrap();
+        let model = &cfg.models["art"];
+        assert_eq!(model.fast_mode, enabled);
+        assert_eq!(model.turbo_mode, enabled);
+        assert_eq!(
+            model.routes("art")[0].1,
+            if enabled { "fast" } else { "strict" }
+        );
+        assert_eq!(model.fast_profile, VariantProfile::default());
+    }
+}
 fn edit(cfg: &mut Config, patch: AdvertisePatch) -> Result<(), String> {
     let caps = profiles::capabilities(cfg);
     let mut seen = BTreeSet::new();
@@ -237,6 +295,34 @@ fn edit(cfg: &mut Config, patch: AdvertisePatch) -> Result<(), String> {
                 return Err("1M context unavailable".into());
             }
             m.long_ctx_1m = long;
+        }
+        if m.image() {
+            if change.strict.is_some() {
+                return Err("Image Exact is always available".into());
+            }
+            for (mode, patch) in [("fast", change.fast), ("turbo", change.turbo)] {
+                if let Some(p) = patch {
+                    if !options.variants.contains_key(mode)
+                        || p != (VariantProfile {
+                            enabled: p.enabled,
+                            ..Default::default()
+                        })
+                    {
+                        return Err("Unsupported image setting".into());
+                    }
+                    if let Some(enabled) = p.enabled {
+                        if mode == "fast" {
+                            m.fast_mode = enabled;
+                        } else {
+                            m.turbo_mode = enabled;
+                            if !enabled {
+                                m.turbo_alias = None;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
         }
         for (mode, profile, target) in [
             ("strict", change.strict, &mut m.strict_profile),
@@ -274,13 +360,13 @@ fn edit(cfg: &mut Config, patch: AdvertisePatch) -> Result<(), String> {
         cfg.models.iter().any(|(base, m)| {
             m.advertised
                 && m.routes(base).iter().any(|(alias, mode)| {
-                    alias == id && m.route_metadata(base, mode).selectable_text()
+                    alias == id && m.route_metadata(base, mode).playground_text()
                 })
         })
     };
     if let Some(id) = patch.recommended_client_model {
         if !selectable(&id) {
-            return Err("Choose a shared Exact or Fast text model as the default".into());
+            return Err("Choose a shared Exact, Fast or Turbo text model as the default".into());
         }
         cfg.recommended_model = Some(id);
     } else if cfg

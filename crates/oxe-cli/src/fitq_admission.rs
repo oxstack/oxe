@@ -86,9 +86,15 @@ pub(super) fn report(
     if !(1..=1_048_576).contains(&ctx)
         || !matches!(
             target.architecture.as_str(),
-            "qwen4_moe" | "qwen4" | "qwen4exp"
+            "qwen4_moe"
+                | "qwen4"
+                | "qwen4exp"
+                | "minicpm"
+                | "minicpm5"
+                | "minicpm5_moe"
+                | "nemochonk"
         )
-        || p.engine.as_deref() == Some("nemochonk")
+        || (p.engine.as_deref() == Some("nemochonk") && target.architecture != "nemochonk")
         || p.cache_k.is_some()
         || p.cache_v.is_some()
         || p.mtp_head.is_some()
@@ -99,26 +105,27 @@ pub(super) fn report(
         || p.ubatch.is_some_and(|n| !(1..=4096).contains(&n))
         || p.npu_prefill
             .as_deref()
-            .is_some_and(|s| !matches!(s, "auto" | "none" | "off"))
+            .is_some_and(|s| !matches!(s, "auto" | "device" | "emu" | "none" | "off"))
     {
         return Err("unsupported FITQ architecture, context or launch options".into());
     }
     // Native FITQ2 serving has no draft or persistent KV backend.
     let text_only = target.format == "fitq2";
     if text_only
-        && (p.spec_mtp == Some(true)
-            || p.draft_model.as_deref().is_some_and(|s| s != "none")
+        && (p.draft_model.as_deref().is_some_and(|s| s != "none")
             || p.multimodal
             || p.kv_quant.as_deref().is_some_and(|s| s != "q4_0"))
     {
-        return Err("FITQ2 text serving requires --spec-type none and mixed Q4_0 KV".into());
+        return Err(
+            "FITQ2 text serving requires native speculation or none and mixed Q4_0 KV".into(),
+        );
     }
     let draft = if text_only {
         None
     } else {
         companion(path, target, p)?
     };
-    let mtp = !text_only && draft.is_none() && target.mtp_bytes != 0 && p.spec_mtp != Some(false);
+    let mtp = draft.is_none() && target.mtp_bytes != 0 && p.spec_mtp != Some(false);
     if p.spec_mtp == Some(true) && draft.is_none() && !mtp {
         return Err("no matching FITQ speculative head".into());
     }
@@ -151,10 +158,6 @@ pub(super) fn report(
     let session = p
         .session_ram
         .unwrap_or_else(|| default_session_ram_bytes(total));
-    // MTP and the draft are counted at their actual sizes, not GGUF estimates.
-    let scratch = qwen4_workspace_bytes(ctx, false, false)
-        .checked_add(session)
-        .ok_or("FITQ workspace overflow")?;
     let quant = p
         .kv_quant
         .as_deref()
@@ -164,9 +167,36 @@ pub(super) fn report(
         "q4_0" => 18,
         _ => return Err("FITQ requires q8_0 or q4_0 KV".into()),
     };
-    // Ten attention layers, each with 16 K/V blocks of 32 scalars
-    // and one 128-wide pooled F16 key per four positions.
-    let kv = 10 * (16 * (34 + v) + 64);
+    let kv = match target.architecture.as_str() {
+        "nemochonk" => nemoexp::kv_budget_mode(if quant == "q4_0" {
+            nemoexp::KvMode::Tq4
+        } else {
+            nemoexp::KvMode::Fp8
+        }),
+        "minicpm" | "minicpm5" | "minicpm5_moe" => {
+            let (layers, heads, width) = target.attention_shape.unwrap_or((28, 8, 128));
+            layers * heads * width.div_ceil(32) * (34 + v)
+        }
+        // Ten global layers with a pooled key every four positions.
+        _ => 10 * (16 * (34 + v) + 64),
+    };
+    let padded = (ctx as u64).next_multiple_of(2048);
+    let workspace = if text_only {
+        let extra = if mtp {
+            896 * padded + (68 << 20)
+        } else if !p.streamed && matches!(p.npu_prefill.as_deref(), Some("auto" | "device" | "emu"))
+        {
+            (209 << 20) + 40960
+        } else {
+            0
+        };
+        (2 << 30) + extra + (padded - (ctx as u64).next_multiple_of(256)) * kv
+    } else {
+        qwen4_workspace_bytes(ctx, false, false)
+    };
+    let scratch = workspace
+        .checked_add(session)
+        .ok_or("FITQ workspace overflow")?;
     let budget = json!({
         "kv_bytes_per_position": kv,
         "scratch_bytes": scratch,
@@ -188,7 +218,15 @@ pub(super) fn report(
     {
         return Err(format!("FITQ {mode} requires {required} bytes, only {limit} available; use --streamed-experts with a bounded --hot-experts-bytes or reduce context"));
     }
-    let mut arguments = p.launch_args("qwen4", ctx);
+    let engine = if target.architecture.starts_with("qwen4") {
+        "qwen4"
+    } else {
+        "oxe"
+    };
+    let mut arguments = p.launch_args(engine, ctx);
+    if let Some(npu) = &p.npu_prefill {
+        arguments.extend(["--oxe-npu-prefill".into(), npu.clone()]);
+    }
     let spec = if draft.is_some() {
         "draft-dflash2"
     } else if mtp {
@@ -227,7 +265,7 @@ pub(super) fn report(
     }
     Ok(json!({
         "schema": SCHEMA,
-        "engine": "qwen4",
+        "engine": engine,
         "engine_version": env!("CARGO_PKG_VERSION"),
         "model": {
             "path": path,
@@ -249,7 +287,7 @@ pub(super) fn report(
         },
         "residency_mode": mode,
         "required_bytes": required,
-        "speculative": spec != "none",
+        "speculative": mtp || draft.is_some(),
         "arguments": arguments,
         "warnings": [],
         "limits": {
@@ -260,6 +298,50 @@ pub(super) fn report(
     }))
 }
 
+#[test]
+fn recursive_and_hybrid_budgets() {
+    for architecture in ["qwen4_moe", "minicpm", "minicpm5", "nemochonk"] {
+        let target = Checkpoint {
+            architecture: architecture.into(),
+            format: "fitq2".into(),
+            disk_bytes: 1 << 30,
+            mtp_bytes: 1 << 20,
+            attention_shape: Some((24, 4, 128)),
+            ..Default::default()
+        };
+        for backend in ["auto", "device", "emu", "off", "none"] {
+            let mut p = Parsed {
+                ctx: Some(4096),
+                session_ram: Some(0),
+                npu_prefill: Some(backend.into()),
+                ..Default::default()
+            };
+            let run = |p: &Parsed| report(Path::new("model"), &target, p, None, None).unwrap();
+            let r = run(&p);
+            assert_eq!(r["speculative"], true);
+            let budget = &r["limits"]["allocation_budget"];
+            assert_eq!(
+                budget["scratch_bytes"],
+                (2u64 << 30) + (68 << 20) + 896 * 4096
+            );
+            if architecture.starts_with("minicpm") {
+                assert_eq!(budget["kv_bytes_per_position"], 24 * 4 * 4 * 52);
+            }
+            p.spec_mtp = Some(false);
+            let r = run(&p);
+            assert_eq!(r["speculative"], false);
+            let staging = if matches!(backend, "none" | "off") {
+                0
+            } else {
+                (209 << 20) + 40960
+            };
+            assert_eq!(
+                r["limits"]["allocation_budget"]["scratch_bytes"],
+                (2u64 << 30) + staging
+            );
+        }
+    }
+}
 #[test]
 fn resident_and_streamed_tiers() {
     let gib = 1u64 << 30;

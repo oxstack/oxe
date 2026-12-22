@@ -60,8 +60,27 @@ pub(super) fn muted_key(p: Palette, name: impl Into<SharedString>) -> Div {
         .py_2()
         .rounded_md()
 }
+#[track_caller]
 pub(super) fn key(
     p: Palette,
+    text: impl Into<SharedString>,
+    active: bool,
+    cx: &Cx,
+    run: impl Fn(&mut OxeArcadeView, &mut Window, &mut Cx) + 'static,
+) -> Stateful<Div> {
+    let text = text.into();
+    key_id(
+        p,
+        (text.clone(), std::panic::Location::caller().line() as usize),
+        text,
+        active,
+        cx,
+        run,
+    )
+}
+pub(super) fn key_id(
+    p: Palette,
+    id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     active: bool,
     cx: &Cx,
@@ -70,7 +89,7 @@ pub(super) fn key(
     let name = text.into();
     let border = if active { p.accent } else { p.line };
     row()
-        .id(name.clone())
+        .id(id)
         .cursor_pointer()
         .rounded_md()
         .border_1()
@@ -130,8 +149,19 @@ pub(super) fn pill(
     cx: &Cx,
     run: impl Fn(&mut OxeArcadeView, &mut Window, &mut Cx) + 'static,
 ) -> Stateful<Div> {
-    key(
+    pill_id(p, SharedString::from(name.clone()), name, active, cx, run)
+}
+pub(super) fn pill_id(
+    p: Palette,
+    id: impl Into<ElementId>,
+    name: String,
+    active: bool,
+    cx: &Cx,
+    run: impl Fn(&mut OxeArcadeView, &mut Window, &mut Cx) + 'static,
+) -> Stateful<Div> {
+    key_id(
         p,
+        id,
         if active { format!("✓ {name}") } else { name },
         active,
         cx,

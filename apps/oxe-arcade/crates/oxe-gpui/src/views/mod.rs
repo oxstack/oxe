@@ -25,6 +25,10 @@ use telemetry::*;
 type Cx<'a> = Context<'a, OxeArcadeView>;
 impl Render for OxeArcadeView {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        if std::mem::take(&mut self.reset_composer) {
+            self.prompt
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
         let p = self.p;
         let (name, page) = match self.page {
             Page::Home => ("Ready  /  Start", self.home(cx)),
@@ -45,6 +49,16 @@ impl Render for OxeArcadeView {
                 && control::address(&self.settings.endpoint).is_some();
             let mut actions = row().flex_wrap();
             if let Some(job) = self.busy {
+                if self.generating() {
+                    return actions.child(
+                        key_id(p, "stop-generation", "■  Stop", true, cx, |v, _, _| {
+                            v.stop()
+                        })
+                        .bg(rgb(AMBER))
+                        .text_color(rgb(NIGHT.canvas))
+                        .hover(|s| s.bg(rgb(WHITE))),
+                    );
+                }
                 return actions.child(muted_key(p, job));
             }
             if reload {

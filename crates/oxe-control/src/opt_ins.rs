@@ -45,6 +45,66 @@ macro_rules! option {
     };
 }
 
+pub const IMAGE_MODES: &[Descriptor] = &[
+    option!(
+        "strict",
+        "Exact",
+        "Draws with the full set of steps.",
+        "Keeps more fine detail.",
+        "Takes longer to finish.",
+        ":strict"
+    ),
+    option!(
+        "fast",
+        "Fast",
+        "Uses speed shortcuts for everyday images.",
+        "See results sooner.",
+        "Small details may change.",
+        ":fast"
+    ),
+    option!(
+        "turbo",
+        "Turbo",
+        "Prioritizes speed for drafts.",
+        "Try more ideas in less time.",
+        "Textures and lettering may lose detail.",
+        ":turbo"
+    ),
+];
+pub const FORMAT_EXPLANATIONS: &[Descriptor] = &[
+    option!(
+        "gguf",
+        "Local model file",
+        "Bundles model weights in a portable file.",
+        "Easy to move between computers.",
+        "Some models need separate helper files.",
+        "GGUF"
+    ),
+    option!(
+        "fitq2",
+        "Compact model folder",
+        "Stores the model in smaller parts.",
+        "Can load parts as needed.",
+        "Keep the folder together.",
+        "FITQ2"
+    ),
+    option!(
+        "mlx",
+        "Apple model folder",
+        "Stores a model for Apple silicon.",
+        "Works with compatible Mac tools.",
+        "Keep all files together.",
+        "MLX"
+    ),
+];
+pub fn image_readiness_label(status: &str) -> &'static str {
+    match status {
+        "RunnableNow" => "Ready to add",
+        "NeedsSetup" => "Needs additional files",
+        "RecognizedPending" => "Support in progress",
+        _ => "Check model files",
+    }
+}
 pub const MODES: &[Descriptor] = &[
     option!(
         "strict",
@@ -146,7 +206,7 @@ choices! {
         "Can shorten the wait for the first word.",
         "May change the answer slightly.",
         "prefill = w4a8_hmx"),
-    W4a8W8a8Hmx => ("w4a8_w8a8_hmx", "AI chip (Max speed)",
+    W4a8W8a8Hmx => ("w4a8_w8a8_hmx", "AI chip (extra speed)",
         "Uses simpler math for more of the prompt.",
         "Reads large inputs faster on supported chips.",
         "Can miss fine details in demanding tasks.",
@@ -154,7 +214,7 @@ choices! {
 }
 choices! {
     CpuPlacement, Auto,
-    Auto => ("auto", "Auto",
+    Auto => ("auto", "Automatic cores",
         "Lets the engine choose CPU cores.",
         "Adapts to the device.",
         "Fan noise and speed can vary.",
@@ -164,7 +224,7 @@ choices! {
         "Cooler laptop, quieter fans and a smoother desktop.",
         "Peak speed is slightly lower.",
         "placement = quiet"),
-    AllCores => ("all_cores", "Max speed",
+    AllCores => ("all_cores", "All CPU cores",
         "Uses all available CPU cores.",
         "Gives replies the most CPU time.",
         "Fans may run louder and battery drains faster.",
@@ -184,7 +244,7 @@ choices! {
         "kv_mode = q8"),
     Q4 => ("q4", "Ultra-compact (4-bit)",
         "Compresses chat details more heavily.",
-        "Can save up to 75% of chat memory. Mixed storage saves less.",
+        "Makes room for longer conversations with less RAM.",
         "Long chats may lose some detail.",
         "kv_mode = q4"),
     NvmePaged => ("nvme_paged", "SSD overflow",
@@ -213,8 +273,8 @@ pub const LATIN: Descriptor = option!(
 );
 pub const LEARN: Descriptor = option!(
     "online_distill",
-    "Learn to guess faster",
-    "A local helper learns your writing and coding style.",
+    "Adapt to my writing",
+    "Learns common phrases from your chats on this device.",
     "Replies can get faster over time.",
     "Uses extra memory and keeps learned data on this device until reset.",
     "online_distill",
@@ -353,8 +413,8 @@ pub const TRUST: Descriptor = option!(
 );
 pub const PROMPT: Descriptor = option!(
     "a8_verified",
-    "Fast prompt math",
-    "Uses lower precision to read prompts on compatible models.",
+    "Faster prompt reading",
+    "Rounds numbers while reading your prompt.",
     "Can shorten the wait before a reply.",
     "Rounding can change the answer.",
     "FITQ2 a8_verified"
@@ -386,14 +446,30 @@ mod tests {
         fn check(d: Descriptor) {
             for line in [d.title, d.summary, d.benefit, d.downside] {
                 assert!(!line.trim().is_empty() && line.len() < 100, "{line}");
-                for term in ["NemoChonk", "VTCM", "HMX", "W4A8", "W8A8"] {
+                for term in [
+                    "KV ", "MTP", "Nemo", "FITQ", "GGUF", "VTCM", "HMX", "W4A8", "W8A8",
+                ] {
                     assert!(!line.contains(term));
                 }
             }
             assert!(!d.id.is_empty() && !d.tech_detail.is_empty());
         }
-        for d in MODES.iter().chain(MODEL_OPTIONS).chain(DESKTOP) {
+        for d in MODES
+            .iter()
+            .chain(MODEL_OPTIONS)
+            .chain(DESKTOP)
+            .chain(IMAGE_MODES)
+            .chain(FORMAT_EXPLANATIONS)
+        {
             check(*d);
+        }
+        let mut titles = std::collections::HashSet::new();
+        for d in PrefillMode::DESCRIPTORS
+            .iter()
+            .chain(CpuPlacement::DESCRIPTORS)
+            .chain(KvMode::DESCRIPTORS)
+        {
+            assert!(titles.insert(d.title));
         }
         let mut settings = Settings::default();
         for d in globals() {

@@ -5,19 +5,22 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-const HELP: &str = "usage: oxe status [--endpoint http://127.0.0.1:8090] [--json] [--watch|-w]
-Show live throughput, effective vocabulary settings, Hexagon v73 capabilities and sibling STQ files.
+const HELP: &str =
+    "usage: oxe status [--endpoint http://127.0.0.1:8090] [--json] [--verbose] [--watch|-w]
+Show live throughput, language settings, AI chip features and speed helpers.
 Watch streams status updates and uses newline-delimited JSON with --json.";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut endpoint = None;
     let mut json = false;
+    let mut verbose = false;
     let mut watch = false;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
             "--endpoint" => endpoint = Some(args.next().ok_or(HELP)?),
             "--json" => json = true,
+            "--verbose" => verbose = true,
             "--watch" | "-w" => watch = true,
             "-h" | "--help" => {
                 println!("{HELP}");
@@ -77,25 +80,49 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if let Some(latin) = snapshot.latin_vocab_only {
         println!(
-            "latin_vocab_only  Qwen4={}  Nemo={}",
-            latin.qwen4, latin.nemo
+            "English-only boost  Qwen4 {}  Nano {}",
+            if latin.qwen4 { "on" } else { "off" },
+            if latin.nemo { "on" } else { "off" }
         );
     } else {
-        println!("latin_vocab_only  unknown");
+        println!("English-only boost unknown");
     }
     if let Some(h) = snapshot.hardware.engine.hexagon_v73 {
-        println!(
-            "Hexagon v73  HMX W4A8={}  DSA={}  VTCM Draft={}",
-            h.hmx_w4a8, h.dsa, h.vtcm_draft
-        );
+        if verbose {
+            println!(
+                "Hexagon v73  HMX W4A8={}  DSA={}  VTCM Draft={}",
+                h.hmx_w4a8, h.dsa, h.vtcm_draft
+            );
+        } else {
+            println!(
+                "AI chip detected · fast prompt reading {} · faster drafting {}",
+                if h.hmx_w4a8 {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                if h.vtcm_draft {
+                    "available"
+                } else {
+                    "unavailable"
+                }
+            );
+        }
     } else {
-        println!("Hexagon v73  no live report");
+        println!("AI chip status unavailable");
     }
     for row in installed {
         if row["mode"] != "strict" {
             continue;
         }
         if let (Some(id), Some(bytes)) = (row["id"].as_str(), row["stq_sidecar_bytes"].as_u64()) {
+            if !verbose {
+                println!(
+                    "{id}  Speed helper attached · {:.1} MiB",
+                    bytes as f64 / 1048576.
+                );
+                continue;
+            }
             let badge = match row["stq_sidecar_extension"].as_str() {
                 Some("oxq2h") => ".oxq2h",
                 Some("oxqstq") => ".oxqstq",
