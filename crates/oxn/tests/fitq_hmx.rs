@@ -758,6 +758,7 @@ mod moe_bench {
                 median("resident", || batch.run(&mut y).unwrap().us);
                 let reference = y.clone();
                 median("relaxed", || batch.run_qfloat(&mut y).unwrap().us);
+                assert_eq!(batch.run_qfloat(&mut y).unwrap().vtcm, 925_696);
                 assert!(y.iter().all(|x| x.is_finite()));
                 let err: f64 = y
                     .iter()
@@ -1253,4 +1254,58 @@ fn t1p5_circular_history() {
             expected
         );
     }
+}
+
+#[test]
+fn qfloat_workspace() {
+    let mut d = Emu::new(925_696, 1);
+    let f = Fixture::new(1, 2048, 512, [T1p5; 3]);
+    let experts = [f.expert(1)];
+    let mut stage = Staging::for_moe(&mut d, 2048, 512, &experts).unwrap();
+    let mut batch = stage.prepare_moe(2048, 512, &experts, 0).unwrap();
+    let mut y = vec![0.; 2048];
+    assert!(batch.run(&mut y).is_err());
+    assert_eq!(batch.run_qfloat(&mut y).unwrap().vtcm, 925_696);
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "requires Hexagon v73"]
+fn live_qfloat_tail() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    for gate in [-80., -88., -96., -104., -105.] {
+        let y = edge_block(
+            |e, y| {
+                let mut stage = Staging::for_moe(&mut d, 128, 128, &[e]).unwrap();
+                let mut batch = stage.prepare_moe(128, 128, &[e], 0).unwrap();
+                let stats = batch.run_qfloat(y).unwrap();
+                assert_eq!(stats.refined, 0);
+                assert_eq!(stats.vtcm, (512 << 10) + 20_480 + 512 * 128);
+            },
+            gate * 128f32.sqrt(),
+            1e36,
+            0.25,
+        );
+        assert!(y.iter().all(|v| v.is_finite()));
+        if gate < -104. {
+            assert!(y.iter().all(|&v| v == 0.));
+        }
+        if gate > -104. {
+            assert!(y.iter().any(|&v| v != 0.));
+        }
+    }
+    // Force a large product through the history-backed exceptional retry.
+    let retried = edge_block(
+        |e, y| {
+            let mut stage = Staging::for_moe(&mut d, 128, 128, &[e]).unwrap();
+            let mut batch = stage.prepare_moe(128, 128, &[e], 0).unwrap();
+            let stats = batch.run_qfloat(y).unwrap();
+            assert!(stats.refined > 0);
+            assert_eq!(stats.vtcm, (512 << 10) + 20_480 + 512 * 128 + 3 * 128 * 128);
+        },
+        f32::MAX,
+        1e30,
+        0.25,
+    );
+    assert!(retried.iter().all(|&v| v == 0.));
 }

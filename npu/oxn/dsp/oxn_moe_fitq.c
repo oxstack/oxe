@@ -20,7 +20,8 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
      * Two projections x K/128 blocks x 64 rows x FF x three bytes. */
     unsigned down_off = 68 * ff > 64 * k ? (panel + 2047) & ~2047u : 0;
     unsigned cap = ((down_off ? down_off + 68 * ff : panel) + 2047) & ~2047u;
-    unsigned need = FITQ_MIN_VTCM + cap + 512 * ff + 3 * k * ff;
+    unsigned full = FITQ_MIN_VTCM + cap + 512 * ff + 3 * k * ff;
+    unsigned need = (a[7] & 8) ? full - 3 * k * ff : full;
     if (bytes < need) return 1;
     /* Snapshot untrusted descriptors once. All sums are bounded by 32
      * experts x 2048 rows x 2048 columns x 4 bytes. */
@@ -50,7 +51,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
     uint8_t *act = v + FITQ_MIN_VTCM, *gate = act + cap, *up = gate + 256 * ff;
     /* Only bank one is free: bank zero holds prefetched down weights. */
     uint8_t *idle = v + sizeof(struct fitq_bank);
-    uint8_t *history = up + 256 * ff;
+    uint8_t *history = (a[7] & 8) ? 0 : up + 256 * ff;
     struct fitq_mid mid = {.relaxed = a[7] & 8, .gate = (float *)gate,
                            .up = (float *)up,
                            .panel = act + down_off,
@@ -80,6 +81,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
         const uint8_t *in_sign = w;
         w += ff / 8;
         for (unsigned r = 0; r < m; r += 64) {
+        reload:
             if (!load(dq, act, x, panel)) goto done;
             x += panel;
             unsigned rows = m - r < 64 ? m - r : 64;
@@ -99,6 +101,15 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                     middle += (unsigned)HAP_perf_get_pcycles() - stamp;
                     unsigned longest = 0;
                     for (unsigned t = 0; t < workers; t++) {
+                        if (mid.refined[t] == ~0u) {
+                            if (history || bytes < full) goto done;
+                            need = full;
+                            history = up + 256 * ff;
+                            mid.history = history;
+                            next.ready = 0;
+                            x -= panel;
+                            goto reload;
+                        }
                         refined += mid.refined[t];
                         if (mid.refine_cycles[t] > longest) longest = mid.refine_cycles[t];
                     }
@@ -124,8 +135,8 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                                  p == 0   ? gate
                                  : p == 1 ? up
                                           : y,
-                                 args, st, scale[p], p == 2 ? rows : 0, p == 2 ? 0 : history + p * (3 * k * ff / 2),
-                                 &next))
+                                 args, st, scale[p], p == 2 ? rows : 0,
+                                 p == 2 || !history ? 0 : history + p * (3 * k * ff / 2), &next))
                     goto done;
                 vectors += st[4];
                 stats[8 + p] += st[2];

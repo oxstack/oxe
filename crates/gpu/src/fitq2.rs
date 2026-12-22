@@ -165,6 +165,8 @@ impl Plan {
             return Err("FITQ host import exceeds single descriptor limit".into());
         }
         let mut panels = Vec::new();
+        // Wide panels share 8 x 32 activation words in workgroup memory.
+        // All lanes load that tile, including the padded rows of a tail.
         // Small expert panels lose occupancy with eight accumulators.
         let rows = if m == 1 {
             1

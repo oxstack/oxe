@@ -79,6 +79,7 @@ fn live_hc() {
     for (m, k, n) in [
         (256, 2048, 8192),
         (256, 8192, 256),
+        (2048, 256, 8192),
         (1024, 2048, 8192),
         (2048, 2048, 8192),
     ] {
@@ -262,4 +263,105 @@ fn chunk16_ordering_counterexample() {
         .count();
     eprintln!("chunk16 ordered rows {equal}/256");
     assert!(equal < 256);
+}
+
+macro_rules! shared_weights {
+    ($backend:expr) => {{
+        let shape = Shape {
+            m: 32,
+            k: 32,
+            n: 32,
+        };
+        let mut stage = oxn::bf16::Staging::new($backend, &[shape; 40], Mode::Hmx).unwrap();
+        let slot = stage.location(0).unwrap().0;
+        let mut x = vec![1.; 1024];
+        let mut y = vec![0.; 1024];
+        assert!(stage.run(39, &x, &mut y, Mode::Exact).is_err());
+        for i in 0..40 {
+            assert_eq!(stage.location(i), Some((slot, i * 2048)));
+            stage
+                .upload(
+                    i,
+                    &[((i + 1) as f32).to_bits().wrapping_shr(16) as u16; 1024],
+                )
+                .unwrap();
+        }
+        for i in [39, 0, 13, 39] {
+            for mode in [Mode::Exact, Mode::QFloat, Mode::Hmx] {
+                stage.run(i, &x, &mut y, mode).unwrap();
+                let expected = 32. * (i + 1) as f32;
+                let tolerance = if mode == Mode::QFloat { 0.001 } else { 0.0 };
+                assert!(
+                    y.iter().all(|v| (v - expected).abs() <= tolerance),
+                    "{mode:?} matrix {i}"
+                );
+            }
+        }
+        x[..32].fill(f32::from_bits(1));
+        stage.run(39, &x, &mut y, Mode::Exact).unwrap();
+        assert_eq!(y[0].to_bits(), 32 * 40);
+    }};
+}
+#[test]
+fn offsets() {
+    let mut d = oxn::emu::Emu::new(8 << 20, 1);
+    shared_weights!(&mut d);
+}
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "requires Hexagon v73"]
+fn live_offsets() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    shared_weights!(&mut d);
+}
+#[test]
+fn vtcm_limits() {
+    let shape = Shape {
+        m: 32,
+        k: 8192,
+        n: 32,
+    };
+    let w = vec![0; 8192 * 32];
+    for (mode, limit) in [
+        (Mode::Exact, 2_103_296),
+        (Mode::QFloat, 2_103_296),
+        (Mode::Hmx, 3_151_872),
+    ] {
+        let mut d = oxn::emu::Emu::new(limit - 1, 1);
+        assert!(Plan::new_for_mode(&mut d, shape, &w, mode).is_err());
+        let mut d = oxn::emu::Emu::new(limit, 1);
+        assert!(Plan::new_for_mode(&mut d, shape, &w, mode).is_ok());
+    }
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "requires Hexagon v73 and 648 MiB of resident weight mappings"]
+fn live_hc_residency() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    let shape = Shape {
+        m: 32,
+        k: 256,
+        n: 8192,
+    };
+    let mut stage = oxn::bf16::Staging::new(&mut d, &[shape; 162], Mode::Hmx).unwrap();
+    let first = stage.location(0).unwrap().0;
+    let mut w = vec![0; shape.k * shape.n];
+    let x = vec![1.; shape.m * shape.k];
+    let mut y = vec![0.; shape.m * shape.n];
+    for index in 0..162 {
+        assert_eq!(
+            stage.location(index),
+            Some((first + (index / 16) as u32, (index % 16) << 22))
+        );
+        w.fill((((index + 1) as f32).to_bits() >> 16) as u16);
+        stage.upload(index, &w).unwrap();
+    }
+    for index in (0..162).rev() {
+        stage.run(index, &x, &mut y, Mode::Hmx).unwrap();
+        assert!(
+            y.iter().all(|&v| v == 256. * (index + 1) as f32),
+            "matrix {index}"
+        );
+    }
 }

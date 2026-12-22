@@ -1198,9 +1198,10 @@ static __attribute__((noinline)) int op_fitq2(const struct oxn_cmd *c, struct ox
     int bf = c->op == OXN_OP_BF16_GEMM;
     if (bf) {
         if (!m || m > 2048 || !k || k > 8192 || !n || n > 8192 || ((m | k | n) & 31) ||
-            k * n > (32u << 20) || code || mode > 2) return fail(r, OXN_E_MODE_ARGS, 3);
+            k * n > (32u << 20) || (code & 127) || code > (64u << 20) - n * k * 2 || mode > 2)
+            return fail(r, OXN_E_MODE_ARGS, 3);
         need[0] = m * k * 4;
-        need[1] = n * k * 2;
+        need[1] = code + n * k * 2;
         need[2] = m * n * 4;
     } else if (moe) {
         if (!m || m > 32 || !k || k > 2048 || (k & 127) || !n || n > 512 || (n & 127) ||
@@ -1239,7 +1240,7 @@ static __attribute__((noinline)) int op_fitq2(const struct oxn_cmd *c, struct ox
     if (bf) {
         rc = oxn_bf16_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
                           (const uint16_t *)(uintptr_t)g.slot[a[0]].va,
-                          (const uint16_t *)(uintptr_t)g.slot[a[1]].va,
+                          (const uint16_t *)(uintptr_t)g.slot[a[1]].va + code / 2,
                           (uint8_t *)(uintptr_t)g.slot[a[2]].va, a, r->v);
     } else if (moe) {
         rc = oxn_moe_fitq_run(

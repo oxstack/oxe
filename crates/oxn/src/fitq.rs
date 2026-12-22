@@ -270,12 +270,15 @@ pub struct Expert<'a> {
 /// Fixed workspace, M64 panels and exact gate/up dot history for A8 refinement.
 /// Reuse x only when the down panel cannot overwrite x's preserved sums and alpha.
 pub(crate) fn moe_vtcm(k: usize, ff: usize) -> usize {
+    moe_qfloat_vtcm(k, ff) + 3 * k * ff
+}
+pub(crate) fn moe_qfloat_vtcm(k: usize, ff: usize) -> usize {
     let panels = if 68 * ff > 64 * k {
         (68 * k).next_multiple_of(2048) + 68 * ff
     } else {
         68 * k
     };
-    (512 << 10) + panels.next_multiple_of(2048) + 512 * ff + 3 * k * ff
+    (512 << 10) + panels.next_multiple_of(2048) + 512 * ff
 }
 
 pub(crate) fn moe_sizes(
@@ -390,7 +393,7 @@ impl<'a> Staging<'a> {
         experts: &[Expert],
     ) -> Result<Self, String> {
         let sizes = layout(k, ff, experts)?;
-        if (backend.vtcm_bytes() as usize) < moe_vtcm(k, ff) {
+        if (backend.vtcm_bytes() as usize) < moe_qfloat_vtcm(k, ff) {
             return Err("FITQ2_MOE: insufficient VTCM".into());
         }
         Self::allocate(backend, sizes)
@@ -448,7 +451,7 @@ impl<'a> Staging<'a> {
             || offset > w.len
             || wb > w.len - offset
             || yb > y.len
-            || (self.backend.vtcm_bytes() as usize) < moe_vtcm(k, ff)
+            || (self.backend.vtcm_bytes() as usize) < moe_qfloat_vtcm(k, ff)
         {
             return Err("FITQ2_MOE: buffer or VTCM size".into());
         }
@@ -603,6 +606,7 @@ impl ResidentMoe<'_> {
             return Err("FITQ2_MOE: output size".into());
         }
         let mut cmd = self.cmd;
+        self.check_vtcm(0)?;
         cmd[7] |= 1;
         let t = std::time::Instant::now();
         let v = self.backend.execute_moe(cmd)?;
@@ -636,6 +640,7 @@ impl ResidentMoe<'_> {
         self.invoke(dst.as_mut_ptr().cast(), self.yb, 0)
     }
     /// Opt in to QFloat A8 rounding without half-step replay. Emu returns the FP32 reference.
+    /// Exceptional inputs can require a retry with the full refinement workspace.
     pub fn run_qfloat(&mut self, dst: &mut [f32]) -> Result<Stats, String> {
         if dst.len() != self.yb / 4 {
             return Err("FITQ2_MOE: output size".into());
@@ -649,7 +654,17 @@ impl ResidentMoe<'_> {
         }
         self.invoke(dst.as_mut_ptr().cast(), self.yb / 2, 2)
     }
+    fn check_vtcm(&self, flags: u32) -> Result<(), String> {
+        if flags & 8 == 0
+            && (self.backend.vtcm_bytes() as usize)
+                < moe_vtcm(self.cmd[4] as usize, self.cmd[5] as usize)
+        {
+            return Err("FITQ2_MOE: insufficient VTCM for refinement".into());
+        }
+        Ok(())
+    }
     fn invoke(&mut self, dst: *mut u8, bytes: usize, flags: u32) -> Result<Stats, String> {
+        self.check_vtcm(flags)?;
         let mut cmd = self.cmd;
         cmd[7] |= flags;
         let v = self.backend.execute_moe(cmd)?;

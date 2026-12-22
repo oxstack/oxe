@@ -59,7 +59,7 @@ enum oxn_op {
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
     OXN_OP_DSA    = 25, /* FP16 HMX DeepSeek Sparse Attention (resident <=4096, streaming <=65535); see common/oxn_dsa_check.h */
     OXN_OP_CERT_INT = 29, /* ACT, OUT, count of independent 64x32x32 integer tiles */
-    /* x,w,y slots, M,K,N, zero, mode. Row-major FP32 x, BF16 w tiles per oxn_tiles.h.
+    /* x,w,y slots, M,K,N, 128-byte aligned weight byte offset, mode. Row-major FP32 x, BF16 w tiles per oxn_tiles.h.
      * Y [M,N] FP32 (0 ordered, host replays NaN lanes, 1 QFloat),
      * or mode 2 HMX row-major halves. Reserve 4*M*N bytes. */
     OXN_OP_BF16_GEMM = 32,

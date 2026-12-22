@@ -171,6 +171,7 @@ fn parity() {
             (2048, 512),
             (512, 2048),
             (2048, 2048),
+            (128, 65552), // partial workgroup must participate in both LDS barriers
             (2048, 65536),
             (2048, 248320),
         ] {

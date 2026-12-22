@@ -190,6 +190,10 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                          ((mode & 1) && !COPY(meta[i % 3].alpha, alpha + offset * 4, rows * 4))))
                         goto bad;
                     job.bank = b;
+                    if (job.packed && code == 3) {
+                        atomic_init(&job.completed[0], 0);
+                        atomic_init(&job.completed[1], 0);
+                    }
                     if (mode == 2 && !i && !row && !col) {
                         drain(dq, &pending);
                         job.repeats = 128;
@@ -253,10 +257,24 @@ bad:
 int oxn_bf16_run(uint8_t *v, unsigned bytes, dma_queue *dq, struct oxn_hvx_pool *pool,
                  const uint16_t *x, const uint16_t *w, uint8_t *y, const uint32_t *a, uint32_t *stats) {
     unsigned m = a[3], k = a[4], n = a[5], mode = a[7], pending = 0;
-    unsigned wb = k * 64, limit = 512, count = mode == 2 ? 3 : 2;
-    /* Two half outputs occupy the same space as one FP32 output. */
-    while (limit && 2048 + count * wb + limit * ((mode == 2 ? 6 : 4) * k + 128) > bytes) limit /= 2;
-    if (limit < 32) return 1;
+    unsigned wb = k * 64, limit = m, count = mode == 2 ? 3 : 2;
+    /* Prioritize resident rows, then group whole column panels. Each
+     * HMX panel needs three weight banks and two half output banks. */
+    unsigned row_bytes = (mode == 2 ? 6 : 4) * k;
+    if (bytes < 2048 + count * wb) return 1;
+    unsigned capacity = ((bytes - 2048 - count * wb) / (row_bytes + 128)) & ~31u;
+    if (capacity < 32) return 1;
+    if (limit > capacity) limit = capacity;
+    unsigned group = 1;
+    if (mode == 2) {
+        for (unsigned c = 8; c > 1; c -= 2)
+            if (n % (32 * c) == 0 &&
+                2048 + limit * row_bytes + c * (count * wb + 192 * limit) <= bytes) {
+                group = c;
+                break;
+            }
+    }
+    wb *= group;
     if (!oxn_hvx_pool_enter(pool)) return 2;
     uint64_t start = HAP_perf_get_qtimer_count();
     volatile uint32_t *sc = (void *)v;
@@ -264,7 +282,7 @@ int oxn_bf16_run(uint8_t *v, unsigned bytes, dma_queue *dq, struct oxn_hvx_pool 
     uint16_t *banks = (void *)(v + 2048), *act = banks + count * (wb / 2);
     uint32_t *input = (void *)(act + (mode == 2 ? limit * k : 0));
     uint32_t *out = input + limit * k;
-    struct bf16_job job = {.k = k, .mode = mode, .act = act, .x = input};
+    struct bf16_job job = {.k = k, .mode = mode, .panels = group, .act = act, .x = input};
     for (unsigned r = 0; r < m; r += limit) {
         unsigned rows = job.rows = m - r < limit ? m - r : limit, xb = rows * k * 4;
         if (!push(dq, &pending, input, x + 2 * r * k, xb, xb, xb, 1)) goto bad_bf;
@@ -286,20 +304,25 @@ int oxn_bf16_run(uint8_t *v, unsigned bytes, dma_queue *dq, struct oxn_hvx_pool 
             oxn_hvx_pool_wait(pool);
             /* Tick i converts panel i, computes i-1 and drains i-2. The
              * DMA engine fills bank i+1 while HVX and HMX are busy. */
-            unsigned panels = n / 32;
+            unsigned panels = n / (32 * group), span = wb / 2;
+            unsigned bank_words = group * rows * 16;
+            /* DMA reads the row-major scratch while HMX rotates output banks.
+             * The next drain protects it before HVX can overwrite it. */
+            job.linear = group > 1 ? out + 2 * bank_words : 0;
             for (unsigned i = 0; i < panels + 2; i++) {
                 drain(dq, &pending);
-                if (i + 1 < panels && !push(dq, &pending, banks + (i + 1) % 3 * 32 * k,
-                                            w + (i + 1) * 32 * k, wb, wb, wb, 1)) goto bad_bf;
-                job.w = i < panels ? banks + i % 3 * 32 * k : 0;
-                job.out = i >= 2 ? out + (i % 2) * rows * 16 : 0;
+                if (i + 1 < panels && !push(dq, &pending, banks + (i + 1) % 3 * span,
+                                            w + (i + 1) * span, wb, wb, wb, 1)) goto bad_bf;
+                job.w = i < panels ? banks + i % 3 * span : 0;
+                job.out = i >= 2 ? out + (i % 2) * bank_words : 0;
                 oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_bf16_panel, &job);
                 if (i && i <= panels)
-                    oxn_hmx_dot_block((uint16_t *)(out + ((i - 1) % 2) * rows * 16), 1, 1, act,
-                                      banks + (i - 1) % 3 * 32 * k, (uint16_t *)v, rows / 32, 1, k / 32);
+                    oxn_hmx_dot_block((uint16_t *)(out + ((i - 1) % 2) * bank_words), 1, rows / 32, act,
+                                      banks + (i - 1) % 3 * span, (uint16_t *)v, rows / 32, group, k / 32);
                 oxn_hvx_pool_wait(pool);
-                if (i >= 2 && !push(dq, &pending, y + (r * n + (i - 2) * 32) * 2, job.out,
-                                    n * 2, 64, 64, rows)) goto bad_bf;
+                if (i >= 2 && !push(dq, &pending, y + r * n * 2 + (i - 2) * group * 64,
+                                    job.linear ? job.linear : job.out, n * 2, group * 64,
+                                    group * 64, rows)) goto bad_bf;
             }
         }
         drain(dq, &pending);

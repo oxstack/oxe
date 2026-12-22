@@ -740,13 +740,16 @@ impl crate::fitq::sealed::Engine for Emu {
     fn execute_bf16(&mut self, a: [u32; 8]) -> Result<u32, String> {
         use crate::bf16::{float, weight, Shape};
         use crate::tiles::{f32_to_half, half_to_f32};
-        let [x, w, y, m, k, n, reserved, mode] = a.map(|v| v as usize);
-        let sizes = Shape { m, k, n }.sizes()?;
+        let [x, w, y, m, k, n, offset, mode] = a.map(|v| v as usize);
+        let mut sizes = Shape { m, k, n }.sizes()?;
+        sizes[1] = sizes[1].checked_add(offset).ok_or("BF16: offset")?;
         let t = self.sessions.first().ok_or("BF16: session")?;
         if x == w
             || x == y
             || w == y
-            || reserved != 0
+            || offset & 127 != 0
+            || sizes[1] > 64 << 20
+            || (self.vtcm as usize) < crate::bf16::minimum(k, mode == 2)
             || mode > 2
             || [x, w, y]
                 .into_iter()
@@ -759,7 +762,7 @@ impl crate::fitq::sealed::Engine for Emu {
         let (a, b) = unsafe {
             (
                 std::slice::from_raw_parts(t[x].ptr.cast::<f32>(), m * k),
-                std::slice::from_raw_parts(t[w].ptr.cast::<u16>(), n * k),
+                std::slice::from_raw_parts(t[w].ptr.add(offset).cast::<u16>(), n * k),
             )
         };
         let convert = |v| {
@@ -827,7 +830,11 @@ impl crate::fitq::sealed::Engine for Emu {
             desc.push((pair[0] as usize, [code(g)?, code(u)?, code(d)?]));
         }
         let sizes = moe_sizes(k, ff, &desc)?;
-        let vtcm = crate::fitq::moe_vtcm(k, ff);
+        let vtcm = if t & 8 != 0 {
+            crate::fitq::moe_qfloat_vtcm(k, ff)
+        } else {
+            crate::fitq::moe_vtcm(k, ff)
+        };
         if vtcm > self.vtcm as usize
             || tab
                 .get(w)
