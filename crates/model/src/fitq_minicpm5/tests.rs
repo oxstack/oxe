@@ -16,6 +16,24 @@ mod aarch64 {
         dense: 128,
         vocab: 128,
     };
+    fn canon(v: &Value) -> String {
+        match v {
+            Value::Object(m) => {
+                let mut sorted: Vec<_> = m.iter().collect();
+                sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+                let inner: Vec<_> = sorted
+                    .into_iter()
+                    .map(|(k, x)| format!("{}:{}", serde_json::to_string(k).unwrap(), canon(x)))
+                    .collect();
+                format!("{{{}}}", inner.join(","))
+            }
+            Value::Array(a) => {
+                let inner: Vec<_> = a.iter().map(canon).collect();
+                format!("[{}]", inner.join(","))
+            }
+            _ => v.to_string(),
+        }
+    }
     fn sha(b: &[u8]) -> String {
         format!("{:x}", Sha256::digest(b))
     }
@@ -234,10 +252,10 @@ mod aarch64 {
                 fs::write(path.join("mini.safetensors"), file).unwrap();
             }
             let id = json!({"tensors":identity,"tensor_sha256":root["meta"]["tensor_sha256"]});
-            root["meta"]["weights_sha256"] = json!(sha(id.to_string().as_bytes()));
+            root["meta"]["weights_sha256"] = json!(sha(canon(&id).as_bytes()));
             root["meta"]["signature"] = json!("0".repeat(64));
-            root["meta"]["signature"] = json!(sha(root.to_string().as_bytes()));
-            let doc = root.to_string();
+            root["meta"]["signature"] = json!(sha(canon(&root).as_bytes()));
+            let doc = canon(&root);
             if v2 {
                 fs::write(path.join("fitq_manifest.json"), doc).unwrap();
             } else {
