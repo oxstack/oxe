@@ -5,14 +5,36 @@ use fitq::{activation::Activation128, code::CodeId, descriptor::TileOrder};
 use oxn::fitq::{Code, Output, Scale, Shape as HmxShape, Staging};
 
 impl NemoFitq {
+    /// Verify complete 64-row panels through exact integer staging. A
+    /// shortened replay only needs the retained prefix on the CPU.
+    pub fn verify_copy_hexagon(
+        &mut self,
+        pending: u32,
+        draft: &[u32],
+        stage: &mut Staging<'_>,
+    ) -> Result<Vec<u32>> {
+        if self.qfloat {
+            return Err(invalid());
+        }
+        let mut work = Workspace::new(self, draft.len() >= 63)?;
+        self.verify_tiles(pending, draft, |engine, tile| {
+            engine.run(
+                tile,
+                Some(&mut |store, id, x, rows| query(store, id, x, stage, false, &mut work, rows)),
+                false,
+            )
+        })
+    }
+
     /// Bounded-output counterpart for long prompts. A 64 x 4096 x 8192
     /// Plain8 staging envelope covers all Nano panels, including dense down
     /// (submitted as K128 partials).
     pub fn prefill_hexagon_last(&mut self, tokens: &[u32], stage: &mut Staging<'_>) -> Result<Row> {
         let qfloat = self.qfloat;
+        let mut work = Workspace::new(self, tokens.len() >= 64)?;
         self.run(
             tokens,
-            Some(&mut |store, id, x| query(store, id, x, stage, qfloat)),
+            Some(&mut |store, id, x, rows| query(store, id, x, stage, qfloat, &mut work, rows)),
             true,
         )?
         .pop()
@@ -22,11 +44,66 @@ impl NemoFitq {
     /// supplies staging for the largest panel. Short tails run on CPU.
     pub fn prefill_hexagon(&mut self, tokens: &[u32], stage: &mut Staging<'_>) -> Result<Batch> {
         let qfloat = self.qfloat;
+        let mut work = Workspace::new(self, tokens.len() >= 64)?;
         self.run(
             tokens,
-            Some(&mut |store, id, x| query(store, id, x, stage, qfloat)),
+            Some(&mut |store, id, x, rows| query(store, id, x, stage, qfloat, &mut work, rows)),
             false,
         )
+    }
+}
+// Retained across all layers and tiles in a prefill. Output rows belong
+// to the caller and may outlive the next submission.
+#[derive(Default)]
+struct Workspace {
+    scratch: Row,
+    act: Vec<i8>,
+    alpha: Row,
+    row: Row,
+    packed: Vec<u8>,
+    out: Row,
+    input: Vec<i8>,
+    plain: Vec<u8>,
+    raw: Vec<i32>,
+}
+impl Workspace {
+    fn new(model: &NemoFitq, full_tile: bool) -> Result<Self> {
+        if !full_tile {
+            return Ok(Self::default());
+        }
+        // Only validated trunk matrices can reach placed(). Keep the
+        // vocabulary and the routed expert bank out of this envelope.
+        let (mut k, mut n, mut packed) = (0, 0, 0);
+        for &id in model.layers.iter().flat_map(|(_, l)| l.m.values()) {
+            let d = model.store.descriptors[id];
+            if d.order != TileOrder::InputMajor || !d.n.is_multiple_of(32) {
+                continue;
+            }
+            k = k.max(d.k as usize);
+            n = n.max(d.n as usize);
+            if d.n > 8192 && d.code != CodeId::Plain8 {
+                // At most one byte per weight in a repacked panel.
+                packed = packed.max((d.k as usize).checked_mul(8192).ok_or_else(invalid)?);
+            }
+        }
+        fn buffer<T>(rows: usize, cols: usize) -> Result<Vec<T>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(rows.checked_mul(cols).ok_or_else(invalid)?)
+                .map_err(Error::other)?;
+            Ok(v)
+        }
+        let panel = n.min(8192);
+        Ok(Self {
+            scratch: buffer(1, n)?,
+            row: buffer(1, n)?,
+            act: buffer(64, k)?,
+            alpha: buffer(64, k / 128)?,
+            packed: buffer(1, packed)?,
+            out: buffer(64, panel)?,
+            raw: buffer(64, panel)?,
+            input: buffer(64, 128)?,
+            plain: buffer(128, panel)?,
+        })
     }
 }
 fn query(
@@ -35,7 +112,9 @@ fn query(
     x: &Batch,
     stage: &mut Staging<'_>,
     qfloat: bool,
-) -> Result<Batch> {
+    work: &mut Workspace,
+    rows: &mut [f32],
+) -> Result<()> {
     let d = store.descriptors[id];
     if d.order != TileOrder::InputMajor {
         return Err(invalid());
@@ -58,11 +137,21 @@ fn query(
     };
     // An input-major matrix is a sequence of K16 strips. Split wide
     // GDP keys (9216) and dense up (12288) only at rotation boundaries.
-    let mut scratch = vec![];
-    let p = store.projection(id, &mut scratch)?;
+    let Workspace {
+        scratch,
+        act,
+        alpha,
+        row,
+        packed,
+        out,
+        input,
+        plain,
+        raw,
+    } = work;
+    let p = store.projection(id, scratch)?;
     let signs = store.signs(id)?.as_chunks::<16>().0;
-    let mut act = Vec::with_capacity(shape.m * shape.k);
-    let mut alpha = Vec::with_capacity(shape.m * shape.k / 128);
+    act.clear();
+    alpha.clear();
     for row in x {
         for (b, block) in row.as_chunks::<128>().0.iter().enumerate() {
             let a = Activation128::prepare(block, signs.get(b))?;
@@ -70,10 +159,8 @@ fn query(
             alpha.push(a.scale);
         }
     }
-    let row: Row = p.scales.iter().map(|s| s * d.unit).collect();
-    let mut rows = vec![vec![0.; shape.n]; shape.m];
-    let mut packed = Vec::new();
-    let mut out = Vec::new();
+    row.clear();
+    row.extend(p.scales.iter().map(|s| s * d.unit));
     for start in (0..shape.n).step_by(8192) {
         let n = (shape.n - start).min(8192);
         let panel = HmxShape { n, ..shape };
@@ -87,13 +174,13 @@ fn query(
             for strip in p.weights.chunks_exact(shape.n * stride) {
                 packed.extend_from_slice(&strip[start * stride..][..n * stride]);
             }
-            &packed
+            &packed[..]
         };
         let scales = &row[start..][..n];
         out.resize(shape.m * n, 0.);
         if let Some(bits) = p.out_signs.filter(|_| shape.k <= 8192) {
             let scale = Scale {
-                alpha: &alpha,
+                alpha,
                 unit: 1.,
                 row: scales,
                 signs: &bits[start / 8..][..n / 8],
@@ -101,12 +188,12 @@ fn query(
             stage
                 .run(
                     panel,
-                    &act,
+                    act,
                     weights,
                     if qfloat {
-                        Output::ScaledQFloat(scale, &mut out)
+                        Output::ScaledQFloat(scale, out)
                     } else {
-                        Output::Scaled(scale, &mut out)
+                        Output::Scaled(scale, out)
                     },
                 )
                 .map_err(Error::other)?;
@@ -114,9 +201,7 @@ fn query(
             // Dense down has K=12288. Preserve the exact K128 reduction
             // order and perform the inverse rotation once after the sum.
             let blocks = shape.k / 128;
-            let mut input = Vec::with_capacity(shape.m * 128);
-            let mut plain = Vec::with_capacity(n * 128);
-            let mut raw = vec![0; out.len()];
+            raw.resize(out.len(), 0);
             out.fill(0.);
             for b in 0..blocks {
                 input.clear();
@@ -134,12 +219,7 @@ fn query(
                     &weights[b * stride..][..stride]
                 };
                 stage
-                    .run(
-                        HmxShape { k: 128, ..panel },
-                        &input,
-                        w,
-                        Output::Raw(&mut raw),
-                    )
+                    .run(HmxShape { k: 128, ..panel }, input, w, Output::Raw(raw))
                     .map_err(Error::other)?;
                 for ((dst, src), a) in out
                     .chunks_exact_mut(n)
@@ -163,11 +243,11 @@ fn query(
         if !out.iter().all(|v| v.is_finite()) {
             return Err(invalid());
         }
-        for (dst, y) in rows.iter_mut().zip(out.chunks_exact(n)) {
+        for (dst, y) in rows.chunks_exact_mut(shape.n).zip(out.chunks_exact(n)) {
             dst[start..][..n].copy_from_slice(y);
         }
     }
-    Ok(rows)
+    Ok(())
 }
 
 fn inverse(dst: &mut [f32], bits: &[u8]) {
@@ -260,4 +340,17 @@ fn integer_equivalence() {
         }
     }
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+pub(super) fn check_allocations(model: &NemoFitq, stage: &mut Staging<'_>) {
+    let id = model.layers[0].1.m["up"];
+    let d = model.store.descriptors[id];
+    let x = vec![vec![1.; d.k as usize]; 64];
+    let mut rows = vec![0.; d.n as usize * 64];
+    let mut work = Workspace::new(model, true).unwrap();
+    let mut run = || query(&model.store, id, &x, stage, false, &mut work, &mut rows).unwrap();
+    let before = crate::test_alloc::local_count();
+    run();
+    assert_eq!(crate::test_alloc::local_count(), before);
 }

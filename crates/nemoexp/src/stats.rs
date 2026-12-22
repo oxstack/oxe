@@ -91,7 +91,7 @@ pub(crate) struct Stats {
     pub verify_cold_misses_total: u64,
     pub mtp_draft_vocab_rows: u64,
     // Per width: bursts, sum of per-layer unions, cold loads.
-    pub verify_by_width: [[u64; 3]; crate::MAX_VERIFY_ROWS],
+    pub verify_by_width: Vec<[u64; 3]>,
     pub drafted: u64,
     pub accepted: u64,
     pub episodic_drafts: u64,
@@ -123,6 +123,9 @@ impl Stats {
         self.verify_rows_total += rows as u64;
         self.verify_unique_experts_total += unique;
         self.verify_cold_misses_total += misses;
+        if self.verify_by_width.len() < rows {
+            self.verify_by_width.resize(rows, [0; 3]);
+        }
         let [n, u, m] = &mut self.verify_by_width[rows - 1];
         *n += 1;
         *u += unique;

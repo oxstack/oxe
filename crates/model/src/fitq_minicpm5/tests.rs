@@ -3,6 +3,22 @@ use super::*;
 mod aarch64 {
     use super::*;
     use fitq::activation::{ActivationCache, ActivationKey};
+    use std::alloc::{GlobalAlloc, Layout, System};
+    thread_local! {static ALLOCATIONS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+    #[global_allocator]
+    static PROBE: Probe = Probe;
+    struct Probe;
+    // SAFETY: preserve the system allocator's layout and pointer contract.
+    unsafe impl GlobalAlloc for Probe {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCATIONS.with(|n| n.set(n.get().wrapping_add(1)));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(p, layout) }
+        }
+    }
+
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeMap, fs, time::Duration};
@@ -501,6 +517,50 @@ mod aarch64 {
             assert_eq!(engine.position(), 2);
             equal(&engine.decode(second)?, &serial.decode(second)?);
         }
+        if v2 {
+            let mut reference = Engine::bind(&checkpoint, MINI, 132, None)?;
+            let mut trajectory = vec![7];
+            for i in 0..129 {
+                let row = reference.decode(trajectory[i])?;
+                trajectory.push(verify(&row, 0., Proposal::None, || unreachable!())?.token);
+            }
+            let mut wide = Engine::bind(&checkpoint, MINI, 132, None)?;
+            let mut emu = oxn::emu::Emu::new(8 << 20, 1);
+            let drafts: Vec<_> = trajectory[1..128]
+                .iter()
+                .map(|&token| Proposal::Point { token })
+                .collect();
+            assert_eq!(
+                wide.verify_with_backend(
+                    7,
+                    &drafts,
+                    0.,
+                    || unreachable!(),
+                    &mut Prefill::Emulator(&mut emu)
+                )?,
+                trajectory[1..129]
+            );
+            for width in [16, 32, 64, 104, 128] {
+                for keep in [width, width - 1, width / 2] {
+                    wide.rewind(0, None)?;
+                    let mut draft: Vec<_> = trajectory[1..width]
+                        .iter()
+                        .map(|&token| Proposal::Point { token })
+                        .collect();
+                    if keep < width {
+                        draft[keep - 1] = Proposal::Point {
+                            token: trajectory[keep] ^ 1,
+                        };
+                    }
+                    let result = wide.verify_burst(7, &draft, 0., || unreachable!())?;
+                    assert_eq!(result, trajectory[1..=keep]);
+                    assert_eq!(wide.position(), keep);
+                    reference.rewind(0, None)?;
+                    let want = reference.prefill(&trajectory[..=keep], &mut Prefill::Cpu)?;
+                    equal(&wide.decode(trajectory[keep])?, &want);
+                }
+            }
+        }
         let before = engine.kv.clone();
         let mut excessive = [0.; 128];
         excessive[0] = 1. + 5e-11;
@@ -619,7 +679,13 @@ mod aarch64 {
                 out_signs: None,
             };
             let mut expected = Vec::new();
-            m.project(&blocks, 0, 128, &mut expected)?;
+            expected.resize(blocks.len() / (m.plan.k / 128) * 128, 0.);
+            let mut tile = Vec::with_capacity(m.plan.k / 128 * CPU_TILE);
+            let before = ALLOCATIONS.get();
+            m.project(&blocks, 0, 128, &mut expected, &mut tile)?;
+            assert_eq!(ALLOCATIONS.get(), before);
+            #[cfg(target_arch = "aarch64")]
+            assert_eq!(fitq::counters::scalar_fallbacks(), 0);
             let mut actual = Vec::new();
             let mut backend = Prefill::Emulator(&mut emu);
             let mut stage = npu::staging(&mut backend, MINI)?;

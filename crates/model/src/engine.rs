@@ -355,6 +355,13 @@ struct LBuf<T> {
     raw: Raw<T>,
     stride: usize,
 }
+// With more workers than experts the entire bank enters the two
+// cooperative phases. There is no whole-expert phase in this case.
+fn expert_waves(k: usize, nt: usize) -> (usize, usize) {
+    let rem = k % nt;
+    (k - rem, rem)
+}
+
 // Offset consecutive MiniCPM5 slots by one extra cache line.
 fn expert_stride(ne: usize) -> usize {
     if ne == 2048 {
@@ -644,6 +651,7 @@ struct ThreadState {
     /// MTP entry: [enorm(embd); hnorm(h)] (empty without MTP)
     cat: Vec<f32>,
     /// multi-lane MoE: union of the lanes' experts, and of their (expert, block) units
+    route_lanes: Vec<u128>,
     uni_e: Vec<u32>,
     uni_u: Vec<(u32, u32)>,
     prof: Prof,
@@ -1682,6 +1690,11 @@ impl ScratchShape {
                 Vec::new()
             },
             cat: vec![0.0; mtp_width],
+            route_lanes: if is_lane0 && d.n_expert <= 512 {
+                vec![0; d.n_expert]
+            } else {
+                Vec::new()
+            },
             uni_e: if is_lane0 {
                 Vec::with_capacity(lanes * k_used)
             } else {
@@ -1784,6 +1797,8 @@ pub struct Engine<'a> {
     #[cfg(feature = "hyperdrive")]
     gpu: crate::hyperdrive::Target,
     planes: std::sync::OnceLock<PlaneHead>,
+    #[cfg(test)]
+    plane_partitions: [AtomicUsize; 2],
     head_rows: Vec<Vec<u32>>,
     route_forest: bool,
     reject_witness: bool,
@@ -3131,6 +3146,8 @@ impl<'a> Engine<'a> {
             #[cfg(feature = "hyperdrive")]
             gpu: crate::hyperdrive::Target::new(),
             planes: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            plane_partitions: Default::default(),
             head_rows: Vec::new(),
             route_forest: kernels_sys::forest::enabled(),
             reject_witness: std::env::var("OXE_REJECT_WITNESS").as_deref() == Ok("on"),
@@ -5496,6 +5513,10 @@ impl<'a> Engine<'a> {
     /// exhaustive dispatch on every return, including speculative early exits.
     #[must_use]
     pub fn argmax_head_scope(&mut self) -> impl Drop + 'static {
+        self.enter_argmax_scope()
+    }
+
+    fn enter_argmax_scope(&self) -> impl Drop + 'static {
         struct Scope(std::sync::Arc<AtomicUsize>);
         impl Drop for Scope {
             fn drop(&mut self) {
@@ -6992,6 +7013,60 @@ impl<'a> Engine<'a> {
         let g = self.verify(pool, &[token]);
         self.commit(1);
         g[0]
+    }
+
+    /// Greedy MiniCPM5 copy burst. Each physical verify obeys the current
+    /// attention kernel boundary and slot budget. The caller supplies the
+    /// output limit and stop predicate since earlier tiles are committed
+    /// before later ones are scored. The last output is still pending.
+    pub fn verify_context_copy<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        pending: u32,
+        draft: &[u32],
+        mut stop: impl FnMut(u32) -> bool,
+    ) -> Result<Vec<u32>, String> {
+        if self.plan.desc.arch != "minicpm5_moe"
+            || self.is_fast_mode()
+            || draft.len() >= 128
+            || draft.len() >= self.n_ctx.saturating_sub(self.pos())
+            || pending as usize >= self.plan.desc.n_vocab
+            || draft
+                .iter()
+                .any(|&id| id as usize >= self.plan.desc.n_vocab)
+        {
+            return Err("invalid strict MiniCPM5 copy window".into());
+        }
+        #[cfg(feature = "f32-reference")]
+        if self.f32_reference.is_some() {
+            return Err("reference mode requires sequential steps".into());
+        }
+        let mut inputs = [pending; 128];
+        inputs[1..=draft.len()].copy_from_slice(draft);
+        let mut out = Vec::with_capacity(draft.len() + 1);
+        loop {
+            let base = out.len();
+            // The engine owns the physical lane budget. Recheck attention
+            // boundaries at each tile even within a single proposal.
+            let tile = self.verify_lanes().min(draft.len() + 1 - base);
+            let n = self.speculative_lanes_at(self.pos(), tile);
+            // Only singleton tails won with the plane screen. Keep the
+            // direct wide head for full tiles, even under a joint override.
+            let winners = if n == 1 {
+                let _head = self.enter_argmax_scope();
+                self.verify(pool, &inputs[base..base + n])
+            } else {
+                self.verify(pool, &inputs[base..base + n])
+            };
+            for (i, &id) in winners[..n].iter().enumerate() {
+                out.push(id);
+                if stop(id) || draft.get(base + i) != Some(&id) {
+                    self.commit(i + 1);
+                    return Ok(out);
+                }
+            }
+            self.commit(n);
+        }
     }
 
     /// Run `tokens` at positions pos..pos+n as one batch-invariant run (every lane computes
@@ -13212,6 +13287,58 @@ impl<'a> Engine<'a> {
         ts.ids[..ts.k_eff].iter().position(|&x| x as u32 == e)
     }
 
+    // Each worker already owns a lane-zero task list. Build its union in
+    // first-use order and record the users once for gate, up and down.
+    fn route_union(tss: &mut [ThreadState], experts: usize) {
+        const { assert!(MAX_BATCH_ROWS <= 128) }
+        let (first, rest) = tss.split_first_mut().unwrap();
+        first.uni_e.clear();
+        let masks = &mut first.route_lanes;
+        if experts <= 512 {
+            masks.resize(experts, 0);
+            masks.fill(0);
+        }
+        for (lane, ids) in std::iter::once(&first.ids[..first.k_eff])
+            .chain(rest.iter().map(|ts| &ts.ids[..ts.k_eff]))
+            .enumerate()
+        {
+            for &id in ids {
+                let e = id as u32;
+                if experts <= 512 {
+                    let mask = &mut masks[e as usize];
+                    if *mask == 0 {
+                        first.uni_e.push(e);
+                    }
+                    *mask |= 1u128 << lane;
+                } else if !first.uni_e.contains(&e) {
+                    first.uni_e.push(e);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn expert_users(tss: &[ThreadState], e: u32, users: &mut [(usize, usize)]) -> usize {
+        if tss.len() > 1 && !tss[0].route_lanes.is_empty() {
+            let mut mask = tss[0].route_lanes[e as usize];
+            let n = mask.count_ones() as usize;
+            for user in &mut users[..n] {
+                let lane = mask.trailing_zeros() as usize;
+                *user = (lane, Self::slot_of(&tss[lane], e).unwrap());
+                mask &= mask - 1;
+            }
+            return n;
+        }
+        let mut n = 0;
+        for (lane, ts) in tss.iter().enumerate() {
+            if let Some(j) = Self::slot_of(ts, e) {
+                users[n] = (lane, j);
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// L1-fused expert-parallel MoE: execute one complete routed expert `e` across all lanes
     /// `users = [(ln, slot_j), ...]`: gate(ff_exp) + up(ff_exp) -> SwiGLU (L1) -> quantize (L1) ->
     /// full contiguous down(n_embd) -> slot-indexed `self.scratch.epart[ln][slot_j * stride..]`.
@@ -13736,18 +13863,17 @@ impl<'a> Engine<'a> {
             && n == 1
             && ((!self.cpm5_expert && placement.is_none())
                 || (self.cpm5_expert
-                    && self.split_wave2.unwrap_or((9..=12).contains(&nt))
+                    && self.split_wave2.unwrap_or(matches!(nt, 7 | 9..=12))
                     && !self.planar_active
                     && self.expert_arena.is_none()
                     && self.ws.sidecar.is_none()))
             && !streaming
-            && k0 > nt
+            && (self.cpm5_expert || k0 > nt)
             && k0 % nt != 0
         {
             // Wave 1 (no barrier): each of the `nt` threads runs `full / nt` whole L1-fused experts.
             let tid = placement.map_or(tid, |p| p.rank(tid));
-            let rem = k0 % nt;
-            let full = k0 - rem;
+            let (full, rem) = expert_waves(k0, nt);
             let per = full / nt;
             let j0 = tid * per;
             for j in j0..j0 + per {
@@ -13882,28 +14008,8 @@ impl<'a> Engine<'a> {
                 t0.moe_tasks.push((t0.ids[j] as u32, 0));
             }
         } else if d.n_expert <= 512 {
-            let (t0, rest) = tss.split_at_mut(1);
-            let t0 = &mut t0[0];
-            let mut counts = [0u8; 512];
-            t0.uni_e.clear();
-            for ln in 0..n {
-                let k_ln = if ln == 0 {
-                    t0.k_eff
-                } else {
-                    rest[ln - 1].k_eff
-                };
-                for j in 0..k_ln {
-                    let e = if ln == 0 {
-                        t0.ids[j]
-                    } else {
-                        rest[ln - 1].ids[j]
-                    } as usize;
-                    if counts[e] == 0 {
-                        t0.uni_e.push(e as u32);
-                    }
-                    counts[e] += 1;
-                }
-            }
+            Self::route_union(tss, d.n_expert);
+            let t0 = &mut tss[0];
             // Single-pass O(U) bucket-by-nu (descending MAX_LANES..=1).
             // Only split hot experts into 2 token-halves when `nu > exp_vl_max` (already >
             // single-pass `mv_lanes` width: `16` for Q4_K/Q6_K/Q8_0, `8` for others) OR when
@@ -13936,7 +14042,7 @@ impl<'a> Engine<'a> {
                 };
             let mut bcnt = [0usize; MAX_BATCH_ROWS + 1];
             for &e in &t0.uni_e {
-                let c = counts[e as usize] as usize;
+                let c = t0.route_lanes[e as usize].count_ones() as usize;
                 bcnt[c] += if c >= split_min && nt > 1 { 2 } else { 1 };
             }
             let mut total = 0usize;
@@ -13947,7 +14053,7 @@ impl<'a> Engine<'a> {
             }
             t0.moe_tasks.resize(total, (0, 0));
             for &e in &t0.uni_e {
-                let c = counts[e as usize] as usize;
+                let c = t0.route_lanes[e as usize].count_ones() as usize;
                 let pos = boff[c];
                 if c >= split_min && nt > 1 {
                     t0.moe_tasks[pos] = (e, 1);
@@ -14030,13 +14136,7 @@ impl<'a> Engine<'a> {
         let run_expert = |tss: &mut [ThreadState], task: usize| {
             let (e, half) = tss[0].moe_tasks[task];
             let mut users = [(0usize, 0usize); MAX_BATCH_ROWS];
-            let mut nu = 0;
-            for (ln, ts) in tss.iter().enumerate() {
-                if let Some(j) = Self::slot_of(ts, e) {
-                    users[nu] = (ln, j);
-                    nu += 1;
-                }
-            }
+            let nu = Self::expert_users(tss, e, &mut users);
             let slice = match half {
                 1 => &users[..nu / 2],
                 2 => &users[nu / 2..nu],
@@ -14188,7 +14288,6 @@ impl<'a> Engine<'a> {
         }
     }
 
-    #[expect(clippy::needless_range_loop)]
     fn moe_gate_up(
         &self,
         tss: &mut [ThreadState],
@@ -14230,28 +14329,12 @@ impl<'a> Engine<'a> {
         // lanes: the union of the lanes' experts (lane-major first use), split evenly; each
         // unit runs for every lane that routed to that expert, while its rows are in cache.
         if n > 1 {
-            let (t0, rest) = tss.split_at_mut(1);
-            let t0 = &mut t0[0];
-            t0.uni_e.clear();
+            Self::route_union(tss, d.n_expert);
+            let t0 = &mut tss[0];
             t0.uni_u.clear();
-            for ln in 0..n {
-                let k_ln = if ln == 0 {
-                    t0.k_eff
-                } else {
-                    rest[ln - 1].k_eff
-                };
-                for j in 0..k_ln {
-                    let e = if ln == 0 {
-                        t0.ids[j]
-                    } else {
-                        rest[ln - 1].ids[j]
-                    } as u32;
-                    if !t0.uni_e.contains(&e) {
-                        t0.uni_e.push(e);
-                        for b in 0..bpe {
-                            t0.uni_u.push((e, b as u32));
-                        }
-                    }
+            for &e in &t0.uni_e {
+                for b in 0..bpe {
+                    t0.uni_u.push((e, b as u32));
                 }
             }
         }
@@ -14268,7 +14351,7 @@ impl<'a> Engine<'a> {
         };
         for u in my {
             let mut users = [(0usize, 0usize); MAX_BATCH_ROWS];
-            let mut nu = 0;
+            let nu;
             let (e, b) = if n == 1 {
                 let (j, b) = (u / bpe, u % bpe);
                 users[0] = (0, j);
@@ -14276,12 +14359,7 @@ impl<'a> Engine<'a> {
                 (tss[0].ids[j] as u32, b)
             } else {
                 let (e, b) = tss[0].uni_u[u];
-                for ln in 0..n {
-                    if let Some(j) = Self::slot_of(&tss[ln], e) {
-                        users[nu] = (ln, j);
-                        nu += 1;
-                    }
-                }
+                nu = Self::expert_users(tss, e, &mut users);
                 (e, b as usize)
             };
             let users = &users[..nu];
@@ -15226,6 +15304,10 @@ impl<'a> Engine<'a> {
                         .store(watch[j].score.to_bits(), Relaxed);
                 }
             }
+        }
+        #[cfg(test)]
+        if plane_eligible && rows.len() >= 2 {
+            self.plane_partitions[usize::from(selected)].fetch_add(1, Relaxed);
         }
         // Plane partitions have fixed owners. A failed partition must fall back
         // on its own rows, so it cannot join the dynamic head queue.
@@ -16454,6 +16536,19 @@ mod w4c_oryon_tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cooperative_waves() {
+        for nt in 6..=12 {
+            for k in [8, 16] {
+                let (full, rem) = expert_waves(k, nt);
+                assert_eq!(full + rem, k);
+                assert_eq!(full % nt, 0);
+                assert!(rem < nt);
+                assert_eq!(full == 0, nt > k);
+            }
+        }
     }
 
     #[test]
@@ -20927,6 +21022,128 @@ mod w5c_tests {
     }
 
     #[test]
+    #[ignore = "requires MINICPM5_GGUF and room for the file-backed weight cache"]
+    fn minicpm5_live_copy_windows() {
+        let path = std::path::PathBuf::from(std::env::var_os("MINICPM5_GGUF").unwrap());
+        let cpus = sched::online_allowed_cpus();
+        let cpus = &cpus[..cpus.len().min(7)];
+        let g = Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        assert_eq!(desc.arch, "minicpm5_moe");
+        let plan = Plan::build(&g.header, &desc, cpus.len(), 512).unwrap();
+        plan.check_coverage().unwrap();
+        let ws = WeightStore::load(
+            g,
+            &plan,
+            &LoadOptions {
+                backing: Backing::File,
+                verify: Verify::Sample,
+                threads: cpus.len(),
+                cache_dir: None,
+                progress: false,
+                thp_collapse: false,
+                mlock: false,
+                sha_from_env: false,
+                tight_mini: None,
+                fault_in: None,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        let pool = Pool::new(cpus, Duration::from_micros(50)).unwrap();
+        let mut eng = Engine::with_options(
+            &plan,
+            &ws,
+            cfg512(),
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                mtp: None,
+                kv_type: None,
+            },
+        )
+        .unwrap();
+        let mut tokens = vec![7];
+        let mut gold = Vec::with_capacity(128);
+        for i in 0..129 {
+            tokens.push(eng.step(&pool, tokens[i]));
+            if i < 128 {
+                gold.push(eng.logits().to_vec());
+            }
+        }
+        let last = eng.logits().to_vec();
+        // Argmax-only calls leave stale logit buffers. Compare exhaustive
+        // rows separately, then require every copy winner and replay state.
+        eng.reset();
+        for start in (0..128).step_by(MAX_LANES) {
+            let got = eng.verify(&pool, &tokens[start..start + MAX_LANES]);
+            for lane in 0..MAX_LANES {
+                assert_eq!(got[lane], tokens[start + lane + 1]);
+                assert!(same_bits(eng.logits_lane(lane), &gold[start + lane]));
+            }
+            eng.commit(MAX_LANES);
+        }
+        drop(gold);
+        // Isolate verification throughput with a known perfect proposal.
+        // Time the same trajectory and include the full vocabulary head.
+        let mut samples: [Vec<f64>; 5] = Default::default();
+        for pass in 0..4 {
+            for index in 0..samples.len() {
+                let j = (pass + index) % samples.len();
+                eng.reset();
+                let before = eng.plane_partitions[1].load(Relaxed);
+                let start = std::time::Instant::now();
+                match j {
+                    0 | 1 => {
+                        let _screen = (j == 1).then(|| eng.argmax_head_scope());
+                        for i in 0..128 {
+                            assert_eq!(eng.step(&pool, tokens[i]), tokens[i + 1]);
+                        }
+                    }
+                    2 | 3 => {
+                        let width = if j == 2 { 16 } else { 32 };
+                        for start in (0..128).step_by(width) {
+                            let g = eng.verify(&pool, &tokens[start..start + width]);
+                            assert_eq!(g[..width], tokens[start + 1..start + width + 1]);
+                            eng.commit(width);
+                        }
+                    }
+                    _ => assert_eq!(
+                        eng.verify_context_copy(&pool, 7, &tokens[1..128], |_| false)
+                            .unwrap(),
+                        tokens[1..129]
+                    ),
+                }
+                let elapsed = start.elapsed().as_secs_f64();
+                if j == 4 {
+                    assert_eq!(eng.plane_partitions[0].load(Relaxed), 0);
+                    assert_eq!(eng.plane_partitions[1].load(Relaxed), before);
+                }
+                if pass > 0 {
+                    samples[j].push(elapsed);
+                }
+                assert_eq!(eng.step(&pool, tokens[128]), tokens[129]);
+                assert!(same_bits(eng.logits(), &last));
+            }
+        }
+        for (name, mut times) in ["serial", "serial screen", "16-row", "32-row", "128-window"]
+            .into_iter()
+            .zip(samples)
+        {
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{name} {} threads {:.3} ms {:.3} tok/s",
+                cpus.len(),
+                times[1] * 1000.,
+                128. / times[1]
+            );
+        }
+        let counts = eng.plane_partitions.each_ref().map(|n| n.load(Relaxed));
+        println!("plane partitions {counts:?}");
+        assert!(counts[1] > 0);
+        assert_eq!(counts[0], 0);
+    }
+
+    #[test]
     fn v0513_1e_verify_32_lanes_linear_copy_bit_exact_parity() {
         let dir = std::env::temp_dir().join(format!("oxe-v0513-1e-burst32-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -20963,6 +21180,26 @@ mod w5c_tests {
                     e
                 };
 
+                if nth == 1 && attn_fused {
+                    let serial = make_eng();
+                    let mut trajectory = vec![7];
+                    for i in 0..129 {
+                        trajectory.push(serial.step(&pool, trajectory[i]));
+                    }
+                    for keep in [32, 33, 103, 128] {
+                        let engine = make_eng();
+                        let mut draft = trajectory[1..128].to_vec();
+                        if keep < 128 {
+                            draft[keep - 1] ^= 1;
+                        }
+                        let got = engine
+                            .verify_context_copy(&pool, 7, &draft, |_| false)
+                            .unwrap();
+                        assert_eq!(got, trajectory[1..=keep]);
+                        assert_eq!(engine.pos(), keep);
+                        assert_eq!(engine.step(&pool, trajectory[keep]), trajectory[keep + 1]);
+                    }
+                }
                 // Ground-truth sequential T=1 step() over prefix + 32 linear tokens + follow_tok.
                 let ref_eng = make_eng();
                 for &t in &prefix {

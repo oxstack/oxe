@@ -17330,8 +17330,13 @@ mod tests {
         );
     }
 
+    // Cooperative Vulkan submissions share process-wide slot buffers.
+    // Each parity case owns both slots through readback and comparison.
+    static VK_PARITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn pf_attention_hybrid_gpu_cpu_kv_head_split_minicpm5_f16_and_nanbeige_q8_parity() {
+        let _slots = VK_PARITY.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("oxe-v0510-hybrid-kv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -17688,6 +17693,7 @@ mod tests {
 
     #[test]
     fn w9_4_token_range_split_balance_and_bit_exact_parity() {
+        let _slots = VK_PARITY.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Verify exact causal FLOP balance for MiniCPM5 (H_kv=2) & Nanbeige (H_kv=8) across 1K/2K
         let q_1k = hybrid_gpu_token_split(1024, 0, 8, None).expect("1K token split");
         assert_eq!(q_1k % 16, 0);
@@ -18159,6 +18165,7 @@ mod tests {
     #[test]
     #[expect(clippy::manual_is_multiple_of)]
     fn v0513_t1b_dualpipe_ua_ub_token_split_bit_exact_parity() {
+        let _slots = VK_PARITY.lock().unwrap_or_else(|e| e.into_inner());
         // Verify full DualPipe `uA` (`slot 0` [0..q_gpu_a) || CPU [q_gpu_a..n_a)) +
         // `uB` (`slot 1` [0..q_gpu_b) || CPU [q_gpu_b..n_b)) parity on MiniCPM5 (F16 gated GQA16)
         // and Nanbeige (KV8 ungated GQA6) for BOTH `p0 = 0` AND `p0 = 256` (multi-chunk!),

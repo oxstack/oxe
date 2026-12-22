@@ -141,9 +141,10 @@ impl Matrix<'_> {
         a: &[Activation128],
         start: usize,
         len: usize,
-        out: &mut Vec<f32>,
+        out: &mut [f32],
+        tile: &mut Vec<Activation128>,
     ) -> Result<()> {
-        out.resize(a.len() / (self.plan.k / 128) * len, 0.);
+        ensure(out.len() == a.len() / (self.plan.k / 128) * len)?;
         let projection = Projection {
             plan: self.plan,
             weights: self.weights,
@@ -156,13 +157,13 @@ impl Matrix<'_> {
             projection.project_range(start, len, a, out, Backend::Auto)?;
         } else {
             // CPU kernels take block-major tiles of at most sixteen rows.
-            let mut tile = Vec::with_capacity(blocks * CPU_TILE);
+            ensure(tile.capacity() >= blocks * CPU_TILE)?;
             for (i, y) in out.chunks_mut(len * CPU_TILE).enumerate() {
                 tile.clear();
                 for block in a.chunks_exact(rows) {
                     tile.extend_from_slice(&block[i * CPU_TILE..][..y.len() / len]);
                 }
-                projection.project_range(start, len, &tile, y, Backend::Auto)?;
+                projection.project_range(start, len, tile, y, Backend::Auto)?;
             }
         }
         ensure(out.iter().all(|x| x.is_finite()))
@@ -325,7 +326,7 @@ impl Scratch<'_> {
             g.heads * HEAD,
             HEAD,
             &mut self.y,
-            |start, len, y, scores| {
+            |start, len, y, scores, _| {
                 y.clear();
                 y.resize(rows * len, 0.);
                 for (i, row) in y.chunks_exact_mut(len).enumerate() {
@@ -526,6 +527,32 @@ impl<'a> Engine<'a> {
         prepare(&self.w.head, &s.a, &mut s.blocks)?;
         self.team.parallel.project(&self.w.head, &s.blocks, out)
     }
+    /// Greedy context copy. The SAM holds committed history only.
+    pub fn verify_copy(
+        &mut self,
+        pending: u32,
+        sam: &crate::dflash::SuffixAutomaton,
+        ladder: &mut crate::dflash::CopyLadder,
+        limit: usize,
+        backend: &mut Prefill<'_>,
+    ) -> Result<Vec<u32>> {
+        ensure(self.pos < self.context && sam.len() == self.pos)?;
+        let draft = ladder.propose(sam, pending, limit.min(self.context - self.pos - 1));
+        let mut proposals = [Proposal::None; 127];
+        for (slot, &token) in proposals.iter_mut().zip(draft) {
+            *slot = Proposal::Point { token };
+        }
+        let result = self.verify_with_backend(
+            pending,
+            &proposals[..draft.len()],
+            0.,
+            || unreachable!(),
+            backend,
+        )?;
+        ladder.observe(result.len() - 1);
+        Ok(result)
+    }
+
     /// Score a linear DSpark burst in one native batch. `pending` is already
     /// verified, but not yet in KV. Return accepted drafts followed by the
     /// first replacement (or bonus); the final returned token is pending.
@@ -537,32 +564,72 @@ impl<'a> Engine<'a> {
         temperature: f32,
         mut uniform: impl FnMut() -> f64,
     ) -> Result<Vec<u32>> {
-        ensure(
-            drafts.len() < CPU_TILE
-                && drafts.len() < self.context - self.pos
-                && (pending as usize) < self.g.vocab,
-        )?;
+        self.verify_with_backend(
+            pending,
+            drafts,
+            temperature,
+            &mut uniform,
+            &mut Prefill::Cpu,
+        )
+    }
 
-        ensure(temperature.is_finite() && temperature >= 0.)?;
-        let mut input = [pending; CPU_TILE];
+    /// Validate the entire proposal before touching KV. Only publish the
+    /// committed cursor after all evaluated tiles succeed. A rejection at a
+    /// tile boundary must use the next draft, never a synthetic bonus.
+    pub fn verify_with_backend(
+        &mut self,
+        pending: u32,
+        drafts: &[Proposal<'_>],
+        temperature: f32,
+        mut uniform: impl FnMut() -> f64,
+        backend: &mut Prefill<'_>,
+    ) -> Result<Vec<u32>> {
+        ensure(
+            drafts.len() < 128
+                && drafts.len() < self.context - self.pos
+                && (pending as usize) < self.g.vocab
+                && temperature.is_finite()
+                && temperature >= 0.,
+        )?;
+        let mut input = [pending; 128];
         for (i, &draft) in drafts.iter().enumerate() {
             input[i + 1] = validate(self.g.vocab, draft)?.ok_or_else(invalid)?;
         }
-        self.forward(&input[..drafts.len() + 1], self.pos, None)?;
-        let mut logits = std::mem::take(&mut self.scratch.logits);
-        let status = self.head(false, &mut logits);
-        self.scratch.logits = logits;
-        status?;
-        let logits = &self.scratch.logits;
+        let mut stage: Option<Stage<'_>> = None;
+        #[cfg(any(test, feature = "npu-prefill"))]
+        if drafts.len() + 1 >= BATCH && !matches!(backend, Prefill::Cpu) {
+            ensure(!self.npu.qfloat)?;
+            stage = Some(npu::staging(backend, self.g)?);
+        }
+        #[cfg(not(any(test, feature = "npu-prefill")))]
+        let _ = backend;
         let mut result = Vec::with_capacity(drafts.len() + 1);
-        for (row, draft) in logits
-            .chunks_exact(self.g.vocab)
-            .zip(drafts.iter().copied().chain([Proposal::None]))
-        {
-            let decision = decide(row, temperature, draft, &mut uniform)?;
-            result.push(decision.token);
-            if !decision.accepted {
-                break;
+        'tiles: while result.len() <= drafts.len() {
+            let start = result.len();
+            let remaining = drafts.len() + 1 - start;
+            let device = stage.is_some() && remaining >= BATCH;
+            let width = if device {
+                BATCH
+            } else {
+                remaining.min(CPU_TILE)
+            };
+            self.forward(
+                &input[start..start + width],
+                self.pos + start,
+                if device { stage.as_mut() } else { None },
+            )?;
+            let mut logits = std::mem::take(&mut self.scratch.logits);
+            let status = self.head(false, &mut logits);
+            self.scratch.logits = logits;
+            status?;
+            ensure(self.scratch.logits.len() == width * self.g.vocab)?;
+            for row in self.scratch.logits.chunks_exact(self.g.vocab) {
+                let draft = drafts.get(result.len()).copied().unwrap_or(Proposal::None);
+                let decision = decide(row, temperature, draft, &mut uniform)?;
+                result.push(decision.token);
+                if !decision.accepted {
+                    break 'tiles;
+                }
             }
         }
         self.pos += result.len();

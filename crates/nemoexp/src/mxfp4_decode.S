@@ -22,18 +22,6 @@
 .byte 0x80,0xbc-\d,0xc0-\d,0xc2-\d,0xc4-\d,0xc6-\d,0xc8-\d,0xca-\d
 .endr
 
-.macro up_row ptr, lo, hi, fail
-    ldrb w6, [\ptr], #1
-    ldr q4, [\ptr], #16
-    sub w6, w6, #114
-    cmp w6, #14
-    b.hi \fail
-    ldr q5, [x7, x6, lsl #4]
-    and v6.16b, v4.16b, v31.16b
-    ushr v7.16b, v4.16b, #4
-    tbl \lo\().16b, {v5.16b}, v6.16b
-    tbl \hi\().16b, {v5.16b}, v7.16b
-.endm
 
 // Cold exact FP32 decode + ordered accumulate for one row block at [ptr] (17 bytes).
 // Clobbers w6, w10, w11, w12, v4..v7, v24..v28; leaves v0..v3 (other lanes), v29..v31 untouched.
@@ -124,16 +112,15 @@
     ins \vreg\().s[3], w16
 .endm
 
-.macro step cvt, kind
-    ldr q28, [x1], #16
+.macro step cvt, kind, input
     \cvt v4.4s, v24.\kind
     \cvt v5.4s, v25.\kind
     \cvt v6.4s, v26.\kind
     \cvt v7.4s, v27.\kind
-    fmul v4.4s, v4.4s, v28.4s
-    fmul v5.4s, v5.4s, v28.4s
-    fmul v6.4s, v6.4s, v28.4s
-    fmul v7.4s, v7.4s, v28.4s
+    fmul v4.4s, v4.4s, \input\().4s
+    fmul v5.4s, v5.4s, \input\().4s
+    fmul v6.4s, v6.4s, \input\().4s
+    fmul v7.4s, v7.4s, \input\().4s
     fadd v0.4s, v0.4s, v4.4s
     fadd v1.4s, v1.4s, v5.4s
     fadd v2.4s, v2.4s, v6.4s
@@ -145,11 +132,24 @@
     \op v25.8h, \b\().\kind, #8
     \op v26.8h, \c\().\kind, #8
     \op v27.8h, \d\().\kind, #8
-    step fcvtl, 4h
-    step fcvtl2, 8h
+    ldp q28, q29, [x1], #32
+    step fcvtl, 4h, v28
+    step fcvtl2, 8h, v29
 .endm
 
 // Four rows share a single token. Handles all exponents e=0..=255 inline (always returns 1).
+// A single trailing row aliases all four source cursors. Only lane zero
+// is consumed. The reduction order and block bounds are identical.
+OXE_FUNC_BEGIN(nemo_mx_up1_tail)
+OXE_SYM(nemo_mx_up1_tail):
+    movi v31.16b, #15
+    adr x7, 7b
+    mov x4, x0
+    mov x5, x0
+    mov x8, x0
+    b 79f
+OXE_FUNC_END(nemo_mx_up1_tail)
+
 OXE_FUNC_BEGIN(nemo_mx_up1)
 OXE_SYM(nemo_mx_up1):
     movi v31.16b, #15
@@ -157,22 +157,47 @@ OXE_SYM(nemo_mx_up1):
     add x4, x0, x2
     add x5, x4, x2
     add x8, x5, x2
+79:
     movi v0.4s, #0
     movi v1.4s, #0
     movi v2.4s, #0
     movi v3.4s, #0
 2:
-    up_row x0, v16, v17, 80f
-    up_row x4, v18, v19, 81f
-    up_row x5, v20, v21, 82f
-    up_row x8, v22, v23, 83f
+    ldrb w10, [x0]
+    ldrb w11, [x4]
+    ldrb w12, [x5]
+    ldrb w13, [x8]
+3:
+    .macro decode_next ptr, exp, lo, hi, fail
+    sub w6, \exp, #114
+    ldr q4, [\ptr, #1]
+    add \ptr, \ptr, #17
+    cmp w6, #14
+    b.hi \fail
+    ldr q5, [x7, x6, lsl #4]
+    and v6.16b, v4.16b, v31.16b
+    ushr v7.16b, v4.16b, #4
+    tbl \lo\().16b, {v5.16b}, v6.16b
+    tbl \hi\().16b, {v5.16b}, v7.16b
+    .endm
+    decode_next x0, w10, v16, v17, 80f
+    decode_next x4, w11, v18, v19, 81f
+    decode_next x5, w12, v20, v21, 82f
+    decode_next x8, w13, v22, v23, 83f
+    subs x2, x2, #17
+    b.eq 4f
+    // Fetch the next exponent quartet before the current FP32 reduction.
+    ldrb w10, [x0]
+    ldrb w11, [x4]
+    ldrb w12, [x5]
+    ldrb w13, [x8]
+4:
     up_half v16, v18, v20, v22, shll, 8b
     up_half v16, v18, v20, v22, shll2, 16b
     up_half v17, v19, v21, v23, shll, 8b
     up_half v17, v19, v21, v23, shll2, 16b
+    b.ne 3b
 6:
-    subs x2, x2, #17
-    b.ne 2b
     faddp v0.4s, v0.4s, v1.4s
     faddp v2.4s, v2.4s, v3.4s
     faddp v0.4s, v0.4s, v2.4s
@@ -205,6 +230,8 @@ OXE_SYM(nemo_mx_up1):
     up1_cold_row x5, x1, v2, v30, w9
     up1_cold_row x8, x1, v3, v30, w9
     add x1, x1, #128
+    subs x2, x2, #17
+    b.ne 2b
     b 6b
 OXE_FUNC_END(nemo_mx_up1)
 
@@ -537,6 +564,7 @@ OXE_FUNC_END(\name)
 
 make_up_n nemo_mxfp4_up2, 2
 make_up_n nemo_mxfp4_up3, 3
+make_up_n nemo_mxfp4_up4, 4
 make_up_n nemo_mxfp4_up5, 5
 make_up_n nemo_mxfp4_up6, 6
 make_up_n nemo_mxfp4_up7, 7
@@ -1154,6 +1182,165 @@ OXE_SYM(nemo_mxfp4_up4_2r):
     ldr q27, [x8], #16
     b 2b
 OXE_FUNC_END(nemo_mxfp4_up4_2r)
+
+// Two shared weight rows. Each token has two ordered FP32 accumulators.
+// x4..7, x17 and x19..21 are independent input cursors.
+.macro wide_lane ptr, a, b
+    ldp q26, q27, [\ptr], #32
+    fmul v28.4s, v22.4s, v26.4s
+    fmul v29.4s, v23.4s, v26.4s
+    fadd \a\().4s, \a\().4s, v28.4s
+    fadd \b\().4s, \b\().4s, v29.4s
+    fmul v28.4s, v24.4s, v27.4s
+    fmul v29.4s, v25.4s, v27.4s
+    fadd \a\().4s, \a\().4s, v28.4s
+    fadd \b\().4s, \b\().4s, v29.4s
+.endm
+.macro wide_half a,b,op,kind,n
+    \op v20.8h, \a\().\kind, #8
+    \op v21.8h, \b\().\kind, #8
+    fcvtl v22.4s, v20.4h
+    fcvtl v23.4s, v21.4h
+    fcvtl2 v24.4s, v20.8h
+    fcvtl2 v25.4s, v21.8h
+    wide_lane x4,v0,v8
+    wide_lane x5,v1,v9
+    wide_lane x6,v2,v10
+    wide_lane x7,v3,v11
+    wide_lane x17,v4,v12
+.if \n >= 6
+    wide_lane x19,v5,v13
+.endif
+.if \n >= 7
+    wide_lane x20,v6,v14
+.endif
+.if \n >= 8
+    wide_lane x21,v7,v15
+.endif
+.endm
+
+.macro wide_pair name,n
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
+    stp d8,d9,[sp,#-96]!
+    stp d10,d11,[sp,#16]
+    stp d12,d13,[sp,#32]
+    stp d14,d15,[sp,#48]
+    stp x19,x20,[sp,#64]
+    str x21,[sp,#80]
+    adr x16,7b
+    movi v31.16b,#15
+    mov x13,#17
+    madd x8,x2,x13,x0
+    ldp x4,x5,[x1]
+    ldp x6,x7,[x1,#16]
+    ldp x17,x19,[x1,#32]
+    ldp x20,x21,[x1,#48]
+    movi v0.4s,#0
+    movi v1.4s,#0
+    movi v2.4s,#0
+    movi v3.4s,#0
+    movi v4.4s,#0
+    movi v5.4s,#0
+    movi v6.4s,#0
+    movi v7.4s,#0
+    movi v8.4s,#0
+    movi v9.4s,#0
+    movi v10.4s,#0
+    movi v11.4s,#0
+    movi v12.4s,#0
+    movi v13.4s,#0
+    movi v14.4s,#0
+    movi v15.4s,#0
+2:
+    ldrb w12,[x0]
+    ldr q26,[x0,#1]
+    ldrb w13,[x8]
+    ldr q27,[x8,#1]
+    up_row_dec v16,v17,w12,v26,8f
+    up_row_dec v18,v19,w13,v27,8f
+    wide_half v16,v18,shll,8b,\n
+    wide_half v16,v18,shll2,16b,\n
+    wide_half v17,v19,shll,8b,\n
+    wide_half v17,v19,shll2,16b,\n
+3:
+    add x0,x0,#17
+    add x8,x8,#17
+    subs x2,x2,#1
+    b.ne 2b
+    faddp v0.4s,v0.4s,v1.4s
+    faddp v2.4s,v2.4s,v3.4s
+    faddp v4.4s,v4.4s,v5.4s
+    faddp v6.4s,v6.4s,v7.4s
+    faddp v8.4s,v8.4s,v9.4s
+    faddp v10.4s,v10.4s,v11.4s
+    faddp v12.4s,v12.4s,v13.4s
+    faddp v14.4s,v14.4s,v15.4s
+    faddp v0.4s,v0.4s,v2.4s
+    faddp v4.4s,v4.4s,v6.4s
+    faddp v8.4s,v8.4s,v10.4s
+    faddp v12.4s,v12.4s,v14.4s
+    stp q0,q4,[x3]
+    stp q8,q12,[x3,#32]
+    ldp x19,x20,[sp,#64]
+    ldr x21,[sp,#80]
+    ldp d10,d11,[sp,#16]
+    ldp d12,d13,[sp,#32]
+    ldp d14,d15,[sp,#48]
+    ldp d8,d9,[sp],#96
+    ret
+8:
+    adr x11,1b
+    ldr q23,[x11]
+    mov w11,#0x200000
+.if \n >= 1
+    cold_row_tok x0,x4,v0,v23,w11
+    cold_row_tok x8,x4,v8,v23,w11
+    add x4,x4,#128
+.endif
+.if \n >= 2
+    cold_row_tok x0,x5,v1,v23,w11
+    cold_row_tok x8,x5,v9,v23,w11
+    add x5,x5,#128
+.endif
+.if \n >= 3
+    cold_row_tok x0,x6,v2,v23,w11
+    cold_row_tok x8,x6,v10,v23,w11
+    add x6,x6,#128
+.endif
+.if \n >= 4
+    cold_row_tok x0,x7,v3,v23,w11
+    cold_row_tok x8,x7,v11,v23,w11
+    add x7,x7,#128
+.endif
+.if \n >= 5
+    cold_row_tok x0,x17,v4,v23,w11
+    cold_row_tok x8,x17,v12,v23,w11
+    add x17,x17,#128
+.endif
+.if \n >= 6
+    cold_row_tok x0,x19,v5,v23,w11
+    cold_row_tok x8,x19,v13,v23,w11
+    add x19,x19,#128
+.endif
+.if \n >= 7
+    cold_row_tok x0,x20,v6,v23,w11
+    cold_row_tok x8,x20,v14,v23,w11
+    add x20,x20,#128
+.endif
+.if \n >= 8
+    cold_row_tok x0,x21,v7,v23,w11
+    cold_row_tok x8,x21,v15,v23,w11
+    add x21,x21,#128
+.endif
+    b 3b
+OXE_FUNC_END(\name)
+.endm
+wide_pair nemo_mxfp4_up5_2r,5
+wide_pair nemo_mxfp4_up6_2r,6
+wide_pair nemo_mxfp4_up7_2r,7
+wide_pair nemo_mxfp4_up8_2r,8
+
 
 // Shared-tile sparse W_down across N tokens (1..=16) for 1..=4 consecutive
 // 32-output tiles. Scale deltas stay hoisted in v8..v15 across all active

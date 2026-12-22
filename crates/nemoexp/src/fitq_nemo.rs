@@ -86,7 +86,7 @@ impl NemoFitqBudget {
     }
 }
 
-type Query<'a> = dyn FnMut(&Store, usize, &Batch) -> Result<Batch> + 'a;
+type Query<'a> = dyn FnMut(&Store, usize, &Batch, &mut [f32]) -> Result<()> + 'a;
 
 pub struct NemoFitq {
     store: Store,
@@ -98,6 +98,8 @@ pub struct NemoFitq {
     context: usize,
     position: usize,
     previous: Option<Row>,
+    shadow: Vec<(Gdp, usize)>,
+    streams: Vec<[Row; 3]>,
     budget: NemoFitqBudget,
     logit_budget: u64,
     qfloat: bool,
@@ -179,7 +181,24 @@ impl NemoFitq {
                 .try_reserve_exact(context * crate::tq4::words_for_dim(s.idx))
                 .map_err(Error::other)?;
         }
+        let shadow = layers
+            .iter()
+            .map(|(b, _)| {
+                let mut g = Gdp::default();
+                if b.mixer == Mixer::Gdp {
+                    g.conv
+                        .try_reserve_exact(3 * s.heads * (4 * s.dk + 3 * s.dv))
+                        .map_err(Error::other)?;
+                    g.state
+                        .try_reserve_exact(s.heads * s.dk * s.dv)
+                        .map_err(Error::other)?;
+                }
+                Ok((g, 0))
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            shadow,
+            streams: Vec::with_capacity(64),
             store,
             root,
             layers,
@@ -219,6 +238,75 @@ impl NemoFitq {
     }
     pub fn decode(&mut self, token: u32) -> Result<Row> {
         Ok(self.prefill(&[token])?.remove(0))
+    }
+
+    /// Score up to 128 inputs in bounded tiles. The returned final token
+    /// is pending. On rejection replay only the retained inputs from the
+    /// recurrent checkpoint, including the MTP teacher history.
+    pub fn verify_copy(&mut self, pending: u32, draft: &[u32]) -> Result<Vec<u32>> {
+        self.verify_tiles(pending, draft, |engine, tile| engine.prefill(tile))
+    }
+
+    fn verify_tiles(
+        &mut self,
+        pending: u32,
+        draft: &[u32],
+        mut score: impl FnMut(&mut Self, &[u32]) -> Result<Batch>,
+    ) -> Result<Vec<u32>> {
+        if draft.len() >= crate::MAX_VERIFY_ROWS
+            || draft.len() >= self.context - self.position
+            || pending as usize >= self.shape.vocab
+            || draft.iter().any(|&t| t as usize >= self.shape.vocab)
+        {
+            return Err(invalid());
+        }
+        let mut tokens = [pending; crate::MAX_VERIFY_ROWS];
+        tokens[1..1 + draft.len()].copy_from_slice(draft);
+        let mut result = Vec::with_capacity(draft.len() + 1);
+        for tile in tokens[..=draft.len()].chunks(64) {
+            let base = self.position;
+            let previous = self.previous.clone();
+            for ((b, l), (g, len)) in self.layers.iter().zip(&mut self.shadow) {
+                if b.mixer == Mixer::Gdp {
+                    g.conv.clone_from(&l.gdp.conv);
+                    g.state.clone_from(&l.gdp.state);
+                    g.oldest = l.gdp.oldest;
+                }
+                *len = l.kv.len(self.shape);
+            }
+            let mtp_len = self.mtp.as_ref().map(|l| l.kv.len(self.shape));
+            let rows = score(self, tile)?;
+            let mut keep = 0;
+            for row in &rows {
+                let id = crate::engine::winner_row(row);
+                let accepted = draft.get(result.len()) == Some(&id);
+                result.push(id);
+                keep += 1;
+                if !accepted {
+                    break;
+                }
+            }
+            drop(rows);
+            if keep < tile.len() {
+                for ((b, l), (g, len)) in self.layers.iter_mut().zip(&mut self.shadow) {
+                    if b.mixer == Mixer::Gdp {
+                        std::mem::swap(&mut l.gdp, g);
+                    }
+                    l.kv.truncate(self.shape, *len);
+                }
+                if let (Some(l), Some(len)) = (&mut self.mtp, mtp_len) {
+                    l.kv.truncate(self.shape, len);
+                }
+                self.previous = previous;
+                self.position = base;
+                self.prefill_last(&tile[..keep])?;
+                break;
+            }
+            if draft.get(result.len() - 1) != result.last() {
+                break;
+            }
+        }
+        Ok(result)
     }
 
     /// Return every causal row. Use prefill_last to bound output memory
@@ -286,24 +374,31 @@ impl NemoFitq {
     ) -> Result<Batch> {
         let s = self.shape;
         let store = &self.store;
-        let mut streams = Vec::new();
-        for &t in tokens {
+        if self.streams.len() < tokens.len() {
+            self.streams.resize_with(tokens.len(), Default::default);
+        }
+        let streams = &mut self.streams[..tokens.len()];
+        for (&t, [a, b, c]) in tokens.iter().zip(&mut *streams) {
             let x = self.root.embed(store, s, t)?;
-            streams.push([x.clone(), x.clone(), x]);
+            a.clone_from(&x);
+            b.clone_from(&x);
+            *c = x;
         }
         for (b, l) in &mut self.layers {
-            let (x, r) = read(&streams, &l.w.v["attn_read"], l.w.v.get("moe_read"));
+            let (x, r) = read(streams, &l.w.v["attn_read"], l.w.v.get("moe_read"));
             let a = l.mix(store, s, b.mixer, x, hook)?;
             let v = &l.w.v;
-            write(&mut streams, a, &v["attn_mix"], &v["attn_write"]);
+            write(streams, &a, &v["attn_mix"], &v["attn_write"]);
+            store.team.scratch.lock().unwrap().residual = a;
             if b.ffn != Ffn::None {
-                let x = read(&streams, &v["ffn_read"], None).0;
+                let x = read(streams, &v["ffn_read"], None).0;
                 let y = l.ffn(store, &mut self.arena, x, r, hook)?;
-                write(&mut streams, y, &v["ffn_mix"], &v["ffn_write"]);
+                write(streams, &y, &v["ffn_mix"], &v["ffn_write"]);
+                store.team.scratch.lock().unwrap().residual = y;
             }
         }
         let v = &self.root.w.v;
-        let h = normalized(read(&streams, &v["head_read"], None).0, &v["output_norm"]);
+        let h = normalized(read(streams, &v["head_read"], None).0, &v["output_norm"]);
         if let Some(mtp) = &mut self.mtp {
             let mut inputs = vec![];
             for (&t, hidden) in tokens.iter().zip(&h) {
@@ -357,33 +452,9 @@ impl Layer {
         e
     }
     fn project(&self, store: &Store, key: &str, x: &Batch) -> Result<Batch> {
-        if let Some(&id) = self.m.get(key) {
-            let mut rows = Vec::with_capacity(x.len());
-            for tile in x.chunks(16) {
-                let mut scratch = store.team.scratch.lock().unwrap();
-                let parallel::Scratch {
-                    blocks,
-                    scales,
-                    columns,
-                    output: out,
-                    ..
-                } = &mut *scratch;
-                let p = store.projection(id, scales)?;
-                parallel::prepare(blocks, tile, p.plan.k, store.signs(id)?)?;
-                store.team.project(&p, blocks, out, columns)?;
-                if !out.iter().all(|v| v.is_finite()) {
-                    return Err(invalid());
-                }
-                rows.extend(
-                    out.chunks_exact(store.descriptors[id].n as usize)
-                        .map(<[f32]>::to_vec),
-                );
-            }
-            Ok(rows)
-        } else {
-            self.control(store, key, x)
-        }
+        self.placed(store, key, x, &mut None)
     }
+
     fn placed(
         &self,
         store: &Store,
@@ -391,13 +462,50 @@ impl Layer {
         x: &Batch,
         hook: &mut Option<&mut Query<'_>>,
     ) -> Result<Batch> {
-        if let (Some(f), Some(&id)) = (hook, self.m.get(key)) {
-            let d = store.descriptors[id];
-            if d.order == fitq::descriptor::TileOrder::InputMajor && d.n.is_multiple_of(32) {
-                return f(store, id, x);
+        let Some(&id) = self.m.get(key) else {
+            return self.control(store, key, x);
+        };
+        let d = store.descriptors[id];
+        let n = d.n as usize;
+        let mut scratch = store.team.scratch.lock().unwrap();
+        let mut rows = match key {
+            "up" => std::mem::take(&mut scratch.hidden),
+            "o" | "down" => std::mem::take(&mut scratch.residual),
+            _ => Vec::new(),
+        };
+        rows.resize_with(x.len(), Vec::new);
+        let parallel::Scratch {
+            blocks,
+            scales,
+            columns,
+            output: out,
+            ..
+        } = &mut *scratch;
+        let copy = |dst: &mut [Row], flat: &[f32]| {
+            for (row, src) in dst.iter_mut().zip(flat.chunks_exact(n)) {
+                row.clear();
+                row.extend_from_slice(src);
+            }
+        };
+        if let Some(f) = hook.as_mut().filter(|_| {
+            d.order == fitq::descriptor::TileOrder::InputMajor && d.n.is_multiple_of(32)
+        }) {
+            // Device staging is independent of the reusable output slab.
+            out.resize(x.len().checked_mul(n).ok_or_else(invalid)?, 0.);
+            f(store, id, x, out)?;
+            copy(&mut rows, out);
+        } else {
+            let p = store.projection(id, scales)?;
+            for (tile, dst) in x.chunks(16).zip(rows.chunks_mut(16)) {
+                parallel::prepare(blocks, tile, p.plan.k, store.signs(id)?)?;
+                store.team.project(&p, blocks, out, columns)?;
+                if !out.iter().all(|v| v.is_finite()) {
+                    return Err(invalid());
+                }
+                copy(dst, out);
             }
         }
-        self.project(store, key, x)
+        Ok(rows)
     }
     fn append(
         &mut self,
@@ -499,6 +607,7 @@ impl Layer {
             *a = crate::mxfp4::squared_relu(*a)
         }
         let mut y = self.placed(store, "down", &h, hook)?;
+        store.team.scratch.lock().unwrap().hidden = h;
         if r.is_empty() {
             return Ok(y);
         }

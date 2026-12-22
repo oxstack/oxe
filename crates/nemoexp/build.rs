@@ -24,7 +24,6 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
     }
     println!("cargo:rustc-check-cfg=cfg(nemo_block_asm)");
-    println!("cargo:rerun-if-changed=src/mxfp4_up.S");
     println!("cargo:rerun-if-changed=src/mxfp4_decode.S");
     println!("cargo:rerun-if-changed=src/mxfp4_fp16.S");
     println!("cargo:rerun-if-changed=src/mxfp4_sdot.S");
@@ -40,6 +39,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(nemo_graph_asm)");
     println!("cargo:rerun-if-changed=src/gdp.S");
     println!("cargo:rerun-if-changed=src/graph/dsa.S");
+    println!("cargo:rerun-if-changed=src/graph/reflect.S");
     println!("cargo:rerun-if-changed=../kernels-sys/csrc/oxe_asm_macros.h");
     println!("cargo:rustc-check-cfg=cfg(nemo_screen_asm)");
     println!("cargo:rerun-if-changed=src/mtp_screen.S");
@@ -64,7 +64,6 @@ fn main() {
             println!("cargo:rustc-cfg=nemo_stq_asm");
             cc::Build::new()
                 .files([
-                    "src/mxfp4_up.S",
                     "src/mxfp4_decode.S",
                     "src/e4m3.S",
                     "src/quant32.S",
@@ -99,7 +98,7 @@ fn main() {
                 .compile("nemo_batch");
             println!("cargo:rustc-cfg=nemo_batch_asm");
         }
-        if os != "linux" {
+        if !matches!(os.as_str(), "linux" | "macos") {
             return;
         }
         cc::Build::new()
@@ -107,17 +106,12 @@ fn main() {
             .flag("-march=armv8.2-a+dotprod")
             .compile("nemo_screen");
         println!("cargo:rustc-cfg=nemo_screen_asm");
-        if matches!(var("CARGO_CFG_TARGET_OS").as_deref(), Ok("linux" | "macos")) {
-            cc::Build::new()
-                .file("src/gdp.S")
-                .file("src/graph/dsa.S")
-                .compile("nemo_graph");
-            println!("cargo:rustc-cfg=nemo_graph_asm");
-        }
-        if var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
-            return;
-        }
-        // Linux Nemo consists of assembly. Preserve specialized -march groups.
+        cc::Build::new()
+            .file("src/gdp.S")
+            .file("src/graph/dsa.S")
+            .file("src/graph/reflect.S")
+            .compile("nemo_graph");
+        println!("cargo:rustc-cfg=nemo_graph_asm");
         let mut tiles = cc::Build::new();
         arm_flags::configure(&mut tiles, "", false);
         tiles

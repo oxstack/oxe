@@ -1089,6 +1089,8 @@ mod tests {
             ["--state-cache", "state", "--prefix-cache", "prefix"]
         );
         p.draft_n_max = Some(32);
+        assert_eq!(p.nemo_depth(), 32);
+        p.draft_n_max = Some(nemoexp::MAX_VERIFY_ROWS);
         assert_eq!(p.nemo_depth(), nemoexp::MAX_VERIFY_ROWS - 1);
         p.draft_n_max = Some(9);
         assert_eq!(p.nemo_depth(), 9);

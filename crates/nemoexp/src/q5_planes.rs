@@ -21,7 +21,6 @@
 use crate::{q8::Block, Batch};
 use half::f16;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 pub(crate) const HI_TILE: usize = 72; // 4 rows * 18 B/block (8 B f16 scales + 64 B nibbles)
 pub(crate) const BIT_BYTES: usize = 4; // 1 row * 4 B/block
@@ -48,8 +47,15 @@ impl Act41 {
     }
 }
 
-fn x_l2_upper(blocks: &[Block]) -> Option<f32> {
+// Every discarded bit has the same absolute weight within a K32 block.
+// Hence |r.x| <= sum_b |d_b|/2 * ||x_b||_1. Applying Cauchy-Schwarz
+// across blocks gives ||r||_2 * sqrt(sum_b ||x_b||_1^2 / 32).
+// Keep the original FP32 rounding allowance: |w_i| <= 32 |r_i|,
+// so gamma*(||w||+||r||) <= 33*gamma*||r||. Take the tighter of
+// the original and blockwise bounds. Both use the same stored err1_l2.
+fn x_l2_upper(blocks: &[Block]) -> Option<(f32, f64)> {
     let mut sq = 0.0f64;
+    let mut grouped = 0.0f64;
     for b in blocks {
         if !b.scale.is_finite() || b.scale.abs() > MAX_SCALE_OK {
             return None;
@@ -57,48 +63,55 @@ fn x_l2_upper(blocks: &[Block]) -> Option<f32> {
         let s = f64::from(b.scale);
         let bsq: i64 = b.values.iter().map(|&v| i64::from(v) * i64::from(v)).sum();
         sq += s * s * bsq as f64;
+        let l1: i32 = b.values.iter().map(|&v| i32::from(v).abs()).sum();
+        grouped += s * s * f64::from(l1 * l1) / 32.;
     }
     if !sq.is_finite() {
         return None;
     }
-    let root = sq.sqrt() as f32;
+    if sq == 0. {
+        return Some((0., 0.));
+    }
+    let gamma = (2 * blocks.len() + 8) as f64 * f64::from(f32::EPSILON);
+    let rounding = 33. * gamma * sq.sqrt();
+    let root = sq.sqrt().min(grouped.sqrt() + rounding) as f32;
     root.is_finite()
-        .then(|| (root * (1.0 + 4.0 * f32::EPSILON)).next_up())
+        .then(|| ((root * (1.0 + 4.0 * f32::EPSILON)).next_up(), rounding))
 }
 
-#[inline]
-fn f32_to_ord(v: f32) -> u32 {
-    let b = v.to_bits();
-    if (b & 0x8000_0000) != 0 {
-        !b
-    } else {
-        b ^ 0x8000_0000
+// On a weak cutoff read only the contiguous residual bits. If s_b is
+// the vector of 32 signs for block b, its correction is d_b (s_b.x_b)/2.
+// Cauchy-Schwarz gives the same bound as above with ||x_b||_1 replaced
+// by |s_b.x_b|. Keep the original rounding allowance even for exact
+// cancellation. The integer dot is at most 4096 in absolute value.
+#[cfg(nemo_block_asm)]
+#[target_feature(enable = "dotprod")]
+unsafe fn signed_bound(bits: &[u8], x: &[Block], rounding: f64) -> f32 {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(bits.len(), x.len() * 4);
+    // Each bit position applies to four consecutive activation bytes.
+    let masks = [0x01010101, 0x02020202, 0x04040404, 0x08080808];
+    // SAFETY: four initialized u32 lanes.
+    let lo = vreinterpretq_u8_u32(unsafe { vld1q_u32(masks.as_ptr()) });
+    let hi = vshlq_n_u8::<4>(lo);
+    let mut squares = 0.;
+    for (&word, b) in bits.as_chunks::<4>().0.iter().zip(x) {
+        let v = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(word)));
+        // Reversing all signs leaves the square unchanged.
+        let signs = |m| vreinterpretq_s8_u8(vorrq_u8(vtstq_u8(v, m), vdupq_n_u8(1)));
+        // SAFETY: the block owns exactly 32 contiguous activation bytes.
+        let (a, c) = unsafe {
+            (
+                vld1q_s8(b.values.as_ptr()),
+                vld1q_s8(b.values[16..].as_ptr()),
+            )
+        };
+        let dot = vdotq_s32(vdupq_n_s32(0), signs(lo), a);
+        let d = f64::from(vaddvq_s32(vdotq_s32(dot, signs(hi), c))) * f64::from(b.scale);
+        squares += d * d;
     }
-}
-
-#[inline]
-fn ord_to_f32(u: u32) -> f32 {
-    let b = if (u & 0x8000_0000) != 0 {
-        u ^ 0x8000_0000
-    } else {
-        !u
-    };
-    f32::from_bits(b)
-}
-
-#[inline]
-fn update_best_atomic(best: &AtomicU32, score: f32) {
-    if score.is_nan() {
-        return;
-    }
-    let cand = f32_to_ord(score);
-    let mut cur = best.load(Relaxed);
-    while cand > cur {
-        match best.compare_exchange_weak(cur, cand, Relaxed, Relaxed) {
-            Ok(_) => break,
-            Err(actual) => cur = actual,
-        }
-    }
+    let upper = ((squares / 32.).sqrt() + rounding) as f32;
+    (upper * (1. + 4. * f32::EPSILON)).next_up()
 }
 
 pub(crate) struct Q5Planes {
@@ -489,7 +502,7 @@ impl Q5Planes {
         }
     }
 
-    /// Exact `0-ULP` `4+1` argmax screen for `M=1` (`2-pass` with top-`K` exact warm start).
+    /// Exact `0-ULP` `4+1` argmax screen for `M=1` (merged partition seeds).
     /// Returns `(best_id, best_score)` and `b0_rows_evaluated`.
     pub(crate) fn argmax_m1(
         &self,
@@ -517,9 +530,14 @@ impl Q5Planes {
         }
         let full_tiles = rows / 4;
         let n_hi = full_tiles * 4;
-        let x_l2: Vec<Option<f32>> = blocks.chunks_exact(k).map(x_l2_upper).collect();
+        let x_l2: Vec<_> = blocks.chunks_exact(k).map(x_l2_upper).collect();
 
-        if x_l2.iter().any(Option::is_none) {
+        if x_l2.iter().all(|&v| v == Some((0., 0.)))
+            && self.err1_l2[..rows].iter().all(|e| e.is_finite())
+        {
+            return (vec![(0, 0.); width], 0);
+        }
+        if full_tiles == 0 || x_l2.iter().any(Option::is_none) {
             let full = self.project_exact(blocks, rows, &mut Default::default());
             let out = full
                 .iter()
@@ -534,253 +552,216 @@ impl Q5Planes {
             return (out, rows as u64);
         }
 
-        let acts: Vec<Vec<Act41>> = blocks
-            .chunks_exact(k)
-            .map(|row| row.iter().map(Act41::from_block).collect())
-            .collect();
-
-        // Pass 1: Straight-line 4-bit high-plane scan (453 MB at 262K×3072, exact q4.S layout!).
-        // Reuse thread-local `mids` scratch and fuse per-chunk top-K directly into Pass 1
-        // (eliminates 1.05 MB zero-init alloc + single-threaded 262K-row scan per token).
-        use std::cell::RefCell;
-        thread_local! {
-            static MIDS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        // Each lane uses contiguous midpoints so the native scan applies
+        // to every width and scratch stays bounded by one vocabulary.
+        type Seed = (f32, usize);
+        const EMPTY: Seed = (f32::NEG_INFINITY, usize::MAX);
+        #[derive(Default)]
+        struct Partition {
+            seeds: [Seed; 8],
+            list: Vec<usize>,
+            scores: Vec<[f32; 4]>,
+            best: Seed,
+            count: u64,
         }
-        let nthreads = crate::dispatch::workers().max(1);
-        let per_tiles = full_tiles.div_ceil(nthreads);
-        let cap = top_k.clamp(1, 256).min(n_hi);
-        let n_chunks = full_tiles.div_ceil(per_tiles).max(1);
+        type Work = (Vec<f32>, Vec<Partition>, Vec<Act41>);
+        thread_local! {
+            static WORK: std::cell::RefCell<Work> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+        }
+        let per_tiles = full_tiles.div_ceil(crate::dispatch::workers().max(1));
         let mut results = Vec::with_capacity(width);
-        let mut total_b0 = 0u64;
-        MIDS.with(|cell| {
-            let mut mids = cell.borrow_mut();
-            mids.resize(n_hi * width, 0.0);
-            let mids = &mut mids[..n_hi * width];
-            let mut local_tops: Vec<Vec<(f32, usize)>> = if width == 1 {
-                (0..n_chunks).map(|_| Vec::with_capacity(cap)).collect()
-            } else {
-                Vec::new()
-            };
-            if width == 1 {
-                #[cfg(nemo_block_asm)]
-                let use_asm = crate::q8::use_dotprod() && k > 0;
-                #[cfg(not(nemo_block_asm))]
-                let use_asm = false;
-                crate::dispatch::chunks_pair(
-                    mids,
-                    &mut local_tops,
-                    (per_tiles * 4, 1),
-                    1,
-                    |ci, md, top_slot| {
-                        let tiles = md.len() / 4;
-                        if tiles == 0 {
-                            return;
-                        }
-                        let t_start = ci * per_tiles;
-                        if use_asm {
-                            #[cfg(nemo_block_asm)]
-                            unsafe {
-                                unsafe extern "C" {
-                                    fn nemo_q5_41_hi_m1_tiles(
-                                        hi: *const u8,
-                                        act: *const Act41,
-                                        k: usize,
-                                        out: *mut f32,
-                                        tiles: usize,
-                                    );
-                                }
-                                nemo_q5_41_hi_m1_tiles(
-                                    self.hi[t_start * k * HI_TILE..].as_ptr(),
-                                    acts[0].as_ptr(),
-                                    k,
-                                    md.as_mut_ptr(),
-                                    tiles,
+        let mut total_b0 = 0;
+        #[cfg(nemo_block_asm)]
+        let use_asm = crate::q8::use_dotprod();
+        #[cfg(not(nemo_block_asm))]
+        let use_asm = false;
+        WORK.with(|cell| {
+            let (mids, parts, acts) = &mut *cell.borrow_mut();
+            mids.resize(n_hi, 0.);
+            parts.resize_with(full_tiles.div_ceil(per_tiles), Partition::default);
+            for (bx, l2) in blocks.chunks_exact(k).zip(x_l2) {
+                let (l2, _rounding) = l2.unwrap();
+                acts.clear();
+                acts.extend(bx.iter().map(Act41::from_block));
+                crate::dispatch::chunks_pair(mids, parts, (per_tiles * 4, 1), 1, |ci, md, part| {
+                    let tiles = md.len() / 4;
+                    let t_start = ci * per_tiles;
+                    if use_asm {
+                        #[cfg(nemo_block_asm)]
+                        // SAFETY: each partition covers complete four-row tiles and k activations.
+                        unsafe {
+                            unsafe extern "C" {
+                                fn nemo_q5_41_hi_m1_tiles(
+                                    hi: *const u8,
+                                    act: *const Act41,
+                                    k: usize,
+                                    out: *mut f32,
+                                    tiles: usize,
                                 );
                             }
-                        } else {
-                            for t in 0..tiles {
-                                let mut out = [0.0f32; 4];
-                                self.hi_dot_scalar_tile(t_start + t, &acts[0], &mut out);
-                                md[t * 4..t * 4 + 4].copy_from_slice(&out);
-                            }
+                            nemo_q5_41_hi_m1_tiles(
+                                self.hi[t_start * k * HI_TILE..].as_ptr(),
+                                acts.as_ptr(),
+                                k,
+                                md.as_mut_ptr(),
+                                tiles,
+                            );
                         }
-                        let top = &mut top_slot[0];
-                        top.clear();
-                        let base_id = t_start * 4;
-                        for (i, &m) in md.iter().enumerate() {
-                            if top.len() == cap && m <= top[cap - 1].0 {
-                                continue;
-                            }
-                            let pos = top.partition_point(|&(v, _)| v >= m);
-                            if pos < cap {
-                                if top.len() == cap {
-                                    top.pop();
-                                }
-                                top.insert(pos, (m, base_id + i));
-                            }
-                        }
-                    },
-                );
-            } else {
-                mids.par_chunks_exact_mut(4 * width)
-                    .with_min_len(256)
-                    .enumerate()
-                    .for_each(|(t, md)| {
-                        for l in 0..width {
+                    } else {
+                        for t in 0..tiles {
                             let mut out = [0.0f32; 4];
-                            self.hi_dot_scalar_tile(t, &acts[l], &mut out);
-                            md[l * 4..][..4].copy_from_slice(&out);
-                        }
-                    });
-            }
-
-            // Layout of `mids`: tile-major `[tile][lane][row_in_tile=0..4]`!
-            let mid_at = |row_id: usize, lane: usize| -> f32 {
-                let t = row_id / 4;
-                let r = row_id % 4;
-                mids[(t * width + lane) * 4 + r]
-            };
-
-            for lane in 0..width {
-                let bx = &blocks[lane * k..][..k];
-                let l2_hi = x_l2[lane].unwrap();
-                let mut top: Vec<(f32, usize)> = Vec::with_capacity(cap);
-                if width == 1 {
-                    for part in &local_tops {
-                        for &(m, id) in part {
-                            if top.len() == cap && m <= top[cap - 1].0 {
-                                break;
-                            }
-                            let pos = top.partition_point(|&(v, _)| v >= m);
-                            if pos < cap {
-                                if top.len() == cap {
-                                    top.pop();
-                                }
-                                top.insert(pos, (m, id));
-                            }
+                            self.hi_dot_scalar_tile(t_start + t, acts, &mut out);
+                            md[t * 4..t * 4 + 4].copy_from_slice(&out);
                         }
                     }
-                } else {
-                    for t in 0..full_tiles {
-                        let base = (t * width + lane) * 4;
-                        for r in 0..4 {
-                            let m = mids[base + r];
-                            if top.len() == cap && m <= top[cap - 1].0 {
-                                continue;
-                            }
-                            let pos = top.partition_point(|&(v, _)| v >= m);
-                            if pos < cap {
-                                if top.len() == cap {
-                                    top.pop();
-                                }
-                                top.insert(pos, (m, t * 4 + r));
-                            }
+
+                    let mut top = [EMPTY; 8];
+                    for (i, &score) in md.iter().enumerate() {
+                        // Reject the common case before the fixed compare/select network.
+                        if score <= top[7].0 {
+                            continue;
                         }
+                        let mut entry = (score, t_start * 4 + i);
+                        for slot in &mut top {
+                            let swap = entry.0 > slot.0;
+                            let old = *slot;
+                            *slot = if swap { entry } else { old };
+                            entry = if swap { old } else { entry };
+                        }
+                    }
+                    part[0].seeds = top;
+                });
+                let mut top = [EMPTY; 32];
+                let cap = top_k.clamp(16, 32);
+                for seed in parts
+                    .iter()
+                    .flat_map(|p| p.seeds)
+                    .filter(|s| s.1 != usize::MAX)
+                {
+                    let pos = top[..cap].partition_point(|s| s.0 >= seed.0);
+                    if pos < cap {
+                        top.copy_within(pos..cap - 1, pos + 1);
+                        top[pos] = seed;
                     }
                 }
-                let best_bits = AtomicU32::new(f32_to_ord(f32::NEG_INFINITY));
-                let mut best = (f32::NEG_INFINITY, 0usize);
-                let mut nan_hit = false;
-                for &(_, id) in &top {
-                    let s = self.row_dot_exact(id, bx);
+                let mut best = EMPTY;
+                let update = |best: &mut Seed, s: f32, id: usize| {
+                    if s.is_nan() || s > best.0 || (s == best.0 && id < best.1) {
+                        *best = (s, id);
+                    }
+                };
+                for &(_, id) in top[..cap].iter().take_while(|s| s.1 != usize::MAX) {
+                    let mut scores = [0.; 4];
+                    self.exact_tile_m1(id / 4, bx, &mut scores);
+                    total_b0 += 4;
+                    for (r, s) in scores.into_iter().enumerate() {
+                        update(&mut best, s, id / 4 * 4 + r);
+                    }
+                }
+                for id in n_hi..rows {
+                    update(&mut best, self.row_dot_exact(id, bx), id);
                     total_b0 += 1;
-                    if s.is_nan() {
-                        nan_hit = true;
-                        break;
-                    }
-                    if s > best.0 || (s == best.0 && id < best.1) {
-                        best = (s, id);
-                        update_best_atomic(&best_bits, s);
-                    }
                 }
-                if !nan_hit {
-                    for id in n_hi..rows {
-                        let s = self.row_dot_exact(id, bx);
-                        total_b0 += 1;
-                        if s.is_nan() {
-                            nan_hit = true;
-                            break;
-                        }
-                        if s > best.0 || (s == best.0 && id < best.1) {
-                            best = (s, id);
-                            update_best_atomic(&best_bits, s);
-                        }
-                    }
-                }
-                if nan_hit {
-                    results.push((0, f32::NAN));
-                    continue;
-                }
-                let (cand_best, b0_cnt) = (0..full_tiles)
-                    .into_par_iter()
-                    .with_min_len(256)
-                    .map(|t| {
-                        let cutoff = ord_to_f32(best_bits.load(Relaxed));
-                        let mut need = false;
+                let cutoff = best.0;
+                crate::dispatch::chunks(parts, 1, 1, |ci, part| {
+                    let p = &mut part[0];
+                    p.list.clear();
+                    p.best = EMPTY;
+                    p.count = 0;
+                    let start = ci * per_tiles;
+                    for t in start..(start + per_tiles).min(full_tiles) {
+                        let mut mask = 0usize;
                         for r in 0..4 {
                             let id = t * 4 + r;
-                            let e1 = self.err1_l2[id];
-                            let u = if e1.is_finite() {
-                                let val = mid_at(id, lane) + e1 * l2_hi + SUBNORMAL_SLACK;
-                                if val.is_finite() {
-                                    val
-                                } else {
-                                    f32::INFINITY
-                                }
-                            } else {
-                                f32::INFINITY
-                            };
-                            if u.is_nan() || u >= cutoff {
-                                need = true;
-                                break;
-                            }
+                            let u = mids[id] + self.err1_l2[id] * l2 + SUBNORMAL_SLACK;
+                            mask |= usize::from(!u.is_finite() || u >= cutoff) << r;
                         }
-                        if !need {
-                            return (Some((f32::NEG_INFINITY, 0usize)), 0u64);
+                        if mask != 0 {
+                            p.list.push(t * 16 + mask);
                         }
-                        let mut scores = [0.0f32; 4];
-                        self.exact_tile_m1(t, bx, &mut scores);
-                        let mut local = (f32::NEG_INFINITY, 0usize);
-                        for (r, &s) in scores.iter().enumerate() {
-                            if s.is_nan() {
-                                return (None, 4);
-                            }
-                            let id = t * 4 + r;
-                            if s > local.0 || (s == local.0 && id < local.1) {
-                                local = (s, id);
-                                update_best_atomic(&best_bits, s);
-                            }
-                        }
-                        (Some(local), 4u64)
-                    })
-                    .reduce(
-                        || (Some((f32::NEG_INFINITY, 0usize)), 0),
-                        |(a, ca), (b, cb)| {
-                            let merged = match (a, b) {
-                                (Some(x), Some(y)) => {
-                                    if y.0 > x.0 || (y.0 == x.0 && y.1 < x.1) {
-                                        Some(y)
-                                    } else {
-                                        Some(x)
-                                    }
-                                }
-                                _ => None,
-                            };
-                            (merged, ca + cb)
-                        },
-                    );
-                total_b0 += b0_cnt;
-                match cand_best {
-                    Some(c) => {
-                        if c.0 > best.0 || (c.0 == best.0 && c.1 < best.1) {
-                            best = c;
-                        }
-                        results.push((best.1 as u32, best.0));
                     }
-                    None => {
-                        results.push((0, f32::NAN));
+                    #[cfg(nemo_block_asm)]
+                    if use_asm && p.list.len() > 16 {
+                        p.list.retain_mut(|entry| {
+                            let tile = *entry / 16;
+                            let mut mask = *entry % 16;
+                            p.count += u64::from(mask.count_ones());
+                            for r in 0..4 {
+                                if mask & (1 << r) == 0 {
+                                    continue;
+                                }
+                                let id = tile * 4 + r;
+                                let bits = &self.b0[id * k * 4..][..k * 4];
+                                // SAFETY: runtime dotprod check and exactly four bytes per block.
+                                let refined = unsafe { signed_bound(bits, bx, _rounding) };
+                                let u = mids[id] + self.err1_l2[id] * refined + SUBNORMAL_SLACK;
+                                if u.is_finite() && u < cutoff {
+                                    mask &= !(1 << r);
+                                }
+                            }
+                            *entry = tile * 16 + mask;
+                            mask != 0
+                        });
                     }
+                    if p.list.is_empty() {
+                        return;
+                    }
+                    p.scores.resize(p.list.len(), [0.; 4]);
+                    #[cfg(nemo_block_asm)]
+                    if use_asm {
+                        unsafe extern "C" {
+                            fn nemo_q5_41_exact_list(
+                                hi: *const u8,
+                                b0: *const u8,
+                                x: *const Block,
+                                k: usize,
+                                out: *mut [f32; 4],
+                                list: *const usize,
+                                n: usize,
+                            );
+                        }
+                        // SAFETY: every entry indexes a complete four-row tile.
+                        // The kernel writes one four-float slot per entry or
+                        // just its singleton lane, consumed under the same mask.
+                        unsafe {
+                            nemo_q5_41_exact_list(
+                                self.hi.as_ptr(),
+                                self.b0.as_ptr(),
+                                bx.as_ptr(),
+                                k,
+                                p.scores.as_mut_ptr(),
+                                p.list.as_ptr(),
+                                p.list.len(),
+                            );
+                        }
+                    }
+                    for (&item, scores) in p.list.iter().zip(&mut p.scores) {
+                        let t = item / 16;
+                        let mask = item % 16;
+                        if !use_asm {
+                            self.exact_tile_m1(t, bx, scores);
+                        }
+                        if mask.is_power_of_two() {
+                            let r = mask.trailing_zeros() as usize;
+                            update(&mut p.best, scores[r], 4 * t + r);
+                            p.count += 1;
+                        } else {
+                            for (r, &s) in scores.iter().enumerate() {
+                                update(&mut p.best, s, t * 4 + r);
+                            }
+                            p.count += 4;
+                        }
+                    }
+                });
+                for p in parts.iter() {
+                    total_b0 += p.count;
+                    update(&mut best, p.best.0, p.best.1);
                 }
+                results.push(if best.0.is_nan() {
+                    (0, f32::NAN)
+                } else {
+                    (best.1 as u32, best.0)
+                });
             }
         });
         (results, total_b0)
@@ -839,6 +820,63 @@ mod tests {
         }
         let shared = q8::Shared::new(&inputs);
         let blocks = shared.blocks();
+        #[cfg(nemo_block_asm)]
+        if crate::q8::use_dotprod() {
+            unsafe extern "C" {
+                fn nemo_q5_41_exact_list(
+                    hi: *const u8,
+                    b0: *const u8,
+                    x: *const Block,
+                    k: usize,
+                    out: *mut [f32; 4],
+                    list: *const usize,
+                    n: usize,
+                );
+            }
+            // Check every bound, including rows the screen does not visit.
+            for bx in blocks.chunks_exact(k) {
+                let (_, rounding) = x_l2_upper(bx).unwrap();
+                let act: Vec<_> = bx.iter().map(Act41::from_block).collect();
+                for t in 0..rows / 4 {
+                    let mut mid = [0.; 4];
+                    planes.hi_dot_scalar_tile(t, &act, &mut mid);
+                    for (r, m) in mid.into_iter().enumerate() {
+                        let id = t * 4 + r;
+                        let bits = &planes.b0[id * k * 4..][..k * 4];
+                        // SAFETY: complete block slice and runtime dotprod guard.
+                        let norm = unsafe { signed_bound(bits, bx, rounding) };
+                        let upper = m + planes.err1_l2[id] * norm + SUBNORMAL_SLACK;
+                        assert!(planes.row_dot_exact(id, bx) <= upper, "row {id}");
+                    }
+                }
+            }
+            let list = [1usize, 18, 36, 56, 67, 95];
+            let mut scores = [[f32::NAN; 4]; 6];
+            // SAFETY: six full tiles, distinct writable slots and one complete activation.
+            unsafe {
+                nemo_q5_41_exact_list(
+                    planes.hi.as_ptr(),
+                    planes.b0.as_ptr(),
+                    blocks.as_ptr(),
+                    k,
+                    scores.as_mut_ptr(),
+                    list.as_ptr(),
+                    list.len(),
+                );
+            }
+            for (t, values) in scores.iter().enumerate() {
+                for (r, v) in values.iter().enumerate() {
+                    if t < 4 && t != r {
+                        assert!(v.is_nan());
+                    } else {
+                        assert_eq!(
+                            v.to_bits(),
+                            planes.row_dot_exact(t * 4 + r, &blocks[..k]).to_bits()
+                        );
+                    }
+                }
+            }
+        }
         for w in [1, 2, 3, 4] {
             let (winners, b0) = planes.argmax_batch(&blocks[..w * k], rows, 16);
             let exact = planes.project_exact(&blocks[..w * k], rows, &mut Default::default());
@@ -872,6 +910,17 @@ mod tests {
                 );
             }
         }
+        for n in [1, 2, 3, 4, 5, 7, 31, 63, 127, 511] {
+            let (got, _) = planes.argmax_m1(&blocks[..k], n, 1);
+            let exact = planes.project_exact(&blocks[..k], n, &mut Default::default());
+            let id = crate::engine::winner_row(&exact[0]);
+            assert_eq!(
+                (got.0, got.1.to_bits()),
+                (id, exact[0][id as usize].to_bits())
+            );
+        }
+        let zero = &blocks[3 * k..4 * k];
+        assert_eq!(planes.argmax_m1(zero, rows, 16), ((0, 0.), 0));
         // Verify a non-finite scale anywhere in a row causes `argmax_m1` to report NaN,
         // matching `finite_logits` even when other rows are finite.
         let mut nan_raw = raw;
@@ -879,6 +928,7 @@ mod tests {
         q5::interleave(&mut nan_raw, cols);
         let nan_planes = Q5Planes::from_interleaved_q5(&nan_raw, rows, cols);
         let ((_, nan_score), _) = nan_planes.argmax_m1(&blocks[..k], rows, 16);
+        assert!(nan_planes.argmax_m1(zero, rows, 16).0 .1.is_nan());
         assert!(nan_score.is_nan(), "expected NaN sentinel, got {nan_score}");
         // Verify vectorized multi-lane `project_exact` and `tile_exact` match `q5::scalar` 0-ULP
         // across every width 1..=9 (covering m1, m4, m8, partial-lane clamping, and tail rows).
@@ -941,6 +991,14 @@ mod tests {
                 assert_eq!(v.to_bits(), want.to_bits(), "tile9 r={r} l={l}");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "pinned Nano pool, native 262K x 3072 head benchmark"]
+    fn bench_pinned_screen() {
+        let cpus = sched::online_allowed_cpus();
+        crate::dispatch::start(&cpus[..cpus.len().min(8)]).unwrap();
+        bench_lm_head_screen();
     }
 
     #[test]
@@ -1042,6 +1100,9 @@ mod tests {
             ("cos=0.10", 0.10),
             ("cos=0.15", 0.15),
             ("cos=0.25", 0.25),
+            ("cos=0.50", 0.50),
+            ("cos=0.75", 0.75),
+            ("cos=0.95", 0.95),
         ] {
             let s_n = (1.0 - cos * cos).sqrt();
             let x: Batch = vec![(0..cols)

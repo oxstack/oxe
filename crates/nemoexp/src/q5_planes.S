@@ -24,24 +24,21 @@
 OXE_FUNC_BEGIN(nemo_q5_41_hi_m1_tiles)
 OXE_SYM(nemo_q5_41_hi_m1_tiles):
     movi v0.16b, #15
-2:
-    mov x5, x1
-    mov x6, x2
-    movi v1.4s, #0
-1:
-    ldr d3, [x0], #8
-    ldp q16, q17, [x0], #32
-    ldp q18, q19, [x0], #32
-    ldp q4, q5, [x5], #32
-    ld1r {v28.4s}, [x5], #4  // half_scale
-    ld1r {v24.4s}, [x5], #4  // bias = -31 * sum(x)
+    add x0, x0, #8
+    mov x8, #72
+    mul x8, x2, x8
+    .macro midpoint ptr, acc
+    ldur d3, [\ptr, #-8]
+    ldp q16, q17, [\ptr]
+    ldp q18, q19, [\ptr, #32]
+    add \ptr, \ptr, #72
     fcvtl v3.4s, v3.4h
     movi v25.4s, #0
     and v20.16b, v16.16b, v0.16b
     ushr v16.16b, v16.16b, #4
     sdot v25.4s, v20.16b, v4.4b[0]
     sdot v25.4s, v16.16b, v5.4b[0]
-    fmul v28.4s, v3.4s, v28.4s
+    fmul v28.4s, v3.4s, v6.s[0]
     and v21.16b, v17.16b, v0.16b
     ushr v17.16b, v17.16b, #4
     sdot v25.4s, v21.16b, v4.4b[1]
@@ -56,10 +53,45 @@ OXE_SYM(nemo_q5_41_hi_m1_tiles):
     sdot v25.4s, v19.16b, v5.4b[3]
     // mid_j = (4 * dot_u - 31 * sum(x)) * (d * 0.5 * x.scale)
     shl v25.4s, v25.4s, #2
-    add v24.4s, v24.4s, v25.4s
+    add v24.4s, v7.4s, v25.4s
     scvtf v24.4s, v24.4s
     fmul v24.4s, v24.4s, v28.4s
-    fadd v1.4s, v1.4s, v24.4s
+    fadd \acc\().4s, \acc\().4s, v24.4s
+    .endm
+3:
+    cmp x4, #2
+    b.lo 2f
+    add x7, x0, x8
+    mov x5, x1
+    mov x6, x2
+    movi v1.4s, #0
+    movi v2.4s, #0
+4:
+    // Four 96-block tiles ahead on the Nano head. Shorter lookahead
+    // left the second stream waiting on DRAM in the dual-panel loop.
+    prfm pldl1strm, [x0, #27648]
+    prfm pldl1strm, [x7, #27648]
+    ldp q4, q5, [x5], #32
+    ldr d6, [x5], #8
+    dup v7.4s, v6.s[1]
+    midpoint x0, v1
+    midpoint x7, v2
+    subs x6, x6, #1
+    b.ne 4b
+    stp q1, q2, [x3], #32
+    mov x0, x7
+    subs x4, x4, #2
+    b.ne 3b
+    ret
+2:
+    mov x5, x1
+    mov x6, x2
+    movi v1.4s, #0
+1:
+    ldp q4, q5, [x5], #32
+    ldr d6, [x5], #8
+    dup v7.4s, v6.s[1]
+    midpoint x0, v1
     subs x6, x6, #1
     b.ne 1b
     str q1, [x3], #16
@@ -73,6 +105,21 @@ OXE_FUNC_END(nemo_q5_41_hi_m1_tiles)
 .p2align 5
 OXE_FUNC_BEGIN(nemo_q5_41_exact_tile_m1)
 OXE_SYM(nemo_q5_41_exact_tile_m1):
+    mov x5, #0
+    b 5f
+OXE_FUNC_END(nemo_q5_41_exact_tile_m1)
+
+// x5 points at x6 positive (tile * 16 + row mask) entries.
+// A singleton writes only the selected lane. Other masks score a full tile.
+.p2align 4
+OXE_FUNC_BEGIN(nemo_q5_41_exact_list)
+OXE_SYM(nemo_q5_41_exact_list):
+    mov x10, x0
+    mov x11, x1
+    mov x12, x2
+    mov x13, x3
+    mov x14, x6
+5:
     stp d8, d9, [sp, #-64]!
     stp d10, d11, [sp, #16]
     stp d12, d13, [sp, #32]
@@ -85,10 +132,28 @@ OXE_SYM(nemo_q5_41_exact_tile_m1):
     movi v13.16b, #32
     movi v14.16b, #64
     movi v15.16b, #15
-    movi v0.4s, #0
+    movi v24.16b, #8
+    movi v28.16b, #1
     lsl x6, x3, #2          // b0 row stride = k * 4
     add x7, x6, x6
     add x9, x7, x6
+    cbz x5, 7f
+    mov x15, #72
+    mul x15, x15, x3
+6:
+    ldr x16, [x5], #8
+    lsr x17, x16, #4
+    madd x0, x17, x15, x10
+    lsl x17, x17, #2
+    madd x1, x17, x6, x11
+    mov x2, x12
+    mov x3, x13
+    and x16, x16, #15
+    sub x17, x16, #1
+    tst x17, x16
+    b.eq 8f
+7:
+    movi v0.4s, #0
 1:
     ldr d3, [x0], #8
     ldp q16, q17, [x0], #32
@@ -110,7 +175,6 @@ OXE_SYM(nemo_q5_41_exact_tile_m1):
     fmul v3.4s, v3.4s, v31.s[0]
 
     // -16 * sum(x) computed from q4, q5 via saddlv? Faster: accumulate u-8 directly!
-    movi v24.16b, #8
     and v20.16b, v16.16b, v15.16b
     ushr v16.16b, v16.16b, #4
     sub v20.16b, v20.16b, v24.16b
@@ -138,7 +202,6 @@ OXE_SYM(nemo_q5_41_exact_tile_m1):
     sdot v25.4s, v23.16b, v4.4b[3]
     sdot v25.4s, v19.16b, v5.4b[3]
 
-    movi v28.16b, #1
     movi v29.4s, #0
     .macro acc_b0 m, xvec, xlane
         cmtst v16.16b, v27.16b, \m\().16b
@@ -164,13 +227,71 @@ OXE_SYM(nemo_q5_41_exact_tile_m1):
 
     subs x3, x3, #1
     b.ne 1b
-    str q0, [x4]
+    str q0, [x4], #16
+    cbz x5, 9f
+    subs x14, x14, #1
+    b.ne 6b
+9:
     ldp d14, d15, [sp, #48]
     ldp d12, d13, [sp, #32]
     ldp d10, d11, [sp, #16]
     ldp d8, d9, [sp], #64
     ret
-OXE_FUNC_END(nemo_q5_41_exact_tile_m1)
+8:
+    rbit x16, x16
+    clz x16, x16
+    madd x1, x16, x6, x1
+    add x17, x0, x16, lsl #1
+    add x0, x0, x16, lsl #2
+    movi v0.4s, #0
+    adr x2, 10f
+    ldp q20, q21, [x2]
+    mov x2, x12
+11:
+    ldr h3, [x17], #72
+    ldr s16, [x0, #8]
+    ldr s17, [x0, #24]
+    ldr s18, [x0, #40]
+    ldr s19, [x0, #56]
+    add x0, x0, #72
+    ld1r {v27.4s}, [x1], #4
+    ldp q4, q5, [x2]
+    ldr s31, [x2, #32]
+    add x2, x2, #36
+    fcvt s3, h3
+    ins v16.s[1], v17.s[0]
+    ins v16.s[2], v18.s[0]
+    ins v16.s[3], v19.s[0]
+    ushl v22.16b, v27.16b, v20.16b
+    ushl v23.16b, v27.16b, v21.16b
+    and v22.16b, v22.16b, v8.16b
+    and v23.16b, v23.16b, v8.16b
+    and v17.16b, v16.16b, v15.16b
+    ushr v16.16b, v16.16b, #4
+    sub v17.16b, v17.16b, v24.16b
+    sub v16.16b, v16.16b, v24.16b
+    sli v22.16b, v17.16b, #1
+    sli v23.16b, v16.16b, #1
+    movi v25.4s, #0
+    fmul s3, s3, s31
+    sdot v25.4s, v22.16b, v4.16b
+    sdot v25.4s, v23.16b, v5.16b
+    addv s25, v25.4s
+    scvtf s25, s25
+    fmul s25, s25, s3
+    fadd s0, s0, s25
+    subs x3, x3, #1
+    b.ne 11b
+    str s0, [x4, x16, lsl #2]
+    add x4, x4, #16
+    subs x14, x14, #1
+    b.ne 6b
+    b 9b
+.p2align 4
+10:
+    .word 0, -1, 0xfefefefe, 0xfdfdfdfd
+    .word 0xfcfcfcfc, 0xfbfbfbfb, 0xfafafafa, 0xf9f9f9f9
+OXE_FUNC_END(nemo_q5_41_exact_list)
 
 // Exact vectorized multi-token (width = 4 or 8) 4+1 Q5Had projection (0-ULP identical to
 // `nemo_q5_4` / `nemo_q5_8` / `q5::scalar`). Unpacks each 4-row tile once for all tokens.

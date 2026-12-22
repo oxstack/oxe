@@ -583,9 +583,11 @@ kernel void nemo_w2_compact(device const float *x [[buffer(1)]],
     for(uint base=0;base<s.x;base+=256) {
         uint i=base+tid*8+group;
         uint live=i<s.x && (as_type<uint>(x[i])&0x7fffffffu)!=0;
-        uint rank=simd_prefix_exclusive_sum(live);
+        // Disjoint lane bits make the sum a 32-lane membership mask.
+        uint mask=simd_sum(live<<tid);
+        uint rank=popcount(mask & ((1u<<tid)-1u));
         if(live) dst[1+count+rank]=ushort(i);
-        count+=simd_sum(live);
+        count+=popcount(mask);
     }
     if(!tid) dst[0]=ushort(count);
 }

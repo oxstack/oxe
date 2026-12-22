@@ -1,10 +1,13 @@
+#include "../../../kernels-sys/csrc/oxe_asm_macros.h"
+
 // Four 256-channel heads x sixteen keys. Keep sixteen ordered reductions
 // live, advancing one channel at a time. x3 is the score pitch in floats.
 .text
-.global nemo_qk
+OXE_FUNC_BEGIN(nemo_qk)
+#ifdef __ELF__
 .hidden nemo_qk
-.type nemo_qk,%function
-nemo_qk:
+#endif
+OXE_SYM(nemo_qk):
     mov w4, #64
 .irp acc,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     movi v\acc\().4s, #128, lsl #24 // -0.0
@@ -44,5 +47,5 @@ nemo_qk:
     stp q28, q29, [x2]
     stp q30, q31, [x2, #32]
     ret
-.size nemo_qk, .-nemo_qk
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(nemo_qk)
+OXE_STACK_NOTE

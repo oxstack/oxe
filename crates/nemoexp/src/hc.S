@@ -1,11 +1,14 @@
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
+
 .text
 // x0 points to three streams, two coefficient triples, two outputs and
 // two RMS weights, in that order. x1 = channel count, s0 = epsilon.
 // Keep positive zero for the initial read and negative zero for dot().
-.global nemo_hc_read
+OXE_FUNC_BEGIN(nemo_hc_read)
+#ifdef __ELF__
 .hidden nemo_hc_read
-.type nemo_hc_read,%function
-nemo_hc_read:
+#endif
+OXE_SYM(nemo_hc_read):
     ldp x2,x3,[x0]
     ldp x4,x5,[x0,#16]
     ldp x6,x7,[x0,#32]
@@ -75,14 +78,15 @@ nemo_hc_read:
     subs x1,x1,#4
     b.ne 2b
     ret
-.size nemo_hc_read,.-nemo_hc_read
+OXE_FUNC_END(nemo_hc_read)
 
 // x0-x2 are updated in place from x3. x4 and x5 hold mix and write
 // coefficients. x6 is a positive multiple of four.
-.global nemo_hc_write
+OXE_FUNC_BEGIN(nemo_hc_write)
+#ifdef __ELF__
 .hidden nemo_hc_write
-.type nemo_hc_write,%function
-nemo_hc_write:
+#endif
+OXE_SYM(nemo_hc_write):
     ld3r {v0.4s-v2.4s},[x4]
     ld3r {v3.4s-v5.4s},[x5]
 1:
@@ -105,5 +109,5 @@ nemo_hc_write:
     subs x6,x6,#4
     b.ne 1b
     ret
-.size nemo_hc_write,.-nemo_hc_write
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(nemo_hc_write)
+OXE_STACK_NOTE
