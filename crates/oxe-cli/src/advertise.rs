@@ -1,0 +1,330 @@
+//! Local editor for installed routes. The file is the source of the draft,
+//! including when a previous save is waiting for the engine to become idle.
+use super::*;
+use oxe_control::advertise::*;
+
+fn describe(
+    id: &str,
+    m: &ModelConfig,
+    caps: &HostCapabilities,
+    installed: &Value,
+) -> AdvertisedModel {
+    use PrefillMode::*;
+    let hw = profiles::Hardware::inspect(m, caps);
+    let chat = !m.image() && m.audio_kind().is_none();
+    let mut presets: Vec<_> = [8192, 16384, 32768, 65536]
+        .into_iter()
+        .filter(|&n| n >= m.max_output && n <= hw.trained)
+        .collect();
+    if chat && !presets.contains(&m.context_window) {
+        presets.push(m.context_window);
+        presets.sort_unstable();
+    }
+    let mut prefill = vec![Auto];
+    if hw.npu {
+        prefill.extend([CpuOnly, StrictHmx]);
+        if !hw.qwen4 {
+            prefill.push(StrictHybrid);
+        }
+        if hw.can_pack_w4a8() && caps.w4a8_moe_supported {
+            prefill.push(W4a8Hmx);
+            if caps.w8a8_supported {
+                prefill.push(W4a8W8a8Hmx);
+            }
+        }
+    }
+    let mut kv = vec![KvMode::Default];
+    if hw.quant && caps.kv_quant_supported {
+        kv.extend([KvMode::Q8, KvMode::Q4]);
+    }
+    let paged = caps.nvme_kv_supported && hw.qwen4;
+    if paged {
+        kv.push(KvMode::NvmePaged);
+    }
+    let mut placement = vec![CpuPlacement::Auto];
+    if chat && !m.arguments.iter().any(|a| a == "--oxe-cpus") {
+        if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            placement.push(CpuPlacement::Quiet);
+        }
+        placement.push(CpuPlacement::AllCores);
+    }
+    let base = m.strict_profile.resolve(m.context_window, false);
+    let mut variants = BTreeMap::new();
+    if chat {
+        for (mode, p, enabled, legacy) in [
+            (
+                "strict",
+                &m.strict_profile,
+                m.strict_profile.enabled.unwrap_or(true),
+                None,
+            ),
+            (
+                "fast",
+                &m.fast_profile,
+                m.resolved_fast_alias(id).is_some(),
+                m.fast_alias.as_ref(),
+            ),
+            (
+                "turbo",
+                &m.turbo_profile,
+                m.resolved_turbo_alias(id).is_some(),
+                m.turbo_alias.as_ref(),
+            ),
+        ] {
+            let alias = p.alias.as_ref().or(legacy).cloned().unwrap_or_else(|| {
+                if mode == "strict" {
+                    id.to_owned()
+                } else {
+                    format!("{id}:{mode}")
+                }
+            });
+            if alias.len() > 128 {
+                continue;
+            }
+            let launch = p.resolve(m.context_window, mode != "strict" && hw.automatic(m, caps));
+            let row = installed.as_array().and_then(|rows| {
+                rows.iter().find(|r| {
+                    r["id"] == alias
+                        && r["context_window"] == launch.context_window
+                        && r["prefill"] == json!(launch.prefill)
+                        && r["kv_mode"] == json!(launch.kv_mode)
+                })
+            });
+            variants.insert(
+                mode.into(),
+                VariantState {
+                    enabled,
+                    alias,
+                    profile: p.clone(),
+                    effective_prefill: launch.prefill,
+                    effective_placement: launch.placement,
+                    effective_kv_mode: launch.kv_mode,
+                    context_window: launch.context_window,
+                    reload_on_switch: launch != base,
+                    prefill_dma_estimate_bytes: hw.dma(launch, m),
+                    required_available_bytes: row
+                        .and_then(|r| r["required_available_bytes"].as_u64()),
+                    fit: row.and_then(|r| serde_json::from_value(r["fit"].clone()).ok()),
+                },
+            );
+        }
+    }
+    AdvertisedModel {
+        id: id.to_owned(),
+        kind: if chat {
+            "chat"
+        } else if m.image() {
+            "image"
+        } else {
+            "audio"
+        }
+        .into(),
+        other_routes: if chat {
+            Vec::new()
+        } else {
+            m.routes(id).into_iter().map(|r| r.0).collect()
+        },
+        advertised: m.advertised,
+        is_moe: hw.moe,
+        base_context_window: m.context_window,
+        context_presets: presets,
+        prefill_choices: prefill,
+        placement_choices: placement,
+        kv_choices: kv,
+        variants,
+        long_ctx_1m: LongContext {
+            supported: (paged && id.len() <= 125) || m.long_ctx_1m,
+            enabled: m.long_ctx_1m,
+        },
+    }
+}
+
+fn snapshot(live: &LiveHost) -> Result<AdvertiseConfigResponse, String> {
+    let host = live.current.blocking_read();
+    let path = &host.cfg.path;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound && host.cfg.models.is_empty() => String::new(),
+        Err(_) => return Err("cannot read catalogue".into()),
+    };
+    let cfg = Config::parse(path, &text).map_err(|_| "invalid models.toml")?;
+    let caps = profiles::capabilities(&cfg);
+    let installed = &host.catalog()["installed"];
+    let mut models: Vec<_> = cfg
+        .models
+        .iter()
+        .map(|(id, m)| describe(id, m, &caps, installed))
+        .collect();
+    models.sort_by_key(|m| m.kind != "chat");
+    let recommended_client_model =
+        cfg.recommended_model
+            .or_else(|| host.recommended())
+            .filter(|alias| {
+                models.iter().any(|m| {
+                    m.advertised
+                        && ["strict", "fast"].iter().any(|&mode| {
+                            m.variants
+                                .get(mode)
+                                .is_some_and(|v| v.enabled && v.alias == *alias)
+                        })
+                })
+            });
+    Ok(AdvertiseConfigResponse {
+        needs_reload: live.pending_reload.load(Ordering::Acquire),
+        revision: models_cmd::revision(text.as_bytes()),
+        host_capabilities: caps,
+        models,
+        recommended_client_model,
+    })
+}
+
+fn edit(cfg: &mut Config, patch: AdvertisePatch) -> Result<(), String> {
+    let caps = profiles::capabilities(cfg);
+    let mut seen = BTreeSet::new();
+    for change in patch.models {
+        let id = change.id;
+        if !seen.insert(id.clone()) {
+            return Err("duplicate model edit".into());
+        }
+        let m = cfg.models.get_mut(&id).ok_or("unknown installed model")?;
+        let options = describe(&id, m, &caps, &Value::Null);
+        if let Some(show) = change.advertised {
+            m.advertised = show;
+        }
+        if let Some(long) = change.long_ctx_1m {
+            if long && !options.long_ctx_1m.supported {
+                return Err("1M context unavailable".into());
+            }
+            m.long_ctx_1m = long;
+        }
+        for (mode, profile, target) in [
+            ("strict", change.strict, &mut m.strict_profile),
+            ("fast", change.fast, &mut m.fast_profile),
+            ("turbo", change.turbo, &mut m.turbo_profile),
+        ] {
+            let Some(p) = profile else {
+                continue;
+            };
+            p.validate(mode == "strict", m.max_output)?;
+            if !options.variants.contains_key(mode)
+                || p.context_window.is_some_and(|n| {
+                    !options.context_presets.contains(&n) && Some(n) != target.context_window
+                })
+                || p.prefill.is_some_and(|v| {
+                    !options.prefill_choices.contains(&v) && Some(v) != target.prefill
+                })
+                || p.placement.is_some_and(|v| {
+                    !options.placement_choices.contains(&v) && Some(v) != target.placement
+                })
+                || p.kv_mode
+                    .is_some_and(|v| !options.kv_choices.contains(&v) && Some(v) != target.kv_mode)
+            {
+                return Err("unsupported variant choice".into());
+            }
+            target.enabled = p.enabled.or(target.enabled);
+            target.alias = p.alias.or_else(|| target.alias.take());
+            target.prefill = p.prefill.or(target.prefill);
+            target.placement = p.placement.or(target.placement);
+            target.kv_mode = p.kv_mode.or(target.kv_mode);
+            target.context_window = p.context_window.or(target.context_window);
+        }
+    }
+    let selectable = |id: &str| {
+        cfg.models.iter().any(|(base, m)| {
+            m.advertised
+                && m.routes(base).iter().any(|(alias, mode)| {
+                    alias == id && m.route_metadata(base, mode).selectable_text()
+                })
+        })
+    };
+    if let Some(id) = patch.recommended_client_model {
+        if !selectable(&id) {
+            return Err("default must be an advertised strict or fast text route".into());
+        }
+        cfg.recommended_model = Some(id);
+    } else if cfg
+        .recommended_model
+        .as_deref()
+        .is_some_and(|id| !selectable(id))
+    {
+        cfg.recommended_model = None;
+    }
+    Ok(())
+}
+
+fn save(live: &LiveHost, patch: AdvertisePatch) -> Response<ServeBody> {
+    let (path, fair) = {
+        let h = live.current.blocking_read();
+        (h.cfg.path.clone(), h.fair_ms)
+    };
+    let mut prepared = None;
+    let expected = patch.revision.clone();
+    let result = models_cmd::update_revision(&path, Some(&expected), |cfg| {
+        edit(cfg, patch)?;
+        // Validate collisions and admission before publishing the new inode.
+        let checked = Config::parse(&path, &cfg.to_toml())?;
+        prepared = Some(Host::with_quantum(checked, fair)?);
+        Ok(())
+    });
+    match result {
+        Err(e) if e == models_cmd::STALE => error_body(StatusCode::CONFLICT, models_cmd::STALE),
+        Err(_) => error_body(
+            StatusCode::BAD_REQUEST,
+            "invalid catalogue edit, unsupported profile or conflicting alias",
+        ),
+        Ok(_) => reload_host(live, prepared.expect("validated catalogue"), true),
+    }
+}
+
+pub(super) async fn handle(req: Request<Incoming>, live: Arc<LiveHost>) -> Response<ServeBody> {
+    if req
+        .headers()
+        .get_all("sec-fetch-site")
+        .iter()
+        .any(|v| !matches!(v.as_bytes(), b"same-origin" | b"none"))
+    {
+        return error_body(StatusCode::FORBIDDEN, "same-origin requests only");
+    }
+    if req.method() == Method::GET {
+        return tokio::task::spawn_blocking(move || match snapshot(&live) {
+            Ok(data) => json_response(StatusCode::OK, json!(data)),
+            Err(e) => error_body(StatusCode::BAD_REQUEST, &e),
+        })
+        .await
+        .unwrap_or_else(|_| {
+            error_body(StatusCode::INTERNAL_SERVER_ERROR, "catalogue read failed")
+        });
+    }
+    let mut types = req.headers().get_all("content-type").iter();
+    if !types.next().and_then(|v| v.to_str().ok()).is_some_and(|v| {
+        v.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    }) || types.next().is_some()
+    {
+        return error_body(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/json",
+        );
+    }
+    let Ok(body) = Limited::new(req.into_body(), 64 << 10).collect().await else {
+        return error_body(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "catalogue edits must fit in 64 KiB",
+        );
+    };
+    let Ok(patch) = serde_json::from_slice::<AdvertisePatch>(&body.to_bytes()) else {
+        return error_body(StatusCode::BAD_REQUEST, "invalid advertise patch");
+    };
+    let Ok(permit) = live.reload.clone().try_acquire_owned() else {
+        return error_body(StatusCode::CONFLICT, "reload or unload already in progress");
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        save(&live, patch)
+    })
+    .await
+    .unwrap_or_else(|_| error_body(StatusCode::INTERNAL_SERVER_ERROR, "catalogue save failed"))
+}

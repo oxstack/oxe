@@ -33,6 +33,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 mod control;
 #[path = "mesh_worker.rs"]
 mod mesh_worker;
+#[path = "profiles.rs"]
+mod profiles;
 use oxe_control::jobs::{Event, Jobs};
 
 type ServeBody = BoxBody<Bytes, Infallible>;
@@ -149,6 +151,10 @@ pub fn image(args: &[String]) -> Result<(), String> {
 }
 
 pub fn run(args: &[String]) -> ! {
+    #[cfg(all(target_os = "linux", feature = "npu-device"))]
+    if args == ["--probe-npu-caps"] {
+        profiles::probe_caps();
+    }
     let mut config = models_cmd::default_config_path();
     let mut listen: Option<String> = None;
     let mut mesh_spec = None;
@@ -488,6 +494,7 @@ impl ClientAccess {
 }
 
 struct LiveHost {
+    pending_reload: AtomicBool,
     current: tokio::sync::RwLock<Arc<Host>>,
     reload: Arc<Semaphore>,
     // Cover HTTP work before it acquires a supervisor lease. Streams keep the lease.
@@ -498,6 +505,7 @@ impl LiveHost {
     fn new(host: Arc<Host>) -> Arc<Self> {
         Arc::new(Self {
             current: tokio::sync::RwLock::new(host),
+            pending_reload: AtomicBool::new(false),
             reload: Arc::new(Semaphore::new(1)),
             request_admission: tokio::sync::RwLock::new(()),
         })
@@ -612,6 +620,7 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
         .cfg
         .models
         .get(&model)
+        .filter(|m| m.advertised)
         .and_then(ModelConfig::audio_kind)
     else {
         return openai_error(
@@ -850,8 +859,13 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             "wrong_modality",
         );
     }
-    if !has_oxe_mode && host.is_turbo_alias(&model) {
-        forwarded_headers.push(("X-Oxe-Mode", "turbo".to_string()));
+    if !has_oxe_mode {
+        if host.is_turbo_alias(&model) {
+            forwarded_headers.push(("X-Oxe-Mode", "turbo".to_string()));
+        } else if base_id == model && matches!(host.routes.get(&model), Some((_, "fast"))) && !image
+        {
+            forwarded_headers.push(("X-Oxe-Mode", "fast".to_string()));
+        }
     }
     let acquired = if let Some(job) = image_job {
         host.acquire_image(&base_id, job).await
@@ -2191,6 +2205,8 @@ struct Host {
     models: BTreeMap<String, Model>,
     /// Each public ID selects one child configuration and request mode.
     routes: BTreeMap<String, (String, &'static str)>,
+    public: Vec<profiles::Route>,
+    base_environment: BTreeMap<String, String>,
     endpoints: BTreeMap<String, Endpoint>,
     auths: BTreeMap<String, ChildAuth>,
     lifecycle: Mutex<Lifecycle>,
@@ -2227,43 +2243,6 @@ impl Host {
         fair_ms: Option<u64>,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Host, String> {
-        // Unlike mode aliases, a different context needs its own launch and lifecycle identity.
-        let mut sisters = BTreeSet::new();
-        let parents: Vec<_> = cfg
-            .models
-            .iter()
-            .filter(|(_, m)| m.long_ctx_1m)
-            .map(|(id, m)| (format!("{id}:1m"), m.clone()))
-            .collect();
-        for (id, mut sister) in parents {
-            sister.long_ctx_1m = false;
-            sister.fast_alias = None;
-            sister.fast_mode = false;
-            sister.turbo_alias = None;
-            sister.turbo_mode = false;
-            let ctx: u32 = 1_048_576;
-            // Qwen4 workspace grows by 2048 bytes per padded position (admission_cmd).
-            let extra = ctx.saturating_sub(sister.context_window);
-            sister.allocation_budget.scratch_bytes = sister
-                .allocation_budget
-                .scratch_bytes
-                .checked_add(u64::from(extra) * 2048)
-                .ok_or("1M workspace overflow")?;
-            sister.context_window = ctx;
-            if let Some(i) = sister
-                .arguments
-                .iter()
-                .position(|v| matches!(v.as_str(), "--ctx-size" | "-c"))
-            {
-                sister
-                    .arguments
-                    .drain(i..(i + 2).min(sister.arguments.len()));
-            }
-            sisters.insert(id.clone());
-            if cfg.models.insert(id.clone(), sister).is_some() {
-                return Err(format!("duplicate model {id}"));
-            }
-        }
         let binary = match &cfg.binary {
             Some(binary) => binary.clone(),
             None => std::env::current_exe()
@@ -2324,6 +2303,33 @@ impl Host {
             "LANG",
             "LC_ALL",
             "OXN_ATTENDED",
+            "OXN_W4A8_MOE",
+            "OXN_W8A8",
+            "OXN_NEMO_MXFP4_HMX",
+            "OXE_NPU_ATTN",
+            "OXE_NPU_ATTN_HYBRID_GPU_PERMILLE",
+            "OXE_NPU_ATTN_HYBRID_UA_GPU_PERMILLE",
+            "OXE_NPU_ATTN_HYBRID_CPU_PERMILLE",
+            "OXE_NPU_MOE",
+            "OXE_NPU_TRIPLE_MOE",
+            "OXE_TRIPLE_AUDIT",
+            "OXE_METAL",
+            "OXE_MINI_METAL_DECODE",
+            "OXE_MINI_METAL_FLASH",
+            "OXE_MINI_METAL_VERIFY",
+            "OXE_MINI_METAL_DSPARK",
+            "OXE_SME2_ROUTERS",
+            "OXE_QWEN4_METAL_SWARM",
+            "OXE_WEIGHTS",
+            "OXE_WEIGHTS_BACKING",
+            "OXE_THP",
+            "OXE_KV_TYPE",
+            "OXE_HTTP_BATCH",
+            "OXE_BATCH_SPEC",
+            "OXE_QWEN4_MULTI_BATCH",
+            "OXE_VK_ATTN_F16",
+            "OXE_ATTN_FUSED_MIN_KV",
+            "OXE_HTTP_BATCH_US",
             "FASTRPC_LIB",
             "DSP_LIBRARY_PATH",
             "OXE_WORKSPACE_SAM",
@@ -2448,6 +2454,29 @@ impl Host {
                 base_environment.insert(key.to_string(), value);
             }
         }
+        for (name, _) in std::env::vars_os() {
+            let Some(key) = name.to_str() else {
+                continue;
+            };
+            if let Some(suffix) = key.strip_prefix("OXE_") {
+                if [
+                    "NPU_ATTN_HYBRID_",
+                    "VK_",
+                    "METAL_",
+                    "MINI_METAL_",
+                    "WEIGHTS",
+                    "ATTN",
+                    "HTTP_BATCH",
+                ]
+                .iter()
+                .any(|prefix| suffix.starts_with(prefix))
+                {
+                    if let Some(value) = lookup(key) {
+                        base_environment.insert(key.to_owned(), value);
+                    }
+                }
+            }
+        }
         // Resolve once per catalog, never on the request path. Arcade and login
         // services both start this router, so neither needs a frozen settings copy.
         let settings = crate::preferences::load().unwrap_or_default();
@@ -2510,6 +2539,9 @@ impl Host {
         let mut declarative_images = BTreeSet::new();
         let mut image_bytes = BTreeMap::new();
         for (id, model) in &mut cfg.models {
+            if !model.advertised {
+                continue;
+            }
             if model.image() {
                 let manifest = image_flow::images::Manifest::open(&model.model)?;
                 image_bytes.insert(id.clone(), manifest.required()?);
@@ -2543,27 +2575,39 @@ impl Host {
                 }
             }
         }
-        for (id, model) in &cfg.models {
-            if model.audio_kind().is_some() {
+        let caps = profiles::capabilities(&cfg);
+        let public = profiles::expand(&mut cfg, &caps)?;
+        let mut launches = BTreeMap::new();
+        for route in &public {
+            if cfg.models[&route.child].audio_kind().is_some() {
                 continue;
             }
-            for (alias, mode) in model.routes(id) {
-                if (&alias != id && cfg.models.contains_key(&alias)) || routes.contains_key(&alias)
-                {
-                    return Err(format!(
-                        "models.{id}: {mode} alias {alias:?} collides with another model id"
-                    ));
-                }
-                routes.insert(alias, (id.clone(), mode));
+            if routes
+                .insert(route.alias.clone(), (route.child.clone(), route.mode))
+                .is_some()
+            {
+                return Err(format!("duplicate public alias {}", route.alias));
             }
+            launches.insert(&route.child, route);
+        }
+        for (id, route) in launches {
+            let model = &cfg.models[id];
             let mut environment = base_environment.clone();
-            if sisters.contains(id) {
-                environment.insert("OXE_QWEN4_NVME_KV".into(), "on".into());
+            use oxe_control::advertise::KvMode;
+            match route.launch.kv_mode {
+                KvMode::NvmePaged => {
+                    environment.insert("OXE_QWEN4_NVME_KV".into(), "on".into());
+                }
+                KvMode::Q4 | KvMode::Q8 => {
+                    environment.insert("OXE_QWEN4_NVME_KV".into(), "off".into());
+                }
+                KvMode::Default => (),
             }
             let (model, endpoint, auth) = prepare_model(
                 id,
                 model,
                 image_bytes.get(id).copied(),
+                route,
                 &binary,
                 &environment,
                 &run_dir,
@@ -2585,6 +2629,8 @@ impl Host {
             binary,
             models,
             routes,
+            public,
+            base_environment,
             endpoints,
             auths,
             lifecycle: Mutex::new(lifecycle),
@@ -2611,23 +2657,33 @@ impl Host {
     // An additive reload should not evict a warm child. Keep its launch
     // identity, private endpoint and key together, including during hibernation.
     fn can_retain(&self, next: &Host, id: &str) -> bool {
+        let (Some(old), Some(new)) = (self.models.get(id), next.models.get(id)) else {
+            return false;
+        };
+        fn environment(c: &LaunchConfig) -> impl Iterator<Item = (&OsString, &OsString)> {
+            c.environment
+                .iter()
+                .filter(|(k, _)| *k != "OXE_API_KEY_FILE")
+        }
+        fn arguments(c: &LaunchConfig) -> impl Iterator<Item = &OsString> {
+            let mut skip = false;
+            c.arguments.iter().filter(move |arg| {
+                if std::mem::take(&mut skip) {
+                    return false;
+                }
+                skip = *arg == "--port";
+                !skip && !arg.to_string_lossy().starts_with("--port=")
+            })
+        }
         self.binary == next.binary
-            && self.cfg.environment == next.cfg.environment
+            && self.base_environment == next.base_environment
             && self.cfg.max_waiters == next.cfg.max_waiters
             && self.cfg.idle_unload_seconds == next.cfg.idle_unload_seconds
             && self.cfg.startup_timeout_seconds == next.cfg.startup_timeout_seconds
-            && self.cfg.models.get(id) == next.cfg.models.get(id)
-            && self.models.contains_key(id)
-            && next.models.contains_key(id)
-            && self.models[id].required_available_bytes == next.models[id].required_available_bytes
-            && self.models[id]
-                .config
-                .environment
-                .get(std::ffi::OsStr::new("OXE_QWEN4_NVME_KV"))
-                == next.models[id]
-                    .config
-                    .environment
-                    .get(std::ffi::OsStr::new("OXE_QWEN4_NVME_KV"))
+            && self.cfg.models[id].max_concurrent == next.cfg.models[id].max_concurrent
+            && old.required_available_bytes == new.required_available_bytes
+            && environment(&old.config).eq(environment(&new.config))
+            && arguments(&old.config).eq(arguments(&new.config))
     }
 
     fn resolve_base(&self, requested: &str) -> Option<&str> {
@@ -2784,25 +2840,28 @@ impl Host {
     }
 
     fn codex_models(&self) -> Vec<Value> {
-        let mut out = Vec::new();
-        let mut priority = 0usize;
-        for (id, model) in &self.cfg.models {
-            if model.audio_kind().is_some() || model.image() {
-                continue;
-            }
-            let has_fast_tier = model.resolved_fast_alias(id).is_some();
-            for (alias, mode) in model.routes(id) {
-                out.push(server::responses::codex_model_info(
-                    &alias,
-                    mode,
-                    u64::from(model.context_window),
+        self.public
+            .iter()
+            .filter(|r| {
+                let m = &self.cfg.models[&r.child];
+                m.audio_kind().is_none() && !m.image()
+            })
+            .enumerate()
+            .map(|(priority, r)| {
+                let fast = r.mode == "strict"
+                    && self
+                        .public
+                        .iter()
+                        .any(|f| f.base == r.base && f.mode == "fast");
+                server::responses::codex_model_info(
+                    &r.alias,
+                    r.mode,
+                    u64::from(r.launch.context_window),
                     priority,
-                    mode == "strict" && has_fast_tier,
-                ));
-                priority += 1;
-            }
-        }
-        out
+                    fast,
+                )
+            })
+            .collect()
     }
 
     fn models_body(&self) -> Value {
@@ -2826,20 +2885,25 @@ impl Host {
                 "max_output": model.max_output,
             })
         };
-        for (id, model) in &self.cfg.models {
-            for (alias, mode) in model.routes(id) {
-                let mut entry = row(&alias, model);
-                if self.declarative_images.contains(id) {
-                    entry["max_image_side"] = json!(1024);
-                }
-                let route = model.route_metadata(id, mode);
-                entry["base_id"] = json!(route.base_id);
-                entry["mode"] = json!(route.mode);
-                if route.kind != "audio" {
-                    entry["kind"] = json!(route.kind);
-                }
-                data.push(entry);
+        for r in &self.public {
+            let model = &self.cfg.models[&r.child];
+            let mut entry = row(&r.alias, model);
+            if self.declarative_images.contains(&r.base) {
+                entry["max_image_side"] = json!(1024);
             }
+            let route = model.route_metadata(&r.base, r.mode);
+            entry["base_id"] = json!(route.base_id);
+            entry["mode"] = json!(route.mode);
+            if route.kind != "audio" {
+                entry["kind"] = json!(route.kind);
+            }
+            if route.kind == "text" {
+                entry["reload_on_switch"] = json!(r.child != r.base);
+                entry["prefill"] = json!(r.launch.prefill);
+                entry["placement"] = json!(r.launch.placement);
+                entry["kv_mode"] = json!(r.launch.kv_mode);
+            }
+            data.push(entry);
         }
         json!({"object": "list", "data": data})
     }
@@ -3222,7 +3286,31 @@ impl Host {
             };
             // A transient memory or health read is not an engine death: keep polling and let
             // Stopped/Failed below decide. The poll still records the latest state.
-            let _ = lifecycle.poll(Instant::now(), sample, healthy);
+            let _ = lifecycle.poll_with_reap(Instant::now(), sample, healthy, |_| {
+                #[cfg(target_os = "linux")]
+                {
+                    use server::oxe_engine::{read_proc_cma_meminfo, CMA_LOW_THRESHOLD_KB};
+                    let npu = |name: &str| {
+                        self.cfg
+                            .models
+                            .get(name)
+                            .is_some_and(|m| oxe_control::advertise::npu_active(&m.arguments))
+                    };
+                    if current.as_deref().is_some_and(npu) && npu(id) {
+                        let end = Instant::now() + Duration::from_millis(500);
+                        while read_proc_cma_meminfo()
+                            .is_some_and(|m| m.total_kb > 0 && m.free_kb < CMA_LOW_THRESHOLD_KB)
+                        {
+                            let left = end.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            std::thread::sleep(left.min(Duration::from_millis(20)));
+                        }
+                    }
+                }
+                self.probe.host()
+            });
             let status = self.observe_lifecycle(lifecycle);
             if status.state == oxe_supervisor::State::Ready && status.model == Some(id) {
                 break status.pid.unwrap_or(0);
@@ -3640,8 +3728,16 @@ fn required_memory(
     weights: u64,
     qwen4: bool,
     env: &BTreeMap<String, String>,
+    w4a8_enabled: bool,
+    bank_bytes: u64,
 ) -> Result<u64, String> {
     let mut budget = model.allocation_budget;
+    if w4a8_enabled {
+        budget.scratch_bytes = budget
+            .scratch_bytes
+            .checked_add(bank_bytes)
+            .ok_or("W4A8 bank budget overflow")?;
+    }
     if qwen4 {
         budget.scratch_bytes = budget
             .scratch_bytes
@@ -3682,10 +3778,12 @@ fn required_memory(
     admission::required(&budget.to_json(), context, weights).map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_model(
     id: &str,
     model: &ModelConfig,
     image_bytes: Option<u64>,
+    route: &profiles::Route,
     binary: &Path,
     environment: &BTreeMap<String, String>,
     run_dir: &Path,
@@ -3761,8 +3859,15 @@ fn prepare_model(
     } else {
         weights.len()
     };
-    let required = required_memory(model, resident_bytes, qwen4, environment)
-        .map_err(|error| format!("models.{id}: {error}"))?;
+    let required = required_memory(
+        model,
+        resident_bytes,
+        qwen4,
+        environment,
+        route.launch.prefill.w4a8(),
+        route.bank_bytes,
+    )
+    .map_err(|error| format!("models.{id}: {error}"))?;
     let mut arguments: Vec<OsString> = model.arguments.iter().map(OsString::from).collect();
     admission::bind_context(&mut arguments, model.context_window)
         .map_err(|error| format!("models.{id}: {error}"))?;
@@ -3786,7 +3891,7 @@ fn prepare_model(
         "--port".into(),
         port.to_string().into(),
         "--alias".into(),
-        id.into(),
+        model.strict_profile.alias.as_deref().unwrap_or(id).into(),
     ]);
     if let Some(fa) = model.resolved_fast_alias(id) {
         if !arguments.iter().any(|word| {
@@ -3849,7 +3954,13 @@ fn prepare_model(
         startup_timeout: Duration::from_secs(startup_timeout_seconds.max(1)),
         health_interval: Duration::from_millis(250),
         unhealthy_limit: 2,
-        term_grace: Duration::from_secs(if model.image() { 8 } else { 3 }),
+        term_grace: Duration::from_secs(
+            if model.image() || oxe_control::advertise::npu_active(&model.arguments) {
+                8
+            } else {
+                3
+            },
+        ),
         restart_backoff: Duration::from_secs(1),
         max_restarts: 0,
     };
@@ -4381,6 +4492,157 @@ margin_bytes = 1
     }
 
     #[test]
+    fn automatic_w4a8_requires_packable_moe_device_and_capability() {
+        use oxe_control::advertise::*;
+        let mut cfg = long_context_config();
+        let m = cfg.models.get_mut("demo").unwrap();
+        let caps = HostCapabilities {
+            w4a8_moe_supported: true,
+            ..Default::default()
+        };
+        let mut hw = super::profiles::Hardware {
+            npu: true,
+            moe: true,
+            w4_bytes: 4096,
+            ..Default::default()
+        };
+        assert!(!hw.automatic(m, &caps));
+        m.arguments
+            .extend(["--oxe-npu-prefill".into(), "auto".into()]);
+        assert!(!hw.automatic(m, &Default::default()));
+        assert!(hw.automatic(m, &caps));
+        assert_eq!(
+            m.fast_profile.resolve(4096, hw.automatic(m, &caps)).prefill,
+            PrefillMode::W4a8Hmx
+        );
+        m.fast_profile.prefill = Some(PrefillMode::Auto);
+        assert_eq!(
+            m.fast_profile.resolve(4096, hw.automatic(m, &caps)).prefill,
+            PrefillMode::Auto
+        );
+        hw.w4_bytes = 0;
+        assert!(!hw.automatic(m, &caps));
+        hw.qwen4 = true;
+        assert!(hw.automatic(m, &caps));
+        hw.npu = false;
+        assert!(!hw.automatic(m, &caps));
+    }
+
+    #[test]
+    fn typed_routes_round_trip_and_isolate_launch_flags() {
+        use oxe_control::advertise::*;
+        let mut cfg = long_context_config();
+        cfg.recommended_model = Some("quick".into());
+        let m = cfg.models.get_mut("demo").unwrap();
+        m.arguments
+            .extend(["--oxe-npu-prefill".into(), "auto".into()]);
+        m.fast_profile = VariantProfile {
+            alias: Some("quick".into()),
+            prefill: Some(PrefillMode::W4a8Hmx),
+            ..Default::default()
+        };
+        m.turbo_profile = VariantProfile {
+            enabled: Some(true),
+            prefill: Some(PrefillMode::W4a8W8a8Hmx),
+            ..Default::default()
+        };
+        let text = cfg.to_toml();
+        assert!(text.contains("[models.demo.fast]"));
+        assert_eq!(cfg, super::Config::parse(&cfg.path, &text).unwrap());
+        assert!(
+            super::Config::parse(&cfg.path, &text.replace("demo.fast]", "demo.strict]")).is_err()
+        );
+        let forwarded = [
+            "OXN_W4A8_MOE",
+            "OXN_W8A8",
+            "OXN_NEMO_MXFP4_HMX",
+            "OXE_NPU_ATTN",
+            "OXE_NPU_TRIPLE_MOE",
+            "OXE_NPU_MOE",
+            "OXE_NPU_ATTN_HYBRID_GPU_PERMILLE",
+            "OXE_HTTP_BATCH_US",
+            "OXE_SME2_ROUTERS",
+            "OXE_VK_ATTN_F16",
+            "OXE_METAL_MMA_PREFILL",
+            "OXE_MINI_METAL_FLASH",
+            "OXE_QWEN4_METAL_SWARM",
+            "OXE_KV_TYPE",
+            "OXE_BATCH_SPEC",
+            "OXE_QWEN4_MULTI_BATCH",
+            "OXE_WEIGHTS_BACKING",
+            "OXE_THP",
+            "OXE_ATTN_FUSED_MIN_KV",
+        ];
+        let host = super::Host::with_child_env(cfg, None, |key| {
+            forwarded.contains(&key).then(|| "1".into())
+        })
+        .unwrap();
+        for (id, w4, w8) in [
+            ("demo", "off", "off"),
+            ("quick", "auto", "off"),
+            ("demo:turbo", "auto", "auto"),
+        ] {
+            let launch = &host.models[id].config;
+            assert_eq!(host.resolve_base(id), Some(id));
+            assert_eq!(launch.term_grace.as_secs(), 8);
+            assert!(launch.arguments.iter().any(|v| v == "--no-fast-alias"));
+            assert!(launch
+                .arguments
+                .windows(2)
+                .any(|p| p[0] == "--oxe-w4a8-moe" && p[1] == w4));
+            assert!(launch
+                .arguments
+                .windows(2)
+                .any(|p| p[0] == "--oxe-w8a8" && p[1] == w8));
+            for key in forwarded {
+                assert_eq!(launch.environment[std::ffi::OsStr::new(key)], "1");
+            }
+        }
+        assert_eq!(host.recommended().as_deref(), Some("quick"));
+        let data = host.models_body();
+        assert_eq!(data["data"][1]["base_id"], "demo");
+        assert_eq!(data["data"][1]["reload_on_switch"], true);
+        assert_eq!(data["data"][1]["prefill"], "w4a8_hmx");
+    }
+
+    #[test]
+    fn retention_ignores_only_ephemeral_launch_details() {
+        let make = || super::Host::new(long_context_config()).unwrap();
+        let host = make();
+        let mut next = make();
+        assert!(host.can_retain(&next, "demo"));
+        next.models
+            .get_mut("demo")
+            .unwrap()
+            .config
+            .arguments
+            .push("--kv-grow".into());
+        assert!(!host.can_retain(&next, "demo"));
+        let mut next = make();
+        next.models
+            .get_mut("demo")
+            .unwrap()
+            .config
+            .environment
+            .insert("OXN_W8A8".into(), "auto".into());
+        assert!(!host.can_retain(&next, "demo"));
+        let mut next = make();
+        next.base_environment
+            .insert("OXE_QWEN4_ONLINE_DISTILL".into(), "1".into());
+        assert!(!host.can_retain(&next, "demo"));
+        let mut next = make();
+        next.models
+            .get_mut("demo")
+            .unwrap()
+            .required_available_bytes += 1;
+        assert!(!host.can_retain(&next, "demo"));
+        let mut cfg = long_context_config();
+        cfg.models
+            .insert("other".into(), cfg.models["demo"].clone());
+        assert!(host.can_retain(&super::Host::new(cfg).unwrap(), "demo"));
+    }
+
+    #[test]
     fn long_context_sister_has_its_own_launch_and_paged_budget() {
         use crate::models_cmd::Config;
         let path = std::path::Path::new("models.toml");
@@ -4423,6 +4685,8 @@ margin_bytes = 1
                     ("OXE_QWEN4_NVME_KV".into(), mode.into()),
                     ("OXE_QWEN4_NVME_KV_CACHE_MB".into(), mb.into()),
                 ]),
+                false,
+                0,
             )
             .unwrap()
                 - fixed
@@ -4438,7 +4702,7 @@ margin_bytes = 1
     fn qwen4_draft_budget_needs_a_pack_and_charges_auto() {
         let model = long_context_config().models["demo"].clone();
         let cost = |env: &std::collections::BTreeMap<String, String>| {
-            super::required_memory(&model, 0, true, env).unwrap()
+            super::required_memory(&model, 0, true, env, false, 0).unwrap()
         };
         let mut env = std::collections::BTreeMap::new();
         let base = cost(&env);
@@ -4459,7 +4723,7 @@ margin_bytes = 1
                 ("OXE_QWEN4_NVME_KV".into(), mode.into()),
                 ("OXE_QWEN4_NVME_KV_CACHE_MB".into(), "2048".into()),
             ]);
-            super::required_memory(&model, 0, true, &env).unwrap()
+            super::required_memory(&model, 0, true, &env, false, 0).unwrap()
                 - model.allocation_budget.margin_bytes
         };
         // Q8 K/V versus the Clock arena, pooled indexer and pager overhead.
@@ -4499,6 +4763,10 @@ margin_bytes = 1
                 fast_alias: None,
                 fast_mode: true,
                 long_ctx_1m: false,
+                advertised: true,
+                strict_profile: Default::default(),
+                fast_profile: Default::default(),
+                turbo_profile: Default::default(),
                 turbo_alias: None,
                 turbo_mode: false,
             },
@@ -4582,6 +4850,10 @@ margin_bytes = 1
                 fast_alias: None,
                 fast_mode: true,
                 long_ctx_1m: false,
+                advertised: true,
+                strict_profile: Default::default(),
+                fast_profile: Default::default(),
+                turbo_profile: Default::default(),
                 turbo_alias: None,
                 turbo_mode: true,
             },
@@ -4880,6 +5152,10 @@ margin_bytes = 1
                 fast_alias: None,
                 fast_mode: false,
                 long_ctx_1m: false,
+                advertised: true,
+                strict_profile: Default::default(),
+                fast_profile: Default::default(),
+                turbo_profile: Default::default(),
                 turbo_alias: None,
                 turbo_mode: false,
             },

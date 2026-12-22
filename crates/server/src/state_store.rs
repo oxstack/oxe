@@ -148,7 +148,40 @@ pub(crate) const ARITH_KNOBS: &[&str] = &[
 
 /// Environment knobs that select an arithmetic path of the oxe engine (sorted `K=V`, set ones only).
 pub fn arith_env() -> String {
-    let env = arith_env_with(|k| std::env::var(k).ok());
+    let env = arith_env_with(|k| {
+        #[cfg(feature = "npu-prefill")]
+        {
+            use oxn::wfmt;
+            let cli = match k {
+                "OXN_W4A8_MOE" => wfmt::w4a8_moe_override().map(|v| {
+                    match v {
+                        wfmt::W4a8MoeMode::Off => "off",
+                        wfmt::W4a8MoeMode::Auto => "auto",
+                        wfmt::W4a8MoeMode::On => "on",
+                    }
+                    .to_owned()
+                }),
+                "OXN_W8A8" => wfmt::w8a8_override().map(|v| {
+                    match v.mode {
+                        wfmt::W8a8Mode::Off => "off",
+                        wfmt::W8a8Mode::Auto => "auto",
+                        wfmt::W8a8Mode::On if v.two_pass => "2pass",
+                        wfmt::W8a8Mode::On if !v.fwht64 => "nofwht",
+                        wfmt::W8a8Mode::On => "3pass",
+                    }
+                    .to_owned()
+                }),
+                "OXE_NPU_ATTN" => {
+                    model::npu_prefill::npu_attn_override().map(|v| v.name().to_owned())
+                }
+                _ => None,
+            };
+            if cli.is_some() {
+                return cli;
+            }
+        }
+        std::env::var(k).ok()
+    });
     with_vk_precision(env, model::vk_attn::mixed_gqa16_active())
 }
 

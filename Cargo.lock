@@ -2824,6 +2824,7 @@ dependencies = [
  "cc",
  "futures-lite",
  "nix",
+ "oxe-control",
  "oxe-supervisor",
  "sched",
  "serde_json",

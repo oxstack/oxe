@@ -251,7 +251,20 @@ pub fn parse_w8a8_env(val: Option<&str>) -> W8a8Config {
     cfg
 }
 
+static W8A8_OVERRIDE: std::sync::OnceLock<W8a8Config> = std::sync::OnceLock::new();
+
+pub fn set_w8a8_override(value: W8a8Config) {
+    let _ = W8A8_OVERRIDE.set(value);
+}
+
+pub fn w8a8_override() -> Option<W8a8Config> {
+    W8A8_OVERRIDE.get().copied()
+}
+
 pub fn w8a8_env_config() -> W8a8Config {
+    if let Some(value) = w8a8_override() {
+        return value;
+    }
     let val = std::env::var("OXN_W8A8").ok();
     parse_w8a8_env(val.as_deref())
 }
@@ -267,6 +280,9 @@ pub fn parse_w8a8_env_default_safe(val: Option<&str>) -> W8a8Config {
 }
 
 pub fn w8a8_env_config_default_safe() -> W8a8Config {
+    if let Some(value) = w8a8_override() {
+        return value;
+    }
     let val = std::env::var("OXN_W8A8").ok();
     parse_w8a8_env_default_safe(val.as_deref())
 }
@@ -298,7 +314,20 @@ pub fn parse_w4a8_moe_env(val: Option<&str>) -> W4a8MoeMode {
     }
 }
 
+static W4A8_MOE_OVERRIDE: std::sync::OnceLock<W4a8MoeMode> = std::sync::OnceLock::new();
+
+pub fn set_w4a8_moe_override(value: W4a8MoeMode) {
+    let _ = W4A8_MOE_OVERRIDE.set(value);
+}
+
+pub fn w4a8_moe_override() -> Option<W4a8MoeMode> {
+    W4A8_MOE_OVERRIDE.get().copied()
+}
+
 pub fn w4a8_moe_env_mode() -> W4a8MoeMode {
+    if let Some(value) = w4a8_moe_override() {
+        return value;
+    }
     let val = std::env::var("OXN_W4A8_MOE").ok();
     parse_w4a8_moe_env(val.as_deref())
 }

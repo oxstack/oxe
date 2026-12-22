@@ -671,10 +671,27 @@ impl Lifecycle {
         memory: io::Result<MemorySample>,
         healthy: impl FnMut() -> io::Result<bool>,
     ) -> io::Result<Status<'_>> {
+        self.poll_with_reap(now, memory, healthy, |sample| sample)
+    }
+
+    /// Refresh admission after the old PID is reaped, before installing a pending replacement.
+    pub fn poll_with_reap(
+        &mut self,
+        now: Instant,
+        memory: io::Result<MemorySample>,
+        healthy: impl FnMut() -> io::Result<bool>,
+        after_exit: impl FnOnce(io::Result<MemorySample>) -> io::Result<MemorySample>,
+    ) -> io::Result<Status<'_>> {
         self.clock
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observed = now;
+        // A stopped child's no-swap scope can disappear before the next
+        // sample. Reap first so that only a live child's guard consumes it.
+        // Replacement admission still requires a valid post-exit sample.
+        if self.status().state == State::Stopping {
+            self.reap(now)?;
+        }
         let sample = memory.and_then(MemorySample::validate);
         let state = self.status().state;
         if !(self.platform.is_some() && self.status().pid.is_none())
@@ -738,8 +755,8 @@ impl Lifecycle {
                 self.model = None;
                 self.guard = None;
                 if let Some(next) = self.next.take() {
-                    let admitted =
-                        sample.and_then(|s| self.admit(s, next.required_available_bytes));
+                    let admitted = after_exit(sample)
+                        .and_then(|s| self.admit(s, next.required_available_bytes));
                     match admitted {
                         Ok(sample) => {
                             let supervisor = Supervisor::new(next.config.clone())?;
@@ -1003,5 +1020,32 @@ mod tests {
         assert_eq!(owner.status().state, State::Ready);
         assert_eq!(owner.status().model, Some("minicpm5-15b-local"));
         assert_eq!(owner.status().pid, Some(minicpm_pid));
+
+        // The previous scope is gone when the poll observes the old PID exit.
+        owner
+            .load(
+                mk_model("sister", minicpm_req),
+                now,
+                Ok(mk_sample(12 * GIB)),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while owner.status().pid.is_some() {
+            owner.reap(now).unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        owner
+            .poll_with_reap(
+                now,
+                Err(io::ErrorKind::NotFound.into()),
+                || Ok(false),
+                |stale| {
+                    assert!(stale.is_err());
+                    Ok(mk_sample(23 * GIB))
+                },
+            )
+            .unwrap();
+        assert_eq!(owner.status().model, Some("sister"));
     }
 }

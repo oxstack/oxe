@@ -5,6 +5,7 @@ use crate::lifecycle::{Model, Policy};
 use crate::native::{LocalEngine, LocalModel};
 use crate::proto::{codes, Engine, OxaError};
 use crate::Config;
+use oxe_control::advertise::{npu_active, remove_flags, KvMode, VariantProfile};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -33,7 +34,9 @@ pub fn configured_local_engine(
     private_dir: PathBuf,
     opts: StreamOpts,
 ) -> Result<Arc<LocalEngine>, OxaError> {
-    let local = local.and_then(Value::as_object).ok_or_else(invalid)?;
+    let mut expanded = local.cloned().ok_or_else(invalid)?;
+    let sisters = expand_profiles(&mut expanded)?;
+    let local = expanded.as_object().ok_or_else(invalid)?;
     if local.keys().any(|k| {
         !matches!(
             k.as_str(),
@@ -184,6 +187,8 @@ pub fn configured_local_engine(
         {
             return Err(invalid());
         }
+        let npu = npu_active(&layout.models[alias].arguments);
+        let sister = sisters.get(alias).cloned();
         let alias_owned = alias.clone();
         let fast_alias = fast_aliases.get(alias).cloned().flatten();
         let turbo_alias = turbo_aliases.get(alias).cloned().flatten();
@@ -203,6 +208,17 @@ pub fn configured_local_engine(
                 let mut profile =
                     from_user_settings(&user, &layout, &alias_owned, port).map_err(|_| invalid())?;
                 crate::admission::bind_context(&mut profile.arguments, context)?;
+                if let Some((base, mode)) = &sister {
+                    // Keep the public request ID as the child's relaxed alias.
+                    // The supervisor gives this process its own lifecycle ID.
+                    let i = profile.arguments.iter()
+                        .position(|a| a == "--alias").ok_or_else(invalid)?;
+                    *profile.arguments.get_mut(i + 1).ok_or_else(invalid)? = base.into();
+                    profile.arguments.extend([
+                        format!("--{mode}-alias").into(),
+                        alias_owned.clone().into(),
+                    ]);
+                }
                 append_mode_aliases(
                     &mut profile.arguments,
                     fast_alias_launch.as_deref(),
@@ -234,7 +250,7 @@ pub fn configured_local_engine(
                     startup_timeout: startup,
                     health_interval: Duration::from_millis(250),
                     unhealthy_limit: 2,
-                    term_grace: Duration::from_secs(3),
+                    term_grace: Duration::from_secs(if npu { 8 } else { 3 }),
                     restart_backoff: Duration::from_secs(1),
                     max_restarts: 1,
                 }})
@@ -248,6 +264,137 @@ pub fn configured_local_engine(
         policy,
     )?))
 }
+/// Expand user-only profiles before the launch parser checks its closed schema.
+/// No filesystem access or implicit hardware detection during discovery.
+fn expand_profiles(
+    local: &mut Value,
+) -> Result<BTreeMap<String, (String, &'static str)>, OxaError> {
+    let mut sisters = BTreeMap::new();
+    let ids: Vec<_> = local
+        .get("models")
+        .and_then(Value::as_object)
+        .ok_or_else(invalid)?
+        .keys()
+        .cloned()
+        .collect();
+    for id in ids {
+        let original = local["models"][&id].clone();
+        let limits = local["limits"][&id].clone();
+        let mut entry = original.clone();
+        let obj = entry.as_object_mut().ok_or_else(invalid)?;
+        let modes = [
+            ("fast", "fast_profile", "fast"),
+            ("turbo", "turbo_profile", "turbo"),
+        ];
+        if !modes
+            .iter()
+            .any(|(_, key, table)| obj.contains_key(*key) || obj.contains_key(*table))
+        {
+            continue;
+        }
+        // Explicit profiles own their aliases. Pin the shared target's
+        // precision even when the caller also supplies legacy tuning.
+        let ctx = limit(&limits, "context_window")?;
+        let base = VariantProfile::default().resolve(ctx, false);
+        let original_args: Vec<String> = obj
+            .remove("arguments")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| invalid())?
+            .unwrap_or_default();
+        let mut base_args = original_args.clone();
+        base.configure(&mut base_args);
+        for (mode, key, table) in modes {
+            if obj.contains_key(key) && obj.contains_key(table) {
+                return Err(invalid());
+            }
+            let Some(value) = obj.remove(key).or_else(|| obj.remove(table)) else {
+                continue;
+            };
+            let p: VariantProfile = serde_json::from_value(value).map_err(|_| invalid())?;
+            p.validate(false, limit(&limits, "max_output")?)
+                .map_err(|_| invalid())?;
+            if mode == "fast" {
+                remove_flags(&mut base_args, &["--fast-alias", "--no-fast-alias"]);
+            } else {
+                remove_flags(&mut base_args, &["--turbo-alias"]);
+            }
+            let alias_key = format!("{mode}_alias");
+            let enabled_key = format!("{mode}_mode");
+            let alias = p.alias.clone().or_else(|| {
+                obj.get(&alias_key)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+            let enabled = p.enabled.unwrap_or(
+                alias.is_some()
+                    || obj
+                        .get(&enabled_key)
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+            );
+            let launch = p.resolve(ctx, false);
+            let separate = enabled && launch != base;
+            obj.insert(enabled_key, Value::Bool(enabled && !separate));
+            obj.remove(&alias_key);
+            if !enabled {
+                continue;
+            }
+            let alias = alias.unwrap_or_else(|| format!("{id}:{mode}"));
+            if !separate {
+                obj.insert(alias_key, Value::String(alias));
+                continue;
+            }
+            if local["models"].get(&alias).is_some() || local["limits"].get(&alias).is_some() {
+                return Err(invalid());
+            }
+            let mut sister = original.clone();
+            let fields = sister.as_object_mut().ok_or_else(invalid)?;
+            for key in [
+                "fast_profile",
+                "turbo_profile",
+                "fast",
+                "turbo",
+                "fast_alias",
+                "turbo_alias",
+            ] {
+                fields.remove(key);
+            }
+            let mut args = original_args.clone();
+            remove_flags(
+                &mut args,
+                &[
+                    "--ctx-size",
+                    "-c",
+                    "--fast-alias",
+                    "--turbo-alias",
+                    "--no-fast-alias",
+                ],
+            );
+            launch.configure(&mut args);
+            if mode == "turbo" {
+                args.push("--no-fast-alias".into());
+            }
+            if launch.kv_mode == KvMode::NvmePaged {
+                if sister.get("environment").is_some_and(|v| !v.is_object()) {
+                    return Err(invalid());
+                }
+                sister["environment"]["OXE_QWEN4_NVME_KV"] = Value::from("on");
+            }
+            sister["arguments"] = serde_json::json!(args);
+            sister["fast_mode"] = Value::Bool(false);
+            sister["turbo_mode"] = Value::Bool(false);
+            local["models"][&alias] = sister;
+            local["limits"][&alias] = limits.clone();
+            local["limits"][&alias]["context_window"] = Value::from(launch.context_window);
+            sisters.insert(alias, (id.clone(), mode));
+        }
+        entry["arguments"] = serde_json::json!(base_args);
+        local["models"][&id] = entry;
+    }
+    Ok(sisters)
+}
+
 fn append_mode_aliases(
     arguments: &mut Vec<std::ffi::OsString>,
     fast_alias: Option<&str>,
@@ -259,6 +406,13 @@ fn append_mode_aliases(
         }) {
             arguments.extend(["--fast-alias".into(), fa.into()]);
         }
+    }
+    if fast_alias.is_none()
+        && !arguments
+            .iter()
+            .any(|a| a == "--fast-alias" || a == "--no-fast-alias")
+    {
+        arguments.push("--no-fast-alias".into());
     }
     if let Some(ta) = turbo_alias {
         if !arguments.iter().any(|word| {
@@ -320,6 +474,49 @@ mod tests {
     use crate::fake::TestEnv;
     fn settings() -> Value {
         serde_json::json!({"binary":"/synthetic/oxe-server", "models":{"synthetic":{"model":"/synthetic/model.gguf","arguments":["--engine","stub"]}},"limits":{"synthetic":{"context_window":4096,"max_output":64,"allocation_budget":{"kv_bytes_per_position":1,"scratch_bytes":0,"mtp_state_bytes":0,"margin_bytes":1044480}}}})
+    }
+    #[test]
+    fn typed_profiles_are_separate_only_for_launch_changes() {
+        let env = TestEnv::new();
+        let mut local = settings();
+        local["models"]["synthetic"]["arguments"] = serde_json::json!([
+            "--engine",
+            "stub",
+            "--oxe-npu-prefill",
+            "auto",
+            "--oxe-w4a8-moe",
+            "on",
+            "--fast-alias",
+            "legacy"
+        ]);
+        local["models"]["synthetic"]["fast_profile"] =
+            serde_json::json!({"context_window":8192,"prefill":"w4a8_hmx"});
+        local["models"]["synthetic"]["turbo_profile"] =
+            serde_json::json!({"enabled":true,"alias":"quick"});
+        let engine = configured_local_engine(
+            Some(&local),
+            env.work().join("private"),
+            StreamOpts::default(),
+        )
+        .unwrap();
+        assert_eq!(engine.info(Some("synthetic:fast")).unwrap().n_ctx, 8192);
+        assert_eq!(engine.info(Some("quick")).unwrap().n_ctx, 4096);
+        let expanded = expand_profiles(&mut local).unwrap();
+        assert_eq!(expanded.len(), 1);
+        let base = local["models"]["synthetic"]["arguments"]
+            .as_array()
+            .unwrap();
+        assert!(!base.iter().any(|a| a == "--fast-alias"));
+        for flag in ["--oxe-w4a8-moe", "--oxe-w8a8"] {
+            assert!(base.windows(2).any(|p| p[0] == flag && p[1] == "off"));
+        }
+        assert_eq!(expanded["synthetic:fast"].1, "fast");
+        assert!(local["models"]["synthetic"].get("fast_profile").is_none());
+        assert!(local["models"]["synthetic:fast"]["arguments"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|p| p[0] == "--oxe-w4a8-moe" && p[1] == "auto"));
     }
     #[test]
     fn opaque_total_without_allocation_components_refuses_clearly() {
