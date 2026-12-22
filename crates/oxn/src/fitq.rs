@@ -4,6 +4,8 @@ use crate::{Backend, Buf, MAX_SLOTS};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Code {
+    /// Model ID 7. Raw outputs use offset 128, scaled outputs use the fractional centre.
+    T1p5 = 3,
     Fq2 = 4,
     Fq2p5 = 5,
     Fq3 = 6,
@@ -90,6 +92,7 @@ pub(crate) mod sealed {
     use super::*;
     pub trait Engine: Backend {
         fn fitq_slots(&mut self) -> Result<usize, String>;
+        fn execute_bf16(&mut self, a: [u32; 8]) -> Result<u32, String>;
         fn execute_moe(&mut self, a: [u32; 8]) -> Result<[u32; 12], String>;
         fn execute_fitq(&mut self, a: [u32; 8]) -> Result<[u32; 12], String>;
     }
@@ -267,12 +270,15 @@ pub struct Expert<'a> {
 /// Fixed workspace, M64 panels and exact gate/up dot history for A8 refinement.
 /// Reuse x only when the down panel cannot overwrite x's preserved sums and alpha.
 pub(crate) fn moe_vtcm(k: usize, ff: usize) -> usize {
+    moe_qfloat_vtcm(k, ff) + 3 * k * ff
+}
+pub(crate) fn moe_qfloat_vtcm(k: usize, ff: usize) -> usize {
     let panels = if 68 * ff > 64 * k {
         (68 * k).next_multiple_of(2048) + 68 * ff
     } else {
         68 * k
     };
-    (512 << 10) + panels.next_multiple_of(2048) + 512 * ff + 3 * k * ff
+    (512 << 10) + panels.next_multiple_of(2048) + 512 * ff
 }
 
 pub(crate) fn moe_sizes(
@@ -341,7 +347,7 @@ fn layout(k: usize, ff: usize, experts: &[Expert]) -> Result<[usize; 3], String>
 // The MSB-first coarse stream uses little-endian words; fine bytes do not.
 pub(crate) fn transpose<const INVERSE: bool>(src: &[u8], dst: &mut [u8], code: Code) {
     let c = code as usize;
-    if !matches!(code, Code::Fq2p5 | Code::Fq3p5) {
+    if !matches!(code, Code::T1p5 | Code::Fq2p5 | Code::Fq3p5) {
         dst.copy_from_slice(src);
         return;
     }
@@ -387,7 +393,7 @@ impl<'a> Staging<'a> {
         experts: &[Expert],
     ) -> Result<Self, String> {
         let sizes = layout(k, ff, experts)?;
-        if (backend.vtcm_bytes() as usize) < moe_vtcm(k, ff) {
+        if (backend.vtcm_bytes() as usize) < moe_qfloat_vtcm(k, ff) {
             return Err("FITQ2_MOE: insufficient VTCM".into());
         }
         Self::allocate(backend, sizes)
@@ -445,7 +451,7 @@ impl<'a> Staging<'a> {
             || offset > w.len
             || wb > w.len - offset
             || yb > y.len
-            || (self.backend.vtcm_bytes() as usize) < moe_vtcm(k, ff)
+            || (self.backend.vtcm_bytes() as usize) < moe_qfloat_vtcm(k, ff)
         {
             return Err("FITQ2_MOE: buffer or VTCM size".into());
         }
@@ -600,6 +606,7 @@ impl ResidentMoe<'_> {
             return Err("FITQ2_MOE: output size".into());
         }
         let mut cmd = self.cmd;
+        self.check_vtcm(0)?;
         cmd[7] |= 1;
         let t = std::time::Instant::now();
         let v = self.backend.execute_moe(cmd)?;
@@ -632,6 +639,14 @@ impl ResidentMoe<'_> {
         }
         self.invoke(dst.as_mut_ptr().cast(), self.yb, 0)
     }
+    /// Opt in to QFloat A8 rounding without half-step replay. Emu returns the FP32 reference.
+    /// Exceptional inputs can require a retry with the full refinement workspace.
+    pub fn run_qfloat(&mut self, dst: &mut [f32]) -> Result<Stats, String> {
+        if dst.len() != self.yb / 4 {
+            return Err("FITQ2_MOE: output size".into());
+        }
+        self.invoke(dst.as_mut_ptr().cast(), self.yb, 8)
+    }
     /// Opt-in FP16 writeback; the FFN itself still uses refined A8 and FP32.
     pub fn run_half(&mut self, dst: &mut [u16]) -> Result<Stats, String> {
         if dst.len() != self.yb / 4 {
@@ -639,7 +654,17 @@ impl ResidentMoe<'_> {
         }
         self.invoke(dst.as_mut_ptr().cast(), self.yb / 2, 2)
     }
+    fn check_vtcm(&self, flags: u32) -> Result<(), String> {
+        if flags & 8 == 0
+            && (self.backend.vtcm_bytes() as usize)
+                < moe_vtcm(self.cmd[4] as usize, self.cmd[5] as usize)
+        {
+            return Err("FITQ2_MOE: insufficient VTCM for refinement".into());
+        }
+        Ok(())
+    }
     fn invoke(&mut self, dst: *mut u8, bytes: usize, flags: u32) -> Result<Stats, String> {
+        self.check_vtcm(flags)?;
         let mut cmd = self.cmd;
         cmd[7] |= flags;
         let v = self.backend.execute_moe(cmd)?;
@@ -686,14 +711,21 @@ pub fn reference_step(shape: Shape, w: &[u8], n: usize, k: usize) -> [i8; 4] {
     let word = |i: usize| u32::from_le_bytes(w[base + i * 4..base + i * 4 + 4].try_into().unwrap());
     let b = match code {
         5 => 10,
-        7 => 6,
+        3 | 7 => 6,
         _ => 8,
     };
     let t = n % 16 * 4 + k % 16 / 4;
     let end = (t + 1) * b;
     let i = (end - 1) / 32;
     let pair = (u64::from(word((i + 2 * b - 1) % (2 * b))) << 32) | u64::from(word(i));
-    let x = (pair >> (32 * (i + 1) - end)) as u32 & if code == 7 { 0xffffff } else { u32::MAX };
+    let x = (pair >> (32 * (i + 1) - end)) as u32 & if b == 6 { 0xffffff } else { u32::MAX };
+    if code == 3 {
+        let r = x.wrapping_mul([0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded][t % 4]);
+        return r
+            .wrapping_add((r & 0x87878787).wrapping_mul(17))
+            .to_le_bytes()
+            .map(|x| (x ^ 128) as i8);
+    }
     let lo = x.wrapping_mul([0xa4b0a0d3, 0x56a38bfb, 0x67bc822d, 0xed744423][t % 4]);
     let hi = x.wrapping_mul([0xca260199, 0xe0a3bae7, 0x30541ca5, 0x6764aa37][t % 4]);
     let f = match code {
@@ -805,7 +837,7 @@ mod tests {
             }
             if m == 1 && c == 0x050505 {
                 e.execute_moe(cmd).unwrap();
-                for (offset, flags) in [(1, 0), (4096, 0), (u32::MAX - 3, 0), (0, 8)] {
+                for (offset, flags) in [(1, 0), (4096, 0), (u32::MAX - 3, 0), (0, 16)] {
                     let mut invalid = cmd;
                     invalid[6] = offset;
                     invalid[7] = flags;

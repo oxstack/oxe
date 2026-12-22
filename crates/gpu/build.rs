@@ -75,7 +75,7 @@ fn fitq_shaders() {
         ("fq4", 8, 2, 3, 57),
         ("fq6", 8, 4, 4, 240),
     ] {
-        for (suffix, rows) in [("", 4), ("_gemv", 1)] {
+        for (suffix, rows) in [("", 4), ("_gemv", 1), ("_eight", 8)] {
             let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
                 .join(format!("{id}{suffix}.spv"));
             // Use glslang's integrated SPIRV-Tools on headless builders too.

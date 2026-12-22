@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 #include <stdint.h>
+#include <stdatomic.h>
 /* All fields start on vector boundaries; each bank begins at 2 KiB. */
 struct fitq_bank {
     uint8_t compressed[32768];
@@ -17,6 +18,7 @@ struct fitq_job {
     uint32_t decode, combine, decode_cycles, combine_cycles;
     /* 0: standalone GEMM, 1: gate/up (defer H128 to mid), 2: down. */
     uint32_t fused, packed;
+    atomic_uint completed[2];
     struct fitq_bank *bank;
     uint32_t code, rows, cols, mode, first, last, repeats;
     int32_t centre_delta2;
@@ -31,3 +33,13 @@ struct fitq_job {
 void oxn_hvx_w8a8_fitq_decode(void *, uint32_t, uint32_t);
 void oxn_hvx_w8a8_fitq_combine(void *, uint32_t, uint32_t);
 void oxn_hvx_w8a8_fitq_worker(void *, uint32_t, uint32_t);
+
+struct bf16_job {
+    const uint32_t *x;
+    uint16_t *w, *act;
+    uint32_t *out, *linear;
+    unsigned rows, k, mode, panels;
+};
+void oxn_hvx_w8a8_bf16(void *, uint32_t, uint32_t);
+void oxn_hvx_w8a8_bf16_act(void *, uint32_t, uint32_t);
+void oxn_hvx_w8a8_bf16_panel(void *, uint32_t, uint32_t);

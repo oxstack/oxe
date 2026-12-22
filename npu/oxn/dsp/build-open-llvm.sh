@@ -109,8 +109,8 @@ awk '$7!="UND" && $5=="GLOBAL" {print $8}' "$work/symbols" | grep -x oxn_skel_ha
 # Require the FITQ driver in the linked image, including a complete scalar
 # disassembly. Only the separate W8A8 pool jobs may issue vector instructions.
 "$bin/llvm-objdump" -d --mcpu=hexagonv73 --mattr=+hvxv73,+hvx-length128b,+hmx \
-    --disassemble-symbols=oxn_moe_fitq_run,oxn_fitq_run,op_fitq2 "$so" >"$work/fitq-t0"
-for symbol in op_fitq2 oxn_moe_fitq_run oxn_fitq_run; do grep -Fq "<$symbol>:" "$work/fitq-t0"; done
+    --disassemble-symbols=oxn_bf16_run,oxn_moe_fitq_run,oxn_fitq_run,op_fitq2 "$so" >"$work/fitq-t0"
+for symbol in op_fitq2 oxn_bf16_run oxn_moe_fitq_run oxn_fitq_run; do grep -Fq "<$symbol>:" "$work/fitq-t0"; done
 if grep -E '<unknown>|\b(v[0-9]+|q[0-3]|vmem[a-z]*|vgather|vscatter)\b' "$work/fitq-t0"; then
     echo "Unsafe FITQ T0 instruction" >&2; exit 1
 fi

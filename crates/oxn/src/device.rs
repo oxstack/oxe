@@ -1340,6 +1340,12 @@ impl crate::fitq::sealed::Engine for Device {
         }
         Ok(self.diagnostic(None)?.v[2] as usize)
     }
+    fn execute_bf16(&mut self, a: [u32; 8]) -> Result<u32, String> {
+        if self.imports.is_readonly(0, a[2]) {
+            return Err("BF16: read-only output".into());
+        }
+        self.tile_cmd(0, crate::OP_BF16_GEMM, &a).map(|r| r.0[0])
+    }
     fn execute_moe(&mut self, a: [u32; 8]) -> Result<[u32; 12], String> {
         if self.query_info_caps() & crate::CAP_FITQ2_MOE == 0 || self.imports.is_readonly(0, a[2]) {
             return Err("FITQ2_MOE unsupported or read-only output".into());

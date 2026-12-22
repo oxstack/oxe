@@ -737,13 +737,70 @@ impl crate::fitq::sealed::Engine for Emu {
     fn fitq_slots(&mut self) -> Result<usize, String> {
         Ok(self.sessions[0].len())
     }
+    fn execute_bf16(&mut self, a: [u32; 8]) -> Result<u32, String> {
+        use crate::bf16::{float, weight, Shape};
+        use crate::tiles::{f32_to_half, half_to_f32};
+        let [x, w, y, m, k, n, offset, mode] = a.map(|v| v as usize);
+        let mut sizes = Shape { m, k, n }.sizes()?;
+        sizes[1] = sizes[1].checked_add(offset).ok_or("BF16: offset")?;
+        let t = self.sessions.first().ok_or("BF16: session")?;
+        if x == w
+            || x == y
+            || w == y
+            || offset & 127 != 0
+            || sizes[1] > 64 << 20
+            || (self.vtcm as usize) < crate::bf16::minimum(k, mode == 2)
+            || mode > 2
+            || [x, w, y]
+                .into_iter()
+                .zip(sizes)
+                .any(|(i, b)| t.get(i).is_none_or(|s| s.len < b))
+        {
+            return Err("BF16: command".into());
+        }
+        // SAFETY: checked distinct, live, aligned slots sized for complete tiles.
+        let (a, b) = unsafe {
+            (
+                std::slice::from_raw_parts(t[x].ptr.cast::<f32>(), m * k),
+                std::slice::from_raw_parts(t[w].ptr.add(offset).cast::<u16>(), n * k),
+            )
+        };
+        let convert = |v| {
+            if mode == 2 {
+                half_to_f32(f32_to_half(v))
+            } else {
+                v
+            }
+        };
+        for c in 0..n {
+            for r in 0..m {
+                let sum = (0..k).fold(0., |s, i| {
+                    s + convert(a[r * k + i]) * convert(float(b[weight(c, i, k)]))
+                });
+
+                // SAFETY: the output slot holds M*N halves or floats.
+                unsafe {
+                    if mode == 2 {
+                        t[y].ptr
+                            .cast::<u16>()
+                            .add(r * n + c)
+                            .write(f32_to_half(sum));
+                    } else {
+                        t[y].ptr.cast::<f32>().add(r * n + c).write(sum);
+                    }
+                }
+            }
+        }
+        self.vdraft = None;
+        Ok(0)
+    }
     fn execute_moe(&mut self, a: [u32; 8]) -> Result<[u32; 12], String> {
         use crate::fitq::{moe_sizes, reference_step, Code::*, Shape};
         let [x, w, y, count, k, ff, z, t] = a.map(|v| v as usize);
         let tab = &self.sessions[0];
         if z & 3 != 0
             || z >= 64 << 20
-            || t > 7
+            || t > 15
             || count > 32
             || x == y
             || x == w
@@ -760,6 +817,7 @@ impl crate::fitq::sealed::Engine for Emu {
                 return Err("FITQ2_MOE: reserved".into());
             };
             let code = |c| match c {
+                3 => Ok(T1p5),
                 4 => Ok(Fq2),
                 5 => Ok(Fq2p5),
                 6 => Ok(Fq3),
@@ -772,7 +830,11 @@ impl crate::fitq::sealed::Engine for Emu {
             desc.push((pair[0] as usize, [code(g)?, code(u)?, code(d)?]));
         }
         let sizes = moe_sizes(k, ff, &desc)?;
-        let vtcm = crate::fitq::moe_vtcm(k, ff);
+        let vtcm = if t & 8 != 0 {
+            crate::fitq::moe_qfloat_vtcm(k, ff)
+        } else {
+            crate::fitq::moe_vtcm(k, ff)
+        };
         if vtcm > self.vtcm as usize
             || tab
                 .get(w)
@@ -827,7 +889,7 @@ impl crate::fitq::sealed::Engine for Emu {
                     let len = k * n / 16 * code as usize;
                     let mut stream = &weights[wp..wp + len];
                     let mut original;
-                    if t & 4 != 0 && matches!(code, Fq2p5 | Fq3p5) {
+                    if t & 4 != 0 && matches!(code, T1p5 | Fq2p5 | Fq3p5) {
                         original = vec![0; len];
                         crate::fitq::transpose::<true>(stream, &mut original, code);
                         stream = &original;
@@ -855,6 +917,12 @@ impl crate::fitq::sealed::Engine for Emu {
                             {
                                 let dot: i32 =
                                     a.iter().zip(w).map(|(&a, &w)| a as i32 * w as i32).sum();
+                                if code == T1p5 {
+                                    acc += (dot * 256).wrapping_add(sums[b].wrapping_mul(421))
+                                        as f32
+                                        * (alpha[b] / 256.);
+                                    continue;
+                                }
                                 acc += ((dot * 2)
                                     .wrapping_add(sums[b].wrapping_mul(code.centre_delta2())))
                                     as f32
@@ -943,6 +1011,7 @@ impl crate::fitq::sealed::Engine for Emu {
         use crate::fitq::{reference_step, Code::*, Shape};
         let [x, w, y, m, k, n, c, mode] = a.map(|v| v as usize);
         let code = match c {
+            3 => T1p5,
             4 => Fq2,
             5 => Fq2p5,
             6 => Fq3,
@@ -1001,6 +1070,11 @@ impl crate::fitq::sealed::Engine for Emu {
                     let twice = 2 * dot + code.centre_delta2() * read(pos);
                     raw += twice;
                     if scaled_output {
+                        if code == T1p5 {
+                            scaled += (dot * 256).wrapping_add(read(pos).wrapping_mul(421)) as f32
+                                * (float(pos + m * k / 32) / 256.);
+                            continue;
+                        }
                         scaled += twice as f32 * (0.5 * float(pos + m * k / 32));
                     }
                 }
