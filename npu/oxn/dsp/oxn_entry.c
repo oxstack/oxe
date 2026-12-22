@@ -1205,9 +1205,9 @@ static __attribute__((noinline)) int op_fitq2(const struct oxn_cmd *c, struct ox
     } else {
         /* Bounds also keep twice the centred raw result within signed 32 bits. */
         if (!m || (m & 63) || m > 2048 || !k || (k & 127) || k > 8192 || !n || (n & 31) || n > 8192 ||
-            !((code >= 4 && code <= 8) || code == 12 || code == 16) || mode > 2 || (mode == 1 && (n & 127)))
+            !((code >= 4 && code <= 8) || code == 12 || code == 16) || mode > 3 || ((mode & 1) && (n & 127)))
             return fail(r, OXN_E_MODE_ARGS, 3);
-        need[0] = m * k + m * k / 32 + (mode == 1 ? m * k / 32 + 4 + 4 * n + n / 8 : 0);
+        need[0] = m * k + m * k / 32 + ((mode & 1) ? m * k / 32 + 4 + 4 * n + n / 8 : 0);
         need[1] = k * n * code / 16;
         need[2] = m * n * 4;
     }

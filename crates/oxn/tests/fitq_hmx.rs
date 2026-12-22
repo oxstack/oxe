@@ -109,19 +109,24 @@ fn validation() {
         .is_err());
 }
 #[cfg(feature = "device")]
-fn scaled(stage: &mut Staging, s: Shape) -> Vec<f32> {
+fn scaled(stage: &mut Staging, s: Shape, qfloat: bool, fractional: bool) -> Vec<f32> {
     let (a, w) = inputs(s);
     let mut dst = vec![0.; s.m * s.n];
     let alpha: Vec<_> = (0..s.m * s.k / 128)
-        .map(|i| (1 + i % 4) as f32 / 128.)
+        .map(|i| (1 + i % 4) as f32 / if fractional { 133. } else { 128. })
         .collect();
     let row: Vec<_> = (0..s.n).map(|i| (1 + i % 8) as f32 / 8.).collect();
+    let output = if qfloat {
+        Output::ScaledQFloat
+    } else {
+        Output::Scaled
+    };
     stage
         .run(
             s,
             &a,
             &w,
-            Output::Scaled(
+            output(
                 Scale {
                     alpha: &alpha,
                     row: &row,
@@ -179,22 +184,39 @@ fn rotation() {
 fn live_scaled() {
     let mut e = Emu::new(8 << 20, 1);
     let mut d = oxn::device::Device::open(1).unwrap();
-    for m in [64, 128, 256, 512, 1024, 2048] {
+    for (m, k, n, fractional) in [64, 128, 256, 512, 1024, 2048]
+        .map(|m| (m, 512, 384, false))
+        .into_iter()
+        .chain([
+            (64, 128, 128, true),
+            (64, 256, 8192, true),
+            (192, 8192, 128, true),
+        ])
+    {
         for code in CODES {
-            let s = Shape {
-                m,
-                k: 512,
-                n: 384,
-                code,
-            };
-            let want = scaled(&mut Staging::new(&mut e, s).unwrap(), s);
-            let got = scaled(&mut Staging::new(&mut d, s).unwrap(), s);
-            for (i, (x, y)) in got.iter().zip(want).enumerate() {
-                assert_eq!(*x, y, "{s:?} lane {i}");
-            }
+            let s = Shape { m, k, n, code };
+            let want = scaled(&mut Staging::new(&mut e, s).unwrap(), s, false, fractional);
+            let mut stage = Staging::new(&mut d, s).unwrap();
+            let got = scaled(&mut stage, s, false, fractional);
+            let fast = scaled(&mut stage, s, true, fractional);
+            check_scaled(s, &want, &got, &fast);
         }
     }
     d.close().unwrap();
+}
+#[cfg(feature = "device")]
+fn check_scaled(s: Shape, want: &[f32], got: &[f32], fast: &[f32]) {
+    for (i, (x, y)) in got.iter().zip(want).enumerate() {
+        assert_eq!(*x, *y, "{s:?} lane {i}");
+    }
+    let peak = want.iter().map(|v| v.abs()).fold(0., f32::max);
+    let mut worst = 0f32;
+    for (i, (x, y)) in fast.iter().zip(want).enumerate() {
+        let err = (x - y).abs() / peak;
+        assert!(err <= 1e-5, "{s:?} lane {i} normalized error {err}");
+        worst = worst.max(err);
+    }
+    eprintln!("{s:?} QFloat normalized max error {worst:e}");
 }
 #[cfg(feature = "device")]
 #[test]
@@ -430,12 +452,6 @@ fn live_moe() {
             out_signs: None,
         };
         let mut got = vec![0.; 256 * k];
-        Staging::for_moe(&mut d, k, ff, &[probe])
-            .unwrap()
-            .prepare_moe(k, ff, &[probe], 0)
-            .unwrap()
-            .run(&mut got)
-            .unwrap();
         Staging::for_moe(&mut e, k, ff, &[probe])
             .unwrap()
             .moe(k, ff, &[probe], &mut want)
@@ -462,20 +478,36 @@ fn live_moe() {
             }
             q
         };
-        let (actual, expected) = (recover(&mut got), recover(&mut want));
-        if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+        let expected = recover(&mut want);
+        // Partition the same 256 input rows to exercise eight independent
+        // ragged experts against the same CPU down-input integers.
+        for count in [1, 8] {
+            let rows = 256 / count;
+            let probes: Vec<_> = (0..count)
+                .map(|i| {
+                    let start = i * rows * k;
+                    let end = start + rows * k;
+                    Expert {
+                        act: &probe.act[start..end],
+                        alpha: &probe.alpha[start / 128..end / 128],
+                        ..probe
+                    }
+                })
+                .collect();
+            Staging::for_moe(&mut d, k, ff, &probes)
+                .unwrap()
+                .prepare_moe(k, ff, &probes, 0)
+                .unwrap()
+                .run(&mut got)
+                .unwrap();
+            let actual = recover(&mut got);
+            let diffs = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
             eprintln!(
-                "first differing integer at {i}: {} vs {}",
-                actual[i], expected[i]
+                "{codes:?} experts={count} A8 mismatches: {diffs}/{}",
+                actual.len()
             );
+            bad += diffs;
         }
-        let diffs = actual
-            .iter()
-            .zip(expected)
-            .filter(|(a, b)| **a != *b)
-            .count();
-        eprintln!("{codes:?} A8 mismatches: {diffs}/{}", actual.len());
-        bad += diffs;
     }
     d.close().unwrap();
     assert_eq!(bad, 0);
@@ -544,7 +576,7 @@ mod moe_bench {
                 *v = -*v;
             }
         }
-        for (b, row) in g.chunks_exact_mut(128).enumerate() {
+        for (b, row) in g.as_chunks_mut::<128>().0.iter_mut().enumerate() {
             for d in [1, 2, 4, 8, 16, 32, 64] {
                 for pair in row.chunks_exact_mut(2 * d) {
                     let (a, b) = pair.split_at_mut(d);
@@ -751,7 +783,7 @@ mod moe_bench {
             median("separate", || {
                 experts
                     .iter()
-                    .zip(ref_y.chunks_exact_mut(K * M))
+                    .zip(ref_y.as_chunks_mut::<{ K * M }>().0.iter_mut())
                     .map(|(&e, out)| separate(&mut stage, e, out))
                     .sum()
             });
@@ -1027,6 +1059,136 @@ fn live_moe_edge_blocks() {
                 );
             }
         }
+    }
+    d.close().unwrap();
+}
+
+// 30 linear attention layers and 10 full attention layers (including K/V and indexer).
+#[cfg(feature = "device")]
+const DENSE: [(usize, usize, usize, usize); 7] = [
+    (256, 2048, 8192, 40),
+    (256, 2048, 4096, 30),
+    (256, 4096, 2048, 40),
+    (256, 2048, 512, 20),
+    (256, 2048, 640, 10),
+    (1024, 2048, 8192, 3),
+    (2048, 2048, 8192, 3),
+];
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "Hexagon v73 full dense FQ6 output comparison with CPU FP32"]
+fn live_dense_parity() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    for (m, k, n, _) in DENSE {
+        let s = Shape { m, k, n, code: Fq6 };
+        let (a, w) = inputs(s);
+        let mut stage = Staging::new(&mut d, s).unwrap();
+        let exact = scaled(&mut stage, s, false, true);
+        let fast = scaled(&mut stage, s, true, true);
+        // Decode each column once. The scalar emulator repeats the same
+        // weight decode for every row, which is costly at M=2048.
+        let mut want = vec![0f32; m * n];
+        for col in 0..n {
+            let weights: Vec<_> = (0..k)
+                .step_by(4)
+                .flat_map(|l| reference_step(s, &w, col, l))
+                .collect();
+            for (r, row) in a.chunks_exact(k).enumerate() {
+                let mut v = 0f32;
+                for (b, (x, y)) in row
+                    .as_chunks::<128>()
+                    .0
+                    .iter()
+                    .zip(weights.as_chunks::<128>().0)
+                    .enumerate()
+                {
+                    let dot: i32 = x
+                        .iter()
+                        .zip(y)
+                        .map(|(&x, &y)| i32::from(x) * i32::from(y))
+                        .sum();
+                    let alpha = (1 + (r * (k / 128) + b) % 4) as f32 / 133.;
+                    v += dot as f32 * alpha;
+                }
+                want[r * n + col] = (v * 0.125) * ((1 + col % 8) as f32 / 8.);
+            }
+        }
+        for block in want.as_chunks_mut::<128>().0 {
+            for distance in [1, 2, 4, 8, 16, 32, 64] {
+                for pair in block.chunks_exact_mut(2 * distance) {
+                    let (lo, hi) = pair.split_at_mut(distance);
+                    for (x, y) in lo.iter_mut().zip(hi) {
+                        (*x, *y) = (*x + *y, *x - *y);
+                    }
+                }
+            }
+            for (i, v) in block.iter_mut().enumerate() {
+                *v *= if 0x5a & (1 << (i % 8)) == 0 {
+                    0.088388346
+                } else {
+                    -0.088388346
+                };
+            }
+        }
+        check_scaled(s, &want, &exact, &fast);
+    }
+    d.close().unwrap();
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "Hexagon v73 scaled FQ6 DSP timings, excluding RPC and packing"]
+fn live_dense_benchmark() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    for qfloat in [false, true] {
+        eprintln!("QFloat={qfloat}");
+        let mut total = 0u64;
+        for (m, k, n, count) in DENSE {
+            let s = Shape { m, k, n, code: Fq6 };
+            let (a, w) = inputs(s);
+            let mut stage = Staging::new(&mut d, s).unwrap();
+            let alpha = vec![0.007; m * k / 128];
+            let row = vec![0.013; n];
+            let signs = vec![0x5a; n / 8];
+            let mut dst = vec![0.; m * n];
+            let mut times = Vec::new();
+            for _ in 0..count {
+                let output = if qfloat {
+                    Output::ScaledQFloat
+                } else {
+                    Output::Scaled
+                };
+                let t = stage
+                    .run(
+                        s,
+                        &a,
+                        &w,
+                        output(
+                            Scale {
+                                alpha: &alpha,
+                                row: &row,
+                                unit: 0.125,
+                                signs: &signs,
+                            },
+                            &mut dst,
+                        ),
+                    )
+                    .unwrap();
+                times.push(u64::from(t.us));
+            }
+            assert!(dst.iter().all(|x| x.is_finite()));
+            times.sort_unstable();
+            let sum = times.iter().sum::<u64>();
+            if m == 256 {
+                total += sum;
+            }
+            eprintln!(
+                "{s:?} calls={count} median_us={} sum_us={sum}",
+                times[count / 2]
+            );
+        }
+        eprintln!("140 dense DSP calls total_us={total}");
     }
     d.close().unwrap();
 }

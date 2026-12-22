@@ -953,9 +953,10 @@ impl crate::fitq::sealed::Engine for Emu {
             _ => return Err("FITQ2: code".into()),
         };
         let shape = Shape { m, k, n, code };
-        let sizes = shape.sizes(mode == 1)?;
+        let scaled_output = mode & 1 != 0;
+        let sizes = shape.sizes(scaled_output)?;
         let tab = self.sessions.first().ok_or("FITQ2: session")?;
-        if mode > 2
+        if mode > 3
             || self.vtcm < 512 * 1024
             || x == w
             || x == y
@@ -999,17 +1000,17 @@ impl crate::fitq::sealed::Engine for Emu {
                     let pos = m * k + (b * m + r) * 4;
                     let twice = 2 * dot + code.centre_delta2() * read(pos);
                     raw += twice;
-                    if mode == 1 {
+                    if scaled_output {
                         scaled += twice as f32 * (0.5 * float(pos + m * k / 32));
                     }
                 }
-                *out = if mode == 1 {
+                *out = if scaled_output {
                     (scaled * float(scales) * float(scales + 4 + col * 4)).to_bits() as i32
                 } else {
                     raw
                 };
             }
-            if mode == 1 {
+            if scaled_output {
                 for group in row.as_chunks_mut::<128>().0 {
                     for d in [1, 2, 4, 8, 16, 32, 64] {
                         for pair in group.chunks_exact_mut(2 * d) {
