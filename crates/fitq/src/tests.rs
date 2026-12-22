@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: MIT
+use super::{code::CodeId, reference};
+#[test]
+fn frozen_v1() {
+    let hex = |s: &str| u32::from_str_radix(s, 16).unwrap();
+    let mut count = 0;
+    for case in include_str!("vectors.txt").split("code ").skip(1) {
+        let mut lines = case.lines();
+        let mut head = lines.next().unwrap().split_whitespace();
+        let code: CodeId = head.next().unwrap().parse().unwrap();
+        let n = head.nth(1).map_or(256, |s| s.parse().unwrap());
+        let mut data = vec![];
+        let mut expected = vec![];
+        let mut unit = 0.;
+        let mut scale = 0.;
+        let mut sum = 0;
+        let mut checksum = 0;
+        let mut weights = vec![];
+        for l in lines {
+            let mut fields = l.split_whitespace();
+            match fields.next() {
+                None => (),
+                Some("words") => data.extend(fields.flat_map(|s| hex(s).to_le_bytes())),
+                Some("unit") => unit = f32::from_bits(hex(&fields.next().unwrap()[4..])),
+                Some("srow") => {
+                    scale = half::f16::from_bits(hex(fields.next().unwrap()) as u16).to_f32()
+                }
+                Some("sum") => sum = fields.next().unwrap().parse::<u32>().unwrap(),
+                Some("check") => checksum = hex(fields.next().unwrap()),
+                Some("w[0:8]") => weights.extend(fields.map(hex)),
+                Some("q[0:32]" | "q[0:64]") => {
+                    expected.extend(fields.map(|s| s.parse::<u8>().unwrap()))
+                }
+                _ => panic!("{l}"),
+            }
+        }
+        let q = reference::decode(code, &data, n).unwrap();
+        assert_eq!(&q[..n.min(64)], expected);
+        assert_eq!(q.iter().map(|&x| u32::from(x)).sum::<u32>(), sum);
+        assert_eq!(
+            q.iter()
+                .zip(1..)
+                .map(|(&x, i)| u32::from(x) * i)
+                .sum::<u32>(),
+            checksum
+        );
+        if n == 256 {
+            assert_eq!(weights.len(), 8);
+            assert_eq!(unit, code.spec().unit);
+            for (&x, w) in q.iter().zip(weights) {
+                assert_eq!(reference::weight(code, x, unit, scale).to_bits(), w);
+            }
+        }
+        count += 1;
+    }
+    assert_eq!(count, 19);
+}
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::*;
+    use crate::{
+        activation::Activation128,
+        cpu::{self, Backend, Projection},
+        descriptor::{MatrixPlan, TileOrder},
+    };
+    fn bytes(n: usize) -> Vec<u8> {
+        let mut x = 0xdeadbeefu32;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect()
+    }
+    fn acts(n: usize) -> Vec<Activation128> {
+        bytes(n * 128)
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .map(|a| {
+                let q = std::array::from_fn(|i| a[i] as i8);
+                Activation128 {
+                    sum: q.iter().map(|&x| i32::from(x)).sum(),
+                    scale: 0.125,
+                    q,
+                }
+            })
+            .collect()
+    }
+    fn backends() -> Vec<Backend> {
+        let mut v = vec![Backend::Sdot];
+        if std::arch::is_aarch64_feature_detected!("i8mm") {
+            v.push(Backend::I8mm);
+        }
+        v
+    }
+    #[test]
+    fn guard_tiles() {
+        // SAFETY: only middle page is made writable and no references outlive mapping.
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                page * 3,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            let mid = base.add(page);
+            assert_eq!(
+                libc::mprotect(mid, page, libc::PROT_WRITE | libc::PROT_READ),
+                0
+            );
+            let a = acts(16);
+            for &id in CodeId::ALL {
+                let c = id.spec();
+                let len = c.tile_bytes;
+                for off in [0, page - len] {
+                    let w = std::slice::from_raw_parts_mut(mid.add(off).cast(), len);
+                    w.copy_from_slice(&bytes(len));
+                    let q = reference::decode(id, w, 256).unwrap();
+                    for backend in backends() {
+                        for t in 1..=16 {
+                            let y = cpu::one(id, w, &a[..t], backend).unwrap();
+                            for j in 0..t {
+                                for r in 0..16 {
+                                    let expected = (0..16)
+                                        .map(|i| {
+                                            (i32::from(q[r * 16 + i]) - c.offset)
+                                                * i32::from(a[j].q[i])
+                                        })
+                                        .sum::<i32>();
+                                    assert_eq!(y[j][r], expected, "{id:?} {backend:?} {t} {r}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(libc::munmap(base, page * 3), 0);
+        }
+    }
+    fn plan(code: CodeId, n: usize, k: usize) -> MatrixPlan {
+        MatrixPlan {
+            code,
+            n,
+            k,
+            unit: code.spec().unit,
+            order: if code.name().starts_with('t') {
+                TileOrder::OutputMajor
+            } else {
+                TileOrder::InputMajor
+            },
+        }
+    }
+    #[test]
+    fn shapes() {
+        for &code in CodeId::ALL {
+            for (n, k) in [(2048, 512), (512, 2048), (2048, 2048)] {
+                let p = plan(code, n, k);
+                let c = code.spec();
+                let w = bytes(p.bytes().unwrap());
+                let a = acts(k / 128 * 16);
+                let mut expected = vec![0i32; k / 128 * 16 * n];
+                for r in 0..n / 16 {
+                    for col in 0..k / 16 {
+                        let off = if code == CodeId::Plain8 {
+                            16 * r * k + 16 * col
+                        } else if p.order == TileOrder::InputMajor {
+                            (col * (n / 16) + r) * c.tile_bytes
+                        } else {
+                            (r * (k / 16) + col) * c.tile_bytes
+                        };
+                        let q = if code == CodeId::Plain8 {
+                            (0..16)
+                                .flat_map(|j| w[off + j * k..][..16].iter().copied())
+                                .collect()
+                        } else {
+                            reference::decode(code, &w[off..][..c.tile_bytes], 256).unwrap()
+                        };
+                        for (row, x) in q.as_chunks::<16>().0.iter().enumerate() {
+                            for j in 0..16 {
+                                let idx = col / 8 * 16 + j;
+                                let act = &a[idx].q[col % 8 * 16..];
+                                expected[idx * n + r * 16 + row] += x
+                                    .iter()
+                                    .zip(act)
+                                    .map(|(&v, &u)| (i32::from(v) - c.offset) * i32::from(u))
+                                    .sum::<i32>();
+                            }
+                        }
+                    }
+                }
+                for t in [1, 2, 3, 4, 5, 7, 8, 12, 16] {
+                    let batch: Vec<_> = a
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .flat_map(|x| x[..t].iter().copied())
+                        .collect();
+                    for backend in backends() {
+                        cpu::blocks(p, &w, &batch, backend, |b, j, r, part| {
+                            assert_eq!(
+                                part,
+                                &expected[(b * 16 + j) * n + r..][..16],
+                                "{code:?} {n} {k} {t} {backend:?}"
+                            );
+                        })
+                        .unwrap();
+                    }
+                }
+            }
+        }
+        assert_eq!(crate::counters::scalar_fallbacks(), 0);
+    }
+    #[test]
+    fn block_scaling_and_rejection() {
+        // Independently accumulate the centred numerator q*256 - c256.
+        // Distinct token/block scales catch transposed and delayed corrections.
+        for &code in CodeId::ALL {
+            let p = plan(code, 16, 256);
+            let w = bytes(p.bytes().unwrap());
+            let c = code.spec();
+            let decoded: Vec<_> = if code == CodeId::Plain8 {
+                w.clone()
+            } else {
+                let mut q = vec![0; 4096];
+                for (i, tile) in w.chunks_exact(c.tile_bytes).enumerate() {
+                    let values = reference::decode(code, tile, 256).unwrap();
+                    for (row, chunk) in values.as_chunks::<16>().0.iter().enumerate() {
+                        q[row * 256 + i * 16..][..16].copy_from_slice(chunk);
+                    }
+                }
+                q
+            };
+            let mut a = acts(34);
+            for (j, x) in a.iter_mut().enumerate() {
+                x.scale = (j + 1) as f32 / 256.;
+            }
+            let m = Projection {
+                plan: p,
+                weights: &w,
+                scales: &[1.; 16],
+                out_signs: None,
+            };
+            for t in 1..=16 {
+                let mut out = vec![0.; 16 * t];
+                m.project(&a[..2 * t], &mut out, Backend::Auto).unwrap();
+                for (j, &got) in out.iter().enumerate() {
+                    let mut y = 0.;
+                    for b in 0..2 {
+                        let x = &a[b * t + j / 16];
+                        let start = (j % 16) * 256 + b * 128;
+                        let numerator: i32 = decoded[start..start + 128]
+                            .iter()
+                            .zip(x.q)
+                            .map(|(&q, v)| {
+                                (i32::from(q) * 256 - (c.centre * 256.) as i32) * i32::from(v)
+                            })
+                            .sum();
+                        y += numerator as f32 * (x.scale / 256.);
+                    }
+                    assert_eq!(got, y * p.unit, "{code:?} T={t} lane={j}");
+                }
+            }
+            assert!(m.project(&a, &mut [0.; 272], Backend::Auto).is_err());
+            assert!(m.project(&[], &mut [], Backend::Auto).is_err());
+            let short = Projection {
+                weights: &w[1..],
+                ..m
+            };
+            assert!(short
+                .project(&a[..2], &mut [0.; 16], Backend::Auto)
+                .is_err());
+        }
+    }
+    #[test]
+    fn transform_and_epilogue() {
+        let x = std::array::from_fn(|i| i as f32 - 64.);
+        let s: [u8; 16] = bytes(16).try_into().unwrap();
+        let a = Activation128::prepare(&x, Some(&s)).unwrap();
+        let mut z = std::array::from_fn::<_, 128, _>(|i| {
+            f64::from(x[i])
+                * if s[i / 8] >> (i % 8) & 1 != 0 {
+                    -1.
+                } else {
+                    1.
+                }
+        });
+        crate::rotation::hadamard(&mut z, 128).unwrap();
+        let z = z.map(|v| (v * 128f64.sqrt()) as f32 * 0.088388346f32);
+        let peak = z.iter().map(|v| v.abs()).fold(0., f32::max);
+        assert_eq!(a.scale, peak / 127.);
+        assert_eq!(a.q, z.map(|v| (v * (127. / peak)).round_ties_even() as i8));
+        assert_eq!(a.sum, a.q.iter().map(|&v| i32::from(v)).sum::<i32>());
+        for &id in CodeId::ALL {
+            let mut p = plan(id, 128, 128);
+            if id != CodeId::Plain8 {
+                p.unit = 0.125;
+            }
+            let w = bytes(p.bytes().unwrap());
+            let mut out = [0.; 128];
+            let scales = std::array::from_fn::<_, 128, _>(|i| 1. + i as f32 / 128.);
+            Projection {
+                plan: p,
+                weights: &w,
+                scales: &scales,
+                out_signs: Some(&s),
+            }
+            .project(&[a], &mut out, Backend::Auto)
+            .unwrap();
+            let mut want = [0.; 128];
+            cpu::blocks(p, &w, &[a], Backend::Sdot, |_, _, r, v| {
+                for i in 0..16 {
+                    let y = v[i] as f64
+                        + (id.spec().offset as f64 - id.spec().centre as f64) * a.sum as f64;
+                    want[r + i] = y * a.scale as f64 * p.unit as f64 * scales[r + i] as f64;
+                }
+            })
+            .unwrap();
+            crate::rotation::inverse(&mut want, 128, &s).unwrap();
+            for (v, y) in out.iter().zip(want) {
+                assert!((*v as f64 - y).abs() < 0.05, "{id:?} {v} {y}");
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux userspace cycle PMU access"]
+    fn microbench() {
+        use std::{hint::black_box, io::Read, os::fd::FromRawFd, time::Instant};
+        // perf_event_attr: PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES,
+        // exclude_kernel + exclude_hv. Thread-local count, not the timer frequency.
+        let mut attr = [0u64; 16];
+        attr[0] = 128 << 32;
+        attr[5] = 0x60;
+        // SAFETY: kernel reads the declared 128-byte attribute and returns a new fd.
+        let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 0) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: unique ownership of the successful perf_event_open result.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
+        let mut cycles = || {
+            let mut data = [0; 8];
+            file.read_exact(&mut data).unwrap();
+            u64::from_ne_bytes(data)
+        };
+        for id in [CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6] {
+            let p = plan(id, 2048, 512);
+            let w = bytes(p.bytes().unwrap());
+            for t in [1, 4, 8, 16] {
+                let a = acts(t * 4);
+                for b in backends() {
+                    let run = || {
+                        cpu::blocks(p, &w, &a, b, |_, _, _, part| {
+                            black_box(part);
+                        })
+                        .unwrap()
+                    };
+                    for _ in 0..8 {
+                        run();
+                    }
+                    let mut trials = Vec::new();
+                    for _ in 0..7 {
+                        let start = Instant::now();
+                        let before = cycles();
+                        for _ in 0..32 {
+                            run();
+                        }
+                        let elapsed = cycles() - before;
+                        trials.push((start.elapsed(), elapsed));
+                    }
+                    trials.sort();
+                    let (time, cy) = trials[3];
+                    assert!(cy > 0);
+                    println!(
+                        "{id:?} T={t:2} {b:?}: {:.2} cycles/tile {:.3} GB/s",
+                        cy as f64 / (4096. * 32.),
+                        w.len() as f64 * 32. / time.as_secs_f64() / 1e9
+                    );
+                }
+            }
+        }
+    }
+}
+#[test]
+fn v2_vectors() {
+    // Independent whole-ring big-integer oracle, including the wrap at step zero.
+    let mut count = 0;
+    for l in include_str!("v2.sha256").lines() {
+        let (name, digest) = l.split_once(' ').unwrap();
+        let code: CodeId = name.parse().unwrap();
+        let w: Vec<_> = (0..code.spec().tile_bytes)
+            .map(|i| (i * i * 7 + i * 31 + 211) as u8)
+            .collect();
+        let q = reference::decode(code, &w, 256).unwrap();
+        assert_eq!(crate::validate::sha(&q), digest, "{name}");
+        count += 1;
+    }
+    assert_eq!(count, 10);
+    for code in [CodeId::T2p5, CodeId::T3p5] {
+        let mut ring = vec![0; code.spec().tile_bytes.div_ceil(32) * 4];
+        let last = (code.spec().b * 8).div_ceil(32) - 1;
+        ring[last * 4] = 1;
+        assert!(reference::decode(code, &ring, 32).is_err());
+    }
+}
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn shared_cache_and_rejection() {
+    use crate::activation::{ActivationCache, ActivationKey};
+    let mut cache = ActivationCache::default();
+    let mut key = ActivationKey {
+        activation_id: 10,
+        dim: 128,
+        rot: 128,
+        block_size: 128,
+        sign_group_id: 17,
+    };
+    for _ in 0..9 {
+        assert_eq!(
+            cache.prepare(key, &[1.; 128], &[0; 16]).unwrap()[0].sum,
+            127
+        );
+    }
+    assert_eq!(cache.transforms, 1);
+    key.sign_group_id += 1;
+    assert_eq!(
+        cache.prepare(key, &[1.; 128], &[255; 16]).unwrap()[0].sum,
+        -127
+    );
+    key.activation_id += 1;
+    assert_eq!(
+        cache.prepare(key, &[0.; 128], &[255; 16]).unwrap()[0].sum,
+        0
+    );
+    assert_eq!(cache.transforms, 3);
+    key.rot = 1;
+    assert_eq!(
+        cache.prepare(key, &[1.; 128], &[]).unwrap()[0].sum,
+        127 * 128
+    );
+    key.rot = 64;
+    assert!(cache.prepare(key, &[1.; 128], &[0; 16]).is_err());
+}
