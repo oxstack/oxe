@@ -56,11 +56,22 @@ mod native {
         };
         Ok(out)
     }
+    #[cfg(test)]
     pub(crate) fn blocks(
         p: MatrixPlan,
         w: &[u8],
         a: &[Activation128],
         backend: Backend,
+        visit: impl FnMut(usize, usize, usize, &[i32; 16]),
+    ) -> Result<()> {
+        strip(p, w, a, backend, 0..p.n, visit)
+    }
+    fn strip(
+        p: MatrixPlan,
+        w: &[u8],
+        a: &[Activation128],
+        backend: Backend,
+        cols: std::ops::Range<usize>,
         mut visit: impl FnMut(usize, usize, usize, &[i32; 16]),
     ) -> Result<()> {
         check(p.bytes()? == w.len() && p.k.is_multiple_of(128))?;
@@ -68,14 +79,16 @@ mod native {
         let t = a.len() / nb;
         check((1..=16).contains(&t) && a.len() == nb * t)?;
         let run = kernel(backend, t, p.code)?;
-        // 8 KiB panel of integer accumulators at T=16. Keep k16 outermost
-        // within a panel so adjacent input-major tiles stream in file order.
+        // Fixed 8 KiB panel. At decode this streams 128 adjacent tiles per phase.
+        let mut panel = [[0i32; 16]; 128];
+        let width = panel.len() / t;
         for b in 0..nb {
-            for start in (0..p.n / 16).step_by(8) {
-                let count = (p.n / 16 - start).min(8);
-                let mut partial = [[[0i32; 16]; 16]; 8];
+            for start in (cols.start / 16..cols.end / 16).step_by(width) {
+                let count = (cols.end / 16 - start).min(width);
+                let partial = &mut panel[..count * t];
+                partial.fill([0; 16]);
                 for phase in 0..8 {
-                    for (i, rows) in partial[..count].iter_mut().enumerate() {
+                    for (i, rows) in partial.chunks_exact_mut(t).enumerate() {
                         let off = p.tile(start + i, b * 8 + phase);
                         // SAFETY: checked full matrix extent and tile grid, plain8 uses K stride.
                         // Block-major layout guarantees T consecutive 136-byte structs and
@@ -92,7 +105,7 @@ mod native {
                         };
                     }
                 }
-                for (i, rows) in partial[..count].iter().enumerate() {
+                for (i, rows) in partial.chunks_exact(t).enumerate() {
                     for (token, row) in rows[..t].iter().enumerate() {
                         visit(b, token, (start + i) * 16, row);
                     }
@@ -102,6 +115,8 @@ mod native {
         Ok(())
     }
     pub(super) fn project(
+        start: usize,
+        len: usize,
         m: &Projection<'_>,
         a: &[Activation128],
         out: &mut [f32],
@@ -113,11 +128,22 @@ mod native {
         let t = a.len() / (p.k / 128);
         check(
             (1..=16).contains(&t)
-                && p.n.checked_mul(t) == Some(out.len())
+                && len > 0
+                && start <= p.n
+                && len <= p.n - start
+                && start.is_multiple_of(16)
+                && len.is_multiple_of(16)
+                && len.checked_mul(t) == Some(out.len())
                 && m.scales.len() == p.n
-                && m.scales.iter().all(|s| s.is_finite() && *s != 0.)
-                && m.out_signs
-                    .is_none_or(|s| p.n.is_multiple_of(128) && s.len() == p.n / 8),
+                && m.scales[start..start + len]
+                    .iter()
+                    .all(|s| s.is_finite() && *s != 0.)
+                && m.out_signs.is_none_or(|s| {
+                    start.is_multiple_of(128)
+                        && len.is_multiple_of(128)
+                        && p.n.is_multiple_of(128)
+                        && s.len() == p.n / 8
+                }),
         )?;
         check(
             a.iter()
@@ -132,29 +158,36 @@ mod native {
         };
         let correction = ((spec.offset as f32 - spec.centre) * denom as f32) as i32;
         out.fill(0.);
-        blocks(p, m.weights, a, backend, |b, token, n, part| {
-            let x = &a[b * t + token];
-            let y = &mut out[token * p.n + n..][..16];
-            // SAFETY: one complete 16-lane partial/output pair.
-            unsafe {
-                fitq_accumulate(
-                    part.as_ptr(),
-                    y.as_mut_ptr(),
-                    denom,
-                    correction * x.sum,
-                    x.scale / denom as f32,
-                )
-            };
-        })?;
-        for row in out.chunks_exact_mut(p.n) {
+        strip(
+            p,
+            m.weights,
+            a,
+            backend,
+            start..start + len,
+            |b, token, n, part| {
+                let x = &a[b * t + token];
+                let y = &mut out[token * len + (n - start)..][..16];
+                // SAFETY: one complete 16-lane partial/output pair.
+                unsafe {
+                    fitq_accumulate(
+                        part.as_ptr(),
+                        y.as_mut_ptr(),
+                        denom,
+                        correction * x.sum,
+                        x.scale / denom as f32,
+                    )
+                };
+            },
+        )?;
+        for row in out.chunks_exact_mut(len) {
             // SAFETY: both slices have N lanes, a positive multiple of 16.
-            unsafe { fitq_scale(row.as_mut_ptr(), m.scales.as_ptr(), p.n, p.unit) };
+            unsafe { fitq_scale(row.as_mut_ptr(), m.scales[start..].as_ptr(), len, p.unit) };
             if let Some(signs) = m.out_signs {
                 for (x, s) in row
                     .as_chunks_mut::<128>()
                     .0
                     .iter_mut()
-                    .zip(signs.as_chunks::<16>().0)
+                    .zip(signs[start / 8..].as_chunks::<16>().0)
                 {
                     // SAFETY: complete 128-lane block and corresponding 16 sign bytes.
                     unsafe { fitq_inverse(x.as_mut_ptr(), s.as_ptr()) };
@@ -175,13 +208,24 @@ pub struct Projection<'a> {
 impl Projection<'_> {
     /// Block-major A8 input, token-major FP32 output. No scalar decoder is linked.
     pub fn project(&self, a: &[Activation128], out: &mut [f32], backend: Backend) -> Result<()> {
+        self.project_range(0, self.plan.n, a, out, backend)
+    }
+    /// Compact token-major output for a complete set of aligned output tiles.
+    pub fn project_range(
+        &self,
+        start: usize,
+        len: usize,
+        a: &[Activation128],
+        out: &mut [f32],
+        backend: Backend,
+    ) -> Result<()> {
         #[cfg(target_arch = "aarch64")]
         {
-            native::project(self, a, out, backend)
+            native::project(start, len, self, a, out, backend)
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let _ = (a, out, backend);
+            let _ = (start, len, a, out, backend);
             Err(crate::invalid())
         }
     }

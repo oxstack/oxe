@@ -218,6 +218,42 @@ mod arm {
         assert_eq!(crate::counters::scalar_fallbacks(), 0);
     }
     #[test]
+    fn compact_shards_match_full_projection() {
+        for &code in CodeId::ALL {
+            let plan = plan(code, 384, 256);
+            let w = bytes(plan.bytes().unwrap());
+            let scales: Vec<_> = (1..=384).map(|i| i as f32 / 512.).collect();
+            let signs = bytes(48);
+            let m = Projection {
+                plan,
+                weights: &w,
+                scales: &scales,
+                out_signs: Some(&signs),
+            };
+            for t in [1, 3, 4, 5, 8, 16] {
+                let a = acts(2 * t);
+                let mut full = vec![0.; 384 * t];
+                let mut part = vec![0.; 128 * t];
+                m.project(&a, &mut full, Backend::Auto).unwrap();
+                m.project_range(128, 128, &a, &mut part, Backend::Auto)
+                    .unwrap();
+                for (x, y) in full
+                    .as_chunks::<384>()
+                    .0
+                    .iter()
+                    .zip(part.as_chunks::<128>().0)
+                {
+                    assert_eq!(&x[128..256], y);
+                }
+                for start in [16, 384, usize::MAX] {
+                    assert!(m
+                        .project_range(start, 128, &a, &mut part, Backend::Auto)
+                        .is_err());
+                }
+            }
+        }
+    }
+    #[test]
     fn block_scaling_and_rejection() {
         // Independently accumulate the centred numerator q*256 - c256.
         // Distinct token/block scales catch transposed and delayed corrections.

@@ -61,6 +61,25 @@ fn miniature() {
     {
         let pool = sched::Pool::new(&cpus[..2], std::time::Duration::ZERO).unwrap();
         let team = crate::fitq_experts::CpuTeam::new(&pool).unwrap();
+        // Five heads on two workers exercise unequal, multi-token GDN
+        // partitions. Each destination must see its own gate input.
+        for t in [1, 4, 5, 17] {
+            let n = 5 * 128;
+            let mut gates: Vec<_> = (0..n * t).map(|i| i as f32).collect();
+            crate::fitq_experts::columns(Some(&team), &mut gates, 128, t, true, |start, part| {
+                let width = part.len() / t;
+                for (i, x) in part.iter_mut().enumerate() {
+                    let idx = (i / width) * n + start + i % width;
+                    if *x != idx as f32 {
+                        return Err(invalid());
+                    }
+                    *x = -*x;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(gates.iter().enumerate().all(|(i, &x)| x == -(i as f32)));
+        }
         for mode in [
             FitqExpertResidency::Resident,
             FitqExpertResidency::Streamed { hot_bytes: 1 },
@@ -102,6 +121,20 @@ fn miniature() {
         assert_eq!(mtp_len(&draft), draft.position());
     }
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+    for k in [3, 4, 3, 4] {
+        let mut token = greedy(&logits).unwrap() as u32;
+        let burst = draft
+            .speculative_step_with(&mut Executor::Cpu, token, k)
+            .unwrap();
+        assert!(!burst.is_empty() && burst.len() <= k + 1);
+        for id in burst {
+            logits = plain.step(token).unwrap();
+            assert_eq!(id as usize, greedy(&logits).unwrap());
+            token = id;
+        }
+        assert_eq!(plain.position(), draft.position());
+        assert_eq!(mtp_len(&draft), draft.position());
+    }
     let sampled = draft.sampled_step(3, 0.7, [0.5, 0.25, 0.75]).unwrap();
     assert!(sampled < MINI.vocab);
     let weights = model.active_weights().unwrap();
@@ -283,4 +316,99 @@ fn frozen_native() {
         .verified_step(greedy(&logits).unwrap() as u32)
         .unwrap();
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+}
+
+#[test]
+fn bf16_preserves_fp32_order() {
+    let (n, k) = (68, 128);
+    let bytes: Vec<_> = (0..n * k)
+        .flat_map(|i| half::bf16::from_f32(((i * 71 % 137) as f32 - 68.) / 73.).to_le_bytes())
+        .collect();
+    let w = Exact {
+        dtype: "BF16",
+        width: 2,
+        bytes: &bytes,
+    };
+    let mut expanded = vec![0.; n * k];
+    w.expand(0, &mut expanded);
+    for t in [1, 3, 4, 5, 6, 8, 17, 57] {
+        let x: Vec<_> = (0..t * k)
+            .map(|i| ((i * 13 % 79) as f32 - 39.) / 41.)
+            .collect();
+        let mut out = vec![0.; n * t];
+        w.project(&Executor::Cpu, &x, k, n, &mut out).unwrap();
+        for (src, dst) in x.chunks_exact(k).zip(out.chunks_exact(n)) {
+            for (&actual, weights) in dst.iter().zip(expanded.chunks_exact(k)) {
+                assert_eq!(actual.to_bits(), dot(src, weights).to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn burst_rejects_at_each_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    Fixture::write(dir.path());
+    let model = FitqModel::open(dir.path(), false).unwrap();
+    let views = model.load().unwrap();
+    let session = || {
+        FitqQwen4Engine::load(
+            &views,
+            FitqExpertResidency::Resident,
+            None,
+            true,
+            MINI,
+            4096,
+        )
+        .unwrap()
+    };
+    let (mut plain, mut spec) = (session(), session());
+    let mut logits = plain.prefill(&mut Executor::Cpu, &[3, 7, 1]).unwrap();
+    assert_eq!(
+        spec.prefill(&mut Executor::Cpu, &[3, 7, 1]).unwrap(),
+        logits
+    );
+    for accepted in 0..=4 {
+        let mut ids = vec![greedy(&logits).unwrap() as u32];
+        let mut expected = Vec::new();
+        for i in 0..=accepted {
+            logits = plain.step(ids[i]).unwrap();
+            let next = greedy(&logits).unwrap() as u32;
+            expected.push(next);
+            if i < accepted {
+                ids.push(next);
+            } else if i < 4 {
+                ids.resize(5, (next + 1) % MINI.vocab as u32);
+            }
+        }
+        assert_eq!(
+            spec.verify_burst(&mut Executor::Cpu, &ids).unwrap(),
+            expected
+        );
+        assert_eq!(plain.position(), spec.position());
+        assert_eq!(plain.last, spec.last);
+        assert_eq!(plain.ple.prev, spec.ple.prev);
+        assert_eq!(plain.ple.conv.history, spec.ple.conv.history);
+        for i in 0..=plain.layers.len() {
+            let a = plain
+                .layers
+                .get(i)
+                .unwrap_or(&plain.mtp.as_ref().unwrap().layer);
+            let b = spec
+                .layers
+                .get(i)
+                .unwrap_or(&spec.mtp.as_ref().unwrap().layer);
+            match (&a.attention, &b.attention) {
+                (Attention::Gdn(x), Attention::Gdn(y)) => {
+                    assert_eq!(x.state, y.state);
+                    assert_eq!(x.conv.history, y.conv.history);
+                }
+                (Attention::Qsa(x), Attention::Qsa(y)) => {
+                    assert_eq!(x.len(), y.len());
+                    assert_eq!(x.mark(), y.mark());
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
 }
