@@ -20,6 +20,7 @@ enum Mapping {
 pub(super) struct Store {
     map: Mapping,
     files: HashMap<usize, File>,
+    streamed: Option<std::path::PathBuf>,
     pub bytes: u64,
     pub cold: u64,
     pub descriptors: Vec<ExpertProjDesc>,
@@ -33,7 +34,7 @@ fn direct(path: &Path) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         File::options()
             .read(true)
-            .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
     }
     #[cfg(not(target_os = "linux"))]
@@ -43,7 +44,11 @@ fn direct(path: &Path) -> Result<File> {
     }
 }
 impl Store {
-    pub fn open(path: &Path, mode: NemoFitqResidency) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        mode: NemoFitqResidency,
+        admit: impl Fn(u64, u64) -> Result<NemoFitqBudget>,
+    ) -> Result<Self> {
         #[cfg(target_arch = "aarch64")]
         if !std::arch::is_aarch64_feature_detected!("dotprod") {
             return Err(invalid());
@@ -51,22 +56,27 @@ impl Store {
         if !cfg!(all(target_arch = "aarch64", target_endian = "little")) {
             return Err(invalid());
         }
-        let mut files = HashMap::new();
+        let streamed = (mode != NemoFitqResidency::Resident).then(|| path.to_owned());
         let mut bytes = 0u64;
-        let mut register = |i, p: &Path| -> Result<()> {
-            bytes = bytes.checked_add(p.metadata()?.len()).ok_or_else(invalid)?;
-            if mode != NemoFitqResidency::Resident {
-                files.insert(i, direct(p)?);
-            }
-            Ok(())
+        // Credit at most the full routed payload before offsets are validated.
+        // This lower bound cannot reject a feasible streamed configuration.
+        let expert_key = |root: &Value| -> Result<String> {
+            Ok(format!(
+                ".{}.",
+                root["meta"]["names"]["experts"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+            ))
         };
         let map = if path.is_dir() {
             let f = Folder::open(path)?;
             if f.a8_block_size() != Some(128) {
                 return Err(invalid());
             }
-            let mut shards = HashMap::new();
+            let mut selected = std::collections::BTreeSet::new();
             let root = f.manifest();
+            let key = expert_key(root)?;
+            let mut cold = 0u64;
             for (name, r) in root["tensors"].as_object().ok_or_else(invalid)? {
                 if r["role"] == "vision"
                     || name.starts_with("vision_")
@@ -75,26 +85,51 @@ impl Store {
                     continue;
                 }
                 let i = f.shard_for(name).ok_or_else(invalid)?;
-                if let std::collections::hash_map::Entry::Vacant(entry) = shards.entry(i) {
-                    entry.insert(f.load(i)?);
-                    register(
-                        i,
-                        &path.join(
-                            root["meta"]["shards"][i]["file"]
-                                .as_str()
+                if selected.insert(i) {
+                    bytes = bytes
+                        .checked_add(
+                            root["meta"]["shards"][i]["bytes"]
+                                .as_u64()
                                 .ok_or_else(invalid)?,
-                        ),
-                    )?;
+                        )
+                        .ok_or_else(invalid)?;
                 }
+                if streamed.is_some() && name.contains(&key) {
+                    if let Some(plan) = f.plan(name) {
+                        cold = cold.checked_add(plan.bytes()? as u64).ok_or_else(invalid)?;
+                    }
+                }
+            }
+            admit(bytes, cold)?;
+            let mut shards = HashMap::new();
+            for i in selected {
+                shards.insert(i, f.load(i)?);
             }
             Mapping::Folder(f, shards)
         } else {
-            register(0, path)?;
-            Mapping::Frozen(Container::open(path)?)
+            Mapping::Frozen(Container::open_with_admission(path, |root, len| {
+                bytes = len;
+                let mut cold = 0u64;
+                if streamed.is_some() {
+                    let key = expert_key(root)?;
+                    for (name, r) in root["tensors"].as_object().ok_or_else(invalid)? {
+                        if name.contains(&key) {
+                            for part in ["streams", "u8"] {
+                                if let Some(size) = r["parts"][part][1].as_u64() {
+                                    cold = cold.checked_add(size).ok_or_else(invalid)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                admit(bytes, cold)?;
+                Ok(())
+            })?)
         };
         Ok(Self {
             map,
-            files,
+            files: HashMap::new(),
+            streamed,
             bytes,
             cold: 0,
             descriptors: vec![],
@@ -148,6 +183,22 @@ impl Store {
                 self.signs.len() - 1
             });
         if expert {
+            if let Some(path) = &self.streamed {
+                let i = d.shard as usize;
+                if let std::collections::hash_map::Entry::Vacant(entry) = self.files.entry(i) {
+                    let file = match &self.map {
+                        Mapping::Frozen(_) => direct(path)?,
+                        Mapping::Folder(f, _) => direct(
+                            &path.join(
+                                f.manifest()["meta"]["shards"][i]["file"]
+                                    .as_str()
+                                    .ok_or_else(invalid)?,
+                            ),
+                        )?,
+                    };
+                    entry.insert(file);
+                }
+            }
             let size = self
                 .part(
                     &name,
@@ -261,16 +312,30 @@ impl Arena {
             return Ok(&self.hot[&id]);
         }
         let skip = (offset % 4096) as usize;
-        let n = (len + skip).next_multiple_of(4096);
-        self.scratch.resize(n + 4095, 0);
+        let needed = len.checked_add(skip).ok_or_else(invalid)?;
+        let n = needed.checked_next_multiple_of(4096).ok_or_else(invalid)?;
+        let capacity = n.checked_add(4095).ok_or_else(invalid)?;
+        self.scratch
+            .try_reserve(capacity.saturating_sub(self.scratch.len()))
+            .map_err(|_| Error::from(ErrorKind::OutOfMemory))?;
+        self.scratch.resize(capacity, 0);
         let pad = self.scratch.as_ptr().align_offset(4096);
         let buf = &mut self.scratch[pad..pad + n];
         use std::os::unix::fs::FileExt;
-        if file.read_at(buf, offset - skip as u64)? < skip + len {
-            return Err(Error::from(ErrorKind::UnexpectedEof));
+        let mut read = 0;
+        while read < needed {
+            let pos = (offset - skip as u64)
+                .checked_add(read as u64)
+                .ok_or_else(invalid)?;
+            match file.read_at(&mut buf[read..], pos) {
+                Ok(0) => return Err(Error::from(ErrorKind::UnexpectedEof)),
+                Ok(n) => read += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
         self.reads += 1;
-        let data = &buf[skip..skip + len];
+        let data = &buf[skip..needed];
         if len > self.limit {
             return Ok(data);
         }
@@ -283,4 +348,19 @@ impl Arena {
         self.hot.insert(id, data.to_vec());
         Ok(&self.hot[&id])
     }
+}
+
+#[test]
+fn arena_bounds_and_partial_page() {
+    use std::io::Write;
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[7; 4097]).unwrap();
+    let mut arena = Arena::new(0);
+    assert!(arena.get(0, &file, 1, usize::MAX).is_err());
+    assert!(arena.get(0, &file, 0, usize::MAX - 1).is_err());
+    assert_eq!(arena.get(0, &file, 1, 4096).unwrap(), &[7; 4096]);
+    assert_eq!(
+        arena.get(0, &file, 1, 4097).unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
 }

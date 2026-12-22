@@ -608,7 +608,7 @@ fn fitq1_pull_checks_lfs_before_registration() {
 }
 
 #[test]
-fn fitq_admission_replaces_mtp_with_matching_external_draft() {
+fn fitq2_without_tables_disables_mtp_and_matching_external_draft() {
     let home = Home::new();
     let target = home.0.join("target");
     for (name, kind, group) in [
@@ -634,19 +634,16 @@ fn fitq_admission_replaces_mtp_with_matching_external_draft() {
             String::from_utf8_lossy(&output.stderr)
         );
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["model"]["resident_weight_bytes"], 16384);
-        assert_eq!(
-            report["model"]["draft_bytes"],
-            if external { 16384 } else { 0 }
-        );
-        assert_eq!(
-            report["model"]["active_bytes"],
-            if external { 0 } else { 16384 }
-        );
-        assert!(report["arguments"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(if external { "draft-dflash2" } else { "mtp" })));
+        assert_eq!(report["model"]["active_bytes"], 0);
+        assert_eq!(report["model"]["draft_bytes"], 0);
+        assert_eq!(report["speculative"], false);
+        let args = report["arguments"].as_array().unwrap();
+        assert!(args
+            .windows(2)
+            .any(|a| a == [json!("--spec-type"), json!("none")]));
+        assert!(args
+            .windows(2)
+            .any(|a| a == [json!("--oxe-kv-quant"), json!("q4_0")]));
     }
 }
 

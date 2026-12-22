@@ -12,7 +12,16 @@ use std::{collections::BTreeMap, fmt::Write, fs::File, path::Path};
 
 pub(crate) const MAX_HEADER: usize = 64 << 20;
 pub(crate) fn map(path: &Path) -> Result<Mmap> {
-    let f = File::open(path)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    check(!path.symlink_metadata()?.is_symlink())?;
+    let f = options.open(path)?;
     check(f.metadata()?.is_file())?;
     // SAFETY: read-only mappings; callers must keep checkpoint files immutable.
     unsafe { Mmap::map(&f) }
@@ -66,7 +75,8 @@ pub(crate) fn hash(v: &Value) -> Result<&str> {
 }
 pub(crate) fn filename(s: &str) -> Result<()> {
     check(
-        !matches!(s, "." | "..")
+        !s.is_empty()
+            && !matches!(s, "." | "..")
             && s.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
     )
@@ -207,7 +217,7 @@ pub(crate) fn header(data: &[u8], v2: bool) -> Result<Value> {
 fn unit(v: &Value) -> Result<f32> {
     let x = v.as_f64().ok_or_else(invalid)?;
     let f = x as f32;
-    check(f.is_finite() && f > 0. && f64::from(f) == x)?;
+    check(f.is_normal() && f > 0. && f64::from(f) == x)?;
     Ok(f)
 }
 #[derive(Debug)]
@@ -358,8 +368,8 @@ pub(crate) fn payload(r: &Value, key: &str, data: &[u8], v2: bool) -> Result<()>
             f.is_normal() && f.is_sign_positive()
         })),
         "s_row" | "scale" => check(data.as_chunks::<2>().0.iter().all(|x| {
-            let h = u16::from_le_bytes(*x) & 0x7fff;
-            (1..0x7c00).contains(&h)
+            let h = u16::from_le_bytes(*x);
+            (0x0400..0x7c00).contains(&h)
         })),
         "bits" | "out_signs" => {
             let n = num(&r["shape"][0])?;
@@ -387,4 +397,45 @@ pub(crate) fn payload(r: &Value, key: &str, data: &[u8], v2: bool) -> Result<()>
         }
         _ => Ok(()),
     }
+}
+
+#[test]
+fn strict_metadata_and_scales() {
+    assert!(filename("").is_err());
+    assert!(unit(&json!(f64::from(f32::from_bits(1)))).is_err());
+    assert_eq!(canon(&json!("\u{7f}")), r#""\u007f""#);
+    for raw in [0x3ffu16, 0xbc00, 0x7c00] {
+        assert!(payload(&Value::Null, "s_row", &raw.to_le_bytes(), false).is_err());
+    }
+    assert!(payload(&Value::Null, "scale", &0x400u16.to_le_bytes(), false).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn reject_link_and_fifo() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    let link = dir.path().join("link");
+    std::fs::write(&file, b"{}").unwrap();
+    std::os::unix::fs::symlink(file, &link).unwrap();
+    assert!(map(&link).is_err());
+    let fifo = dir.path().join("pipe");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(map(&fifo).is_err());
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn inverse_without_signs_is_identity() {
+    unsafe extern "C" {
+        fn fitq_inverse(x: *mut f32, signs: *const u8);
+    }
+    let mut block = [1f32; 132];
+    // SAFETY: writable block with four guard elements and identity signs.
+    unsafe { fitq_inverse(block.as_mut_ptr(), std::ptr::null()) };
+    assert_eq!(block, [1.; 132]);
 }

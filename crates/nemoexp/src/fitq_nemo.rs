@@ -128,7 +128,17 @@ impl NemoFitq {
         s: Shape,
         blocks: &[Block],
     ) -> Result<Self> {
-        let mut store = Store::open(path, mode)?;
+        let admit = |bytes, cold| {
+            let budget = NemoFitqBudget::price(bytes, cold, mode, context)?;
+            if !budget.admits(available) {
+                return Err(Error::new(
+                    ErrorKind::OutOfMemory,
+                    "Nano FITQ exceeds admission budget",
+                ));
+            }
+            Ok(budget)
+        };
+        let mut store = Store::open(path, mode, admit)?;
         let root = Layer::load(&mut store, s, schema(s, None, 0, false))?;
         let mut stage = 0;
         let mut layers = vec![];
@@ -153,13 +163,8 @@ impl NemoFitq {
         } else {
             None
         };
-        let budget = NemoFitqBudget::price(store.bytes, store.cold, mode, context)?;
-        if !budget.admits(available) {
-            return Err(Error::new(
-                ErrorKind::OutOfMemory,
-                "Nano FITQ exceeds admission budget",
-            ));
-        }
+        // Only complete pages of bound expert payloads count in the final price.
+        let budget = admit(store.bytes, store.cold)?;
         // Reserve exact KV capacities so geometric growth cannot double the price.
         for l in layers
             .iter_mut()

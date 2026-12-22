@@ -294,7 +294,7 @@ static inline void rotate_exact(float *row, const uint8_t *sign) {
                 row[i + l + d] = a - b;
             }
     for (unsigned i = 0; i < 128; i++)
-        row[i] *= (sign[i / 8] >> (i % 8)) & 1 ? -0.08838834764831845f : 0.08838834764831845f;
+        row[i] *= sign && ((sign[i / 8] >> (i % 8)) & 1) ? -0.08838834764831845f : 0.08838834764831845f;
 }
 /* Preserve the standalone scaled GEMM's IEEE FP32 contract. */
 static __attribute__((noinline)) void oxn_hvx_w8a8_fitq_scaled(struct fitq_job *j, unsigned tid,
@@ -452,11 +452,12 @@ static inline V swiglu(V g, V u) {
  * is part of quantization, not a second projection or host dispatch. The
  * range reduction keeps the polynomial argument within +/- ln(2)/2. */
 static inline float exp_small(float x) {
-    if (!(x >= -87.f)) return 0;
-    if (x > 87.f) x = 87.f;
+    if (!(x >= -104.f)) return 0;
+    if (!(x <= 88.722839f)) return __builtin_inff();
     /* 32-way reduction makes the degree-five truncation error below
      * 3e-15 over the reduced interval. Evaluate the tail in FP32 and
-     * round only after combining the leading terms in double. */
+     * scale in double so finite binary32 results up to ln(FLT_MAX)
+     * round cleanly without overflowing an intermediate float factor. */
     static const double exp2_tab[32] = {
         0x1.0000000000000p+0, 0x1.059b0d3158574p+0, 0x1.0b5586cf9890fp+0, 0x1.11301d0125b51p+0,
         0x1.172b83c7d517bp+0, 0x1.1d4873168b9aap+0, 0x1.2387a6e756238p+0, 0x1.29e9df51fdee1p+0,
@@ -472,7 +473,8 @@ static inline float exp_small(float x) {
     float t = (float)r;
     float tail = ((t * (1.f / 120) + 1.f / 24) * t + 1.f / 6) * t + .5f;
     double p = 1.0 + r * (1.0 + r * (double)tail);
-    return (float)(p * exp2_tab[n & 31]) * __builtin_bit_cast(float, ((n >> 5) + 127) << 23);
+    double scale = __builtin_bit_cast(double, (uint64_t)((n >> 5) + 1023) << 52);
+    return (float)(p * exp2_tab[n & 31] * scale);
 }
 /* Replay uses integer HVX for round-to-nearest-even binary32. Qfloat
  * conversion loses low bits even on a single product. Each lane carries
@@ -587,7 +589,7 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_replay_rotate(float *row, con
                 v[i + d] = replay_add(a, b ^ Q6_V_vsplat_R(0x80000000), &bad);
             }
     for (unsigned i = 0; i < 4; i++)
-        v[i] = replay_mul(v[i], fp(0.08838834764831845f), &bad) ^ signs(sign + i * 4);
+        v[i] = replay_mul(v[i], fp(0.08838834764831845f), &bad) ^ (sign ? signs(sign + i * 4) : Q6_V_vzero());
     if (exceptional(bad)) {
         rotate_exact(row, sign);
         return;
@@ -601,24 +603,32 @@ static __attribute__((noinline)) float oxn_hvx_w8a8_refine(float *tmp, const uin
     oxn_hvx_w8a8_replay_rotate(up, sign + 2 * step);
     for (unsigned i = 0; i < 128; i++) {
         float g = tmp[i], u = up[i];
-        float x = (g / (1.f + exp_small(-g))) * u;
+        if (!__builtin_isfinite(g) || !__builtin_isfinite(u)) goto zero_block;
+        float e = exp_small(-g);
+        float x = __builtin_isinf(e) ? 0.f : (g / (1.f + e)) * u;
         tmp[i] = (sign[i / 8] >> (i % 8)) & 1 ? -x : x;
     }
-    static const uint8_t pos[16] = {0};
-    oxn_hvx_w8a8_replay_rotate(tmp, pos);
+    oxn_hvx_w8a8_replay_rotate(tmp, 0);
     float peak = 0;
-    for (unsigned i = 0; i < 128; i++)
+    for (unsigned i = 0; i < 128; i++) {
+        if (!__builtin_isfinite(tmp[i])) goto zero_block;
         if (__builtin_fabsf(tmp[i]) > peak) peak = __builtin_fabsf(tmp[i]);
-    float scale = peak / 127.f, inv = scale > 0 ? 1.f / scale : 0;
+    }
+    if (!(peak >= 127.f * __FLT_MIN__)) goto zero_block;
+    float scale = peak / 127.f, inv = 127.f / peak;
     int total = 0;
     for (unsigned i = 0; i < 128; i++) {
         float x = tmp[i] * inv;
-        int q = (x >= -128.f && x <= 128.f) ? (int)(x + (x < 0 ? -.5f : .5f)) : 0;
+        int q = x >= 127.f ? 127 : x <= -127.f ? -127 : (int)(x + (x < 0 ? -.5f : .5f));
         dst[i] = q;
         total += q;
     }
     *sum = total;
     return scale;
+zero_block:
+    for (unsigned i = 0; i < 128; i += 32) *(V *)(dst + i) = Q6_V_vzero();
+    *sum = 0;
+    return 0;
 }
 static __attribute__((noinline)) float oxn_hvx_w8a8_replay_block(struct fitq_mid *j, unsigned col,
                                                                  unsigned row_id, float *dst, int32_t *sum) {
@@ -680,28 +690,46 @@ void oxn_hvx_w8a8_fitq_mid(void *ctx, uint32_t tid, uint32_t nw) {
             }
             oxn_hvx_w8a8_fitq_rotate(g, j->sign + ff / 8 + col / 8);
             oxn_hvx_w8a8_fitq_rotate(u, j->sign + 2 * ff / 8 + col / 8);
-            for (unsigned l = 0; l < 128; l += 32)
-                g[l / 32] = swiglu(g[l / 32], u[l / 32]) ^ signs(j->sign + (col + l) / 8);
+            /* Replay exceptional lanes and gates outside the vector exp range.
+             * Qfloat can saturate instead of producing infinity. Allow headroom
+             * for all seven butterfly stages before the normalization. */
+            V bad = Q6_V_vzero();
+            for (unsigned i = 0; i < 4; i++) {
+                checked_input(g[i], &bad);
+                checked_input(u[i], &bad);
+                bad |= Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(g[i], fp(-80)), -1);
+                g[i] = swiglu(g[i], u[i]) ^ signs(j->sign + col / 8 + i * 4);
+                V mag = g[i] & Q6_V_vsplat_R(0x7fffffff);
+                bad |= Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(mag, fp(__FLT_MAX__ / 128.f)), -1);
+            }
             oxn_hvx_w8a8_fitq_rotate(g, 0);
             V mx = Q6_V_vzero();
-            for (unsigned l = 0; l < 128; l += 32)
-                mx = Q6_Vsf_vmax_VsfVsf(mx, g[l / 32] & Q6_V_vsplat_R(0x7fffffff));
-            for (unsigned i = 64; i >= 4; i /= 2) mx = Q6_Vsf_vmax_VsfVsf(mx, Q6_V_vror_VR(mx, i));
+            for (unsigned i = 0; i < 4; i++)
+                mx = Q6_Vw_vmax_VwVw(mx, g[i] & Q6_V_vsplat_R(0x7fffffff));
+            for (unsigned i = 64; i >= 4; i /= 2) mx = Q6_Vw_vmax_VwVw(mx, Q6_V_vror_VR(mx, i));
             float max = __builtin_bit_cast(float, mx[0]);
-            float scale = max / 127.f, inv = scale > 0 ? 1.f / scale : 0;
+            int replay = exceptional(bad) || !__builtin_isfinite(max);
+            if (!replay && !(max >= 127.f * __FLT_MIN__)) {
+                for (unsigned l = 0; l < 128; l += 32) *(V *)(j->gate + off + l) = Q6_V_vzero();
+                sums[col / 128 * 64 + m + r] = 0;
+                alpha[col / 128 * 64 + m + r] = 0;
+                continue;
+            }
+            float scale = replay ? 0 : max / 127.f, inv = replay ? 0 : 127.f / max;
             V sum = Q6_V_vzero(), err = Q6_V_vzero();
             for (unsigned l = 0; l < 128; l += 32) {
                 V x = mul(g[l / 32], fp(inv));
                 V q = Q6_Vw_equals_Vsf(add(x, fp(.5f) | (x & Q6_V_vsplat_R(0x80000000))));
-                err = Q6_Vsf_vmax_VsfVsf(err, sub(x, Q6_Vsf_equals_Vw(q)) & Q6_V_vsplat_R(0x7fffffff));
+                q = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(q, Q6_V_vsplat_R(-127)), Q6_V_vsplat_R(127));
+                err = Q6_Vw_vmax_VwVw(err, sub(x, Q6_Vsf_equals_Vw(q)) & Q6_V_vsplat_R(0x7fffffff));
                 sum += q;
                 *(V *)(j->gate + off + l) = q;
             }
             for (unsigned i = 64; i >= 4; i /= 2) sum += Q6_V_vror_VR(sum, i);
-            for (unsigned i = 64; i >= 4; i /= 2) err = Q6_Vsf_vmax_VsfVsf(err, Q6_V_vror_VR(err, i));
+            for (unsigned i = 64; i >= 4; i /= 2) err = Q6_Vw_vmax_VwVw(err, Q6_V_vror_VR(err, i));
             /* The measured peak error nearly spans the original
              * half-step guard. Do not narrow it on fixture statistics. */
-            if (__builtin_bit_cast(float, err[0]) > .4999f) {
+            if (replay || !(__builtin_bit_cast(float, err[0]) <= .4999f)) {
                 unsigned stamp = HAP_perf_get_pcycles();
                 scale =
                     oxn_hvx_w8a8_replay_block(j, col, m + r, j->gate + off, sums + col / 128 * 64 + m + r);

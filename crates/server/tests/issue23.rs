@@ -132,3 +132,23 @@ fn fitq_never_falls_through_to_legacy_loaders() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("FITQ inference backend"));
     }
 }
+
+#[test]
+fn fitq_engine_multimodal_requires_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let gguf = dir.path().join("model.gguf");
+    unsupported_gguf(&gguf);
+    let run = |path: &Path| {
+        let output = command(
+            dir.path(),
+            &["--multimodal", "--model", path.to_str().unwrap()],
+        )
+        .output()
+        .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(run(&gguf).contains("architecture unknown_fixture is not supported"));
+    std::fs::write(dir.path().join("fitq_manifest.json"), "{}").unwrap();
+    assert!(run(dir.path()).contains("FITQ inference backend"));
+}

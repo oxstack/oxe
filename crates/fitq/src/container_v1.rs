@@ -16,6 +16,14 @@ struct Record {
 impl Container {
     /// Check all records and payload digests. The file must not change while mapped.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_admission(path, |_, _| Ok(()))
+    }
+    /// Allow early rejection from the signed header and mapped file length.
+    /// All payload checks still run before an admitted container is returned.
+    pub fn open_with_admission(
+        path: impl AsRef<Path>,
+        admit: impl FnOnce(&Value, u64) -> Result<()>,
+    ) -> Result<Self> {
         let map = map(path.as_ref())?;
         check(map.get(..8) == Some(b"FITQ\x01\0\0\0"))?;
         let h = usize::try_from(u64::from_le_bytes(
@@ -37,6 +45,7 @@ impl Container {
                 hash(&f["sha256"])?;
             }
         }
+        admit(&root, map.len() as u64)?;
         let mut cursor = 16 + h;
         let mut records = BTreeMap::new();
         for (name, r) in obj(&root["tensors"])?.iter().collect::<BTreeMap<_, _>>() {

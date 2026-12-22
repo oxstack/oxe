@@ -927,3 +927,106 @@ fn live_moe_range() {
     }
     device.close().unwrap();
 }
+
+// A DC gate yields a constant multiplier. The two transforms around
+// SwiGLU cancel, placing up[1] on either side of an A8 half step.
+fn edge_block(
+    mut run: impl FnMut(Expert, &mut [f32]),
+    gate: f32,
+    unit: f32,
+    ratio: f32,
+) -> Vec<f32> {
+    let mut weights = vec![128; 128 * 128];
+    weights[0] = 129;
+    let mut pair = weights.clone();
+    pair[128] = 129;
+    let mut eye = vec![128; 128 * 128];
+    for i in 0..128 {
+        eye[129 * i] = 129;
+    }
+    let row = [1.; 128];
+    let mut up = row;
+    up[1] = ratio;
+    let mut act = [0; 128];
+    act[0] = 1;
+    let p = Projection {
+        code: Plain8,
+        weights: &weights,
+        unit: gate,
+        row: &row,
+        out_signs: None,
+    };
+    let e = Expert {
+        act: &act,
+        alpha: &[1.],
+        gate: p,
+        up: Projection {
+            weights: &pair,
+            unit,
+            row: &up,
+            ..p
+        },
+        down: Projection {
+            weights: &eye,
+            unit: 1.,
+            ..p
+        },
+        down_signs: None,
+    };
+    let mut y = vec![0.; 128];
+    run(e, &mut y);
+    y
+}
+
+macro_rules! edge_runner {
+    ($device:expr) => {
+        |e, y| {
+            Staging::for_moe(&mut $device, 128, 128, &[e])
+                .unwrap()
+                .moe(128, 128, &[e], y)
+                .map(|_| ())
+                .unwrap()
+        }
+    };
+}
+
+#[test]
+fn moe_edge_blocks() {
+    let mut cpu = Emu::new(8 << 20, 1);
+    for (g, u) in [(16., 1e-38), (-1132., 1e36), (f32::MAX, 1e30)] {
+        assert_eq!(edge_block(edge_runner!(cpu), g, u, 0.25), vec![0.; 128]);
+    }
+    // Gate -995.606 yields post-FWHT gate -88.0 where exp(88) is still finite in FP32.
+    let finite = edge_block(edge_runner!(cpu), -995.606, 1e36, 0.25);
+    assert!(finite[0].is_finite() && finite[0] != 0.);
+    let a = edge_block(edge_runner!(cpu), 16., 1., 63.49994 / 127.);
+    let b = edge_block(edge_runner!(cpu), 16., 1., 63.50006 / 127.);
+    assert!(b[0] - a[0] > 0.0005);
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "Hexagon v73 tiny scales and half-step replay"]
+fn live_moe_edge_blocks() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    let mut cpu = Emu::new(8 << 20, 1);
+    for (g, u) in [
+        (16., 1e-38),
+        (-995.606, 1e36),
+        (-1132., 1e36),
+        (f32::MAX, 1e30),
+        (16., 1.),
+    ] {
+        for x in [63.49994, 63.50006] {
+            let got = edge_block(edge_runner!(d), g, u, x / 127.);
+            let want = edge_block(edge_runner!(cpu), g, u, x / 127.);
+            for (a, b) in got.iter().zip(want) {
+                assert!(
+                    (a - b).abs() <= 2e-6 * b.abs(),
+                    "g={g} u={u} x={x} {a} vs {b}"
+                );
+            }
+        }
+    }
+    d.close().unwrap();
+}

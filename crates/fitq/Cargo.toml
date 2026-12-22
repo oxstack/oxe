@@ -14,9 +14,9 @@ memmap2.workspace = true
 sha2.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 half = "2"
+libc.workspace = true
 
 [dev-dependencies]
-libc.workspace = true
 tempfile = "3"
 
 [build-dependencies]

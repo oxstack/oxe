@@ -352,6 +352,7 @@ fn main() {
     // #23: the stub is a protocol fixture, never a silent default. Without --engine, the native
     // engine is selected and an absent or unsupported architecture refuses before any weights
     // are mapped.
+    let mut multimodal = false;
     let mut fitq_streamed = false;
     let mut fitq_hot = None;
     let mut fitq_preverified = false;
@@ -492,8 +493,8 @@ fn main() {
                 }))
             }
             "--multimodal" => {
-                eprintln!("FITQ inference backend supports text only");
-                std::process::exit(2)
+                multimodal = true;
+                used = 1;
             }
             "--alias" | "-a" => alias = Some(need(i)),
             "--image-strict-default" => {
@@ -1112,7 +1113,8 @@ fn main() {
                     no_fast_alias = true;
                     turbo_alias = None;
                     prompt_cache = false;
-                    if draft_model.as_deref().is_some_and(|s| s != "none")
+                    if multimodal
+                        || draft_model.as_deref().is_some_and(|s| s != "none")
                         || spec_mtp == Some(true)
                         || kv_quant.as_deref().is_some_and(|s| s != "q4_0")
                     {
