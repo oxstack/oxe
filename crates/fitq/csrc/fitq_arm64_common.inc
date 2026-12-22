@@ -190,11 +190,74 @@ Lk0: .long 0xA4B0A0D3,0x56A38BFB,0x67BC822D,0xED744423
 Lk1: .long 0xCA260199,0xE0A3BAE7,0x30541CA5,0x6764AA37
 Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
 #include "fitq_dual.inc"
+// x24 remaining A8 blocks, x25 phase in bytes. Each group spans
+// min(512, remaining K) columns. Gather only this tile, including a
+// short final group, before entering the canonical SyAv decoder.
+.macro grouped label,size,target
+\label:
+ sub x8,x5,x24,lsl #7
+ add x8,x8,x25
+ and x9,x8,#-512
+ sub x10,x5,x9
+ mov x11,#512
+ cmp x10,x11
+ csel x10,x10,x11,lo
+ and x8,x8,#511
+ add x0,x0,x8
+ mov x11,#(\size/16)
+ madd x0,x9,x11,x0
+ ld1 {v0.16b},[x0],x10
+ ld1 {v1.16b},[x0],x10
+ ld1 {v2.16b},[x0],x10
+ sub sp,sp,#96
+.if \size == 80
+ // T2p5 stores the fifth word of each bank together in plane five.
+ ld1 {v3.16b},[x0],x10
+ ldr q4,[x0]
+ str q0,[sp]
+ stur q1,[sp,#20]
+ stur q2,[sp,#40]
+ stur q3,[sp,#60]
+ str s4,[sp,#16]
+ add x8,sp,#36
+ st1 {v4.s}[1],[x8]
+ add x8,sp,#56
+ st1 {v4.s}[2],[x8]
+ add x8,sp,#76
+ st1 {v4.s}[3],[x8]
+.else
+ stp q0,q1,[sp]
+ str q2,[sp,#32]
+.if \size == 64
+ ldr q3,[x0]
+ str q3,[sp,#48]
+.endif
+.endif
+ mov x0,sp
+ str x30,[sp,#80]
+ bl \target
+ ldr x30,[sp,#80]
+ add sp,sp,#96
+ ret
+.endm
+
 .macro entry name
 .globl \name
 \name:
+#ifdef PACKED_MM
+ sub sp,sp,#256
+ pack_tokens
+ mov x16,x30
+ mov x17,x2
+ transpose_pairs zip
+ bl 4f
+ transpose_pairs uzp
+ add sp,sp,#256
+ ret x16
+4:
+#endif
  adr x7,Ldispatch
- add x7,x7,x4,lsl #2
+ add x7,x7,w4,uxtw #2
  br x7
 Ldispatch:
  b Lfq2
@@ -214,6 +277,14 @@ Ldispatch:
  b Lfq4
  b Lfq5
  b Lt6
+ b Lt15
+ b Lgroup15
+ b Lgroup2
+ b Lgroup25
+ grouped Lgroup15,48,Lt15
+ grouped Lgroup2,64,Lt2
+ grouped Lgroup25,80,Lt25
+ kernel Lt15,6,0,0,1,0,128
  kernel Lfq2,8,0,3,1,0,0
  dual_kernel Lfq25,10,32
  kernel Lfq3,8,1,2,1,8,0

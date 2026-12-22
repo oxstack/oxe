@@ -9,6 +9,49 @@ pub struct Activation128 {
 }
 const _: () = assert!(std::mem::size_of::<Activation128>() == 136);
 impl Activation128 {
+    /// Convert token-major rows to block-major A8. Supply one sign bit per
+    /// column for independent 128-wide rotations, or None for identity.
+    pub fn prepare_rows(
+        x: &[f32],
+        dim: usize,
+        signs: Option<&[u8]>,
+        out: &mut [Self],
+    ) -> Result<()> {
+        check(out.len().checked_mul(128) == Some(x.len()))?;
+        Self::prepare_blocks(x, dim, signs, 0, out)
+    }
+
+    /// Workers can split the destination at any block boundary. first is
+    /// the first K block in this worker's slice, shared across all tokens.
+    pub fn prepare_blocks(
+        x: &[f32],
+        dim: usize,
+        signs: Option<&[u8]>,
+        first: usize,
+        out: &mut [Self],
+    ) -> Result<()> {
+        check(
+            dim > 0
+                && dim.is_multiple_of(128)
+                && x.len().is_multiple_of(dim)
+                && signs.is_none_or(|s| s.len() == dim / 8),
+        )?;
+        let t = x.len() / dim;
+        check(
+            (1..=16).contains(&t)
+                && out.len().is_multiple_of(t)
+                && first <= dim / 128
+                && out.len() / t <= dim / 128 - first,
+        )?;
+        for (i, block) in out.chunks_exact_mut(t).enumerate() {
+            let b = first + i;
+            let sign = signs.map(|s| s[b * 16..][..16].try_into().unwrap());
+            for (dst, row) in block.iter_mut().zip(x.chunks_exact(dim)) {
+                *dst = Self::prepare(row[b * 128..][..128].try_into().unwrap(), sign)?;
+            }
+        }
+        Ok(())
+    }
     pub fn prepare(x: &[f32; 128], signs: Option<&[u8; 16]>) -> Result<Self> {
         check(
             x.iter()
@@ -76,24 +119,26 @@ impl ActivationCache {
         )?;
         if self.key != Some(key) || self.blocks.len() != x.len() / 128 {
             self.key = None;
-            self.blocks.clear();
             self.blocks
-                .try_reserve(x.len() / 128)
+                .try_reserve((x.len() / 128).saturating_sub(self.blocks.len()))
                 .map_err(|_| crate::invalid())?;
-            for b in 0..key.dim / 128 {
-                let s = signs
-                    .get(b * 16..b * 16 + 16)
-                    .map(|s| s.try_into().unwrap());
-                for row in x.chunks_exact(key.dim) {
-                    #[cfg(test)]
-                    {
-                        self.transforms += 1;
-                    }
-                    self.blocks.push(Activation128::prepare(
-                        row[128 * b..128 * b + 128].try_into().unwrap(),
-                        s,
-                    )?);
-                }
+            self.blocks.resize(
+                x.len() / 128,
+                Activation128 {
+                    q: [0; 128],
+                    sum: 0,
+                    scale: 0.,
+                },
+            );
+            Activation128::prepare_rows(
+                x,
+                key.dim,
+                (key.rot == 128).then_some(signs),
+                &mut self.blocks,
+            )?;
+            #[cfg(test)]
+            {
+                self.transforms += self.blocks.len();
             }
             self.key = Some(key);
         }

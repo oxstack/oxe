@@ -267,7 +267,10 @@ pub(crate) fn layout(root: &Value, r: &Value, v2: bool) -> Result<Layout> {
                 keys.extend(["code", "effort", "unit"]);
                 string(&r["effort"])?;
                 let id: CodeId = string(&r["code"])?.parse()?;
-                check(id != CodeId::Plain8 && id.name().starts_with('t') != v2)?;
+                check(
+                    id != CodeId::Plain8
+                        && (id == CodeId::T1p5 || id.name().starts_with('t') != v2),
+                )?;
                 id
             } else {
                 CodeId::Plain8
