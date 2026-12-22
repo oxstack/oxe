@@ -36,6 +36,33 @@ fn shape(p: &Projection<'_>, tokens: usize) -> Result<Shape> {
     s.sizes(true).map_err(Error::other)?;
     Ok(s)
 }
+pub(super) fn expert<'a>(
+    row: &'a [crate::fitq_model::Matrix<'_>; 3],
+    act: &'a [i8],
+    alpha: &'a [f32],
+) -> Result<oxn::fitq::Expert<'a>> {
+    let projection = |i: usize| -> Result<oxn::fitq::Projection<'a>> {
+        let p = row[i].projection();
+        if p.out_signs.is_none() || !p.scales.iter().all(|s| s.is_normal() && *s > 0.) {
+            return Err(unsupported());
+        }
+        Ok(oxn::fitq::Projection {
+            code: shape(&p, 64)?.code,
+            weights: p.weights,
+            unit: p.plan.unit,
+            row: p.scales,
+            out_signs: p.out_signs,
+        })
+    };
+    Ok(oxn::fitq::Expert {
+        act,
+        alpha,
+        gate: projection(0)?,
+        up: projection(1)?,
+        down: projection(2)?,
+        down_signs: Some(row[2].signs),
+    })
+}
 /// Input is block-major A8; zero rows pad the last physical HMX stripe.
 pub fn project(
     stage: &mut Staging<'_>,

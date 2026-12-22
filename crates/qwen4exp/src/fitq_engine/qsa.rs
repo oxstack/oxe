@@ -61,6 +61,8 @@ impl Cell {
     }
 }
 struct Index {
+    ids: Vec<usize>,
+    scored: Vec<(usize, f32)>,
     keys: Vec<[f16; 128]>,
     pending: [f32; 128],
 }
@@ -84,24 +86,21 @@ impl Index {
         }
         Ok(())
     }
-    fn select(
-        &mut self,
-        pos: usize,
-        proj: &mut [f32],
-        kn: &[f32],
-        qn: &[f32],
-    ) -> Result<Vec<usize>> {
+    fn select(&mut self, pos: usize, proj: &mut [f32], kn: &[f32], qn: &[f32]) -> Result<&[usize]> {
         let (queries, key) = proj.split_at_mut(512);
         self.append(pos, key, kn)?;
+        self.ids.clear();
         if self.keys.len() <= 512 {
-            return Ok((0..=pos).collect());
+            self.ids.extend(0..=pos);
+            return Ok(&self.ids);
         }
         let q = queries.as_chunks_mut::<128>().0;
         for row in &mut *q {
             rms(row, qn);
             rope(row, pos)
         }
-        let mut scored = Vec::with_capacity(self.keys.len());
+        let scored = &mut self.scored;
+        scored.clear();
         for (id, pool) in self.keys.iter().enumerate() {
             let key = pool.map(f16::to_f32);
             let score = q
@@ -113,11 +112,14 @@ impl Index {
         scored.select_nth_unstable_by(512, |(i, a), (j, b)| b.total_cmp(a).then(i.cmp(j)));
         scored.truncate(512);
         scored.sort_unstable_by_key(|&(i, _)| i);
-        Ok(scored
-            .into_iter()
-            .flat_map(|(id, _)| 4 * id..4 * id + 4)
-            .chain(4 * self.keys.len()..=pos)
-            .collect())
+        self.ids.extend(
+            scored
+                .iter()
+                .copied()
+                .flat_map(|(id, _)| 4 * id..4 * id + 4)
+                .chain(4 * self.keys.len()..=pos),
+        );
+        Ok(&self.ids)
     }
 }
 pub(super) struct Qsa<'a> {
@@ -132,6 +134,9 @@ pub(super) struct Qsa<'a> {
     iqn: Vec<f32>,
     ikn: Vec<f32>,
     cells: Vec<Cell>,
+    decode: [Vec<f32>; 5],
+    result: Vec<f32>,
+    scratch: Vec<([f32; 256], [f32; 256])>,
     s: Shape,
 }
 impl<'a> Qsa<'a> {
@@ -147,17 +152,30 @@ impl<'a> Qsa<'a> {
             index: Index {
                 keys: Vec::new(),
                 pending: [0.; 128],
+                ids: Vec::with_capacity(2051),
+                scored: Vec::new(),
             },
             iqk: mat("indexer.index_qk", s.d, 640)?,
             iqn: gamma(v, &format!("{p}.indexer.q_layernorm.weight"), &[128])?,
             ikn: gamma(v, &format!("{p}.indexer.k_layernorm.weight"), &[128])?,
             cells: Vec::new(),
+            decode: Default::default(),
+            result: Vec::new(),
+            scratch: Vec::with_capacity(2051 * s.kv),
             s,
         })
     }
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.cells.len() / self.s.kv
+    }
+    pub(super) fn mark(&self) -> [f32; 128] {
+        self.index.pending
+    }
+    pub(super) fn rewind(&mut self, pos: usize, pending: [f32; 128]) {
+        self.cells.truncate(pos * self.s.kv);
+        self.index.keys.truncate(pos / 4);
+        self.index.pending = pending;
     }
     pub(super) fn reset(&mut self) {
         self.cells.clear();
@@ -176,11 +194,10 @@ impl<'a> Qsa<'a> {
         Ok(())
     }
     /// Prompt catch-up for the draft layer needs only KV and pooled index keys.
-    pub(super) fn prime(&mut self, x: &[f32]) -> Result<()> {
-        let mut exec = Executor::Cpu;
-        let mut k = self.k.run(&mut exec, x)?;
-        let v = self.v.run(&mut exec, x)?;
-        let index = self.iqk.run(&mut exec, x)?;
+    pub(super) fn prime(&mut self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<()> {
+        let mut k = self.k.run(exec, x)?;
+        let v = self.v.run(exec, x)?;
+        let index = self.iqk.run(exec, x)?;
         let stride = self.s.kv * 256;
         self.reserve(x.len() / self.s.d)?;
         for ((keys, values), idx) in k
@@ -203,18 +220,25 @@ impl<'a> Qsa<'a> {
         }
         Ok(())
     }
-    pub(super) fn run(&mut self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<Vec<f32>> {
-        let mut q = self.q.run(exec, x)?;
-        let mut k = self.k.run(exec, x)?;
-        let v = self.v.run(exec, x)?;
-        let mut index = self.iqk.run(exec, x)?;
+    pub(super) fn run(&mut self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<&[f32]> {
+        let _timer = Timer::start(1);
+        let tokens = x.len() / self.s.d;
+        self.reserve(tokens)?;
+        // Large prompt matrices are temporary. Retain only decode-size scratch.
+        let mut prompt = Default::default();
+        let [q, k, v, index, out] = if tokens <= 16 {
+            &mut self.decode
+        } else {
+            &mut prompt
+        };
+        self.q.run_into(exec, x, q)?;
+        self.k.run_into(exec, x, k)?;
+        self.v.run_into(exec, x, v)?;
+        self.iqk.run_into(exec, x, index)?;
         let kv = self.s.kv;
         let stride = kv * 256;
-        let mut out = vec![0.; q.len() / 2];
-        self.reserve(x.len() / self.s.d)?;
-        let mut keys = vec![[0.; 256]; 2051];
-        let mut values = vec![[0.; 256]; 2051];
-        let mut scores = Vec::with_capacity(2051);
+        out.resize(q.len() / 2, 0.);
+        out.fill(0.);
         for (t, queries) in q.chunks_exact_mut(self.s.heads * 512).enumerate() {
             let pos = self.cells.len() / kv;
             let ids = self
@@ -230,35 +254,73 @@ impl<'a> Qsa<'a> {
                 rope(key, pos);
                 self.cells.push(Cell::pack(key, val)?)
             }
-            for (h, head) in queries.as_chunks_mut::<512>().0.iter_mut().enumerate() {
-                let (query, gate) = head.split_at_mut(256);
-                rms(query, &self.qn);
-                rope(query, pos);
-                let group = self.s.heads / kv;
-                if h % group == 0 {
-                    for (i, &id) in ids.iter().enumerate() {
-                        self.cells[id * kv + h / group].unpack(&mut keys[i], &mut values[i])?
-                    }
+            let group = self.s.heads / kv;
+            self.scratch.resize(ids.len() * kv, ([0.; 256], [0.; 256]));
+            let cells = &self.cells;
+            crate::fitq_experts::parallel(exec.team(), &mut self.scratch, 32, |off, part| {
+                for (i, (key, value)) in part.iter_mut().enumerate() {
+                    let r = off + i;
+                    cells[ids[r / kv] * kv + r % kv].unpack(key, value)?;
                 }
-                scores.clear();
-                scores.extend(keys[..ids.len()].iter().map(|key| dot(query, key) / 16.));
-                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                for a in &mut scores {
-                    *a = (*a - max).exp()
-                }
-                let sum = scores.iter().sum::<f32>();
-                let y = &mut out[(t * self.s.heads + h) * 256..][..256];
-                for (&prob, row) in scores.iter().zip(&values) {
-                    for (a, b) in y.iter_mut().zip(row) {
-                        *a += prob / sum * b
-                    }
-                }
-                for (z, g) in y.iter_mut().zip(gate) {
-                    *z *= sigmoid(*g)
-                }
+                Ok(())
+            })?;
+            for head in queries.as_chunks_mut::<512>().0 {
+                rms(&mut head[..256], &self.qn);
+                rope(&mut head[..256], pos);
             }
+            let row = self.s.heads * 256;
+            let scratch = &self.scratch;
+            crate::fitq_experts::parallel(
+                exec.team(),
+                &mut out[t * row..][..row],
+                256,
+                |off, part| {
+                    let mut buf = [0.; 2051];
+                    for (i, y) in part.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+                        let h = off / 256 + i;
+                        let (query, gate) = queries[h * 512..][..512].split_at(256);
+                        let scores = &mut buf[..ids.len()];
+                        // Four independent keys preserve ordered FP32 dots.
+                        for (block, chunk) in scores.chunks_mut(4).enumerate() {
+                            let keys = &scratch[block * 4 * kv + h / group..];
+                            if let Ok(dst) = <&mut [f32; 4]>::try_from(&mut *chunk) {
+                                let [a, b, c, d] = [0, 1, 2, 3].map(|i| &keys[i * kv].0);
+                                let mut sum = [0.; 4];
+                                for (j, &q) in query.iter().enumerate() {
+                                    sum[0] += q * a[j];
+                                    sum[1] += q * b[j];
+                                    sum[2] += q * c[j];
+                                    sum[3] += q * d[j];
+                                }
+                                *dst = sum.map(|s| s / 16.);
+                            } else {
+                                for (i, score) in chunk.iter_mut().enumerate() {
+                                    *score = dot(query, &keys[i * kv].0) / 16.;
+                                }
+                            }
+                        }
+                        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        for a in scores.iter_mut() {
+                            *a = (*a - max).exp()
+                        }
+                        let sum = scores.iter().sum::<f32>();
+
+                        for (&prob, pair) in scores.iter().zip(scratch.chunks_exact(kv)) {
+                            let row = &pair[h / group].1;
+                            for (a, b) in y.iter_mut().zip(row) {
+                                *a += prob / sum * b
+                            }
+                        }
+                        for (z, g) in y.iter_mut().zip(gate) {
+                            *z *= sigmoid(*g)
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
         }
-        self.out.run(exec, &out)
+        self.out.run_into(exec, out, &mut self.result)?;
+        Ok(&self.result)
     }
 }
 #[test]
@@ -266,6 +328,8 @@ fn pool_ties_keep_lowest_and_tail() {
     let mut idx = Index {
         keys: vec![[f16::ZERO; 128]; 513],
         pending: [0.; 128],
+        ids: Vec::with_capacity(2051),
+        scored: Vec::new(),
     };
     let ids = idx
         .select(2052, &mut [0.; 640], &[1.; 128], &[1.; 128])

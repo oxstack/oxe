@@ -29,11 +29,12 @@ text. No checkpoint, tokenizer, or device binary is bundled.
 4. Create a session with `FitqQwen4Engine::new(&views, mode, prior.as_deref(),
    mtp)`. A streamed session copies the highest-ranked complete expert triples
    that fit; the fixed hot set does not grow. Cold reads are aligned direct
-   reads of the original file. Use `Executor::Cpu` or, for resident weights,
-   `Executor::CpuTeam` with a pre-created pinned `sched::Pool`. For Hexagon
+   reads of the original file. Use `Executor::CpuTeam` with a
+   persistent pinned pool for either residency mode. For resident Hexagon
    prefill, create one `oxn::fitq::Staging` with `fitq_npu_prefill::CAPACITY`
-   and use `Executor::Hexagon`. Keep one or two cores outside compute pools
-   for the submitting thread and I/O. No RPC failure retries on CPU.
+   and use `Executor::Hybrid(&team, &mut stage)`. The team handles sparse
+   buckets. Hot buckets use fused MoE commands of up to 32 experts with
+   at most 2,048 padded rows per command. RPC failures abort execution.
 5. `prefill` accepts at most 2,048 IDs per call and returns last-position
    logits. `step` consumes one token. `verified_step` and `sampled_step`
    consume a confirmed token and return the next verified token. The MTP
@@ -42,6 +43,18 @@ text. No checkpoint, tokenizer, or device binary is bundled.
    Discard it after execution errors. Do not share state across backend
    identities; any future relaxed cache must clamp both reuse and writes at
    `StrictBoundary::reusable`.
+
+## Greedy bursts
+
+After CPU prefill, pass the first greedy winner to
+`speculative_step_with(&mut exec, token, k)` with an MTP session and room
+for 1 to 5 proposals plus one bonus token. Append all returned IDs and feed
+the last ID into the next call. A mismatch ends the burst at the target
+winner. The engine restores recurrent state, convolution histories, pooled
+index keys and KV lengths before replaying the accepted input prefix.
+Budget about 60 MiB for the recurrent snapshot plus convolution histories.
+The MTP cache is primed from target hidden states. Sampled verification
+continues to use the single-step API.
 
 ## Supported layouts
 
@@ -65,10 +78,20 @@ cargo test --release -p qwen4exp --lib fitq_
 cargo test -p qwen4exp --features npu-prefill --lib fitq_npu_prefill
 # With the attended device environment and matching FITQ skeleton:
 cargo test -p qwen4exp --features npu-device --lib live_fitq -- --ignored --test-threads=1
-# Estimate only, then execute a prompt followed by eight greedy steps:
-cargo run --release -p qwen4exp --example fitq-qwen4 -- MODEL streamed 12
-cargo run --release -p qwen4exp --example fitq-qwen4 -- MODEL resident 24 12 34 56
+cargo run --release -p qwen4exp --example fitq-qwen4 -- --model MODEL --threads 7 --prompt-tokens 256 --gen-tokens 32 --warmup on
+cargo run --release -p qwen4exp --example fitq-qwen4 -- --model MODEL --threads 7 --prompt-tokens 256 --gen-tokens 32 --warmup on --mtp on --draft-k 4
 ```
+
+The default run uses quiet placement and one pass. Use `--placement all`
+for eight workers on an eight-core device. With `--warmup on`, pass 0
+measures first use and pass 1 repeats the same workload after a session
+reset. Neither pass flushes the filesystem cache. The first generated ID
+comes from prefill. Decode timing covers the remaining steps. Compare
+the full `ids` arrays across runs. Stage times are exclusive and omit
+unclassified work such as routing, normalization and snapshot copies.
+Use `--text` for a literal completion prompt and `--streamed-hot-mib 6144`
+for a bounded expert cache. Use `--preverified on` only for independently
+verified immutable shards.
 
 The test checkpoints are generated, not trained models. They check execution,
 cache isolation by session, native routing and verification parity. They do not

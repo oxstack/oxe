@@ -44,7 +44,7 @@ pub(crate) struct Reader {
 impl Reader {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            ring: Ring::new(8)?,
+            ring: Ring::new(16)?,
             buf: Some(MmapMut::map_anon(PAGE)?),
         })
     }
@@ -162,24 +162,7 @@ impl FitqPle {
     pub fn reads(&self) -> u64 {
         self.reads
     }
-    fn row(&mut self, id: u64) -> Result<[u8; 256]> {
-        if let Some(&slot) = self.slots.get(&id) {
-            self.cache[slot].referenced = true;
-            return Ok(self.cache[slot].data);
-        }
-        let t = self
-            .tables
-            .iter()
-            .find(|t| id >= t.first && id < t.end)
-            .ok_or_else(invalid)?;
-        let mut data = [0; 256];
-        let n = self.row_bytes;
-        data[..n].copy_from_slice(self.reader.read(
-            &t.file,
-            t.base + (id - t.first) * n as u64,
-            n,
-        )?);
-        self.reads += 1;
+    fn insert(&mut self, id: u64, data: [u8; 256]) {
         let row = Row {
             id,
             referenced: true,
@@ -202,16 +185,90 @@ impl FitqPle {
             }
         };
         self.slots.insert(id, slot);
-        Ok(data)
     }
     /// Concatenate heads in model order; the PLE key/value projections consume all 2048 lanes.
     pub fn gather(&mut self, ids: [u64; 16], out: &mut [f32; 2048]) -> Result<()> {
+        // Capture hits before any eviction, including caches smaller than a gather.
+        let mut rows = [[0u8; 256]; 16];
+        let mut misses = [(0, 0, 0u64); 16];
+        let mut count = 0;
+        for (i, &id) in ids.iter().enumerate() {
+            if ids[..i].contains(&id) {
+                continue;
+            }
+            if let Some(&slot) = self.slots.get(&id) {
+                self.cache[slot].referenced = true;
+                rows[i] = self.cache[slot].data;
+                continue;
+            }
+            let t = self
+                .tables
+                .iter()
+                .find(|t| id >= t.first && id < t.end)
+                .ok_or_else(invalid)?;
+            let offset = t.base + (id - t.first) * self.row_bytes as u64;
+            misses[count] = (i, t.file.as_raw_fd(), offset);
+            count += 1;
+        }
+        if count != 0 {
+            let buf = self.reader.buf.as_mut().ok_or_else(invalid)?;
+            if buf.len() < 32 * PAGE {
+                *buf = MmapMut::map_anon(32 * PAGE)?;
+            }
+            let ring = &mut self.reader.ring;
+            let mut lengths = [0; 16];
+            for (j, (&(_, fd, offset), part)) in misses[..count]
+                .iter()
+                .zip(buf.as_chunks_mut::<{ 2 * PAGE }>().0)
+                .enumerate()
+            {
+                let skip = (offset % PAGE as u64) as usize;
+                let n = (skip + self.row_bytes).next_multiple_of(PAGE);
+                // SAFETY: each request owns two aligned pages until all CQEs
+                // are drained. Poison and retain the mapping on uncertain I/O.
+                if !unsafe {
+                    ring.push_read(
+                        fd,
+                        part.as_mut_ptr(),
+                        n as u32,
+                        offset - skip as u64,
+                        j as u64,
+                    )
+                } {
+                    std::mem::forget(self.reader.buf.take());
+                    return Err(invalid());
+                }
+            }
+            let mut done = 0;
+            while done < count {
+                if let Err(e) = ring.enter(true) {
+                    std::mem::forget(self.reader.buf.take());
+                    return Err(e);
+                }
+                done += ring.reap(|c| lengths[c.user_data as usize] = c.res) as usize;
+            }
+            for (j, &(i, _, offset)) in misses[..count].iter().enumerate() {
+                let skip = (offset % PAGE as u64) as usize;
+                if lengths[j] < 0 {
+                    return Err(Error::from_raw_os_error(-lengths[j]));
+                }
+                if (lengths[j] as usize) < skip + self.row_bytes {
+                    return Err(invalid());
+                }
+                rows[i][..self.row_bytes]
+                    .copy_from_slice(&buf[j * 2 * PAGE + skip..][..self.row_bytes]);
+            }
+            self.reads += count as u64;
+            for &(i, _, _) in &misses[..count] {
+                self.insert(ids[i], rows[i]);
+            }
+        }
         for (i, id) in ids.into_iter().enumerate() {
             if let Some(j) = ids[..i].iter().position(|&x| x == id) {
                 out.copy_within(j * 128..j * 128 + 128, i * 128);
                 continue;
             }
-            let data = self.row(id)?;
+            let data = rows[i];
             let dst = &mut out[i * 128..][..128];
             if self.row_bytes == 128 {
                 for (d, byte) in dst.iter_mut().zip(data) {

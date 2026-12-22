@@ -15,7 +15,7 @@ mod bench {
         time::Instant,
     };
     fn usage() -> Error {
-        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --npu on|off --adreno on|off --mtp on|off --streamed-hot-mib B --preverified on|off]")
+        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --npu on|off --adreno on|off --mtp on|off --draft-k 1..5 --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
     }
     fn rss() -> Result<f64> {
         let status = std::fs::read_to_string("/proc/self/status")?;
@@ -36,12 +36,17 @@ mod bench {
         npu: bool,
         adreno: bool,
         mtp: bool,
+        k: usize,
+        warmup: bool,
+        all: bool,
+        text: Option<String>,
         preverified: bool,
     }
     impl Options {
         fn parse() -> Result<Self> {
             let mut opts = Self {
                 prompt: 16,
+                k: 3,
                 gen: 8,
                 threads: 6,
                 ..Self::default()
@@ -56,6 +61,15 @@ mod bench {
                 };
                 let num = || v.parse::<usize>().map_err(|_| usage());
                 match arg.as_str() {
+                    "--warmup" => opts.warmup = toggle()?,
+                    "--text" => opts.text = Some(v),
+                    "--placement" => {
+                        opts.all = match v.as_str() {
+                            "all" => true,
+                            "quiet" => false,
+                            _ => return Err(usage()),
+                        }
+                    }
                     "--model" => opts.model = PathBuf::from(&v),
                     "--prompt-tokens" => opts.prompt = num()?,
                     "--gen-tokens" => opts.gen = num()?,
@@ -65,12 +79,15 @@ mod bench {
                     }
                     "--npu" => opts.npu = toggle()?,
                     "--adreno" => opts.adreno = toggle()?,
+                    "--draft-k" => opts.k = num()?,
                     "--mtp" => opts.mtp = toggle()?,
                     "--preverified" => opts.preverified = toggle()?,
                     _ => return Err(usage()),
                 }
             }
             if !opts.model.is_dir()
+                || !(1..=5).contains(&opts.k)
+                || (opts.npu && (opts.mtp || opts.hot > 0))
                 || opts.prompt == 0
                 || opts.gen == 0
                 || opts.prompt.saturating_add(opts.gen) > 1 << 20
@@ -81,15 +98,32 @@ mod bench {
             Ok(opts)
         }
     }
+    fn profile(tokens: usize) {
+        let ms =
+            qwen4exp::fitq_engine::take_profile().map(|n| n as f64 / 1e6 / tokens.max(1) as f64);
+        println!("ms_per_token gdn qsa exact packed experts ple lm_head {ms:.3?}");
+    }
     pub fn run() -> Result<()> {
-        let o = Options::parse()?;
+        let mut o = Options::parse()?;
+        let start = Instant::now();
+        let tok = fitq_tokenizer::load(&o.model)?;
+        let seed = tok.encode(
+            o.text.as_deref().unwrap_or("Count from one to ten. "),
+            false,
+            false,
+        );
+        if o.text.is_some() {
+            o.prompt = seed.len();
+        }
+        if seed.is_empty() || o.prompt + o.gen > 1 << 20 {
+            return Err(usage());
+        }
         if o.npu && !cfg!(feature = "npu-device") {
             return Err(Error::other("--npu on requires feature npu-device"));
         }
         if o.adreno && !cfg!(feature = "fitq-adreno") {
             return Err(Error::other("--adreno on requires feature fitq-adreno"));
         }
-        let start = Instant::now();
         let mode = if o.hot == 0 {
             FitqExpertResidency::Resident
         } else {
@@ -129,83 +163,103 @@ mod bench {
         if o.adreno {
             engine.enable_adreno()?;
         }
-        let pool = quiet_pool(o.threads)?;
+        let pool = if o.all {
+            let cpus = sched::online_allowed_cpus();
+            sched::Pool::new(
+                cpus.get(..o.threads).ok_or_else(usage)?,
+                std::time::Duration::from_micros(50),
+            )?
+        } else {
+            quiet_pool(o.threads)?
+        };
         let team = CpuTeam::new(&pool)?;
         let mut cpu = Executor::CpuTeam(&team);
-        let tok = fitq_tokenizer::load(&o.model)?;
-        let seed = tok.encode("Count from one to ten. ", false, false);
-        if seed.is_empty() {
-            return Err(usage());
-        }
         let prompt: Vec<_> = seed.into_iter().cycle().take(o.prompt).collect();
-        let mut prefill = |exec: &mut Executor<'_, '_>| -> Result<usize> {
-            println!(
-                "load_ms={:.3} rss_mib={:.3}",
-                start.elapsed().as_secs_f64() * 1000.,
-                rss()?
-            );
-            let t = Instant::now();
-            let mut logits = Vec::new();
-            for chunk in prompt.chunks(2048) {
-                logits = engine.prefill(exec, chunk)?;
-            }
-            println!(
-                "prefill_tokens={} prefill_tok_s={:.4}",
-                prompt.len(),
-                prompt.len() as f64 / t.elapsed().as_secs_f64()
-            );
-            greedy(&logits)
-        };
-        let first = if o.npu {
-            #[cfg(feature = "npu-device")]
-            {
-                let mut device = oxn::device::Device::open(1).map_err(Error::other)?;
-                let result = (|| {
-                    let mut stage =
-                        oxn::fitq::Staging::new(&mut device, qwen4exp::fitq_npu_prefill::CAPACITY)
-                            .map_err(Error::other)?;
-                    prefill(&mut Executor::Hexagon(&mut stage))
-                })();
-                device.close().map_err(Error::other)?;
-                result?
-            }
-            #[cfg(not(feature = "npu-device"))]
-            return Err(usage());
-        } else {
-            prefill(&mut cpu)?
-        };
-        let mut generated = vec![first as u32];
-        let mut accepted = 0;
-        let t = Instant::now();
-        for _ in 1..o.gen {
-            let token = *generated.last().unwrap();
-            let next = if o.mtp {
-                let (winner, ok) = engine.verified_step_with(&mut cpu, token)?;
-                accepted += usize::from(ok);
-                winner
-            } else {
-                greedy(&engine.prefill(&mut cpu, &[token])?)?
-            };
-            generated.push(next as u32);
-        }
-        let steps = o.gen - 1;
         println!(
-            "decode_steps={steps} decode_tok_s={:.4} rss_mib={:.3}",
-            steps as f64 / t.elapsed().as_secs_f64(),
+            "load_ms={:.3} rss_mib={:.3}",
+            start.elapsed().as_secs_f64() * 1000.,
             rss()?
         );
-        if o.mtp {
+        for pass in 0..=usize::from(o.warmup) {
             println!(
-                "mtp_accepted={accepted}/{steps} mtp_acceptance={:.6}",
-                accepted as f64 / steps.max(1) as f64
+                "pass={pass} threads={} draft_k={} warm={}",
+                o.threads,
+                if o.mtp { o.k } else { 0 },
+                pass > 0
             );
+            engine.reset();
+            let mut prefill = |exec: &mut Executor<'_, '_>| -> Result<usize> {
+                qwen4exp::fitq_engine::take_profile();
+                let t = Instant::now();
+                let mut logits = Vec::new();
+                for chunk in prompt.chunks(2048) {
+                    logits = engine.prefill(exec, chunk)?;
+                }
+                println!(
+                    "prefill_tokens={} prefill_tok_s={:.4}",
+                    prompt.len(),
+                    prompt.len() as f64 / t.elapsed().as_secs_f64()
+                );
+                profile(prompt.len());
+                greedy(&logits)
+            };
+            let first = if o.npu {
+                #[cfg(feature = "npu-device")]
+                {
+                    let mut device = oxn::device::Device::open(1).map_err(Error::other)?;
+                    let result = (|| {
+                        let mut stage = oxn::fitq::Staging::new(
+                            &mut device,
+                            qwen4exp::fitq_npu_prefill::CAPACITY,
+                        )
+                        .map_err(Error::other)?;
+                        prefill(&mut Executor::Hybrid(&team, &mut stage))
+                    })();
+                    device.close().map_err(Error::other)?;
+                    result?
+                }
+                #[cfg(not(feature = "npu-device"))]
+                return Err(usage());
+            } else {
+                prefill(&mut cpu)?
+            };
+            let mut generated = vec![first as u32];
+            let mut accepted = 0;
+            let t = Instant::now();
+            let mut proposals = 0;
+            while generated.len() < o.gen {
+                let token = *generated.last().unwrap();
+                let k = o.k.min(o.gen - generated.len() - 1);
+                if o.mtp && k > 0 {
+                    let ids = engine.speculative_step_with(&mut cpu, token, k)?;
+                    proposals += k;
+                    accepted += ids.len() - 1;
+                    generated.extend(ids);
+                } else {
+                    generated.push(greedy(&engine.prefill(&mut cpu, &[token])?)? as u32);
+                }
+            }
+            let steps = o.gen - 1;
+            println!(
+                "decode_steps={steps} decode_tok_s={:.4} rss_mib={:.3}",
+                steps as f64 / t.elapsed().as_secs_f64(),
+                rss()?
+            );
+            if o.mtp {
+                println!(
+                    "mtp_accepted={accepted}/{proposals} mtp_acceptance={:.6}",
+                    accepted as f64 / proposals.max(1) as f64
+                );
+            }
+            profile(steps);
+            println!("ids={generated:?}");
+            let count = fitq::counters::scalar_fallbacks();
+            println!(
+                "scalar_fallbacks={count} preview={:?}",
+                tok.decode(&generated[..generated.len().min(64)], true)
+            );
+            assert_eq!(count, 0);
         }
-        let count = fitq::counters::scalar_fallbacks();
-        println!(
-            "scalar_fallbacks={count} preview={:?}",
-            tok.decode(&generated[..generated.len().min(64)], true)
-        );
-        assert_eq!(count, 0);
         Ok(())
     }
 }
