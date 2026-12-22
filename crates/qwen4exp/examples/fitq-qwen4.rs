@@ -15,7 +15,7 @@ mod bench {
         time::Instant,
     };
     fn usage() -> Error {
-        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
+        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
     }
     fn rss() -> Result<f64> {
         let status = std::fs::read_to_string("/proc/self/status")?;
@@ -38,6 +38,7 @@ mod bench {
         qfloat: Option<usize>,
         stripes: Option<usize>,
         adreno: bool,
+        copy: bool,
         mtp: bool,
         draft_head: Option<PathBuf>,
         rerank: bool,
@@ -91,6 +92,7 @@ mod bench {
                     "--draft-rerank" => opts.rerank = toggle()?,
                     "--draft-head" => opts.draft_head = Some(v.into()),
                     "--draft-k" => opts.k = num()?,
+                    "--context-copy" => opts.copy = toggle()?,
                     "--mtp" => opts.mtp = toggle()?,
                     "--preverified" => opts.preverified = toggle()?,
                     _ => return Err(usage()),
@@ -98,10 +100,11 @@ mod bench {
             }
             if !opts.model.is_dir()
                 || !(1..=5).contains(&opts.k)
+                || (opts.copy && opts.qfloat.is_some())
                 || (opts.npu && (opts.mtp || opts.hot > 0))
                 || opts
                     .stripes
-                    .is_some_and(|n| opts.qfloat.is_none() || !(1..=256).contains(&n))
+                    .is_some_and(|n| !opts.npu || !(1..=256).contains(&n))
                 || opts.qfloat.is_some_and(|n| !opts.npu || n > 8192)
                 || (opts.draft_head.is_some() && !opts.mtp)
                 || (opts.rerank && opts.draft_head.is_none())
@@ -184,6 +187,7 @@ mod bench {
         };
         let mut engine = FitqQwen4Engine::new(&views, mode, prior.as_deref(), o.mtp)?;
         engine.set_context(ctx, plan.kv + extra)?;
+        engine.set_context_copy(o.copy)?;
         if let Some(path) = &o.draft_head {
             engine.load_draft_head(path, o.rerank)?;
         }
@@ -201,7 +205,7 @@ mod bench {
             quiet_pool_with_spin(o.threads, spin)?
         };
         let team = CpuTeam::new(&pool)?;
-        let mut cpu = Executor::CpuTeam(&team);
+
         let prompt: Vec<_> = seed.into_iter().cycle().take(o.prompt).collect();
         println!(
             "load_ms={:.3} rss_mib={:.3} spin_us={}",
@@ -217,7 +221,7 @@ mod bench {
                 pass > 0
             );
             engine.reset();
-            let mut prefill = |exec: &mut Executor<'_, '_>| -> Result<usize> {
+            let mut generate = |exec: &mut Executor<'_, '_>| -> Result<()> {
                 qwen4exp::fitq_engine::take_profile();
                 #[cfg(feature = "npu-prefill")]
                 qwen4exp::fitq_experts::take_fused_counts();
@@ -243,9 +247,73 @@ mod bench {
                     println!("fused_commands={calls} fused_experts={instances} fused_rows={rows}");
                 }
                 assert_eq!(fitq::counters::scalar_fallbacks(), 0);
-                greedy(&logits)
+                let first = greedy(&logits)?;
+                let mut generated = vec![first as u32];
+                let mut accepted = 0;
+                qwen4exp::fitq_engine::take_draft_ns();
+                let t = Instant::now();
+                let mut proposals = 0;
+                while generated.len() < o.gen {
+                    let token = *generated.last().unwrap();
+                    let k = o.k.min(o.gen - generated.len() - 1);
+                    if o.copy {
+                        generated.extend(engine.context_copy_step_with(
+                            exec,
+                            token,
+                            o.gen - generated.len(),
+                            o.k,
+                        )?);
+                    } else if o.mtp && k > 0 {
+                        let ids = engine.speculative_step_with(exec, token, k)?;
+                        proposals += k;
+                        accepted += ids.len() - 1;
+                        generated.extend(ids);
+                    } else {
+                        generated.push(greedy(
+                            &engine.prefill(&mut Executor::CpuTeam(&team), &[token])?,
+                        )? as u32);
+                    }
+                }
+                let steps = o.gen - 1;
+                println!(
+                    "decode_steps={steps} decode_tok_s={:.4} rss_mib={:.3}",
+                    steps as f64 / t.elapsed().as_secs_f64(),
+                    rss()?
+                );
+                if let Some((bursts, copied)) = engine.context_copy_stats() {
+                    println!("copy_bursts={bursts:?} copy_accepted={copied}");
+                }
+                if o.mtp {
+                    if let Some(stats) = engine.context_copy_mtp_stats() {
+                        (accepted, proposals) = stats;
+                    }
+                    println!(
+                        "draft_ms_per_proposal={:.4}",
+                        qwen4exp::fitq_engine::take_draft_ns() as f64
+                            / 1e6
+                            / proposals.max(1) as f64
+                    );
+                    println!(
+                        "mtp_accepted={accepted}/{proposals} mtp_acceptance={:.6}",
+                        accepted as f64 / proposals.max(1) as f64
+                    );
+                }
+                #[cfg(feature = "npu-prefill")]
+                if o.copy && o.npu {
+                    let [calls, instances, rows] = qwen4exp::fitq_experts::take_fused_counts();
+                    println!("decode_fused_commands={calls} decode_fused_experts={instances} decode_fused_rows={rows}");
+                }
+                profile(steps);
+                println!("ids={generated:?}");
+                let count = fitq::counters::scalar_fallbacks();
+                println!(
+                    "scalar_fallbacks={count} preview={:?}",
+                    tok.decode(&generated[..generated.len().min(64)], true)
+                );
+                assert_eq!(count, 0);
+                Ok(())
             };
-            let first = if o.npu {
+            if o.npu {
                 #[cfg(feature = "npu-device")]
                 {
                     let mut device = oxn::device::Device::open(1).map_err(Error::other)?;
@@ -256,9 +324,9 @@ mod bench {
                         )
                         .map_err(Error::other)?;
                         if let Some(n) = o.qfloat {
-                            prefill(&mut Executor::HybridQFloat(&team, &mut stage, n))
+                            generate(&mut Executor::HybridQFloat(&team, &mut stage, n))
                         } else {
-                            prefill(&mut Executor::Hybrid(&team, &mut stage))
+                            generate(&mut Executor::Hybrid(&team, &mut stage))
                         }
                     })();
                     device.close().map_err(Error::other)?;
@@ -267,49 +335,8 @@ mod bench {
                 #[cfg(not(feature = "npu-device"))]
                 return Err(usage());
             } else {
-                prefill(&mut cpu)?
+                generate(&mut Executor::CpuTeam(&team))?
             };
-            let mut generated = vec![first as u32];
-            let mut accepted = 0;
-            qwen4exp::fitq_engine::take_draft_ns();
-            let t = Instant::now();
-            let mut proposals = 0;
-            while generated.len() < o.gen {
-                let token = *generated.last().unwrap();
-                let k = o.k.min(o.gen - generated.len() - 1);
-                if o.mtp && k > 0 {
-                    let ids = engine.speculative_step_with(&mut cpu, token, k)?;
-                    proposals += k;
-                    accepted += ids.len() - 1;
-                    generated.extend(ids);
-                } else {
-                    generated.push(greedy(&engine.prefill(&mut cpu, &[token])?)? as u32);
-                }
-            }
-            let steps = o.gen - 1;
-            println!(
-                "decode_steps={steps} decode_tok_s={:.4} rss_mib={:.3}",
-                steps as f64 / t.elapsed().as_secs_f64(),
-                rss()?
-            );
-            if o.mtp {
-                println!(
-                    "draft_ms_per_proposal={:.4}",
-                    qwen4exp::fitq_engine::take_draft_ns() as f64 / 1e6 / proposals.max(1) as f64
-                );
-                println!(
-                    "mtp_accepted={accepted}/{proposals} mtp_acceptance={:.6}",
-                    accepted as f64 / proposals.max(1) as f64
-                );
-            }
-            profile(steps);
-            println!("ids={generated:?}");
-            let count = fitq::counters::scalar_fallbacks();
-            println!(
-                "scalar_fallbacks={count} preview={:?}",
-                tok.decode(&generated[..generated.len().min(64)], true)
-            );
-            assert_eq!(count, 0);
         }
         Ok(())
     }

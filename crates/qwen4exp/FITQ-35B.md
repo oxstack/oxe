@@ -8,6 +8,23 @@ cargo build --release -p qwen4exp --features npu-device \
 bench=target/release/examples/fitq-qwen4
 ```
 
+## Greedy context copy
+
+Use a prompt containing a source file and the start of an edited version. Compare the complete `ids` lines with the switch off and on.
+
+```sh
+for copy in off on; do
+  "$bench" --model "$MODEL" --threads 8 --placement all --warmup on \
+    --text "$(cat "$EDIT_PROMPT")" --gen-tokens 257 --context-copy "$copy"
+done
+```
+
+Call `set_context_copy(true)` before prefill. Pass the pending greedy winner, remaining output budget and MTP depth to `context_copy_step_with`. Append the returned IDs and pass the final ID back as the next pending winner. Reset clears history and counters. Only committed prompt and generated inputs enter history.
+
+The lookup uses a six-token suffix including the pending winner. It prefers a longer matching prefix and searches again after edits. A candidate needs at least three quarters of the requested window left before it reaches the end of committed history. Verification starts at 16 rows and doubles through 32, 64 and 128 on clean bursts. A miss or rejection resets the ladder. Each batch includes the pending input, so 128 rows verify 127 proposals and predict a bonus. A rejected burst restores recurrent and attention state, then replays the consumed inputs. Full vocabulary scores cost up to 121.25 MiB for 128 rows. The example reports attempts by ladder level, including clipped tails, and accepted proposals.
+
+On a lookup miss the default is one ordinary step. Add `--mtp on --draft-k 3` for native CPU fallback. For resident hybrid verification use `--npu on` without MTP or QFloat. Keep the same executor for prefill and verification. Eligible expert buckets with at least 64 rows can use HMX. Check `decode_fused_commands` separately from prefill. PLE gathers run concurrently with layer zero, so the PLE profile measures the projection and injection work after the join.
+
 ## Dense prefill
 
 With a v73 device and an F13 or newer skeleton, compare the same prompt with and without `--qfloat-min-n`.

@@ -265,6 +265,72 @@ fn attend(
     })?;
     Ok(())
 }
+fn append_cells(
+    team: Option<&crate::fitq_experts::CpuTeam<'_>>,
+    cells: &mut Vec<Cell>,
+    kv: usize,
+    kn: &[f32],
+    k: &mut [f32],
+    v: &[f32],
+) -> Result<()> {
+    let first = cells.len() / kv;
+    let keys = k.as_chunks_mut::<256>().0;
+    let values = v.as_chunks::<256>().0;
+    let Some(team) = team.filter(|_| keys.len() >= 16 * kv) else {
+        for (i, (key, val)) in keys.iter_mut().zip(values).enumerate() {
+            rms(key, kn);
+            rope(key, first + i / kv);
+            cells.push(Cell::pack(key, val)?);
+        }
+        return Ok(());
+    };
+    let start = cells.len();
+    cells.resize_with(start + keys.len(), || Cell {
+        key: [0; 272],
+        value: [0; 144],
+    });
+    parallel(Some(team), &mut cells[start..], kv, |off, part| {
+        for (j, cell) in part.iter_mut().enumerate() {
+            let i = off + j;
+            let mut key = keys[i];
+            rms(&mut key, kn);
+            rope(&mut key, first + i / kv);
+            *cell = Cell::pack(&key, &values[i])?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn parallel_pack_matches_serial_at_nonzero_position() {
+    let cpus = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO).unwrap();
+    let team = crate::fitq_experts::CpuTeam::for_test(&pool);
+    let mut serial = Vec::new();
+    let mut parallel = Vec::new();
+    for tokens in [3, 16, 33, 128] {
+        let mut keys: Vec<_> = (0..tokens * 2 * 256)
+            .map(|i| ((i * 71 % 137) as f32 - 68.) / 73.)
+            .collect();
+        let values: Vec<_> = keys.iter().rev().copied().collect();
+        append_cells(None, &mut serial, 2, &[1.; 256], &mut keys.clone(), &values).unwrap();
+        append_cells(
+            Some(&team),
+            &mut parallel,
+            2,
+            &[1.; 256],
+            &mut keys,
+            &values,
+        )
+        .unwrap();
+        assert_eq!(serial.len(), parallel.len());
+        for (a, b) in serial.iter().zip(&parallel) {
+            assert_eq!(a.key, b.key);
+            assert_eq!(a.value, b.value);
+        }
+    }
+}
 pub(super) struct Qsa<'a> {
     q: Linear<'a>,
     k: Linear<'a>,
@@ -386,17 +452,7 @@ impl<'a> Qsa<'a> {
             }
             Ok(())
         })?;
-        for (i, (key, val)) in k
-            .as_chunks_mut::<256>()
-            .0
-            .iter_mut()
-            .zip(v.as_chunks::<256>().0)
-            .enumerate()
-        {
-            rms(key, &self.kn);
-            rope(key, first + i / kv);
-            self.cells.push(Cell::pack(key, val)?);
-        }
+        append_cells(team, &mut self.cells, kv, &self.kn, k, v)?;
         // Bound the dense working set to 16 MiB. Beyond that, unpack only
         // selected pools, keeping the cost independent of context length.
         let dense = first + tokens <= 4096 && (tokens > 1 || first < 2051);

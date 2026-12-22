@@ -372,13 +372,18 @@ fn burst_rejects_at_each_depth() {
         )
         .unwrap()
     };
+    let cpus = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO).unwrap();
+    let team = crate::fitq_experts::CpuTeam::for_test(&pool);
     let (mut plain, mut spec) = (session(), session());
+    spec.set_context_copy(true).unwrap();
+    let mut committed = vec![3, 7, 1];
     let mut logits = plain.prefill(&mut Executor::Cpu, &[3, 7, 1]).unwrap();
     assert_eq!(
         spec.prefill(&mut Executor::Cpu, &[3, 7, 1]).unwrap(),
         logits
     );
-    for accepted in 0..=4 {
+    for accepted in [0, 1, 2, 3, 4, 15, 63, 126, 127] {
         let mut ids = vec![greedy(&logits).unwrap() as u32];
         let mut expected = Vec::new();
         for i in 0..=accepted {
@@ -387,15 +392,18 @@ fn burst_rejects_at_each_depth() {
             expected.push(next);
             if i < accepted {
                 ids.push(next);
-            } else if i < 4 {
-                ids.resize(5, (next + 1) % MINI.vocab as u32);
+            } else if i < 127 {
+                ids.resize(128, (next + 1) % MINI.vocab as u32);
             }
         }
         assert_eq!(
-            spec.verify_burst(&mut Executor::Cpu, &ids).unwrap(),
+            spec.verify_burst(&mut Executor::CpuTeam(&team), &ids)
+                .unwrap(),
             expected
         );
         assert_eq!(plain.position(), spec.position());
+        committed.extend_from_slice(&ids[..expected.len()]);
+        assert_eq!(spec.copy.as_ref().unwrap().history, committed);
         assert_eq!(plain.last, spec.last);
         assert_eq!(plain.ple.prev, spec.ple.prev);
         assert_eq!(plain.ple.conv.history, spec.ple.conv.history);
@@ -421,6 +429,36 @@ fn burst_rejects_at_each_depth() {
             }
         }
     }
+    // Consume the pending bonus after the full 127-proposal burst.
+    let pending = greedy(&logits).unwrap() as u32;
+    let next = plain.step(pending).unwrap();
+    assert_eq!(spec.step(pending).unwrap(), next);
+    spec.reset();
+    assert!(spec.copy.as_ref().unwrap().history.is_empty());
+    plain.reset();
+    let prompt = [4, 5, 6];
+    let mut pending = greedy(&plain.prefill(&mut Executor::Cpu, &prompt).unwrap()).unwrap() as u32;
+    spec.prefill(&mut Executor::Cpu, &prompt).unwrap();
+    spec.identity = Some(PrefillIdentity::HexagonA8_128);
+    assert!(spec
+        .context_copy_step_with(&mut Executor::Cpu, pending, 1, 3)
+        .is_err());
+    assert_eq!(spec.position(), prompt.len());
+    spec.identity = Some(PrefillIdentity::OryonA8_128);
+    let mut accepted = 0;
+    for k in 3..=5 {
+        let ids = spec
+            .context_copy_step_with(&mut Executor::Cpu, pending, 6, k)
+            .unwrap();
+        accepted += ids.len() - 1;
+        for id in ids {
+            assert_eq!(greedy(&plain.step(pending).unwrap()).unwrap() as u32, id);
+            pending = id;
+        }
+    }
+    assert_eq!(spec.position(), plain.position());
+    assert_eq!(spec.context_copy_stats(), Some(([0; 4], 0)));
+    assert_eq!(spec.context_copy_mtp_stats(), Some((accepted, 12)));
 }
 
 #[test]

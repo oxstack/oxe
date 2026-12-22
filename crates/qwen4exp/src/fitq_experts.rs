@@ -13,13 +13,8 @@ use fitq::{
 };
 use std::io::Result;
 
-pub fn backend(code: CodeId, t: usize) -> Backend {
-    #[cfg(target_arch = "aarch64")]
-    if code == CodeId::Fq2p5 && t >= 16 && std::arch::is_aarch64_feature_detected!("i8mm") {
-        return Backend::I8mm;
-    }
-    let _ = (code, t);
-    Backend::Sdot
+pub fn backend(_code: CodeId, _t: usize) -> Backend {
+    Backend::Auto
 }
 fn cost(m: &Matrix<'_>) -> u64 {
     m.weights.len() as u64
@@ -28,12 +23,6 @@ fn cost(m: &Matrix<'_>) -> u64 {
             CodeId::Fq6 => 7848,
             _ => 9490,
         }
-}
-#[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
-pub(crate) fn prepare(m: &Matrix<'_>, x: &[f32]) -> Result<Vec<Activation128>> {
-    let mut out = Vec::new();
-    prepare_into(m, x, &mut out)?;
-    Ok(out)
 }
 pub(super) fn prepare_into(m: &Matrix<'_>, x: &[f32], out: &mut Vec<Activation128>) -> Result<()> {
     prepare_team(None, m, x, out)
@@ -207,6 +196,14 @@ fn reserve_expert(
     true
 }
 impl<'a> CpuTeam<'a> {
+    #[cfg(all(test, target_arch = "aarch64"))]
+    pub(crate) fn for_test(pool: &'a sched::Pool) -> Self {
+        Self {
+            pool,
+            domains: vec![(0..pool.nthreads()).collect()],
+        }
+    }
+
     pub fn new(pool: &'a sched::Pool) -> Result<Self> {
         check_threads(pool.nthreads())?;
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -297,6 +294,7 @@ pub(super) fn parallel<T: Send>(
 
 thread_local! {
     static COLUMNS:std::cell::RefCell<Vec<f32>>=const {std::cell::RefCell::new(Vec::new())};
+    static BATCHES:std::cell::RefCell<Vec<Activation128>>=const {std::cell::RefCell::new(Vec::new())};
     static ACTIVATIONS:std::cell::RefCell<Vec<Activation128>>=const {std::cell::RefCell::new(Vec::new())};
 }
 /// Keep each worker's output compact for the full reduction. At T=1 the
@@ -309,42 +307,69 @@ pub(super) fn columns(
     in_place: bool,
     f: impl Fn(usize, &mut [f32]) -> Result<()> + Sync,
 ) -> Result<()> {
+    column_window(team, y, unit, t, 0..y.len() / t, in_place, f)
+}
+
+fn column_window(
+    team: Option<&CpuTeam<'_>>,
+    y: &mut [f32],
+    unit: usize,
+    t: usize,
+    window: std::ops::Range<usize>,
+    in_place: bool,
+    f: impl Fn(usize, &mut [f32]) -> Result<()> + Sync,
+) -> Result<()> {
+    let stride = y.len() / t;
+    let n = window.len();
     if t == 1 {
-        return parallel(team, y, unit, f);
+        return parallel(team, &mut y[window], unit, f);
     }
-    let n = y.len() / t;
-    if team.is_none() || n <= unit {
+    if n == stride && (team.is_none() || n <= unit) {
         return f(0, y);
     }
     COLUMNS.with_borrow_mut(|tmp| {
-        tmp.resize(y.len(), 0.);
+        tmp.resize(n * t, 0.);
         parallel(team, tmp, unit * t, |off, dst| {
             let start = off / t;
             // GDN reads its projected gates before replacing them. Ordinary
             // projections overwrite every lane and can skip this gather.
             if in_place {
                 let width = dst.len() / t;
-                for (src, row) in y.chunks_exact(n).zip(dst.chunks_exact_mut(width)) {
-                    row.copy_from_slice(&src[start..][..width]);
+                for (src, row) in y.chunks_exact(stride).zip(dst.chunks_exact_mut(width)) {
+                    row.copy_from_slice(&src[window.start + start..][..width]);
                 }
             }
             f(start, dst)
         })?;
         let count = n.div_ceil(unit);
-        let active = count.min(team.unwrap().pool.nthreads()).min(64);
-        let mut off = 0;
-        for i in 0..active {
-            let width = ((count / active + usize::from(i < count % active)) * unit).min(n - off);
-            for (row, src) in y
-                .chunks_exact_mut(n)
-                .zip(tmp[off * t..].chunks_exact(width))
-            {
-                row[off..off + width].copy_from_slice(src);
-            }
-            off += width;
-        }
-        Ok(())
+        let active = count.min(team.map_or(1, |t| t.pool.nthreads())).min(64);
+        parallel(
+            team.filter(|_| t >= 16 || n >= 4096),
+            y,
+            stride,
+            |base, part| {
+                let mut off = 0;
+                for i in 0..active {
+                    let width =
+                        ((count / active + usize::from(i < count % active)) * unit).min(n - off);
+                    let src = &tmp[off * t + base / stride * width..];
+                    for (row, src) in part.chunks_exact_mut(stride).zip(src.chunks_exact(width)) {
+                        row[window.start + off..][..width].copy_from_slice(src);
+                    }
+                    off += width;
+                }
+                Ok(())
+            },
+        )
     })
+}
+#[cfg(feature = "npu-prefill")]
+pub(super) fn hmx_wide(p: &Projection<'_>, qfloat: Option<usize>) -> bool {
+    p.plan.code == CodeId::Fq6
+        && p.plan.order == fitq::descriptor::TileOrder::InputMajor
+        && p.plan.n.is_multiple_of(128)
+        && p.out_signs.is_some()
+        && (qfloat.unwrap_or(4096)..=8192).contains(&p.plan.n)
 }
 /// CPU accepts up to 16 contiguous rows per input block; HMX accepts a full ubatch.
 pub enum Executor<'s, 'b> {
@@ -383,17 +408,71 @@ impl Executor<'_, '_> {
             }
         }
         #[cfg(feature = "npu-prefill")]
-        if let Self::HybridQFloat(_, stage, min_n) = self {
-            if tokens >= 64
-                && p.plan.code == CodeId::Fq6
-                && p.plan.order == fitq::descriptor::TileOrder::InputMajor
-                && p.plan.n.is_multiple_of(128)
-                && p.out_signs.is_some()
-                && (*min_n..=8192).contains(&p.plan.n)
-            {
-                return crate::fitq_npu_prefill::project_qfloat(stage, &p, tokens, a, out)
-                    .map(|_| ());
+        if let Some((stage, mode)) = match self {
+            Self::Hybrid(_, stage) => Some((stage, None)),
+            Self::HybridQFloat(_, stage, min_n) => Some((stage, Some(*min_n))),
+            _ => None,
+        } {
+            if tokens >= 64 && hmx_wide(&p, mode) {
+                let project = if mode.is_some() {
+                    crate::fitq_npu_prefill::project_qfloat
+                } else {
+                    crate::fitq_npu_prefill::project
+                };
+                return project(stage, &p, tokens, a, out).map(|_| ());
             }
+        }
+        let unit = if p.out_signs.is_some() { 128 } else { 16 };
+        let project = |start, rows: &[Activation128], dst: &mut [f32], t| {
+            let be = backend(p.plan.code, t);
+            if let Some(v) = checked {
+                v.project_range(&p, start, rows, dst, be)
+            } else {
+                p.project_range(start, dst.len() / t, rows, dst, be)
+            }
+        };
+        let n = p.plan.n;
+        if tokens > 16 && n >= 4096 {
+            // Pack each 16-row input once. A worker finishes all batches in
+            // its column range before moving to the next weight slab.
+            return BATCHES.with_borrow_mut(|packed| {
+                packed.clear();
+                for start in (0..tokens).step_by(16) {
+                    for block in a.chunks_exact(tokens) {
+                        packed.extend_from_slice(&block[start..tokens.min(start + 16)]);
+                    }
+                }
+                let blocks = a.len() / tokens;
+                for base in (0..n).step_by(8192) {
+                    // Cap compact output scratch at 4 MiB even for long prompts.
+                    for (group, y) in out.chunks_mut(128 * n).enumerate() {
+                        let rows = y.len() / n;
+                        column_window(
+                            self.team(),
+                            y,
+                            unit,
+                            rows,
+                            base..n.min(base + 8192),
+                            false,
+                            |off, dst| {
+                                let width = dst.len() / rows;
+                                for (i, chunk) in dst.chunks_mut(16 * width).enumerate() {
+                                    let t = chunk.len() / width;
+                                    let start = (group * 128 + i * 16) * blocks;
+                                    project(
+                                        base + off,
+                                        &packed[start..start + t * blocks],
+                                        chunk,
+                                        t,
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            });
         }
         let mut batch = Vec::new();
         for (i, y) in out.chunks_mut(p.plan.n * 16).enumerate() {
@@ -407,21 +486,13 @@ impl Executor<'_, '_> {
                 }
                 &batch
             };
-            let be = backend(p.plan.code, t);
-            let unit = if p.out_signs.is_some() { 128 } else { 16 };
             columns(
-                self.team().filter(|_| p.plan.n >= 256),
+                self.team().filter(|_| n >= 256),
                 y,
                 unit,
                 t,
                 false,
-                |start, dst| {
-                    if let Some(v) = checked {
-                        v.project_range(&p, start, rows, dst, be)
-                    } else {
-                        p.project_range(start, dst.len() / t, rows, dst, be)
-                    }
-                },
+                |start, dst| project(start, rows, dst, t),
             )?;
         }
         Ok(())
@@ -521,6 +592,86 @@ pub struct Experts<'a> {
 pub struct Route {
     pub expert: usize,
     pub weight: f32,
+}
+
+// Keep the shared expert (256) in a separate lane. Clear buckets lazily
+// on first use. Inactive buckets are never visited by the scheduler.
+fn scatter_routes(
+    routes: &[&[Route]],
+    buckets: &mut [Vec<(usize, usize)>],
+    order: &mut Vec<usize>,
+) -> Result<usize> {
+    let mut active = [0u64; 5];
+    let mut slots = 0;
+    for (token, route) in routes.iter().enumerate() {
+        if !(1..=9).contains(&route.len()) {
+            return Err(invalid());
+        }
+        for r in *route {
+            if !r.weight.is_finite() || r.weight < 0. || r.expert > 256 {
+                return Err(invalid());
+            }
+            let bucket = buckets.get_mut(r.expert).ok_or_else(invalid)?;
+            let lane = &mut active[r.expert / 64];
+            let bit = 1u64 << (r.expert % 64);
+            if *lane & bit == 0 {
+                bucket.clear();
+                *lane |= bit;
+            } else if bucket.last().is_some_and(|&(i, _)| i == token) {
+                return Err(invalid());
+            }
+            bucket.push((token, slots));
+            slots += 1;
+        }
+    }
+    order.clear();
+    order.reserve(active.iter().map(|m| m.count_ones() as usize).sum());
+    for (lane, mut mask) in active.into_iter().enumerate() {
+        while mask != 0 {
+            order.push(lane * 64 + mask.trailing_zeros() as usize);
+            mask &= mask - 1;
+        }
+    }
+    Ok(slots)
+}
+
+#[test]
+fn bitmap_matches_naive_scatter() {
+    let mut buckets = vec![vec![]; 257];
+    let mut order = Vec::new();
+    for n in [128, 1, 17, 64] {
+        let rows: Vec<[Route; 9]> = (0..n)
+            .map(|t| {
+                std::array::from_fn(|i| Route {
+                    expert: if i == 8 { 256 } else { (t * 31 + i * 63) % 256 },
+                    weight: 0.125,
+                })
+            })
+            .collect();
+        let routes: Vec<_> = rows.iter().map(|r| r.as_slice()).collect();
+        let mut expected = vec![vec![]; 257];
+        for (slot, r) in rows.iter().flatten().enumerate() {
+            expected[r.expert].push((slot / 9, slot));
+        }
+        assert_eq!(
+            scatter_routes(&routes, &mut buckets, &mut order).unwrap(),
+            n * 9
+        );
+        assert_eq!(
+            order,
+            (0..257)
+                .filter(|&e| !expected[e].is_empty())
+                .collect::<Vec<_>>()
+        );
+        for &e in &order {
+            assert_eq!(buckets[e], expected[e]);
+        }
+    }
+    let r = Route {
+        expert: 256,
+        weight: 1.,
+    };
+    assert!(scatter_routes(&[&[r, r]], &mut buckets, &mut order).is_err());
 }
 impl<'a> Experts<'a> {
     pub fn open(
@@ -682,31 +833,10 @@ impl<'a> Experts<'a> {
         }
         let buckets = &mut self.buckets;
         buckets.resize_with(rows.len().min(self.stride), Vec::new);
-        for b in buckets.iter_mut() {
-            b.clear();
-        }
-        let mut slots = 0;
-        for (token, route) in routes.iter().enumerate() {
-            if !(1..=9).contains(&route.len()) {
-                return Err(invalid());
-            }
-            for r in *route {
-                if !r.weight.is_finite() || r.weight < 0. {
-                    return Err(invalid());
-                }
-                let bucket = buckets.get_mut(r.expert).ok_or_else(invalid)?;
-                if bucket.last().is_some_and(|&(i, _)| i == token) {
-                    return Err(invalid());
-                }
-                bucket.push((token, slots));
-                slots += 1;
-            }
-        }
+        let order = &mut self.order;
+        let slots = scatter_routes(routes, buckets, order)?;
         let contributions = &mut self.contributions;
         contributions.resize(slots * k, 0.);
-        let order = &mut self.order;
-        order.clear();
-        order.extend((0..buckets.len()).filter(|&i| !buckets[i].is_empty()));
         let groups = &mut self.groups;
         let mut used = 0;
         for &e in order.iter() {
@@ -745,7 +875,8 @@ impl<'a> Experts<'a> {
             }
         };
         #[cfg(feature = "npu-prefill")]
-        let limit = if matches!(exec, Executor::HybridQFloat(..)) {
+        let limit = if t >= 64 && matches!(exec, Executor::Hybrid(..) | Executor::HybridQFloat(..))
+        {
             self.routed_stripes
         } else {
             None
@@ -762,7 +893,7 @@ impl<'a> Experts<'a> {
                 .copied()
                 .filter(|&e| k >= 1024 && buckets[e].len() >= 64)
                 .collect();
-            hot.sort_unstable_by_key(|&e| std::cmp::Reverse(buckets[e].len()));
+            hot.sort_unstable_by_key(|&e| (std::cmp::Reverse(buckets[e].len()), e));
             if let Some(limit) = limit {
                 budget_routed(&mut hot, self.stride - 1, limit, |e| buckets[e].len());
             }
@@ -894,33 +1025,31 @@ impl<'a> Experts<'a> {
                     std::cmp::Reverse(cost(&rows[e][0]) * buckets[e].len() as u64)
                 });
                 inputs.sharded(team, order, rows, contributions)?;
-            } else {
+            } else if !order.is_empty() {
                 team.shard(order, rows, buckets, tasks);
                 let output = std::sync::Mutex::new(scatter);
                 let error = std::sync::Mutex::new(Ok(()));
-                if !order.is_empty() {
-                    team.pool.run(|ctx| {
-                        #[cfg(target_os = "linux")]
-                        let mut pager = workers.get(ctx.tid).map(|p| p.lock().unwrap());
-                        for &e in &tasks[ctx.tid] {
-                            if let Err(err) = inputs.run(
-                                &mut Executor::Cpu,
-                                e,
-                                &rows[e],
-                                |y| output.lock().unwrap()(e, y),
-                                #[cfg(target_os = "linux")]
-                                pager
-                                    .as_deref_mut()
-                                    .filter(|_| e + 1 != buckets.len())
-                                    .map(|p| (p, start + e)),
-                            ) {
-                                *error.lock().unwrap() = Err(err);
-                                break;
-                            }
+                team.pool.run(|ctx| {
+                    #[cfg(target_os = "linux")]
+                    let mut pager = workers.get(ctx.tid).map(|p| p.lock().unwrap());
+                    for &e in &tasks[ctx.tid] {
+                        if let Err(err) = inputs.run(
+                            &mut Executor::Cpu,
+                            e,
+                            &rows[e],
+                            |y| output.lock().unwrap()(e, y),
+                            #[cfg(target_os = "linux")]
+                            pager
+                                .as_deref_mut()
+                                .filter(|_| e + 1 != buckets.len())
+                                .map(|p| (p, start + e)),
+                        ) {
+                            *error.lock().unwrap() = Err(err);
+                            break;
                         }
-                    });
-                    error.into_inner().unwrap()?;
-                }
+                    }
+                });
+                error.into_inner().unwrap()?;
             }
         } else {
             for &e in order.iter() {
@@ -940,19 +1069,24 @@ impl<'a> Experts<'a> {
                 )?;
             }
         }
-        out.fill(0.);
-        let mut values = contributions.chunks_exact(k);
-        for (dst, route) in out.chunks_exact_mut(k).zip(routes) {
-            for r in *route {
-                let v = values.next().ok_or_else(invalid)?;
-                if r.weight != 0. {
-                    for (d, &z) in dst.iter_mut().zip(v) {
-                        *d += r.weight * z;
+        parallel(exec.team().filter(|_| t >= 16), out, k, |off, part| {
+            part.fill(0.);
+            let first = off / k;
+            // The public API also permits fewer than nine routes per row.
+            let slot: usize = routes[..first].iter().map(|r| r.len()).sum();
+            let mut values = contributions[slot * k..].chunks_exact(k);
+            for (dst, route) in part.chunks_exact_mut(k).zip(&routes[first..]) {
+                for r in *route {
+                    let v = values.next().ok_or_else(invalid)?;
+                    if r.weight != 0. {
+                        for (d, &z) in dst.iter_mut().zip(v) {
+                            *d += r.weight * z;
+                        }
                     }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -1164,13 +1298,27 @@ impl Inputs<'_> {
 }
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
-#[test]
-fn sharded_experts_preserve_sparse_slots() {
-    use fitq::descriptor::{MatrixPlan, TileOrder};
-    let weights: Vec<u8> = (0..1_048_576).map(|i| (i * 73 + i / 111) as u8).collect();
-    let signs = [0x35; 256];
-    let scales = [0.001; 2048];
-    let matrix = |code: CodeId, k: usize, n: usize| {
+struct MatrixFixture {
+    weights: Vec<u8>,
+    signs: [u8; 1152],
+    scales: Vec<f32>,
+}
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+impl MatrixFixture {
+    fn new() -> Self {
+        Self {
+            weights: (0..2_097_152).map(|i| (i * 73 + i / 111) as u8).collect(),
+            signs: [0x35; 1152],
+            scales: vec![0.001; 9216],
+        }
+    }
+    fn matrix(&self, code: CodeId, k: usize, n: usize) -> Matrix<'_> {
+        use fitq::descriptor::{MatrixPlan, TileOrder};
+        let Self {
+            weights,
+            signs,
+            scales,
+        } = self;
         let order = TileOrder::InputMajor;
         let plan = MatrixPlan {
             code,
@@ -1200,7 +1348,93 @@ fn sharded_experts_preserve_sparse_slots() {
             signs: &signs[..k / 8],
             out_signs: Some(&signs[..n / 8]),
         }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn wide_lm_head_matches_independent_batches() {
+    let fixture = MatrixFixture::new();
+    let head = fixture.matrix(CodeId::Fq6, 256, 8576);
+    let cpus = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO).unwrap();
+    let team = CpuTeam::for_test(&pool);
+    for t in [32, 64, 128, 145] {
+        let x: Vec<_> = (0..t * 256)
+            .map(|i| ((i * 71 % 137) as f32 - 68.) / 73.)
+            .collect();
+        let mut expected = vec![0.; t * head.plan.n];
+        for (src, dst) in x
+            .chunks(16 * 256)
+            .zip(expected.chunks_mut(16 * head.plan.n))
+        {
+            Executor::Cpu.dense(&head, src, dst).unwrap();
+        }
+        for mut exec in [Executor::Cpu, Executor::CpuTeam(&team)] {
+            let mut actual = vec![f32::NAN; expected.len()];
+            exec.dense(&head, &x, &mut actual).unwrap();
+            assert!(actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "npu-prefill",
+    target_arch = "aarch64",
+    target_os = "linux"
+))]
+#[test]
+fn exact_hybrid_wide_burst_uses_scaled_output() {
+    use oxn::fitq::{Code, Shape, Staging};
+    let fixture = MatrixFixture::new();
+    let wide = fixture.matrix(CodeId::Fq6, 256, 4096);
+    let cpus = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO).unwrap();
+    let team = CpuTeam::for_test(&pool);
+    let x: Vec<_> = (0..64 * 256)
+        .map(|i| ((i * 71 % 137) as f32 - 68.) / 73.)
+        .collect();
+    let mut emulator = oxn::emu::Emu::new(1 << 20, 1);
+    let shape = Shape {
+        m: 64,
+        k: 256,
+        n: 4096,
+        code: Code::Fq6,
     };
+    let mut actual = vec![0.; 64 * 4096];
+    {
+        // An undersized stage proves both the threshold and no silent CPU retry.
+        let mut stage = Staging::new(&mut emulator, Shape { n: 128, ..shape }).unwrap();
+        let mut hybrid = Executor::Hybrid(&team, &mut stage);
+        hybrid
+            .dense(&wide, &x[..63 * 256], &mut actual[..63 * 4096])
+            .unwrap();
+        assert!(hybrid.dense(&wide, &x, &mut actual).is_err());
+    }
+    let mut stage = Staging::new(&mut emulator, shape).unwrap();
+    Executor::Hybrid(&team, &mut stage)
+        .dense(&wide, &x, &mut actual)
+        .unwrap();
+    let mut expected = vec![0.; actual.len()];
+    let mut a = Vec::new();
+    prepare_into(&wide, &x, &mut a).unwrap();
+    crate::fitq_npu_prefill::project(&mut stage, &wide.projection(), 64, &a, &mut expected)
+        .unwrap();
+    assert!(actual
+        .iter()
+        .zip(&expected)
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn sharded_experts_preserve_sparse_slots() {
+    let fixture = MatrixFixture::new();
+    let matrix = |code, k, n| fixture.matrix(code, k, n);
     let mut rows: Vec<_> = [CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6]
         .map(|code| {
             [
