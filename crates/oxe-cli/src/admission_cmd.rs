@@ -1,9 +1,8 @@
 //! `oxe admission --model M [--ctx N] [oxe-server launch arguments] [--margin-bytes B] --json`
 //!
 //! Prints, as JSON, the allocation bounds oxa's native local admission needs for one model and
-//! launch profile. Only the GGUF header is read (the weights are not mapped, no thread pool or
-//! device session is created). All numbers come from `model::admission`, which reuses the
-//! engine's own allocation code; see that module for the split and the margin rule.
+//! launch profile. GGUF uses header-only inspection. FITQ uses native container validation
+//! (including payload verification for v1); no device session is created.
 //!
 //! The launch arguments are the oxe-server names (`--ctx-size`/`-c`, `--oxe-cpus`,
 //! `--oxe-prefill-cpus`, `--spec-type`, `--spec-draft-n-max`/`--draft-max`, `--cache-type-k/-v`,
@@ -12,6 +11,8 @@
 //! never guesses whether an option changes allocations. `arguments` in the output is the complete
 //! resolved list the budget is valid for.
 
+#[path = "fitq_admission.rs"]
+mod fitq_admission;
 use model::admission::{self, HeadSource, Request, DEFAULT_MARGIN_BYTES, MARGIN_RULE, SCHEMA};
 use model::engine::KvType;
 use serde_json::{json, Value};
@@ -20,8 +21,11 @@ use std::path::{Path, PathBuf};
 const HELP: &str = "\
 Usage: oxe admission --model M [--ctx N] [oxe-server launch options] [--margin-bytes B] --json
 
-Print JSON allocation bounds from the model header without loading model weights.
-  --model, -m M                   Read a GGUF or HF/MLX checkpoint directory
+Print JSON allocation bounds. FITQ 1 verifies payloads; FITQ 2 reads the manifest and shard sizes.
+  --model, -m M                   Read GGUF, FITQ 1/2 or HF/MLX checkpoints
+  --streamed-experts               Stream FITQ experts (default: resident)
+  --hot-experts-bytes N            Bound the hot cache (maximum 6 GiB)
+  --multimodal                     Include FITQ vision weights
   --ctx, --ctx-size, -c N         Size allocations for N context positions
   --oxe-cpus LIST                  Set the decode CPU list
   --oxe-prefill-cpus LIST          Set the prefill CPU list
@@ -29,7 +33,7 @@ Print JSON allocation bounds from the model header without loading model weights
   --spec-type TYPE                 Select mtp, draft-mtp, draft-dspark, draft-dflash2, or none
   --spec-draft-n-max N             Set the draft depth
   --draft, --draft-max, --draft-n N  Enable speculation and set its draft depth
-  --draft-model, -md PATH|none     Select a companion DFlash/DSpark draft GGUF (or none to disable auto-discovery)
+  --draft-model, -md PATH|none     Select a companion draft GGUF or FITQ DFlash2 (or none to disable auto-discovery)
   --oxe-npu-prefill MODE           NPU prefill offload (auto, device, emu, none)
   --oxe-kv-quant TYPE              Select f16 (oxe only), q8_0 or mixed q4_0
   --cache-type-k, -ctk TYPE         Set the key cache format (f16 or q8_0)
@@ -97,6 +101,9 @@ fn validate_npu_prefill_mode(v: &str) -> Result<(), String> {
 
 #[derive(Default)]
 struct Parsed {
+    streamed: bool,
+    hot: Option<u64>,
+    multimodal: bool,
     model: Option<String>,
     engine: Option<String>,
     ctx: Option<usize>,
@@ -159,7 +166,12 @@ pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, 
     let mut placement: Option<String> = None;
     while let Some(flag) = words.next() {
         match flag.as_str() {
-            "--engine"
+            "--streamed-experts" | "--multimodal" => {
+                opts.push(flag.clone());
+                continue;
+            }
+            "--hot-experts-bytes"
+            | "--engine"
             | "--spec-type"
             | "--spec-draft-n-max"
             | "--draft"
@@ -224,6 +236,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
+        if matches!(flag, "--streamed-experts" | "--multimodal") {
+            p.streamed |= flag == "--streamed-experts";
+            p.multimodal |= flag == "--multimodal";
+            i += 1;
+            continue;
+        }
         if NEUTRAL_FLAGS.contains(&flag) {
             i += 1;
             continue;
@@ -242,6 +260,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             format!("{e} (or {flag} is not an option `oxe admission` understands; it never guesses whether an option changes allocations)")
         })?;
         match flag {
+            "--hot-experts-bytes" => p.hot = Some(number(flag, &v)?),
             "--model" | "-m" => p.model = Some(v),
             "--ctx" | "--ctx-size" | "-c" => p.ctx = Some(number(flag, &v)?),
             "--oxe-cpus" => p.cpus = Some(v),
@@ -552,12 +571,33 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     report_with_memory(args, (total, available))
 }
 
+/// Catalogue construction uses the physical ceiling. The supervisor checks
+/// live availability (including reclaim from an active child) at launch.
+pub(crate) fn fitq_profile(
+    path: &Path,
+    target: &oxe_control::checkpoint::Checkpoint,
+    ctx: u32,
+    args: &[String],
+) -> Result<Value, String> {
+    let mut p = parse(&profile_args(args, true)?)?;
+    p.ctx = Some(ctx as usize);
+    fitq_admission::report(path, target, &p, meminfo().0, None)
+}
+
 fn report_with_memory(
     args: &[String],
     (mem_total, mem_available): (Option<u64>, Option<u64>),
 ) -> Result<Value, String> {
     let p = parse(args)?;
     let model = PathBuf::from(p.model.as_deref().ok_or("--model is required")?);
+    if let Some(target) =
+        oxe_control::checkpoint::inspect(&model).map_err(|e| format!("FITQ: {e}"))?
+    {
+        return fitq_admission::report(&model, &target, &p, mem_total, mem_available);
+    }
+    if p.streamed || p.multimodal || p.hot.is_some() {
+        return Err("FITQ options require a FITQ model".into());
+    }
     if p.engine.as_deref() == Some("nemochonk")
         || nemoexp::is_directory(&model)
         || (model.is_file()

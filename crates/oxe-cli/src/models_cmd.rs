@@ -1,7 +1,7 @@
 //! `oxe models` and `oxe import-oxa`: the user model catalog in `models.toml`.
 //!
-//! The catalog is the only place `oxe serve` looks for models. Adds and imports never load
-//! weights: `oxe admission` reads the GGUF header and prints the launch arguments and
+//! The catalog is the only place `oxe serve` looks for models. `oxe admission` inspects
+//! the checkpoint and prints the launch arguments and
 //! allocation bounds, which are stored verbatim.
 use oxe_control::advertise::VariantProfile;
 use serde_json::{json, Value};
@@ -733,7 +733,7 @@ pub fn run_models(args: &[String]) -> ! {
         Some((verb, rest)) if verb == "add" => add(rest),
         Some((verb, rest)) if verb == "rm" => rm(rest),
         _ => usage(
-            "usage: oxe models list | add <path> [--kind text|image] [--id ID] [--ctx N] | rm ID",
+            "usage: oxe models list | add <path> [--kind text|image] [--id ID] [--ctx N] [--streamed-experts] [--hot-experts-bytes N] [--multimodal] | rm ID",
         ),
     }
 }
@@ -995,9 +995,18 @@ fn add(args: &[String]) -> ! {
     let mut npu_prefill = None;
     let mut draft_model = None;
     let mut spec_type = None;
+    let mut extra = vec![];
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--streamed-experts" | "--multimodal" => extra.push(args[i].clone()),
+            "--hot-experts-bytes" => {
+                i += 1;
+                extra.extend([
+                    "--hot-experts-bytes".into(),
+                    value(args, i, "--hot-experts-bytes").into(),
+                ]);
+            }
             "--kind" => {
                 i += 1;
                 image = match value(args, i, "--kind") {
@@ -1041,7 +1050,7 @@ fn add(args: &[String]) -> ! {
         i += 1;
     }
     let Some(model_path) = model_path else {
-        usage("models add needs a GGUF, checkpoint directory or image manifest");
+        usage("models add needs GGUF, FITQ, a checkpoint directory or an image manifest");
     };
     let model_path = absolute(&model_path).unwrap_or_else(|e| fail(&e));
     let id = id.unwrap_or_else(|| {
@@ -1055,19 +1064,28 @@ fn add(args: &[String]) -> ! {
     });
     let path = rest_config(config.as_deref());
     let model = if image {
-        if ctx.is_some() || npu_prefill.is_some() || draft_model.is_some() || spec_type.is_some() {
+        if !extra.is_empty()
+            || ctx.is_some()
+            || npu_prefill.is_some()
+            || draft_model.is_some()
+            || spec_type.is_some()
+        {
             usage("image models use manifest options");
         }
         let manifest = image_flow::images::Manifest::open(&model_path).unwrap_or_else(|e| fail(&e));
         let model = image_config(model_path, &manifest);
         save_model(&path, &id, model)
     } else {
+        extra.extend([
+            "--oxe-npu-prefill".into(),
+            npu_prefill.unwrap_or_else(|| "auto".into()),
+        ]);
         register(
             &path,
             &id,
             &model_path,
             ctx,
-            Some(npu_prefill.as_deref().unwrap_or("auto")),
+            &extra,
             draft_model.as_deref(),
             spec_type.as_deref(),
         )
@@ -1086,7 +1104,13 @@ fn add(args: &[String]) -> ! {
 
 pub fn direct_config(path: &str) -> Result<Config, String> {
     let path = absolute(Path::new(path))?;
-    let report = admission_report_with_opts(&path, None, Some("auto"), None, None)?;
+    let report = admission_report_with_opts(
+        &path,
+        None,
+        &["--oxe-npu-prefill".into(), "auto".into()],
+        None,
+        None,
+    )?;
     let mut cfg = Config::empty(default_config_path());
     cfg.models
         .insert("local".into(), model_from_admission(&path, &report)?);
@@ -1096,20 +1120,24 @@ pub fn direct_config(path: &str) -> Result<Config, String> {
 pub fn register(
     path: &Path,
     id: &str,
-    gguf: &Path,
+    checkpoint: &Path,
     ctx: Option<u32>,
-    npu: Option<&str>,
+    extra: &[String],
     draft: Option<&str>,
     spec: Option<&str>,
 ) -> Result<ModelConfig, String> {
-    let report = admission_report_with_opts(gguf, ctx, npu, draft, spec)?;
-    let mut model = model_from_admission(gguf, &report)?;
+    let report = admission_report_with_opts(checkpoint, ctx, extra, draft, spec)?;
+    let mut model = model_from_admission(checkpoint, &report)?;
     if id.ends_with(":fast")
         || id.ends_with(":strict")
         || id.ends_with(":turbo")
         || id.len() + ":fast".len() > 128
     {
         model.fast_mode = false;
+        model.turbo_mode = false;
+    }
+    if id.len() + ":turbo".len() > 128 {
+        model.turbo_mode = false;
     }
     save_model(path, id, model)
 }
@@ -1177,21 +1205,19 @@ fn rm(args: &[String]) -> ! {
 }
 
 pub fn admission_report_with_opts(
-    gguf: &Path,
+    checkpoint: &Path,
     ctx: Option<u32>,
-    npu_prefill: Option<&str>,
+    extra: &[String],
     draft_model: Option<&str>,
     spec_type: Option<&str>,
 ) -> Result<Value, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
     let mut command = Command::new(exe);
-    command.arg("admission").arg("--model").arg(gguf);
+    command.arg("admission").arg("--model").arg(checkpoint);
     if let Some(ctx) = ctx {
         command.args(["--ctx", &ctx.to_string()]);
     }
-    if let Some(npu) = npu_prefill {
-        command.args(["--oxe-npu-prefill", npu]);
-    }
+    command.args(extra);
     if let Some(draft) = draft_model {
         command.args(["--draft-model", draft]);
     }
@@ -1212,7 +1238,7 @@ pub fn admission_report_with_opts(
         .map_err(|e| format!("oxe admission printed invalid JSON: {e}"))
 }
 
-pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, String> {
+pub fn model_from_admission(checkpoint: &Path, report: &Value) -> Result<ModelConfig, String> {
     let arguments = report
         .get("arguments")
         .and_then(Value::as_array)
@@ -1245,7 +1271,7 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
     };
     Ok(ModelConfig {
         max_concurrent: DEFAULT_CHAT_CONCURRENCY,
-        model: absolute(gguf)?,
+        model: absolute(checkpoint)?,
         arguments,
         context_window,
         max_output,
@@ -1256,14 +1282,14 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
             margin_bytes: bytes("margin_bytes")?,
         },
         fast_alias: None,
-        fast_mode: true,
+        fast_mode: report["speculative"] != false,
         long_ctx_1m: false,
         advertised: true,
         strict_profile: Default::default(),
         fast_profile: Default::default(),
         turbo_profile: Default::default(),
         turbo_alias: None,
-        turbo_mode: false,
+        turbo_mode: report["speculative"] == true,
     })
 }
 
@@ -1529,7 +1555,7 @@ fn value<'a>(args: &'a [String], i: usize, flag: &str) -> &'a str {
 }
 
 fn usage(message: &str) -> ! {
-    eprintln!("{message}\n  oxe models list | add <path> [--kind text|image] [--id ID] [--ctx N] | rm ID\n  oxe import-oxa [--from PATH] [--dry-run] [--force] [--keep-binary]");
+    eprintln!("{message}\n  oxe models list | add <path> [--kind text|image] [--id ID] [--ctx N] [--streamed-experts] [--hot-experts-bytes N] [--multimodal] | rm ID\n  oxe import-oxa [--from PATH] [--dry-run] [--force] [--keep-binary]");
     std::process::exit(2)
 }
 

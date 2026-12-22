@@ -4,6 +4,7 @@ pub mod advertise;
 pub mod agent_setup;
 pub mod capabilities;
 pub mod catalog;
+pub mod checkpoint;
 pub mod jobs;
 pub mod launch;
 pub mod settings;

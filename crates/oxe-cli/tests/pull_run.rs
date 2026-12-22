@@ -491,3 +491,161 @@ fn klein_rejects_a_corrupt_cached_transformer_before_registration() {
     assert!(!config.exists());
     assert!(!home.0.join("images").exists());
 }
+
+#[path = "support/fitq.rs"]
+mod fitq;
+
+#[test]
+fn fitq_native_sniffing_and_pair_identity() {
+    use oxe_control::checkpoint::{inspect, MANIFEST};
+    let home = Home::new();
+    let path = home.0.join("model.fitq");
+    fs::write(&path, fitq::v1()).unwrap();
+    let mut target = inspect(&path).unwrap().unwrap();
+    assert_eq!(target.format, "fitq1");
+    assert_eq!(
+        inspect(&home.0).unwrap().unwrap().disk_bytes,
+        fitq::v1().len() as u64
+    );
+    fs::write(&path, b"FITQ\x02").unwrap();
+    assert!(inspect(&path).is_err());
+    let (manifest, data) = fitq::v2("dflash2");
+    fs::write(home.0.join(MANIFEST), manifest).unwrap();
+    assert!(inspect(&home.0).is_err());
+    fs::write(home.0.join("core.safetensors"), data).unwrap();
+    let draft = inspect(&home.0).unwrap().unwrap();
+    assert_eq!(draft.format, "fitq2");
+    assert_eq!(draft.a8_block_size, Some(128));
+    assert_eq!(draft.architecture, "qwen4_moe");
+    assert!(target.matches_draft(&draft));
+    target.config_sha256 = Some("f".repeat(64));
+    assert!(!target.matches_draft(&draft));
+}
+
+#[test]
+fn fitq_pull_pins_manifest_and_checks_non_lfs_shard() {
+    for corrupt in [false, true] {
+        let home = Home::new();
+        let (manifest, mut data) = fitq::v2("dflash2");
+        if corrupt {
+            data[1024] ^= 1;
+        }
+        let files = std::collections::BTreeMap::from([
+            ("fitq_manifest.json", manifest),
+            ("config.json", b"{}".to_vec()),
+            ("tokenizer.json", b"{}".to_vec()),
+            ("core.safetensors", data),
+        ]);
+        let siblings: Vec<_> = files
+            .iter()
+            .map(|(k, v)| json!({"rfilename":k,"size":v.len()}))
+            .collect();
+        let rev = "b".repeat(40);
+        let repo = json!({"sha":rev,"siblings":siblings}).to_string();
+        let (base, task) = mock(if corrupt { 9 } else { 7 }, move |_, head, _, s| match head
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+        {
+            "/api/models/org/fitq/tree/main?recursive=true" => {
+                reply(s, br#"[{"path":"fitq_manifest.json"}]"#)
+            }
+            "/api/models/org/fitq?blobs=true" => reply(s, repo.as_bytes()),
+            path => reply(
+                s,
+                &files[path
+                    .strip_prefix(&format!("/org/fitq/resolve/{rev}/"))
+                    .unwrap()],
+            ),
+        });
+        let out = home
+            .cli()
+            .args(["pull", "hf:org/fitq", "--base-url", &base])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), !corrupt, "{err}");
+        assert_eq!(
+            home.0.join("models/org--fitq/core.safetensors").exists(),
+            !corrupt
+        );
+        if corrupt {
+            assert!(err.contains("mismatch"), "{err}");
+        }
+        task.join().unwrap();
+    }
+}
+
+#[test]
+fn fitq1_pull_checks_lfs_before_registration() {
+    let home = Home::new();
+    let data = fitq::v1();
+    let rev = "a".repeat(40);
+    let repo = json!({"sha":rev,"siblings":[{"rfilename":"model.fitq","size":data.len(),"lfs":{"sha256":sha(&data)}}]}).to_string();
+    let (base, task) = mock(2, move |i, head, _, s| {
+        if i == 0 {
+            assert!(head.contains("/api/models/org/v1?blobs=true"));
+            reply(s, repo.as_bytes());
+        } else {
+            assert!(head.contains(&format!("/org/v1/resolve/{rev}/model.fitq")));
+            reply(s, &data);
+        }
+    });
+    let out = home
+        .cli()
+        .args(["pull", "hf:org/v1:fitq1", "--base-url", &base])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    task.join().unwrap();
+    let cfg = fs::read_to_string(home.0.join(".config/oxe/models.toml")).unwrap();
+    assert!(cfg.contains("model.fitq"));
+    assert!(!cfg.contains(".gguf"));
+}
+
+#[test]
+fn fitq_admission_replaces_mtp_with_matching_external_draft() {
+    let home = Home::new();
+    let target = home.0.join("target");
+    for (name, kind, group) in [
+        ("target", "target", "mtp"),
+        ("companion", "dflash2", "core"),
+    ] {
+        let dir = home.0.join(name);
+        fs::create_dir(&dir).unwrap();
+        let (manifest, shard) = fitq::grouped(kind, group);
+        fs::write(dir.join("fitq_manifest.json"), manifest).unwrap();
+        fs::write(dir.join("core.safetensors"), shard).unwrap();
+    }
+    for external in [false, true] {
+        let mut cmd = home.cli();
+        cmd.args(["admission", "--model"]).arg(&target);
+        if !external {
+            cmd.args(["--draft-model", "none"]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["model"]["resident_weight_bytes"], 16384);
+        assert_eq!(
+            report["model"]["draft_bytes"],
+            if external { 16384 } else { 0 }
+        );
+        assert_eq!(
+            report["model"]["active_bytes"],
+            if external { 0 } else { 16384 }
+        );
+        assert!(report["arguments"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(if external { "draft-dflash2" } else { "mtp" })));
+    }
+}

@@ -1,6 +1,6 @@
 //! #23: oxe-server must not serve the stub silently. Without `--engine`, an absent or
 //! unsupported architecture refuses before any weights are mapped; the stub stays available
-//! only when asked for explicitly. Every fixture here is a synthetic GGUF header.
+//! only when asked for explicitly. Fixtures use synthetic headers and checkpoint markers.
 use model::testkit::GgufWriter;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -116,4 +116,19 @@ fn the_stub_starts_only_when_explicitly_requested() {
     let _ = child.wait();
     assert!(running, "an explicit --engine stub must start");
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn fitq_never_falls_through_to_legacy_loaders() {
+    let dir = tempfile::tempdir().unwrap();
+    let v1 = dir.path().join("model.fitq");
+    std::fs::write(&v1, b"FITQ").unwrap();
+    std::fs::write(dir.path().join("fitq_manifest.json"), "{}").unwrap();
+    for path in [dir.path(), &v1] {
+        let output = command(dir.path(), &["--model", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("FITQ inference backend"));
+    }
 }

@@ -8,14 +8,42 @@ fn describe(
     m: &ModelConfig,
     caps: &HostCapabilities,
     installed: &Value,
-) -> AdvertisedModel {
+) -> Result<AdvertisedModel, String> {
     use PrefillMode::*;
-    let hw = profiles::Hardware::inspect(m, caps);
+    let hw = profiles::Hardware::inspect(m, caps)?;
+    let mut speculate = true;
+    let fitq = if let Some(target) = &hw.fitq {
+        let report =
+            crate::admission_cmd::fitq_profile(&m.model, target, m.context_window, &m.arguments)?;
+        speculate = report["speculative"] == true;
+        Some(FitqDetails {
+            format: target.format.clone(),
+            active_bytes: report["model"]["active_bytes"]
+                .as_u64()
+                .ok_or("missing active bytes")?,
+            disk_bytes: target.disk_bytes,
+            residency_mode: report["residency_mode"]
+                .as_str()
+                .ok_or("missing residency mode")?
+                .into(),
+            default_precision: if target.format == "fitq2" && target.a8_block_size.is_some() {
+                "a8_verified"
+            } else {
+                "a16"
+            }
+            .into(),
+        })
+    } else {
+        None
+    };
     let chat = !m.image() && m.audio_kind().is_none();
     let mut presets: Vec<_> = [8192, 16384, 32768, 65536]
         .into_iter()
         .filter(|&n| n >= m.max_output && n <= hw.trained)
         .collect();
+    if fitq.is_some() {
+        presets.extend([131072, 262144].into_iter().filter(|&n| n >= m.max_output));
+    }
     if chat && !presets.contains(&m.context_window) {
         presets.push(m.context_window);
         presets.sort_unstable();
@@ -37,7 +65,7 @@ fn describe(
     if hw.quant && caps.kv_quant_supported {
         kv.extend([KvMode::Q8, KvMode::Q4]);
     }
-    let paged = caps.nvme_kv_supported && hw.qwen4;
+    let paged = caps.nvme_kv_supported && hw.qwen4 && fitq.is_none();
     if paged {
         kv.push(KvMode::NvmePaged);
     }
@@ -71,6 +99,9 @@ fn describe(
                 m.turbo_alias.as_ref(),
             ),
         ] {
+            if mode != "strict" && !speculate {
+                continue;
+            }
             let alias = p.alias.as_ref().or(legacy).cloned().unwrap_or_else(|| {
                 if mode == "strict" {
                     id.to_owned()
@@ -109,7 +140,8 @@ fn describe(
             );
         }
     }
-    AdvertisedModel {
+    Ok(AdvertisedModel {
+        fitq,
         id: id.to_owned(),
         kind: if chat {
             "chat"
@@ -136,7 +168,7 @@ fn describe(
             supported: (paged && id.len() <= 125) || m.long_ctx_1m,
             enabled: m.long_ctx_1m,
         },
-    }
+    })
 }
 
 fn snapshot(live: &LiveHost) -> Result<AdvertiseConfigResponse, String> {
@@ -154,7 +186,7 @@ fn snapshot(live: &LiveHost) -> Result<AdvertiseConfigResponse, String> {
         .models
         .iter()
         .map(|(id, m)| describe(id, m, &caps, installed))
-        .collect();
+        .collect::<Result<_, _>>()?;
     models.sort_by_key(|m| m.kind != "chat");
     let recommended_client_model =
         cfg.recommended_model
@@ -187,7 +219,7 @@ fn edit(cfg: &mut Config, patch: AdvertisePatch) -> Result<(), String> {
             return Err("duplicate model edit".into());
         }
         let m = cfg.models.get_mut(&id).ok_or("unknown installed model")?;
-        let options = describe(&id, m, &caps, &Value::Null);
+        let options = describe(&id, m, &caps, &Value::Null)?;
         if let Some(show) = change.advertised {
             m.advertised = show;
         }

@@ -1,4 +1,5 @@
 use crate::download::Weight;
+use oxe_control::checkpoint::{download_shards, MANIFEST};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -102,7 +103,10 @@ pub fn resolve(
         filter,
         Some("mlx" | "safetensors" | "model.safetensors" | "model.safetensors.index.json")
     ) {
-        return checkpoint(agent, base, repo).map(|files| (id, files));
+        return checkpoint(agent, base, repo, None).map(|files| (id, files));
+    }
+    if let Some(kind) = filter.filter(|f| matches!(*f, "fitq1" | "fitq2") || f.ends_with(".fitq")) {
+        return checkpoint(agent, base, repo, Some(kind)).map(|files| (id, files));
     }
     let tree = format!("{base}/api/models/{repo}/tree/main");
     let mut url = format!("{tree}?recursive=true");
@@ -138,13 +142,24 @@ pub fn resolve(
         }
         url = link.to_owned();
     }
+    if filter.is_none() && !entries.iter().any(|e| e.path.ends_with(".gguf")) {
+        let names: Vec<_> = entries.iter().map(|e| e.path.as_str()).collect();
+        if names.contains(&MANIFEST) || names.iter().any(|s| component(s) && s.ends_with(".fitq")) {
+            let kind = if names.contains(&MANIFEST) {
+                "fitq2"
+            } else {
+                "fitq1"
+            };
+            return checkpoint(agent, base, repo, Some(kind)).map(|files| (id, files));
+        }
+    }
     let candidate = filter.is_none()
         && entries
             .iter()
             .any(|e| matches!(e.path.as_str(), "model.safetensors" | INDEX));
     let Some(selected) = select(entries, filter)? else {
         if candidate {
-            return checkpoint(agent, base, repo).map(|files| (id, files));
+            return checkpoint(agent, base, repo, None).map(|files| (id, files));
         }
         return Err("no matching GGUF, specify hf:owner/repo:filename.gguf".into());
     };
@@ -168,7 +183,7 @@ struct Repository {
 }
 
 fn metadata(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
-    let limit = if url.ends_with("/tokenizer.json") {
+    let limit = if url.ends_with("/tokenizer.json") || url.ends_with(MANIFEST) {
         64 << 20
     } else {
         16 << 20
@@ -205,7 +220,12 @@ fn shards(bytes: &[u8]) -> Result<std::collections::BTreeSet<String>, String> {
 
 // Pin the manifest and every resolve URL to the same commit, even if main
 // advances while a large checkpoint is downloading.
-fn checkpoint(agent: &ureq::Agent, base: &str, repo: &str) -> Result<Vec<Weight>, String> {
+fn checkpoint(
+    agent: &ureq::Agent,
+    base: &str,
+    repo: &str,
+    fitq: Option<&str>,
+) -> Result<Vec<Weight>, String> {
     let manifest: Repository = serde_json::from_slice(&metadata(
         agent,
         &format!("{base}/api/models/{repo}?blobs=true"),
@@ -230,12 +250,44 @@ fn checkpoint(agent: &ureq::Agent, base: &str, repo: &str) -> Result<Vec<Weight>
         }
     }
     let mut plan = vec![];
+    if let Some(kind) = fitq.filter(|k| *k != "fitq2") {
+        let name = if kind == "fitq1" {
+            let mut choices = files.keys().filter(|k| k.ends_with(".fitq"));
+            let name = choices.next().ok_or("missing .fitq file")?;
+            if choices.next().is_some() {
+                return Err("multiple FITQ files: specify :filename.fitq".into());
+            }
+            name.clone()
+        } else {
+            kind.to_owned()
+        };
+        let mut container = files.remove(&name).ok_or("missing FITQ file")?;
+        // Non-LFS files carry no Hub SHA-256. Pin small blobs explicitly so
+        // a cached, same-size container from an older revision cannot win.
+        if container.sha.is_none() {
+            let bytes = metadata(agent, &container.url)?;
+            container.sha = Some(format!("{:x}", Sha256::digest(bytes)));
+        }
+        plan.push(container);
+        for name in [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "generation_config.json",
+        ] {
+            if let Some(w) = files.remove(name) {
+                plan.push(w);
+            }
+        }
+        return Ok(plan);
+    }
     for name in ["config.json", "tokenizer.json"] {
-        plan.push(
-            files
-                .remove(name)
-                .ok_or_else(|| format!("missing {name}"))?,
-        );
+        if let Some(file) = files.remove(name) {
+            plan.push(file);
+        } else if fitq.is_none() {
+            return Err(format!("missing {name}"));
+        }
     }
     for name in [
         "tokenizer_config.json",
@@ -245,6 +297,50 @@ fn checkpoint(agent: &ureq::Agent, base: &str, repo: &str) -> Result<Vec<Weight>
         if let Some(w) = files.remove(name) {
             plan.push(w)
         }
+    }
+    if fitq == Some("fitq2") {
+        let mut manifest = files.remove(MANIFEST).ok_or("missing FITQ manifest")?;
+        let data = metadata(agent, &manifest.url)?;
+        let hash = format!("{:x}", Sha256::digest(&data));
+        if manifest.sha.as_ref().is_some_and(|v| v != &hash)
+            || manifest.size.is_some_and(|n| n != data.len() as u64)
+        {
+            return Err("FITQ manifest mismatch".into());
+        }
+        manifest.sha = Some(hash);
+        plan.push(manifest);
+        for shard in download_shards(&data).map_err(|e| e.to_string())? {
+            let mut w = files
+                .remove(&shard.file)
+                .ok_or_else(|| format!("missing FITQ shard {}", shard.file))?;
+            if w.size.is_some_and(|n| n != shard.bytes)
+                || w.sha.as_ref().is_some_and(|h| h != &shard.sha256)
+            {
+                return Err(format!("FITQ size or SHA-256 mismatch: {}", shard.file));
+            }
+            w.sha = Some(shard.sha256);
+            w.size = Some(shard.bytes);
+            plan.push(w);
+        }
+        for (name, w) in files {
+            if matches!(
+                name.as_str(),
+                INDEX
+                    | "cuteafd.json"
+                    | "special_tokens_map.json"
+                    | "tokenizer.model"
+                    | "added_tokens.json"
+                    | "vocab.json"
+                    | "merges.txt"
+            ) || (name.starts_with("reply-ref-") && name.ends_with(".safetensors"))
+            {
+                plan.push(w);
+            }
+        }
+        return Ok(plan);
+    }
+    if files.contains_key(MANIFEST) {
+        return Err("FITQ checkpoint: select :fitq2".into());
     }
     if let Some(mut index) = files.remove(INDEX) {
         let bytes = metadata(agent, &index.url)?;
@@ -284,6 +380,8 @@ pub fn prepare_checkpoint(
 ) -> Result<(), String> {
     for name in [
         INDEX,
+        MANIFEST,
+        "cuteafd.json",
         "tokenizer_config.json",
         "chat_template.jinja",
         "generation_config.json",
@@ -298,7 +396,10 @@ pub fn prepare_checkpoint(
         }
     }
     for file in files {
-        if file.sha.is_some() || file.name().ends_with(".safetensors") {
+        if file.sha.is_some()
+            || file.name().ends_with(".safetensors")
+            || file.name().ends_with(".fitq")
+        {
             continue;
         }
         let path = dir.join(file.name());

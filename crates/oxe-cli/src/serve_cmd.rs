@@ -3815,10 +3815,11 @@ fn prepare_model(
         .map_or("oxe", |pair| pair[1].as_str());
     // Match oxe-server's automatic native dispatch as well as explicit
     // catalogs. A shard's file size alone can omit most of the backbone.
-    let qwen4 = engine == "qwen4"
-        || (engine == "oxe"
-            && weights.is_file()
-            && gguf::Gguf::open(&model.model).is_ok_and(|g| gguf::qwen4::is_35b(&g.header)));
+    let qwen4 = route.fitq_weights.is_none()
+        && (engine == "qwen4"
+            || (engine == "oxe"
+                && weights.is_file()
+                && gguf::Gguf::open(&model.model).is_ok_and(|g| gguf::qwen4::is_35b(&g.header))));
     let nemo = image_bytes.is_none()
         && (engine == "nemochonk"
             || (engine == "oxe"
@@ -3826,7 +3827,7 @@ fn prepare_model(
                     || (weights.is_file()
                         && gguf::Gguf::open(&model.model)
                             .is_ok_and(|g| g.header.architecture() == Some("nemochonk"))))));
-    let resident_bytes = if let Some(bytes) = image_bytes {
+    let resident_bytes = if let Some(bytes) = route.fitq_weights.or(image_bytes) {
         bytes
     } else if nemo {
         nemoexp::inspect_with_env(&model.model, environment)?
