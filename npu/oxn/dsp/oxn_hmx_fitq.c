@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "oxn_hmx_fitq.h"
 #include "oxn_fitq_decode.h"
+#include "oxn_gemm.h"
 #include "HAP_perf.h"
 
 /* Carve the fixed VTCM prefix before selecting how many M64 panels fit.
@@ -22,7 +23,7 @@ _Static_assert(sizeof(struct fitq_prefix) + 64 * ROW_BYTES <= FITQ_MIN_VTCM, "FI
 /* Lane addresses, not a decoded weight table. The coarse stream is MSB-first
  * within each little-endian word, with an independent ring per 16x16 tile. */
 static void addresses(uint32_t *ptr, unsigned code) {
-    unsigned b = code == 5 ? 10 : code == 7 ? 6 : 8;
+    unsigned b = code == 5 ? 10 : (code == 3 || code == 7) ? 6 : 8;
     /* Only native FQ3.5 gathers fine words. */
     for (unsigned p = 0; p < 4; p++, ptr += 160)
         for (unsigned l = 0; l < 32; l++) {
@@ -106,7 +107,7 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     int32_t *acc = (void *)(out + 6 * limit * 256);
     struct fitq_job job = {.code = code,
                            .mode = mode,
-                           .packed = resident_scale && (a[0] & 4) && (code == 5 || code == 7),
+                           .packed = resident_scale && (a[0] & 4) && (code == 3 || code == 5 || code == 7),
                            /* Fused jobs read sums/alpha directly from the resident
                             * panel. The unused metadata ring fits 64x256 halves. */
                            .half = elem == 2 ? (uint16_t *)meta : 0,
@@ -119,13 +120,13 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                            .totals = p->totals,
                            .out = out,
                            .repeats = 1,
-                           .centre_delta2 = fitq_delta(code)};
+                           .centre_delta2 = code == 3 && !(mode & 1) ? 0 : fitq_delta(code)};
     stats[4] = 0;
     unsigned dma = 0, hmx = 0, store = 0;
     uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
     stats[5] = workers;
     stats[6] = fixed + limit * ROW_BYTES;
-    if (!job.packed && (code == 5 || code == 7 || code == 16)) addresses(job.indices, code);
+    if (!job.packed && (code == 3 || code == 5 || code == 7 || code == 16)) addresses(job.indices, code);
     const uint8_t *sums = x + m * k, *alpha = sums + m * k / 32, *unit = (mode & 1) ? alpha + m * k / 32 : 0;
 #define COPY(dst, src, len) push(dq, &pending, dst, src, len, len, len, 1)
     /* For a fused M64 panel, x already lives in VTCM. Gate/up use the
@@ -150,7 +151,9 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                 /* Weight/activation and HMX output banks alternate. Sums and
                  * alphas live one stage longer, through the HVX combine. */
                 job.decode = i < blocks;
-                job.combine = i >= 2;
+                /* Ordered T1p5 gate/up consume the raw HMX history in mid.
+                 * Avoid materializing a QFloat projection that would be discarded. */
+                job.combine = i >= 2 && !(history && code == 3 && mode == 1);
                 struct fitq_meta *readout = meta + (i + 1) % 3;
                 job.sums =
                     resident_scale && job.combine ? (const int32_t *)sums + (i - 2) * 64 : readout->sums;
@@ -240,6 +243,71 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     oxn_hvx_pool_leave(pool);
     return 0;
 bad:
+    drain(dq, &pending);
+    oxn_hvx_pool_leave(pool);
+    return 3;
+}
+
+/* Keep a row panel resident while prefetching the next 32 columns.
+ * The output DMA scatters contiguous row segments to their final stride. */
+int oxn_bf16_run(uint8_t *v, unsigned bytes, dma_queue *dq, struct oxn_hvx_pool *pool,
+                 const uint16_t *x, const uint16_t *w, uint8_t *y, const uint32_t *a, uint32_t *stats) {
+    unsigned m = a[3], k = a[4], n = a[5], mode = a[7], pending = 0;
+    unsigned wb = k * 64, limit = 512, count = mode == 2 ? 3 : 2;
+    /* Two half outputs occupy the same space as one FP32 output. */
+    while (limit && 2048 + count * wb + limit * ((mode == 2 ? 6 : 4) * k + 128) > bytes) limit /= 2;
+    if (limit < 32) return 1;
+    if (!oxn_hvx_pool_enter(pool)) return 2;
+    uint64_t start = HAP_perf_get_qtimer_count();
+    volatile uint32_t *sc = (void *)v;
+    for (unsigned i = 0; i < 64; i++) sc[i] = i < 32 ? 0x3c00 : 0;
+    uint16_t *banks = (void *)(v + 2048), *act = banks + count * (wb / 2);
+    uint32_t *input = (void *)(act + (mode == 2 ? limit * k : 0));
+    uint32_t *out = input + limit * k;
+    struct bf16_job job = {.k = k, .mode = mode, .act = act, .x = input};
+    for (unsigned r = 0; r < m; r += limit) {
+        unsigned rows = job.rows = m - r < limit ? m - r : limit, xb = rows * k * 4;
+        if (!push(dq, &pending, input, x + 2 * r * k, xb, xb, xb, 1)) goto bad_bf;
+        drain(dq, &pending);
+        if (!push(dq, &pending, banks, w, wb, wb, wb, 1)) goto bad_bf;
+        if (mode != 2) {
+            job.out = out;
+            for (unsigned c = 0; c < n; c += 32) {
+                drain(dq, &pending);
+                if (c + 32 < n && !push(dq, &pending, banks + ((c + 32) & 32) * k,
+                                        w + (c + 32) * k, wb, wb, wb, 1)) goto bad_bf;
+                job.w = banks + (c & 32) * k;
+                oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_bf16, &job);
+                oxn_hvx_pool_wait(pool);
+                if (!push(dq, &pending, y + (r * n + c) * 4, out, n * 4, 128, 128, rows)) goto bad_bf;
+            }
+        } else {
+            oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_bf16_act, &job);
+            oxn_hvx_pool_wait(pool);
+            /* Tick i converts panel i, computes i-1 and drains i-2. The
+             * DMA engine fills bank i+1 while HVX and HMX are busy. */
+            unsigned panels = n / 32;
+            for (unsigned i = 0; i < panels + 2; i++) {
+                drain(dq, &pending);
+                if (i + 1 < panels && !push(dq, &pending, banks + (i + 1) % 3 * 32 * k,
+                                            w + (i + 1) * 32 * k, wb, wb, wb, 1)) goto bad_bf;
+                job.w = i < panels ? banks + i % 3 * 32 * k : 0;
+                job.out = i >= 2 ? out + (i % 2) * rows * 16 : 0;
+                oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_bf16_panel, &job);
+                if (i && i <= panels)
+                    oxn_hmx_dot_block((uint16_t *)(out + ((i - 1) % 2) * rows * 16), 1, 1, act,
+                                      banks + (i - 1) % 3 * 32 * k, (uint16_t *)v, rows / 32, 1, k / 32);
+                oxn_hvx_pool_wait(pool);
+                if (i >= 2 && !push(dq, &pending, y + (r * n + (i - 2) * 32) * 2, job.out,
+                                    n * 2, 64, 64, rows)) goto bad_bf;
+            }
+        }
+        drain(dq, &pending);
+    }
+    stats[0] = HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - start);
+    oxn_hvx_pool_leave(pool);
+    return 0;
+bad_bf:
     drain(dq, &pending);
     oxn_hvx_pool_leave(pool);
     return 3;

@@ -34,6 +34,7 @@ fn fastrpc_library_path_separators() {
     }
 }
 
+pub mod bf16;
 pub mod emu;
 pub mod fitq;
 pub mod tiles;
@@ -142,6 +143,7 @@ pub const CAP_NEMO_MXFP4_MOE: u32 = 1 << 26;
 pub const CAP_NEMO_GDP: u32 = 1 << 27;
 pub const CAP_CERT_INT: u32 = 1 << 29;
 pub const OP_CERT_INT: u32 = 29;
+pub const OP_BF16_GEMM: u32 = 32;
 pub const OP_FITQ2_MOE: u32 = 31;
 pub const CAP_FITQ2_MOE: u32 = 1 << 31;
 pub const OP_FITQ2_GEMM: u32 = 30;

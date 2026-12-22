@@ -36,7 +36,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
         nw += ff / 8;
         for (unsigned p = 0; p < 3; p++) {
             unsigned c = (codes >> (8 * p)) & 255, n = p == 2 ? k : ff;
-            if (!((c >= 4 && c <= 8) || c == 12 || c == 16)) return 2;
+            if (!((c >= 3 && c <= 8) || c == 12 || c == 16)) return 2;
             nw += k * ff / 16 * c + 4 + 4 * n + n / 8;
         }
     }
@@ -51,7 +51,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
     /* Only bank one is free: bank zero holds prefetched down weights. */
     uint8_t *idle = v + sizeof(struct fitq_bank);
     uint8_t *history = up + 256 * ff;
-    struct fitq_mid mid = {.gate = (float *)gate,
+    struct fitq_mid mid = {.relaxed = a[7] & 8, .gate = (float *)gate,
                            .up = (float *)up,
                            .panel = act + down_off,
                            .blocks = k / 128,
@@ -105,7 +105,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                     refine_cycles += longest;
                 }
                 uint32_t args[8] = {
-                    a[7], 0, 0, 64, p == 2 ? ff : k, p == 2 ? k : ff, (codes >> (8 * p)) & 255, 1};
+                    a[7], 0, 0, 64, p == 2 ? ff : k, p == 2 ? k : ff, (codes >> (8 * p)) & 255, (a[7] & 8) ? 3 : 1};
                 uint32_t st[10];
                 next.k = p == 1 ? ff : k;
                 next.n = p == 1 ? k : ff;

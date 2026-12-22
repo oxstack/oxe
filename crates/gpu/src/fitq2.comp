@@ -1,7 +1,7 @@
 #version 450
 #extension GL_EXT_integer_dot_product : require
 // One lane decodes four consecutive K steps for a column, reusing each
-// packed weight across up to four activation rows. No unpacked weight arena.
+// packed weight across up to eight activation rows. No unpacked weight arena.
 layout(local_size_x=64) in;
 layout(binding=0,std430) readonly buffer Streams { uint w[]; };
 layout(binding=1,std430) readonly buffer Input {
@@ -70,20 +70,28 @@ void main() {
     if (n>=cols) return;
     uint stripes = raw!=0 ? blocks : 1;
     uint first = gl_GlobalInvocationID.y/stripes*ROWS;
-    float z[4] = float[4](0,0,0,0);
+    float z[ROWS];
+    for (uint i=0; i<ROWS; ++i) z[i]=0.0;
     for (uint b=gl_GlobalInvocationID.y%stripes; b<blocks; b+=stripes) {
-        int acc[4] = int[4](0,0,0,0);
+        int acc[ROWS];
+        for (uint i=0; i<ROWS; ++i) acc[i]=0;
         for (uint j=0; j<8; ++j) {
             uint tile = (8*b+j)*(cols/16)+n/16;
             uvec4 q = decode(tile*(2*B+8*F),n%16);
             uint stride = blocks*34;
             uint a = cols+(first*blocks+b)*34+2+j*4;
             acc[0] = dot16(acc[0],a,q);
-#if ROWS == 4
-            // The driver pads the final group of activations to four rows.
+#if ROWS >= 4
+            // The driver pads the final group of activations to ROWS.
             acc[1] = dot16(acc[1],a+stride,q);
             acc[2] = dot16(acc[2],a+2*stride,q);
             acc[3] = dot16(acc[3],a+3*stride,q);
+#endif
+#if ROWS == 8
+            acc[4] = dot16(acc[4],a+4*stride,q);
+            acc[5] = dot16(acc[5],a+5*stride,q);
+            acc[6] = dot16(acc[6],a+6*stride,q);
+            acc[7] = dot16(acc[7],a+7*stride,q);
 #endif
         }
         for (uint i=0; i<ROWS && first+i<rows; ++i) {

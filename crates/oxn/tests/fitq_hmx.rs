@@ -2,7 +2,7 @@ use oxn::{
     emu::Emu,
     fitq::{Code::*, *},
 };
-const CODES: [Code; 7] = [Fq2, Fq2p5, Fq3, Fq3p5, Fq4, Fq6, Plain8];
+const CODES: [Code; 8] = [T1p5, Fq2, Fq2p5, Fq3, Fq3p5, Fq4, Fq6, Plain8];
 fn inputs(s: Shape) -> (Vec<i8>, Vec<u8>) {
     let mut state = 0x34129481u32;
     let mut next = || {
@@ -239,7 +239,7 @@ fn live_sweep() {
 fn live_benchmark() {
     use oxn::{w8a8_weight_bytes, Backend, GemmW8a8Args};
     let mut d = oxn::device::Device::open(1).unwrap();
-    for (code, n) in [(Fq2p5, 512), (Fq3p5, 512), (Fq6, 2048)] {
+    for (code, n) in [(T1p5, 512), (Fq2p5, 512), (Fq3p5, 512), (Fq6, 2048)] {
         let (m, k) = (2048, 2048);
         let s = Shape { m, k, n, code };
         let (a, w) = inputs(s);
@@ -745,6 +745,39 @@ mod moe_bench {
 
     #[test]
     #[ignore = "Hexagon v73, M64 per expert, median of nine warm iterations"]
+    fn live_relaxed_bench() {
+        let mut d = Device::open(1).unwrap();
+        for codes in [[Fq2p5, Fq3p5, Fq2p5], [T1p5; 3]] {
+            let f = Fixture::new(M, K, I, codes);
+            for count in [1, 8, 32] {
+                let experts = vec![f.expert(M); count];
+                let mut stage = Staging::for_moe(&mut d, K, I, &experts).unwrap();
+                let mut batch = stage.prepare_moe(K, I, &experts, 0).unwrap();
+                let mut y = vec![0.; count * M * K];
+                eprintln!("{codes:?} experts={count}");
+                median("resident", || batch.run(&mut y).unwrap().us);
+                let reference = y.clone();
+                median("relaxed", || batch.run_qfloat(&mut y).unwrap().us);
+                assert!(y.iter().all(|x| x.is_finite()));
+                let err: f64 = y
+                    .iter()
+                    .zip(&reference)
+                    .map(|(x, y)| f64::from(x - y).powi(2))
+                    .sum();
+                let norm: f64 = reference.iter().map(|x| f64::from(*x).powi(2)).sum();
+                let relative = (err / norm).sqrt();
+                eprintln!(
+                    "different={} relative_rmse={relative}",
+                    y.iter().zip(&reference).filter(|(x, y)| x != y).count()
+                );
+                assert!(relative < 0.01);
+                batch.run(&mut y).unwrap();
+                assert_eq!(y, reference);
+            }
+        }
+    }
+    #[test]
+    #[ignore = "requires Hexagon v73"]
     fn live_ffn_bench() {
         let mut d = Device::open(1).unwrap();
         let f = Fixture::new(M, K, I, [Fq2p5, Fq3p5, Fq2p5]);
@@ -1191,4 +1224,33 @@ fn live_dense_benchmark() {
         eprintln!("140 dense DSP calls total_us={total}");
     }
     d.close().unwrap();
+}
+
+#[test]
+fn t1p5_circular_history() {
+    // Independent one-bit-at-a-time implementation of the 384-bit ring.
+    let s = Shape {
+        m: 64,
+        k: 128,
+        n: 32,
+        code: T1p5,
+    };
+    let w: Vec<_> = (0..s.sizes(false).unwrap()[1])
+        .map(|i| (i * 73 + 25) as u8)
+        .collect();
+    for t in 0..64 {
+        let mut state = 0u32;
+        for i in 360 + 6 * (t + 1)..384 + 6 * (t + 1) {
+            let b = i % 384;
+            state = state * 2 + u32::from(w[(b / 8) ^ 3] >> (7 - b % 8) & 1);
+        }
+        let r = state.wrapping_mul([0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded][t % 4]);
+        let expected = r
+            .wrapping_add((r & 0x87878787).wrapping_mul(17))
+            .to_le_bytes();
+        assert_eq!(
+            reference_step(s, &w, t / 4, t % 4 * 4).map(|q| q as u8 ^ 128),
+            expected
+        );
+    }
 }

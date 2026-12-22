@@ -31,3 +31,13 @@ struct fitq_job {
 void oxn_hvx_w8a8_fitq_decode(void *, uint32_t, uint32_t);
 void oxn_hvx_w8a8_fitq_combine(void *, uint32_t, uint32_t);
 void oxn_hvx_w8a8_fitq_worker(void *, uint32_t, uint32_t);
+
+struct bf16_job {
+    const uint32_t *x;
+    uint16_t *w, *act;
+    uint32_t *out;
+    unsigned rows, k, mode;
+};
+void oxn_hvx_w8a8_bf16(void *, uint32_t, uint32_t);
+void oxn_hvx_w8a8_bf16_act(void *, uint32_t, uint32_t);
+void oxn_hvx_w8a8_bf16_panel(void *, uint32_t, uint32_t);

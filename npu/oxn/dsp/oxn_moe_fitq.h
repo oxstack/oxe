@@ -5,7 +5,7 @@
 struct fitq_mid {
     float *gate, *up;
     uint8_t *panel, *sign;
-    unsigned width, blocks;
+    unsigned width, blocks, relaxed;
     atomic_uint next;
     const uint8_t *history;
     const int32_t *sums;

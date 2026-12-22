@@ -176,7 +176,7 @@ fn parity() {
         ] {
             let batch = Batch::new(Shape { code, m: 64, k, n });
             let mut raw = vec![0; 64 * k / 128 * n];
-            for m in [1, 4, 8, 16, 64] {
+            for m in [1, 4, 8, 9, 16, 64] {
                 let shape = Shape { code, m, k, n };
                 let read = |start: usize, dst: &mut [u32]| {
                     for (i, v) in dst.iter_mut().enumerate() {
@@ -209,7 +209,7 @@ fn parity() {
                         assert_eq!(v, expected, "{shape:?} mb={mb} col={col}");
                     }
                 }
-                if (n == 512 && m == 8) || (n == 248320 && m == 1) {
+                if (n == 512 && m == 8) || (n == 248320 && matches!(m, 1 | 8)) {
                     let mut scaled = Plan::load(shape, Mode::Scaled, read).unwrap();
                     let mut z = vec![0.; m * n];
                     scaled.run(&x, Output::Scaled(&mut z)).unwrap();
@@ -223,7 +223,7 @@ fn parity() {
                     }
                 }
             }
-            eprintln!("{code:?} K={k} N={n} M=1,4,8,16,64: zero integer mismatches");
+            eprintln!("{code:?} K={k} N={n} M=1,4,8,9,16,64: zero integer mismatches");
         }
     }
 }

@@ -35,6 +35,8 @@ impl CodeId {
             ($id:literal) => {
                 if m == 1 {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_gemv.spv"))
+                } else if m >= 8 {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_eight.spv"))
                 } else {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, ".spv"))
                 }
@@ -163,7 +165,15 @@ impl Plan {
             return Err("FITQ host import exceeds single descriptor limit".into());
         }
         let mut panels = Vec::new();
-        let input = vec![0; 5 + n.min(max_cols) + m.next_multiple_of(4) * blocks * 34];
+        // Small expert panels lose occupancy with eight accumulators.
+        let rows = if m == 1 {
+            1
+        } else if m >= 8 && n >= 65536 {
+            8
+        } else {
+            4
+        };
+        let input = vec![0; 5 + n.min(max_cols) + m.next_multiple_of(rows) * blocks * 34];
         for start in (0..n).step_by(max_cols) {
             let cols = (n - start).min(max_cols);
             let kernel = Kernel {
@@ -172,8 +182,11 @@ impl Plan {
                     input.len() * 4,
                     m * stripes * cols * 4,
                 ],
-                code: code.shader(m),
-                groups: Some([cols.div_ceil(64) as u32, (m.div_ceil(4) * stripes) as u32]),
+                code: code.shader(rows),
+                groups: Some([
+                    cols.div_ceil(64) as u32,
+                    (m.div_ceil(rows) * stripes) as u32,
+                ]),
                 cache_readback: true,
                 ffn: false,
             };

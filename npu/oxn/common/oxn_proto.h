@@ -59,6 +59,10 @@ enum oxn_op {
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
     OXN_OP_DSA    = 25, /* FP16 HMX DeepSeek Sparse Attention (resident <=4096, streaming <=65535); see common/oxn_dsa_check.h */
     OXN_OP_CERT_INT = 29, /* ACT, OUT, count of independent 64x32x32 integer tiles */
+    /* x,w,y slots, M,K,N, zero, mode. Row-major FP32 x, BF16 w tiles per oxn_tiles.h.
+     * Y [M,N] FP32 (0 ordered, host replays NaN lanes, 1 QFloat),
+     * or mode 2 HMX row-major halves. Reserve 4*M*N bytes. */
+    OXN_OP_BF16_GEMM = 32,
     OXN_OP_FITQ2_MOE = 31,
     OXN_OP_FITQ2_GEMM = 30, /* see FITQ2 wire contract below */
     OXN_OP_VTCM_DRAFT = 26, /* 100%-VTCM-resident INT8 2-layer Transformer micro-drafter; see common/oxn_vtcm_draft_check.h */
@@ -103,7 +107,7 @@ enum oxn_op {
 
 /* FITQ2_MOE: x,w,y distinct slots, experts (1..32), K (<=2048), I (<=512),
  * a[6] = 4-byte aligned w byte offset (<64 MiB); a[7] = flags: bit 0 profile,
- * bit 1 FP16 output, bit 2 resident transpose. Other arguments zero.
+ * bit 1 FP16 output, bit 2 resident transpose, bit 3 approximate A8 (skip half-step replay). Other arguments zero.
  * K,I multiples of 128. x starts with 32 pairs of u32:
  * real M (1..2048), gate/up/down code bytes low first, high byte zero.
  * Then per expert ceil(M/64) M64 FITQ2 panels (activation, sums, alpha;
@@ -111,10 +115,10 @@ enum oxn_op {
  * compressed bytes then unit, row scales, output sign bits), then I input
  * sign bits for down. y concatenates unpadded M*K FP32 expert outputs.
  * FP16 mode packs halves contiguously in the same FP32-sized mapping.
- * Transpose changes only codes 5 and 7, in groups of 128 columns x 16 K:
+ * Transpose changes only codes 3, 5 and 7, in groups of 128 columns x 16 K:
  * 4 tiles of 32 lanes. First vector packs each tile's high coarse byte per
  * lane, followed by 4 low word vectors (5) or 2 paired low halfword vectors
- * and 4 fine vectors (7). Original per-16-column ring order is unchanged.
+ * (3 and 7) and 4 additional fine vectors (7 only). Original per-16-column ring order is unchanged.
  * v[0:2] DSP us/cycles, v[2:4] exposed weight wait/HMX cycles, v[4:7] as
  * GEMM, v[7] A8 refinements, v[8:11] worker-zero gate/up/down decode cycles,
  * v[11] mid cycles. Profile replaces v[4:7] with worker-zero combine, output
@@ -122,9 +126,11 @@ enum oxn_op {
  * payload <=64 MiB. */
 
 /* FITQ2: a[0..5] = x,w,y slots (distinct, offset zero), M,K,N.
- * a[6] = twice bits per weight (4,5,6,7,8,12,16); a[7] = mode:
+ * a[6] = twice bits per weight (3,4,5,6,7,8,12,16); a[7] = mode:
  * 0 exact i32 twice-centred dot, 1 scaled FP32 + signed H128,
- * 2 exact plus isolated decode timing. a[8..13] reserved zero.
+ * 2 exact plus isolated decode timing, 3 scaled QFloat + signed H128.
+ * T1p5 (model ID 7, DSP 3) raw dots use offset 128. Scaled modes
+ * correct to centre 126.35546875 in units of 1/256. a[8..13] reserved zero.
  * x: [K/128,M/64,4] activation.ub croutons, then [K/128,M] i32
  * sums, then (scaled only) same shape f32 alpha, f32 unit, N f32
  * row scales, N sign bits (LSB first). w: input-major packed tiles

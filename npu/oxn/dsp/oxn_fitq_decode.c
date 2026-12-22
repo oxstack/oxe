@@ -13,6 +13,13 @@ static inline V mul32(V x, uint32_t k) {
     V high = Q6_Vw_vmpyie_VwVuh(x, Q6_V_vsplat_R(k >> 16));
     return Q6_Vw_vmpyieacc_VwVwVuh(Q6_Vw_vasl_VwR(high, 16), x, Q6_V_vsplat_R(k));
 }
+/* The trellis recurrence wraps across bytes within each 32-bit word. */
+static inline V trellis(V x, unsigned p) {
+    const uint32_t syav[] = {0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded};
+    V r = mul32(x, syav[p]);
+    V low = r & Q6_V_vsplat_R(0x87878787);
+    return (r + low + Q6_Vw_vasl_VwR(low, 4)) ^ Q6_V_vsplat_R(0x80808080);
+}
 static inline V nib(V x) {
     return (x & Q6_V_vsplat_R(0x0f0f0f0f)) + (Q6_Vuw_vlsr_VuwR(x, 4) & Q6_V_vsplat_R(0x0f0f0f0f));
 }
@@ -25,9 +32,9 @@ static inline void finish_tile(struct fitq_job *j, unsigned tile, V sum) {
     bias[1] = bias[3] = bias[5] = Q6_V_vzero() - Q6_Vw_vasl_VwR(sum, 7);
 }
 
-/* Native FQ2/3/4/6 use adjacent ring pairs. For resident FQ2.5/3.5,
+/* Native FQ2/3/4/6 use adjacent ring pairs. For resident T1p5/FQ2.5/3.5,
  * 128-column groups have one byte plane, four low words (two
- * paired halfword vectors for FQ3.5), then four optional fine planes.
+ * paired halfword vectors for T1p5/FQ3.5), then four optional fine planes.
  * Rotate the previous column into each lane, swapping the two wrap lanes
  * to preserve independent 16-column rings. No gather or expanded DDR. */
 static inline __attribute__((always_inline)) void decode_packed(struct fitq_job *j, unsigned tid, unsigned nw,
@@ -72,9 +79,9 @@ static inline __attribute__((always_inline)) void decode_packed(struct fitq_job 
                 const V *src = (const V *)j->bank->compressed + (h * (j->cols / 128) + tile / 4) * code;
                 hi = Q6_Vuw_vlsr_VuwR(src[0], 8 * t) & Q6_V_vsplat_R(255);
                 lo = src[1 + (code == 5 ? t : t / 2)];
-                if (code == 7) {
+                if (code == 3 || code == 7) {
                     lo = (Q6_Vuw_vlsr_VuwR(lo, 16 * (t % 2)) & Q6_V_vsplat_R(65535)) | Q6_Vw_vasl_VwR(hi, 16);
-                    fine = src[3 + t];
+                    if (code == 7) fine = src[3 + t];
                 }
             }
             V prev = Q6_V_vdelta_VV(Q6_V_vror_VR(lo, 124), *(const V *)wrap);
@@ -82,7 +89,7 @@ static inline __attribute__((always_inline)) void decode_packed(struct fitq_job 
             for (unsigned p = 0; p < 4; p++) {
                 V x = lo;
                 if (p != 3) {
-                    if (code != 5 && code != 7) {
+                    if (code != 3 && code != 5 && code != 7) {
                         unsigned shift = 8 * (3 - p);
                         x = Q6_Vuw_vlsr_VuwR(lo, shift) | Q6_Vw_vasl_VwR(prev, 32 - shift);
                     } else if (code == 5) {
@@ -96,7 +103,9 @@ static inline __attribute__((always_inline)) void decode_packed(struct fitq_job 
                     }
                 }
                 V q = nib(mul32(x, k0[p]));
-                if (code == 12) {
+                if (code == 3) {
+                    q = trellis(x, p);
+                } else if (code == 12) {
                     q += nib(mul32(x, k1[p]));
                     V f = Q6_Vuw_vlsr_VuwR(p < 2 ? fine : odd, 4 * (p % 2)) & Q6_V_vsplat_R(0x0f0f0f0f);
                     q = Q6_Vb_vadd_VbVb(q, Q6_Vb_vadd_VbVb(q, q));
@@ -149,8 +158,10 @@ static inline __attribute__((always_inline)) void decode_stripes(struct fitq_job
                          * one bit so an exactly aligned ring window contributes zero. */
                         V x = Q6_Vw_vlsr_VwVw(q, s) |
                               Q6_Vw_vasl_VwVw(Q6_Vw_vasl_VwR(tmp[4 + p], 1), Q6_V_vsplat_R(31) - s);
-                        if (code == 7) x &= Q6_V_vsplat_R(0xffffff);
-                        q = nib(mul32(x, k0[p]));
+                        if (code == 3 || code == 7) x &= Q6_V_vsplat_R(0xffffff);
+                        if (code == 3) {
+                            q = trellis(x, p);
+                        } else q = nib(mul32(x, k0[p]));
                         if (code == 5) {
                             V b = mul32(x, k1[p]);
                             q += b & Q6_V_vsplat_R(0x0f0f0f0f);
@@ -175,13 +186,18 @@ static inline __attribute__((always_inline)) void decode_stripes(struct fitq_job
 void oxn_hvx_w8a8_fitq_decode(void *ctx, uint32_t tid, uint32_t nw) {
     struct fitq_job *j = ctx;
     if (j->packed) {
-        if (j->code == 5)
+        if (j->code == 3)
+            decode_packed(j, tid, nw, 3);
+        else if (j->code == 5)
             decode_packed(j, tid, nw, 5);
         else
             decode_packed(j, tid, nw, 7);
         return;
     }
     switch (j->code) {
+    case 3:
+        decode_stripes(j, tid, nw, 3);
+        break;
     case 5:
         decode_stripes(j, tid, nw, 5);
         break;
@@ -327,6 +343,17 @@ static inline void rotate_exact(float *row, const uint8_t *sign) {
     for (unsigned i = 0; i < 128; i++)
         row[i] *= sign && ((sign[i / 8] >> (i % 8)) & 1) ? -0.08838834764831845f : 0.08838834764831845f;
 }
+static inline void store_half(struct fitq_job *j, V *acc, unsigned m) {
+    if (j->half) {
+        V z = Q6_V_vzero();
+        for (unsigned i = m * j->cols; i < (m + 4) * j->cols; i += 64) {
+            V a = Q6_Vqf32_vadd_VsfVsf(acc[i / 32], z);
+            V b = Q6_Vqf32_vadd_VsfVsf(acc[i / 32 + 1], z);
+            *(V *)(j->half + i) = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(b, a)));
+        }
+    }
+}
+
 static inline __attribute__((always_inline)) void
 scaled_combine(struct fitq_job *j, unsigned tid, unsigned nw, unsigned first, unsigned last, unsigned cols) {
     /* Use panel-local rows for both M64 and larger panels. Between K blocks
@@ -344,7 +371,7 @@ scaled_combine(struct fitq_job *j, unsigned tid, unsigned nw, unsigned first, un
     for (unsigned m = tid * 4; m < rows; m += nw * 4) {
         V bias[4], scale[4];
         V correction = mul32(((const V *)j->sums)[m / 32], (uint32_t)j->centre_delta2);
-        V alpha = mul(((const V *)j->alpha)[m / 32], fp(.5f));
+        V alpha = mul(((const V *)j->alpha)[m / 32], fp(j->code == 3 ? 1.f / 256 : .5f));
 #pragma unroll
         for (unsigned r = 0; r < 4; r++) {
             V perm = ctl ^ Q6_Vb_vsplat_R(((m + r) % 32) * 4);
@@ -358,7 +385,7 @@ scaled_combine(struct fitq_job *j, unsigned tid, unsigned nw, unsigned first, un
             unpack(out[i], out[stride + i], out[2 * stride + i], dots, dots + 1, dots + 2, dots + 3);
 #pragma unroll
             for (unsigned r = 0; r < 4; r++) {
-                V dot = dots[r] + dots[r] + bias[r];
+                V dot = (j->code == 3 ? Q6_Vw_vasl_VwR(dots[r], 8) : dots[r] + dots[r]) + bias[r];
                 unsigned offset = (m + r) * step + n;
                 V *y = acc + offset;
                 V val = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dot), scale[r]);
@@ -371,14 +398,7 @@ scaled_combine(struct fitq_job *j, unsigned tid, unsigned nw, unsigned first, un
             for (unsigned r = 0; r < 4; r++)
                 for (unsigned n = 0; n < cols; n += 128)
                     oxn_hvx_w8a8_fitq_rotate(acc + (m + r) * step + n / 32, j->sign + n / 8);
-        if (last && j->half) {
-            V z = Q6_V_vzero();
-            for (unsigned i = m * cols; i < (m + 4) * cols; i += 64) {
-                V a = Q6_Vqf32_vadd_VsfVsf(acc[i / 32], z);
-                V b = Q6_Vqf32_vadd_VsfVsf(acc[i / 32 + 1], z);
-                *(V *)(j->half + i) = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(b, a)));
-            }
-        }
+        if (last) store_half(j, acc, m);
     }
 }
 
@@ -405,7 +425,7 @@ void oxn_hvx_w8a8_fitq_combine(void *ctx, uint32_t tid, uint32_t nw) {
         return;
     }
     /* Mode 3 shares the mode 1 layout and explicitly opts into QFloat. */
-    if (!j->fused && j->mode == 1) {
+    if (j->mode == 1 && (!j->fused || (j->fused == 2 && j->code == 3))) {
         oxn_hvx_w8a8_fitq_scaled(j, tid, nw);
         return;
     }
@@ -536,7 +556,7 @@ static inline V replay_add(V a, V b, V *bad) {
     aligned |= nonzero(rhs ^ Q6_Vw_vasl_VwVw(aligned, delta)) & Q6_V_vsplat_R(1);
     V sum = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), x ^ y), lhs - aligned, lhs + aligned);
     V shift = Q6_Vuw_vcl0_Vuw(sum);
-    return rounded(Q6_Vw_vasl_VwVw(sum, shift), ex + Q6_V_vsplat_R(4) - shift, x & nonzero(sum), bad);
+    return rounded(Q6_Vw_vasl_VwVw(sum, shift), ex + Q6_V_vsplat_R(4) - shift, (x & nonzero(sum)) | (a & b), bad);
 }
 static inline int exceptional(V bad) {
     for (unsigned i = 64; i >= 4; i /= 2) bad |= Q6_V_vror_VR(bad, i);
@@ -556,7 +576,7 @@ static inline V replay_dot(struct fitq_mid *j, unsigned p, unsigned b, unsigned 
     V mid = Q6_Vuw_vlsr_VuwR(base[i + stride], shift) & mask;
     V hi = Q6_Vw_vasr_VwR(Q6_Vw_vasl_VwR(base[i + 2 * stride], 24 - shift), 24);
     V dot = lo | Q6_Vw_vasl_VwR(mid, 8) | Q6_Vw_vasl_VwR(hi, 16);
-    return dot + dot + Q6_V_vsplat_R((uint32_t)j->delta[p] * j->sums[b * 64 + row]);
+    return (j->delta[p] == 421 ? Q6_Vw_vasl_VwR(dot, 8) : dot + dot) + Q6_V_vsplat_R((uint32_t)j->delta[p] * j->sums[b * 64 + row]);
 }
 static __attribute__((noinline)) int oxn_hvx_w8a8_replay_projection(struct fitq_mid *j, unsigned p,
                                                                     unsigned col, unsigned row, float *acc) {
@@ -564,7 +584,7 @@ static __attribute__((noinline)) int oxn_hvx_w8a8_replay_projection(struct fitq_
     V bad = Q6_V_vzero(), zero = Q6_V_vzero();
     V y[4] = {zero, zero, zero, zero};
     for (unsigned b = 0; b < j->blocks; b++) {
-        V a = checked_input(fp(.5f * j->alpha[b * 64 + row]), &bad);
+        V a = checked_input(fp((j->delta[p] == 421 ? 1.f / 256 : .5f) * j->alpha[b * 64 + row]), &bad);
 #pragma unroll 1
         for (unsigned l = 0; l < 4; l++) {
             V prod = replay_mul(Q6_Vsf_equals_Vw(replay_dot(j, p, b, col, row, l)), a, &bad);
@@ -622,7 +642,7 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_fitq_scaled(struct fitq_job *
             bias[r] = Q6_V_vdelta_VV(correction, perm);
             V bad = Q6_V_vzero();
             V a = checked_input(Q6_V_vdelta_VV(alpha, perm), &bad);
-            scale[r] = replay_mul(a, fp(.5f), &bad);
+            scale[r] = replay_mul(a, fp(j->code == 3 ? 1.f / 256 : .5f), &bad);
             flags[r] = bad;
         }
         for (unsigned n = 0; n < step; n++) {
@@ -630,7 +650,7 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_fitq_scaled(struct fitq_job *
             V dots[4];
             unpack(out[i], out[stride + i], out[2 * stride + i], dots, dots + 1, dots + 2, dots + 3);
             for (unsigned r = 0; r < 4; r++) {
-                V dot = dots[r] + dots[r] + bias[r];
+                V dot = (j->code == 3 ? Q6_Vw_vasl_VwR(dots[r], 8) : dots[r] + dots[r]) + bias[r];
                 V *y = acc + (m + r) * step + n;
                 V bad = flags[r];
                 V prev = j->first ? Q6_V_vzero() : checked_input(*y, &bad);
@@ -645,7 +665,7 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_fitq_scaled(struct fitq_job *
                 if (exceptional(bad)) {
                     float *dst = (float *)y;
                     for (unsigned l = 0; l < 32; l++) {
-                        float v = (float)((int32_t *)&dot)[l] * (.5f * j->alpha[m + r]);
+                        float v = (float)((int32_t *)&dot)[l] * ((j->code == 3 ? 1.f / 256 : .5f) * j->alpha[m + r]);
                         dst[l] = (j->first ? 0.f : dst[l]) + v;
                         if (j->last) dst[l] = (dst[l] * j->unit) * j->scale[n * 32 + l];
                     }
@@ -658,6 +678,7 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_fitq_scaled(struct fitq_job *
             for (unsigned r = 0; r < 4; r++)
                 for (unsigned n = 0; n < step; n += 4)
                     oxn_hvx_w8a8_replay_rotate((float *)(acc + (m + r) * step + n), j->sign + n * 4);
+        if (j->last) store_half(j, acc, m);
     }
 }
 static __attribute__((noinline)) float oxn_hvx_w8a8_refine(float *tmp, const uint8_t *sign, unsigned step,
@@ -706,7 +727,7 @@ static __attribute__((noinline)) float oxn_hvx_w8a8_replay_block(struct fitq_mid
         if (oxn_hvx_w8a8_replay_projection(j, p, col, row_id, acc)) continue;
         for (unsigned l = 0; l < 128; l += 32) *(V *)(acc + l) = Q6_V_vzero();
         for (unsigned b = 0; b < j->blocks; b++) {
-            float a = .5f * j->alpha[b * 64 + row_id];
+            float a = (j->delta[p] == 421 ? 1.f / 256 : .5f) * j->alpha[b * 64 + row_id];
             _Alignas(128) int32_t dot[128];
             for (unsigned l = 0; l < 128; l += 32) *(V *)(dot + l) = replay_dot(j, p, b, col, row_id, l / 32);
 #pragma unroll 8
@@ -746,6 +767,16 @@ void oxn_hvx_w8a8_fitq_mid(void *ctx, uint32_t tid, uint32_t nw) {
         unsigned start = col & ~255u, width = ff - start < 256 ? ff - start : 256;
         for (unsigned r = 0; r < 4; r++) {
             unsigned off = start * 64 + (m + r) * width + col - start;
+            /* The fractional T1p5 centre exceeds the integer precision of
+             * FP32 in a block. Round each projection in the reference order. */
+            if (!j->relaxed && (j->delta[0] == 421 || j->delta[1] == 421)) {
+                unsigned stamp = HAP_perf_get_pcycles();
+                alpha[col / 128 * 64 + m + r] =
+                    oxn_hvx_w8a8_replay_block(j, col, m + r, j->gate + off, sums + col / 128 * 64 + m + r);
+                refined++;
+                refine_cycles += (unsigned)HAP_perf_get_pcycles() - stamp;
+                continue;
+            }
             V g[4], u[4];
 #pragma unroll
             for (unsigned l = 0; l < 128; l += 32) {
@@ -793,7 +824,7 @@ void oxn_hvx_w8a8_fitq_mid(void *ctx, uint32_t tid, uint32_t nw) {
             for (unsigned i = 64; i >= 4; i /= 2) err = Q6_Vw_vmax_VwVw(err, Q6_V_vror_VR(err, i));
             /* The measured peak error nearly spans the original
              * half-step guard. Do not narrow it on fixture statistics. */
-            if (replay || !(__builtin_bit_cast(float, err[0]) <= .4999f)) {
+            if (replay || (!j->relaxed && !(__builtin_bit_cast(float, err[0]) <= .4999f))) {
                 unsigned stamp = HAP_perf_get_pcycles();
                 scale =
                     oxn_hvx_w8a8_replay_block(j, col, m + r, j->gate + off, sums + col / 128 * 64 + m + r);
@@ -813,4 +844,105 @@ void oxn_hvx_w8a8_fitq_mid(void *ctx, uint32_t tid, uint32_t nw) {
     }
     j->refined[tid] = refined;
     j->refine_cycles[tid] = refine_cycles;
+}
+
+/* Each worker interleaves two activation rows during FP32 to FP16 conversion. */
+void oxn_hvx_w8a8_bf16_act(void *ctx, uint32_t tid, uint32_t nw) {
+    struct bf16_job *j = ctx;
+    for (unsigned m = tid * 2; m < j->rows; m += 2 * nw) {
+        const V *a = (const V *)(j->x + m * j->k);
+        V *dst = (V *)(j->act + (m / 32) * 32 * j->k + (m % 32) * 32);
+        for (unsigned i = 0; i < j->k / 32; i++) {
+            V lo = Q6_Vqf32_vadd_VsfVsf(a[i], Q6_V_vzero());
+            V hi = Q6_Vqf32_vadd_VsfVsf(a[i + j->k / 32], Q6_V_vzero());
+            dst[i * 16] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
+        }
+    }
+}
+
+/* HMX works on disjoint banks. Convert the next weight panel in place
+ * and undo paired rows in the previous output in one pool submission. */
+void oxn_hvx_w8a8_bf16_panel(void *ctx, uint32_t tid, uint32_t nw) {
+    struct bf16_job *j = ctx;
+    if (j->w) {
+        V *tile = (V *)j->w;
+        for (unsigned i = tid; i < j->k / 2; i += nw) {
+            V a = tile[i], z = Q6_V_vzero();
+            V lo = Q6_Vqf32_vadd_VsfVsf(Q6_Vw_vasl_VwR(a, 16), z);
+            V hi = Q6_Vqf32_vadd_VsfVsf(a & Q6_V_vsplat_R(0xffff0000), z);
+            tile[i] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
+        }
+    }
+    if (j->out) {
+        V *out = (V *)j->out;
+        for (unsigned i = tid; i < j->rows / 2; i += nw) out[i] = Q6_Vh_vdeal_Vh(out[i]);
+    }
+}
+
+/* A 24-bit activation significand times an 8-bit BF16 significand
+ * fits one word exactly. Normalize before the single RNE step. */
+static inline V bf16_product(V a, V b, V *bad) {
+    V product = Q6_Vw_vmpyie_VwVuh(fraction(a), Q6_Vuw_vlsr_VuwR(fraction(b), 16));
+    V shift = Q6_Vuw_vcl0_Vuw(product);
+    V ea = exponent(a), eb = exponent(b);
+    V sig = Q6_Vw_vasl_VwVw(product, shift) & nonzero(ea) & nonzero(eb);
+    return rounded(sig, ea + eb - Q6_V_vsplat_R(126) - shift, a ^ b, bad);
+}
+
+void oxn_hvx_w8a8_bf16(void *ctx, uint32_t tid, uint32_t nw) {
+    struct bf16_job *j = ctx;
+    const V mask = Q6_V_vsplat_R(0xffff0000);
+    const V bytes = Q6_Vw_vmpyie_VwVuh(*(const V *)lanes, Q6_V_vsplat_R(0x0404));
+    const V ctl = bytes | Q6_Vw_vasl_VwR(bytes, 16);
+    if (j->mode == 1) {
+        /* Reuse each weight vector across four independent accumulators.
+         * Broadcast from registers so scalar VTCM loads cannot serialize
+         * the worker threads at each K step. */
+        for (unsigned m = tid * 4; m < j->rows; m += nw * 4) {
+            V sums[4];
+            for (unsigned k = 0; k < j->k; k += 32) {
+                V rows[4];
+#pragma unroll
+                for (unsigned r = 0; r < 4; r++)
+                    rows[r] = *(const V *)(j->x + (m + r) * j->k + k);
+                for (unsigned i = 0; i < 32; i += 2) {
+                    V pair = ((V *)j->w)[(k + i) / 2];
+#pragma unroll
+                    for (unsigned p = 0; p < 2; p++) {
+                        V perm = ctl ^ Q6_Vb_vsplat_R((i + p) * 4);
+                        V b = p ? pair & mask : Q6_Vw_vasl_VwR(pair, 16);
+#pragma unroll
+                        for (unsigned r = 0; r < 4; r++) {
+                            V prod = Q6_Vqf32_vmpy_VsfVsf(Q6_V_vdelta_VV(rows[r], perm), b);
+                            sums[r] = k || i || p ? Q6_Vqf32_vadd_Vqf32Vqf32(sums[r], prod) : prod;
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (unsigned r = 0; r < 4; r++)
+                ((V *)j->out)[m + r] = Q6_Vsf_equals_Vqf32(sums[r]);
+        }
+        return;
+    }
+    for (unsigned m = tid; m < j->rows; m += nw) {
+        V sum = Q6_V_vzero(), bad = Q6_V_vzero();
+        for (unsigned k = 0; k < j->k; k += 32) {
+            V row = *(const V *)(j->x + m * j->k + k);
+            for (unsigned i = 0; i < 32; i += 2) {
+                V pair = ((V *)j->w)[(k + i) / 2];
+#pragma unroll
+                for (unsigned p = 0; p < 2; p++) {
+                    V a = Q6_V_vdelta_VV(row, ctl ^ Q6_Vb_vsplat_R((i + p) * 4));
+                    V b = p ? pair & mask : Q6_Vw_vasl_VwR(pair, 16);
+                    checked_input(a, &bad);
+                    checked_input(b, &bad);
+                    V prod = bf16_product(a, b, &bad);
+                    sum = replay_add(sum, prod, &bad);
+                }
+            }
+        }
+        /* NaN sentinel asks the host to replay exceptional lanes. */
+        ((V *)j->out)[m] = sum | bad;
+    }
 }
