@@ -4,41 +4,12 @@ use crate::admission::Fit;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrefillMode {
-    #[default]
-    Auto,
-    CpuOnly,
-    StrictHmx,
-    StrictHybrid,
-    W4a8Hmx,
-    W4a8W8a8Hmx,
-}
+pub use crate::opt_ins::{CpuPlacement, KvMode, PrefillMode};
 
 impl PrefillMode {
     pub fn w4a8(self) -> bool {
         matches!(self, Self::W4a8Hmx | Self::W4a8W8a8Hmx)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CpuPlacement {
-    #[default]
-    Auto,
-    Quiet,
-    AllCores,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KvMode {
-    #[default]
-    Default,
-    Q8,
-    Q4,
-    NvmePaged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -69,7 +40,7 @@ impl VariantProfile {
             return Err("context must cover max_output".into());
         }
         if strict && self.prefill.is_some_and(PrefillMode::w4a8) {
-            return Err("strict prefill cannot use W4A8 or W8A8".into());
+            return Err("Exact requires full precision when reading prompts".into());
         }
         Ok(())
     }
@@ -286,6 +257,12 @@ pub struct AdvertisedModel {
     pub kv_choices: Vec<KvMode>,
     pub variants: BTreeMap<String, VariantState>,
     pub long_ctx_1m: LongContext,
+}
+
+impl AdvertisedModel {
+    pub fn supports_long_memory(&self) -> bool {
+        self.fitq.is_none() && self.long_ctx_1m.supported
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

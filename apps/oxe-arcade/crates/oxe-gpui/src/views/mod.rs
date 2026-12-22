@@ -1,0 +1,106 @@
+//! Screen composition and navigation. State lives on OxeArcadeView.
+use super::*;
+use crate::{instruments::*, theme::*};
+#[cfg(test)]
+use core::prelude::v1::test;
+use gpui::*;
+use gpui_component::input::Input;
+
+use oxe_control::opt_ins::{self, Descriptor};
+mod agents;
+mod board;
+mod components;
+mod fleet;
+mod home;
+mod models;
+mod navigation;
+mod overlays;
+mod playground;
+mod pull;
+mod settings;
+mod telemetry;
+use components::*;
+use telemetry::*;
+
+type Cx<'a> = Context<'a, OxeArcadeView>;
+impl Render for OxeArcadeView {
+    fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let p = self.p;
+        let (name, page) = match self.page {
+            Page::Home => ("Ready  /  Start", self.home(cx)),
+            Page::Models => ("Model Cartridges", self.cartridges(cx)),
+            Page::Playground => (
+                "Oxa Playground",
+                self.playground(window.viewport_size().height, cx),
+            ),
+            Page::Fleet => ("Home Fleet", self.fleet(cx)),
+        };
+        let draft = if self.page == Page::Models {
+            self.draft_actions(cx)
+        } else {
+            None
+        };
+        let actions = draft.unwrap_or_else(|| {
+            let reload = matches!(self.page, Page::Home | Page::Models)
+                && control::address(&self.settings.endpoint).is_some();
+            let mut actions = row().flex_wrap();
+            if let Some(job) = self.busy {
+                return actions.child(muted_key(p, job));
+            }
+            if reload {
+                actions = actions.child(key(p, "Reload catalog", false, cx, |v, _, cx| {
+                    v.reload_catalog(cx)
+                }));
+            }
+            actions.child(key(p, "↻   Refresh", false, cx, |v, _, cx| v.refresh(cx)))
+        });
+        let mut main = col().flex_1().min_w_0().h_full().p_6().gap_4().child(
+            row()
+                .flex_wrap()
+                .justify_between()
+                .child(title(name))
+                .child(actions),
+        );
+        if !self.note.is_empty() {
+            main = main.child(
+                div()
+                    .id("notice")
+                    .overflow_y_scroll()
+                    .max_h(px(100.))
+                    .child(label(self.note.clone(), p.secondary)),
+            )
+        }
+        main = main.child(
+            div()
+                .id("page")
+                .track_scroll(&self.scroll)
+                .flex_1()
+                .overflow_y_scroll()
+                .child(page),
+        );
+        let mut root = div()
+            .relative()
+            .size_full()
+            .flex()
+            .text_size(px(15.))
+            .bg(rgb(p.canvas))
+            .text_color(rgb(p.text))
+            .child(self.nav(cx))
+            .child(main);
+        if let Some(which) = self.overlay {
+            root = root.child(self.overlay(which, cx))
+        }
+        if self.desktop.is_none() {
+            return root;
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.titlebar(window))
+            .child(root.flex_1().min_h_0())
+    }
+}
+
+#[cfg(test)]
+mod tests;

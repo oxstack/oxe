@@ -721,6 +721,14 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn run_models(args: &[String]) -> ! {
+    const USAGE: &str = concat!(
+        "usage: oxe models list [--config PATH] | add <path> [--kind text|image] ",
+        "[--id ID] [--ctx N] [--streamed-experts] [--hot-experts-bytes N] [--multimodal] | rm ID"
+    );
+    if matches!(args, [flag] if flag=="--help" || flag=="-h") {
+        println!("{USAGE}\n\nAvailable choices depend on the model and device. Edit profiles in models.toml or Arcade.{}", oxe_control::opt_ins::model_help());
+        std::process::exit(0);
+    }
     match args.split_first() {
         Some((verb, rest)) if verb == "list" => {
             let path = match rest {
@@ -732,9 +740,7 @@ pub fn run_models(args: &[String]) -> ! {
         }
         Some((verb, rest)) if verb == "add" => add(rest),
         Some((verb, rest)) if verb == "rm" => rm(rest),
-        _ => usage(
-            "usage: oxe models list | add <path> [--kind text|image] [--id ID] [--ctx N] [--streamed-experts] [--hot-experts-bytes N] [--multimodal] | rm ID",
-        ),
+        _ => usage(USAGE),
     }
 }
 
@@ -1868,6 +1874,12 @@ margin_bytes = 1048576
             vec![("strict_only".into(), "strict")]
         );
 
+        let mut cfg = cfg;
+        let model = cfg.models.get_mut("strict_only").unwrap();
+        model.strict_profile = serde_json::from_value(json!({
+            "prefill":"strict_hmx","placement":"quiet","kv_mode":"q8","context_window":8192
+        }))
+        .unwrap();
         let saved = cfg.to_toml();
         assert!(saved.contains("fast_mode = false"), "{saved}");
         let reparsed = Config::parse(path, &saved).unwrap();

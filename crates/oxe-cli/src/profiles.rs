@@ -127,7 +127,8 @@ impl Hardware {
                     qwen4: true,
                     moe: target.experts_bytes > 0 || target.architecture.contains("moe"),
                     trained: 1_048_576,
-                    quant: target.ple_bytes == 0,
+                    // FITQ2 has a fixed mixed 4-bit cache.
+                    quant: target.format != "fitq2" && target.ple_bytes == 0,
                     fitq: Some(target),
                     ..Default::default()
                 });
@@ -289,9 +290,14 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                     .any(|p| {
                         p.prefill.is_some_and(|v| v != PrefillMode::Auto)
                             || p.kv_mode == Some(KvMode::NvmePaged)
+                            || (target.format == "fitq2" && p.kv_mode == Some(KvMode::Q8))
+                            || (!hw.quant && p.kv_mode == Some(KvMode::Q4))
                     })
             {
-                return Err("unsupported FITQ profile".into());
+                return Err(
+                    "unsupported FITQ profile option (only Auto prefill and default chat memory are supported for FITQ2)"
+                        .into(),
+                );
             }
             let report = crate::admission_cmd::fitq_profile(
                 &m.model,

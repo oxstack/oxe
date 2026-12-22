@@ -14,13 +14,13 @@ On macOS use Xcode with the Metal compiler. If `xcrun metal --version` fails, ru
 
 Choose **▶ Start local engine** on Home or connect to a running `oxe serve`. On a fresh install, the engine starts with an empty catalog. Choose your first model under **Models**. Arcade sends SIGTERM on exit only to the listener it started. Home negotiates loopback control v1, streams status and engine job changes, and falls back to legacy discovery on older servers. It reads the model catalog on startup, on return to the window and on Refresh. Settings stores the API origin, theme, terminal and automatic check preference in `$XDG_CONFIG_HOME/oxe/arcade.json` or `~/.config/oxe/arcade.json`. The default origin is `http://127.0.0.1:8090`. Use a trusted listener. Arcade uses the managed master’s inference credential only for that master on loopback. The standalone app checks for updates once at launch by default. The managed master’s radar refreshes every two seconds while Home Fleet is visible.
 
-- **Home** requires an explicitly strict local text route for Claude Code and Codex. It opens a new terminal or copies a process-scoped command. Install Claude Code or Codex separately. The resident model can differ from your selection until the next request. The hardware readout shows **Backend unreported** until the child reports its active backend. Memory shows reported capacity only. Swap covers the supervised Linux process. Expert slots are per layer.
-- **Models** runs the bundled `oxe` or finds it on PATH. Inspect uses `oxe pull --dry-run`. Pull writes local model files and registers them on this machine. The local pull meter is separate from engine-owned download rows. Progress is per file when the CLI reports a total. After a pull, Arcade reloads the local catalog or starts the local engine. Use **Reload catalog** on Home or Models for external changes. The Q3_K_XXS preview targets streamed inference on 16 GiB systems. Allow 14.46 GB for weights and another 40.96 GB for the shared PLE on the first pull. UD-Q4_K_S uses 34.18 GB of disk. Choose **Pull FLUX.2 Klein** here or **Download FLUX.2 Klein** in an empty Create studio for the [image bundle](../../docs/IMAGES.md). Cancel keeps partial files for the next pull. The Models indicator follows the current file. Once the route appears, choose **Open in Playground**.
-- **Playground** streams chat with the selected route and displays server timings when reported. A route without an explicit mode appears as CUSTOM ROUTE. Retry resends an interrupted chat turn. Talk requires a speech model. Create accepts an optional local edit path and uploads that image to the selected endpoint when you press Develop. Image quality defaults to fast when available, with turbo and strict selectable. Create groups image routes by the advertised `base_id` and sends the exact ID for the selected mode. Older catalogs without route metadata cannot enable Create. Export saves the returned PNG.
+- **Home** requires a local Exact or Fast text model for Claude Code and Codex. It opens a new terminal or copies a process-scoped command. Install Claude Code or Codex separately. The resident model can differ from your selection until the next request. The hardware readout shows **Backend unreported** until the child reports its active backend. Memory shows reported capacity only. Swap covers the supervised Linux process. Expert slots are per layer.
+- **Models** runs the bundled `oxe` or finds it on PATH. Inspect uses `oxe pull --dry-run`. Pull writes local model files and registers them on this machine. The local pull meter is separate from engine-owned download rows. Progress is per file when the CLI reports a total. After a pull, Arcade reloads the local catalog or starts the local engine. Use **Reload catalog** on Home or Models for external changes. The Q3_K_XXS preview targets streamed inference on 16 GiB systems. Allow 14.46 GB for weights and another 40.96 GB for the shared files on the first pull. UD-Q4_K_S uses 34.18 GB of disk. Choose **Download FLUX.2 Klein** here or in an empty Create studio for the [image bundle](../../docs/IMAGES.md). Cancel keeps partial files for the next pull. The Models indicator follows the current file. Once the route appears, choose **Open in Playground**.
+- **Playground** streams chat with the selected route and displays server timings when reported. A route without an explicit mode appears as CUSTOM ROUTE. Retry resends an interrupted chat turn. Talk requires a speech model. Create accepts an optional local edit path and uploads that image to the selected endpoint when you press Develop. Image quality defaults to Fast when available, with Turbo and Exact selectable. Create groups image routes by the advertised `base_id` and sends the exact ID for the selected mode. Older catalogs without route metadata cannot enable Create. Export saves the returned PNG.
 - **Home Fleet** pairs two computers directly in Arcade. Start each local engine on Home. On the host, choose **Start as Fleet Master** and copy the address and Join Key separately. On the other machine, choose **+ Pair Computer → Join a Fleet**, paste both and select **Connect to Fleet**. Connected means the master accepted membership. Use **Chat via Local** in Playground to switch chat routing to the Fleet. **Disconnect** or quitting Arcade stops its agent. Select a healthy node for measured RTT, link throughput and warm-prefix hints. The master reports the automatic prefill decision, helper and fallback when available.
 - Arcade saves the active join credential in `~/.config/oxe/cluster-join.key` (or the XDG config directory) with mode `0600`. The master has a separate private inference key in `cluster-api.key`. While joining another fleet, Arcade preserves its own host key in `cluster-host.key`. Share the Join Key through a private channel and clear your clipboard after pasting. Prefer `oxe://`. HTTP requires a loopback or private IPv4 address, explicit port and pinned master mesh ID, and transmits credentials in clear text.
 
-**Settings → Multi-stream concurrency** lets local chats and agents take turns.
+**Settings → Share between apps** lets local chats and agents take turns.
 It defaults to on, with two requests per text model and a 250 ms minimum turn.
 Turn it off for single-stream FIFO. Restart the local engine to apply changes.
 Foreground and login launches read the same preference as
@@ -82,3 +82,40 @@ tar -xzf "$archive" --strip-components=2 -C "$HOME/.local"
 Include `~/.local/bin` in your desktop session PATH and search for **OXE Arcade** in the launcher. The private engine lives in `~/.local/lib/oxe-arcade/usr/bin`. Use its absolute `oxe` path for [MCP](../../docs/AI_SETUP.md) if you have no separate CLI installation.
 
 For Arch Linux ARM or Omarchy, copy [PKGBUILD](packaging/linux/PKGBUILD) to an empty directory, set its release version and SHA-256 from the verified archive, then run `makepkg -si`. To build from this workspace on ARM64 Linux, install the GPUI build dependencies from the Arcade CI job and `desktop-file-utils`, then run `FILE_VERSION=v0.9.0 packaging/linux/build_linux_bundle.sh /path/to/oxe-v0.9.0-linux-aarch64.tar.gz`. The script stages the matching engine archive and writes the bundle and checksum to `dist/`.
+
+## Model choices and client names
+
+**Models → Advertise to Clients** lists the names currently served by
+`/v1/models`. Editing a model adds a preview. **Save & Reload** applies the
+draft when the engine is idle. A pending reload means clients may still see
+the old names. Use **Revert** to discard unsaved changes. Only shared Exact
+and Fast text routes can be defaults for coding agents.
+
+FITQ2 cards distinguish active weights from disk size. With Low RAM enabled,
+some weights stay on disk. Use the separate RAM estimate to plan a launch.
+The engine reports which choices each model supports. Long Memory requires a
+compatible model and SSD paging.
+
+Run `oxe models --help` and `oxe settings --help` for the same explanations
+as Arcade. Settings without arguments still prints JSON.
+
+## How to add a new setting, mode, or screen
+
+1. **Define the behavior.** In [opt_ins.rs](../../crates/oxe-control/src/opt_ins.rs),
+   register a binary preference in `SWITCHES` against its defaulted `Settings`
+   field. Set `reload` for engine preferences. The CLI setter, help, checkbox
+   and trade-offs follow automatically. For an existing profile type, add its
+   typed entry under `choices!`. Model labels belong in `MODES`. New wire
+   values also need engine support, validation and capability reporting.
+2. **Compose the screen.** In `crates/oxe-gpui/src/views/`, `mod.rs` renders
+   the shell. `navigation.rs` and `overlays.rs` handle movement between
+   screens. Use `components.rs` for panels, pills, badges and explanations.
+   Follow `home.rs`, `models.rs`, `pull.rs`, `playground.rs`, `fleet.rs`,
+   `agents.rs` or `settings.rs`. Register a new page in `lib.rs` and the shell.
+   Keep telemetry formatting in `telemetry.rs`, model edits in `board.rs`
+   and revision handling in `../advertise.rs`. Desktop lifecycle actions live
+   in `../desktop.rs`.
+3. **Verify the change.** Test saved settings against older data, check
+   unsupported choices and failed saves, and run both Cargo workspaces.
+   Check the minimum window size with light and dark palettes and long model
+   aliases. Verify the live names again after reloading.

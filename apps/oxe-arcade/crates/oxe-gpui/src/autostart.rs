@@ -31,10 +31,10 @@ const ENGINE_LIMITS: &str = "MemorySwapMax=0\nLimitMEMLOCK=infinity\nTimeoutStop
 
 const MARK: &str = "Managed by OXE Arcade";
 impl Item {
-    pub fn title(self) -> &'static str {
+    pub fn descriptor(self) -> oxe_control::opt_ins::Descriptor {
         match self {
-            Engine => "Start AI engine at login",
-            Arcade => "Open OXE Arcade at login",
+            Engine => oxe_control::opt_ins::BACKGROUND,
+            Arcade => oxe_control::opt_ins::OPEN_APP,
         }
     }
     #[cfg(any(target_os = "macos", test))]
