@@ -373,10 +373,15 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
     // Charge the additional ring bytes when a full-attention draft grows.
     let extra_kv = if let Some(path) = companion_draft.as_deref().filter(|_| has_dflash2) {
         let g = gguf::Gguf::open(path).map_err(|e| format!("DFlash2: {e}"))?;
-        let bytes = |rows| {
-            model::dflash::draft_kv_bytes(&g.header, rows).ok_or("invalid DFlash2 KV dimensions")
-        };
-        bytes(ctx)?.saturating_sub(bytes(2048)?)
+        if g.header.get("dflash.block_count").is_some() {
+            let bytes = |rows| {
+                model::dflash::draft_kv_bytes(&g.header, rows)
+                    .ok_or("invalid DFlash2 KV dimensions")
+            };
+            bytes(ctx)?.saturating_sub(bytes(2048)?)
+        } else {
+            0
+        }
     } else {
         0
     };
