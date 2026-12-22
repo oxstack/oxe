@@ -294,6 +294,7 @@ fn default_decode_threads(wide: usize, pinned: bool) -> usize {
 
 fn quiet_width(wide: usize, explicit: bool) -> usize {
     match (wide, explicit) {
+        (18, false) => 12,
         (12, false) => 8,
         (8, false) => 6,
         _ => wide,
@@ -302,10 +303,65 @@ fn quiet_width(wide: usize, explicit: bool) -> usize {
 
 #[test]
 fn quiet_decode_and_prefill_share_the_benchmarked_width() {
-    for (online, width) in [(12, 8), (8, 6)] {
+    for (online, width) in [(18, 12), (12, 8), (8, 6)] {
         assert_eq!(quiet_width(online, false), width);
         assert_eq!(quiet_width(online, true), online);
     }
+}
+
+// The common quiet selector covers homogeneous X1 hosts. X2 may expose
+// distinct Prime and efficiency classes. Only trust a complete capacity set.
+fn prime_team(width: usize, mut cpus: Vec<(usize, Option<u32>)>) -> Vec<usize> {
+    if cpus.iter().all(|(_, v)| v.is_some_and(|v| v > 0)) {
+        let max = cpus.iter().filter_map(|(_, v)| *v).max();
+        cpus.retain(|(_, v)| *v == max);
+    }
+    cpus.into_iter()
+        .map(|(id, _)| id)
+        .filter(|&id| id != 0)
+        .take(width)
+        .collect()
+}
+fn quiet_team(wide: usize, explicit: bool) -> Option<Vec<usize>> {
+    let width = quiet_width(wide, explicit);
+    if explicit || wide != 18 || !cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        return sched::placement::quiet_decode_team(width);
+    }
+    if matches!(
+        std::env::var("OXE_CPU_AVOID_IRQ0").as_deref(),
+        Ok("off" | "0")
+    ) || std::env::var("OXE_ALLOW_CPU0").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    let allowed = sched::online_allowed_cpus();
+    if allowed.len() != wide {
+        return None;
+    }
+    let data =
+        sched::placement::read_cpu_tree(std::path::Path::new("/sys/devices/system/cpu")).ok()?;
+    let cpus: Vec<_> = data
+        .into_iter()
+        .filter(|c| c.online && allowed.contains(&c.id))
+        .map(|c| (c.id, c.capacity))
+        .collect();
+    if cpus.len() != wide {
+        return None;
+    }
+    let team = prime_team(width, cpus);
+    (!team.is_empty()).then_some(team)
+}
+#[test]
+fn prime_selection_uses_capacity_and_skips_irq() {
+    let mut data: Vec<_> = (0..18)
+        .map(|i| (i, Some(if i % 3 == 0 { 512 } else { 1024 })))
+        .collect();
+    assert_eq!(
+        prime_team(12, data.clone()),
+        (1..18).filter(|i| i % 3 != 0).collect::<Vec<_>>()
+    );
+    data[0].1 = None;
+    assert_eq!(prime_team(12, data), (1..=12).collect::<Vec<_>>());
 }
 
 fn pool(cpus: &[usize]) -> Result<Pools> {
@@ -353,7 +409,7 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
     let explicit_decode = std::env::var_os("OXE_NEMO_DECODE_THREADS").is_some();
     let automatic = cpus.is_empty() && cores.is_none();
     let quiet = if automatic {
-        sched::placement::quiet_decode_team(quiet_width(wide, pinned || explicit_decode))
+        quiet_team(wide, pinned || explicit_decode)
     } else {
         None
     };
@@ -371,8 +427,15 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
         None
     };
     let decode_cpus = cores.as_deref().or(quiet_decode.as_deref()).unwrap_or(cpus);
-    let spin =
-        std::env::var("OXE_NEMO_SPIN_POOL").as_deref() == Ok("1") && decode > 1 && decode <= 64;
+    let spin = match std::env::var("OXE_NEMO_SPIN_POOL") {
+        Ok(value) => value == "1",
+        Err(std::env::VarError::NotPresent) => {
+            cfg!(target_arch = "aarch64")
+                && ((!pinned && quiet.is_some()) || quiet_decode.is_some())
+        }
+        Err(_) => false,
+    } && decode > 1
+        && decode <= 64;
     let allowed = sched::online_allowed_cpus();
     let placement = if decode_cpus.is_empty() {
         &allowed[..]

@@ -38,10 +38,13 @@ impl Checkpoint {
                 bytes,
             })
         } else {
-            let bytes = path.metadata()?.len();
-            ensure(bytes <= available)?;
+            let mut bytes = 0;
+            let file = Container::open_with_admission(path, |_, size| {
+                bytes = size;
+                ensure(size <= available)
+            })?;
             Ok(Self {
-                map: Mapping::V1(Container::open(path)?),
+                map: Mapping::V1(file),
                 bytes,
             })
         }
@@ -102,10 +105,15 @@ impl Checkpoint {
             }
         };
         let r = self.record(name);
+        ensure(
+            matches!(r["rot_in"].as_u64(), Some(1 | 128))
+                && matches!(r["rot_out"].as_u64(), Some(1 | 128)),
+        )?;
         let signs = match r["sign_in"].as_str() {
             Some(id) => self.part(id, "bits")?,
             None => &[],
         };
+        ensure(signs.len() == if r["rot_in"] == 1 { 0 } else { k / 8 })?;
         let out_signs = if r["rot_out"] == 1 {
             None
         } else {

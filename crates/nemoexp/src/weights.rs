@@ -1544,7 +1544,7 @@ impl Files {
         #[cfg(feature = "npu-prefill")]
         let expert_config = if fleet { None } else { expert_config };
         #[cfg(feature = "npu-prefill")]
-        let mxfp4_mode = if fleet {
+        let mxfp4_mode = if fleet || self.thin || active.is_none() {
             crate::hmx::mxfp4_hmx::Mode::Off
         } else {
             crate::hmx::mxfp4_hmx::Mode::from_env()?

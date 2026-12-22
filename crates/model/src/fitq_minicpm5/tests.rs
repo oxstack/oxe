@@ -322,6 +322,69 @@ mod aarch64 {
         }
         Ok(())
     }
+
+    #[cfg(feature = "npu-device")]
+    #[test]
+    #[ignore = "requires attended v73 hardware"]
+    fn live_tile() -> Result<()> {
+        let mut device = oxn::device::Device::open(1).map_err(Error::other)?;
+        let tokens = [1u32; 64];
+
+        let g = Geometry {
+            layers: 2,
+            experts: 24,
+            vocab: 8192,
+            ..MODEL
+        };
+        let dir = std::env::temp_dir().join(format!("fitq-live-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        Writer {
+            v2: true,
+            records: BTreeMap::new(),
+            seed: 321,
+        }
+        .write(&dir, g);
+        let checkpoint = Checkpoint::open(&dir, 1 << 30);
+        fs::remove_dir_all(dir)?;
+        let checkpoint = checkpoint?;
+        let cpus = sched::online_allowed_cpus();
+        let pool = sched::Pool::new(&cpus[..cpus.len().min(7)], Duration::ZERO)?;
+        let mut engine = Engine::bind(&checkpoint, g, 64, Some(&pool))?;
+        let mut run = || {
+            engine.rewind(0, None)?;
+            engine.prefill(&tokens, &mut Prefill::Device(&mut device))
+        };
+
+        let expected = run()?;
+        let mut times = [0.; 5];
+        for ms in &mut times {
+            let start = std::time::Instant::now();
+            let row = run()?;
+            *ms = start.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(row, expected);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "64 rows median {:.3} ms, scalar fallbacks {}",
+            times[2],
+            fitq::counters::scalar_fallbacks()
+        );
+
+        engine.rewind(0, None)?;
+        let native = engine.prefill(&tokens, &mut Prefill::Cpu)?;
+        assert!(native == expected);
+        engine.rewind(0, None)?;
+        engine.set_qfloat(true)?;
+        // Give the mixed-rotation fixture one fully rotated shared expert.
+        let e = engine.w.experts.last_mut().unwrap();
+        e.gate.out_signs = Some(&[0; 64]);
+        e.up.out_signs = Some(&[0; 64]);
+        e.down.out_signs = Some(&[0; 256]);
+        let row = engine.prefill(&tokens, &mut Prefill::Device(&mut device))?;
+        assert!(row.iter().all(|x| x.is_finite()));
+        assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+        Ok(())
+    }
     fn exercise(v2: bool) -> Result<()> {
         let dir = std::env::temp_dir().join(format!("fitq-mini-{}-{v2}", std::process::id()));
         fs::create_dir(&dir)?;
@@ -341,7 +404,27 @@ mod aarch64 {
         fs::remove_dir_all(dir)?;
         let checkpoint = checkpoint?;
         assert!(checkpoint.bind(MODEL).is_err());
-        let mut serial = Engine::bind(&checkpoint, MINI, 32, None)?;
+
+        for mode in [KvQuant::Q8_0, KvQuant::Q4_0] {
+            let mut engine = Engine::bind_mode(&checkpoint, MINI, 80, None, mode)?;
+            let prompt = [3; 65];
+            let last = engine.prefill(&prompt, &mut Prefill::Cpu)?;
+            assert!(engine.set_qfloat(true).is_err());
+            engine.rewind(0, None)?;
+            for &id in &prompt[..64] {
+                engine.decode(id)?;
+            }
+            equal(&last, &engine.decode(3)?);
+            if v2 {
+                engine.rewind(0, None)?;
+                engine.set_qfloat(true)?;
+                assert_eq!(engine.prefill_identity(), (mode, true));
+                let mut emu = oxn::emu::Emu::new(8 << 20, 1);
+                let out = engine.prefill(&prompt, &mut Prefill::Emulator(&mut emu))?;
+                assert!(out.iter().all(|x| x.is_finite()));
+            }
+        }
+        let mut serial = Engine::bind(&checkpoint, MINI, 80, None)?;
         let tokens: Vec<_> = (0..17).map(|i| i * 7 % 128).collect();
         let mut expected = Vec::new();
         for &token in &tokens {
@@ -350,7 +433,7 @@ mod aarch64 {
         assert_ne!(expected[0], expected[1]);
         let cpus = sched::online_allowed_cpus();
         let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], Duration::ZERO)?;
-        let mut engine = Engine::bind(&checkpoint, MINI, 32, Some(&pool))?;
+        let mut engine = Engine::bind(&checkpoint, MINI, 80, Some(&pool))?;
         let input = [1.; MINI.hidden];
         let mut groups = Groups::default();
         for expert in &engine.w.experts[1..] {
@@ -364,7 +447,7 @@ mod aarch64 {
         engine.rewind(0, None)?;
         let mut emu = oxn::emu::Emu::new(1 << 20, 1);
         if v2 {
-            let prompt: Vec<_> = tokens.iter().copied().cycle().take(32).collect();
+            let prompt: Vec<_> = tokens.iter().copied().cycle().take(65).collect();
             serial.rewind(0, None)?;
             let mut last = Vec::new();
             for &token in &prompt {
@@ -381,7 +464,7 @@ mod aarch64 {
             );
         } else {
             assert!(engine
-                .prefill(&tokens, &mut Prefill::Emulator(&mut emu))
+                .prefill(&[1; 64], &mut Prefill::Emulator(&mut emu))
                 .is_err());
             assert_eq!(engine.position(), 0);
         }
@@ -488,7 +571,7 @@ mod aarch64 {
             seed: 987,
         };
         let x: Vec<_> = writer
-            .bytes(BATCH * 128)
+            .bytes(CPU_TILE * 128)
             .iter()
             .map(|&v| v as f32 - 128.)
             .collect();

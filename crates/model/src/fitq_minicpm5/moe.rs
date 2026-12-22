@@ -46,7 +46,9 @@ impl Parallel<'_> {
         out: &mut Vec<f32>,
         f: impl Fn(usize, usize, &mut Vec<f32>, &mut Vec<f32>) -> Result<()> + Sync,
     ) -> Result<()> {
+        ensure(tile > 0)?;
         let tiles = n / tile;
+        ensure(tiles > 0 && n.is_multiple_of(tile))?;
         let active = tiles.min(self.workers.len());
         if active == 1 {
             return f(0, n, out, &mut self.workers[0].get_mut().unwrap().scores);
@@ -228,6 +230,10 @@ impl<'a> Team<'a> {
         experts: &[Expert<'a>],
         x: &[f32],
         residual: &mut [f32],
+        #[cfg(any(test, feature = "npu-prefill"))] mut device: Option<(
+            &mut Stage<'_>,
+            &mut npu::Buffers,
+        )>,
     ) -> Result<()> {
         let batch = x.len() / g.hidden;
         self.groups.entries.clear();
@@ -292,9 +298,31 @@ impl<'a> Team<'a> {
             j.cost = (cost(&e.gate) + cost(&e.up) + cost(&e.down)) * j.rows.len() as u64;
             j.gate = self.groups.get(&e.gate, x)?;
             j.up = self.groups.get(&e.up, x)?;
+            #[cfg(any(test, feature = "npu-prefill"))]
+            if let Some((st, buf)) = &mut device {
+                let output = j.output.get_mut().unwrap();
+                if count == 1 {
+                    buf.project(
+                        st,
+                        &mut self.dense.gate,
+                        &e.gate,
+                        &self.groups.blocks[j.gate],
+                    )?;
+                    buf.project(st, &mut self.dense.up, &e.up, &self.groups.blocks[j.up])?;
+                    for (a, b) in self.dense.gate.iter_mut().zip(&self.dense.up) {
+                        *a = *a * sigmoid(*a) * b;
+                    }
+                    prepare(&e.down, &self.dense.gate, &mut self.dense.blocks)?;
+                    buf.project(st, output, &e.down, &self.dense.blocks)?;
+                    continue;
+                }
+                if buf.hot(st, e, &j.rows, &self.groups.blocks[j.gate], output)? {
+                    continue;
+                }
+            }
             self.order.push(id);
         }
-        if count == 1 {
+        if count == 1 && !self.order.is_empty() {
             self.dense.execute(
                 &experts[0],
                 &self.jobs[0],
@@ -302,7 +330,7 @@ impl<'a> Team<'a> {
                 batch,
                 Some(&mut self.parallel),
             )?;
-        } else {
+        } else if !self.order.is_empty() {
             self.place(experts);
             self.parallel
                 .dispatch(self.parallel.workers.len(), |tid, w| {

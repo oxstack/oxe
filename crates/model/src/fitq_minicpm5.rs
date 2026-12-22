@@ -1,7 +1,9 @@
-//! Strict-only MiniCPM5-15B-A2.5B target. No GGUF conversion or shared KV.
+//! Strict by default. MiniCPM5-15B-A2.5B target. No GGUF conversion or shared KV.
 //! Open a [`Checkpoint`], then borrow it with [`Engine::new`]. Checkpoints use
 //! original tensor names, per-head interleaved Q/gate, exact embedding/norms
 //! and correction bias, and tiled FITQ matrices (router may also be exact).
+mod kv;
+pub use kv::KvQuant;
 mod load;
 mod moe;
 #[cfg(any(test, feature = "npu-prefill"))]
@@ -22,7 +24,8 @@ use std::{
 };
 
 const HEAD: usize = 128;
-const BATCH: usize = 16;
+const BATCH: usize = 64;
+const CPU_TILE: usize = 16;
 #[derive(Clone, Copy)]
 struct Geometry {
     hidden: usize,
@@ -86,6 +89,9 @@ impl Minicpm5FitqBudget {
         Self::new((attention + mlp + head) * 3 / 8 + exact, context)
     }
     pub fn new(resident: u64, context: usize) -> Result<Self> {
+        Self::with_kv(resident, context, KvQuant::F32)
+    }
+    pub fn with_kv(resident: u64, context: usize, mode: KvQuant) -> Result<Self> {
         ensure((1..=524288).contains(&context))?;
         let layers = MODEL.layers as u64;
         let hidden = MODEL.hidden as u64;
@@ -93,7 +99,7 @@ impl Minicpm5FitqBudget {
         let dense = MODEL.dense as u64;
         let vocab = MODEL.vocab as u64;
         let kv_width = MODEL.kv as u64 * HEAD as u64;
-        let kv = context as u64 * layers * 2 * kv_width * 4;
+        let kv = context as u64 * layers * 2 * kv_width / 32 * mode.bytes() as u64;
         // Worst-case V1 expanded scales, exact routers, aligned descriptors,
         // live microbatch scratch, and manifest/allocator headroom.
         let projections = (layers - 1) * (experts + 1);
@@ -138,13 +144,27 @@ impl Matrix<'_> {
         out: &mut Vec<f32>,
     ) -> Result<()> {
         out.resize(a.len() / (self.plan.k / 128) * len, 0.);
-        Projection {
+        let projection = Projection {
             plan: self.plan,
             weights: self.weights,
             scales: &self.scales,
             out_signs: self.out_signs,
+        };
+        let blocks = self.plan.k / 128;
+        let rows = a.len() / blocks;
+        if rows <= CPU_TILE {
+            projection.project_range(start, len, a, out, Backend::Auto)?;
+        } else {
+            // CPU kernels take block-major tiles of at most sixteen rows.
+            let mut tile = Vec::with_capacity(blocks * CPU_TILE);
+            for (i, y) in out.chunks_mut(len * CPU_TILE).enumerate() {
+                tile.clear();
+                for block in a.chunks_exact(rows) {
+                    tile.extend_from_slice(&block[i * CPU_TILE..][..y.len() / len]);
+                }
+                projection.project_range(start, len, &tile, y, Backend::Auto)?;
+            }
         }
-        .project_range(start, len, a, out, Backend::Auto)?;
         ensure(out.iter().all(|x| x.is_finite()))
     }
 }
@@ -219,16 +239,13 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
         use std::arch::aarch64::*;
         let mut sum = 0.;
         for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
-            // SAFETY: both input arrays and the local destination have four lanes.
-            let mut products = [0.; 4];
+            // SAFETY: both inputs contain four lanes.
             unsafe {
-                vst1q_f32(
-                    products.as_mut_ptr(),
-                    vmulq_f32(vld1q_f32(a.as_ptr()), vld1q_f32(b.as_ptr())),
-                );
-            }
-            for p in products {
-                sum += p;
+                let v = vmulq_f32(vld1q_f32(a.as_ptr()), vld1q_f32(b.as_ptr()));
+                sum += vgetq_lane_f32::<0>(v);
+                sum += vgetq_lane_f32::<1>(v);
+                sum += vgetq_lane_f32::<2>(v);
+                sum += vgetq_lane_f32::<3>(v);
             }
         }
         sum
@@ -277,7 +294,7 @@ impl Scratch<'_> {
     fn attention(
         &mut self,
         g: Geometry,
-        kv: &mut [f32],
+        kv: &mut kv::Cache,
         pos: usize,
         p: &mut moe::Parallel<'_>,
     ) -> Result<()> {
@@ -291,8 +308,8 @@ impl Scratch<'_> {
         {
             rope(key, &self.angles[i]);
             let end = (pos + i + 1) * 2 * width;
-            kv[end - 2 * width..end - width].copy_from_slice(key);
-            kv[end - width..end].copy_from_slice(value);
+            kv.write(end - 2 * width, key)?;
+            kv.write(end - width, value)?;
             for head in self.q[i * g.heads * 2 * HEAD..]
                 .as_chunks_mut::<{ 2 * HEAD }>()
                 .0
@@ -319,8 +336,11 @@ impl Scratch<'_> {
                         let (q, gate) = self.q[offset..][..2 * HEAD].split_at(HEAD);
                         let col = h * g.kv / g.heads * HEAD;
                         scores.clear();
-                        for pair in kv[..end].chunks_exact(2 * width) {
-                            scores.push(dot(q, &pair[col..][..HEAD]) / (HEAD as f32).sqrt());
+                        let mut tmp = [0.; HEAD];
+                        for offset in (0..end).step_by(2 * width) {
+                            scores.push(
+                                dot(q, kv.head(offset + col, &mut tmp)) / (HEAD as f32).sqrt(),
+                            );
                         }
                         let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                         let mut sum = 0.;
@@ -328,8 +348,8 @@ impl Scratch<'_> {
                             *s = (*s - max).exp();
                             sum += *s;
                         }
-                        for (pair, &s) in kv[..end].chunks_exact(2 * width).zip(scores.iter()) {
-                            add_value(out, &pair[width + col..][..HEAD], s / sum);
+                        for (offset, &s) in (0..end).step_by(2 * width).zip(scores.iter()) {
+                            add_value(out, kv.head(offset + width + col, &mut tmp), s / sum);
                         }
                         for (o, z) in out.iter_mut().zip(gate) {
                             *o *= sigmoid(*z);
@@ -341,8 +361,8 @@ impl Scratch<'_> {
         )
     }
 }
-/// Explicit acceleration policy for full 16-row attention projections. Short
-/// tails, experts and vocabulary are native ARM64 jobs, never retry paths.
+/// Explicit acceleration policy for full 64-row projections. Short
+/// tails and vocabulary are native ARM64 jobs, never retry paths.
 #[derive(Default)]
 pub enum Prefill<'a> {
     #[default]
@@ -365,7 +385,8 @@ type Stage<'a> = &'a std::convert::Infallible;
 pub struct Engine<'a> {
     g: Geometry,
     w: Weights<'a>,
-    kv: Vec<f32>,
+    kv: Vec<kv::Cache>,
+    mode: KvQuant,
     pos: usize,
     context: usize,
     team: moe::Team<'a>,
@@ -380,27 +401,46 @@ impl<'a> Engine<'a> {
         available: u64,
         pool: Option<&'a sched::Pool>,
     ) -> Result<Self> {
-        checkpoint.budget(context)?.admit(available)?;
-        Self::bind(checkpoint, MODEL, context, pool)
+        Self::with_kv(checkpoint, context, available, pool, KvQuant::F32)
     }
+    pub fn with_kv(
+        checkpoint: &'a Checkpoint,
+        context: usize,
+        available: u64,
+        pool: Option<&'a sched::Pool>,
+        mode: KvQuant,
+    ) -> Result<Self> {
+        Minicpm5FitqBudget::with_kv(checkpoint.budget(context)?.resident, context, mode)?
+            .admit(available)?;
+        Self::bind_mode(checkpoint, MODEL, context, pool, mode)
+    }
+    #[cfg(test)]
     fn bind(
         c: &'a Checkpoint,
         g: Geometry,
         context: usize,
         pool: Option<&'a sched::Pool>,
     ) -> Result<Self> {
+        Self::bind_mode(c, g, context, pool, KvQuant::F32)
+    }
+    fn bind_mode(
+        c: &'a Checkpoint,
+        g: Geometry,
+        context: usize,
+        pool: Option<&'a sched::Pool>,
+        mode: KvQuant,
+    ) -> Result<Self> {
         let w = c.bind(g)?;
         let team = moe::Team::new(pool)?;
-        let len = context
-            .checked_mul(g.layers * 2 * g.kv * HEAD)
-            .ok_or_else(invalid)?;
-        let mut kv = Vec::new();
-        kv.try_reserve_exact(len).map_err(Error::other)?;
-        kv.resize(len, 0.);
+        let len = context.checked_mul(2 * g.kv * HEAD).ok_or_else(invalid)?;
+        let kv = (0..g.layers)
+            .map(|_| kv::Cache::new(mode, len))
+            .collect::<Result<_>>()?;
         Ok(Self {
             w,
             g,
             kv,
+            mode,
             pos: 0,
             context,
             team,
@@ -408,6 +448,21 @@ impl<'a> Engine<'a> {
             #[cfg(any(test, feature = "npu-prefill"))]
             npu: npu::Buffers::default(),
         })
+    }
+    /// Numerical identity of the private prefix, including fused HVX experts.
+    #[cfg(any(test, feature = "npu-prefill"))]
+    pub fn prefill_identity(&self) -> (KvQuant, bool) {
+        (self.mode, self.npu.qfloat)
+    }
+    /// Select approximate F13 accumulation only on an empty prefix.
+    #[cfg(any(test, feature = "npu-prefill"))]
+    pub fn set_qfloat(&mut self, enabled: bool) -> Result<()> {
+        ensure(self.pos == 0)?;
+        self.npu.qfloat = enabled;
+        Ok(())
+    }
+    pub fn kv_quant(&self) -> KvQuant {
+        self.mode
     }
     pub fn position(&self) -> usize {
         self.pos
@@ -448,7 +503,7 @@ impl<'a> Engine<'a> {
         #[cfg(not(any(test, feature = "npu-prefill")))]
         let _ = backend;
         let mut pos = self.pos;
-        for chunk in tokens.chunks(BATCH) {
+        for chunk in tokens.chunks(if stage.is_some() { BATCH } else { CPU_TILE }) {
             self.forward(
                 chunk,
                 pos,
@@ -483,13 +538,13 @@ impl<'a> Engine<'a> {
         mut uniform: impl FnMut() -> f64,
     ) -> Result<Vec<u32>> {
         ensure(
-            drafts.len() < BATCH
+            drafts.len() < CPU_TILE
                 && drafts.len() < self.context - self.pos
                 && (pending as usize) < self.g.vocab,
         )?;
 
         ensure(temperature.is_finite() && temperature >= 0.)?;
-        let mut input = [pending; BATCH];
+        let mut input = [pending; CPU_TILE];
         for (i, &draft) in drafts.iter().enumerate() {
             input[i + 1] = validate(self.g.vocab, draft)?.ok_or_else(invalid)?;
         }
@@ -530,12 +585,7 @@ impl<'a> Engine<'a> {
                 (p as f32 * 5_000_000f32.powf(-(2. * i as f32) / HEAD as f32)).sin_cos()
             }));
         }
-        for (l, kv) in self
-            .w
-            .layers
-            .iter()
-            .zip(self.kv.chunks_exact_mut(self.context * 2 * g.kv * HEAD))
-        {
+        for (l, kv) in self.w.layers.iter().zip(&mut self.kv) {
             let mut project = |p: &mut moe::Parallel<'_>,
                                m: &Matrix<'_>,
                                a: &[Activation128],
@@ -561,8 +611,15 @@ impl<'a> Engine<'a> {
                 *a += b;
             }
             norm(&s.x, &l.post, &mut s.a);
-            self.team
-                .run(g, l, &self.w.experts[l.start..], &s.a, &mut s.x)?;
+            self.team.run(
+                g,
+                l,
+                &self.w.experts[l.start..],
+                &s.a,
+                &mut s.x,
+                #[cfg(any(test, feature = "npu-prefill"))]
+                stage.as_deref_mut().map(|st| (st, &mut self.npu)),
+            )?;
         }
         Ok(())
     }
