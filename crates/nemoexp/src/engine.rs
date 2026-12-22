@@ -138,7 +138,7 @@ struct Arena {
     charged: u64,
     oracle_charged: u64,
 }
-pub const MAX_VERIFY_ROWS: usize = 24;
+pub const MAX_VERIFY_ROWS: usize = 128;
 const INITIAL_DEPTH: usize = 3;
 pub(crate) const SLOT: u64 = (NANO.latent * NANO.hidden / 32 * 34) as u64;
 // Two GDP banks, the rollback journal, logits and warmup queue.
@@ -1957,7 +1957,7 @@ impl NemoSession {
         let copy = proposal.0;
         self.check(&[token])?;
         let cap = if copy.len() > 7 && !proposal.1 && !self.graph.shared.plan.fleet {
-            self.control.copy_cap()
+            self.control.copy_cap(copy.len())
         } else {
             7
         };
@@ -1992,24 +1992,31 @@ impl NemoSession {
         let room = room.min(self.reserved - self.tokens.len() - 1);
         // Retained journal and projection buffers live until session drop.
         // A tight arena can still verify the original eight rows.
-        let room = if room > 7 && self.wide_charge == 0 {
-            // With a narrow prefill configuration weights::load did not
-            // reserve the shared DSA conversion workspace.
-            let bytes = WIDE_SESSION
+        let mut room = room.min(draft.max(7));
+        while room > 7 {
+            // Charge in 16-position increments. A session may grow its
+            // high-water mark but never pay for the same buffers twice.
+            let bytes = WIDE_SESSION * (room - 7).div_ceil(16) as u64
                 + if shared.batch <= 8 {
                     crate::graph::STAGE_BYTES as u64
                 } else {
                     0
                 };
-            if arena.charge(bytes, shared.available).is_ok() {
-                self.wide_charge = bytes;
-                room
-            } else {
-                7
+            if bytes <= self.wide_charge {
+                break;
             }
-        } else {
-            room
-        };
+            if arena
+                .charge(bytes - self.wide_charge, shared.available)
+                .is_ok()
+            {
+                self.wide_charge = bytes;
+                break;
+            }
+            room = [103, 63, 31, 23, 15, 7]
+                .into_iter()
+                .find(|&n| n < room)
+                .unwrap();
+        }
         let cache = &mut arena.cache;
         // The first MTP proposal precedes the decode trunk, so the previous
         // forward may still have left the prefill flag set.

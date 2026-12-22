@@ -86,7 +86,7 @@ impl NemoFitqBudget {
     }
 }
 
-type Query<'a> = dyn FnMut(&Store, usize, &Batch) -> Result<Batch> + 'a;
+type Query<'a> = dyn FnMut(&Store, usize, &Batch, &mut Batch) -> Result<()> + 'a;
 
 pub struct NemoFitq {
     store: Store,
@@ -219,6 +219,74 @@ impl NemoFitq {
     }
     pub fn decode(&mut self, token: u32) -> Result<Row> {
         Ok(self.prefill(&[token])?.remove(0))
+    }
+
+    /// Score up to 128 inputs in bounded tiles. The returned final token
+    /// is pending. On rejection replay only the retained inputs from the
+    /// recurrent checkpoint, including the MTP teacher history.
+    pub fn verify_copy(&mut self, pending: u32, draft: &[u32]) -> Result<Vec<u32>> {
+        self.verify_tiles(pending, draft, |engine, tile| engine.prefill(tile))
+    }
+
+    fn verify_tiles(
+        &mut self,
+        pending: u32,
+        draft: &[u32],
+        mut score: impl FnMut(&mut Self, &[u32]) -> Result<Batch>,
+    ) -> Result<Vec<u32>> {
+        if draft.len() >= crate::MAX_VERIFY_ROWS
+            || draft.len() >= self.context - self.position
+            || pending as usize >= self.shape.vocab
+            || draft.iter().any(|&t| t as usize >= self.shape.vocab)
+        {
+            return Err(invalid());
+        }
+        let mut tokens = [pending; crate::MAX_VERIFY_ROWS];
+        tokens[1..1 + draft.len()].copy_from_slice(draft);
+        let mut result = Vec::with_capacity(draft.len() + 1);
+        for tile in tokens[..=draft.len()].chunks(64) {
+            let base = self.position;
+            let previous = self.previous.clone();
+            let saved: Vec<_> = self
+                .layers
+                .iter()
+                .map(|(_, l)| l)
+                .chain(self.mtp.iter())
+                .map(|l| (l.gdp.clone(), l.kv.len(self.shape)))
+                .collect();
+            let rows = score(self, tile)?;
+            let mut keep = 0;
+            for row in &rows {
+                let id = crate::engine::winner_row(row);
+                let accepted = draft.get(result.len()) == Some(&id);
+                result.push(id);
+                keep += 1;
+                if !accepted {
+                    break;
+                }
+            }
+            drop(rows);
+            if keep < tile.len() {
+                for (l, (gdp, len)) in self
+                    .layers
+                    .iter_mut()
+                    .map(|(_, l)| l)
+                    .chain(self.mtp.iter_mut())
+                    .zip(saved)
+                {
+                    l.gdp = gdp;
+                    l.kv.truncate(self.shape, len);
+                }
+                self.previous = previous;
+                self.position = base;
+                self.prefill_last(&tile[..keep])?;
+                break;
+            }
+            if draft.get(result.len() - 1) != result.last() {
+                break;
+            }
+        }
+        Ok(result)
     }
 
     /// Return every causal row. Use prefill_last to bound output memory
@@ -394,7 +462,9 @@ impl Layer {
         if let (Some(f), Some(&id)) = (hook, self.m.get(key)) {
             let d = store.descriptors[id];
             if d.order == fitq::descriptor::TileOrder::InputMajor && d.n.is_multiple_of(32) {
-                return f(store, id, x);
+                let mut rows = vec![vec![0.; d.n as usize]; x.len()];
+                f(store, id, x, &mut rows)?;
+                return Ok(rows);
             }
         }
         self.project(store, key, x)

@@ -48,8 +48,15 @@ impl Act41 {
     }
 }
 
+// Every discarded bit has the same absolute weight within a K32 block.
+// Hence |r.x| <= sum_b |d_b|/2 * ||x_b||_1. Applying Cauchy-Schwarz
+// across blocks gives ||r||_2 * sqrt(sum_b ||x_b||_1^2 / 32).
+// Keep the original FP32 rounding allowance: |w_i| <= 32 |r_i|,
+// so gamma*(||w||+||r||) <= 33*gamma*||r||. Take the tighter of
+// the original and blockwise bounds. Both use the same stored err1_l2.
 fn x_l2_upper(blocks: &[Block]) -> Option<f32> {
     let mut sq = 0.0f64;
+    let mut grouped = 0.0f64;
     for b in blocks {
         if !b.scale.is_finite() || b.scale.abs() > MAX_SCALE_OK {
             return None;
@@ -57,11 +64,14 @@ fn x_l2_upper(blocks: &[Block]) -> Option<f32> {
         let s = f64::from(b.scale);
         let bsq: i64 = b.values.iter().map(|&v| i64::from(v) * i64::from(v)).sum();
         sq += s * s * bsq as f64;
+        let l1: i32 = b.values.iter().map(|&v| i32::from(v).abs()).sum();
+        grouped += s * s * f64::from(l1 * l1) / 32.;
     }
     if !sq.is_finite() {
         return None;
     }
-    let root = sq.sqrt() as f32;
+    let gamma = (2 * blocks.len() + 8) as f64 * f64::from(f32::EPSILON);
+    let root = sq.sqrt().min(grouped.sqrt() + 33. * gamma * sq.sqrt()) as f32;
     root.is_finite()
         .then(|| (root * (1.0 + 4.0 * f32::EPSILON)).next_up())
 }
@@ -519,7 +529,7 @@ impl Q5Planes {
         let n_hi = full_tiles * 4;
         let x_l2: Vec<Option<f32>> = blocks.chunks_exact(k).map(x_l2_upper).collect();
 
-        if x_l2.iter().any(Option::is_none) {
+        if full_tiles == 0 || x_l2.iter().any(Option::is_none) {
             let full = self.project_exact(blocks, rows, &mut Default::default());
             let out = full
                 .iter()
@@ -871,6 +881,15 @@ mod tests {
                     "expected >=75% b0 prune, got {b0}/{rows}"
                 );
             }
+        }
+        for n in [1, 2, 3, 4, 5, 7, 31, 63, 127, 511] {
+            let (got, _) = planes.argmax_m1(&blocks[..k], n, 1);
+            let exact = planes.project_exact(&blocks[..k], n, &mut Default::default());
+            let id = crate::engine::winner_row(&exact[0]);
+            assert_eq!(
+                (got.0, got.1.to_bits()),
+                (id, exact[0][id as usize].to_bits())
+            );
         }
         // Verify a non-finite scale anywhere in a row causes `argmax_m1` to report NaN,
         // matching `finite_logits` even when other rows are finite.

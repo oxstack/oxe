@@ -15,7 +15,9 @@ const LOW_MISS_RATE: f64 = 0.05;
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Controller {
-    verify: [f64; super::MAX_VERIFY_ROWS],
+    // Neural proposals are at most seven tokens plus the anchor.
+    verify: [f64; 8],
+    copy_level: usize,
     copy_survival: Option<f64>,
     positions: [Position; 7],
     teacher: f64,
@@ -34,10 +36,16 @@ fn update(slot: &mut f64, sample: f64) {
     };
 }
 
+const COPY_WIDTHS: [usize; 5] = [16, 32, 64, 104, 128];
 impl Controller {
     // Only strong SAM spans train this estimate. A seven-token probe
     // continues to train it after a miss, independently of MTP confidence.
     pub fn observe_copy(&mut self, proposed: usize, accepted: usize) {
+        if accepted == proposed && proposed >= COPY_WIDTHS[self.copy_level] - 1 {
+            self.copy_level = (self.copy_level + 1).min(COPY_WIDTHS.len() - 1);
+        } else if accepted * 4 < 3 * proposed {
+            self.copy_level = 0;
+        }
         let fraction = accepted as f64 / proposed as f64;
         self.copy_survival = Some(
             self.copy_survival
@@ -45,14 +53,23 @@ impl Controller {
         );
     }
 
-    pub fn copy_cap(&self) -> usize {
+    pub fn copy_cap(&self, available: usize) -> usize {
         let p = self.copy_survival.unwrap_or(1.);
         if p < 0.75 {
             7
         } else if p < 0.95 {
             11
         } else {
-            super::MAX_VERIFY_ROWS - 1
+            // Preserve existing short proposals. At a seam choose a
+            // smaller rung if less than three quarters remain.
+            if available <= 23 {
+                return available;
+            }
+            COPY_WIDTHS[..=self.copy_level]
+                .iter()
+                .rev()
+                .find(|&&w| available >= w * 3 / 4)
+                .map_or(7, |w| w - 1)
         }
     }
 
@@ -304,17 +321,17 @@ fn censor_after_miss() {
 #[test]
 fn copy_backoff_and_recovery() {
     let mut c = Controller::default();
-    assert_eq!(c.copy_cap(), 23);
+    assert_eq!(c.copy_cap(23), 23);
     c.observe_copy(23, 1);
-    assert_eq!(c.copy_cap(), 7);
+    assert_eq!(c.copy_cap(23), 7);
     for _ in 0..2 {
         c.observe_copy(7, 7);
     }
-    assert_eq!(c.copy_cap(), 11);
+    assert_eq!(c.copy_cap(23), 11);
     for _ in 0..3 {
         c.observe_copy(11, 11);
     }
-    assert_eq!(c.copy_cap(), 23);
+    assert_eq!(c.copy_cap(23), 23);
     assert_eq!(c.next(3, 3), 3);
 }
 pub(super) fn parse_max(value: Option<&str>, coarse: bool) -> crate::Result<usize> {
@@ -416,4 +433,17 @@ fn resident_m2_floor_preserves_depth_one_without_hurting_cold_or_slow_cases() {
     }
     assert!(!slow_draft.keep_m2_floor());
     assert_eq!(slow_draft.next(3, 3), 0);
+}
+
+#[test]
+fn wide_copy_ladder_and_seam() {
+    let mut c = Controller::default();
+    for width in COPY_WIDTHS {
+        assert_eq!(c.copy_cap(127), width - 1);
+        c.observe_copy(width - 1, width - 1);
+    }
+    assert_eq!(c.copy_cap(95), 103);
+    assert_eq!(c.copy_cap(47), 31);
+    c.observe_copy(127, 0);
+    assert_eq!(c.copy_cap(127), 7);
 }

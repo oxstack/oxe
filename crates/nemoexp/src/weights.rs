@@ -627,6 +627,10 @@ impl Buffers {
             8 => unpack::<8>(&flat, &mut rows),
             16 if keep > 1 => unpack::<16>(&flat, &mut rows),
             24 if keep > 1 => unpack::<24>(&flat, &mut rows),
+            32 if keep > 1 => unpack::<32>(&flat, &mut rows),
+            64 if keep > 1 => unpack::<64>(&flat, &mut rows),
+            104 if keep > 1 => unpack::<104>(&flat, &mut rows),
+            128 if keep > 1 => unpack::<128>(&flat, &mut rows),
             _ => {
                 for (i, row) in rows.iter_mut().enumerate() {
                     row.extend(flat[i..].iter().step_by(width).copied());

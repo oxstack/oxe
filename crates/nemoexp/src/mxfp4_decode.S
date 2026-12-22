@@ -150,6 +150,18 @@
 .endm
 
 // Four rows share a single token. Handles all exponents e=0..=255 inline (always returns 1).
+// A single trailing row aliases all four source cursors. Only lane zero
+// is consumed. The reduction order and block bounds are identical.
+OXE_FUNC_BEGIN(nemo_mx_up1_tail)
+OXE_SYM(nemo_mx_up1_tail):
+    movi v31.16b, #15
+    adr x7, 7b
+    mov x4, x0
+    mov x5, x0
+    mov x8, x0
+    b 79f
+OXE_FUNC_END(nemo_mx_up1_tail)
+
 OXE_FUNC_BEGIN(nemo_mx_up1)
 OXE_SYM(nemo_mx_up1):
     movi v31.16b, #15
@@ -157,6 +169,7 @@ OXE_SYM(nemo_mx_up1):
     add x4, x0, x2
     add x5, x4, x2
     add x8, x5, x2
+79:
     movi v0.4s, #0
     movi v1.4s, #0
     movi v2.4s, #0
@@ -537,6 +550,7 @@ OXE_FUNC_END(\name)
 
 make_up_n nemo_mxfp4_up2, 2
 make_up_n nemo_mxfp4_up3, 3
+make_up_n nemo_mxfp4_up4, 4
 make_up_n nemo_mxfp4_up5, 5
 make_up_n nemo_mxfp4_up6, 6
 make_up_n nemo_mxfp4_up7, 7

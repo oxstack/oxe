@@ -152,21 +152,8 @@ impl Team {
             order,
             positions,
         } = &mut *guard;
-        order.clear();
-        positions.resize(routes.len() * 10, 0);
-        for (t, r) in routes.iter().enumerate() {
-            for (rank, &id) in r.ids.iter().enumerate() {
-                if r.weights[rank] != 0. {
-                    order.push((id, t * 10 + rank));
-                }
-            }
-        }
+        scatter(routes, order, positions)?;
         let count = order.len();
-        order.sort_unstable();
-
-        for (i, &(_, index)) in order.iter().enumerate() {
-            positions[index] = i;
-        }
         let per = count.div_ceil(self.width).max(1);
         let k = routes[0].z.len();
         self.coordinator.install(|| {
@@ -274,4 +261,87 @@ pub fn prepare(dst: &mut Vec<Activation128>, rows: &[Row], k: usize, signs: &[u8
         }
     }
     Ok(())
+}
+
+// Top-10 selects distinct experts. One bit per token per expert fits
+// the 64-row FITQ tile. Prefix counts put earlier tokens first, preserving
+// (expert, token, rank) order without sorting or atomic cursors.
+fn scatter(
+    routes: &[Routes],
+    order: &mut Vec<(usize, usize)>,
+    positions: &mut Vec<usize>,
+) -> Result<()> {
+    if routes.len() > 64 {
+        return Err(invalid());
+    }
+    let mut masks = [0u64; NANO.experts];
+    let mut active = [0u64; NANO.experts / 64];
+    positions.resize(routes.len() * 10, 0);
+    for (t, r) in routes.iter().enumerate() {
+        let bit = 1u64 << t;
+        for (rank, &id) in r.ids.iter().enumerate() {
+            if r.weights[rank] == 0. {
+                continue;
+            }
+            let m = masks.get_mut(id).ok_or_else(invalid)?;
+            if *m & bit != 0 {
+                return Err(invalid());
+            }
+            *m |= bit;
+            active[id / 64] |= 1 << (id % 64);
+        }
+    }
+    let mut starts = [0u16; NANO.experts];
+    let mut count = 0;
+    for (word, mut live) in active.into_iter().enumerate() {
+        while live != 0 {
+            let id = 64 * word + live.trailing_zeros() as usize;
+            starts[id] = count;
+            count += masks[id].count_ones() as u16;
+            live &= live - 1;
+        }
+    }
+    order.resize(count as usize, (0, 0));
+    for (t, r) in routes.iter().enumerate() {
+        let before = (1u64 << t) - 1;
+        for (rank, &id) in r.ids.iter().enumerate() {
+            if r.weights[rank] == 0. {
+                continue;
+            }
+            let i = starts[id] as usize + (masks[id] & before).count_ones() as usize;
+            let index = t * 10 + rank;
+            positions[index] = i;
+            order[i] = (id, index);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bitmap_matches_sorted_routes() {
+    let mut order = vec![];
+    let mut positions = vec![];
+    for n in 1..=64 {
+        let routes: Vec<_> = (0..n)
+            .map(|t| Routes {
+                ids: std::array::from_fn(|i| (511 + 17 * i + 3 * (t % 7)) % 512),
+                weights: std::array::from_fn(|i| if (i + t) % 5 == 0 { 0. } else { 1. }),
+                z: vec![],
+            })
+            .collect();
+        scatter(&routes, &mut order, &mut positions).unwrap();
+        let mut expected = vec![];
+        for (t, r) in routes.iter().enumerate() {
+            for i in 0..10 {
+                if r.weights[i] != 0. {
+                    expected.push((r.ids[i], t * 10 + i));
+                }
+            }
+        }
+        expected.sort_unstable();
+        assert_eq!(order, expected);
+        for (i, &(_, j)) in expected.iter().enumerate() {
+            assert_eq!(positions[j], i);
+        }
+    }
 }

@@ -7,6 +7,7 @@ use std::sync::Mutex;
 struct Worker {
     output: Vec<f32>,
     scores: Vec<f32>,
+    tile: Vec<Activation128>,
     mlp: Mlp,
     error: Option<Error>,
 }
@@ -44,14 +45,16 @@ impl Parallel<'_> {
         n: usize,
         tile: usize,
         out: &mut Vec<f32>,
-        f: impl Fn(usize, usize, &mut Vec<f32>, &mut Vec<f32>) -> Result<()> + Sync,
+        f: impl Fn(usize, usize, &mut Vec<f32>, &mut Vec<f32>, &mut Vec<Activation128>) -> Result<()>
+            + Sync,
     ) -> Result<()> {
         ensure(tile > 0)?;
         let tiles = n / tile;
         ensure(tiles > 0 && n.is_multiple_of(tile))?;
         let active = tiles.min(self.workers.len());
         if active == 1 {
-            return f(0, n, out, &mut self.workers[0].get_mut().unwrap().scores);
+            let w = self.workers[0].get_mut().unwrap();
+            return f(0, n, out, &mut w.scores, &mut w.tile);
         }
         let boundary = |i| tiles * i / active * tile;
         self.dispatch(active, |tid, w| {
@@ -61,6 +64,7 @@ impl Parallel<'_> {
                 boundary(tid + 1) - start,
                 &mut w.output,
                 &mut w.scores,
+                &mut w.tile,
             )
         })?;
         out.resize(rows * n, 0.);
@@ -88,13 +92,33 @@ impl Parallel<'_> {
             m.plan.n,
             tile,
             out,
-            |start, len, y, _| m.project(a, start, len, y),
+            |start, len, y, _, tile| project_range(m, a, start, len, y, tile),
         )
     }
 }
 
+// Worker-owned storage grows only when a wider job first arrives.
+fn project_range(
+    m: &Matrix<'_>,
+    a: &[Activation128],
+    start: usize,
+    len: usize,
+    out: &mut Vec<f32>,
+    tile: &mut Vec<Activation128>,
+) -> Result<()> {
+    let blocks = m.plan.k / 128;
+    let rows = a.len() / blocks;
+    out.resize(rows * len, 0.);
+    if rows > CPU_TILE {
+        tile.clear();
+        tile.reserve(blocks * CPU_TILE);
+    }
+    m.project(a, start, len, out, tile)
+}
+
 #[derive(Default)]
 struct Mlp {
+    tile: Vec<Activation128>,
     blocks: Vec<Activation128>,
     gate: Vec<f32>,
     up: Vec<f32>,
@@ -111,7 +135,7 @@ impl Mlp {
         let mut project =
             |m: &Matrix<'_>, a: &[Activation128], out: &mut Vec<f32>| match &mut parallel {
                 Some(p) => p.project(m, a, out),
-                None => m.project(a, 0, m.plan.n, out),
+                None => project_range(m, a, 0, m.plan.n, out, &mut self.tile),
             };
         for (m, i, out) in [
             (&e.gate, job.gate, &mut self.gate),
@@ -241,9 +265,10 @@ impl<'a> Team<'a> {
         if self.jobs.len() < count {
             self.jobs.resize_with(count, Job::default);
         }
-        for j in &mut self.jobs[..count] {
-            j.rows.clear();
-        }
+        ensure(count <= MODEL.experts + 1 && batch <= 64)?;
+        // Mark live experts once. Visit them in ascending index order both
+        // for preparation and for the final strict reduction.
+        let mut active = [0u64; (MODEL.experts + 1).div_ceil(64)];
         if let Some((router, bias)) = &l.router {
             match router {
                 Router::Exact(w) => self.parallel.columns(
@@ -251,7 +276,7 @@ impl<'a> Team<'a> {
                     g.experts,
                     1,
                     &mut self.logits,
-                    |start, len, out, _| {
+                    |start, len, out, _, _| {
                         out.clear();
                         for row in x.chunks_exact(g.hidden) {
                             for weights in w[start * g.hidden..].chunks_exact(g.hidden).take(len) {
@@ -274,26 +299,36 @@ impl<'a> Team<'a> {
                 }
                 self.ids.clear();
                 self.ids.extend(0..g.experts);
-                self.ids.sort_unstable_by(|&a, &b| {
+                let compare = |&a: &usize, &b: &usize| {
                     (scores[b] + bias[b])
                         .total_cmp(&(scores[a] + bias[a]))
                         .then(a.cmp(&b))
-                });
+                };
+                self.ids.select_nth_unstable_by(g.top - 1, compare);
+                self.ids[..g.top].sort_unstable_by(compare);
                 let top = &self.ids[..g.top];
                 let sum = top.iter().map(|&id| scores[id]).sum::<f32>() + 1e-20;
                 for &id in top {
+                    let bit = 1u64 << (id % 64);
+                    if active[id / 64] & bit == 0 {
+                        self.jobs[id].rows.clear();
+                        active[id / 64] |= bit;
+                    }
                     self.jobs[id].rows.push((t, scores[id] / sum * 3.66));
                 }
             }
         }
+        let shared = count - 1;
+        active[shared / 64] |= 1 << (shared % 64);
+        self.jobs[shared].rows.clear();
         self.jobs[count - 1]
             .rows
             .extend((0..batch).map(|i| (i, 1.)));
         self.order.clear();
-        for (id, j) in self.jobs[..count].iter_mut().enumerate() {
-            if j.rows.is_empty() {
-                continue;
-            }
+        self.order
+            .reserve(active.iter().map(|w| w.count_ones() as usize).sum());
+        for id in active_ids(&active) {
+            let j = &mut self.jobs[id];
             let e = &experts[id];
             j.cost = (cost(&e.gate) + cost(&e.up) + cost(&e.down)) * j.rows.len() as u64;
             j.gate = self.groups.get(&e.gate, x)?;
@@ -345,10 +380,8 @@ impl<'a> Team<'a> {
                 })?;
         }
         // Always accumulate in expert index order, including the shared expert last.
-        for j in &mut self.jobs[..count] {
-            if j.rows.is_empty() {
-                continue;
-            }
+        for id in active_ids(&active) {
+            let j = &mut self.jobs[id];
             for (&(t, weight), row) in j
                 .rows
                 .iter()
@@ -361,4 +394,24 @@ impl<'a> Team<'a> {
         }
         Ok(())
     }
+}
+
+fn active_ids(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    bits.iter().enumerate().flat_map(|(i, &mut_bits)| {
+        let mut word = mut_bits;
+        std::iter::from_fn(move || {
+            if word == 0 {
+                return None;
+            }
+            let id = i * 64 + word.trailing_zeros() as usize;
+            word &= word - 1;
+            Some(id)
+        })
+    })
+}
+
+#[test]
+fn active_expert_order() {
+    let bits = [1u64 << 63, 3, 1u64 << 32];
+    assert_eq!(active_ids(&bits).collect::<Vec<_>>(), [63, 64, 65, 160]);
 }

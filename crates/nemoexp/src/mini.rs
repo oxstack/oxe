@@ -5950,3 +5950,44 @@ fn check_thin_bundle_roundtrip(filename: &str) {
     fs::remove_file(dense).unwrap();
     assert!(weights::Files::open_dense_only(&thin).is_err());
 }
+
+#[test]
+fn ultra_wide_copy_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("wide.gguf");
+    write_gg(&gg, fixtures().1);
+    let (files, d) = weights::Files::open(&gg).unwrap();
+    let mut spec = Engine::new(
+        (files.plan(&d, S, true, Bf16).unwrap(), 464),
+        S,
+        160,
+        3,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let mut plain = spec.shared().new_session().unwrap();
+    let mut tokens = vec![7];
+    let mut logits = vec![];
+    for i in 0..129 {
+        let row = plain.decode(tokens[i]).unwrap();
+        tokens.push(winner(&row));
+        logits.push(bits(&row));
+    }
+    for width in [16, 32, 64, 104, 128] {
+        spec.reset();
+        for rung in [16, 32, 64, 104] {
+            if rung >= width {
+                break;
+            }
+            spec.control.observe_copy(rung - 1, rung - 1);
+        }
+        let (extra, rows) = spec.burst(tokens[0], &tokens[1..128], 127).unwrap();
+        assert_eq!(extra, tokens[1..width]);
+        assert_eq!(rows.iter().map(bits).collect::<Vec<_>>(), logits[..width]);
+        let keep = width / 2 + 1;
+        spec.rewind(keep).unwrap();
+        assert_eq!(bits(&spec.decode(tokens[keep]).unwrap()), logits[keep]);
+    }
+}

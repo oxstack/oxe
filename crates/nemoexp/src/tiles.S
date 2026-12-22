@@ -1,3 +1,5 @@
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
+
 // Four output rows per tile. x0 = weights, x1 = Q8 peaks, x2 = input
 // pointers, x3 = positive block count, x4 = row-major f32 output.
 // Caller has checked FEAT_DotProd. No callee-saved registers are used.
@@ -26,10 +28,11 @@
 
 .macro q8_tile width
 .p2align 5
-.global nemo_q8_\width
+OXE_FUNC_BEGIN(nemo_q8_\width)
+#ifdef __ELF__
 .hidden nemo_q8_\width
-.type nemo_q8_\width, %function
-nemo_q8_\width:
+#endif
+OXE_SYM(nemo_q8_\width):
     ldr x6, [x2]
     movi v0.4s, #0
 .if \width >= 2
@@ -110,7 +113,7 @@ nemo_q8_\width:
 .endr
 .endif
     ret
-.size nemo_q8_\width, .-nemo_q8_\width
+OXE_FUNC_END(nemo_q8_\width)
 .endm
 
 q8_tile 1
@@ -119,11 +122,12 @@ q8_tile 4
 q8_tile 8
 
 // Expand the sign bit for each nibble into the upper four bits.
-.type nemo_q5_1, %function
 .p2align 5
-.global nemo_q5_1
+OXE_FUNC_BEGIN(nemo_q5_1)
+#ifdef __ELF__
 .hidden nemo_q5_1
-nemo_q5_1:
+#endif
+OXE_SYM(nemo_q5_1):
     ldr x6, [x2, #0]
     movi v0.4s, #0
     movi v31.16b, #15
@@ -162,5 +166,5 @@ nemo_q5_1:
     b.ne 1b
     str q0, [x4]
     ret
-.size nemo_q5_1, .-nemo_q5_1
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(nemo_q5_1)
+OXE_STACK_NOTE

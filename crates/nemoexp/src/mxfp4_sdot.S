@@ -71,10 +71,15 @@
 // Accumulate one q8::Block (36 bytes: 32 i8 values + f32 scale at +32)
 // into acc using unpacked weights v20..v27 and scales v17.
 // Exact separate fmul (by weight scale), fmul (by input scale), fadd ordering.
-.macro sdot_blk_low bptr, acc
+.macro sdot_blk_low bptr, acc, planar=0
     ldp q28, q29, [\bptr]
+.if \planar
+    ldr s16, [x7], #4
+    add \bptr, \bptr, #32
+.else
     ldr s16, [\bptr, #32]
     add \bptr, \bptr, #36
+.endif
     movi v4.4s, #0
     movi v5.4s, #0
     movi v6.4s, #0
@@ -121,7 +126,47 @@
     fadd \acc\().4s, \acc\().4s, v8.4s
 .endm
 
+// Public GEMV takes separate byte and multiplier slices. Keep their
+// cursors independent instead of repacking them into 36-byte blocks.
+// x0 weights, x1 bytes, x2 stride, x3 sums, x4 scales, x5 row pitch
+// (zero aliases the final single row without loading any padding).
+OXE_FUNC_BEGIN(nemo_mx_i8_planar)
+OXE_SYM(nemo_mx_i8_planar):
+    adr x12, 1b
+    ldr q30, [x12]
+    movi v31.16b, #15
+    mov w14, #0x200000
+    mov x7, x4
+    add x4, x0, x5
+    add x6, x5, x5, lsl #1
+    add x5, x4, x5
+    add x6, x0, x6
+    movi v0.4s, #0
+.p2align 4
+2:
+    sdot_unpack_4rows
+    sdot_blk_low x1, v0, 1
+    subs x2, x2, #17
+    b.ne 2b
+    str q0, [x3]
+    ret
+OXE_FUNC_END(nemo_mx_i8_planar)
+
 // M=1: x0 w (4 rows), x1 blocks (*const q8::Block), x2 stride (>0, mult of 17), x3 dst (4 f32)
+// A single trailing row aliases all four source cursors. Only lane zero
+// is consumed. The reduction order and block bounds are identical.
+OXE_FUNC_BEGIN(nemo_mx_up_i8_1_tail)
+OXE_SYM(nemo_mx_up_i8_1_tail):
+    adr x12, 1b
+    ldr q30, [x12]
+    movi v31.16b, #15
+    mov w14, #0x200000
+    mov x4, x0
+    mov x5, x0
+    mov x6, x0
+    b 79f
+OXE_FUNC_END(nemo_mx_up_i8_1_tail)
+
 OXE_FUNC_BEGIN(nemo_mx_up_i8_1)
 OXE_SYM(nemo_mx_up_i8_1):
     adr x12, 1b
@@ -131,6 +176,7 @@ OXE_SYM(nemo_mx_up_i8_1):
     add x4, x0, x2
     add x5, x4, x2
     add x6, x5, x2
+79:
     movi v0.4s, #0
 .p2align 4
 2:

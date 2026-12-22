@@ -27,6 +27,8 @@ mod rotation;
 mod stats;
 pub mod stq;
 #[cfg(test)]
+mod tekken_tests;
+#[cfg(test)]
 mod test_alloc;
 pub mod tq4;
 pub mod vq;

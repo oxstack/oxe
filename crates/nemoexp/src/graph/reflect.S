@@ -1,10 +1,12 @@
+#include "../../../kernels-sys/csrc/oxe_asm_macros.h"
+
 // x0 state [rows,64], x1 key, x2 diff [64], x3 next, x4 output [64],
 // x5 rows (positive). Keep all 16 projection accumulators live across
 // rows. Reload diff in quarters instead of spilling it to the stack.
 .text
 .p2align 4
-.global nemo_reflect64
-nemo_reflect64:
+OXE_FUNC_BEGIN(nemo_reflect64)
+OXE_SYM(nemo_reflect64):
     stp d8, d9, [sp, #-16]!
     .irp r,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     movi v\r\().4s, #0x80, lsl #24 // -0.0
@@ -56,3 +58,5 @@ nemo_reflect64:
     stp q30, q31, [x4, #224]
     ldp d8, d9, [sp], #16
     ret
+OXE_FUNC_END(nemo_reflect64)
+OXE_STACK_NOTE

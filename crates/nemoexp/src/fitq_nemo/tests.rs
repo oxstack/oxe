@@ -162,6 +162,31 @@ mod native {
     }
 
     #[test]
+    fn copy_replay_restores_teacher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = fixture(tmp.path(), 2);
+        let mut model = NemoFitq::load(&path, Resident, 132, 8 << 30, MINI, &BLOCKS).unwrap();
+        let mut tokens = vec![1];
+        for i in 0..128 {
+            tokens.push(crate::engine::winner_row(&model.decode(tokens[i]).unwrap()));
+        }
+        for keep in [15, 64, 65, 104, 128] {
+            model.reset();
+            let mut draft = tokens[1..128].to_vec();
+            if keep < 128 {
+                draft[keep - 1] ^= 1;
+            }
+            assert_eq!(model.verify_copy(1, &draft).unwrap(), tokens[1..=keep]);
+            let teacher = model.draft(7).unwrap();
+            let next = model.decode(7).unwrap();
+            model.reset();
+            model.prefill_last(&tokens[..keep]).unwrap();
+            assert_eq!(model.draft(7).unwrap(), teacher);
+            assert_eq!(model.decode(7).unwrap(), next);
+        }
+    }
+
+    #[test]
     fn chunked_prefix_and_tail() {
         let tmp = tempfile::tempdir().unwrap();
         let path = fixture(tmp.path(), 2);
@@ -287,7 +312,17 @@ mod native {
             code: Code::Fq6,
         };
         let mut stage = Staging::new(&mut emu, shape).unwrap();
+        hexagon::check_allocations(&model, &mut stage);
         let dsp = model.prefill_hexagon(&tokens, &mut stage).unwrap();
+        model.reset();
+        let expected = model.verify_copy(tokens[0], &tokens[1..]).unwrap();
+        model.reset();
+        assert_eq!(
+            model
+                .verify_copy_hexagon(tokens[0], &tokens[1..], &mut stage)
+                .unwrap(),
+            expected
+        );
         assert!(bits(&cpu) == bits(&dsp));
         assert_eq!(fitq::counters::scalar_fallbacks(), 0);
     }

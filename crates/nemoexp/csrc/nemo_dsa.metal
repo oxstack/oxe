@@ -184,7 +184,8 @@ kernel void attention(constant Params &p [[buffer(0)]], device const uint *ids [
                       device const float4 *q [[buffer(4)]], device float *partials [[buffer(5)]],
                       constant float *lut [[buffer(6)]], uint t [[thread_index_in_threadgroup]],
                       uint2 g [[threadgroup_position_in_grid]]) {
-    threadgroup float4 tile[8*128];
+    constexpr uint pitch=128+1;
+    threadgroup float4 tile[8*pitch];
     uint lane=t%32, head=g.y*16+t/32;
     float4 a=q[head*64+lane], b=q[head*64+lane+32], va=0, vb=0;
     float high=-INFINITY, z=0;
@@ -196,19 +197,19 @@ kernel void attention(constant Params &p [[buffer(0)]], device const uint *ids [
             auto block=src+34*(d/8);
             float scale=float(*(device const half*)block);
             uchar4 bytes=uchar4(*(device const packed_uchar4*)(block+2+4*(d%8)));
-            uint o=r*128+(d/8)*16+d%8;
+            uint o=r*pitch+(d/8)*16+d%8;
             tile[o]=levels(bytes,0,lut)*scale;
             tile[o+8]=levels(bytes,4,lut)*scale;
         } else {
             for (uint v=0;v<2;v++) {
                 auto ptr=src+v*(p.kv.stride/2);
-                tile[r*128+64*v+d]=p.format==0 ? float4(((device const half4*)ptr)[d])
+                tile[r*pitch+64*v+d]=p.format==0 ? float4(((device const half4*)ptr)[d])
                     : float4(((device const char4*)(ptr+4))[d]) * *(device const float*)ptr;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i=0;i<8;i++) {
-            auto k=tile+i*128+lane;
+            auto k=tile+i*pitch+lane;
             float score=simd_sum(dot(a,k[0])+dot(b,k[32]))/16.f;
             float next=max(score,high);
             float f=exp(high-next), w=exp(score-next);

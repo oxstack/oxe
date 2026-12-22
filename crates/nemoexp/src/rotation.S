@@ -1,3 +1,5 @@
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
+
 .text
 // x0: values, x1: signs, x2: blocks, s0: normalization.
 // Butterfly in lane order, preserving the scalar stage sequence.
@@ -49,10 +51,11 @@
     pair v27,v23
 .endm
 .macro rotate n, name, inverse=0
-.global \name
+OXE_FUNC_BEGIN(\name)
+#ifdef __ELF__
 .hidden \name
-.type \name,%function
-\name:
+#endif
+OXE_SYM(\name):
     dup v31.4s, v0.s[0]
     mov x3, x0
 1:
@@ -134,10 +137,10 @@
     subs x2,x2,#1
     b.ne 1b
     ret
-.size \name, .-\name
+OXE_FUNC_END(\name)
 .endm
 rotate 32,nemo_rotate_32
 rotate 64,nemo_rotate_64
 rotate 128,nemo_rotate_128
 rotate 128,nemo_inverse_128,1
-.section .note.GNU-stack,"",%progbits
+OXE_STACK_NOTE

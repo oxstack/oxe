@@ -320,8 +320,6 @@ fn decay_project(state: &mut [f32], decay: f32, key: &[f32], out: &mut [f32]) {
         }
     }
 }
-#[cfg(nemo_graph_asm)]
-std::arch::global_asm!(include_str!("graph/reflect.S"), options(raw));
 
 fn reflect_project(state: &mut [f32], key: &[f32], diff: &[f32], next: &[f32], out: &mut [f32]) {
     if out.len() == 64 {
@@ -784,7 +782,9 @@ impl Gdp {
         }
         // Keep speculative verify widths (<= MAX_VERIFY_ROWS) bit-exact with `scan()`;
         // accelerate real Nano prefill chunks via bare-metal ARM64 NEON Chunkwise WY.
-        if s.dk == crate::NANO.dk && s.dv == crate::NANO.dv && alpha.len() > crate::MAX_VERIFY_ROWS
+        if s.dk == crate::NANO.dk
+            && s.dv == crate::NANO.dv
+            && (alpha.len() > crate::MAX_VERIFY_ROWS || (stats.prefilling && alpha.len() > 24))
         {
             gdp_wy::scan_wy::<8, 24>(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
         } else {
@@ -2807,6 +2807,52 @@ fn resident_draft(
     }
 }
 
+// Cache residency is per expert. Snapshot it before any reads are
+// submitted, then split a single stable scatter without probing the cache
+// a second time for every rank.
+fn partition_routes(ids: &[usize], order: &mut Vec<usize>) -> (Vec<usize>, Vec<usize>) {
+    let mut resident = [0u64; 8];
+    for &rank in order.iter() {
+        let id = ids[rank];
+        resident[id / 64] |= 1 << (id % 64);
+    }
+    let mut hot = Vec::with_capacity(resident.iter().map(|m| m.count_ones() as usize).sum());
+    let mut cold = Vec::with_capacity(ids.len() - order.len());
+    order.resize(ids.len(), 0);
+    mxfp4::scatter(ids, |_| true, order);
+    order.retain(|&i| {
+        let id = ids[i];
+        if resident[id / 64] & (1 << (id % 64)) == 0 {
+            cold.push(i);
+            false
+        } else {
+            if hot.last() != Some(&id) {
+                hot.push(id);
+            }
+            true
+        }
+    });
+    (hot, cold)
+}
+
+#[test]
+fn partition_preserves_rank_order() {
+    for width in 9..=crate::MAX_VERIFY_ROWS {
+        let ids: Vec<_> = (0..10 * width).map(|i| (i * 53 + 511) % 512).collect();
+        for divisor in [1, 2, 17, 513] {
+            let (mut order, mut cold): (Vec<_>, Vec<_>) =
+                (0..ids.len()).partition(|&i| (ids[i] + 1) % divisor == 0);
+            let mut expected = order.clone();
+            expected.sort_by_key(|&i| ids[i]);
+            cold.sort_by_key(|&i| ids[i]);
+            let mut distinct: Vec<_> = expected.iter().map(|&i| ids[i]).collect();
+            distinct.dedup();
+            assert_eq!(partition_routes(&ids, &mut order), (distinct, cold));
+            assert_eq!(order, expected);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn moe(
     schedule: Schedule,
@@ -3117,13 +3163,7 @@ fn moe(
         |cache: &mut Cache, ids: &[usize], latent: &Batch, stats: &mut Stats| -> Result<Batch> {
             let mut outputs = vec![vec![]; ids.len()];
             let mut order = cache.resident_ranks(b, ids, stats);
-            order.sort_unstable_by_key(|&i| ids[i]);
-            let mut hot: Vec<_> = order.iter().map(|&i| ids[i]).collect();
-            hot.dedup();
-            let mut cold: Vec<_> = (0..ids.len())
-                .filter(|&i| !cache.resident(b, ids[i]))
-                .collect();
-            cold.sort_unstable_by_key(|&i| ids[i]);
+            let (hot, cold) = partition_routes(ids, &mut order);
             let (mut first, mut pending) = submit_wide(cache, ids, &cold, &hot, stats)?;
             let x = expert_inputs(latent, compact, stats);
             if !order.is_empty() {
