@@ -9,13 +9,13 @@ mod rendering {
         assert_eq!(latin_status(&Json::Null), None);
         assert_eq!(
             latin_status(&json!({"latin_vocab_only":{"qwen4":false,"nemo":true}})).unwrap(),
-            "Server settings · Qwen4 Off · Nemo On"
+            "English-only boost on server · Qwen4 Off · Nemo On"
         );
         assert_eq!(hexagon_status(&Json::Null), None);
         assert_eq!(stq_badge(&Json::Null), None);
         assert_eq!(
             stq_badge(&json!({"stq_sidecar_bytes": 1250000000})).unwrap(),
-            "STQ :fast file · 1.25 GB"
+            "Fast-mode helper file · 1.25 GB"
         );
         let local =
             json!({"hardware":{"hexagon_v73":{"hmx_w4a8":true,"dsa":false,"vtcm_draft":true}}});

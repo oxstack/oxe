@@ -6,7 +6,7 @@ use oxe_control::settings::{index_help, TERMINALS, THEMES};
 fn help() -> String {
     format!(
         "usage: oxe settings [set endpoint|theme|terminal|{} VALUE]
-endpoint uses a local HTTP origin. {} Switches accept true, false, on or off. Sharing is on by default.
+endpoint uses a local HTTP origin. {} Switches accept true, false, on or off (online_distill accepts auto, on or off). Sharing is on by default.
 oxe settings unset latin_vocab_only restores the default (off).
 online_distill defaults to auto (Fast only).
 {}

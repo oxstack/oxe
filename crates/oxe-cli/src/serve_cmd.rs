@@ -2267,7 +2267,15 @@ fn ignored_names(
     let mut ignored = Vec::new();
     for name in names {
         let key = name.to_string_lossy();
+        let parent_only = matches!(
+            key.as_ref(),
+            "OXE_SERVE_FAKE_MEMORY"
+                | "OXE_AUDIO_EXCLUSIVE"
+                | "OXE_UPDATE_CHANNEL"
+                | "OXE_ARCADE_UPDATE_READY_FILE"
+        ) || key.starts_with("OXE_CLUSTER_");
         if (key.starts_with("OXE_") || key.starts_with("OXN_"))
+            && !parent_only
             && !forwarded.contains_key(key.as_ref())
             && !(cfg!(target_os = "macos") && key == "OXE_METAL")
         {

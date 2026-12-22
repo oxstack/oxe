@@ -290,9 +290,14 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                     .any(|p| {
                         p.prefill.is_some_and(|v| v != PrefillMode::Auto)
                             || p.kv_mode == Some(KvMode::NvmePaged)
+                            || (target.format == "fitq2" && p.kv_mode == Some(KvMode::Q8))
+                            || (!hw.quant && p.kv_mode == Some(KvMode::Q4))
                     })
             {
-                return Err("unsupported FITQ profile".into());
+                return Err(
+                    "unsupported FITQ profile option (only Auto prefill and default chat memory are supported for FITQ2)"
+                        .into(),
+                );
             }
             let report = crate::admission_cmd::fitq_profile(
                 &m.model,

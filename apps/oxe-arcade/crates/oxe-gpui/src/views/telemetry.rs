@@ -23,7 +23,7 @@ pub(super) fn latin_status(local: &Json) -> Option<String> {
     let switches = &local["latin_vocab_only"];
     let state = |on| if on { "On" } else { "Off" };
     Some(format!(
-        "Server settings · Qwen4 {} · Nemo {}",
+        "English-only boost on server · Qwen4 {} · Nemo {}",
         state(switches["qwen4"].as_bool()?),
         state(switches["nemo"].as_bool()?),
     ))
@@ -118,7 +118,10 @@ pub(super) fn prefill_progress(local: &Json) -> Option<f32> {
 
 pub(super) fn stq_badge(row: &Json) -> Option<String> {
     let bytes = row["stq_sidecar_bytes"].as_u64()?;
-    Some(format!("STQ :fast file · {:.2} GB", bytes as f64 / 1e9))
+    Some(format!(
+        "Fast-mode helper file · {:.2} GB",
+        bytes as f64 / 1e9
+    ))
 }
 
 pub(super) fn residency(local: &Json) -> String {
