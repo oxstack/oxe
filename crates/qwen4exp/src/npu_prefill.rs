@@ -37,7 +37,7 @@ pub enum VerifyHmxMode {
 
 pub fn verify_hmx_env_mode() -> VerifyHmxMode {
     match std::env::var("OXE_QWEN4_VERIFY_HMX")
-        .unwrap_or_default()
+        .unwrap_or_else(|_| "auto".into())
         .trim()
         .to_ascii_lowercase()
         .as_str()
