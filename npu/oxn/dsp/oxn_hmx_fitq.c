@@ -1,0 +1,171 @@
+/* SPDX-License-Identifier: MIT */
+#include "oxn_hmx_fitq.h"
+#include "oxn_fitq_decode.h"
+#include "oxn_hmx_w8a8.h"
+#include "HAP_perf.h"
+
+/* Carve the fixed VTCM prefix before selecting how many M64 panels fit.
+ * Gather destinations must themselves be in VTCM, not worker stacks. */
+struct fitq_prefix {
+    struct fitq_bank banks[2];
+    struct fitq_meta meta[3];
+    uint32_t bias[3 * 64];
+    uint32_t indices[4 * 5 * 32];
+    uint32_t gather[OXN_POOL_MAX_WORKERS * 12 * 32];
+    int32_t totals[2048];
+    float scale[256];
+    uint8_t sign[32];
+    float unit;
+} __attribute__((aligned(2048)));
+
+enum { ROW_BYTES = 2 * 128 + (2 * 3 + 4) * 256 };
+_Static_assert(sizeof(struct fitq_prefix) + 64 * ROW_BYTES <= FITQ_MIN_VTCM, "FITQ2 VTCM minimum");
+
+/* Lane addresses, not a decoded weight table. The coarse stream is MSB-first
+ * within each little-endian word, with an independent ring per 16x16 tile. */
+static void addresses(uint32_t *ptr, unsigned code) {
+    unsigned b = code == 5 ? 10 : code == 7 ? 6 : 8;
+    unsigned f = code == 6 ? 1 : code == 12 ? 4 : 2;
+    for (unsigned p = 0; p < 4; p++, ptr += 160)
+        for (unsigned l = 0; l < 32; l++) {
+            unsigned t = (l % 16) * 4 + p, end = (t + 1) * b, w = (end - 1) / 32, base = (l / 16) * code * 16;
+            ptr[l] = code == 16 ? 128 * l + 4 * p : base + 4 * w;
+            ptr[32 + l] = base + 4 * (w ? w - 1 : 2 * b - 1);
+            ptr[64 + l] = 32 * (w + 1) - end;
+            ptr[96 + l] = base + 8 * b + 4 * (t * f / 8);
+            ptr[128 + l] = t * f % 8;
+        }
+}
+
+static int push(dma_queue *dq, unsigned *pending, void *dst, const void *src, unsigned ds, unsigned ss,
+                unsigned width, unsigned height) {
+    if (!dma_queue_push(dq, dma_make_data(dst, (void *)src), ds, ss, width, height)) return 0;
+    ++*pending;
+    return 1;
+}
+static int fetch_weights(dma_queue *dq, unsigned *pending, struct fitq_bank *banks, const uint8_t *w,
+                         unsigned code, unsigned i, unsigned col, unsigned cols, unsigned k, unsigned n) {
+    uint8_t *dst = banks[i & 1].compressed;
+    if (code == 16) return push(dq, pending, dst, w + col * k + i * 128, 128, k, 128, cols);
+    return push(dq, pending, dst, w + (i * 8 * n + col) * code, cols * code, n * code, cols * code, 8);
+}
+static void drain(dma_queue *dq, unsigned *pending) {
+    while (*pending) {
+        dma_queue_pop(dq);
+        --*pending;
+    }
+}
+
+int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool *pool, const uint8_t *x,
+                 const uint8_t *w, uint8_t *y, const uint32_t *a, uint32_t *stats) {
+    unsigned m = a[3], k = a[4], n = a[5], code = a[6], mode = a[7], pending = 0;
+    unsigned fixed = sizeof(struct fitq_prefix);
+    /* Per row: ping/pong 128-byte activations, two 3-pass 256-column
+     * readouts, and a 256-column int32/FP32 accumulator. */
+    unsigned limit = 2048;
+    while (limit && (fixed + limit * ROW_BYTES > bytes || limit / 2 >= m))
+        limit /= 2;
+    if (limit < 64) return 1;
+    unsigned workers = oxn_hvx_pool_enter(pool);
+    if (!workers) return 2;
+    struct fitq_prefix *p = (void *)v;
+    struct fitq_bank *banks = p->banks;
+    struct fitq_meta *meta = p->meta;
+    uint8_t *act = v + fixed, *out = act + 2 * limit * 128;
+    int32_t *acc = (void *)(out + 6 * limit * 256);
+    struct fitq_job job = {.code = code,
+                           .mode = mode,
+                           .indices = p->indices,
+                           .gather = p->gather,
+                           .scale = p->scale,
+                           .sign = p->sign,
+                           .acc = acc,
+                           .totals = p->totals,
+                           .out = out,
+                           .repeats = 1,
+                           .centre_delta2 = code <= 5   ? -45
+                                            : code == 6 ? -38
+                                            : code == 7 ? -42
+                                            : code == 8 ? -57
+                                                        : 0};
+    stats[4] = 0;
+    uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
+    stats[5] = workers;
+    stats[6] = fixed + limit * ROW_BYTES;
+    addresses(job.indices, code);
+    const uint8_t *sums = x + m * k, *alpha = sums + m * k / 32, *unit = mode == 1 ? alpha + m * k / 32 : 0;
+#define COPY(dst, src, len) push(dq, &pending, dst, src, len, len, len, 1)
+    for (unsigned col = 0; col < n; col += 256) {
+        unsigned cols = job.cols = n - col < 256 ? n - col : 256;
+        if (mode == 1) {
+            if (!COPY(&p->unit, unit, 4) || !COPY(job.scale, unit + 4 + col * 4, cols * 4) ||
+                !COPY(job.sign, unit + 4 + n * 4 + col / 8, cols / 8))
+                goto bad;
+            drain(dq, &pending);
+            job.unit = p->unit;
+        }
+        for (unsigned row = 0; row < m; row += limit) {
+            unsigned rows = job.rows = m - row < limit ? m - row : limit;
+            unsigned blocks = k / 128;
+            if (!fetch_weights(dq, &pending, banks, w, code, 0, col, cols, k, n)) goto bad;
+            for (unsigned i = 0; i < blocks + 2; i++) {
+                /* Weight/activation and HMX output banks alternate. Sums and
+                 * alphas live one stage longer, through the HVX combine. */
+                job.decode = i < blocks;
+                job.combine = i >= 2;
+                job.meta = meta + (i + 1) % 3;
+                job.out = out + (i & 1) * 3 * rows * cols;
+                job.first = i == 2;
+                job.last = i == blocks + 1;
+                drain(dq, &pending);
+                if (i < blocks) {
+                    unsigned offset = i * m + row;
+                    struct fitq_bank *b = banks + (i & 1);
+                    if (!COPY(act + (i & 1) * limit * 128, x + offset * 128, rows * 128) ||
+                        !COPY(meta[i % 3].sums, sums + offset * 4, rows * 4) ||
+                        (mode == 1 && !COPY(meta[i % 3].alpha, alpha + offset * 4, rows * 4)))
+                        goto bad;
+                    job.bank = b;
+                    if (mode == 2 && !i && !row && !col) {
+                        drain(dq, &pending);
+                        job.repeats = 128;
+                        uint64_t probe = HAP_perf_get_pcycles();
+                        oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_decode, &job);
+                        oxn_hvx_pool_wait(pool);
+                        stats[2] = HAP_perf_get_pcycles() - probe;
+                        stats[3] = cols * job.repeats;
+                        job.repeats = 1;
+                        start = HAP_perf_get_qtimer_count();
+                        cycles = HAP_perf_get_pcycles();
+                    }
+                    /* i-1 uses expanded weights only. Refill its compressed bank
+                     * with i+1 while HVX decodes i and HMX consumes i-1. */
+                    if (i + 1 < blocks &&
+                        !fetch_weights(dq, &pending, banks, w, code, i + 1, col, cols, k, n))
+                        goto bad;
+                    stats[4] += cols;
+                }
+                if (job.decode || job.combine) oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_worker, &job);
+                if (i && i <= blocks) {
+                    unsigned prev = (i - 1) & 1;
+                    struct fitq_bank *b = banks + prev;
+                    uint8_t *o = out + prev * 3 * rows * cols;
+                    oxn_hmx_w8a8_dot_block_3pass(o, o + rows * cols, o + 2 * rows * cols,
+                                                 act + prev * limit * 128, b->weights, b->bias, p->bias,
+                                                 rows / 64, cols / 32, 4);
+                }
+                if (job.decode || job.combine) oxn_hvx_pool_wait(pool);
+            }
+            if (!push(dq, &pending, y + (row * n + col) * 4, acc, n * 4, cols * 4, cols * 4, rows)) goto bad;
+            drain(dq, &pending);
+        }
+    }
+    stats[1] = HAP_perf_get_pcycles() - cycles;
+    stats[0] = HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - start);
+    oxn_hvx_pool_leave(pool);
+    return 0;
+bad:
+    drain(dq, &pending);
+    oxn_hvx_pool_leave(pool);
+    return 3;
+}
