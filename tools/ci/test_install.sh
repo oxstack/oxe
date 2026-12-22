@@ -55,6 +55,7 @@ MOCK
 cat >bin/launchctl <<'MOCK'
 #!/bin/sh
 echo "$*" >> "$root/launchctl.log"
+if [ "$1" = bootstrap ]; then : >"$root/running"; fi
 if [ "$1" = print ]; then
     [ -f "$root/running" ] || exit 1
     echo 'state = running'
@@ -69,9 +70,13 @@ export cores=8
 echo 'MemTotal: 15500000 kB' >proc/meminfo
 printf 'qcom,x1p42100\000' >proc/device-tree/compatible
 sh install.sh --dry-run --model 'test one.gguf' --prefix "$root/my prefix" >out
-for item in 'X Plus | 8c | 16 GiB' 'CDSP unavailable' 'MEMLAT not detected' 'MemoryMax=13G' 'MemorySwapMax=0' '--ctx-size 16384' '--ubatch-size 2048' 'my prefix/bin/oxe-server' '"model":"test_one"' 'strict lossless decoding'; do
+for item in 'X Plus | 8c | 16 GiB' 'CDSP unavailable' 'MEMLAT not detected' 'MemoryMax=13G' 'MemorySwapMax=0' 'my prefix/bin/oxe" serve --allow-empty --listen 127.0.0.1:8090' '"model":"test_one"' 'strict lossless decoding'; do
     contains out "$item"
 done
+sh install.sh --no-service --dry-run --model 'test one.gguf' --prefix "$root/my prefix" >out
+contains out '--ctx-size 16384'
+contains out '--ubatch-size 2048'
+contains out 'my prefix/bin/oxe-server'
 if grep -Eq -- '--(fast|turbo)-alias|:(fast|turbo)' out; then cat out; exit 1; fi
 [ ! -e "$root/my prefix" ]
 export cores=12
@@ -84,16 +89,21 @@ contains out 'Turnip Vulkan ICD detected'
 contains out 'MEMLAT active'
 contains out 'CDSP accessible'
 sh install.sh --dry-run >out
-for item in 'X Elite | 12c | 32 GiB' 'MemoryMax=28G' '--ctx-size 65536' '--ubatch-size 4096' '--oxe-npu-prefill auto'; do
+for item in 'X Elite | 12c | 32 GiB' 'MemoryMax=28G' 'serve --allow-empty --listen 127.0.0.1:8090'; do
     contains out "$item"
 done
+sh install.sh --no-service --dry-run >out
+contains out '--ctx-size 65536'
+contains out '--ubatch-size 4096'
+contains out '--oxe-npu-prefill auto'
 reject --channel
 reject --channel beta
 sh install.sh --channel dev --dry-run --model Qwen4-35B.gguf >out
 contains out 'latest dev release'
-contains out '--ctx-size 262144'
 contains out 'Environment=OXE_QWEN4_NVME_KV=auto'
-OXE_CHANNEL=dev sh install.sh --channel stable --dry-run --model MiniCPM5.gguf >out
+sh install.sh --no-service --dry-run --model Qwen4-35B.gguf >out
+contains out '--ctx-size 262144'
+OXE_CHANNEL=dev sh install.sh --no-service --channel stable --dry-run --model MiniCPM5.gguf >out
 contains out 'latest stable release'
 contains out '--ctx-size 131072'
 (arch=x86_64 reject --check)
@@ -104,7 +114,7 @@ echo 'other' >proc/device-tree/compatible
 reject --dry-run
 printf 'CPU implementer\t: 0x61\nFeatures : asimddp asimdhp asimdfhm i8mm bf16\n' >proc/cpuinfo
 echo 'MemTotal: 15500000 kB' >proc/meminfo
-cores=8 sh install.sh --dry-run >out
+cores=8 sh install.sh --no-service --dry-run >out
 echo 'MemTotal: 31900000 kB' >proc/meminfo
 contains out '--ubatch-size 1024'
 contains out 'Apple Silicon Linux | 8c'
@@ -136,7 +146,7 @@ OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model qwen4 --model-dir "my m
 contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf"
 if grep -Eq 'DFlash2|--draft-model' out; then exit 1; fi
-contains out '--spec-type mtp'
+contains out '"--spec-type" "mtp"'
 if grep -q -- '--draft 3' out; then exit 1; fi
 OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model minicpm5 --model-dir "my models" >out
 contains out "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf -> $root/my models/minicpm5/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
@@ -211,13 +221,20 @@ for item in OnBootSec=10m OnUnitActiveSec=6h RandomizedDelaySec=15m Persistent=t
 done
 contains "$HOME/.local/lib/oxe/v1.2.3/dsp/liboxn_skel_v73.so" fixture
 contains "$HOME/.local/lib/oxe/dsp/liboxn_skel_v73.so" existing
-contains out 'systemctl --user start'
+contains out 'oxe is healthy'
+contains "$units/oxe.service" '/bin/oxe" serve --allow-empty --listen 127.0.0.1:8090'
+if grep -q ConditionPathExists "$units/oxe.service"; then exit 1; fi
+[ ! -e add.log ]
 contains systemctl.log 'enable oxe.service'
-if grep -q restart systemctl.log; then exit 1; fi
-touch 'my % model.gguf'
+contains systemctl.log 'restart oxe.service'
+# Upgrading an Arcade-managed service must reuse the same unit.
+echo '# Managed by OXE Arcade' >"$units/oxe.service"
+echo fixture >'my % model.gguf'
 sh install.sh --prefix "$root/my prefix" --model 'my % model.gguf' >out
 unit=$XDG_CONFIG_HOME/systemd/user/oxe.service
-contains "$unit" 'my %% model.gguf'
+contains add.log 'my % model.gguf --id my___model --ctx 65536 --oxe-npu-prefill auto'
+rm add.log
+contains "$unit" 'my prefix/bin/oxe" serve --allow-empty --listen 127.0.0.1:8090'
 contains "$unit" 'SendSIGKILL=no'
 for setting in MemorySwapMax=0 LimitMEMLOCK=infinity TimeoutStopSec=15 NoNewPrivileges=true; do
     contains "$unit" "$setting"
@@ -271,7 +288,8 @@ contains "$dir/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf" fixture
 sh install.sh --with-model auto --model-dir "my models" >out
 if grep -q huggingface network; then exit 1; fi
 contains add.log "models add $first --id qwen4 --ctx 262144"
-contains "$unit" '--spec-type mtp'
+contains add.log '--spec-type mtp'
+contains "$unit" '/bin/oxe" serve --allow-empty --listen 127.0.0.1:8090'
 if grep -q -- '--draft' "$unit"; then exit 1; fi
 contains systemctl.log 'restart oxe.service'
 contains systemctl.log 'is-active --quiet oxe.service'
@@ -299,18 +317,29 @@ contains out '8 GiB unified RAM'
 contains err 'Nanbeige4.3-3B'
 contains err '16 GiB+ for 15B or Qwen4 Q3_K_XXS and 32 GiB+ for UD-Q4_K_S'
 agents=$HOME/Library/LaunchAgents
+mkdir -p "$agents"
+legacy=$agents/eu.oxstack.oxe.serve.plist
+echo '<!-- Managed by OXE Arcade -->' >"$legacy"
+touch running
 os=Darwin arch=arm64 sh install.sh --prefix "$root/optout" --model 'my % model.gguf' --no-auto-update >out
+[ ! -e "$legacy" ]
+contains launchctl.log "bootout gui/$(id -u)/eu.oxstack.oxe.serve"
 [ ! -e "$agents/eu.oxstack.oxe.update.plist" ]
-contains "$agents/eu.oxstack.oxe.plist" 'my % model.gguf'
+contains add.log 'my % model.gguf --id my___model --ctx 65536 --oxe-npu-prefill none'
+router=$agents/eu.oxstack.oxe.plist
+contains "$router" "$root/optout/bin/oxe"
+rm add.log
 if command -v shasum >/dev/null; then
     ln -s "$(command -v shasum)" minimal/shasum
     os=Darwin arch=arm64 PATH="$root/bin:$root/minimal" sh install.sh --prefix "$root/darwin" >out
 else
     os=Darwin arch=arm64 sh install.sh --prefix "$root/darwin" >out
 fi
-contains out '--host 127.0.0.1 --port 8090'
-contains out '--oxe-npu-prefill none'
-contains out '--alias model --host 127.0.0.1'
+[ ! -e add.log ]
+contains out 'oxe is healthy'
+for arg in "$root/darwin/bin/oxe" serve --allow-empty --listen 127.0.0.1:8090; do
+    contains "$router" "<string>$arg</string>"
+done
 contains out '48 GiB unified RAM'
 [ -x "$root/darwin/bin/oxe-server" ]
 [ -x "$root/darwin/bin/oxe" ]
@@ -333,13 +362,15 @@ if grep -q oxe.update launchctl.log; then exit 1; fi
 mv managed.plist "$agent"
 touch running
 os=Darwin arch=arm64 sh install.sh --with-model qwen4 >out
-contains "$agents/eu.oxstack.oxe.plist" '<string>mtp</string>'
+contains add.log '--spec-type mtp'
 if grep -q -- '<string>--draft</string>' "$agents/eu.oxstack.oxe.plist"; then exit 1; fi
 if grep -q -- '--draft-model' "$agents/eu.oxstack.oxe.plist"; then exit 1; fi
 os=Darwin arch=arm64 mock_ram=8589934592 sh install.sh --with-model auto >out
 contains add.log 'Nanbeige4.3-3B-Q6_K.gguf --id nanbeige --ctx 4096'
-contains "$agents/eu.oxstack.oxe.plist" '<string>--draft-model</string>'
-contains "$agents/eu.oxstack.oxe.plist" 'Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf'
+contains add.log '--draft-model'
+contains add.log 'Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf'
+contains "$router" '<string>--allow-empty</string>'
+if grep -q -- '--draft-model' "$router"; then exit 1; fi
 contains launchctl.log "bootout gui/$(id -u)/eu.oxstack.oxe"
 contains out 'oxe is healthy'
 # The rolling tag stays fixed while the archive and the binary use different SHA separators.
