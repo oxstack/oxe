@@ -38,6 +38,7 @@ fn main() {
         compile("../triple/src/suffix.comp", "suffix.spv");
     }
     if cfg!(feature = "hyperdrive") {
+        fitq_shaders();
         compile("src/mixed.comp", "mixed.spv");
         compile("src/dense.comp", "dense.spv");
     }
@@ -61,4 +62,53 @@ fn compile(src: &str, name: &str) {
         .status()
         .expect("install glslang to build Adreno shaders");
     assert!(status.success(), "failed to compile {src}");
+}
+
+fn fitq_shaders() {
+    use std::process::Command;
+    println!("cargo:rerun-if-changed=src/fitq2.comp");
+    for (id, b, f, q, c) in [
+        ("fq2", 8, 0, 3, 45),
+        ("fq2p5", 10, 0, 3, 45),
+        ("fq3", 8, 1, 2, 38),
+        ("fq3p5", 6, 2, 2, 42),
+        ("fq4", 8, 2, 3, 57),
+        ("fq6", 8, 4, 4, 240),
+    ] {
+        for (suffix, rows) in [("", 4), ("_gemv", 1)] {
+            let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+                .join(format!("{id}{suffix}.spv"));
+            // Use glslang's integrated SPIRV-Tools on headless builders too.
+            let result = Command::new("glslangValidator")
+                .args([
+                    "-V",
+                    "--target-env",
+                    "vulkan1.3",
+                    "--target-env",
+                    "spirv1.5",
+                    "-Os",
+                    "--spirv-val",
+                    "--spirv-dis",
+                    &format!("-DB={b}"),
+                    &format!("-DF={f}"),
+                    &format!("-DQ={q}"),
+                    &format!("-DCENTER2={c}"),
+                    &format!("-DROWS={rows}"),
+                    "src/fitq2.comp",
+                    "-o",
+                ])
+                .arg(path)
+                .output()
+                .expect("install glslang with SPIRV-Tools to build FITQ");
+            let dis = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success()
+                    && dis
+                        .lines()
+                        .any(|l| l.contains("OpSUDot ") && l.contains("PackedVectorFormat4x8Bit")),
+                "{id}{suffix} requires validated packed mixed dot: {}\n{dis}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
 }

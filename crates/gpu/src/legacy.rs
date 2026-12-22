@@ -14,7 +14,9 @@ use ash::ext;
 use ash::{khr, vk, Device, Entry, Instance};
 #[cfg(feature = "suffix")]
 use oxn::shared_memory::SharedMemory;
-use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
+#[cfg(any(feature = "suffix", feature = "hyperdrive"))]
+use std::os::fd::AsFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 
 const DMA: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 const STORAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::STORAGE_BUFFER;
@@ -59,19 +61,29 @@ pub enum Upload<'a> {
     Staged(&'a [u8]),
 }
 
+#[cfg(feature = "hyperdrive")]
+#[path = "fitq2.rs"]
+pub mod fitq2;
+
+const HOST: vk::ExternalMemoryHandleTypeFlags =
+    vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
 enum External {
+    #[cfg(feature = "hyperdrive")]
+    Fitq(Option<Box<[u32]>>),
     #[cfg(feature = "suffix")]
     Index(SharedMemory),
     #[cfg(feature = "hyperdrive")]
     Activations(MutableMemory),
 }
-impl AsFd for External {
-    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+impl External {
+    fn dma_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         match *self {
             #[cfg(feature = "suffix")]
-            Self::Index(ref m) => m.as_fd(),
+            Self::Index(ref m) => Some(m.as_fd()),
             #[cfg(feature = "hyperdrive")]
-            Self::Activations(ref m) => m.as_fd(),
+            Self::Activations(ref m) => Some(m.as_fd()),
+            #[cfg(feature = "hyperdrive")]
+            Self::Fitq(_) => None,
         }
     }
 }
@@ -175,6 +187,7 @@ impl Suffix {
 impl Queue {
     #[cfg(any(feature = "suffix", feature = "hyperdrive"))]
     unsafe fn init(shared: Option<External>, kernel: Kernel) -> Result<Self, vk::Result> {
+        let fitq = shared.as_ref().is_some_and(|s| s.dma_fd().is_none());
         let entry = Entry::load().map_err(|_| vk::Result::ERROR_INCOMPATIBLE_DRIVER)?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = entry.create_instance(
@@ -206,7 +219,19 @@ impl Queue {
                 // Unit-test builds can exercise the identical shader on
                 // other Vulkan 1.3 drivers with integer dot support.
                 let portable_test = cfg!(test) && feat.shader_integer_dot_product != 0;
-                if !portable_test
+                if fitq {
+                    let props = i.get_physical_device_properties(p);
+                    if props.vendor_id != 0x5143
+                        || feat.shader_integer_dot_product == 0
+                        || idp.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == 0
+                        || kernel
+                            .lengths
+                            .iter()
+                            .any(|&len| len > props.limits.max_storage_buffer_range as usize)
+                    {
+                        return None;
+                    }
+                } else if !portable_test
                     && !mixed_only(
                         feat.shader_integer_dot_product != 0,
                         idp.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0,
@@ -234,7 +259,7 @@ impl Queue {
         let mut info = vk::DeviceCreateInfo::default()
             .push_next(&mut dot)
             .queue_create_infos(&queues);
-        if shared.is_some() {
+        if shared.is_some() && !fitq {
             let mut props = vk::ExternalBufferProperties::default();
             i.get_physical_device_external_buffer_properties(
                 pd,
@@ -253,6 +278,43 @@ impl Queue {
             // vkCreateDevice rejects missing extensions. The caller can
             // retry with ordinary coherent buffers and no extensions.
             info = info.enabled_extension_names(&extensions);
+        }
+        #[cfg(feature = "hyperdrive")]
+        let host_ext = [ext::external_memory_host::NAME.as_ptr()];
+        #[cfg(feature = "hyperdrive")]
+        if let Some(External::Fitq(Some(words))) = &shared {
+            if !i
+                .enumerate_device_extension_properties(pd)?
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(ext::external_memory_host::NAME))
+            {
+                return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
+            }
+            let mut props = vk::ExternalBufferProperties::default();
+            i.get_physical_device_external_buffer_properties(
+                pd,
+                &vk::PhysicalDeviceExternalBufferInfo::default()
+                    .usage(STORAGE)
+                    .handle_type(HOST),
+                &mut props,
+            );
+            let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+            i.get_physical_device_properties2(
+                pd,
+                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut host),
+            );
+            let align = host.min_imported_host_pointer_alignment;
+            if !props
+                .external_memory_properties
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                || align == 0
+                || !(words.as_ptr() as u64).is_multiple_of(align)
+                || !(kernel.lengths[0] as u64).is_multiple_of(align)
+            {
+                return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE);
+            }
+            info = info.enabled_extension_names(&host_ext);
         }
         let device = i.create_device(pd, &info, None)?;
         Self::from_device(context, device, pd, family, shared, kernel)
@@ -296,19 +358,30 @@ impl Queue {
         let i = &self.context.instance;
         let types = i.get_physical_device_memory_properties(pd);
         let lengths = kernel.lengths;
+        let dma = self.shared.as_ref().and_then(External::dma_fd);
+        let fitq = self.shared.is_some() && dma.is_none();
+        #[cfg(feature = "hyperdrive")]
+        let host_ptr = match &self.shared {
+            Some(External::Fitq(Some(words))) => Some(words.as_ptr().cast_mut().cast()),
+            _ => None,
+        };
+        #[cfg(not(feature = "hyperdrive"))]
+        let host_ptr: Option<*mut std::ffi::c_void> = None;
         let mut desc = [vk::DescriptorBufferInfo::default(); 3];
         for (n, b) in self.buffers.iter_mut().enumerate() {
             b.len = lengths[n];
             let size = b.len as u64;
-            let external = self.shared.as_ref().filter(|_| n == 0);
-            let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(DMA);
+            let external = dma.filter(|_| n == 0);
+            let host = host_ptr.filter(|_| n == 0);
+            let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(if host.is_some() { HOST } else { DMA });
             let usage = if n == 0 && kernel.groups.is_none() {
                 STORAGE | vk::BufferUsageFlags::INDIRECT_BUFFER
             } else {
                 STORAGE
             };
             let mut ci = vk::BufferCreateInfo::default().size(size).usage(usage);
-            if external.is_some() {
+            if external.is_some() || host.is_some() {
                 ci = ci.push_next(&mut ext);
             }
             b.handle = d.create_buffer(&ci, None)?;
@@ -323,12 +396,34 @@ impl Queue {
             if kernel.ffn {
                 flags |= vk::MemoryPropertyFlags::DEVICE_LOCAL;
             }
+            if fitq && n == 0 {
+                flags |= vk::MemoryPropertyFlags::HOST_CACHED;
+            }
+            #[cfg(feature = "hyperdrive")]
+            let mut host_import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(HOST);
+            #[cfg(feature = "hyperdrive")]
+            if let Some(ptr) = host {
+                if req.size != size {
+                    return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE);
+                }
+                let loader = ext::external_memory_host::Device::new(i, d);
+                let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+                (loader.fp().get_memory_host_pointer_properties_ext)(
+                    d.handle(),
+                    HOST,
+                    ptr,
+                    &mut props,
+                )
+                .result()?;
+                bits &= props.memory_type_bits;
+                host_import.p_host_pointer = ptr;
+                ai = ai.push_next(&mut host_import);
+            }
             if let Some(memory) = external {
                 if req.size != size {
                     return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE);
                 }
                 let fd = memory
-                    .as_fd()
                     .try_clone_to_owned()
                     .map_err(|_| vk::Result::ERROR_TOO_MANY_OBJECTS)?;
                 let mut properties = vk::MemoryFdPropertiesKHR::default();
@@ -341,7 +436,10 @@ impl Queue {
                 flags = vk::MemoryPropertyFlags::empty();
                 import.fd = fd.as_raw_fd();
                 duplicate = Some(fd);
-                ai = ai.push_next(&mut dedicated).push_next(&mut import);
+                ai = ai.push_next(&mut import);
+            }
+            if host.is_some() || external.is_some() {
+                ai = ai.push_next(&mut dedicated);
             }
             let ty = (0..types.memory_type_count)
                 .filter(|&t| {
@@ -365,7 +463,7 @@ impl Queue {
             if let Some(fd) = duplicate {
                 // Vulkan consumed the duplicate only on successful allocation.
                 let _ = fd.into_raw_fd();
-            } else {
+            } else if host.is_none() {
                 let p = d.map_memory(b.memory, 0, size, vk::MemoryMapFlags::empty())?;
                 b.mapped = Some(
                     std::ptr::NonNull::new(p.cast()).ok_or(vk::Result::ERROR_MEMORY_MAP_FAILED)?,
@@ -445,7 +543,7 @@ impl Queue {
         let weight = vk::BufferMemoryBarrier::default()
             .buffer(self.buffers[0].handle)
             .size(lengths[0] as u64);
-        if self.shared.is_some() {
+        if dma.is_some() {
             d.cmd_pipeline_barrier(
                 self.cmd,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -481,7 +579,7 @@ impl Queue {
                 d.cmd_dispatch_indirect(self.cmd, self.buffers[0].handle, 12);
             }
         }
-        if self.shared.is_some() {
+        if dma.is_some() {
             d.cmd_pipeline_barrier(
                 self.cmd,
                 COMPUTE,

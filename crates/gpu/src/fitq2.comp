@@ -1,0 +1,98 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+// One lane decodes four consecutive K steps for a column, reusing each
+// packed weight across up to four activation rows. No unpacked weight arena.
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer Streams { uint w[]; };
+layout(binding=1,std430) readonly buffer Input {
+    uint cols, blocks, rows, raw;
+    float unit;
+    int data[]; // row scales, then [M,blocks,34] (sum, alpha, 32 packed words)
+};
+layout(binding=2,std430) writeonly buffer Output { int y[]; };
+const uint mask = 0x0f0f0f0fu;
+const uvec4 k0 = uvec4(0xA4B0A0D3u,0x56A38BFBu,0x67BC822Du,0xED744423u);
+const uvec4 k1 = uvec4(0xCA260199u,0xE0A3BAE7u,0x30541CA5u,0x6764AA37u);
+
+#if B != 8
+// Circular MSB-first coarse bitstream. End is exclusive; never shift by 32.
+uint windowAt(uint base, uint t) {
+    uint end = (t+1)*B;
+    uint i = (end-1)/32;
+    uint shift = (-end)&31;
+    uint x = w[base+i] >> shift;
+    if (shift!=0) x |= w[base+(i+2*B-1)%(2*B)] << (32-shift);
+    return B==6 ? x & 0xffffffu : x;
+}
+#endif
+
+uvec4 decode(uint base, uint r) {
+#if B == 8
+    uint prev = w[base+((r+15)&15)], cur = w[base+r];
+    uvec4 x = uvec4((prev<<8)|(cur>>24), (prev<<16)|(cur>>16), (prev<<24)|(cur>>8), cur);
+#else
+    uvec4 x = uvec4(windowAt(base,r*4),windowAt(base,r*4+1),
+                    windowAt(base,r*4+2),windowAt(base,r*4+3));
+#endif
+    uvec4 a = x*k0;
+    uvec4 q = (a & mask) + ((a>>4)&mask);
+#if Q >= 3
+    uvec4 b = x*k1;
+    q += b & mask;
+#if Q == 4
+    q = (q + ((b>>4)&mask))*3;
+#endif
+#endif
+    // Fine bits are bit planes within each byte, least significant first.
+    // No lane can exceed 240, so these additions never carry between bytes.
+    uint f = base+2*B;
+#if F == 1
+    q += ((uvec4(w[f+r/2] >> ((r%2)*4)) >> uvec4(0,1,2,3)) & 0x01010101u)*8;
+#elif F == 2
+    q += ((uvec4(w[f+r]) >> uvec4(0,2,4,6)) & 0x03030303u)*4;
+#elif F == 4
+    uint lo = w[f+r*2], hi = w[f+r*2+1];
+    q += (uvec4(lo,lo>>4,hi,hi>>4)&mask)*4;
+#endif
+    return q;
+}
+
+int dot16(int sum, uint a, uvec4 q) {
+    sum += dotPacked4x8EXT(data[a],q.x);
+    sum += dotPacked4x8EXT(data[a+1],q.y);
+    sum += dotPacked4x8EXT(data[a+2],q.z);
+    sum += dotPacked4x8EXT(data[a+3],q.w);
+    return sum;
+}
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    if (n>=cols) return;
+    uint stripes = raw!=0 ? blocks : 1;
+    uint first = gl_GlobalInvocationID.y/stripes*ROWS;
+    float z[4] = float[4](0,0,0,0);
+    for (uint b=gl_GlobalInvocationID.y%stripes; b<blocks; b+=stripes) {
+        int acc[4] = int[4](0,0,0,0);
+        for (uint j=0; j<8; ++j) {
+            uint tile = (8*b+j)*(cols/16)+n/16;
+            uvec4 q = decode(tile*(2*B+8*F),n%16);
+            uint stride = blocks*34;
+            uint a = cols+(first*blocks+b)*34+2+j*4;
+            acc[0] = dot16(acc[0],a,q);
+#if ROWS == 4
+            // The driver pads the final group of activations to four rows.
+            acc[1] = dot16(acc[1],a+stride,q);
+            acc[2] = dot16(acc[2],a+2*stride,q);
+            acc[3] = dot16(acc[3],a+3*stride,q);
+#endif
+        }
+        for (uint i=0; i<ROWS && first+i<rows; ++i) {
+            uint mb = (first+i)*blocks+b;
+            int R = 2*acc[i]-CENTER2*data[cols+mb*34];
+            if (raw!=0) y[mb*cols+n] = R;
+            else z[i] += (intBitsToFloat(data[cols+mb*34+1])*0.5)*float(R);
+        }
+    }
+    if (raw==0) for (uint i=0; i<ROWS && first+i<rows; ++i)
+        y[(first+i)*cols+n] = floatBitsToInt(intBitsToFloat(data[n])*unit*z[i]);
+}
