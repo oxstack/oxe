@@ -4,6 +4,7 @@ mod cache;
 pub mod descriptor;
 mod dispatch;
 mod engine;
+pub mod fitq_nemo;
 pub mod fp8_e4m3;
 pub mod gdp_ref;
 mod graph;

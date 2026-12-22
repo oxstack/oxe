@@ -2377,6 +2377,7 @@ dependencies = [
  "bytemuck",
  "cc",
  "crc32fast",
+ "fitq",
  "gguf",
  "half",
  "int8-gemm",

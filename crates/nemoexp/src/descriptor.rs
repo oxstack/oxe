@@ -115,6 +115,9 @@ const GGUF: &[(&str, u64)] = &[
 ];
 
 impl Descriptor {
+    pub(crate) fn nano() -> Self {
+        layout(PATTERN).expect("fixed Nano layout")
+    }
     pub const MTP_DEPTH: usize = 3;
     pub const DIM: usize = 3072;
     pub const LATENT: usize = 768;

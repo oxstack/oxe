@@ -18,7 +18,7 @@ fn dot(x: &[f32], y: &[f32]) -> f32 {
 fn sig(x: f32) -> f32 {
     1. / (1. + (-x).exp())
 }
-fn norm(x: &mut [f32], w: &[f32], bias: Option<&Row>) {
+pub(crate) fn norm(x: &mut [f32], w: &[f32], bias: Option<&Row>) {
     if bias.is_some() {
         let mean = x.iter().sum::<f32>() / x.len() as f32;
         for a in &mut *x {
@@ -31,11 +31,11 @@ fn norm(x: &mut [f32], w: &[f32], bias: Option<&Row>) {
         *a = *a * r * w[i] + bias.map_or(0., |b| b[i])
     }
 }
-fn normalized(mut x: Batch, w: &Row) -> Batch {
+pub(crate) fn normalized(mut x: Batch, w: &Row) -> Batch {
     crate::dispatch::normalize(&mut x, |row| norm(row, w, None));
     x
 }
-fn add(x: &mut Batch, y: Batch) {
+pub(crate) fn add(x: &mut Batch, y: Batch) {
     for (a, b) in x.iter_mut().flatten().zip(y.into_iter().flatten()) {
         *a += b
     }
@@ -52,7 +52,7 @@ fn softmax(x: &mut [f32]) {
     }
 }
 pub(crate) type Streams = Vec<[Row; 3]>;
-fn read(streams: &[[Row; 3]], a: &Row, r: Option<&Row>) -> (Batch, Batch) {
+pub(crate) fn read(streams: &[[Row; 3]], a: &Row, r: Option<&Row>) -> (Batch, Batch) {
     let mut x = vec![];
     let mut short = vec![];
     for rows in streams {
@@ -113,7 +113,7 @@ fn shortcut_norm(
         .unzip()
 }
 
-fn write(
+pub(crate) fn write(
     streams: &mut [[Row; 3]],
     x: impl IntoIterator<Item = impl AsRef<[f32]>>,
     m: &Row,
@@ -467,7 +467,7 @@ fn normalize_keys(keys: &mut [[f32; crate::NANO.dk]; 4], dk: usize) {
     }
 }
 
-fn append_deltas(
+pub(crate) fn append_deltas(
     w: &Weights,
     journal: &mut Vec<Delta>,
     [mut raw, k, v, alpha, beta]: [Batch; 5],
@@ -498,7 +498,7 @@ fn append_deltas(
     }
 }
 
-fn scatter_heads(heads: &[f32], s: Shape, rows: &mut [Row]) {
+pub(crate) fn scatter_heads(heads: &[f32], s: Shape, rows: &mut [Row]) {
     for (h, head) in heads.chunks_exact(s.dv * rows.len()).enumerate() {
         for (dst, src) in rows.iter_mut().zip(head.chunks_exact(s.dv)) {
             dst[h * s.dv..][..s.dv].copy_from_slice(src);
@@ -909,7 +909,7 @@ impl Gdp {
         rows
     }
 
-    fn decode(
+    pub(crate) fn decode(
         &mut self,
         w: &Weights,
         s: Shape,
@@ -1917,7 +1917,7 @@ impl Kv {
         }
         Ok(w.m["attn_output"].apply(&q))
     }
-    fn decode_attention(
+    pub(crate) fn decode_attention(
         &self,
         s: Shape,
         q: &mut Batch,
