@@ -452,11 +452,12 @@ static inline V swiglu(V g, V u) {
  * is part of quantization, not a second projection or host dispatch. The
  * range reduction keeps the polynomial argument within +/- ln(2)/2. */
 static inline float exp_small(float x) {
-    if (!(x >= -87.f)) return 0;
-    if (x > 87.f) return __builtin_inff();
+    if (!(x >= -104.f)) return 0;
+    if (!(x <= 88.722839f)) return __builtin_inff();
     /* 32-way reduction makes the degree-five truncation error below
      * 3e-15 over the reduced interval. Evaluate the tail in FP32 and
-     * round only after combining the leading terms in double. */
+     * scale in double so finite binary32 results up to ln(FLT_MAX)
+     * round cleanly without overflowing an intermediate float factor. */
     static const double exp2_tab[32] = {
         0x1.0000000000000p+0, 0x1.059b0d3158574p+0, 0x1.0b5586cf9890fp+0, 0x1.11301d0125b51p+0,
         0x1.172b83c7d517bp+0, 0x1.1d4873168b9aap+0, 0x1.2387a6e756238p+0, 0x1.29e9df51fdee1p+0,
@@ -472,7 +473,8 @@ static inline float exp_small(float x) {
     float t = (float)r;
     float tail = ((t * (1.f / 120) + 1.f / 24) * t + 1.f / 6) * t + .5f;
     double p = 1.0 + r * (1.0 + r * (double)tail);
-    return (float)(p * exp2_tab[n & 31]) * __builtin_bit_cast(float, ((n >> 5) + 127) << 23);
+    double scale = __builtin_bit_cast(double, (uint64_t)((n >> 5) + 1023) << 52);
+    return (float)(p * exp2_tab[n & 31] * scale);
 }
 /* Replay uses integer HVX for round-to-nearest-even binary32. Qfloat
  * conversion loses low bits even on a single product. Each lane carries
@@ -602,7 +604,8 @@ static __attribute__((noinline)) float oxn_hvx_w8a8_refine(float *tmp, const uin
     for (unsigned i = 0; i < 128; i++) {
         float g = tmp[i], u = up[i];
         if (!__builtin_isfinite(g) || !__builtin_isfinite(u)) goto zero_block;
-        float x = (g / (1.f + exp_small(-g))) * u;
+        float e = exp_small(-g);
+        float x = __builtin_isinf(e) ? 0.f : (g / (1.f + e)) * u;
         tmp[i] = (sign[i / 8] >> (i % 8)) & 1 ? -x : x;
     }
     oxn_hvx_w8a8_replay_rotate(tmp, 0);

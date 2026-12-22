@@ -996,6 +996,9 @@ fn moe_edge_blocks() {
     for (g, u) in [(16., 1e-38), (-1132., 1e36), (f32::MAX, 1e30)] {
         assert_eq!(edge_block(edge_runner!(cpu), g, u, 0.25), vec![0.; 128]);
     }
+    // Gate -995.606 yields post-FWHT gate -88.0 where exp(88) is still finite in FP32.
+    let finite = edge_block(edge_runner!(cpu), -995.606, 1e36, 0.25);
+    assert!(finite[0].is_finite() && finite[0] != 0.);
     let a = edge_block(edge_runner!(cpu), 16., 1., 63.49994 / 127.);
     let b = edge_block(edge_runner!(cpu), 16., 1., 63.50006 / 127.);
     assert!(b[0] - a[0] > 0.0005);
@@ -1007,7 +1010,13 @@ fn moe_edge_blocks() {
 fn live_moe_edge_blocks() {
     let mut d = oxn::device::Device::open(1).unwrap();
     let mut cpu = Emu::new(8 << 20, 1);
-    for (g, u) in [(16., 1e-38), (-1132., 1e36), (f32::MAX, 1e30), (16., 1.)] {
+    for (g, u) in [
+        (16., 1e-38),
+        (-995.606, 1e36),
+        (-1132., 1e36),
+        (f32::MAX, 1e30),
+        (16., 1.),
+    ] {
         for x in [63.49994, 63.50006] {
             let got = edge_block(edge_runner!(d), g, u, x / 127.);
             let want = edge_block(edge_runner!(cpu), g, u, x / 127.);

@@ -896,10 +896,13 @@ impl crate::fitq::sealed::Engine for Emu {
                 for (i, (v, &up)) in g.iter_mut().zip(&u).enumerate() {
                     *v = if !v.is_finite() || !up.is_finite() {
                         f32::NAN
-                    } else if *v < -87. {
-                        0.
                     } else {
-                        *v / (1. + (-*v).exp()) * up * sign(signs, i)
+                        let e = (-*v).exp();
+                        if e.is_infinite() {
+                            0.
+                        } else {
+                            *v / (1. + e) * up * sign(signs, i)
+                        }
                     };
                 }
                 transform(&mut g);
