@@ -12,14 +12,17 @@ struct fitq_meta {
     float alpha[2048];
 };
 struct fitq_job {
-    struct fitq_meta *meta;
+    const int32_t *sums;
+    const float *alpha;
     uint32_t decode, combine;
+    /* 0: standalone GEMM, 1: gate/up (defer H128 to mid), 2: down. */
+    uint32_t fused;
     struct fitq_bank *bank;
     uint32_t code, rows, cols, mode, first, last, repeats;
     int32_t centre_delta2;
     uint32_t *indices, *gather;
     uint8_t *out;
-    int32_t *acc, *totals;
+    int32_t *acc, *totals, *dots;
     float *scale;
     uint8_t *sign;
     float unit;

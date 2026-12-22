@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+#include "oxn_hmx_fitq.h"
+
+struct fitq_mid {
+    float *gate, *up;
+    uint8_t *panel, *sign;
+    unsigned width, blocks;
+    const int32_t *dots;
+    const float *alpha;
+    float *scales;
+    float *scratch;
+    unsigned refined[OXN_POOL_MAX_WORKERS];
+};
+void oxn_hvx_w8a8_fitq_mid(void *, uint32_t, uint32_t);
+int oxn_moe_fitq_run(uint8_t *, uint32_t, dma_queue *, struct oxn_hvx_pool *, const uint8_t *,
+                     const uint8_t *, uint8_t *, const uint32_t *, uint32_t *, unsigned, unsigned, unsigned);

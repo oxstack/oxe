@@ -270,3 +270,491 @@ fn live_benchmark() {
     }
     d.close().unwrap();
 }
+
+struct Fixture {
+    k: usize,
+    ff: usize,
+    a: Vec<i8>,
+    alpha: Vec<f32>,
+    row: Vec<f32>,
+    sign: Vec<u8>,
+    w: [Vec<u8>; 3],
+    codes: [Code; 3],
+}
+impl Fixture {
+    fn new(m: usize, k: usize, ff: usize, codes: [Code; 3]) -> Self {
+        let mut state = 0x4ed95ea1u32;
+        let mut byte = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        };
+        Self {
+            k,
+            ff,
+            a: (0..m * k).map(|_| byte() as i8).collect(),
+            alpha: (0..m * k / 128)
+                .map(|i| (i % 7 + 1) as f32 / 512.)
+                .collect(),
+            row: (0..k.max(ff)).map(|i| (i % 5 + 2) as f32 / 8.).collect(),
+            sign: (0..k.max(ff) / 8).map(|_| byte()).collect(),
+            w: codes.map(|c| (0..k * ff / 16 * c as usize).map(|_| byte()).collect()),
+            codes,
+        }
+    }
+    fn expert(&self, m: usize) -> Expert<'_> {
+        let p = |i: usize, n: usize| Projection {
+            code: self.codes[i],
+            weights: &self.w[i],
+            unit: if self.codes[i] == Fq6 {
+                1. / 512.
+            } else {
+                1. / 128.
+            },
+            row: &self.row[..n],
+            out_signs: Some(&self.sign[..n / 8]),
+        };
+        Expert {
+            act: &self.a[..m * self.k],
+            alpha: &self.alpha[..m * self.k / 128],
+            gate: p(0, self.ff),
+            up: p(1, self.ff),
+            down: p(2, self.k),
+            down_signs: Some(&self.sign[..self.ff / 8]),
+        }
+    }
+}
+#[test]
+fn moe_ragged() {
+    let f = Fixture::new(65, 128, 128, [Fq2p5, Fq3p5, Fq2p5]);
+    let mut e = Emu::new(1 << 20, 1);
+    let mut first = f.expert(1);
+    first.down.out_signs = None;
+    first.down_signs = None;
+    let experts = [first, f.expert(65)];
+    let mut stage = Staging::for_moe(&mut e, 128, 128, &experts).unwrap();
+    let mut y = vec![0.; 128 * 66];
+    stage.moe(128, 128, &experts, &mut y).unwrap();
+    assert!(y.iter().all(|v| v.is_finite()));
+    assert_ne!(&y[..128], &y[128..256]);
+    let mut one = vec![0.; 128];
+    stage.moe(128, 128, &[first], &mut one).unwrap();
+    assert_eq!(one, y[..128]);
+    assert!(stage.moe(128, 128, &experts, &mut one).is_err());
+    first.down_signs = Some(&[]);
+    assert!(stage.moe(128, 128, &[first], &mut one).is_err());
+}
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "Hexagon v73 fused MoE parity"]
+fn live_moe() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    let mut e = Emu::new(8 << 20, 1);
+    let (k, ff) = (2048, 512);
+    let mut bad = 0;
+    for codes in [[Fq2p5, Fq3p5, Fq2p5], [Fq3p5, Fq2p5, Fq3p5], [Fq6; 3]] {
+        let f = Fixture::new(256, k, ff, codes);
+        let mut dev = Staging::for_moe(&mut d, k, ff, &[f.expert(256)]).unwrap();
+        let mut cpu = Staging::for_moe(&mut e, k, ff, &[f.expert(256)]).unwrap();
+        let mut want = vec![0.; 256 * k];
+        cpu.moe(k, ff, &[f.expert(256)], &mut want).unwrap();
+        for m in [16, 64, 128, 256] {
+            let mut got = vec![0.; m * k];
+            let st = dev.moe(k, ff, &[f.expert(m)], &mut got).unwrap();
+            let (mut abs, mut rel, mut peak) = (0f32, 0f32, 0f32);
+            assert_eq!(st.vectors, (24576 * m.div_ceil(64)) as u32);
+            for (&x, &y) in got.iter().zip(&want) {
+                let err = (x - y).abs();
+                abs = abs.max(err);
+                peak = peak.max(y.abs());
+                rel = rel.max(err / y.abs().max(1e-6));
+                if !err.is_finite() || err > 1e-5 + 1e-5 * y.abs() {
+                    bad += 1
+                }
+            }
+            eprintln!(
+                "{codes:?} m={m} {st:?} abs={abs:e} rel={rel:e} normalized={:e} bad={bad}",
+                abs / peak
+            );
+        }
+        // Make every down-input integer observable without a firmware debug
+        // path or intermediate DDR stores. An identity projection returns
+        // H128(q * alpha); undo H128 then recover q using max |q| = 127.
+        drop(dev);
+        drop(cpu);
+        let mut eye = vec![128; ff * k];
+        for i in 0..ff {
+            eye[i * ff + i] = 129;
+        }
+        let ones = vec![1.; k];
+        let mut probe = f.expert(256);
+        probe.down = Projection {
+            code: Plain8,
+            weights: &eye,
+            unit: 1.,
+            row: &ones,
+            out_signs: None,
+        };
+        let mut got = vec![0.; 256 * k];
+        Staging::for_moe(&mut d, k, ff, &[probe])
+            .unwrap()
+            .moe(k, ff, &[probe], &mut got)
+            .unwrap();
+        Staging::for_moe(&mut e, k, ff, &[probe])
+            .unwrap()
+            .moe(k, ff, &[probe], &mut want)
+            .unwrap();
+        let recover = |data: &mut [f32]| {
+            let mut q = Vec::with_capacity(256 * ff);
+            for row in data.chunks_exact_mut(k) {
+                for block in row[..ff].as_chunks_mut::<128>().0 {
+                    for d in [1, 2, 4, 8, 16, 32, 64] {
+                        for pair in block.chunks_exact_mut(2 * d) {
+                            let (a, b) = pair.split_at_mut(d);
+                            for (x, y) in a.iter_mut().zip(b) {
+                                (*x, *y) = (*x + *y, *x - *y)
+                            }
+                        }
+                    }
+                    let peak = block.iter().map(|x| x.abs()).fold(0., f32::max);
+                    for x in block {
+                        let v = if peak == 0. { 0. } else { *x * 127. / peak };
+                        assert!((v - v.round()).abs() < 0.001);
+                        q.push(v.round() as i8);
+                    }
+                }
+            }
+            q
+        };
+        let (actual, expected) = (recover(&mut got), recover(&mut want));
+        if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+            eprintln!(
+                "first differing integer at {i}: {} vs {}",
+                actual[i], expected[i]
+            );
+        }
+        let diffs = actual
+            .iter()
+            .zip(expected)
+            .filter(|(a, b)| **a != *b)
+            .count();
+        eprintln!("{codes:?} A8 mismatches: {diffs}/{}", actual.len());
+        bad += diffs;
+    }
+    d.close().unwrap();
+    assert_eq!(bad, 0);
+}
+
+#[cfg(feature = "device")]
+mod moe_bench {
+    use super::*;
+    use oxn::{
+        device::Device,
+        moe_matrix_bytes, w8a8_weight_bytes,
+        wfmt::{pack_moe_w4a8_from_f32, pack_w8a8_from_f32},
+        Backend, BatchArgs, BatchCmd, GemmW8a8Args, MoeDesc, MoeFfnArgs, MOE_KIND_W4A8 as W4,
+        W8A8_F_SWIGLU, W8A8_F_X_TILES,
+    };
+    const K: usize = 2048;
+    const I: usize = 512;
+    const M: usize = 64;
+    fn median(label: &str, mut run: impl FnMut() -> u32) {
+        run();
+        let mut wall = Vec::new();
+        let mut dsp = Vec::new();
+        for _ in 0..9 {
+            let t = std::time::Instant::now();
+            dsp.push(run());
+            wall.push(t.elapsed().as_micros());
+        }
+        wall.sort();
+        dsp.sort();
+        eprintln!("{label}: wall={} us DSP={} us", wall[4], dsp[4]);
+    }
+    fn separate(s: &mut Staging, e: Expert, y: &mut [f32]) -> u32 {
+        let mut g = vec![0.; M * I];
+        let mut u = g.clone();
+        let mut project =
+            |p: Projection, k: usize, n: usize, a: &[i8], alpha: &[f32], out: &mut [f32]| {
+                s.run(
+                    Shape {
+                        m: M,
+                        k,
+                        n,
+                        code: p.code,
+                    },
+                    a,
+                    p.weights,
+                    Output::Scaled(
+                        Scale {
+                            alpha,
+                            unit: p.unit,
+                            row: p.row,
+                            signs: p.out_signs.unwrap(),
+                        },
+                        out,
+                    ),
+                )
+                .unwrap()
+                .us
+            };
+        let gu = project(e.gate, K, I, e.act, e.alpha, &mut g)
+            + project(e.up, K, I, e.act, e.alpha, &mut u);
+        let mut q = vec![0; M * I];
+        let mut alpha = vec![0.; M * I / 128];
+        for (i, (v, w)) in g.iter_mut().zip(u).enumerate() {
+            *v = *v / (1. + (-*v).exp()) * w;
+            if e.down_signs.unwrap()[i % I / 8] >> (i % 8) & 1 != 0 {
+                *v = -*v;
+            }
+        }
+        for (b, row) in g.chunks_exact_mut(128).enumerate() {
+            for d in [1, 2, 4, 8, 16, 32, 64] {
+                for pair in row.chunks_exact_mut(2 * d) {
+                    let (a, b) = pair.split_at_mut(d);
+                    for (x, y) in a.iter_mut().zip(b) {
+                        (*x, *y) = (*x + *y, *x - *y)
+                    }
+                }
+            }
+            for x in row.iter_mut() {
+                *x *= 0.088388346;
+            }
+            alpha[b] = row.iter().map(|v| v.abs()).fold(0., f32::max) / 127.;
+            let inv = if alpha[b] > 0. { alpha[b].recip() } else { 0. };
+            for (l, v) in row.iter().enumerate() {
+                q[128 * b + l] = (v * inv).round() as i8;
+            }
+        }
+        gu + project(e.down, I, K, &q, &alpha, y)
+    }
+    fn baselines(d: &mut Device, count: usize) {
+        let mut alloc = |n: usize| d.alloc(0, n.next_multiple_of(4096)).unwrap();
+        let x = alloc(count * M * K * 2);
+        let y = alloc(x.len);
+        let mid = alloc(count * M * I * 2);
+        let cmd = alloc(4096);
+        let gu = w8a8_weight_bytes((2 * I) as _, K as _, 128);
+        let down = w8a8_weight_bytes(K as _, I as _, 128);
+        let w = alloc(count * (gu + down));
+        let src: Vec<_> = (0..2 * I * K)
+            .map(|i| ((i * 107 % 251) as f32 - 125.) / 8192.)
+            .collect();
+        // SAFETY: exclusive newly allocated mappings, sized for count complete records.
+        unsafe {
+            std::slice::from_raw_parts_mut(x.ptr.cast::<u16>(), x.len / 2).fill(0x3800);
+        }
+        let mut cmds = Vec::new();
+        for e in 0..count {
+            let off = e * (gu + down);
+            // SAFETY: disjoint per-expert weight ranges inside w.
+            unsafe {
+                pack_w8a8_from_f32(
+                    std::slice::from_raw_parts_mut(w.ptr.add(off), gu),
+                    &src,
+                    2 * I,
+                    K,
+                    128,
+                    false,
+                );
+                pack_w8a8_from_f32(
+                    std::slice::from_raw_parts_mut(w.ptr.add(off + gu), down),
+                    &src[..K * I],
+                    K,
+                    I,
+                    128,
+                    false,
+                );
+            }
+            cmds.push(BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                x_slot: x.slot,
+                x_off: (e * M * K * 2) as _,
+                w_slot: w.slot,
+                w_off: off as _,
+                y_slot: mid.slot,
+                y_off: (e * M * I * 2) as _,
+                t: M as _,
+                k: K as _,
+                o: (2 * I) as _,
+                k_blk: 128,
+                flags: W8A8_F_SWIGLU,
+                ..Default::default()
+            }));
+            cmds.push(BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                x_slot: mid.slot,
+                x_off: (e * M * I * 2) as _,
+                w_slot: w.slot,
+                w_off: (off + gu) as _,
+                y_slot: y.slot,
+                y_off: (e * M * K * 2) as _,
+                t: M as _,
+                k: I as _,
+                o: K as _,
+                k_blk: 128,
+                flags: W8A8_F_X_TILES,
+                ..Default::default()
+            }));
+        }
+        // SAFETY: at most 16 commands in a 4 KiB page.
+        unsafe {
+            cmd.ptr
+                .cast::<BatchCmd>()
+                .copy_from_nonoverlapping(cmds.as_ptr(), cmds.len());
+        }
+        median("W8A8 batch", || {
+            d.batch(
+                0,
+                &BatchArgs {
+                    cmd_slot: cmd.slot,
+                    count: cmds.len() as _,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .dsp_us
+        });
+        let g = moe_matrix_bytes(W4, I as _, K as _);
+        let dn = moe_matrix_bytes(W4, K as _, I as _);
+        let stride = 2 * g + dn;
+        assert!(stride * count <= w.len);
+        for e in 0..count {
+            // SAFETY: previous synchronous batch finished. Sizes checked against both mappings.
+            unsafe {
+                let wt = std::slice::from_raw_parts_mut(w.ptr.add(e * stride), stride);
+                for proj in wt[..2 * g].chunks_exact_mut(g) {
+                    pack_moe_w4a8_from_f32(proj, &src[..I * K], I, K)
+                }
+                pack_moe_w4a8_from_f32(&mut wt[2 * g..], &src[..K * I], K, I);
+                let off = (e * M * K * 2) as u32;
+                cmd.ptr.cast::<MoeDesc>().add(e).write(MoeDesc::new(
+                    off,
+                    (e * stride) as _,
+                    off,
+                    2,
+                ));
+            }
+        }
+        median("W4A8 MoE", || {
+            d.moe_ffn(
+                0,
+                &MoeFfnArgs {
+                    x_slot: x.slot,
+                    w_slot: w.slot,
+                    y_slot: y.slot,
+                    d_slot: cmd.slot,
+                    k: K as _,
+                    ff: I as _,
+                    experts: count as _,
+                    gate_kind: W4,
+                    down_kind: W4,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .dsp_us
+        });
+        for buf in [w, cmd, mid, y, x] {
+            d.free_last(buf).unwrap();
+        }
+    }
+    #[test]
+    #[ignore = "Hexagon v73, M64 per expert, median of nine warm iterations"]
+    fn live_ffn_bench() {
+        let mut d = Device::open(1).unwrap();
+        let f = Fixture::new(M, K, I, [Fq2p5, Fq3p5, Fq2p5]);
+        for count in [1, 8] {
+            eprintln!("experts={count}");
+            let experts = vec![f.expert(M); count];
+            let mut stage = Staging::for_moe(&mut d, K, I, &experts).unwrap();
+            let mut y = vec![0.; count * M * K];
+            let mut ref_y = y.clone();
+            median("fused", || stage.moe(K, I, &experts, &mut y).unwrap().us);
+            median("separate", || {
+                experts
+                    .iter()
+                    .zip(ref_y.chunks_exact_mut(K * M))
+                    .map(|(&e, out)| separate(&mut stage, e, out))
+                    .sum()
+            });
+            drop(stage);
+            let max = y
+                .iter()
+                .zip(ref_y)
+                .map(|(&a, b)| (a - b).abs())
+                .fold(0., f32::max);
+            eprintln!("vs separate max abs {max:e}");
+            baselines(&mut d, count);
+            assert!(max < 1e-4);
+        }
+        d.close().unwrap();
+    }
+}
+#[test]
+fn moe_analytic_dc_and_zero_block() {
+    // Each gate/up dot is one in row 0 and zero in row 1. H128 leaves
+    // sqrt(128) in the DC lane. Down is identity with no sign flips, so
+    // its two transforms cancel and every nonzero A8 value is exactly 127.
+    let row = [1.; 128];
+    let weights = vec![129; 128 * 128];
+    let p = Projection {
+        code: Plain8,
+        weights: &weights,
+        unit: 1.,
+        row: &row,
+        out_signs: None,
+    };
+    let mut eye = vec![128; 128 * 128];
+    for i in 0..128 {
+        eye[129 * i] = 129;
+    }
+    let mut a = [0; 256];
+    a[0] = 1;
+    let expert = Expert {
+        act: &a,
+        alpha: &[1., 1.],
+        gate: p,
+        up: p,
+        down: Projection { weights: &eye, ..p },
+        down_signs: None,
+    };
+    let mut e = Emu::new(8 << 20, 1);
+    let mut y = [0.; 256];
+    Staging::for_moe(&mut e, 128, 128, &[expert])
+        .unwrap()
+        .moe(128, 128, &[expert], &mut y)
+        .unwrap();
+    assert!((y[0] - 128. / (1. + (-128f32.sqrt()).exp())).abs() < 5e-5);
+    assert!(y[1..].iter().all(|v| *v == 0.));
+    let mut small = Emu::new(512 << 10, 1);
+    assert!(Staging::for_moe(&mut small, 128, 128, &[expert]).is_err());
+}
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "Hexagon v73 ragged expert batch and non-square tail panels"]
+fn live_ragged_moe() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    let mut e = Emu::new(8 << 20, 1);
+    for (k, ff) in [(512, 384), (128, 384)] {
+        let a = Fixture::new(65, k, ff, [Fq2, Fq3, Fq4]);
+        let b = Fixture::new(33, k, ff, [Fq6, Fq2p5, Fq3p5]);
+        let mut first = b.expert(33);
+        first.gate.out_signs = None;
+        first.down_signs = None;
+        let experts = [first, a.expert(65), b.expert(1)];
+        let mut got = vec![0.; 99 * k];
+        let mut want = got.clone();
+        Staging::for_moe(&mut e, k, ff, &experts)
+            .unwrap()
+            .moe(k, ff, &experts, &mut want)
+            .unwrap();
+        Staging::for_moe(&mut d, k, ff, &experts)
+            .unwrap()
+            .moe(k, ff, &experts, &mut got)
+            .unwrap();
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-5 + 1e-5 * b.abs());
+        }
+    }
+    d.close().unwrap();
+}

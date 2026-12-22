@@ -737,6 +737,173 @@ impl crate::fitq::sealed::Engine for Emu {
     fn fitq_slots(&mut self) -> Result<usize, String> {
         Ok(self.sessions[0].len())
     }
+    fn execute_moe(&mut self, a: [u32; 8]) -> Result<[u32; 12], String> {
+        use crate::fitq::{moe_sizes, reference_step, Code::*, Shape};
+        let [x, w, y, count, k, ff, z, t] = a.map(|v| v as usize);
+        let tab = &self.sessions[0];
+        if z | t != 0
+            || count > 32
+            || x == y
+            || x == w
+            || w == y
+            || tab.get(x).is_none_or(|b| b.len < 256)
+        {
+            return Err("FITQ2_MOE: command".into());
+        }
+        // SAFETY: header is 64 aligned u32 words, read only before execution.
+        let header = unsafe { std::slice::from_raw_parts(tab[x].ptr.cast::<u32>(), 64) };
+        let mut desc = Vec::with_capacity(count);
+        for pair in header[..count * 2].as_chunks::<2>().0 {
+            let [g, u, d, 0] = pair[1].to_le_bytes() else {
+                return Err("FITQ2_MOE: reserved".into());
+            };
+            let code = |c| match c {
+                4 => Ok(Fq2),
+                5 => Ok(Fq2p5),
+                6 => Ok(Fq3),
+                7 => Ok(Fq3p5),
+                8 => Ok(Fq4),
+                12 => Ok(Fq6),
+                16 => Ok(Plain8),
+                _ => Err("FITQ2_MOE: code"),
+            };
+            desc.push((pair[0] as usize, [code(g)?, code(u)?, code(d)?]));
+        }
+        let sizes = moe_sizes(k, ff, &desc)?;
+        let vtcm = crate::fitq::moe_vtcm(k, ff);
+        if vtcm > self.vtcm as usize
+            || [x, w, y]
+                .into_iter()
+                .zip(sizes)
+                .any(|(i, n)| tab.get(i).is_none_or(|b| b.len < n))
+        {
+            return Err("FITQ2_MOE: bounds".into());
+        }
+        self.vdraft = None;
+        // SAFETY: separate live allocations with all payload bounds checked above.
+        let (input, weights, output) = unsafe {
+            (
+                std::slice::from_raw_parts(tab[x].ptr, sizes[0]),
+                std::slice::from_raw_parts(tab[w].ptr, sizes[1]),
+                std::slice::from_raw_parts_mut(tab[y].ptr.cast::<f32>(), sizes[2] / 4),
+            )
+        };
+        fn read(data: &[u8], i: usize) -> i32 {
+            i32::from_le_bytes(data[i..i + 4].try_into().unwrap())
+        }
+        fn transform(row: &mut [f32]) {
+            for d in [1, 2, 4, 8, 16, 32, 64] {
+                for pair in row.chunks_exact_mut(d * 2) {
+                    let (a, b) = pair.split_at_mut(d);
+                    for (x, y) in a.iter_mut().zip(b) {
+                        (*x, *y) = (*x + *y, *x - *y)
+                    }
+                }
+            }
+            for x in row {
+                *x *= 0.088388346;
+            }
+        }
+        let sign = |bits: &[u8], i: usize| {
+            if bits[i / 8] >> (i % 8) & 1 != 0 {
+                -1.0
+            } else {
+                1.0
+            }
+        };
+        let (mut xp, mut wp, mut yp) = (256, 0, 0);
+        for (m, codes) in desc {
+            let projections = codes
+                .into_iter()
+                .enumerate()
+                .map(|(i, code)| {
+                    let (k, n) = if i == 2 { (ff, k) } else { (k, ff) };
+                    let shape = Shape { m: 64, k, n, code };
+                    let mut matrix = Vec::with_capacity(k * n);
+                    for col in 0..n {
+                        for l in (0..k).step_by(4) {
+                            matrix.extend(reference_step(shape, &weights[wp..], col, l))
+                        }
+                    }
+                    wp += k * n / 16 * code as usize;
+                    let meta = &weights[wp..wp + 4 + n * 33 / 8];
+                    wp += meta.len();
+                    move |act: &[i8], sums: &[i32], alpha: &[f32], dst: &mut [f32]| {
+                        for (col, (row, y)) in
+                            matrix.chunks_exact(k).zip(dst.iter_mut()).enumerate()
+                        {
+                            let mut acc = 0.;
+                            for (b, (a, w)) in act
+                                .as_chunks::<128>()
+                                .0
+                                .iter()
+                                .zip(row.as_chunks::<128>().0)
+                                .enumerate()
+                            {
+                                let dot: i32 =
+                                    a.iter().zip(w).map(|(&a, &w)| a as i32 * w as i32).sum();
+                                acc += ((dot * 2)
+                                    .wrapping_add(sums[b].wrapping_mul(code.centre_delta2())))
+                                    as f32
+                                    * (0.5 * alpha[b]);
+                            }
+                            *y = acc
+                                * f32::from_bits(read(meta, 0) as _)
+                                * f32::from_bits(read(meta, 4 + 4 * col) as _);
+                        }
+                        transform(dst);
+                        for (i, y) in dst.iter_mut().enumerate() {
+                            *y *= sign(&meta[4 + n * 4..], i)
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            let signs = &weights[wp..wp + ff / 8];
+            wp += ff / 8;
+            let mut g = vec![0.; ff];
+            let mut u = g.clone();
+            let mut a = vec![0; k.max(ff)];
+            let mut sums = vec![0; a.len() / 128];
+            let mut alpha = vec![0.; sums.len()];
+            for r in 0..m {
+                let p = xp + r / 64 * 68 * k;
+                let row = r % 64;
+                for b in 0..k / 128 {
+                    for l in 0..128 {
+                        a[b * 128 + l] = (input
+                            [p + b * 8192 + l / 32 * 2048 + row / 4 * 128 + l % 32 * 4 + row % 4]
+                            ^ 128) as i8;
+                    }
+                    let off = p + 64 * k + (b * 64 + row) * 4;
+                    sums[b] = read(input, off);
+                    alpha[b] = f32::from_bits(read(input, off + 2 * k) as _);
+                }
+                projections[0](&a, &sums, &alpha, &mut g);
+                projections[1](&a, &sums, &alpha, &mut u);
+                for (i, (v, &up)) in g.iter_mut().zip(&u).enumerate() {
+                    *v = *v / (1. + (-*v).exp()) * up * sign(signs, i);
+                }
+                transform(&mut g);
+                for (b, block) in g.as_chunks::<128>().0.iter().enumerate() {
+                    let scale = block.iter().map(|v| v.abs()).fold(0., f32::max) / 127.;
+                    alpha[b] = scale;
+                    sums[b] = 0;
+                    let inv = if scale > 0. { scale.recip() } else { 0. };
+                    for (l, v) in block.iter().enumerate() {
+                        let q = (v * inv).round() as i8;
+                        a[b * 128 + l] = q;
+                        sums[b] += q as i32;
+                    }
+                }
+                projections[2](&a, &sums, &alpha, &mut output[yp..yp + k]);
+                yp += k;
+            }
+            xp += m.div_ceil(64) * 68 * k;
+        }
+        let mut stats = [0; 12];
+        stats[6] = vtcm as u32;
+        Ok(stats)
+    }
     fn execute_fitq(&mut self, a: [u32; 8]) -> Result<[u32; 12], String> {
         use crate::fitq::{reference_step, Code::*, Shape};
         let [x, w, y, m, k, n, c, mode] = a.map(|v| v as usize);

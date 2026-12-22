@@ -57,7 +57,8 @@ static void drain(dma_queue *dq, unsigned *pending) {
 }
 
 int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool *pool, const uint8_t *x,
-                 const uint8_t *w, uint8_t *y, const uint32_t *a, uint32_t *stats) {
+                 const uint8_t *w, uint8_t *y, const uint32_t *a, uint32_t *stats,
+                 const uint8_t *resident_scale, unsigned write_rows, int32_t *dots) {
     unsigned m = a[3], k = a[4], n = a[5], code = a[6], mode = a[7], pending = 0;
     unsigned fixed = sizeof(struct fitq_prefix);
     /* Per row: ping/pong 128-byte activations, two 3-pass 256-column
@@ -75,6 +76,7 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     int32_t *acc = (void *)(out + 6 * limit * 256);
     struct fitq_job job = {.code = code,
                            .mode = mode,
+                           .fused = resident_scale ? (write_rows ? 2 : 1) : 0,
                            .indices = p->indices,
                            .gather = p->gather,
                            .scale = p->scale,
@@ -95,11 +97,15 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     addresses(job.indices, code);
     const uint8_t *sums = x + m * k, *alpha = sums + m * k / 32, *unit = mode == 1 ? alpha + m * k / 32 : 0;
 #define COPY(dst, src, len) push(dq, &pending, dst, src, len, len, len, 1)
+    /* For a fused M64 panel, x already lives in VTCM. Gate/up use the
+     * destination panel as their accumulator. Only down has a DDR write. */
+    if (resident_scale) unit = resident_scale;
     for (unsigned col = 0; col < n; col += 256) {
         unsigned cols = job.cols = n - col < 256 ? n - col : 256;
+        if (resident_scale && !write_rows) job.acc = (int32_t *)y + col * m;
         if (mode == 1) {
             if (!COPY(&p->unit, unit, 4) || !COPY(job.scale, unit + 4 + col * 4, cols * 4) ||
-                !COPY(job.sign, unit + 4 + n * 4 + col / 8, cols / 8))
+                (job.fused != 1 && !COPY(job.sign, unit + 4 + n * 4 + col / 8, cols / 8)))
                 goto bad;
             drain(dq, &pending);
             job.unit = p->unit;
@@ -113,17 +119,23 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                  * alphas live one stage longer, through the HVX combine. */
                 job.decode = i < blocks;
                 job.combine = i >= 2;
-                job.meta = meta + (i + 1) % 3;
+                struct fitq_meta *readout = meta + (i + 1) % 3;
+                job.sums =
+                    resident_scale && job.combine ? (const int32_t *)sums + (i - 2) * 64 : readout->sums;
+                job.alpha =
+                    resident_scale && job.combine ? (const float *)alpha + (i - 2) * 64 : readout->alpha;
                 job.out = out + (i & 1) * 3 * rows * cols;
+                job.dots = dots && job.combine ? dots + ((i - 2) * n + col) * 64 : 0;
                 job.first = i == 2;
                 job.last = i == blocks + 1;
                 drain(dq, &pending);
                 if (i < blocks) {
                     unsigned offset = i * m + row;
                     struct fitq_bank *b = banks + (i & 1);
-                    if (!COPY(act + (i & 1) * limit * 128, x + offset * 128, rows * 128) ||
-                        !COPY(meta[i % 3].sums, sums + offset * 4, rows * 4) ||
-                        (mode == 1 && !COPY(meta[i % 3].alpha, alpha + offset * 4, rows * 4)))
+                    if (!resident_scale &&
+                        (!COPY(act + (i & 1) * limit * 128, x + offset * 128, rows * 128) ||
+                         !COPY(meta[i % 3].sums, sums + offset * 4, rows * 4) ||
+                         (mode == 1 && !COPY(meta[i % 3].alpha, alpha + offset * 4, rows * 4))))
                         goto bad;
                     job.bank = b;
                     if (mode == 2 && !i && !row && !col) {
@@ -151,12 +163,16 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                     struct fitq_bank *b = banks + prev;
                     uint8_t *o = out + prev * 3 * rows * cols;
                     oxn_hmx_w8a8_dot_block_3pass(o, o + rows * cols, o + 2 * rows * cols,
-                                                 act + prev * limit * 128, b->weights, b->bias, p->bias,
-                                                 rows / 64, cols / 32, 4);
+                                                 resident_scale ? x + (i - 1) * 8192
+                                                                : act + prev * limit * 128,
+                                                 b->weights, b->bias, p->bias, rows / 64, cols / 32, 4);
                 }
                 if (job.decode || job.combine) oxn_hvx_pool_wait(pool);
             }
-            if (!push(dq, &pending, y + (row * n + col) * 4, acc, n * 4, cols * 4, cols * 4, rows)) goto bad;
+            if ((!resident_scale || write_rows) &&
+                !push(dq, &pending, y + (row * n + col) * 4, acc, n * 4, cols * 4, cols * 4,
+                      resident_scale ? write_rows : rows))
+                goto bad;
             drain(dq, &pending);
         }
     }
