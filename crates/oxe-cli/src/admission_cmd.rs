@@ -125,6 +125,46 @@ fn number<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String> {
     v.parse().map_err(|_| format!("{flag} {v}: not a number"))
 }
 
+/// Project a server launch onto the inputs used to size a profile. The caller
+/// binds the model and context separately. Keep direct CLI parsing strict.
+pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, String> {
+    let mut opts = Vec::new();
+    let mut words = args.iter();
+    while let Some(flag) = words.next() {
+        match flag.as_str() {
+            "--engine"
+            | "--spec-type"
+            | "--spec-draft-n-max"
+            | "--draft"
+            | "--draft-max"
+            | "--draft-n"
+            | "--draft-model"
+            | "-md"
+            | "--oxe-dspark"
+            | "--oxe-npu-prefill"
+            | "--ubatch-size"
+            | "-ub"
+            | "--oxe-kv-quant"
+            | "--margin-bytes"
+            | "--session-ram-bytes"
+            | "--ctx-checkpoints" => {}
+            "--oxe-cpus" | "--oxe-prefill-cpus" | "--cache-type-k" | "-ctk" | "--cache-type-v"
+            | "-ctv" | "--mtp-head" | "--mtp-tune"
+                if !qwen4 => {}
+            "--mtp" => {
+                opts.extend(["--spec-type".into(), "draft-mtp".into()]);
+                continue;
+            }
+            _ => continue,
+        }
+        let value = words
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value"))?;
+        opts.extend([flag.clone(), value.clone()]);
+    }
+    Ok(opts)
+}
+
 fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut p = Parsed::default();
     let mut i = 0;
@@ -873,6 +913,45 @@ mod tests {
         default_cpu_list, default_session_ram_bytes as ram, qwen4_workspace_bytes,
         validate_npu_prefill_mode, QWEN4_DFLASH2_NET_SAVINGS_BYTES,
     };
+
+    #[test]
+    fn profile_options_preserve_sizing_inputs_for_each_engine() {
+        let args = [
+            "--kv-grow",
+            "--oxe-cpus",
+            "0-3",
+            "--mtp",
+            "--prefix-cache",
+            "default",
+            "--session-ram-bytes",
+            "1234",
+            "-ub",
+            "512",
+            "--ctx-checkpoints",
+            "2",
+        ]
+        .map(String::from);
+        let native = super::profile_args(&args, false).unwrap();
+        let parsed = super::parse(&native).unwrap();
+        assert_eq!(parsed.cpus.as_deref(), Some("0-3"));
+        assert_eq!(parsed.spec_mtp, Some(true));
+        assert_eq!(parsed.session_ram, Some(1234));
+        assert_eq!(parsed.ubatch, Some(512));
+        assert_eq!(
+            super::profile_args(&args, true).unwrap(),
+            [
+                "--spec-type",
+                "draft-mtp",
+                "--session-ram-bytes",
+                "1234",
+                "-ub",
+                "512",
+                "--ctx-checkpoints",
+                "2"
+            ]
+        );
+        assert!(super::profile_args(&["--session-ram-bytes".into()], false).is_err());
+    }
 
     #[test]
     fn session_ram_tiers() {

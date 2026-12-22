@@ -1810,6 +1810,49 @@ fn put_editor(port: u16, body: &Value) -> (u16, Value) {
 }
 
 #[test]
+fn advertise_recalculates_admission_with_runtime_options_in_toml_and_editor() {
+    let f = Fixture::new(&[(
+        "tiny",
+        r#", "--chat-template-kwargs", '{"enable_thinking":false}', "--reasoning-format", "auto", "--session-ram-bytes", "0""#,
+    )]);
+    model::testkit::mini_model_ctx(&f.root.join("synthetic.gguf"), false, 8192);
+    let mut text = std::fs::read_to_string(&f.config)
+        .unwrap()
+        .replace("\"stub\"", "\"oxe\"");
+    text.push_str("\n[models.tiny.fast]\ncontext_window = 8192\nkv_mode = 'q8'\n");
+    std::fs::write(&f.config, text).unwrap();
+    let _serve = f.start();
+    let editor = "/_control/v1/advertise";
+    let before = read_local(f.listen, editor);
+    let fast = &before["models"][0]["variants"]["fast"];
+    assert_eq!(fast["context_window"], 8192);
+    let q8_bytes = fast["required_available_bytes"].as_u64().unwrap();
+    let patch =
+        json!({"revision":before["revision"], "models":[{"id":"tiny","fast":{"kv_mode":"q4"}}]});
+    let (code, result) = put_editor(f.listen, &patch);
+    assert_eq!(code, 200, "{result}");
+    assert_eq!(result["reloaded"], true);
+    let after = read_local(f.listen, editor);
+    let fast = &after["models"][0]["variants"]["fast"];
+    assert!(fast["required_available_bytes"].as_u64().unwrap() < q8_bytes);
+    assert_eq!(chat(f.listen, "tiny:fast").0, 200);
+    let launch: Value =
+        serde_json::from_slice(&std::fs::read(f.marker("tiny:fast", ".args")).unwrap()).unwrap();
+    let args = launch[0].as_array().unwrap();
+    for (flag, value) in [
+        ("--chat-template-kwargs", r#"{"enable_thinking":false}"#),
+        ("--reasoning-format", "auto"),
+        ("--oxe-kv-quant", "q4_0"),
+        ("--ctx-size", "8192"),
+    ] {
+        assert!(
+            args.windows(2).any(|p| p[0] == flag && p[1] == value),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
 fn advertise_transaction_sisters_and_hidden_routes() {
     let f = Fixture::new(&[("tiny", ""), ("other", "")]);
     let _serve = f.start();

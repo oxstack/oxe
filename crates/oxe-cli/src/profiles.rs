@@ -192,28 +192,17 @@ impl Hardware {
     }
 
     fn bank_bytes(&self, launch: LaunchProfile) -> u64 {
-        if !launch.prefill.w4a8() {
-            return 0;
+        // Only device initialization can confirm 95% hot-slot coverage.
+        // Even a multi-session plan can fall back and build the full bank.
+        if launch.prefill.w4a8() {
+            self.w4_bytes as u64
+        } else {
+            0
         }
-        #[cfg(feature = "npu-prefill")]
-        if model::npu_prefill::initial_device_session_count_with_w4a8(
-            true,
-            self.dense_bytes,
-            self.w4_bytes,
-            oxn::wfmt::W4a8MoeMode::Auto,
-            server::cache::meminfo()
-                .1
-                .and_then(|n| usize::try_from(n).ok()),
-            3,
-        ) > 1
-        {
-            return 0;
-        }
-        self.w4_bytes as u64
     }
 }
 
-pub(super) fn configure(m: &mut ModelConfig, launch: LaunchProfile) -> Result<(), String> {
+fn configure(m: &mut ModelConfig, launch: LaunchProfile, qwen4: bool) -> Result<(), String> {
     let changed = m.context_window != launch.context_window
         || matches!(launch.kv_mode, KvMode::Q4 | KvMode::Q8);
     let args = &mut m.arguments;
@@ -232,25 +221,7 @@ pub(super) fn configure(m: &mut ModelConfig, launch: LaunchProfile) -> Result<()
         } else if !args.windows(2).any(|p| p == ["--engine", "stub"]) {
             // Preserve explicit reserves. Recompute geometry and workspace from
             // the same header-only admission path used for registration.
-            let mut opts = args.clone();
-            remove_flags(
-                &mut opts,
-                &[
-                    "--oxe-w4a8-moe",
-                    "--oxe-w8a8",
-                    "--oxe-npu-attn",
-                    "--oxe-placement",
-                    "--fair-quantum-ms",
-                    "--oxe-idle-release-secs",
-                    "--prefix-cache-max-bytes",
-                    "--prefix-cache-min-tokens",
-                    "--prefix-cache-ttl-h",
-                    "--prefix-cache-save-floor-mib",
-                ],
-            );
-            if opts.windows(2).any(|p| p == ["--engine", "qwen4"]) {
-                remove_flags(&mut opts, &["--prefix-cache", "--state-cache"]);
-            }
+            let mut opts = crate::admission_cmd::profile_args(args, qwen4)?;
             opts.extend([
                 "--model".into(),
                 m.model.display().to_string(),
@@ -304,7 +275,7 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                 sister.turbo_alias = None;
                 sister.fast_mode = false;
                 sister.turbo_mode = false;
-                configure(&mut sister, launch)?;
+                configure(&mut sister, launch, hw.qwen4)?;
                 sisters.push((alias.clone(), sister));
                 match mode {
                     "fast" => m.fast_profile.enabled = Some(false),
@@ -323,7 +294,7 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
             });
         }
         if chat {
-            configure(m, base)?;
+            configure(m, base, hw.qwen4)?;
         }
     }
     for (alias, sister) in sisters {
@@ -332,4 +303,36 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
         }
     }
     Ok(routes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_session_plan_still_reserves_the_w4a8_host_bank() {
+        let hw = Hardware {
+            dense_bytes: 480 << 20,
+            w4_bytes: 27 * 161 * 1_597_440,
+            ..Default::default()
+        };
+        #[cfg(feature = "npu-prefill")]
+        for (available_gib, expected) in [(12, 3), (11, 2)] {
+            let sessions = model::npu_prefill::initial_device_session_count_with_w4a8(
+                true,
+                hw.dense_bytes,
+                hw.w4_bytes,
+                oxn::wfmt::W4a8MoeMode::Auto,
+                Some(available_gib << 30),
+                3,
+            );
+            assert_eq!(sessions, expected);
+        }
+        let mut launch = VariantProfile::default().resolve(4096, false);
+        assert_eq!(hw.bank_bytes(launch), 0);
+        for mode in [PrefillMode::W4a8Hmx, PrefillMode::W4a8W8a8Hmx] {
+            launch.prefill = mode;
+            assert_eq!(hw.bank_bytes(launch), hw.w4_bytes as u64);
+        }
+    }
 }

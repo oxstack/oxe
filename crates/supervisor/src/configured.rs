@@ -279,7 +279,6 @@ fn expand_profiles(
         .collect();
     for id in ids {
         let original = local["models"][&id].clone();
-        let limits = local["limits"][&id].clone();
         let mut entry = original.clone();
         let obj = entry.as_object_mut().ok_or_else(invalid)?;
         let modes = [
@@ -294,7 +293,8 @@ fn expand_profiles(
         }
         // Explicit profiles own their aliases. Pin the shared target's
         // precision even when the caller also supplies legacy tuning.
-        let ctx = limit(&limits, "context_window")?;
+        let ctx = limit(&local["limits"][&id], "context_window")?;
+        let max_output = limit(&local["limits"][&id], "max_output")?;
         let base = VariantProfile::default().resolve(ctx, false);
         let original_args: Vec<String> = obj
             .remove("arguments")
@@ -312,8 +312,7 @@ fn expand_profiles(
                 continue;
             };
             let p: VariantProfile = serde_json::from_value(value).map_err(|_| invalid())?;
-            p.validate(false, limit(&limits, "max_output")?)
-                .map_err(|_| invalid())?;
+            p.validate(false, max_output).map_err(|_| invalid())?;
             if mode == "fast" {
                 remove_flags(&mut base_args, &["--fast-alias", "--no-fast-alias"]);
             } else {
@@ -345,8 +344,19 @@ fn expand_profiles(
                 obj.insert(alias_key, Value::String(alias));
                 continue;
             }
-            if local["models"].get(&alias).is_some() || local["limits"].get(&alias).is_some() {
+            if local["models"].get(&alias).is_some() {
                 return Err(invalid());
+            }
+            // Admission scales KV only. Scratch and MTP bounds are qualified
+            // for one launch, so a separate child needs its own limits.
+            // The factory validates the full budget for every expanded entry.
+            if local["limits"][&alias]["context_window"].as_u64()
+                != Some(u64::from(launch.context_window))
+            {
+                return Err(OxaError::new(
+                    codes::INVALID,
+                    "A separate local profile requires oxa.local.limits.<alias> with a matching context_window and an allocation_budget qualified for its launch arguments.",
+                ));
             }
             let mut sister = original.clone();
             let fields = sister.as_object_mut().ok_or_else(invalid)?;
@@ -385,8 +395,6 @@ fn expand_profiles(
             sister["fast_mode"] = Value::Bool(false);
             sister["turbo_mode"] = Value::Bool(false);
             local["models"][&alias] = sister;
-            local["limits"][&alias] = limits.clone();
-            local["limits"][&alias]["context_window"] = Value::from(launch.context_window);
             sisters.insert(alias, (id.clone(), mode));
         }
         entry["arguments"] = serde_json::json!(base_args);
@@ -493,6 +501,11 @@ mod tests {
             serde_json::json!({"context_window":8192,"prefill":"w4a8_hmx"});
         local["models"]["synthetic"]["turbo_profile"] =
             serde_json::json!({"enabled":true,"alias":"quick"});
+        local["limits"]["synthetic:fast"] = serde_json::json!({
+            "context_window":8192, "max_output":64,
+            "allocation_budget":{"kv_bytes_per_position":1, "scratch_bytes":16777216,
+                                 "mtp_state_bytes":0, "margin_bytes":1044480}
+        });
         let engine = configured_local_engine(
             Some(&local),
             env.work().join("private"),
@@ -503,6 +516,10 @@ mod tests {
         assert_eq!(engine.info(Some("quick")).unwrap().n_ctx, 4096);
         let expanded = expand_profiles(&mut local).unwrap();
         assert_eq!(expanded.len(), 1);
+        assert_eq!(
+            local["limits"]["synthetic:fast"]["allocation_budget"]["scratch_bytes"],
+            16777216
+        );
         let base = local["models"]["synthetic"]["arguments"]
             .as_array()
             .unwrap();
@@ -518,6 +535,39 @@ mod tests {
             .windows(2)
             .any(|p| p[0] == "--oxe-w4a8-moe" && p[1] == "auto"));
     }
+
+    #[test]
+    fn changed_launch_requires_qualified_limits_for_its_alias_and_context() {
+        use serde_json::json;
+        let env = TestEnv::new();
+        let private = env.work().join("private");
+        let rejects = |local: &Value| {
+            let error =
+                configured_local_engine(Some(local), private.clone(), StreamOpts::default())
+                    .err()
+                    .expect("unqualified profile accepted");
+            assert_eq!(error.code, codes::INVALID);
+            assert!(error.message.contains("allocation_budget"));
+            assert!(!private.exists());
+        };
+        for profile in [
+            json!({"context_window":8192}),
+            json!({"kv_mode":"q4"}),
+            json!({"prefill":"w4a8_hmx"}),
+        ] {
+            let mut local = settings();
+            local["models"]["synthetic"]["fast"] = profile;
+            rejects(&local);
+        }
+        let mut local = settings();
+        local["models"]["synthetic"]["turbo"] = json!({"alias":"quick","context_window":8192});
+        local["limits"]["quick"] = local["limits"]["synthetic"].clone();
+        rejects(&local);
+        local["limits"]["quick"]["context_window"] = json!(8192);
+        local["limits"]["quick"]["allocation_budget"]["scratch_bytes"] = Value::Null;
+        rejects(&local);
+    }
+
     #[test]
     fn opaque_total_without_allocation_components_refuses_clearly() {
         let env = TestEnv::new();
