@@ -682,6 +682,11 @@ pub(crate) fn next_f64(rng: &mut u64) -> f64 {
 }
 
 impl Sampler {
+    #[cfg(all(feature = "flash", target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn fitq_draws(&mut self) -> [f64; 3] {
+        std::array::from_fn(|_| next_f64(&mut self.rng))
+    }
+
     pub fn new(p: SamplingParams) -> Sampler {
         let seed = if !p.has_fixed_seed() {
             std::time::SystemTime::now()

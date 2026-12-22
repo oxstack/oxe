@@ -10,7 +10,7 @@ pub(super) struct Flags {
     pub placed: bool,
 }
 
-pub(super) fn invalid(message: String) {
+pub(super) fn invalid<T>(message: String) -> T {
     eprintln!("oxe-server: {message}");
     std::process::exit(2)
 }

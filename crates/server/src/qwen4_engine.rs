@@ -3032,7 +3032,11 @@ fn format_qwen4_arith_id(
 ) -> String {
     let npu_tag = npu_mode.unwrap_or("none");
     let gpu_tag = gpu_mode.unwrap_or("none");
-    let w4a8_tag = if w4a8_moe { " w4a8_moe=1" } else { "" };
+    let w4a8_tag = if w4a8_moe {
+        " w4a8_moe=1 fast_only=1"
+    } else {
+        ""
+    };
     let w8a8_tag = if w8a8_dense != "off" {
         format!(" w8a8={w8a8_dense}")
     } else {
@@ -3216,7 +3220,11 @@ fn format_qwen4_state_id_prefix(
     w8a8_dense: &str,
 ) -> String {
     let kv_tag = if kv_v_q4 { " kv=q80k_q40v" } else { "" };
-    let w4a8_tag = if w4a8_moe { " w4a8_moe=1" } else { "" };
+    let w4a8_tag = if w4a8_moe {
+        " w4a8_moe=1 fast_only=1"
+    } else {
+        ""
+    };
     let w8a8_tag = if w8a8_dense != "off" {
         format!(" w8a8={w8a8_dense}")
     } else {
@@ -3230,8 +3238,16 @@ fn format_qwen4_state_id_prefix(
 // Server cancellation groups can contain multiple ubatches. The NPU
 // dense-causal attention test and hybrid MoE routing histogram both
 // depend on the *graph* width. Keep the same passes for ub=2048/4096.
-fn graph_passes(tokens: &[u32], npu: bool) -> std::slice::Chunks<'_, u32> {
-    let width = if npu { 2048 } else { tokens.len().max(1) };
+fn graph_passes(tokens: &[u32], npu: bool, strict_w4a8: bool) -> std::slice::Chunks<'_, u32> {
+    // W4A8 weights are selected at load time. Stay below the 64-row
+    // routed HMX dispatch threshold on strict passes of a mixed server.
+    let width = if strict_w4a8 {
+        63
+    } else if npu {
+        2048
+    } else {
+        tokens.len().max(1)
+    };
     tokens.chunks(width)
 }
 
@@ -3301,6 +3317,7 @@ pub struct Qwen4Engine {
     fast_qsa_top_k: usize,
     fast_vocab_cap: usize,
     fast_npu_verify: VerifyHmxModeGate,
+    fast_w4a8: bool,
     strict_tokens: Vec<u32>,
     token_lock_tiers: Vec<u8>,
     tool_call_jump: ToolCallJumpTable,
@@ -4224,6 +4241,7 @@ impl Qwen4Engine {
             fast_qsa_top_k: 0,
             fast_vocab_cap: 0,
             fast_npu_verify: VerifyHmxModeGate::default(),
+            fast_w4a8: false,
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
             tool_call_jump,
@@ -4386,6 +4404,16 @@ impl Qwen4Engine {
         self._experts.as_ref().map(|e| (e.quota_per_layer, 256))
     }
 
+    fn w4a8_prepared(&self) -> bool {
+        #[cfg(feature = "flash-npu")]
+        {
+            self._npu.as_ref().is_some_and(|n| n.moe_w4a8_active())
+        }
+        #[cfg(not(feature = "flash-npu"))]
+        {
+            false
+        }
+    }
     pub fn npu_active(&self) -> bool {
         #[cfg(feature = "flash-npu")]
         {
@@ -4565,7 +4593,8 @@ impl Qwen4Engine {
         }
         let next_hint = self.pending_next_prefill.take();
         let npu = self.npu_active();
-        let passes: Vec<&[u32]> = graph_passes(tokens, npu).collect();
+        let passes: Vec<&[u32]> =
+            graph_passes(tokens, npu, self.w4a8_prepared() && !self.fast_w4a8).collect();
         let count = passes.len();
         let ple_on = self._model.ple_lookahead_enabled();
         let result = passes
@@ -4578,9 +4607,9 @@ impl Qwen4Engine {
                     let next_slice = if !last {
                         Some(passes[index + 1])
                     } else {
-                        next_hint
-                            .as_deref()
-                            .and_then(|s| graph_passes(s, npu).next())
+                        next_hint.as_deref().and_then(|s| {
+                            graph_passes(s, npu, self.w4a8_prepared() && !self.fast_w4a8).next()
+                        })
                     };
                     if let Some(next_toks) = next_slice {
                         if !next_toks.is_empty()
@@ -7610,15 +7639,16 @@ impl Engine for Qwen4Engine {
         }
     }
     fn prepare_fast_experts(&mut self, mode: FastMode) -> Result<bool> {
+        self.fast_w4a8 = mode.is_fast() && self.w4a8_prepared();
         if !sidecar_decode_mode(mode) {
-            return Ok(false);
+            return Ok(self.fast_w4a8);
         }
         let Some(exp) = &self._experts else {
             qwen4exp::stq::check_mapped_fallback(&self.expert_path).map_err(EngineError)?;
-            return Ok(false);
+            return Ok(self.fast_w4a8);
         };
         if !exp.oxq2h_configured() {
-            return Ok(false);
+            return Ok(self.fast_w4a8);
         }
         exp.activate_oxq2h().map_err(EngineError)?;
         Ok(true)
@@ -7634,7 +7664,10 @@ impl Engine for Qwen4Engine {
     }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
         let controls = if copy { FastMode::Strict } else { request };
-        if self.prepare_fast_experts(request)? {
+        if self.prepare_fast_experts(request)?
+            && sidecar_decode_mode(request)
+            && self._experts.as_ref().is_some_and(|e| e.oxq2h_configured())
+        {
             // Keep the validated mapping active across prefill, copy probes
             // and verification. Switching it off discards its resident pages.
             self.configure_request_controls(controls);
@@ -7655,6 +7688,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
+        self.fast_w4a8 = false;
         self.governor.configure(false, 8);
         if let Some(exp) = &self._experts {
             exp.set_stq_decode(false);
@@ -8086,9 +8120,13 @@ impl Engine for Qwen4Engine {
             self.pending_next_prefill = None;
             return;
         }
-        let first_pass = graph_passes(next_tokens, self.npu_active())
-            .next()
-            .unwrap_or(next_tokens);
+        let first_pass = graph_passes(
+            next_tokens,
+            self.npu_active(),
+            self.w4a8_prepared() && !self.fast_w4a8,
+        )
+        .next()
+        .unwrap_or(next_tokens);
         self.pending_next_prefill = Some(first_pass.to_vec());
     }
     fn clear_prefill_lookahead(&mut self) {
@@ -9190,17 +9228,24 @@ mod tests {
     }
 
     #[test]
+    fn strict_passes_avoid_prepared_w4a8() {
+        let tokens = [0; 2048];
+        assert!(graph_passes(&tokens, true, true).all(|pass| pass.len() < 64));
+        assert_eq!(graph_passes(&tokens, true, false).len(), 1);
+    }
+
+    #[test]
     fn qwen4_npu_graph_passes_ignore_ubatch_grouping() {
         // The default folds the final token into the last pass. Also cover
         // the optional isolated T=1 tail and checkpoint before that token.
         for n in [5504, 5503] {
             let tokens = vec![0u32; n];
-            assert_eq!(graph_passes(&tokens, false).len(), 1);
+            assert_eq!(graph_passes(&tokens, false, false).len(), 1);
             for ub in [2048, 4096] {
                 for count in [1, crate::generate::CANCEL_UBATCHES, 4] {
                     let passes: Vec<_> = tokens
                         .chunks(ub * count)
-                        .flat_map(|call| graph_passes(call, true))
+                        .flat_map(|call| graph_passes(call, true, false))
                         .map(<[u32]>::len)
                         .collect();
                     assert_eq!(passes, [2048, 2048, n - 4096]);
@@ -12474,7 +12519,7 @@ mod tests {
         assert!(!a_strict.contains("w8a8="), "{a_strict}");
         assert!(a_w8a8_sw.contains("w8a8=w8a8-3p-swiglu-v2"), "{a_w8a8_sw}");
         assert!(
-            a_both.contains("w4a8_moe=1 w8a8=w8a8-3p-swiglu-v2"),
+            a_both.contains("w4a8_moe=1 fast_only=1 w8a8=w8a8-3p-swiglu-v2"),
             "{a_both}"
         );
 
@@ -12490,7 +12535,7 @@ mod tests {
         assert!(!s_strict.contains("w8a8="), "{s_strict}");
         assert!(s_w8a8.ends_with(" w8a8=w8a8-3p-swiglu-v2"), "{s_w8a8}");
         assert!(
-            s_both.ends_with(" w4a8_moe=1 w8a8=w8a8-3p-swiglu-v2"),
+            s_both.ends_with(" w4a8_moe=1 fast_only=1 w8a8=w8a8-3p-swiglu-v2"),
             "{s_both}"
         );
     }

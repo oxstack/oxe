@@ -4082,7 +4082,7 @@ impl<E: Engine> Worker<E> {
             if let Some(mut pf) = sr.prefill.take() {
                 let held = sr.held.take().expect("paused prefill");
                 pf.wait_ms += ms_since(held.at);
-                self.resume_session(&mut pf.stats, held)
+                self.resume_session(&mut pf.stats, held, p.fast_mode)
                     .map_err(|e| self.gen_failed(e))?;
                 self.engine.resume_request(prompt.len(), p.n_predict);
                 self.engine.set_cancel(p.cancel.clone());
@@ -4337,6 +4337,7 @@ impl<E: Engine> Worker<E> {
         &mut self,
         stats0: &mut crate::cache::CacheStats,
         s: Suspended<E::Snapshot>,
+        mode: FastMode,
     ) -> Result<(), GenError> {
         self.held_bytes = self.held_bytes.saturating_sub(s.bytes);
         self.cache.reserved = self.held_bytes;
@@ -4362,6 +4363,9 @@ impl<E: Engine> Worker<E> {
             let _ = self.park_to_states(&[], &local);
             self.cache.park_whole(&mut self.engine)?;
         }
+        // Restore the suspended request's prefill identity after parking
+        // the intervening request and before replaying any of its state.
+        self.engine.prepare_request_mode(mode)?;
         // nothing a preload put into the engine survives the load below
         self.preloaded = None;
         let mut l = s.local;
@@ -4395,7 +4399,7 @@ impl<E: Engine> Worker<E> {
     ) -> Result<(), GenError> {
         let t = Instant::now();
         run.fair_wait_ms += t.duration_since(s.at).as_secs_f64() * 1e3;
-        self.resume_session(&mut run.stats0, s)?;
+        self.resume_session(&mut run.stats0, s, p.fast_mode)?;
         // the worker's view of "the last request" is this one again
         self.snap_chosen = run.snap_chosen;
         self.snap_why = run.snap_why;

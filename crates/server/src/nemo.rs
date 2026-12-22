@@ -350,7 +350,7 @@ impl Engine for Nano {
         self.inner.set_distill_fast(mode.is_fast());
     }
     fn prepare_request_mode(&mut self, mode: FastMode) -> Result<()> {
-        if mode.is_fast() && !mode.is_turbo() {
+        if mode.is_fast() {
             if !self.stq_loaded && !self.checkpoint.as_os_str().is_empty() {
                 self.discover_stq(std::env::var_os("OXE_NEMO_STQ_PATH").map(PathBuf::from))?;
             }
@@ -365,12 +365,11 @@ impl Engine for Nano {
         self.inner.set_fast_stq_decode(false);
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
+        self.inner.set_adaptive_verify(mode.is_fast());
         self.inner
-            .set_adaptive_verify(mode.is_fast() && !mode.is_turbo());
+            .set_fast_sigma_decode(mode.is_fast() && !self.stq_loaded);
         self.inner
-            .set_fast_sigma_decode(mode.is_fast() && !mode.is_turbo() && !self.stq_loaded);
-        self.inner
-            .set_fast_stq_decode(self.stq_loaded && mode.is_fast() && !mode.is_turbo());
+            .set_fast_stq_decode(self.stq_loaded && mode.is_fast());
     }
     fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
         self.inner.begin_request();
@@ -1333,7 +1332,7 @@ mod nano_stq {
             assert!(nano.inner.stats().contains("stq_routes=0 "));
             assert_eq!(
                 run(&mut nano, FastMode::Turbo(FastConfig::default_turbo())),
-                reference
+                fast
             );
             assert_eq!(run(&mut nano, FAST), fast);
 

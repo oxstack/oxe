@@ -843,3 +843,47 @@ mod tests {
         );
     }
 }
+
+/// Keep the caller on the same core in both pools. Leave CPU 0 for
+/// interrupts during decode, using it last when filling the prefill team.
+pub fn fitq_pools(
+    data: &[CpuData],
+    allowed: &[usize],
+    decode: Option<usize>,
+    batch: Option<usize>,
+) -> Result<(Vec<usize>, Vec<usize>), PlacementError> {
+    let peak = data.iter().filter_map(|c| c.capacity).max();
+    let eligible: Vec<_> = data
+        .iter()
+        .filter(|c| c.capacity == peak && allowed.contains(&c.id))
+        .map(|c| c.id)
+        .collect();
+    let mut cores = select(data, None, Some(&eligible), 64)?.cpus;
+    cores.sort_by_key(|&id| id == 0);
+    let quiet = cores.iter().filter(|&&id| id != 0).count().clamp(1, 8);
+    let mut dec = cores.clone();
+    dec.truncate(decode.unwrap_or(quiet).max(1));
+    cores.truncate(batch.unwrap_or(64).max(1));
+    Ok((dec, cores))
+}
+
+#[test]
+fn fitq_capacity_pools() {
+    for (n, first, width) in [(8, 0, 7), (12, 0, 8), (18, 6, 8)] {
+        let ids: Vec<_> = (0..n).collect();
+        let data: Vec<_> = ids
+            .iter()
+            .map(|&id| CpuData {
+                id,
+                online: true,
+                capacity: Some(if id < first { 750 } else { 1024 }),
+                l2_cluster: Some(id / 4),
+            })
+            .collect();
+        let (d, p) = fitq_pools(&data, &ids, None, None).unwrap();
+        assert_eq!((d.len(), p.len()), (width, n - first));
+        assert!(!d.contains(&0));
+        assert_eq!(d, p[..width]);
+        assert!(p.iter().all(|&id| id >= first));
+    }
+}

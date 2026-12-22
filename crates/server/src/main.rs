@@ -312,6 +312,27 @@ fn session_ram_bytes(explicit: Option<usize>) -> usize {
     })
 }
 
+fn nano_prefill(mode: Option<&str>) -> Result<&'static str, String> {
+    match mode {
+        None | Some("none" | "off") => Ok("off"),
+        Some("device") => Ok("on"),
+        Some("auto") => Ok("auto"),
+        Some("emu") => Ok("emu"),
+        _ => Err("invalid Nano prefill backend".into()),
+    }
+}
+#[test]
+fn nano_prefill_modes() {
+    for (flag, value) in [
+        ("none", "off"),
+        ("device", "on"),
+        ("auto", "auto"),
+        ("emu", "emu"),
+    ] {
+        assert_eq!(nano_prefill(Some(flag)).unwrap(), value);
+    }
+    assert!(nano_prefill(Some("bad")).is_err());
+}
 fn main() {
     // Still single-threaded. Configure libomp before any ggml call can initialize it.
     #[cfg(target_os = "macos")]
@@ -1110,15 +1131,13 @@ fn main() {
                         )) =>
                 {
                     engine = "fitq2".into();
-                    no_fast_alias = true;
-                    turbo_alias = None;
                     prompt_cache = false;
                     if multimodal
                         || draft_model.as_deref().is_some_and(|s| s != "none")
-                        || spec_mtp == Some(true)
+                        || mtp_head.is_some()
                         || kv_quant.as_deref().is_some_and(|s| s != "q4_0")
                     {
-                        eprintln!("FITQ inference backend requires strict text serving with --spec-type none and mixed Q4_0 KV");
+                        eprintln!("FITQ inference backend requires text serving, native or disabled MTP and mixed Q4_0 KV");
                         std::process::exit(2);
                     }
                     kv_quant = None;
@@ -1144,9 +1163,11 @@ fn main() {
         .apply(oxe_npu_prefill.is_some(), &mut oxe_cpus)
         .unwrap_or_else(prepare_flags::invalid);
     if let Some(mode) = oxe_npu_prefill.as_deref() {
-        if !mode.eq_ignore_ascii_case("auto") && engine != "oxe" && engine != "qwen4" {
+        if !mode.eq_ignore_ascii_case("auto")
+            && !matches!(engine.as_str(), "oxe" | "qwen4" | "nemochonk" | "fitq2")
+        {
             eprintln!(
-                "oxe-server: --oxe-npu-prefill needs engine=oxe (feature npu-prefill) or engine=qwen4 (feature flash-npu)"
+                "oxe-server: --oxe-npu-prefill requires npu-prefill for oxe, nemochonk or FITQ2, or flash-npu for qwen4"
             );
             std::process::exit(2);
         }
@@ -1343,11 +1364,12 @@ fn main() {
     }
     if let Some(mode) = oxe_npu_prefill.as_deref() {
         if !mode.eq_ignore_ascii_case("auto") {
-            let ok = (engine == "oxe" && cfg!(feature = "npu-prefill"))
+            let ok = (matches!(engine.as_str(), "oxe" | "nemochonk" | "fitq2")
+                && cfg!(feature = "npu-prefill"))
                 || (engine == "qwen4" && cfg!(feature = "flash-npu"));
             if !ok {
                 eprintln!(
-                    "oxe-server: --oxe-npu-prefill needs engine=oxe (feature npu-prefill) or engine=qwen4 (feature flash-npu)"
+                    "oxe-server: --oxe-npu-prefill requires npu-prefill for oxe, nemochonk or FITQ2, or flash-npu for qwen4"
                 );
                 std::process::exit(2);
             }
@@ -1561,16 +1583,42 @@ fn main() {
             } else {
                 Resident
             };
-            let threads = qwen4_decode.unwrap_or_else(|| match sched::allowed_cpus() {
-                12 => 8,
-                n => n.saturating_sub(2).clamp(1, 11),
-            });
+            let npu = match oxe_npu_prefill.as_deref() {
+                Some("auto") => {
+                    if cfg!(feature = "npu-device")
+                        && model::dflash::probe_npu_device().is_some_and(|info| {
+                            apply_npu_env_defaults(&info);
+                            true
+                        })
+                    {
+                        Some("auto")
+                    } else {
+                        None
+                    }
+                }
+                Some("device") => {
+                    if let Some(info) = model::dflash::probe_npu_device() {
+                        apply_npu_env_defaults(&info);
+                    }
+                    Some("device")
+                }
+                Some("emu") => Some("emu"),
+                None => None,
+                _ => prepare_flags::invalid("invalid FITQ prefill backend".into()),
+            };
+            let depth = if spec_mtp == Some(false) {
+                0
+            } else {
+                draft_n_max.unwrap_or(5).min(5)
+            };
             let eng = server::fitq_engine::Native::open(
                 model.as_ref(),
                 n_ctx,
-                threads,
+                (qwen4_decode, qwen4_batch),
                 mode,
                 fitq_preverified,
+                depth,
+                npu,
             )
             .unwrap_or_else(|e| {
                 eprintln!("FITQ inference backend: {e}");
@@ -1594,19 +1642,26 @@ fn main() {
                 repeat_watchdog,
                 None,
                 None,
-                false,
+                sampled_speculation(mtp_sampled),
                 access,
             )
         }
         "nemochonk" => {
+            if std::env::var_os("OXE_NEMO_HMX_PREFILL").is_none() {
+                let value =
+                    nano_prefill(oxe_npu_prefill.as_deref()).unwrap_or_else(prepare_flags::invalid);
+                std::env::set_var("OXE_NEMO_HMX_PREFILL", value);
+            }
             // Resolve auto before loading or budgeting any HMX weights. The
             // shared probe checks the device, host library and DSP artifacts.
-            if std::env::var("OXE_NEMO_HMX_PREFILL")
-                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("auto"))
-            {
+            let selected = std::env::var("OXE_NEMO_HMX_PREFILL")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(selected.as_str(), "auto" | "on" | "1" | "true") {
                 if let Some(info) = model::dflash::probe_npu_device() {
                     apply_npu_env_defaults(&info);
-                } else {
+                } else if selected == "auto" {
                     std::env::set_var("OXE_NEMO_HMX_PREFILL", "off");
                 }
             }

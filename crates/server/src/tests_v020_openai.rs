@@ -674,3 +674,26 @@ async fn reasoning_effort_is_the_thinking_switch() {
     .await;
     assert_eq!(c, 400, "{e}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retrieve_slashed_model_alias() {
+    let mut st = srv(false, &[], None);
+    let cfg = &mut Arc::get_mut(&mut st).unwrap().cfg;
+    cfg.model_name = "oxe/qwen4-35b-a3b-local".into();
+    cfg.fast_alias = Some(format!("{}:fast", cfg.model_name));
+    for suffix in ["", ":fast"] {
+        let id = format!("oxe/qwen4-35b-a3b-local{suffix}");
+        let (code, row) = call(&st, "GET", &format!("/v1/models/{id}"), Json::Null).await;
+        assert_eq!(code, 200);
+        assert_eq!(row["id"], id);
+    }
+    let (code, error) = call(
+        &st,
+        "GET",
+        "/v1/models/other/qwen4-35b-a3b-local",
+        Json::Null,
+    )
+    .await;
+    assert_eq!(code, 404);
+    assert_error(&error, "model_not_found", Some("model"));
+}
