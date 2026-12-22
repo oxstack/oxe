@@ -70,11 +70,18 @@ void main() {
     if (n>=cols) return;
     uint stripes = raw!=0 ? blocks : 1;
     uint first = gl_GlobalInvocationID.y/stripes*ROWS;
-    float z[ROWS];
-    for (uint i=0; i<ROWS; ++i) z[i]=0.0;
+    // Constant initializers avoid a dynamic array clear in each K block.
+#if ROWS == 8
+    float z[8] = float[8](0,0,0,0,0,0,0,0);
+#else
+    float z[4] = float[4](0,0,0,0);
+#endif
     for (uint b=gl_GlobalInvocationID.y%stripes; b<blocks; b+=stripes) {
-        int acc[ROWS];
-        for (uint i=0; i<ROWS; ++i) acc[i]=0;
+#if ROWS == 8
+        int acc[8] = int[8](0,0,0,0,0,0,0,0);
+#else
+        int acc[4] = int[4](0,0,0,0);
+#endif
         for (uint j=0; j<8; ++j) {
             uint tile = (8*b+j)*(cols/16)+n/16;
             uvec4 q = decode(tile*(2*B+8*F),n%16);
