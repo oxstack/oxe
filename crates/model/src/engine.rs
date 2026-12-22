@@ -7050,8 +7050,12 @@ impl<'a> Engine<'a> {
             // boundaries at each tile even within a single proposal.
             let tile = self.verify_lanes().min(draft.len() + 1 - base);
             let n = self.speculative_lanes_at(self.pos(), tile);
-            let winners = {
+            // Only singleton tails won with the plane screen. Keep the
+            // direct wide head for full tiles, even under a joint override.
+            let winners = if n == 1 {
                 let _head = self.enter_argmax_scope();
+                self.verify(pool, &inputs[base..base + n])
+            } else {
                 self.verify(pool, &inputs[base..base + n])
             };
             for (i, &id) in winners[..n].iter().enumerate() {
@@ -15217,7 +15221,7 @@ impl<'a> Engine<'a> {
             && w.rows == 130560
             && !self.ws.streams(&w, self.n_slots)
             && w.n_expert == 1
-            && (1..=32).contains(&mask.count_ones())
+            && (1..=16).contains(&mask.count_ones())
             // Wide Q6_K won the DSpark sweep. The joint scan is opt-in.
             && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0 || kernels_sys::plane_head_joint());
         let plane = plane_eligible
@@ -15242,7 +15246,7 @@ impl<'a> Engine<'a> {
                     nl += 1;
                 }
             }
-            let mut hits = [kernels_sys::PlaneHit::default(); 64];
+            let mut hits = [kernels_sys::PlaneHit::default(); 32];
             let mut watch = [kernels_sys::PlaneHit::default(); MAX_LANES];
             let mut parents = [0; MAX_LANES];
             for (j, &(par, _, tok)) in cand_hits[..n_cand_hits].iter().enumerate() {
@@ -21110,9 +21114,9 @@ mod w5c_tests {
                     ),
                 }
                 let elapsed = start.elapsed().as_secs_f64();
-                if j == 4 && kernels_sys::plane_head_joint() {
+                if j == 4 {
                     assert_eq!(eng.plane_partitions[0].load(Relaxed), 0);
-                    assert!(eng.plane_partitions[1].load(Relaxed) > before);
+                    assert_eq!(eng.plane_partitions[1].load(Relaxed), before);
                 }
                 if pass > 0 {
                     samples[j].push(elapsed);
