@@ -61,6 +61,25 @@ fn miniature() {
     {
         let pool = sched::Pool::new(&cpus[..2], std::time::Duration::ZERO).unwrap();
         let team = crate::fitq_experts::CpuTeam::new(&pool).unwrap();
+        // Five heads on two workers exercise unequal, multi-token GDN
+        // partitions. Each destination must see its own gate input.
+        for t in [1, 4, 5, 17] {
+            let n = 5 * 128;
+            let mut gates: Vec<_> = (0..n * t).map(|i| i as f32).collect();
+            crate::fitq_experts::columns(Some(&team), &mut gates, 128, t, true, |start, part| {
+                let width = part.len() / t;
+                for (i, x) in part.iter_mut().enumerate() {
+                    let idx = (i / width) * n + start + i % width;
+                    if *x != idx as f32 {
+                        return Err(invalid());
+                    }
+                    *x = -*x;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(gates.iter().enumerate().all(|(i, &x)| x == -(i as f32)));
+        }
         for mode in [
             FitqExpertResidency::Resident,
             FitqExpertResidency::Streamed { hot_bytes: 1 },

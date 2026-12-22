@@ -332,7 +332,7 @@ impl<'a> Gdn<'a> {
         let states: [std::sync::Mutex<Option<&mut [f32; 16384]>>; 32] =
             std::array::from_fn(|_| std::sync::Mutex::new(heads.next()));
         let tokens = x.len() / self.s.d;
-        crate::fitq_experts::columns(exec.team(), &mut z, 128, tokens, |base, part| {
+        crate::fitq_experts::columns(exec.team(), &mut z, 128, tokens, true, |base, part| {
             let width = part.len() / tokens;
             for local in 0..width / 128 {
                 let h = base / 128 + local;

@@ -107,7 +107,7 @@ impl Exact<'_> {
                 Ok(())
             })
         } else {
-            crate::fitq_experts::columns(exec.team(), out, 4, t, |off, dst| {
+            crate::fitq_experts::columns(exec.team(), out, 4, t, false, |off, dst| {
                 self.columns(x, k, off, dst.len() / t, dst);
                 Ok(())
             })

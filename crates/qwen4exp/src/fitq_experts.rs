@@ -174,6 +174,7 @@ pub(super) fn columns(
     y: &mut [f32],
     unit: usize,
     t: usize,
+    in_place: bool,
     f: impl Fn(usize, &mut [f32]) -> Result<()> + Sync,
 ) -> Result<()> {
     if t == 1 {
@@ -185,7 +186,18 @@ pub(super) fn columns(
     }
     COLUMNS.with_borrow_mut(|tmp| {
         tmp.resize(y.len(), 0.);
-        parallel(team, tmp, unit * t, |off, dst| f(off / t, dst))?;
+        parallel(team, tmp, unit * t, |off, dst| {
+            let start = off / t;
+            // GDN reads its projected gates before replacing them. Ordinary
+            // projections overwrite every lane and can skip this gather.
+            if in_place {
+                let width = dst.len() / t;
+                for (src, row) in y.chunks_exact(n).zip(dst.chunks_exact_mut(width)) {
+                    row.copy_from_slice(&src[start..][..width]);
+                }
+            }
+            f(start, dst)
+        })?;
         let count = n.div_ceil(unit);
         let active = count.min(team.unwrap().pool.nthreads()).min(64);
         let mut off = 0;
@@ -265,7 +277,7 @@ impl Executor<'_, '_> {
                 continue;
             }
             let unit = if p.out_signs.is_some() { 128 } else { 16 };
-            columns(self.team(), y, unit, t, |start, dst| {
+            columns(self.team(), y, unit, t, false, |start, dst| {
                 if i == 0 {
                     validate(&p.scales[start..][..dst.len() / t])?;
                 }
