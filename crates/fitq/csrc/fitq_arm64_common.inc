@@ -3,40 +3,49 @@
 // [T,16] i32 partials, x3 T, w4 CodeId, x5 plain8 row stride.
 // Keep v8-v15 untouched. v16..19 hold four rows, one vector per phase.
 .macro join dst,hi,lo,shift
- extr w14, w\hi, w\lo, #\shift
- mov \dst, w14
+ extr w15, w\hi, w\lo, #\shift
+ mov \dst, w15
 .endm
-.macro windows b
+.macro windows b,f
 .if \b == 8
  ldr q19,[x0],16
  ext v20.16b,v31.16b,v19.16b,#12
  mov v31.16b,v19.16b
 .elseif \b == 6
- ldp w8,w9,[x0],8
- ldr w10,[x0],4
- lsr w14,w8,8
- fmov s19,w14
- join v19.s[1],8,9,16
- join v19.s[2],9,10,24
- mov v19.s[3],w10
- bic v19.4s,#255,lsl #24
+ // Exactly twelve bytes even at the end of a T1p5 tile.
+ ldr d0,[x0],8
+ ld1 {v0.s}[2],[x0],4
+ ext v1.16b,v0.16b,v0.16b,#12
+.if \f == 0
+ ushl v19.4s,v0.4s,v28.4s
+ ushl v1.4s,v1.4s,v29.4s
+.else
+ ushl v19.4s,v0.4s,v22.4s
+ ushl v1.4s,v1.4s,v23.4s
+.endif
+ orr v19.16b,v19.16b,v1.16b
  ext v20.16b,v31.16b,v19.16b,#12
  mov v31.16b,v19.16b
+.elseif \b == 10
+ // Five-word bank, matching the dual decoder. The final load ends at
+ // byte 20 even for a tile ending immediately before a guard page.
+ ldr q0,[x0]
+ ldur q1,[x0,#4]
+ add x0,x0,#20
+ ldr q22,Lleft
+ ldr q23,Lright
+ ext v2.16b,v31.16b,v0.16b,#12
+ mov v31.16b,v1.16b
+ ushl v19.4s,v0.4s,v22.4s
+ ushl v20.4s,v2.4s,v22.4s
+ ushl v1.4s,v1.4s,v23.4s
+ ushl v0.4s,v0.4s,v23.4s
+ orr v19.16b,v19.16b,v1.16b
+ orr v20.16b,v20.16b,v0.16b
 .else
  ldp w8,w9,[x0],8
  ldp w10,w11,[x0],8
  ldr w12,[x0],4
-.if \b == 10
- join v20.s[0],7,8,24
- join v20.s[1],8,9,16
- join v20.s[2],9,10,8
- mov v20.s[3],w11
- join v19.s[0],8,9,24
- join v19.s[1],9,10,16
- join v19.s[2],10,11,8
- mov v19.s[3],w12
- mov w7,w12
-.else
  ldr w13,[x0],4
  join v20.s[0],7,8,16
  mov v20.s[1],w9
@@ -51,7 +60,6 @@
  join v16.s[2],10,11,20
  join v16.s[3],11,12,4
  mov w7,w13
-.endif
 .endif
 .if \b == 6
  ushr v16.4s,v19.4s,#18
@@ -98,16 +106,12 @@
  zip1 v20.4s,v0.4s,v2.4s
  ushr v21.16b,v20.16b,#3
  ushr v3.8b,v0.8b,#6
- ushr v4.8b,v1.8b,#4
- movi v5.8b,#4
- and v4.8b,v4.8b,v5.8b
- orr v3.8b,v3.8b,v4.8b
+ ushr v4.8b,v1.8b,#6
+ sli v3.8b,v4.8b,#2
  zip1 v22.4s,v1.4s,v3.4s
  ushr v3.8b,v1.8b,#7
- ushr v4.8b,v2.8b,#5
- movi v5.8b,#6
- and v4.8b,v4.8b,v5.8b
- orr v3.8b,v3.8b,v4.8b
+ ushr v4.8b,v2.8b,#6
+ sli v3.8b,v4.8b,#1
  ushr v1.8b,v1.8b,#3
  zip1 v23.4s,v1.4s,v3.4s
 .elseif \f == 4
@@ -128,9 +132,8 @@
 .if \q >= 3
  mul v1.4s,v\r\().4s,v25.s[\p]
 .endif
- ushr v2.16b,v0.16b,#4
- and v0.16b,v0.16b,v26.16b
- add v\r\().16b,v0.16b,v2.16b
+ and v\r\().16b,v0.16b,v26.16b
+ usra v\r\().16b,v0.16b,#4
 .if \q >= 3
  and v2.16b,v1.16b,v26.16b
  add v\r\().16b,v\r\().16b,v2.16b
@@ -166,18 +169,37 @@
  movi v29.16b,#((1<<\f)-1)
  movi v30.16b,#\delta
  add x6,x0,#(8*\b)
+.if \b <= 10
+ ldur q31,[x6,#-16]
+.else
  ldur w7,[x6,#-4]
- mov v31.s[3],w7
+.endif
+.if \b == 6 && \f == 0
+ ldr q28,Lshort
+ ldr q29,Lprev
+.endif
  mov w4,#4
 1:
- windows \b
+.if \b == 6 && \f != 0
+ ldr q22,Lshort
+ ldr q23,Lprev
+.endif
+ windows \b,\f
  fine \f
  phase 16,0,20,\q,\f,\sc,\delta,\d
  phase 17,1,21,\q,\f,\sc,\delta,\d
  phase 18,2,22,\q,\f,\sc,\delta,\d
  phase 19,3,23,\q,\f,\sc,\delta,\d
  adr x15,2f
- b Ldot
+ mov x8,x1
+ mov x9,x2
+#ifdef PACKED_MM
+ zip1 v20.4s,v16.4s,v17.4s
+ zip2 v21.4s,v16.4s,v17.4s
+ zip1 v22.4s,v18.4s,v19.4s
+ zip2 v23.4s,v18.4s,v19.4s
+#endif
+ br x14
 2:
  add x2,x2,#16
  subs w4,w4,#1
@@ -241,6 +263,26 @@ Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
  ret
 .endm
 
+// x14 selects the suffix of the unrolled dot loop once per strip or
+// standalone tile. Rust validates T=1..16. Each table entry names an
+// instruction boundary, including the no-pair tail for odd I8MM.
+.macro select_dot
+ adr x8,Ldot_offsets
+ adr x9,Ldual_offsets
+ // Dual decoder dispatch indices in Ldispatch: 1, 3, 8 and 13.
+ mov w10,#0x210a
+ lsr w10,w10,w4
+ tst w10,#1
+ csel x8,x9,x8,ne
+#ifdef PACKED_MM
+ lsr x9,x3,#1
+#else
+ mov x9,x3
+#endif
+ ldrsw x14,[x8,x9,lsl #2]
+ add x14,x8,x14
+.endm
+
 .macro entry name
 .globl \name
 \name:
@@ -256,31 +298,33 @@ Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
  ret x16
 4:
 #endif
+ select_dot
  adr x7,Ldispatch
- add x7,x7,w4,uxtw #2
+ ldrsw x8,[x7,w4,uxtw #2]
+ add x7,x7,x8
  br x7
 Ldispatch:
- b Lfq2
- b Lfq25
- b Lfq3
- b Lfq35
- b Lfq4
- b Lfq45
- b Lfq5
- b Lfq55
- b Lfq6
- b Lplain
- b Lt2
- b Lt25
- b Lt3
- b Lfq35
- b Lfq4
- b Lfq5
- b Lt6
- b Lt15
- b Lgroup15
- b Lgroup2
- b Lgroup25
+ .long Lfq2-Ldispatch
+ .long Lfq25-Ldispatch
+ .long Lfq3-Ldispatch
+ .long Lfq35-Ldispatch
+ .long Lfq4-Ldispatch
+ .long Lfq45-Ldispatch
+ .long Lfq5-Ldispatch
+ .long Lfq55-Ldispatch
+ .long Lfq6-Ldispatch
+ .long Lplain-Ldispatch
+ .long Lt2-Ldispatch
+ .long Lt25-Ldispatch
+ .long Lt3-Ldispatch
+ .long Lfq35-Ldispatch
+ .long Lfq4-Ldispatch
+ .long Lfq5-Ldispatch
+ .long Lt6-Ldispatch
+ .long Lt15-Ldispatch
+ .long Lgroup15-Ldispatch
+ .long Lgroup2-Ldispatch
+ .long Lgroup25-Ldispatch
  grouped Lgroup15,48,Lt15
  grouped Lgroup2,64,Lt2
  grouped Lgroup25,80,Lt25
@@ -299,22 +343,25 @@ Ldispatch:
  kernel Lt3,12,0,0,1,0,128
  kernel Lt6,8,4,3,4,3,128
 Lplain:
- mov w4,#4
  movi v27.16b,#128
-1:
+ .rept 4
  ldr q0,[x0]
- add x0,x0,x5
- eor v0.16b,v0.16b,v27.16b
- ldr q1,[x0]
- add x0,x0,x5
- eor v1.16b,v1.16b,v27.16b
+ ldr q1,[x0,x5]
+ add x0,x0,x5,lsl #1
  ldr q2,[x0]
- add x0,x0,x5
+ ldr q3,[x0,x5]
+ add x0,x0,x5,lsl #1
+ eor v0.16b,v0.16b,v27.16b
+ eor v1.16b,v1.16b,v27.16b
  eor v2.16b,v2.16b,v27.16b
- ldr q3,[x0]
- add x0,x0,x5
  eor v3.16b,v3.16b,v27.16b
-
+#ifdef PACKED_MM
+ // SMMLA wants adjacent column pairs, already contiguous in each D lane.
+ trn1 v20.2d,v0.2d,v1.2d
+ trn1 v21.2d,v2.2d,v3.2d
+ trn2 v22.2d,v0.2d,v1.2d
+ trn2 v23.2d,v2.2d,v3.2d
+#else
  trn1 v4.4s,v0.4s,v1.4s
  trn2 v5.4s,v0.4s,v1.4s
  trn1 v6.4s,v2.4s,v3.4s
@@ -323,11 +370,13 @@ Lplain:
  trn1 v17.2d,v5.2d,v7.2d
  trn2 v18.2d,v4.2d,v6.2d
  trn2 v19.2d,v5.2d,v7.2d
+#endif
  adr x15,2f
- b Ldot
+ mov x8,x1
+ mov x9,x2
+ br x14
 2:
  add x2,x2,#16
- subs w4,w4,#1
- b.ne 1b
+ .endr
  ret
 .endm

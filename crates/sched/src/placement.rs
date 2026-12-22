@@ -860,7 +860,7 @@ pub fn fitq_pools(
         .collect();
     let mut cores = select(data, None, Some(&eligible), 64)?.cpus;
     cores.sort_by_key(|&id| id == 0);
-    let quiet = cores.iter().filter(|&&id| id != 0).count().clamp(1, 8);
+    let quiet = cores.iter().filter(|&&id| id != 0).count().clamp(1, 11);
     let mut dec = cores.clone();
     dec.truncate(decode.unwrap_or(quiet).max(1));
     cores.truncate(batch.unwrap_or(64).max(1));
@@ -869,7 +869,7 @@ pub fn fitq_pools(
 
 #[test]
 fn fitq_capacity_pools() {
-    for (n, first, width) in [(8, 0, 7), (12, 0, 8), (18, 6, 8)] {
+    for (n, first, width) in [(8, 0, 7), (12, 0, 11), (18, 6, 11)] {
         let ids: Vec<_> = (0..n).collect();
         let data: Vec<_> = ids
             .iter()

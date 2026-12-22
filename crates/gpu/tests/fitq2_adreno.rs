@@ -5,8 +5,9 @@ const CODES: [CodeId; 6] = [Fq2, Fq2p5, Fq3, Fq3p5, Fq4, Fq6];
 
 // Independent scalar oracle: read the circular history one bit at a time,
 // then evaluate each lane separately (including the centre correction).
-fn decode(code: CodeId, w: &[u32]) -> [i16; 256] {
+fn decode(code: CodeId, w: &[u32]) -> [i32; 256] {
     let (b, f, terms, c2) = match code {
+        T1p5 => (6, 0, 0, 32347),
         Fq2 => (8, 0, 3, 45),
         Fq2p5 => (10, 0, 3, 45),
         Fq3 => (8, 1, 2, 38),
@@ -21,6 +22,18 @@ fn decode(code: CodeId, w: &[u32]) -> [i16; 256] {
         for i in end - if b == 6 { 24 } else { 32 }..end {
             let j = i % (64 * b);
             x = (x << 1) | ((w[j / 32] >> (31 - j % 32)) & 1);
+        }
+        if terms == 0 {
+            let r = x.wrapping_mul([0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED][t % 4]);
+            for (i, q) in r
+                .wrapping_add((r & 0x87878787).wrapping_mul(17))
+                .to_le_bytes()
+                .into_iter()
+                .enumerate()
+            {
+                out[4 * t + i] = 256 * i32::from(q) - c2;
+            }
+            continue;
         }
         let a = x
             .wrapping_mul([0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423][t % 4])
@@ -42,7 +55,7 @@ fn decode(code: CodeId, w: &[u32]) -> [i16; 256] {
                 (w[2 * b + t * f / 8].to_le_bytes()[v] >> (t * f % 8)) & ((1 << f) - 1)
             };
             let q = coarse * if terms == 4 { 3 } else { 1 } + fine * if f == 1 { 8 } else { 4 };
-            out[t * 4 + v] = 2 * i16::from(q) - c2;
+            out[t * 4 + v] = 2 * i32::from(q) - c2;
         }
     }
     out
@@ -118,7 +131,7 @@ fn whole_ring_vectors() {
         .zip([-5912, -7070, 20236, 47622, 16640, 75098])
     {
         let q = decode(code, &words[..code.tile_words()]);
-        let sum: i32 = q.into_iter().zip(1..).map(|(v, i)| i32::from(v) * i).sum();
+        let sum: i32 = q.into_iter().zip(1..).map(|(v, i)| v * i).sum();
         assert_eq!(sum, expected, "{code:?}");
     }
 }
@@ -161,7 +174,7 @@ impl Batch {
 #[test]
 #[ignore = "requires live Adreno Vulkan 1.3; run in release mode"]
 fn parity() {
-    for code in CODES {
+    for code in CODES.into_iter().chain([T1p5]) {
         let tw = code.tile_words();
         // A prime-size set of distinct random tiles keeps the full reference
         // independent of GPU panel boundaries without a dense head allocation.
@@ -204,7 +217,7 @@ fn parity() {
                                 ((mb % (k / 128) * 8 + j) * (n / 16) + col / 16) % tiles.len();
                             let w = &tiles[tile][col % 16 * 16..][..16];
                             for l in 0..16 {
-                                expected += i32::from(a[j * 16 + l]) * i32::from(w[l]);
+                                expected += i32::from(a[j * 16 + l]) * w[l];
                             }
                         }
                         assert_eq!(v, expected, "{shape:?} mb={mb} col={col}");
@@ -218,7 +231,8 @@ fn parity() {
                         let mut sum = 0.;
                         for b in 0..k / 128 {
                             let mb = i / n * (k / 128) + b;
-                            sum += x.alpha_b[mb] * 0.5 * out[mb * n + i % n] as f32;
+                            let inv = if matches!(code, T1p5) { 1. / 256. } else { 0.5 };
+                            sum += x.alpha_b[mb] * inv * out[mb * n + i % n] as f32;
                         }
                         assert_eq!(value, x.s_row[i % n] * x.unit * sum);
                     }
@@ -241,6 +255,9 @@ fn tails_and_reuse() {
     let mut plan = Plan::upload(shape, Mode::Raw, &vec![0; shape.stream_words().unwrap()]).unwrap();
     let mut batch = Batch::new(shape);
     let mut raw = [0; 5 * 48];
+    assert!(plan.submit_async(0, &batch.input(), false).is_err());
+    assert!(plan.submit_async(6, &batch.input(), false).is_err());
+    drop(plan.submit_async(5, &batch.input(), false).unwrap());
     assert!(plan
         .run(&batch.input(), Output::Raw(&mut raw[..239]))
         .is_err());
@@ -295,6 +312,80 @@ fn benchmark() {
                 shape.stream_words().unwrap() as f64 * 4e-9 / s,
                 2. * m as f64 * n as f64 * 2048e-12 / s
             );
+        }
+    }
+}
+
+#[test]
+#[ignore = "Adreno X1-45 full-width resident panels"]
+fn wide_async() {
+    for code in [Fq6, T1p5] {
+        let (k, n) = (2048, 248320);
+        let shape = Shape { code, m: 64, k, n };
+        let tw = code.tile_words();
+        // Repeat a 256-column pattern. The panel splits need not align to its period.
+        let words: Vec<_> = (0..k * tw).map(random).collect();
+        let tiles: Vec<_> = words.chunks_exact(tw).map(|w| decode(code, w)).collect();
+        let mut plan = Plan::load(shape, Mode::Scaled, |start, dst| {
+            for (i, v) in dst.iter_mut().enumerate() {
+                let stride = n / 16 * tw;
+                let pos = start + i;
+                *v = words[(pos / stride) * 16 * tw + pos % (16 * tw)];
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(plan.weight_bytes(), shape.stream_words().unwrap() * 4);
+        for m in [1, 4, 8, 9, 16, 32, 64] {
+            let batch = Batch::new(Shape { m, ..shape });
+            let input = batch.input();
+            let mut out = vec![0.; m * n];
+            let mut times = vec![];
+            let mut submits = vec![];
+            for i in 0..6 {
+                let t = Instant::now();
+                let pending = plan.submit_async(m, &input, true).unwrap();
+                let submitted = t.elapsed();
+                pending.finish(Output::Scaled(&mut out)).unwrap();
+                if i > 0 {
+                    times.push(t.elapsed());
+                    submits.push(submitted);
+                }
+            }
+            times.sort();
+            submits.sort();
+            eprintln!(
+                "{code:?} M={m} bytes={} submit={:?} ms/tok={:.4}",
+                plan.weight_bytes(),
+                submits[2],
+                times[2].as_secs_f64() * 1000. / m as f64
+            );
+            for (row, values) in out.chunks_exact(n).enumerate() {
+                let mut expected = [0.; 256];
+                for (c, z) in expected.iter_mut().enumerate() {
+                    for b in 0..k / 128 {
+                        let mb = row * (k / 128) + b;
+                        let mut dot = 0;
+                        for j in 0..8 {
+                            let tile = &tiles[(8 * b + j) * 16 + c / 16];
+                            for l in 0..16 {
+                                dot += i32::from(batch.a[mb * 128 + j * 16 + l])
+                                    * tile[c % 16 * 16 + l];
+                            }
+                        }
+                        *z += batch.alpha[mb]
+                            * if matches!(code, T1p5) { 1. / 256. } else { 0.5 }
+                            * dot as f32;
+                    }
+                }
+                for (c, &v) in values.iter().enumerate() {
+                    assert_eq!(
+                        v,
+                        batch.scale[c] * input.unit * expected[c % 256],
+                        "{code:?} {m} {row} {c}"
+                    );
+                }
+            }
         }
     }
 }

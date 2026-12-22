@@ -1439,6 +1439,9 @@ static __attribute__((noinline)) int op_stream(const struct oxn_cmd *c, struct o
             case OXN_OP_VTCM_DRAFT: { int dummy_dma = 0; rsp.status = op_vtcm_draft(&cmd, &rsp, &dummy_dma); break; }
             case OXN_OP_NEMO_MXFP4_MOE: rsp.status = op_nemo_mxfp4_moe(&cmd, &rsp); break;
             case OXN_OP_NEMO_GDP: rsp.status = op_nemo_gdp(&cmd, &rsp); break;
+            case OXN_OP_BF16_GEMM:
+            case OXN_OP_FITQ2_MOE:
+            case OXN_OP_FITQ2_GEMM: rsp.status = op_fitq2(&cmd, &rsp); break;
             default: rsp.status = OXN_E_BAD_OP;
         }
         if (g.dq) { dma_queue_flush(g.dq); dmwait(); }

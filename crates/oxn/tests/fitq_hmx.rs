@@ -1309,3 +1309,165 @@ fn live_qfloat_tail() {
     );
     assert!(retried.iter().all(|&v| v == 0.));
 }
+
+fn direct_projection(mut stage: Staging<'_>, shape: Shape, iters: usize) {
+    use std::time::Instant;
+    let Shape { m, k, n, .. } = shape;
+    let (a, w) = inputs(shape);
+
+    let mut expected = vec![0; m * n];
+    let mut out = vec![0; m * n];
+    let blocks: Vec<_> = (0..k / 128 * m)
+        .map(|i| {
+            let q: [i8; 128] = a[(i % m) * k + i / m * 128..][..128].try_into().unwrap();
+            BlockAct {
+                q,
+                sum: q.iter().map(|&v| i32::from(v)).sum(),
+                scale: 1.,
+            }
+        })
+        .collect();
+    assert!(stage.prepare_buffers(shape, false, true).is_err());
+    for _ in 0..iters {
+        let start = Instant::now();
+        stage
+            .run(shape, &a, &w, Output::Raw(&mut expected))
+            .unwrap();
+        let sync = start.elapsed();
+        for reuse in [false, true] {
+            let start = Instant::now();
+            let slot = stage.prepare_buffers(shape, false, reuse).unwrap();
+            for ((src, c), s) in blocks
+                .chunks_exact(m)
+                .zip(slot.croutons.chunks_exact_mut(128 * m))
+                .zip(slot.sums.chunks_exact_mut(m))
+            {
+                pack_crouton_k_block(c, s, &mut [], src, m).unwrap();
+            }
+            let pack = start.elapsed();
+            slot.weights.copy_from_slice(&w);
+            let begin = Instant::now();
+            stage.submit_prepared().unwrap();
+            let submit = begin.elapsed();
+            assert!(stage.prepare_buffers(shape, false, false).is_err());
+            std::hint::black_box(a.iter().take(4096).map(|&v| i32::from(v)).sum::<i32>());
+            let stats = stage.wait_prepared(PreparedOutput::Raw(&mut out)).unwrap();
+            eprintln!("FITQ reuse={reuse} sync={sync:?} pack={pack:?} submit={submit:?} total={:?} dsp={}us",start.elapsed(),stats.us);
+            assert_eq!(out, expected);
+        }
+    }
+    let mut want = vec![0.; m * n];
+    let mut got = vec![0.; m * n];
+    let row = vec![0.5; n];
+    let signs = vec![0x5a; n / 8];
+    stage
+        .run(
+            shape,
+            &a,
+            &w,
+            Output::Scaled(
+                Scale {
+                    unit: 0.125,
+                    row: &row,
+                    signs: &signs,
+                    alpha: &vec![1.; m * k / 128],
+                },
+                &mut want,
+            ),
+        )
+        .unwrap();
+    for reuse in [false, true] {
+        let slot = stage.prepare_buffers(shape, true, reuse).unwrap();
+        if !reuse {
+            std::thread::scope(|scope| {
+                for (((src, c), s), alpha) in blocks
+                    .chunks_exact(m)
+                    .zip(slot.croutons.chunks_exact_mut(128 * m))
+                    .zip(slot.sums.chunks_exact_mut(m))
+                    .zip(slot.alphas.chunks_exact_mut(m))
+                {
+                    scope.spawn(move || pack_crouton_k_block(c, s, alpha, src, m).unwrap());
+                }
+            });
+        }
+        slot.tail[..4].copy_from_slice(&0.125f32.to_le_bytes());
+        for dst in slot.tail[4..4 + n * 4].as_chunks_mut::<4>().0 {
+            dst.copy_from_slice(&0.5f32.to_le_bytes())
+        }
+        slot.tail[4 + 4 * n..].copy_from_slice(&signs);
+        slot.weights.copy_from_slice(&w);
+        stage.dispatch(PreparedOutput::Scaled(&mut got)).unwrap();
+        assert!(got
+            .iter()
+            .zip(&want)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+fn direct_experts(mut stage: Staging<'_>, experts: &[Expert], iters: usize) {
+    use std::time::Instant;
+    let mut expected = vec![0.; 64 * 512];
+    let mut out = expected.clone();
+    for _ in 0..iters {
+        let t = Instant::now();
+        stage.moe(512, 256, experts, &mut expected).unwrap();
+        let sync = t.elapsed();
+        let t = Instant::now();
+        stage.submit_moe(512, 256, experts).unwrap();
+        let submit = t.elapsed();
+        std::hint::black_box(expected.iter().sum::<f32>());
+        let stats = stage
+            .wait_prepared(PreparedOutput::Scaled(&mut out))
+            .unwrap();
+        eprintln!(
+            "MoE sync={sync:?} submit={submit:?} total={:?} dsp={}us",
+            t.elapsed(),
+            stats.us
+        );
+        assert_eq!(out, expected);
+    }
+}
+macro_rules! direct_pack {
+    ($d:ident, $iters:expr) => {{
+        for slot in 0..3 {
+            let mut args = [0; 8];
+            args[slot] = 31;
+            assert!($d.stream_submit_bf16(args).is_err());
+            assert!($d.stream_submit_fitq(args).is_err());
+            assert!($d.stream_submit_moe(args).is_err());
+        }
+        let shape = Shape {
+            m: 256,
+            k: 2048,
+            n: 128,
+            code: Fq6,
+        };
+        direct_projection(Staging::new(&mut $d, shape).unwrap(), shape, $iters);
+        let f = Fixture::new(64, 512, 256, [Fq2p5; 3]);
+        let experts = [f.expert(64)];
+        direct_experts(
+            Staging::for_moe(&mut $d, 512, 256, &experts).unwrap(),
+            &experts,
+            $iters,
+        );
+    }};
+}
+#[test]
+fn direct_emulator() {
+    let mut d = Emu::new(8 << 20, 1);
+    direct_pack!(d, 1);
+}
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "Hexagon v73"]
+fn direct_live() {
+    use oxn::Backend;
+    let mut d = oxn::device::Device::open(1).unwrap();
+    eprintln!("FastRPC baseline");
+    direct_pack!(d, 11);
+    d.prefill_stream(true);
+    assert!(d.stream_ready(0));
+    eprintln!("Doorbell");
+    direct_pack!(d, 11);
+    d.prefill_stream(false);
+    d.close().unwrap();
+}

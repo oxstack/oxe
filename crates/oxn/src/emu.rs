@@ -733,6 +733,33 @@ fn gf_native_to_moe_kind(wf: u32) -> Option<u32> {
     }
 }
 
+use crate::fitq::{Completion, Submission};
+impl crate::fitq::Stream for Emu {
+    fn stream_submit_bf16(&mut self, a: [u32; 8]) -> Result<Submission, String> {
+        use crate::fitq::sealed::Engine;
+        crate::fitq::check_slots(&a)?;
+        let mut v = [0; 12];
+        v[0] = self.execute_bf16(a)?;
+        Ok(Submission(Completion::Completed(v)))
+    }
+    fn stream_submit_fitq(&mut self, a: [u32; 8]) -> Result<Submission, String> {
+        use crate::fitq::sealed::Engine;
+        crate::fitq::check_slots(&a)?;
+        Ok(Submission(Completion::Completed(self.execute_fitq(a)?)))
+    }
+    fn stream_submit_moe(&mut self, a: [u32; 8]) -> Result<Submission, String> {
+        use crate::fitq::sealed::Engine;
+        crate::fitq::check_slots(&a)?;
+        Ok(Submission(Completion::Completed(self.execute_moe(a)?)))
+    }
+    fn stream_wait_u32_rsp(&mut self, p: Submission) -> Result<[u32; 12], String> {
+        match p.0 {
+            Completion::Completed(v) => Ok(v),
+            #[cfg(feature = "device")]
+            Completion::InFlight(_) => Err("unexpected device command".into()),
+        }
+    }
+}
 impl crate::fitq::sealed::Engine for Emu {
     fn fitq_slots(&mut self) -> Result<usize, String> {
         Ok(self.sessions[0].len())

@@ -5,11 +5,13 @@
 layout(local_size_x=64) in;
 layout(binding=0,std430) readonly buffer Streams { uint w[]; };
 layout(binding=1,std430) readonly buffer Input {
-    uint cols, blocks, rows, raw;
+    uint total, blocks, rows, raw;
     float unit;
+    uint width;
     int data[]; // row scales, then [M,blocks,34] (sum, alpha, 32 packed words)
 };
 layout(binding=2,std430) writeonly buffer Output { int y[]; };
+layout(push_constant) uniform Panel { uint start; };
 const uint mask = 0x0f0f0f0fu;
 const uvec4 k0 = uvec4(0xA4B0A0D3u,0x56A38BFBu,0x67BC822Du,0xED744423u);
 const uvec4 k1 = uvec4(0xCA260199u,0xE0A3BAE7u,0x30541CA5u,0x6764AA37u);
@@ -34,6 +36,10 @@ uvec4 decode(uint base, uint r) {
     uvec4 x = uvec4(windowAt(base,r*4),windowAt(base,r*4+1),
                     windowAt(base,r*4+2),windowAt(base,r*4+3));
 #endif
+#if Q == 0
+    uvec4 r0 = x*uvec4(0x229C08B7u,0x1721C301u,0x1CBE79B1u,0xEF93FDEDu);
+    return r0 + (r0 & 0x87878787u)*17u;
+#else
     uvec4 a = x*k0;
     uvec4 q = (a & mask) + ((a>>4)&mask);
 #if Q >= 3
@@ -55,6 +61,7 @@ uvec4 decode(uint base, uint r) {
     q += (uvec4(lo,lo>>4,hi,hi>>4)&mask)*4;
 #endif
     return q;
+#endif
 }
 
 #if ROWS == 8
@@ -72,6 +79,7 @@ int dot16(int sum, uint a, uvec4 q) {
 }
 
 void main() {
+    uint cols = min(width,total-start);
     uint n = gl_GlobalInvocationID.x;
 #if ROWS == 8
     // Tail lanes must reach every barrier. Clamp their weight read
@@ -85,16 +93,16 @@ void main() {
     uint first = gl_GlobalInvocationID.y/stripes*ROWS;
     // Constant initializers avoid a dynamic array clear in each K block.
 #if ROWS == 8
-    float z[8] = float[8](0,0,0,0,0,0,0,0);
+    precise float z[8] = float[8](0,0,0,0,0,0,0,0);
 #else
-    float z[4] = float[4](0,0,0,0);
+    precise float z[4] = float[4](0,0,0,0);
 #endif
     for (uint b=gl_GlobalInvocationID.y%stripes; b<blocks; b+=stripes) {
 #if ROWS == 8
         // Finish reading the previous block before replacing it.
         barrier();
         for (uint i=gl_LocalInvocationIndex; i<256; i+=64)
-            cache[i] = data[cols+((first+i/32)*blocks+b)*34+2+i%32];
+            cache[i] = data[total+((first+i/32)*blocks+b)*34+2+i%32];
         barrier();
         int acc[8] = int[8](0,0,0,0,0,0,0,0);
 #else
@@ -107,7 +115,7 @@ void main() {
             uint stride = 32, a = j*4;
 #else
             uint stride = blocks*34;
-            uint a = cols+(first*blocks+b)*34+2+j*4;
+            uint a = total+(first*blocks+b)*34+2+j*4;
 #endif
             acc[0] = dot16(acc[0],a,q);
 #if ROWS >= 4
@@ -125,17 +133,35 @@ void main() {
         }
         for (uint i=0; i<ROWS && first+i<rows; ++i) {
             uint mb = (first+i)*blocks+b;
-            int R = 2*acc[i]-CENTER2*data[cols+mb*34];
+#if Q == 0
+            // 126.35546875 * 256. Correct before conversion to FP32.
+            int R = 256*acc[i]-CENTER2*data[total+mb*34];
+            const float inv = 1.0/256.0;
+#else
+            int R = 2*acc[i]-CENTER2*data[total+mb*34];
+            const float inv = 0.5;
+#endif
 #if ROWS == 8
             if (!activeLane) continue;
 #endif
             if (raw!=0) y[mb*cols+n] = R;
-            else z[i] += (intBitsToFloat(data[cols+mb*34+1])*0.5)*float(R);
+            else {
+#if Q == 0
+                // Convert exactly representable halves and round once with FP32 add.
+                precise float dotValue = float(R >> 16)*65536.0 + float(R & 65535);
+#else
+                float dotValue = float(R);
+#endif
+                z[i] += (intBitsToFloat(data[total+mb*34+1])*inv)*dotValue;
+            }
         }
     }
 #if ROWS == 8
     if (!activeLane) return;
 #endif
     if (raw==0) for (uint i=0; i<ROWS && first+i<rows; ++i)
-        y[(first+i)*cols+n] = floatBitsToInt(intBitsToFloat(data[n])*unit*z[i]);
+    {
+        precise float value = intBitsToFloat(data[start+n])*unit*z[i];
+        y[(first+i)*cols+n] = floatBitsToInt(value);
+    }
 }

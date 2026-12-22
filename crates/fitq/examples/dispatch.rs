@@ -8,23 +8,18 @@ use fitq::{
 use std::time::Instant;
 fn main() -> std::io::Result<()> {
     println!("codec T SDOT_GB/s I8MM_GB/s");
-    for code in [
-        CodeId::Fq2p5,
-        CodeId::Fq3p5,
-        CodeId::Fq6,
-        CodeId::Fq4,
-        CodeId::Plain8,
-        CodeId::Fq2,
-        CodeId::Fq3,
-        CodeId::T1p5,
-    ] {
+    for &code in CodeId::ALL {
         let k = 2048;
         let n = if code == CodeId::Fq6 { 4096 } else { 512 };
         let plan = MatrixPlan {
             code,
             k,
             n,
-            order: TileOrder::InputMajor,
+            order: if code.name().starts_with('t') && code != CodeId::T1p5 {
+                TileOrder::OutputMajor
+            } else {
+                TileOrder::InputMajor
+            },
             unit: 1.,
         };
         let p = Projection {
@@ -58,5 +53,6 @@ fn main() -> std::io::Result<()> {
             );
         }
     }
+    assert_eq!(fitq::counters::scalar_fallbacks(), 0);
     Ok(())
 }
