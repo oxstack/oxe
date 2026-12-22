@@ -15,16 +15,18 @@ On Snapdragon X Elite Linux with 32 GiB, Qwen4 on the oxe v0.9.1 preview answere
 - [Compare hardware](#benchmarks)
 
 ## Benchmarks
-### oxe v0.9.4 vs llama.cpp v1.2.0
+### oxe v0.9.7 vs llama.cpp v1.2.0
 
-**tok/s** · Higher is faster. Qwen4 rows on **Apple M4 Pro** ([Strike #6 lab note](https://github.com/oxstack/oxe/blob/v0.9.4/docs/lab-notes/QWEN4-M4-STRIKE6.md), 4-block ABBA means, 0-ULP; 16K prefill **727.23 tok/s**) and **Snapdragon X Elite** ([v0.9.4 X Elite report](https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md), 4-pair AC medians, 40/40 strict parity) reflect **v0.9.4**; MiniCPM5, Nanbeige, and Apple M2 rows retain their **v0.9.1** baselines until re-measured. Speedups compare against the `llama.cpp v1.2.0` row below. LLMs default to lossless `:strict` decoding; supported MoE models also offer opt-in `:fast` quantization. Image models offer `:fast` (default), `:turbo` and `:strict`.
+**tok/s** · Higher is faster. MiniCPM5 rows on **Snapdragon X Elite** ([v0.9.7 X Elite pre-merge report](https://github.com/oxstack/oxe/blob/v0.9.7/docs/lab-notes/V097-SNAPDRAGON-X-ELITE.md), 3-run medians on archived v0.9.1 prompts, 0-ULP strict T=1–16 parity, 33/33 server parity; fixed 11 quiet cores with ubatch 2048 for strict 4K prefill; automatic 8/11 pool reaches **59.47** Prose and **180.93** Warm edit) reflect **v0.9.7**, including the reloadable **`:fast` W4A8** HMX-only prefill profile (**760.40** median / **854.66** peak, lossy accuracy trade-off). Qwen4 rows on **Apple M4 Pro** ([Strike #6 lab note](https://github.com/oxstack/oxe/blob/v0.9.4/docs/lab-notes/QWEN4-M4-STRIKE6.md), 4-block ABBA means, 0-ULP; 16K prefill **727.23 tok/s**) and **Snapdragon X Elite** ([v0.9.4 X Elite report](https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md), 4-pair AC medians, 40/40 strict parity) reflect **v0.9.4**; Nanbeige and Apple M2 rows retain their **v0.9.1** baselines until re-measured. Speedups compare against the `llama.cpp v1.2.0` row below. LLMs default to lossless `:strict` decoding; supported MoE models also offer reloadable `:fast` / `:turbo` profiles. Image models offer `:fast` (default), `:turbo` and `:strict`.
 
 | Hardware and model | Engine | 4K prefill | Prose | Code | Cold edit | Warm edit | Sampled |
 |---|---|---:|---:|---:|---:|---:|---:|
 | **Snapdragon X Elite** · Qwen4-35B-A3B UD-Q4_K_S | **oxe v0.9.4** | **389.81** (6.83×) | **36.09** (16.63×) | **42.03** (19.02×) | **97.27** (44.62×) | **127.46** (58.47×) | **42.39** (19.09×) |
 | *Linux · 32 GiB · Hexagon v73 HMX* | llama.cpp 1.2.0 | 57.11 | 2.17 | 2.21 | 2.18 | 2.18 | 2.22 |
-| **Snapdragon X Elite** · MiniCPM5-15B-A2.5B Q4_K_M | **oxe v0.9.1** | **592.57** (5.85×) | **62.85** (13.15×) | **61.82** (12.50×) | **83.16** (17.81×) | **154.21** (33.05×) | — |
-| *Linux · 32 GiB · Hexagon v73 HMX* | llama.cpp 1.2.0 | 101.34 | 4.78 | 4.94 | 4.67 | 4.67 | — |
+| **Snapdragon X Elite** · MiniCPM5-15B-A2.5B Q4_K_M | **oxe v0.9.7** | **667.83** (6.59×) | **57.08** (11.94×) | **59.50** (12.04×) | **100.74** (21.57×) | **172.91** (37.03×) | — |
+| *Linux · 32 GiB · Hexagon v73 HMX · :strict* | llama.cpp 1.2.0 | 101.34 | 4.78 | 4.94 | 4.67 | 4.67 | — |
+| **Snapdragon X Elite** · MiniCPM5-15B-A2.5B Q4_K_M (`:fast` W4A8) | **oxe v0.9.7 :fast** | **760.40** (7.50×) | — | — | — | — | — |
+| *Linux · 32 GiB · Hexagon v73 HMX · reloadable W4A8* | llama.cpp 1.2.0 | 101.34 | — | — | — | — | — |
 | **Snapdragon X Elite** · Nanbeige4.3-3B Q6_K | **oxe v0.9.1** | **263.00** (5.27×) | **27.09** (5.04×) | **19.83** (3.77×) | **43.37** (9.29×) | **77.59** (16.66×) | — |
 | *Linux · 32 GiB · Hexagon v73 HMX* | llama.cpp 1.2.0 | 49.94 | 5.38 | 5.26 | 4.67 | 4.66 | — |
 | **Apple M4 Pro** · Qwen4-35B-A3B UD-Q4_K_S | **oxe v0.9.4** | **709.24** (1.34×) | **74.87** (1.71×) | **79.91** (1.83×) | **120.96** (2.76×) | **152.33** (3.50×) | **77.91** (1.78×) |
@@ -33,6 +35,12 @@ On Snapdragon X Elite Linux with 32 GiB, Qwen4 on the oxe v0.9.1 preview answere
 | *Omarchy Linux · 16 GiB* | llama.cpp 1.2.0 | 39.07 | 11.29 | 12.74 | 8.24 | 17.09 | — |
 | **Apple M2** · Nanbeige4.3-3B Q6_K | **oxe v0.9.1** | **45.98** (1.79×) | **9.01** (1.30×) | **17.44** (2.40×) | **9.45** (1.40×) | **37.77** (5.55×) | — |
 | *Omarchy Linux · 16 GiB* | llama.cpp 1.2.0 | 25.70 | 6.95 | 7.27 | 6.76 | 6.80 | — |
+
+### What’s new in v0.9.7
+
+- **OXE Arcade "Advertise to Clients" UI & Zero-Env Reloadable `:fast` / `:turbo` W4A8:** Choose advertised routes (`:strict`, `:fast`, `:turbo`, `:1m`), client default, context window, prefill mode, CPU placement, and KV mode directly from OXE Arcade's **Models** page (with live `/v1/models` preview and loopback-only `GET`/`PUT /_control/v1/advertise` atomic writes — zero manual JSON or environment variables). On Hexagon v73 MoE hosts, `:fast` / `:turbo` automatically reload into 27-layer W4A8 HMX prefill (**760.40 tok/s** median / **854.66** peak on Snapdragon X Elite, **0 B** process DMA-BUF after release, 3/3 real-prompt functional smoke checks; lossy accuracy trade-off vs lossless `:strict`), while `:strict` remains 100% lossless ([PR #597](https://github.com/oxstack/oxe/pull/597), [v0.9.7 X Elite lab note](https://github.com/oxstack/oxe/blob/v0.9.7/docs/lab-notes/V097-SNAPDRAGON-X-ELITE.md)).
+- **Strict MiniCPM5 & DSpark ARM64 `.S` Decode Speedup (`0-ULP`):** Enabled short-phase spin barriers across all 92 DSpark barrier sites, eliminated all silent Wave-12 fallbacks across 180 real MiniCPM5 projection shapes, fixed `OXE_DYNAMIC_TILES` (`plane_head` preservation + hoisted `hrow` Q8_K quantization), fixed `oxe_wide_q4k.S` `ldnp` eviction and `oxe_wave9.S` inner-loop overhead, reduced `plane_head` cross-cluster atomic cadence 8×, and tiled `> 16`-lane `.S` batches cleanly. Cuts DSpark draft step **-18.3% to -25.1%** on 12-core Snapdragon X Elite (**+7.7%** ABBA geometric mean across Plain/Prose/Rust/Cold/Warm edit on 11 quiet cores, **100.74** Cold edit / **172.91–180.93** Warm edit, **+20.8%** strict Code on Snapdragon X Plus) with **0-ULP** bitwise parity across 12 full-vocabulary captures (`T=1–16`) and 228/228 DSpark checks ([PR #598](https://github.com/oxstack/oxe/pull/598)).
+- **Production Defaults & Platform Saboteur Fixes:** Fixed OXE Arcade's Linux background systemd unit (`MemorySwapMax=0` + `LimitMEMLOCK=infinity`), kept `--oxe-npu-prefill auto` active for self-spec models with DualPipe-ready ubatch sizing, unified `OXE_METAL=on|auto` across MLX / Qwen4 / MiniCPM5 / Nanbeige, removed the 256-token Metal resident prefill cliff on Apple Silicon, fixed Snapdragon 12c CPU pool placement (IRQ-0-free prefill, `verify_phases`, Qwen4/Nemo `(8,8)`/`(6,6)` tiers), enabled `--prefix-cache`/`--state-cache` defaults for Qwen4/Nemo/MLX, fixed Qwen4 `"qwen4"` auto cache tiering, and defaulted NemoChonk `mtp_sampled = true` so Arcade chats speculate out of the box ([PR #599](https://github.com/oxstack/oxe/pull/599)).
 
 ### What’s new in v0.9.6
 
@@ -97,7 +105,7 @@ M4 Pro default won 5/8 turns, including 8K and 16K restarts at **245 vs 290 ms**
 **[FLUX.2 Klein 4B · Yoga · 512×512](https://github.com/oxstack/oxe/blob/85c667ed98c54acf44a761a53d6a85c70d0e51c0/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md#flux2-klein-4b-q8_0)** · With 72/80 linears on HMX, parallel packing and stage caching, `:fast` took **14.42 s cold / 11.47 s warm** (three-pair medians, 10.59 s best warm). One warm `:turbo` request took 10.76 s. All eight PNGs were byte-identical for this prompt and seed.
 
 ### Find your chip
-Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeige, M2) with llama.cpp v1.2.0 on the same model and prompts. Higher tok/s is faster. Warm edits repeat the previous request. [How we measured](#methodology)
+Compare oxe v0.9.7 (MiniCPM5), v0.9.4 (Qwen4 and Mistral 5), and v0.9.1 baselines (Nanbeige, M2) with llama.cpp v1.2.0 on the same model and prompts. Higher tok/s is faster. Warm edits repeat the previous request. [How we measured](#methodology)
 
 ```oxe-benchmarks
 {
@@ -208,7 +216,7 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
       {
         "id": "elite",
         "title": "Snapdragon X Elite · Linux",
-        "detail": "Hexagon v73 HMX · v0.9.4 Qwen4 & Mistral 5 OXQ2H-TITAN, v0.9.1 MiniCPM5 & Nanbeige",
+        "detail": "Hexagon v73 HMX · v0.9.7 MiniCPM5 (:strict & :fast W4A8), v0.9.4 Qwen4 & Mistral 5 OXQ2H-TITAN, v0.9.1 Nanbeige",
         "intent": "Edit code with a 35B model"
       },
       {
@@ -226,8 +234,8 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
     ]
   },
   "schemaVersion": 1,
-  "release": "v0.9.4",
-  "releaseLabel": "oxe v0.9.4 vs llama.cpp v1.2.0 · strict LLMs (with v0.9.1 baselines where noted)",
+  "release": "v0.9.7",
+  "releaseLabel": "oxe v0.9.7 vs llama.cpp v1.2.0 · strict LLMs and reloadable :fast W4A8 prefill",
   "sourceLabel": "View the data behind this page",
   "memoryComparison": {
     "title": "How much RAM did MiniCPM5 use?",
@@ -436,14 +444,18 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
       "buyerGroup": "elite",
       "ramBadge": "32 GiB · Linux",
       "title": "MiniCPM5-15B-A2.5B Q4_K_M · 4K prefill",
-      "context": "4,096 fresh → 16 · archived CPU baseline",
+      "context": "4,096 fresh → 16 · v0.9.7 :fast W4A8 (lossy accuracy trade-off, peak 854.66) & :strict (ubatch 2048) vs archived llama.cpp CPU",
       "metric": "prefill",
       "unit": "tok/s",
       "series": [
         {
-          "label": "oxe v0.9.1 preview",
-          "value": 592.57,
+          "label": "oxe v0.9.7 :fast (W4A8 HMX)",
+          "value": 760.4,
           "highlight": true
+        },
+        {
+          "label": "oxe v0.9.7 :strict",
+          "value": 667.83
         },
         {
           "label": "llama.cpp v1.2.0",
@@ -451,22 +463,76 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
         }
       ],
       "evidence": {
-        "label": "Preview · 961776f6",
-        "url": "https://github.com/oxstack/oxe/blob/85c667ed98c54acf44a761a53d6a85c70d0e51c0/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md"
+        "label": "v0.9.7 · X Elite",
+        "url": "https://github.com/oxstack/oxe/blob/v0.9.7/docs/lab-notes/V097-SNAPDRAGON-X-ELITE.md"
+      }
+    },
+    {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "MiniCPM5-15B-A2.5B Q4_K_M · Cold edit",
+      "context": "983 fresh → 192 · v0.9.7 :strict (11 quiet cores, 0-ULP) vs archived llama.cpp CPU",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe v0.9.7 :strict",
+          "value": 100.74,
+          "highlight": true
+        },
+        {
+          "label": "llama.cpp v1.2.0",
+          "value": 4.67
+        }
+      ],
+      "evidence": {
+        "label": "v0.9.7 · X Elite",
+        "url": "https://github.com/oxstack/oxe/blob/v0.9.7/docs/lab-notes/V097-SNAPDRAGON-X-ELITE.md"
+      }
+    },
+    {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "MiniCPM5-15B-A2.5B Q4_K_M · Warm edit",
+      "context": "983 cached → 192 · v0.9.7 :strict (auto 8/11 & fixed 11 quiet cores, 0-ULP) vs archived llama.cpp CPU",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe v0.9.7 :strict (auto 8/11)",
+          "value": 180.93,
+          "highlight": true
+        },
+        {
+          "label": "oxe v0.9.7 :strict (fixed 11)",
+          "value": 172.91
+        },
+        {
+          "label": "llama.cpp v1.2.0",
+          "value": 4.67
+        }
+      ],
+      "evidence": {
+        "label": "v0.9.7 · X Elite",
+        "url": "https://github.com/oxstack/oxe/blob/v0.9.7/docs/lab-notes/V097-SNAPDRAGON-X-ELITE.md"
       }
     },
     {
       "buyerGroup": "elite",
       "ramBadge": "32 GiB · Linux",
       "title": "MiniCPM5-15B-A2.5B Q4_K_M · Prose",
-      "context": "32 fresh → 128 · archived CPU baseline",
+      "context": "32 fresh → 128 · v0.9.7 :strict (auto 8/11 & fixed 11 quiet cores) vs archived llama.cpp CPU",
       "metric": "decode",
       "unit": "tok/s",
       "series": [
         {
-          "label": "oxe v0.9.1 preview",
-          "value": 62.85,
+          "label": "oxe v0.9.7 :strict (auto 8/11)",
+          "value": 59.47,
           "highlight": true
+        },
+        {
+          "label": "oxe v0.9.7 :strict (fixed 11)",
+          "value": 57.08
         },
         {
           "label": "llama.cpp v1.2.0",
@@ -474,8 +540,8 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
         }
       ],
       "evidence": {
-        "label": "Preview · 961776f6",
-        "url": "https://github.com/oxstack/oxe/blob/85c667ed98c54acf44a761a53d6a85c70d0e51c0/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md"
+        "label": "v0.9.7 · X Elite",
+        "url": "https://github.com/oxstack/oxe/blob/v0.9.7/docs/lab-notes/V097-SNAPDRAGON-X-ELITE.md"
       }
     },
     {
