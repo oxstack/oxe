@@ -4500,7 +4500,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-app"
-version = "0.9.7"
+version = "0.9.8"
 dependencies = [
  "gpui-component",
  "gpui-kit-assets",
@@ -4511,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-control"
-version = "0.9.7"
+version = "0.9.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -4524,7 +4524,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-gpui"
-version = "0.9.7"
+version = "0.9.8"
 dependencies = [
  "async-channel",
  "base64 0.22.1",

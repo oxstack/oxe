@@ -55,6 +55,8 @@ for package in $packages; do
         cp "$libomp_lic" "$STAGE/licenses/libomp-LICENSE"
       fi
     fi
+  elif [[ $package == oxe-cli && $platform == linux && -n ${FASTRPC_LICENSE:-} ]]; then
+    features=(--features npu-device)
   fi
   (cd "$ROOT" && tools/ci/crate_licenses.sh "$package" "$STAGE/licenses/crates/$package" ${features[@]+"${features[@]}"})
 done
