@@ -18,16 +18,15 @@ thread_local! {
 
 // Worker zero also owns TEAM. Nested work on every participant must run
 // inline, without republishing a job or entering Rayon's global pool.
-fn participant(f: impl FnOnce()) {
-    struct Reset;
+pub(crate) fn inline<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {
-            ACTIVE.set(false);
+            ACTIVE.set(self.0);
         }
     }
-    ACTIVE.set(true);
-    let _reset = Reset;
-    f();
+    let _reset = Reset(ACTIVE.replace(true));
+    f()
 }
 
 pub fn join<A: Send, B: Send>(
@@ -92,7 +91,7 @@ fn run<const N: usize, T: Send, U: Send>(
         ))
     });
     pool.run(|ctx| {
-        participant(|| {
+        inline(|| {
             // SAFETY: `sched::Pool::run` invokes each unique `tid` in `0..n`
             // (`n <= N`) once per run after the SeqCst epoch publish and joins
             // all workers at the barrier before `parts` is dropped.
@@ -113,7 +112,8 @@ pub fn chunks<T: Send>(
     grain: usize,
     f: impl Fn(usize, &mut [T]) + Send + Sync,
 ) {
-    if ACTIVE.get() {
+    // A single grain cannot split. Avoid publishing it to either pool.
+    if ACTIVE.get() || data.len().div_ceil(width) <= grain {
         for (i, dst) in data.chunks_mut(width).enumerate() {
             f(i, dst);
         }
@@ -139,7 +139,7 @@ pub fn chunks_pair<T: Send, U: Send>(
     f: impl Fn(usize, &mut [T], &mut [U]) + Send + Sync,
 ) {
     let (wa, wb) = widths;
-    if ACTIVE.get() {
+    if ACTIVE.get() || a.len().div_ceil(wa) <= grain {
         for (i, (x, y)) in a.chunks_mut(wa).zip(b.chunks_mut(wb)).enumerate() {
             f(i, x, y);
         }
@@ -171,7 +171,7 @@ pub fn broadcast(f: impl Fn(usize) + Sync) {
         return f(0);
     }
     TEAM.with(|slot| match slot.get() {
-        Some(pool) => pool.run(|ctx| participant(|| f(ctx.tid))),
+        Some(pool) => pool.run(|ctx| inline(|| f(ctx.tid))),
         None => {
             rayon::broadcast(|ctx| f(ctx.index()));
         }
@@ -195,6 +195,16 @@ pub fn normalize(rows: &mut crate::Batch, f: impl Fn(&mut [f32]) + Sync) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_inline_restores_dispatch() {
+        assert!(!ACTIVE.get());
+        inline(|| {
+            assert_eq!(inline(workers), 1);
+            assert!(ACTIVE.get());
+        });
+        assert!(!ACTIVE.get());
+    }
 
     #[test]
     fn slot_is_128_byte_aligned_and_dispatches_exact_ranges() {

@@ -44,12 +44,20 @@ OXE_SYM(nemo_q8_\width):
     movi v2.4s, #0
     movi v3.4s, #0
 .endif
-.if \width == 8
-    ldp x10, x11, [x2, #32]
-    ldp x12, x13, [x2, #48]
+.if \width >= 5
+    ldr x10, [x2, #32]
     movi v4.4s, #0
+.endif
+.if \width >= 6
+    ldr x11, [x2, #40]
     movi v5.4s, #0
+.endif
+.if \width >= 7
+    ldr x12, [x2, #48]
     movi v6.4s, #0
+.endif
+.if \width >= 8
+    ldr x13, [x2, #56]
     movi v7.4s, #0
 .endif
 .if \width == 1
@@ -92,10 +100,16 @@ OXE_SYM(nemo_q8_\width):
     accumulate x8, v2
     accumulate x9, v3
 .endif
-.if \width == 8
+.if \width >= 5
     accumulate x10, v4
+.endif
+.if \width >= 6
     accumulate x11, v5
+.endif
+.if \width >= 7
     accumulate x12, v6
+.endif
+.if \width >= 8
     accumulate x13, v7
 .endif
     subs x3, x3, #1
@@ -109,7 +123,15 @@ OXE_SYM(nemo_q8_\width):
 .else
 .irp lane, 0, 1, 2, 3
     st4 {v0.s - v3.s}[\lane], [x4], #16
+.if \width == 5
+    st1 {v4.s}[\lane], [x4], #4
+.elseif \width == 6
+    st2 {v4.s - v5.s}[\lane], [x4], #8
+.elseif \width == 7
+    st3 {v4.s - v6.s}[\lane], [x4], #12
+.else
     st4 {v4.s - v7.s}[\lane], [x4], #16
+.endif
 .endr
 .endif
     ret
@@ -119,6 +141,9 @@ OXE_FUNC_END(nemo_q8_\width)
 q8_tile 1
 q8_tile 2
 q8_tile 4
+q8_tile 5
+q8_tile 6
+q8_tile 7
 q8_tile 8
 
 // Expand the sign bit for each nibble into the upper four bits.

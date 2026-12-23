@@ -138,7 +138,7 @@ impl Index {
         let end = first + M - 1;
         self.scores.resize(end * M, 0.);
         let scores = self.scores.as_chunks_mut::<M>().0;
-        crate::dispatch::chunks(scores, 1, 128, |i, dst| {
+        crate::dispatch::chunks(scores, 1, 64, |i, dst| {
             let packed = if i < kv.shared {
                 &prefix[i * words..][..words]
             } else {

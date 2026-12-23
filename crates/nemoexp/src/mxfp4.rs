@@ -2746,7 +2746,16 @@ fn evaluate_grouped(
     native: bool,
     scratch: &mut Vec<u32>,
 ) -> (Vec<crate::Batch>, usize) {
-    const TILES: usize = 3;
+    // Three tiles leave only eight tasks for one 768-output expert.
+    // Use the two-tile kernel when it can fill a wider team.
+    let wide_team = jobs.len() == 1 && s.latent == 768 && crate::dispatch::workers() >= 12;
+    // Five lanes run faster with the three-tile strip on 12-core Oryon.
+    let tiles = if wide_team && jobs[0].inputs.len() != 5 {
+        2
+    } else {
+        3
+    };
+    let segment = if wide_team { ROWS / 2 } else { ROWS };
     let stride = s.latent / 32 * 17;
     // Decode needs one mask per lane. Larger groups use a single union.
     let mask_len = |n| (if n <= DECODE_LANES { n } else { 1 }) * (s.hidden / 32);
@@ -2763,12 +2772,12 @@ fn evaluate_grouped(
                 masks: remaining.split_off_mut(..mask_len(n)).unwrap(),
                 lanes: vec![0u16; if n > DECODE_LANES { s.hidden } else { 0 }],
                 // Packed pads the final tile. dense_up writes only live lanes.
-                packed: (native && n >= 4 && !job.inputs[0].blocks.is_empty())
+                packed: (native && n >= 6 && !job.inputs[0].blocks.is_empty())
                     .then(|| pack_inputs(&job.inputs)),
             }
         })
         .collect();
-    let mut tasks = Vec::with_capacity(jobs.len() * s.hidden.div_ceil(ROWS));
+    let mut tasks = Vec::with_capacity(jobs.len() * s.hidden.div_ceil(segment));
     for (
         slot,
         Hidden {
@@ -2781,10 +2790,11 @@ fn evaluate_grouped(
     ) in hidden.iter_mut().enumerate()
     {
         let packed = packed.as_ref();
-        let mut live = lanes.chunks_mut(ROWS);
+        let mut live = lanes.chunks_mut(segment);
         let blocks = s.hidden / 32;
-        let mask_rows = lane_chunks::<_, DECODE_LANES>(masks.chunks_mut(blocks), blocks, ROWS / 32);
-        for (i, (rows, mask)) in chunks(a, ROWS).zip(mask_rows).enumerate() {
+        let mask_rows =
+            lane_chunks::<_, DECODE_LANES>(masks.chunks_mut(blocks), blocks, segment / 32);
+        for (i, (rows, mask)) in chunks(a, segment).zip(mask_rows).enumerate() {
             tasks.push((slot, i, rows, mask, live.next().unwrap_or_default(), packed));
         }
     }
@@ -2796,7 +2806,7 @@ fn evaluate_grouped(
         let job = &jobs[*slot];
         let i = *i;
         let a = &mut rows[..job.inputs.len()];
-        let up = &job.up[i * ROWS * stride..][..a[0].len() * stride];
+        let up = &job.up[i * segment * stride..][..a[0].len() * stride];
         if let Some(x) = packed {
             dense_up(up, stride, x, a);
         } else {
@@ -2833,12 +2843,12 @@ fn evaluate_grouped(
         .iter()
         .map(|job| vec![vec![0.; s.latent]; job.inputs.len()])
         .collect();
-    let mut tasks = Vec::with_capacity(jobs.len() * s.latent.div_ceil(TILES * 32));
+    let mut tasks = Vec::with_capacity(jobs.len() * s.latent.div_ceil(tiles * 32));
     for (slot, out) in outputs.iter_mut().enumerate() {
         let width = if out.len() <= DECODE_LANES {
             strip_width(jobs.len())
         } else {
-            TILES * 32
+            tiles * 32
         };
         for (i, rows) in chunks(out, width).enumerate() {
             tasks.push((slot, i * width, rows));

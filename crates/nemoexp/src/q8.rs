@@ -206,7 +206,7 @@ impl<'a> Shared<'a> {
         let k = self.rows[0].len() / 32;
         let blocks = self.blocks();
         #[cfg(target_arch = "aarch64")]
-        if self.rows.len() >= 4 && std::arch::is_aarch64_feature_detected!("i8mm") {
+        if self.rows.len() >= 16 && std::arch::is_aarch64_feature_detected!("i8mm") {
             return blocked(blocks, k, w, rows);
         }
         if self.rows.len() > 8 {
@@ -351,7 +351,8 @@ impl<const B: usize> QuantizedBatch<'_, B> {
     fn multiply(&self, w: &Packed, rows: usize, buffers: &mut crate::weights::Buffers) -> Batch {
         let mut flat = buffers.output(B, rows);
         let out = flat.as_chunks_mut::<B>().0;
-        crate::dispatch::chunks(out, 4, 4, |i, dst| self.tile(w, 4 * i, dst));
+        let grain = (192 / self.0[0].len().max(1)).max(4);
+        crate::dispatch::chunks(out, 4, grain, |i, dst| self.tile(w, 4 * i, dst));
         buffers.finish(flat, B)
     }
     pub(crate) fn tile(&self, w: &Packed, offset: usize, dst: &mut [[f32; B]]) {
@@ -378,7 +379,7 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         // M1 and M2 approach parity with the original kernel once weights stream from DRAM.
         // Limit them to the measured 3072 x 3072 code footprint.
         #[cfg(nemo_asm)]
-        if ASM && k > 0 && matches!(B, 1 | 2 | 4 | 8) && (B > 2 || w.codes.len() <= 3072 * 96) {
+        if ASM && k > 0 && matches!(B, 1 | 2 | 4..=8) && (B > 2 || w.codes.len() <= 3072 * 96) {
             macro_rules! declare_tiles {
                 ($($name:ident),*) => {
                     unsafe extern "C" {
@@ -386,12 +387,18 @@ impl<const B: usize> QuantizedBatch<'_, B> {
                     }
                 };
             }
-            declare_tiles!(nemo_q8_1, nemo_q8_2, nemo_q8_4, nemo_q8_8);
+            declare_tiles!(
+                nemo_q8_1, nemo_q8_2, nemo_q8_4, nemo_q8_5, nemo_q8_6, nemo_q8_7, nemo_q8_8
+            );
             let kernel = match B {
                 1 => nemo_q8_1,
                 2 => nemo_q8_2,
                 4 => nemo_q8_4,
-                _ => nemo_q8_8,
+                5 => nemo_q8_5,
+                6 => nemo_q8_6,
+                7 => nemo_q8_7,
+                8 => nemo_q8_8,
+                _ => unreachable!(),
             };
             let inputs = self.0.map(|x| x[..k].as_ptr());
             // SAFETY: caller detected dotprod. The slices above cover 4*k
@@ -646,6 +653,9 @@ fn exact_asm_tiles() {
         check::<1>(k);
         check::<2>(k);
         check::<4>(k);
+        check::<5>(k);
+        check::<6>(k);
+        check::<7>(k);
         check::<8>(k);
     }
     // Verify nemo_q8_1 f64 *(1/127.0) matches exact f32 /127.0f across all finite BF16 peaks.

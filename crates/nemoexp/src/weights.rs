@@ -648,6 +648,13 @@ impl Buffers {
             6 => unpack::<6>(&flat, &mut rows),
             7 => unpack::<7>(&flat, &mut rows),
             8 => unpack::<8>(&flat, &mut rows),
+            9 if keep > 1 => unpack::<9>(&flat, &mut rows),
+            10 if keep > 1 => unpack::<10>(&flat, &mut rows),
+            11 if keep > 1 => unpack::<11>(&flat, &mut rows),
+            12 if keep > 1 => unpack::<12>(&flat, &mut rows),
+            13 if keep > 1 => unpack::<13>(&flat, &mut rows),
+            14 if keep > 1 => unpack::<14>(&flat, &mut rows),
+            15 if keep > 1 => unpack::<15>(&flat, &mut rows),
             16 if keep > 1 => unpack::<16>(&flat, &mut rows),
             24 if keep > 1 => unpack::<24>(&flat, &mut rows),
             32 if keep > 1 => unpack::<32>(&flat, &mut rows),
@@ -1340,7 +1347,11 @@ impl Matrix {
         if self.half_rows(x, &mut out) {
             return buffers.finish(out, 1);
         }
-        let per = rows.div_ceil(crate::dispatch::workers()).max(16);
+        let per = if rows <= 72 {
+            rows.max(1)
+        } else {
+            rows.div_ceil(crate::dispatch::workers()).max(16)
+        };
         crate::dispatch::chunks(&mut out, per * x.len(), 1, |p, chunk| {
             let mut w = vec![0.; self.cols];
             for (i, y) in chunk.chunks_mut(x.len()).enumerate() {

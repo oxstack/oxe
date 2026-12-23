@@ -3505,7 +3505,7 @@ fn spin_decode_matches_rayon_and_burst_bits() {
 }
 #[cfg(target_os = "linux")]
 #[test]
-fn spin_session_verify_every_width_matches_rayon() {
+fn session_verify_uses_rayon_with_spin_decode() {
     let cpus = sched::online_allowed_cpus();
     if cpus.len() < 2 {
         return;
@@ -3526,8 +3526,18 @@ fn spin_session_verify_every_width_matches_rayon() {
         [a, b]
     };
     let mut spin = make(true);
+    assert!(spin[0]
+        .graph
+        .shared
+        .decode_pool(1)
+        .install(crate::dispatch::has_team));
     let mut rayon = make(false);
     for width in 2..=16 {
+        assert!(!spin[0]
+            .graph
+            .shared
+            .verify_pool(width)
+            .install(crate::dispatch::has_team));
         let tokens: Vec<_> = (0..width).map(|i| ((i + width) % S.vocab) as u32).collect();
         let (a, b) = tokens.split_at(width / 2);
         let run = |pair: &mut [Engine; 2]| {
@@ -4167,7 +4177,7 @@ fn wave_a_greedy_and_sampled_rewind() {
     );
     assert_eq!(spec.graph.shared.decode_pool(1).current_num_threads(), 1);
     for rows in 1..=16 {
-        assert!(spec
+        assert!(!spec
             .graph
             .shared
             .verify_pool(rows)

@@ -81,17 +81,19 @@ impl NemoShared {
         self.drafter.as_ref()?.online()
     }
 
+    // Only plain single-row decode may enter the coordinator thread whose
+    // thread-local sched team intercepts short projections.
     fn decode_pool(&self, rows: usize) -> &rayon::ThreadPool {
-        self.verify_pool(rows)
-    }
-
-    // Decode and verification share the coordinator for short batches.
-    fn verify_pool(&self, rows: usize) -> &rayon::ThreadPool {
-        if (1..=16).contains(&rows) {
+        if rows == 1 {
             if let Some(spin) = &self.spin {
                 return spin;
             }
         }
+        self.verify_pool(rows)
+    }
+
+    // Verification never uses the single-row spin coordinator.
+    fn verify_pool(&self, rows: usize) -> &rayon::ThreadPool {
         if rows >= 4 {
             self.wide_pool()
         } else {
@@ -433,7 +435,7 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
     } else {
         None
     };
-    // Without a spin team, four or more verify rows use the wide pool.
+    // Four or more verify rows use the wide pool too.
     let (wide, decode) = pool_widths(wide, decode, explicit_decode, quiet.as_ref().map(Vec::len));
     let quiet = quiet.filter(|team| team.len() == wide);
     let cpus = quiet.as_deref().unwrap_or(cpus);
@@ -1778,7 +1780,14 @@ impl NemoSession {
             .iter()
             .map(|e| (e.tokens.len(), e.last.clone()))
             .collect();
-        let result = shared.verify_pool(tokens.len()).install(|| {
+        // Use the largest dense projection as a work estimate. For tiny
+        // matrices the per-layer forks cost more than the products.
+        let shape = shared.shape;
+        let work = tokens
+            .len()
+            .saturating_mul(shape.d)
+            .saturating_mul(shape.d.max(shape.dense).max(shape.latent));
+        let mut verify = || {
             let (first, rest) = sessions.split_first_mut().unwrap();
             let mut peers: Vec<_> = rest
                 .iter_mut()
@@ -1854,6 +1863,13 @@ impl NemoSession {
                 e.graph.stats.committed += rows.len() as u64;
             }
             Ok(out)
+        };
+        let result = shared.verify_pool(tokens.len()).install(|| {
+            if work <= 16 * 1024 {
+                crate::dispatch::inline(verify)
+            } else {
+                verify()
+            }
         });
         if result.is_err() {
             for (e, (n, last)) in sessions.iter_mut().zip(bases) {

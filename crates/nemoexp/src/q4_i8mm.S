@@ -8,18 +8,17 @@
 // Exact 0-ULP equivalence to `q4/i8mm.rs` `kernel_rust`.
 //
 // Args: x0=w (k tiles), x1=a (k*p*80 B), x2=k (>0), x3=sums (8*p f32).
+// P=1 writes four interleaved rows directly. P=2..4 write lane vectors.
 .text
 .arch armv8.2-a+i8mm
 
 .macro unpack_q4_pair u, v
-    and v22.16b, \u\().16b, v31.16b
-    and v23.16b, \v\().16b, v31.16b
-    zip1 v18.4s, v22.4s, v23.4s
-    zip2 v19.4s, v22.4s, v23.4s
-    ushr v22.16b, \u\().16b, #4
-    ushr v23.16b, \v\().16b, #4
-    zip1 v20.4s, v22.4s, v23.4s
-    zip2 v21.4s, v22.4s, v23.4s
+    zip1 v22.4s, \u\().4s, \v\().4s
+    zip2 v23.4s, \u\().4s, \v\().4s
+    and v18.16b, v22.16b, v31.16b
+    and v19.16b, v23.16b, v31.16b
+    ushr v20.16b, v22.16b, #4
+    ushr v21.16b, v23.16b, #4
 .endm
 
 .macro pair_epilogue off, d0, d1, s0, s1, scale
@@ -292,11 +291,149 @@ OXE_FUNC_END(\name)
 
 .endm
 
-head_tile nemo_q4_i8mm_p1, 0, 1
+// Single pair follows the original compiler schedule. Keep all scratch
+// registers caller-saved and address the pair relative to its tail.
+.p2align 5
+OXE_FUNC_BEGIN(nemo_q4_i8mm_p1)
+OXE_SYM(nemo_q4_i8mm_p1):
+    movi v1.2d, #0
+    movi v2.16b, #15
+    movi v0.2d, #0
+    add x9, x1, #72
+    add x10, x0, #40
+1:
+    ldr d4, [x9]
+    ldp q5, q6, [x10, #-32]
+    ldur q17, [x9, #-72]
+    ldur q18, [x9, #-40]
+    zip1 v4.4s, v4.4s, v4.4s
+    zip1 v7.4s, v5.4s, v6.4s
+    zip2 v5.4s, v5.4s, v6.4s
+    ldur d3, [x10, #-40]
+    shll v3.4s, v3.4h, #16
+    and v6.16b, v7.16b, v2.16b
+    and v16.16b, v5.16b, v2.16b
+    ushr v5.16b, v5.16b, #4
+    mov v19.16b, v4.16b
+    smmla v19.4s, v17.16b, v6.16b
+    smmla v4.4s, v17.16b, v16.16b
+    smmla v4.4s, v18.16b, v5.16b
+    ldp q5, q6, [x10]
+    ushr v7.16b, v7.16b, #4
+    smmla v19.4s, v18.16b, v7.16b
+    ldur q17, [x9, #-56]
+    ldur q18, [x9, #-24]
+    add x10, x10, #72
+    zip1 v7.4s, v5.4s, v6.4s
+    zip2 v5.4s, v5.4s, v6.4s
+    and v6.16b, v7.16b, v2.16b
+    ushr v7.16b, v7.16b, #4
+    smmla v19.4s, v17.16b, v6.16b
+    smmla v19.4s, v18.16b, v7.16b
+    ldur d6, [x9, #-8]
+    and v16.16b, v5.16b, v2.16b
+    ushr v5.16b, v5.16b, #4
+    smmla v4.4s, v17.16b, v16.16b
+    smmla v4.4s, v18.16b, v5.16b
+    zip2 v5.2d, v19.2d, v4.2d
+    mov v19.d[1], v4.d[0]
+    subs x2, x2, #1
+    add x9, x9, #80
+    scvtf v4.4s, v19.4s
+    fmul v7.4s, v3.4s, v6.s[0]
+    fmul v3.4s, v3.4s, v6.s[1]
+    fmul v4.4s, v7.4s, v4.4s
+    fadd v0.4s, v0.4s, v4.4s
+    scvtf v4.4s, v5.4s
+    fmul v3.4s, v3.4s, v4.4s
+    fadd v1.4s, v1.4s, v3.4s
+    b.ne 1b
+    st2 {v0.4s, v1.4s}, [x3]
+    ret
+OXE_FUNC_END(nemo_q4_i8mm_p1)
+
 head_tile nemo_q4_i8mm_p2, 0, 2
 head_tile nemo_q4_i8mm_p3, 0, 3
 head_tile nemo_q4_i8mm_p4, 0, 4
-head_tile nemo_q5_i8mm_p1, 1, 1
+// Single pair follows the original compiler schedule. Keep all scratch
+// registers caller-saved and load both activation pairs with LDP.
+.p2align 5
+OXE_FUNC_BEGIN(nemo_q5_i8mm_p1)
+OXE_SYM(nemo_q5_i8mm_p1):
+    movi v2.16b, #1
+    movi v3.16b, #15
+    movi v4.16b, #240
+    movi v5.16b, #2
+    add x9, x1, #48
+    add x10, x0, #40
+    movi v6.16b, #4
+    movi v7.16b, #16
+    movi v16.16b, #32
+    movi v17.16b, #8
+    movi v18.16b, #64
+    movi v1.2d, #0
+    movi v0.2d, #0
+1:
+    ldp q19, q20, [x10, #-32]
+    ldp q23, q24, [x10]
+    ldp q26, q27, [x9, #-48]
+    cmtst v21.16b, v19.16b, v2.16b
+    cmtst v22.16b, v19.16b, v5.16b
+    bif v21.16b, v20.16b, v4.16b
+    bit v22.16b, v23.16b, v3.16b
+    zip1 v25.4s, v21.4s, v22.4s
+    zip2 v21.4s, v21.4s, v22.4s
+    cmtst v22.16b, v19.16b, v7.16b
+    sri v22.16b, v20.16b, #4
+    cmtst v20.16b, v19.16b, v16.16b
+    sri v20.16b, v23.16b, #4
+    zip1 v23.4s, v22.4s, v20.4s
+    zip2 v20.4s, v22.4s, v20.4s
+    movi v22.2d, #0
+    smmla v22.4s, v26.16b, v25.16b
+    ldp q25, q28, [x9, #-16]
+    smmla v22.4s, v25.16b, v23.16b
+    movi v23.2d, #0
+    smmla v23.4s, v26.16b, v21.16b
+    smmla v23.4s, v25.16b, v20.16b
+    ldr q20, [x10, #32]
+    cmtst v21.16b, v19.16b, v6.16b
+    cmtst v25.16b, v19.16b, v17.16b
+    bit v21.16b, v24.16b, v3.16b
+    bit v25.16b, v20.16b, v3.16b
+    zip1 v26.4s, v21.4s, v25.4s
+    zip2 v21.4s, v21.4s, v25.4s
+    cmtst v25.16b, v19.16b, v18.16b
+    cmlt v19.16b, v19.16b, #0
+    smmla v22.4s, v27.16b, v26.16b
+    smmla v23.4s, v27.16b, v21.16b
+    sri v25.16b, v24.16b, #4
+    ldur d24, [x10, #-40]
+    add x10, x10, #88
+    sri v19.16b, v20.16b, #4
+    zip1 v20.4s, v25.4s, v19.4s
+    zip2 v19.4s, v25.4s, v19.4s
+    smmla v22.4s, v28.16b, v20.16b
+    smmla v23.4s, v28.16b, v19.16b
+    zip2 v20.2d, v22.2d, v23.2d
+    mov v22.d[1], v23.d[0]
+    subs x2, x2, #1
+    fcvtl v19.4s, v24.4h
+    scvtf v21.4s, v22.4s
+    ldr d23, [x9, #16]
+    scvtf v20.4s, v20.4s
+    add x9, x9, #80
+    fmul v22.4s, v19.4s, v23.s[0]
+    fmul v19.4s, v19.4s, v23.s[1]
+    fmul v21.4s, v22.4s, v21.4s
+    fmul v19.4s, v19.4s, v20.4s
+    fadd v0.4s, v0.4s, v21.4s
+    fadd v1.4s, v1.4s, v19.4s
+    b.ne 1b
+    st2 {v0.4s, v1.4s}, [x3]
+    ret
+OXE_FUNC_END(nemo_q5_i8mm_p1)
+
 head_tile nemo_q5_i8mm_p2, 1, 2
 head_tile nemo_q5_i8mm_p3, 1, 3
 head_tile nemo_q5_i8mm_p4, 1, 4
