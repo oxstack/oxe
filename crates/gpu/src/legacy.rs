@@ -716,8 +716,12 @@ impl Queue {
         }
         let dst = (vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
         // Klein retains activations in binding 2 across ordered submissions.
+        #[cfg(feature = "image")]
+        let retained = kernel.code == image::VAE_ATTN;
         #[cfg(all(feature = "image", target_os = "linux", target_arch = "aarch64"))]
-        let dst = if kernel.code == te::CODE {
+        let retained = retained || kernel.code == te::CODE;
+        #[cfg(feature = "image")]
+        let dst = if retained {
             (
                 dst.0 | COMPUTE,
                 dst.1 | vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
