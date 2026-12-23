@@ -4505,6 +4505,7 @@ impl<E: Engine> Worker<E> {
         } else {
             Vec::new()
         };
+        let submitted_prompt = prompt.len();
         let healing = tok.healing_plan(prompt, &candidates);
         let prompt = healing
             .as_ref()
@@ -4538,7 +4539,9 @@ impl<E: Engine> Worker<E> {
         }
         let done = self.gen_steps(tok, p, &mut run, on_partial, &mut || false)?;
         debug_assert!(done, "a loop that may not yield runs to its end");
-        self.gen_end(prompt, p, run)
+        let mut res = self.gen_end(prompt, p, run)?;
+        res.n_prompt = submitted_prompt;
+        Ok(res)
     }
 
     /// Everything before the decode loop: the prompt into the engine (cache restore, prefill,
@@ -6253,6 +6256,7 @@ mod v055_ttft_tests {
                 })
                 .unwrap();
             assert_eq!(healed.tokens, [winner]);
+            assert_eq!(healed.n_prompt, 2);
             assert_eq!(stream, healed.text);
             assert_eq!(stream, suffix);
             let mut reconstructed = tok.decode_bytes(&[2, 3], false);
