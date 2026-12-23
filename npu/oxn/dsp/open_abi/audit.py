@@ -22,7 +22,7 @@ drivers = re.compile(
 # helpers and the K1 thread that acquires its own HVX unit. A new driver
 # cannot silently bypass the audit just because its name is unfamiliar.
 workers = re.compile(
-    r"execute|vae_shift_worker|vae_readout_worker|roof_worker|native_dequant_worker|oxn_q4k_worker|"
+    r"execute|vae_shift_worker|vae_norm_worker|vae_pack_worker|vae_readout_worker|roof_worker|native_dequant_worker|oxn_q4k_worker|"
     r"gemm_(deq_worker|swiglu_worker)|(?:gemm|moe)_deq_(lut4|q[456]k)_loop|"
     r"oxn_hvx_w8a8_.*|w8a8_(prep|combine)_worker|dense_unpack_worker|"
     r"moe_(repack|swiglu_rect|deq)_work(?:er)?|moe_swiglu_tile_hvx|"

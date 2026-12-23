@@ -852,7 +852,8 @@ impl Job {
         self.run_stages(manifest, mode, cancel, &mut Stages::default())
     }
     /// Local quality harness. Decode the same generated latent with both
-    /// packed backends. A missing HMX dispatch cannot count as parity.
+    /// backends. Fused Klein uses direct FP32 as its reference. Legacy
+    /// comparisons keep their packed CPU reference for reproducibility.
     pub fn run_vae_pair(&self, manifest: &Manifest, mode: &str) -> Result<(Value, Vec<u8>)> {
         if self.n != 1 || !self.refs.is_empty() || !matches!(mode, "fast" | "turbo") {
             return Err("VAE pair requires one accelerated text-to-image job".into());
@@ -910,7 +911,7 @@ impl Job {
             && (paired
                 || matches!(
                     std::env::var("OXE_VAE_HMX").as_deref(),
-                    Ok("1" | "resnet" | "hvx")
+                    Ok("1" | "resnet" | "hvx" | "fused")
                 ));
         let mut session = None;
         let mut prompt = None;
@@ -1468,6 +1469,14 @@ impl Job {
                             )?
                         }
                         .with_cancel(cancel.clone());
+                        if oxn::linear::selective_klein_enabled()
+                            && (cpu_rows_pct != 0
+                                || model
+                                    .npu_stats()
+                                    .is_none_or(|s| s.w8a8_linears != 80 || s.cpu_linears != 0))
+                        {
+                            return Err("selective Klein requires 80 resident W8A8 projections and no CPU split".into());
+                        }
                         if mode == "turbo" && steps == 3 {
                             model.enable_first_block_cache();
                         }
@@ -1558,6 +1567,10 @@ impl Job {
                             }
                             _ => transient.as_mut().and_then(|p| p.vae_context()),
                         };
+                        let fused = std::env::var("OXE_VAE_HMX").as_deref() == Ok("fused");
+                        if fused && ctx.is_none() {
+                            return Err("fused VAE requires a retained HMX session".into());
+                        }
                         let (planes, calls) = dec.decode_fast_hmx(
                             &latent,
                             128,
@@ -1567,6 +1580,9 @@ impl Job {
                             oxn::linear::stream::HostWeights::available(),
                             ctx,
                         )?;
+                        if fused && calls == 0 {
+                            return Err("no fused Klein VAE dispatch".into());
+                        }
                         if calls > 0 {
                             stages.record_vae_hmx(t);
                         }
@@ -1574,7 +1590,11 @@ impl Job {
                             if calls == 0 {
                                 return Err("no Klein VAE HMX dispatch".into());
                             }
-                            let cpu = dec.decode_fast(&latent, 128, grid.0, grid.1, threads)?;
+                            let cpu = if fused {
+                                dec.decode_cpu(&latent, 128, grid.0, grid.1, threads)?
+                            } else {
+                                dec.decode_fast(&latent, 128, grid.0, grid.1, threads)?
+                            };
                             stages.reference_png = Some(image_vae::png::encode_png(
                                 &image_vae::parallel_rgb(&cpu, height, width, threads, false),
                             )?);

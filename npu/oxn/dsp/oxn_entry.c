@@ -1740,6 +1740,7 @@ static int do_cmd(oxn_remote_arg * pra) {
             for (int i = 0; i < OXN_MAX_SLOTS; i++) n += g.slot[i].bytes ? 1u : 0u;
             r->v[0] = g.res.vtcm_bytes; r->v[1] = (uint32_t) g.started; r->v[2] = n; r->v[3] = OXN_PROTO_VER;
             r->v[4] = OXN_CAPS_ALL; r->v[5] = OXN_VAE_BAND_V1;
+            r->v[6] = OXN_VAE_RESBLOCK_V1;
             rc = 0; break;
         }
         default: rc = fail(r, OXN_E_BAD_OP, c->op); break;

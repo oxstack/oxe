@@ -322,6 +322,8 @@ pub(super) struct Ctx<'a> {
     hmx: RefCell<Option<&'a mut oxn::linear::NpuCtx>>,
     hmx_resnet: bool,
     hmx_half: bool,
+    hmx_fused: bool,
+    fused_pairs: std::cell::Cell<usize>,
     profile: bool,
     hmx_spare: RefCell<Option<Vec<f32>>>,
     hmx_calls: std::cell::Cell<usize>,
@@ -342,7 +344,9 @@ impl<'a> Ctx<'a> {
         Ctx {
             hmx: RefCell::default(),
             hmx_resnet: mode.as_deref() == Ok("resnet"),
-            hmx_half: mode.as_deref() == Ok("hvx"),
+            hmx_half: matches!(mode.as_deref(), Ok("hvx" | "fused")),
+            hmx_fused: mode.as_deref() == Ok("fused"),
+            fused_pairs: Default::default(),
             profile: std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1"),
             hmx_spare: RefCell::default(),
             hmx_calls: Default::default(),
@@ -2319,6 +2323,22 @@ fn upsample_halos_match_full_residual() {
     assert_eq!(full.data(), striped.data());
 }
 fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> Result<F, String> {
+    if cx.hmx_fused
+        && cx.int8
+        && b.shortcut.is_none()
+        && cx.hmx.borrow().is_some()
+        && cx.gpu.borrow().is_none()
+        && b.conv1.k == 3
+        && b.conv2.k == 3
+        && b.conv1.cout == x.c
+        && b.conv2.cout == x.c
+        && hmx::eligible(&x, &b.conv1, cx)
+        && hmx::eligible(&x, &b.conv2, cx)
+    {
+        let result = hmx::resblock(b, x, cx)?;
+        cx.fused_pairs.set(cx.fused_pairs.get() + 1);
+        return Ok(result);
+    }
     let profile = b.shortcut.is_some() && cx.hmx.borrow().is_some() && cx.profile;
     let start = profile.then(Instant::now);
     let before = cx.hmx_calls.get();
@@ -2540,6 +2560,9 @@ impl VaeDecoder {
         check()?;
         if let Some(gpu) = cx.gpu.take() {
             tm.vulkan_calls = gpu.calls;
+        }
+        if cx.hmx_fused && cx.hmx.borrow().is_some() && cx.fused_pairs.get() == 0 {
+            return Err("fused VAE requested without a supported residual pair".into());
         }
         tm.hmx_calls = cx.hmx_calls.get();
         tm.total = t_all.elapsed().as_secs_f64();

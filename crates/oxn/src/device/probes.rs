@@ -862,7 +862,7 @@ fn vae_readout() {
             weights: crate::wfmt::WFmt::W8,
             max_blob_bytes: 0,
             audit: false,
-            act_bytes: 4 << 20,
+            act_bytes: 10 << 20,
             out_bytes: 4 << 20,
         },
     )
@@ -920,5 +920,57 @@ fn vae_readout() {
             )
             .unwrap();
         assert!(count >= 2);
+        // Identity filter with alternating channels and pixel lanes. Check
+        // the complete fused wire layout, including both DMA destinations.
+        for kind in [VaeBand::Norm, VaeBand::NormResidual] {
+            let stride = kind.input_bytes(pitch, k, true);
+            let value = |i: usize| ((i / k % 11) as f32 - 5.) * 0.25;
+            let coeff = |c: usize| if c % 2 == 0 { 1.0f32 } else { -0.5 };
+            let add = |i: usize| {
+                if kind == VaeBand::NormResidual {
+                    (i % 7) as f32 * 0.125
+                } else {
+                    0.
+                }
+            };
+            let prepare = |input: &mut [u8]| {
+                for band in input.chunks_exact_mut(stride) {
+                    band.fill(0);
+                    let (raw, rest) = band.split_at_mut(20 * pitch);
+                    let (params, res) = rest.split_at_mut(12 * k + 128);
+                    for (i, dst) in raw.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        *dst = tiles::f32_to_half(value(i)).to_le_bytes();
+                    }
+                    for c in 0..k {
+                        params[4 * c..][..4].copy_from_slice(&1f32.to_le_bytes());
+                        params[8 * k + 2 * c..][..2]
+                            .copy_from_slice(&tiles::f32_to_half(coeff(c)).to_le_bytes());
+                        params[10 * k + 2 * c..][..2]
+                            .copy_from_slice(&tiles::f32_to_half(0.25).to_le_bytes());
+                    }
+                    for (i, dst) in res.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        *dst = tiles::f32_to_half(add(i)).to_le_bytes();
+                    }
+                }
+                Ok(())
+            };
+            let consume = |output: &[u8]| {
+                for band in output.chunks_exact(16 * pitch) {
+                    for (i, dst) in band.as_chunks::<2>().0.iter().enumerate() {
+                        let got = tiles::half_to_f32(u16::from_le_bytes(*dst));
+                        let v = value(i + pitch) * coeff(i % k) + 0.25;
+                        let expected = v / (1. + (-v).exp()) + add(i);
+                        assert!(
+                            (got - expected).abs() < 0.009,
+                            "{kind:?} k={k} width={width} i={i} got={got} expected={expected}"
+                        );
+                    }
+                }
+            };
+            let (_, count) = ctx
+                .vae_band((width, 2, true), k, kind, Some(&weights), prepare, consume)
+                .unwrap();
+            assert_eq!(count, 2);
+        }
     }
 }
