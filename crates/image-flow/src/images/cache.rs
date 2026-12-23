@@ -73,12 +73,16 @@ pub(super) fn shard_key(path: &Path) -> Result<Vec<Stamp>> {
     Ok(stamps)
 }
 
+type WarmIdeogram = (Vec<Stamp>, oxn::linear::stream::HostWeights);
+
 type DecoderKey = (Stamp, &'static str, bool);
 
 #[derive(Default)]
 pub(super) struct Stages {
     text: VecDeque<(TextKey, Conditioning)>,
     decoder: Option<(DecoderKey, Box<image_vae::VaeDecoder>)>,
+    // W8A8 only. Never retain a device, activation or output between jobs.
+    pub ideogram_w8: Option<(Vec<Stamp>, String, oxn::linear::stream::HostWeights)>,
     pub pool: Option<sched::DetachedPool>,
     pub transformer: Option<Transformer>,
     pub budget: u64,
@@ -86,6 +90,39 @@ pub(super) struct Stages {
 }
 
 impl Stages {
+    /// Only the W8A8 Ideogram transformer uses this slot. A new cache
+    /// needs room for its weights. An existing one is already charged.
+    pub fn take_ideogram(
+        &mut self,
+        manifest: &Manifest,
+        mode: &str,
+        enabled: bool,
+        available: u64,
+    ) -> Result<(bool, Option<WarmIdeogram>)> {
+        let cached = self.ideogram_w8.take();
+        let Manifest::Ideogram {
+            transformer,
+            hmx: Some(Hmx::W8A8),
+            ..
+        } = manifest
+        else {
+            return Ok((false, None));
+        };
+        if !enabled
+            || !matches!(mode, "fast" | "turbo")
+            || !self.can_keep_transformer()
+            || available < 10 << 30
+        {
+            return Ok((false, None));
+        }
+        if let Some((stamp, previous, host)) = cached {
+            if previous == mode && stamp == shard_key(transformer)? {
+                return Ok((true, Some((stamp, host))));
+            }
+        }
+        Ok((available >= 16 << 30, None))
+    }
+
     pub fn forget_conditioning(&mut self, key: &TextKey) {
         self.text.retain(|(k, _)| k != key);
     }
@@ -209,6 +246,64 @@ impl ImageStageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_w8_requires_identical_mode_format_files_and_headroom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model");
+        std::fs::write(&path, b"first").unwrap();
+        let manifest = |format| Manifest::Ideogram {
+            text_encoder: path.clone(),
+            transformer: path.clone(),
+            vae: path.clone(),
+            stats: Stats {
+                shift: vec![0.; 128],
+                scale: vec![1.; 128],
+            },
+            hmx: Some(format),
+        };
+        let cache = ImageStageCache::default();
+        let mut s = cache.0.lock().unwrap();
+        s.budget = 18 << 30;
+        let seed = |s: &mut Stages| {
+            s.ideogram_w8 = Some((shard_key(&path).unwrap(), "fast".into(), Default::default()))
+        };
+        let m = manifest(Hmx::W8A8);
+        for (mode, enabled, free, hit) in [
+            ("fast", true, 12, true),
+            ("fast", false, 20, false),
+            ("fast", true, 9, false),
+            ("strict", true, 20, false),
+            ("turbo", true, 20, false),
+        ] {
+            seed(&mut s);
+            assert_eq!(
+                s.take_ideogram(&m, mode, enabled, free << 30)
+                    .unwrap()
+                    .1
+                    .is_some(),
+                hit
+            );
+            assert!(s.ideogram_w8.is_none());
+        }
+        seed(&mut s);
+        assert!(
+            !s.take_ideogram(&manifest(Hmx::W4A8), "fast", true, 20 << 30)
+                .unwrap()
+                .0
+        );
+        seed(&mut s);
+        std::fs::write(&path, b"second").unwrap();
+        assert!(s
+            .take_ideogram(&m, "fast", true, 20 << 30)
+            .unwrap()
+            .1
+            .is_none());
+        seed(&mut s);
+        drop(s);
+        cache.evict_all();
+        assert!(cache.0.lock().unwrap().ideogram_w8.is_none());
+    }
 
     #[test]
     fn conditioning_is_bounded_promoted_and_isolated() {

@@ -993,8 +993,8 @@ unsafe fn f32s_to_line_checked(
     bad: &mut core::arch::aarch64::uint32x4_t,
 ) {
     use core::arch::aarch64::{
-        uint16x8_t, vandq_u32, vdupq_n_u32, vld1q_f32, vmaxq_u32, vreinterpretq_u32_f32, vst1q_u16,
-        vzip1q_u16, vzip2q_u16,
+        uint16x8_t, uint16x8x2_t, vandq_u32, vdupq_n_u32, vld1q_f32, vmaxq_u32,
+        vreinterpretq_u32_f32, vst2q_u16,
     };
     let abs_mask = vdupq_n_u32(0x7fff_ffff);
 
@@ -1027,8 +1027,7 @@ unsafe fn f32s_to_line_checked(
                 in(vreg) ob,
                 options(pure, nomem, nostack),
             );
-            vst1q_u16(line.add(16 * g), vzip1q_u16(e, o));
-            vst1q_u16(line.add(16 * g + 8), vzip2q_u16(e, o));
+            vst2q_u16(line.add(16 * g), uint16x8x2_t(e, o));
         }
     }
 }

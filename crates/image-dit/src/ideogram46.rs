@@ -22,6 +22,8 @@ mod apple;
 pub use apple::ImageWeights;
 
 pub trait Weights {
+    /// Return an exhausted projection buffer to the current request.
+    fn recycle(&self, _output: Vec<f32>) {}
     /// Optional output-major BF16 rows for direct accelerator packing.
     fn bf16_rows(&self, _name: &str, _shape: &[usize]) -> Result<Option<Vec<u8>>> {
         Ok(None)
@@ -909,7 +911,7 @@ impl Graph {
             self.margin,
             w.cancellation(),
         );
-        drop(qkv);
+        w.recycle(qkv);
         self.linear(w, &format!("{key}.o"), &att, d, d, false)
     }
     /// One production layer with synthetic prefix positions, for device benchmarks.
@@ -982,8 +984,11 @@ impl Graph {
                             *v = silu(*v) * b
                         }
                     });
-                    drop(u);
-                    self.linear(w, &format!("{key}.feed_forward.w2"), &g, self.ff, d, false)?
+                    w.recycle(u);
+                    let down =
+                        self.linear(w, &format!("{key}.feed_forward.w2"), &g, self.ff, d, false)?;
+                    w.recycle(g);
+                    down
                 }
             };
             let gain = w.tensor(&format!("{key}.{branch}_norm2.weight"), &[d])?;
@@ -994,6 +999,7 @@ impl Graph {
                     *v += s * b
                 }
             });
+            w.recycle(y);
         }
         Ok(())
     }

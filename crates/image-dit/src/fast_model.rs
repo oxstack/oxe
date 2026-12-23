@@ -928,13 +928,14 @@ impl AttnStore {
 
 /// int8 flash attention; writes `out[t * h + head * hd + d]` for all tokens (`h = heads * hd`).
 #[expect(clippy::needless_range_loop)]
-fn attention(pool: &Workers, store: &AttnStore, key_chunk: usize, out: &mut [f32]) {
+fn attention(pool: &Workers, store: &mut AttnStore, key_chunk: usize, out: &mut [f32]) {
     if let Some((buf, half)) = &store.gpu {
         // SAFETY: all producer jobs have joined. Storage is f32 aligned.
         let qkv = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<f32>(), buf.len() / 4) };
         if oxe_gpu::image::attention128(qkv, 24, store.n, *half, out).is_some() {
             return;
         }
+        store.gpu = None;
         eprintln!("Klein Vulkan attention unavailable, using CPU");
     }
     if let Some(fs) = &store.float {
@@ -1259,6 +1260,7 @@ pub struct FastModel<'p> {
     final_lin: Mat,
     doubles: Vec<Double>,
     singles: Vec<Single>,
+    attention_store: Option<AttnStore>,
     txt_cache: Option<(Vec<f32>, Vec<f32>)>,
     clk: StageClock,
     /// Cache-blocking knobs of the linears (defaults from `FastConfig`; results do not depend on them).
@@ -1299,6 +1301,12 @@ pub struct PackedKlein {
 }
 
 impl FastModel<'_> {
+    /// Drop request-local activations without giving up the packed model.
+    pub fn clear_prompt(&mut self) {
+        self.txt_cache = None;
+        self.attention_store = None;
+    }
+
     pub fn into_cpu_weights(self) -> Option<PackedKlein> {
         if self.npu.is_some() {
             return None;
@@ -1349,6 +1357,7 @@ impl PackedKlein {
             final_lin: self.final_lin,
             doubles: self.doubles,
             singles: self.singles,
+            attention_store: None,
             txt_cache: None,
             clk: StageClock::default(),
             tune: LinTune::from_cfg(&self.cfg),
@@ -1592,6 +1601,7 @@ impl<'p> FastModel<'p> {
             final_lin: Mat::load(src, "final_layer.linear.weight")?,
             doubles,
             singles,
+            attention_store: None,
             txt_cache: None,
             clk: StageClock::default(),
             tune: LinTune::from_cfg(&cfg),
@@ -2227,7 +2237,7 @@ impl<'p> FastModel<'p> {
         pe: &[f32],
         m: &[f32],
         attn_secs: &mut f64,
-        store: &AttnStore,
+        store: &mut AttnStore,
         attn: &mut [f32],
         gated: &mut Vec<f32>,
     ) {
@@ -2369,7 +2379,13 @@ impl DitBackend for FastModel<'_> {
         times.embed = t0.elapsed().as_secs_f64();
 
         // Every block replaces all live Q/K/V rows. Padding stays zero.
-        let store = AttnStore::new(self.heads, hd, n, self.cfg.attn_prec);
+        // Head layout and precision are immutable for this model. Never
+        // export prompt scratch to PackedKlein, even on cancellation.
+        let mut store = self
+            .attention_store
+            .take()
+            .filter(|s| s.n == n)
+            .unwrap_or_else(|| AttnStore::new(self.heads, hd, n, self.cfg.attn_prec));
         let mut attn = vec![0.; n * h];
         let mut gated = Vec::new();
         // double blocks
@@ -2401,7 +2417,7 @@ impl DitBackend for FastModel<'_> {
             );
 
             let ta = Instant::now();
-            attention(self.pool, &store, self.cfg.key_chunk, &mut attn);
+            attention(self.pool, &mut store, self.cfg.key_chunk, &mut attn);
             times.attention += ta.elapsed().as_secs_f64();
 
             self.stream_post(&db.img, &mut img, n_img, n_txt, &attn, &m_img);
@@ -2425,14 +2441,15 @@ impl DitBackend for FastModel<'_> {
                 &input.pe,
                 &m_single,
                 &mut times.attention,
-                &store,
+                &mut store,
                 &mut attn,
                 &mut gated,
             );
         }
         times.single_blocks = t0.elapsed().as_secs_f64();
 
-        drop((store, attn, gated));
+        self.attention_store = Some(store);
+        drop((attn, gated));
         // final layer on the image tokens (f32)
         let t0 = Instant::now();
         let ada = self.final_ada.apply(self.pool, &sv);
@@ -2507,7 +2524,7 @@ mod tests {
             .map(|i| ((i as f32) * 0.023).sin() * 0.27)
             .collect();
         for prec in [AttnPrec::F32, AttnPrec::F16] {
-            let store = AttnStore::new(1, 128, n, prec);
+            let mut store = AttnStore::new(1, 128, n, prec);
             let fs = store.float.as_ref().unwrap();
             for t in 0..n {
                 let row = |i: usize| &x[i * len + t * 128..][..128];
@@ -2519,7 +2536,7 @@ mod tests {
                 }
             }
             let mut expected = vec![0.; len];
-            attention(&pool, &store, 64, &mut expected);
+            attention(&pool, &mut store, 64, &mut expected);
             let mut actual = vec![0.; len];
             oxe_gpu::image::attention128(&x, 1, n, prec == AttnPrec::F16, &mut actual).unwrap();
             let worst = expected
@@ -2676,6 +2693,8 @@ mod tests {
             pe: [1., 0., 0., 1.].repeat(4 * 16),
         };
         let want = model.forward(&inp);
+        assert!(model.attention_store.is_some());
+        assert_eq!(want, model.forward(&inp));
         assert!(want.iter().all(|x| x.is_finite()));
         let packed = model
             .with_cancel(Arc::new(AtomicBool::new(true)))
@@ -2684,12 +2703,15 @@ mod tests {
         drop(pool);
         let pool = Pool::new(&cpus[..1], Duration::ZERO).unwrap();
         let mut warm = packed.bind(&pool);
+        assert!(warm.attention_store.is_none());
         assert!(warm.txt_cache.is_none() && !warm.cancelled());
         let got = warm.forward(&inp);
         assert_eq!(
             want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             got.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+        warm.clear_prompt();
+        assert!(warm.txt_cache.is_none() && warm.attention_store.is_none());
         assert!(tiny_npu(&src, &pool, 0, false).into_cpu_weights().is_none());
         let mut device = tiny_npu(&src, &pool, 0, false);
         let expected = device.forward(&inp);
