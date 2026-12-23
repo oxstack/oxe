@@ -125,12 +125,16 @@ pub struct Eagle3Graft<'a> {
 impl Eagle3Graft<'static> {
     pub fn open(path: &Path) -> crate::Result<Self> {
         let mut file = File::open(path).map_err(|e| format!("open EAGLE-3 overlay: {e}"))?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            return Err("EAGLE-3 overlay must be a regular file".into());
+        }
         let mut prefix = [0; 8];
         file.read_exact(&mut prefix)
             .map_err(|e| format!("read EAGLE-3 overlay prefix: {e}"))?;
         let header = u64::from_le_bytes(prefix);
         if !(1..=MAX_HEADER as u64).contains(&header)
-            || file.metadata().map_err(|e| e.to_string())?.len() != 8 + header + PAYLOAD as u64
+            || metadata.len() != 8 + header + PAYLOAD as u64
         {
             return Err("invalid EAGLE-3 overlay length".into());
         }
@@ -254,6 +258,9 @@ impl<'a> Eagle3Graft<'a> {
         out.par_iter_mut()
             .zip(self.bytes[self.projection.clone()].par_chunks_exact(6 * self.width))
             .for_each(|(y, row)| *y = dot(row, h));
+        if out.iter().any(|value| !value.is_finite()) {
+            return Err("nonfinite EAGLE-3 projection output");
+        }
         Ok(())
     }
 }
@@ -366,5 +373,11 @@ mod tests {
         let err = (dot(&w, [&x[..DIM], &x[DIM..2 * DIM], &x[2 * DIM..]]) as f64 - reference).abs();
         eprintln!("projection abs error {err}");
         assert!(err < 1e-4);
+    }
+
+    #[test]
+    fn projection_rejects_overflow() {
+        let graft = Eagle3Graft::synthetic(1);
+        assert!(graft.project([&[f32::MAX]; 3], &mut [0.]).is_err());
     }
 }
