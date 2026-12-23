@@ -40,7 +40,7 @@ pub struct ModelConfig {
     pub allocation_budget: Budget,
     /// Optional explicit `:fast` alias routed to the same loaded child (zero reload).
     pub fast_alias: Option<String>,
-    /// When `true` and `fast_alias` is `None`, auto-derives `"{id}:fast"`.
+    /// Enables the default Fast alias for chat. For images this controls only the bare ID.
     pub fast_mode: bool,
     /// Optional explicit `:turbo` alias routed to the same loaded child (zero reload).
     pub turbo_alias: Option<String>,
@@ -99,7 +99,8 @@ impl ModelConfig {
         let alias = profile.alias.as_ref().or(self.fast_alias.as_ref());
         profile
             .enabled
-            .unwrap_or(self.fast_mode || alias.is_some())
+            // For images fast_mode selects the bare ID's quality only.
+            .unwrap_or(self.fast_mode || alias.is_some() || self.image())
             .then(|| alias.cloned().unwrap_or_else(|| format!("{id}:fast")))
     }
 
@@ -1669,6 +1670,22 @@ margin_bytes=1
                 ]
             );
         }
+        let mut exact = parse("fast_mode=false")
+            .unwrap()
+            .models
+            .remove("art")
+            .unwrap();
+        assert_eq!(
+            exact.routes("art"),
+            [
+                ("art".into(), "strict"),
+                ("art:strict".into(), "strict"),
+                ("art:fast".into(), "fast"),
+                ("art:turbo".into(), "turbo"),
+            ]
+        );
+        exact.fast_profile.enabled = Some(false);
+        assert_eq!(exact.resolved_fast_alias("art"), None);
         let cfg = parse("fast_mode=false\nfast_alias='quick'\nturbo_mode=false").unwrap();
         assert_eq!(
             cfg.models["art"].routes("art"),

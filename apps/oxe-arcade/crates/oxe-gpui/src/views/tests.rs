@@ -13,10 +13,15 @@ mod rendering {
         );
         assert_eq!(hexagon_status(&Json::Null), None);
         assert_eq!(accelerator_status(&Json::Null), None);
+        let idle = json!({"hardware":{"available_accelerators":["Metal", "Apple Neural Engine"]}});
+        assert_eq!(
+            accelerator_status(&idle).as_deref(),
+            Some("Available accelerators · Metal, Apple Neural Engine")
+        );
         let status = json!({"hardware":{"adreno_vulkan":"Adreno","hexagon_v73":{"fitq_hmx":true,"w8a8":false}}});
         assert_eq!(
             accelerator_status(&status).unwrap(),
-            "FITQ2 prompts available · 8-bit compute (W8A8) unavailable · GPU compute · Adreno (Vulkan)"
+            "Compact prompt acceleration available · 8-bit compute unavailable · GPU compute · Adreno (Vulkan)"
         );
         assert_eq!(stq_badge(&Json::Null), None);
         assert_eq!(

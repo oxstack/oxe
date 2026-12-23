@@ -1,4 +1,5 @@
 //! Read the local supervisor without starting or switching models.
+use oxe_control::opt_ins;
 use oxe_control::status::{ControlStatus, ThroughputPhase, ThroughputTelemetry};
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -92,8 +93,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if let Some(h) = snapshot.hardware.engine.hexagon_v73 {
         for (label, available) in [
-            ("FITQ2 prompt acceleration", h.fitq_hmx),
-            ("8-bit weights and inputs (W8A8)", h.w8a8),
+            (opt_ins::COMPACT_PROMPTS, h.fitq_hmx),
+            (opt_ins::EIGHT_BIT_COMPUTE, h.w8a8),
         ] {
             if let Some(yes) = available {
                 println!(
@@ -123,7 +124,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             );
         }
     } else {
-        println!("AI chip status unavailable");
+        println!(
+            "{}",
+            accelerator_line(&snapshot.hardware.available_accelerators)
+        );
     }
     for row in installed {
         if row["mode"] != "strict" {
@@ -176,6 +180,14 @@ pub fn unload(args: &[String]) -> Result<(), String> {
         println!("{}", oxe_control::unload_message(&result));
     }
     Ok(())
+}
+
+fn accelerator_line(names: &[String]) -> String {
+    if names.is_empty() {
+        "AI chip status unavailable".into()
+    } else {
+        format!("Available accelerators · {}", names.join(", "))
+    }
 }
 
 fn status_line(snapshot: &ControlStatus) -> String {
@@ -318,6 +330,19 @@ fn read_status_event(reader: &mut impl BufRead) -> Result<Option<Value>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accelerators_without_live_engine_telemetry() {
+        assert_eq!(
+            accelerator_line(&["Metal".into(), "Apple Neural Engine".into()]),
+            "Available accelerators · Metal, Apple Neural Engine"
+        );
+        assert_eq!(
+            accelerator_line(&["Hexagon CDSP".into()]),
+            "Available accelerators · Hexagon CDSP"
+        );
+        assert_eq!(accelerator_line(&[]), "AI chip status unavailable");
+    }
 
     #[test]
     fn watch_reads_complete_sse_status_frames() {
