@@ -8,7 +8,7 @@ use half::bf16;
 use rayon::prelude::*;
 
 #[cfg(target_arch = "aarch64")]
-mod i8mm;
+pub(crate) mod i8mm;
 
 // For each K=32 block, sum((q-8)*x) = sum(q*x) - 8*sum(x).
 // At any point a lane's coefficient is -8 or q-8, hence |dot| <= 32*8*128.

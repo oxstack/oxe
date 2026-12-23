@@ -364,6 +364,27 @@ fn prime_selection_uses_capacity_and_skips_irq() {
     assert_eq!(prime_team(12, data), (1..=12).collect::<Vec<_>>());
 }
 
+// A decode-only override must neither replace the 18-core prefill team
+// nor be truncated to the number of available Prime cores. Drop automatic
+// placement if the requested pool would not fit.
+fn pool_widths(wide: usize, decode: usize, explicit: bool, quiet: Option<usize>) -> (usize, usize) {
+    match quiet {
+        Some(n) if !explicit => (n, n),
+        Some(n) if decode <= n => (n, decode),
+        _ => (wide, decode),
+    }
+}
+
+#[test]
+fn prime_decode_override_preserves_explicit_width() {
+    assert_eq!(pool_widths(18, 16, false, Some(12)), (12, 12));
+    assert_eq!(pool_widths(18, 8, true, Some(12)), (12, 8));
+    assert_eq!(pool_widths(18, 12, true, Some(12)), (12, 12));
+    assert_eq!(pool_widths(18, 18, true, Some(12)), (18, 18));
+    assert_eq!(pool_widths(18, 12, true, Some(11)), (18, 12));
+    assert_eq!(pool_widths(18, 18, true, None), (18, 18));
+}
+
 fn pool(cpus: &[usize]) -> Result<Pools> {
     let threads = std::env::var("OXE_NEMO_THREADS");
     let pinned = threads.is_ok();
@@ -382,7 +403,9 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
     let cores = crate::affinity::Mask::decode_cores()?;
     #[cfg(not(target_os = "linux"))]
     let cores: Option<Vec<usize>> = None;
-    let decode = match std::env::var("OXE_NEMO_DECODE_THREADS") {
+    let decode_setting = std::env::var("OXE_NEMO_DECODE_THREADS");
+    let explicit_decode = decode_setting.is_ok();
+    let decode = match decode_setting {
         Ok(v) => v
             .parse()
             .ok()
@@ -406,20 +429,15 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
         }
     }
     // A CPU list fixes placement. A thread count fixes width only.
-    let explicit_decode = std::env::var_os("OXE_NEMO_DECODE_THREADS").is_some();
     let automatic = cpus.is_empty() && cores.is_none();
     let quiet = if automatic {
-        quiet_team(wide, pinned || explicit_decode)
+        quiet_team(wide, pinned || (explicit_decode && wide != 18))
     } else {
         None
     };
     // Four or more verify rows use the wide pool too.
-    let wide = quiet.as_ref().map_or(wide, Vec::len);
-    let decode = if quiet.is_some() && !explicit_decode {
-        wide
-    } else {
-        decode
-    };
+    let (wide, decode) = pool_widths(wide, decode, explicit_decode, quiet.as_ref().map(Vec::len));
+    let quiet = quiet.filter(|team| team.len() == wide);
     let cpus = quiet.as_deref().unwrap_or(cpus);
     let quiet_decode = if automatic && cpus.is_empty() && explicit_decode {
         sched::placement::quiet_decode_team(decode)

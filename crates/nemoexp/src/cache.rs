@@ -2452,6 +2452,26 @@ fn zip_promotes_without_reads_and_releases_cold_pages() {
 
 #[test]
 fn sigma_cached_decode_switches_back_to_strict() {
+    let reference = sigma_wave();
+    #[cfg(target_os = "linux")]
+    {
+        let cpus = sched::online_allowed_cpus();
+        if cpus.len() >= 2 {
+            let spin = std::thread::spawn(move || {
+                crate::dispatch::start(&cpus[..2]).unwrap();
+                sigma_wave()
+            })
+            .join()
+            .unwrap();
+            assert_eq!(spin, reference);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(reference);
+}
+
+#[cfg(test)]
+fn sigma_wave() -> Vec<Vec<f32>> {
     let s = Shape {
         latent: 64,
         hidden: 64,
@@ -2476,7 +2496,9 @@ fn sigma_cached_decode_switches_back_to_strict() {
         }
     }
     data[64 * 34..][..128].fill(120);
-    cache.admit_hint(4 * s.experts, &data);
+    for id in 0..10 {
+        cache.admit_hint(4 * s.experts + id, &data);
+    }
     let mut scratch = mxfp4::DecodeScratch::new(s);
     let mut evaluate = |fast_sigma, prefilling| {
         let mut stats = crate::stats::Stats {
@@ -2484,18 +2506,28 @@ fn sigma_cached_decode_switches_back_to_strict() {
             prefilling,
             ..Default::default()
         };
-        scratch.run(&cache, 4, &[0], &[vec![1.; 64]], false, 1, 0, &mut stats);
+        scratch.run(
+            &cache,
+            4,
+            &std::array::from_fn::<_, 10, _>(|i| i),
+            &[vec![1.; 64]],
+            false,
+            1023,
+            0,
+            &mut stats,
+        );
         (
-            scratch.row(0).to_vec(),
+            (0..10).map(|i| scratch.row(i).to_vec()).collect::<Vec<_>>(),
             stats.w1_sigma_rows_pruned,
             stats.w1_sigma_exact_cs_pruned,
         )
     };
     let strict = evaluate(false, false);
     let fast = evaluate(true, false);
-    assert_eq!((fast.1, fast.2), (32, 0));
+    assert_eq!((fast.1, fast.2), (320, 0));
     assert_ne!(fast.0, strict.0);
     assert_eq!(strict.1, 0);
     assert_eq!(evaluate(true, true), strict);
     assert_eq!(evaluate(false, false), strict);
+    fast.0
 }

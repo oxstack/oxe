@@ -33,17 +33,19 @@ unsafe fn kernel<const Q5: bool, const P: usize>(
     start: usize,
 ) {
     #[cfg(nemo_q4_asm)]
-    if !Q5 && !a.is_empty() && P == 4 {
+    if !a.is_empty() && P == 4 {
         unsafe extern "C" {
+            fn nemo_q5_i8mm_p4(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
             fn nemo_q4_i8mm_p4(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
         }
         let mut sums = [[0.0f32; 4]; 8];
         let k = a.len();
-        debug_assert_eq!(w.len(), k * 72);
-        // SAFETY: caller verified i8mm, w spans k*72 bytes, a spans k*4 repr(C) 80-byte
+        assert_eq!(w.len(), k * if Q5 { 88 } else { 72 });
+        // SAFETY: caller verified i8mm, w spans k complete tiles, a spans k*4 repr(C) 80-byte
         // pairs, and sums has room for 8*4 floats.
         unsafe {
-            nemo_q4_i8mm_p4(w.as_ptr(), a.as_ptr().cast(), k, sums.as_mut_ptr().cast());
+            let run = if Q5 { nemo_q5_i8mm_p4 } else { nemo_q4_i8mm_p4 };
+            run(w.as_ptr(), a.as_ptr().cast(), k, sums.as_mut_ptr().cast());
         }
         for (i, lanes) in sums.iter().enumerate() {
             for (row, &x) in out.chunks_mut(stride).zip(lanes) {
@@ -54,6 +56,17 @@ unsafe fn kernel<const Q5: bool, const P: usize>(
         }
         return;
     }
+    kernel_rust::<Q5, P>(a, w, out, stride, start)
+}
+
+#[target_feature(enable = "i8mm")]
+unsafe fn kernel_rust<const Q5: bool, const P: usize>(
+    a: &[[Pair; P]],
+    w: &[u8],
+    out: &mut [f32],
+    stride: usize,
+    start: usize,
+) {
     let mut sums = [[vdupq_n_f32(0.); 2]; P];
     for (block, t) in a.iter().zip(w.chunks_exact(if Q5 { 88 } else { 72 })) {
         // SAFETY: chunks_exact gives eight scale bytes, an optional
@@ -147,18 +160,8 @@ unsafe fn kernel<const Q5: bool, const P: usize>(
     }
 }
 
-pub(super) fn run<const Q5: bool, const P: usize>(
-    x: &[Block],
-    k: usize,
-    w: &[u8],
-    rows: usize,
-    buffers: &mut crate::weights::Buffers,
-) -> Batch {
-    let b = x.len() / k;
-    let size = k * if Q5 { crate::q5::BYTES } else { super::BYTES };
-    let mut flat = buffers.output(b, rows);
-    let packed: Vec<_> = x
-        .chunks(2 * P * k)
+fn pack<const Q5: bool, const P: usize>(x: &[Block], k: usize) -> Vec<[Pair; P]> {
+    x.chunks(2 * P * k)
         .flat_map(|panel| {
             (0..k).map(move |j| {
                 std::array::from_fn::<_, P, _>(|p| {
@@ -180,7 +183,63 @@ pub(super) fn run<const Q5: bool, const P: usize>(
                 })
             })
         })
-        .collect();
+        .collect()
+}
+
+#[cfg(nemo_q4_asm)]
+pub(crate) fn planes8(x: &[Block], k: usize, hi: &[u8], bits: &[u8], flat: &mut [f32]) {
+    unsafe extern "C" {
+        fn nemo_q5_planes_i8mm_p4(
+            w: *const u8,
+            a: *const Pair,
+            k: usize,
+            sums: *mut f32,
+            bits: *const u8,
+        );
+    }
+    assert!(std::arch::is_aarch64_feature_detected!("i8mm"));
+    assert!(k > 0 && x.len() / 8 == k && x.len().is_multiple_of(8));
+    let mut packed = pack::<false, 4>(x, k);
+    for p in packed.iter_mut().flatten() {
+        p.bias = p.bias.map(|v| 2 * v);
+    }
+    flat.par_chunks_exact_mut(32)
+        .with_min_len(64)
+        .enumerate()
+        .for_each(|(t, dst)| {
+            let w = &hi[t * k * 72..][..k * 72];
+            let b = &bits[t * k * 16..][..k * 16];
+            let mut sums = [[0.; 4]; 8];
+            // SAFETY: checked CPU, k complete four-row tiles in both planes,
+            // four pairs per K block and 32 writable floats.
+            unsafe {
+                nemo_q5_planes_i8mm_p4(
+                    w.as_ptr(),
+                    packed.as_ptr().cast(),
+                    k,
+                    sums.as_mut_ptr().cast(),
+                    b.as_ptr(),
+                )
+            }
+            for (i, lane) in sums.iter().enumerate() {
+                for (row, &v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(lane) {
+                    row[i] = v;
+                }
+            }
+        });
+}
+
+pub(super) fn run<const Q5: bool, const P: usize>(
+    x: &[Block],
+    k: usize,
+    w: &[u8],
+    rows: usize,
+    buffers: &mut crate::weights::Buffers,
+) -> Batch {
+    let b = x.len() / k;
+    let size = k * if Q5 { crate::q5::BYTES } else { super::BYTES };
+    let mut flat = buffers.output(b, rows);
+    let packed = pack::<Q5, P>(x, k);
     flat.par_chunks_mut(4 * b)
         .with_min_len(4)
         .enumerate()
@@ -252,6 +311,80 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(nemo_q4_asm)]
+    fn check_q5(k: usize, rows: usize, reps: usize) {
+        if !std::arch::is_aarch64_feature_detected!("i8mm") {
+            return;
+        }
+        let a: Vec<[Pair; 4]> = (0..k)
+            .map(|j| {
+                std::array::from_fn(|p| Pair {
+                    x: std::array::from_fn(|l| {
+                        std::array::from_fn(|i| (j * 79 + p * 53 + l * 29 + i * 13) as i8)
+                    }),
+                    scales: [0.0123 + p as f32, -0.017],
+                    bias: [0; 2],
+                })
+            })
+            .collect();
+        let mut w = vec![0u8; rows * k * 22];
+        for (j, tile) in w.as_chunks_mut::<88>().0.iter_mut().enumerate() {
+            tile[..8].copy_from_slice(&[0, 60, 1, 0, 42, 188, 12, 47]);
+            for (i, b) in tile[8..].iter_mut().enumerate() {
+                *b = (j * 31 + i * 97) as u8;
+            }
+        }
+        let mut out = [vec![0.; 8 * rows], vec![0.; 8 * rows]];
+        let mut times = [Vec::new(), Vec::new()];
+        for i in 0..reps {
+            for j in [i % 2, 1 - i % 2] {
+                let run = if j == 0 {
+                    kernel_rust::<true, 4>
+                } else {
+                    kernel::<true, 4>
+                };
+                let t = std::time::Instant::now();
+                for (tile, dst) in w
+                    .chunks_exact(k * 88)
+                    .zip(out[j].as_chunks_mut::<32>().0.iter_mut())
+                {
+                    // SAFETY: feature checked, four rows per complete Q5 tile.
+                    unsafe { run(&a, tile, dst, 8, 0) }
+                }
+                times[j].push(t.elapsed().as_secs_f64() * 1e6);
+                std::hint::black_box(&out[j]);
+            }
+        }
+        for (x, y) in out[0].iter().zip(&out[1]) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        if reps > 1 {
+            println!(
+                "Q5 rows={rows} us={:.2?}",
+                times.map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    v[reps / 2]
+                })
+            );
+        }
+    }
+    #[cfg(nemo_q4_asm)]
+    #[test]
+    fn q5_matches_rust() {
+        for k in [1, 3, 24, 96] {
+            check_q5(k, 12, 1);
+        }
+    }
+
+    #[cfg(nemo_q4_asm)]
+    #[test]
+    #[ignore = "single-worker Q5 head"]
+    fn bench_q5_pairs() {
+        for rows in [3072, 262144] {
+            check_q5(96, rows, 15);
         }
     }
 

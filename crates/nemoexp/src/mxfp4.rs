@@ -1311,7 +1311,85 @@ unsafe extern "C" {
 }
 
 #[cfg(nemo_block_asm)]
+#[repr(C)]
+struct MxPair {
+    tiles: [[i8; 16]; 4],
+    scales: [f32; 2],
+}
+
+#[cfg(nemo_block_asm)]
+fn mx_panel(inputs: &[&Input<'_>], blocks: usize) -> Vec<MxPair> {
+    const _: () = assert!(size_of::<MxPair>() == 72);
+    let mut packed = Vec::with_capacity(blocks * inputs.len().div_ceil(2));
+    for j in 0..blocks {
+        for pair in inputs.chunks(2) {
+            let tokens = [&pair[0].blocks[j], &pair[pair.len() - 1].blocks[j]];
+            packed.push(MxPair {
+                tiles: std::array::from_fn(|i| {
+                    let mut tile = [0; 16];
+                    for (half, token) in tile.as_chunks_mut::<8>().0.iter_mut().zip(tokens) {
+                        half.copy_from_slice(&token.values[i * 8..][..8]);
+                    }
+                    tile
+                }),
+                scales: tokens.map(|t| t.scale),
+            });
+        }
+    }
+    packed
+}
+
+#[cfg(nemo_block_asm)]
+mod verify {
+    use super::*;
+    pub(super) type Dot =
+        unsafe extern "C" fn(*const u8, *const *const crate::q8::Block, usize, *mut f32);
+    pub(super) type Mma = unsafe extern "C" fn(*const u8, *const MxPair, usize, *mut f32);
+    unsafe extern "C" {
+        fn nemo_mx_up_i8mm_p1(w: *const u8, x: *const MxPair, stride: usize, y: *mut f32);
+        fn nemo_mx_up_i8mm_p2(w: *const u8, x: *const MxPair, stride: usize, y: *mut f32);
+        fn nemo_mx_up_i8mm_p3(w: *const u8, x: *const MxPair, stride: usize, y: *mut f32);
+        fn nemo_mx_up_i8mm_p4(w: *const u8, x: *const MxPair, stride: usize, y: *mut f32);
+    }
+    pub(super) const DOT: [Dot; 7] = [
+        nemo_mx_up_i8_2,
+        nemo_mx_up_i8_3,
+        nemo_mx_up_i8_4,
+        nemo_mx_up_i8_5,
+        nemo_mx_up_i8_6,
+        nemo_mx_up_i8_7,
+        nemo_mx_up_i8_8,
+    ];
+    pub(super) const MMA: [Mma; 4] = [
+        nemo_mx_up_i8mm_p1,
+        nemo_mx_up_i8mm_p2,
+        nemo_mx_up_i8mm_p3,
+        nemo_mx_up_i8mm_p4,
+    ];
+}
+
+#[cfg(nemo_block_asm)]
 fn up_rows_i8_asm(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut [f32]]) -> bool {
+    // SAFETY: caller checks dotprod and the paired path requires I8MM.
+    unsafe {
+        up_rows_kernel(
+            up,
+            stride,
+            inputs,
+            a,
+            std::arch::is_aarch64_feature_detected!("i8mm"),
+        )
+    }
+}
+
+#[cfg(nemo_block_asm)]
+unsafe fn up_rows_kernel(
+    up: &[u8],
+    stride: usize,
+    inputs: &[&Input<'_>],
+    a: &mut [&mut [f32]],
+    i8mm: bool,
+) -> bool {
     let n = inputs.len();
     if !(1..=8).contains(&n)
         || stride == 0
@@ -1364,6 +1442,10 @@ fn up_rows_i8_asm(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut
         }
         return true;
     }
+    let dot = verify::DOT[n - 2];
+    let mma = verify::MMA[(n - 1) / 2];
+    // Bound scratch to 36 KiB even for atypically large matrices.
+    let panel = (i8mm && blocks <= 128 && full != 0).then(|| mx_panel(inputs, blocks));
     let mut ptrs = [std::ptr::null(); 8];
     for (p, v) in ptrs.iter_mut().zip(inputs) {
         *p = v.blocks.as_ptr();
@@ -1371,18 +1453,13 @@ fn up_rows_i8_asm(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut
     for i in (0..full).step_by(4) {
         let w = &up[i * stride..][..4 * stride];
         let mut sums = [0.; 32];
-        // SAFETY: four full rows, all n pointers cover stride/17 complete q8::Blocks,
-        // each kernel writes exactly n * 4 floats.
+        // SAFETY: four complete rows and one checked block per token per K step.
+        // An odd panel repeats its last token and writes at most 32 floats.
         unsafe {
-            match n {
-                2 => nemo_mx_up_i8_2(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
-                3 => nemo_mx_up_i8_3(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
-                4 => nemo_mx_up_i8_4(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
-                5 => nemo_mx_up_i8_5(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
-                6 => nemo_mx_up_i8_6(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
-                7 => nemo_mx_up_i8_7(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
-                8 => nemo_mx_up_i8_8(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
-                _ => unreachable!(),
+            if let Some(x) = &panel {
+                mma(w.as_ptr(), x.as_ptr(), stride, sums.as_mut_ptr());
+            } else {
+                dot(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr());
             }
         }
         for (l, lane) in a[..n].iter_mut().enumerate() {
@@ -1705,14 +1782,17 @@ impl DecodeScratch {
             let wave_masks = &mut self.masks[..n * blocks];
             if prune {
                 let mut counts = [sigma::Counts::default(); WAVE];
-                hidden
-                    .par_chunks_mut(s.hidden)
-                    .zip(counts[..n].par_iter_mut())
-                    .enumerate()
-                    .for_each(|(i, (out, c))| {
+                // The spin coordinator has a one-thread Rayon pool. Dispatch
+                // each expert and its counters together on the active team.
+                crate::dispatch::chunks_pair(
+                    hidden,
+                    &mut counts[..n],
+                    (s.hidden, 1),
+                    1,
+                    |i, out, c| {
                         let rank = ranks[i];
                         let token = rank / 10;
-                        *c = sigma::run(
+                        c[0] = sigma::run(
                             weights[i].0,
                             cache.tail_norms(b, ids[rank]),
                             &inputs[token],
@@ -1720,7 +1800,8 @@ impl DecodeScratch {
                             cache.sigma,
                             out,
                         )
-                    });
+                    },
+                );
                 for c in &counts[..n] {
                     c.record(stats, s.hidden)
                 }
@@ -4394,6 +4475,122 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(nemo_block_asm)]
+    #[test]
+    fn mx_pairs_match_sdot_and_scalar() {
+        if !std::arch::is_aarch64_feature_detected!("i8mm")
+            || !std::arch::is_aarch64_feature_detected!("dotprod")
+        {
+            return;
+        }
+        for k in [32, 96, 768, 3072] {
+            let xs: crate::Batch = (0..8)
+                .map(|t| {
+                    (0..k)
+                        .map(|i| ((i * 71 + t * 97) % 257) as f32 - 128.)
+                        .collect()
+                })
+                .collect();
+            let mut inputs: Vec<_> = xs.iter().map(|x| Input::new(x, true)).collect();
+            if k == 32 {
+                for input in &mut inputs {
+                    input.blocks[0].scale = 1.;
+                }
+            }
+            let refs: Vec<_> = inputs.iter().collect();
+            let stride = k / 32 * 17;
+            let up: Vec<_> = (0..11 * stride)
+                .map(|i| {
+                    if i % 17 == 0 {
+                        if k == 32 {
+                            128
+                        } else {
+                            127 + (i % 5) as u8
+                        }
+                    } else {
+                        (i * 83) as u8
+                    }
+                })
+                .collect();
+            for n in 2..=8 {
+                // Compare signed results before ReLU, including single-block integer dots.
+                let panel = mx_panel(&refs[..n], k / 32);
+                let ptrs: Vec<_> = refs[..n].iter().map(|x| x.blocks.as_ptr()).collect();
+                let mut dot = [0.; 32];
+                let mut mma = [0.; 32];
+                // SAFETY: four complete rows, matching panel lengths and both features checked.
+                unsafe {
+                    verify::DOT[n - 2](up.as_ptr(), ptrs.as_ptr(), stride, dot.as_mut_ptr());
+                    verify::MMA[(n - 1) / 2](up.as_ptr(), panel.as_ptr(), stride, mma.as_mut_ptr());
+                }
+                for (r, row) in up.chunks_exact(stride).take(4).enumerate() {
+                    let mut expected = [0.; 8];
+                    batch_scalar(row, &refs[..n], &mut expected);
+                    for t in 0..n {
+                        assert_eq!(dot[4 * t + r].to_bits(), expected[t].to_bits());
+                        assert_eq!(mma[4 * t + r].to_bits(), expected[t].to_bits());
+                    }
+                }
+                for rows in 1..=11 {
+                    let mut expected = vec![[0.; 8]; rows];
+                    for (w, y) in up.chunks_exact(stride).zip(&mut expected) {
+                        batch_scalar(w, &refs[..n], y);
+                    }
+                    for paired in [false, true] {
+                        let mut out = vec![vec![0.; rows]; n];
+                        let mut dst: Vec<_> = out.iter_mut().map(Vec::as_mut_slice).collect();
+                        // SAFETY: both CPU features checked above.
+                        assert!(unsafe {
+                            up_rows_kernel(&up, stride, &refs[..n], &mut dst, paired)
+                        });
+                        for (r, y) in expected.iter().enumerate() {
+                            for t in 0..n {
+                                assert_eq!(out[t][r].to_bits(), squared_relu(y[t]).to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(nemo_block_asm)]
+    #[test]
+    #[ignore = "single-worker MXFP4 W1 including activation packing"]
+    fn bench_mx_pairs() {
+        assert!(
+            std::arch::is_aarch64_feature_detected!("i8mm")
+                && std::arch::is_aarch64_feature_detected!("dotprod")
+        );
+        let xs = vec![vec![1.; 768]; 8];
+        let inputs: Vec<_> = xs.iter().map(|x| Input::new(x, true)).collect();
+        let refs: Vec<_> = inputs.iter().collect();
+        let stride = 24 * 17;
+        let up = vec![0x7b; 4096 * stride];
+        for n in 1..=8 {
+            let mut out = vec![vec![0.; 4096]; n];
+            let mut dst: Vec<_> = out.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..33 {
+                for j in [i % 2, 1 - i % 2] {
+                    let t = std::time::Instant::now();
+                    // SAFETY: both CPU features checked above.
+                    assert!(unsafe { up_rows_kernel(&up, stride, &refs[..n], &mut dst, j == 1) });
+                    times[j].push(t.elapsed().as_secs_f64() * 1e6);
+                    std::hint::black_box(&dst);
+                }
+            }
+            let us = times.map(|mut a| {
+                a.sort_by(f64::total_cmp);
+                a[16]
+            });
+            println!(
+                "M={n} us={us:.2?} GB/s={:.2?}",
+                us.map(|v| up.len() as f64 / v / 1000.)
+            );
         }
     }
 

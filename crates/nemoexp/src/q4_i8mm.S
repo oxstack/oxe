@@ -1,5 +1,5 @@
 #include "../../kernels-sys/csrc/oxe_asm_macros.h"
-// Hand-scheduled bare-metal ARM64 I8MM (SMMLA) kernel for Q4_HAD P=4 (M=7/8 tokens).
+// Four token pairs per tile for Q4, interleaved Q5 and progressive Q5.
 // Only P=4 is kept because on physical Oryon it avoids LLVM register spills (+3.5%
 // consistently on 3072x3072 and 9216x3072), whereas P=1..3 matched/trailed LLVM.
 //
@@ -7,10 +7,10 @@
 //   [0..64)  x: [[i8; 16]; 4]
 //   [64..72) scales: [f32; 2]
 //   [72..80) bias: [i32; 2]
-// Weight tile layout (72 bytes per K=32 block, 4 interleaved output rows).
+// Each four-row K=32 tile uses 72 B for Q4, 88 B for Q5, or 72+16 B for planes.
 // Exact 0-ULP equivalence to `q4/i8mm.rs` `kernel::<false, 4>`.
 //
-// Args: x0=w (k*72 B), x1=a (k*4*80 B), x2=k (>0), x3=sums (32 f32).
+// Args: x0=w (k tiles), x1=a (k*4*80 B), x2=k (>0), x3=sums (32 f32).
 .text
 .arch armv8.2-a+i8mm
 
@@ -25,23 +25,68 @@
     zip2 v21.4s, v22.4s, v23.4s
 .endm
 
-.macro pair_epilogue off, d0, d1, s0, s1
+.macro pair_epilogue off, d0, d1, s0, s1, scale
     ldr d16, [x1, #\off]
     zip1 v18.2d, \d0\().2d, \d1\().2d
     zip2 v19.2d, \d0\().2d, \d1\().2d
     scvtf v18.4s, v18.4s
     scvtf v19.4s, v19.4s
-    fmul v20.4s, v30.4s, v16.s[0]
-    fmul v21.4s, v30.4s, v16.s[1]
+    fmul v20.4s, \scale\().4s, v16.s[0]
+    fmul v21.4s, \scale\().4s, v16.s[1]
     fmul v18.4s, v18.4s, v20.4s
     fmul v19.4s, v19.4s, v21.4s
     fadd \s0\().4s, \s0\().4s, v18.4s
     fadd \s1\().4s, \s1\().4s, v19.4s
 .endm
 
+// Q5 has FP16 scales and one sign byte per lane. Bits 0..3
+// extend low nibbles, bits 4..7 extend high nibbles. BIT replaces
+// the low four bits. SRI fills them from the upper nibbles.
+.macro unpack_q5_pair
+    cmtst v22.16b, v28.16b, v24.16b
+    cmtst v23.16b, v28.16b, v25.16b
+    cmtst v26.16b, v28.16b, v29.16b
+    cmtst v27.16b, v28.16b, v30.16b
+    bit v22.16b, v16.16b, v31.16b
+    bit v23.16b, v17.16b, v31.16b
+    sri v26.16b, v16.16b, #4
+    sri v27.16b, v17.16b, #4
+    zip1 v18.4s, v22.4s, v23.4s
+    zip2 v19.4s, v22.4s, v23.4s
+    zip1 v20.4s, v26.4s, v27.4s
+    zip2 v21.4s, v26.4s, v27.4s
+.endm
+
+// Progressive head: rebuild 2*u + bit0 and seed SMMLA with -16*sum(x).
+// x4 is the first low-bit row. The other three are k*4 bytes apart.
+.macro unpack_planes u, v, shift
+    and v18.16b, \u\().16b, v31.16b
+    and v19.16b, \v\().16b, v31.16b
+.if \shift
+    ushr v22.16b, v28.16b, #2
+    ushr v23.16b, v28.16b, #3
+.else
+    mov v22.16b, v28.16b
+    ushr v23.16b, v28.16b, #1
+.endif
+    sli v22.16b, v18.16b, #1
+    sli v23.16b, v19.16b, #1
+    zip1 v18.4s, v22.4s, v23.4s
+    zip2 v19.4s, v22.4s, v23.4s
+    ushr v20.16b, \u\().16b, #4
+    ushr v21.16b, \v\().16b, #4
+    ushr v22.16b, v28.16b, #(4 + \shift)
+    ushr v23.16b, v28.16b, #(5 + \shift)
+    sli v22.16b, v20.16b, #1
+    sli v23.16b, v21.16b, #1
+    zip1 v20.4s, v22.4s, v23.4s
+    zip2 v21.4s, v22.4s, v23.4s
+.endm
+
+.macro head_p4 name, q5
 .p2align 5
-OXE_FUNC_BEGIN(nemo_q4_i8mm_p4)
-OXE_SYM(nemo_q4_i8mm_p4):
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
     stp d8, d9, [sp, #-64]!
     stp d10, d11, [sp, #16]
     stp d12, d13, [sp, #32]
@@ -55,13 +100,46 @@ OXE_SYM(nemo_q4_i8mm_p4):
     movi v6.4s, #0
     movi v7.4s, #0
     movi v31.16b, #15
+.if \q5 == 1
+    movi v24.16b, #1
+    movi v25.16b, #2
+    movi v29.16b, #16
+    movi v30.16b, #32
+.endif
+.if \q5 == 2
+    add x5, x4, x2, lsl #2
+    add x6, x5, x2, lsl #2
+    add x7, x6, x2, lsl #2
+.endif
 1:
     prfm pldl1strm, [x0, #1024]
+.if \q5 == 1
+    ldr q28, [x0, #8]
+    ldur q16, [x0, #24]
+    ldur q17, [x0, #40]
+    movi v8.4s, #0
+    movi v9.4s, #0
+    movi v10.4s, #0
+    movi v11.4s, #0
+    movi v12.4s, #0
+    movi v13.4s, #0
+    movi v14.4s, #0
+    movi v15.4s, #0
+    unpack_q5_pair
+    ushr v28.16b, v28.16b, #2
+.else
     ldr d30, [x0], #8
+.if \q5 == 2
+    fcvtl v30.4s, v30.4h
+    ldr s28, [x4], #4
+    ld1 {v28.s}[1], [x5], #4
+    ld1 {v28.s}[2], [x6], #4
+    ld1 {v28.s}[3], [x7], #4
+.else
+    shll v30.4s, v30.4h, #16
+.endif
     ldp q16, q17, [x0], #32
     ldp q24, q25, [x0], #32
-    shll v30.4s, v30.4h, #16
-
     ldr d8,  [x1, #72]
     zip1 v8.4s, v8.4s, v8.4s
     mov v9.16b, v8.16b
@@ -75,7 +153,12 @@ OXE_SYM(nemo_q4_i8mm_p4):
     zip1 v14.4s, v14.4s, v14.4s
     mov v15.16b, v14.16b
 
+.if \q5 == 2
+    unpack_planes v16, v17, 0
+.else
     unpack_q4_pair v16, v17
+.endif
+.endif
     ldr q26, [x1, #0]
     ldr q27, [x1, #32]
     smmla v8.4s,  v26.16b, v18.16b
@@ -101,7 +184,17 @@ OXE_SYM(nemo_q4_i8mm_p4):
     smmla v15.4s, v26.16b, v19.16b
     smmla v15.4s, v27.16b, v21.16b
 
+.if \q5 == 2
+    unpack_planes v24, v25, 2
+.elseif \q5 == 1
+    ldur q16, [x0, #56]
+    ldur q17, [x0, #72]
+    unpack_q5_pair
+    ldr d28, [x0], #88
+    fcvtl v28.4s, v28.4h
+.else
     unpack_q4_pair v24, v25
+.endif
     ldr q26, [x1, #16]
     ldr q27, [x1, #48]
     smmla v8.4s,  v26.16b, v18.16b
@@ -127,10 +220,17 @@ OXE_SYM(nemo_q4_i8mm_p4):
     smmla v15.4s, v26.16b, v19.16b
     smmla v15.4s, v27.16b, v21.16b
 
-    pair_epilogue 64,  v8,  v9,  v0, v1
-    pair_epilogue 144, v10, v11, v2, v3
-    pair_epilogue 224, v12, v13, v4, v5
-    pair_epilogue 304, v14, v15, v6, v7
+.if \q5 == 1
+    pair_epilogue 64,  v8,  v9,  v0, v1, v28
+    pair_epilogue 144, v10, v11, v2, v3, v28
+    pair_epilogue 224, v12, v13, v4, v5, v28
+    pair_epilogue 304, v14, v15, v6, v7, v28
+.else
+    pair_epilogue 64,  v8,  v9,  v0, v1, v30
+    pair_epilogue 144, v10, v11, v2, v3, v30
+    pair_epilogue 224, v12, v13, v4, v5, v30
+    pair_epilogue 304, v14, v15, v6, v7, v30
+.endif
     add x1, x1, #320
     subs x2, x2, #1
     b.ne 1b
@@ -143,6 +243,11 @@ OXE_SYM(nemo_q4_i8mm_p4):
     ldp d10, d11, [sp, #16]
     ldp d8, d9, [sp], #64
     ret
-OXE_FUNC_END(nemo_q4_i8mm_p4)
+OXE_FUNC_END(\name)
 
+.endm
+
+head_p4 nemo_q4_i8mm_p4, 0
+head_p4 nemo_q5_i8mm_p4, 1
+head_p4 nemo_q5_planes_i8mm_p4, 2
 OXE_STACK_NOTE
