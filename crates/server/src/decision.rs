@@ -94,7 +94,7 @@ pub(crate) fn attach(response: &mut Value, manifest: &Manifest, shape: u64, mode
             ("encoder", true, _) => "cache",
             (_, _, Some("cpu")) => "cpu",
             (_, _, Some("gpu")) => "gpu",
-            ("ideogram_w8", _, _) => "cache",
+            ("ideogram_w8", true, _) => "cache",
             (_, _, Some("npu")) => "npu",
             _ => "unknown",
         };

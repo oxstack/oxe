@@ -60,7 +60,7 @@ pub fn bind(
             // zero-padded right edge), and save the next left halo.
             copied_bytes: match id {
                 3 => t.bytes()?,
-                8 => (u64::from(t.rows) / 4 * 7 - 1) * 32,
+                8 => (u64::from(t.rows) / 4 * 7).saturating_sub(1) * 32,
                 _ => 0,
             },
         });
