@@ -922,12 +922,19 @@ fn vae_readout() {
         assert!(count >= 2);
         // Identity filter with alternating channels and pixel lanes. Check
         // the complete fused wire layout, including both DMA destinations.
-        for kind in [VaeBand::Norm, VaeBand::NormResidual] {
+        for kind in [
+            VaeBand::Norm,
+            VaeBand::NormResidual,
+            VaeBand::NormStats,
+            VaeBand::ResAct,
+        ] {
+            let graph = matches!(kind, VaeBand::NormStats | VaeBand::ResAct);
+            let row_bytes = 2 * pitch + usize::from(graph) * 8 * k;
             let stride = kind.input_bytes(pitch, k, true);
             let value = |i: usize| ((i / k % 11) as f32 - 5.) * 0.25;
-            let coeff = |c: usize| if c % 2 == 0 { 1.0f32 } else { -0.5 };
+            let coeff = |c: usize| if c.is_multiple_of(2) { 1.0f32 } else { -0.5 };
             let add = |i: usize| {
-                if kind == VaeBand::NormResidual {
+                if matches!(kind, VaeBand::NormResidual | VaeBand::ResAct) {
                     (i % 7) as f32 * 0.125
                 } else {
                     0.
@@ -937,12 +944,18 @@ fn vae_readout() {
                 for band in input.chunks_exact_mut(stride) {
                     band.fill(0);
                     let (raw, rest) = band.split_at_mut(20 * pitch);
-                    let (params, res) = rest.split_at_mut(12 * k + 128);
+                    let (params, res) = rest.split_at_mut((if graph { 16 } else { 12 }) * k + 128);
                     for (i, dst) in raw.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                         *dst = tiles::f32_to_half(value(i)).to_le_bytes();
                     }
                     for c in 0..k {
                         params[4 * c..][..4].copy_from_slice(&1f32.to_le_bytes());
+                        if graph {
+                            let j = c / 64 * 64 + c % 2 * 32 + c % 64 / 2;
+                            params[8 * k + 4 * j..][..4].copy_from_slice(&coeff(c).to_le_bytes());
+                            params[12 * k + 4 * j..][..4].copy_from_slice(&0.25f32.to_le_bytes());
+                            continue;
+                        }
                         params[8 * k + 2 * c..][..2]
                             .copy_from_slice(&tiles::f32_to_half(coeff(c)).to_le_bytes());
                         params[10 * k + 2 * c..][..2]
@@ -955,9 +968,14 @@ fn vae_readout() {
                 Ok(())
             };
             let consume = |output: &[u8]| {
-                for band in output.chunks_exact(16 * pitch) {
-                    for (i, dst) in band.as_chunks::<2>().0.iter().enumerate() {
+                for (r, row) in output.chunks_exact(row_bytes).enumerate() {
+                    let (data, stats) = row.split_at(2 * pitch);
+                    let mut sums = vec![0f32; 2 * k];
+                    for (j, dst) in data.as_chunks::<2>().0.iter().enumerate() {
+                        let i = r % 8 * pitch + j;
                         let got = tiles::half_to_f32(u16::from_le_bytes(*dst));
+                        sums[i % k] += got;
+                        sums[k + i % k] += got * got;
                         let v = value(i + pitch) * coeff(i % k) + 0.25;
                         let expected = v / (1. + (-v).exp()) + add(i);
                         assert!(
@@ -965,12 +983,19 @@ fn vae_readout() {
                             "{kind:?} k={k} width={width} i={i} got={got} expected={expected}"
                         );
                     }
+                    for (word, expected) in stats.as_chunks::<4>().0.iter().zip(sums) {
+                        let actual = f32::from_le_bytes(*word);
+                        assert!(
+                            (actual - expected).abs() < 0.001 * expected.abs().max(1.),
+                            "{kind:?} row={r} expected={expected} got={actual}"
+                        );
+                    }
                 }
             };
             let (_, count) = ctx
                 .vae_band((width, 2, true), k, kind, Some(&weights), prepare, consume)
                 .unwrap();
-            assert_eq!(count, 2);
+            assert_eq!(count, 2.min((4 << 20) / (8 * row_bytes)));
         }
     }
 }

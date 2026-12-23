@@ -212,6 +212,7 @@ static int op_start(const struct oxn_cmd * c, struct oxn_rsp * r) {
     r->v[4] = (uint32_t) g.res.v1;
     r->v[5] = (uint32_t) (uintptr_t) g.res.vtcm;
     r->v[6] = OXN_CAPS_ALL;
+    r->v[7] = OXN_CAP2_RMS_QUANT;
     return 0;
 }
 
@@ -844,6 +845,18 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
             case OXN_OP_NATIVE_BATCH: has_native_batch = 1; chk = oxn_native_batch_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_MOE_FFN:      chk = oxn_moe_ffn_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_HC_CHAIN:     chk = oxn_hc_chain_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
+            case OXN_OP_RMS_QUANT:
+                chk = oxn_rms_check(sub->a, sv, c->a[OXN_BATCH_FLAGS]);
+                if (!chk) {
+                    for (unsigned j = 0; j < 4; j += 2) {
+                        unsigned slot = sub->a[j];
+                        if (!g.slot[slot].va || g.slot[slot].va > UINT32_MAX - sv[slot].bytes ||
+                            g.slot[slot].fd == g.slot[c->a[OXN_BATCH_CMD_SLOT]].fd)
+                            chk = OXN_E_BATCH_ARGS;
+                    }
+                }
+                if ((uintptr_t)g.res.vtcm & 2047u) chk = OXN_E_BATCH_ARGS;
+                break;
             case OXN_OP_GEMM_W8A8:    chk = oxn_w8a8_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_ATTN:         chk = oxn_attn_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_DSA:          chk = oxn_dsa_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
@@ -946,6 +959,18 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
             case OXN_OP_NATIVE_BATCH: run_rc = exec_native_batch_locked(sub, &st); break;
             case OXN_OP_MOE_FFN:      run_rc = exec_moe_ffn_locked(sub, &st); break;
             case OXN_OP_HC_CHAIN:     run_rc = exec_hc_chain_locked(sub, &st); break;
+            case OXN_OP_RMS_QUANT: {
+                const uint32_t *a = sub->a;
+                g.vdraft_loaded = 0; g.vdraft_crc = 0;
+                uint8_t *base = g.res.vtcm;
+                uint8_t *edge = base + ((g.res.vtcm_bytes - edge_bytes) & ~2047u);
+                run_rc = batch_pool ? oxn_rms_quant(&g.pool, g.dq, base, edge,
+                    (const uint8_t *)(uintptr_t)(g.slot[a[0]].va + a[1]),
+                    (const uint8_t *)(uintptr_t)(g.slot[a[2]].va + a[3]), a[6], a[7], a[8]) : OXN_GEMM_EDIM;
+                st.steps = 1;
+                st.vtcm_used = a[8] ? 2*a[6]*a[7] : 4*a[7];
+                break;
+            }
             case OXN_OP_GEMM_W8A8:    run_rc = exec_gemm_w8a8_locked(sub, &st, &prev, edge_bytes); break;
             case OXN_OP_ATTN:         run_rc = exec_attn_locked(sub, &st); break;
             case OXN_OP_DSA:          run_rc = exec_dsa_locked(sub, &st); break;
@@ -1420,7 +1445,7 @@ static __attribute__((noinline)) int op_roof(const struct oxn_cmd *c, struct oxn
     uint8_t *buf[3];
     if (mode==6) {
         uint32_t bytes[3];
-        if (!g.dq || !oxn_vae_layout(c->a[4],c->a[5],bytes)) return fail(r,OXN_E_MODE_ARGS,mode);
+        if (((uintptr_t)g.res.vtcm & 2047u) || !g.dq || !oxn_vae_layout(c->a[4],c->a[5],bytes)) return fail(r,OXN_E_MODE_ARGS,mode);
         for (unsigned i=0;i<3;++i) {
             unsigned slot=c->a[i+1];
             if (slot>=OXN_MAX_SLOTS || g.slot[slot].bytes<bytes[i] ||
@@ -1619,7 +1644,7 @@ static int op_cap_info(const struct oxn_cmd *c, struct oxn_rsp *r) {
     if (c->a[0] != 1 || c->a[1] > 1) return fail(r, OXN_E_MODE_ARGS, c->a[1]);
     const struct oxn_cap_info info = {
         1, sizeof(info), {OXN_CAPS_ALL, OXN_CAP2_CAP_INFO | OXN_CAP2_POWER_PROFILE |
-                          OXN_CAP2_RING_DOORBELL | OXN_CAP2_MOE_YCOL},
+                          OXN_CAP2_RING_DOORBELL | OXN_CAP2_MOE_YCOL | OXN_CAP2_RMS_QUANT},
         g.res.vtcm_bytes, ((uint32_t)qurt_hvx_get_units() >> 8) & 255u,
         g.started, OXN_MAX_SLOTS, 1, DMA_MAX_2D_STRIDE, 3584, {0}
     };
@@ -1740,7 +1765,7 @@ static int do_cmd(oxn_remote_arg * pra) {
             for (int i = 0; i < OXN_MAX_SLOTS; i++) n += g.slot[i].bytes ? 1u : 0u;
             r->v[0] = g.res.vtcm_bytes; r->v[1] = (uint32_t) g.started; r->v[2] = n; r->v[3] = OXN_PROTO_VER;
             r->v[4] = OXN_CAPS_ALL; r->v[5] = OXN_VAE_BAND_V1;
-            r->v[6] = OXN_VAE_RESBLOCK_V1;
+            r->v[6] = OXN_VAE_RESBLOCK_V1; r->v[7] = OXN_VAE_GRAPH_V1;
             rc = 0; break;
         }
         default: rc = fail(r, OXN_E_BAD_OP, c->op); break;

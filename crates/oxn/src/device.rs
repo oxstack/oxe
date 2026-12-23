@@ -375,6 +375,7 @@ pub struct Device {
     caps: Option<u32>,
     vae_band_v1: bool,
     vae_resblock: bool,
+    vae_graph: bool,
     last_batch_vtcm: Option<u32>,
     imports: WeightImports,
     import_failed: bool,
@@ -422,6 +423,7 @@ impl Device {
             caps: None,
             vae_band_v1: false,
             vae_resblock: false,
+            vae_graph: false,
             last_batch_vtcm: None,
             imports: WeightImports::new(),
             import_failed: false,
@@ -856,6 +858,7 @@ impl Device {
         };
         self.caps = Some(rsp.v[4]);
         self.vae_band_v1 = rsp.v[5] == 0x56414504;
+        self.vae_graph = rsp.v[7] == 0x56414506;
         self.vae_resblock = rsp.v[6] == 0x56414505;
         *LIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner()) = self.caps;
         rsp.v[4]
@@ -2252,6 +2255,9 @@ impl Backend for Device {
     fn vae_band(&mut self, session: usize, [a, w, y, width, k]: [u32; 5]) -> Result<u32, String> {
         if !self.vae_band_v1 {
             return Err("missing VAE band ABI".into());
+        }
+        if ((k >> 16) & 127) >= 6 && !self.vae_graph {
+            return Err("missing VAE graph ABI".into());
         }
         if ((k >> 16) & 127) >= 4 && !self.vae_resblock {
             return Err("missing VAE ResBlock ABI".into());

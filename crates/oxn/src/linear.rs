@@ -693,20 +693,28 @@ pub enum VaeBand {
     Folded = 3,
     Norm = 4,
     NormResidual = 5,
+    Up2xPhase = 6,
+    NormStats = 7,
+    ResAct = 8,
 }
 
 impl VaeBand {
     pub fn fused(self) -> bool {
-        matches!(self, Self::Norm | Self::NormResidual)
+        matches!(
+            self,
+            Self::Norm | Self::NormResidual | Self::NormStats | Self::ResAct
+        )
     }
 
     // Called only after width and channels pass the band bounds.
     pub fn input_bytes(self, pitch: usize, k: usize, half: bool) -> usize {
-        if self.fused() {
+        if matches!(self, Self::NormStats | Self::ResAct) {
+            (if self == Self::ResAct { 36 } else { 20 }) * pitch + 16 * k + 128
+        } else if self.fused() {
             (if self == Self::NormResidual { 36 } else { 20 }) * pitch + 12 * k + 128
         } else {
             let channels = match self {
-                Self::Folded => 4 * k,
+                Self::Folded | Self::Up2xPhase => 4 * k,
                 Self::Reduce | Self::Shortcut => k / 2,
                 _ => k,
             };
@@ -715,7 +723,7 @@ impl VaeBand {
     }
 
     pub fn rows(self, pitch: usize) -> usize {
-        if pitch > 131072 || self == Self::Folded {
+        if pitch > 131072 || matches!(self, Self::Folded | Self::Up2xPhase) {
             4
         } else {
             8
@@ -735,10 +743,35 @@ fn resblock_wire_bounds() {
                 VaeBand::NormResidual.input_bytes(pitch, k, true),
                 input + 8 * 2 * pitch
             );
+            let wide = 16 * k + 128;
+            assert_eq!(
+                VaeBand::NormStats.input_bytes(pitch, k, true),
+                20 * pitch + wide
+            );
+            assert_eq!(
+                VaeBand::ResAct.input_bytes(pitch, k, true),
+                36 * pitch + wide
+            );
+            assert_eq!(
+                VaeBand::Up2xPhase.input_bytes(pitch, k, true),
+                6 * pitch + 32 * k
+            );
             let filter = 9 * k * k + (k / 32 * 768).next_multiple_of(2048);
             let end = 30 * pitch + filter + 7 * pitch + metadata.next_multiple_of(2048);
             assert!(end <= 8 << 20);
             assert_eq!(end % 2048, 0);
+            let stats_end = 33 * pitch
+                + filter
+                + 2 * (2 * pitch + 8 * k).next_multiple_of(2048)
+                + wide.next_multiple_of(2048);
+            let phase_end = 25 * pitch
+                + 16 * k * k
+                + (k / 8 * 768).next_multiple_of(2048)
+                + (32 * k).next_multiple_of(2048);
+            for end in [stats_end, phase_end] {
+                assert_eq!(end % 2048, 0);
+                assert!(end <= 8 << 20);
+            }
         }
     }
 }
@@ -2658,7 +2691,7 @@ impl NpuCtx {
         consume: impl FnOnce(&[u8]),
     ) -> Result<(u32, usize), String> {
         let (width, remaining, half) = dimensions;
-        let folded = kind == VaeBand::Folded;
+        let folded = matches!(kind, VaeBand::Folded | VaeBand::Up2xPhase);
         let reduce = matches!(kind, VaeBand::Reduce | VaeBand::Shortcut);
         let n = if reduce { k / 2 } else { k };
         let phases = if folded { 4 } else { 1 };
@@ -2672,7 +2705,7 @@ impl NpuCtx {
         if !matches!(k, 128 | 256 | 512)
             || width == 0
             || !width.is_multiple_of(64)
-            || (kind.fused() && !half)
+            || ((kind.fused() || kind == VaeBand::Up2xPhase) && !half)
             || width
                 > (if folded || kind.fused() {
                     131072
@@ -2694,7 +2727,8 @@ impl NpuCtx {
         let y = self.out_buf_info(session)?;
         let rows = kind.rows(width * k);
         let input = kind.input_bytes(width * k, k, half);
-        let output = (3 - usize::from(half)) * rows * width * n * phases;
+        let output = (3 - usize::from(half)) * rows * width * n * phases
+            + usize::from(matches!(kind, VaeBand::NormStats | VaeBand::ResAct)) * rows * 8 * k;
         let count = remaining.min(32).min(a.len / input).min(y.len / output);
         if count == 0
             || !b.be.supports_vae_band()
@@ -2742,6 +2776,20 @@ impl NpuCtx {
         let session = b.active_hold_session.unwrap_or(0);
         b.ensure_hold_session(session)?;
         b.be.vae_roof(session)
+    }
+
+    /// Opt-in tiled prefill. Use the same slot and offsets as a standalone
+    /// W8A8 call. The mapped input remains unnormalized after completion.
+    pub fn run_rms_w8a8(
+        &mut self,
+        session: usize,
+        args: &GemmW8a8Args,
+        gamma_slot: u32,
+        gamma_off: u32,
+    ) -> Result<GemmStats, String> {
+        let pair = BatchCmd::rms_quant_pair(args, gamma_slot, gamma_off, self.vtcm_bytes()?)
+            .ok_or("npu: invalid RMSNorm and W8A8 pair")?;
+        self.run_vtcm_ffn(session, &pair)
     }
 
     /// Execute a 45 TOPS INT8xINT8 HMX GEMM (`OXN_OP_GEMM_W8A8 = 18`) on `session`.
@@ -4662,9 +4710,7 @@ pub fn selective_klein_enabled() -> bool {
 }
 
 fn selective_klein(name: &str) -> Option<wfmt::W8a8Config> {
-    if !(name.starts_with("double_blocks.")
-        || name.starts_with("single_blocks.")
-        || name.starts_with("proj_out."))
+    if !(name.starts_with("double_blocks.") || name.starts_with("single_blocks."))
         || !selective_klein_enabled()
     {
         return None;
