@@ -1907,6 +1907,8 @@ pub struct Engine<'a> {
     /// tests: scale the fused attention output by (1 + this) (a deliberately degraded fused path)
     #[cfg(test)]
     fused_degrade: f32,
+    #[cfg(test)]
+    overlap_verify_kv8: bool,
     /// O-117 quality runner (bench / tests, `oxe fused-ref --candidate prefill-*`): batched
     /// prefill attention through the f32-attention reference over the same q and stored f16 KV
     #[cfg(any(test, feature = "f32-reference"))]
@@ -3109,6 +3111,8 @@ impl<'a> Engine<'a> {
             attn_check: None,
             #[cfg(test)]
             fused_degrade: 0.0,
+            #[cfg(test)]
+            overlap_verify_kv8: false,
             #[cfg(any(test, feature = "f32-reference"))]
             pf_ref: false,
             #[cfg(any(test, feature = "f32-reference"))]
@@ -10344,6 +10348,11 @@ impl<'a> Engine<'a> {
         let nkv = d.n_head_kv;
         let group = d.n_head / nkv;
         let is_q8 = matches!(self.kv, KvType::KV8);
+        // KV8 GPU prefix scores differ from plain CPU decode even when
+        // staged. Never let the experimental override change strict IDs.
+        if is_q8 && !self.is_fast_mode() {
+            return false;
+        }
         let vk_verify_forced = crate::vk_attn::verify_enabled_from_env();
         let vk_mode = crate::vk_attn::VkAttnMode::from_env()
             .effective_for_verify(self.is_fast_mode(), vk_verify_forced);
@@ -10386,9 +10395,15 @@ impl<'a> Engine<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let ai = self.att_index[l];
 
-        // Populate current lanes' K (and Q8 V) into the KV cache before the prepare barrier so
-        // both local-suffix reads and post-verify `commit_tree` see exact cache rows.
-        self.write_k(tss, l, pos0, qheads.clone());
+        // The attended ABBA probe can defer the local suffix. Keep production
+        // scheduling unchanged until that wins consistently on device.
+        #[cfg(test)]
+        let overlap = is_q8 && self.overlap_verify_kv8;
+        #[cfg(not(test))]
+        let overlap = false;
+        if !overlap {
+            self.write_k(tss, l, pos0, qheads.clone());
+        }
         if d.has_attn_gate && !self.attn_tiled && !self.kv.any8() {
             for (ln, ts) in tss.iter().enumerate() {
                 for h in qheads.clone() {
@@ -10407,18 +10422,22 @@ impl<'a> Engine<'a> {
         }
         if tid == 0 {
             let kv_hints = if !is_q8 {
-                Some((
+                Some(crate::vk_attn::VerifyKv::F16(
                     self.kcache.ptr_at(ai * nkv * self.n_ctx * hd).cast_const(),
                     self.n_ctx * hd,
                     self.vcache.ptr_at(self.vrow(ai, 0)).cast_const(),
                     self.v_stride,
                 ))
             } else {
-                None
+                Some(crate::vk_attn::VerifyKv::Packed(
+                    self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
+                    self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
+                    self.n_ctx,
+                ))
             };
             // SAFETY: tid == 0 owns Vulkan prepare; slot_ok published by ibar below.
             unsafe {
-                crate::vk_attn::mt_verify_prepare(is_q8, nl, d.n_head, nkv, pos0, scale, kv_hints);
+                crate::vk_attn::prepare_verify_kv(is_q8, nl, d.n_head, nkv, pos0, scale, kv_hints);
             }
         }
         self.ibar(ctx);
@@ -10464,9 +10483,16 @@ impl<'a> Engine<'a> {
         }
         self.ibar(ctx);
 
+        // SAFETY: the staging barrier publishes Q and prefix KV to thread 0.
+        let submitted = tid == 0 && unsafe { crate::vk_attn::mt_verify_submit_only() };
+        // GPU reads only [0,pos0). Workers own disjoint rows at pos0 and
+        // beyond. The barrier after the fence publishes both to the merge.
+        if overlap {
+            self.write_k(tss, l, pos0, qheads.clone());
+        }
         if tid == 0 {
-            // SAFETY: all Q and prefix KV staging complete; tid == 0 submits & waits on slot 0.
-            let ok = unsafe { crate::vk_attn::mt_verify_submit_and_wait() };
+            // SAFETY: only the submitting thread waits for this slot.
+            let ok = submitted && unsafe { crate::vk_attn::mt_wait(0) };
             crate::vk_attn::set_last_ok(ok);
         }
         self.ibar(ctx);
@@ -18012,6 +18038,64 @@ mod w5c_tests {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
     }
 
+    #[test]
+    #[ignore = "Adreno with OXE_VK_ATTN=1 and OXE_VK_VERIFY=1"]
+    fn live_verify_schedule() {
+        let path = std::env::temp_dir().join(format!("verify-{}.gguf", std::process::id()));
+        write_shape(&path, false, 8, 1, 128);
+        let (plan, ws, pool) = load_test_parts(&path, 4);
+        for pos in [257, 3073] {
+            let mut e = Engine::with_options(
+                &plan,
+                &ws,
+                EngineConfig {
+                    n_ctx: 4096,
+                    ..cfg512()
+                },
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: Some(KvType::KV8),
+                },
+            )
+            .unwrap();
+            let prefix: Vec<_> = (0..pos).map(|i| (i % 64) as u32).collect();
+            e.prefill_state_only(&pool, &prefix, 128);
+            let snap = e.save_recurrent();
+            let toks = [7, 19, 31, 45, 12, 23, 51, 60];
+            let plain = toks.map(|x| e.step(&pool, x));
+            e.restore_recurrent(&snap);
+            crate::vk_attn::set_last_ok(false);
+            assert_eq!(&e.verify(&pool, &toks)[..8], &plain);
+            assert!(!crate::vk_attn::last_ok());
+            e.restore_recurrent(&snap);
+            e.set_fast_config(0.1, 0., 0, false);
+            let mut reference = None;
+            for overlap in [false, true, true, false] {
+                e.overlap_verify_kv8 = overlap;
+                crate::vk_attn::set_last_ok(false);
+                let ids = e.verify(&pool, &toks);
+                assert!(crate::vk_attn::last_ok());
+                assert!((0..8).all(|ln| e.logits_lane(ln).iter().all(|v| v.is_finite())));
+                let logits: Vec<_> = (0..8)
+                    .flat_map(|ln| e.logits_lane(ln).iter().map(|x| x.to_bits()))
+                    .collect();
+                assert!(reference.get_or_insert_with(|| logits.clone()) == &logits);
+                e.restore_recurrent(&snap);
+                let now = std::time::Instant::now();
+                for _ in 0..48 {
+                    assert_eq!(e.verify(&pool, &toks), ids);
+                    e.restore_recurrent(&snap);
+                }
+                eprintln!(
+                    "pos={pos} overlap={overlap} tok/s={:.3}",
+                    384. / now.elapsed().as_secs_f64()
+                );
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn write_minicpm5_6layer_model(path: &Path) {
         write_router_fixture(path, false);
     }
@@ -18080,6 +18164,9 @@ mod w5c_tests {
     }
 
     fn write_router_width(path: &Path, packed: bool, k_used: u64) {
+        write_shape(path, packed, k_used, 2, 64);
+    }
+    fn write_shape(path: &Path, packed: bool, k_used: u64, nkvh: u64, hd: u64) {
         let mut w = GgufWriter {
             kv: vec![],
             n_kv: 0,
@@ -18089,8 +18176,6 @@ mod w5c_tests {
         let vocab = 64u64;
         let e = 256u64;
         let nh = 8u64;
-        let nkvh = 2u64;
-        let hd = 64u64;
         let aw = nh * hd;
         let kvw = nkvh * hd;
         let n_exp = 128u64;

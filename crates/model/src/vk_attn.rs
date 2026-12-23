@@ -280,6 +280,13 @@ pub(crate) const fn persist_q8_stage_begin(
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum VerifyKv {
+    F16(*const u16, usize, *const u16, usize),
+    // Full layer, equal K/V head strides measured in rows.
+    Packed(*const u8, *const u8, usize),
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{
@@ -6092,6 +6099,7 @@ mod imp {
         p_set_layouts: *const VkDescriptorSetLayout,
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct VkDescriptorBufferInfo {
         buffer: VkBuffer,
         offset: VkDeviceSize,
@@ -6978,6 +6986,7 @@ mod imp {
         pipe_q8_gqa6: VkPipeline,
         shader_verify_q8: VkShaderModule,
         pipe_verify_q8: VkPipeline,
+        packed_verify: Option<(VkShaderModule, VkPipeline)>,
         dpool: VkDescriptorPool,
         cpool: VkCommandPool,
         use_q8_dp4a: bool,
@@ -7039,6 +7048,10 @@ mod imp {
                 self.persist_q8_bytes = 0;
                 (self.f.vkDestroyCommandPool)(self.dev, self.cpool, null());
                 (self.f.vkDestroyDescriptorPool)(self.dev, self.dpool, null());
+                if let Some((shader, pipe)) = self.packed_verify {
+                    (self.f.vkDestroyPipeline)(self.dev, pipe, null());
+                    (self.f.vkDestroyShaderModule)(self.dev, shader, null());
+                }
                 (self.f.vkDestroyPipeline)(self.dev, self.pipe_verify_q8, null());
                 (self.f.vkDestroyShaderModule)(self.dev, self.shader_verify_q8, null());
                 if self.pipe_q8_gqa6 != 0 {
@@ -7681,6 +7694,12 @@ mod imp {
             )?;
 
             let mut eng = Self {
+                packed_verify: if ext_mem_host.is_some() || cfg!(test) {
+                    Self::make_pipeline_with_layout(&f, dev, include!("vk_verify_kv8.in"), pl_q8)
+                        .ok()
+                } else {
+                    None
+                },
                 f,
                 inst,
                 dev,
@@ -7710,6 +7729,7 @@ mod imp {
                 pipe_q8_gqa6,
                 shader_verify_q8,
                 pipe_verify_q8,
+
                 dpool,
                 cpool,
                 use_q8_dp4a,
@@ -10580,9 +10600,28 @@ mod imp {
             Ok(())
         }
 
+        // Both views alias the same read-only allocation. Bind as uint for
+        // payloads and f16 for scales, preserving the existing pipeline layout.
+        unsafe fn bind_packed_verify(&self, k: VkDescriptorBufferInfo, v: VkDescriptorBufferInfo) {
+            let s = &self.slots[0];
+            self.update_q8_dset(
+                s.dset_q8_zc,
+                &[
+                    Self::buf_info(&s.buf_q),
+                    k,
+                    k,
+                    v,
+                    v,
+                    Self::buf_info(&s.buf_out),
+                    Self::buf_info(&s.buf_gate),
+                ],
+            );
+        }
+
         /// Prepare slot 0 for Split-KV speculative verify over prefix `[0..pos0)`.
         /// Called ONLY by `ith == 0` before a barrier.
         ///
+        /// Packed hints must cover both full layers until host range eviction.
         /// When `!is_q8` and `kv_hints` provides page-aligned `(k_base, k_head_stride, vt_base,
         /// v_stride)` on an ICD exposing `VK_EXT_external_memory_host`, reuses cached `VkHostBuf`
         /// handles for `kcache`/`vcache` to eliminate per-step KV staging copies.
@@ -10596,7 +10635,7 @@ mod imp {
             h_kv: usize,
             pos0: usize,
             scale: f32,
-            kv_hints: Option<(*const u16, usize, *const u16, usize)>,
+            kv_hints: Option<super::VerifyKv>,
         ) -> Result<(), String> {
             if !is_q8 && self.pipe_verify_f16 == 0 {
                 return Err("vk-attn verify: shaderFloat16 unavailable".into());
@@ -10618,7 +10657,9 @@ mod imp {
             let mut zc_k_stride_kv: usize = 0;
             let mut zc_v_stride: usize = 0;
             if !is_q8 && self.zerocopy_enabled && self.ext_mem_host.is_some() {
-                if let Some((k_base, k_head_stride, vt_base, v_stride)) = kv_hints {
+                if let Some(super::VerifyKv::F16(k_base, k_head_stride, vt_base, v_stride)) =
+                    kv_hints
+                {
                     let kv_needed =
                         usize::from(!k_base.is_null()) + usize::from(!vt_base.is_null());
                     self.ensure_host_import_cache_headroom(0, kv_needed);
@@ -10644,7 +10685,43 @@ mod imp {
             let n_splits = Self::verify_n_splits(pos0, h_kv);
             let split_len = pos0.div_ceil(n_splits).div_ceil(16) * 16;
             let kv_stride = (pos0 + 63) & !63;
-            let need_kv_staging = is_q8 || zc_k_info.is_none() || zc_v_info.is_none();
+            // KV8 has one shared stride. Fall back as a pair for partial imports.
+            let packed = if is_q8
+                && self.packed_verify.is_some()
+                && self.zerocopy_enabled
+                && self.ext_mem_host.is_some()
+            {
+                kv_hints.and_then(|hint| {
+                    let super::VerifyKv::Packed(k, v, rows) = hint else {
+                        return None;
+                    };
+                    let bytes = rows.checked_mul(h_kv)?.checked_mul(Q8_0_ROW_BYTES)?;
+                    // Vulkan guarantees at least 128 MiB per storage descriptor.
+                    if rows < pos0 || bytes > 128 << 20 {
+                        return None;
+                    }
+                    self.ensure_host_import_cache_headroom(0, 2);
+                    let (buffer, range) = self.get_or_import_kv_host_buf(k.cast(), bytes)?;
+                    let ki = VkDescriptorBufferInfo {
+                        buffer,
+                        range,
+                        offset: 0,
+                    };
+                    let (buffer, range) = self.get_or_import_kv_host_buf(v.cast(), bytes)?;
+                    Some((
+                        ki,
+                        VkDescriptorBufferInfo {
+                            buffer,
+                            range,
+                            offset: 0,
+                        },
+                        rows,
+                    ))
+                })
+            } else {
+                None
+            };
+            let need_kv_staging = packed.is_none() && (zc_k_info.is_none() || zc_v_info.is_none());
             self.ensure_verify_capacity(t, h, h_kv, n_splits, kv_stride, need_kv_staging)?;
 
             let any_zc = !is_q8 && (zc_k_info.is_some() || zc_v_info.is_some());
@@ -10673,6 +10750,12 @@ mod imp {
                 self.update_f16_dset(s.dset_f16_zc, &bis);
             }
 
+            let kv_stride = if let Some((k, v, rows)) = packed {
+                self.bind_packed_verify(k, v);
+                rows
+            } else {
+                kv_stride
+            };
             let total_gcols = t * group;
             let grid_z = total_gcols.div_ceil(16) as u32;
             let pc = if !is_q8 {
@@ -10713,7 +10796,7 @@ mod imp {
             s.mt_is_q8 = is_q8;
             s.mt_tile = GqaTileKind::Gqa8;
             s.mt_shared_kv = false;
-            s.mt_use_zc_dset = any_zc;
+            s.mt_use_zc_dset = any_zc || packed.is_some();
             s.mt_zc_q = false;
             s.mt_zc_k = zc_k_info.is_some();
             s.mt_zc_v = zc_v_info.is_some();
@@ -10806,6 +10889,9 @@ mod imp {
             nth: usize,
         ) {
             let s = &self.slots[0];
+            if s.mt_use_zc_dset {
+                return;
+            }
             let h_kv = s.verify_h_kv;
             let pos0 = s.verify_pos0;
             let kv_stride = s.last_kv_stride;
@@ -10842,6 +10928,14 @@ mod imp {
                     s.dset_f16
                 };
                 (self.pipe_verify_f16, self.pl_f16, ds)
+            } else if s.mt_use_zc_dset {
+                (
+                    self.packed_verify
+                        .ok_or("missing packed verify pipeline")?
+                        .1,
+                    self.pl_q8,
+                    s.dset_q8_zc,
+                )
             } else {
                 (self.pipe_verify_q8, self.pl_q8, s.dset_q8)
             };
@@ -11254,7 +11348,12 @@ mod imp {
                 h_kv,
                 pos0,
                 scale,
-                Some((k_base, k_head_stride, vt_base, v_stride)),
+                Some(super::VerifyKv::F16(
+                    k_base,
+                    k_head_stride,
+                    vt_base,
+                    v_stride,
+                )),
             )?;
             std::ptr::copy_nonoverlapping(
                 q_f32,
@@ -11781,14 +11880,14 @@ mod imp {
     /// Only the coordinator may prepare an idle slot. Keep imported buffers live
     /// through completion and synchronize workers before staging.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn mt_verify_prepare(
+    pub(crate) unsafe fn prepare_verify_kv(
         is_q8: bool,
         t: usize,
         h: usize,
         h_kv: usize,
         pos0: usize,
         scale: f32,
-        kv_hints: Option<(*const u16, usize, *const u16, usize)>,
+        kv_hints: Option<super::VerifyKv>,
     ) -> bool {
         let st = global_state();
         let eng_opt = &mut *st.eng.get();
@@ -11860,16 +11959,16 @@ mod imp {
         }
     }
 
-    /// Submit + wait Split-KV verify kernel on slot 0 (`ith == 0` only, after staging barrier).
+    /// Submit Split-KV verify kernel on slot 0 (`ith == 0` only, after staging barrier).
     ///
     /// # Safety
     /// Only the coordinator may advance the prepared slot after the worker barrier.
     /// Exclude concurrent access to the engine until the next barrier.
-    pub unsafe fn mt_verify_submit_and_wait() -> bool {
+    pub(crate) unsafe fn mt_verify_submit_only() -> bool {
         let st = global_state();
         let eng_opt = &mut *st.eng.get();
         let ok = if let Some(eng) = eng_opt.as_mut() {
-            match eng.mt_verify_submit().and_then(|()| eng.wait_slot(0)) {
+            match eng.mt_verify_submit() {
                 Ok(()) => true,
                 Err(_) => {
                     *eng_opt = None;
@@ -14021,6 +14120,86 @@ mod imp {
         }
 
         #[test]
+        #[ignore = "requires Adreno Vulkan"]
+        fn packed_verify_abba() {
+            let mut eng = VkGqaAttn::open().unwrap();
+            assert!(eng.packed_verify.is_some());
+            eprintln!("host extension active: {}", eng.has_external_memory_host());
+            let mut seed = 123456;
+            let (t, h, heads) = (8, 16, 2);
+            let scale = 1. / 128f32.sqrt();
+            let masks: Vec<u16> = (1..=t).map(|i| (1 << i) - 1).collect();
+            for pos in [257, 8193] {
+                let stride = (pos + t) * Q8_0_ROW_BYTES;
+                let mut kv = vec![0u8; 2 * heads * stride];
+                for row in kv.as_chunks_mut::<Q8_0_ROW_BYTES>().0 {
+                    let data: [f32; 128] = std::array::from_fn(|_| lcg_f32(&mut seed));
+                    quant_q8_row(&data, row);
+                }
+                let (k, v) = kv.split_at(heads * stride);
+                let q: Vec<_> = (0..t * h * 128).map(|_| lcg_f32(&mut seed)).collect();
+                let mut out = vec![0f32; q.len()];
+                let mut reference = None;
+                for packed in [false, true, true, false] {
+                    // SAFETY: full head strides include the local suffix. Slot 0
+                    // is idle before staging, and fenced before CPU merge.
+                    unsafe {
+                        eng.mt_verify_prepare(true, t, h, heads, pos, scale, None)
+                            .unwrap();
+                        let slot = &mut eng.slots[0];
+                        std::ptr::copy_nonoverlapping(q.as_ptr(), slot.buf_q.ptr.cast(), q.len());
+                        if packed {
+                            // Exercise the imported layout even on ICDs without host import.
+                            for (buf, src) in [(&slot.buf_k, k), (&slot.buf_v, v)] {
+                                assert!(buf.size >= src.len() as u64);
+                                std::ptr::copy_nonoverlapping(
+                                    src.as_ptr(),
+                                    buf.ptr.cast(),
+                                    src.len(),
+                                );
+                            }
+                            slot.mt_pc.pad0 = (pos + t) as u32;
+                            slot.mt_use_zc_dset = true;
+                            let ki = VkGqaAttn::buf_info(&slot.buf_k);
+                            let vi = VkGqaAttn::buf_info(&slot.buf_v);
+                            eng.bind_packed_verify(ki, vi);
+                        }
+                        let mut step = || {
+                            eng.mt_verify_stage_kv_q8(k.as_ptr(), stride, v.as_ptr(), stride, 0, 1);
+                            eng.mt_verify_submit().unwrap();
+                            eng.wait_slot(0).unwrap();
+                            eng.mt_verify_merge_q8(
+                                &masks,
+                                k.as_ptr(),
+                                stride,
+                                v.as_ptr(),
+                                stride,
+                                null(),
+                                0,
+                                out.as_mut_ptr(),
+                                h * 128,
+                                0,
+                                1,
+                            );
+                        };
+                        step();
+                        let start = std::time::Instant::now();
+                        for _ in 0..32 {
+                            step();
+                        }
+                        eprintln!(
+                            "pos={pos} packed={packed} ms={:.4}",
+                            start.elapsed().as_secs_f64() * 1000. / 32.
+                        );
+                    }
+                    assert!(out.iter().all(|x| x.is_finite()));
+                    let bits: Vec<_> = out.iter().map(|x| x.to_bits()).collect();
+                    assert!(reference.get_or_insert_with(|| bits.clone()) == &bits);
+                }
+            }
+        }
+
+        #[test]
         #[expect(clippy::needless_range_loop)]
         fn vk_attn_live_adreno_verify_t8_t16_tree_and_chain_parity_vs_fattn() {
             use crate::engine::{fattn, MAX_LANES};
@@ -14399,7 +14578,12 @@ mod imp {
                         h_kv,
                         pos0,
                         scale,
-                        Some((k16.as_ptr(), n_ctx * hd, vt16.as_ptr(), n_ctx)),
+                        Some(crate::vk_attn::VerifyKv::F16(
+                            k16.as_ptr(),
+                            n_ctx * hd,
+                            vt16.as_ptr(),
+                            n_ctx,
+                        )),
                     )
                     .expect("mt_verify_prepare");
                     for ln in 0..t {
@@ -15967,14 +16151,14 @@ mod imp {
     #[allow(clippy::too_many_arguments)]
     /// # Safety
     /// This backend is unavailable and never dereferences the supplied pointers.
-    pub unsafe fn mt_verify_prepare(
+    pub(crate) unsafe fn prepare_verify_kv(
         _is_q8: bool,
         _t: usize,
         _h: usize,
         _h_kv: usize,
         _pos0: usize,
         _scale: f32,
-        _kv_hints: Option<(*const u16, usize, *const u16, usize)>,
+        _kv_hints: Option<super::VerifyKv>,
     ) -> bool {
         false
     }
@@ -16011,7 +16195,7 @@ mod imp {
 
     /// # Safety
     /// This backend is unavailable and never dereferences the supplied pointers.
-    pub unsafe fn mt_verify_submit_and_wait() -> bool {
+    pub(crate) unsafe fn mt_verify_submit_only() -> bool {
         false
     }
 
@@ -16095,8 +16279,42 @@ mod imp {
 pub use imp::{
     evict_host_range, mixed_gqa16_active, mt_copy_out, mt_copy_out_heads, mt_prepare,
     mt_prepare_head_range, mt_slot_ok, mt_stage_f16_vt, mt_stage_f16_vt_heads, mt_stage_q8,
-    mt_stage_q8_heads, mt_submit, mt_verify_merge_f16_vt, mt_verify_merge_q8, mt_verify_prepare,
-    mt_verify_stage_kv_f16_vt, mt_verify_stage_kv_q8, mt_verify_stage_q_head,
-    mt_verify_submit_and_wait, mt_wait, try_run_f16_vt, try_run_q8, verify_zerocopy_active,
-    VkAttnPending, VkGqaAttn,
+    mt_stage_q8_heads, mt_submit, mt_verify_merge_f16_vt, mt_verify_merge_q8,
+    mt_verify_stage_kv_f16_vt, mt_verify_stage_kv_q8, mt_verify_stage_q_head, mt_wait,
+    try_run_f16_vt, try_run_q8, verify_zerocopy_active, VkAttnPending, VkGqaAttn,
 };
+
+pub(crate) use imp::{mt_verify_submit_only, prepare_verify_kv};
+
+/// Prepare with optional F16 host hints.
+///
+/// # Safety
+/// Only the coordinator may prepare an idle slot. Keep imported buffers
+/// live until eviction and synchronize workers before staging.
+pub unsafe fn mt_verify_prepare(
+    is_q8: bool,
+    t: usize,
+    h: usize,
+    h_kv: usize,
+    pos0: usize,
+    scale: f32,
+    hints: Option<(*const u16, usize, *const u16, usize)>,
+) -> bool {
+    prepare_verify_kv(
+        is_q8,
+        t,
+        h,
+        h_kv,
+        pos0,
+        scale,
+        hints.map(|(k, ks, v, vs)| VerifyKv::F16(k, ks, v, vs)),
+    )
+}
+
+/// Submit and fence the prepared verify slot.
+///
+/// # Safety
+/// Only the coordinator may advance the slot after the staging barrier.
+pub unsafe fn mt_verify_submit_and_wait() -> bool {
+    mt_verify_submit_only() && mt_wait(0)
+}
