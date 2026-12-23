@@ -1,9 +1,9 @@
 #version 450
 #extension GL_EXT_integer_dot_product : require
 // One lane decodes four consecutive K steps for a column, reusing each
-// packed weight across up to nine activation rows. No unpacked weight arena.
+// packed weight across up to sixteen activation rows. No unpacked weight arena.
 layout(local_size_x=128) in;
-layout(binding=0,std430) readonly buffer Streams { uint w[]; };
+layout(binding=0,std430) readonly buffer Streams { uvec4 weights[]; };
 layout(binding=1,std430) readonly buffer Input {
     uint total, blocks, rows, raw;
     float unit;
@@ -11,7 +11,9 @@ layout(binding=1,std430) readonly buffer Input {
     int data[]; // row scales, then [M,blocks,34] (sum, alpha, 32 packed words)
 };
 layout(binding=2,std430) writeonly buffer Output { int y[]; };
-layout(push_constant) uniform Panel { uint start; };
+layout(push_constant) uniform Panel { uint command; };
+// All tiles contain a multiple of four words, including the coarse ring.
+uint wordAt(uint i) { return weights[i>>2][i&3]; }
 const uint mask = 0x0f0f0f0fu;
 const uvec4 k0 = uvec4(0xA4B0A0D3u,0x56A38BFBu,0x67BC822Du,0xED744423u);
 const uvec4 k1 = uvec4(0xCA260199u,0xE0A3BAE7u,0x30541CA5u,0x6764AA37u);
@@ -22,15 +24,15 @@ uint windowAt(uint base, uint t) {
     uint end = (t+1)*B;
     uint i = (end-1)/32;
     uint shift = (-end)&31;
-    uint x = w[base+i] >> shift;
-    if (shift!=0) x |= w[base+(i == 0u ? 2u*B-1u : i-1u)] << (32-shift);
+    uint x = wordAt(base+i) >> shift;
+    if (shift!=0) x |= wordAt(base+(i == 0u ? 2u*B-1u : i-1u)) << (32-shift);
     return B==6 ? x & 0xffffffu : x;
 }
 #endif
 
 uvec4 decode(uint base, uint r) {
 #if B == 8
-    uint prev = w[base+((r+15)&15)], cur = w[base+r];
+    uint prev = wordAt(base+((r+15)&15)), cur = wordAt(base+r);
     uvec4 x = uvec4((prev<<8)|(cur>>24), (prev<<16)|(cur>>16), (prev<<24)|(cur>>8), cur);
 #else
     uvec4 x = uvec4(windowAt(base,r*4),windowAt(base,r*4+1),
@@ -53,11 +55,13 @@ uvec4 decode(uint base, uint r) {
     // No lane can exceed 240, so these additions never carry between bytes.
     uint f = base+2*B;
 #if F == 1
-    q += ((uvec4(w[f+r/2] >> ((r%2)*4)) >> uvec4(0,1,2,3)) & 0x01010101u)*8;
+    q += ((uvec4(wordAt(f+r/2) >> ((r%2)*4)) >> uvec4(0,1,2,3)) & 0x01010101u)*8;
 #elif F == 2
-    q += ((uvec4(w[f+r]) >> uvec4(0,2,4,6)) & 0x03030303u)*4;
+    q += ((uvec4(wordAt(f+r)) >> uvec4(0,2,4,6)) & 0x03030303u)*4;
 #elif F == 4
-    uint lo = w[f+r*2], hi = w[f+r*2+1];
+    uvec4 pair = weights[(f>>2)+(r>>1)];
+    uvec2 fine = (r&1)==0 ? pair.xy : pair.zw;
+    uint lo = fine.x, hi = fine.y;
     q += (uvec4(lo,lo>>4,hi,hi>>4)&mask)*4;
 #endif
     return q;
@@ -68,21 +72,34 @@ uvec4 decode(uint base, uint r) {
 // Alternate two banks so loading the next contiguous activation stripes
 // cannot overwrite a slower lane's current block. The intervening barrier
 // also orders reads before the same bank is reused two iterations later.
-shared int cache[2*32*ROWS];
-#define ACT cache
-#else
-#define ACT data
+shared ivec4 cache[2*8*ROWS];
+// The six-word header plus two metadata words align even records.
+// Odd records straddle vectors. The host reserves at least 128 trailing
+// words beyond the padded records, keeping the last vector in bounds.
+layout(binding=1,std430) readonly buffer Vectors { ivec4 packed[]; };
+ivec4 activation(uint pos) {
+    ivec4 a = packed[pos/4];
+    if ((pos&2)==0) return a;
+    return ivec4(a.zw,packed[pos/4+1].xy);
+}
+
 #endif
 int dot16(int sum, uint a, uvec4 q) {
-    sum += dotPacked4x8EXT(ACT[a],q.x);
-    sum += dotPacked4x8EXT(ACT[a+1],q.y);
-    sum += dotPacked4x8EXT(ACT[a+2],q.z);
-    sum += dotPacked4x8EXT(ACT[a+3],q.w);
+#if ROWS >= 6
+    ivec4 x = cache[a];
+#else
+    ivec4 x = ivec4(data[a],data[a+1],data[a+2],data[a+3]);
+#endif
+    sum += dotPacked4x8EXT(x.x,q.x);
+    sum += dotPacked4x8EXT(x.y,q.y);
+    sum += dotPacked4x8EXT(x.z,q.z);
+    sum += dotPacked4x8EXT(x.w,q.w);
     return sum;
 }
 
 void main() {
-    uint cols = min(width & 0x7fffffffu,total-start);
+    uint start = (command & 65535u)*16;
+    uint cols = command==0 ? width & 0x7fffffffu : (command>>16)*16;
     uint n = gl_GlobalInvocationID.x;
 #if ROWS >= 6
     // Tail lanes must reach every barrier. Clamp their weight read
@@ -95,7 +112,9 @@ void main() {
     uint stripes = raw!=0 ? blocks : 1;
     uint first = gl_GlobalInvocationID.y/stripes*ROWS;
     // Constant initializers avoid a dynamic array clear in each K block.
-#if ROWS == 9
+#if ROWS == 16
+    precise float z[16] = float[16](0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+#elif ROWS == 9
     precise float z[9] = float[9](0,0,0,0,0,0,0,0,0);
 #elif ROWS >= 6
     precise float z[8] = float[8](0,0,0,0,0,0,0,0);
@@ -104,11 +123,13 @@ void main() {
 #endif
     for (uint b=gl_GlobalInvocationID.y%stripes; b<blocks; b+=stripes) {
 #if ROWS >= 6
-        uint bank = (b & 1u)*32*ROWS;
-        for (uint i=gl_LocalInvocationIndex; i<32*ROWS; i+=gl_WorkGroupSize.x)
-            cache[bank+i] = data[total+((first+i/32)*blocks+b)*34+2+i%32];
+        uint bank = (b & 1u)*8*ROWS;
+        for (uint i=gl_LocalInvocationIndex; i<8*ROWS; i+=gl_WorkGroupSize.x)
+            cache[bank+i] = activation(8+total+((first+i/8)*blocks+b)*34+4*(i%8));
         barrier();
-#if ROWS == 9
+#if ROWS == 16
+        int acc[16] = int[16](0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+#elif ROWS == 9
         int acc[9] = int[9](0,0,0,0,0,0,0,0,0);
 #else
         int acc[8] = int[8](0,0,0,0,0,0,0,0);
@@ -120,7 +141,7 @@ void main() {
             uint tile = (8*b+j)*(cols/16)+n/16;
             uvec4 q = decode(tile*(2*B+8*F),n%16);
 #if ROWS >= 6
-            uint stride = 32, a = bank+j*4;
+            uint stride = 8, a = bank+j;
 #else
             uint stride = blocks*34;
             uint a = total+(first*blocks+b)*34+2+j*4;
@@ -140,7 +161,16 @@ void main() {
             acc[6] = dot16(acc[6],a+6*stride,q);
             acc[7] = dot16(acc[7],a+7*stride,q);
 #endif
-#if ROWS == 9
+#if ROWS == 16
+            acc[8] = dot16(acc[8],a+8*stride,q);
+            acc[9] = dot16(acc[9],a+9*stride,q);
+            acc[10] = dot16(acc[10],a+10*stride,q);
+            acc[11] = dot16(acc[11],a+11*stride,q);
+            acc[12] = dot16(acc[12],a+12*stride,q);
+            acc[13] = dot16(acc[13],a+13*stride,q);
+            acc[14] = dot16(acc[14],a+14*stride,q);
+            acc[15] = dot16(acc[15],a+15*stride,q);
+#elif ROWS == 9
             acc[8] = dot16(acc[8],a+8*stride,q);
 #endif
         }

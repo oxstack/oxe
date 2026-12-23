@@ -8,6 +8,7 @@ description = "Qwen3.8-Flash-Next (qwen4exp) M0 timing prototype: multi-shard GG
 build = "build.rs"
 
 [dependencies]
+oxe-core = { path = "../oxe-core", optional = true }
 model = { path = "../model", optional = true, features = ["hyperdrive"] }
 gguf = { path = "../gguf" }
 fitq = { path = "../fitq" }
@@ -34,7 +35,7 @@ lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-enc
 
 [features]
 fitq-testkit = []
-fitq-adreno = ["dep:oxe-gpu"]
+fitq-adreno = ["dep:oxe-gpu", "dep:oxe-core"]
 # Offline v2 packing only. Allocate trellis searches by down-column energy.
 stq-fisher = []
 hyperdrive = ["dep:model", "npu-prefill"]

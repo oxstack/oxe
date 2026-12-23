@@ -7,6 +7,7 @@
 #include <time.h>
 #include <unistd.h>
 
+extern void fitq_bf16_decode(const uint16_t *, const float *, float *, size_t);
 extern void fitq_bf16_ordered(const uint16_t *, const float *, float *, size_t,
                               size_t, size_t);
 
@@ -60,6 +61,30 @@ static int verify(void) {
           return 1;
         }
       }
+      if (t == 1) {
+        // Exercise the odd panel register and the scalar K tail independently.
+        uint16_t *panels = guard(4 * nw);
+        float *decoded = guard(128);
+        for (int i = 0; i < k; i++)
+          x[i] = (i - 17) * 0.0137f;
+        for (int i = 0; i < 32 * k; i++)
+          panels[i] = 0x3a00 + (i * 37 % 1200);
+        for (int j = 0; j < 32; j++) {
+          float sum = 0;
+          for (int i = 0; i < k; i++) {
+            int index = (j / 8 * k + i) * 8 + j % 8;
+            sum += bits((uint32_t)panels[index] << 16) * x[i];
+          }
+          ref[j] = sum;
+        }
+        fitq_bf16_decode(panels, x, decoded, k);
+        if (memcmp(decoded, ref, 128)) {
+          fprintf(stderr, "decode bit mismatch K=%d", k);
+          return 1;
+        }
+        release(decoded, 128);
+        release(panels, 4 * nw);
+      }
       release(x, nx);
       release(w, nw);
       release(y, ny);
@@ -79,7 +104,8 @@ int main(int argc, char **argv) {
   if (argc == 1)
     return verify();
   int block = atoi(argv[1]);
-  if (argc != 3 || block <= 0 || block > N || block % 8 || N % block)
+  int tile = argc == 4 ? atoi(argv[3]) : 8;
+  if ((argc != 3 && argc != 4) || tile < 1 || tile > 8 || block <= 0 || block > N || block % 8 || N % block)
     return 2;
   for (int i = 0; i < N * K; i++)
     w[i] = 0x3c00 + (i % 720);
@@ -89,10 +115,10 @@ int main(int argc, char **argv) {
   size_t calls = 0;
   do {
     for (int b = 0; b < N; b += block)
-      for (int i = 0; i < T; i += 8)
+      for (int i = 0; i + tile <= T; i += tile)
         for (int j = b; j < b + block; j += 8)
-          fitq_bf16_ordered(w + j * K, x + i * K, y + i * N + j, K, N * 4, 8);
-    calls += T * N / 64;
+          fitq_bf16_ordered(w + j * K, x + i * K, y + i * N + j, K, N * 4, tile);
+    calls += (T / tile) * (N / 8);
     elapsed = ns() - start;
   } while (elapsed < duration);
   printf("%.3f\n", elapsed / calls);

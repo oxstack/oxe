@@ -531,7 +531,9 @@ fn greedy_across_panels() {
     };
     let scales = vec![1.; shape.n];
     let signs = vec![0; shape.n / 8];
-    let plan = Plan::load(shape, Mode::Scaled, |offset, dst| {
+    // A 25% calibrated CPU suffix creates nonuniform descriptor widths.
+    let prefix = shape.n - shape.n / 4 / 128 * 128;
+    let plan = Plan::load_prefix(shape, Mode::Scaled, prefix, |offset, dst| {
         for (i, x) in dst.iter_mut().enumerate() {
             *x = random(i + offset);
         }
@@ -543,7 +545,7 @@ fn greedy_across_panels() {
         .unwrap()
         .with_inverse(&signs)
         .unwrap();
-    for m in [1, 6, 7, 8, 9, 12, 16] {
+    for m in [1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
         let b = Batch::new(Shape { m, ..shape });
         let mut reference = vec![0.; shape.n * m];
         plan.submit_async(m, &b.a, &b.s, &b.alpha, 0.125, false)
@@ -557,7 +559,28 @@ fn greedy_across_panels() {
             .finish_greedy()
             .unwrap();
         eprintln!("greedy m={m} time={:?}", start.elapsed());
-        for (row, winner) in reference.chunks_exact_mut(shape.n).zip(winners) {
+        let partial = plan
+            .submit_packed(m, 0.125, PackedOutput::GreedyPrefix(prefix), |records| {
+                for (i, record) in records.iter_mut().enumerate() {
+                    record[0] = b.s[i] as u32;
+                    record[1] = b.alpha[i].to_bits();
+                    for (word, four) in record[2..]
+                        .iter_mut()
+                        .zip(b.a[i * 128..].as_chunks::<4>().0)
+                    {
+                        *word = u32::from_le_bytes(four.map(|v| v as u8));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap()
+            .finish_greedy()
+            .unwrap();
+        for ((row, winner), part) in reference
+            .chunks_exact_mut(shape.n)
+            .zip(winners)
+            .zip(partial)
+        {
             for block in row.as_chunks_mut::<128>().0 {
                 for step in [1, 2, 4, 8, 16, 32, 64] {
                     for pair in block.chunks_exact_mut(step * 2) {
@@ -573,6 +596,8 @@ fn greedy_across_panels() {
             }
             let id = (1..row.len()).fold(0, |i, j| if row[j] > row[i] { j } else { i });
             assert_eq!(winner, Some((row[id], id as u32)));
+            let id_prefix = (1..prefix).fold(0, |i, j| if row[j] > row[i] { j } else { i });
+            assert_eq!(part, Some((row[id_prefix], id_prefix as u32)));
             if m == 1 {
                 let second = row[..id]
                     .iter()

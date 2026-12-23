@@ -1,4 +1,5 @@
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x=64) in;
 layout(binding=1,std430) buffer Input {
     uint total, blocks, rows, raw;
@@ -20,28 +21,51 @@ bool wins(float a, uint i, float b, uint j) {
 // Only a single adaptive proposal requests a runner-up. The upper half of
 // v is free after the last butterfly, and row one's pair is unused.
 bool wantMargin() { return (width & 0x80000000u) != 0u; }
-void reducePairs(uint i) {
-    barrier();
-    for (uint step=32; step>0; step/=2) {
-        if (i<step) {
-            if (wantMargin())
-                v[i+64] = max(max(v[i+64],v[i+step+64]),min(v[i],v[i+step]));
-            if (wins(v[i+step],ids[i+step],v[i],ids[i])) {
-                v[i] = v[i+step];
-                ids[i] = ids[i+step];
+// One winner per subgroup. Only a 32-wide device needs a shared merge.
+void reducePairs(uint i, float score, uint id, float second) {
+    for (uint step=min(64u,gl_SubgroupSize)/2; step>0; step/=2) {
+        float other = subgroupShuffleXor(score,step);
+        uint candidate = subgroupShuffleXor(id,step);
+        if (wantMargin())
+            second = max(max(second,subgroupShuffleXor(second,step)),min(score,other));
+        if (wins(other,candidate,score,id)) {
+            score = other;
+            id = candidate;
+        }
+    }
+    if (gl_SubgroupInvocationID==0) {
+        v[gl_SubgroupID] = score;
+        v[64+gl_SubgroupID] = second;
+        ids[gl_SubgroupID] = id;
+    }
+    if (gl_SubgroupSize==32) {
+        barrier();
+        if (i==0) {
+            if (wantMargin()) v[64] = max(max(v[64],v[65]),min(v[0],v[1]));
+            if (wins(v[1],ids[1],v[0],ids[0])) {
+                v[0]=v[1];
+                ids[0]=ids[1];
             }
         }
-        barrier();
     }
+}
+// Ordered Sylvester transform. Each lane owns both halves of the rotation.
+float butterfly(float x, uint i) {
+    for (uint step=1;step<min(64u,gl_SubgroupSize);step*=2) {
+        precise float y = subgroupShuffleXor(x,step);
+        precise float z = (i&step)==0 ? x+y : y-x;
+        x = z;
+    }
+    return x;
 }
 void main() {
     uint row = gl_WorkGroupID.y;
     if (row >= rows) return;
-    uint start = command & 0x7fffffffu;
-    uint cols = min(width & 0x7fffffffu, total-start);
+    uint start = (command & 65535u)*16;
+    uint cols = start==0 ? width & 0x7fffffffu : ((command>>16)&32767u)*16;
     uint block = gl_WorkGroupID.x;
     uint base = row*cols + block*128;
-    uint i = gl_LocalInvocationIndex;
+    uint i = gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID;
     if ((command & 0x80000000u) != 0u) {
         // Fold all rotation blocks into the same pair across ordered panels.
         uint dst = data.length()-total/32-128+row*2;
@@ -63,10 +87,7 @@ void main() {
                 winner = y[src+1];
             }
         }
-        v[i] = best;
-        if (wantMargin()) v[i+64] = second;
-        ids[i] = winner;
-        reducePairs(i);
+        reducePairs(i,best,winner,second);
         if (i==0) {
             data[dst] = floatBitsToUint(v[0]);
             data[dst+1] = ids[0];
@@ -74,28 +95,25 @@ void main() {
         }
         return;
     }
-    v[i] = uintBitsToFloat(y[base+i]);
-    v[i+64] = uintBitsToFloat(y[base+i+64]);
-    barrier();
-    for (uint step=1; step<128; step*=2) {
-        uint lo = i + (i & ~(step-1));
-        precise float a = v[lo], b = v[lo+step];
-        precise float sum = a+b, diff = a-b;
-        v[lo] = sum;
-        v[lo+step] = diff;
+    precise float lo = butterfly(uintBitsToFloat(y[base+i]),i);
+    precise float hiPart = butterfly(uintBitsToFloat(y[base+i+64]),i);
+    if (gl_SubgroupSize==32) {
+        v[i] = lo;
+        v[i+64] = hiPart;
+        barrier();
+        precise float p = v[i^32], q = v[(i^32)+64];
+        lo = i<32 ? lo+p : p-lo;
+        hiPart = i<32 ? hiPart+q : q-hiPart;
         barrier();
     }
     uint id = start + block*128 + i;
     uint sign = data.length()-total/32+id/32;
-    precise float a = v[i] * 0.08838834764831845;
-    precise float b = v[i+64] * 0.08838834764831845;
+    precise float a = (lo+hiPart) * 0.08838834764831845;
+    precise float b = (lo-hiPart) * 0.08838834764831845;
     if (((data[sign] >> (i%32))&1)!=0) a = -a;
     if (((data[sign+2] >> (i%32))&1)!=0) b = -b;
     bool hi = wins(b,id+64,a,id);
-    if (wantMargin()) v[i+64] = min(a,b);
-    v[i] = hi ? b : a;
-    ids[i] = hi ? id+64 : id;
-    reducePairs(i);
+    reducePairs(i,hi ? b : a,hi ? id+64 : id,min(a,b));
     if (i==0) {
         if (wantMargin()) y[base] = floatBitsToUint(v[64]);
         uint outIndex = rows*cols + base/64;

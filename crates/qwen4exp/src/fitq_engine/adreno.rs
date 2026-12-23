@@ -10,7 +10,7 @@ pub(super) struct Head {
     single: [Vec<f32>; 2],
     burst: Vec<f32>,
     width: usize,
-    split: bool,
+    cpu_cols: usize,
 }
 impl Head {
     pub(super) fn recycle(&mut self, out: Vec<f32>) {
@@ -18,7 +18,7 @@ impl Head {
             if let Some(slot) = self.single.iter_mut().find(|v| v.is_empty()) {
                 *slot = out;
             }
-        } else if !out.is_empty() && out.len() <= 9 * self.width {
+        } else if !out.is_empty() && out.len() <= 16 * self.width {
             self.burst = out;
         }
     }
@@ -38,7 +38,12 @@ pub(super) fn load(m: &Matrix<'_>, split: bool) -> Result<Head> {
         k: m.plan.k,
         n: m.plan.n,
     };
-    let plan = Plan::load_partitioned(shape, Mode::Scaled, split, |offset, dst| {
+    let cpu_cols = if split {
+        shape.n / 2
+    } else {
+        calibrated_columns(shape.n)?
+    };
+    let plan = Plan::load_prefix(shape, Mode::Scaled, shape.n - cpu_cols, |offset, dst| {
         for (word, b) in dst.iter_mut().zip(&m.weights.as_chunks::<4>().0[offset..]) {
             *word = u32::from_le_bytes(*b);
         }
@@ -54,7 +59,7 @@ pub(super) fn load(m: &Matrix<'_>, split: bool) -> Result<Head> {
         single: Default::default(),
         burst: Vec::new(),
         width: m.plan.n,
-        split,
+        cpu_cols,
     })
 }
 // Write each A8 block directly into its final coherent Vulkan record.
@@ -128,7 +133,7 @@ pub(super) fn run_greedy(
     if !(1..=128).contains(&rows) || !x.len().is_multiple_of(m.plan.k) {
         return Err(invalid());
     }
-    if head.split && (6..=9).contains(&rows) {
+    if head.cpu_cols != 0 && (6..=16).contains(&rows) {
         // Finish MTP before assigning the same worker pool to the CPU suffix.
         during(exec)?;
         return split_greedy(head, m, x, exec);
@@ -157,24 +162,25 @@ fn split_greedy(
     exec: &Executor<'_, '_>,
 ) -> Result<Vec<Option<u32>>> {
     let rows = x.len() / m.plan.k;
-    let half = m.plan.n / 2;
-    let pending = submit(head, exec, m, x, PackedOutput::GreedyHalf)?;
+    let suffix = head.cpu_cols;
+    let prefix = m.plan.n - suffix;
+    let pending = submit(head, exec, m, x, PackedOutput::GreedyPrefix(prefix))?;
     let mut a = Vec::new();
     crate::fitq_experts::prepare_into(m, x, &mut a)?;
     // Fixed stripes keep the temporary scores bounded and allow a single join.
     const STRIPE: usize = 128 * 32;
-    let mut local = vec![None; half.div_ceil(STRIPE) * rows];
+    let mut local = vec![None; suffix.div_ceil(STRIPE) * rows];
     parallel(exec.team(), &mut local, rows, |off, dst| {
         let mut scores = vec![0.; STRIPE * rows];
         for (j, slots) in dst.chunks_exact_mut(rows).enumerate() {
             let start = (off / rows + j) * STRIPE;
-            let width = STRIPE.min(half - start);
+            let width = STRIPE.min(suffix - start);
             let scores = &mut scores[..rows * width];
-            m.tile(half + start, &a, rows, scores)?;
+            m.tile(prefix + start, &a, rows, scores)?;
             for (slot, row) in slots.iter_mut().zip(scores.chunks_exact(width)) {
                 *slot = greedy(row)
                     .ok()
-                    .map(|i| (row[i], (half + start + i) as u32));
+                    .map(|i| (row[i], (prefix + start + i) as u32));
             }
         }
         Ok(())
@@ -211,7 +217,7 @@ pub(super) fn run(
             .find(|v| !v.is_empty())
             .map(std::mem::take)
             .unwrap_or_default()
-    } else if rows <= 9 {
+    } else if rows <= 16 {
         std::mem::take(&mut head.burst)
     } else {
         Vec::new()
@@ -312,7 +318,7 @@ fn native_rotated_head_parity() {
     }
     // Recycled storage must be completely overwritten, including a partial
     // dispatch bucket. Check both draft and K=5 and K=8 verification sizes.
-    for rows in [1, 6, 9] {
+    for rows in [1, 6, 9, 16] {
         let x = vec![0.25; rows * cpu.s.d];
         let mut first = gpu.logits(&mut Executor::Cpu, &x).unwrap();
         let ptr = first.as_ptr();
@@ -369,7 +375,7 @@ fn native_rotated_head_parity_split() {
         m.scales = std::borrow::Cow::Borrowed(values);
         m.checked = Default::default();
         let mut head = load(&m, true).unwrap();
-        for rows in [1, 6, 7, 8, 9] {
+        for rows in [1, 6, 7, 8, 9, 10, 12, 15, 16] {
             let x: Vec<_> = (0..m.plan.k * rows)
                 .map(|i| (i % 31) as f32 - 15.)
                 .collect();
@@ -387,4 +393,27 @@ fn native_rotated_head_parity_split() {
             }
         }
     }
+}
+
+// Explicit --verify-split keeps its original 50% override.
+fn calibrated_columns(n: usize) -> Result<usize> {
+    use std::io::Read;
+    let Some(root) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".config")))
+    else {
+        return Ok(0);
+    };
+    let file = match std::fs::File::open(root.join("oxe/plan.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        v => v?,
+    };
+    let mut json = String::new();
+    file.take(65537).read_to_string(&mut json)?;
+    if json.len() > 65536 {
+        return Err(invalid());
+    }
+    let plan: oxe_core::calibrate::PlanProfile = json.parse()?;
+    Ok(plan.split_rows(n as u64) as usize)
 }

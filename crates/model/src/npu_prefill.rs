@@ -7320,15 +7320,16 @@ impl Prefill {
     pub(crate) fn launch_bank_pair(
         &self,
         session: usize,
-        first: oxn::MoeFfnArgs,
-        second: oxn::MoeFfnArgs,
+        first: &MoeBatchPlan,
+        second: &MoeBatchPlan,
     ) -> WaveLaunch {
         debug_assert!(self.moe_pass_enabled(session));
         let job = MoeDispatch {
             session,
-            first,
-            split: None,
-            next_bank: Some(second),
+            first: first.args_a,
+            split: first.args_b,
+            next_bank: Some(second.args_a),
+            next_split: second.args_b,
         };
         WaveLaunch::new(usize::from(self.enqueue_moe(job).is_ok()), 1)
     }
@@ -7341,6 +7342,7 @@ impl Prefill {
                 first: wave.args_a,
                 split: wave.args_b,
                 next_bank: None,
+                next_split: None,
             };
             return WaveLaunch::new(usize::from(self.enqueue_moe(job).is_ok()), 1);
         }
@@ -7364,6 +7366,7 @@ impl Prefill {
             first: args,
             split: None,
             next_bank: None,
+            next_split: None,
         })
     }
 

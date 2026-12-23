@@ -446,6 +446,8 @@ pub struct MoeDispatch {
     pub first: MoeFfnArgs,
     pub split: Option<MoeFfnArgs>,
     pub next_bank: Option<MoeFfnArgs>,
+    /// Optional second descriptor table of the second physical bank.
+    pub next_split: Option<MoeFfnArgs>,
 }
 
 /// One FIFO entry per bank, with physical RPC statistics charged once.
@@ -466,15 +468,21 @@ impl MoeDispatch {
     }
 
     pub fn run(&self, ctx: &NpuCtx) -> Result<GemmStats, String> {
+        if self.next_bank.is_none() && self.next_split.is_some() {
+            return Err("npu: missing second MoE bank".into());
+        }
         if self.split.is_none() && self.next_bank.is_none() {
             return ctx.run_moe_ffn(self.session, &self.first);
         }
         if !ctx.full_pass || ctx.packing_failed {
             return Err("npu: resident MoE pass unavailable".into());
         }
-        let mut cmds = [BatchCmd::moe_ffn(&self.first); 3];
+        let mut cmds = [BatchCmd::moe_ffn(&self.first); 4];
         let mut count = 1;
-        for args in [self.split, self.next_bank].into_iter().flatten() {
+        for args in [self.split, self.next_bank, self.next_split]
+            .into_iter()
+            .flatten()
+        {
             cmds[count] = BatchCmd::moe_ffn(&args);
             count += 1;
         }
@@ -511,6 +519,27 @@ impl MoeDispatch {
             1
         }
     }
+}
+
+// The private builder emits all gates before all down partials. Interleave
+// only one-to-one edges. Each down writes a distinct output chunk and the
+// host still sums those chunks in the original order.
+fn interleave_private_edges(cmds: &mut [BatchCmd], chunks: usize, vtcm: u32) -> bool {
+    if !(2..=BATCH_MAX as usize / 2).contains(&chunks) || cmds.len() != 2 * chunks {
+        return false;
+    }
+    let (gates, downs) = cmds.split_at(chunks);
+    if gates
+        .iter()
+        .zip(downs)
+        .any(|(&g, &d)| crate::ffn_edge_bytes(&[g, d], vtcm).is_none())
+    {
+        return false;
+    }
+    for i in 1..chunks {
+        cmds[2 * i - 1..chunks + i].rotate_right(1);
+    }
+    true
 }
 
 pub struct NpuCtx {
@@ -1924,6 +1953,17 @@ impl NpuCtx {
             if self.vtcm_ffn && crate::ffn_edge_bytes(&cmds, st.be.vtcm_bytes()).is_some() {
                 (
                     st.submit_with_prepare(session, &cmds, crate::BATCH_F_VTCM_FFN, prepare)?,
+                    1,
+                )
+            } else if self.vtcm_ffn
+                && hc.is_none()
+                && x.slot != out.slot
+                && x.slot != mid_act.slot
+                && st.be.supports_multi_ffn()
+                && interleave_private_edges(&mut cmds, nchunks, st.be.vtcm_bytes())
+            {
+                (
+                    st.submit_with_prepare(session, &cmds, crate::BATCH_F_MULTI_FFN, prepare)?,
                     1,
                 )
             } else if prepare.is_some() && !self.full_pass {
@@ -5347,12 +5387,52 @@ mod tests {
     }
 
     #[test]
+    fn private_edges_require_one_consumer_per_chunk() {
+        let gate = |off| {
+            BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                y_slot: 2,
+                y_off: off,
+                t: 32,
+                k: 64,
+                o: 128,
+                flags: crate::W8A8_F_SWIGLU,
+                ..Default::default()
+            })
+        };
+        let down = |off| {
+            BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                x_slot: 2,
+                x_off: off,
+                t: 32,
+                k: 64,
+                o: 64,
+                flags: crate::W8A8_F_X_TILES,
+                ..Default::default()
+            })
+        };
+        let mut cmds = [
+            gate(0),
+            gate(4096),
+            gate(8192),
+            down(0),
+            down(4096),
+            down(8192),
+        ];
+        let original = cmds.map(|c| c.a);
+        assert!(!super::interleave_private_edges(&mut cmds, 3, 1 << 20));
+        assert_eq!(cmds.map(|c| c.a), original);
+        assert!(super::interleave_private_edges(&mut cmds, 3, 8 << 20));
+        assert_eq!(cmds.map(|c| c.a), [0, 3, 1, 4, 2, 5].map(|i| original[i]));
+    }
+
+    #[test]
     fn ready_bank_pair_preserves_fifo_on_failure() {
         let mut job = super::MoeDispatch {
             session: 0,
             first: Default::default(),
             split: None,
             next_bank: None,
+            next_split: None,
         };
         assert!(!job.try_append_bank(1, Default::default()));
         assert!(job.try_append_bank(0, Default::default()));
