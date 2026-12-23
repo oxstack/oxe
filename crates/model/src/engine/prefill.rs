@@ -3325,6 +3325,21 @@ impl<'a> Engine<'a> {
 
     // ------------------------------------------------------------ shared building blocks
 
+    #[inline]
+    fn pf_dense_npu(&self, w: &WeightRef, n: usize) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        {
+            self.npu_prefill
+                .as_ref()
+                .is_some_and(|p| p.selected(w.ptr, n))
+        }
+        #[cfg(not(feature = "npu-prefill"))]
+        {
+            let _ = (w, n);
+            false
+        }
+    }
+
     // Mixed prompt projections stage float rows before choosing a device
     // split. CPU-only tails can still use the prefill-only F32 override.
     #[inline]
@@ -5096,7 +5111,7 @@ impl<'a> Engine<'a> {
                 unsafe {
                     if let Some((nv, hv)) = zgate {
                         if hv.is_multiple_of(4)
-                            && self.pf_only_q8k(&w, false)
+                            && self.pf_only_q8k(&w, self.pf_dense_npu(&w, n))
                             && kernels_sys::fused::enabled()
                         {
                             let rb = ActType::Q8K.bytes(width);
@@ -7632,8 +7647,9 @@ impl<'a> Engine<'a> {
         #[cfg(not(feature = "npu-prefill"))]
         let (npu_down, t_npu_d, _chunk_d) = (false, 0usize, 0usize);
 
-        let pack_down =
-            !d.is_gemma() && self.pf_only_q8k(&wd, npu_down) && kernels_sys::fused::enabled();
+        let pack_down = !d.is_gemma()
+            && self.pf_only_q8k(&wd, npu_down || self.pf_dense_npu(&wd, n))
+            && kernels_sys::fused::enabled();
         let full = n - n % 4;
         for g in share(pf, ts, n.div_ceil(4), 1, tid) {
             let (a, b) = (4 * g, (4 * g + 4).min(n));
@@ -7997,9 +8013,10 @@ impl<'a> Engine<'a> {
         }
         self.bar(ctx, pf, PH_MOE_ROUTER_SHARED);
 
+        let wds = self.ws.get(lt.down_shexp);
         let pack_shared = ffs > 0
             && !shared_overlap
-            && self.pf_only_q8k(self.ws.get(lt.down_shexp), false)
+            && self.pf_only_q8k(wds, self.pf_dense_npu(wds, n))
             && kernels_sys::fused::enabled();
         // [3] routing per token; shared expert swiglu + its down activations
         let exp_bias = lt.exp_probs_b.map(|id| self.ws.get(id).f32_slice());
