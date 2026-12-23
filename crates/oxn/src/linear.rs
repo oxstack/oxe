@@ -1341,11 +1341,28 @@ impl NpuCtx {
     /// One atomic validation boundary. Never split a list across submissions.
     pub fn run_vtcm_ffns(&self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
         let mut st = if session == 0 {
-            self.backend.state.lock()
+            let st = self
+                .backend
+                .state
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?;
+            if st.nano_perop
+                && (st.batch_cmd.first().is_some_and(Option::is_none)
+                    || st.active_hold_session.is_some())
+            {
+                drop(
+                    self.backend
+                        .epoch
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+            st
         } else {
-            self.backend.lock()
-        }
-        .map_err(|_| "npu: backend mutex poisoned")?;
+            self.backend
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?
+        };
         let flags = match cmds.len() {
             2 if st.be.supports_vtcm_ffn() => crate::BATCH_F_VTCM_FFN,
             n if (4..=BATCH_MAX as usize).contains(&n)
