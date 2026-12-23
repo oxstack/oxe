@@ -55,8 +55,10 @@ fn best(x: &[f32]) -> u32 {
 
 fn top5(row: &[f32]) -> Vec<usize> {
     let mut rank: Vec<_> = (0..row.len()).collect();
-    rank.select_nth_unstable_by(5, |&i, &j| row[j].total_cmp(&row[i]).then(i.cmp(&j)));
-    rank.truncate(5);
+    if row.len() > 5 {
+        rank.select_nth_unstable_by(4, |&i, &j| row[j].total_cmp(&row[i]).then(i.cmp(&j)));
+        rank.truncate(5);
+    }
     rank
 }
 

@@ -3055,7 +3055,7 @@ mod tests {
         let w = &mut bytes[1..];
         for (j, block) in w.as_chunks_mut::<17>().0.iter_mut().enumerate() {
             block[0] = if j % 24 == 0 {
-                [0, 1, 113, 129][(j / 24) % 4]
+                [0, 1, 113, 128, 129, 255][(j / 24) % 6]
             } else {
                 114 + next() % 12
             };
@@ -3063,6 +3063,10 @@ mod tests {
         }
         let rows = w.as_chunks::<STRIDE>().0;
         for compact in [false, true] {
+            #[cfg(target_arch = "aarch64")]
+            if compact && !std::arch::is_aarch64_feature_detected!("dotprod") {
+                continue;
+            }
             let x = Input::new(&x, compact);
             let mut expected = [0.; 11];
             up_rows(w, STRIDE, &[&x], &mut [&mut expected]);

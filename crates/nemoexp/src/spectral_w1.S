@@ -28,7 +28,7 @@
 .endm
 
 // x0: repr(C) rows, x1: groups of four (1..64), x2: z, x3: u8 indices,
-// w4: all-ones iff dead rows may be skipped. s0..s3: c, tau, abs_z, perp.
+// s0..s2: upward radius, tau, abs_z. Rust validates the tile inputs.
 .macro spectral_screen name, rank
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
@@ -37,7 +37,8 @@ OXE_SYM(\name):
     ldp q6, q7, [x2, #32]
 .endif
     dup v1.4s, v1.s[0]
-    dup v28.4s, w4
+    movi v28.8h, #4, lsl #8
+    movi v3.8h, #120, lsl #8
     fmov v31.4s, #0.5
     movi v29.8b, #0
     movi v30.8b, #4
@@ -54,13 +55,22 @@ OXE_SYM(\name):
 .endif
     uzp1 v20.8h, v17.8h, v17.8h
     uzp2 v21.8h, v17.8h, v17.8h
+    // Each half must be positive normal (0x0400..0x7bff).
+    // Alpha also admits +0. Only exactly -1 is the dead sentinel.
+    cmeq v22.8h, v17.8h, #0
+    sub v17.8h, v17.8h, v28.8h
+    cmhi v17.8h, v3.8h, v17.8h
+    ushr v23.4s, v17.4s, #16
+    orr v17.16b, v17.16b, v22.16b
+    and v17.16b, v17.16b, v23.16b
+    cmtst v17.4s, v17.4s, v17.4s
     fcvtl v20.4s, v20.4h
     fcvtl v21.4s, v21.4h
     fmul v16.4s, v16.4s, v4.s[0]
-    fcmlt v25.4s, v20.4s, #0.0
+    fmov v25.4s, #-1.0
+    fcmeq v25.4s, v20.4s, v25.4s
     fmul v20.4s, v20.4s, v0.s[0]
     fmul v26.4s, v21.4s, v31.4s
-    fmul v20.4s, v20.4s, v3.s[0]
     fmul v26.4s, v26.4s, v2.s[0]
     movi v22.4s, #0
     spectral_pair v18, 28, v4, 0, 1
@@ -73,12 +83,24 @@ OXE_SYM(\name):
     spectral_pair v19, 12, v7, 0, 1
     spectral_pair v19,  4, v7, 2, 3
 .endif
+    // Match Row::upper before cancellation, including the underflow floor.
+    fmov v23.4s, #16.0
+    fabs v24.4s, v16.4s
+    fmul v23.4s, v26.4s, v23.4s
+    fadd v24.4s, v24.4s, v23.4s
+    movi v23.4s, #0x36, lsl #24 // 16 * f32::EPSILON
+    fadd v24.4s, v24.4s, v20.4s
+    fmul v24.4s, v24.4s, v23.4s
+    movi v23.4s, #0x80, lsl #16 // f32::MIN_POSITIVE
+    fadd v24.4s, v24.4s, v23.4s
     fmul v22.4s, v21.4s, v22.4s
     fadd v16.4s, v16.4s, v22.4s
     fadd v16.4s, v16.4s, v26.4s
     fadd v16.4s, v16.4s, v20.4s
+    fadd v16.4s, v16.4s, v24.4s
     fcmge v16.4s, v1.4s, v16.4s
-    bsl v25.16b, v28.16b, v16.16b
+    and v16.16b, v16.16b, v17.16b
+    orr v25.16b, v25.16b, v16.16b
     bic v16.16b, v27.16b, v25.16b
     addv s16, v16.4s
     fmov w7, s16
