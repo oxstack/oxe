@@ -39,7 +39,7 @@ impl FromStr for EngineConfig {
             }
             let (k, v) = line.split_once('=').ok_or("expected a setting")?;
             let v = v.trim();
-            if v.starts_with('0') || !v.bytes().all(|x| x.is_ascii_digit()) {
+            if v.is_empty() || v.starts_with('0') || !v.bytes().all(|x| x.is_ascii_digit()) {
                 return Err("expected a positive decimal integer");
             }
             match k.trim() {

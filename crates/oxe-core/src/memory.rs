@@ -86,15 +86,15 @@ impl MemoryBroker {
     pub fn view(&self, id: LeaseId) -> Option<&Request> {
         self.physical.get(self.leases.get(&id)?)?.views.get(&id)
     }
-    /// Negative surplus means even evicting every cache cannot fit this peak.
-    pub fn effective_surplus(&self, required_peak_overlap: u64) -> i128 {
+    /// Remaining headroom for additional peak bytes after evicting all caches.
+    pub fn effective_surplus(&self, additional_peak_overlap: u64) -> i128 {
         let pinned: u64 = self
             .physical
             .values()
             .filter(|a| a.priority().is_none())
             .map(|a| a.bytes)
             .sum();
-        i128::from(self.ceiling - pinned) - i128::from(required_peak_overlap)
+        i128::from(self.ceiling - pinned) - i128::from(additional_peak_overlap)
     }
     fn peak(&self, batch: &[Request]) -> Result<(u64, BTreeMap<BackingId, u64>), Error> {
         if batch.is_empty() || batch.len() > self.max_views {
@@ -154,7 +154,7 @@ impl MemoryBroker {
     }
     /// Reserve the complete overlapping set atomically, including scratch.
     pub fn admit(&mut self, batch: &[Request]) -> Result<Vec<LeaseId>, Error> {
-        let (extra, _) = self.peak(batch)?;
+        let (extra, sizes) = self.peak(batch)?;
         if extra > self.ceiling - self.used
             || batch.len() > self.max_views - self.leases.len()
             || self.clock.checked_add(batch.len() as u64).is_none()
@@ -169,10 +169,14 @@ impl MemoryBroker {
             let a = self.physical.entry(r.backing).or_default();
             a.bytes = r.bytes;
             a.last_use = self.clock;
-            a.hits += 1;
             a.views.insert(id, *r);
             self.leases.insert(id, r.backing);
             ids.push(id);
+        }
+        for backing in sizes.keys() {
+            if let Some(a) = self.physical.get_mut(backing) {
+                a.hits += 1;
+            }
         }
         self.used += extra;
         Ok(ids)

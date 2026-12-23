@@ -39,6 +39,8 @@ fn ideogram_http_warm_miss() {
     assert_eq!(b.effective_surplus(30), 0);
     assert_eq!(b.admit(&[request(4, 1)]), Err(Error::Capacity));
     assert_eq!(b.eviction_plan(&[request(4, 1)]).unwrap(), [original[0]]);
+    // A distinct physical copy (new BackingId) charges separately and requires eviction.
+    assert_eq!(b.admit(&[request(99, 50)]), Err(Error::Capacity));
     assert_eq!(b.charged(), 100);
     for id in [original[1], leases[0]] {
         b.retire_fence(id).unwrap();
@@ -48,6 +50,25 @@ fn ideogram_http_warm_miss() {
     assert_eq!(b.charged(), 50);
     assert!(b.view(original[0]).is_some());
     assert!(b.retire_fence(leases[1]).is_err());
+}
+#[test]
+fn lfu_slab_evicts_lower_hits_first() {
+    let mut b = MemoryBroker::new(20, 6);
+    let hot = b
+        .admit(&[Request {
+            priority: Some(ShrinkableLfuSlab),
+            ..request(1, 10)
+        }])
+        .unwrap()[0];
+    let cold = b
+        .admit(&[Request {
+            priority: Some(ShrinkableLfuSlab),
+            ..request(2, 10)
+        }])
+        .unwrap()[0];
+    b.touch(hot).unwrap();
+    assert_eq!(b.eviction_plan(&[request(3, 10)]).unwrap(), [cold]);
+    assert_eq!(b.eviction_plan(&[request(3, 20)]).unwrap(), [cold, hot]);
 }
 #[test]
 fn eviction_order() {

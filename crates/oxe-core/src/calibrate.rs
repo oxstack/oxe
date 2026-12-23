@@ -67,6 +67,12 @@ struct Limits {
     swap: Option<u64>,
 }
 fn limit(path: &Path, name: &str) -> io::Result<Option<u64>> {
+    if !path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing cgroup directory",
+        ));
+    }
     match fs::read_to_string(path.join(name)) {
         Ok(v) if v.trim() == "max" => Ok(None),
         Ok(v) => Ok(Some(v.trim().parse().map_err(|_| invalid())?)),
@@ -91,7 +97,7 @@ fn cgroup(
             _ => return Err(invalid()),
         }
     }
-    while dir != root {
+    loop {
         if let Some(n) = limit(&dir, "memory.max")? {
             tighten(&mut result.memory, n);
             let used = limit(&dir, "memory.current")?.ok_or_else(invalid)?;
@@ -100,7 +106,9 @@ fn cgroup(
         if let Some(n) = limit(&dir, "memory.swap.max")? {
             tighten(&mut result.swap, n)
         }
-        dir.pop();
+        if dir == root || !dir.pop() {
+            break;
+        }
     }
     Ok(result)
 }
@@ -258,13 +266,16 @@ mod tests {
     #[test]
     fn nested_zero_swap() {
         let limits = cgroup(Path::new("root"), "/service/job", |dir, name| {
+            let is_root = dir == Path::new("root");
             let parent = dir.ends_with("service");
-            Ok(match (parent, name) {
-                (true, "memory.max") => Some(100),
-                (true, "memory.current") => Some(95),
-                (true, "memory.swap.max") => Some(0),
-                (false, "memory.max") => Some(20),
-                (false, "memory.current") => Some(1),
+            Ok(match (is_root, parent, name) {
+                (true, _, "memory.max") => Some(200),
+                (true, _, "memory.current") => Some(10),
+                (false, true, "memory.max") => Some(100),
+                (false, true, "memory.current") => Some(95),
+                (false, true, "memory.swap.max") => Some(0),
+                (false, false, "memory.max") => Some(20),
+                (false, false, "memory.current") => Some(1),
                 _ => None,
             })
         })
@@ -273,6 +284,24 @@ mod tests {
             (limits.memory, limits.free, limits.swap),
             (Some(20), Some(5), Some(0))
         );
+    }
+    #[test]
+    fn root_cgroup_namespace() {
+        let limits = cgroup(Path::new("root"), "/", |dir, name| {
+            assert_eq!(dir, Path::new("root"));
+            Ok(match name {
+                "memory.max" => Some(4096),
+                "memory.current" => Some(1024),
+                "memory.swap.max" => Some(0),
+                _ => None,
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            (limits.memory, limits.free, limits.swap),
+            (Some(4096), Some(3072), Some(0))
+        );
+        assert!(limit(Path::new("/nonexistent-oxe-cgroup-path"), "memory.max").is_err());
     }
     #[test]
     fn live_team() {

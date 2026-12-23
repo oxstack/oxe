@@ -197,6 +197,6 @@ impl RouteReceipt<'_> {
         mode: Mode,
     ) {
         self.check(table, class, active, mode)
-            .expect("route qualification failed")
+            .unwrap_or_else(|e| panic!("route qualification failed: {e:?}"))
     }
 }

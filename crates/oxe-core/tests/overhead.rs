@@ -2,19 +2,22 @@
 use oxe_core::{receipt::KernelId, tape::*};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
     hint::black_box,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Instant,
 };
 struct Counting;
-thread_local! {static COUNT:Cell<usize>=const{Cell::new(0)};}
+static ARMED: AtomicBool = AtomicBool::new(false);
+static COUNT: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static ALLOC: Counting = Counting;
-// SAFETY: transparent forwarding to System, using only a constant-initialized
-// thread-local integer to count allocations on the replay thread.
+// SAFETY: transparent forwarding to System, using lock-free atomics (no TLS
+// initialization inside GlobalAlloc) to count allocations during replay.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        COUNT.with(|n| n.set(n.get() + 1));
+        if ARMED.load(Ordering::Relaxed) {
+            COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: unchanged GlobalAlloc layout.
         unsafe { System.alloc(l) }
     }
@@ -64,11 +67,13 @@ fn replay() {
         let mut a = vec![0; len as usize];
         let mut d = a.clone();
         tape.execute(&mut a).unwrap();
-        let before = COUNT.with(Cell::get);
+        let before = COUNT.load(Ordering::Relaxed);
+        ARMED.store(true, Ordering::Release);
         for _ in 0..1000 {
             tape.execute(&mut a).unwrap();
         }
-        let allocations = COUNT.with(Cell::get) - before;
+        ARMED.store(false, Ordering::Release);
+        let allocations = COUNT.load(Ordering::Relaxed) - before;
         assert_eq!(allocations, 0);
         a.fill(0);
         let mut direct = [0.; 31];
