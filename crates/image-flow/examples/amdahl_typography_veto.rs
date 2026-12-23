@@ -274,15 +274,13 @@ fn compare(a: &Path, b: &Path, i: usize) -> Result<Value, String> {
     q["reference_text"] = json!(reference);
     q["candidate_text"] = json!(candidate);
     q["ocr_parity"] = json!(parity(reference.as_deref(), candidate.as_deref()));
-    // Empty transcripts cannot establish recognition or parity.
-    // Missing or failed OCR stays None and cannot pass the parity gate.
+    // Matching empty or equally garbled transcripts do not prove the target.
+    // Keep transcript parity as a diagnostic only.
     q["veto"] = json!(
         q["worst_psnr"].as_f64().is_some_and(|v| v < 20.)
             || q["worst_ssim"].as_f64().is_some_and(|v| v < 0.80)
             || (matches!(i, 0 | 1 | 3) && q["sobel"].as_f64().is_none_or(|v| v < 0.80))
-            || (!expected.is_empty()
-                && q["ocr_parity"] != true
-                && (q["reference_ocr"] != true || q["ocr"] != true))
+            || (!expected.is_empty() && (q["reference_ocr"] != true || q["ocr"] != true))
     );
     Ok(q)
 }
@@ -490,6 +488,9 @@ mod tests {
     #[test]
     fn transcript_parity() {
         assert!(parity(Some("OPEN4"), Some("OPEN4")));
+        assert!(!exact("OPEN4", "OPEN24"));
+        assert!(!exact("3895", "38.95"));
+        assert!(exact("OPEN 24", "OPEN24"));
         assert!(!parity(Some("OPEN4"), Some("OPEN5")));
         assert!(!parity(None, None));
         assert!(!parity(Some(""), Some("")));

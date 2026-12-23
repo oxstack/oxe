@@ -183,6 +183,166 @@ fn unpack_row(
     }
 }
 
+// The second normalization needs statistics over every pixel. Keep the
+// first convolution's FP16 wire image until those statistics are known.
+// Each task converts only a small tile for the deterministic FP64 sums.
+fn half_moments(raw: &[u16], h: usize, w: usize, k: usize, cx: &Ctx) -> Vec<f64> {
+    let mut part = vec![0.; h * 2 * k];
+    let ptr = SendPtr(part.as_mut_ptr());
+    cx.par.run(h, &|y| {
+        // SAFETY: tasks own disjoint pairs of channel arrays.
+        let (sum, sq) =
+            unsafe { std::slice::from_raw_parts_mut(ptr.pointer().add(y * 2 * k), 2 * k) }
+                .split_at_mut(k);
+        let mut tile = [0f32; 1024];
+        for chunk in raw[y * w * k..][..w * k].chunks_exact(tile.len()) {
+            oxn::tiles::halfs_to_f32s(chunk, &mut tile);
+            for px in tile.chunks_exact(k) {
+                for j in 0..k {
+                    let v = f64::from(px[j]);
+                    sum[j] += v;
+                    sq[j] += v * v;
+                }
+            }
+        }
+    });
+    part
+}
+
+fn half_slice(data: &[u8]) -> &[u16] {
+    assert!(data.as_ptr().cast::<u16>().is_aligned() && data.len().is_multiple_of(2));
+    // SAFETY: the checked slice is aligned and every u16 pattern is valid.
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() / 2) }
+}
+
+fn half_slice_mut(data: &mut [u8]) -> &mut [u16] {
+    assert!(data.as_ptr().cast::<u16>().is_aligned() && data.len().is_multiple_of(2));
+    // SAFETY: alignment and length checked above. The mapping is exclusive.
+    unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast(), data.len() / 2) }
+}
+
+// Only same-channel residual pairs. Transition and upsample filters keep
+// their original band protocol and don't allocate a second frame here.
+pub(super) fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> Result<F, String> {
+    let (h, w, k) = (x.h, x.w, x.c);
+    let pitch = w * k;
+    let mut ctx = cx.hmx.borrow_mut();
+    let dev = ctx.as_deref_mut().ok_or("missing VAE session")?;
+    let size = x.n();
+    if size > 1 << 27 {
+        return Err("VAE intermediate exceeds 256 MiB".into());
+    }
+    let mut hidden = vec![0u16; size];
+    for (kind, norm, conv) in [
+        (VaeBand::Norm, &b.norm1, &b.conv1),
+        (VaeBand::NormResidual, &b.norm2, &b.conv2),
+    ] {
+        let start = Instant::now();
+        if conv.hmx_filter.get().is_none() {
+            let _ = conv.hmx_filter.set(filter(conv, false)?);
+        }
+        let (weights, scales) = conv.hmx_filter.get().unwrap();
+        let weight_pack = start.elapsed();
+        let norm_start = Instant::now();
+        let second = kind == VaeBand::NormResidual;
+        let co = if second {
+            let parts = half_moments(&hidden, h, w, k, cx);
+            cx.par.check().map_err(|e| e.to_string())?;
+            gn_reduce(&parts, h, w, k, norm, cx.groups)
+        } else {
+            gn_coef(&x, norm, cx)
+        };
+        let mut meta = vec![0u8; 12 * k + 128];
+        for (dst, &v) in meta[..8 * k]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(scales.iter().chain(&conv.b))
+        {
+            *dst = v.to_le_bytes();
+        }
+        let bias: Vec<_> = (0..k).map(|j| co.b[j] - co.mean[j] * co.a[j]).collect();
+        oxn::tiles::f32s_to_halfs(&co.a, half_slice_mut(&mut meta[8 * k..10 * k]));
+        oxn::tiles::f32s_to_halfs(&bias, half_slice_mut(&mut meta[10 * k..12 * k]));
+        let norm_time = norm_start.elapsed();
+        let mut pack = std::time::Duration::ZERO;
+        let mut unpack = pack;
+        let mut device = 0u128;
+        let stride = kind.input_bytes(pitch, k, true);
+        let mut first = 0;
+        // The callbacks borrow sequentially. In the second pass the output
+        // replaces only residual rows whose final use finished in prepare.
+        let buffers = RefCell::new((&mut x.d, &mut hidden));
+        while first < h {
+            let (us, count) = dev.vae_band(
+                (w, (h - first) / 8, true),
+                k,
+                kind,
+                (first == 0).then_some(weights.as_slice()),
+                |input| {
+                    let t = Instant::now();
+                    let buffers = buffers.borrow();
+                    for (idx, band) in input.chunks_exact_mut(stride).enumerate() {
+                        let y = first + idx * 8;
+                        let (raw, rest) = band.split_at_mut(20 * pitch);
+                        let (params, skip) = rest.split_at_mut(meta.len());
+                        params.copy_from_slice(&meta);
+                        params[12 * k] = u8::from(y == 0) | (u8::from(y + 8 == h) << 1);
+                        let raw = half_slice_mut(raw);
+                        let from = y.saturating_sub(1) * pitch;
+                        let end = (y + 9).min(h) * pitch;
+                        let offset = usize::from(y == 0) * pitch;
+                        if y == 0 {
+                            raw[..pitch].fill(0);
+                        }
+                        if y + 8 == h {
+                            raw[9 * pitch..].fill(0);
+                        }
+                        let active = &mut raw[offset..][..end - from];
+                        if second {
+                            active.copy_from_slice(&buffers.1[from..end]);
+                            oxn::tiles::f32s_to_halfs(
+                                &buffers.0[y * pitch..][..8 * pitch],
+                                half_slice_mut(skip),
+                            );
+                        } else {
+                            oxn::tiles::f32s_to_halfs(&buffers.0[from..end], active);
+                        }
+                    }
+                    pack += t.elapsed();
+                    Ok(())
+                },
+                |bytes| {
+                    let t = Instant::now();
+                    let src = half_slice(bytes);
+                    let mut buffers = buffers.borrow_mut();
+                    if second {
+                        oxn::tiles::halfs_to_f32s(
+                            src,
+                            &mut buffers.0[first * pitch..][..src.len()],
+                        );
+                    } else {
+                        buffers.1[first * pitch..][..src.len()].copy_from_slice(src);
+                    }
+                    unpack += t.elapsed();
+                },
+            )?;
+            first += 8 * count;
+            device += u128::from(us);
+        }
+        cx.hmx_calls.set(cx.hmx_calls.get() + 1);
+        if cx.profile {
+            let total = start.elapsed();
+            let wait = total
+                .saturating_sub(weight_pack + norm_time + pack + unpack)
+                .as_micros()
+                .saturating_sub(device);
+            eprintln!("vae_hmx width={w} channels={k} device_us={device} total_us={} weight_pack_us={} groupnorm_silu_us={} host_pack_us={} rpc_wait_us={wait} host_unpack_us={} factor=1 kind={kind:?}",total.as_micros(),weight_pack.as_micros(),norm_time.as_micros(),pack.as_micros(),unpack.as_micros());
+        }
+    }
+    Ok(x)
+}
+
 pub(super) fn run(
     x: &mut F,
     owned: bool,
@@ -469,6 +629,25 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_moments_match_expanded_rows() {
+        let cx = Ctx::new(2, 32, true, false);
+        for c in [128, 256, 512] {
+            let (h, w) = (8, 64);
+            let raw: Vec<_> = (0..h * w * c)
+                .map(|i| oxn::tiles::f32_to_half((i % 177) as f32 / 13. - 5.))
+                .collect();
+            let mut x = F {
+                h,
+                w,
+                c,
+                d: vec![0.; raw.len()],
+            };
+            oxn::tiles::halfs_to_f32s(&raw, &mut x.d);
+            assert_eq!(half_moments(&raw, h, w, c, &cx), gn_rows(&x, &cx));
+        }
+    }
 
     #[test]
     fn tile_interleave_signed_bytes_and_residual() {

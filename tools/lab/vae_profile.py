@@ -45,7 +45,7 @@ def summarize(log):
     if min(buckets.values()) < 0:
         raise ValueError("overlapping profile intervals")
     operations = {}
-    for kind in ("Same", "Reduce", "Shortcut", "Folded"):
+    for kind in ("Same", "Reduce", "Shortcut", "Folded", "Norm", "NormResidual"):
         rows = [r for r in fields if r.get("kind") == kind]
         if rows:
             operations[kind] = {

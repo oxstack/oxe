@@ -568,14 +568,54 @@ pub enum VaeBand {
     Reduce = 1,
     Shortcut = 2,
     Folded = 3,
+    Norm = 4,
+    NormResidual = 5,
 }
 
 impl VaeBand {
+    pub fn fused(self) -> bool {
+        matches!(self, Self::Norm | Self::NormResidual)
+    }
+
+    // Called only after width and channels pass the band bounds.
+    pub fn input_bytes(self, pitch: usize, k: usize, half: bool) -> usize {
+        if self.fused() {
+            (if self == Self::NormResidual { 36 } else { 20 }) * pitch + 12 * k + 128
+        } else {
+            let channels = match self {
+                Self::Folded => 4 * k,
+                Self::Reduce | Self::Shortcut => k / 2,
+                _ => k,
+            };
+            (self.rows(pitch) + 2) * pitch + usize::from(half) * 8 * channels
+        }
+    }
+
     pub fn rows(self, pitch: usize) -> usize {
         if pitch > 131072 || self == Self::Folded {
             4
         } else {
             8
+        }
+    }
+}
+
+#[test]
+fn resblock_wire_bounds() {
+    for k in [128, 256, 512] {
+        for width in (64..=131072 / k).step_by(64) {
+            let pitch = width * k;
+            let metadata = 12 * k + 128;
+            let input = 10 * 2 * pitch + metadata;
+            assert_eq!(VaeBand::Norm.input_bytes(pitch, k, true), input);
+            assert_eq!(
+                VaeBand::NormResidual.input_bytes(pitch, k, true),
+                input + 8 * 2 * pitch
+            );
+            let filter = 9 * k * k + (k / 32 * 768).next_multiple_of(2048);
+            let end = 30 * pitch + filter + 7 * pitch + metadata.next_multiple_of(2048);
+            assert!(end <= 8 << 20);
+            assert_eq!(end % 2048, 0);
         }
     }
 }
@@ -2465,7 +2505,13 @@ impl NpuCtx {
         if !matches!(k, 128 | 256 | 512)
             || width == 0
             || !width.is_multiple_of(64)
-            || width > (if folded { 131072 } else { 262144 }) / k
+            || (kind.fused() && !half)
+            || width
+                > (if folded || kind.fused() {
+                    131072
+                } else {
+                    262144
+                }) / k
             || (reduce && k == 128)
             || weights.is_some_and(|w| w.len() != phases * (taps * k + 24) * n)
         {
@@ -2480,7 +2526,7 @@ impl NpuCtx {
         let w = self.act_buf_info(session, 1)?;
         let y = self.out_buf_info(session)?;
         let rows = kind.rows(width * k);
-        let input = (rows + 2) * width * k + usize::from(half) * 8 * phases * n;
+        let input = kind.input_bytes(width * k, k, half);
         let output = (3 - usize::from(half)) * rows * width * n * phases;
         let count = remaining.min(32).min(a.len / input).min(y.len / output);
         if count == 0
@@ -4443,6 +4489,75 @@ impl Q8Job<'_> {
 
 // Fix the policy for the process lifetime so packed model and host caches
 // cannot silently switch projection arithmetic across warm requests.
+pub fn selective_klein_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OXE_KLEIN_SELECTIVE").as_deref() == Ok("1"))
+}
+
+fn selective_klein(name: &str) -> Option<wfmt::W8a8Config> {
+    if !(name.starts_with("double_blocks.")
+        || name.starts_with("single_blocks.")
+        || name.starts_with("proj_out."))
+        || !selective_klein_enabled()
+    {
+        return None;
+    }
+    let wide = klein_bulk(name);
+    Some(wfmt::W8a8Config {
+        mode: W8a8Mode::On,
+        k_blk: if wide { 512 } else { 256 },
+        fwht64: wide,
+        two_pass: false,
+    })
+}
+
+fn klein_bulk(name: &str) -> bool {
+    let mut parts = name.splitn(3, '.');
+    matches!(
+        (
+            parts.next(),
+            parts.next().and_then(|v| v.parse::<usize>().ok()),
+            parts.next()
+        ),
+        (
+            Some("double_blocks"),
+            Some(2..=3),
+            Some("img_mlp.0.weight" | "img_mlp.2.weight")
+        ) | (
+            Some("single_blocks"),
+            Some(0..=19),
+            Some("linear1.weight" | "linear2.weight")
+        )
+    )
+}
+
+#[test]
+fn klein_bulk_mask() {
+    for i in 0..5 {
+        for op in [
+            "img_mlp.0",
+            "img_mlp.2",
+            "txt_attn.qkv",
+            "txt_mlp.2",
+            "img_attn.proj",
+        ] {
+            assert_eq!(
+                klein_bulk(&format!("double_blocks.{i}.{op}.weight")),
+                (2..4).contains(&i) && op.starts_with("img_mlp")
+            );
+        }
+    }
+    for i in 0..=20 {
+        for op in ["linear1", "linear2"] {
+            assert_eq!(
+                klein_bulk(&format!("single_blocks.{i}.{op}.weight")),
+                i < 20
+            );
+        }
+    }
+    assert!(!klein_bulk("proj_out.weight"));
+}
+
 fn mixed_image() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("OXE_IMAGE_MIXED").as_deref() == Ok("1"))
@@ -4519,7 +4634,9 @@ impl<'a> Q8PackBatch<'_, 'a> {
     ) -> Result<Option<NpuLinear>, String> {
         // One K-outer interleaved gate/up blob per down-projection K chunk.
         let previous = self.ctx.cfg.max_blob_bytes;
-        let block = if mixed_image() && !wide_image_projection(name) {
+        let block = if let Some(cfg) = selective_klein(name) {
+            cfg.k_blk
+        } else if mixed_image() && !wide_image_projection(name) {
             128
         } else {
             512
@@ -4542,6 +4659,34 @@ impl<'a> Q8PackBatch<'_, 'a> {
     ) -> Result<Option<NpuLinear>, String> {
         if !self.prefer_int8 {
             return self.ctx.add_linear(name, q8, o, k, perm);
+        }
+        if let Some(cfg) = selective_klein(name) {
+            let expected = DenseWFmt::W8A8 {
+                k_blk: cfg.k_blk,
+                fwht64: cfg.fwht64,
+                two_pass: false,
+            };
+            if self.ctx.cfg.weights != WFmt::W8
+                || !self.ctx.supports_w8a8()
+                || !k.is_multiple_of(cfg.k_blk as usize)
+                || !self.ctx.kc_for(k).is_multiple_of(cfg.k_blk as usize)
+            {
+                return Err(format!("unsupported selective Klein projection {name}"));
+            }
+            let linear = self.ctx.add_linear_q8_inner(
+                name,
+                q8,
+                o,
+                k,
+                perm,
+                Some(0),
+                Some(cfg),
+                self.sender,
+            )?;
+            if linear.as_ref().is_none_or(|l| l.dense_fmt() != expected) {
+                return Err(format!("selective Klein placement failed for {name}"));
+            }
+            return Ok(linear);
         }
         if mixed_image() && !wide_image_projection(name) {
             let mut cfg = wfmt::w8a8_env_config_default_safe();
