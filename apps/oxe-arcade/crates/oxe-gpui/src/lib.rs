@@ -1335,3 +1335,10 @@ fn text_choices_hide_legacy_aliases_and_image_modes_stay_addressable() {
     }
     assert_eq!(QUALITY[image_quality(&rows, "art", 0)], "fast");
 }
+
+#[test]
+fn generation_labels_match_the_control_registry() {
+    for (mode, title) in [("strict", "Exact"), ("fast", "Fast"), ("turbo", "Turbo")] {
+        assert_eq!(route_badge(&json!({"id":"demo","mode":mode})), title);
+    }
+}

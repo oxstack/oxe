@@ -23,7 +23,8 @@ impl OxeArcadeView {
             .models()
             .find(|(s, mode)| {
                 if id == "flux2-klein" {
-                    *mode == Mode::Create && matches!(*s, "flux2-klein" | "flux" | "flux-klein")
+                    *mode == Mode::Create
+                        && oxe_control::catalog::cartridge(s).is_some_and(|c| c.id == id)
                 } else if spec["kind"] == "image" {
                     *mode == Mode::Create && s.to_lowercase().contains(id)
                 } else {

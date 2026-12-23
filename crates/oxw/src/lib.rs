@@ -1,5 +1,7 @@
 //! OXW1. Inputs and mapped cache inodes must remain immutable during use.
 mod layout;
+pub mod oxf3;
+pub mod packer;
 mod source;
 use gguf::GgmlType;
 pub use layout::Layout;

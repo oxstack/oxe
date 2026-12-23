@@ -71,7 +71,16 @@ fn selectable_text_allows_strict_and_fast_only() {
 }
 
 #[derive(Debug, Serialize)]
+pub struct AutoPull {
+    pub min_ram_gib: u64,
+    pub disk_gib: u32,
+    pub separate_draft: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Cartridge {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_pull: Option<AutoPull>,
     pub id: &'static str,
     pub name: &'static str,
     pub kind: &'static str,
@@ -87,6 +96,11 @@ pub struct Cartridge {
 pub const CATALOG: &[Cartridge] = &[
     Cartridge {
         id: "qwen4",
+        auto_pull: Some(AutoPull {
+            min_ram_gib: 30,
+            disk_gib: 32,
+            separate_draft: false,
+        }),
         summary: "One file with a built-in helper · 34 GB on disk",
         supports_edit: false,
         supports_turbo: true,
@@ -103,6 +117,7 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "qwen4-gsq-q3-k",
+        auto_pull: None,
         summary: "Built-in helper and shared files",
         supports_edit: false,
         supports_turbo: true,
@@ -119,6 +134,7 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "qwen4-gsq-q3-k-xxs",
+        auto_pull: None,
         summary: "About 55 GB on disk including 41 GB of shared files",
         supports_edit: false,
         supports_turbo: true,
@@ -135,6 +151,7 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "qwen4-gsq-q4-k-s",
+        auto_pull: None,
         summary: "Built-in helper and shared files",
         supports_edit: false,
         supports_turbo: true,
@@ -151,6 +168,11 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "minicpm5",
+        auto_pull: Some(AutoPull {
+            min_ram_gib: 15,
+            disk_gib: 10,
+            separate_draft: true,
+        }),
         summary: "Separate helper for faster replies",
         supports_edit: false,
         supports_turbo: true,
@@ -167,6 +189,11 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "nanbeige",
+        auto_pull: Some(AutoPull {
+            min_ram_gib: 8,
+            disk_gib: 4,
+            separate_draft: true,
+        }),
         summary: "Small chat model with a separate helper",
         supports_edit: false,
         supports_turbo: true,
@@ -183,6 +210,7 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "flux2-klein",
+        auto_pull: None,
         summary: "Generate images · 8.92 GB on disk",
         supports_edit: false,
         supports_turbo: true,
@@ -200,6 +228,7 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "ideogram",
+        auto_pull: None,
         summary: "Generate and edit · oxe image add PATH",
         supports_edit: true,
         supports_turbo: true,
@@ -216,6 +245,7 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "nano",
+        auto_pull: None,
         name: "Mistral 5 Nano-95B",
         kind: "text",
         summary: "Local checkpoint · oxe models add PATH",
@@ -232,6 +262,7 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "qwen4-fitq2",
+        auto_pull: None,
         name: "Qwen4-35B FITQ2",
         kind: "text",
         summary: "Local checkpoint · oxe models add PATH",
@@ -248,6 +279,7 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "minicpm5-fitq2",
+        auto_pull: None,
         name: "MiniCPM5-15B FITQ2",
         kind: "text",
         summary: "Local checkpoint · oxe models add PATH",
@@ -416,4 +448,42 @@ fn fitq_hub_candidates_do_not_masquerade_as_mlx() {
     assert_eq!(entry.fitq2.as_deref(), Some("hf:org/model:fitq2"));
     assert_eq!(entry.fitq1, ["hf:org/model:model.fitq"]);
     assert_eq!(entry.mlx, None);
+}
+
+pub fn automatic_presets() -> impl Iterator<Item = (&'static Cartridge, &'static AutoPull)> {
+    CATALOG
+        .iter()
+        .filter_map(|c| Some((c, c.auto_pull.as_ref()?)))
+}
+
+pub fn recommended(ram_gib: u64) -> Option<&'static Cartridge> {
+    automatic_presets()
+        .filter(|(_, p)| ram_gib >= p.min_ram_gib)
+        .max_by_key(|(_, p)| p.min_ram_gib)
+        .map(|(c, _)| c)
+}
+
+#[test]
+fn automatic_pull_boundaries_exclude_previews() {
+    for (ram, id) in [
+        (7, None),
+        (8, Some("nanbeige")),
+        (15, Some("minicpm5")),
+        (30, Some("qwen4")),
+        (128, Some("qwen4")),
+    ] {
+        assert_eq!(recommended(ram).map(|c| c.id), id);
+    }
+    for (c, _) in automatic_presets() {
+        assert_eq!(c.pull_spec, Some(c.id));
+    }
+}
+
+/// Only resolve download names here. Installed route aliases are user-defined.
+pub fn cartridge(spec: &str) -> Option<&'static Cartridge> {
+    let id = match spec {
+        "flux" | "flux-klein" => "flux2-klein",
+        id => id,
+    };
+    CATALOG.iter().find(|c| c.id == id)
 }

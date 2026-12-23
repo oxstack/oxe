@@ -15,6 +15,7 @@ npu-device = ["image-flow/npu-device", "npu-prefill", "model/npu-device", "oxn/d
 [dependencies]
 nemoexp = { path = "../nemoexp" }
 oxe-control = { path = "../oxe-control" }
+oxe-core = { path = "../oxe-core" }
 oxe-mesh = { path = "../oxe-mesh" }
 tempfile = "3"
 base64 = "0.22"

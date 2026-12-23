@@ -50,16 +50,13 @@ fn catalog() {
         .unwrap()
         .0;
     let mut entries = String::from("&[\n");
-    for (id, count) in [("qwen4", 2), ("minicpm5", 2), ("nanbeige", 2)] {
-        let block = weights
-            .split_once(&format!("{id})"))
-            .unwrap()
-            .1
-            .split_once(";;")
-            .unwrap()
-            .0;
-        let words: Vec<_> = block.split_whitespace().collect();
-        assert_eq!(words.len(), count * 5);
+    for block in weights.split_terminator(";;") {
+        let Some((id, body)) = block.trim().split_once(')') else {
+            continue;
+        };
+        let id = id.lines().last().unwrap().trim();
+        let words: Vec<_> = body.split_whitespace().collect();
+        assert_eq!(words.len(), 10);
         for call in words.as_chunks::<5>().0 {
             assert_eq!(call[0], "weight");
             let sha = call[1];

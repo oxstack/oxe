@@ -1,4 +1,5 @@
 use crate::{download::Weight, hf, models_cmd};
+use oxe_control::catalog::{automatic_presets, cartridge, recommended, CATALOG};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,17 +13,6 @@ FITQ: --streamed-experts [--hot-experts-bytes N], --multimodal, --draft-model PA
 auto picks the largest preset for detected RAM. Rerun interrupted pulls to resume.";
 const HUB: &str = "https://huggingface.co";
 const WEIGHTS: &[(&str, &str, &str, u64)] = include!(concat!(env!("OUT_DIR"), "/weights.rs"));
-const PRESETS: [(&str, u64, u32, &str); 3] = [
-    (
-        "qwen4",
-        30,
-        32,
-        "built-in blk.40 MTP + SAM (no companion required)",
-    ),
-    ("minicpm5", 15, 10, "companion DSpark"),
-    ("nanbeige", 8, 4, "companion DFlash2 Q4_K_M"),
-];
-
 // SHA-256 and size from the LFS metadata at each pinned Hub revision.
 const KLEIN: &[(&str, &str, u64)] = &[
     ("unsloth/FLUX.2-klein-4B-GGUF/resolve/a09d5bb51ac4000ccd9643d10e9db3ed14200508/flux-2-klein-4b-Q8_0.gguf",
@@ -106,15 +96,13 @@ pub fn alias(spec: &str) -> Result<&str, String> {
         .0
         .ok_or("cannot detect RAM, choose a preset")?
         >> 30;
-    PRESETS
-        .iter()
-        .find(|p| ram >= p.1)
-        .map(|p| p.0)
+    recommended(ram)
+        .map(|c| c.id)
         .ok_or_else(|| "auto requires at least 8 GiB RAM".to_string())
 }
 
 pub fn curated(id: &str) -> bool {
-    gsq_id(id).is_some() || id.starts_with("hf:") || PRESETS.iter().any(|p| p.0 == id)
+    gsq_id(id).is_some() || id.starts_with("hf:") || automatic_presets().any(|(c, _)| c.id == id)
 }
 
 fn preset(base: &str, id: &str) -> Vec<Weight> {
@@ -157,9 +145,16 @@ fn preset(base: &str, id: &str) -> Vec<Weight> {
 }
 
 fn describe(id: &str, files: &[Weight]) {
-    if id == "flux2-klein" {
-        println!("flux (flux-klein, flux2-klein)  FLUX.2 Klein 4B Q8_0 · image · ~13 GiB RAM · 8.92 GB disk");
-    } else if let Some((_, ram, disk, draft)) = PRESETS.iter().find(|p| p.0 == id) {
+    if let Some(c) = cartridge(id).filter(|c| c.kind == "image") {
+        println!(
+            "{}  {} · {} · ~{} GiB RAM",
+            c.id,
+            c.name,
+            c.summary,
+            c.estimate.resident_mib.div_ceil(1024)
+        );
+    } else if let Some((c, plan)) = automatic_presets().find(|(c, _)| c.id == id) {
+        let (ram, disk, draft) = (plan.min_ram_gib, plan.disk_gib, c.draft.unwrap_or_default());
         println!("{id}  RAM >= {ram} GiB  allow ~{disk} GiB disk  {draft}");
     } else {
         println!("{id}")
@@ -218,19 +213,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     if list || dry && spec.is_none() {
-        describe("flux2-klein", &preset(base, "flux2-klein"));
-        for &(id, ..) in GSQ {
+        for id in CATALOG.iter().filter_map(|c| c.pull_spec) {
             describe(id, &preset(base, id));
-        }
-        for (id, ..) in PRESETS {
-            describe(id, &preset(base, id))
         }
         return Ok(());
     }
-    let spec = match spec.ok_or(HELP)? {
-        "flux" | "flux-klein" => "flux2-klein",
-        other => alias(other)?,
-    };
+    let spec = alias(spec.ok_or(HELP)?)?;
+    let spec = cartridge(spec).and_then(|c| c.pull_spec).unwrap_or(spec);
     pull(spec, base, dir, &config, dry, None, extra)
 }
 
@@ -277,7 +266,9 @@ fn pull(
     if checkpoint || v1 {
         hf::prepare_checkpoint(&agent, &dir, &mut files)?;
     }
-    let paired = matches!(spec, "minicpm5" | "nanbeige");
+    let paired = cartridge(spec)
+        .and_then(|c| c.auto_pull.as_ref())
+        .is_some_and(|p| p.separate_draft);
     let (target, draft) = if gsq_id(spec).is_some() {
         let shared = dir.parent().unwrap().join("qwen4-gsq-ple");
         std::fs::create_dir_all(&shared).map_err(|e| e.to_string())?;
@@ -354,4 +345,21 @@ fn gsq_verified_shared_shard() {
         assert!(link_ple(&conflict, &first).is_err());
     }
     assert_eq!(alias("qwen4").unwrap(), "qwen4");
+}
+
+#[test]
+fn bootstrap_preset_parity() {
+    // The standalone installer must choose a download before oxe exists.
+    let installer = include_str!("../../../install.sh");
+    for (c, plan) in automatic_presets() {
+        let kb = plan.min_ram_gib * 1048576;
+        assert!(installer.contains(&format!(
+            "\"$kb\" -ge {kb} ]; then\n        recommended={}",
+            c.id
+        )));
+        assert_eq!(preset(HUB, c.id).len(), 2);
+    }
+    for (id, ..) in WEIGHTS {
+        assert!(cartridge(id).unwrap().auto_pull.is_some());
+    }
 }

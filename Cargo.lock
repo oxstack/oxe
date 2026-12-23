@@ -2750,6 +2750,7 @@ dependencies = [
  "nix",
  "oxe-ane",
  "oxe-control",
+ "oxe-core",
  "oxe-mesh",
  "oxe-metal",
  "oxe-supervisor",
@@ -2900,9 +2901,12 @@ dependencies = [
 name = "oxw"
 version = "0.9.8"
 dependencies = [
+ "blake3",
  "gguf",
  "half",
  "memmap2",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
 ]

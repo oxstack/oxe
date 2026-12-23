@@ -33,7 +33,7 @@ impl OxeArcadeView {
         header = header.child(div().flex_1());
         if t.cancellable() && !t.cancelling() {
             header = header.child(
-                key(p, "Cancel", false, cx, |v, _, _| {
+                key(p, "Cancel download", false, cx, |v, _, _| {
                     if let Some(t) = &v.transfer
                         && t.cancellable()
                     {
