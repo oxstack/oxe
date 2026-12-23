@@ -772,7 +772,7 @@ impl GraphCtx {
         h_all: &mut [f32],
     ) -> Result<(), String> {
         let h_dim = self.h_dim();
-        self.set_phase_width(tokens.len());
+        self.set_phase_width(if tokens.len() == 1 { 1 } else { usize::MAX });
         assert!(logits.len() >= N_VOCAB && h_all.len() >= tokens.len() * h_dim);
         // SAFETY: valid context, buffers sized above.
         match unsafe {
@@ -798,7 +798,7 @@ impl GraphCtx {
         h_all: &mut [f32],
     ) -> Result<(), String> {
         let h_dim = self.h_dim();
-        self.set_phase_width(tokens.len());
+        self.set_phase_width(usize::MAX);
         assert!(h_all.len() >= tokens.len() * h_dim);
         // SAFETY: valid context, h_all sized above; null logits instructs fg_decode_impl to skip lm_head.
         match unsafe {
@@ -877,7 +877,7 @@ impl GraphCtx {
         h_out: &mut [f32],
     ) -> Result<Option<(i32, f32)>, String> {
         let n = tokens.len();
-        self.set_phase_width(n);
+        self.set_phase_width(if n == 1 { 1 } else { usize::MAX });
         let h_dim = self.h_dim();
         assert!(n > 0 && h.len() >= n * h_dim && (!want || h_out.len() >= h_dim));
         let (mut tok, mut prob) = (0i32, 0f32);

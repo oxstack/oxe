@@ -9,6 +9,27 @@ pub fn default_oxe_cpu_pools_from(
     select_pools(all_cpus, sysfs_cpu_root, cluster_stride, apple, None)
 }
 
+fn homogeneous_three_clusters(data: &[sched::placement::CpuData], allowed: &[usize]) -> bool {
+    if allowed.len() != 12 {
+        return false;
+    }
+    let mut capacity = None;
+    let mut clusters = std::collections::BTreeMap::new();
+    for id in allowed {
+        let Some(cpu) = data.iter().find(|cpu| cpu.online && cpu.id == *id) else {
+            return false;
+        };
+        let (Some(cap), Some(l2)) = (cpu.capacity, cpu.l2_cluster) else {
+            return false;
+        };
+        if cap == 0 || *capacity.get_or_insert(cap) != cap {
+            return false;
+        }
+        *clusters.entry(l2).or_insert(0) += 1;
+    }
+    clusters.len() == 3 && clusters.values().all(|&size| size == 4)
+}
+
 fn select_pools(
     all_cpus: &[usize],
     sysfs_cpu_root: &std::path::Path,
@@ -67,7 +88,16 @@ fn select_pools(
                 // Leave headroom for desktop tasks during spin barriers.
                 if all_cpus.len() > DEFAULT_DECODE_MAX {
                     let decode = placed.cpus[..DEFAULT_DECODE_MAX].to_vec();
-                    let prefill = all_cpus[..desktop_prefill].to_vec();
+                    // On a confirmed homogeneous 3 x 4 host keep the same
+                    // L2 rotation for both teams even when CPU 0 is allowed.
+                    // Keep the generic desktop policy for incomplete topology.
+                    let prefill_order =
+                        if cluster_stride && homogeneous_three_clusters(&data, all_cpus) {
+                            &placed.cpus[..]
+                        } else {
+                            all_cpus
+                        };
+                    let prefill = prefill_order[..desktop_prefill].to_vec();
                     return (decode, Some(prefill));
                 } else {
                     return (all_cpus.to_vec(), None);
@@ -139,6 +169,14 @@ fn quiet_pools_keep_wider_verification_on_two_and_three_clusters() {
         let start = cpu / 4 * 4;
         std::fs::write(p.join("shared_cpu_list"), format!("{start}-{}", start + 3)).unwrap();
     }
+    for cpu in &all {
+        std::fs::write(dir.path().join(format!("cpu{cpu}/cpu_capacity")), "1024").unwrap();
+    }
+    let (decode, prefill) = select_pools(&all, dir.path(), true, false, None);
+    assert_eq!(decode, [0, 4, 8, 1, 5, 9, 2, 6]);
+    assert_eq!(prefill.unwrap(), [0, 4, 8, 1, 5, 9, 2, 6, 10, 3]);
+    let (_, prefill) = select_pools(&all, dir.path(), false, false, None);
+    assert_eq!(prefill.unwrap(), all[..10]);
     let irq =
         "CPU0 CPU1 CPU2 CPU3 CPU4 CPU5 CPU6 CPU7 CPU8 CPU9 CPU10 CPU11\n1: 9 7 6 8 9 8 9 7 8 9 1 7";
     for counters in ["", irq] {

@@ -812,4 +812,10 @@ OXE_SYM(oxe_k4_v6):
     ldp x29,x30,[sp],#48
     b OXE_SYM(oxe_w14_q6)
 OXE_FUNC_END(oxe_k4_v6)
+
+#ifdef __APPLE__
+// Append the temporal variants without moving existing Mach-O entry points.
+asymmetric oxe_w14_q4_base,4,0
+sixkernel oxe_w14_q6_base,0,0
+#endif
 #endif
