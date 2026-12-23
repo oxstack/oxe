@@ -314,6 +314,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_METAL_SPARSE_W2", Kind::Bool01),
     ("OXE_QWEN4_METAL_SWARM", Kind::Bool01),
     ("OXE_METAL_Q6_PLANES_AUDIT", Kind::Bool01),
+    ("OXE_NO_DIRECT_QGEMM", Kind::Bool01),
     ("OXE_NEMO_MXFP4_ZIP", Kind::Bool01),
     (
         "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",

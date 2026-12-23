@@ -2517,6 +2517,7 @@ impl Host {
             "OXE_NEMO_METAL",
             "OXE_NEMO_METAL_ASYNC",
             "OXE_NEMO_METAL_OXMX4Z",
+            "OXE_NO_DIRECT_QGEMM",
             "OXE_NEMO_MXFP4_ZIP",
             "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
             "OXE_NEMO_W1_SIGMA_PRUNE",
