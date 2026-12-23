@@ -1008,11 +1008,11 @@ int oxn_host_window_admit(const struct oxn_host*h,int session,size_t bytes,char*
     return 0;
 }
 
-/* A command buffer allocated early already satisfies the reservation. */
+/* A mapped command buffer allocated early already satisfies the reservation. */
 static int reserved_for_commands(const struct oxn_sess *s, uint32_t slot) {
     if (slot != OXN_DATA_SLOTS) return 0;
     for (uint32_t i = 0; i < slot; ++i)
-        if (s->bufs[i].command_store) return 0;
+        if (s->bufs[i].command_store && s->bufs[i].dsp_mapped) return 0;
     return 1;
 }
 
@@ -1138,7 +1138,7 @@ int oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint32_t *
     if (session < 0 || session >= h->n) { set_err(err, errlen, "cmd: session %d out of range", session); return -1; }
     if (!rsp) return fail(NULL, err, errlen, "cmd: null response");
     int rc = checked_cmd(h, session, op, a, na, rsp, wall_s, err, errlen);
-    if (!rc && (op == OXN_OP_POWER || op == OXN_OP_POWER_PROFILE) && a && na == 1)
+    if (!rc && (op == OXN_OP_POWER || (op == OXN_OP_POWER_PROFILE && rsp->v[0] == 0)) && a && na == 1)
         set_session_poll(h, session, a[0] == OXN_PWR_NONE ? 0 : poll_mode_latency_us());
     return rc;
 }
@@ -1378,7 +1378,7 @@ int oxn_host_cap_info(struct oxn_host *h, int session, struct oxn_cap_info *info
         struct oxn_rsp r = {0};
         uint32_t args[] = {1, page};
         if (oxn_host_cmd(h, session, OXN_OP_CAP_INFO, args, 2, &r, NULL, err, errlen)) {
-            if (page || r.status != OXN_E_BAD_OP ||
+            if (page || h->failed || r.status != OXN_E_BAD_OP ||
                 oxn_host_cmd(h, session, OXN_OP_INFO, NULL, 0, &r, NULL, err, errlen))
                 return -1;
             out.struct_bytes = sizeof(out);

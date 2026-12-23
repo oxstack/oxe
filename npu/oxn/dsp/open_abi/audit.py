@@ -33,7 +33,7 @@ workers = re.compile(
     r"vdraft_(?:.*_worker|hvx_.*)|vd2_(?:worker|mv|norm|attention)|"
     r"nemo_(?:mxfp4_.*_worker|hvx_.*|relu2_pair_sf|gdp_.*)"
 )
-required = {"op_fitq2", "oxn_bf16_run", "oxn_moe_fitq_run", "oxn_fitq_run", "oxn_native_batch", "op_stream", "oxn_skel_handle_invoke", "oxn_gemm_hmx3", "oxn_gemm_w8a8_hmx",
+required = {"op_fitq2", "op_cap_info", "op_profile", "op_ring_drain", "oxn_bf16_run", "oxn_moe_fitq_run", "oxn_fitq_run", "oxn_native_batch", "op_stream", "oxn_skel_handle_invoke", "oxn_gemm_hmx3", "oxn_gemm_w8a8_hmx",
             "oxn_attn_run", "oxn_dsa_run", "oxn_hc_chain_run", "oxn_moe_ffn_run",
             "oxn_vdraft_load", "oxn_vdraft_step", "oxn_vdraft_reset_kv", "oxn_vdraft_rewind_kv", "oxn_vdraft_crc",
             "oxn_nemo_mxfp4_run", "oxn_nemo_gdp_run"}
