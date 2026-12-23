@@ -201,12 +201,16 @@ fn timing(meta: &Value, log: &str) -> Result<Value, String> {
     let mut device = false;
     let mut steps = vec![];
     let mut forwards = vec![];
+    let (mut enc_hmx, mut enc_pack, mut enc_unpack) = (0., 0., 0.);
     let (mut hmx, mut attention, mut pack, mut unpack, mut vae, mut png) = (0., 0., 0., 0., 0., 0.);
     for line in log.lines() {
         let Some((time, msg)) = line.split_once(' ') else {
             continue;
         };
         let ms = time.parse::<f64>().map_err(|_| "timestamp")? * 1000.;
+        if !ms.is_finite() {
+            return Err("nonfinite timestamp".into());
+        }
         if msg.starts_with("oxn: Hexagon") {
             device = true;
         }
@@ -217,6 +221,22 @@ fn timing(meta: &Value, log: &str) -> Result<Value, String> {
             encode = true;
         }
         if !encode {
+            for word in msg.split_whitespace() {
+                let Some((name, n)) = word.split_once('=') else {
+                    continue;
+                };
+                let Ok(v) = n.parse::<f64>() else { continue };
+                if !v.is_finite() {
+                    return Err("nonfinite profile counter".into());
+                }
+                match name {
+                    "hmx_us" => enc_hmx += v / 1000.,
+                    "pack_copy_us" => enc_pack += v / 1000.,
+                    "pack_s" => enc_pack += v * 1000.,
+                    "unpack_us" => enc_unpack += v / 1000.,
+                    _ => {}
+                }
+            }
             continue;
         }
         if msg.starts_with("image stage_cache dit_") {
@@ -232,6 +252,7 @@ fn timing(meta: &Value, log: &str) -> Result<Value, String> {
                 .find_map(|(suffix, factor)| {
                     Some(duration.strip_suffix(suffix)?.parse::<f64>().ok()? * factor)
                 })
+                .filter(|v| v.is_finite())
                 .ok_or("step duration")?;
             steps.push(v);
         }
@@ -289,7 +310,8 @@ fn timing(meta: &Value, log: &str) -> Result<Value, String> {
         "total":total, "parse":meta["parse_us"].as_f64().ok_or("parse")?/1000.,
         "text":get("encoder").ok_or("encoder")?, "load":get("dit"),
         "denoise":denoise, "mean_step":denoise/count as f64, "steps":steps,"forwards":forwards,
-        "device_opened":device, "hmx":hmx, "attention":attention,
+        "device_opened":device, "encoder_hmx":enc_hmx, "encoder_pack":enc_pack,
+        "encoder_unpack":enc_unpack, "hmx":hmx, "attention":attention,
         "pack":pack, "unpack":unpack, "vae":vae, "png":png,
         "non_denoiser":non, "under_2s":non<2000.,
         "max_speedup":total/non, "four_step_estimate":non+4.*denoise/count as f64
@@ -364,10 +386,14 @@ mod tests {
     fn overhead() {
         let meta = json!({"model":"ideogram-46","total_us":3000000,"parse_us":150,
           "stats":{"stage_cache":[{"stage":"encoder","ms":500},{"stage":"vae","ms":50}],"steps":4}});
-        let log="0.5 image stage_cache encoder_us=500000 hit=false\n0.6 image stage_cache dit_us=100000 hit=false\n2.65 image stage_cache vae_us=50000 hit=false\n2.9 image vae_us=250000\n3 image png_us=100000";
+        let log="0.25 oxn_stream hmx_us=12000 pack_copy_us=45000 unpack_us=3000\n0.5 image stage_cache encoder_us=500000 hit=false\n0.6 image stage_cache dit_us=100000 hit=false\n2.65 image stage_cache vae_us=50000 hit=false\n2.9 image vae_us=250000\n3 image png_us=100000";
         let t = timing(&meta, log).unwrap();
         assert_eq!(t["non_denoiser"], 1000.);
         assert_eq!(t["mean_step"], 500.);
+        assert_eq!(t["encoder_hmx"], 12.);
+        assert_eq!(t["encoder_pack"], 45.);
+        assert_eq!(t["encoder_unpack"], 3.);
+        assert_eq!(t["hmx"], 0.);
         assert!(timing(&meta, &log.replace("false", "true")).is_err());
     }
     #[test]
