@@ -1539,6 +1539,7 @@ impl UpstreamStream {
                 }
                 let after = (cursor.instance != 0 || cursor.seq != 0)
                     .then_some((cursor.instance, cursor.seq));
+                let requested_at = Instant::now();
                 let body = Host::child_get(
                     &endpoint,
                     "/_control/v1/decisions?limit=256",
@@ -1553,7 +1554,7 @@ impl UpstreamStream {
                     cursor.seq = 0;
                 }
                 log.ingest(&payload, &mut cursor.seq);
-                cursor.collected_at = Some(Instant::now());
+                cursor.collected_at = Some(requested_at);
                 Some(())
             })
             .await;
