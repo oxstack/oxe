@@ -243,6 +243,109 @@ fn chunked(
     Some(out)
 }
 
+/// Explicit mixed-precision pipeline. GEMM weights are output-major and
+/// convolution weights use the existing 16-channel NHWC packing.
+#[derive(Clone, Copy)]
+pub enum Stage<'a> {
+    Dit {
+        weights: &'a [f32],
+        channels: usize,
+    },
+    Conv {
+        weights: &'a [f32],
+        bias: &'a [f32],
+    },
+    NormSilu {
+        gain: &'a [f32],
+        bias: &'a [f32],
+        groups: usize,
+    },
+}
+#[repr(C)]
+struct RawStage {
+    shape: [u32; 4],
+    taps: u32,
+    weights: *const f32,
+    bias: *const f32,
+}
+unsafe extern "C" {
+    fn oxe_image_batch(
+        source: *const u8,
+        stages: *const RawStage,
+        count: usize,
+        input: *const f32,
+        capacity: usize,
+        output: *mut f32,
+    ) -> bool;
+}
+
+pub fn batch(
+    [h, w, mut k]: [usize; 3],
+    x: &[f32],
+    stages: &[Stage<'_>],
+) -> Result<Vec<f32>, &'static str> {
+    const INVALID: &str = "invalid Metal image batch";
+    if !(1..=8192).contains(&h)
+        || !(1..=131072).contains(&w)
+        || !(1..=16384).contains(&k)
+        || x.len() != h * w * k
+        || !(1..=128).contains(&stages.len())
+    {
+        return Err(INVALID);
+    }
+    let mut raw = Vec::with_capacity(stages.len());
+    let mut peak = x.len();
+    let mut params = 0;
+    for stage in stages {
+        let (taps, n, groups, weights, bias) = match *stage {
+            Stage::Dit { weights, channels } => (1, channels, 0, weights, None),
+            Stage::Conv { weights, bias } => (9, bias.len(), 0, weights, Some(bias)),
+            Stage::NormSilu { gain, bias, groups }
+                if groups > 0 && k.is_multiple_of(groups) && bias.len() == k =>
+            {
+                (0, k, groups, gain, Some(bias))
+            }
+            _ => return Err(INVALID),
+        };
+        if !(1..=16384).contains(&n)
+            || (taps != 0 && !k.is_multiple_of(16))
+            || (taps == 9 && !n.is_multiple_of(16))
+            || weights.len() != if taps == 0 { k } else { taps * k * n }
+        {
+            return Err(INVALID);
+        }
+        peak = peak.max(h * w * n);
+        params += weights.len() + bias.map_or(0, <[f32]>::len);
+        if (2 * peak + params) * 4 > 320 << 20 {
+            return Err("Metal image batch exceeds 320 MiB");
+        }
+        raw.push(RawStage {
+            shape: [h, w, k, if taps == 0 { groups } else { n }].map(|v| v as u32),
+            taps: taps as u32,
+            weights: weights.as_ptr(),
+            bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
+        });
+        k = n;
+    }
+    let mut out = vec![0.; h * w * k];
+    // SAFETY: complete checked stages, two peak-sized buffers and borrowed
+    // parameters remain live until the synchronous batch completion.
+    if !unsafe {
+        oxe_image_batch(
+            SOURCE.as_ptr(),
+            raw.as_ptr(),
+            raw.len(),
+            x.as_ptr(),
+            peak * 4,
+            out.as_mut_ptr(),
+        )
+    } || out.iter().any(|v| !v.is_finite())
+    {
+        return Err("Metal image batch failed");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +408,170 @@ mod tests {
         }
         eprintln!("DiT max absolute difference {error}");
         assert!(error < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    fn psnr(want: &[f32], got: &[f32]) -> f64 {
+        assert_eq!(want.len(), got.len());
+        let peak = want.iter().copied().map(f32::abs).fold(0., f32::max);
+        let mse = want
+            .iter()
+            .zip(got)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / want.len() as f64;
+        let db = 10. * (f64::from(peak).powi(2) / mse).log10();
+        assert!(db >= 45., "PSNR {db}");
+        db
+    }
+    #[test]
+    #[ignore = "requires Apple GPU"]
+    fn batch_parity() {
+        let (h, w, k) = (11, 13, 32);
+        let data = |n: usize| {
+            (0..n)
+                .map(|i| ((i * 31 % 997) as f32 - 498.) / 1024.)
+                .collect::<Vec<_>>()
+        };
+        let x = data(h * w * k);
+        let weights = data(9 * k * 80);
+        let bias = data(80);
+        let gain = vec![1.; k];
+        let mut normalized = x.clone();
+        for g in 0..4 {
+            let group = || {
+                x.chunks_exact(k)
+                    .flat_map(|v| v[g * 8..][..8].iter().copied())
+            };
+            let mean = group().sum::<f32>() / (h * w * 8) as f32;
+            let var = group().map(|v| (v - mean).powi(2)).sum::<f32>() / (h * w * 8) as f32;
+            for p in normalized.chunks_exact_mut(k) {
+                for (i, v) in p[g * 8..][..8].iter_mut().enumerate() {
+                    let z = (*v - mean) / (var + 1e-6).sqrt() + bias[g * 8 + i];
+                    *v = z / (1. + (-z).exp());
+                }
+            }
+        }
+        let mut expected = vec![0.; w * h * 80];
+        assert!(conv(
+            [h, w, k, 80],
+            &normalized,
+            &weights,
+            &bias,
+            &mut expected
+        ));
+        let result = batch(
+            [h, w, k],
+            &x,
+            &[
+                Stage::NormSilu {
+                    gain: &gain,
+                    bias: &bias[..k],
+                    groups: 4,
+                },
+                Stage::Conv {
+                    weights: &weights,
+                    bias: &bias,
+                },
+            ],
+        )
+        .unwrap();
+        eprintln!("Norm SiLU Conv PSNR {}", psnr(&expected, &result));
+        let dit = batch(
+            [h, w, k],
+            &x,
+            &[Stage::Dit {
+                weights: &weights[..k * 80],
+                channels: 80,
+            }],
+        )
+        .unwrap();
+        for (src, dst) in x.chunks_exact(k).zip(expected.as_chunks_mut::<80>().0) {
+            for (out, row) in dst.iter_mut().zip(weights.chunks_exact(k)) {
+                *out = src.iter().zip(row).map(|(x, y)| x * y).sum();
+            }
+        }
+        eprintln!("DiT PSNR {}", psnr(&expected, &dit));
+    }
+    #[test]
+    #[ignore = "requires Apple GPU and 1024-square activation buffers"]
+    fn batch_roof() {
+        batch_parity();
+        let k = 16;
+        let x: Vec<_> = (0..1024 * 1024 * k)
+            .map(|i| ((i % 173) as f32 - 86.) / 100.)
+            .collect();
+        let weights: Vec<_> = (0..9 * k * k)
+            .map(|i| ((i % 79) as f32 - 39.) / 256.)
+            .collect();
+        let bias = vec![0.1; k];
+        for conv in [false, true] {
+            let (w, b, stage) = if conv {
+                (
+                    &weights[..],
+                    Some(&bias[..]),
+                    Stage::Conv {
+                        weights: &weights,
+                        bias: &bias,
+                    },
+                )
+            } else {
+                (
+                    &weights[..k * k],
+                    None,
+                    Stage::Dit {
+                        weights: &weights[..k * k],
+                        channels: k,
+                    },
+                )
+            };
+            let mut out = vec![0.; x.len()];
+            let run = |input: &[f32], out: &mut [f32]| {
+                // SAFETY: 1024² complete 16-channel rows fit the 320 MiB batch ceiling.
+                assert!(unsafe {
+                    oxe_image_run(
+                        SOURCE.as_ptr(),
+                        [1024, 1024, 16, 16].as_ptr(),
+                        input.as_ptr(),
+                        w.as_ptr(),
+                        b.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                        out.as_mut_ptr(),
+                        0,
+                        0,
+                    )
+                });
+            };
+            let mut scratch = vec![0.; x.len()];
+            for depth in [1, 3] {
+                let stages = [stage; 3];
+                let tiled = || batch([1024, 1024, k], &x, &stages[..depth]).unwrap();
+                let mut baseline = |out: &mut [f32]| {
+                    run(&x, out);
+                    if depth == 3 {
+                        run(out, &mut scratch);
+                        run(&scratch, out);
+                    }
+                };
+                baseline(&mut out);
+                let db = psnr(&out, &tiled());
+                for fast in [false, true] {
+                    let start = std::time::Instant::now();
+                    for _ in 0..5 {
+                        if fast {
+                            std::hint::black_box(tiled());
+                        } else {
+                            baseline(&mut out);
+                        }
+                    }
+                    eprintln!(
+                        "1024x1024 depth={depth} conv={conv} tiled={fast} PSNR={db:.2} ms={:.3}",
+                        start.elapsed().as_secs_f64() * 200.
+                    );
+                }
+            }
+        }
     }
 }

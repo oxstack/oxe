@@ -214,22 +214,6 @@ kernel void swiglu(device float *gate, device const float *up, uint i [[thread_p
     float g = gate[i];
     gate[i] = quotient(g,1.f + exp_arm(-g)) * up[i];
 }
-kernel void winner(device const float *logits, device uint *ids,
-                   uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    float best = -INFINITY;
-    uint id = 166144;
-    bool bad = false;
-    for (uint i = lane; i < 166144; i += 32) {
-        float v = logits[t * 166144 + i];
-        bad |= !isfinite(v);
-        if (v > best) { best = v; id = i; }
-    }
-    float peak = simd_max(best);
-    uint result = simd_min(best == peak ? id : 166144u);
-    if (simd_any(bad)) result = 166144u;
-    if (lane == 0) ids[t] = result;
-}
-
 // Audit hidden states without a host wait or changing the command boundary.
 kernel void tap_hidden(device const float *x, device float *taps, constant uint2 &layer,
                        uint2 p [[thread_position_in_grid]]) {

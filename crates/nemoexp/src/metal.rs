@@ -594,3 +594,21 @@ pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) static STQ_DISPATCHES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// Explicit projection using a verified, page-padded OXF-3 mapping.
+#[cfg(target_arch = "aarch64")]
+pub fn oxf3_mxfp4(
+    mapping: &[u8],
+    file_len: usize,
+    digest: [u8; 32],
+    x: &[f32],
+) -> Result<Vec<f32>, String> {
+    oxw::metal::project(
+        mapping,
+        file_len,
+        digest,
+        oxw::oxf3::Layout::Mxfp4PlusEmax,
+        x,
+    )
+    .map_err(|e| e.to_string())
+}

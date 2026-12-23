@@ -81,21 +81,34 @@ pub fn project(rows: usize, lanes: bool, op: &mut Projection<'_>) -> bool {
     {
         return false;
     }
-    let mut scratch = vec![0i32; 6144];
-    // SAFETY: k covers complete 256-code slabs and n whole 16-channel tiles.
-    // At most 128*8192 activation codes and 16384*8192 weight codes. Scratch
-    // holds 4096 partial sums and two packed 4096-byte panels.
-    unsafe {
-        oxe_m4_quant(
-            q,
-            lanes.into(),
-            rows as i32,
-            k as i32,
-            n as i32,
-            op.weights.as_ptr(),
-            op.activations.as_ptr(),
-            op.output.as_mut_ptr(),
-            scratch.as_mut_ptr(),
-        ) == 1
+    // The assembly overwrites every live tile before extraction. Give each
+    // worker its own aligned storage and reject recursive use.
+    #[repr(align(64))]
+    struct Scratch([i32; 6144]);
+    thread_local! {
+        static WORK: std::cell::RefCell<Scratch> = const {
+            std::cell::RefCell::new(Scratch([0; 6144]))
+        };
     }
+    WORK.with(|work| {
+        let Ok(mut scratch) = work.try_borrow_mut() else {
+            return false;
+        };
+        // SAFETY: k covers complete 256-code slabs and n whole 16-channel tiles.
+        // At most 128*8192 activation codes and 16384*8192 weight codes. Scratch
+        // holds 4096 partial sums and two packed 4096-byte panels.
+        unsafe {
+            oxe_m4_quant(
+                q,
+                lanes.into(),
+                rows as i32,
+                k as i32,
+                n as i32,
+                op.weights.as_ptr(),
+                op.activations.as_ptr(),
+                op.output.as_mut_ptr(),
+                scratch.0.as_mut_ptr(),
+            ) == 1
+        }
+    })
 }

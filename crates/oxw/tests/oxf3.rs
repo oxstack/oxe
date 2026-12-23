@@ -330,3 +330,80 @@ fn smmla_pair_order_and_panel_header() {
     assert_eq!(manifest.extent.strides, [[288, 16], [0, 0]]);
     assert_eq!(manifest.extent.crc32, Some(crc32fast::hash(&packed)));
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Apple GPU"]
+fn metal_verified_planes() {
+    let (rows, k) = (35usize, 512usize);
+    let x: Vec<_> = (0..k).map(|j| ((j * 47 % 83) as f32 - 41.) / 37.).collect();
+    for (layout, dtype, width, bytes) in [
+        (Layout::GpuVec4Aligned, Dtype::Q4K, 256, 144),
+        (Layout::Mxfp4PlusEmax, Dtype::Mxfp4, 32, 17),
+    ] {
+        let mut w: Vec<u8> = (0..rows * k / width * bytes)
+            .map(|i| (i * 73 + i / 3) as u8)
+            .collect();
+        for (i, b) in w.chunks_exact_mut(bytes).enumerate() {
+            if width == 256 {
+                b[..4].copy_from_slice(&[0, 0x28, 0, 0x24]);
+            } else {
+                b[0] = 122 + (i % 9) as u8;
+            }
+        }
+        let mut file = tempfile().unwrap();
+        file.write_all(&w).unwrap();
+        let mut src = Source::bind(file).unwrap();
+        let (_, mut root) = fixture();
+        root.source_digest = src.digest();
+        root.source_bytes = w.len() as u64;
+        root.tensors[0].bytes = root.source_bytes;
+        root.tensors[0].shape = [1, rows as u64, k as u64];
+        root.tensors[0].dtype = dtype;
+        root.variant.layout = layout;
+        root.variant.working_set_bytes = 1 << 20;
+        root.extent = Oxf3Extent::rows(0, 0, 0, rows as u64, 4096);
+        let dir = tempdir().unwrap();
+        let path = publish(dir.path(), &mut src, root, COST, 1 << 20)
+            .unwrap()
+            .unwrap();
+        let mut f = File::open(path).unwrap();
+        let len = f.metadata().unwrap().len() as usize;
+        let mut map = memmap2::MmapMut::map_anon(len.next_multiple_of(16384)).unwrap();
+        f.read_exact(&mut map[..len]).unwrap();
+        let got = oxw::metal::project(&map, len, src.digest(), layout, &x).unwrap();
+        for (r, y) in got.iter().enumerate() {
+            let mut acc = [0f32; 4];
+            for (j, &v) in x.iter().enumerate() {
+                let b = &w[(r * k + j) / width * bytes..];
+                let weight = if width == 32 {
+                    let code = (b[1 + j % 16] >> (4 * (j / 16 % 2))) & 15;
+                    let lut = [
+                        0., 1., 2., 3., 4., 6., 8., 12., -0., -1., -2., -3., -4., -6., -8., -12.,
+                    ];
+                    lut[code as usize] * 2f32.powi(i32::from(b[0]) - 128)
+                } else {
+                    let g = j / 32 % 8;
+                    let s = &b[4..16];
+                    let (sc, mn) = if g < 4 {
+                        (s[g] & 63, s[g + 4] & 63)
+                    } else {
+                        (
+                            (s[g + 4] & 15) | (s[g - 4] >> 6) << 4,
+                            (s[g + 4] >> 4) | (s[g] >> 6) << 4,
+                        )
+                    };
+                    let q = (b[16 + g / 2 * 32 + j % 32] >> (4 * (g % 2))) & 15;
+                    f32::from(sc) * f32::from(q) / 32. - f32::from(mn) / 64.
+                };
+                acc[j % 4] += weight * v;
+            }
+            assert_eq!(
+                y.to_bits(),
+                ((acc[0] + acc[1]) + (acc[2] + acc[3])).to_bits()
+            );
+        }
+        map[len - 1] ^= 1;
+        assert!(oxw::metal::project(&map, len, src.digest(), layout, &x).is_err());
+    }
+}

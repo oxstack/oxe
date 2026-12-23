@@ -1,5 +1,5 @@
 //! Flat native FITQ execution. The packed streams never enter the GGUF Vault.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use crate::fitq_ple::{direct, Reader};
 use crate::{
     fitq_admission::FitqExpertResidency,
@@ -148,6 +148,11 @@ fn check_threads(n: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")),
+    feature = "npu-prefill"
+))]
 fn reserve(space: &mut u64, bytes: u64) -> bool {
     if bytes > *space {
         return false;
@@ -204,6 +209,16 @@ impl<'a> CpuTeam<'a> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn new(pool: &'a sched::Pool) -> Result<Self> {
+        check_threads(pool.nthreads())?;
+        // Darwin schedules the pool across clusters without CPU pinning.
+        Ok(Self {
+            pool,
+            domains: vec![(0..pool.nthreads()).collect()],
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
     pub fn new(pool: &'a sched::Pool) -> Result<Self> {
         check_threads(pool.nthreads())?;
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -602,14 +617,14 @@ impl Executor<'_, '_> {
         self.run(m, m.projection(), a, tokens, out)
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 struct Pager {
     files: std::sync::Arc<Vec<Option<std::fs::File>>>,
     reader: Reader,
     hot: std::sync::Arc<Vec<Option<Box<[u8]>>>>,
     reads: u64,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 impl Pager {
     // FITQ2 interleaves scales and streams. Fetch adjacent scales with
     // the first direct read to avoid faulting neighboring weights into RSS.
@@ -665,9 +680,9 @@ pub struct Experts<'a> {
     pub(super) routed_stripes: Option<usize>,
     descriptors: Vec<[ExpertProjDesc; 3]>,
     matrices: Vec<[Matrix<'a>; 3]>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pager: Option<Pager>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     workers: Vec<std::sync::Mutex<Pager>>,
 }
 #[derive(Clone, Copy)]
@@ -817,20 +832,20 @@ impl<'a> Experts<'a> {
             routed_stripes: None,
             descriptors,
             matrices,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             pager: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             workers: vec![],
         };
         let FitqExpertResidency::Streamed { mut hot_bytes } = mode else {
             return Ok(result);
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         {
             let _ = (views, prior, &mut hot_bytes);
             Err(invalid())
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         {
             let mut result = result;
             let count = views.shard_count()?;
@@ -879,7 +894,7 @@ impl<'a> Experts<'a> {
     pub fn descriptors(&self) -> &[[ExpertProjDesc; 3]] {
         &self.descriptors
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn cold_reads(&self) -> u64 {
         self.pager.as_ref().map_or(0, |p| p.reads)
             + self
@@ -952,9 +967,9 @@ impl<'a> Experts<'a> {
             buckets,
             t,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
         let resident = self.pager.is_none();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         let resident = true;
         let shard = resident
             && t <= 8
@@ -1097,7 +1112,10 @@ impl<'a> Experts<'a> {
                             e,
                             &rows[e],
                             |y| output.lock().unwrap()(e, y),
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(
+                                target_os = "linux",
+                                all(target_os = "macos", target_arch = "aarch64")
+                            ))]
                             None,
                         )?;
                     },
@@ -1106,7 +1124,7 @@ impl<'a> Experts<'a> {
             }
         }
         if let Some(team) = exec.team() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             if let Some(pager) = &self.pager {
                 // A private bounded DMA buffer/ring per worker; immutable hot
                 // weights and file descriptors are shared across the team.
@@ -1119,7 +1137,7 @@ impl<'a> Experts<'a> {
                     }));
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
             let workers = &self.workers;
             let tasks = &mut self.tasks;
             if shard && !order.is_empty() {
@@ -1133,7 +1151,10 @@ impl<'a> Experts<'a> {
                 let output = std::sync::Mutex::new(scatter);
                 let error = std::sync::Mutex::new(Ok(()));
                 team.pool.run(|ctx| {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(
+                        target_os = "linux",
+                        all(target_os = "macos", target_arch = "aarch64")
+                    ))]
                     let mut pager = workers.get(ctx.tid).map(|p| p.lock().unwrap());
                     for &e in &tasks[ctx.tid] {
                         if let Err(err) = inputs.run(
@@ -1141,7 +1162,10 @@ impl<'a> Experts<'a> {
                             e,
                             &rows[e],
                             |y| output.lock().unwrap()(e, y),
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(
+                                target_os = "linux",
+                                all(target_os = "macos", target_arch = "aarch64")
+                            ))]
                             pager
                                 .as_deref_mut()
                                 .filter(|_| e + 1 != buckets.len())
@@ -1156,7 +1180,7 @@ impl<'a> Experts<'a> {
             }
         } else {
             for &e in order.iter() {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                 let cold = if e == self.stride - 1 {
                     None
                 } else {
@@ -1167,7 +1191,10 @@ impl<'a> Experts<'a> {
                     e,
                     &rows[e],
                     |y| scatter(e, y),
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(
+                        target_os = "linux",
+                        all(target_os = "macos", target_arch = "aarch64")
+                    ))]
                     cold,
                 )?;
             }
@@ -1213,7 +1240,8 @@ impl Inputs<'_> {
         e: usize,
         row: &[Matrix<'_>; 3],
         scatter: impl FnOnce(&[f32]),
-        #[cfg(target_os = "linux")] mut cold: Option<(&mut Pager, usize)>,
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        mut cold: Option<(&mut Pager, usize)>,
     ) -> Result<()> {
         WORK.with_borrow_mut(|Scratch { gate, up, y, a }| {
             let ids = &self.buckets[e];
@@ -1224,7 +1252,7 @@ impl Inputs<'_> {
             y.resize(count * k, 0.);
             for (j, m) in row.iter().enumerate() {
                 let p = m.projection();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
                 let p = if let Some((pager, index)) = &mut cold {
                     Projection {
                         weights: pager.read(*index * 3 + j, m)?,

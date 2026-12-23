@@ -13,6 +13,8 @@ mod hmx;
 pub mod hypic;
 #[cfg(target_os = "macos")]
 mod metal;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use metal::oxf3_mxfp4;
 pub mod mtp_screen;
 pub mod mxfp4;
 mod oracle;

@@ -1,5 +1,7 @@
-//! Linux direct I/O for immutable FITQ shards. No buffered fallback.
+//! Immutable FITQ shards use Linux direct I/O or positional reads on macOS.
+#[cfg(target_os = "linux")]
 use crate::uring::Ring;
+#[cfg(target_os = "linux")]
 use memmap2::MmapMut;
 use std::{
     collections::HashMap,
@@ -27,20 +29,53 @@ const FP8: [f32; 256] = {
     }
     out
 };
+#[cfg(target_os = "linux")]
 const PAGE: usize = 4096;
 fn invalid() -> Error {
     Error::other("invalid FITQ direct range")
 }
+#[cfg(target_os = "macos")]
+pub(crate) fn direct(path: &Path) -> Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct Reader(Vec<u8>);
+#[cfg(target_os = "macos")]
+impl Reader {
+    pub fn new() -> Result<Self> {
+        Ok(Self(Vec::new()))
+    }
+    pub fn read(&mut self, file: &File, offset: u64, len: usize) -> Result<&[u8]> {
+        use std::os::unix::fs::FileExt;
+        if !(1..=8 << 20).contains(&len)
+            || offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(invalid());
+        }
+        self.0.resize(len, 0);
+        file.read_exact_at(&mut self.0, offset)?;
+        Ok(&self.0)
+    }
+}
+#[cfg(target_os = "linux")]
 pub(crate) fn direct(path: &Path) -> Result<File> {
     File::options()
         .read(true)
         .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
         .open(path)
 }
+#[cfg(target_os = "linux")]
 pub(crate) struct Reader {
     ring: Ring,
     buf: Option<MmapMut>,
 }
+#[cfg(target_os = "linux")]
 impl Reader {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -108,6 +143,7 @@ struct Table {
 pub struct FitqPle {
     tables: Vec<Table>,
     row_bytes: usize,
+    #[cfg(target_os = "linux")]
     reader: Reader,
     cache: Vec<Row>,
     slots: HashMap<u64, usize>,
@@ -148,6 +184,7 @@ impl FitqPle {
         Ok(Self {
             tables,
             row_bytes,
+            #[cfg(target_os = "linux")]
             reader: Reader::new()?,
             cache: Vec::with_capacity(capacity),
             slots: HashMap::with_capacity(capacity),
@@ -248,9 +285,16 @@ impl FitqPle {
                 .find(|t| id >= t.first && id < t.end)
                 .ok_or_else(invalid)?;
             let offset = t.base + (id - t.first) * self.row_bytes as u64;
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::FileExt;
+                t.file
+                    .read_exact_at(&mut rows[i][..self.row_bytes], offset)?;
+            }
             misses[count] = (i, t.file.as_raw_fd(), offset);
             count += 1;
         }
+        #[cfg(target_os = "linux")]
         if count != 0 {
             let buf = self.reader.buf.as_mut().ok_or_else(invalid)?;
             if buf.len() < 32 * PAGE {
@@ -299,6 +343,8 @@ impl FitqPle {
                 rows[i][..self.row_bytes]
                     .copy_from_slice(&buf[j * 2 * PAGE + skip..][..self.row_bytes]);
             }
+        }
+        if count != 0 {
             self.reads += count as u64;
             for &(i, _, _) in &misses[..count] {
                 self.insert(ids[i], rows[i]);

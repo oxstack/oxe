@@ -37,6 +37,12 @@ pub struct Shard {
     parts: BTreeMap<String, BTreeMap<String, Range<usize>>>,
 }
 impl Shard {
+    /// Backing bytes for page-aligned device views of validated parts.
+    #[cfg(target_os = "macos")]
+    pub fn mapped_bytes(&self) -> &[u8] {
+        &self.map
+    }
+
     pub fn part(&self, name: &str, key: &str) -> Option<&[u8]> {
         self.map.get(self.parts.get(name)?.get(key)?.clone())
     }

@@ -64,7 +64,7 @@ struct GraphProgram {
             auto fn = [lib newFunctionWithName:names[i]];
             if (fn)
                 pipeline[i] = [device newComputePipelineStateWithFunction:fn error:&error];
-            if (pipeline[i].threadExecutionWidth != 32) {
+            if (pipeline[i].threadExecutionWidth != 32 || (i == Max && pipeline[i].maxTotalThreadsPerThreadgroup < 256)) {
                 if (error)
                     fprintf(stderr, "Metal graph: %s\n", error.localizedDescription.UTF8String);
                 return;
@@ -166,7 +166,7 @@ struct Graph {
         return invalid && rope && kv && logits && alloc(tokenIds, 1) && alloc(taps, 5 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
                alloc(packed, 3072) && alloc(k, 1024) && alloc(v, 1024) &&
                alloc(gate, 10752) && alloc(up, 10752) && alloc(delta, 3072) &&
-               alloc(ids, 1);
+               alloc(ids, 12);
     }
 
     bool run(const uint32_t *tokens, unsigned rows, unsigned prefix, uint32_t *next, float *audit,
@@ -341,7 +341,10 @@ struct Graph {
             rows = 1;
         project(2, norm, logits);
         bind(Max, {logits, ids});
-        send(rows);
+        const unsigned vocab = 166144;
+        [enc setBytes:&vocab length:4 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         [cmd commit];
         if (prepare)
@@ -350,7 +353,11 @@ struct Graph {
         if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted || *failure)
             return false;
         timer.report(cmd, names, promptRows);
-        memcpy(next, ids.contents, rows * 4);
+        for (unsigned i = 0; i < rows; ++i) {
+            auto record = static_cast<const uint32_t *>(ids.contents) + 12*i;
+            if (record[5]) return false;
+            next[i] = record[0];
+        }
         if (audit) {
             memcpy(audit, logits.contents, rows * 166144 * 4);
             if (promptRows <= 8) memcpy(audit + rows * 166144, taps.contents, rows * 44 * 3072 * 4);

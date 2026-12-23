@@ -2392,6 +2392,7 @@ dependencies = [
  "oxe-mesh",
  "oxe-tq4",
  "oxn",
+ "oxw",
  "rayon",
  "rustix",
  "sched",
@@ -2839,6 +2840,7 @@ dependencies = [
  "gguf",
  "kernels-sys",
  "model",
+ "oxw",
  "sched",
  "sha2 0.10.9",
  "tokenizer",
@@ -2915,6 +2917,7 @@ name = "oxw"
 version = "0.9.8"
 dependencies = [
  "blake3",
+ "cc",
  "crc32fast",
  "gguf",
  "half",

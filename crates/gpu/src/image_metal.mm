@@ -4,7 +4,7 @@
 struct ImageQueue {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> conv, gemm;
+    id<MTLComputePipelineState> conv, gemm, tile, norm;
     explicit ImageQueue(const char *src) {
         device = MTLCreateSystemDefaultDevice();
         if (!device.hasUnifiedMemory)
@@ -15,10 +15,11 @@ struct ImageQueue {
         auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:src]
                                         options:options
                                           error:&err];
-        if (!lib)
-            return;
+        if (!lib) { NSLog(@"Image Metal: %@",err); return; }
         conv = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vae"] error:&err];
         gemm = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"dit"] error:&err];
+        tile = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_tile"] error:&err];
+        norm = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_norm"] error:&err];
         if (conv && gemm.threadExecutionWidth == 32)
             queue = [device newCommandQueue];
     }
@@ -88,6 +89,63 @@ extern "C" bool oxe_image_run(const char *source, const uint32_t *shape, const f
         if (cmd.status != MTLCommandBufferStatusCompleted)
             return false;
         memcpy(out, c.contents, c.length);
+        return true;
+    }
+}
+
+struct ImageStage {
+    uint32_t shape[4], taps;
+    const float *weights, *bias;
+};
+
+// All intermediate tensors stay in a pair of private/shared buffers until
+// the last dispatch completes. The caller bounds the entire batch footprint.
+extern "C" bool oxe_image_batch(const char *source, const ImageStage *stages, size_t count,
+                                const float *input, size_t capacity, float *output) {
+    @autoreleasepool {
+        auto &gpu=imageQueue(source);
+        if (!gpu.queue || gpu.tile.threadExecutionWidth!=32 || gpu.norm.threadExecutionWidth!=32 ||
+            gpu.tile.maxTotalThreadsPerThreadgroup<128 || gpu.norm.maxTotalThreadsPerThreadgroup<256)
+            return false;
+        auto a=[gpu.device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+        auto b=[gpu.device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+        auto cmd=[gpu.queue commandBuffer];
+        auto enc=[cmd computeCommandEncoder];
+        if (!a || !b || !enc) return false;
+        const auto *first=stages->shape;
+        memcpy(a.contents,input,size_t(first[0])*first[1]*first[2]*4);
+        size_t length=0;
+        for (size_t i=0;i<count;++i) {
+            const auto &op=stages[i];
+            const auto *d=op.shape;
+            const size_t m=d[0]*d[1], k=d[2], n=op.taps ? d[3] : k;
+            auto copy=[&](const float *src,size_t len) {
+                return [gpu.device newBufferWithBytes:src length:len*4 options:MTLResourceStorageModeShared];
+            };
+            auto w=copy(op.weights,op.taps ? op.taps*k*n : k);
+            auto bias=op.bias ? copy(op.bias,n) : w;
+            if (!w || !bias) return false;
+            [enc setComputePipelineState:op.taps ? gpu.tile : gpu.norm];
+            [enc setBuffer:a offset:0 atIndex:0];
+            [enc setBuffer:w offset:0 atIndex:1];
+            [enc setBuffer:b offset:0 atIndex:2];
+            [enc setBytes:d length:16 atIndex:3];
+            [enc setBuffer:bias offset:0 atIndex:4];
+            if (op.taps) {
+                [enc setBytes:&op.taps length:4 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((n+63)/64,(m+31)/32,1)
+                    threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake(d[3],1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            }
+            auto tmp=a; a=b; b=tmp;
+            length=m*n*4;
+        }
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
+        memcpy(output,a.contents,length);
         return true;
     }
 }
