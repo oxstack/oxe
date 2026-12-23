@@ -62,7 +62,14 @@ fn main() {
         let os = var("CARGO_CFG_TARGET_OS").unwrap();
         if matches!(os.as_str(), "linux" | "macos") {
             println!("cargo:rustc-cfg=nemo_stq_asm");
-            cc::Build::new()
+            let mxfp4 = || {
+                let mut build = cc::Build::new();
+                if var("CARGO_FEATURE_MXFP4_LOAD_PAIR").is_ok() {
+                    build.define("NEMO_MXFP4_LOAD_PAIR", None);
+                }
+                build
+            };
+            mxfp4()
                 .files([
                     "src/mxfp4_decode.S",
                     "src/e4m3.S",
@@ -81,7 +88,7 @@ fn main() {
                 .file("src/mxfp4_fp16.S")
                 .flag("-march=armv8.2-a+fp16")
                 .compile("nemo_mxfp4_fp16");
-            cc::Build::new()
+            mxfp4()
                 .file("src/mxfp4_sdot.S")
                 .flag("-march=armv8.2-a+dotprod")
                 .compile("nemo_mxfp4_sdot");

@@ -20,6 +20,21 @@ fn read_bytes() -> Option<u64> {
         .find_map(|l| l.strip_prefix("read_bytes: ")?.parse().ok())
 }
 
+fn report_decode(phase: &str, io: Option<u64>, before: [u64; 4], after: [u64; 4], rounds: usize) {
+    let hits = after[1] - before[1];
+    let routes = hits + after[0] - before[0];
+    let bytes = read_bytes().zip(io).and_then(|(a, b)| a.checked_sub(b));
+    let traffic = bytes.map_or_else(
+        || "unavailable".to_string(),
+        |n| format!("{:.3}", n as f64 / 32e6),
+    );
+    println!(
+        "{phase} A={:.3} hit_pct={:.3} read_MB_per_tok={traffic}",
+        32. / rounds as f64,
+        hits as f64 * 100. / routes.max(1) as f64
+    );
+}
+
 fn main() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     // SAFETY: this standalone process installs a lock-free flag before opening FastRPC.
@@ -59,8 +74,9 @@ fn main() -> Result<(), String> {
         let elapsed = start.elapsed();
         if let Some(bytes) = read_bytes().zip(io).and_then(|(a, b)| a.checked_sub(b)) {
             println!(
-                "read_bytes={bytes} read_MBps={:.2}",
-                bytes as f64 / elapsed.as_secs_f64() / 1e6
+                "read_bytes={bytes} read_MBps={:.2} nvme_gbps={:.3}",
+                bytes as f64 / elapsed.as_secs_f64() / 1e6,
+                bytes as f64 / elapsed.as_secs_f64() / 1e9
             );
         }
         if !logits.iter().all(|v| v.is_finite()) {
@@ -79,6 +95,7 @@ fn main() -> Result<(), String> {
             .ok_or("invalid output vocabulary")?;
         let snapshot = session.snapshot();
         let before = session.expert_counters();
+        let io = read_bytes();
         let mut ids = Vec::with_capacity(32);
         let start = Instant::now();
         for _ in 0..32 {
@@ -90,6 +107,7 @@ fn main() -> Result<(), String> {
         }
         let rate = 32. / start.elapsed().as_secs_f64();
         let after = session.expert_counters();
+        report_decode("plain", io, before, after, 32);
         let [misses, hits, cold, us]: [u64; 4] = std::array::from_fn(|i| after[i] - before[i]);
         println!(
             "decode={rate} misses={misses} hits={hits} cold={cold} hmx_gdp_dsp_ms={} {ids:?} {}",
@@ -99,6 +117,8 @@ fn main() -> Result<(), String> {
         session.restore(&snapshot)?;
         let mut replay = Vec::with_capacity(32);
         let mut next = ids[0];
+        let before = session.expert_counters();
+        let io = read_bytes();
         let mut rounds = 0;
         let start = Instant::now();
         while replay.len() < 32 {
@@ -133,6 +153,7 @@ fn main() -> Result<(), String> {
                 .0 as u32;
         }
         let spec = 32. / start.elapsed().as_secs_f64();
+        report_decode("replay", io, before, session.expert_counters(), rounds);
         if replay != ids {
             return Err(format!("strict mismatch {replay:?}"));
         }

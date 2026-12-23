@@ -465,8 +465,13 @@ OXE_SYM(\name):
     movi v7.4s, #0
 .endif
     mov w14, #0x200000
+#ifdef NEMO_MXFP4_LOAD_PAIR
+    ldur q27, [x0, #1]
+    ldrb w12, [x0], #17
+#else
     ldrb w12, [x0], #1
     ldr q27, [x0], #16
+#endif
 .p2align 4
 2:
     sub w13, w12, #114
@@ -479,8 +484,13 @@ OXE_SYM(\name):
     // tokens_n leaves NZCV intact for the back edge. Never read past K.
     subs x2, x2, #1
     b.eq 5f
+#ifdef NEMO_MXFP4_LOAD_PAIR
+    ldur q27, [x0, #1]
+    ldrb w12, [x0], #17
+#else
     ldrb w12, [x0], #1
     ldr q27, [x0], #16
+#endif
 5:
     tokens_n \n, v16, v17
     tokens_n \n, v18, v19
@@ -584,8 +594,13 @@ make_up_n nemo_mxfp4_up8, 8
 .endm
 
 .macro up_dec_load ptr, lo, hi, fail=9f
+#ifdef NEMO_MXFP4_LOAD_PAIR
+    ldur q26, [\ptr, #1]
+    ldrb w12, [\ptr], #17
+#else
     ldrb w12, [\ptr], #1
     ldr q26, [\ptr], #16
+#endif
     up_row_dec \lo, \hi, w12, v26, \fail
 .endm
 

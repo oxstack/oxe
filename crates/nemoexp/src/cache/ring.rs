@@ -886,3 +886,222 @@ fn fresh_unlinked_shard_preserves_small_scales() {
         }
     }
 }
+
+#[cfg(feature = "npu-prefill")]
+pub(crate) mod slab {
+    use super::{opcode, types, IoUring, MmapMut, Span, SIZE};
+    use std::{io, os::fd::AsRawFd};
+    const N: usize = super::super::STREAM_SLOTS;
+    const CHUNK: usize = SIZE / 4;
+
+    /// Two banks alternate between CPU consumption and kernel writes.
+    /// Only one bank can have pending reads. All storage is session-owned.
+    pub(crate) struct Stream {
+        ring: Option<IoUring>,
+        banks: [Bank; 2],
+        fixed: usize,
+        pending: usize,
+        active: usize,
+        pub fixed_pairs: u64,
+        pub ordinary_pairs: u64,
+    }
+
+    struct Bank {
+        data: Option<MmapMut>,
+        keys: [Option<usize>; N],
+        files: [Option<Span>; N],
+    }
+
+    impl Bank {
+        fn new() -> io::Result<Self> {
+            Ok(Self {
+                data: Some(MmapMut::map_anon(N * SIZE)?),
+                keys: [None; N],
+                files: std::array::from_fn(|_| None),
+            })
+        }
+    }
+
+    impl Stream {
+        pub fn new() -> io::Result<Self> {
+            let ring = IoUring::new((4 * N) as u32)?;
+            let mut banks = [Bank::new()?, Bank::new()?];
+            // Interleave registrations so a small memlock allowance benefits both banks.
+            let iov: [libc::iovec; 2 * N] = std::array::from_fn(|i| libc::iovec {
+                iov_base: banks[i % 2]
+                    .data
+                    .as_mut()
+                    .unwrap()
+                    .as_mut_ptr()
+                    .wrapping_add(i / 2 * SIZE)
+                    .cast(),
+                iov_len: SIZE,
+            });
+            let mut fixed = iov.len();
+            while fixed > 0 {
+                // SAFETY: the mappings are disjoint, never resized, and outlive the ring.
+                if unsafe { ring.submitter().register_buffers(&iov[..fixed]) }.is_ok() {
+                    break;
+                }
+                fixed /= 2;
+            }
+            Ok(Self {
+                ring: Some(ring),
+                banks,
+                fixed,
+                pending: 0,
+                active: 0,
+                fixed_pairs: 0,
+                ordinary_pairs: 0,
+            })
+        }
+
+        pub fn start(
+            &mut self,
+            bank: usize,
+            jobs: impl Iterator<Item = (usize, Span)>,
+        ) -> io::Result<()> {
+            self.finish()?;
+            let ring = self
+                .ring
+                .as_mut()
+                .ok_or_else(|| io::Error::other("retired Nano slab ring"))?;
+            let dst = &mut self.banks[bank];
+            dst.keys.fill(None);
+            self.active = bank;
+            let mut sq = ring.submission();
+            for (i, (key, span)) in jobs.take(N).enumerate() {
+                if span.len != SIZE || !span.off.is_multiple_of(4096) {
+                    continue;
+                }
+                let Some(f) = span.direct() else { continue };
+                let fd = types::Fd(f.as_raw_fd());
+                let offset = span.off;
+                dst.files[i] = Some(span);
+                dst.keys[i] = Some(key);
+                let idx = 2 * i + bank;
+                if idx < self.fixed {
+                    self.fixed_pairs += 1;
+                } else {
+                    self.ordinary_pairs += 1;
+                }
+                for part in 0..4 {
+                    let ptr = dst
+                        .data
+                        .as_mut()
+                        .unwrap()
+                        .as_mut_ptr()
+                        .wrapping_add(i * SIZE + part * CHUNK);
+                    let off = offset + (part * CHUNK) as u64;
+                    let entry = if idx < self.fixed {
+                        opcode::ReadFixed::new(fd, ptr, CHUNK as u32, idx as u16)
+                            .offset(off)
+                            .build()
+                    } else {
+                        opcode::Read::new(fd, ptr, CHUNK as u32).offset(off).build()
+                    }
+                    .user_data(i as u64);
+                    // SAFETY: at most 64 disjoint, page-aligned writes. The active
+                    // bank stays inaccessible until all four CQEs per pair drain.
+                    unsafe { sq.push(&entry) }.expect("empty 64-entry Nano SQ");
+                    self.pending += 1;
+                }
+            }
+            drop(sq);
+            if self.pending != 0 {
+                ring.submit()?;
+            }
+            Ok(())
+        }
+
+        pub fn finish(&mut self) -> io::Result<()> {
+            while self.pending != 0 {
+                let ring = self
+                    .ring
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("retired Nano slab ring"))?;
+                let next = ring.completion().next();
+                if let Some(c) = next {
+                    self.pending -= 1;
+                    if c.result() != CHUNK as i32 {
+                        self.banks[self.active].keys[c.user_data() as usize] = None;
+                    }
+                } else if let Err(e) = ring.submit_and_wait(1) {
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub fn get(&self, bank: usize, key: usize) -> Option<&[u8]> {
+            if self.pending != 0 && bank == self.active {
+                return None;
+            }
+            let src = &self.banks[bank];
+            let i = src.keys.iter().position(|&k| k == Some(key))?;
+            Some(&src.data.as_ref()?[i * SIZE..(i + 1) * SIZE])
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            if self.finish().is_err() {
+                // As with Flight, quarantine only the still-active mapping on
+                // a fatal enter error. Never recycle a possible kernel destination.
+                drop(self.ring.take());
+                if let Some(map) = self.banks[self.active].data.take() {
+                    std::mem::forget(map);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alternate_banks_and_reject_short_reads() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&vec![7; SIZE]).unwrap();
+        file.write_all(&vec![13; SIZE]).unwrap();
+        file.as_file().sync_data().unwrap();
+        let src = super::Source::open(file.path()).unwrap();
+        let Ok(mut stream) = Stream::new() else {
+            return;
+        };
+        if src.direct.is_none() {
+            return;
+        }
+        let span = |i| Span::new(&src, i * SIZE as u64, SIZE).unwrap();
+        // Fill all 64 SQEs and exercise both fixed and ordinary buffers
+        // when the host has a small memlock limit.
+        stream
+            .start(0, (0..N).map(|i| (5 + i, span((i % 2) as u64))))
+            .unwrap();
+        assert!(stream.get(0, 5).is_none());
+        stream.finish().unwrap();
+        for i in 0..N {
+            let data = stream.get(0, 5 + i).unwrap();
+            for part in data.chunks_exact(CHUNK) {
+                assert_eq!(part[CHUNK - 1], if i % 2 == 0 { 7 } else { 13 });
+            }
+        }
+        stream.start(1, [(7, span(1))].into_iter()).unwrap();
+        assert!(stream.get(0, 5).unwrap().iter().all(|&v| v == 7));
+        stream.finish().unwrap();
+        assert!(stream.get(1, 7).unwrap().iter().all(|&v| v == 13));
+        file.as_file().set_len(0).unwrap();
+        stream.start(0, [(9, span(0))].into_iter()).unwrap();
+        stream.finish().unwrap();
+        assert!(stream.get(0, 9).is_none());
+        assert!(stream.get(0, 5).is_none());
+        assert_eq!(stream.fixed_pairs + stream.ordinary_pairs, N as u64 + 2);
+        // A cancelled sweep may leave its last lookahead in flight.
+        // Re-entering must drain it, even if the next batch has no misses.
+        stream.start(1, [(3, span(1))].into_iter()).unwrap();
+        stream.start(1, std::iter::empty()).unwrap();
+        assert!(stream.get(1, 3).is_none());
+        stream.start(0, [(1, span(0))].into_iter()).unwrap();
+        drop(stream);
+    }
+}

@@ -56,6 +56,17 @@
     ldr q19, [\d], #34
 .endif
 .else
+#ifdef NEMO_MXFP4_LOAD_PAIR
+    // One writeback per row. Both loads use the same block base.
+    ldur q16, [\a, #1]
+    ldur q17, [\b, #1]
+    ldur q18, [\c, #1]
+    ldur q19, [\d, #1]
+    ldrb w8, [\a], #17
+    ldrb w9, [\b], #17
+    ldrb w10, [\c], #17
+    ldrb w11, [\d], #17
+#else
     ldrb w8, [\a], #1
     ldr q16, [\a], #16
     ldrb w9, [\b], #1
@@ -64,6 +75,7 @@
     ldr q18, [\c], #16
     ldrb w11, [\d], #1
     ldr q19, [\d], #16
+#endif
 .endif
 .if \paired
     zip1 v28.2d, v16.2d, v17.2d
