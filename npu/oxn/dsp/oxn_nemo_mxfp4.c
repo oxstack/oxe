@@ -16,7 +16,6 @@
  *     strip overlaps HVX expansion and HMX consumes the previous tile bank.
  *   - Zero HVX instructions on T0 (enforced by open_abi/audit.py).
  */
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -353,7 +352,8 @@ struct nemo_unpack_job {
     uint8_t        *tile_w_shift; /* VTCM [not_]: weight pre-scale shift */
     uint8_t        *tile_emax_w;  /* VTCM [8 * 128]: per-worker max non-255 UE8M0 exponent */
     uint8_t        *worker_tmp;   /* VTCM [8 * 6144] */
-    atomic_uint    *ovf_flag;     /* set to 1 if any block has e_cap < e < 255 */
+    uint32_t       *unpacks;     /* worker 0 counts strip passes between pool fences */
+    uint32_t        has_max;      /* supplied tile maxima are checked before dot */
     uint32_t        e_cap;        /* max allowed effective UE8M0 exponent (<= 140) */
     uint32_t        ot0;          /* first output tile */
     uint32_t        cb_cnt;       /* output tiles in this block */
@@ -371,9 +371,10 @@ static inline uint32_t nemo_hvx_max_u8_32(HVX_Vector v) {
 
 /* Pure-HVX 7-block-batched row-major MXFP4 -> HMX FP16 weight tile unpack.
  * Reads each 17-B block batch ONCE via hvx_vmemu (6x fewer VTCM reads than per-kt),
- * uses binary-tree vlalign, zero stack spills, and optimistic shift=0 (overflow re-run). */
+ * uses binary-tree vlalign, zero stack spills, and one unpack per tile. */
 static __attribute__((noinline)) void nemo_mxfp4_unpack_rm_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct nemo_unpack_job *j = (struct nemo_unpack_job *)arg;
+    if (tid == 0u) ++*j->unpacks;
     const uint32_t nkt = j->nkt;
     const uint32_t row_stride = nkt * 17u;
     const HVX_Vector v_lut     = hvx_vmem(j->e2m1_lut64);
@@ -389,9 +390,17 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_rm_worker(void *arg, uin
     for (uint32_t c = tid; c < j->cb_cnt; c += nw) {
         const uint32_t ot = j->ot0 + c;
         const uint8_t *strip = j->src_pbuf + (size_t)(c * 32u) * row_stride;
-        uint32_t shift = j->tile_w_shift[ot];
-        int pass = 0;
-retry_shift:
+        /* Legacy row-major descriptors have no trailer. Scan only the
+         * scale bytes in the current VTCM strip before emitting weights. */
+        if (!j->has_max) {
+            uint32_t m = 0;
+            for (uint32_t i = 0; i < 32u * nkt; ++i) {
+                const uint32_t e = strip[i * 17u];
+                if (e != 255u && e > m) m = e;
+            }
+            j->tile_w_shift[ot] = (uint8_t)(m > j->e_cap ? m - j->e_cap : 0u);
+        }
+        const uint32_t shift = j->tile_w_shift[ot];
         {
             HVX_Vector vmax = vzero;
             for (uint32_t kt0 = 0u; kt0 < nkt; kt0 += 7u) {
@@ -442,7 +451,7 @@ retry_shift:
                 for (uint32_t sub = 0u; sub < n_sub; ++sub) {
                     const uint32_t kt = kt0 + sub;
                     const HVX_Vector ve = e_buf[sub];
-                    if (pass == 0) {
+                    {
                         const HVX_Vector ve_clean = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VbVb(ve, v_255b), vzero, ve);
                         vmax = Q6_Vub_vmax_VubVub(vmax, ve_clean);
                     }
@@ -463,17 +472,7 @@ retry_shift:
                         v_lut, v_delta, v_active, v_sub_m0, v_sub_m1, has_sub);
                 }
             }
-            if (pass == 0) {
-                const uint32_t e_max = nemo_hvx_max_u8_32(vmax);
-                j->tile_emax_w[tid * 128u + ot] = (uint8_t)e_max;
-                const uint32_t required = e_max > j->e_cap ? e_max - j->e_cap : 0u;
-                if (shift != required) {
-                    shift = required;
-                    j->tile_w_shift[ot] = (uint8_t)shift;
-                    pass = 1;
-                    goto retry_shift;
-                }
-            }
+            j->tile_emax_w[tid * 128u + ot] = (uint8_t)nemo_hvx_max_u8_32(vmax);
         }
     }
 }
@@ -483,6 +482,7 @@ retry_shift:
  * Loads all cb_cnt (<= 4) adjacent output tiles in a SINGLE hvx_vmemu per row! */
 static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct nemo_unpack_job *j = (struct nemo_unpack_job *)arg;
+    if (tid == 0u) ++*j->unpacks;
     const uint32_t nkt = j->nkt;
     const uint32_t O = j->cb_cnt * 32u;
     const uint32_t half_O = O >> 1;
@@ -496,8 +496,6 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
     const HVX_Vector mask0f    = Q6_Vb_vsplat_R(0x0f);
     const HVX_Vector v_255b    = Q6_Vb_vsplat_R(0xff);
     const HVX_Vector vzero     = Q6_V_vzero();
-    const uint32_t e_cap       = j->e_cap;
-    uint32_t local_ovf = 0u;
     uint32_t local_emax[4] = {0u, 0u, 0u, 0u};
 
     for (uint32_t kt = tid; kt < nkt; kt += nw) {
@@ -512,10 +510,6 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
             const uint32_t sh = j->tile_w_shift[ot0 + c];
             const uint32_t em = nemo_hvx_max_u8_32(vc_c);
             if (em > local_emax[c]) local_emax[c] = em;
-            if (em > e_cap + sh) {
-                /* Flag overflow when tile exponent exceeds activation/reduction-aware e_cap. */
-                local_ovf = 1u;
-            }
             tile_sub[c] = (uint8_t)(nemo_hvx_min_u8_32(ve_c) < 114u + sh);
             v_dl[c] = nemo_hvx_ue8m0_delta(ve_c, sh, &v_ac[c]);
         }
@@ -576,9 +570,6 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
         if (local_emax[c] > j->tile_emax_w[tid * 128u + ot0 + c]) {
             j->tile_emax_w[tid * 128u + ot0 + c] = (uint8_t)local_emax[c];
         }
-    }
-    if (local_ovf && j->ovf_flag) {
-        atomic_store_explicit(j->ovf_flag, 1u, memory_order_relaxed);
     }
 }
 
@@ -1068,7 +1059,8 @@ static __attribute__((noinline)) int nemo_mxfp4_validate_descs(
     nemo_dcinva_range(routes, total_r * (uint32_t)sizeof(struct oxn_nemo_mxfp4_route));
     for (uint32_t e = 0; e < E; ++e) {
         const struct oxn_nemo_mxfp4_desc *d = &descs[e];
-        if ((d->reserved[0] && d->reserved[0] != OXN_NEMO_EMAX_TAG) || d->reserved[1]) return -10;
+        if ((d->reserved[0] && d->reserved[0] != OXN_NEMO_EMAX_TAG &&
+             d->reserved[0] != OXN_NEMO_EMAX6_TAG) || d->reserved[1]) return -10;
         if (d->m_rows == 0u || d->m_rows > total_r) return -11;
         if (d->w1_slot >= n_slots || !slots[d->w1_slot].va || !slots[d->w1_slot].bytes) return -12;
         if (d->w2_slot >= n_slots || !slots[d->w2_slot].va || !slots[d->w2_slot].bytes) return -13;
@@ -1078,7 +1070,8 @@ static __attribute__((noinline)) int nemo_mxfp4_validate_descs(
         if (oxn_nemo_ranges_overlap(y_slot, y_off, y_bytes, d->w1_slot, d->w1_off, mat_bytes)) return -17;
         if (oxn_nemo_ranges_overlap(y_slot, y_off, y_bytes, d->w2_slot, d->w2_off, mat_bytes)) return -18;
         if (d->reserved[0]) {
-            const uint64_t span = mat_bytes + OXN_NEMO_EMAX_BYTES;
+            const uint64_t span = mat_bytes + (d->reserved[0] == OXN_NEMO_EMAX6_TAG
+                ? OXN_NEMO_EMAX6_BYTES : OXN_NEMO_EMAX_BYTES);
             if (span > slots[d->w2_slot].bytes - d->w2_off ||
                 oxn_nemo_ranges_overlap(y_slot, y_off, y_bytes, d->w2_slot, d->w2_off, span))
                 return -10;
@@ -1142,12 +1135,13 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     uint16_t *r2h_p2      = (uint16_t *)(p + 896u);
     uint16_t *sub_m0_lut64 = (uint16_t *)(p + 1024u);
     uint16_t *sub_m1_lut64 = (uint16_t *)(p + 1152u);
-    atomic_uint *ovf_flag  = (atomic_uint *)(p + 1280u);
+    uint32_t *unpacks     = (uint32_t *)(p + 1280u);
     uint32_t *x_max_w      = (uint32_t *)(p + 1312u); /* 8 * 4 B -> 1344 B */
     uint32_t *h_max_w      = (uint32_t *)(p + 1344u); /* 8 * 4 B -> 1376 B */
     uint8_t  *worker_tmp   = p + 1408u; /* 8 * 6144 = 49152 B -> ends at 50560 B */
     uint8_t  *tile_emax_w  = p + 51200u; /* 8 * 128 B -> 52224 B */
     uint8_t  *tile_w_shift = p + 52224u; /* 128 B -> 52352 B (< 65536 hdr_sz) */
+    uint8_t  *decoded_max = p + 52352u; /* 256 B, within the 64 KiB header */
     p += plan.hdr_sz;
 
     uint8_t  *pbuf[2];
@@ -1200,10 +1194,22 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         const uint8_t *w2 = slots[d->w2_slot].va + d->w2_off;
 
         const uint8_t *emax = NULL;
+        const int compact = d->reserved[0] == OXN_NEMO_EMAX6_TAG;
         if (d->reserved[0]) {
             if (!is_w2_tr) { rc = -10; goto out; }
             emax = w2 + oxn_nemo_mxfp4_matrix_bytes(K, FF);
-            nemo_dcinva_range(emax, OXN_NEMO_EMAX_BYTES);
+            nemo_dcinva_range(emax, compact ? OXN_NEMO_EMAX6_BYTES : OXN_NEMO_EMAX_BYTES);
+            if (compact) {
+                /* Four 6-bit W1 exponents per 3 bytes, followed by raw W2.
+                 * All maxima are checked against unpacked strips before dot. */
+                for (uint32_t i = 0; i < nff; ++i) {
+                    const uint32_t b = i * 6u;
+                    const uint32_t v = emax[b >> 3] | ((uint32_t)emax[(b >> 3) + 1u] << 8);
+                    decoded_max[i] = (uint8_t)(96u + ((v >> (b & 7u)) & 63u));
+                }
+                for (uint32_t i = 0; i < nkt; ++i) decoded_max[128u + i] = emax[96u + i];
+                emax = decoded_max;
+            }
         }
         for (uint32_t row0 = 0u; row0 < d->m_rows; row0 += strip_rows) {
             const uint32_t chunk_rows = (d->m_rows - row0 < strip_rows) ? (d->m_rows - row0) : strip_rows;
@@ -1257,6 +1263,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             wait_cycles += nemo_wait_seq(dq, &popped, strip_seq);
 
             /* 3. W1 GEMM: double-buffered HVX E2M1->FP16 unpack overlapped with FP16 HMX. */
+            *unpacks = 0u;
             memset(tile_w_shift, 0, nff);
             if (emax) {
                 for (uint32_t i = 0; i < nff; ++i) {
@@ -1279,7 +1286,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 .dst_wt = w_fp16[0], .src_pbuf = pbuf[0], .e2m1_lut64 = e2m1_lut64,
                 .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                 .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
-                .e_cap = w1_e_cap, .ot0 = 0u, .cb_cnt = (nff < plan.c1) ? nff : plan.c1,
+                .unpacks = unpacks, .has_max = emax != NULL, .e_cap = w1_e_cap, .ot0 = 0u, .cb_cnt = (nff < plan.c1) ? nff : plan.c1,
                 .nkt = nkt
             };
             {
@@ -1342,7 +1349,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                         .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[(cb + 1u) & 1u], .e2m1_lut64 = e2m1_lut64,
                         .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                         .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
-                        .e_cap = w1_e_cap, .ot0 = next_ot0,
+                        .unpacks = unpacks, .has_max = emax != NULL, .e_cap = w1_e_cap, .ot0 = next_ot0,
                         .cb_cnt = (nff - next_ot0 < plan.c1) ? (nff - next_ot0) : plan.c1,
                         .nkt = nkt
                     };
@@ -1401,26 +1408,22 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     goto out;
                 }
             }
-            atomic_store_explicit(ovf_flag, 0u, memory_order_relaxed);
             uj_cur = (struct nemo_unpack_job){
                 .dst_wt = w_fp16[0], .src_pbuf = pbuf[0], .e2m1_lut64 = e2m1_lut64,
                 .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                 .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
-                .ovf_flag = ovf_flag, .e_cap = w2_e_cap,
+                .unpacks = unpacks, .has_max = emax != NULL, .e_cap = w2_e_cap,
                 .ot0 = 0u, .cb_cnt = (nkt < plan.c2) ? nkt : plan.c2,
                 .nkt = nff
             };
             {
                 const uint64_t hv0 = nemo_cycles();
-                oxn_hvx_pool_submit(pool, w2_fn, &uj_cur);
-                oxn_hvx_pool_wait(pool);
-                if (is_w2_tr && atomic_load_explicit(ovf_flag, memory_order_relaxed)) {
+                if (is_w2_tr && !emax) {
                     oxn_hvx_pool_submit(pool, nemo_mxfp4_scan_w2_tr_worker, &uj_cur);
                     oxn_hvx_pool_wait(pool);
-                    atomic_store_explicit(ovf_flag, 0u, memory_order_relaxed);
-                    oxn_hvx_pool_submit(pool, w2_fn, &uj_cur);
-                    oxn_hvx_pool_wait(pool);
                 }
+                oxn_hvx_pool_submit(pool, w2_fn, &uj_cur);
+                oxn_hvx_pool_wait(pool);
                 hvx_cycles += nemo_cycles() - hv0;
             }
             for (uint32_t cb = 0u; cb < n_cb2; ++cb) {
@@ -1479,15 +1482,18 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                             goto out;
                         }
                     }
-                    atomic_store_explicit(ovf_flag, 0u, memory_order_relaxed);
                     uj_next = (struct nemo_unpack_job){
                         .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[(cb + 1u) & 1u], .e2m1_lut64 = e2m1_lut64,
                         .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                         .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
-                        .ovf_flag = ovf_flag, .e_cap = w2_e_cap,
+                        .unpacks = unpacks, .has_max = emax != NULL, .e_cap = w2_e_cap,
                         .ot0 = next_ot0, .cb_cnt = (nkt - next_ot0 < plan.c2) ? (nkt - next_ot0) : plan.c2,
                         .nkt = nff
                     };
+                    if (is_w2_tr && !emax) {
+                        oxn_hvx_pool_submit(pool, nemo_mxfp4_scan_w2_tr_worker, &uj_next);
+                        oxn_hvx_pool_wait(pool);
+                    }
                     oxn_hvx_pool_submit(pool, w2_fn, &uj_next);
                 }
                 const uint64_t h0 = nemo_cycles();
@@ -1498,16 +1504,14 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 if (has_next) {
                     const uint64_t hv0 = nemo_cycles();
                     oxn_hvx_pool_wait(pool);
-                    if (is_w2_tr && atomic_load_explicit(ovf_flag, memory_order_relaxed)) {
-                        oxn_hvx_pool_submit(pool, nemo_mxfp4_scan_w2_tr_worker, &uj_next);
-                        oxn_hvx_pool_wait(pool);
-                        atomic_store_explicit(ovf_flag, 0u, memory_order_relaxed);
-                        oxn_hvx_pool_submit(pool, w2_fn, &uj_next);
-                        oxn_hvx_pool_wait(pool);
-                    }
                     hvx_cycles += nemo_cycles() - hv0;
                 }
             }
+
+            /* A successful command certifies exactly one unpack per strip.
+             * Check after the last pool fence and before publishing any rows. */
+            const uint32_t retry_shift = *unpacks - (n_cb1 + n_cb2);
+            if (retry_shift != 0u) { rc = -10; goto out; }
 
             /* 7. Scatter/accumulate Y_tiles -> y_raw -> DDR in 32-row chunks. */
             for (uint32_t rt = 0u; rt < R; ++rt) {

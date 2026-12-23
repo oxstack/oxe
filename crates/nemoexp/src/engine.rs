@@ -1356,6 +1356,16 @@ impl NemoSession {
             self.graph.shared.expert_overlap
         );
         let s = &self.graph.stats;
+        #[cfg(feature = "npu-prefill")]
+        if let Some(experts) = self
+            .graph
+            .shared
+            .hmx
+            .as_ref()
+            .and_then(|h| h.mxfp4_experts.as_ref())
+        {
+            experts.append_stats(&mut stats);
+        }
         if s.w1_sigma_rows_total > 0 {
             stats.push_str(&format!(
                 " w1_sigma_rows_total={} w1_sigma_rows_pruned={} w1_sigma_exact_cs_pruned={}",
@@ -1745,10 +1755,11 @@ impl NemoSession {
         }
         self.ensure(&mut arena, tokens.len())?;
         #[cfg(feature = "npu-prefill")]
-        let _stream = if prefilling && tokens.len().min(shared.batch) >= crate::hmx::MIN_ROWS {
+        let _stream = if prefilling {
             match shared
                 .hmx
                 .as_ref()
+                .filter(|rt| rt.uses_prefill_device(tokens.len().min(shared.batch)))
                 .map(crate::hmx::Stream::start)
                 .transpose()
             {
