@@ -99,6 +99,7 @@ fn submit<'a>(
         .map_err(Error::other)
 }
 
+#[cfg(test)]
 pub(super) fn proposal(
     head: &mut Head,
     m: &Matrix<'_>,

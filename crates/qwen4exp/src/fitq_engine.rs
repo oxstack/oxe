@@ -2298,11 +2298,8 @@ impl<'a> FitqQwen4Engine<'a> {
         if let Some(head) = &self.draft_head {
             return head.propose(exec, h, &self.output, self.draft_blocks);
         }
-        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
-        if let (Some(gpu), Weight::Packed(m)) = (&mut self.gpu, &self.output.weight) {
-            let _timer = Timer::start(6);
-            return adreno::proposal(gpu, m, h, exec, check);
-        }
+        // Single-row (M=1) greedy proposals are faster on Oryon CPU than Adreno
+        // round-trip sync (6.98 ms vs 7.66 ms, avoiding +37 ms round contention).
         let logits = self.logits(exec, h)?;
         let id = greedy(&logits)?;
         let margin = if check {
