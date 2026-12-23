@@ -1439,6 +1439,7 @@ pub(crate) struct Plan {
     pub fingerprint: [u8; 32],
     pub blocks: Vec<(Block, Weights)>,
     pub root: Weights,
+    pub eagle3: Option<crate::eagle3::Eagle3Graft<'static>>,
     pub bytes: u64,
     pub dense: DenseQuantMode,
 }
@@ -1651,6 +1652,7 @@ impl Files {
             fingerprint: *hash.finalize().as_bytes(),
             blocks: vec![],
             root: Weights::default(),
+            eagle3: None,
             bytes: 0,
             dense,
         };
@@ -2214,7 +2216,14 @@ fn inspect_mode(path: &Path, mode: DenseQuantMode, hmx: Option<HmxPlan>) -> Resu
 }
 
 pub fn inspect(path: &Path) -> Result<u64> {
-    Ok(inspect_mode(path, compact()?, configured_plan()?)? + configured_draft_budget())
+    Ok(inspect_mode(path, compact()?, configured_plan()?)?
+        + configured_draft_budget()
+        + eagle3_bytes(std::env::var_os("OXE_NEMO_EAGLE3").is_some()))
+}
+
+fn eagle3_bytes(enabled: bool) -> u64 {
+    // The stock block 40 and all nine DSA KV layers are still admitted.
+    u64::from(enabled) * crate::eagle3::Eagle3Graft::PAYLOAD as u64
 }
 
 /// Estimate resident bytes using only the environment passed to the server child.
@@ -2227,6 +2236,7 @@ pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> 
         |k| environment.get(k).cloned(),
     )?;
     Ok(files.build_plan(&desc, NANO, false, mode, hmx, None)?.bytes
+        + eagle3_bytes(environment.contains_key("OXE_NEMO_EAGLE3"))
         + draft_budget(
             environment.contains_key("OXE_NEMO_VTCM_DRAFTER"),
             environment
@@ -2302,18 +2312,42 @@ pub(crate) fn load(
         hmx.is_some(),
         estimate.mixer_tile,
     );
+    let overlay = std::env::var_os("OXE_NEMO_EAGLE3");
+    // A wide trunk retains three taps and the projected rows until the
+    // stock teacher pass has consumed them.
+    let tap_scratch = if overlay.is_some() {
+        4 * NANO.d as u64
+            * 4
+            * crate::prefill_batch()
+                .max(crate::MAX_VERIFY_ROWS + 1)
+                .min(ctx) as u64
+    } else {
+        0
+    };
+    let extra = eagle3_bytes(overlay.is_some());
     let slots = slots(
-        estimate.bytes + scratch + configured_draft_budget(),
+        estimate.bytes + scratch + tap_scratch + configured_draft_budget() + extra,
         initial(ctx, grow),
         avail,
     );
     if slots < 80 {
         return Err("insufficient memory for Nano and context".into());
     }
-    Ok((
-        files.build_plan(&desc, NANO, true, compact, hmx, None)?,
-        slots,
-    ))
+    let eagle3 = overlay
+        .as_deref()
+        .map(|path| crate::eagle3::Eagle3Graft::open(Path::new(path)))
+        .transpose()?;
+    let mut plan = files.build_plan(&desc, NANO, true, compact, hmx, None)?;
+    if let Some(overlay) = &eagle3 {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&plan.fingerprint);
+        hash.update(b":eagle3-3tap-v1:");
+        hash.update(overlay.fingerprint().as_bytes());
+        plan.fingerprint = *hash.finalize().as_bytes();
+        plan.bytes += extra;
+    }
+    plan.eagle3 = eagle3;
+    Ok((plan, slots))
 }
 
 #[cfg(test)]

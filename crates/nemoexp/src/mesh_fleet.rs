@@ -1284,7 +1284,7 @@ fn prefill_layers(
                 .zip(h.chunks(tile))
                 .zip(inputs.chunks(tile * e.graph.s.d))
             {
-                e.commit_rows(cache, t, hidden, false, Some(rows))?;
+                e.commit_rows(cache, t, hidden, None, false, Some(rows))?;
             }
         } else {
             e.tokens.extend_from_slice(tokens);
@@ -1414,7 +1414,7 @@ fn settle(e: &mut Engine, p: Pending, keep: usize) -> Result<()> {
         e.tokens.extend_from_slice(&p.tokens[..keep]);
     } else if keep > 0 {
         compute(e, |e, cache| {
-            e.catch_up(cache, &p.tokens[..keep], &p.hidden)
+            e.commit_rows(cache, &p.tokens[..keep], &p.hidden, None, false, None)
         })?
     }
     Ok(())

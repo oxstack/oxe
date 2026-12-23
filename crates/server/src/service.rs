@@ -30,6 +30,80 @@ struct TokenCutCacheEntry {
     cuts: Vec<(usize, Option<usize>)>,
 }
 
+pub fn companion_ttl(value: Option<&str>) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        value
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(300),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn companion_weights_are_cold_single_flight_pinned_and_evicted() {
+    use oxe_core::lazy_multimodal::{LazyCompanionPool, State};
+    use std::sync::{atomic::AtomicUsize, mpsc, Barrier};
+    use std::time::Duration;
+
+    struct Weights {
+        bytes: Box<[u8]>,
+        unloaded: mpsc::Sender<usize>,
+    }
+    impl Drop for Weights {
+        fn drop(&mut self) {
+            let bytes = std::mem::take(&mut self.bytes);
+            let len = bytes.len();
+            drop(bytes);
+            self.unloaded.send(len).unwrap();
+        }
+    }
+
+    assert_eq!(companion_ttl(None), Duration::from_secs(300));
+    assert_eq!(companion_ttl(Some("0")), Duration::ZERO);
+    let (unloaded, events) = mpsc::channel();
+    let loads = AtomicUsize::new(0);
+    let pool = LazyCompanionPool::<Weights, ()>::new(companion_ttl(Some("1")));
+    let load = || {
+        loads.fetch_add(1, Ordering::SeqCst);
+        Ok(Weights {
+            bytes: vec![7; 4096].into_boxed_slice(),
+            unloaded: unloaded.clone(),
+        })
+    };
+    assert_eq!(pool.state(), State::Unloaded);
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+    let acquired = Barrier::new(5);
+    let release = Barrier::new(5);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let lease = pool.acquire(load).unwrap();
+                acquired.wait();
+                release.wait();
+                assert_eq!(lease.bytes[0], 7);
+            });
+        }
+        acquired.wait();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        pool.pressure();
+        assert_eq!(pool.state(), State::Resident);
+        assert!(events.try_recv().is_err());
+        release.wait();
+    });
+    assert_eq!(events.try_recv().unwrap(), 4096);
+    assert_eq!(pool.state(), State::Unloaded);
+
+    drop(pool.acquire(load).unwrap());
+    assert_eq!(pool.state(), State::Resident);
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap(), 4096);
+    // The next lease waits for destruction and then performs a fresh load.
+    drop(pool.acquire(load).unwrap());
+    assert_eq!(loads.load(Ordering::SeqCst), 3);
+    pool.pressure();
+    assert_eq!(events.try_recv().unwrap(), 4096);
+    assert_eq!(pool.state(), State::Unloaded);
+}
+
 pub struct Config {
     pub model_name: String,
     /// Optional `:fast` alias advertised side-by-side in `/v1/models` on the same loaded engine.

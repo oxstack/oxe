@@ -3816,6 +3816,24 @@ pub(crate) enum TrunkMode {
     PrefillLast,
 }
 
+pub(crate) struct TrunkRows {
+    pub hidden: Batch,
+    pub mtp: Option<Batch>,
+}
+
+struct TapRows {
+    layers: [usize; 3],
+    rows: [Batch; 3],
+}
+
+impl TapRows {
+    fn capture(&mut self, layer: usize, streams: &Streams, read_weights: &Row) {
+        if let Some(slot) = self.layers.iter().position(|&tap| tap == layer) {
+            self.rows[slot] = read(streams, read_weights, None).0;
+        }
+    }
+}
+
 impl Graph {
     pub fn trunk(
         &mut self,
@@ -3825,7 +3843,7 @@ impl Graph {
         journal: &mut Journal,
         base: Option<&[Gdp]>,
         mode: TrunkMode,
-    ) -> Result<Batch> {
+    ) -> Result<TrunkRows> {
         let prefilling = !matches!(mode, TrunkMode::Decode);
         self.stats.prefilling = prefilling;
         if !prefilling {
@@ -3838,8 +3856,19 @@ impl Graph {
             cache.oracle_begin_step(tokens, &self.shared.plan.blocks, &mut self.stats);
         }
         let tail = matches!(mode, TrunkMode::PrefillLast);
-        self.layers_inner(cache, 0..40, &mut streams, gdp, journal, base, None, tail)?;
-        Ok(self.readout(&streams))
+        let mut taps = self.tap_rows();
+        self.layers_inner(
+            cache,
+            0..40,
+            &mut streams,
+            gdp,
+            journal,
+            base,
+            None,
+            tail,
+            taps.as_mut(),
+        )?;
+        self.trunk_rows(&streams, taps)
     }
     pub fn embed(&mut self, tokens: &[u32]) -> Result<Streams> {
         let root = &self.shared.plan.root;
@@ -3860,7 +3889,7 @@ impl Graph {
         journal: &mut Journal,
         base: Option<&[Gdp]>,
     ) -> Result<()> {
-        self.layers_inner(cache, range, streams, gdp, journal, base, None, false)
+        self.layers_inner(cache, range, streams, gdp, journal, base, None, false, None)
     }
 
     pub fn sessions(
@@ -3870,7 +3899,7 @@ impl Graph {
         scratch: &mut [Gdp],
         bank: &[Gdp],
         peers: &mut [Peer<'_>],
-    ) -> Result<Batch> {
+    ) -> Result<TrunkRows> {
         self.stats.prefilling = false;
         let mut streams = self.embed(tokens)?;
         cache.oracle_begin_step(tokens, &self.shared.plan.blocks, &mut self.stats);
@@ -3878,6 +3907,7 @@ impl Graph {
             && tokens.len() > 1
             && cache.stq.is_none()
             && !self.stats.fast_stq;
+        let mut taps = self.tap_rows();
         let result = self.layers_inner(
             cache,
             0..40,
@@ -3887,10 +3917,11 @@ impl Graph {
             Some(bank),
             Some(peers),
             false,
+            taps.as_mut(),
         );
         self.stats.rendezvous = false;
         result?;
-        Ok(self.readout(&streams))
+        self.trunk_rows(&streams, taps)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3904,6 +3935,7 @@ impl Graph {
         base: Option<&[Gdp]>,
         mut peers: Option<&mut [Peer<'_>]>,
         tail: bool,
+        mut taps: Option<&mut TapRows>,
     ) -> Result<()> {
         let s = self.s;
         let start = Instant::now();
@@ -3915,6 +3947,10 @@ impl Graph {
         // One wide shortcut per layers call, reused by every MoE block.
         let mut shortcut: Vec<Batch> = Vec::new();
         for b in range {
+            if let (Some(taps), Some(previous)) = (&mut taps, b.checked_sub(1)) {
+                // Streams still hold the previous block's complete residual.
+                taps.capture(previous, streams, &self.shared.plan.root.v["hc_head_read"]);
+            }
             let (block, w) = &self.shared.plan.blocks[b];
             // A previous verification window is now expired. Reuse its rows
             // once per block, before any tiles append to the new journal.
@@ -4343,6 +4379,36 @@ impl Graph {
         self.stats.backbone += start.elapsed();
         Ok(())
     }
+    fn tap_rows(&self) -> Option<TapRows> {
+        self.shared.plan.eagle3.as_ref().map(|overlay| TapRows {
+            layers: overlay.taps(),
+            rows: Default::default(),
+        })
+    }
+
+    fn trunk_rows(&self, streams: &Streams, taps: Option<TapRows>) -> Result<TrunkRows> {
+        let mtp = if let Some(mut taps) = taps {
+            taps.capture(39, streams, &self.shared.plan.root.v["hc_head_read"]);
+            let graft = self.shared.plan.eagle3.as_ref().unwrap();
+            let mut projected = Vec::with_capacity(streams.len());
+            // The early taps can still include rows dropped by the verify
+            // gate. The final tap determines the surviving prefix.
+            let [early, middle, late] = &taps.rows;
+            for ((a, b), c) in early.iter().zip(middle).zip(late) {
+                let mut row = vec![0.; self.s.d];
+                graft.project([a, b, c], &mut row)?;
+                projected.push(row);
+            }
+            Some(projected)
+        } else {
+            None
+        };
+        Ok(TrunkRows {
+            hidden: self.readout(streams),
+            mtp,
+        })
+    }
+
     pub fn readout(&self, streams: &Streams) -> Batch {
         let root = &self.shared.plan.root;
         normalized(
@@ -4366,6 +4432,8 @@ impl Graph {
             };
             norm(&mut e, &v["nextn.enorm"], None);
             let offset = e.len();
+            // Trunk callers provide the projected EAGLE-3 row when enabled.
+            // Recursive draft steps supply the previous stock MTP output.
             e.extend_from_slice(h);
             norm(&mut e[offset..], &v["nextn.hnorm"], None);
             input.push(e);

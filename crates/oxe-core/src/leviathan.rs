@@ -1,7 +1,7 @@
 //! One verified position per call. Continue a chain or descend a tree only
 //! along the accepted edge. A correction ends the speculative walk.
 type Mass = (usize, f64);
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Distribution(Vec<Mass>);
 #[derive(Debug, PartialEq, Eq)]
 pub struct Decision {
@@ -21,6 +21,33 @@ fn normalize(v: &mut [Mass]) {
     }
 }
 impl Distribution {
+    /// Replace the law from an existing sampler's filtered weights. Token
+    /// IDs must be unique. Keep the allocation for the next verified row.
+    pub fn set_weights(&mut self, weights: impl IntoIterator<Item = (usize, f64)>) -> Option<()> {
+        self.0.clear();
+        let mut total = 0.;
+        for (id, weight) in weights {
+            if !weight.is_finite() || weight < 0. {
+                self.0.clear();
+                return None;
+            }
+            if weight > 0. {
+                total += weight;
+                self.0.push((id, weight));
+            }
+        }
+        self.0.sort_unstable_by_key(|&(id, _)| id);
+        if !(total.is_finite() && total > 0.) || self.0.windows(2).any(|w| w[0].0 == w[1].0) {
+            self.0.clear();
+            return None;
+        }
+        for (_, weight) in &mut self.0 {
+            *weight /= total;
+        }
+        self.0.retain(|&(_, weight)| weight > 0.);
+        Some(())
+    }
+
     /// Stable softmax, relative min-p, then nucleus truncation. Ties favor
     /// the lowest vocabulary index. Negative infinity masks a token.
     pub fn new(logits: &[f32], temperature: f64, top_p: f64, min_p: f64) -> Option<Self> {
@@ -108,6 +135,9 @@ pub fn verify(
     rng: &mut impl FnMut() -> u64,
 ) -> Option<Decision> {
     scratch.clear();
+    if target.0.is_empty() {
+        return None;
+    }
     if target.0.len() == 1 {
         let token = target.0[0].0;
         return Some(Decision {
