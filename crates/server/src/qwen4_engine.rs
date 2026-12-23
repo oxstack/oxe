@@ -18,6 +18,7 @@ mod spec_tree;
 mod vdraft;
 
 use model::dflash::horizon;
+use oxe_core::leviathan::{Distribution, Proposal};
 
 use crate::engine::{Engine, EngineError, FastMode, Result};
 use proposal_spans::{Source, Trie};
@@ -2749,6 +2750,7 @@ fn collision_reach(prefix: f32, q: &[(u32, f64)]) -> f32 {
 }
 
 // All width decisions precede consumption of the current variate.
+#[cfg(test)]
 fn draw_if_reachable(
     rng: &mut crate::sampling::Sampler,
     depth: usize,
@@ -6775,9 +6777,11 @@ impl Qwen4Engine {
         cum_ps[0] = 1.0;
 
         let mut n_nodes = 1usize;
-        // One stochastic child per parent. Never reorder, prune, or switch
-        // sources after drawing it. Only earlier draws influence the next depth.
+        // The backbone has one draw per parent. The optional root sibling
+        // carries its own without-replacement law.
         let mut laws = Vec::new();
+        let mut root_law = None;
+        let mut root_sibling = None;
         let mut used_pl = false;
         let mut used_vtcm = false;
         let mut greedy_bins = [0; 4];
@@ -7107,11 +7111,22 @@ impl Qwen4Engine {
                     let Some(q) = draft_law(&toks_i, &probs_i, rng.p.temperature) else {
                         break;
                     };
-                    let Some(id) = draw_if_reachable(rng, i, cur_cum_p, &q) else {
+                    if i > 0 && collision_reach(cur_cum_p, &q) < MTP_CUM_PROB_FLOOR {
                         break;
-                    };
+                    }
+                    let mut law = Distribution::default();
+                    if law
+                        .set_weights(q.iter().map(|&(id, p)| (id as usize, p)))
+                        .is_none()
+                    {
+                        break;
+                    }
+                    let id = rng.draw_draft(&law);
                     cur_cum_p *= q.iter().find(|p| p.0 == id).unwrap().1 as f32;
-                    laws.push((id, q));
+                    laws.push((id, law));
+                    if i == 0 {
+                        root_law = Some(q);
+                    }
                     cur_tok = id as i32;
                     vtoks[n_nodes] = cur_tok;
                     parents[n_nodes] = prev_node as i32;
@@ -7178,6 +7193,27 @@ impl Qwen4Engine {
                 prev_node = node_idx;
                 cur_tok = toks_i[0];
                 cur_cum_p = next_cum;
+            }
+
+            if n_nodes < max_nodes {
+                if let (Some(rng), Some(q)) = (sampler.as_deref_mut(), root_law) {
+                    let first = laws[0].0;
+                    let mut conditional = Distribution::default();
+                    if conditional
+                        .set_weights(
+                            q.into_iter()
+                                .filter(|&(id, _)| id != first)
+                                .map(|(id, p)| (id as usize, p)),
+                        )
+                        .is_some()
+                    {
+                        let id = rng.draw_draft(&conditional);
+                        vtoks[n_nodes] = id as i32;
+                        parents[n_nodes] = 0;
+                        root_sibling = Some((n_nodes, id, conditional));
+                        n_nodes += 1;
+                    }
+                }
             }
 
             // Keep stochastic chains fixed. Greedy branches share the MTP
@@ -7358,9 +7394,32 @@ impl Qwen4Engine {
                 let mut choose = choose;
                 let mut draw = |lane: usize, row: &[f32], point: Option<u32>| {
                     if let Some(rng) = sampler.as_deref_mut() {
-                        match laws.get(lane) {
-                            Some((id, q)) => rng.verify_sparse(row, *id, q),
-                            None => rng.tree_draw(row, point),
+                        if let Some((id, law)) = laws.get(lane).filter(|_| point.is_some()) {
+                            let first = Proposal {
+                                token: *id as usize,
+                                draft: law,
+                            };
+                            let decision = match &root_sibling {
+                                Some((sibling_lane, id, law))
+                                    if lane == 0 && *sibling_lane < active =>
+                                {
+                                    let second = Proposal {
+                                        token: *id as usize,
+                                        draft: law,
+                                    };
+                                    rng.verify_siblings(row, &[first, second])
+                                }
+                                _ => rng.verify_siblings(row, &[first]),
+                            };
+                            if let Some(decision) = decision {
+                                let chosen = decision.token as u32;
+                                rng.accept(chosen);
+                                chosen
+                            } else {
+                                rng.tree_draw(row, None)
+                            }
+                        } else {
+                            rng.tree_draw(row, point)
                         }
                     } else {
                         choose.as_mut().unwrap()(lane, row, point)

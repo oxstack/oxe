@@ -4,6 +4,7 @@
 //! llama.cpp's RNG.
 
 use model::spec_tree::{leviathan_verify, Decision, Proposal};
+use oxe_core::leviathan::{self, Distribution};
 
 #[derive(Clone, Debug)]
 pub struct SamplingParams {
@@ -668,17 +669,22 @@ pub struct Sampler {
     cand_buf: Vec<(u32, f32)>,
     /// Reusable temperature-scaled weights buffer.
     weight_buf: Vec<f64>,
-    draft_buf: Vec<f64>,
+    dense_draft: Distribution,
+    sibling_target: Distribution,
+    sibling_residual: Vec<(usize, f64)>,
 }
 
-pub(crate) fn next_f64(rng: &mut u64) -> f64 {
+fn next_u64(rng: &mut u64) -> u64 {
     // splitmix64
     *rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *rng;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    (z >> 11) as f64 / (1u64 << 53) as f64
+    z ^ (z >> 31)
+}
+
+pub(crate) fn next_f64(rng: &mut u64) -> f64 {
+    (next_u64(rng) >> 11) as f64 / (1u64 << 53) as f64
 }
 
 impl Sampler {
@@ -707,7 +713,9 @@ impl Sampler {
             adjusted: Vec::new(),
             cand_buf: Vec::new(),
             weight_buf: Vec::new(),
-            draft_buf: Vec::new(),
+            dense_draft: Distribution::default(),
+            sibling_target: Distribution::default(),
+            sibling_residual: Vec::new(),
         }
     }
 
@@ -733,7 +741,7 @@ impl Sampler {
     }
 
     /// Draw from the same normalized law later passed to verification.
-    #[cfg(feature = "flash")]
+    #[cfg(all(feature = "flash", test))]
     pub(crate) fn sample_sparse(&mut self, q: &[(u32, f64)]) -> u32 {
         let mut u = next_f64(&mut self.rng);
         for &(id, mass) in q {
@@ -746,10 +754,8 @@ impl Sampler {
     }
 
     #[cfg(feature = "flash")]
-    pub(crate) fn verify_sparse(&mut self, row: &[f32], token: u32, probs: &[(u32, f64)]) -> u32 {
-        let out = self.verify(row, Proposal::Sparse { token, probs }).token;
-        self.accept(out);
-        out
+    pub(crate) fn draw_draft(&mut self, law: &Distribution) -> u32 {
+        law.sample(&mut || next_u64(&mut self.rng)) as u32
     }
 
     pub(crate) fn tree_draw(&mut self, logits: &[f32], proposal: Option<u32>) -> u32 {
@@ -757,6 +763,42 @@ impl Sampler {
         let token = self.verify(logits, draft).token;
         self.accept(token);
         token
+    }
+
+    /// Verify ordered siblings drawn from their conditional draft laws.
+    /// Use the same penalties and filter order as serial sampling. The
+    /// caller records the token only when it advances the verified path.
+    pub fn verify_siblings(
+        &mut self,
+        logits: &[f32],
+        siblings: &[leviathan::Proposal<'_>],
+    ) -> Option<leviathan::Decision> {
+        if self.p.adjusts_logits() {
+            self.adjust(logits);
+        }
+        let row = if self.p.adjusts_logits() {
+            &self.adjusted
+        } else {
+            logits
+        };
+        if self.p.temperature <= 0. {
+            self.sibling_target
+                .set_weights([(argmax(row) as usize, 1.)])?;
+        } else {
+            filtered_weights(row, &self.p, &mut self.cand_buf, &mut self.weight_buf);
+            self.sibling_target.set_weights(
+                self.cand_buf
+                    .iter()
+                    .zip(&self.weight_buf)
+                    .map(|(&(id, _), &w)| (id as usize, w)),
+            )?;
+        }
+        leviathan::verify(
+            &self.sibling_target,
+            siblings,
+            &mut self.sibling_residual,
+            &mut || next_u64(&mut self.rng),
+        )
     }
 
     /// Counts advance again, one at a time, when the verified queue drains.
@@ -773,18 +815,25 @@ impl Sampler {
     }
 
     /// Engine::decode_spec_probs supplies normalized f32 laws, never argmax scores.
-    pub(crate) fn verify_dense(&mut self, logits: &[f32], token: u32, q: &[f32]) -> Decision {
-        let mut probs = std::mem::take(&mut self.draft_buf);
-        probs.clear();
-        probs.extend(q.iter().copied().map(f64::from));
-        let decision = self.verify(
-            logits,
-            Proposal::Dense {
-                token,
-                probs: &probs,
-            },
-        );
-        self.draft_buf = probs;
+    pub(crate) fn verify_dense(
+        &mut self,
+        logits: &[f32],
+        token: u32,
+        q: &[f32],
+    ) -> Option<leviathan::Decision> {
+        let mut draft = std::mem::take(&mut self.dense_draft);
+        let decision = draft
+            .set_weights(q.iter().copied().map(f64::from).enumerate())
+            .and_then(|()| {
+                self.verify_siblings(
+                    logits,
+                    &[leviathan::Proposal {
+                        token: token as usize,
+                        draft: &draft,
+                    }],
+                )
+            });
+        self.dense_draft = draft;
         decision
     }
 
@@ -862,6 +911,118 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn siblings_preserve_filtered_target_with_conditional_drafts() {
+        let p = SamplingParams {
+            temperature: 0.7,
+            top_k: 0,
+            top_p: 0.96,
+            min_p: 0.3,
+            seed: 712,
+            ..Default::default()
+        };
+        let logits = [0., -0.35, -0.7, -1.5, -3.];
+        let raw = [1., (-0.5f64).exp(), (-1.0f64).exp(), 0., 0.];
+        let total: f64 = raw.iter().sum();
+        let expected = raw.map(|p| p / total);
+        let serial = sample_distribution(&logits, &p);
+        assert_eq!(serial.len(), 3);
+        for (token, mass) in serial {
+            assert!((mass - expected[token as usize]).abs() < 1e-7);
+        }
+
+        let weights = [1., 2., 1., 7., 3.];
+        let mut first = Distribution::default();
+        first.set_weights(weights.into_iter().enumerate()).unwrap();
+        let second: [Distribution; 5] = std::array::from_fn(|excluded| {
+            let mut law = Distribution::default();
+            law.set_weights(
+                weights
+                    .into_iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != excluded),
+            )
+            .unwrap();
+            law
+        });
+        let mut sampler = Sampler::new(p);
+        let mut rng = 1832;
+        let mut totals = [0; 5];
+        let mut outcomes = [0; 3];
+        const TRIALS: usize = 100_000;
+        for _ in 0..TRIALS {
+            let a = first.sample(&mut || next_u64(&mut rng));
+            let b = second[a].sample(&mut || next_u64(&mut rng));
+            assert_ne!(a, b);
+            let siblings = [
+                leviathan::Proposal {
+                    token: a,
+                    draft: &first,
+                },
+                leviathan::Proposal {
+                    token: b,
+                    draft: &second[a],
+                },
+            ];
+            let decision = sampler.verify_siblings(&logits, &siblings).unwrap();
+            if let Some(edge) = decision.accepted_edge {
+                assert_eq!(decision.token, siblings[edge].token);
+            }
+            totals[decision.token] += 1;
+            outcomes[decision.accepted_edge.unwrap_or(2)] += 1;
+        }
+        for (i, n) in totals.into_iter().enumerate() {
+            assert!((n as f64 / TRIALS as f64 - expected[i]).abs() < 0.007);
+        }
+        assert_eq!(&totals[3..], &[0, 0]);
+        assert!(outcomes.iter().all(|&n| n > 1000), "{outcomes:?}");
+    }
+
+    #[test]
+    fn sibling_verifier_handles_degenerate_targets_and_disjoint_residuals() {
+        let point = |token| {
+            let mut law = Distribution::default();
+            law.set_weights([(token, 1.)]).unwrap();
+            law
+        };
+        let a = point(0);
+        let b = point(1);
+        let siblings = [
+            leviathan::Proposal {
+                token: 0,
+                draft: &a,
+            },
+            leviathan::Proposal {
+                token: 1,
+                draft: &b,
+            },
+        ];
+        let mut sampler = Sampler::new(SamplingParams {
+            temperature: 0.5,
+            top_p: 0.99,
+            min_p: 0.1,
+            seed: 12,
+            ..Default::default()
+        });
+        let masked = f32::NEG_INFINITY;
+        let decision = sampler
+            .verify_siblings(&[masked, 0., masked], &siblings)
+            .unwrap();
+        assert_eq!(decision.accepted_edge, Some(1));
+        assert_eq!(decision.token, 1);
+        assert_eq!(sampler.sibling_residual.capacity(), 0);
+        let mut correction = [0; 2];
+        for _ in 0..1000 {
+            let decision = sampler
+                .verify_siblings(&[masked, masked, 0., 0.], &siblings)
+                .unwrap();
+            assert_eq!(decision.accepted_edge, None);
+            correction[decision.token - 2] += 1;
+        }
+        assert!(correction.iter().all(|&n| (440..560).contains(&n)));
+    }
+
     #[test]
     fn repetition_sign_order_history_and_http_validation() {
         use serde_json::json;

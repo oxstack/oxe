@@ -1,12 +1,15 @@
 //! Stock EAGLE-3 overlay. Keep blk.40 routed experts and the ninth DSA
-//! KV layer live. The entire mapped payload is additive (+209.47 MiB).
+//! KV layer live. The overlay payload is additive (+209.47 MiB).
+use rayon::prelude::*;
 use serde::{
     de::{Error, MapAccess, Visitor},
     Deserialize, Deserializer,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap, fs::File, io::Read, ops::Range, path::Path};
 pub const PAYLOAD: usize = 219_649_536;
 pub const DIM: usize = 3072;
+const TAPS: [usize; 3] = [0, 19, 39];
+const MAX_HEADER: usize = 65536;
 const META: [(&str, &str); 9] = [
     ("base_model", "NemoChonk-Nano-95B-A7B-Preview"),
     ("n_taps", "3"),
@@ -113,22 +116,85 @@ impl<'a> Visitor<'a> for Parse {
 
 pub struct Eagle3Graft<'a> {
     taps: [usize; 3],
-    header: Header<'a>,
-    payload: &'a [u8],
+    bytes: Cow<'a, [u8]>,
+    tensors: BTreeMap<String, Range<usize>>,
+    projection: Range<usize>,
+    width: usize,
 }
+
+impl Eagle3Graft<'static> {
+    pub fn open(path: &Path) -> crate::Result<Self> {
+        let mut file = File::open(path).map_err(|e| format!("open EAGLE-3 overlay: {e}"))?;
+        let mut prefix = [0; 8];
+        file.read_exact(&mut prefix)
+            .map_err(|e| format!("read EAGLE-3 overlay prefix: {e}"))?;
+        let header = u64::from_le_bytes(prefix);
+        if !(1..=MAX_HEADER as u64).contains(&header)
+            || file.metadata().map_err(|e| e.to_string())?.len() != 8 + header + PAYLOAD as u64
+        {
+            return Err("invalid EAGLE-3 overlay length".into());
+        }
+        let mut bytes = vec![0; 8 + header as usize + PAYLOAD];
+        bytes[..8].copy_from_slice(&prefix);
+        file.read_exact(&mut bytes[8..])
+            .map_err(|e| format!("read EAGLE-3 overlay: {e}"))?;
+        let graft = Eagle3Graft::from_bytes(Cow::Owned(bytes), TAPS)?;
+        if graft.bytes[graft.projection.clone()]
+            .as_chunks::<2>()
+            .0
+            .par_iter()
+            .any(|&w| !half::bf16::from_le_bytes(w).is_finite())
+        {
+            return Err("nonfinite EAGLE-3 projection weight".into());
+        }
+        Ok(graft)
+    }
+
+    pub(crate) fn fingerprint(&self) -> blake3::Hash {
+        blake3::hash(&self.bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic(width: usize) -> Self {
+        let mut bytes = vec![0; 6 * width * width];
+        for row in 0..width {
+            for tap in 0..3 {
+                let i = 2 * (row * 3 * width + tap * width + row);
+                let w = half::bf16::from_f32((tap + 1) as f32 * 0.25);
+                bytes[i..i + 2].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        Self {
+            taps: TAPS,
+            projection: 0..bytes.len(),
+            tensors: BTreeMap::new(),
+            bytes: Cow::Owned(bytes),
+            width,
+        }
+    }
+}
+
 impl<'a> Eagle3Graft<'a> {
+    pub const PAYLOAD: usize = PAYLOAD;
     pub const RETAINED_EXPERT_BLOCK: usize = 40;
     pub const RETAINED_DSA_LAYERS: usize = 9;
     pub fn load(file: &'a [u8], taps: [usize; 3]) -> Result<Self> {
+        Self::from_bytes(Cow::Borrowed(file), taps)
+    }
+
+    fn from_bytes(file: Cow<'a, [u8]>, taps: [usize; 3]) -> Result<Self> {
         if !(taps[0] < taps[1] && taps[1] < taps[2] && taps[2] < 40) {
             return Err("invalid trunk taps");
         }
         let n = u64::from_le_bytes(file.get(..8).ok_or("short prefix")?.try_into().unwrap());
-        if n > 65536 || file.len() != 8 + n as usize + PAYLOAD || file[8] != b'{' {
+        if !(1..=MAX_HEADER as u64).contains(&n)
+            || file.len() != 8 + n as usize + PAYLOAD
+            || file[8] != b'{'
+        {
             return Err("invalid overlay length or prefix");
         }
-        let (json, payload) = file[8..].split_at(n as usize);
-        let mut de = serde_json::Deserializer::from_slice(json);
+        let offset = 8 + n as usize;
+        let mut de = serde_json::Deserializer::from_slice(&file[8..offset]);
         let header = (&mut de)
             .deserialize_map(Parse)
             .map_err(|_| "invalid header")?;
@@ -157,43 +223,63 @@ impl<'a> Eagle3Graft<'a> {
         if !valid || end != PAYLOAD {
             return Err("wrong tensor layout");
         }
+        let [a, b] = header.0["mtp_fc_3tap.weight"].data_offsets;
+        let tensors = header
+            .0
+            .into_iter()
+            .map(|(name, t)| {
+                let [start, end] = t.data_offsets;
+                (name.to_owned(), offset + start..offset + end)
+            })
+            .collect();
         Ok(Self {
             taps,
-            header,
-            payload,
+            bytes: file,
+            tensors,
+            projection: offset + a..offset + b,
+            width: DIM,
         })
     }
     pub fn taps(&self) -> [usize; 3] {
         self.taps
     }
-    pub fn tensor(&self, name: &str) -> Option<&'a [u8]> {
-        let [a, b] = self.header.0.get(name)?.data_offsets;
-        Some(&self.payload[a..b])
+    pub fn tensor(&self, name: &str) -> Option<&[u8]> {
+        Some(&self.bytes[self.tensors.get(name)?.clone()])
     }
     /// Hidden states in taps() order. No concatenation buffer.
     pub fn project(&self, h: [&[f32]; 3], out: &mut [f32]) -> Result<()> {
-        if out.len() != DIM || h.iter().any(|v| v.len() != DIM) {
+        if out.len() != self.width || h.iter().any(|v| v.len() != self.width) {
             return Err("wrong hidden size");
         }
-        for (y, row) in out.iter_mut().zip(
-            self.tensor("mtp_fc_3tap.weight")
-                .unwrap()
-                .as_chunks::<{ 6 * DIM }>()
-                .0
-                .iter(),
-        ) {
-            *y = dot(row, h);
-        }
+        out.par_iter_mut()
+            .zip(self.bytes[self.projection.clone()].par_chunks_exact(6 * self.width))
+            .for_each(|(y, row)| *y = dot(row, h));
         Ok(())
     }
 }
 fn dot(row: &[u8], h: [&[f32]; 3]) -> f32 {
-    row.as_chunks::<2>()
-        .0
-        .iter()
-        .zip(h.into_iter().flatten())
-        .map(|(w, x)| half::bf16::from_le_bytes(*w).to_f32() * x)
-        .sum()
+    // Independent lanes let the compiler vectorize the BF16 expansion and
+    // FP64 multiply/accumulate. Accumulating in FP64 also protects against
+    // cancellation across the three taps.
+    let mut sums = [0.; 4];
+    let mut rest = 0.;
+    let mut row = row;
+    for x in h {
+        let (weights, next) = row.split_at(2 * x.len());
+        row = next;
+        let (blocks, tail) = x.as_chunks::<4>();
+        let (weights, trailing) = weights.as_chunks::<8>();
+        for (w, x) in weights.iter().zip(blocks) {
+            for i in 0..4 {
+                let bits = u16::from_le_bytes([w[2 * i], w[2 * i + 1]]);
+                sums[i] += f64::from(f32::from_bits(u32::from(bits) << 16)) * f64::from(x[i]);
+            }
+        }
+        for (&w, &x) in trailing.as_chunks::<2>().0.iter().zip(tail) {
+            rest += half::bf16::from_le_bytes(w).to_f64() * f64::from(x);
+        }
+    }
+    (sums.into_iter().sum::<f64>() + rest) as f32
 }
 
 #[cfg(test)]
