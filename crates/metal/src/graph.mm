@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <memory>
 #include <new>
 #include <unistd.h>
@@ -409,4 +410,38 @@ extern "C" void oxe_graph_seed(Graph *g, unsigned layer, unsigned n, const uint8
 
 extern "C" const uint8_t *oxe_graph_kv(Graph *g) {
     return static_cast<const uint8_t *>(g->kv.contents);
+}
+
+// One warmup followed by the median of five GPU spans. The two disjoint
+// buffers exceed cache capacity. Account for both reads and writes.
+extern "C" double oxe_metal_copy_gb_s() {
+    @autoreleasepool {
+        constexpr NSUInteger bytes = 64u << 20;
+        constexpr unsigned copies = 8;
+        auto dev = MTLCreateSystemDefaultDevice();
+        auto queue = [dev newCommandQueue];
+        auto src = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        auto dst = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!queue || !src || !dst) return 0;
+        memset(src.contents, 0xa5, bytes);
+        memset(dst.contents, 0, bytes);
+        double rates[5];
+        for (unsigned run = 0; run <= 5; ++run) {
+            auto cmd = [queue commandBuffer];
+            auto blit = [cmd blitCommandEncoder];
+            if (!blit) return 0;
+            for (unsigned i = 0; i < copies; ++i)
+                [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:bytes];
+            [blit endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
+            const double elapsed = cmd.GPUEndTime - cmd.GPUStartTime;
+            if (!(elapsed > 0)) return 0;
+            if (run) rates[run-1] = 2.0 * bytes * copies / elapsed / 1e9;
+        }
+        if (memcmp(src.contents, dst.contents, bytes)) return 0;
+        std::sort(rates, rates + 5);
+        return rates[2];
+    }
 }
