@@ -133,14 +133,14 @@ impl<'a> Head<'a> {
     }
 }
 
-fn project(head: &mut Head<'_>, weight: &Weight<'_>, x: &[f32], greedy: bool) -> Result<Vec<u32>> {
-    let Weight::Packed(m) = weight else {
-        return Err(invalid());
-    };
-    let p = m.projection();
-    validate(&p)?;
-    let (n, k) = (p.plan.n, p.plan.k);
-    if n != head.n || k != head.blocks * 128 || x.is_empty() || !x.len().is_multiple_of(k) {
+fn project_chunks(
+    head: &mut Head<'_>,
+    k: usize,
+    x: &[f32],
+    greedy: bool,
+    mut prepare: impl FnMut(&[f32], &mut Vec<Activation128>) -> Result<()>,
+) -> Result<Vec<u32>> {
+    if k != head.blocks * 128 || x.is_empty() || !x.len().is_multiple_of(k) {
         return Err(invalid());
     }
     let rows = x.len() / k;
@@ -148,10 +148,24 @@ fn project(head: &mut Head<'_>, weight: &Weight<'_>, x: &[f32], greedy: bool) ->
     let mut acts = Vec::new();
     let mut out = Vec::with_capacity(rows.checked_mul(row_words).ok_or_else(invalid)?);
     for chunk in x.chunks(16 * k) {
-        crate::fitq_experts::prepare_into(m, chunk, &mut acts)?;
+        prepare(chunk, &mut acts)?;
         out.extend_from_slice(&head.submit(&acts, greedy)?);
     }
     Ok(out)
+}
+
+fn project(head: &mut Head<'_>, weight: &Weight<'_>, x: &[f32], greedy: bool) -> Result<Vec<u32>> {
+    let Weight::Packed(m) = weight else {
+        return Err(invalid());
+    };
+    let p = m.projection();
+    validate(&p)?;
+    if p.plan.n != head.n {
+        return Err(invalid());
+    }
+    project_chunks(head, p.plan.k, x, greedy, |chunk, acts| {
+        crate::fitq_experts::prepare_into(m, chunk, acts)
+    })
 }
 
 pub(super) fn proposal(
@@ -236,18 +250,32 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
         let x: Vec<_> = (0..k * rows)
             .map(|i| ((i * 31 % 997) as f32 - 498.) / 511.)
             .collect();
-        let mut acts = vec![
-            Activation128 {
-                q: [0; 128],
-                scale: 0.,
-                sum: 0
-            };
-            x.len() / 128
-        ];
-        Activation128::prepare_rows(&x, k, None, &mut acts).unwrap();
         let mut cpu = vec![0.; rows * n];
-        p.project(&acts, &mut cpu, Backend::Auto).unwrap();
-        let gpu = head.submit(&acts, false).unwrap();
+        let mut acts = Vec::new();
+        for (x_chunk, cpu_chunk) in x.chunks(16 * k).zip(cpu.chunks_mut(16 * n)) {
+            acts.resize(
+                x_chunk.len() / 128,
+                Activation128 {
+                    q: [0; 128],
+                    scale: 0.,
+                    sum: 0,
+                },
+            );
+            Activation128::prepare_rows(x_chunk, k, None, &mut acts).unwrap();
+            p.project(&acts, cpu_chunk, Backend::Auto).unwrap();
+        }
+        let prep = |chunk: &[f32], dst: &mut Vec<Activation128>| {
+            dst.resize(
+                chunk.len() / 128,
+                Activation128 {
+                    q: [0; 128],
+                    scale: 0.,
+                    sum: 0,
+                },
+            );
+            Activation128::prepare_rows(chunk, k, None, dst)
+        };
+        let gpu = project_chunks(&mut head, k, &x, false, prep).unwrap();
         for (i, (&a, &b)) in cpu.iter().zip(&gpu).enumerate() {
             assert_eq!(
                 a.to_bits(),
@@ -256,7 +284,7 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
                 f32::from_bits(b)
             );
         }
-        let top = head.submit(&acts, true).unwrap();
+        let top = project_chunks(&mut head, k, &x, true, prep).unwrap();
         for (row, r) in cpu.chunks_exact(n).zip(top.as_chunks::<12>().0.iter()) {
             let mut ids: Vec<_> = (0..n).collect();
             ids.sort_by(|&i, &j| row[j].partial_cmp(&row[i]).unwrap());
@@ -274,19 +302,21 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
                 ]
             );
         }
-        for mode in 0..3 {
-            let reps = if mode == 2 { reps.max(50) } else { reps };
-            let start = std::time::Instant::now();
-            for _ in 0..reps {
-                if mode == 0 {
-                    p.project(&acts, &mut cpu, Backend::Auto).unwrap();
-                } else {
-                    std::hint::black_box(head.submit(&acts, mode == 2).unwrap());
+        if rows <= 16 {
+            for mode in 0..3 {
+                let reps = if mode == 2 { reps.max(50) } else { reps };
+                let start = std::time::Instant::now();
+                for _ in 0..reps {
+                    if mode == 0 {
+                        p.project(&acts, &mut cpu, Backend::Auto).unwrap();
+                    } else {
+                        std::hint::black_box(head.submit(&acts, mode == 2).unwrap());
+                    }
                 }
+                let us = start.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                let gbps = weights.len() as f64 / (us * 1000.);
+                eprintln!("N={n} M={rows} mode={mode} us={us:.2} head_GBps={gbps:.2}");
             }
-            let us = start.elapsed().as_secs_f64() * 1e6 / reps as f64;
-            let gbps = weights.len() as f64 / (us * 1000.);
-            eprintln!("N={n} M={rows} mode={mode} us={us:.2} head_GBps={gbps:.2}");
         }
     }
 }
