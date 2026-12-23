@@ -3,6 +3,7 @@ mod affinity;
 mod cache;
 pub mod descriptor;
 mod dispatch;
+pub mod eagle3;
 mod engine;
 pub mod fitq_nemo;
 pub mod fp8_e4m3;
