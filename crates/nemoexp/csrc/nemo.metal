@@ -616,3 +616,37 @@ kernel void nemo_w2_sparse(device const ushort *w [[buffer(0)]],
     for(uint i=0;i<8;++i) total+=simd_shuffle(sum,ushort((id&24)+i));
     if(!lane) y[row]=total;
 }
+
+// A SIMD group shares key normalization across four value channels. Each
+// lane keeps a 4x4 tile of [head][key][value] in registers across tokens.
+kernel void nemo_gdp_recurrent(device const float4 *mixed, device const float *ab,
+                               device float4 *state, device float4 *out, constant uint &rows,
+                               constant uint &snapshot, uint tid [[thread_position_in_grid]]) {
+    uint lane = tid % 32, channel = tid / 32, h = channel / 16, v = channel % 16;
+    state += h * 2048 + lane * 64 + v;
+    float4 s[4] = {state[0], state[16], state[32], state[48]};
+    for (uint t = 0; t < rows; ++t) {
+        device const float4 *x = mixed + t * 4224;
+        device const float *g = ab + t * 96;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) s[i] *= g[h];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            float4 k = x[(((j + 1) % 4) * 24 + h) * 32 + lane];
+            k *= 1.f / sqrt(simd_sum(dot(k, k)) + 1e-6f);
+            float4 p = simd_sum(s[0]*k.x + s[1]*k.y + s[2]*k.z + s[3]*k.w);
+            if (j < 3) {
+                uint rank = j * 24 + h;
+                float4 d = (x[3072 + rank * 16 + v] - p) * g[24 + rank];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) s[i] = fma(float4(k[i]), d, s[i]);
+            } else if (!lane) {
+                out[(h * rows + t) * 16 + v] = p / sqrt(128.f);
+            }
+        }
+        if (!t && snapshot) {
+            for (uint i = 0; i < 4; ++i) state[24 * 2048 + i * 16] = s[i];
+        }
+    }
+    for (uint i = 0; i < 4; ++i) state[i * 16] = s[i];
+}

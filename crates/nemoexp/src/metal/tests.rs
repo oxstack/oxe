@@ -19,7 +19,12 @@ pub(super) fn uptime() -> f64 {
     t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
 }
 
-pub(super) fn record_overlap(start: f64, end: f64, gpu: [f64; 2]) {
+thread_local! {
+    static LAST: std::cell::Cell<[f64; 3]> = const { std::cell::Cell::new([0.;3]) };
+}
+
+pub(super) fn record_overlap(before: f64, start: f64, end: f64, gpu: [f64; 3]) {
+    LAST.set([start - before, gpu[1] - gpu[0], gpu[2]]);
     let seconds = (end.min(gpu[1]) - start.max(gpu[0])).max(0.);
     OVERLAP_NS.fetch_add((seconds * 1e9) as u64, Relaxed);
     OVERLAP_CALLS.fetch_add(1, Relaxed);
@@ -596,5 +601,240 @@ fn sparse_w2() {
                 );
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on, optimized"]
+fn gdp_recurrent() {
+    use crate::gdp_ref::{self, Step};
+    use crate::graph::{
+        mixer_tests::{data, gdp_inputs},
+        scan,
+    };
+    assert!(enabled());
+    for m in [1, 4, 32, 256] {
+        let (x, a, b) = gdp_inputs(m, NANO);
+        let initial = data(24 * 8192, 313);
+        let mut state = initial.clone();
+        let mut y = vec![0.; m * 24 * 64];
+        let mut first = vec![0.; state.len()];
+        assert!(gdp_scan(
+            &mut state,
+            &mut y,
+            &x,
+            &a,
+            &b,
+            true,
+            Some(&mut first),
+            None
+        ));
+        let mut one = initial.clone();
+        let mut out = vec![0.; 24 * 64];
+        assert!(gdp_scan(
+            &mut one,
+            &mut out,
+            &x[..16896],
+            &a[..1].to_vec(),
+            &b[..1].to_vec(),
+            true,
+            None,
+            None
+        ));
+        assert_eq!(first, one);
+        let mut errors = [0f32; 2];
+        let check = |max: &mut f32, u: f32, v: f32| {
+            assert!(u.is_finite() && v.is_finite());
+            *max = max.max((u - v).abs());
+        };
+        let scalar = |state: &mut [f32], y: &mut [f32]| {
+            for h in 0..24 {
+                let index = |i: usize, k: usize| h * 8192 + k * 64 + i;
+                let mut s: gdp_ref::State =
+                    std::array::from_fn(|i| std::array::from_fn(|k| state[index(i, k)]));
+                for (t, row) in x.as_chunks::<16896>().0.iter().enumerate() {
+                    let normalized = |j: usize| {
+                        let z = &row[(j * 24 + h) * 128..][..128];
+                        let r = (z.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt().recip();
+                        std::array::from_fn(|k| z[k] * r)
+                    };
+                    let mut o = [0.; 64];
+                    gdp_ref::step(
+                        &mut s,
+                        &Step {
+                            decay: a[t][h],
+                            beta: std::array::from_fn(|j| b[t][j * 24 + h]),
+                            query: &normalized(0),
+                            keys: &std::array::from_fn(|j| normalized(j + 1)),
+                            values: &std::array::from_fn(|j| {
+                                row[12288 + (j * 24 + h) * 64..][..64].try_into().unwrap()
+                            }),
+                        },
+                        &mut o,
+                    );
+                    for (i, v) in o.into_iter().enumerate() {
+                        y[(h * m + t) * 64 + i] = v;
+                    }
+                }
+                for (i, row) in s.iter().enumerate() {
+                    for (k, &v) in row.iter().enumerate() {
+                        state[index(i, k)] = v;
+                    }
+                }
+            }
+        };
+        let mut reference = initial.clone();
+        let mut output = vec![0.; y.len()];
+        scalar(&mut reference, &mut output);
+        for (&u, v) in y.iter().zip(output) {
+            check(&mut errors[0], u, v);
+        }
+        for (&u, v) in state.iter().zip(reference) {
+            check(&mut errors[1], u, v);
+        }
+        println!("M={m} abs={errors:?}");
+        assert!(errors.iter().all(|&v| v < 1e-5));
+        let mut times = [[0.; 15]; 7];
+        for round in 0..17 {
+            for i in 0..4 {
+                let arm = (round + i) % 4;
+                state.copy_from_slice(&initial);
+                let mut timing = [0.; 3];
+                let start = Instant::now();
+                if arm == 3 {
+                    scalar(&mut state, &mut y);
+                } else if arm == 0 {
+                    scan(NANO, &mut state, &mut y, &x, &a, &b);
+                } else {
+                    assert!(gdp_scan(
+                        &mut state,
+                        &mut y,
+                        &x,
+                        &a,
+                        &b,
+                        arm == 2,
+                        None,
+                        Some(&mut timing)
+                    ));
+                }
+                let elapsed = start.elapsed().as_secs_f64();
+                if round >= 2 {
+                    times[arm][round - 2] = elapsed;
+                    if arm == 2 {
+                        for (k, v) in timing.into_iter().enumerate() {
+                            times[4 + k][round - 2] = v;
+                        }
+                    }
+                }
+            }
+        }
+        let medians = times.map(|mut row| {
+            row.sort_by(f64::total_cmp);
+            row[7] * 1e6
+        });
+        println!("M={m} median_us [cpu,wy,recurrent,scalar,encode,gpu,wait]={medians:.3?}");
+    }
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on"]
+fn trellis_batched() {
+    use crate::stq::Rate::*;
+    for records in [
+        [(Three, 1), (TwoAndHalf, 2), (Two, 3)].repeat(7),
+        vec![(Three, 8); 10], // count * max_m fills all 80 scratch slots.
+    ] {
+        let x = inputs(records.iter().map(|r| r.1).max().unwrap(), NANO.latent);
+        for sparse in [false, true] {
+            let mut run = crate::stq::tests::metal_fixture(&records, sparse, &x);
+            let (cpu, zeros) = run(false, false);
+            let (gpu, count) = run(true, false);
+            assert_eq!(zeros, count);
+            let mut separate = crate::stq::tests::metal_fixture_grouped(&records, sparse, &x, 10);
+            assert_eq!((gpu.clone(), count), separate(true, false));
+            let (_, _, cos) = metrics("batched", &cpu, &gpu);
+            assert!(cos >= 0.999999);
+            assert_eq!(gpu, run(true, false).0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on, run in isolation"]
+fn scoped_completion() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    unsafe extern "C" {
+        fn nemo_metal_allocated() -> usize;
+    }
+    assert!(enabled());
+    // SAFETY: only reads the initialized singleton device's allocation count.
+    let allocated = || unsafe { nemo_metal_allocated() };
+    let (d, h) = (NANO.latent, NANO.hidden);
+    let seed = fixture(d, h);
+    let mut arena = memmap2::MmapMut::map_anon(seed.len() * 10).unwrap();
+    for record in arena.chunks_exact_mut(seed.len()) {
+        record.copy_from_slice(&seed);
+    }
+    // Force the native staging cap after encoding several valid layers.
+    // No partially encoded command should submit or invoke overlap work.
+    let unaligned = [Expert::Raw(&arena[1..=seed.len()])];
+    let input = inputs(1, d);
+    let oversized = [Layer {
+        experts: &unaligned,
+        weights: &[1.],
+        x: &input,
+        h,
+    }; 21];
+    let mut invoked = false;
+    assert!(scoped_sweep(&oversized, Some(&mut || invoked = true)).is_none());
+    assert!(!invoked);
+    let regs: Vec<Registration> = (0..10).map(|_| Default::default()).collect();
+    for m in [1, 4, 32] {
+        let x = inputs(m, d);
+        let images: Vec<_> = arena
+            .chunks_exact(seed.len())
+            .zip(&regs)
+            .map(|(v, r)| Expert::Resident(v, r))
+            .cycle()
+            .take(m * 10)
+            .collect();
+        let weights = vec![0.1; images.len()];
+        let layers = [Layer {
+            experts: &images,
+            weights: &weights,
+            x: &x,
+            h,
+        }];
+        let expected = moe_sweep(&layers).unwrap();
+        let mut times = [[0.; 15]; 3];
+        let mut before = 0;
+        for i in 0..18 {
+            let got = scoped_sweep(&layers, Some(&mut || {})).unwrap();
+            assert_eq!(expected, got);
+            if i == 2 {
+                before = allocated();
+            }
+            if i >= 3 {
+                for (row, v) in times.iter_mut().zip(LAST.get()) {
+                    row[i - 3] = v;
+                }
+            }
+        }
+        let medians = times.map(|mut row| {
+            row.sort_by(f64::total_cmp);
+            row[7] * 1e6
+        });
+        println!(
+            "M={m} async_us [encode,gpu,wait]={medians:.3?} allocated={before} -> {}",
+            allocated()
+        );
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            scoped_sweep(&layers, Some(&mut || panic!("cancel after submit")))
+        }))
+        .is_err());
+        assert_eq!(expected, moe_sweep(&layers).unwrap());
+        assert!(scoped_sweep(&layers, Some(&mut || {})).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(allocated() <= before);
     }
 }

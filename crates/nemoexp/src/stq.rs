@@ -987,13 +987,18 @@ fn metal_dispatch(
     if workers.len() != jobs.len() {
         return false;
     }
-    // The native staging slot holds at most ten experts. A wider
-    // verification batch may hit more than ten distinct experts.
-    for (workers, jobs) in workers.chunks_mut(10).zip(jobs.chunks(10)) {
-        for cols in [NANO.latent, NANO.hidden] {
-            if sparse && cols == NANO.hidden {
-                break;
-            }
+    // Each projection has 80 padded rows of staging. Encode independent
+    // groups together, joining before CPU quantization of the next projection.
+    let width = jobs.iter().map(|j| j.2.len()).max().unwrap_or(1);
+    if !(1..=8).contains(&width) {
+        return false;
+    }
+    let capacity = 80 / width;
+    for cols in [NANO.latent, NANO.hidden] {
+        if sparse && cols == NANO.hidden {
+            break;
+        }
+        for (workers, jobs) in workers.chunks_mut(capacity).zip(jobs.chunks(capacity)) {
             let panels = workers
                 .iter_mut()
                 .zip(jobs)
