@@ -535,6 +535,7 @@ fn eagle3_taps_draft_and_replay() {
             plan.fingerprint[0] ^= 1;
         }
         e.draft_conf = Some(0.);
+        e.graph.stats.draft_resident = None;
         e
     };
     let prompt = [1, 3, 4, 6];
