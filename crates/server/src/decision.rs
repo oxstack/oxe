@@ -8,7 +8,15 @@ use oxe_core::{
     Mode,
 };
 use serde_json::{json, Value};
-use std::{collections::VecDeque, fmt::Write, sync::Mutex};
+use std::{
+    collections::{hash_map::RandomState, VecDeque},
+    fmt::Write,
+    hash::BuildHasher,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
 
 struct DecisionRecord<'a> {
     key: PlanKey,
@@ -53,10 +61,24 @@ impl DecisionRecord<'_> {
     }
 }
 
-#[derive(Default)]
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 struct Ring {
+    instance: u64,
     total: u64,
     entries: VecDeque<Value>,
+}
+
+impl Default for Ring {
+    fn default() -> Self {
+        let seq = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let instance = RandomState::new().hash_one((std::process::id(), seq)) | 1;
+        Self {
+            instance,
+            total: 0,
+            entries: VecDeque::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -64,7 +86,7 @@ pub struct DecisionLog(Mutex<Ring>);
 
 impl DecisionLog {
     fn push(&self, mut entry: Value) {
-        let mut ring = self.0.lock().unwrap();
+        let mut ring = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if ring.entries.len() == oxe_control::DECISION_CAPACITY {
             ring.entries.pop_front();
         }
@@ -74,16 +96,24 @@ impl DecisionLog {
     }
 
     pub fn snapshot(&self, limit: usize, after: u64) -> Value {
-        let ring = self.0.lock().unwrap();
+        self.snapshot_for(limit, after, None)
+    }
+
+    pub fn snapshot_for(&self, limit: usize, after: u64, instance: Option<u64>) -> Value {
+        let ring = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let effective_after = match instance {
+            Some(id) if id != ring.instance => 0,
+            _ => after,
+        };
         let rows: Vec<_> = ring
             .entries
             .iter()
             .rev()
-            .take_while(|v| v["seq"].as_u64().unwrap() > after)
+            .take_while(|v| v["seq"].as_u64().is_some_and(|s| s > effective_after))
             .take(limit.clamp(1, oxe_control::DECISION_CAPACITY))
             .collect();
-        json!({"version":1,"capacity":oxe_control::DECISION_CAPACITY,"count":rows.len(),
-            "total_recorded":ring.total,"decisions":rows})
+        json!({"version":1,"instance":ring.instance,"capacity":oxe_control::DECISION_CAPACITY,
+            "count":rows.len(),"total_recorded":ring.total,"decisions":rows})
     }
 
     pub(crate) fn query(&self, uri: &hyper::Uri, headers: &hyper::HeaderMap) -> (u16, Value) {
@@ -93,7 +123,10 @@ impl DecisionLog {
                     .get("x-oxe-after")
                     .and_then(|v| v.to_str().ok()?.parse().ok())
                     .unwrap_or(0);
-                (200, self.snapshot(limit, after))
+                let instance = headers
+                    .get("x-oxe-instance")
+                    .and_then(|v| v.to_str().ok()?.parse().ok());
+                (200, self.snapshot_for(limit, after, instance))
             }
             Err(e) => (400, crate::api::error_json(400, e)),
         }
@@ -104,10 +137,12 @@ impl DecisionLog {
         let Some(rows) = payload["decisions"].as_array() else {
             return;
         };
+        let mut max_seq = *cursor;
         for row in rows.iter().take(oxe_control::DECISION_CAPACITY).rev() {
             let Some(seq) = row["seq"].as_u64().filter(|s| s > cursor) else {
                 continue;
             };
+            max_seq = max_seq.max(seq);
             let Some(mode) = row["mode"].as_str().and_then(parse_mode) else {
                 continue;
             };
@@ -140,8 +175,8 @@ impl DecisionLog {
                 }
                 _ => continue,
             }
-            *cursor = seq;
         }
+        *cursor = max_seq;
     }
 }
 
@@ -445,5 +480,41 @@ mod tests {
             value["oxe"]["decision"]["stages"].as_array().unwrap().len(),
             32
         );
+    }
+
+    #[test]
+    fn instance_mismatch_resets_cursor_and_recovers_from_poison() {
+        let child_a = DecisionLog::default();
+        let child_b = DecisionLog::default();
+        child_a.push(text(Mode::Fast, Some("cpu"), 8, 4, 0));
+        child_a.push(text(Mode::Fast, Some("cpu"), 8, 4, 0));
+        let snap_a = child_a.snapshot(16, 0);
+        let inst_a = snap_a["instance"].as_u64().unwrap();
+        assert_ne!(inst_a, 0);
+
+        // Even with after=2 from child_a, a restarted child_b with a new instance returns seq=1.
+        child_b.push(text(Mode::Strict, Some("npu"), 16, 2, 4));
+        let snap_b = child_b.snapshot_for(16, 2, Some(inst_a));
+        assert_ne!(snap_b["instance"].as_u64().unwrap(), inst_a);
+        assert_eq!(snap_b["count"], 1);
+        assert_eq!(snap_b["decisions"][0]["seq"], 1);
+
+        // Malformed rows still advance the ingest cursor cleanly.
+        let sup = DecisionLog::default();
+        let mut cursor = 0;
+        sup.ingest(
+            &json!({"decisions":[{"seq":3,"kind":"unknown","mode":"bad"}]}),
+            &mut cursor,
+        );
+        assert_eq!(cursor, 3);
+        assert_eq!(sup.snapshot(16, 0)["count"], 0);
+
+        // Poisoning the lock does not panic future pushes or snapshots.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = sup.0.lock().unwrap();
+            panic!("poison test");
+        }));
+        sup.push(text(Mode::Turbo, Some("gpu"), 4, 4, 0));
+        assert_eq!(sup.snapshot(16, 0)["count"], 1);
     }
 }

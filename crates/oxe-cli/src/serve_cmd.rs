@@ -1021,11 +1021,12 @@ async fn chat(
                     state.finish_error();
                     return None;
                 }
-                if state.decoder.done() {
-                    state.finish_clean().await;
-                }
                 if !out.is_empty() {
                     return Some((Ok::<_, Infallible>(Frame::data(Bytes::from(out))), state));
+                }
+                if state.decoder.done() {
+                    state.finish_clean().await;
+                    return None;
                 }
                 if state.finished {
                     return None;
@@ -1523,22 +1524,36 @@ impl UpstreamStream {
             active.clean = true;
         }
         // Pin the child until its completed decisions are collected. Concurrent
-        // streams share a cursor so a single snapshot can cover several finishes.
+        // streams share a cursor and coalesce snapshots taken after this finish.
         if let Some((endpoint, log)) = self.decisions.take() {
+            let finished_at = Instant::now();
             let _ = tokio::time::timeout(Duration::from_millis(250), async {
                 let mut cursor = endpoint.decision_cursor.lock().await;
-                if cursor.0 != self.pid {
-                    *cursor = (self.pid, 0);
+                if cursor.pid != self.pid {
+                    *cursor = DecisionCursor {
+                        pid: self.pid,
+                        ..Default::default()
+                    };
+                } else if cursor.collected_at.is_some_and(|at| at >= finished_at) {
+                    return Some(());
                 }
+                let after = (cursor.instance != 0 || cursor.seq != 0)
+                    .then_some((cursor.instance, cursor.seq));
                 let body = Host::child_get(
                     &endpoint,
                     "/_control/v1/decisions?limit=256",
                     2 << 20,
-                    Some(cursor.1),
+                    after,
                 )
                 .await?;
                 let payload: Value = serde_json::from_slice(&body).ok()?;
-                log.ingest(&payload, &mut cursor.1);
+                let inst = payload["instance"].as_u64().unwrap_or(0);
+                if inst != 0 && inst != cursor.instance {
+                    cursor.instance = inst;
+                    cursor.seq = 0;
+                }
+                log.ingest(&payload, &mut cursor.seq);
+                cursor.collected_at = Some(Instant::now());
                 Some(())
             })
             .await;
@@ -2047,9 +2062,17 @@ enum ServeError {
     Engine(String),
 }
 
+#[derive(Default)]
+struct DecisionCursor {
+    pid: u32,
+    instance: u64,
+    seq: u64,
+    collected_at: Option<Instant>,
+}
+
 #[derive(Clone)]
 struct Endpoint {
-    decision_cursor: Arc<tokio::sync::Mutex<(u32, u64)>>,
+    decision_cursor: Arc<tokio::sync::Mutex<DecisionCursor>>,
     nemo: bool,
     port: u16,
     token: String,
@@ -3548,7 +3571,7 @@ impl Host {
         endpoint: &Endpoint,
         path: &str,
         limit: usize,
-        after: Option<u64>,
+        after: Option<(u64, u64)>,
     ) -> Option<Bytes> {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
         let socket = tokio::net::TcpStream::connect(addr).await.ok()?;
@@ -3556,7 +3579,10 @@ impl Host {
             .await
             .ok()?;
         let mut builder = Request::builder().uri(path);
-        if let Some(seq) = after {
+        if let Some((instance, seq)) = after {
+            if instance != 0 {
+                builder = builder.header("X-Oxe-Instance", instance);
+            }
             builder = builder.header("X-Oxe-After", seq);
         }
         let request = builder

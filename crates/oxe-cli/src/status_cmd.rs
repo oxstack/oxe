@@ -340,8 +340,10 @@ pub fn decisions(args: &[String]) -> Result<(), String> {
         match arg {
             "--endpoint" => endpoint = Some(args.next().ok_or(USAGE)?),
             "--limit" if route == "decisions" => {
-                let query = format!("limit={}", args.next().ok_or(USAGE)?);
-                let limit = oxe_control::decision_limit(Some(&query))?;
+                let raw = args.next().ok_or(USAGE)?;
+                let query = format!("limit={raw}");
+                let limit = oxe_control::decision_limit(Some(&query))
+                    .map_err(|_| "expected --limit N (1..=256)".to_string())?;
                 route = format!("decisions?limit={limit}");
             }
             "--json" => json = true,

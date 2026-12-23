@@ -58,7 +58,10 @@ impl Service {
             return error(status, msg);
         }
         let edit = match (req.method().as_str(), path) {
-            ("GET", "/_control/v1/decisions") if self.loopback => {
+            ("GET", "/_control/v1/decisions") if !self.loopback => {
+                return error(403, "loopback only");
+            }
+            ("GET", "/_control/v1/decisions") => {
                 let (code, value) = self.decisions.query(req.uri(), req.headers());
                 return response(code, value);
             }
