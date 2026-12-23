@@ -1162,6 +1162,35 @@ pub const fn w8a8_vtcm_min(k: u32, k_blk: u32, flags: u32) -> usize {
 
 /// Maximum mapped buffer slots per FastRPC session (`OXN_MAX_SLOTS`).
 pub const MAX_SLOTS: usize = 32;
+
+/// ABI zero indicates legacy INFO. Unavailable properties are zero.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OxnCapInfo {
+    pub abi_version: u32,
+    pub struct_bytes: u32,
+    pub cap_words: [u32; 4],
+    pub vtcm_bytes: u32,
+    pub hvx_units: u32,
+    pub hmx_present: u32,
+    pub max_slots: u32,
+    pub reserved_cmd_slots: u32,
+    pub dma_stride_limit: u32,
+    pub va_window_mib: u32,
+    pub reserved: [u32; 3],
+}
+const _: () = assert!(std::mem::size_of::<OxnCapInfo>() == 64);
+pub const CAP2_POWER_PROFILE: u32 = 1;
+pub const CAP2_RING_DOORBELL: u32 = 2;
+pub const CAP2_CAP_INFO: u32 = 4;
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy)]
+pub enum PowerProfile {
+    DecodeQuiet = 0,
+    PrefillBurst = 1,
+}
+
 /// Maximum single buffer allocation size (`OXN_HOST_MAX_BYTES`).
 pub const MAX_SLOT_BYTES: usize = 512 << 20;
 
@@ -1770,6 +1799,10 @@ pub trait Backend: Send {
     fn vtcm_bytes(&self) -> u32;
     /// Zero-filled buffer in `session`. bytes: multiple of 4096, <= 512 MiB.
     fn alloc(&mut self, session: usize, bytes: usize) -> Result<Buf, String>;
+    /// Allocate batch command storage, including the reserved final slot on hardware.
+    fn alloc_commands(&mut self, session: usize, bytes: usize) -> Result<Buf, String> {
+        self.alloc(session, bytes)
+    }
     /// Y[T,O] = X[T,K] * W[O,K]^T in the tile layouts of npu/oxn/common/oxn_tiles.h (W: fp16 tiles, or W8 records with GF_W8).
     /// The three slots in `a` are slots of `session`.
     fn gemm(&mut self, session: usize, a: &GemmArgs) -> Result<GemmStats, String>;

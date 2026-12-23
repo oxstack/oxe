@@ -54,6 +54,13 @@ uint32_t oxn_host_vtcm_bytes(const struct oxn_host * h);
  * multiple of 4096 and <= 512 MiB. Local argument errors leave the session usable. */
 int      oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t * slot, void ** ptr, char * err,
                             size_t errlen);
+/* Explicit command storage may consume the final slot. */
+int      oxn_host_alloc_commands(struct oxn_host * h, int session, size_t bytes, uint32_t * slot, void ** ptr, char * err,
+                            size_t errlen);
+struct oxn_cap_info;
+int oxn_host_cap_info(struct oxn_host *h, int session, struct oxn_cap_info *info,
+                      char *err, size_t errlen);
+
 /* One command on `session`. Sticky kill switch: after a transport, session or execution failure (any session) every later call
  * returns -1 without touching the device (except oxn_host_close). On error err gets: op, rc, status hex, detail hex,
  * oxn_strerror text. Before every OXN_OP_GEMM the library runs oxn_gemm_check() locally against that session's slot

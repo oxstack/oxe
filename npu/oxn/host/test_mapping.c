@@ -62,6 +62,26 @@ int main(void) {
     assert(oxn_host_open(&partial, 1, NULL, 0) == -3);
     assert(!partial && !loader_refs);
 
+    {
+        struct oxn_host *h = calloc(1, sizeof *h);
+        h->n = 1;
+        h->alloc = allocate;
+        h->to_fd = descriptor;
+        h->mmap_ = map_ok;
+        h->invoke = invoke;
+        h->s[0].nbuf = OXN_DATA_SLOTS;
+        for (unsigned i = 0; i < OXN_DATA_SLOTS; ++i) h->s[0].bufs[i].p = h;
+        uint32_t slot;
+        void *p;
+        assert(oxn_host_alloc_map(h, 0, 4096, &slot, &p, NULL, 0) != 0);
+        assert(oxn_host_import_weight(h, 0, 3, (void *)(uintptr_t)4096, 4096, &slot, NULL, 0) != 0);
+        assert(!h->failed && !h->invoke_count && h->s[0].nbuf == OXN_DATA_SLOTS);
+        assert(!oxn_host_alloc_commands(h, 0, 4096, &slot, &p, NULL, 0));
+        assert(slot == OXN_DATA_SLOTS && h->invoke_count == 1);
+        free(p);
+        free(h);
+    }
+
     for (lost_reply = 0; lost_reply <= 1; lost_reply++) {
         struct oxn_host *h = calloc(1, sizeof *h);
         h->lib = fake_dlopen(NULL, RTLD_NODELETE);

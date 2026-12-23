@@ -347,7 +347,7 @@ impl BackendState {
         } else {
             PAGE
         };
-        let buf = self.be.alloc(session, size)?;
+        let buf = self.be.alloc_commands(session, size)?;
         *slot = Some(buf);
         Ok(buf)
     }

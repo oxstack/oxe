@@ -63,6 +63,9 @@ enum oxn_op {
      * Y [M,N] FP32 (0 ordered, host replays NaN lanes, 1 QFloat),
      * or mode 2 HMX row-major halves. Reserve 4*M*N bytes. */
     OXN_OP_BF16_GEMM = 32,
+    OXN_OP_CAP_INFO = 33, /* [ABI, page 0..1] -> eight words in v[0..7] */
+    OXN_OP_POWER_PROFILE = 34, /* [profile] -> DCVS and HMX vote results */
+    OXN_OP_RING_DRAIN = 35, /* [slot, epoch, first, count, cancel] */
     OXN_OP_FITQ2_MOE = 31,
     OXN_OP_FITQ2_GEMM = 30, /* see FITQ2 wire contract below */
     OXN_OP_VTCM_DRAFT = 26, /* 100%-VTCM-resident INT8 2-layer Transformer micro-drafter; see common/oxn_vtcm_draft_check.h */
@@ -201,6 +204,29 @@ enum {
 };
 
 #define OXN_MAX_SLOTS 32
+#define OXN_DATA_SLOTS (OXN_MAX_SLOTS - 1)
+#define OXN_CAP2_POWER_PROFILE 1u
+#define OXN_CAP2_RING_DOORBELL 2u
+#define OXN_CAP2_CAP_INFO 4u
+#define OXN_POWER_PREFILL_BURST 1u
+#define OXN_POWER_DECODE_QUIET 0u
+struct oxn_cap_info {
+    uint32_t abi_version, struct_bytes, cap_words[4];
+    uint32_t vtcm_bytes, hvx_units, hmx_present, max_slots;
+    uint32_t reserved_cmd_slots, dma_stride_limit, va_window_mib, reserved[3];
+};
+
+/* One synchronous ECHO queue per session. SQ entries become CQ entries
+ * in place. Neither side accesses the other's cache lines during a turn. */
+#define OXN_QUEUE_DEPTH 256u
+struct oxn_entry {
+    uint32_t epoch, seq, op, value, result, done, reserved[10];
+};
+struct oxn_queue {
+    uint32_t producer, pad0[31], consumer, pad1[31];
+    struct oxn_entry entries[OXN_QUEUE_DEPTH];
+};
+
 #define OXN_NARGS     14
 #define OXN_NVALS     12
 #define OXN_V_DETAIL  (OXN_NVALS - 1)  /* on any oxn error: the raw SDK rc or the failing value */

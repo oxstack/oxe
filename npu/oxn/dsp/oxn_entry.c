@@ -75,6 +75,8 @@ struct oxn_slot { uint32_t va, bytes; int32_t fd; };
 #define OXN_DMA_RING_CAP 512u
 
 static struct {
+    uint32_t queue_epoch, queue_next, queue_slot;
+    uint32_t queue_values[OXN_QUEUE_DEPTH]; /* protected by cmd_mu */
     int        started;
     struct oxn_res res;
     int        perop;       /* OXN_RES_PEROP: cached resources are held only inside an op */
@@ -201,6 +203,7 @@ static int op_start(const struct oxn_cmd * c, struct oxn_rsp * r) {
     g.perop = 0;
     if (c->a[2] == OXN_RES_PEROP) { oxn_res_op_end(&g.res); g.perop = 1; }
     else if (c->a[2] != OXN_RES_HOLD) { session_stop(); return fail(r, OXN_E_MODE_ARGS, c->a[2]); }
+    g.queue_epoch = 0;
     g.started = 1;
     r->v[0] = g.res.vtcm_bytes;
     r->v[1] = 1;  /* HMX lock probe inside oxn_res_acquire passed */
@@ -228,6 +231,7 @@ static int op_munmap(const struct oxn_cmd * c, struct oxn_rsp * r) {
     if (s >= OXN_MAX_SLOTS || !g.slot[s].bytes) return fail(r, OXN_E_MUNMAP_ARGS, s);
     int rc=HAP_munmap((void *) (uintptr_t) g.slot[s].va, (int) g.slot[s].bytes);
     if(rc) return fail(r,OXN_E_MUNMAP_FAIL,(uint32_t)rc);
+    if (s == g.queue_slot) g.queue_slot = OXN_MAX_SLOTS; /* require a fresh epoch */
     memset(&g.slot[s], 0, sizeof(g.slot[s]));
     return 0;
 }
@@ -1480,6 +1484,10 @@ static int op_power(const struct oxn_cmd * c, struct oxn_rsp * r) {
         rq.type = HAP_power_set_DCVS_v3;
         rq.dcvs_v3.set_dcvs_enable = TRUE;
         rq.dcvs_v3.dcvs_enable = TRUE;
+        if (c->op == OXN_OP_POWER_PROFILE) {
+            rq.dcvs_v3.set_bus_params = TRUE;
+            rq.dcvs_v3.set_core_params = TRUE;
+        }
         rq.dcvs_v3.set_sleep_disable = TRUE;
         rq.dcvs_v3.sleep_disable = FALSE;
         r->v[0] = (uint32_t) HAP_power_set((void *)&g, &rq);
@@ -1556,6 +1564,82 @@ park:
     return 0;
 }
 
+static int op_profile(const struct oxn_cmd *c, struct oxn_rsp *r) {
+    if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
+    if (c->a[0] == OXN_POWER_DECODE_QUIET) {
+        int rc = op_power(c, r);
+        if (!rc && !r->v[0]) g.power_mode = OXN_PWR_NONE;
+        return rc;
+    }
+    if (c->a[0] != OXN_POWER_PREFILL_BURST) return fail(r, OXN_E_MODE_ARGS, c->a[0]);
+    int vote = power_vote(OXN_PWR_BURST);
+    if (!vote) g.power_mode = OXN_PWR_BURST;
+    op_hmxclk(c, r);
+    r->v[1] = r->v[0];
+    r->v[0] = (uint32_t)vote;
+    return 0;
+}
+
+static int op_cap_info(const struct oxn_cmd *c, struct oxn_rsp *r) {
+    if (c->a[0] != 1 || c->a[1] > 1) return fail(r, OXN_E_MODE_ARGS, c->a[1]);
+    const struct oxn_cap_info info = {
+        1, sizeof(info), {OXN_CAPS_ALL, OXN_CAP2_CAP_INFO | OXN_CAP2_POWER_PROFILE |
+                          OXN_CAP2_RING_DOORBELL},
+        g.res.vtcm_bytes, ((uint32_t)qurt_hvx_get_units() >> 8) & 255u,
+        g.started, OXN_MAX_SLOTS, 1, DMA_MAX_2D_STRIDE, 3584, {0}
+    };
+    _Static_assert(sizeof(info) == 64, "cap ABI");
+    memcpy(r->v, (const uint8_t *)&info + 32*c->a[1], 32);
+    return 0;
+}
+
+static inline void queue_sync(void *p) {
+    asm volatile("dccleaninva(%0)\n syncht" :: "r"(p) : "memory");
+}
+
+static int op_ring_drain(const struct oxn_cmd *c, struct oxn_rsp *r) {
+    const uint32_t slot = c->a[0], epoch = c->a[1], first = c->a[2];
+    const uint32_t count = c->a[3], cancel = c->a[4];
+    _Static_assert(sizeof(struct oxn_entry) == 64, "ring ABI");
+    _Static_assert(sizeof(struct oxn_queue) == 256 + 16384, "counter separation");
+    if (!g.started || !g.dq || slot >= OXN_MAX_SLOTS ||
+        g.slot[slot].bytes < sizeof(struct oxn_queue) || !g.slot[slot].va || (g.slot[slot].va & 127u) ||
+        !epoch || !count || count > OXN_QUEUE_DEPTH || cancel > 1 ||
+        first > 0xffffffffu - count || epoch < g.queue_epoch ||
+        (epoch == g.queue_epoch ? first != g.queue_next || slot != g.queue_slot : first != 0))
+        return fail(r, OXN_E_MODE_ARGS, first);
+    struct oxn_queue *q = (void *)(uintptr_t)g.slot[slot].va;
+    queue_sync(&q->producer);
+    queue_sync(&q->consumer);
+    if (q->producer != first + count || q->consumer != first)
+        return fail(r, OXN_E_MODE_ARGS, count);
+
+    /* Validate the entire turn before publishing anything. Snapshot only
+     * ECHO payloads. No descriptor can supply a pointer or a DMA length. */
+    for (uint32_t i = 0; i < count; ++i) {
+        struct oxn_entry *e = &q->entries[(first+i) % OXN_QUEUE_DEPTH];
+        queue_sync(e);
+        if (e->epoch != epoch || e->seq != first+i || e->op != OXN_OP_ECHO || e->done)
+            return fail(r, OXN_E_MODE_ARGS, i);
+        g.queue_values[i] = e->value;
+    }
+    dma_queue_flush(g.dq);
+    dmwait();
+    for (uint32_t i = 0; i < count; ++i) {
+        struct oxn_entry *e = &q->entries[(first+i) % OXN_QUEUE_DEPTH];
+        e->result = cancel ? 0 : g.queue_values[i];
+        e->done = cancel ? 2 : 1;
+        queue_sync(e);
+    }
+    g.queue_slot = slot;
+    g.queue_epoch = epoch;
+    g.queue_next = first + count;
+    q->consumer = g.queue_next;
+    queue_sync(&q->consumer);
+    r->v[0] = count;
+    return 0;
+}
+
 static int do_cmd(oxn_remote_arg * pra) {
     if (pra[0].buf.nLen != sizeof(struct oxn_cmd) || pra[1].buf.nLen != sizeof(struct oxn_rsp) ||
         !pra[0].buf.pv || !pra[1].buf.pv) {
@@ -1613,6 +1697,9 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_CERT_INT: rc = op_cert_int(c, r); used_dma = 1; break;
         case OXN_OP_Q4K_PROBE: rc = op_q4k_probe(c, r); used_dma = 1; break;
         case OXN_OP_ROOF:    rc = op_roof(c, r); break;
+        case OXN_OP_RING_DRAIN: rc = op_ring_drain(c, r); break;
+        case OXN_OP_POWER_PROFILE: rc = op_profile(c, r); break;
+        case OXN_OP_CAP_INFO: rc = op_cap_info(c, r); break;
         case OXN_OP_INFO: {
             uint32_t n = 0;
             for (int i = 0; i < OXN_MAX_SLOTS; i++) n += g.slot[i].bytes ? 1u : 0u;
