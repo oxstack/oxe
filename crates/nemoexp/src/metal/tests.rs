@@ -789,7 +789,7 @@ fn scoped_completion() {
     assert!(scoped_sweep(&oversized, Some(&mut || invoked = true)).is_none());
     assert!(!invoked);
     let regs: Vec<Registration> = (0..10).map(|_| Default::default()).collect();
-    for m in [1, 4, 32] {
+    for m in [1, 2, 4, 8, 16, 32] {
         let x = inputs(m, d);
         let images: Vec<_> = arena
             .chunks_exact(seed.len())
@@ -806,6 +806,19 @@ fn scoped_completion() {
             h,
         }];
         let expected = moe_sweep(&layers).unwrap();
+        for (i, row) in x.iter().enumerate() {
+            let solo = moe(
+                &images[i * 10..i * 10 + 10],
+                &weights[i * 10..i * 10 + 10],
+                std::slice::from_ref(row),
+                h,
+            )
+            .unwrap();
+            assert!(solo[0]
+                .iter()
+                .zip(&expected[0][i])
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
         let mut times = [[0.; 15]; 3];
         let mut before = 0;
         for i in 0..18 {

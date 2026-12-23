@@ -30,7 +30,6 @@ fn main() {
             .flag("-fobjc-arc")
             .file("src/graph.mm")
             .file("src/moe.mm")
-            .file("src/nax_direct.mm")
             .compile("oxe_graph");
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=Accelerate");
@@ -39,6 +38,5 @@ fn main() {
         println!("cargo:rerun-if-changed=src/profile.h");
         println!("cargo:rerun-if-changed=src/layer_stream.h");
         println!("cargo:rerun-if-changed=src/moe.mm");
-        println!("cargo:rerun-if-changed=src/nax_direct.mm");
     }
 }

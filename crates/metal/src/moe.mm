@@ -21,11 +21,20 @@ struct MiniProgram {
     enum Gemv { Linear4, Linear6, Router, Routes, Pair, Down4, Down6,
                 DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, Argmax, ResAdd, SharedRouter, Qkv, Merge, Flash, FlashMerge, DraftRotate, DraftAttention, DraftTop, DraftTile, GemvCount };
 #endif
+    bool multi=false;
+    unsigned panelWidth=4;
     MiniProgram(const char *source, bool narrow) {
         device = MTLCreateSystemDefaultDevice();
         auto options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
         options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        if (narrow) {
+            auto v=std::getenv("OXE_MINI_METAL_PANEL8");
+            if (v && !strcmp(v,"1")) panelWidth=8;
+            auto spans=std::getenv("OXE_MINI_METAL_SPANS");
+            multi=spans && !strcmp(spans,"1");
+            options.preprocessorMacros=@{@"MINI_PANEL": @(panelWidth), @"MINI_SPANS": @(unsigned(multi))};
+        }
         NSError *error = nil;
         auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
 #if defined(MINI_EXPERIMENTAL) || defined(MINI_GEMV)
@@ -117,7 +126,7 @@ extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, siz
                                            const float *angles, unsigned context, bool flash) {
     @autoreleasepool {
         auto &program=mini_program(source,true);
-        if (!program.ops || !context || context>32768) return nullptr;
+        if ((program.multi && flash) || !program.ops || !context || context>32768) return nullptr;
         auto session=new MiniMetalSession{};
         session->flash=flash;
         session->program=&program;
@@ -227,12 +236,12 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
         unsigned capacity=session ? 16 : rows;
         auto x = alloc(padded * 2048), y = alloc(padded * 2048), prob = alloc(capacity * 160);
         auto routes = alloc(capacity * 16 * 3), counts = alloc(28 * 160), starts = alloc(167);
-        // Narrow panels hold four occurrences and at most one partial
+        // Narrow panels hold up to panelWidth occurrences and at most one partial
         // panel per expert. Each route owns one activation and output.
         unsigned descriptors = tiles, slots = tiles*64, panelRows = 64;
 #ifdef MINI_GEMV
         if ((!model || session) && rows<=16) {
-            panelRows = 4;
+            panelRows = program.panelWidth;
             descriptors = 160 + capacity*16/panelRows + (session ? 4 : 0);
             slots = capacity*16 + (session ? 16 : 0);
         }
@@ -372,7 +381,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #endif
                 ) {
                     const unsigned base=program.gemvBase;
-                    uint32_t sharedCount=session ? (rows+3)/4 : 0;
+                    uint32_t sharedCount=session ? (rows+panelRows-1)/panelRows : 0;
                     if (session) {
                         const auto w=model->offsets[layer];
                         bind(base+MiniProgram::SharedRouter,{inputRows,arena,prob,arena,arena,hidden});
@@ -558,8 +567,51 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #ifdef MINI_GEMV
                     if (session) {
                         if (!stage(MiniProfile::Attention)) return false;
-                        // Projections and experts stay packed. Only attention
-                        // is segmented, reusing score scratch in encoder order.
+                        if (program.multi && !session->flash) {
+                            // A single grid for each stage. All direct and
+                            // indirect bindings live through command completion.
+                            struct Row { uint64_t bank; MiniPath path; unsigned dst; };
+                            static_assert(sizeof(Row)==160);
+                            Row batch[16];
+                            unsigned limit=0;
+                            for (unsigned start=0,i=0;start<rows;++i) {
+                                auto path=model->path;
+                                path.layer=l;
+                                Buffer bank=kv;
+                                unsigned n=rows;
+                                if (model->spans) {
+                                    auto &span=model->spans[i];
+                                    bank=banks[i];
+                                    path.base=span.base;
+                                    path.first=span.first;
+                                    n=span.rows;
+                                }
+                                if (@available(macOS 13.0,*)) {
+                                    if (!bank.gpuAddress) return false;
+                                    [enc useResource:bank usage:MTLResourceUsageRead|MTLResourceUsageWrite];
+                                    for(unsigned t=0;t<n;++t)
+                                        batch[start+t]={bank.gpuAddress,path,path.base+path.first+t};
+                                } else return false;
+                                limit=std::max(limit,path.base+path.first+n);
+                                start+=n;
+                            }
+                            const unsigned base=program.gemvBase;
+                            if (rows>1) {
+                                bind(base+MiniProgram::Append,{a,k,v,query,kv,rope});
+                                [enc setBytes:batch length:rows*sizeof(Row) atIndex:6];
+                                send(64,rows);
+                                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            }
+                            bind(base+MiniProgram::Scores,{query,kv,scores});
+                            [enc setBytes:batch length:rows*sizeof(Row) atIndex:3];
+                            send((limit+3)/4,rows*4,128);
+                            bind(base+MiniProgram::Softmax,{scores});
+                            [enc setBytes:batch length:rows*sizeof(Row) atIndex:1];
+                            send(rows*32,1,128);
+                            bind(base+MiniProgram::Values,{scores,kv,b,context});
+                            [enc setBytes:batch length:rows*sizeof(Row) atIndex:4];
+                            send(8,rows*8,128);
+                        } else
                         for (unsigned start=0, i=0; start<rows; ++i) {
                             MiniPath path=model->path;
                             path.layer=l;

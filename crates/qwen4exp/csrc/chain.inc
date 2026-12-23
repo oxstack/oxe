@@ -324,9 +324,16 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
         if(profile) fprintf(stderr,"metal_topk rows=%u k=%u valid=%d\n",rows,in.sampleK,valid);
     }
     if(chats) {
+        if(chats->winners) {
+            for(unsigned t=0;t<rows;++t) {
+                int id=out.winners[t];
+                if(id<0 || id>=N_VOCAB || !std::isfinite(out.logits[t*N_VOCAB+id])) return -3;
+                chats->winners[t]=id;
+            }
+        }
         unsigned offset=0;
         for(unsigned i=0;i<chats->count;++i) {
-            memcpy(chats->outputs[i],out.logits+offset*N_VOCAB,chats->rows[i]*N_VOCAB*4);
+            if(!chats->winners) memcpy(chats->outputs[i],out.logits+offset*N_VOCAB,chats->rows[i]*N_VOCAB*4);
             if(chats->hidden[i]) memcpy(chats->hidden[i],out.hidden+offset*8192,chats->rows[i]*8192*4);
             offset+=chats->rows[i];
         }

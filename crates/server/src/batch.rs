@@ -321,7 +321,13 @@ impl BatchCoordinator {
                 .is_some_and(BatchEngine::continuous_http)
         {
             self.qwen4 = true;
-            self.set_max_seqs(self.max_seqs().min(8));
+            self.set_max_seqs(self.max_seqs().min(
+                if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                    16
+                } else {
+                    8
+                },
+            ));
         }
     }
 

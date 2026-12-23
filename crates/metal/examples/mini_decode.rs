@@ -68,6 +68,73 @@ fn main() -> Result<(), String> {
             );
         }
     };
+    if args.len() == 0 {
+        use model::engine::MultiSlotSeq;
+        assert!(eng.mini_metal_active());
+        unsafe extern "C" {
+            fn oxe_mlx_allocated_bytes() -> usize;
+        }
+        // SAFETY: process-wide read-only Metal counter with no arguments.
+        let allocated = || unsafe { oxe_mlx_allocated_bytes() };
+        for n in [1, 2, 4, 8, 16] {
+            let expected = eng.verify(&pool, &ids[..n]);
+            let before = allocated();
+            let start = std::time::Instant::now();
+            for _ in 0..8 {
+                assert_eq!(expected, eng.verify(&pool, &ids[..n]));
+            }
+            let ms = start.elapsed().as_secs_f64() * 125.;
+            let after = allocated();
+            println!(
+                "verify B={n} ms={ms:.3} growth={}",
+                after as i64 - before as i64
+            );
+            assert_eq!(before, after);
+        }
+        // Distinct tokens make a bank or output permutation observable.
+        let solo: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let g = eng.verify(&pool, std::slice::from_ref(id))[0];
+                (g, eng.logits_lane(0).to_vec())
+            })
+            .collect();
+        let mut slots = (0..16)
+            .map(|_| eng.alloc_slot_kv())
+            .collect::<Result<Vec<_>, _>>()?;
+        for n in [1, 2, 4, 8, 16] {
+            let mut seqs: Vec<_> = slots
+                .iter_mut()
+                .zip(&ids)
+                .take(n)
+                .map(|(slot, id)| MultiSlotSeq {
+                    slot: Some(slot),
+                    tokens: std::slice::from_ref(id),
+                })
+                .collect();
+            eng.verify_multi_slot(&pool, &mut seqs);
+            let before = allocated();
+            let start = std::time::Instant::now();
+            let mut out = [0; model::engine::MAX_BATCH_ROWS];
+            for _ in 0..8 {
+                out = eng.verify_multi_slot(&pool, &mut seqs).argmax;
+            }
+            let ms = start.elapsed().as_secs_f64() * 125.;
+            let after = allocated();
+            for (lane, (g, row)) in solo.iter().take(n).enumerate() {
+                assert_eq!(out[lane], *g);
+                assert!(row
+                    .iter()
+                    .zip(eng.logits_lane(lane))
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+            println!(
+                "decode B={n} ms={ms:.3} growth={}",
+                after as i64 - before as i64
+            );
+            assert_eq!(before, after);
+        }
+    }
     for n in 1..=16 {
         let out = eng.verify(&pool, &ids[..n]);
         for (i, &g) in out[..n].iter().enumerate() {
@@ -92,6 +159,24 @@ fn main() -> Result<(), String> {
         println!("width={n} bitwise logits, taps and KV passed");
     }
     let mut slot = eng.alloc_slot_kv()?;
+    {
+        use model::engine::MultiSlotSeq;
+        let mut seqs = [
+            MultiSlotSeq {
+                slot: None,
+                tokens: &ids[..5],
+            },
+            MultiSlotSeq {
+                slot: Some(&mut slot),
+                tokens: &ids[..3],
+            },
+        ];
+        let result = eng.verify_multi_slot(&pool, &mut seqs);
+        for (lane, i) in (0..5).chain(0..3).enumerate() {
+            check(&eng, lane, i, result.argmax[lane]);
+        }
+        println!("multi-span replay passed");
+    }
     eng.swap_slot_kv(&mut slot);
     assert_eq!(eng.step(&pool, ids[0]), reference[0].0);
     eng.swap_slot_kv(&mut slot);

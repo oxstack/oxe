@@ -455,10 +455,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(profile) history_ms+=elapsed(stamp);
         memcpy(mixed.contents,in.embedding,rows*2048*4);
         const unsigned streams=in.chats ? in.chats->count : 1;
-        MetalStep *states[8]={&s};
-        unsigned lengths[8]={rows},bases[8]={base};
+        MetalStep *states[16]={&s};
+        unsigned lengths[16]={rows},bases[16]={base};
         if(auto *batch=in.chats) {
-            if(!streams || streams>8 || in.parents || in.sampleK) return false;
+            if(!streams || streams>16 || in.parents || in.sampleK) return false;
             unsigned total=0;
             for(unsigned j=0;j<streams;++j) {
                 auto &peer=*batch->steps[j];
@@ -651,7 +651,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         start(StepOp::hc_init,{mixed,res}); flat(rows*2048);
         // Consume a completed advance only at the next verification.
         // If it failed, inline replay still has the untouched base.
-        bool advances[8]={};
+        bool advances[16]={};
         for(unsigned j=0;j<streams;++j) advances[j]=states[j]->drain() && states[j]->live;
         // Validate all borrowed arenas before submitting any GPU work.
         for(unsigned i=0;i<40;++i) {
@@ -744,6 +744,40 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 stage(Z);
                 dense(a.z,mixed,wide,true);
             }
+            // The recurrent projection plane is idle on QSA layers. Keep IQ
+            // there because attention overwrites norm one stream at a time.
+            bool fused=in.chats && a.query && batchQsaEnabled();
+            if(fused) {
+                auto projectQsa=[&](ggml_tensor *t,Buffer dst,bool independent=true) {
+                    if(rows<=4 || denseLowFormat(t)) {
+                        dense(t,mixed,dst,independent);
+                        return;
+                    }
+                    static constexpr StepOp ops[][3]={
+                        {StepOp::step_qsa5_8,StepOp::step_qsa5_16,StepOp::step_qsa5_25},
+                        {StepOp::step_qsa6_8,StepOp::step_qsa6_16,StepOp::step_qsa6_25},
+                        {StepOp::step_qsa8_8,StepOp::step_qsa8_16,StepOp::step_qsa8_25},
+                        {StepOp::step_qsa17_8,StepOp::step_qsa17_16,StepOp::step_qsa17_25},
+                    };
+                    unsigned family=t->type==GGML_TYPE_Q5_K ? 0 : t->type==GGML_TYPE_Q6_K ? 1 :
+                                    t->type==GGML_TYPE_Q8_0 ? 2 : 3;
+                    unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
+                    start(ops[family][rows<=8 ? 0 : rows<=16 ? 1 : 2],{weight(t),mixed,dst},independent);
+                    bytes(3,dims,16);
+                    send(1,dims[1]);
+                };
+                bool search=false;
+                for(unsigned j=0;j<streams;++j) search |= bases[j]+lengths[j]>=2052;
+                stage(Index);
+                projectQsa(a.ik,q,false);
+                if(search) projectQsa(a.iq,packed);
+                stage(Key);
+                projectQsa(a.key,low);
+                stage(Value);
+                projectQsa(a.value,up);
+                stage(Query);
+                projectQsa(a.query,wide);
+            }
             // Row-local dispatches reuse the packed linear path starting
             // at zero. Offset only the shared activation planes.
             auto mixedRows=mixed, normRows=norm, wideRows=wide;
@@ -829,32 +863,39 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     // read mixed together. The second group consumes disjoint
                     // outputs for KV append, index query rotation and tail copy.
                     const bool search=base+rows>=2052;
-                    dense(a.ik,mixed,q,false,rows);
-                    if(search) dense(a.iq,mixed,norm,true,rows);
-                    stage(Key);
-                    dense(a.key,mixed,low,true,rows);
-                    stage(Value);
-                    dense(a.value,mixed,up,true,rows);
-                    stage(Query);
-                    dense(a.query,mixed,wide,true,rows);
+                    if(!fused) {
+                        dense(a.ik,mixed,q,false,rows);
+                        if(search) dense(a.iq,mixed,norm,true,rows);
+                        stage(Key);
+                        dense(a.key,mixed,low,true,rows);
+                        stage(Value);
+                        dense(a.value,mixed,up,true,rows);
+                        stage(Query);
+                        dense(a.query,mixed,wide,true,rows);
+                    }
+                    // Pool writes must stay inside this stream's KV slices.
+                    const unsigned first=fused ? off : 0;
+                    Arg keys(low,first*512*4),values(up,first*512*4);
+                    Arg query=fused ? Arg(wideRows,first*8192*4) : wide;
+                    Arg index=fused ? Arg(packed,first*512*4) : norm;
                     stage(Rope);
-                    start(StepOp::step_qkv,{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
+                    start(StepOp::step_qkv,{query,keys,values,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
                     bytes(9,&base,4); send(20,rows);
                     stage(Index);
-                    if(search) rope(norm,a.iq_norm,out,128,4,128,1,base,rows,true);
-                    start(StepOp::step_tail,{s.live ? old.conv : tail,tail,q},true); bytes(3,span,8);
+                    if(search) rope(index,a.iq_norm,out,128,4,128,1,base,rows,true);
+                    start(StepOp::step_tail,{s.live ? old.conv : tail,tail,Arg(q,first*128*4)},true); bytes(3,span,8);
                     flat((32+rows)*128);
                     unsigned off=base%4,pools=(off+rows)/4;
                     if(in.parents) {
                         // Each node can end a distinct pool even at equal depth.
                         alloc(l.pools,25*64);
                         start(StepOp::step_tree_pool,{tail,up,paths}); flat(rows*128);
-                        rope(up,a.ik_norm,low,128,1,128,0,base,rows);
+                        rope(values,a.ik_norm,keys,128,1,128,0,base,rows);
                         start(StepOp::qsa_pool_store,{low,l.pools}); flat(rows*128);
                     } else if(pools) {
-                        start(StepOp::step_pool,{tail,up}); bytes(2,&off,4); flat(pools*128);
-                        rope(up,a.ik_norm,low,128,1,128,4,base-off,pools);
-                        start(StepOp::qsa_pool_store,{low,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
+                        start(StepOp::step_pool,{tail,values}); bytes(2,&off,4); flat(pools*128);
+                        rope(values,a.ik_norm,keys,128,1,128,4,base-off,pools);
+                        start(StepOp::qsa_pool_store,{keys,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
                     }
                     unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
                     start(StepOp::step_indices,{out,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
@@ -865,11 +906,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                         // 2 KV heads x 260 fragments x 64 floats per token.
                         start(StepOp::step_qk,{v,kc,proj,logits});
                         send(4*((std::min(base+rows,2051u)+31)/32),2*rows);
-                        start(StepOp::step_pv,{logits,vc,proj,wide,norm}); send(8,2*rows);
+                        start(StepOp::step_pv,{logits,vc,proj,query,norm}); send(8,2*rows);
                     } else {
                         unsigned shape[]={2052,16,8,0};
                         start(StepOp::qsa,{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
-                        start(StepOp::qsa_gate,{norm,wide}); flat(rows*4096);
+                        start(StepOp::qsa_gate,{norm,query}); flat(rows*4096);
                     }
                 }
             }
@@ -985,7 +1026,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ok) [enc setBuffer:scores offset:0 atIndex:5];
             send(n,1,256);
         };
-        if(in.chats) {
+        if(in.chats && !in.chats->winners) {
             stage(Head);
             dense(in.head,mixed,logits);
         } else if(!in.certHead) head(0,in.earlyHead ? 2 : rows);
@@ -1176,7 +1217,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
         // Only speculative calls can overlap the next CPU draft. One
         // extra 2 MiB state per recurrent layer, allocated once.
-        if(!s.triedAdvance && in.rows>1) {
+        if(!in.chats && !s.triedAdvance && in.rows>1) {
             s.triedAdvance=true;
             bool ready=true;
             for(auto &l:s.layers) if(!l.layer.query) {

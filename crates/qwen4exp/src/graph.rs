@@ -520,6 +520,7 @@ kernel_decls! {
     fn fg_ctx_save_recurrent(c: *const FgCtx, buf: *mut c_void);
     fn fg_ctx_restore_recurrent(c: *mut FgCtx, buf: *const c_void, pos: u32) -> c_int;
     fn fg_step_ragged(ctxs:*mut *mut FgCtx,tokens:*const i32,lengths:*const i32,count:c_int,nth:c_int,logits:*mut *mut f32,kept:*mut i32,hidden:*mut *mut f32)->c_int;
+    fn fg_step_winners(ctxs: *mut *mut FgCtx, tokens: *const i32, count: c_int, nth: c_int, winners: *mut i32) -> c_int;
     fn fg_step_multi(ctxs: *mut *mut FgCtx, tokens: *const i32, count: c_int, nth: c_int, logits: *mut *mut f32) -> c_int;
     fn fg_decode_argmax(c: *mut FgCtx, token: i32, n_threads: c_int, fallback: *mut f32, winner: *mut i32) -> c_int;
     fn fg_decode(
@@ -2791,10 +2792,19 @@ impl GraphCtx {
         rows: &mut [(&mut GraphCtx, u32, &mut [f32])],
         threads: usize,
     ) -> Result<(), String> {
-        let mut contexts = [std::ptr::null_mut(); 8];
-        let mut tokens = [0; 8];
-        let mut outputs = [std::ptr::null_mut(); 8];
-        if !(1..=8).contains(&rows.len()) || !(1..=i32::MAX as usize).contains(&threads) {
+        Self::step_multi_output(rows, threads, None)
+    }
+
+    /// A compact Metal request leaves all full score buffers untouched.
+    pub fn step_multi_output(
+        rows: &mut [(&mut GraphCtx, u32, &mut [f32])],
+        threads: usize,
+        winners: Option<&mut Vec<u32>>,
+    ) -> Result<(), String> {
+        let mut contexts = [std::ptr::null_mut(); 16];
+        let mut tokens = [0; 16];
+        let mut outputs = [std::ptr::null_mut(); 16];
+        if !(1..=16).contains(&rows.len()) || !(1..=i32::MAX as usize).contains(&threads) {
             return Err("invalid Qwen4 multi-chat dimensions".into());
         }
         let rows_len = rows.len();
@@ -2806,6 +2816,25 @@ impl GraphCtx {
             contexts[i] = ctx.c;
             tokens[i] = *token as i32;
             outputs[i] = out.as_mut_ptr();
+        }
+        if let Some(ids) = winners {
+            ids.resize(rows_len, 0);
+            // SAFETY: exclusive contexts and one writable 32-bit ID per
+            // validated input. The synchronous call retains no pointers.
+            let rc = unsafe {
+                fg_step_winners(
+                    contexts.as_mut_ptr(),
+                    tokens.as_ptr(),
+                    rows_len as i32,
+                    threads as i32,
+                    ids.as_mut_ptr().cast(),
+                )
+            };
+            return if rc == 0 {
+                Ok(())
+            } else {
+                Err(format!("fg_step_winners: {rc}"))
+            };
         }
         // SAFETY: exclusive borrows cover all contexts and full vocabulary outputs.
         // Native code validates common weights and retains no peer pointers.
@@ -2835,7 +2864,7 @@ impl GraphCtx {
     ) -> Result<Vec<Vec<Vec<f32>>>, String> {
         let count = contexts.len();
         let vocab = crate::model::N_VOCAB;
-        if !(1..=8).contains(&count)
+        if !(1..=16).contains(&count)
             || count != chains.len()
             || (!hidden.is_empty() && hidden.len() != count)
             || !(1..=i32::MAX as usize).contains(&threads)
@@ -2860,12 +2889,12 @@ impl GraphCtx {
             .collect();
         let mut logits: Vec<_> = chains.iter().map(|c| vec![0.; c.len() * vocab]).collect();
         let mut ptrs: Vec<_> = logits.iter_mut().map(Vec::as_mut_ptr).collect();
-        let mut hidden_ptrs = [std::ptr::null_mut(); 8];
+        let mut hidden_ptrs = [std::ptr::null_mut(); 16];
         for (i, h) in hidden.iter_mut().enumerate() {
             h.resize(contexts[i].h_dim() * chains[i].len(), 0.);
             hidden_ptrs[i] = h.as_mut_ptr();
         }
-        let mut keep = [0; 8];
+        let mut keep = [0; 16];
         // SAFETY: bounded descriptors above, disjoint full output planes,
         // exclusive contexts, and no retained input or output addresses.
         let rc = unsafe {

@@ -8,8 +8,10 @@ fn main() {
             .flag("-std=c++17")
             .flag("-fobjc-arc")
             .file(source)
+            .file("../metal/src/nax_direct.mm")
             .compile("oxe_mlx");
         println!("cargo:rerun-if-changed={source}");
+        println!("cargo:rerun-if-changed=../metal/src/nax_direct.mm");
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=Foundation");
     }
