@@ -18,7 +18,7 @@ pub mod stream;
 use std::collections::BTreeMap;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use crate::tiles::{self, ActLayout, OutLayout};
@@ -500,13 +500,37 @@ pub struct NpuCtx {
     image_slab_cap: Option<usize>,
     full_pass: bool,
     vtcm_ffn: bool,
-    backend: Mutex<BackendState>,
+    backend: Arc<Mutex<BackendState>>,
     cfg: NpuConfig,
     sess: Vec<Session>,
     stats: Mutex<NpuStats>,
     audit: Mutex<AuditStore>,
     pack_cpus: Vec<usize>,
     packing_failed: bool,
+}
+
+/// Narrow synchronous dispatch for Nano auxiliary PDs.
+pub struct NanoAux(Weak<Mutex<BackendState>>);
+impl NanoAux {
+    pub fn run(
+        &self,
+        session: usize,
+        args: &crate::NemoMxfp4Args,
+    ) -> Result<crate::GemmStats, String> {
+        let backend = self.0.upgrade().ok_or("closed Nano context")?;
+        let mut st = backend.lock().map_err(|_| "npu: poisoned backend")?;
+        if session == 0 || session >= st.be.sessions() {
+            return Err("invalid Nano auxiliary session".into());
+        }
+        // Auxiliary PDs remain in PEROP. Release PD 0 only at a transition.
+        st.release_resmode()?;
+        st.be.nemo_mxfp4_moe(session, args)
+    }
+    pub fn failed(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_none_or(|b| b.lock().map_or(true, |s| s.be.session_failed()))
+    }
 }
 
 impl Drop for NpuCtx {
@@ -619,11 +643,11 @@ impl NpuCtx {
             full_pass,
             vtcm_ffn: std::env::var("OXN_WAVE18_FFN").is_ok_and(|s| s == "1")
                 && backend.supports_vtcm_ffn(),
-            backend: Mutex::new(BackendState {
+            backend: Arc::new(Mutex::new(BackendState {
                 be: backend,
                 batch_cmd: vec![None; n],
                 active_hold_session: None,
-            }),
+            })),
             cfg,
             sess,
             stats: Mutex::new(stats),
@@ -645,7 +669,7 @@ impl NpuCtx {
     /// keeps concurrent linear submissions off the same activation and output.
     pub fn dsa(&mut self, params: &crate::DsaParams) -> Result<crate::GemmStats, String> {
         self.backend
-            .get_mut()
+            .lock()
             .map_err(|_| "npu: poisoned backend")?
             .be
             .dsa(0, params)
@@ -656,18 +680,22 @@ impl NpuCtx {
         &mut self,
         args: &crate::NemoMxfp4Args,
     ) -> Result<crate::GemmStats, String> {
-        self.backend
-            .get_mut()
-            .map_err(|_| "npu: poisoned backend")?
-            .be
-            .nemo_mxfp4_moe(0, args)
+        let mut st = self.backend.lock().map_err(|_| "npu: poisoned backend")?;
+        st.ensure_hold_session(0)?;
+        st.be.nemo_mxfp4_moe(0, args)
+    }
+
+    /// Auxiliary PDs own separate staging mappings. The handle cannot keep a
+    /// closed context alive or submit commands on the dense session.
+    pub fn nano_aux(&self) -> Option<NanoAux> {
+        (self.sessions() > 1).then(|| NanoAux(Arc::downgrade(&self.backend)))
     }
 
     /// Acquired VTCM capacity reported by the backend.
     pub fn vtcm_bytes(&mut self) -> Result<u32, String> {
         Ok(self
             .backend
-            .get_mut()
+            .lock()
             .map_err(|_| "npu: poisoned backend")?
             .be
             .vtcm_bytes())
@@ -676,8 +704,8 @@ impl NpuCtx {
     /// True when the loaded backend advertises `OXN_CAP_NEMO_GDP` (`OXN_OP_NEMO_GDP = 28`).
     pub fn supports_nemo_gdp(&mut self) -> bool {
         self.backend
-            .get_mut()
-            .is_ok_and(|s| s.be.supports_nemo_gdp())
+            .lock()
+            .is_ok_and(|mut s| s.be.supports_nemo_gdp())
     }
 
     /// Synchronous in-VTCM HVX FP32/qf32 NemoChonk GDP recurrence using this context's staging slots.
@@ -685,11 +713,9 @@ impl NpuCtx {
         &mut self,
         params: &crate::NemoGdpParams,
     ) -> Result<crate::NemoGdpStats, String> {
-        self.backend
-            .get_mut()
-            .map_err(|_| "npu: poisoned backend")?
-            .be
-            .nemo_gdp(0, params)
+        let mut st = self.backend.lock().map_err(|_| "npu: poisoned backend")?;
+        st.ensure_hold_session(0)?;
+        st.be.nemo_gdp(0, params)
     }
 
     // Single-session VTCM commands reuse activation 0. Never expose ownership
@@ -698,8 +724,8 @@ impl NpuCtx {
         if self.sessions() != 1 {
             return Err("VTCM draft needs one HOLD session".into());
         }
-        Ok(self
-            .backend
+        Ok(Arc::get_mut(&mut self.backend)
+            .ok_or("shared draft backend")?
             .get_mut()
             .map_err(|_| "npu: poisoned backend")?
             .be
@@ -789,6 +815,13 @@ impl NpuCtx {
     }
 
     /// Called at the outer prefill lease boundaries, after draining work on exit.
+    pub fn nano_power(&self, active: bool) {
+        self.backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .be
+            .nano_power(active);
+    }
     pub fn prefill_stream(&self, active: bool) {
         self.backend
             .lock()
@@ -6814,6 +6847,34 @@ mod tests {
         fn free_last(&mut self, buf: Buf) -> Result<(), String> {
             self.inner.free_last(buf)
         }
+    }
+
+    #[test]
+    fn nano_aux_releases_dense_once_and_expires_with_context() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let be = ResmodeRecordingBackend {
+            inner: Emu::with_moe_caps(8 << 20, 3, crate::CAPS_ALL),
+            events: events.clone(),
+        };
+        let cfg = NpuConfig {
+            act_bytes: 1 << 20,
+            out_bytes: 1 << 20,
+            ..emu_cfg(3 * (64 << 20), 1, WFmt::W8, 0)
+        };
+        let mut ctx = NpuCtx::new(Box::new(be), cfg).unwrap();
+        let aux = ctx.nano_aux().unwrap();
+        let args = crate::NemoMxfp4Args::default();
+        // The recording backend rejects the command after the resource transition.
+        assert!(ctx.nemo_mxfp4_moe(&args).is_err());
+        assert!(aux.run(0, &args).is_err());
+        assert_eq!(*events.lock().unwrap(), [(0, true)]);
+        for pd in [1, 1, 2, 2] {
+            assert!(aux.run(pd, &args).is_err());
+        }
+        assert_eq!(*events.lock().unwrap(), [(0, true), (0, false)]);
+        drop(ctx);
+        assert!(aux.failed());
+        assert_eq!(aux.run(1, &args).unwrap_err(), "closed Nano context");
     }
 
     #[test]

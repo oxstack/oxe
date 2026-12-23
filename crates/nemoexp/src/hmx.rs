@@ -72,13 +72,30 @@ pub(crate) fn matrices(desc: &Descriptor, s: Shape) -> Vec<Placement> {
     }
     list
 }
-pub(crate) fn planned(list: &[Placement]) -> usize {
+const MOE_LAYERS: usize = 28;
+fn moe_index(layer: usize) -> Result<usize> {
+    static MAP: std::sync::OnceLock<[Option<usize>; 40]> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut i = 0;
+        crate::descriptor::Descriptor::nano().trunk.map(|b| {
+            (b.ffn == Ffn::Moe).then(|| {
+                i += 1;
+                i - 1
+            })
+        })
+    })
+    .get(layer)
+    .copied()
+    .flatten()
+    .ok_or_else(|| "expected Nano MoE layer".into())
+}
+pub(crate) fn planned(list: &[Placement], wide: bool) -> usize {
     // Each record is 32 rows of K_blk INT8 weights and 256 bytes of metadata.
     let bytes: usize = list
         .iter()
         .copied()
         .map(|(_, _, o, k)| {
-            let (o, k, blk) = geometry(o, k, false);
+            let (o, k, blk) = geometry(o, k, wide);
             oxn::w8a8_weight_bytes(o as u32, k as u32, blk)
         })
         .sum();
@@ -152,8 +169,21 @@ impl HmxRuntime {
         list: &[Placement],
         extra: u32,
     ) -> Result<Self> {
+        Self::open_sessions(emu, policy, list, extra, 1)
+    }
+
+    pub fn open_sessions(
+        emu: bool,
+        policy: HmxPolicy,
+        list: &[Placement],
+        extra: u32,
+        sessions: usize,
+    ) -> Result<Self> {
         if FAILED.load(Ordering::Acquire) {
             return Err("Nano HMX disabled after failure".into());
+        }
+        if sessions > 1 && emu {
+            return Err("Nano slab pools require a physical device".into());
         }
         let mut backend: Box<dyn oxn::Backend> = if emu {
             Box::new(oxn::emu::Emu::with_moe_caps(
@@ -164,12 +194,16 @@ impl HmxRuntime {
         } else {
             #[cfg(feature = "npu-device")]
             {
-                Box::new(oxn::device::Device::open(1)?)
+                Box::new(oxn::device::Device::open(sessions)?)
             }
             #[cfg(not(feature = "npu-device"))]
             return Err("Nano HMX requires npu-device".into());
         };
-        let dsa = std::env::var("OXE_NEMO_HMX_DSA").as_deref() == Ok("1") && backend.supports_dsa();
+        let request_dsa = std::env::var("OXE_NEMO_HMX_DSA").as_deref() == Ok("1");
+        let dsa = request_dsa && backend.supports_dsa();
+        if request_dsa && !dsa {
+            eprintln!("nemoexp: missing OXN_CAP_DSA, using CPU attention");
+        }
         let dsa_stream = dsa && backend.supports_dsa_stream();
         let mxfp4_moe = backend.supports_nemo_mxfp4_moe()
             && (backend.vtcm_bytes() as u64)
@@ -180,18 +214,24 @@ impl HmxRuntime {
         } else {
             gdp::Mode::Off
         };
-        if gdp_mode == gdp::Mode::On && gdp_hvx == gdp::Mode::Off {
-            eprintln!("nemoexp: OXN_NEMO_GDP_HVX=on requested but backend lacks OXN_CAP_NEMO_GDP; falling back to CPU");
+        if gdp_mode == gdp::Mode::Prefill && gdp_hvx == gdp::Mode::Off {
+            return Err("GDP prefill requires OXN_CAP_NEMO_GDP".into());
+        }
+        if gdp_mode != gdp::Mode::Off && gdp_hvx == gdp::Mode::Off {
+            eprintln!(
+                "nemoexp: GDP requested but backend lacks OXN_CAP_NEMO_GDP; falling back to CPU"
+            );
         }
         let fused = backend.supports_w8a8_relu2()
             && backend.supports_w8a8_xu8()
             && backend.supports_vtcm_ffn()
             && backend.vtcm_bytes() >= (4 << 20) + oxn::W8A8_LUT_BYTES as u32;
-        let budget = planned(list);
+        let budget = planned(list, policy.wide);
         let mut ctx = NpuCtx::single_activation(
             backend,
             NpuConfig {
-                budget_bytes: budget - ACT - OUT - COMMANDS,
+                // NpuCtx divides this placement cap evenly. Only PD 0 holds dense weights.
+                budget_bytes: (budget - ACT - OUT - COMMANDS) * sessions,
                 kc_max: 0,
                 ycol: true,
                 pack_threads: 0,
@@ -209,7 +249,7 @@ impl HmxRuntime {
         ctx.alloc_batch_cmd_buf(0)?;
         let mut lens = vec![];
         for &(_, _, o, k) in list {
-            let (o, k, k_blk) = geometry(o, k, false);
+            let (o, k, k_blk) = geometry(o, k, policy.wide);
             let fmt = DenseWFmt::W8A8 {
                 k_blk,
                 fwht64: true,
@@ -223,7 +263,7 @@ impl HmxRuntime {
         // Preflight the whole set together. This includes all four GDP siblings
         // and prevents partial placement on machines with insufficient mappings.
         if ctx.reserve_session_for_blobs(Some(0), &lens)? != Some(0)
-            || ctx.stats().allocated_bytes > budget
+            || ctx.stats().allocated_bytes > budget + (sessions - 1) * (ACT + OUT + COMMANDS)
         {
             return Err("Nano HMX exceeds planned session".into());
         }
@@ -287,20 +327,27 @@ impl HmxRuntime {
         // SAFETY: exclusive runtime on the submit thread, checked mapped extent.
         // ACT is 128-byte aligned and the borrow ends before the synchronous RPC.
         let act = unsafe { std::slice::from_raw_parts_mut(a.ptr.cast::<f16>(), bytes / 2) };
-        for (i, row) in kv.rows.as_chunks::<512>().0.iter().enumerate() {
-            let j = i * 256;
-            act[j..j + 256].copy_from_slice(&row[..256]);
-            act[v / 2 + j..v / 2 + j + 256].copy_from_slice(&row[256..]);
-        }
+        let (keys, values) = act[..idxk / 2].split_at_mut(v / 2);
+        keys.par_chunks_exact_mut(256)
+            .zip(values.par_chunks_exact_mut(256))
+            .zip(kv.rows.par_chunks_exact(512))
+            .with_min_len(32)
+            .for_each(|((k, v), row)| {
+                k.copy_from_slice(&row[..256]);
+                v.copy_from_slice(&row[256..]);
+            });
         act[idxk / 2..query / 2].copy_from_slice(&kv.index);
         let pack = |dst: &mut [f16], src: &Batch, width: usize| -> Result<()> {
-            for (row, input) in dst.chunks_exact_mut(width).zip(src) {
-                if input.len() != width {
-                    return Err("invalid DSA query".into());
-                }
-                half::slice::HalfFloatSliceExt::convert_from_f32_slice(row, input);
-            }
-            Ok(())
+            dst.par_chunks_exact_mut(width)
+                .zip(src.par_iter())
+                .with_min_len(8)
+                .try_for_each(|(row, input)| {
+                    if input.len() != width {
+                        return Err("invalid DSA query".into());
+                    }
+                    half::slice::HalfFloatSliceExt::convert_from_f32_slice(row, input);
+                    Ok(())
+                })
         };
         pack(&mut act[query / 2..idxq / 2], q, 4096)?;
         act[weights / 2..].fill(f16::ZERO);
@@ -396,7 +443,9 @@ impl HmxRuntime {
     }
 
     pub fn check(&self, list: &[Placement]) -> Result<()> {
-        if self.ctx.stats().allocated_bytes > planned(list) {
+        if self.ctx.stats().allocated_bytes
+            > planned(list, self.policy.wide) + (self.ctx.sessions() - 1) * (ACT + OUT + COMMANDS)
+        {
             return Err("Nano HMX exceeded planned allocation".into());
         }
         for &(b, key, o, k) in list {
@@ -416,7 +465,15 @@ impl HmxRuntime {
 
     fn stream(&mut self, active: bool) {
         let ctx = &mut self.ctx;
-        self.submit.install(move || ctx.prefill_stream(active));
+        self.submit.install(move || {
+            if active {
+                ctx.nano_power(true);
+            }
+            ctx.prefill_stream(active);
+            if !active {
+                ctx.nano_power(false);
+            }
+        });
     }
 
     fn project_group_into(
@@ -998,7 +1055,15 @@ mod tests {
         for (k, b) in [(3072, 1536), (4096, 1024), (12288, 1024), (768, 384)] {
             assert_eq!(geometry(32, k, true).2, b);
         }
-        assert_eq!(planned(&list), 24 * SLAB + ACT + OUT + COMMANDS);
+        assert_eq!(
+            (0..40)
+                .filter_map(|b| moe_index(b).ok())
+                .collect::<Vec<_>>(),
+            (0..MOE_LAYERS).collect::<Vec<_>>()
+        );
+        assert!(moe_index(40).is_err());
+        assert!(planned(&list, true) <= planned(&list, false));
+        assert_eq!(planned(&list, false), 24 * SLAB + ACT + OUT + COMMANDS);
     }
 
     #[test]

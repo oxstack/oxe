@@ -749,6 +749,8 @@ static __attribute__((noinline)) int exec_fitq2_locked(const struct oxn_cmd *c, 
     return rc;
 }
 
+static int op_nemo_mxfp4_moe(const struct oxn_cmd *, struct oxn_rsp *);
+
 static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
     if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
     if (!g.res.rctx || !g.res.vtcm || !g.dq) return fail(r, OXN_E_RES_NOT_HELD, 0);
@@ -793,6 +795,10 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
     memcpy(g.batch_cmds, cmd_vtcm, (size_t)n_cmds * sizeof(struct oxn_cmd));
 
     /* Pre-validate every sub-op BEFORE acquiring HMX/HVX or executing op 0. */
+    /* Nano kernels manage their own HVX pool and HMX lock. Keep these
+     * command lists separate from the locked GEMM executor. */
+    const int nano = g.batch_cmds[0].op == OXN_OP_NEMO_GDP ||
+                     g.batch_cmds[0].op == OXN_OP_NEMO_MXFP4_MOE;
     int has_native_batch = 0;
     for (uint32_t i = 0; i < n_cmds; i++) {
         const struct oxn_cmd * sub = &g.batch_cmds[i];
@@ -803,6 +809,12 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         }
         uint32_t sub_detail = 0;
         int chk = 0;
+        if (nano != (sub->op == OXN_OP_NEMO_GDP || sub->op == OXN_OP_NEMO_MXFP4_MOE) ||
+            (nano && (c->a[OXN_BATCH_FLAGS] & ~OXN_BATCH_F_FULL_PASS))) {
+            if (g.perop) oxn_res_op_end(&g.res);
+            r->v[6] = i;
+            return fail(r, OXN_E_BATCH_ARGS, sub->op);
+        }
         switch (sub->op) {
             case OXN_OP_BF16_GEMM:
             case OXN_OP_FITQ2_GEMM:
@@ -815,6 +827,14 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
                 }
                 break;
             }
+            case OXN_OP_NEMO_GDP:
+                chk = oxn_nemo_gdp_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail);
+                if (!chk && g.slot[sub->a[OXN_GDP_STATE_OUT_SLOT]].fd == g.slot[c->a[OXN_BATCH_CMD_SLOT]].fd)
+                    chk = OXN_E_BATCH_ARGS;
+                break;
+            case OXN_OP_NEMO_MXFP4_MOE:
+                chk = oxn_nemo_mxfp4_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail);
+                break;
             case OXN_OP_ECHO:         chk = c->a[OXN_BATCH_FLAGS] ? OXN_E_BATCH_ARGS : 0; break;
             case OXN_OP_GEMM:         chk = oxn_gemm_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_NATIVE_BATCH: has_native_batch = 1; chk = oxn_native_batch_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
@@ -825,9 +845,11 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
             case OXN_OP_DSA:          chk = oxn_dsa_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             default:                  chk = OXN_E_BATCH_ARGS; sub_detail = sub->op; break;
         }
-        if (!chk && c->a[OXN_BATCH_FLAGS]) {
+        if (!chk && (nano || c->a[OXN_BATCH_FLAGS])) {
             /* A replay must not rewrite its own command store. */
-            const uint32_t y = sub->op == OXN_OP_DSA ? sub->a[OXN_DSA_O_SLOT] :
+            const uint32_t y = sub->op == OXN_OP_NEMO_GDP ? sub->a[OXN_GDP_OUT_SLOT] :
+                               sub->op == OXN_OP_NEMO_MXFP4_MOE ? sub->a[OXN_NEMO_MOE_Y_SLOT] :
+                               sub->op == OXN_OP_DSA ? sub->a[OXN_DSA_O_SLOT] :
                                sub->op == OXN_OP_ATTN ? sub->a[OXN_ATTN_O_SLOT] :
                                sub->op == OXN_OP_HC_CHAIN ? sub->a[OXN_HC_Y_SLOT] : sub->a[4];
             if (y >= OXN_MAX_SLOTS || g.slot[y].fd == g.slot[c->a[OXN_BATCH_CMD_SLOT]].fd) {
@@ -857,7 +879,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         }
     }
 
-    int le = HAP_compute_res_hmx_lock(g.res.rctx);
+    int le = nano ? 0 : HAP_compute_res_hmx_lock(g.res.rctx);
     if (le != 0) {
         if (g.perop) oxn_res_op_end(&g.res);
         return fail(r, OXN_E_HMX_LOCK, (uint32_t) le);
@@ -866,9 +888,10 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
     /* Acquire HVX worker pool and Thread-0 HVX ONCE for the entire batch!
      * When all hardware HVX units are owned by pool workers (dedicated non-HVX T0 mode),
      * oxn_hvx_t0_lock returns 0 unless OXN_OP_NATIVE_BATCH requires direct T0 HVX. */
-    int batch_pool = (!has_native_batch && oxn_hvx_pool_enter(&g.pool) > 0u) ? 1 : 0;
-    int batch_t0   = oxn_hvx_t0_lock(&g.pool);
+    int batch_pool = (!nano && !has_native_batch && oxn_hvx_pool_enter(&g.pool) > 0u) ? 1 : 0;
+    int batch_t0   = nano ? 0 : oxn_hvx_t0_lock(&g.pool);
 
+    if (nano && g.perop) oxn_res_op_end(&g.res);
     uint64_t tot_pc = 0, tot_wait = 0, tot_hmx = 0, tot_deq = 0;
     uint32_t tot_steps = 0, max_vtcm = 0, last_rblk = 0;
     uint32_t fail_idx = 0;
@@ -892,6 +915,26 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
                 st.vtcm_used = sub->op == OXN_OP_BF16_GEMM ||
                                (sub->op == OXN_OP_FITQ2_MOE && (sub->a[7] & 1))
                                    ? g.res.vtcm_bytes : stats[6];
+                break;
+            }
+            case OXN_OP_NEMO_GDP:
+            case OXN_OP_NEMO_MXFP4_MOE: {
+                struct oxn_rsp one = {0};
+                const int gdp = sub->op == OXN_OP_NEMO_GDP;
+                int err = gdp ? op_nemo_gdp(sub, &one) : op_nemo_mxfp4_moe(sub, &one);
+                if (err) {
+                    r->v[6] = i;
+                    return fail(r, err, one.v[OXN_V_DETAIL]);
+                }
+                st.pcycles = one.v[0] | ((uint64_t)one.v[1] << 32);
+                st.wait_pcycles = one.v[2] | ((uint64_t)one.v[3] << 32);
+                st.steps = one.v[gdp ? 6 : 5];
+                st.rblk = one.v[gdp ? 5 : 6];
+                st.vtcm_used = one.v[8];
+                if (!gdp) {
+                    st.hmx_pcycles = one.v[9] | ((uint64_t)one.v[10] << 32);
+                    st.deq_pcycles = one.v[11];
+                }
                 break;
             }
             case OXN_OP_ECHO:         st.steps = 1; st.rblk = sub->a[0]; break;
@@ -920,8 +963,8 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
 
     if (batch_t0) oxn_hvx_t0_unlock(&g.pool);
     if (batch_pool) oxn_hvx_pool_leave(&g.pool);
-    HAP_compute_res_hmx_unlock(g.res.rctx);
-    if (g.perop) oxn_res_op_end(&g.res);
+    if (!nano) HAP_compute_res_hmx_unlock(g.res.rctx);
+    if (!nano && g.perop) oxn_res_op_end(&g.res);
     uint64_t q1 = HAP_perf_get_qtimer_count();
 
     if (run_rc) {
@@ -1426,6 +1469,22 @@ static int op_hmxclk(const struct oxn_cmd * c, struct oxn_rsp * r) {
 static int op_power(const struct oxn_cmd * c, struct oxn_rsp * r) {
     if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
     const uint32_t m = c->a[0];
+    if (m == OXN_PWR_NONE) {
+        /* Keep the session and mappings live. Firmware may reject HMX v2. */
+        HAP_power_request_t rq;
+        memset(&rq, 0, sizeof(rq));
+        rq.type = HAP_power_set_HMX_v2;
+        rq.hmx_v2.set_clock = TRUE;
+        r->v[1] = (uint32_t) HAP_power_set((void *)&g, &rq);
+        memset(&rq, 0, sizeof(rq));
+        rq.type = HAP_power_set_DCVS_v3;
+        rq.dcvs_v3.set_dcvs_enable = TRUE;
+        rq.dcvs_v3.dcvs_enable = TRUE;
+        rq.dcvs_v3.set_sleep_disable = TRUE;
+        rq.dcvs_v3.sleep_disable = FALSE;
+        r->v[0] = (uint32_t) HAP_power_set((void *)&g, &rq);
+        return 0;
+    }
     if (m != OXN_PWR_HIGH && m != OXN_PWR_BURST) return fail(r, OXN_E_MODE_ARGS, m);
     int err = power_vote((int) m);
     if (err) return fail(r, OXN_E_POWER, (uint32_t) err);

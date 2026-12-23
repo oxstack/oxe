@@ -1335,9 +1335,19 @@ impl NemoSession {
         let s = &self.graph.stats;
         (s.draft_time.as_secs_f64(), s.verify_time.as_secs_f64())
     }
+    /// Cumulative misses, route hits, cold decode loads and GDP DSP microseconds.
+    pub fn expert_counters(&self) -> [u64; 4] {
+        let s = &self.graph.stats;
+        [s.misses, s.hits, s.decode_misses, s.hmx_gdp_dsp_us]
+    }
     pub fn stats(&self) -> String {
+        // Never wait on a concurrent forward just to report diagnostics.
+        let arena = self.graph.shared.arena.try_lock().ok();
+        let slots = arena
+            .as_ref()
+            .map_or_else(String::new, |a| format!(" slots={}", a.cache.capacity()));
         let mut stats = format!(
-            "dense={} kv_fp8_enabled={} kv_tq4_enabled={} kv_bytes_per_token={} {} attn_prefetch_layers={} attn_prefetch_submitted={} attn_prefetch_hits={} expert_overlap={}",
+            "dense={}{slots} kv_fp8_enabled={} kv_tq4_enabled={} kv_bytes_per_token={} {} attn_prefetch_layers={} attn_prefetch_submitted={} attn_prefetch_hits={} expert_overlap={}",
             self.graph.shared.plan.dense.name(), self.kv_fp8_enabled(), self.kv_tq4_enabled(), self.kv_row_bytes(),
             self.graph.stats,
             self.graph.stats.attn_prefetch_layers,
@@ -1355,8 +1365,7 @@ impl NemoSession {
         if self.graph.shared.rendezvous || self.graph.shared.hybrid {
             stats.push_str(&format!(" rendezvous_batches={} rendezvous_tokens={} rendezvous_unique_experts={} rendezvous_expert_reuses={} rendezvous_weight_bytes_saved={} cohort_hybrid_sessions={} cohort_hybrid_shared_tokens={} cohort_hybrid_kv_bytes_saved={}",s.rendezvous_batches,s.rendezvous_tokens,s.rendezvous_unique_experts,s.rendezvous_expert_reuses,s.rendezvous_weight_bytes_saved,s.cohort_hybrid_sessions,s.cohort_hybrid_shared_tokens,s.cohort_hybrid_kv_bytes_saved));
         }
-        // Never wait on a concurrent forward just to report diagnostics.
-        if let Ok(arena) = self.graph.shared.arena.try_lock() {
+        if let Some(arena) = arena {
             stats.push_str(&arena.cache.zip_stats());
             if let Some(store) = &arena.cache.stq {
                 stats.push_str(&store.stats(arena.cache.capacity() * SLOT as usize));

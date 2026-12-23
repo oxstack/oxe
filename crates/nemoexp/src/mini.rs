@@ -1670,7 +1670,10 @@ fn dense_plan_bytes_and_fingerprints() {
         assert_eq!(
             estimate.bytes,
             files.plan(&desc, S, false, Q8).unwrap().bytes
-                + crate::hmx::planned(&crate::hmx::matrices(&desc, S)) as u64
+                + crate::hmx::planned(
+                    &crate::hmx::matrices(&desc, S),
+                    weights::HmxPolicy::configured().wide
+                ) as u64
         );
     }
     let gdp = desc.trunk.iter().filter(|b| b.mixer == Mixer::Gdp).count() as u64;
@@ -3263,7 +3266,10 @@ fn fleet_hmx_partition_admission_identity_and_execution() {
                 .is_none());
             continue;
         }
-        assert_eq!(hmx.bytes - cpu.bytes, crate::hmx::planned(&list) as u64);
+        assert_eq!(
+            hmx.bytes - cpu.bytes,
+            crate::hmx::planned(&list, weights::HmxPolicy::configured().wide) as u64
+        );
         let slots: usize = hmx.blocks.iter().map(|(_, w)| w.experts.len()).sum();
         let budget = hmx.bytes
             + mesh_fleet::fleet_reserve(prefill_batch().min(80), true, S.d).unwrap()

@@ -28,6 +28,7 @@
 #include "oxn_dsa_check.h"
 #include "oxn_vtcm_draft_v2_check.h"
 #include "oxn_nemo_gdp_check.h"
+#include "oxn_nemo_mxfp4_check.h"
 #include "oxn_host.h"
 
 #define RPCMEM_HEAP_ID_SYSTEM_ 25
@@ -363,7 +364,7 @@ static int check_rsp(int si, uint32_t op, int rc, const struct oxn_rsp *rsp, cha
             ((e == OXN_E_BAD_OP && op != OXN_OP_MMAP && op != OXN_OP_MUNMAP && op != OXN_OP_RESMODE) ||
              (op == OXN_OP_VTCM_DRAFT && e == OXN_E_VDRAFT_ARGS) ||
              (op == OXN_OP_NEMO_GDP && e == OXN_E_NEMO_GDP_ARGS) ||
-             (tile_op(op) && e == OXN_E_MODE_ARGS) ||
+             ((tile_op(op) || op == OXN_OP_POWER) && e == OXN_E_MODE_ARGS) ||
              (op == OXN_OP_K1 && e == OXN_E_K1_ARGS) ||
              (op == OXN_OP_DMATEST && e == OXN_E_DMATEST_ARGS) ||
              (op == OXN_OP_BATCH && e == OXN_E_BATCH_ARGS) ||
@@ -613,6 +614,10 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
             uint32_t sd = 0;
             int sc = 0;
             uint32_t y_slot = OXN_MAX_SLOTS;
+            const int nano = sub->op == OXN_OP_NEMO_GDP || sub->op == OXN_OP_NEMO_MXFP4_MOE;
+            if (nano != (cmds[0].op == OXN_OP_NEMO_GDP || cmds[0].op == OXN_OP_NEMO_MXFP4_MOE) ||
+                (nano && (a[OXN_BATCH_FLAGS] & ~OXN_BATCH_F_FULL_PASS)))
+                return fail(NULL, err, errlen, "BATCH: incompatible Nano list");
             switch (sub->op) {
                 case OXN_OP_BF16_GEMM:
                 case OXN_OP_FITQ2_GEMM:
@@ -623,6 +628,22 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
                         sc = OXN_E_BATCH_ARGS;
                     for (unsigned j = 8; j < OXN_NARGS; ++j)
                         if (sub->a[j]) sc = OXN_E_BATCH_ARGS;
+                    break;
+                case OXN_OP_NEMO_GDP: {
+                    if (!(h->s[si].caps & OXN_CAP_NEMO_GDP))
+                        return fail(NULL, err, errlen, "BATCH: missing GDP capability");
+                    sc = oxn_nemo_gdp_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[OXN_GDP_OUT_SLOT];
+                    const uint32_t state = sub->a[OXN_GDP_STATE_OUT_SLOT];
+                    if (!sc && (h->s[si].bufs[state].borrowed_readonly || h->s[si].bufs[state].fd == cbuf->fd))
+                        return fail(NULL, err, errlen, "BATCH: invalid GDP state output");
+                    break;
+                }
+                case OXN_OP_NEMO_MXFP4_MOE:
+                    if (!(h->s[si].caps & OXN_CAP_NEMO_MXFP4_MOE))
+                        return fail(NULL, err, errlen, "BATCH: missing MXFP4 capability");
+                    sc = oxn_nemo_mxfp4_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[OXN_NEMO_MOE_Y_SLOT];
                     break;
                 case OXN_OP_ECHO:
                     if (a[OXN_BATCH_FLAGS]) sc = OXN_E_BATCH_ARGS;
@@ -673,7 +694,7 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
                 return fail(NULL, err, errlen, "BATCH[%u] op %u local check 0x%08x detail %u: %s",
                             (unsigned) i, (unsigned) sub->op, (unsigned) sc, (unsigned) sd, oxn_strerror(sc));
             }
-            if (a[OXN_BATCH_FLAGS] &&
+            if ((nano || a[OXN_BATCH_FLAGS]) &&
                 (y_slot >= OXN_MAX_SLOTS || h->s[si].bufs[y_slot].fd == cbuf->fd))
                 return fail(NULL, err, errlen, "BATCH[%u]: output aliases command store", (unsigned)i);
             if (y_slot < OXN_MAX_SLOTS && h->s[si].bufs[y_slot].borrowed_readonly) {
@@ -862,6 +883,17 @@ static uint32_t poll_mode_latency_us(void) {
     return v > 10000ul ? 10000u : (uint32_t) v;
 }
 
+static void set_session_poll(struct oxn_host *h, int si, uint32_t us) {
+    struct oxn_sess *s = &h->s[si];
+    if (!h->hctl || s->poll_mode == (us != 0)) return;
+    struct remote_rpc_control_latency lat;
+    memset(&lat, 0, sizeof lat);
+    lat.enable = us ? RPC_POLL_QOS : RPC_DISABLE_QOS;
+    lat.latency = us;
+    if (h->hctl(s->handle, DSPRPC_CONTROL_LATENCY, &lat, (uint32_t)sizeof lat) == AEE_SUCCESS)
+        s->poll_mode = us != 0;
+}
+
 /* ECHO and START of session si. START: VTCM and HMX as before; the resource mode is HOLD for one session and
  * PEROP for several. After START, enable FastRPC poll mode (RPC_POLL_QOS / FASTRPC_POLL_MODE) unless
  * disabled via OXN_POLL_MODE=0; unsupported kernels/libraries are silently ignored. */
@@ -890,16 +922,7 @@ static int session_start(struct oxn_host * h, int si, int n_sessions, char * err
         }
     }
 #endif
-    const uint32_t poll_us = poll_mode_latency_us();
-    if (poll_us > 0 && h->hctl) {
-        struct remote_rpc_control_latency lat;
-        memset(&lat, 0, sizeof lat);
-        lat.enable = RPC_POLL_QOS;
-        lat.latency = poll_us;
-        if (h->hctl(h->s[si].handle, DSPRPC_CONTROL_LATENCY, &lat, (uint32_t) sizeof lat) == AEE_SUCCESS) {
-            h->s[si].poll_mode = 1;
-        }
-    }
+    set_session_poll(h, si, poll_mode_latency_us());
     return 0;
 }
 
@@ -1087,7 +1110,10 @@ int oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint32_t *
     if (!h) return -1;
     if (session < 0 || session >= h->n) { set_err(err, errlen, "cmd: session %d out of range", session); return -1; }
     if (!rsp) return fail(NULL, err, errlen, "cmd: null response");
-    return checked_cmd(h, session, op, a, na, rsp, wall_s, err, errlen);
+    int rc = checked_cmd(h, session, op, a, na, rsp, wall_s, err, errlen);
+    if (!rc && op == OXN_OP_POWER && a && na == 1)
+        set_session_poll(h, session, a[0] == OXN_PWR_NONE ? 0 : poll_mode_latency_us());
+    return rc;
 }
 
 int oxn_host_set_resmode(struct oxn_host * h, int session, uint32_t mode, char * err, size_t errlen) {

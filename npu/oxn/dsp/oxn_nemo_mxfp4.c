@@ -12,9 +12,8 @@
  *     pre-scales activations and/or weights by exact powers of 2 so every W1/W2
  *     dot product stays < 32,768 before HMX FP16 store and restores 2^shift in
  *     FP32 inside ReLU^2 (W1) or Y epilogue (W2).
- *   - Double-buffered DDR <-> VTCM ping-pong between W1 and W2 and across
- *     consecutive experts, plus double-buffered HVX <-> HMX ping-pong across
- *     weight column blocks.
+ *   - Double-buffered packed and expanded column strips. DMA of the next
+ *     strip overlaps HVX expansion and HMX consumes the previous tile bank.
  *   - Zero HVX instructions on T0 (enforced by open_abi/audit.py).
  */
 #include <stdatomic.h>
@@ -55,6 +54,36 @@ static inline int nemo_push_1d(dma_queue *dq, uint32_t *pushed, uint32_t *popped
     }
     if (!dma_queue_push(dq, dma_make_data(dst, src), bytes, bytes, bytes, 1)) return -1;
     *out_seq = (*pushed)++;
+    return 0;
+}
+
+/* A packed strip always starts at local column zero. Transposed W2 stores
+ * its scales and codes in distinct planes, each with a full-matrix stride.
+ * Account for each queued transfer separately so failures drain correctly. */
+static inline int nemo_push_strip(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
+                                  uint64_t *wait, uint8_t *dst, const uint8_t *src,
+                                  uint32_t ot, uint32_t block, uint32_t out_tiles,
+                                  uint32_t reduction_tiles, int transpose, uint32_t *seq) {
+    const uint32_t count = out_tiles - ot < block ? out_tiles - ot : block;
+    const uint32_t width = count * 32u;
+    if (!transpose) {
+        const uint32_t stride = reduction_tiles * 17u;
+        return nemo_push_1d(dq, pushed, popped, wait, dst, src + ot * 32u * stride,
+                            width * stride, seq);
+    }
+    const uint32_t cap = dma_queue_capacity(dq);
+    if (cap < 2u) return -1;
+    while (*pushed - *popped > cap - 2u)
+        *wait += nemo_wait_seq(dq, popped, *popped);
+    const uint32_t pitch = out_tiles * 32u;
+    if (!dma_queue_push(dq, dma_make_data(dst, src + ot * 32u),
+                        width, pitch, width, reduction_tiles)) return -1;
+    *seq = (*pushed)++;
+    dst += width * reduction_tiles;
+    src += pitch * reduction_tiles;
+    if (!dma_queue_push(dq, dma_make_data(dst, src + ot * 16u),
+                        width / 2u, pitch / 2u, width / 2u, reduction_tiles * 32u)) return -1;
+    *seq = (*pushed)++;
     return 0;
 }
 
@@ -329,7 +358,6 @@ struct nemo_unpack_job {
     uint32_t        ot0;          /* first output tile */
     uint32_t        cb_cnt;       /* output tiles in this block */
     uint32_t        nkt;          /* K / 32 */
-    uint32_t        O;            /* total output rows (not_ * 32) */
 };
 
 static inline uint32_t nemo_hvx_max_u8_32(HVX_Vector v) {
@@ -360,8 +388,8 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_rm_worker(void *arg, uin
 
     for (uint32_t c = tid; c < j->cb_cnt; c += nw) {
         const uint32_t ot = j->ot0 + c;
-        const uint8_t *strip = j->src_pbuf + (size_t)(ot * 32u) * row_stride;
-        uint32_t shift = 0u;
+        const uint8_t *strip = j->src_pbuf + (size_t)(c * 32u) * row_stride;
+        uint32_t shift = j->tile_w_shift[ot];
         int pass = 0;
 retry_shift:
         {
@@ -438,13 +466,13 @@ retry_shift:
             if (pass == 0) {
                 const uint32_t e_max = nemo_hvx_max_u8_32(vmax);
                 j->tile_emax_w[tid * 128u + ot] = (uint8_t)e_max;
-                if (e_max > j->e_cap) {
-                    shift = e_max - j->e_cap;
+                const uint32_t required = e_max > j->e_cap ? e_max - j->e_cap : 0u;
+                if (shift != required) {
+                    shift = required;
                     j->tile_w_shift[ot] = (uint8_t)shift;
                     pass = 1;
                     goto retry_shift;
                 }
-                j->tile_w_shift[ot] = 0u;
             }
         }
     }
@@ -456,7 +484,7 @@ retry_shift:
 static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct nemo_unpack_job *j = (struct nemo_unpack_job *)arg;
     const uint32_t nkt = j->nkt;
-    const uint32_t O = j->O;
+    const uint32_t O = j->cb_cnt * 32u;
     const uint32_t half_O = O >> 1;
     const uint32_t ot0 = j->ot0;
     const uint32_t cb_cnt = j->cb_cnt;
@@ -473,7 +501,7 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
     uint32_t local_emax[4] = {0u, 0u, 0u, 0u};
 
     for (uint32_t kt = tid; kt < nkt; kt += nw) {
-        const HVX_Vector v_e_all = hvx_vmemu(scales_base + (size_t)kt * O + ot0 * 32u);
+        const HVX_Vector v_e_all = hvx_vmemu(scales_base + (size_t)kt * O);
         const HVX_Vector v_e_clean = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VbVb(v_e_all, v_255b), vzero, v_e_all);
         HVX_Vector v_dl[4];
         HVX_Vector v_ac[4];
@@ -484,7 +512,7 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
             const uint32_t sh = j->tile_w_shift[ot0 + c];
             const uint32_t em = nemo_hvx_max_u8_32(vc_c);
             if (em > local_emax[c]) local_emax[c] = em;
-            if (sh == 0u && em > e_cap) {
+            if (em > e_cap + sh) {
                 /* Flag overflow when tile exponent exceeds activation/reduction-aware e_cap. */
                 local_ovf = 1u;
             }
@@ -492,7 +520,7 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
             v_dl[c] = nemo_hvx_ue8m0_delta(ve_c, sh, &v_ac[c]);
         }
 
-        const uint8_t *cp = codes_base + (size_t)(kt * 32u) * half_O + ot0 * 16u;
+        const uint8_t *cp = codes_base + (size_t)(kt * 32u) * half_O;
         #pragma clang loop unroll(disable)
         for (uint32_t g = 0u; g < 4u; ++g) {
             const uint8_t *gp = cp + (size_t)(g * 8u) * half_O;
@@ -558,7 +586,7 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
 static __attribute__((noinline)) void nemo_mxfp4_scan_w2_tr_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct nemo_unpack_job *j = (struct nemo_unpack_job *)arg;
     const uint32_t nkt = j->nkt;
-    const uint32_t O = j->O;
+    const uint32_t O = j->cb_cnt * 32u;
     const uint8_t *scales_base = j->src_pbuf;
     const HVX_Vector v_255b = Q6_Vb_vsplat_R(0xff);
     const HVX_Vector vzero  = Q6_V_vzero();
@@ -566,7 +594,7 @@ static __attribute__((noinline)) void nemo_mxfp4_scan_w2_tr_worker(void *arg, ui
         const uint32_t ot = j->ot0 + c;
         HVX_Vector vmax = vzero;
         for (uint32_t kt = 0u; kt < nkt; ++kt) {
-            const HVX_Vector ve = hvx_vmemu(scales_base + (size_t)kt * O + ot * 32u);
+            const HVX_Vector ve = hvx_vmemu(scales_base + (size_t)kt * O + c * 32u);
             vmax = Q6_Vub_vmax_VubVub(vmax, Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VbVb(ve, v_255b), vzero, ve));
         }
         const uint32_t e_max = nemo_hvx_max_u8_32(vmax);
@@ -1040,7 +1068,7 @@ static __attribute__((noinline)) int nemo_mxfp4_validate_descs(
     nemo_dcinva_range(routes, total_r * (uint32_t)sizeof(struct oxn_nemo_mxfp4_route));
     for (uint32_t e = 0; e < E; ++e) {
         const struct oxn_nemo_mxfp4_desc *d = &descs[e];
-        if (d->reserved[0] || d->reserved[1]) return -10;
+        if ((d->reserved[0] && d->reserved[0] != OXN_NEMO_EMAX_TAG) || d->reserved[1]) return -10;
         if (d->m_rows == 0u || d->m_rows > total_r) return -11;
         if (d->w1_slot >= n_slots || !slots[d->w1_slot].va || !slots[d->w1_slot].bytes) return -12;
         if (d->w2_slot >= n_slots || !slots[d->w2_slot].va || !slots[d->w2_slot].bytes) return -13;
@@ -1049,6 +1077,12 @@ static __attribute__((noinline)) int nemo_mxfp4_validate_descs(
         if (d->w2_off > slots[d->w2_slot].bytes || mat_bytes > (uint64_t)(slots[d->w2_slot].bytes - d->w2_off)) return -16;
         if (oxn_nemo_ranges_overlap(y_slot, y_off, y_bytes, d->w1_slot, d->w1_off, mat_bytes)) return -17;
         if (oxn_nemo_ranges_overlap(y_slot, y_off, y_bytes, d->w2_slot, d->w2_off, mat_bytes)) return -18;
+        if (d->reserved[0]) {
+            const uint64_t span = mat_bytes + OXN_NEMO_EMAX_BYTES;
+            if (span > slots[d->w2_slot].bytes - d->w2_off ||
+                oxn_nemo_ranges_overlap(y_slot, y_off, y_bytes, d->w2_slot, d->w2_off, span))
+                return -10;
+        }
         if ((d->route_off & 15u)) return -19;
         const uint64_t r_need = (uint64_t)d->m_rows * sizeof(struct oxn_nemo_mxfp4_route);
         if ((uint64_t)d->route_off > r_total_bytes || r_need > r_total_bytes - d->route_off) return -20;
@@ -1091,7 +1125,6 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
 
     const uint32_t nkt = K / 32u;
     const uint32_t nff = FF / 32u;
-    const uint32_t mat_bytes = (uint32_t)oxn_nemo_mxfp4_matrix_bytes(K, FF);
     const uint32_t is_x_fp16 = (flags & OXN_NEMO_MOE_F_X_FP16) ? 1u : 0u;
     const uint32_t is_accum  = (flags & OXN_NEMO_MOE_F_Y_ACCUM) ? 1u : 0u;
     const uint32_t is_w2_tr  = (flags & OXN_NEMO_MOE_F_W2_TRANSPOSED) ? 1u : 0u;
@@ -1154,34 +1187,32 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
 
     uint32_t pushed = 0u, popped = 0u;
     uint64_t wait_cycles = 0u, hmx_cycles = 0u, hvx_cycles = 0u;
-    uint32_t w1_seq = 0u, w2_seq = 0u;
+    uint32_t strip_seq = 0u;
     int rc = 0;
     const uint32_t strip_rows = plan.r_max * 32u;
-
-    /* Prefetch Expert 0 W1 into pbuf[0]. */
-    if (nemo_push_1d(dq, &pushed, &popped, &wait_cycles,
-                     pbuf[0], slots[descs[0].w1_slot].va + descs[0].w1_off, mat_bytes, &w1_seq) != 0) {
-        rc = -5;
-        goto out;
-    }
 
     for (uint32_t e = 0u; e < E; ++e) {
         const struct oxn_nemo_mxfp4_desc *d = &descs[e];
         const struct oxn_nemo_mxfp4_route *rp =
             (const struct oxn_nemo_mxfp4_route *)((const uint8_t *)routes + d->route_off);
 
-        /* Overlap Expert[e].W2 DDR fetch into pbuf[1] with X gather & W1 compute! */
-        if (nemo_push_1d(dq, &pushed, &popped, &wait_cycles,
-                         pbuf[1], slots[d->w2_slot].va + d->w2_off, mat_bytes, &w2_seq) != 0) {
-            rc = -5;
-            goto out;
-        }
+        const uint8_t *w1 = slots[d->w1_slot].va + d->w1_off;
+        const uint8_t *w2 = slots[d->w2_slot].va + d->w2_off;
 
+        const uint8_t *emax = NULL;
+        if (d->reserved[0]) {
+            if (!is_w2_tr) { rc = -10; goto out; }
+            emax = w2 + oxn_nemo_mxfp4_matrix_bytes(K, FF);
+            nemo_dcinva_range(emax, OXN_NEMO_EMAX_BYTES);
+        }
         for (uint32_t row0 = 0u; row0 < d->m_rows; row0 += strip_rows) {
             const uint32_t chunk_rows = (d->m_rows - row0 < strip_rows) ? (d->m_rows - row0) : strip_rows;
             const uint32_t R = (chunk_rows + 31u) / 32u;
-            const int is_first_chunk = (row0 == 0u);
-            const int is_last_chunk  = (row0 + strip_rows >= d->m_rows);
+            if (e == 0u && row0 == 0u && nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[0], w1,
+                                0u, plan.c1, nff, nkt, 0, &strip_seq)) {
+                rc = -5;
+                goto out;
+            }
 
             /* 1. Gather X rows into x_raw (32 rows at a time) and pack into X_tiles. */
             memset(x_max_w, 0, nw * sizeof(uint32_t));
@@ -1223,23 +1254,33 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             }
             const uint32_t w1_e_cap = nemo_calc_e_cap(x_max_h, K);
 
-            /* 2. Wait for W1 packed MXFP4 in pbuf[0] (only on first chunk). */
-            if (is_first_chunk) {
-                wait_cycles += nemo_wait_seq(dq, &popped, w1_seq);
-            }
+            wait_cycles += nemo_wait_seq(dq, &popped, strip_seq);
 
             /* 3. W1 GEMM: double-buffered HVX E2M1->FP16 unpack overlapped with FP16 HMX. */
             memset(tile_w_shift, 0, nff);
+            if (emax) {
+                for (uint32_t i = 0; i < nff; ++i) {
+                    const uint32_t m = emax[i];
+                    if (m > w1_e_cap) tile_w_shift[i] = (uint8_t)(m - w1_e_cap);
+                }
+            }
             memset(tile_shift, 0, nff);
             memset(tile_emax_w, 0, nw * 128u);
             uint32_t x_a_shift = 0u;
             const uint32_t n_cb1 = (nff + plan.c1 - 1u) / plan.c1;
+            if (n_cb1 > 1u) {
+                if (nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[1], w1,
+                                    plan.c1, plan.c1, nff, nkt, 0, &strip_seq)) {
+                    rc = -5;
+                    goto out;
+                }
+            }
             struct nemo_unpack_job uj_cur = {
                 .dst_wt = w_fp16[0], .src_pbuf = pbuf[0], .e2m1_lut64 = e2m1_lut64,
                 .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                 .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
                 .e_cap = w1_e_cap, .ot0 = 0u, .cb_cnt = (nff < plan.c1) ? nff : plan.c1,
-                .nkt = nkt, .O = FF
+                .nkt = nkt
             };
             {
                 const uint64_t hv0 = nemo_cycles();
@@ -1258,6 +1299,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                         const uint32_t v = tile_emax_w[t * 128u + ot];
                         if (v > em) em = v;
                     }
+                    if (emax && em != emax[ot]) { rc = -10; goto out; }
                     const uint32_t ws = tile_w_shift[ot];
                     const uint32_t e_eff = (em > ws) ? (em - ws) : 0u;
                     const uint32_t ash = nemo_calc_a_shift(x_max_h, K, e_eff);
@@ -1278,16 +1320,31 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     tile_shift[ot] = (uint8_t)(tile_w_shift[ot] + x_a_shift);
                 }
                 const int has_next = (cb + 1u < n_cb1);
+                /* The final unpack is complete. Reuse its packed buffer
+                 * while HMX consumes the independent FP16 strip. */
+                if (!has_next && nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[0], w2,
+                                                0u, plan.c2, nkt, nff, is_w2_tr, &strip_seq)) {
+                    rc = -5;
+                    goto out;
+                }
                 struct nemo_unpack_job uj_next;
                 if (has_next) {
                     const uint32_t next_ot0 = (cb + 1u) * plan.c1;
+                    wait_cycles += nemo_wait_seq(dq, &popped, strip_seq);
+                    if (cb + 2u < n_cb1) {
+                        if (nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[cb & 1u], w1,
+                                            (cb + 2u) * plan.c1, plan.c1, nff, nkt, 0, &strip_seq)) {
+                            rc = -5;
+                            goto out;
+                        }
+                    }
                     uj_next = (struct nemo_unpack_job){
-                        .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[0], .e2m1_lut64 = e2m1_lut64,
+                        .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[(cb + 1u) & 1u], .e2m1_lut64 = e2m1_lut64,
                         .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                         .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
                         .e_cap = w1_e_cap, .ot0 = next_ot0,
                         .cb_cnt = (nff - next_ot0 < plan.c1) ? (nff - next_ot0) : plan.c1,
-                        .nkt = nkt, .O = FF
+                        .nkt = nkt
                     };
                     oxn_hvx_pool_submit(pool, nemo_mxfp4_unpack_rm_worker, &uj_next);
                 }
@@ -1300,16 +1357,6 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     const uint64_t hv0 = nemo_cycles();
                     oxn_hvx_pool_wait(pool);
                     hvx_cycles += nemo_cycles() - hv0;
-                }
-            }
-
-            /* On the final row chunk of expert e, pbuf[0] is now free: prefetch Expert[e+1].W1! */
-            if (is_last_chunk && e + 1u < E) {
-                if (nemo_push_1d(dq, &pushed, &popped, &wait_cycles,
-                                 pbuf[0], slots[descs[e + 1u].w1_slot].va + descs[e + 1u].w1_off,
-                                 mat_bytes, &w1_seq) != 0) {
-                    rc = -5;
-                    goto out;
                 }
             }
 
@@ -1332,26 +1379,36 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             }
             const uint32_t w2_e_cap = nemo_calc_e_cap(h_max_h, FF);
 
-            /* 5. Wait for W2 packed MXFP4 in pbuf[1] (only on first chunk). */
-            if (is_first_chunk) {
-                wait_cycles += nemo_wait_seq(dq, &popped, w2_seq);
-            }
+            wait_cycles += nemo_wait_seq(dq, &popped, strip_seq);
 
             /* 6. W2 GEMM: double-buffered HVX E2M1->FP16 unpack overlapped with FP16 HMX. */
             memset(tile_w_shift, 0, nkt);
+            if (emax) {
+                for (uint32_t i = 0; i < nkt; ++i) {
+                    const uint32_t m = emax[128u + i];
+                    if (m > w2_e_cap) tile_w_shift[i] = (uint8_t)(m - w2_e_cap);
+                }
+            }
             memset(tile_shift, 0, nkt);
             memset(tile_emax_w, 0, nw * 128u);
             uint32_t h_a_shift = 0u;
             const oxn_pool_fn w2_fn = is_w2_tr ? nemo_mxfp4_unpack_w2_tr_worker : nemo_mxfp4_unpack_rm_worker;
             const uint32_t n_cb2 = (nkt + plan.c2 - 1u) / plan.c2;
+            if (n_cb2 > 1u) {
+                if (nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[1], w2,
+                                    plan.c2, plan.c2, nkt, nff, is_w2_tr, &strip_seq)) {
+                    rc = -5;
+                    goto out;
+                }
+            }
             atomic_store_explicit(ovf_flag, 0u, memory_order_relaxed);
             uj_cur = (struct nemo_unpack_job){
-                .dst_wt = w_fp16[0], .src_pbuf = pbuf[1], .e2m1_lut64 = e2m1_lut64,
+                .dst_wt = w_fp16[0], .src_pbuf = pbuf[0], .e2m1_lut64 = e2m1_lut64,
                 .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                 .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
                 .ovf_flag = ovf_flag, .e_cap = w2_e_cap,
                 .ot0 = 0u, .cb_cnt = (nkt < plan.c2) ? nkt : plan.c2,
-                .nkt = nff, .O = K
+                .nkt = nff
             };
             {
                 const uint64_t hv0 = nemo_cycles();
@@ -1377,6 +1434,8 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                         const uint32_t v = tile_emax_w[t * 128u + ot];
                         if (v > em) em = v;
                     }
+                    /* Never trust trailer data to choose an excessive shift. */
+                    if (emax && em != emax[128u + ot]) { rc = -10; goto out; }
                     const uint32_t ws = tile_w_shift[ot];
                     const uint32_t e_eff = (em > ws) ? (em - ws) : 0u;
                     const uint32_t ash = nemo_calc_a_shift(h_max_h, FF, e_eff);
@@ -1397,17 +1456,37 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     tile_shift[ot] = (uint8_t)(tile_w_shift[ot] + h_a_shift);
                 }
                 const int has_next = (cb + 1u < n_cb2);
+                if (!has_next) {
+                    const uint32_t next = row0 + chunk_rows < d->m_rows ? e : e + 1u;
+                    if (next < E) {
+                        const struct oxn_nemo_mxfp4_desc *nd = &descs[next];
+                        const uint8_t *src = slots[nd->w1_slot].va + nd->w1_off;
+                        if (nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[0], src,
+                                            0u, plan.c1, nff, nkt, 0, &strip_seq)) {
+                            rc = -5;
+                            goto out;
+                        }
+                    }
+                }
                 struct nemo_unpack_job uj_next;
                 if (has_next) {
                     const uint32_t next_ot0 = (cb + 1u) * plan.c2;
+                    wait_cycles += nemo_wait_seq(dq, &popped, strip_seq);
+                    if (cb + 2u < n_cb2) {
+                        if (nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[cb & 1u], w2,
+                                            (cb + 2u) * plan.c2, plan.c2, nkt, nff, is_w2_tr, &strip_seq)) {
+                            rc = -5;
+                            goto out;
+                        }
+                    }
                     atomic_store_explicit(ovf_flag, 0u, memory_order_relaxed);
                     uj_next = (struct nemo_unpack_job){
-                        .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[1], .e2m1_lut64 = e2m1_lut64,
+                        .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[(cb + 1u) & 1u], .e2m1_lut64 = e2m1_lut64,
                         .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                         .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
                         .ovf_flag = ovf_flag, .e_cap = w2_e_cap,
                         .ot0 = next_ot0, .cb_cnt = (nkt - next_ot0 < plan.c2) ? (nkt - next_ot0) : plan.c2,
-                        .nkt = nff, .O = K
+                        .nkt = nff
                     };
                     oxn_hvx_pool_submit(pool, w2_fn, &uj_next);
                 }

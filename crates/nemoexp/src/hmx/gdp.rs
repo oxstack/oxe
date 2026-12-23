@@ -1,4 +1,4 @@
-//! `OXN_OP_NEMO_GDP = 28` dispatch behind `OXN_NEMO_GDP_HVX=off|auto|on` (default `off`).
+//! `OXN_OP_NEMO_GDP = 28` dispatch behind `OXN_NEMO_GDP_HVX=off|auto|on|prefill` (default `off`).
 //!
 //! Keeps the full `[H, DK, DV]` FP32 recurrent state resident in Hexagon v73 VTCM across
 //! each call (`T = 1..=4096`) and reuses the runtime's existing `ACT` (32 MiB) and `OUT`
@@ -11,6 +11,7 @@ pub(crate) enum Mode {
     Off,
     Auto,
     On,
+    Prefill,
 }
 
 impl Mode {
@@ -24,22 +25,21 @@ impl Mode {
             "" | "off" => Ok(Self::Off),
             "auto" => Ok(Self::Auto),
             "on" => Ok(Self::On),
+            "prefill" => Ok(Self::Prefill),
             other => Err(format!(
-                "invalid OXN_NEMO_GDP_HVX={other:?} (expected off|auto|on)"
+                "invalid OXN_NEMO_GDP_HVX={other:?} (expected off|auto|on|prefill)"
             )),
         }
     }
 
-    // Gate the whole window before staging or splitting it into DSP calls.
-    // Keep decode and speculative verification (including 17..=24 copy windows)
-    // on the same recurrence backend as plain 1-token decode; only fall back
-    // to parallel CPU for wide prefill chunks (> 16 rows).
+    // Keep decode and speculative verification on the same recurrence backend.
     pub fn use_hvx(self, rows: usize, prefilling: bool) -> bool {
-        match self {
-            Self::Off => false,
-            Self::Auto => rows > 0 && (!prefilling || rows <= 16),
-            Self::On => rows > 0,
-        }
+        rows > 0
+            && match self {
+                Self::Off => false,
+                Self::Prefill => prefilling,
+                Self::Auto | Self::On => true,
+            }
     }
 }
 
@@ -239,18 +239,16 @@ mod tests {
     #[test]
     fn hvx_dispatch_by_window_width() {
         for rows in 1..=4096 {
-            assert_eq!(
-                Mode::Auto.use_hvx(rows, true),
-                rows <= 16,
-                "prefill rows={rows}"
-            );
+            assert!(Mode::Auto.use_hvx(rows, true), "prefill rows={rows}");
             assert!(Mode::Auto.use_hvx(rows, false), "decode/verify rows={rows}");
+            assert!(Mode::Prefill.use_hvx(rows, true));
+            assert!(!Mode::Prefill.use_hvx(rows, false));
             assert!(Mode::On.use_hvx(rows, true));
             assert!(Mode::On.use_hvx(rows, false));
             assert!(!Mode::Off.use_hvx(rows, true));
             assert!(!Mode::Off.use_hvx(rows, false));
         }
-        for mode in [Mode::Off, Mode::Auto, Mode::On] {
+        for mode in [Mode::Off, Mode::Auto, Mode::On, Mode::Prefill] {
             assert!(!mode.use_hvx(0, true));
             assert!(!mode.use_hvx(0, false));
         }

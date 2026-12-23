@@ -2499,7 +2499,7 @@ fn stream_routes(
             cancel,
         );
     }
-    let outputs = stream_outputs(
+    stream_outputs_impl(
         w,
         b,
         cache,
@@ -2510,8 +2510,8 @@ fn stream_routes(
         #[cfg(feature = "npu-prefill")]
         hmx,
         0..cache.shape().experts,
-    )?;
-    Ok(weighted_routed_sum(outputs, &routes.weights))
+        true,
+    )
 }
 
 // Keep a slot for every original rank, including the other peer's ranks.
@@ -2526,6 +2526,34 @@ pub(crate) fn stream_outputs(
     cancel: Option<&AtomicBool>,
     #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
     owned: std::ops::Range<usize>,
+) -> Result<Batch> {
+    stream_outputs_impl(
+        w,
+        b,
+        cache,
+        routes,
+        x,
+        stats,
+        cancel,
+        #[cfg(feature = "npu-prefill")]
+        hmx,
+        owned,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_outputs_impl(
+    w: &Weights,
+    b: usize,
+    cache: &mut Cache,
+    routes: &Routes,
+    x: &[mxfp4::Input<'_>],
+    stats: &mut Stats,
+    cancel: Option<&AtomicBool>,
+    #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
+    owned: std::ops::Range<usize>,
+    reduce: bool,
 ) -> Result<Batch> {
     let Routes { ids, weights, .. } = routes;
     let s = cache.shape();
@@ -2581,7 +2609,13 @@ pub(crate) fn stream_outputs(
                             let routes = bin(id).to_vec();
                             cpu_ends[id + 1] = ends[id];
                             stats.routes += routes.len() as u64;
-                            stats.hits += routes.len() as u64;
+                            if cache.resident(b, id) || mxfp4.pinned(b, id) {
+                                stats.hits += routes.len() as u64;
+                            } else {
+                                stats.distinct_cold_experts += 1;
+                                stats.prefill_misses += 1;
+                                stats.misses += 1;
+                            }
                             (id, routes)
                         })
                         .collect();
@@ -2686,6 +2720,10 @@ pub(crate) fn stream_outputs(
         )
     };
     #[cfg(feature = "npu-prefill")]
+    let mut accumulated = None;
+    #[cfg(not(feature = "npu-prefill"))]
+    let accumulated: Option<Batch> = None;
+    #[cfg(feature = "npu-prefill")]
     if let Some((layer, kind)) = offload {
         let jobs = match kind {
             ExpertOffload::W8a8(experts, jobs) => {
@@ -2720,25 +2758,66 @@ pub(crate) fn stream_outputs(
                 jobs
             }
             ExpertOffload::Mxfp4(mxfp4, jobs) => {
+                // Both selectors sort by descending route count, then ID.
+                // The INT8 selection is a prefix because its threshold is
+                // at least 64 rows and slab dispatch starts at 16.
+                let hot = layer.0.experts.as_ref().filter(|_| mxfp4.mode.pools() > 0);
+                let split = hot.map_or(0, |e| e.config.select(&ends[..=s.experts]).len());
+                debug_assert_eq!(
+                    hot.map_or_else(Vec::new, |e| e.config.select(&ends[..=s.experts])),
+                    jobs.iter().take(split).map(|j| j.0).collect::<Vec<_>>()
+                );
+                let (hot_jobs, cold_jobs) = jobs.split_at(split);
+                let hot_rows = hot_jobs.iter().map(|(_, r)| r.len()).sum();
                 let sweep = crate::hmx::mxfp4_hmx::Mxfp4Sweep {
                     layer,
+                    weights: &w.experts,
                     cache: cache_ref,
                     latent,
                     cancel,
                 };
-                let count = jobs.iter().map(|(_, r)| r.len()).sum();
+                // Only the local combiner may consume a per-token sum. A
+                // remote exchange always needs the original rank slots.
+                let accum = reduce
+                    && !cold_jobs.is_empty()
+                    && matches!(mxfp4.mode, crate::hmx::mxfp4_hmx::Mode::Accum(_));
+                let count = if accum {
+                    hot_rows + latent.len()
+                } else {
+                    jobs.iter().map(|(_, r)| r.len()).sum()
+                };
                 let mut rows = vec![vec![0.; s.latent]; count];
                 let mut result = None;
                 rayon::in_place_scope(|scope| {
                     scope.spawn(|_| {
                         let start = Instant::now();
-                        result = Some(sweep.run(mxfp4, &jobs, &mut rows).map(|_| start.elapsed()));
+                        let (a, b) = rows.split_at_mut(hot_rows);
+                        let (int8, fp16) = rayon::join(
+                            || match hot {
+                                Some(experts) if !hot_jobs.is_empty() => {
+                                    crate::hmx::experts::Sweep {
+                                        layer,
+                                        cache: cache_ref,
+                                        weights: &w.experts,
+                                        latent,
+                                        cancel,
+                                    }
+                                    .run(experts, hot_jobs, a)
+                                }
+                                _ => Ok(()),
+                            },
+                            || sweep.run(mxfp4, cold_jobs, b, accum.then_some(weights.as_slice())),
+                        );
+                        result = Some(int8.and(fp16).map(|_| start.elapsed()));
                     });
                     cpu()
                 })?;
                 let elapsed = result.expect("mxfp4 scope joined")?;
                 stats.hmx_experts += jobs.len() as u64;
                 stats.hmx_expert += elapsed;
+                if accum {
+                    accumulated = Some(rows.split_off(hot_rows));
+                }
                 for (&route, row) in jobs.iter().flat_map(|(_, r)| r).zip(rows) {
                     results_by_route.lock().unwrap().0[route] = row;
                 }
@@ -2757,7 +2836,23 @@ pub(crate) fn stream_outputs(
     let (outputs, timing, _) = results_by_route.into_inner().unwrap();
     stats.expert_decode_ns += timing.expert_decode_ns;
     stats.expert_act_ns += timing.expert_act_ns;
-    Ok(outputs)
+    if let Some(mut sum) = accumulated {
+        // Offloaded ranks have empty rows. Only the CPU and INT8 remainder
+        // needs combining, in original rank order after the FP16 contribution.
+        for (i, (row, &p)) in outputs.into_iter().zip(weights).enumerate() {
+            if row.is_empty() || p == 0. {
+                continue;
+            }
+            for (a, v) in sum[i / 10].iter_mut().zip(row) {
+                *a += v * p;
+            }
+        }
+        Ok(sum)
+    } else if reduce {
+        Ok(weighted_routed_sum(outputs, weights))
+    } else {
+        Ok(outputs)
+    }
 }
 
 // Count each cold key once, including keys shared with the anchor.
