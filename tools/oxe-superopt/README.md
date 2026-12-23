@@ -24,7 +24,9 @@ and vectorization, checks T=1..8 and K=1..31, and compares every byte including
 stride padding. Guard pages follow weights, input and output. A fault or a
 mismatch disqualifies the kernel across all five outer-loop widths.
 
-The benchmark traverses a 4 MiB weight matrix and 128 tokens. Each call
+Use `--tile 1` through `--tile 8` to measure different row counts. Each run times complete tiles only. The oracle also checks the four-panel decoder with guarded inputs and outputs for K=1..31.
+
+The default benchmark traverses a 4 MiB weight matrix and 128 tokens. Each call
 computes an 8 by 8 output tile with K=2048. The baseline streams all 1,024
 columns before advancing eight tokens. The other widths bound that traversal.
 After warmup the driver waits for five readings within 2 °C on systems with

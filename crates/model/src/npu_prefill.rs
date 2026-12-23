@@ -665,12 +665,15 @@ impl Backend for BoundedBackend {
         if a.flags == oxn::BATCH_F_FULL_PASS {
             self.usage.full_submissions.fetch_add(1, Ordering::Relaxed);
         }
-        if a.flags == oxn::BATCH_F_VTCM_FFN {
+        if matches!(a.flags, oxn::BATCH_F_VTCM_FFN | oxn::BATCH_F_MULTI_FFN) {
             self.usage
                 .vtcm_ffn_submissions
                 .fetch_add(1, Ordering::Relaxed);
         }
         self.inner.batch(s, a)
+    }
+    fn supports_multi_ffn(&mut self) -> bool {
+        self.inner.supports_multi_ffn()
     }
     fn supports_vtcm_ffn(&mut self) -> bool {
         self.inner.supports_vtcm_ffn()
@@ -1103,6 +1106,28 @@ impl MoeStaging {
             y_off,
             d_off,
         })
+    }
+
+    fn use_resident_banks(&mut self) {
+        // Only coalesced_xyd creates this contiguous allocation. The 16 MiB
+        // gather buffer covers two sets of 2048 rows of width 2048 in FP16.
+        if self.w.len < 16 << 20
+            || self.x.len + self.y.len != self.d_off
+            || self.x.slot != self.y.slot
+            || self.x.slot != self.d.slot
+            || self.x_off != 0
+            || self.y_off != self.x.len
+            || self.w.slot == self.x.slot
+        {
+            return;
+        }
+        self.y = oxn::Buf {
+            len: self.d_off,
+            ..self.x
+        };
+        self.y_off = 0;
+        self.x = self.w;
+        self.w.len = 0;
     }
 
     pub(crate) fn full_view(self) -> MoeStagingView {
@@ -6614,6 +6639,21 @@ impl Prefill {
             .min()
             .unwrap_or(0);
 
+        let resident_moe = std::env::var("OXE_NPU_RESIDENT_MOE").as_deref() == Ok("1");
+        // Fully resident experts need no weight copies. Put the gathered
+        // inputs in the old W mapping and give both output banks the entire
+        // former X+Y region. Keep the descriptor tail and slot budget intact.
+        if mini_three
+            && moe_w4a8_layers == 27
+            && moe_hot_slots_per_layer > plan.desc.n_expert
+            && moe_gather_rows_supported
+            && resident_moe
+        {
+            for staging in moe.iter_mut().flatten() {
+                staging.use_resident_banks();
+            }
+        }
+
         // If any layer wanted `shexp_in_slot0` but did NOT get a hot slice (e.g. staging/hot-tier
         // skipped), clear `shexp_in_slot0` so `pf_moe` runs `shexp` cleanly on CPU!
         for il in 0..plan.layers.len() {
@@ -6792,7 +6832,17 @@ impl Prefill {
             } else {
                 dual
             };
-            format!("{attn_identity}-pd{ns}-hot{moe_hot_slots_per_layer}-dual{dual}")
+            let mut identity =
+                format!("{attn_identity}-pd{ns}-hot{moe_hot_slots_per_layer}-dual{dual}");
+            // A wider output bank groups routed contributions differently.
+            // Include the realized per-session geometry after allocation.
+            if moe.iter().flatten().any(|bank| bank.w.len == 0) {
+                for bank in &moe {
+                    let bytes = bank.as_ref().map_or(0, |b| b.y.len);
+                    identity.push_str(&format!("-y{bytes}"));
+                }
+            }
+            identity
         } else {
             attn_identity
         };
@@ -6815,7 +6865,7 @@ impl Prefill {
             minicpm5_w4a8: native_multi_pd_eligible(&plan.desc) && moe_w4a8_layers == 27,
             unsplit_moe,
             early_stream: std::env::var("OXE_NPU_EARLY_STREAM").as_deref() == Ok("1"),
-            resident_moe: std::env::var("OXE_NPU_RESIDENT_MOE").as_deref() == Ok("1"),
+            resident_moe,
             attn_supported,
             attn_v2_supported,
             attn_mode,
@@ -7320,15 +7370,16 @@ impl Prefill {
     pub(crate) fn launch_bank_pair(
         &self,
         session: usize,
-        first: oxn::MoeFfnArgs,
-        second: oxn::MoeFfnArgs,
+        first: &MoeBatchPlan,
+        second: &MoeBatchPlan,
     ) -> WaveLaunch {
         debug_assert!(self.moe_pass_enabled(session));
         let job = MoeDispatch {
             session,
-            first,
-            split: None,
-            next_bank: Some(second),
+            first: first.args_a,
+            split: first.args_b,
+            next_bank: Some(second.args_a),
+            next_split: second.args_b,
         };
         WaveLaunch::new(usize::from(self.enqueue_moe(job).is_ok()), 1)
     }
@@ -7341,6 +7392,7 @@ impl Prefill {
                 first: wave.args_a,
                 split: wave.args_b,
                 next_bank: None,
+                next_split: None,
             };
             return WaveLaunch::new(usize::from(self.enqueue_moe(job).is_ok()), 1);
         }
@@ -7364,6 +7416,7 @@ impl Prefill {
             first: args,
             split: None,
             next_bank: None,
+            next_split: None,
         })
     }
 
@@ -10973,6 +11026,8 @@ mod tests {
         assert!(bb_on.supports_gemm_native_quant());
         assert!(bb_on.supports_batch());
         assert!(bb_on.supports_full_pass());
+        assert!(bb_on.supports_vtcm_ffn());
+        assert!(bb_on.supports_multi_ffn());
         assert!(bb_on.supports_w8a8());
         assert!(bb_on.supports_hc_out_act());
 
@@ -14749,6 +14804,17 @@ mod tests {
                     }
                 }
             }
+            let mut resident = stg;
+            resident.use_resident_banks();
+            let [a, b] = [resident.half_view(0), resident.half_view(1)];
+            assert_eq!((a.x_slot, a.y_slot, a.d_slot), (8, 7, 7));
+            assert_eq!((a.w_len, b.w_len), (0, 0));
+            assert_eq!(a.x_base + a.x_len, b.x_base);
+            assert_eq!(b.x_base + b.x_len, w_buf.len);
+            assert_eq!(a.y_base + a.y_len, b.y_base);
+            assert_eq!(b.y_base + b.y_len, a.d_base);
+            assert_eq!(a.d_base + a.d_len, b.d_base);
+            assert_eq!(b.d_base + b.d_len, xyd_buf.len);
         }
 
         // 2. End-to-end coalesced `MoeStaging` (`x_slot == y_slot == d_slot`) parity through

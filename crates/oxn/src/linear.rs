@@ -321,6 +321,8 @@ impl Session {
 }
 
 struct BackendState {
+    #[cfg(test)]
+    last_batch: Option<BatchArgs>,
     be: Box<dyn Backend>,
     /// One shared command mapping per session, including full passes.
     batch_cmd: Vec<Option<Buf>>,
@@ -426,6 +428,10 @@ impl BackendState {
             } else {
                 self.be.batch(session, &args)?
             };
+            #[cfg(test)]
+            {
+                self.last_batch = Some(args);
+            }
             tot.wall_s += s.wall_s;
             tot.dsp_us = tot.dsp_us.saturating_add(s.dsp_us);
             tot.pcycles = tot.pcycles.saturating_add(s.pcycles);
@@ -446,6 +452,8 @@ pub struct MoeDispatch {
     pub first: MoeFfnArgs,
     pub split: Option<MoeFfnArgs>,
     pub next_bank: Option<MoeFfnArgs>,
+    /// Optional second descriptor table of the second physical bank.
+    pub next_split: Option<MoeFfnArgs>,
 }
 
 /// One FIFO entry per bank, with physical RPC statistics charged once.
@@ -466,15 +474,21 @@ impl MoeDispatch {
     }
 
     pub fn run(&self, ctx: &NpuCtx) -> Result<GemmStats, String> {
+        if self.next_bank.is_none() && self.next_split.is_some() {
+            return Err("npu: missing second MoE bank".into());
+        }
         if self.split.is_none() && self.next_bank.is_none() {
             return ctx.run_moe_ffn(self.session, &self.first);
         }
         if !ctx.full_pass || ctx.packing_failed {
             return Err("npu: resident MoE pass unavailable".into());
         }
-        let mut cmds = [BatchCmd::moe_ffn(&self.first); 3];
+        let mut cmds = [BatchCmd::moe_ffn(&self.first); 4];
         let mut count = 1;
-        for args in [self.split, self.next_bank].into_iter().flatten() {
+        for args in [self.split, self.next_bank, self.next_split]
+            .into_iter()
+            .flatten()
+        {
             cmds[count] = BatchCmd::moe_ffn(&args);
             count += 1;
         }
@@ -511,6 +525,71 @@ impl MoeDispatch {
             1
         }
     }
+}
+
+// The private builder emits all gates before all down partials. Interleave
+// only one-to-one edges. Each down writes a distinct output chunk and the
+// host still sums those chunks in the original order.
+fn interleave_private_edges(cmds: &mut [BatchCmd], chunks: usize, vtcm: u32) -> bool {
+    if !(2..=BATCH_MAX as usize / 2).contains(&chunks) || cmds.len() != 2 * chunks {
+        return false;
+    }
+    let (gates, downs) = cmds.split_at(chunks);
+    if gates
+        .iter()
+        .zip(downs)
+        .any(|(&g, &d)| crate::ffn_edge_bytes(&[g, d], vtcm).is_none())
+    {
+        return false;
+    }
+    for i in 1..chunks {
+        cmds[2 * i - 1..chunks + i].rotate_right(1);
+    }
+    true
+}
+
+/// Split private W8A8 edges on complete 32-token tiles. The activation
+/// layout is row-major within each K chunk. Emit down tiles in that same
+/// order so the returned OutLayout describes one contiguous output.
+fn tiled_edges(cmds: &[BatchCmd], chunks: usize, vtcm: u32) -> Option<Vec<BatchCmd>> {
+    if chunks == 0
+        || cmds.len() != 2 * chunks
+        || cmds.iter().any(|cmd| cmd.op != crate::OP_GEMM_W8A8)
+    {
+        return None;
+    }
+    let (gates, downs) = cmds.split_at(chunks);
+    let rows = cmds[0].a[6];
+    let kc = downs[0].a[7];
+    if kc == 0 || kc > 8192 || !rows.is_multiple_of(32) {
+        return None;
+    }
+    let tile = (1u32 << 20).checked_div(kc)?.min(512) / 32 * 32;
+    let count = cmds.len().checked_mul(rows.div_ceil(tile) as usize)?;
+    if rows <= tile || count > BATCH_MAX as usize {
+        return None;
+    }
+    let mut result = Vec::with_capacity(count);
+    for (&g, &d) in gates.iter().zip(downs) {
+        if g.a[6] != rows || d.a[6] != rows || d.a[7] != kc {
+            return None;
+        }
+        for start in (0..rows).step_by(tile as usize) {
+            let mut pair = [g, d];
+            let advance =
+                |off: u32, width: u32| off.checked_add(start.checked_mul(width)?.checked_mul(2)?);
+            for cmd in &mut pair {
+                cmd.a[6] = (rows - start).min(tile);
+                cmd.a[1] = advance(cmd.a[1], cmd.a[7])?;
+            }
+            pair[0].a[5] = advance(g.a[5], kc)?;
+            pair[1].a[5] = advance(d.a[5], d.a[8])?;
+            pair[1].a[10] &= !W8A8_F_YCOL;
+            crate::ffn_edge_bytes(&pair, vtcm)?;
+            result.extend(pair);
+        }
+    }
+    Some(result)
 }
 
 pub struct NpuCtx {
@@ -723,6 +802,8 @@ impl NpuCtx {
             vtcm_ffn: std::env::var("OXN_WAVE18_FFN").is_ok_and(|s| s == "1")
                 && backend.supports_vtcm_ffn(),
             backend: Arc::new(Mutex::new(BackendState {
+                #[cfg(test)]
+                last_batch: None,
                 be: backend,
                 batch_cmd: vec![None; n],
                 active_hold_session: None,
@@ -1817,7 +1898,7 @@ impl NpuCtx {
         }
         let nchunks = down.k / down.kc;
         let out = self.sess[session].out;
-        let out_lay = OutLayout {
+        let mut out_lay = OutLayout {
             t_pad: mid_act.lay.t_pad,
             o: down.o,
             nchunks,
@@ -1961,9 +2042,28 @@ impl NpuCtx {
             Self::push_linear_cmds(down, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
             // Only this builder owns the intermediate. Generic command lists
             // promise observable writes, even for an identical pair.
-            if self.vtcm_ffn && crate::ffn_edge_bytes(&cmds, st.be.vtcm_bytes()).is_some() {
+            let multi = self.vtcm_ffn
+                && hc.is_none()
+                && x.slot != out.slot
+                && x.slot != mid_act.slot
+                && st.be.supports_multi_ffn();
+            if let Some(tiles) = multi
+                .then(|| tiled_edges(&cmds, nchunks, st.be.vtcm_bytes()))
+                .flatten()
+            {
+                out_lay.ycol = false;
+                (
+                    st.submit_with_prepare(session, &tiles, crate::BATCH_F_MULTI_FFN, prepare)?,
+                    1,
+                )
+            } else if self.vtcm_ffn && crate::ffn_edge_bytes(&cmds, st.be.vtcm_bytes()).is_some() {
                 (
                     st.submit_with_prepare(session, &cmds, crate::BATCH_F_VTCM_FFN, prepare)?,
+                    1,
+                )
+            } else if multi && interleave_private_edges(&mut cmds, nchunks, st.be.vtcm_bytes()) {
+                (
+                    st.submit_with_prepare(session, &cmds, crate::BATCH_F_MULTI_FFN, prepare)?,
                     1,
                 )
             } else if prepare.is_some() && !self.full_pass {
@@ -5492,12 +5592,52 @@ mod tests {
     }
 
     #[test]
+    fn private_edges_require_one_consumer_per_chunk() {
+        let gate = |off| {
+            BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                y_slot: 2,
+                y_off: off,
+                t: 32,
+                k: 64,
+                o: 128,
+                flags: crate::W8A8_F_SWIGLU,
+                ..Default::default()
+            })
+        };
+        let down = |off| {
+            BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                x_slot: 2,
+                x_off: off,
+                t: 32,
+                k: 64,
+                o: 64,
+                flags: crate::W8A8_F_X_TILES,
+                ..Default::default()
+            })
+        };
+        let mut cmds = [
+            gate(0),
+            gate(4096),
+            gate(8192),
+            down(0),
+            down(4096),
+            down(8192),
+        ];
+        let original = cmds.map(|c| c.a);
+        assert!(!super::interleave_private_edges(&mut cmds, 3, 1 << 20));
+        assert_eq!(cmds.map(|c| c.a), original);
+        assert!(super::interleave_private_edges(&mut cmds, 3, 8 << 20));
+        assert_eq!(cmds.map(|c| c.a), [0, 3, 1, 4, 2, 5].map(|i| original[i]));
+    }
+
+    #[test]
     fn ready_bank_pair_preserves_fifo_on_failure() {
         let mut job = super::MoeDispatch {
             session: 0,
             first: Default::default(),
             split: None,
             next_bank: None,
+            next_split: None,
         };
         assert!(!job.try_append_bank(1, Default::default()));
         assert!(job.try_append_bank(0, Default::default()));
@@ -7668,6 +7808,79 @@ mod tests {
         assert!(row.iter().all(|v| v.is_finite()));
     }
 
+    #[test]
+    fn run_swiglu_and_down_multi_ffn_matches_materialized_chunks() {
+        for t in [64, 544] {
+            let (k, ff) = (128, 384);
+            let fmt = DenseWFmt::W8A8 {
+                k_blk: 64,
+                fwht64: true,
+                two_pass: true,
+            };
+            let mut ctx = NpuCtx::new(
+                Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+                NpuConfig {
+                    kc_max: k,
+                    max_blob_bytes: 8 * fmt.strip_bytes(k),
+                    act_bytes: 1 << 20,
+                    out_bytes: 1 << 20,
+                    ..emu_cfg(64 << 20, 1, WFmt::W8, 0)
+                },
+            )
+            .unwrap();
+            let rows = |o, k| MatRows {
+                o,
+                k,
+                data: (0..o * k)
+                    .map(|i| ((i * 19 % 73) as f32 - 36.) * 0.003)
+                    .collect(),
+            };
+            let gu = ctx
+                .add_linear_w8a8_rows_on_session_aligned(
+                    "gu",
+                    &rows(2 * ff, k),
+                    64,
+                    true,
+                    true,
+                    Some(0),
+                    8,
+                )
+                .unwrap()
+                .unwrap();
+            let dn = ctx
+                .add_linear_w8a8_rows_on_session("down", &rows(k, ff), 64, true, true, Some(0))
+                .unwrap()
+                .unwrap();
+            let x = ctx.act_zero_pad(0, 0, t, k, k).unwrap();
+            let mid = ctx.act_zero_pad(0, 1, t, ff, k).unwrap();
+            let input = rows(t, k);
+            for (m, row) in input.data.chunks_exact(k).enumerate() {
+                // SAFETY: exclusive complete row in the allocated activation.
+                unsafe { x.put(m, 0, row) };
+            }
+            let run = |ctx: &NpuCtx| {
+                let out = ctx.run_swiglu_and_down(&gu, &dn, &x, &mid).unwrap();
+                let mut values = vec![0.; t * k];
+                for (m, row) in values.chunks_exact_mut(k).enumerate() {
+                    // SAFETY: the synchronous submission has completed.
+                    unsafe { out.row(m, 0, row) };
+                }
+                values
+            };
+            ctx.vtcm_ffn = false;
+            let reference = run(&ctx);
+            assert!(reference.iter().any(|&v| v != 0.));
+            ctx.vtcm_ffn = true;
+            let before = ctx.stats().calls;
+            assert_eq!(run(&ctx), reference);
+            assert_eq!(ctx.stats().calls - before, 1);
+            let batch = ctx.backend.lock().unwrap().last_batch.unwrap();
+            assert_eq!(
+                (batch.flags, batch.count),
+                (crate::BATCH_F_MULTI_FFN, if t == 64 { 6 } else { 12 })
+            );
+        }
+    }
     #[test]
     fn run_swiglu_and_down_w8a8_single_batch_matches_ref_and_gates_caps() {
         let (t, k, ff) = (64usize, 128usize, 128usize);

@@ -3836,6 +3836,7 @@ impl Qwen4NpuPrefill {
                 first: args,
                 split: None,
                 next_bank: second,
+                next_split: None,
             },
             bank,
         );
@@ -9663,6 +9664,7 @@ mod tests {
             },
             split: None,
             next_bank: None,
+            next_split: None,
         };
         for (claimed, session) in [(false, 0), (true, 0), (false, 1)] {
             let mut s = AsyncSlot::default();

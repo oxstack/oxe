@@ -10013,7 +10013,7 @@ impl<'a> Engine<'a> {
                 } else if stage_only {
                     // No completion owed yet. The caller submits both banks
                     // after the second pack, or falls back for both on fault.
-                    debug_assert!(wave.args_b.is_none() && !join_previous);
+                    debug_assert!(!join_previous && !split_ab);
                     staged = true;
                 } else if join_previous {
                     // Bank A was already submitted. Join only if the worker
@@ -16255,11 +16255,7 @@ impl<'a> Engine<'a> {
             // (start_w == 1) must be drained before repacking bank zero.
             let session = npu.moe_session_for_layer(l);
             let first = w - (w - start_w) % 2;
-            let pair = npu.resident_moe
-                && first + 1 < n_waves
-                && plan.waves[first].args_b.is_none()
-                && plan.waves[first + 1].args_b.is_none()
-                && npu.moe_pass_enabled(session);
+            let pair = npu.resident_moe && first + 1 < n_waves && npu.moe_pass_enabled(session);
             // Only the second single-table wave in a local pair can
             // join a successful predecessor. Only T0 consumes this flag.
             let join_previous = !pair
@@ -16288,7 +16284,7 @@ impl<'a> Engine<'a> {
             );
             if pair && ctx.tid == 0 && w != first {
                 let launch = if rpcs[first].complete && rpcs[w].complete {
-                    npu.launch_bank_pair(session, plan.waves[first].args_a, plan.waves[w].args_a)
+                    npu.launch_bank_pair(session, &plan.waves[first], &plan.waves[w])
                 } else {
                     WaveLaunch::default()
                 };
@@ -16305,7 +16301,7 @@ impl<'a> Engine<'a> {
                 }
             }
             // Run once after both banks launch, including paired RPCs.
-            if w == 1 && n_cpu != 0 {
+            if (!pair || w != first) && (w == 1 || (pair && first == 1)) && n_cpu != 0 {
                 run_tail(ctx, ts);
             }
             if w >= 1 && w + 1 == n_waves {

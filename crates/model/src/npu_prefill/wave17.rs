@@ -76,12 +76,12 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
         let d = ctx.alloc_aux_buf(0, 4096).unwrap();
         let bytes = oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, 64, 64);
         let w = ctx
-            .alloc_aux_buf(0, (9 * bytes).div_ceil(4096) * 4096)
+            .alloc_aux_buf(0, (12 * bytes).div_ceil(4096) * 4096)
             .unwrap();
-        // SAFETY: nine contiguous packed matrices and three aligned descriptors
+        // SAFETY: twelve contiguous packed matrices and four aligned descriptors
         // fit in these dedicated mappings. No command is in flight.
         unsafe {
-            for (n, mat) in std::slice::from_raw_parts_mut(w.ptr, 9 * bytes)
+            for (n, mat) in std::slice::from_raw_parts_mut(w.ptr, 12 * bytes)
                 .chunks_exact_mut(bytes)
                 .enumerate()
             {
@@ -90,7 +90,7 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
                     .collect();
                 oxn::wfmt::pack_moe_w4a8_from_f32(mat, &raw, 64, 64);
             }
-            [0u32, 1, 2].map(|i| {
+            [0u32, 1, 2, 3].map(|i| {
                 let d_off = i * 128;
                 d.ptr
                     .add(d_off as usize)
@@ -179,23 +179,19 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
         }
         results.extend(snapshot(mid_buf, 4096 * chunks));
         results.extend(snapshot(out, 4096 * chunks));
-        if let Some([a, b, c]) = moe {
+        if let Some([a, b, c, d]) = moe {
             if batched {
                 let mut banks = [a, c].map(|args_a| MoeBatchPlan {
                     args_a,
                     ..Default::default()
                 });
                 banks[0].args_b = Some(b);
+                banks[1].args_b = Some(d);
                 let mut counts = [1, 1];
                 if prefill.moe_pass_enabled(0) {
-                    let mut job = MoeDispatch {
-                        session: 0,
-                        first: a,
-                        split: Some(b),
-                        next_bank: None,
-                    };
-                    assert!(job.try_append_bank(0, c));
-                    prefill.enqueue_moe(job).unwrap();
+                    let launch = prefill.launch_bank_pair(0, &banks[0], &banks[1]);
+                    assert!(launch.complete);
+                    assert_eq!(launch.pending, 1);
                 } else {
                     counts = banks
                         .each_ref()
@@ -206,7 +202,7 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
                     if ctx.full_pass_enabled() {
                         [1, 1]
                     } else {
-                        [2, 1]
+                        [2, 2]
                     }
                 );
                 for _ in 0..counts.iter().sum::<usize>() {
@@ -214,15 +210,16 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
                 }
                 assert_eq!(
                     prefill.moe_calls.load(Ordering::Relaxed),
-                    if ctx.full_pass_enabled() { 1 } else { 3 }
+                    if ctx.full_pass_enabled() { 1 } else { 4 }
                 );
                 assert!(prefill.wait_moe_ffn().is_err());
             } else {
                 ctx.run_moe_ffn(0, &a).unwrap();
                 ctx.run_moe_ffn(0, &b).unwrap();
                 ctx.run_moe_ffn(0, &c).unwrap();
+                ctx.run_moe_ffn(0, &d).unwrap();
             }
-            results.extend(snapshot(out, 12288));
+            results.extend(snapshot(out, 16384));
         }
         (results, usage.invocations.swap(0, Ordering::Relaxed))
     };
@@ -239,14 +236,14 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
         actual.iter().zip(&reference).position(|(x, y)| x != y),
         None
     );
-    assert_eq!(standalone, if routed { 15 } else { 10 });
+    assert_eq!(standalone, if routed { 16 } else { 10 });
     assert_eq!(
         calls,
         if routed {
             if ctx.full_pass_enabled() {
                 4
             } else {
-                6
+                7
             }
         } else {
             3
@@ -261,13 +258,17 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
     } else {
         assert_eq!(usage.full_submissions.load(Ordering::Relaxed), 0);
     }
-    if let Some([a, b, _]) = moe.filter(|_| prefill.moe_pass_enabled(0)) {
+    if let Some([a, b, _, _]) = moe.filter(|_| prefill.moe_pass_enabled(0)) {
         let expected = snapshot(out, 8192);
         // Overwrite both outputs with QKV before testing the two-bank job.
         execute_batch_gemms(&ctx, 8 << 20, out, store, qkv.iter(), &x).unwrap();
         assert_ne!(snapshot(out, 8192), expected);
         let before = usage.full_submissions.load(Ordering::Relaxed);
-        let launch = prefill.launch_bank_pair(0, a, b);
+        let banks = [a, b].map(|args_a| MoeBatchPlan {
+            args_a,
+            ..Default::default()
+        });
+        let launch = prefill.launch_bank_pair(0, &banks[0], &banks[1]);
         assert!(launch.complete);
         assert_eq!(launch.pending, 1);
         for _ in 0..2 {

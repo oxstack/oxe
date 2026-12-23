@@ -40,6 +40,10 @@ impl CodeId {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_gemv.spv"))
                 } else if m == 6 {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_six.spv"))
+                } else if m == 12 {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_twelve.spv"))
+                } else if m == 16 {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_sixteen.spv"))
                 } else if m == 9 {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_nine.spv"))
                 } else if m >= 8 {
@@ -110,7 +114,7 @@ struct Panel {
     cols: usize,
 }
 impl Panel {
-    fn record_greedy(&mut self, n: usize) -> Result<(), vk::Result> {
+    fn record_greedy(&mut self, n: usize, max_rows: usize) -> Result<(), vk::Result> {
         let q = &mut self.queue;
         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
         let bind = vk::PipelineBindPoint::COMPUTE;
@@ -126,7 +130,9 @@ impl Panel {
                 ffn: false,
             })?;
             let d = &q.device;
-            for (&batch, &(pipeline, _)) in BUCKETS.iter().zip(&q.variants) {
+            for active in 1..=max_rows {
+                let batch = bucket(active);
+                let pipeline = q.variants[BUCKETS.iter().position(|&b| b == batch).unwrap()].0;
                 let cmd = d.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(q.pool)
@@ -159,7 +165,7 @@ impl Panel {
                 };
                 barrier(compute, vk::AccessFlags::SHADER_READ);
                 d.cmd_bind_pipeline(cmd, bind, q.pipeline);
-                d.cmd_dispatch(cmd, self.cols as u32 / 128, batch as u32, 1);
+                d.cmd_dispatch(cmd, self.cols.div_ceil(256) as u32, active as u32, 1);
                 // One workgroup per row reduces block winners and the
                 // preceding panel's pair. Shape limits reserve bit 31.
                 barrier(
@@ -173,7 +179,7 @@ impl Panel {
                     0,
                     &(q.panel_start | (1 << 31)).to_ne_bytes(),
                 );
-                d.cmd_dispatch(cmd, 1, batch as u32, 1);
+                d.cmd_dispatch(cmd, 1, active as u32, 1);
                 barrier(vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
                 d.end_command_buffer(cmd)?;
                 self.greedy.push(cmd);
@@ -230,6 +236,8 @@ pub enum PackedOutput {
     Greedy,
     /// Only the lower half of the vocabulary. Caller must merge the CPU suffix.
     GreedyHalf,
+    /// Stop at an explicitly configured vocabulary panel boundary.
+    GreedyPrefix(usize),
     /// One full-vocabulary proposal with the top-two score margin.
     GreedyMargin,
 }
@@ -257,6 +265,15 @@ impl OwnedResidentPlan {
     /// Install the output rotation once and record a second pass per bucket.
     pub fn with_inverse(mut self, signs: &[u8]) -> R<Self> {
         let p = &mut self.plan;
+        let sg = p.subgroup_properties();
+        if !matches!(sg.subgroup_size, 32 | 64 | 128)
+            || !sg.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+            || !sg
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+        {
+            return Err("FITQ inverse requires 32/64/128-wide compute shuffle".into());
+        }
         if p.mode != Mode::Scaled
             || !p.shape.n.is_multiple_of(128)
             || signs.len() != p.shape.n / 8
@@ -282,7 +299,7 @@ impl OwnedResidentPlan {
         }
         for panel in &mut p.panels {
             panel
-                .record_greedy(p.shape.n)
+                .record_greedy(p.shape.n, p.shape.m)
                 .map_err(|e| format!("FITQ inverse: {e:?}"))?;
         }
         Ok(self)
@@ -359,6 +376,9 @@ impl OwnedResidentPlan {
 impl Plan {
     /// Native compute subgroup width of the device owning this plan.
     pub fn subgroup_size(&self) -> u32 {
+        self.subgroup_properties().subgroup_size
+    }
+    fn subgroup_properties(&self) -> vk::PhysicalDeviceSubgroupProperties<'static> {
         let owner = &self.panels[0].queue.owner;
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         // SAFETY: the queue retains its Vulkan 1.3 instance and physical device.
@@ -368,7 +388,7 @@ impl Plan {
                 &mut vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup),
             );
         }
-        subgroup.subgroup_size
+        subgroup
     }
     /// Explicit one-time upload from [K/16,N/16,W].
     pub fn upload(shape: Shape, mode: Mode, streams: &[u32]) -> R<Self> {
@@ -391,9 +411,21 @@ impl Plan {
         shape: Shape,
         mode: Mode,
         split: bool,
+        read: impl FnMut(usize, &mut [u32]) -> R<()>,
+    ) -> R<Self> {
+        if split && !shape.n.is_multiple_of(256) {
+            return Err("invalid FITQ split".into());
+        }
+        Self::load_prefix(shape, mode, if split { shape.n / 2 } else { shape.n }, read)
+    }
+    /// Place a panel boundary at the end of the GPU vocabulary prefix.
+    pub fn load_prefix(
+        shape: Shape,
+        mode: Mode,
+        prefix: usize,
         mut read: impl FnMut(usize, &mut [u32]) -> R<()>,
     ) -> R<Self> {
-        let mut plan = Self::allocate(shape, mode, None, split)?;
+        let mut plan = Self::allocate(shape, mode, None, prefix)?;
         let stride = shape.n / 16 * shape.code.tile_words();
         let mut offset = 0;
         for panel in &mut plan.panels {
@@ -419,9 +451,9 @@ impl Plan {
         if shape.stream_words()? != streams.len() {
             return Err("FITQ stream length".into());
         }
-        Self::allocate(shape, mode, Some(streams), false)
+        Self::allocate(shape, mode, Some(streams), shape.n)
     }
-    fn allocate(shape: Shape, mode: Mode, mut host: Option<Box<[u32]>>, split: bool) -> R<Self> {
+    fn allocate(shape: Shape, mode: Mode, mut host: Option<Box<[u32]>>, prefix: usize) -> R<Self> {
         shape.stream_words()?;
         let Shape { code, m, k, n } = shape;
         let blocks = k / 128;
@@ -437,27 +469,24 @@ impl Plan {
         } else {
             max_cols
         };
-        let max_cols = if split {
-            if !n.is_multiple_of(256) || mode != Mode::Scaled {
-                return Err("invalid FITQ split".into());
-            }
-            // Keep the number of descriptors bounded even for odd half widths.
-            let half = n / 2;
-            if half <= max_cols {
-                half
-            } else if half.is_multiple_of(256) && half / 2 <= max_cols {
-                half / 2
-            } else {
-                return Err("unsupported FITQ split width".into());
-            }
-        } else {
-            max_cols
-        };
-        let width = n.min(max_cols);
+        if prefix != n
+            && (prefix < n.div_ceil(2)
+                || prefix > n
+                || !prefix.is_multiple_of(128)
+                || !n.is_multiple_of(128)
+                || mode != Mode::Scaled)
+        {
+            return Err("invalid FITQ split".into());
+        }
+        let width = prefix.min(max_cols);
         let capacity = bucket(m);
         let input_words = 6 + n + capacity * blocks * 34 + 128 + n / 32;
-        for start in (0..n).step_by(max_cols) {
-            let cols = (n - start).min(max_cols);
+        for start in (0..prefix)
+            .step_by(max_cols)
+            .chain((prefix..n).step_by(max_cols))
+        {
+            let end = if start < prefix { prefix } else { n };
+            let cols = (end - start).min(max_cols);
             let kernel_for = |batch: usize| {
                 let rows = projection_rows(batch, n);
                 Kernel {
@@ -484,12 +513,15 @@ impl Plan {
             // retains any imported allocation until vkFreeMemory completes.
             let mut queue = unsafe {
                 if let Some(first) = panels.first() {
+                    debug_assert!(start / 16 < 65536 && cols / 16 < 32768);
                     Queue::on_device(
                         first.queue.owner.clone(),
                         Some(External::Fitq(None)),
                         kernel_for(1),
                         Some(first.queue.buffers[1].handle),
-                        start as u32,
+                        // Both fields fit in 14 bits in units of 16 columns.
+                        // Panel zero uses the width in the shared header.
+                        ((start / 16) | ((cols / 16) << 16)) as u32,
                     )
                 } else {
                     Queue::init(Some(External::Fitq(host.take())), kernel_for(1))
@@ -678,12 +710,24 @@ impl Plan {
         // Ordered panels share activations. fitq2_inv_argmax.comp writes
         // data[dst] and data[dst+1] for the next panel or host readback.
         let greedy = output != PackedOutput::Full;
-        let panels = if output == PackedOutput::GreedyHalf {
-            let count = self.panels.len() / 2;
-            if self.width * count * 2 != n {
-                return Err("unaligned FITQ half".into());
-            }
-            &self.panels[..count]
+        let panels = if matches!(
+            output,
+            PackedOutput::GreedyHalf | PackedOutput::GreedyPrefix(_)
+        ) {
+            let prefix = match output {
+                PackedOutput::GreedyPrefix(v) => v,
+                _ => n / 2,
+            };
+            let mut end = 0;
+            let count = self
+                .panels
+                .iter()
+                .position(|p| {
+                    end += p.cols;
+                    end == prefix
+                })
+                .ok_or("unaligned FITQ prefix")?;
+            &self.panels[..=count]
         } else {
             &self.panels[..]
         };
@@ -691,7 +735,7 @@ impl Plan {
         self.commands.extend(panels.iter().map(|p| {
             let q = &p.queue;
             if greedy {
-                p.greedy[index]
+                p.greedy[rows - 1]
             } else {
                 q.variants.get(index).map_or(q.cmd, |slot| slot.1)
             }
@@ -715,11 +759,11 @@ impl Plan {
         })
     }
 }
-const BUCKETS: [usize; 8] = [1, 4, 6, 8, 9, 16, 32, 64];
+const BUCKETS: [usize; 9] = [1, 4, 6, 8, 9, 12, 16, 32, 64];
 fn projection_rows(batch: usize, n: usize) -> usize {
     if batch == 1 {
         1
-    } else if matches!(batch, 6 | 9) {
+    } else if matches!(batch, 6 | 9 | 12 | 16) {
         batch
     } else if (batch >= 8 && n >= 65536) || (batch >= 16 && n >= 4096) {
         8

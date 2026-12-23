@@ -152,7 +152,7 @@ def search(args, tmp):
             rng.shuffle(good)
             for r in good:
                 r["samples"].append(
-                    float(run(tmp / r["kernel"], str(r["n"]), str(args.ms)))
+                    float(run(tmp / r["kernel"], str(r["n"]), str(args.ms), str(args.tile)))
                 )
         for r in good:
             r["ns"] = median(r["samples"])
@@ -186,6 +186,7 @@ if __name__ == "__main__":
     p.add_argument("--out", default="results")
     p.add_argument("--warm-ms", type=int, default=10000)
     p.add_argument("--ms", type=int, default=60)
+    p.add_argument("--tile", type=int, choices=range(1, 9), default=8)
     p.add_argument("--rounds", type=int, default=5)
     args = p.parse_args()
     if min(args.rounds, args.ms, args.warm_ms) < 1:

@@ -232,10 +232,13 @@ fitq_bf16_decode:
         ldp q5,q\next,[\ptr]
         add \ptr,\ptr,#32
     .else
-        mov v5.16b,v\next\().16b
+        shll v0.4s,v\next\().4h,#16
+        shll2 v1.4s,v\next\().8h,#16
     .endif
-    shll v0.4s,v5.4h,#16
-    shll2 v1.4s,v5.8h,#16
+    .if !\paired || (\lane % 2) == 0
+        shll v0.4s,v5.4h,#16
+        shll2 v1.4s,v5.8h,#16
+    .endif
     update_lane v2,\lane,\lo,\hi
 .endm
 .macro decode_k lane,paired
