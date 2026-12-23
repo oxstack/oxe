@@ -685,6 +685,9 @@ struct Interruptible<'a> {
     cancel: &'a AtomicBool,
 }
 impl image_dit::ideogram46::Weights for Interruptible<'_> {
+    fn recycle(&self, output: Vec<f32>) {
+        self.backend.recycle(output);
+    }
     fn cancellation(&self) -> Option<&AtomicBool> {
         Some(self.cancel)
     }
@@ -855,6 +858,23 @@ impl Job {
         if !matches!(manifest, Manifest::Klein{npu_dit:true,..} if packed_cpu) {
             stages.release_npu();
         }
+        let mut session = None;
+        let mut prompt = None;
+        let enabled = matches!(
+            manifest,
+            Manifest::Ideogram {
+                hmx: Some(Hmx::W8A8),
+                ..
+            }
+        ) && threshold > 0.
+            && std::env::var("OXE_IDEOGRAM_RAM_CACHE").as_deref() != Ok("0")
+            && std::env::var_os("OXE_IDEOGRAM_CACHE").is_none_or(|p| p.is_empty());
+        let available = if enabled {
+            oxn::linear::stream::HostWeights::available()
+        } else {
+            0
+        };
+        let (keep_host, mut warm) = stages.take_ideogram(manifest, mode, enabled, available)?;
         for sample in 0..self.n {
             if cancel.load(Ordering::Relaxed) {
                 return Err("image job cancelled".into());
@@ -874,66 +894,82 @@ impl Job {
                     stats,
                     hmx,
                 } => {
-                    let mut device = if threshold > 0. && hmx.is_some() {
-                        match open_hmx() {
-                            Ok(dev) => Some(dev),
-                            Err(err) => {
-                                eprintln!("Ideogram using CPU/GPU fallback ({err})");
-                                None
+                    let mut spare = None;
+                    let (text, use_hmx) = if let Some(pair) = prompt.take() {
+                        pair
+                    } else {
+                        let mut device = if threshold > 0. && hmx.is_some() {
+                            match open_hmx() {
+                                Ok(dev) => Some(dev),
+                                Err(err) => {
+                                    eprintln!("Ideogram using CPU/GPU fallback ({err})");
+                                    None
+                                }
                             }
-                        }
-                    } else {
-                        None
-                    };
-                    let supports_w8 = device.as_mut().is_some_and(|dev| dev.supports_w8a8());
-                    let use_hmx =
-                        supports_w8 || (device.is_some() && matches!(hmx, Some(Hmx::Fp16)));
-                    let backend = if let Some(backend) = device.filter(|_| use_hmx) {
-                        qwen3_te::TeBackend::NpuGgml {
-                            backend,
-                            opts: qwen3_te::npu::NpuOpts {
-                                weights: if matches!(hmx, Some(Hmx::Fp16)) {
-                                    oxn::wfmt::WFmt::Fp16
-                                } else {
-                                    oxn::wfmt::WFmt::W8
+                        } else {
+                            None
+                        };
+                        let supports_w8 = device.as_mut().is_some_and(|dev| dev.supports_w8a8());
+                        let use_hmx =
+                            supports_w8 || (device.is_some() && matches!(hmx, Some(Hmx::Fp16)));
+                        let backend = if let Some(backend) = device.filter(|_| use_hmx) {
+                            qwen3_te::TeBackend::NpuGgml {
+                                backend,
+                                opts: qwen3_te::npu::NpuOpts {
+                                    weights: if matches!(hmx, Some(Hmx::Fp16)) {
+                                        oxn::wfmt::WFmt::Fp16
+                                    } else {
+                                        oxn::wfmt::WFmt::W8
+                                    },
+                                    budget_bytes: 320 << 20,
+                                    kc_max: 0,
+                                    pack_threads: threads,
+                                    io_threads: threads,
                                 },
-                                budget_bytes: 320 << 20,
-                                kc_max: 0,
-                                pack_threads: threads,
-                                io_threads: threads,
-                            },
+                            }
+                        } else if threshold > 0. {
+                            qwen3_te::TeBackend::CpuAuto
+                        } else {
+                            qwen3_te::TeBackend::CpuF32
+                        };
+                        let key = TextKey {
+                            file: Some(Stamp::read(text_encoder)?),
+                            prompt: self.prompt.clone(),
+                            mode: mode.into(),
+                            arithmetic: backend.arith(),
+                            threads,
+                            klein: false,
+                            edit: !refs.is_empty(),
+                            w4: matches!(hmx, Some(Hmx::W4A8)),
+                        };
+                        let mut backend = Some(backend);
+                        let text = stages
+                            .conditioning(key, || {
+                                Ok(Conditioning {
+                                    ctx: qwen3_te::ideogram46_with_precision(
+                                        text_encoder,
+                                        &self.prompt,
+                                        !refs.is_empty(),
+                                        threads,
+                                        backend.take().expect("single encoder load"),
+                                        matches!(hmx, Some(Hmx::W4A8)),
+                                    )?,
+                                    n: 0,
+                                    ctx_dim: 0,
+                                })
+                            })?
+                            .ctx;
+                        // On a prompt hit the encoder never consumed its device.
+                        if let Some(qwen3_te::TeBackend::NpuGgml { backend, .. }) = backend {
+                            spare = Some(backend);
                         }
-                    } else if threshold > 0. {
-                        qwen3_te::TeBackend::CpuAuto
-                    } else {
-                        qwen3_te::TeBackend::CpuF32
+                        (text, use_hmx)
                     };
-                    let key = TextKey {
-                        file: Some(Stamp::read(text_encoder)?),
-                        prompt: self.prompt.clone(),
-                        mode: mode.into(),
-                        arithmetic: backend.arith(),
-                        threads,
-                        klein: false,
-                        edit: !refs.is_empty(),
-                        w4: matches!(hmx, Some(Hmx::W4A8)),
-                    };
-                    let text = stages
-                        .conditioning(key, || {
-                            Ok(Conditioning {
-                                ctx: qwen3_te::ideogram46_with_precision(
-                                    text_encoder,
-                                    &self.prompt,
-                                    !refs.is_empty(),
-                                    threads,
-                                    backend,
-                                    matches!(hmx, Some(Hmx::W4A8)),
-                                )?,
-                                n: 0,
-                                ctx_dim: 0,
-                            })
-                        })?
-                        .ctx;
+                    if sample + 1 < self.n {
+                        prompt = Some((text.clone(), use_hmx));
+                    }
+                    let spare = std::cell::RefCell::new(spare);
+                    let open = || spare.borrow_mut().take().map_or_else(open_hmx, Ok);
                     let mut packed = vec![];
                     let mut grids = vec![];
                     let vae_stamp = Stamp::read(vae)?;
@@ -965,8 +1001,17 @@ impl Job {
                                     Hmx::Fp16 => image_npu::plan::ImageFormat::Fp16,
                                 };
                                 let mut hmx =
-                                    image_npu::hybrid::IdeogramHmx::new(&source, &open_hmx, format)
+                                    image_npu::hybrid::IdeogramHmx::new(&source, &open, format)
                                         .with_cache(transformer);
+                                hmx.resume(
+                                    session
+                                        .take()
+                                        .filter(|(stamp, _)| stamp == &key)
+                                        .map(|(_, s)| s),
+                                    warm.take()
+                                        .filter(|(stamp, _)| stamp == &key)
+                                        .map(|(_, host)| host),
+                                );
                                 hmx.cancel = Some(cancel);
                                 hmx
                             });
@@ -975,17 +1020,30 @@ impl Job {
                                 None => &source,
                             };
                             let weights = Interruptible { backend, cancel };
-                            Sampling {
+                            let result = Sampling {
                                 graph: Graph::native(threads),
                                 weights: &weights,
                                 grid,
                                 steps,
                                 threshold,
                             }
-                            .run(text, &packed, &grids, seed)?
+                            .run(text, &packed, &grids, seed)?;
+                            if let Some(hmx) = accelerated {
+                                if sample + 1 < self.n {
+                                    session = hmx.into_session().map(|s| (key.clone(), s));
+                                } else if keep_host {
+                                    if let Some(host) = hmx.into_host() {
+                                        if oxn::linear::stream::HostWeights::available() >= 10 << 30
+                                        {
+                                            stages.ideogram_w8 =
+                                                Some((key.clone(), mode.into(), host));
+                                        }
+                                    }
+                                }
+                            }
+                            result
                         };
-                        // Only retain streamed files. Large GGUF mappings and device
-                        // weight caches must remain stage-local.
+                        // Keep GGUF mappings and device sessions request-local.
                         if stages.can_keep_transformer()
                             && transformer.extension().is_none_or(|e| e != "gguf")
                             && !cfg!(all(target_os = "macos", target_arch = "aarch64"))

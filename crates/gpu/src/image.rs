@@ -123,26 +123,26 @@ pub(super) fn open_compute(
                 {
                     return None;
                 }
+                if code == ATTN || code == ATTN_HALF {
+                    let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
+                    i.get_physical_device_properties2(
+                        p,
+                        &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sub),
+                    );
+                    if sub.subgroup_size != 128
+                        || !sub.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+                        || !sub
+                            .supported_operations
+                            .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+                    {
+                        return None;
+                    }
+                }
                 i.get_physical_device_queue_family_properties(p)
                     .iter()
                     .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
                     .map(|q| (p, q as u32))
             })?;
-        if code == ATTN || code == ATTN_HALF {
-            let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
-            i.get_physical_device_properties2(
-                p,
-                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sub),
-            );
-            if sub.subgroup_size != 128
-                || !sub.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
-                || !sub
-                    .supported_operations
-                    .contains(vk::SubgroupFeatureFlags::SHUFFLE)
-            {
-                return None;
-            }
-        }
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.])];

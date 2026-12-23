@@ -810,7 +810,10 @@ fn attention_f64_rows(
 }
 
 /// One lazily opened PD for all synchronous projections in a generation.
+pub struct IdeogramSession(crate::backend::HmxWindow);
+
 pub struct IdeogramHmx<'a> {
+    host: std::cell::Cell<Option<oxn::linear::stream::HostWeights>>,
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     source: &'a dyn image_dit::ideogram46::Weights,
     open: &'a dyn Fn() -> Result<Box<dyn oxn::Backend>, String>,
@@ -820,6 +823,21 @@ pub struct IdeogramHmx<'a> {
     cache: std::cell::Cell<Option<oxn::linear::stream::Cache>>,
 }
 impl<'a> IdeogramHmx<'a> {
+    pub fn resume(
+        &mut self,
+        session: Option<IdeogramSession>,
+        host: Option<oxn::linear::stream::HostWeights>,
+    ) {
+        *self.current.get_mut() = session.map(|s| s.0);
+        self.host.set(host);
+    }
+    pub fn into_session(self) -> Option<IdeogramSession> {
+        self.current.into_inner().map(IdeogramSession)
+    }
+    pub fn into_host(self) -> Option<oxn::linear::stream::HostWeights> {
+        self.current.into_inner()?.window.take_host()
+    }
+
     pub fn with_cache(mut self, model: &std::path::Path) -> Self {
         let cache = oxn::linear::stream::Cache::open(model, &format!("dit-{:?}", self.format));
         self.disk_cache = cache.is_some();
@@ -837,6 +855,7 @@ impl<'a> IdeogramHmx<'a> {
             open,
             format,
             current: Default::default(),
+            host: Default::default(),
             disk_cache: false,
             cache: Default::default(),
             cancel: None,
@@ -876,6 +895,11 @@ impl oxn::linear::WeightRows for ImageRows {
     }
 }
 impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
+    fn recycle(&self, output: Vec<f32>) {
+        if let Some(w) = self.current.borrow_mut().as_mut() {
+            w.window.recycle(output);
+        }
+    }
     fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>, String> {
         if !self.disk_cache
             || self.format != crate::plan::ImageFormat::W4A8
@@ -913,6 +937,9 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
                 self.format,
                 self.cache.take(),
             )?);
+            if let Some(host) = self.host.take() {
+                current.as_mut().unwrap().window.restore_host(host);
+            }
         }
         let window = current.as_mut().unwrap();
         window.hint(key);
