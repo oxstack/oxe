@@ -655,6 +655,7 @@ mod aarch64 {
             b.scale = 2.;
         }
         for code in [
+            CodeId::T1p5,
             CodeId::Fq2,
             CodeId::Fq2p5,
             CodeId::Fq3,
@@ -690,7 +691,9 @@ mod aarch64 {
             let mut backend = Prefill::Emulator(&mut emu);
             let mut stage = npu::staging(&mut backend, MINI)?;
             npu::Buffers::default().project(&mut stage, &mut actual, &m, &blocks)?;
-            assert!(expected.iter().all(|x| x.fract() == 0.));
+            if code != CodeId::T1p5 {
+                assert!(expected.iter().all(|x| x.fract() == 0.));
+            }
             equal(&expected, &actual);
         }
         assert_eq!(fitq::counters::scalar_fallbacks(), 0);

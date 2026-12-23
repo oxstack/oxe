@@ -1,6 +1,6 @@
 //! Explicit Hexagon v73 prefill. Never retry a failed RPC on CPU.
 use fitq::{activation::Activation128, code::CodeId, cpu::Projection, descriptor::TileOrder};
-use oxn::fitq::{Code, Output, Scale, Shape, Staging, Stats};
+use oxn::fitq::{Code, PreparedOutput, Shape, Staging, Stats};
 use std::io::{Error, Result};
 pub const UBATCH: usize = 2048;
 /// Allocate once per session, including both 64 MiB weight slots.
@@ -22,6 +22,7 @@ fn shape(p: &Projection<'_>, tokens: usize) -> Result<Shape> {
         return Err(unsupported());
     }
     let code = match plan.code {
+        CodeId::T1p5 => Code::T1p5,
         CodeId::Fq2p5 => Code::Fq2p5,
         CodeId::Fq3p5 => Code::Fq3p5,
         CodeId::Fq6 => Code::Fq6,
@@ -63,13 +64,106 @@ pub(super) fn expert<'a>(
         down_signs: Some(row[2].signs),
     })
 }
-#[derive(Default)]
-struct Host {
-    x: Vec<i8>,
-    alpha: Vec<f32>,
-    y: Vec<f32>,
+use crate::fitq_experts::{parallel, CpuTeam};
+type Team<'a> = Option<&'a CpuTeam<'a>>;
+fn copy(
+    team: Team<'_>,
+    src: &[u8],
+    dst: &mut [u8],
+    limit: usize,
+) -> std::result::Result<(), String> {
+    if src.len() != dst.len() {
+        return Err("FITQ length mismatch".into());
+    }
+    parallel(
+        team.filter(|_| src.len() >= limit),
+        dst,
+        65536,
+        |off, part| {
+            part.copy_from_slice(&src[off..off + part.len()]);
+            Ok(())
+        },
+    )
+    .map_err(|e| e.to_string())
 }
-thread_local! {static HOST:std::cell::RefCell<Host>=std::cell::RefCell::default();}
+pub(super) fn submit(
+    stage: &mut Staging<'_>,
+    team: Team<'_>,
+    p: &Projection<'_>,
+    tokens: usize,
+    a: Option<&[Activation128]>,
+    qfloat: bool,
+) -> Result<()> {
+    let s = shape(p, tokens)?;
+    let signs = p.out_signs.ok_or_else(unsupported)?;
+    if !p.plan.unit.is_normal()
+        || p.plan.unit <= 0.
+        || p.scales.len() != s.n
+        || signs.len() != s.n / 8
+        || !p.scales.iter().all(|&x| x.is_normal() && x > 0.)
+    {
+        return Err(unsupported());
+    }
+    let slot = stage
+        .prepare_buffers(s, true, a.is_none())
+        .map_err(Error::other)?;
+    if let Some(a) = a {
+        if a.len() != tokens * s.k / 128 {
+            return Err(unsupported());
+        }
+        // SAFETY: both types are repr(C) with identical q, scale, sum fields.
+        let blocks = unsafe {
+            std::slice::from_raw_parts(a.as_ptr().cast::<oxn::fitq::BlockAct>(), a.len())
+        };
+        let mut jobs: Vec<_> = slot
+            .croutons
+            .chunks_exact_mut(s.m * 128)
+            .zip(slot.sums.chunks_exact_mut(s.m))
+            .zip(slot.alphas.chunks_exact_mut(s.m))
+            .zip(blocks.chunks_exact(tokens))
+            .collect();
+        parallel(team, &mut jobs, 1, |_, part| {
+            for (((x, sum), alpha), src) in part {
+                if !src.iter().all(|v| {
+                    v.scale.is_normal() && v.scale > 0. && (-16384..=16384).contains(&v.sum)
+                }) {
+                    return Err(unsupported());
+                }
+                oxn::fitq::pack_crouton_k_block(x, sum, alpha, src, s.m).map_err(Error::other)?;
+            }
+            Ok(())
+        })?;
+    }
+    let (scales, tail) = slot.tail.split_at_mut(4 * (1 + s.n));
+    scales[..4].copy_from_slice(&p.plan.unit.to_le_bytes());
+    scales[4..].copy_from_slice(bytemuck::cast_slice(p.scales));
+    tail.copy_from_slice(signs);
+    copy(team, p.weights, slot.weights, 1 << 20).map_err(Error::other)?;
+    stage.submit_scaled(qfloat).map_err(Error::other)
+}
+pub(super) fn wait(
+    stage: &mut Staging<'_>,
+    team: Team<'_>,
+    tokens: usize,
+    out: &mut [f32],
+) -> Result<Stats> {
+    let mut padded = vec![];
+    let dst = if tokens.is_multiple_of(64) {
+        &mut *out
+    } else {
+        padded.resize(tokens.next_multiple_of(64) * (out.len() / tokens), 0.);
+        &mut padded
+    };
+    let stats = stage
+        .wait_with(PreparedOutput::Scaled(dst), |src, dst| {
+            copy(team, src, dst, 4 << 20)
+        })
+        .map_err(Error::other)?;
+    if !padded.is_empty() {
+        out.copy_from_slice(&padded[..out.len()])
+    }
+    Ok(stats)
+}
 /// Input is block-major A8; zero rows pad the last physical HMX stripe.
 pub fn project(
     stage: &mut Staging<'_>,
@@ -98,69 +192,19 @@ fn project_impl(
     out: &mut [f32],
     qfloat: bool,
 ) -> Result<Stats> {
-    let s = shape(p, tokens)?;
-    if !p.plan.unit.is_normal()
-        || p.plan.unit <= 0.
-        || p.scales.len() != s.n
-        || !p.scales.iter().all(|&s| s.is_normal() && s > 0.)
-    {
+    if out.len() != tokens.checked_mul(p.plan.n).ok_or_else(unsupported)? {
         return Err(unsupported());
     }
-    if a.len() != tokens * s.k / 128
-        || out.len() != tokens * s.n
-        || !a
-            .iter()
-            .all(|v| v.scale.is_normal() && v.scale > 0. && (-16384..=16384).contains(&v.sum))
-    {
-        return Err(unsupported());
-    }
-    HOST.with_borrow_mut(|Host { x, alpha, y }| {
-        x.resize(s.m * s.k, 0);
-        alpha.resize(s.m * s.k / 128, 1.);
-        x[tokens * s.k..].fill(0);
-        alpha[tokens * s.k / 128..].fill(1.);
-        for (b, block) in a.chunks_exact(tokens).enumerate() {
-            for (r, v) in block.iter().enumerate() {
-                x[r * s.k + b * 128..][..128].copy_from_slice(&v.q);
-                alpha[r * (s.k / 128) + b] = v.scale;
-            }
-        }
-        let scale = Scale {
-            alpha,
-            unit: p.plan.unit,
-            row: p.scales,
-            signs: p.out_signs.ok_or_else(unsupported)?,
-        };
-        let dst = if tokens == s.m {
-            &mut *out
-        } else {
-            y.resize(s.m * s.n, 0.);
-            y.as_mut_slice()
-        };
-        let stats = stage
-            .run(
-                s,
-                x,
-                p.weights,
-                if qfloat {
-                    Output::ScaledQFloat(scale, dst)
-                } else {
-                    Output::Scaled(scale, dst)
-                },
-            )
-            .map_err(Error::other)?;
-        if tokens != s.m {
-            out.copy_from_slice(&y[..out.len()]);
-        }
-        Ok(stats)
-    })
+    submit(stage, None, p, tokens, Some(a), qfloat)?;
+    wait(stage, None, tokens, out)
 }
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
     use fitq::{cpu::Backend, descriptor::MatrixPlan};
+    use oxn::fitq::Output;
     fn parity(stage: &mut Staging<'_>) {
-        for code in [CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6] {
+        for code in [CodeId::T1p5, CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6] {
             // A unit of two makes the CPU output the exact doubled centred integer dot.
             let plan = MatrixPlan {
                 code,
@@ -204,7 +248,14 @@ mod tests {
                 .run(shape(&p, 64).unwrap(), &q, &weights, Output::Raw(&mut raw))
                 .unwrap();
             for (i, (&v, &w)) in cpu.iter().zip(&raw).enumerate() {
-                assert_eq!(v, w as f32, "{code:?} lane {i}")
+                assert_eq!(
+                    v,
+                    shape(&p, 64)
+                        .unwrap()
+                        .code
+                        .scale_raw_block(w, a[i / 128].sum, 2.),
+                    "{code:?} lane {i}"
+                )
             }
             p.out_signs = Some(&[0x55; 16]);
             let mut out = vec![0.; 2048];

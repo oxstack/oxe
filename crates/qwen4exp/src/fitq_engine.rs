@@ -167,6 +167,23 @@ fn gamma(v: &Views<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
     }
     Ok(w)
 }
+#[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+fn finish_bf16(
+    team: &crate::fitq_experts::CpuTeam<'_>,
+    stage: &mut oxn::fitq::Staging<'_>,
+    y: &mut [f32],
+) -> Result<()> {
+    stage
+        .wait_bf16(y, |src, dst| {
+            parallel(Some(team), dst, 16384, |i, part| {
+                oxn::tiles::halfs_to_f32s(&src[i..i + part.len()], part);
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+        })
+        .map_err(Error::other)?;
+    Ok(())
+}
 enum Weight<'a> {
     Packed(Box<Matrix<'a>>),
     Exact(Exact<'a>),
@@ -174,6 +191,8 @@ enum Weight<'a> {
     Panels(exact::Panels),
 }
 struct Linear<'a> {
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+    panel: Option<(String, Option<usize>)>,
     weight: Weight<'a>,
     k: usize,
     n: usize,
@@ -193,6 +212,12 @@ impl<'a> Linear<'a> {
                 let panels = exact::Panels::new(&w, k)?;
                 v.release_pages(name)?;
                 return Ok(Self {
+                    #[cfg(all(
+                        feature = "npu-prefill",
+                        target_arch = "aarch64",
+                        target_os = "linux"
+                    ))]
+                    panel: Some((name.into(), None)),
                     weight: Weight::Panels(panels),
                     k,
                     n,
@@ -200,7 +225,13 @@ impl<'a> Linear<'a> {
             }
             Weight::Exact(w)
         };
-        Ok(Self { weight, k, n })
+        Ok(Self {
+            #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+            panel: None,
+            weight,
+            k,
+            n,
+        })
     }
     fn run(&self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<Vec<f32>> {
         let mut out = Vec::new();
@@ -220,6 +251,17 @@ impl<'a> Linear<'a> {
             3
         });
         y.resize(t * self.n, 0.);
+        #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+        if let (Some((_, Some(i))), Executor::HybridQFloat(team, stage, _)) =
+            (&self.panel, &mut *exec)
+        {
+            if t >= 32 {
+                stage
+                    .submit_bf16(*i, t, x, oxn::bf16::Mode::Hmx)
+                    .map_err(Error::other)?;
+                return finish_bf16(team, stage, y);
+            }
+        }
         match &self.weight {
             Weight::Packed(m) => exec.dense(m, x, y)?,
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -266,43 +308,41 @@ fn project_group(
                 thread_local! {static GROUP:std::cell::RefCell<[Vec<fitq::activation::Activation128>;2]>=Default::default();}
                 return GROUP.with_borrow_mut(|[a, other]| {
                     crate::fitq_experts::prepare_team(Some(team), first, x, a)?;
-                    let mut jobs = Vec::new();
-                    for (l, y) in layers[wide..].iter().zip(narrow) {
+                    for (i, (l, y)) in layers[..wide].iter().zip(dense).enumerate() {
+                        let Weight::Packed(m) = &l.weight else {
+                            unreachable!()
+                        };
                         y.resize(l.n * tokens, 0.);
-                        for (src, dst) in x.chunks(64 * l.k).zip(y.chunks_mut(64 * l.n)) {
-                            jobs.push((*l, src, dst));
-                        }
-                    }
-                    let pending = std::sync::Mutex::new(jobs.into_iter());
-                    let device = || {
-                        for (l, y) in layers[..wide].iter().zip(dense) {
-                            let Weight::Packed(m) = &l.weight else {
+                        let input = if first.signs == m.signs && m.plan.k == first.plan.k {
+                            a.as_slice()
+                        } else {
+                            crate::fitq_experts::prepare_team(Some(team), m, x, other)?;
+                            other.as_slice()
+                        };
+                        if i + 1 == wide && wide < 4 {
+                            let (Executor::Hybrid(_, stage) | Executor::HybridQFloat(_, stage, _)) =
+                                exec
+                            else {
                                 unreachable!()
                             };
-                            y.resize(l.n * tokens, 0.);
-                            if first.signs == m.signs && m.plan.k == first.plan.k {
-                                exec.dense_prepared(m, a, tokens, y)?;
-                            } else {
-                                crate::fitq_experts::prepare_into(m, x, other)?;
-                                exec.dense_prepared(m, other, tokens, y)?;
-                            }
+                            crate::fitq_npu_prefill::submit(
+                                stage,
+                                Some(team),
+                                &m.projection(),
+                                tokens,
+                                Some(input),
+                                qfloat.is_some(),
+                            )?;
+                            let result =
+                                layers[wide..].iter().zip(narrow).try_for_each(|(l, dst)| {
+                                    l.run_into(&mut Executor::CpuTeam(team), x, dst)
+                                });
+                            crate::fitq_npu_prefill::wait(stage, Some(team), tokens, y)?;
+                            return result;
                         }
-                        Ok(())
-                    };
-                    if wide == 4 {
-                        return device();
+                        exec.dense_prepared(m, input, tokens, y)?;
                     }
-                    crate::fitq_experts::overlap(team, device, || {
-                        let mut y = Vec::new();
-                        loop {
-                            let next = pending.lock().unwrap().next();
-                            let Some((l, src, dst)) = next else {
-                                return Ok(());
-                            };
-                            l.run_into(&mut Executor::Cpu, src, &mut y)?;
-                            dst.copy_from_slice(&y);
-                        }
-                    })
+                    Ok(())
                 });
             }
             for (l, y) in layers.iter().zip(dst.iter_mut()) {
@@ -408,6 +448,7 @@ impl<'a> Mix<'a> {
                 weight: Weight::Exact(inject),
                 k,
                 n: 4,
+                ..
             }),
         ) = (exec.team(), &self.down.weight, &self.inject)
         {
@@ -437,6 +478,25 @@ impl<'a> Mix<'a> {
                 }
                 tmp.truncate(4 * t);
                 return Ok((lo, tmp));
+            }
+        }
+        #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+        if let (Some((_, Some(i))), Executor::HybridQFloat(team, stage, _)) =
+            (&self.down.panel, &mut *exec)
+        {
+            let t = x.len() / self.down.k;
+            if t >= 32 {
+                let mut lo = vec![0.; t * self.down.n];
+                stage
+                    .submit_bf16(*i, t, x, oxn::bf16::Mode::Hmx)
+                    .map_err(Error::other)?;
+                let inject = self
+                    .inject
+                    .as_ref()
+                    .map(|w| w.run(&mut Executor::CpuTeam(team), x))
+                    .transpose();
+                finish_bf16(team, stage, &mut lo)?;
+                return Ok((lo, inject?.unwrap_or_default()));
             }
         }
         let lo = self.down.run(exec, x)?;
@@ -506,6 +566,66 @@ impl Conv {
             history: vec![0.; 3 * n * dilation],
             dilation,
         })
+    }
+    fn step_batch(
+        &mut self,
+        exec: &Executor<'_, '_>,
+        x: &mut Vec<f32>,
+        scratch: &mut Vec<f32>,
+    ) -> Result<()> {
+        let n = self.w.len() / 4;
+        // Decode and short recursive bursts use the single-row SIMD kernel.
+        if !n.is_multiple_of(4) || x.len() < 8 * n {
+            for row in x.chunks_exact_mut(n) {
+                self.step(row)
+            }
+            return Ok(());
+        }
+        // Immutable source rows let workers evaluate independent time windows.
+        // Commit just the final three dilated history rows after the join.
+        scratch.resize(x.len(), 0.);
+        let h = self.history.len();
+        let stride = n * self.dilation;
+        parallel(exec.team(), scratch, n, |base, part| {
+            // Carry four channels across a short time tile. Each dilation
+            // phase has its own three-vector window. Short tiles bound TLB use.
+            for (tile, dst) in part.chunks_mut(16 * stride).enumerate() {
+                for phase in (0..stride.min(dst.len())).step_by(n) {
+                    let start = base + tile * 16 * stride + phase;
+                    for i in (0..n).step_by(4) {
+                        let row = |j: usize| -> [f32; 4] {
+                            let off = start + j * stride + i;
+                            let src = if off < h {
+                                &self.history[off..]
+                            } else {
+                                &x[off - h..]
+                            };
+                            src[..4].try_into().unwrap()
+                        };
+                        let [mut a, mut b, mut c] = [0, 1, 2].map(row);
+                        let weights = &self.w[4 * i..4 * i + 16];
+                        for (r, y) in dst[phase..].chunks_mut(stride).enumerate() {
+                            let z = row(r + 3);
+                            for (lane, w) in weights.as_chunks::<4>().0.iter().enumerate() {
+                                y[i + lane] = w[3] * z[lane]
+                                    + w[0] * a[lane]
+                                    + w[1] * b[lane]
+                                    + w[2] * c[lane];
+                            }
+                            (a, b, c) = (b, c, z);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let keep = h.saturating_sub(x.len());
+        if keep > 0 {
+            self.history.copy_within(x.len().., 0)
+        }
+        self.history[keep..].copy_from_slice(&x[x.len() - (h - keep)..]);
+        std::mem::swap(x, scratch);
+        Ok(())
     }
     fn step(&mut self, x: &mut [f32]) {
         let n = x.len();
@@ -584,116 +704,194 @@ impl<'a> Gdn<'a> {
         &mut self,
         exec: &mut Executor<'_, '_>,
         x: &[f32],
-        [qkv, z, alpha, beta, _, out]: &mut [Vec<f32>; 6],
+        [qkv, z, alpha, beta, delta, out]: &mut [Vec<f32>; 6],
     ) -> Result<()> {
         let _timer = Timer::start(0);
-        project_group(
-            exec,
-            x,
-            [&self.qkv, &self.z, &self.alpha, &self.beta],
-            [qkv, z, alpha, beta],
-        )?;
-        let nk = 128 * self.s.keys;
-        let nv = 128 * self.s.values;
-        for row in qkv.chunks_exact_mut(2 * nk + nv) {
-            self.conv.step(row);
-        }
-        parallel(exec.team(), qkv, 2 * nk + nv, |_, part| {
-            for row in part.chunks_exact_mut(2 * nk + nv) {
-                for z in row.iter_mut() {
-                    *z = silu(*z);
-                }
-                for v in row[..2 * nk].as_chunks_mut::<128>().0 {
-                    let scale = (dot(v, v) + 1e-6).sqrt().recip();
-                    for a in v {
-                        *a *= scale
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        // The column scheduler gives each head one owner for the full batch.
-        // Take each disjoint state slice once, outside the recurrence.
-        let mut heads = self.state.as_chunks_mut::<16384>().0.iter_mut();
-        let states: [std::sync::Mutex<Option<&mut [f32; 16384]>>; 32] =
-            std::array::from_fn(|_| std::sync::Mutex::new(heads.next()));
         let tokens = x.len() / self.s.d;
-        crate::fitq_experts::columns(exec.team(), z, 128, tokens, true, |base, part| {
-            let width = part.len() / tokens;
-            for local in 0..width / 128 {
-                let h = base / 128 + local;
-                let state = states[h].lock().unwrap().take().ok_or_else(invalid)?;
-                for (t, row) in qkv.chunks_exact(2 * nk + nv).enumerate() {
-                    // Source V rows are grouped by key head, not tiled as in GGUF.
-                    let off = h / (self.s.values / self.s.keys) * 128;
-                    let q = &row[off..][..128];
-                    let k = &row[nk + off..][..128];
-                    let v = &row[2 * nk + 128 * h..];
-                    let idx = t * self.s.values + h;
-                    let a = alpha[idx] + self.dt[h];
-                    let decay = (-self.a[h].exp() * (a.max(0.) + (-a.abs()).exp().ln_1p())).exp();
-                    let b = sigmoid(beta[idx]);
-                    let mut y = [0.; 128];
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    {
-                        unsafe extern "C" {
-                            fn fitq_delta(
-                                state: *mut f32,
-                                k: *const f32,
-                                q: *const f32,
-                                v: *const f32,
-                                y: *mut f32,
-                                decay: f32,
-                                b: f32,
-                            );
-                        }
-                        // SAFETY: one exclusive 128x128 state, three complete
-                        // input rows and one disjoint 128-float output.
-                        unsafe {
-                            fitq_delta(
-                                state.as_mut_ptr(),
-                                k.as_ptr(),
-                                q.as_ptr(),
-                                v[..128].as_ptr(),
-                                y.as_mut_ptr(),
-                                decay,
-                                b,
-                            );
-                        }
+        #[cfg(feature = "npu-prefill")]
+        let pending = if let (Weight::Packed(q), Weight::Packed(gate), Some(mode)) = (
+            &self.qkv.weight,
+            &self.z.weight,
+            match exec {
+                Executor::Hybrid(..) => Some(None),
+                Executor::HybridQFloat(_, _, n) => Some(Some(*n)),
+                _ => None,
+            },
+        ) {
+            if tokens >= 64
+                && crate::fitq_experts::hmx_wide(&q.projection(), mode)
+                && crate::fitq_experts::hmx_wide(&gate.projection(), mode)
+            {
+                self.alpha.run_into(exec, x, alpha)?;
+                self.beta.run_into(exec, x, beta)?;
+                self.qkv.run_into(exec, x, qkv)?;
+                z.resize(tokens * self.z.n, 0.);
+                let mut other = vec![];
+                let input = if q.signs == gate.signs
+                    && q.desc.rot_in == gate.desc.rot_in
+                    && q.plan.k == gate.plan.k
+                {
+                    None
+                } else {
+                    crate::fitq_experts::prepare_team(exec.team(), gate, x, &mut other)?;
+                    Some(other.as_slice())
+                };
+                match exec {
+                    Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) => {
+                        crate::fitq_npu_prefill::submit(
+                            stage,
+                            Some(team),
+                            &gate.projection(),
+                            tokens,
+                            input,
+                            mode.is_some(),
+                        )?
                     }
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    {
-                        // State is key-major. Independent value lanes vectorize without
-                        // changing the reduction order or contracting multiply and add.
-                        let mut delta = [0.; 128];
-                        for (st, &key) in state.as_chunks::<128>().0.iter().zip(k) {
-                            for j in 0..128 {
-                                delta[j] += st[j] * key;
-                            }
-                        }
-                        for j in 0..128 {
-                            delta[j] = b * (v[j] - decay * delta[j]);
-                        }
-                        for ((st, &key), &query) in
-                            state.as_chunks_mut::<128>().0.iter_mut().zip(k).zip(q)
-                        {
-                            for j in 0..128 {
-                                st[j] = st[j] * decay + delta[j] * key;
-                                y[j] += st[j] * query;
-                            }
-                        }
+                    _ => unreachable!(),
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "npu-prefill"))]
+        let pending = false;
+        if !pending {
+            project_group(
+                exec,
+                x,
+                [&self.qkv, &self.z, &self.alpha, &self.beta],
+                [qkv, z, alpha, beta],
+            )?;
+        }
+        let recurrent = (|| -> Result<()> {
+            let nk = 128 * self.s.keys;
+            let nv = 128 * self.s.values;
+            self.conv.step_batch(exec, qkv, delta)?;
+            parallel(exec.team(), qkv, 2 * nk + nv, |_, part| {
+                for row in part.chunks_exact_mut(2 * nk + nv) {
+                    for z in row.iter_mut() {
+                        *z = silu(*z);
                     }
-                    for a in &mut y {
-                        *a /= 128f32.sqrt();
-                    }
-                    rms(&mut y, &self.norm);
-                    for (g, value) in part[t * width + local * 128..].iter_mut().zip(y) {
-                        *g = sigmoid(*g) * value
+                    for v in row[..2 * nk].as_chunks_mut::<128>().0 {
+                        let scale = (dot(v, v) + 1e-6).sqrt().recip();
+                        for a in v {
+                            *a *= scale
+                        }
                     }
                 }
-            }
+                Ok(())
+            })?;
+            // The column scheduler gives each head one owner for the full batch.
+            // Take each disjoint state slice once, outside the recurrence.
+            let mut heads = self.state.as_chunks_mut::<16384>().0.iter_mut();
+            let states: [std::sync::Mutex<Option<&mut [f32; 16384]>>; 32] =
+                std::array::from_fn(|_| std::sync::Mutex::new(heads.next()));
+            let dst = if pending {
+                delta.resize(tokens * nv, 0.);
+                &mut *delta
+            } else {
+                &mut *z
+            };
+            crate::fitq_experts::columns(exec.team(), dst, 128, tokens, !pending, |base, part| {
+                let width = part.len() / tokens;
+                for local in 0..width / 128 {
+                    let h = base / 128 + local;
+                    let state = states[h].lock().unwrap().take().ok_or_else(invalid)?;
+                    for (t, row) in qkv.chunks_exact(2 * nk + nv).enumerate() {
+                        // Source V rows are grouped by key head, not tiled as in GGUF.
+                        let off = h / (self.s.values / self.s.keys) * 128;
+                        let q = &row[off..][..128];
+                        let k = &row[nk + off..][..128];
+                        let v = &row[2 * nk + 128 * h..];
+                        let idx = t * self.s.values + h;
+                        let a = alpha[idx] + self.dt[h];
+                        let decay =
+                            (-self.a[h].exp() * (a.max(0.) + (-a.abs()).exp().ln_1p())).exp();
+                        let b = sigmoid(beta[idx]);
+                        let mut y = [0.; 128];
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            unsafe extern "C" {
+                                fn fitq_delta(
+                                    state: *mut f32,
+                                    k: *const f32,
+                                    q: *const f32,
+                                    v: *const f32,
+                                    y: *mut f32,
+                                    decay: f32,
+                                    b: f32,
+                                );
+                            }
+                            // SAFETY: one exclusive 128x128 state, three complete
+                            // input rows and one disjoint 128-float output.
+                            unsafe {
+                                fitq_delta(
+                                    state.as_mut_ptr(),
+                                    k.as_ptr(),
+                                    q.as_ptr(),
+                                    v[..128].as_ptr(),
+                                    y.as_mut_ptr(),
+                                    decay,
+                                    b,
+                                );
+                            }
+                        }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        {
+                            // State is key-major. Independent value lanes vectorize without
+                            // changing the reduction order or contracting multiply and add.
+                            let mut delta = [0.; 128];
+                            for (st, &key) in state.as_chunks::<128>().0.iter().zip(k) {
+                                for j in 0..128 {
+                                    delta[j] += st[j] * key;
+                                }
+                            }
+                            for j in 0..128 {
+                                delta[j] = b * (v[j] - decay * delta[j]);
+                            }
+                            for ((st, &key), &query) in
+                                state.as_chunks_mut::<128>().0.iter_mut().zip(k).zip(q)
+                            {
+                                for j in 0..128 {
+                                    st[j] = st[j] * decay + delta[j] * key;
+                                    y[j] += st[j] * query;
+                                }
+                            }
+                        }
+                        for a in &mut y {
+                            *a /= 128f32.sqrt();
+                        }
+                        rms(&mut y, &self.norm);
+                        for (g, value) in part[t * width + local * 128..].iter_mut().zip(y) {
+                            *g = if pending { value } else { sigmoid(*g) * value }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
             Ok(())
-        })?;
+        })();
+        #[cfg(feature = "npu-prefill")]
+        if pending {
+            match exec {
+                Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) => {
+                    crate::fitq_npu_prefill::wait(stage, Some(team), tokens, z)?
+                }
+                _ => unreachable!(),
+            };
+        }
+        recurrent?;
+        if pending {
+            parallel(exec.team(), z, 4096, |off, part| {
+                for (g, &v) in part.iter_mut().zip(&delta[off..]) {
+                    *g = sigmoid(*g) * v
+                }
+                Ok(())
+            })?;
+        }
         self.out.run_into(exec, z, out)
     }
 }
@@ -839,8 +1037,8 @@ impl<'a> Ple<'a> {
             *dst += g
         }
         grouped(key, &self.cn, d);
+        self.conv.step_batch(exec, key, query)?;
         for row in key.chunks_exact_mut(4 * d) {
-            self.conv.step(row);
             for a in row {
                 *a = silu(*a);
             }
@@ -1114,6 +1312,8 @@ fn speculative_nan_only_fails_when_reached() {
 /// One strict causal session. State is private to this instance, never persisted.
 /// A failed execution poisons the session since some layers may have advanced.
 pub struct FitqQwen4Engine<'a> {
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+    views: &'a Views<'a>,
     embed: Exact<'a>,
     layers: Vec<Layer<'a>>,
     experts: Experts<'a>,
@@ -1126,6 +1326,10 @@ pub struct FitqQwen4Engine<'a> {
     gpu: Option<oxe_gpu::fitq2::Plan>,
     mtp: Option<Mtp<'a>>,
     copy: Option<context_copy::ContextCopy>,
+    serial_head: bool,
+    last_head_ns: u64,
+    checkpoint: Option<(usize, [u32; 2])>,
+    sampled_probs: [Vec<f64>; 2],
     rollback: Vec<(Vec<f32>, Vec<f32>)>,
     saved_history: Vec<f32>,
     saved_last: Vec<f32>,
@@ -1197,6 +1401,8 @@ impl<'a> FitqQwen4Engine<'a> {
             )?)
         }
         Ok(Self {
+            #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+            views: v,
             embed: Exact::load(v, &format!("{ROOT}.embed_tokens.weight"), &[s.vocab, s.d])?,
             layers,
             experts: Experts::build(v, mode, prior, s.layers, s.experts, s.d, s.ff)?,
@@ -1211,6 +1417,10 @@ impl<'a> FitqQwen4Engine<'a> {
             draft_head: None,
             mtp: if mtp { Some(Mtp::load(v, s)?) } else { None },
             copy: None,
+            serial_head: false,
+            last_head_ns: 0,
+            checkpoint: None,
+            sampled_probs: Default::default(),
             rollback: Vec::new(),
             saved_history: Vec::new(),
             saved_last: Vec::new(),
@@ -1242,6 +1452,7 @@ impl<'a> FitqQwen4Engine<'a> {
             *copy = Default::default();
         }
         self.identity = None;
+        self.checkpoint = None;
         self.broken = false;
         self.last.clear();
         self.ple.prev = [self.ple.eos; 2];
@@ -1259,6 +1470,66 @@ impl<'a> FitqQwen4Engine<'a> {
                 }
             }
         }
+    }
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+    pub fn stage_turbo(&mut self, stage: &mut oxn::fitq::Staging<'_>, ple: bool) -> Result<()> {
+        if self.pos != 0 {
+            return Err(invalid());
+        }
+        let views = self.views;
+        let mut panels = vec![];
+        let mut small = vec![&mut self.head.down, &mut self.head.up];
+        for l in &mut self.layers {
+            panels.extend([
+                &mut l.attn_mix.down,
+                &mut l.attn_mix.up,
+                &mut l.ffn_mix.down,
+                &mut l.ffn_mix.up,
+            ]);
+            small.push(&mut l.router);
+            if let Attention::Gdn(g) = &mut l.attention {
+                small.extend([&mut g.alpha, &mut g.beta]);
+            }
+        }
+        panels.extend(small);
+        // The MTP key matrix occupies 2 MiB of the last trunk bank.
+        let mtp = self.mtp.is_some();
+        if let Some(m) = &mut self.mtp {
+            let Attention::Qsa(q) = &mut m.layer.attention else {
+                return Err(invalid());
+            };
+            panels.push(&mut q.k);
+        }
+        if ple {
+            panels.extend([&mut self.ple.key, &mut self.ple.value]);
+        }
+        let shapes: Vec<_> = panels
+            .iter()
+            .map(|p| oxn::bf16::Shape {
+                m: 2048,
+                k: p.k,
+                n: p.n,
+            })
+            .collect();
+        if panels.len() != 262 + usize::from(mtp) + 2 * usize::from(ple)
+            || panels.iter().any(|p| p.panel.is_none())
+        {
+            return Err(invalid());
+        }
+        stage
+            .install_bf16(&shapes, oxn::bf16::Mode::Hmx)
+            .map_err(Error::other)?;
+        for (i, p) in panels.iter().enumerate() {
+            let name = &p.panel.as_ref().unwrap().0;
+            stage
+                .upload_bf16(i, views.part(name, "data")?)
+                .map_err(Error::other)?;
+            views.release_pages(name)?;
+        }
+        for (i, p) in panels.into_iter().enumerate() {
+            p.panel.as_mut().unwrap().1 = Some(i);
+        }
+        Ok(())
     }
     pub fn enable_adreno(&mut self) -> Result<()> {
         #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
@@ -1281,13 +1552,18 @@ impl<'a> FitqQwen4Engine<'a> {
                 return Err(invalid());
             };
             let _timer = Timer::start(6);
-            let mut result = Vec::new();
-            for batch in x.chunks(4 * self.s.d) {
-                result.extend(adreno::run(gpu, m, batch)?);
-            }
-            return Ok(result);
+            return adreno::run(gpu, m, x, exec, |_| Ok(()));
         }
         self.output.run(exec, x)
+    }
+    /// Select one routed M64 stripe per 32 prompt rows for turbo. Keep
+    /// this budget fixed until reset, including during speculative replay.
+    pub fn configure_prompt_routing(&mut self, turbo: bool, rows: usize) -> Result<()> {
+        if self.pos != 0 || !(1..=LIMIT).contains(&rows) {
+            return Err(invalid());
+        }
+        self.experts.routed_stripes = turbo.then_some(rows.div_ceil(32));
+        Ok(())
     }
     /// Optional Hybrid limit on routed M64 stripes per layer.
     /// The shared expert has independent space and is never charged here.
@@ -1318,6 +1594,17 @@ impl<'a> FitqQwen4Engine<'a> {
     fn backend(&self, exec: &Executor<'_, '_>) -> PrefillIdentity {
         match exec {
             Executor::Cpu | Executor::CpuTeam(_) => PrefillIdentity::OryonA8_128,
+            #[cfg(feature = "npu-prefill")]
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Executor::HybridQFloat(_, _, n)
+                if matches!(self.head.down.panel, Some((_, Some(_)))) =>
+            {
+                PrefillIdentity::HexagonTurboHmx {
+                    min_n: *n,
+                    ple: matches!(self.ple.key.panel, Some((_, Some(_)))),
+                    routed_stripes: self.experts.routed_stripes,
+                }
+            }
             #[cfg(feature = "npu-prefill")]
             Executor::HybridQFloat(_, _, n) => match self.experts.routed_stripes {
                 Some(routed_stripes) => PrefillIdentity::HexagonQFloatBudget {
@@ -1358,25 +1645,61 @@ impl<'a> FitqQwen4Engine<'a> {
                 h.copy_within(..d, i * d)
             }
         }
+        // A verify burst must use the single-token target arithmetic even
+        // when a copy reaches the fused prefill threshold. The draft KV
+        // catch-up below can still run its ordered BF16 key on Hexagon.
+        #[cfg(feature = "npu-prefill")]
+        let mut cpu;
+        #[cfg(feature = "npu-prefill")]
+        let trunk = match &mut *exec {
+            Executor::Hybrid(team, _) if all => {
+                cpu = Executor::CpuTeam(team);
+                &mut cpu
+            }
+            _ => &mut *exec,
+        };
+        #[cfg(not(feature = "npu-prefill"))]
+        let trunk = &mut *exec;
         // Layer zero does not read the n-gram table. Join before PLE
         // injection, including on failure, so DMA never outlives the reader.
         let indices = self.ple.indices(tokens);
         self.ple
             .io
             .gather_during(&indices, self.ple.scale, &mut self.ple.scratch[0], || {
-                self.layers[0].run(exec, &mut x, &mut self.experts, 0, None)
+                self.layers[0].run(trunk, &mut x, &mut self.experts, 0, None)
             })?;
-        self.ple.run(exec, &mut x)?;
+        self.ple.run(trunk, &mut x)?;
         for (i, layer) in self.layers.iter_mut().enumerate().skip(1) {
-            layer.run(exec, &mut x, &mut self.experts, i, None)?;
+            layer.run(trunk, &mut x, &mut self.experts, i, None)?;
         }
-        if let Some(mtp) = self.mtp.as_mut() {
-            mtp.prime(exec, &self.embed, tokens, &self.last, &x)?;
+        let last = &x[x.len() - 4 * d..];
+        let y = self.head.mix(trunk, if all { &x } else { last })?.0;
+        let head_start = std::time::Instant::now();
+        #[cfg(not(all(feature = "fitq-adreno", target_arch = "aarch64")))]
+        let overlapped = None;
+        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+        let mut overlapped = None;
+        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+        if all && !self.serial_head && tokens.len() >= 8 {
+            if let (Some(gpu), Some(mtp), Weight::Packed(m)) =
+                (&mut self.gpu, &mut self.mtp, &self.output.weight)
+            {
+                overlapped = Some(adreno::run(gpu, m, &y, exec, |exec| {
+                    mtp.prime(exec, &self.embed, tokens, &self.last, &x)
+                })?);
+            }
         }
+        let logits = if let Some(row) = overlapped {
+            row
+        } else {
+            if let Some(mtp) = self.mtp.as_mut() {
+                mtp.prime(exec, &self.embed, tokens, &self.last, &x)?;
+            }
+            self.logits(exec, &y)?
+        };
         self.last.clear();
-        self.last.extend_from_slice(&x[x.len() - 4 * d..]);
-        let y = self.head.mix(exec, if all { &x } else { &self.last })?.0;
-        let logits = self.logits(exec, &y)?;
+        self.last.extend_from_slice(last);
+        self.last_head_ns = head_start.elapsed().as_nanos() as u64;
         validate_forward(&logits, all)?;
         self.pos += tokens.len();
         self.broken = false;
@@ -1441,7 +1764,7 @@ impl<'a> FitqQwen4Engine<'a> {
         if limit > 1 {
             copy.miss();
         }
-        if self.mtp.is_some() && limit > 1 && matches!(exec, Executor::Cpu | Executor::CpuTeam(_)) {
+        if self.mtp.is_some() && limit > 1 {
             let k = draft_k.min(limit - 1);
             let emitted = self.speculative_step_with(exec, token, k)?;
             let copy = self.copy.as_mut().unwrap();
@@ -1464,8 +1787,7 @@ impl<'a> FitqQwen4Engine<'a> {
             || !(1..=5).contains(&k)
             || self.capacity - self.pos <= k
             || token as usize >= self.s.vocab
-            || !matches!(exec, Executor::Cpu | Executor::CpuTeam(_))
-            || self.identity != Some(PrefillIdentity::OryonA8_128)
+            || self.identity != Some(self.backend(exec))
         {
             return Err(invalid());
         }
@@ -1506,10 +1828,34 @@ impl<'a> FitqQwen4Engine<'a> {
         self.mtp = Some(mtp);
         self.verify_burst(exec, &draft?)
     }
-    fn verify_burst(&mut self, exec: &mut Executor<'_, '_>, ids: &[u32]) -> Result<Vec<u32>> {
-        if !(1..=128).contains(&ids.len()) {
+    /// Time the head and MTP catch-up on the same uncommitted prefix.
+    /// Both schedules include preparation, fence waits and inverse rotation.
+    pub fn profile_verify(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        ids: &[u32],
+        serial: bool,
+    ) -> Result<(u64, [u8; 32])> {
+        if self.broken
+            || self.mtp.is_none()
+            || !(8..=128).contains(&ids.len())
+            || self.identity != Some(self.backend(exec))
+        {
             return Err(invalid());
         }
+        self.checkpoint_spec(exec)?;
+        self.serial_head = serial;
+        let result = self.forward(exec, ids, true);
+        self.serial_head = false;
+        let logits = result?;
+        self.restore_spec()?;
+        if logits.iter().any(|v| !v.is_finite()) {
+            return Err(invalid());
+        }
+        let digest = blake3::hash(bytemuck::cast_slice(&logits));
+        Ok((self.last_head_ns, *digest.as_bytes()))
+    }
+    fn checkpoint_spec(&mut self, exec: &Executor<'_, '_>) -> Result<()> {
         let pos = self.pos;
         let prev = self.ple.prev;
         self.saved_history.clone_from(&self.ple.conv.history);
@@ -1534,34 +1880,78 @@ impl<'a> FitqQwen4Engine<'a> {
             }
             Ok(())
         })?;
+        self.checkpoint = Some((pos, prev));
+        Ok(())
+    }
+    fn restore_spec(&mut self) -> Result<()> {
+        let (pos, prev) = self.checkpoint.take().ok_or_else(invalid)?;
+        // Restore by swapping ownership, without copying the state back.
+        let mut pending = self.pending.iter().copied();
+        for (layer, (state, conv)) in self
+            .layers
+            .iter_mut()
+            .chain(self.mtp.iter_mut().map(|m| &mut m.layer))
+            .zip(&mut self.rollback)
+        {
+            match &mut layer.attention {
+                Attention::Qsa(q) => q.rewind(pos, pending.next().unwrap()),
+                Attention::Gdn(g) => {
+                    std::mem::swap(&mut g.state, state);
+                    std::mem::swap(&mut g.conv.history, conv);
+                }
+            }
+        }
+        self.ple.prev = prev;
+        std::mem::swap(&mut self.ple.conv.history, &mut self.saved_history);
+        std::mem::swap(&mut self.last, &mut self.saved_last);
+        self.pos = pos;
+        self.broken = false;
+        if let Some(copy) = &mut self.copy {
+            copy.history.truncate(pos);
+        }
+        Ok(())
+    }
+    /// Restore the last speculative boundary, replaying only kept inputs.
+    pub fn rewind_to(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        start: usize,
+        keep: &[u32],
+    ) -> Result<()> {
+        if self.broken
+            || self.checkpoint.map(|v| v.0) != Some(start)
+            || keep.len() > 128
+            || start > self.pos
+            || keep.len() > self.pos - start
+            || self.identity != Some(self.backend(exec))
+        {
+            return Err(invalid());
+        }
+        self.restore_spec()?;
+        self.replay_verified(exec, keep)
+    }
+    fn replay_verified(&mut self, exec: &mut Executor<'_, '_>, ids: &[u32]) -> Result<()> {
+        // Keep exact replay below the fused prefill threshold as well.
+        for chunk in ids.chunks(32) {
+            self.prefill(exec, chunk)?;
+        }
+        Ok(())
+    }
+    fn verify_burst(&mut self, exec: &mut Executor<'_, '_>, ids: &[u32]) -> Result<Vec<u32>> {
+        if !(1..=128).contains(&ids.len()) {
+            return Err(invalid());
+        }
+        self.checkpoint_spec(exec)?;
         self.broken = false;
         let logits = self.forward(exec, ids, true)?;
         self.broken = true;
         let emitted = burst_winners(&logits, self.s.vocab, ids)?;
         drop(logits);
         if emitted.len() < ids.len() {
-            // Restore by swapping ownership, without copying the state back.
-            let mut pending = self.pending.iter().copied();
-            for (layer, (state, conv)) in self
-                .layers
-                .iter_mut()
-                .chain(self.mtp.iter_mut().map(|m| &mut m.layer))
-                .zip(&mut self.rollback)
-            {
-                match &mut layer.attention {
-                    Attention::Qsa(q) => q.rewind(pos, pending.next().unwrap()),
-                    Attention::Gdn(g) => {
-                        std::mem::swap(&mut g.state, state);
-                        std::mem::swap(&mut g.conv.history, conv);
-                    }
-                }
-            }
-            self.ple.prev = prev;
-            std::mem::swap(&mut self.ple.conv.history, &mut self.saved_history);
-            std::mem::swap(&mut self.last, &mut self.saved_last);
-            self.pos = pos;
-            self.broken = false;
-            self.prefill(exec, &ids[..emitted.len()])?;
+            self.restore_spec()?;
+            // A correction may itself contain a stop sequence.
+            self.checkpoint_spec(exec)?;
+            self.replay_verified(exec, &ids[..emitted.len()])?;
         } else if let Some(copy) = &mut self.copy {
             copy.history.extend_from_slice(ids);
         }
@@ -1584,21 +1974,34 @@ impl<'a> FitqQwen4Engine<'a> {
     }
     /// Three independent uniforms for draft sampling, acceptance and residual sampling.
     pub fn sampled_step(&mut self, token: u32, temperature: f64, draws: [f64; 3]) -> Result<usize> {
+        self.sampled_step_with(&mut Executor::Cpu, token, temperature, draws)
+    }
+    pub fn sampled_step_with(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        token: u32,
+        temperature: f64,
+        draws: [f64; 3],
+    ) -> Result<usize> {
         if !temperature.is_finite()
             || temperature <= 0.
             || draws.iter().any(|u| !(0.0..1.).contains(u))
         {
             return Err(invalid());
         }
-        let (target, draft) = self.verify_logits(&mut Executor::Cpu, token)?;
-        let masses = |z: &[f32]| -> Result<Vec<f64>> {
+        self.checkpoint_spec(exec)?;
+        let (target, draft) = self.verify_logits(exec, token)?;
+        for (z, masses) in [target, draft].iter().zip(&mut self.sampled_probs) {
             let max = f64::from(z[greedy(z)?]);
-            Ok(z.iter()
-                .map(|x| ((f64::from(*x) - max) / temperature).exp())
-                .collect())
-        };
-        let p = masses(&target)?;
-        let q = masses(&draft)?;
+            masses.resize(z.len(), 0.);
+            parallel(exec.team(), masses, 4096, |off, part| {
+                for (dst, x) in part.iter_mut().zip(&z[off..]) {
+                    *dst = ((f64::from(*x) - max) / temperature).exp()
+                }
+                Ok(())
+            })?;
+        }
+        let [p, q] = &self.sampled_probs;
         let mut r = draws[0] * q.iter().sum::<f64>();
         let mut candidate = None;
         for (i, &v) in q.iter().enumerate() {
@@ -1610,13 +2013,7 @@ impl<'a> FitqQwen4Engine<'a> {
                 r -= v
             }
         }
-        crate::fitq_draft::verify_sampled(
-            &p,
-            &q,
-            candidate.ok_or_else(invalid)?,
-            draws[1],
-            draws[2],
-        )
+        crate::fitq_draft::verify_sampled(p, q, candidate.ok_or_else(invalid)?, draws[1], draws[2])
     }
     fn verify_logits(
         &mut self,

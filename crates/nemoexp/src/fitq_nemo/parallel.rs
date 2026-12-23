@@ -62,7 +62,7 @@ impl Team {
             }
             None => {
                 let allowed = sched::online_allowed_cpus();
-                let width = allowed.len().min(18);
+                let width = allowed.len().saturating_sub(1).clamp(1, 18);
                 sched::placement::quiet_decode_team(width).unwrap_or_else(|| {
                     let mut list = allowed;
                     list.truncate(width);

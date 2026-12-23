@@ -13,10 +13,77 @@ use std::{
     sync::mpsc::{sync_channel, Receiver, SyncSender},
 };
 
+#[derive(Clone, Copy)]
+enum Architecture {
+    Qwen,
+    Mini,
+    Nano,
+}
+fn architecture(path: &Path) -> io::Result<Architecture> {
+    let info = oxe_control::checkpoint::inspect(path)?
+        .ok_or_else(|| io::Error::other("missing FITQ checkpoint"))?;
+    match info.architecture.as_str() {
+        "qwen4_moe" | "Qwen4MoeForCausalLM" => Ok(Architecture::Qwen),
+        "minicpm5_moe" | "MiniCPM5MoEForCausalLM" => Ok(Architecture::Mini),
+        "nemotron_h"
+        | "nemotron_h_moe"
+        | "nemochonk"
+        | "nemochonk_nano"
+        | "NemotronHForCausalLM" => Ok(Architecture::Nano),
+        _ => Err(io::Error::other("unsupported FITQ architecture")),
+    }
+}
+pub fn tokenizer(path: &Path) -> io::Result<(tokenizer::Tokenizer, &'static str)> {
+    let (n, kv) = match architecture(path)? {
+        Architecture::Qwen => return Ok((qwen4exp::fitq_tokenizer::load(path)?, "q4_0")),
+        Architecture::Mini => (130560, "f32"),
+        Architecture::Nano => (262144, "tq4"),
+    };
+    let tok = tokenizer::Tokenizer::from_hf(path).map_err(io::Error::other)?;
+    if tok.n_vocab() != n {
+        return Err(io::Error::other("FITQ vocabulary mismatch"));
+    }
+    Ok((tok, kv))
+}
+fn available() -> io::Result<u64> {
+    qwen4exp::pf_plan::mem_available_bytes()
+        .and_then(crate::cache::launch_available_memory)
+        .ok_or_else(|| io::Error::other("missing FITQ memory budget"))
+}
+#[cfg(feature = "npu-device")]
+fn target_device(kind: Option<&str>) -> io::Result<Option<oxn::device::Device>> {
+    match kind {
+        Some("auto") => Ok(oxn::device::Device::open(1).ok()),
+        Some("device") => oxn::device::Device::open(1)
+            .map(Some)
+            .map_err(io::Error::other),
+        _ => Ok(None),
+    }
+}
+fn target_loop(
+    requests: Receiver<Batch>,
+    replies: &Replies,
+    mut row: impl FnMut(bool, &[u32]) -> io::Result<Vec<f32>>,
+) -> io::Result<()> {
+    if replies.send(Ok(Output::Ready(false))).is_err() {
+        return Ok(());
+    }
+    for batch in requests {
+        let result = match batch.op {
+            Op::Prompt | Op::Decode => row(batch.reset, &batch.tokens).map(Output::Row),
+            _ => Err(io::Error::other("unsupported FITQ target operation")),
+        };
+        if replies.send(result).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
 enum Op {
+    Rewind(usize, Vec<u32>),
     Prompt,
     Decode,
-    Greedy(usize),
+    Greedy(usize, usize),
     Sample(f64, [f64; 3]),
 }
 enum Output {
@@ -26,6 +93,8 @@ enum Output {
 }
 type Replies = SyncSender<io::Result<Output>>;
 struct Batch {
+    #[cfg(feature = "npu-prefill")]
+    turbo: bool,
     op: Op,
     reset: bool,
     tokens: Vec<u32>,
@@ -34,6 +103,9 @@ pub struct Native {
     tx: Option<SyncSender<Batch>>,
     owner: Option<std::thread::JoinHandle<()>>,
     accelerated: bool,
+    turbo: bool,
+    decode_turbo: bool,
+    copy_limit: std::cell::Cell<usize>,
     max_depth: usize,
     depth: usize,
     spec_start: usize,
@@ -81,14 +153,129 @@ impl Native {
         if depth > 5 {
             return Err(io::Error::other("FITQ MTP depth exceeds five"));
         }
-        // Recursive MTP requires an Oryon prefill identity in every request mode.
-        let backend = hybrid_backend(mode, backend)?;
-        if depth != 0 && backend.is_some() {
-            eprintln!("FITQ recursive MTP uses CPU prefill. Disable MTP for hybrid prefill.");
-        }
-        let backend = backend.filter(|_| depth == 0);
-
+        let arch = architecture(path)?;
         let path = path.to_owned();
+        match arch {
+            Architecture::Mini => {
+                return Self::launch(ctx, 130560, move |requests, replies| {
+                    use model::fitq_minicpm5::{Checkpoint, Engine, Prefill};
+                    if mode != FitqExpertResidency::Resident {
+                        return Err(io::Error::other("MiniCPM5 requires resident experts"));
+                    }
+                    let budget = available()?;
+                    let checkpoint = Checkpoint::open(&path, budget)?;
+                    let pool =
+                        qwen4exp::fitq_experts::quiet_pool(threads.0.unwrap_or_else(|| {
+                            sched::online_allowed_cpus()
+                                .len()
+                                .saturating_sub(1)
+                                .clamp(1, 18)
+                        }))?;
+                    #[cfg(feature = "npu-device")]
+                    let mut device = target_device(backend)?;
+                    #[cfg(feature = "npu-prefill")]
+                    let mut emu = (backend == Some("emu")).then(|| oxn::emu::Emu::new(8 << 20, 1));
+                    let mut prefill = match backend {
+                        #[cfg(feature = "npu-device")]
+                        Some("device" | "auto") if device.is_some() => {
+                            Prefill::Device(device.as_mut().unwrap())
+                        }
+                        #[cfg(feature = "npu-prefill")]
+                        Some("emu") => Prefill::Emulator(emu.as_mut().unwrap()),
+                        #[cfg(not(feature = "npu-prefill"))]
+                        Some("emu") => return Err(io::Error::other("FITQ emulator unavailable")),
+                        #[cfg(not(feature = "npu-device"))]
+                        Some("device") => {
+                            return Err(io::Error::other("FITQ device support unavailable"))
+                        }
+                        _ => Prefill::Cpu,
+                    };
+                    let reserved = if matches!(prefill, Prefill::Cpu) {
+                        0
+                    } else {
+                        132 << 20
+                    };
+                    let mut session = Engine::new(
+                        &checkpoint,
+                        ctx,
+                        budget.saturating_sub(reserved),
+                        Some(&pool),
+                    )?;
+                    target_loop(requests, replies, |reset, ids| {
+                        if reset {
+                            session.rewind(0, None)?
+                        }
+                        session.prefill(ids, &mut prefill)
+                    })
+                })
+            }
+            Architecture::Nano => {
+                return Self::launch(ctx, 262144, move |requests, replies| {
+                    use nemoexp::fitq_nemo::{NemoFitq, NemoFitqResidency};
+                    let residency = match mode {
+                        FitqExpertResidency::Resident => NemoFitqResidency::Resident,
+                        FitqExpertResidency::Streamed { hot_bytes } => {
+                            NemoFitqResidency::Streamed {
+                                hot_bytes: usize::try_from(hot_bytes).map_err(io::Error::other)?,
+                            }
+                        }
+                    };
+                    let budget = available()?;
+                    #[cfg(feature = "npu-device")]
+                    let mut device = target_device(backend)?;
+                    #[cfg(feature = "npu-prefill")]
+                    let mut emu;
+                    #[cfg(feature = "npu-prefill")]
+                    let mut stage = {
+                        use oxn::fitq::{Code, Shape, Staging};
+                        let shape = Shape {
+                            m: 64,
+                            k: 4096,
+                            n: 8192,
+                            code: Code::Plain8,
+                        };
+                        match backend {
+                            Some("emu") => {
+                                emu = oxn::emu::Emu::new(8 << 20, 1);
+                                Some(Staging::new(&mut emu, shape))
+                            }
+                            #[cfg(feature = "npu-device")]
+                            Some("auto" | "device") => {
+                                device.as_mut().map(|d| Staging::new(d, shape))
+                            }
+                            #[cfg(not(feature = "npu-device"))]
+                            Some("device") => {
+                                return Err(io::Error::other("FITQ device support unavailable"))
+                            }
+                            _ => None,
+                        }
+                        .transpose()
+                        .map_err(io::Error::other)?
+                    };
+                    #[cfg(feature = "npu-prefill")]
+                    let budget = if stage.is_some() {
+                        budget.saturating_sub(68 << 20)
+                    } else {
+                        budget
+                    };
+                    let mut session = NemoFitq::open(&path, residency, ctx, budget)?;
+                    target_loop(requests, replies, |reset, ids| {
+                        if reset {
+                            session.reset()
+                        }
+                        #[cfg(feature = "npu-prefill")]
+                        if let Some(stage) = &mut stage {
+                            if ids.len() >= 64 {
+                                return session.prefill_hexagon_last(ids, stage);
+                            }
+                        }
+                        session.prefill_last(ids)
+                    })
+                })
+            }
+            Architecture::Qwen => (),
+        }
+        let backend = hybrid_backend(mode, backend)?;
         let mtp = depth > 0;
         let mut native = Self::launch(ctx, 248320, move |requests, replies| {
             let model = if preverified {
@@ -111,11 +298,8 @@ impl Native {
                 (2 << 30) + extra + if mtp { 68 << 20 } else { 0 },
                 backend.is_some(),
             )?;
-            plan.admit(
-                qwen4exp::pf_plan::mem_available_bytes()
-                    .and_then(crate::cache::launch_available_memory)
-                    .ok_or_else(|| io::Error::other("missing FITQ memory budget"))?,
-            )?;
+            let budget = available()?;
+            plan.admit(budget)?;
             let views = model.load()?;
             let prior = if mode == FitqExpertResidency::Resident {
                 None
@@ -124,6 +308,9 @@ impl Native {
             };
             let mut session = FitqQwen4Engine::new(&views, mode, prior.as_deref(), mtp)?;
             session.set_context(ctx, plan.kv + extra)?;
+            session.set_context_copy(mtp)?;
+            let gpu = mtp && budget - plan.total >= 512 << 20 && session.enable_adreno().is_ok();
+            eprintln!("FITQ Adreno head={gpu}");
             if mtp && discover_head(&path, |p| session.load_draft_head(p, true).is_ok()) {
                 eprintln!("FITQ validated FQSV2561 reranking head");
             }
@@ -163,7 +350,16 @@ impl Native {
                     _ => Err("FITQ device support unavailable".into()),
                 };
                 match stage {
-                    Ok(stage) => {
+                    Ok(mut stage) => {
+                        let room = budget - if gpu { 512 << 20 } else { 0 };
+                        if kind != "emu" {
+                            if let Some(ple) = [true, false].into_iter().find(|&ple| {
+                                plan.with_bf16(ple, mtp).is_ok_and(|p| p.total <= room)
+                            }) {
+                                session.stage_turbo(&mut stage, ple)?;
+                                eprintln!("FITQ resident turbo BF16 ple={ple}");
+                            }
+                        }
                         eprintln!("FITQ active prefill backend {kind}");
                         run(
                             requests,
@@ -215,6 +411,9 @@ impl Native {
             tx: Some(tx),
             owner: Some(owner),
             accelerated,
+            turbo: false,
+            decode_turbo: false,
+            copy_limit: std::cell::Cell::new(0),
             max_depth: 0,
             depth: 0,
             spec_start: 0,
@@ -232,6 +431,8 @@ impl Native {
             .as_ref()
             .ok_or_else(stopped)?
             .send(Batch {
+                #[cfg(feature = "npu-prefill")]
+                turbo: self.turbo,
                 op,
                 reset: self.tokens.is_empty(),
                 tokens: tokens.to_vec(),
@@ -332,30 +533,79 @@ fn run<'a>(
     if replies.send(Ok(Output::Ready(active))).is_err() {
         return;
     }
+    // Stop sequences usually end the request. Restore the retained boundary
+    // immediately and materialize the bounded suffix only on continuation.
+    let mut retained = Vec::new();
     for batch in requests {
         if batch.reset {
+            retained.clear();
             session.reset();
         }
         let tokens = &batch.tokens;
         let result = (|| {
-            Ok(match batch.op {
-                Op::Prompt => {
+            #[cfg(feature = "npu-prefill")]
+            if batch.reset && active {
+                session.configure_prompt_routing(batch.turbo, tokens.len())?;
+            }
+            #[cfg(feature = "npu-prefill")]
+            let mut hybrid = npu.as_mut().map(|(team, stage)| {
+                if batch.turbo {
+                    Executor::HybridQFloat(team, stage, 512)
+                } else {
+                    Executor::Hybrid(team, stage)
+                }
+            });
+            if !retained.is_empty() {
+                for chunk in retained.chunks(32) {
                     #[cfg(feature = "npu-prefill")]
-                    if let Some((team, stage)) = &mut npu {
-                        return session
-                            .prefill(&mut Executor::Hybrid(team, stage), tokens)
-                            .map(Output::Row);
+                    if let Some(replay) = &mut hybrid {
+                        session.prefill(replay, chunk)?;
+                        continue;
                     }
-                    Output::Row(session.prefill(&mut prompt, tokens)?)
+                    session.prefill(&mut cpu, chunk)?;
                 }
-                Op::Decode => Output::Row(session.prefill(&mut cpu, tokens)?),
-                Op::Greedy(k) => {
-                    Output::Tokens(session.speculative_step_with(&mut cpu, tokens[0], k)?)
-                }
-                Op::Sample(t, draws) => {
-                    Output::Tokens(vec![session.sampled_step(tokens[0], t, draws)? as u32])
-                }
-            })
+                retained.clear();
+            }
+            let mut execute = |exec: &mut Executor<'_, '_>| -> io::Result<Output> {
+                Ok(match batch.op {
+                    Op::Prompt | Op::Decode => Output::Row(session.prefill(exec, tokens)?),
+                    Op::Greedy(k, limit) => {
+                        let ids = if session.context_copy_stats().is_some()
+                            && matches!(
+                                session.identity(),
+                                Some(
+                                    qwen4exp::fitq_draft::PrefillIdentity::OryonA8_128
+                                        | qwen4exp::fitq_draft::PrefillIdentity::HexagonA8_128
+                                )
+                            ) {
+                            session.context_copy_step_with(exec, tokens[0], limit, k)?
+                        } else {
+                            session.speculative_step_with(exec, tokens[0], k)?
+                        };
+                        Output::Tokens(ids)
+                    }
+                    Op::Sample(t, draws) => Output::Tokens(vec![session
+                        .sampled_step_with(exec, tokens[0], t, draws)?
+                        as u32]),
+                    Op::Rewind(start, ref kept) => {
+                        session.rewind_to(exec, start, &[])?;
+                        retained.clone_from(kept);
+                        Output::Tokens(vec![])
+                    }
+                })
+            };
+            if matches!(batch.op, Op::Decode | Op::Sample(..)) {
+                return execute(&mut cpu);
+            }
+            #[cfg(feature = "npu-prefill")]
+            if let Some(exec) = &mut hybrid {
+                return execute(exec);
+            }
+            if matches!(batch.op, Op::Prompt) {
+                execute(&mut prompt)
+            } else {
+                execute(&mut cpu)
+            }
         })();
         if replies.send(result).is_err() {
             break;
@@ -370,24 +620,46 @@ fn run<'a>(
 
 #[derive(Clone)]
 pub struct Snapshot {
+    turbo: bool,
     spec_start: usize,
     tokens: Vec<u32>,
     chunks: Vec<usize>,
 }
 impl Engine for Native {
     type Snapshot = Snapshot;
+    fn prepare_request_mode(&mut self, mode: crate::engine::FastMode) -> Result<()> {
+        let turbo = self.accelerated && mode.is_turbo();
+        if self.turbo != turbo {
+            self.reset()
+        }
+        self.turbo = turbo;
+        Ok(())
+    }
+    fn set_fast_mode(&mut self, mode: crate::engine::FastMode) {
+        self.decode_turbo = mode.is_turbo();
+    }
+    // Turbo prompt arithmetic is a request property. The worker temporarily
+    // sets strict decode controls during prompt evaluation.
+    fn prepare_fast_experts(&mut self, mode: crate::engine::FastMode) -> Result<bool> {
+        Ok(self.turbo && mode.is_turbo())
+    }
     fn release_accelerators(&mut self) {
         // SIGTERM exits the process without running Drop. Disconnect first,
         // then wait for staging and the device to be destroyed by their owner.
         self.stop()
     }
     fn spec_budget(&self, predict: i64, decoded: usize) -> usize {
-        usize::try_from(predict)
+        let remaining = usize::try_from(predict)
             .unwrap_or(usize::MAX)
-            .saturating_sub(decoded.saturating_add(1))
+            .saturating_sub(decoded);
+        // A suffix hit may verify more rows than recursive MTP can draft.
+        self.copy_limit.set(remaining.min(128));
+        remaining.saturating_sub(1)
     }
     fn arith_id(&self) -> String {
-        if self.accelerated {
+        if self.turbo {
+            "fitq2-hexagon-turbo"
+        } else if self.accelerated {
             "fitq2-hybrid-a8"
         } else {
             "fitq2-oryon-a8"
@@ -407,6 +679,7 @@ impl Engine for Native {
         2048
     }
     fn reset(&mut self) {
+        self.copy_limit.set(0);
         self.chunks.clear();
         self.tokens.clear();
         self.logits.clear();
@@ -435,16 +708,21 @@ impl Engine for Native {
         let k = self
             .depth
             .min(self.ctx.saturating_sub(self.tokens.len() + 1));
-        if k == 0 {
+        if k == 0 || (self.turbo && !self.decode_turbo) {
             return Ok(None);
         }
         self.spec_start = self.tokens.len();
-        let Output::Tokens(ids) = self.request(Op::Greedy(k), &[token])? else {
+        let limit = self
+            .copy_limit
+            .replace(0)
+            .max(k + 1)
+            .min(self.ctx - self.tokens.len());
+        let Output::Tokens(ids) = self.request(Op::Greedy(k, limit), &[token])? else {
             return Err(stopped());
         };
         let extra = &ids[..ids.len() - 1];
         self.tokens.extend_from_slice(extra);
-        self.counters.0 += k as u64;
+        self.counters.0 += k.max(extra.len()) as u64;
         self.counters.1 += extra.len() as u64;
         Ok(Some((extra.to_vec(), ids)))
     }
@@ -455,8 +733,13 @@ impl Engine for Native {
             .filter(|&n| n <= self.tokens.len() && n >= self.chunks.last().copied().unwrap_or(0))
             .ok_or_else(|| EngineError("invalid FITQ rewind".into()))?;
         if end < self.tokens.len() {
-            let t = self.tokens[..end].to_vec();
-            self.replay(&t, &self.chunks.clone())?;
+            if keep > 128 {
+                return Err(EngineError("FITQ rewind exceeds verify window".into()));
+            }
+            let kept = self.tokens[self.spec_start..end].to_vec();
+            self.request(Op::Rewind(self.spec_start, kept), &[])?;
+            self.tokens.truncate(end);
+            self.logits.clear();
         }
         Ok(())
     }
@@ -489,6 +772,7 @@ impl Engine for Native {
     }
     fn snapshot(&mut self) -> Result<Snapshot> {
         Ok(Snapshot {
+            turbo: self.turbo,
             spec_start: self.spec_start,
             tokens: self.tokens.clone(),
             chunks: self.chunks.clone(),
@@ -498,6 +782,9 @@ impl Engine for Native {
         s.tokens.len() * 4 + s.chunks.len() * size_of::<usize>()
     }
     fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        if s.turbo != self.turbo {
+            return Err(EngineError("FITQ precision mismatch".into()));
+        }
         self.spec_start = s.spec_start;
         self.replay(&s.tokens, &s.chunks)
     }
@@ -514,7 +801,11 @@ fn fitq_verified_bonus_and_rewind() {
                     assert_eq!(batch.tokens, [0, 1]);
                     Output::Row(vec![0.; 8])
                 }
-                Op::Greedy(3) => {
+                Op::Rewind(2, kept) => {
+                    assert_eq!(kept, [2, 3]);
+                    Output::Tokens(vec![])
+                }
+                Op::Greedy(3, 4) => {
                     assert_eq!(batch.tokens, [2]);
                     Output::Tokens(vec![3, 4, 5])
                 }
@@ -566,6 +857,35 @@ fn fitq_verified_bonus_and_rewind() {
 }
 
 #[test]
+fn turbo_snapshot_cannot_cross_into_either_exact_prompt_mode() {
+    use crate::engine::{FastConfig, FastMode};
+    let mut engine = Native::launch(16, 8, |requests, replies| {
+        replies.send(Ok(Output::Ready(true))).unwrap();
+        for batch in requests {
+            assert!(batch.reset);
+            replies.send(Ok(Output::Row(vec![0.; 8]))).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let turbo = FastMode::Turbo(FastConfig::default_turbo());
+    for next in [
+        FastMode::Strict,
+        FastMode::NearLossless(FastConfig::default_near_lossless()),
+    ] {
+        engine.prepare_request_mode(turbo).unwrap();
+        engine.set_fast_mode(FastMode::Strict);
+        assert!(engine.prepare_fast_experts(turbo).unwrap());
+        engine.prefill(&[1, 2]).unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        engine.prepare_request_mode(next).unwrap();
+        assert_eq!(engine.n_past(), 0);
+        assert!(engine.restore(&snapshot).is_err());
+        assert!(!engine.prepare_fast_experts(next).unwrap());
+        engine.prefill(&[1, 2]).unwrap();
+    }
+}
+#[test]
 fn fitq_modes_keep_exact_prefill_and_recursive_mtp() {
     use crate::engine::{FastConfig, FastMode};
     let mut engine = Native::launch(16, 8, |requests, replies| {
@@ -573,7 +893,7 @@ fn fitq_modes_keep_exact_prefill_and_recursive_mtp() {
         for batch in requests {
             let output = match batch.op {
                 Op::Prompt => Output::Row(vec![0.; 8]),
-                Op::Greedy(5) => Output::Tokens(vec![3]),
+                Op::Greedy(5, 6) => Output::Tokens(vec![3]),
                 _ => panic!("unexpected operation"),
             };
             replies.send(Ok(output)).unwrap();
@@ -642,6 +962,47 @@ mod tests {
         assert_eq!(engine.prefill(&[0]).unwrap(), &[1.]);
     }
 
+    #[test]
+    fn rewind_continuation_and_reset_match_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        testkit::write(dir.path());
+        let path = dir.path().to_owned();
+        let mut engine = Native::launch(64, 128, move |requests, replies| {
+            let model = FitqModel::open(&path, false)?;
+            let views = model.load()?;
+            let mut session = testkit::mtp_session(&views)?;
+            run(
+                requests,
+                replies,
+                &mut session,
+                Executor::Cpu,
+                Executor::Cpu,
+                #[cfg(feature = "npu-prefill")]
+                None,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let model = FitqModel::open(dir.path(), false).unwrap();
+        let views = model.load().unwrap();
+        let mut plain = testkit::session(&views).unwrap();
+        for reset in [false, true] {
+            engine.reset();
+            plain.reset();
+            let prompt = [1, 2, 3];
+            engine.prefill(&prompt).unwrap();
+            plain.prefill(&mut Executor::Cpu, &prompt).unwrap();
+            engine.request(Op::Greedy(5, 6), &[4]).unwrap();
+            engine.request(Op::Rewind(3, vec![4]), &[]).unwrap();
+            if reset {
+                engine.reset();
+                plain.reset();
+            } else {
+                plain.step(4).unwrap();
+            }
+            assert_eq!(engine.decode(5).unwrap(), plain.step(5).unwrap());
+        }
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_fitq_http() {
         let dir = tempfile::tempdir().unwrap();

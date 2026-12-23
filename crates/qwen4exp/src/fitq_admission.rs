@@ -65,6 +65,20 @@ impl FitqAdmissionEstimate {
             total,
         })
     }
+    /// Optional resident BF16 banks plus two 2048 x 8192 FP32 buffers.
+    pub fn with_bf16(mut self, ple: bool, mtp: bool) -> Result<Self> {
+        if self.staging == 0 {
+            return Err(Error::other("BF16 requires FITQ staging"));
+        }
+        let bytes =
+            (128 + 695 + if mtp { 2 } else { 0 } + if ple { 40 } else { 0 }) * MIB + MIB / 2;
+        self.total = self
+            .total
+            .checked_add(bytes)
+            .ok_or_else(|| Error::other("BF16 budget overflow"))?;
+        self.staging += bytes;
+        Ok(self)
+    }
     pub fn admit(&self, budget: u64) -> Result<()> {
         if self.total > budget {
             Err(Error::other("FITQ exceeds resident budget"))
@@ -89,6 +103,13 @@ fn budgets() {
         )
         .unwrap()
     };
+    let base = plan(Resident);
+    let core = base.with_bf16(false, false).unwrap();
+    let full = base.with_bf16(true, true).unwrap();
+    assert_eq!(core.staging - base.staging, 823 * MIB + MIB / 2);
+    assert_eq!(full.total - core.total, 42 * MIB);
+    assert!(full.admit(full.total - 1).is_err());
+    assert!(core.admit(full.total - 1).is_ok());
     assert!(plan(Resident).admit(32 << 30).is_ok());
     assert!(plan(Resident).admit(16 << 30).is_err());
     assert!(plan(Streamed { hot_bytes: 4 << 30 })

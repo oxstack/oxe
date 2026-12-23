@@ -6,8 +6,16 @@ use std::io::Result;
 pub enum PrefillIdentity {
     OryonA8_128,
     HexagonA8_128,
+    HexagonTurboHmx {
+        min_n: usize,
+        ple: bool,
+        routed_stripes: Option<usize>,
+    },
     HexagonQFloat(usize),
-    HexagonQFloatBudget { min_n: usize, routed_stripes: usize },
+    HexagonQFloatBudget {
+        min_n: usize,
+        routed_stripes: usize,
+    },
 }
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StrictBoundary {

@@ -121,6 +121,7 @@ fn query(
     }
     let code = match d.code {
         CodeId::Fq2 => Code::Fq2,
+        CodeId::T1p5 => Code::T1p5,
         CodeId::Fq2p5 => Code::Fq2p5,
         CodeId::Fq3 => Code::Fq3,
         CodeId::Fq3p5 => Code::Fq3p5,
@@ -221,13 +222,19 @@ fn query(
                 stage
                     .run(HmxShape { k: 128, ..panel }, input, w, Output::Raw(raw))
                     .map_err(Error::other)?;
-                for ((dst, src), a) in out
+                for (r, ((dst, src), a)) in out
                     .chunks_exact_mut(n)
                     .zip(raw.chunks_exact(n))
                     .zip(alpha.chunks_exact(blocks))
+                    .enumerate()
                 {
+                    let sum = if code == Code::T1p5 {
+                        input[r * 128..][..128].iter().map(|&x| i32::from(x)).sum()
+                    } else {
+                        0
+                    };
                     for (y, &v) in dst.iter_mut().zip(src) {
-                        *y += v as f32 * (0.5 * a[b]);
+                        *y += code.scale_raw_block(v, sum, a[b]);
                     }
                 }
             }
@@ -285,6 +292,7 @@ fn integer_equivalence() {
     let mut emu = oxn::emu::Emu::new(1 << 20, 1);
     for (code, cpu) in [
         (Code::Fq2, CodeId::Fq2),
+        (Code::T1p5, CodeId::T1p5),
         (Code::Fq2p5, CodeId::Fq2p5),
         (Code::Fq3, CodeId::Fq3),
         (Code::Fq3p5, CodeId::Fq3p5),
@@ -334,8 +342,12 @@ fn integer_equivalence() {
         for (blocks, want) in a.as_chunks::<16>().0.iter().zip(raw.as_chunks::<512>().0) {
             let mut got = vec![0.; 16 * 32];
             p.project(blocks, &mut got, Backend::Auto).unwrap();
-            for (x, &y) in got.iter().zip(want) {
-                assert_eq!(*x, y as f32, "{code:?}")
+            for (i, (x, &y)) in got.iter().zip(want).enumerate() {
+                assert_eq!(
+                    *x,
+                    code.scale_raw_block(y, blocks[i / 32].sum, 2.),
+                    "{code:?}"
+                )
             }
         }
     }

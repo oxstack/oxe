@@ -19,6 +19,7 @@ pub fn backend(_code: CodeId, _t: usize) -> Backend {
 fn cost(m: &Matrix<'_>) -> u64 {
     m.weights.len() as u64
         * match m.plan.code {
+            CodeId::T1p5 => 9490 * 5 / 3,
             CodeId::Fq3p5 => 6079,
             CodeId::Fq6 => 7848,
             _ => 9490,
@@ -52,7 +53,7 @@ pub(super) fn prepare_team(
             sum: 0,
         },
     );
-    parallel(team.filter(|_| t >= 64), out, t, |off, dst| {
+    parallel(team.filter(|_| t >= 8), out, t, |off, dst| {
         for (i, blocks) in dst.chunks_exact_mut(t).enumerate() {
             let b = off / t + i;
             let signs = m.signs.as_chunks::<16>().0.get(b);
@@ -408,18 +409,21 @@ impl Executor<'_, '_> {
             }
         }
         #[cfg(feature = "npu-prefill")]
-        if let Some((stage, mode)) = match self {
-            Self::Hybrid(_, stage) => Some((stage, None)),
-            Self::HybridQFloat(_, stage, min_n) => Some((stage, Some(*min_n))),
+        if let Some((team, stage, mode)) = match self {
+            Self::Hybrid(team, stage) => Some((*team, stage, None)),
+            Self::HybridQFloat(team, stage, min_n) => Some((*team, stage, Some(*min_n))),
             _ => None,
         } {
             if tokens >= 64 && hmx_wide(&p, mode) {
-                let project = if mode.is_some() {
-                    crate::fitq_npu_prefill::project_qfloat
-                } else {
-                    crate::fitq_npu_prefill::project
-                };
-                return project(stage, &p, tokens, a, out).map(|_| ());
+                crate::fitq_npu_prefill::submit(
+                    stage,
+                    Some(team),
+                    &p,
+                    tokens,
+                    Some(a),
+                    mode.is_some(),
+                )?;
+                return crate::fitq_npu_prefill::wait(stage, Some(team), tokens, out).map(|_| ());
             }
         }
         let unit = if p.out_signs.is_some() { 128 } else { 16 };
@@ -883,6 +887,8 @@ impl<'a> Experts<'a> {
             None
         };
         #[cfg(feature = "npu-prefill")]
+        let turbo = matches!(exec, Executor::HybridQFloat(..));
+        #[cfg(feature = "npu-prefill")]
         if let Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) = exec {
             if !resident {
                 return Err(invalid());
@@ -971,7 +977,14 @@ impl<'a> Experts<'a> {
                                     .collect::<Result<Vec<_>>>()?;
                                 result.resize(act.len(), 0.);
                                 stage
-                                    .moe(k, rows[0][0].plan.n, &experts, result)
+                                    .prepare_moe_native(k, rows[0][0].plan.n, &experts, 0)
+                                    .and_then(|mut batch| {
+                                        if turbo {
+                                            batch.run_qfloat(result)
+                                        } else {
+                                            batch.run(result)
+                                        }
+                                    })
                                     .map_err(std::io::Error::other)?;
                                 let [calls, experts, rows] = FUSED.get();
                                 FUSED.set([calls + 1, experts + batch.len(), rows + act.len() / k]);

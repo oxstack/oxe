@@ -333,7 +333,7 @@ fn parallel_pack_matches_serial_at_nonzero_position() {
 }
 pub(super) struct Qsa<'a> {
     q: Linear<'a>,
-    k: Linear<'a>,
+    pub(super) k: Linear<'a>,
     v: Linear<'a>,
     out: Linear<'a>,
     qn: Vec<f32>,
@@ -394,11 +394,42 @@ impl<'a> Qsa<'a> {
             .map_err(|_| invalid())?;
         Ok(())
     }
+    fn prime_projections(
+        &self,
+        exec: &mut Executor<'_, '_>,
+        x: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+        if let (
+            Some((_, Some(i))),
+            Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _),
+        ) = (&self.k.panel, &mut *exec)
+        {
+            let rows = x.len() / self.k.k;
+            if (8..=128).contains(&rows) {
+                let mut k = vec![0.; rows * self.k.n];
+                stage
+                    .submit_bf16(*i, rows, x, oxn::bf16::Mode::Exact)
+                    .map_err(Error::other)?;
+                let mut cpu = Executor::CpuTeam(team);
+                let other = self
+                    .v
+                    .run(&mut cpu, x)
+                    .and_then(|v| self.iqk.run(&mut cpu, x).map(|index| (v, index)));
+                finish_bf16(team, stage, &mut k)?;
+                let (v, index) = other?;
+                return Ok((k, v, index));
+            }
+        }
+        Ok((
+            self.k.run(exec, x)?,
+            self.v.run(exec, x)?,
+            self.iqk.run(exec, x)?,
+        ))
+    }
     /// Prompt catch-up for the draft layer needs only KV and pooled index keys.
     pub(super) fn prime(&mut self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<()> {
-        let mut k = self.k.run(exec, x)?;
-        let v = self.v.run(exec, x)?;
-        let index = self.iqk.run(exec, x)?;
+        let (mut k, v, index) = self.prime_projections(exec, x)?;
         let stride = self.s.kv * 256;
         self.reserve(x.len() / self.s.d)?;
         for ((keys, values), idx) in k

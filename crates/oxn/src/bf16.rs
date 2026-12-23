@@ -85,13 +85,38 @@ struct Matrix {
 /// Shared input/output scratch and densely packed 64 MiB weight slots.
 /// Matrix indices follow the order of the shapes passed to new.
 pub struct Staging<'a> {
-    backend: &'a mut dyn Engine,
+    pub(crate) backend: &'a mut dyn Engine,
     buffers: Vec<Buf>,
     matrices: Vec<Matrix>,
     pending: Option<(crate::fitq::Submission, usize, usize, Mode)>,
 }
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
+        self.release();
+    }
+}
+impl<'a> Staging<'a> {
+    pub(crate) fn empty(backend: &'a mut dyn Engine) -> Self {
+        Self {
+            backend,
+            buffers: vec![],
+            matrices: vec![],
+            pending: None,
+        }
+    }
+    pub(crate) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub(crate) fn install(&mut self, shapes: &[Shape], mode: Mode) -> Result<(), String> {
+        if !self.buffers.is_empty() {
+            return Err("BF16: already staged".into());
+        }
+        let mut tmp = Staging::new(self.backend, shapes, mode)?;
+        self.buffers = std::mem::take(&mut tmp.buffers);
+        self.matrices = std::mem::take(&mut tmp.matrices);
+        Ok(())
+    }
+    pub(crate) fn release(&mut self) {
         if let Some((cmd, ..)) = self.pending.take() {
             let _ = self.backend.stream_wait_u32_rsp(cmd);
         }
@@ -278,6 +303,16 @@ impl<'a> Staging<'a> {
     }
     /// Complete the pending command, replaying exceptional Exact lanes.
     pub fn wait_rows(&mut self, out: &mut [f32]) -> Result<Stats, String> {
+        self.wait_rows_with(out, |src, dst| {
+            crate::tiles::halfs_to_f32s(src, dst);
+            Ok(())
+        })
+    }
+    pub fn wait_rows_with(
+        &mut self,
+        out: &mut [f32],
+        convert: impl FnOnce(&[u16], &mut [f32]) -> Result<(), String>,
+    ) -> Result<Stats, String> {
         let (cmd, index, m, mode) = self.pending.take().ok_or("BF16: no submission")?;
         let us = self.backend.stream_wait_u32_rsp(cmd)?[0];
         let entry = &self.matrices[index];
@@ -293,7 +328,7 @@ impl<'a> Staging<'a> {
         // initializes only the first 2*M*N bytes, accessed as row-major halves.
         if mode == Mode::Hmx {
             let halves = unsafe { std::slice::from_raw_parts(y.ptr.cast::<u16>(), m * n) };
-            crate::tiles::halfs_to_f32s(halves, out);
+            convert(halves, out)?;
         } else {
             // SAFETY: FP32 modes initialize the full M*N output mapping.
             unsafe {

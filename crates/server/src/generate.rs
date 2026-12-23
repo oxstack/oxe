@@ -2649,11 +2649,11 @@ impl<E: Engine> Worker<E> {
                     return Err(e.into());
                 }
             }
-            if fast_experts {
+            if fast_experts && !p.fast_mode.is_turbo() {
                 self.cache.mark_fast_taint(cur);
                 self.cache.clean = false;
             }
-            if keep_pct_opt.is_some() || resident {
+            if keep_pct_opt.is_some() || resident || (fast_experts && p.fast_mode.is_turbo()) {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }
@@ -2791,11 +2791,11 @@ impl<E: Engine> Worker<E> {
                     return Err(e.into());
                 }
             }
-            if fast_experts {
+            if fast_experts && !p.fast_mode.is_turbo() {
                 self.cache.mark_fast_taint(cur);
                 self.cache.clean = false;
             }
-            if keep_pct_opt.is_some() || resident {
+            if keep_pct_opt.is_some() || resident || (fast_experts && p.fast_mode.is_turbo()) {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }
@@ -4525,7 +4525,11 @@ impl<E: Engine> Worker<E> {
             let fast_experts = self.engine.prepare_fast_experts(p.fast_mode)?;
             let logits = self.engine.prefill(last)?.to_vec();
             if fast_experts {
-                self.cache.mark_fast_taint(n - 1);
+                if p.fast_mode.is_turbo() {
+                    self.cache.mark_prefill_taint(n - 1)
+                } else {
+                    self.cache.mark_fast_taint(n - 1)
+                }
             }
             self.cache.appended(last);
             if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {

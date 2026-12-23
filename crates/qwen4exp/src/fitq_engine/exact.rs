@@ -101,11 +101,16 @@ impl Exact<'_> {
         out: &mut [f32],
     ) -> Result<()> {
         let t = x.len() / k;
-        if t >= 56 || n < 64 {
-            crate::fitq_experts::parallel(exec.team().filter(|_| t >= 8), out, 8 * n, |off, dst| {
-                self.columns(&x[off / n * k..][..dst.len() / n * k], k, 0, n, dst);
-                Ok(())
-            })
+        if t >= 32 || n < 64 {
+            crate::fitq_experts::parallel(
+                exec.team().filter(|_| t >= 8),
+                out,
+                if t < 96 { 2 * n } else { 8 * n },
+                |off, dst| {
+                    self.columns(&x[off / n * k..][..dst.len() / n * k], k, 0, n, dst);
+                    Ok(())
+                },
+            )
         } else {
             crate::fitq_experts::columns(exec.team(), out, 4, t, false, |off, dst| {
                 self.columns(x, k, off, dst.len() / t, dst);
@@ -198,16 +203,27 @@ impl Panels {
         out: &mut [f32],
     ) -> Result<()> {
         let t = x.len() / k;
-        if t >= 56 {
-            crate::fitq_experts::parallel(exec.team(), out, 8 * n, |off, dst| {
-                self.columns(&x[off / n * k..][..dst.len() / n * k], k, 0, n, dst);
-                Ok(())
-            })
+        if t >= 32 {
+            crate::fitq_experts::parallel(
+                exec.team(),
+                out,
+                if t < 96 { 2 * n } else { 8 * n },
+                |off, dst| {
+                    self.columns(&x[off / n * k..][..dst.len() / n * k], k, 0, n, dst);
+                    Ok(())
+                },
+            )
         } else {
             crate::fitq_experts::columns(
                 exec.team(),
                 out,
-                if t == 1 && n >= 256 { 32 } else { 8 },
+                if n == 256 && exec.team().is_some_and(|team| team.pool.nthreads() > 8) {
+                    16
+                } else if t == 1 && n > 256 {
+                    32
+                } else {
+                    8
+                },
                 t,
                 false,
                 |off, dst| {
