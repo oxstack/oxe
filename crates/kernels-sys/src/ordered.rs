@@ -301,15 +301,24 @@ unsafe extern "C" fn oxe_router_run(
     let panel = unsafe { &*handle };
     let x = unsafe { std::slice::from_raw_parts(x, m * 2048) };
     x.chunks(16 * 2048).enumerate().all(|(batch, inputs)| {
-        panel.with_output(lo, hi - lo, inputs.chunks_exact(2048), |lane, row| {
-            let offset = (batch * 16 + lane) * 256 + lo;
-            // SAFETY: fuse_split assigns disjoint [lo, hi) intervals, each
-            // within one of the m writable rows. Scratch is thread-local.
-            unsafe {
-                y.add(offset)
-                    .copy_from_nonoverlapping(row.as_ptr(), row.len())
-            };
-        })
+        panel.with_output(
+            lo,
+            hi - lo,
+            inputs
+                .as_chunks::<2048>()
+                .0
+                .iter()
+                .map(<[f32; 2048]>::as_slice),
+            |lane, row| {
+                let offset = (batch * 16 + lane) * 256 + lo;
+                // SAFETY: fuse_split assigns disjoint [lo, hi) intervals, each
+                // within one of the m writable rows. Scratch is thread-local.
+                unsafe {
+                    y.add(offset)
+                        .copy_from_nonoverlapping(row.as_ptr(), row.len())
+                };
+            },
+        )
     })
 }
 #[cfg(test)]
