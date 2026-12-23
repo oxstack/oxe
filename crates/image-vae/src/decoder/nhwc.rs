@@ -323,9 +323,11 @@ pub(super) struct Ctx<'a> {
     hmx_resnet: bool,
     hmx_half: bool,
     hmx_fused: bool,
+    hmx_graph: bool,
     fused_pairs: std::cell::Cell<usize>,
     profile: bool,
     hmx_spare: RefCell<Option<Vec<f32>>>,
+    hmx_hidden: RefCell<Vec<u16>>,
     hmx_calls: std::cell::Cell<usize>,
     pub pool: Pool<f32>,
     pub pool8: Pool<u8>,
@@ -344,11 +346,13 @@ impl<'a> Ctx<'a> {
         Ctx {
             hmx: RefCell::default(),
             hmx_resnet: mode.as_deref() == Ok("resnet"),
-            hmx_half: matches!(mode.as_deref(), Ok("hvx" | "fused")),
-            hmx_fused: mode.as_deref() == Ok("fused"),
+            hmx_half: matches!(mode.as_deref(), Ok("hvx" | "fused" | "graph")),
+            hmx_fused: matches!(mode.as_deref(), Ok("fused" | "graph")),
+            hmx_graph: mode.as_deref() == Ok("graph"),
             fused_pairs: Default::default(),
             profile: std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1"),
             hmx_spare: RefCell::default(),
+            hmx_hidden: RefCell::default(),
             hmx_calls: Default::default(),
             wino: wino && !int8,
             pool: Pool::new(),
@@ -2322,8 +2326,8 @@ fn upsample_halos_match_full_residual() {
     let striped = upsample_block(&up, input(), &b, &cx);
     assert_eq!(full.data(), striped.data());
 }
-fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> Result<F, String> {
-    if cx.hmx_fused
+fn fused_eligible(b: &ResBlock, x: &F, cx: &Ctx) -> bool {
+    cx.hmx_fused
         && cx.int8
         && b.shortcut.is_none()
         && cx.hmx.borrow().is_some()
@@ -2332,10 +2336,12 @@ fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> Result<F, String> {
         && b.conv2.k == 3
         && b.conv1.cout == x.c
         && b.conv2.cout == x.c
-        && hmx::eligible(&x, &b.conv1, cx)
-        && hmx::eligible(&x, &b.conv2, cx)
-    {
-        let result = hmx::resblock(b, x, cx)?;
+        && hmx::eligible(x, &b.conv1, cx)
+        && hmx::eligible(x, &b.conv2, cx)
+}
+fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> Result<F, String> {
+    if fused_eligible(b, &x, cx) {
+        let result = hmx::resblocks(std::slice::from_ref(b), x, cx)?;
         cx.fused_pairs.set(cx.fused_pairs.get() + 1);
         return Ok(result);
     }
@@ -2516,9 +2522,21 @@ impl VaeDecoder {
             let mut fused = false;
             for (li, level) in self.up.iter().enumerate() {
                 let t0 = Instant::now();
-                for b in level.blocks.iter().skip(usize::from(fused)) {
+                let mut blocks = &level.blocks[usize::from(fused)..];
+                while let Some((b, rest)) = blocks.split_first() {
                     check()?;
-                    x = resblock(b, x, &cx)?;
+                    if cx.hmx_graph && fused_eligible(b, &x, &cx) {
+                        let count = 1 + rest
+                            .iter()
+                            .take_while(|next| fused_eligible(next, &x, &cx))
+                            .count();
+                        x = hmx::resblocks(&blocks[..count], x, &cx)?;
+                        cx.fused_pairs.set(cx.fused_pairs.get() + count);
+                        blocks = &blocks[count..];
+                    } else {
+                        x = resblock(b, x, &cx)?;
+                        blocks = rest;
+                    }
                 }
                 tm.push(&format!("up_level{li}_resnets ({}x{})", x.h, x.w), t0);
                 if li == 0 && options.stream && !cx.wino {
@@ -2542,6 +2560,7 @@ impl VaeDecoder {
             }
             let t0 = Instant::now();
             cx.hmx_spare.take();
+            cx.hmx_hidden.take();
             group_norm_inplace(&mut x, &self.norm_out, true, &cx);
             tm.push("norm_out", t0);
             let t0 = Instant::now();

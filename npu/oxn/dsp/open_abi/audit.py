@@ -5,7 +5,7 @@ import re
 import sys
 
 drivers = re.compile(
-    r"oxn_vae_band|oxn_vae_conv|oxn_hmx_fitq_dot|oxn_bf16_run|oxn_moe_fitq_run|oxn_fitq_run|oxn_native_batch|oxn_skel_handle_invoke|op_.*|probe_copy|exec_.*_locked|session_stop|power_(vote|release)|"
+    r"oxn_rms_quant|oxn_vae_band|oxn_vae_conv|oxn_hmx_fitq_dot|oxn_bf16_run|oxn_moe_fitq_run|oxn_fitq_run|oxn_native_batch|oxn_skel_handle_invoke|op_.*|probe_copy|exec_.*_locked|session_stop|power_(vote|release)|"
     r"oxn_gemm_hmx[23]?|oxn_hmx_.*dot_block.*|oxn_gemm_w8a8_hmx|"
     r"oxn_(attn|dsa|hc_chain|moe_ffn|moe_w4a8|k1|nemo_mxfp4)_run|oxn_dsa_run_stream|oxn_dmatest|"
     r"nemo_mxfp4_(dot_block|validate_descs|wait_seq|push_1d)|"
@@ -22,9 +22,9 @@ drivers = re.compile(
 # helpers and the K1 thread that acquires its own HVX unit. A new driver
 # cannot silently bypass the audit just because its name is unfamiliar.
 workers = re.compile(
-    r"execute|vae_shift_worker|vae_norm_worker|vae_pack_worker|vae_readout_worker|roof_worker|native_dequant_worker|oxn_q4k_worker|"
+    r"execute|vae_shift_worker|vae_norm_worker|vae_pack_worker|vae_stats_worker|vae_readout_worker|roof_worker|native_dequant_worker|oxn_q4k_worker|"
     r"gemm_(deq_worker|swiglu_worker)|(?:gemm|moe)_deq_(lut4|q[456]k)_loop|"
-    r"oxn_hvx_w8a8_.*|w8a8_(prep|combine)_worker|dense_unpack_worker|"
+    r"oxn_hvx_w8a8_.*|w8a8_(prep|combine|rms)_worker|dense_unpack_worker|"
     r"moe_(repack|swiglu_rect|deq)_work(?:er)?|moe_swiglu_tile_hvx|"
     r"moe_w4a8_.*(?:_work|_worker|_hvx|_quad|_ub)|"
     r"hc_(silu|w8_deq|pregated_step)_worker|oxn_hc_pre_gated_tile|"
@@ -34,7 +34,7 @@ workers = re.compile(
     r"nemo_(?:mxfp4_.*_worker|hvx_.*|relu2_pair_sf|gdp_.*)"
 )
 required = {"op_fitq2", "op_cap_info", "op_profile", "op_ring_drain", "oxn_bf16_run", "oxn_moe_fitq_run", "oxn_fitq_run", "oxn_native_batch", "op_stream", "oxn_skel_handle_invoke", "oxn_gemm_hmx3", "oxn_gemm_w8a8_hmx",
-            "oxn_attn_run", "oxn_dsa_run", "oxn_hc_chain_run", "oxn_moe_ffn_run",
+            "oxn_attn_run", "oxn_dsa_run", "oxn_hc_chain_run", "oxn_moe_ffn_run", "oxn_rms_quant",
             "oxn_vdraft_load", "oxn_vdraft_step", "oxn_vdraft_reset_kv", "oxn_vdraft_rewind_kv", "oxn_vdraft_crc",
             "oxn_nemo_mxfp4_run", "oxn_nemo_gdp_run"}
 vector = re.compile(r"\b(?:v\d+|q[0-3]|vmem\w*|vgather|vscatter)\b")
