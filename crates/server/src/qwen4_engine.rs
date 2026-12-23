@@ -5916,11 +5916,10 @@ impl Qwen4Engine {
         let mut pruned = false;
         let exact_copy = used_sam || used_hybrid || used_cheap_tree;
         let protect_copy = !need_all_logits && exact_copy && self.is_fast_mode_active();
-        let keep_router = protect_copy && self.fast_relax_delta == 0. && self.narrow_dflash();
         let (tau, solo) = self
             .spec_cost
             .streak_thresholds(self.fast_moe_prune_tau, self.fast_moe_prune_tau_solo);
-        if self.spec_cost.is_fast && (!protect_copy || keep_router) {
+        if self.spec_cost.is_fast && !protect_copy {
             self.ctx.set_moe_prune_v2(
                 tau,
                 solo,
@@ -5929,7 +5928,7 @@ impl Qwen4Engine {
                 self.fast_moe_edge_last,
             );
         }
-        if protect_copy && !keep_router {
+        if protect_copy {
             self.ctx.set_moe_prune_v2(0.0, 0.0, 0, 0, 0);
             self.ctx.set_qsa_topk(0);
             self.ctx.set_verify_relax_v2(0.0, 0.0, &self.strict_tokens);
@@ -6046,7 +6045,7 @@ impl Qwen4Engine {
                 let hmx = _npu_lease.is_some();
                 #[cfg(not(feature = "flash-npu"))]
                 let hmx = false;
-                let pruning = (!protect_copy || keep_router) && (tau > 0. || solo > 0.);
+                let pruning = !protect_copy && (tau > 0. || solo > 0.);
                 eprintln!("DFlash2 n={n} mean_acc={:.2} moe_prune_active={pruning} npu_verify_active={hmx} w4a8_active={}", self.spec_cost.mean_acc.unwrap_or_default(), self.fast_w4a8);
             }
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
@@ -6074,7 +6073,7 @@ impl Qwen4Engine {
             if adaptive {
                 pruned = self.ctx.set_union_budget(0);
             }
-            if protect_copy && !keep_router {
+            if protect_copy {
                 self.ctx.set_verify_relax_v2(
                     self.fast_relax_delta,
                     self.fast_gap_lock,
@@ -7721,14 +7720,7 @@ impl Engine for Qwen4Engine {
         Ok(())
     }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
-        // Preserve the same streaming target through a replay. Token
-        // relaxation is already zero for this request.
-        let fixed = request.is_fast() && !request.is_turbo() && self.narrow_dflash();
-        let controls = if copy && !fixed {
-            FastMode::Strict
-        } else {
-            request
-        };
+        let controls = if copy { FastMode::Strict } else { request };
         if self.prepare_fast_experts(request)?
             && sidecar_decode_mode(request)
             && self._experts.as_ref().is_some_and(|e| e.oxq2h_configured())
