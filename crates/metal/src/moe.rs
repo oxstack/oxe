@@ -63,15 +63,21 @@ unsafe extern "C" {
         context: u32,
         flash: bool,
     ) -> *mut c_void;
-    fn oxe_mini_draft(
+    fn oxe_mini_bind_draft(
         session: *mut c_void,
-        embedding: usize,
         matrices: *const *const u8,
         norms: *const *const f32,
-        ids: *const u32,
-        taps: *const f32,
         k: *mut u16,
         v: *mut u16,
+        shape: *const u32,
+    ) -> *mut c_void;
+    fn oxe_mini_free_draft(views: *mut c_void);
+    fn oxe_mini_draft(
+        session: *mut c_void,
+        views: *mut c_void,
+        embedding: usize,
+        ids: *const u32,
+        taps: *const f32,
         shape: *const u32,
         hidden: *mut f32,
         top: *mut u32,
@@ -630,6 +636,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
         return Err("MiniCPM5 Metal initialization failed".into());
     }
     let session = MiniMetalSession {
+        draft: DraftLease::default(),
         model,
         _weights: ws,
         flash,
@@ -639,7 +646,36 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     engine.install_mini_backend(Box::new(session))
 }
 
+struct DraftViews(std::ptr::NonNull<c_void>);
+
+// SAFETY: shared Metal resources are thread independent. The lease mutex
+// serializes dispatch and destruction, including concurrent owner teardown.
+unsafe impl Send for DraftViews {}
+impl Drop for DraftViews {
+    fn drop(&mut self) {
+        // SAFETY: sole owner of a successfully constructed binding set.
+        unsafe { oxe_mini_free_draft(self.0.as_ptr()) }
+    }
+}
+
+// One lease per owner. Dropping either side synchronously clears both,
+// even if the other owner outlives it or a new allocation reuses its address.
+#[derive(Clone, Default)]
+struct DraftLease(std::sync::Arc<std::sync::Mutex<Option<DraftViews>>>);
+impl DraftLease {
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl Drop for DraftLease {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 struct MiniMetalSession<'a> {
+    draft: DraftLease,
     flash: bool,
     model: Mini,
     _weights: &'a model::weights::WeightStore,
@@ -652,6 +688,7 @@ struct MiniMetalSession<'a> {
 unsafe impl Send for MiniMetalSession<'_> {}
 impl Drop for MiniMetalSession<'_> {
     fn drop(&mut self) {
+        self.draft.clear();
         // SAFETY: sole owner, no outstanding commands.
         unsafe {
             oxe_mini_free(self.model.session);
@@ -664,7 +701,7 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
         self.flash
     }
 
-    fn draft(&mut self, b: model::dflash::MiniDraft<'_>) -> bool {
+    unsafe fn draft(&mut self, mut b: model::dflash::MiniDraft<'_>) -> bool {
         let n = b.ids.len();
         let pending = b.taps.len() / 10240;
         if !(1..=7).contains(&n)
@@ -709,24 +746,47 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
         {
             return false;
         }
-        let matrices = b.matrices.iter().map(|x| x.as_ptr()).collect::<Vec<_>>();
-        let norms = b.norms.iter().map(|x| x.as_ptr()).collect::<Vec<_>>();
         let shape = [
             n, pending, b.context, b.stride, b.start, b.end, b.position, 0,
         ]
         .map(|x| x as u32);
-        // SAFETY: bounds checked above. The synchronous encoder retains no
-        // borrowed buffers beyond command completion. Embedding was validated at install.
+        let lease = &mut self.draft;
+        let linked = b
+            .cached::<DraftLease>()
+            .is_some_and(|other| std::sync::Arc::ptr_eq(&lease.0, &other.0));
+        if !linked {
+            *lease = DraftLease::default();
+            b.replace_cache(lease.clone());
+        }
+        let mut views = lease.0.lock().unwrap();
+        if views.is_none() {
+            let matrices = std::array::from_fn::<_, 37, _>(|i| b.matrices[i].as_ptr());
+            let norms = std::array::from_fn::<_, 22, _>(|i| b.norms[i].as_ptr());
+            // SAFETY: checked spans above. The caller ties all mappings to
+            // the model lease and clears it before any backing storage moves.
+            let ptr = unsafe {
+                oxe_mini_bind_draft(
+                    self.model.session,
+                    matrices.as_ptr(),
+                    norms.as_ptr(),
+                    b.k.as_mut_ptr(),
+                    b.v.as_mut_ptr(),
+                    shape.as_ptr(),
+                )
+            };
+            *views = std::ptr::NonNull::new(ptr).map(DraftViews);
+        }
+        let Some(views) = views.as_ref() else {
+            return false;
+        };
+        // SAFETY: the guard keeps bindings live through synchronous completion.
         unsafe {
             oxe_mini_draft(
                 self.model.session,
+                views.0.as_ptr(),
                 self.model.embedding,
-                matrices.as_ptr(),
-                norms.as_ptr(),
                 b.ids.as_ptr(),
                 b.taps.as_ptr(),
-                b.k.as_mut_ptr(),
-                b.v.as_mut_ptr(),
                 shape.as_ptr(),
                 b.hidden.as_mut_ptr(),
                 b.top.as_mut_ptr().cast(),
@@ -948,6 +1008,87 @@ pub fn probe_linear(path: &Path) -> Result<(), String> {
 #[cfg(all(test, feature = "mini-gemv"))]
 mod narrow_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Metal device with a 16 GiB recommended working set"]
+    fn draft_views_release_on_either_drop_and_partial_failure() {
+        unsafe extern "C" {
+            fn oxe_mini_allocated(session: *mut c_void) -> usize;
+        }
+        // All bindings use separate complete pages. No GPU work is needed
+        // to check the owner contract or the partial construction rollback.
+        let mut arena = vec![0u8; 256 << 20];
+        let aligned = arena.as_mut_ptr().align_offset(16384);
+        let mut free = &mut arena[aligned..];
+        let mut alloc = |n| {
+            let (span, tail) = std::mem::take(&mut free).split_at_mut(n);
+            free = tail;
+            span.as_mut_ptr()
+        };
+        let model = alloc(16384);
+        let k = alloc(128 * 2560).cast();
+        let v = alloc(128 * 2560).cast();
+        let mut weights = std::array::from_fn::<_, 37, _>(|i| {
+            let width = match i {
+                0 => 10240,
+                36 => 16384,
+                _ => [4096, 256, 256, 4096, 8192, 8192, 8192][(i - 1) % 7],
+            };
+            alloc(width * 1152).cast_const()
+        });
+        let norm = [1f32; 2048];
+        let norms = [norm.as_ptr(); 22];
+        let shape = [1u32, 0, 128, 128];
+        let angles = vec![0f32; 128 * 128];
+        // SAFETY: all spans above outlive the session and its two leases.
+        // The deliberately misaligned last span is rejected before use.
+        unsafe {
+            let session = oxe_mini_new(
+                source(true).as_ptr(),
+                model,
+                16384,
+                angles.as_ptr(),
+                128,
+                false,
+            );
+            assert!(!session.is_null());
+            let before = oxe_mini_allocated(session);
+            for model_first in [true, false, true, false] {
+                let target = DraftLease::default();
+                let draft = target.clone();
+                let ptr = oxe_mini_bind_draft(
+                    session,
+                    weights.as_ptr(),
+                    norms.as_ptr(),
+                    k,
+                    v,
+                    shape.as_ptr(),
+                );
+                *draft.0.lock().unwrap() = Some(DraftViews(std::ptr::NonNull::new(ptr).unwrap()));
+                assert!(oxe_mini_allocated(session) > before);
+                let (first, last) = if model_first {
+                    (draft, target)
+                } else {
+                    (target, draft)
+                };
+                drop(first);
+                assert!(last.0.lock().unwrap().is_none());
+                assert_eq!(oxe_mini_allocated(session), before);
+            }
+            weights[36] = weights[36].wrapping_add(1);
+            assert!(oxe_mini_bind_draft(
+                session,
+                weights.as_ptr(),
+                norms.as_ptr(),
+                k,
+                v,
+                shape.as_ptr()
+            )
+            .is_null());
+            assert_eq!(oxe_mini_allocated(session), before);
+            oxe_mini_free(session);
+        }
+    }
 
     #[test]
     fn replay_rejects_one_ulp_and_nonfinite() {

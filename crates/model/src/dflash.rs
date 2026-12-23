@@ -2099,10 +2099,14 @@ impl DraftScratch {
     }
 }
 
-/// Borrowed only for one synchronous submission. Matrix order is FC,
-/// then Q/K/V/O/gate/up/down per layer, then the static vocabulary.
+/// The owner clears native views before replacing any backing allocation.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+type DraftCache = Option<Box<dyn std::any::Any + Send + Sync>>;
+
+/// Matrix order is FC, then Q/K/V/O/gate/up/down per layer, then the static vocabulary.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub struct MiniDraft<'a> {
+    cache: &'a mut DraftCache,
     pub matrices: Vec<&'a [u8]>,
     pub norms: Vec<&'a [f32]>,
     pub ids: &'a [u32],
@@ -2118,9 +2122,25 @@ pub struct MiniDraft<'a> {
     pub top: &'a mut [[u32; 2]],
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl MiniDraft<'_> {
+    // A different backend can replace a lease but cannot move it to another
+    // model or keep it alive beyond the backing allocations.
+    pub fn cached<T: 'static>(&self) -> Option<&T> {
+        self.cache.as_deref()?.downcast_ref()
+    }
+
+    pub fn replace_cache(&mut self, lease: impl Send + Sync + 'static) {
+        *self.cache = Some(Box::new(lease));
+    }
+}
+
 /// Native DSpark parallel block-diffusion drafter with single-job fused execution,
 /// 2-slice `Q4_K_8x8` hot vocab, Top-64 NEON Markov rerank, and lazy deferred KV injection.
 pub struct DsparkModel {
+    // Fields drop in declaration order. Release views before weights and KV.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal_cache: DraftCache,
     metal_q4: bool,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub metal_rounds: usize,
@@ -2565,6 +2585,8 @@ impl DsparkModel {
             metal_q4,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_rounds: 0,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_cache: None,
             cfg,
             quant,
             markov_mode,
@@ -2715,6 +2737,10 @@ impl DsparkModel {
         self.scratch
             .logits
             .resize(self.scratch.max_m_pad * max_rows, 0.0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.metal_cache = None;
+        }
         self.draft_head = Some(head);
         Ok(n_static)
     }
@@ -2809,6 +2835,10 @@ impl DsparkModel {
         let Some(spec) =
             spec.filter(|s| !s.is_empty() && *s != "0" && !s.eq_ignore_ascii_case("full"))
         else {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                self.metal_cache = None;
+            }
             self.draft_head = None;
             self.scratch
                 .logits
@@ -3637,25 +3667,31 @@ impl DsparkModel {
                 if let Some(matrices) = matrices.into_iter().collect::<Option<Vec<_>>>() {
                     let mut top = [[0u32; 2]; 7 * MARKOV_TOP_K];
                     let top = &mut top[..n_blk * MARKOV_TOP_K];
-                    gpu_done = backend.lock().unwrap().draft(MiniDraft {
-                        matrices,
-                        norms,
-                        ids: &ids[..n_blk],
-                        taps: &self.pending_taps[..n_pend * fc_k],
-                        k: self.kv.k.metal_kv(),
-                        v: self.kv.vt.metal_kv(),
-                        context: self.kv.n_ctx,
-                        stride: self.kv.v_stride,
-                        start: self
-                            .kv
-                            .start
-                            .min(kv_end_after_pend)
-                            .max(kv_end_after_pend.saturating_sub(self.attention_window)),
-                        end: kv_end_after_pend,
-                        position: pos,
-                        hidden: &mut self.scratch.u_norm[..n_blk * de],
-                        top,
-                    });
+                    // SAFETY: all retained allocations belong to this model.
+                    // Both head replacement paths clear metal_cache before freeing
+                    // the old head. The backbone, norms and KV never move.
+                    gpu_done = unsafe {
+                        backend.lock().unwrap().draft(MiniDraft {
+                            cache: &mut self.metal_cache,
+                            matrices,
+                            norms,
+                            ids: &ids[..n_blk],
+                            taps: &self.pending_taps[..n_pend * fc_k],
+                            k: self.kv.k.metal_kv(),
+                            v: self.kv.vt.metal_kv(),
+                            context: self.kv.n_ctx,
+                            stride: self.kv.v_stride,
+                            start: self
+                                .kv
+                                .start
+                                .min(kv_end_after_pend)
+                                .max(kv_end_after_pend.saturating_sub(self.attention_window)),
+                            end: kv_end_after_pend,
+                            position: pos,
+                            hidden: &mut self.scratch.u_norm[..n_blk * de],
+                            top,
+                        })
+                    };
                     gpu_done &= top
                         .iter()
                         .all(|&[id, bits]| id < 16384 && f32::from_bits(bits).is_finite());
