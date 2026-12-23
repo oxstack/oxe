@@ -2,8 +2,11 @@
 //! Never return a used mapping to this LRU.
 use crate::workspace_sam::WorkspaceSamScope;
 use model::engine::{Engine, SlotKv};
+use oxe_core::{
+    hot_checkpoint::{CheckpointIdentity, HotCheckpointPool},
+    prefix_hash::{Digest, Digests},
+};
 use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 // Keep the original idle mapping budget independent of live batch width.
@@ -98,6 +101,7 @@ pub(crate) fn resident_bytes(
 }
 
 pub(crate) struct Request<'a> {
+    pub hashes: Option<&'a std::sync::OnceLock<Digests>>,
     pub scope: &'a WorkspaceSamScope,
     pub tokens: &'a [u32],
     pub ubatch: usize,
@@ -106,6 +110,9 @@ pub(crate) struct Request<'a> {
 }
 
 impl Request<'_> {
+    fn digests(&self) -> Option<&Digests> {
+        self.hashes.and_then(|h| h.get())
+    }
     fn calls(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
         crate::batch::prefill_plan(
             0,
@@ -118,16 +125,33 @@ impl Request<'_> {
     }
 }
 
-fn hash(tokens: &[u32]) -> u64 {
-    let mut h = DefaultHasher::new();
-    tokens.hash(&mut h);
-    h.finish()
+// Each Pool belongs to a single live engine. Index handles cannot
+// outlive an image as a usable mapping. Always recheck scope, call
+// schedule and exact token equality before handing out a private view.
+#[derive(PartialEq, Eq)]
+struct Scope(crate::workspace_sam::WorkspaceSamKey, usize, usize, bool);
+impl CheckpointIdentity for Scope {
+    fn strict(&self) -> bool {
+        true
+    }
 }
+impl Request<'_> {
+    fn identity(&self) -> Scope {
+        Scope(
+            self.scope.key.clone(),
+            Arc::as_ptr(&self.scope.store) as usize,
+            self.ubatch,
+            self.strict_tail,
+        )
+    }
+}
+struct ImageId;
 
 struct Image {
     scope: WorkspaceSamScope,
     tokens: Box<[u32]>,
-    hash: u64,
+    digest: Option<Digest>,
+    id: Arc<ImageId>,
     ubatch: usize,
     strict_tail: bool,
     ends: Box<[usize]>,
@@ -162,7 +186,8 @@ impl Image {
             return false;
         };
         self.same_scope(req)
-            && self.hash == hash(prefix)
+            && self.digest.zip(req.digests().and_then(|d| d.at(prefix.len())))
+                .is_none_or(|(a, b)| a == b)
             && self.tokens.as_ref() == prefix
             // A completed output call can supply a quiet prefix on the
             // identical grid: only the final FFN row and head are skipped,
@@ -184,6 +209,7 @@ fn rewind(eng: &mut Engine<'_>, view: &mut SlotKv, prefix: usize) {
 pub(crate) struct Pool {
     pub(crate) limit: usize,
     images: VecDeque<Image>,
+    hot: HotCheckpointPool<ImageId, Scope>,
 }
 
 impl Pool {
@@ -210,11 +236,13 @@ impl Pool {
                 total,
             ),
             images: VecDeque::new(),
+            hot: HotCheckpointPool::new(64),
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.images.clear();
+        self.hot = HotCheckpointPool::new(64);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -246,6 +274,7 @@ impl Pool {
             let Some(old) = self.images.pop_front() else {
                 return false;
             };
+            self.hot.invalidate(&old.id);
             used = used.saturating_sub(old.charge);
         }
     }
@@ -287,10 +316,16 @@ impl Pool {
             return;
         };
         let tokens = &req.tokens[..n];
+        let id = Arc::new(ImageId);
+        if let Some(d) = req.digests() {
+            // The index owns one ID per entry. reserve() owns the mapping budget.
+            self.hot.insert(req.identity(), d, n, None, 1, id.clone());
+        }
         self.images.push_back(Image {
             scope: req.scope.clone(),
             tokens: tokens.into(),
-            hash: hash(tokens),
+            id,
+            digest: req.digests().and_then(|d| d.at(n)),
             ubatch: req.ubatch,
             strict_tail: req.strict_tail,
             ends: req.calls().take(last + 1).map(|c| c.0).collect(),
@@ -368,6 +403,7 @@ impl Pool {
             let view = image.views.pop()?;
             let logits = Arc::clone(&image.logits);
             if image.views.is_empty() {
+                self.hot.invalidate(&image.id);
                 self.images.retain(|im| !im.views.is_empty());
             }
             return Some((view, logits));
@@ -384,6 +420,7 @@ impl Pool {
         }
         let mut view = image.views.pop()?;
         if image.views.is_empty() {
+            self.hot.invalidate(&image.id);
             self.images.retain(|im| !im.views.is_empty());
         }
         rewind(eng, &mut view, prefix);
@@ -396,9 +433,19 @@ impl Pool {
         req: &Request<'_>,
         growth: usize,
     ) -> Option<(SlotKv, Arc<[f32]>)> {
-        let mut best = None;
-        let mut longest = 0;
+        let mut best = req
+            .digests()
+            .and_then(|d| self.hot.restore_to_prefix(req.identity(), d, true))
+            .and_then(|(_, id)| {
+                self.images
+                    .iter()
+                    .position(|im| Arc::ptr_eq(&im.id, &id) && im.matches(req))
+            });
+        let mut longest = best.map_or(0, |i| self.images[i].tokens.len());
         for (index, image) in self.images.iter().enumerate().rev() {
+            if longest == req.tokens.len() {
+                break;
+            }
             if image.tokens.len() < longest || !image.same_scope(req) {
                 continue;
             }
@@ -443,6 +490,8 @@ impl Pool {
         };
         if !image.views.is_empty() {
             self.images.push_back(image);
+        } else {
+            self.hot.invalidate(&image.id);
         }
         Some((view, logits))
     }
@@ -451,6 +500,50 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hot_checkpoint_requires_exact_scope_tokens_and_schedule() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamStore};
+        let store = Arc::new(WorkspaceSamStore::with_limits(true, 8, 1024));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(7, "shared"), store.clone());
+        let other = WorkspaceSamScope::new(WorkspaceSamKey::new(8, "shared"), store);
+        let tokens = [1; 512];
+        let d = Digests::compute(&tokens);
+        let mut req = Request {
+            scope: &scope,
+            tokens: &tokens,
+            ubatch: 64,
+            strict_tail: false,
+            splits: &[],
+            hashes: None,
+        };
+        let image = Image {
+            scope: scope.clone(),
+            tokens: tokens.into(),
+            id: Arc::new(ImageId),
+            digest: d.at(512),
+            ubatch: 64,
+            strict_tail: false,
+            ends: req.calls().map(|c| c.0).collect(),
+            logits: Arc::from([1.]),
+            views: Vec::new(),
+            #[cfg(target_os = "linux")]
+            charge: 1,
+        };
+        assert!(image.matches(&req));
+        let ticket = std::sync::OnceLock::new();
+        req.hashes = Some(&ticket);
+        assert!(image.matches(&req));
+        ticket.set(d).unwrap();
+        assert!(image.matches(&req));
+        req.scope = &other;
+        assert!(!image.matches(&req));
+        req.scope = &scope;
+        req.splits = &[65];
+        assert!(!image.matches(&req));
+        req.splits = &[];
+        req.tokens = &[2; 512];
+        assert!(!image.matches(&req));
+    }
     #[test]
     fn mixed_kv_long_admission_boundaries() {
         use model::engine::{ctx_mem_with, KvType, PfAttn};

@@ -563,6 +563,7 @@ mod tests {
                 gp.sampling.repetition_penalty = 1.;
                 gp.n_probs = 1;
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    hashes: None,
                     prompt,
                     gp,
                     queued: Instant::now(),

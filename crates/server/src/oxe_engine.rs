@@ -2503,6 +2503,54 @@ impl OxeEngine {
         Ok(())
     }
 
+    pub(crate) fn packed_quiet(
+        &mut self,
+        slot: &mut OxeBatchSlot,
+        base: usize,
+        seg: &[u32],
+        cold: bool,
+    ) -> Result<()> {
+        if slot.pos() != base {
+            return Err(EngineError("packed slot position mismatch".into()));
+        }
+        self.set_fast_mode(FastMode::Strict);
+        self.eng.swap_slot_kv(&mut slot.kv);
+        let growth = self.kv_growth.take();
+        let result = if cold {
+            self.prefill_quiet(seg)
+        } else {
+            self.prefill_target_only(seg, false)
+        };
+        self.kv_growth = growth;
+        self.eng.swap_slot_kv(&mut slot.kv);
+        result
+    }
+
+    // Use the same final backend call and SAM initialization as a cold
+    // prefill_batch_slot with no neural drafter. Keep primary growth private.
+    pub(crate) fn packed_cold_final(
+        &mut self,
+        slot: &mut OxeBatchSlot,
+        prompt: &[u32],
+    ) -> Result<Vec<f32>> {
+        let start = slot.pos();
+        self.set_fast_mode(FastMode::Strict);
+        let growth = self.kv_growth.take();
+        self.eng.swap_slot_kv(&mut slot.kv);
+        #[cfg(feature = "npu-device")]
+        let result = self
+            .enter_prompt()
+            .and_then(|()| self.prefill(&prompt[start..]).map(<[f32]>::to_vec));
+        #[cfg(not(feature = "npu-device"))]
+        let result = self.prefill(&prompt[start..]).map(<[f32]>::to_vec);
+        self.eng.swap_slot_kv(&mut slot.kv);
+        self.kv_growth = growth;
+        if result.is_ok() {
+            slot.draft.sam.extend_slice(prompt);
+        }
+        result
+    }
+
     pub(crate) fn finish_fork(
         &mut self,
         slot: &mut OxeBatchSlot,
