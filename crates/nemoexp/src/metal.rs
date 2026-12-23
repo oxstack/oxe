@@ -473,7 +473,7 @@ pub(crate) struct StqPanel<'a> {
 #[derive(Default)]
 pub(crate) struct StqBuffers {
     weights: OnceLock<Mapping>,
-    scratch: OnceLock<Mapping>,
+    scratch: Option<Mapping>,
 }
 
 pub(crate) fn stq<'a>(
@@ -495,6 +495,7 @@ pub(crate) fn stq<'a>(
     let mut jobs = vec![StqJob::default(); count];
     for (job, p) in jobs.iter_mut().zip(panels) {
         if !(1..=8).contains(&p.m)
+            || count * p.m > 80
             || !p.offset.is_multiple_of(8)
             || arena.len().saturating_sub(p.offset)
                 < 2 * NANO.latent * NANO.hidden / 512 * p.rate.tile()
@@ -519,11 +520,18 @@ pub(crate) fn stq<'a>(
     if handle == 0 {
         return false;
     }
-    // SAFETY: one fixed-size retained allocation per registered ring.
-    let scratch = buffers
-        .scratch
-        .get_or_init(|| Mapping(unsafe { nemo_metal_stq_scratch() }))
-        .0;
+    let scratch = match &buffers.scratch {
+        Some(mapping) => mapping.0,
+        None => {
+            // SAFETY: one fixed-size retained allocation per registered ring.
+            let handle = unsafe { nemo_metal_stq_scratch() };
+            if handle == 0 {
+                return false;
+            }
+            buffers.scratch = Some(Mapping(handle));
+            handle
+        }
+    };
     // SAFETY: checked complete records and panel spans above. Exclusive output
     // borrows and all shared inputs remain live until the joined command returns.
     let ok = unsafe {

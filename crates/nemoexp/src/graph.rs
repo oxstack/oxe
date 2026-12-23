@@ -3073,8 +3073,6 @@ fn moe(
     // records or evict hot slots. On misses, drain reads before borrowing
     // any image. submit pins at most eight rows at a time.
     #[cfg(target_os = "macos")]
-    // Compact CPU expert inputs use a different activation representation.
-    // Only opt in explicitly to feeding the original FP32 latent to Metal.
     if (!compact || crate::metal::experimental())
         && !stq
         && remote.is_none()
@@ -3097,7 +3095,12 @@ fn moe(
             } else {
                 None
             };
-            let latent = w.m["ffn_latent_down"].shared(&input);
+            let mut latent = w.m["ffn_latent_down"].shared(&input);
+            // Metal consumes floats. Expand the same Q8 codes and scales used
+            // by wide verify, CPU fallback and remote experts before dispatch.
+            if compact {
+                expand_compact_inputs(&mut latent);
+            }
             let start = Instant::now();
             let mut shared_result = None;
             let mut shared_time = std::time::Duration::ZERO;
@@ -3760,6 +3763,37 @@ fn evaluate_order(
     for (group, rows) in groups.into_iter().zip(results) {
         for (&i, row) in group.iter().zip(rows) {
             outputs[i] = row
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn expand_compact_inputs(latent: &mut [Row]) {
+    for row in latent {
+        for block in row.as_chunks_mut::<32>().0 {
+            let q = crate::q8::Block::quant(block);
+            *block = q.values.map(|v| f32::from(v) * q.scale);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn compact_metal_inputs_match_fallback() {
+    let mut latent: Batch = (0..33)
+        .map(|i| (0..768).map(|j| ((i * 768 + j) as f32).sin()).collect())
+        .collect();
+    let fallback: Vec<_> = expert_inputs(&latent, true, &mut Stats::default())
+        .iter()
+        .map(|x| x.to_wire().unwrap())
+        .collect();
+    expand_compact_inputs(&mut latent);
+    for (row, q) in latent.iter().zip(fallback) {
+        for (j, &x) in row.iter().enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                (f32::from(q.values[j]) * q.scales[j / 32]).to_bits()
+            );
         }
     }
 }

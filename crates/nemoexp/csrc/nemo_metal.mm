@@ -280,6 +280,10 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Result &result, size
 // block owns only the signal, never a Rust pointer or the command buffer.
 // The scope must drain even on unwind before releasing no-copy mappings.
 struct Completion {
+    Completion() = default;
+    Completion(const Completion&) = delete;
+    Completion& operator=(const Completion&) = delete;
+
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     bool pending = false;
 
@@ -537,12 +541,12 @@ extern "C" bool nemo_metal_gdp(const float *mixed, const float *ab, float *state
         auto submitted = Clock::now();
         completion.drain();
         auto finished = Clock::now();
+        if (cmd.status != MTLCommandBufferStatusCompleted) return false;
         if (timing) {
             timing[0] = std::chrono::duration<double>(submitted - start).count();
             timing[1] = cmd.GPUEndTime - cmd.GPUStartTime;
             timing[2] = std::chrono::duration<double>(finished - submitted).count();
         }
-        if (cmd.status != MTLCommandBufferStatusCompleted) return false;
         if (prefix) memcpy(prefix, bytes + ns, ns);
         memcpy(state, bytes, ns);
         memcpy(out, bytes + output, ny);

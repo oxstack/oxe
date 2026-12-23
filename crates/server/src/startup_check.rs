@@ -231,6 +231,7 @@ const KNOWN: &[(&str, Kind)] = &[
             "q45_had_v",
             "q4_had_head",
             "all_q4_head_q5",
+            "kl_arbitrage",
         ]),
     ),
     (
@@ -304,7 +305,11 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Word(&["off", "auto", "on", "prefill"]),
     ),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
-    ("OXE_NEMO_METAL", Kind::Word(&["off", "auto", "on"])),
+    (
+        "OXE_NEMO_METAL",
+        Kind::Word(&["off", "auto", "on", "experimental"]),
+    ),
+    ("OXE_NEMO_METAL_ASYNC", Kind::Word(&["off", "on"])),
     ("OXE_NEMO_METAL_OXMX4Z", Kind::Bool01),
     ("OXE_NEMO_METAL_SPARSE_W2", Kind::Bool01),
     ("OXE_QWEN4_METAL_SWARM", Kind::Bool01),
@@ -1097,7 +1102,11 @@ fn nano_thread_overrides() {
 #[test]
 fn nano_accelerator_settings() {
     let check = |key: &str, v: &str| check_env(&[(key.into(), v.into())]).errors.len();
-    for mode in ["off", "auto", "on"] {
+    assert_eq!(check("OXE_NEMO_DENSE_QUANT", "kl_arbitrage"), 0);
+    for mode in ["off", "on"] {
+        assert_eq!(check("OXE_NEMO_METAL_ASYNC", mode), 0);
+    }
+    for mode in ["off", "auto", "on", "experimental"] {
         assert_eq!(check("OXE_NEMO_METAL", mode), 0);
     }
     for v in ["1", "0", "on", "off"] {

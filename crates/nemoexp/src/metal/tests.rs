@@ -737,18 +737,22 @@ fn gdp_recurrent() {
 #[ignore = "physical Apple GPU, OXE_NEMO_METAL=on"]
 fn trellis_batched() {
     use crate::stq::Rate::*;
-    let x = inputs(3, NANO.latent);
-    let records = [(Three, 1), (TwoAndHalf, 2), (Two, 3)].repeat(7);
-    for sparse in [false, true] {
-        let mut run = crate::stq::tests::metal_fixture(&records, sparse, &x);
-        let (cpu, zeros) = run(false, false);
-        let (gpu, count) = run(true, false);
-        assert_eq!(zeros, count);
-        let mut separate = crate::stq::tests::metal_fixture_grouped(&records, sparse, &x, 10);
-        assert_eq!((gpu.clone(), count), separate(true, false));
-        let (_, _, cos) = metrics("batched", &cpu, &gpu);
-        assert!(cos >= 0.999999);
-        assert_eq!(gpu, run(true, false).0);
+    for records in [
+        [(Three, 1), (TwoAndHalf, 2), (Two, 3)].repeat(7),
+        vec![(Three, 8); 10], // count * max_m fills all 80 scratch slots.
+    ] {
+        let x = inputs(records.iter().map(|r| r.1).max().unwrap(), NANO.latent);
+        for sparse in [false, true] {
+            let mut run = crate::stq::tests::metal_fixture(&records, sparse, &x);
+            let (cpu, zeros) = run(false, false);
+            let (gpu, count) = run(true, false);
+            assert_eq!(zeros, count);
+            let mut separate = crate::stq::tests::metal_fixture_grouped(&records, sparse, &x, 10);
+            assert_eq!((gpu.clone(), count), separate(true, false));
+            let (_, _, cos) = metrics("batched", &cpu, &gpu);
+            assert!(cos >= 0.999999);
+            assert_eq!(gpu, run(true, false).0);
+        }
     }
 }
 

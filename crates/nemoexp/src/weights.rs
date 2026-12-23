@@ -381,8 +381,10 @@ pub(crate) enum MatrixPolicy {
 impl DenseQuantMode {
     // Shortcut MoE shares its mixer's checkpoint stage. Dense FFNs
     // instead occupy the next stage. Use the same mapping for both formats.
-    fn preserve(self, key: &str, mixer: Mixer, stage: usize) -> bool {
-        self == Self::KlArbitrage
+    fn preserve(self, key: &str, mixer: Mixer, stage: usize, draft: bool, root: bool) -> bool {
+        !draft
+            && !root
+            && self == Self::KlArbitrage
             && match key {
                 "attn_output" => mixer == Mixer::Gdp,
                 "ffn_down_shexp" => true,
@@ -1540,7 +1542,7 @@ impl Files {
         if crate::metal::enabled() {
             hash.update(b"nano-metal-fp32-wy8-v2");
             if crate::metal::experimental() {
-                hash.update(b":recurrent-compact-v1");
+                hash.update(b":recurrent-compact-v2");
             }
             hash.update(&[crate::metal::compressed() as u8]);
         }
@@ -1754,27 +1756,26 @@ impl Files {
                 // Keep scaled FP8 native. Its row kernel expands to the same
                 // FP32 values and uses the original eight-lane reduction.
                 let expand_router = key == "ffn_gate_inp" && t.kind == Kind::Half;
-                let policy =
-                    if vector || (!draft && !root && dense.preserve(key, block.mixer, stage)) {
-                        MatrixPolicy::Native
-                    } else if draft
-                        && self.mtp_q4
-                        && c.is_multiple_of(32)
-                        && matches!(
-                            key,
-                            "nextn.eh_proj"
-                                | "attn_q"
-                                | "attn_k"
-                                | "attn_v"
-                                | "attn_output"
-                                | "ffn_latent_down"
-                                | "ffn_latent_up"
-                        )
-                    {
-                        MatrixPolicy::Rotated
-                    } else {
-                        dense.policy(key, block.mixer, t.kind, c)
-                    };
+                let policy = if vector || dense.preserve(key, block.mixer, stage, draft, root) {
+                    MatrixPolicy::Native
+                } else if draft
+                    && self.mtp_q4
+                    && c.is_multiple_of(32)
+                    && matches!(
+                        key,
+                        "nextn.eh_proj"
+                            | "attn_q"
+                            | "attn_k"
+                            | "attn_v"
+                            | "attn_output"
+                            | "ffn_latent_down"
+                            | "ffn_latent_up"
+                    )
+                {
+                    MatrixPolicy::Rotated
+                } else {
+                    dense.policy(key, block.mixer, t.kind, c)
+                };
                 let disk = !fleet && key == "token_embd" && t.kind == Kind::Bfloat;
                 let blocks = r.checked_mul(c / 32).ok_or("block count overflow")?;
                 let bytes = match policy {
@@ -2423,11 +2424,22 @@ fn bf16_router_matches_expanded_fp32_bits() {
 fn kl_arbitrage_trunk() {
     let mode = dense_mode(Some("kl_arbitrage")).unwrap();
     assert_eq!(mode.name(), "kl_arbitrage");
+    assert_eq!(
+        mode.policy("output", Mixer::Gdp, Kind::Bfloat, 3072),
+        MatrixPolicy::Q5Had
+    );
+    assert!(!mode.preserve("attn_output", Mixer::Gdp, 0, true, false));
+    assert!(!mode.preserve("attn_output", Mixer::Gdp, 0, false, true));
     let mut stage = 0;
     let (mut wo, mut w2) = (0, 0);
     let mut w1 = vec![];
     for (b, block) in Descriptor::nano().trunk.iter().enumerate() {
-        let keep = |key| mode.preserve(key, block.mixer, stage);
+        let keep = |key| mode.preserve(key, block.mixer, stage, false, false);
+        if b == 39 {
+            assert_eq!(stage + 1, 71);
+            assert_eq!(block.ffn, Ffn::Dense);
+            assert!(keep("ffn_up") && keep("ffn_down"));
+        }
         wo += usize::from(keep("attn_output"));
         if block.ffn == Ffn::Moe {
             w2 += usize::from(keep("ffn_down_shexp"));
