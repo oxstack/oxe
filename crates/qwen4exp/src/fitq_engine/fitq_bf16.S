@@ -75,14 +75,15 @@ fitq_bf16_ordered:
         movi v30.4s,#0
         movi v31.4s,#0
     .endif
-    // Load four K values for each live row. The scalar loop handles tails.
-    cmp x3,#4
+    // Load four K values per q register or replicate individual scalars.
+    cmp x3,#8
     b.lo 2f
     stp d8,d9,[sp,#-48]!
     stp d10,d11,[sp,#16]
     stp d12,d13,[sp,#32]
 1:
     prfm pldl1keep,[x0,#256]
+    .rept 2
     .if \t >= 1
         ldr q6,[x1],#16
     .endif
@@ -136,8 +137,9 @@ fitq_bf16_ordered:
         update_lane v13,\lane,v30,v31
     .endif
     .endr
-    sub x3,x3,#4
-    cmp x3,#4
+    .endr
+    sub x3,x3,#8
+    cmp x3,#8
     b.hs 1b
     ldp d12,d13,[sp,#32]
     ldp d10,d11,[sp,#16]

@@ -1,5 +1,32 @@
 use super::HOT_TIER_PD_CAP;
 
+#[derive(Clone, Copy)]
+pub(super) enum Placement {
+    Even(usize),
+    MiniW4a8Three,
+}
+
+impl Placement {
+    pub(super) fn session(self, layer: usize, sessions: usize) -> usize {
+        match self {
+            Self::Even(blocks) => {
+                super::contiguous_session_for_block(layer % blocks, blocks, sessions)
+            }
+            // PD0 runs out of contiguous mappings before the other two.
+            // Keep the first dense block and 7 expert layers there, leaving
+            // 10 layers (about 2.4 GiB of W4A8 weights) on each later PD.
+            Self::MiniW4a8Three => {
+                debug_assert_eq!(sessions, 3);
+                match layer % 28 {
+                    0..=7 => 0,
+                    8..=17 => 1,
+                    _ => 2,
+                }
+            }
+        }
+    }
+}
+
 const HOST_RESERVE: usize = 4 << 30;
 const CMA_RESERVE: usize = 64 << 20;
 
@@ -227,9 +254,46 @@ mod tests {
                 Ok(bytes)
             }
         });
-        assert_eq!(attempts, [128, 128, 64, 64, 64, 16]);
+        assert_eq!(attempts, [128, 128, 64, 64, 64, 2]);
         assert_eq!(pool.len(), 5);
         assert_eq!(pack_hot_slabs_multi_slice(&[2 << 20], 161, &pool).0, 161);
+    }
+
+    #[test]
+    fn three_session_w4a8_fits_a_smaller_first_window() {
+        let mut layers = [0; 3];
+        for layer in 1..28 {
+            layers[Placement::MiniW4a8Three.session(layer, 3)] += 1;
+        }
+        assert_eq!(layers, [7, 10, 10]);
+        for (count, mib) in layers.into_iter().zip([1792, 2560, 2560]) {
+            let sizes = vec![1_597_440; count];
+            let slots = oxn::MAX_SLOTS - 1 - 8;
+            let pool = allocate_hot_pool(3, &sizes, 161, slots, mib << 20, Ok);
+            assert_eq!(pool.iter().sum::<usize>(), count * 161 * sizes[0]);
+            assert_eq!(pack_hot_slabs_multi_slice(&sizes, 161, &pool).0, 161);
+            assert!(pool.len() <= slots);
+        }
+    }
+
+    #[test]
+    fn exact_three_pd_budget_needs_no_rounding_reserve() {
+        for bytes in [1536 << 10, 1984 << 10] {
+            let layers = [bytes; 9];
+            let need = bytes * 9 * 161;
+            let slots = oxn::MAX_SLOTS - 1 - 8;
+            let pool = allocate_hot_pool(3, &layers, 161, slots, need, |size| {
+                (size <= 256 << 20)
+                    .then_some(size)
+                    .ok_or_else(|| "cap".into())
+            });
+            assert_eq!(pool.iter().sum::<usize>(), need);
+            assert!(pool.len() <= slots);
+            assert_eq!(pack_hot_slabs_multi_slice(&layers, 161, &pool).0, 161);
+            let short = allocate_hot_pool(3, &layers, 161, slots, need - 1, Ok);
+            assert_eq!(short.iter().sum::<usize>(), need - bytes);
+            assert_eq!(pack_hot_slabs_multi_slice(&layers, 161, &short).0, 160);
+        }
     }
 
     #[test]
@@ -261,7 +325,7 @@ mod tests {
                     oxn::MAX_SLOTS - 1 - 8,
                     budget,
                     |size| {
-                        attempts.push(size >> 20);
+                        attempts.push(size);
                         (size <= limit << 20)
                             .then_some(size)
                             .ok_or_else(|| "mock cap".into())
@@ -273,7 +337,8 @@ mod tests {
             for (index, limit) in sizes.into_iter().enumerate() {
                 attempts.clear();
                 let pool = allocate(limit, budget, &mut attempts);
-                assert_eq!(&attempts[..=index], &sizes[..=index]);
+                let expected = sizes.map(|cap| (cap << 20) / expert_bytes * expert_bytes);
+                assert_eq!(&attempts[..=index], &expected[..=index]);
                 assert!(pool.iter().sum::<usize>() <= budget);
                 assert!(pool.len() + 8 < oxn::MAX_SLOTS);
                 let hot = pack_hot_slabs_multi_slice(&vec![expert_bytes; n], 161, &pool).0;

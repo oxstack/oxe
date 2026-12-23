@@ -1581,13 +1581,23 @@ fn exact_hybrid_wide_burst_uses_scaled_output() {
     };
     let mut actual = vec![0.; 64 * 4096];
     {
-        // An undersized stage proves both the threshold and no silent CPU retry.
+        // Only routes that submit to Hexagon require room in the stage.
+        // The default ordered host projection is checked against the full
+        // scaled device output below.
         let mut stage = Staging::new(&mut emulator, Shape { n: 128, ..shape }).unwrap();
         let mut hybrid = Executor::Hybrid(&team, &mut stage);
         hybrid
             .dense(&wide, &x[..63 * 256], &mut actual[..63 * 4096])
             .unwrap();
-        assert!(hybrid.dense(&wide, &x, &mut actual).is_err());
+        let split = std::env::var("OXE_FITQ_SPLIT_FQ6").as_deref() == Ok("1");
+        assert_eq!(
+            hybrid.dense(&wide, &x, &mut actual).is_err(),
+            !host_fq6() || split
+        );
+        // QFloat always submits this shape. A failed RPC must never retry on CPU.
+        assert!(Executor::HybridQFloat(&team, &mut stage, 4096)
+            .dense(&wide, &x, &mut actual)
+            .is_err());
     }
     let mut stage = Staging::new(&mut emulator, shape).unwrap();
     Executor::Hybrid(&team, &mut stage)
