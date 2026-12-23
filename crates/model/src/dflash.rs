@@ -17136,6 +17136,7 @@ impl DFlash2Model {
 
             if !npu_inj_done {
                 pool.run_job(&|ctx: &mut Ctx| {
+                    ctx.use_short_phase_barriers();
                     // SAFETY: all pointers remain live for `run_job`; phases write disjoint slices.
                     unsafe {
                         inject_dflash2_chunk_in_job(
@@ -17615,6 +17616,7 @@ impl DFlash2Model {
             let ext_lm_rows = ext_lm.rows;
 
             pool.run_job(&|ctx: &mut Ctx| {
+                ctx.use_short_phase_barriers();
                 let tid = ctx.tid;
 
                 // Phase 0: inline lazy KV ring injection (1..=8 pending tokens)

@@ -3239,8 +3239,9 @@ fn format_qwen4_state_id_prefix(
 // dense-causal attention test and hybrid MoE routing histogram both
 // depend on the *graph* width. Keep the same passes for ub=2048/4096.
 fn graph_passes(tokens: &[u32], npu: bool, strict_w4a8: bool) -> std::slice::Chunks<'_, u32> {
-    // W4A8 weights are selected at load time. Stay below the 64-row
-    // routed HMX dispatch threshold on strict passes of a mixed server.
+    // Preserve the strict numerical schedule of mixed servers. Even with
+    // routed W4A8 blocked, widening these passes changes greedy IDs on
+    // device prefill. The last partial pass can also cross the dense cutoff.
     let width = if strict_w4a8 {
         63
     } else if npu {
@@ -4593,6 +4594,10 @@ impl Qwen4Engine {
         }
         let next_hint = self.pending_next_prefill.take();
         let npu = self.npu_active();
+        #[cfg(feature = "flash-npu")]
+        if let Some(experts) = &self._experts {
+            experts.set_allow_routed_w4a8(self.fast_w4a8);
+        }
         let passes: Vec<&[u32]> =
             graph_passes(tokens, npu, self.w4a8_prepared() && !self.fast_w4a8).collect();
         let count = passes.len();
@@ -9230,9 +9235,14 @@ mod tests {
     }
 
     #[test]
-    fn strict_passes_avoid_prepared_w4a8() {
+    fn strict_passes_preserve_mixed_server_schedule() {
         let tokens = [0; 2048];
-        assert!(graph_passes(&tokens, true, true).all(|pass| pass.len() < 64));
+        for n in [512, 1024, 2048] {
+            let mut passes = graph_passes(&tokens[..n], true, true);
+            assert_eq!(passes.next_back().unwrap().len(), n % 63);
+            assert_eq!(passes.len(), n / 63);
+            assert!(passes.all(|pass| pass.len() == 63));
+        }
         assert_eq!(graph_passes(&tokens, true, false).len(), 1);
     }
 
