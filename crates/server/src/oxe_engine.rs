@@ -1452,6 +1452,22 @@ fn build_workspace_sam_tail(
     hist.len() + 1
 }
 
+// A short local phrase can match the prompt while a full previous turn
+// matches the entire copy window. Prefer the latter only for fixed-width
+// MiniCPM5 fast replay. The normal verifier still checks every edge.
+fn wide_workspace_copy(
+    history: &[u32],
+    scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    anchor: u32,
+    max_draft: usize,
+    out: &mut Vec<u32>,
+) -> bool {
+    let Some(scope) = scope else { return false };
+    let mut tail = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
+    let n = build_workspace_sam_tail(history, anchor, &mut tail);
+    scope.try_draft_min_avail(&tail[..n], 32, 4, max_draft, out)
+}
+
 /// Try a cross-turn `WorkspaceSam` verbatim or indentation-reanchored continuation (`SAM-15`,
 /// `min_match >= 6`, `min_avail >= 4`) ONLY when live session `SuffixAutomaton` does NOT match.
 /// Returns `Some((source, match_len))` on hit so callers can compute empirical survivals.
@@ -1556,6 +1572,12 @@ fn try_workspace_sam_bypass(
 }
 
 impl OxeEngine {
+    fn fixed_dspark_target(&self) -> bool {
+        self.dspark.is_some()
+            && self.eng.plan.desc.arch == "minicpm5_moe"
+            && self.eng.plan.desc.n_expert_used == 16
+    }
+
     /// Observe committed prompt or generated tokens into the active tenant-scoped `WorkspaceSam`.
     /// No-op when `self.sam_scope` is `None` (ephemeral requests or `OXE_WORKSPACE_SAM=0`).
     #[inline]
@@ -1597,6 +1619,8 @@ impl OxeEngine {
         if max_verify < 5 {
             return false;
         }
+        let prefer_wide =
+            self.fixed_dspark_target() && self.eng.is_fast_mode() && self.eng.relax_delta() == 0.;
         if let Some(d) = &mut self.dspark {
             if !d.sam_enabled || d.model.kv_len() != p {
                 return false;
@@ -1615,6 +1639,17 @@ impl OxeEngine {
                 self.ws_sam_draft_buf.clear();
                 self.ws_sam_draft_buf.extend_from_slice(&block[1..]);
                 Some((model::dflash::LinearCopySource::Triple, 8))
+            } else if prefer_wide
+                && d.sam.len() == p
+                && wide_workspace_copy(
+                    d.sam.tokens(),
+                    self.sam_scope.as_ref(),
+                    token,
+                    sam_k_max,
+                    &mut self.ws_sam_draft_buf,
+                )
+            {
+                Some((model::dflash::LinearCopySource::WorkspaceSam, 32))
             } else {
                 try_workspace_sam_bypass_reanchored(
                     &d.sam,
@@ -1948,6 +1983,15 @@ impl OxeEngine {
     /// (zero reload, 0 B extra model RAM) and sync zero-RAM draft hot-vocab prefix caps.
     pub(crate) fn configure_fast_mode_v2(&mut self, cfg: model::engine::FastModeV2Config) {
         self.eng.set_fast_config_v2(cfg);
+        if self.eng.plan.desc.arch == "minicpm5_moe" && std::env::var_os("OXE_DSPARK_LOG").is_some()
+        {
+            eprintln!(
+                "MiniCPM5 allow_oxq3p={} oxq3p_active={} moe_k_mid={}",
+                cfg.allow_oxq3p,
+                self.eng.oxq3p_active(),
+                cfg.moe_k_mid
+            );
+        }
         let cap = cfg.fast_vocab_cap;
         if let Some(d) = &mut self.dspark {
             d.model.set_fast_vocab_cap(cap);
@@ -3295,7 +3339,14 @@ impl Engine for OxeEngine {
         self.sam_scope = scope;
     }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
-        let mode = if copy { FastMode::Strict } else { request };
+        // A SAM hit must not switch the router from 14 to 16 experts
+        // halfway through a continuation learned with the fast target.
+        let fixed_copy = request.is_fast() && !request.is_turbo() && self.fixed_dspark_target();
+        let mode = if copy && !fixed_copy {
+            FastMode::Strict
+        } else {
+            request
+        };
         self.set_decode_mode(mode);
         if mode.is_fast() && !mode.is_turbo() {
             if let Err(e) = self.eng.start_cpm_decode() {
@@ -3341,7 +3392,15 @@ impl Engine for OxeEngine {
                 self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
             }
             FastMode::NearLossless(cfg) => {
-                let cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
+                let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
+                if !cfg.turbo && self.fixed_dspark_target() {
+                    // A relaxed edge before the first SAM match would make a
+                    // later exact replay depend on which proposals were used.
+                    cfg.relax_delta = 0.;
+                    cfg.moe_min_k = cfg.moe_min_k.max(14);
+                    cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.025);
+                    cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.025);
+                }
                 let mut v2 = if cfg.turbo {
                     model::engine::FastModeV2Config::turbo()
                 } else {
@@ -5013,6 +5072,30 @@ HugePages_Total:       0
             let path = graph.walk(|i, _| oracle[t.depth[i] as usize]);
             assert_eq!(path.output(), oracle);
         }
+    }
+
+    #[test]
+    fn wide_fast_copy_uses_the_previous_turn_when_a_short_prompt_phrase_conflicts() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+        let store = std::sync::Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(42, "copy"), store);
+        let prior: Vec<u32> = (100..164).collect();
+        scope.observe_tokens(&prior);
+        let mut live = model::dflash::SuffixAutomaton::new();
+        live.extend_slice(&[126, 127, 128, 129, 130, 131, 900, 901, 902, 903]);
+        live.extend_slice(&prior[..31]);
+        let mut out = Vec::new();
+        assert!(live.try_draft(131, 6, 4, 31, &mut out));
+        assert_eq!(out[0], 900);
+        assert!(!wide_workspace_copy(live.tokens(), None, 131, 31, &mut out));
+        assert!(wide_workspace_copy(
+            live.tokens(),
+            Some(&scope),
+            131,
+            31,
+            &mut out
+        ));
+        assert_eq!(out, prior[32..63]);
     }
 
     #[test]

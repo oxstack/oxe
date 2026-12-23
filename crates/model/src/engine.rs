@@ -3442,6 +3442,12 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn fixed_router_width(&self) -> bool {
+        self.moe_k_mid > 0
+            && self.moe_k_floor == self.moe_k_mid
+            && self.plan.desc.n_expert_used >= 16
+    }
+
     pub fn oxq3p_active(&self) -> bool {
         self.planar_active
     }
@@ -3984,10 +3990,13 @@ impl<'a> Engine<'a> {
         if !self.attn_tiled || self.trace.is_some() {
             return false;
         }
-        // v0.5.11 zero-RAM sparse attention (`:fast` / `:turbo`): always route through `fattn`
-        // when `fast_max_mid_chunks > 0` and `last > 1024` on F16 or KV8-fused caches.
+        // The sparse scorer gates on the first position of the burst.
         if self.fast_max_mid_chunks > 0
-            && last > 1024
+            && fattn::sparse_enabled(
+                last.saturating_sub(nl.saturating_sub(1)),
+                self.fast_max_mid_chunks,
+                ((last + 1).div_ceil(32) * 32).div_ceil(self.attn_fused_ch),
+            )
             && (!self.kv.any8() || (self.kv == KvType::KV8 && self.kv8_fused))
         {
             return true;
@@ -7033,7 +7042,7 @@ impl<'a> Engine<'a> {
         mut stop: impl FnMut(u32) -> bool,
     ) -> Result<Vec<u32>, String> {
         if self.plan.desc.arch != "minicpm5_moe"
-            || self.is_fast_mode()
+            || (self.is_fast_mode() && !self.fixed_router_width())
             || draft.len() >= 128
             || draft.len() >= self.n_ctx.saturating_sub(self.pos())
             || pending as usize >= self.plan.desc.n_vocab
@@ -7041,7 +7050,7 @@ impl<'a> Engine<'a> {
                 .iter()
                 .any(|&id| id as usize >= self.plan.desc.n_vocab)
         {
-            return Err("invalid strict MiniCPM5 copy window".into());
+            return Err("invalid MiniCPM5 copy window".into());
         }
         #[cfg(feature = "f32-reference")]
         if self.f32_reference.is_some() {
@@ -7058,7 +7067,11 @@ impl<'a> Engine<'a> {
             let n = self.speculative_lanes_at(self.pos(), tile);
             // Only singleton tails won with the plane screen. Keep the
             // direct wide head for full tiles, even under a joint override.
-            let winners = if n == 1 {
+            let winners = if self.is_fast_mode() {
+                // exact_copy disables head relaxation and lane dropping.
+                self.verify_impl(pool, &inputs[base..base + n], None, None, true)
+                    .0
+            } else if n == 1 {
                 let _head = self.enter_argmax_scope();
                 self.verify(pool, &inputs[base..base + n])
             } else {
@@ -7209,7 +7222,7 @@ impl<'a> Engine<'a> {
         self.verify_impl(pool, tokens, parents, Some(survivals), false)
     }
 
-    /// Verify a greedy copy against the full router. Neither the conditional
+    /// Verify a greedy copy with fixed-width or full routing. Neither the conditional
     /// head nor the commit walk may cross a mismatched edge.
     pub fn verify_copy<P: Team + ?Sized>(
         &self,
@@ -13193,6 +13206,13 @@ impl<'a> Engine<'a> {
 
     // Only callers that consume the returned active width may truncate.
     fn route_run(&self, tss: &mut [ThreadState], l: usize, run: &Run, tid: usize) -> usize {
+        // A fixed-width replay must use the same per-token routing as
+        // decode. Keep route_all(..., true) available to force full width
+        // for the union planner and for variable-width copy windows.
+        if run.exact_copy && self.fixed_router_width() {
+            self.route_all(tss, l, false);
+            return tss.len();
+        }
         if self.moe_union_budget == 0
             || !self.is_fast_mode()
             || run.multi_slot.is_some()
@@ -13265,9 +13285,7 @@ impl<'a> Engine<'a> {
         // A fixed budget on a wide router must give a token the same
         // experts in solo decode and in a suffix block. Otherwise a change
         // in sibling lanes alone can invalidate a previously copied prefix.
-        let fixed_width = self.moe_k_mid > 0
-            && self.moe_k_floor == self.moe_k_mid
-            && self.plan.desc.n_expert_used >= 16;
+        let fixed_width = self.fixed_router_width();
         let v2_batch = nl >= 2
             && !fixed_width
             && (self.moe_k_mid > 0 || self.moe_tau_solo > 0.0)
@@ -17702,6 +17720,58 @@ mod w5c_tests {
     }
 
     fn write_router_fixture(path: &Path, packed: bool) {
+        write_router_width(path, packed, 8);
+    }
+
+    #[test]
+    fn minicpm5_fast_sparse_threshold_and_exact_copy() {
+        let dir = std::env::temp_dir().join(format!("oxe-fast-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("router.gguf");
+        write_router_width(&path, false, 16);
+        let (plan, ws, pool) = load_test_parts(&path, 2);
+        let mut e = Engine::with_options(
+            &plan,
+            &ws,
+            cfg512(),
+            EngineOptions {
+                verify_lanes: 8,
+                mtp: None,
+                kv_type: None,
+            },
+        )
+        .unwrap();
+        e.set_attn_fused(false);
+        e.attn_tiled = true;
+        e.attn_fused_ch = 512;
+        let mut cfg = FastModeV2Config::fast();
+        cfg.moe_k_mid = 14;
+        cfg.moe_k_floor = 14;
+        cfg.allow_oxq3p = false;
+        e.set_fast_config_v2(cfg);
+        assert!(!e.fused_at(2048, 1));
+        assert!(!e.fused_at(2048, 8));
+        assert!(e.fused_at(4096, 1));
+        assert!(e.fused_at(4103, 8));
+        let mut t = 7;
+        let gold: Vec<_> = (0..8)
+            .map(|_| {
+                t = e.step(&pool, t);
+                t
+            })
+            .collect();
+        for _ in 0..2 {
+            e.reset();
+            assert_eq!(
+                e.verify_context_copy(&pool, 7, &gold[..7], |_| false)
+                    .unwrap(),
+                gold
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn write_router_width(path: &Path, packed: bool, k_used: u64) {
         let mut w = GgufWriter {
             kv: vec![],
             n_kv: 0,
@@ -17716,7 +17786,6 @@ mod w5c_tests {
         let aw = nh * hd;
         let kvw = nkvh * hd;
         let n_exp = 128u64;
-        let k_used = 8u64;
         let ff_exp = 256u64;
         let n_layer = 6u64;
 

@@ -101,6 +101,7 @@ struct Qwen4SpecCost {
     calibrated: bool,
     draft_calibrated: bool,
     catchup_per_token: Option<f32>,
+    mean_acc: Option<f64>,
 }
 
 /// Separate strict vs fast cost + tree acceptance calibration models so `fast` mode's relaxed
@@ -169,6 +170,7 @@ impl Qwen4SpecCost {
             calibrated: false,
             draft_calibrated: false,
             catchup_per_token: None,
+            mean_acc: None,
         }
     }
 
@@ -176,6 +178,19 @@ impl Qwen4SpecCost {
         let eb = self.inner.expert_bytes();
         *self = Self::new();
         self.inner.set_expert_bytes(eb);
+    }
+
+    fn observe_streak(&mut self, accepted: usize) {
+        let n = accepted.min(7) as f64;
+        self.mean_acc = Some(self.mean_acc.map_or(n, |old| 0.75 * old + 0.25 * n));
+    }
+
+    fn streak_thresholds(&self, shared: f32, solo: f32) -> (f32, f32) {
+        match self.mean_acc {
+            Some(m) if m >= 6. => (0., 0.),
+            Some(m) if m >= 5. => (shared.min(0.015), solo.min(0.020)),
+            _ => (shared, solo),
+        }
     }
 
     fn set_expert_bytes(&mut self, bytes_per_expert: usize) {
@@ -2280,7 +2295,7 @@ fn ecospec_two_block_verify_cap(
     b1_nodes: usize,
     b1_draft_ms: f64,
 ) -> Option<usize> {
-    if two_block_disabled_by_env {
+    if two_block_disabled_by_env || (fast_mode && !(s7 >= 0.55 && b1_draft_ms <= 6.0)) {
         return None;
     }
     if two_block_explicit
@@ -2315,7 +2330,7 @@ fn ecospec_two_block_verify_cap(
 /// Decide whether to chain Block 2 (`T = 15`) for DFlash2.
 /// In `:strict`, delegates to the exact `SpecCostModel::should_chain_second_block_cost`.
 /// In `:fast` / `:turbo`, unlocks 2-block chaining (`T = 15`) even when `draft_ms > 4.5`
-/// (up to `8.0 ms`) whenever depth-7 survival `S_7 >= 0.35`.
+/// (up to `6.0 ms`) whenever depth-7 survival `S_7 >= 0.55`.
 #[allow(clippy::too_many_arguments)]
 fn should_chain_second_block_for_mode(
     spec_cost: &model::dflash::SpecCostModel,
@@ -2328,6 +2343,9 @@ fn should_chain_second_block_for_mode(
     b1_nodes: usize,
     b1_draft_ms: f64,
 ) -> bool {
+    if fast_mode && !(s7 >= 0.55 && b1_draft_ms <= 6.0) {
+        return false;
+    }
     if spec_cost.should_chain_second_block_cost(
         two_block_enabled,
         two_block_explicit,
@@ -2340,11 +2358,7 @@ fn should_chain_second_block_for_mode(
     ) {
         return true;
     }
-    fast_mode
-        && two_block_enabled
-        && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY
-        && s7 >= 0.35
-        && b1_draft_ms <= 8.0
+    fast_mode && two_block_enabled && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY
 }
 
 /// Merge a SAM (`min>=2`) or PromptLookup N-gram continuation chain into a DFlash2 verify tree
@@ -4311,10 +4325,6 @@ impl Qwen4Engine {
         if let Some(df) = &mut self.dflash2 {
             df.model.set_fast_vocab_cap(fast_vocab_cap);
         }
-        if self.is_fast_mode_active() {
-            self.repair = None;
-            self.extent = None;
-        }
         self.spec_cost.set_fast(self.is_fast_mode_active());
         self.ctx.set_verify_relax_v2(
             self.fast_relax_delta,
@@ -4439,6 +4449,12 @@ impl Qwen4Engine {
     fn verify_cap(&self) -> usize {
         let expert_cap = self._experts.as_ref().map(|e| e.speculative_cap());
         Self::verify_cap_with_graph_slots(expert_cap, DEFAULT_GRAPH_VERIFY_SLOTS)
+    }
+
+    // Streaming can cap a burst below the five accepted tokens required
+    // to tighten pruning. Avoid proposal-dependent substitutions there.
+    fn narrow_dflash(&self) -> bool {
+        self.dflash2.is_some() && self.verify_cap() <= 5
     }
 
     /// Observe committed prompt or generated tokens into the active tenant-scoped `WorkspaceSam`.
@@ -4982,11 +4998,7 @@ impl Qwen4Engine {
         if !adaptive {
             self.repair = None;
         }
-        if adaptive
-            && !self.is_fast_mode_active()
-            && self.route_repair_enabled
-            && self.repair.is_none()
-            && self._experts.is_some()
+        if adaptive && self.route_repair_enabled && self.repair.is_none() && self._experts.is_some()
         {
             if let Some(binding) = self.extent_binding(0) {
                 self.repair =
@@ -5904,7 +5916,20 @@ impl Qwen4Engine {
         let mut pruned = false;
         let exact_copy = used_sam || used_hybrid || used_cheap_tree;
         let protect_copy = !need_all_logits && exact_copy && self.is_fast_mode_active();
-        if protect_copy {
+        let keep_router = protect_copy && self.fast_relax_delta == 0. && self.narrow_dflash();
+        let (tau, solo) = self
+            .spec_cost
+            .streak_thresholds(self.fast_moe_prune_tau, self.fast_moe_prune_tau_solo);
+        if self.spec_cost.is_fast && (!protect_copy || keep_router) {
+            self.ctx.set_moe_prune_v2(
+                tau,
+                solo,
+                self.fast_moe_min_k,
+                self.fast_moe_edge_first,
+                self.fast_moe_edge_last,
+            );
+        }
+        if protect_copy && !keep_router {
             self.ctx.set_moe_prune_v2(0.0, 0.0, 0, 0, 0);
             self.ctx.set_qsa_topk(0);
             self.ctx.set_verify_relax_v2(0.0, 0.0, &self.strict_tokens);
@@ -6016,8 +6041,19 @@ impl Qwen4Engine {
                     })
                     .map(|npu| npu.begin_prefill_lease(n))
             };
+            if std::env::var("OXE_DSPARK_LOG").as_deref() == Ok("1") {
+                #[cfg(feature = "flash-npu")]
+                let hmx = _npu_lease.is_some();
+                #[cfg(not(feature = "flash-npu"))]
+                let hmx = false;
+                let pruning = (!protect_copy || keep_router) && (tau > 0. || solo > 0.);
+                eprintln!("DFlash2 n={n} mean_acc={:.2} moe_prune_active={pruning} npu_verify_active={hmx} w4a8_active={}", self.spec_cost.mean_acc.unwrap_or_default(), self.fast_w4a8);
+            }
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
-            let adaptive = !exact_copy && n <= 16 && self.governor.budget() > 0;
+            let adaptive = !exact_copy
+                && n <= 16
+                && self.governor.budget() > 0
+                && self.spec_cost.mean_acc.unwrap_or_default() < 5.;
             if adaptive {
                 self.ctx.set_union_budget(self.governor.budget());
             }
@@ -6038,15 +6074,15 @@ impl Qwen4Engine {
             if adaptive {
                 pruned = self.ctx.set_union_budget(0);
             }
-            if protect_copy {
+            if protect_copy && !keep_router {
                 self.ctx.set_verify_relax_v2(
                     self.fast_relax_delta,
                     self.fast_gap_lock,
                     &self.strict_tokens,
                 );
                 self.ctx.set_moe_prune_v2(
-                    self.fast_moe_prune_tau,
-                    self.fast_moe_prune_tau_solo,
+                    tau,
+                    solo,
                     self.fast_moe_min_k,
                     self.fast_moe_edge_first,
                     self.fast_moe_edge_last,
@@ -6077,6 +6113,15 @@ impl Qwen4Engine {
                 &mut path,
                 &mut argmaxes,
             );
+            if self.fast_relax_delta > 0.
+                && path[..cm]
+                    .iter()
+                    .zip(&argmaxes)
+                    .any(|(&i, &id)| all_am[i as usize] != id)
+            {
+                self.repair = None;
+                self.extent = None;
+            }
             let last_node = path[cm - 1] as usize;
             self.logits_dirty_row = Some(last_node);
             (na, cm)
@@ -6144,6 +6189,9 @@ impl Qwen4Engine {
         }
         self.spec_win.record_commit(commit_m, &path);
         self.spec_win.full_rows = need_all_logits && rank == 0;
+        if !need_all_logits {
+            self.spec_cost.observe_streak(accepted);
+        }
         if let (Some(guard), Some(repair)) = (capture, &mut self.repair) {
             repair.record_commit(
                 pos,
@@ -7576,8 +7624,13 @@ impl Qwen4Engine {
                     cfg.fast_vocab_cap
                 };
                 let tau_solo = cfg.moe_prune_tau_solo;
+                let delta = if !cfg.turbo && self.narrow_dflash() {
+                    0.
+                } else {
+                    cfg.relax_delta
+                };
                 self.configure_fast_mode_v2(
-                    cfg.relax_delta,
+                    delta,
                     qwen4_gap_lock(
                         cfg,
                         std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
@@ -7668,7 +7721,14 @@ impl Engine for Qwen4Engine {
         Ok(())
     }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
-        let controls = if copy { FastMode::Strict } else { request };
+        // Preserve the same streaming target through a replay. Token
+        // relaxation is already zero for this request.
+        let fixed = request.is_fast() && !request.is_turbo() && self.narrow_dflash();
+        let controls = if copy && !fixed {
+            FastMode::Strict
+        } else {
+            request
+        };
         if self.prepare_fast_experts(request)?
             && sidecar_decode_mode(request)
             && self._experts.as_ref().is_some_and(|e| e.oxq2h_configured())
@@ -12089,28 +12149,28 @@ mod tests {
     fn v0511_fast_two_block_unlock_sam3_and_hot_prefix_32k() {
         assert_eq!(DFLASH2_DEFAULT_HOT_PREFIX, 32_768);
 
-        // 1. 2-block chaining unlock in :fast even when draft_ms = 6.5 (> 4.5) and s7 = 0.40 (>= 0.35).
         let mut cost = model::dflash::SpecCostModel::new();
-        // Push draft_ms up to 6.5 ms where strict cost model refuses 2-block chaining.
         for _ in 0..32 {
             cost.observe_draft(6.5);
         }
-        assert!(
-            !should_chain_second_block_for_mode(&cost, false, true, true, 16, 0.40, 4.5, 8, 6.5),
-            "strict mode must keep cost-model gate when draft_ms=6.5 and s7=0.40"
-        );
-        assert!(
-            should_chain_second_block_for_mode(&cost, true, true, true, 16, 0.40, 4.5, 8, 6.5),
-            "fast mode must unlock 2-block chaining (T=15) at draft_ms=6.5 <= 8.0 and s7=0.40 >= 0.35"
-        );
-        assert!(
-            !should_chain_second_block_for_mode(&cost, true, true, true, 16, 0.30, 4.5, 8, 6.5),
-            "fast mode must not chain when s7 < 0.35"
-        );
-        assert!(
-            !should_chain_second_block_for_mode(&cost, true, true, true, 16, 0.50, 4.5, 8, 8.5),
-            "fast mode must not chain when draft_ms > 8.0"
-        );
+        let chain =
+            |s, ms| should_chain_second_block_for_mode(&cost, true, true, true, 16, s, 4.5, 8, ms);
+        assert!(chain(0.55, 6.));
+        assert!(!chain(0.54, 6.));
+        assert!(!chain(0.55, 6.1));
+        assert!(!should_chain_second_block_for_mode(
+            &cost, false, true, true, 16, 0.40, 4.5, 8, 6.5
+        ));
+        let mut modes = ModeSpecCost::new();
+        modes.set_fast(true);
+        modes.observe_streak(5);
+        assert_eq!(modes.streak_thresholds(0.035, 0.055), (0.015, 0.020));
+        for _ in 0..4 {
+            modes.observe_streak(7);
+        }
+        assert_eq!(modes.streak_thresholds(0.035, 0.055), (0., 0.));
+        modes.set_fast(false);
+        assert_eq!(modes.mean_acc, None);
 
         // 2. SAM_MIN_MATCH=3 in :fast vs 5 in :strict.
         let mut sam = model::dflash::SuffixAutomaton::new();

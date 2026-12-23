@@ -3173,7 +3173,7 @@ fn moe(
         };
     let prepare_wide =
         |cache: &mut Cache, ids: &[usize], latent: &Batch, stats: &mut Stats| -> Result<Batch> {
-            let mut outputs = vec![vec![]; ids.len()];
+            let mut outputs = decode_rows(ids.len());
             let mut order = cache.resident_ranks(b, ids, stats);
             let (hot, cold) = partition_routes(ids, &mut order);
             let (mut first, mut pending) = submit_wide(cache, ids, &cold, &hot, stats)?;
@@ -3238,7 +3238,7 @@ fn moe(
             let x = expert_inputs(&latent, compact, stats);
             let mut order = [0; 80];
             let n = mxfp4::scatter(&ids, |_| true, &mut order);
-            let mut outputs = vec![vec![]; n];
+            let mut outputs = decode_rows(n);
             if let Some(reads) = pending {
                 cache.finish_each(reads, stats, |_, _, _| {})?;
             }
@@ -3268,10 +3268,10 @@ fn moe(
             }
             stats.expert += start.elapsed();
             cache.decode.routes = (ids, weights);
-            weighted_routed_sum(outputs, &cache.decode.routes.1)
+            reduce_decode_rows(outputs, &cache.decode.routes.1)
         } else if wide {
             let outputs = prepare_wide(cache, &ids, &latent, stats)?;
-            weighted_routed_sum(outputs, &weights)
+            reduce_decode_rows(outputs, &weights)
         } else if r.len() > 8 {
             stream_routes(
                 w,
@@ -3421,9 +3421,13 @@ fn moe(
 
 // Accumulate in router rank order on either peer. Never reduce per core.
 pub(crate) fn weighted_routed_sum(outputs: Batch, weights: &[f32]) -> Batch {
+    reduce_rows(&outputs, weights)
+}
+
+fn reduce_rows(outputs: &Batch, weights: &[f32]) -> Batch {
     assert_eq!(outputs.len(), weights.len());
     let mut sum = vec![vec![0.; outputs[0].len()]; weights.len().div_ceil(10)];
-    for (i, (y, &p)) in outputs.into_iter().zip(weights).enumerate() {
+    for (i, (y, &p)) in outputs.iter().zip(weights).enumerate() {
         if p == 0. {
             continue;
         }
@@ -3480,6 +3484,27 @@ pub(crate) fn fleet_routed(
     }
     outputs
 }
+thread_local! {
+    static DECODE_ROWS: std::cell::RefCell<Batch> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn decode_rows(n: usize) -> Batch {
+    let mut rows = DECODE_ROWS.take();
+    rows.resize_with(n, Vec::new);
+    rows
+}
+
+fn reduce_decode_rows(mut outputs: Batch, weights: &[f32]) -> Batch {
+    let sum = reduce_rows(&outputs, weights);
+    if outputs.len() <= 160 {
+        for row in &mut outputs {
+            row.clear();
+        }
+        DECODE_ROWS.set(outputs);
+    }
+    sum
+}
+
 fn evaluate_order(
     cache: &Cache,
     b: usize,
@@ -3492,37 +3517,68 @@ fn evaluate_order(
     if order.is_empty() {
         return;
     }
-    if mxfp4::sigma::enabled(cache.sigma, b, x.len(), stats) {
-        let s = cache.shape();
-        let rem: Vec<_> = x.iter().map(mxfp4::sigma::tail).collect();
-        let mut results = vec![(Vec::new(), mxfp4::sigma::Counts::default(), 0); order.len()];
-        crate::dispatch::chunks(&mut results, 1, 1, |i, out| {
-            let rank = order[i];
-            let id = ids[rank];
-            let t = rank / 10;
-            let (up, down) = cache.weights(b, id);
-            let mut a = vec![0.; s.hidden];
-            let mut y = vec![0.; s.latent];
-            let counts = mxfp4::sigma::run(
-                up,
-                cache.tail_norms(b, id),
-                &x[t],
-                rem[t],
-                cache.sigma,
-                &mut a,
-            );
-            let (scales, codes) = down.split_at(s.hidden * s.latent / 32);
-            let zeros =
-                mxfp4::apply_strips::<true>(s.hidden, s.latent, scales, codes, &a, &mut y).unwrap();
-            out[0] = (y, counts, zeros);
-        });
-        for (&rank, (y, counts, zeros)) in order.iter().zip(results) {
-            outputs[rank] = y;
-            counts.record(stats, s.hidden);
-            stats.zeros += zeros as u64;
+    // The decode router contributes at most ten routes for each of 16 tokens.
+    let mut grouped = [0usize; 160];
+    let order = if mxfp4::sigma::enabled(cache.sigma, b, x.len(), stats) {
+        let sorted = &mut grouped[..order.len()];
+        sorted.copy_from_slice(order);
+        let n = mxfp4::sigma::partition(sorted, ids);
+        let (single, shared) = sorted.split_at(n);
+        if !single.is_empty() {
+            let s = cache.shape();
+            let mut rem = [0.; 16];
+            for (v, input) in rem.iter_mut().zip(x) {
+                *v = mxfp4::sigma::tail(input);
+            }
+            type SigmaRow = (Vec<f32>, mxfp4::sigma::Counts, usize);
+            thread_local! {
+                static ACTIVATIONS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+                static RESULTS: std::cell::RefCell<Vec<SigmaRow>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            RESULTS.with_borrow_mut(|results| {
+                if results.len() < n {
+                    results.resize_with(n, Default::default);
+                }
+                for (slot, &rank) in results.iter_mut().zip(single) {
+                    std::mem::swap(&mut slot.0, &mut outputs[rank]);
+                    slot.0.resize(s.latent, 0.);
+                }
+                crate::dispatch::chunks(&mut results[..n], 1, 1, |i, out| {
+                    let rank = single[i];
+                    let id = ids[rank];
+                    let t = rank / 10;
+                    let (up, down) = cache.weights(b, id);
+                    let (y, counts, zeros) = &mut out[0];
+                    ACTIVATIONS.with_borrow_mut(|a| {
+                        a.resize(s.hidden, 0.);
+                        *counts = mxfp4::sigma::run(
+                            up,
+                            cache.tail_norms(b, id),
+                            &x[t],
+                            rem[t],
+                            cache.sigma,
+                            a,
+                        );
+                        let (scales, codes) = down.split_at(s.hidden * s.latent / 32);
+                        *zeros =
+                            mxfp4::apply_strips::<true>(s.hidden, s.latent, scales, codes, a, y)
+                                .unwrap();
+                    });
+                });
+                for (&rank, (y, counts, zeros)) in single.iter().zip(results) {
+                    std::mem::swap(&mut outputs[rank], y);
+                    counts.record(stats, s.hidden);
+                    stats.zeros += *zeros as u64;
+                }
+            });
         }
-        return;
-    }
+        if shared.is_empty() {
+            return;
+        }
+        shared
+    } else {
+        order
+    };
     let groups: Vec<_> = order
         .chunk_by(|&i, &j| ids[i] == ids[j])
         .flat_map(|g| g.chunks(mxfp4::GROUP))

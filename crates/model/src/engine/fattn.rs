@@ -257,7 +257,7 @@ impl Fa {
     /// True when zero-RAM Sink256 + Local768 + Top-Chunk sparse attention is active.
     #[inline]
     pub fn is_sparse(&self, nch_full: usize) -> bool {
-        self.pos0 >= 4096 && self.fast_max_mid_chunks > 0 && nch_full > 4 + self.fast_max_mid_chunks
+        sparse_enabled(self.pos0, self.fast_max_mid_chunks, nch_full)
     }
 
     /// Effective number of attended chunks per KV head (reduced when sparse is active).
@@ -849,7 +849,7 @@ impl FaQ8 {
 
     #[inline]
     pub fn is_sparse(&self, nch_full: usize) -> bool {
-        self.pos0 >= 4096 && self.fast_max_mid_chunks > 0 && nch_full > 4 + self.fast_max_mid_chunks
+        sparse_enabled(self.pos0, self.fast_max_mid_chunks, nch_full)
     }
 
     #[inline]
@@ -1484,6 +1484,10 @@ impl FaQ8 {
             }
         }
     }
+}
+
+pub(super) fn sparse_enabled(pos0: usize, mid: usize, chunks: usize) -> bool {
+    pos0 >= 4096 && mid > 0 && chunks > mid.saturating_add(4)
 }
 
 #[cfg(test)]
