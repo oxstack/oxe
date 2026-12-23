@@ -24,7 +24,7 @@ impl Stamp {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct TextKey {
     pub file: Option<Stamp>,
     pub prompt: String,
@@ -45,7 +45,13 @@ pub(super) struct Conditioning {
 pub(super) enum Transformer {
     Universal(Stamp, image_spec::Variant, bool, universal::Engine),
     Packed(Stamp, usize, Box<image_dit::fast_model::PackedKlein>),
-    NpuPacked(Stamp, usize, u32, Box<image_dit::fast_model::PackedKlein>),
+    NpuPacked(
+        Stamp,
+        usize,
+        u32,
+        bool,
+        Box<image_dit::fast_model::PackedKlein>,
+    ),
     Reference(Stamp, usize, Box<crate::RefModel>),
     Streamed(Vec<Stamp>, Box<Shards>),
 }
@@ -80,6 +86,9 @@ pub(super) struct Stages {
 }
 
 impl Stages {
+    pub fn forget_conditioning(&mut self, key: &TextKey) {
+        self.text.retain(|(k, _)| k != key);
+    }
     pub fn release_npu(&mut self) {
         if matches!(self.transformer, Some(Transformer::NpuPacked(..))) {
             self.transformer = None;
@@ -159,7 +168,9 @@ impl Stages {
 pub struct ImageStageCache(Mutex<Stages>);
 impl ImageStageCache {
     pub fn evict_all(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Stages::default();
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Stages::default();
+        image_dit::ideogram46::evict_gpu();
     }
     pub fn run(
         &self,
@@ -182,7 +193,7 @@ impl ImageStageCache {
         if !stages.can_keep_transformer()
             || (matches!(
                 stages.transformer,
-                Some(Transformer::NpuPacked(_, _, 1.., _))
+                Some(Transformer::NpuPacked(_, _, 1.., _, _))
             ) && !stages.can_keep_split())
         {
             stages.transformer = None;

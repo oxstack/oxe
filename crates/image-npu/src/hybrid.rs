@@ -843,20 +843,32 @@ impl<'a> IdeogramHmx<'a> {
         }
     }
 }
-struct Bf16Rows(Vec<u8>, usize);
-impl oxn::linear::WeightRows for Bf16Rows {
+enum ImageRows {
+    Bf16(Vec<u8>, usize),
+    Float(Vec<f32>, usize),
+}
+impl oxn::linear::WeightRows for ImageRows {
     fn shape(&self) -> (usize, usize) {
-        (self.0.len() / (2 * self.1), self.1)
+        match self {
+            Self::Bf16(data, k) => (data.len() / (2 * k), *k),
+            Self::Float(data, k) => (data.len() / k, *k),
+        }
+    }
+    fn bf16_row(&self, i: usize) -> Option<&[u8]> {
+        match self {
+            Self::Bf16(data, k) => data.chunks_exact(2 * k).nth(i),
+            _ => None,
+        }
     }
     fn read_row(&self, i: usize, out: &mut [f32]) -> Result<(), String> {
-        let row = self
-            .0
-            .chunks_exact(2 * self.1)
-            .nth(i)
-            .ok_or("BF16 row outside matrix")?;
-        if out.len() != self.1 {
-            return Err("invalid BF16 row width".into());
+        if out.len() != self.shape().1 {
+            return Err("invalid row width".into());
         }
+        if let Self::Float(data, k) = self {
+            out.copy_from_slice(data.chunks_exact(*k).nth(i).ok_or("invalid row")?);
+            return Ok(());
+        }
+        let row = self.bf16_row(i).ok_or("BF16 row outside matrix")?;
         for (d, &b) in out.iter_mut().zip(row.as_chunks::<2>().0) {
             *d = f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16);
         }
@@ -903,22 +915,30 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
             )?);
         }
         let window = current.as_mut().unwrap();
-        // Keep the packed disk cache lazy. Without one, expand BF16 rows
-        // directly into the pack workers' scratch, never a full F32 matrix.
-        if !self.disk_cache {
-            if let Some(bytes) = self.source.bf16_rows(key, &[o, k])? {
-                if bytes.len() != 2 * k * o {
-                    return Err("invalid BF16 matrix size".into());
-                }
-                window.hint(key);
-                return window
-                    .window
-                    .project(key, x, k, o, || Ok(Bf16Rows(bytes, k)), self.cancel)
-                    .map(Some);
-            }
-        }
+        window.hint(key);
         window
-            .project(key, x, k, o, || self.tensor(key, &[o, k]), self.cancel)
+            .window
+            .project(
+                key,
+                x,
+                k,
+                o,
+                || {
+                    if let Some(bytes) = self.source.bf16_rows(key, &[o, k])? {
+                        if bytes.len() != 2 * k * o {
+                            return Err("invalid BF16 matrix size".into());
+                        }
+                        Ok(ImageRows::Bf16(bytes, k))
+                    } else {
+                        let data = self.tensor(key, &[o, k])?;
+                        if data.len() != k * o {
+                            return Err("invalid image weights".into());
+                        }
+                        Ok(ImageRows::Float(data, k))
+                    }
+                },
+                self.cancel,
+            )
             .map(Some)
     }
 }
@@ -1365,7 +1385,7 @@ mod tests {
 fn bf16_pack_rows_preserve_bits() {
     use oxn::linear::WeightRows;
     let words = [0u16, 0x8000, 0x3f80, 0xbf80, 1, 0x7f7f];
-    let rows = Bf16Rows(words.into_iter().flat_map(u16::to_le_bytes).collect(), 3);
+    let rows = ImageRows::Bf16(words.into_iter().flat_map(u16::to_le_bytes).collect(), 3);
     let mut out = [0.; 3];
     for i in 0..2 {
         rows.read_row(i, &mut out).unwrap();

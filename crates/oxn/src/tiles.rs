@@ -937,15 +937,45 @@ unsafe fn line_to_f32_direct(
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn f32s_to_line(even: *const f32, odd: *const f32, line: *mut u16) {
-    use core::arch::aarch64::{vst1q_u16, vzip1q_u16, vzip2q_u16};
+    use core::arch::aarch64::{uint16x8x2_t, vst2q_u16};
     // SAFETY: 4 groups of 8 columns; each group writes 16 halfs of the line.
     unsafe {
         for g in 0..4 {
             let e = f32x8_to_half8(even.add(8 * g));
             let o = f32x8_to_half8(odd.add(8 * g));
-            vst1q_u16(line.add(16 * g), vzip1q_u16(e, o));
-            vst1q_u16(line.add(16 * g + 8), vzip2q_u16(e, o));
+            vst2q_u16(line.add(16 * g), uint16x8x2_t(e, o));
         }
+    }
+}
+
+/// Write a complete pair without touching any neighboring rows.
+///
+/// # Safety
+/// As for [`write_act_row`], with exclusive access to both rows.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn write_act_pair(
+    dst: *mut u16,
+    lay: &ActLayout,
+    t: usize,
+    even: &[f32],
+    odd: &[f32],
+) {
+    assert!(t.is_multiple_of(2) && t < lay.t_pad);
+    assert_eq!(even.len(), lay.k);
+    assert_eq!(odd.len(), lay.k);
+    let kct = lay.kc / TILE;
+    let rt = t / TILE;
+    let line = act_elem_idx(t % TILE, 0);
+    for (kt, (e, o)) in even
+        .as_chunks::<TILE>()
+        .0
+        .iter()
+        .zip(odd.as_chunks::<TILE>().0)
+        .enumerate()
+    {
+        let tile = (kt / kct) * (lay.t_pad / TILE) * kct + rt * kct + kt % kct;
+        // SAFETY: even t selects one complete 64-half line within this tile.
+        unsafe { f32s_to_line(e.as_ptr(), o.as_ptr(), dst.add(tile * TILE_ELMS + line)) };
     }
 }
 
@@ -1525,6 +1555,23 @@ mod tests {
             let mut want = vec![0u16; n16];
             for m in 0..t {
                 unsafe { write_act_row(want.as_mut_ptr(), &lay, m, 0, &vals[m * k..(m + 1) * k]) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut pairs = vec![0u16; n16];
+                for t in (0..t).step_by(2) {
+                    // SAFETY: this fixture has an even number of complete rows.
+                    unsafe {
+                        write_act_pair(
+                            pairs.as_mut_ptr(),
+                            &lay,
+                            t,
+                            &vals[t * k..][..k],
+                            &vals[(t + 1) * k..][..k],
+                        );
+                    }
+                }
+                assert_eq!(pairs, want);
             }
             for split in [false, true] {
                 let mut got = vec![0u16; n16];

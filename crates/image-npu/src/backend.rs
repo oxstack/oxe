@@ -513,7 +513,9 @@ impl<'a, D: LinearDevice> WindowedRunner<'a, D> {
     }
 }
 
+#[cfg(test)]
 struct Rows(Vec<f32>, usize);
+#[cfg(test)]
 impl oxn::linear::WeightRows for Rows {
     fn shape(&self) -> (usize, usize) {
         (self.0.len() / self.1, self.1)
@@ -538,7 +540,11 @@ impl HmxWindow {
             .flat_map(|w| w.members)
             .map(|l| (l.name, l.in_dim, l.out_dim))
             .collect();
-        Self::new(dev, format, cache, order)
+        let mut result = Self::new(dev, format, cache, order)?;
+        if format == crate::plan::ImageFormat::W8A8 {
+            result.window.cache_image_weights();
+        }
+        Ok(result)
     }
     pub fn new(
         dev: Box<dyn oxn::Backend>,
@@ -559,6 +565,7 @@ impl HmxWindow {
             },
         })
     }
+    #[cfg(test)]
     pub fn project(
         &mut self,
         key: &str,

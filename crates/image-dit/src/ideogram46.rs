@@ -15,7 +15,7 @@ pub fn vulkan_scratch(strict: bool) -> (u64, u64) {
         },
     )
 }
-pub use oxe_gpu::image::{project_quantized, Quantized};
+pub use oxe_gpu::image::{evict as evict_gpu, project_quantized, Quantized};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod apple;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
