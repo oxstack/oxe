@@ -1189,6 +1189,21 @@ impl Matrix {
         a.iter().sum()
     }
     #[cfg(target_os = "macos")]
+    pub(crate) fn native_metal_kind(&self) -> Option<u32> {
+        if self.policy != MatrixPolicy::Native
+            || !self.packed.codes.is_empty()
+            || self.q4_sparse.is_some()
+            || self.registration.sparse_w2()
+        {
+            return None;
+        }
+        match self.kind {
+            Kind::Half => Some(0),
+            Kind::Bfloat => Some(1),
+            _ => None,
+        }
+    }
+    #[cfg(target_os = "macos")]
     pub(crate) fn sparse_w2(&self, h: &Batch) -> Option<Batch> {
         use crate::metal::{self, Dense};
         if h.len() != 1

@@ -2477,6 +2477,7 @@ fn route(
         resident_only,
         Default::default(),
         &mut Default::default(),
+        None,
     )
 }
 
@@ -2489,6 +2490,7 @@ fn route_into(
     resident_only: bool,
     (mut ids, mut weights): (Vec<usize>, Row),
     (flat, rank): &mut (Row, Vec<usize>),
+    _latent: Option<&mut Option<Batch>>,
 ) -> Result<(Vec<usize>, Row)> {
     let bias = &w.v["exp_probs_b.bias"];
     let width = input.rows.len();
@@ -2496,12 +2498,30 @@ fn route_into(
     weights.clear();
     w.m["ffn_gate_inp"].router_flat(input, flat);
     kernels_sys::router::sigmoid_in_place(flat);
+    #[cfg(target_os = "macos")]
+    let selected = _latent.and_then(|slot| {
+        // At one, four and eight lanes the CPU latent projection wins.
+        if !(5..=7).contains(&width) || !crate::metal::experimental() {
+            return None;
+        }
+        let (down, ids) =
+            crate::metal::stage::route_down(&w.m["ffn_latent_down"], input.rows, flat, bias, 10)?;
+        *slot = Some(down);
+        Some(ids)
+    });
+    #[cfg(not(target_os = "macos"))]
+    let selected: Option<Vec<u32>> = None;
     for lane in 0..width {
         let p = |i: usize| flat[i * width + lane];
         rank.clear();
-        rank.extend(
-            kernels_sys::router::biased_top10(flat, bias, width, lane).ok_or("nonfinite router")?,
-        );
+        if let Some(ref winners) = selected {
+            rank.extend(winners[lane * 10..][..10].iter().map(|&i| i as usize));
+        } else {
+            rank.extend(
+                kernels_sys::router::biased_top10(flat, bias, width, lane)
+                    .ok_or("nonfinite router")?,
+            );
+        }
         if resident_only {
             rank.retain(|&id| cache.resident(b, id));
         }
@@ -3110,7 +3130,17 @@ fn moe(
         && crate::metal::enabled()
     {
         check_cancel(cancel)?;
-        let (ids, weights) = route(w, &input, cache, b, resident_only)?;
+        let mut projected = None;
+        let (ids, weights) = route_into(
+            w,
+            &input,
+            cache,
+            b,
+            resident_only,
+            Default::default(),
+            &mut Default::default(),
+            Some(&mut projected),
+        )?;
         if !ids.is_empty() && chunk >= 10 {
             let trace = if stats.prefilling && stats.trace.is_some() {
                 Some(
@@ -3124,7 +3154,7 @@ fn moe(
             } else {
                 None
             };
-            let mut latent = w.m["ffn_latent_down"].shared(&input);
+            let mut latent = projected.unwrap_or_else(|| w.m["ffn_latent_down"].shared(&input));
             // Metal consumes floats. Expand the same Q8 codes and scales used
             // by wide verify, CPU fallback and remote experts before dispatch.
             if compact {
@@ -3133,10 +3163,30 @@ fn moe(
             let start = Instant::now();
             let mut shared_result = None;
             let mut shared_time = std::time::Duration::ZERO;
+            let mut hidden = None;
             let sum = if cache.metal_ready(b, &ids) {
                 static ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let enabled = *ASYNC
                     .get_or_init(|| std::env::var("OXE_NEMO_METAL_ASYNC").as_deref() == Ok("on"));
+                // The mixer mutates recurrent state. Once consumed, even
+                // a failed Metal join must never fall through to replay.
+                let projection = if !enabled
+                    && crate::metal::experimental()
+                    && matches!(r.len(), 1 | 4..=8)
+                    && w.m["ffn_up_shexp"].rows >= 4096
+                    && w.m["ffn_up_shexp"].native_metal_kind().is_some()
+                {
+                    let x = mixer_slot.take().unwrap()(stats)?;
+                    match crate::metal::stage::Projection::new(&w.m["ffn_up_shexp"], &x) {
+                        Some(proj) => Some(proj),
+                        None => {
+                            shared_result = Some(Ok(ffn(w, &x, true, stats)));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 let mut work = |stats: &mut Stats| {
                     let begin = Instant::now();
                     shared_result =
@@ -3145,11 +3195,11 @@ fn moe(
                 };
                 cache.metal_experts(
                     b,
-                    &ids,
-                    &weights,
+                    (&ids, &weights),
                     &latent,
                     Some(stats),
                     enabled.then_some(&mut work),
+                    projection.as_ref().map(|p| (p, hidden.insert(Vec::new()))),
                 )
             } else {
                 let size = chunk.min(80);
@@ -3163,9 +3213,9 @@ fn moe(
                     let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
                     let Some(y) = cache.metal_experts(
                         b,
-                        group,
-                        &weights[offset..][..group.len()],
+                        (group, &weights[offset..][..group.len()]),
                         rows,
+                        None,
                         None,
                         None,
                     ) else {
@@ -3177,7 +3227,7 @@ fn moe(
             };
             // The recurrent mixer mutates state. Never replay it on a failed join.
             let shared = shared_result.transpose()?;
-            if shared.is_some() && sum.is_none() {
+            if (shared.is_some() || hidden.is_some()) && sum.is_none() {
                 return Err("Metal experts failed after mixer execution".into());
             }
             if let Some(sum) = sum {
@@ -3193,14 +3243,28 @@ fn moe(
                         .collect::<std::collections::HashSet<_>>()
                         .len() as u64;
                 }
-                let mut shared = match shared {
-                    Some(y) => y,
-                    None => ffn(w, &mixer_slot.take().unwrap()(stats)?, true, stats),
+                let routed = normalized(sum, &w.v["ffn_routed_norm"]);
+                let mut shared = if let Some(mut h) = hidden {
+                    if !h.iter().flatten().all(|v| v.is_finite()) {
+                        return Err("nonfinite Metal shared projection".into());
+                    }
+                    activate(&mut h, true, stats);
+                    let down = &w.m["ffn_down_shexp"];
+                    if r.len() >= 4 {
+                        if let Some(y) =
+                            crate::metal::stage::merge(down, &h, &w.m["ffn_latent_up"], &routed)
+                        {
+                            return Ok(y);
+                        }
+                    }
+                    down.sparse_w2(&h).unwrap_or_else(|| down.apply(&h))
+                } else {
+                    match shared {
+                        Some(y) => y,
+                        None => ffn(w, &mixer_slot.take().unwrap()(stats)?, true, stats),
+                    }
                 };
-                add(
-                    &mut shared,
-                    w.m["ffn_latent_up"].apply(&normalized(sum, &w.v["ffn_routed_norm"])),
-                );
+                add(&mut shared, w.m["ffn_latent_up"].apply(&routed));
                 return Ok(shared);
             }
         }
@@ -3255,7 +3319,7 @@ fn moe(
         } else if reuse_routes {
             let mut router = std::mem::take(&mut cache.decode.router);
             let routes = std::mem::take(&mut cache.decode.routes);
-            let result = route_into(w, &input, cache, b, legacy, routes, &mut router);
+            let result = route_into(w, &input, cache, b, legacy, routes, &mut router, None);
             cache.decode.router = router;
             result?
         } else {

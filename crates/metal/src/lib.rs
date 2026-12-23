@@ -839,6 +839,7 @@ fn capacity_reserves_verify_tail() {
 
 /// Compile the fixed cold-prompt program before processing requests.
 pub fn prepare_nanbeige() {
+    nax_direct::runtime::router();
     // SAFETY: SOURCE is a static NUL-terminated string. The call only
     // initializes process-owned pipelines and retains no engine data.
     unsafe { oxe_graph_prepare(SOURCE.as_ptr()) }

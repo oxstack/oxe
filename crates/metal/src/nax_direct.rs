@@ -1,5 +1,4 @@
-//! Direct affine QGEMM scaffolding for Apple10. The device owner supplies
-//! the startup dispatch and retains the resulting router with that pipeline.
+//! Direct affine QGEMM for Apple10. Both packed formats share a startup gate.
 pub const SOURCE: &str = include_str!("nax_direct.metal");
 const GROUP: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +19,7 @@ pub struct Problem<'a> {
     pub biases: &'a [f32],
 }
 impl Problem<'_> {
-    pub fn reference(&self, out: &mut [f64]) -> Option<()> {
+    fn validate(&self, len: usize) -> Option<()> {
         let Self {
             m, n, k, format, ..
         } = *self;
@@ -33,10 +32,16 @@ impl Problem<'_> {
             || self.packed.len() != weights / if format == Format::U4 { 2 } else { 1 }
             || self.scales.len() != weights / GROUP
             || self.biases.len() != self.scales.len()
-            || out.len() != m.checked_mul(n)?
+            || len != m.checked_mul(n)?
         {
             return None;
         }
+        Some(())
+    }
+
+    pub fn reference(&self, out: &mut [f64]) -> Option<()> {
+        self.validate(out.len())?;
+        let Self { n, k, format, .. } = *self;
         for (r, row) in self.a.chunks_exact(k).enumerate() {
             for c in 0..n {
                 let mut y = 0.;
@@ -150,6 +155,81 @@ fn probe(format: Format, dispatch: &mut impl FnMut(&Problem<'_>, &mut [f32]) -> 
                     v.is_finite() && (u - v as f64).abs() <= 0.001 + 0.0001 * u.abs()
                 })
         })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod runtime {
+    use super::*;
+    use std::sync::OnceLock;
+
+    unsafe extern "C" {
+        fn oxe_direct_init(source: *const std::ffi::c_char) -> bool;
+        fn oxe_direct_run(
+            four: bool,
+            m: u32,
+            n: u32,
+            k: u32,
+            a: *const f32,
+            w: *const u8,
+            s: *const f32,
+            b: *const f32,
+            y: *mut f32,
+        ) -> bool;
+    }
+
+    pub fn router() -> &'static Router {
+        static ROUTER: OnceLock<Router> = OnceLock::new();
+        ROUTER.get_or_init(|| {
+            if matches!(std::env::var("OXE_NO_DIRECT_QGEMM").as_deref(), Ok("1")) {
+                return Router::default();
+            }
+            let source = std::ffi::CString::new(SOURCE).unwrap();
+            // SAFETY: the source lives through synchronous compilation. Only
+            // this initializer writes the process-owned pipeline pair.
+            Router::startup(unsafe { oxe_direct_init(source.as_ptr()) }, dispatch)
+        })
+    }
+
+    fn dispatch(p: &Problem<'_>, out: &mut [f32]) -> bool {
+        if p.validate(out.len()).is_none()
+            || !p.n.is_multiple_of(64)
+            || [p.m, p.n, p.k].iter().any(|&d| d > i32::MAX as usize)
+        {
+            return false;
+        }
+        // SAFETY: complete, checked slices live through the joined dispatch.
+        // The boot fixture and public route both require initialized pipelines.
+        (unsafe {
+            oxe_direct_run(
+                p.format == Format::U4,
+                p.m as u32,
+                p.n as u32,
+                p.k as u32,
+                p.a.as_ptr(),
+                p.packed.as_ptr(),
+                p.scales.as_ptr(),
+                p.biases.as_ptr(),
+                out.as_mut_ptr(),
+            )
+        }) && out.iter().all(|x| x.is_finite())
+    }
+
+    /// On false the caller must discard the output and use its fallback.
+    pub fn try_direct(p: &Problem<'_>, out: &mut [f32]) -> bool {
+        router().route(p.m, p.n, p.k) == Route::Direct && dispatch(p, out)
+    }
+
+    #[test]
+    fn device_gate() {
+        let route = router().route(35, 128, 512);
+        eprintln!("device route {route:?}");
+        if matches!(std::env::var("OXE_NO_DIRECT_QGEMM").as_deref(), Ok("1")) {
+            assert_eq!(route, Route::Fallback);
+        }
+        for format in [Format::U4, Format::U8] {
+            assert_eq!(probe(format, &mut try_direct), route == Route::Direct);
+        }
+    }
 }
 
 #[cfg(test)]
