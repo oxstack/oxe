@@ -83,6 +83,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opt error:&err];
         if(!lib) { NSLog(@"%@",err); return 1; }
         if(argc==2 && !strcmp(argv[1],"--planes")) { check_planes(dev,lib,queue); return 0; }
+        if(argc==2 && !strcmp(argv[1],"--vec4")) { bench_vec4(dev,lib); return 0; }
         check_dense(dev,lib,false);
         using Buffer=id<MTLBuffer>;
         auto buffer=[&](size_t words) {
@@ -191,7 +192,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             std::mt19937 random(147);
             for(Buffer b:{w,x}) for(unsigned i=0;i<b.length/4;++i)
                 ((float *)b.contents)[i]=float(int(random()%2001)-1000)/997.f;
-            for(unsigned rows=4;rows<=8;++rows) {
+            Buffer scale=buffer(9), expected=buffer(9);
+            for(unsigned rows=1;rows<=8;++rows) {
                 auto cmd=[queue commandBuffer];
                 auto enc=[cmd computeCommandEncoder];
                 for(bool tiled:{false,true}) {
@@ -207,12 +209,33 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                     [enc dispatchThreadgroups:MTLSizeMake(step ? 256 : tiled ? 64 : 32,tiled ? (rows+3)/4 : rows,1)
                          threadsPerThreadgroup:MTLSizeMake(32,1,1)];
                 }
+                auto scaleFn=[lib newFunctionWithName:@"shared_scale"];
+                [enc setComputePipelineState:[dev newComputePipelineStateWithFunction:scaleFn error:nil]];
+                [enc setBuffer:x offset:0 atIndex:0];
+                [enc setBuffer:w offset:k*4 atIndex:1];
+                [enc setBuffer:expected offset:0 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                Buffer fused=buffer(n*9);
+                auto router=[lib newFunctionWithName:@"step_router_scale_v2"];
+                [enc setComputePipelineState:[dev newComputePipelineStateWithFunction:router error:nil]];
+                [enc setBuffer:x offset:0 atIndex:0];
+                [enc setBuffer:w offset:0 atIndex:1];
+                [enc setBuffer:fused offset:0 atIndex:2];
+                [enc setBuffer:w offset:k*4 atIndex:3];
+                [enc setBuffer:scale offset:0 atIndex:4];
+                [enc setBytes:&rows length:4 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(257,(rows+3)/4,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                memset(fused.contents,0xa5,fused.length);
+                memset(scale.contents,0xa5,scale.length);
+                memset(expected.contents,0xa5,expected.length);
                 [enc endEncoding];
                 memset(ref.contents,0xa5,ref.length);
                 memset(out.contents,0xa5,out.length);
                 [cmd commit];
                 [cmd waitUntilCompleted];
                 assert(cmd.status==MTLCommandBufferStatusCompleted);
+                assert(!memcmp(ref.contents,fused.contents,fused.length));
+                assert(!memcmp(expected.contents,scale.contents,scale.length));
                 assert(!memcmp(ref.contents,out.contents,out.length));
             }
         }

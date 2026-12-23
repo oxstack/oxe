@@ -12,18 +12,31 @@ kernel void step_embedding(device const uchar *table,device float *out,constant 
     }
 }
 
+// OXF-3 GpuVec4Aligned stores all Q4_K codes before all metadata.
+// Keep the resident kernel's FP32 dequantization and dot order.
+inline float4 step_vec4_weights(device const uchar *w,uint n,uint k,uint3 dims) {
+    uint block=(n*dims.x+k)/256, g=k%256/32;
+    auto meta=w+dims.y*(dims.x/256)*128+block*16;
+    auto s=meta+4+g%4;
+    uint sc=g<4 ? s[0]&63 : (s[8]&15)|((s[0]>>6)<<4);
+    uint bias=g<4 ? s[4]&63 : (s[8]>>4)|((s[4]>>6)<<4);
+    auto dm=(device const half *)meta;
+    uchar4 codes=*(device const uchar4 *)(w+block*128+g/2*32+k%32);
+    return (float(dm[0])*sc)*float4((codes>>(g%2*4))&15)-float(dm[1])*bias;
+}
+
 // One SIMD threadgroup per output, including wide verification. Each lane
 // owns eight consecutive codes per block. Reuse its two float4s across
 // every live row in registers, with identical dot and reduction order.
-template<uint Q,uint W>
+template<uint Q,uint W,bool Vec4=false>
 kernel void step_dense(device const uchar *w,device const float4 *x,device float *y,
                        constant uint3 &dims,uint n [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
     float sums[W]={};
     uint width=dims.x/4;
     for(uint j=lane*2;j<width;j+=64) {
-        float4 a=dense_weights(w,Q,n,j*4,dims.x);
-        float4 b=dense_weights(w,Q,n,j*4+4,dims.x);
+        float4 a=Vec4 ? step_vec4_weights(w,n,j*4,dims) : dense_weights(w,Q,n,j*4,dims.x);
+        float4 b=Vec4 ? step_vec4_weights(w,n,j*4+4,dims) : dense_weights(w,Q,n,j*4+4,dims.x);
         #pragma unroll
         for(uint t=0;t<W;++t) {
             if(W>4 && t>=dims.z) continue;
@@ -43,6 +56,9 @@ kernel void step_dense(device const uchar *w,device const float4 *x,device float
 DENSE_WIDTHS(3)
 DENSE_WIDTHS(4)
 DENSE_WIDTHS(40)
+#define VEC4_STEP(W) template [[host_name("step_vec4_v1_" #W)]] kernel void step_dense<4,W,true>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint,uint);
+VEC4_STEP(1) VEC4_STEP(2) VEC4_STEP(3) VEC4_STEP(4) VEC4_STEP(8) VEC4_STEP(16) VEC4_STEP(25)
+#undef VEC4_STEP
 #undef DENSE_WIDTHS
 #undef DENSE_STEP
 
@@ -269,6 +285,30 @@ kernel void step_scores4(device const float4 *x,device const float4 *w,device fl
     for(uint t=0;t<4;++t) {
         float score=simd_sum(sums[t]);
         if(!lane) scores[t*256+expert]=score;
+    }
+}
+
+// The last SIMD group computes the shared expert scale in the same
+// dispatch. Each group loads its own weights once for up to four rows.
+// Keep the score and scale dot products in the original lane order.
+kernel void step_router_scale_v2(device const float4 *x,device const float4 *router,
+                                 device float *scores,device const float4 *shared,
+                                 device float *scale,constant uint &rows,
+                                 uint2 p [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    uint first=4*p.y, count=min(4u,rows-first);
+    device const float4 *w=p.x==256 ? shared : router+p.x*512;
+    float sums[4]={};
+    for(uint j=lane;j<512;j+=32) {
+        float4 b=w[j];
+        for(uint t=0;t<count;++t) sums[t]+=dot(x[(first+t)*512+j],b);
+    }
+    for(uint t=0;t<count;++t) {
+        float v=simd_sum(sums[t]);
+        if(!lane) {
+            if(p.x==256) scale[first+t]=logistic(v);
+            else scores[(first+t)*256+p.x]=v;
+        }
     }
 }
 

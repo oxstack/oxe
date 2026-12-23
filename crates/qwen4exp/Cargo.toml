@@ -52,3 +52,6 @@ path = "src/bin/flash-m0.rs"
 [[bin]]
 name = "flash-m3"
 path = "src/bin/flash-m3.rs"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+oxw = { path = "../oxw" }

@@ -444,3 +444,36 @@ pub fn publish(
     directory.sync_all()?;
     Ok(Some(path))
 }
+
+/// Convert the resident eight-row Q4_K interleave directly into the two
+/// GpuVec4Aligned planes. Limit temporary storage to one eight-row strip.
+/// Check the reverse transform before publishing any strip to the GPU.
+pub fn vec4_from_q4kx8(rows: usize, cols: usize, src: &[u8], dst: &mut [u8]) -> Result<()> {
+    let g = Geometry::new(Layout::GpuVec4Aligned, rows, cols)?;
+    ensure(
+        rows.is_multiple_of(8) && cols <= 32768 && src.len() == g.bytes && dst.len() == g.bytes,
+    )?;
+    let blocks = 8 * (cols / 256);
+    let (codes, meta) = dst.split_at_mut(g.scales);
+    for (i, strip) in src.chunks_exact(blocks * 144).enumerate() {
+        let raw = hmx_q4k(strip, cols, true);
+        ensure(hmx_q4k(&raw, cols, false) == strip)?;
+        for (j, block) in raw.as_chunks::<144>().0.iter().enumerate() {
+            let k = i * blocks + j;
+            codes[128 * k..][..128].copy_from_slice(&block[16..]);
+            meta[16 * k..][..16].copy_from_slice(&block[..16]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resident_vec4_matches_canonical_pack() {
+    let raw: Vec<u8> = (0..32 * 8 * 144).map(|i| (i * 17 + i / 19) as u8).collect();
+    let src = pack(Layout::HmxV73Tile, 32, 2048, &raw).unwrap();
+    let mut dst = vec![0; raw.len()];
+    vec4_from_q4kx8(32, 2048, &src, &mut dst).unwrap();
+    assert_eq!(dst, pack(Layout::GpuVec4Aligned, 32, 2048, &raw).unwrap());
+    assert!(vec4_from_q4kx8(32, 2048, &src, &mut dst[1..]).is_err());
+    assert!(vec4_from_q4kx8(usize::MAX, 2048, &src, &mut dst).is_err());
+}

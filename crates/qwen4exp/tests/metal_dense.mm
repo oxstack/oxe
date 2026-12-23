@@ -25,6 +25,8 @@ void check_dense(id<MTLDevice> dev,id<MTLLibrary> lib,bool panel) {
         if(panel && !exact) continue;
         unsigned block=q==3 ? 110 : 144;
         auto w=alloc(n*k/256*block),x=alloc(25*k*4),y=alloc(65*n*4);
+        auto aligned=alloc(n*k/256*144);
+        auto planes=static_cast<unsigned char *>(aligned.contents);
         auto weights=static_cast<unsigned char *>(w.contents);
         auto input=static_cast<float *>(x.contents);
         auto output=static_cast<float *>(y.contents);
@@ -44,6 +46,9 @@ void check_dense(id<MTLDevice> dev,id<MTLLibrary> lib,bool panel) {
                     dequantize_row_q3_K((block_q3_K *)b,row,256);
                 } else if(q==4) {
                     scale(0,1.f/8192); scale(2,1.f/4096);
+                    unsigned index=((r+h)*k+j)/256;
+                    memcpy(planes+128*index,b+16,128);
+                    memcpy(planes+n*k/2+16*index,b,16);
                     dequantize_row_q4_K((block_q4_K *)b,row,256);
                 } else {
                     for(unsigned i=0;i<256;++i) {
@@ -88,34 +93,101 @@ void check_dense(id<MTLDevice> dev,id<MTLLibrary> lib,bool panel) {
             [cmd commit]; [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
         }
-        for(unsigned rows=1;rows<=25;++rows) @autoreleasepool {
-            unsigned tile=rows<=4 ? rows : rows<=8 ? 8 : rows<=16 ? 16 : 25;
-            NSString *name=panel ? [NSString stringWithFormat:@"panel%u",q] :
-                                   [NSString stringWithFormat:@"step_mm%u_%u",q,tile];
-            auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
-            assert(pipe);
-            memset(y.contents,0xff,y.length);
+        auto verify=[&](bool vec4) {
+            for(unsigned rows=1;rows<=25;++rows) @autoreleasepool {
+                unsigned tile=rows<=4 ? rows : rows<=8 ? 8 : rows<=16 ? 16 : 25;
+                NSString *name=panel ? [NSString stringWithFormat:@"panel%u",q] :
+                                       vec4 ? [NSString stringWithFormat:@"step_vec4_v1_%u",tile] :
+                                       [NSString stringWithFormat:@"step_mm%u_%u",q,tile];
+                auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
+                assert(pipe);
+                memset(y.contents,0xff,y.length);
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                [enc setComputePipelineState:pipe];
+                [enc setBuffer:vec4 ? aligned : w offset:0 atIndex:0];
+                [enc setBuffer:x offset:0 atIndex:1];
+                [enc setBuffer:y offset:0 atIndex:2];
+                unsigned stepDims[]={k,n,rows,0},panelDims[]={q,k,n,rows};
+                [enc setBytes:(panel ? panelDims : stepDims) length:16 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(panel ? 1 : n,1,1)
+                     threadsPerThreadgroup:MTLSizeMake(panel ? 128 : 32,1,1)];
+                [enc endEncoding];
+                [cmd commit]; [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                if(!exact) assert(!memcmp(output,singles.contents,rows*n*4));
+                for(unsigned i=0;i<rows*n;++i) {
+                    if(exact) assert(output[i]==reference[i]);
+                    else assert(std::abs(output[i]-reference[i])<2.e-6f);
+                }
+                for(unsigned i=(panel ? 64 : rows)*n;i<65*n;++i) assert(std::isnan(output[i]));
+            }
+            printf("dense %u %s widths 1..25 exact vs %s\n",q,panel ? "panel" : vec4 ? "vec4" : "step",
+                   exact ? "raw double dots" : "single rows");
+        };
+        verify(false);
+        if(!panel && q==4) verify(true);
+    }
+}
+
+// Optional isolated ABBA. Each pass streams 54 MiB and reuses its input
+// and output buffers. Exclude CPU packing, compilation and warmup.
+static void bench_vec4(id<MTLDevice> dev,id<MTLLibrary> lib) {
+    constexpr unsigned n=12288,k=8192,bytes=n*(k/256)*144,reps=16;
+    auto alloc=[&](unsigned size) {
+        auto b=[dev newBufferWithLength:size options:MTLResourceStorageModeShared];
+        assert(b);
+        return b;
+    };
+    auto queue=[dev newCommandQueue];
+    auto packed=alloc(bytes),aligned=alloc(bytes),x=alloc(8*k*4);
+    auto a=alloc(8*n*4),b=alloc(8*n*4);
+    auto planes=static_cast<unsigned char *>(aligned.contents);
+    std::mt19937 rng(917);
+    for(unsigned i=0;i<8*k;++i)
+        static_cast<float *>(x.contents)[i]=(int(rng()%201)-100)/101.f;
+    for(unsigned r=0;r<n;r+=8) for(unsigned j=0;j<k/256;++j) {
+        block_q4_K raw[8];
+        for(unsigned h=0;h<8;++h) {
+            auto p=reinterpret_cast<unsigned char *>(&raw[h]);
+            for(unsigned i=4;i<144;++i) p[i]=rng();
+            __fp16 scales[]={0.00013f,0.00027f};
+            memcpy(p,scales,4);
+            unsigned idx=(r+h)*(k/256)+j;
+            memcpy(planes+128*idx,p+16,128);
+            memcpy(planes+n*k/2+16*idx,p,16);
+        }
+        auto strip=make_block_q4_Kx8(raw,8);
+        memcpy(static_cast<unsigned char *>(packed.contents)+(r*(k/256)+8*j)*144,&strip,sizeof(strip));
+    }
+    for(unsigned rows:{1,4,8}) {
+        auto pipeline=[&](NSString *name) {
+            auto fn=[lib newFunctionWithName:name];
+            auto p=[dev newComputePipelineStateWithFunction:fn error:nil];
+            assert(p);
+            return p;
+        };
+        auto base=pipeline([NSString stringWithFormat:@"step_mm4_%u",rows]);
+        auto trial=pipeline([NSString stringWithFormat:@"step_vec4_v1_%u",rows]);
+        auto run=[&](bool vec4) {
             auto cmd=[queue commandBuffer];
             auto enc=[cmd computeCommandEncoder];
-            [enc setComputePipelineState:pipe];
-            [enc setBuffer:w offset:0 atIndex:0];
+            [enc setComputePipelineState:vec4 ? trial : base];
+            [enc setBuffer:vec4 ? aligned : packed offset:0 atIndex:0];
             [enc setBuffer:x offset:0 atIndex:1];
-            [enc setBuffer:y offset:0 atIndex:2];
-            unsigned stepDims[]={k,n,rows,0},panelDims[]={q,k,n,rows};
-            [enc setBytes:(panel ? panelDims : stepDims) length:16 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(panel ? 1 : n,1,1)
-                 threadsPerThreadgroup:MTLSizeMake(panel ? 128 : 32,1,1)];
+            [enc setBuffer:vec4 ? b : a offset:0 atIndex:2];
+            unsigned dims[]={k,n,rows,0};
+            [enc setBytes:dims length:16 atIndex:3];
+            for(unsigned i=0;i<reps;++i)
+                [enc dispatchThreadgroups:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             [enc endEncoding];
             [cmd commit]; [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
-            if(!exact) assert(!memcmp(output,singles.contents,rows*n*4));
-            for(unsigned i=0;i<rows*n;++i) {
-                if(exact) assert(output[i]==reference[i]);
-                else assert(std::abs(output[i]-reference[i])<2.e-6f);
-            }
-            for(unsigned i=(panel ? 64 : rows)*n;i<65*n;++i) assert(std::isnan(output[i]));
-        }
-        printf("dense %u %s widths 1..25 exact vs %s\n",q,panel ? "panel" : "step",
-               exact ? "raw double dots" : "single rows");
+            return double(bytes)*reps/1e9/(cmd.GPUEndTime-cmd.GPUStartTime);
+        };
+        run(false); run(true);
+        assert(!memcmp(a.contents,b.contents,n*rows*4));
+        for(bool trialArm:{false,true,true,false})
+            printf("M=%u %s %.2f GB/s\n",rows,trialArm ? "vec4" : "x8",run(trialArm));
     }
 }

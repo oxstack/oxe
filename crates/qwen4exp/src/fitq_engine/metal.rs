@@ -412,3 +412,31 @@ fn metal_fitq_tail_ties_and_invalid() {
         acts[0].scale = 1.;
     }
 }
+
+// The resident GGUF step supplies a Q4_Kx8 matrix, never the FITQ FQ6 head.
+// SAFETY: caller owns non-overlapping, live source and destination spans
+// of exactly bytes bytes, with exclusive access to the new shared buffer.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn oxe_qwen_vec4(
+    rows: usize,
+    cols: usize,
+    src: *const u8,
+    dst: *mut u8,
+    bytes: usize,
+) -> bool {
+    if src.is_null()
+        || dst.is_null()
+        || !dst.cast::<u128>().is_aligned()
+        || !(1..=64 << 20).contains(&bytes)
+    {
+        return false;
+    }
+    // SAFETY: the encoder checks the source stride and allocation length.
+    let (input, output) = unsafe {
+        (
+            std::slice::from_raw_parts(src, bytes),
+            std::slice::from_raw_parts_mut(dst, bytes),
+        )
+    };
+    oxw::packer::vec4_from_q4kx8(rows, cols, input, output).is_ok()
+}

@@ -559,11 +559,18 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     (
         "OXE_METAL_STEP_PROFILE",
-        Kind::Word(&["0", "1", "isolated", "host"]),
+        Kind::Word(&["0", "1", "isolated", "host", "digest"]),
     ),
     (
         "OXE_METAL_STEP_SCHEDULE",
-        Kind::Word(&["default", "fused", "single", "serial"]),
+        Kind::Word(&[
+            "default",
+            "fused",
+            "single",
+            "serial",
+            "hybrid",
+            "hybrid-vec4",
+        ]),
     ),
     ("OXE_METAL_STEP_TILES", Kind::Word(&["0", "auto", "1"])),
     ("OXE_METAL_HEAD_AUDIT", Kind::Bool01),
@@ -1387,6 +1394,8 @@ fn launch_policy_values_pass_startup_validation() {
         ("OXE_DFLASH2_CONF_THRESH", &["0", "0.5", "1"][..]),
         ("OXE_SPEC_2BLOCK", &["on", "OFF", "yes", "0"][..]),
         ("OXE_QWEN4_EXPERT_LIMIT_MIB", &["16384"][..]),
+        ("OXE_METAL_STEP_SCHEDULE", &["hybrid", "hybrid-vec4"][..]),
+        ("OXE_METAL_STEP_PROFILE", &["host", "digest"][..]),
     ] {
         for &value in values {
             let report = check_env(&[(key.into(), value.into())]);

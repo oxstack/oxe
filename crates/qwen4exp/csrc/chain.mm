@@ -2,6 +2,7 @@
 #import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <CommonCrypto/CommonDigest.h>
 #include "chain.h"
 #include "metal_scratch.h"
 #include <algorithm>
@@ -67,13 +68,15 @@ static_assert(!stepAttentionTiles(StepTiles::Attention,3));
 static_assert(stepAttentionTiles(StepTiles::Attention,4));
 static_assert(stepAttentionTiles(StepTiles::Attention,6));
 static_assert(stepAttentionTiles(StepTiles::All,1));
-enum class StepSchedule { Default, Fused, Single, Serial };
+enum class StepSchedule { Default, Fused, Single, Serial, Hybrid, Vec4 };
 static StepSchedule stepSchedule() {
     static const auto mode=[] {
         const char *v=std::getenv("OXE_METAL_STEP_SCHEDULE");
         if(v && !strcmp(v,"fused")) return StepSchedule::Fused;
         if(v && !strcmp(v,"single")) return StepSchedule::Single;
         if(v && !strcmp(v,"serial")) return StepSchedule::Serial;
+        if(v && !strcmp(v,"hybrid")) return StepSchedule::Hybrid;
+        if(v && !strcmp(v,"hybrid-vec4")) return StepSchedule::Vec4;
         return StepSchedule::Default;
     }();
     return mode;
@@ -242,9 +245,10 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm8_1)\
     X(step_mm8_2) X(step_mm8_3) X(step_mm8_4) X(step_ple) X(step_ple_bf16) X(step_pool)\
     X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qk) X(step_qkv) X(step_pv) X(step_raise_1)\
-    X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_scores4)\
+    X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_scores4) X(step_router_scale_v2)\
     X(step_shared_1) X(step_shared_2) X(step_shared_3) X(step_shared_4) X(step_shared_6)\
     X(step_small_1) X(step_small_2) X(step_small_3) X(step_small_4) X(step_tail) X(step_tiles)\
+    X(step_vec4_v1_1) X(step_vec4_v1_2) X(step_vec4_v1_3) X(step_vec4_v1_4) X(step_vec4_v1_8) X(step_vec4_v1_16) X(step_vec4_v1_25)\
     X(step_tree_pool)
 #define STEP_SLOT(name) name,
 enum class StepOp { STEP_KERNELS(STEP_SLOT) Count };
@@ -263,6 +267,8 @@ struct StepPipelines {
         for(size_t i=0;i<std::size(stepNames);++i) {
             if(i==size_t(StepOp::step_expert_norm) && stepSchedule()==StepSchedule::Default) continue;
             if(!moeTilesEnabled() && i>=size_t(StepOp::step_quad4) && i<=size_t(StepOp::step_short23)) continue;
+            if(i==size_t(StepOp::step_router_scale_v2) && stepSchedule()!=StepSchedule::Hybrid && stepSchedule()!=StepSchedule::Vec4) continue;
+            if(i>=size_t(StepOp::step_vec4_v1_1) && i<=size_t(StepOp::step_vec4_v1_25) && stepSchedule()!=StepSchedule::Vec4) continue;
             if(i==size_t(StepOp::step_scores4) && !routedEnabled() && !moeTilesEnabled()) continue;
             if(stepTiles()==StepTiles::Off && (i==size_t(StepOp::step_qk) || i==size_t(StepOp::step_pv))) continue;
             NSString *name=[NSString stringWithUTF8String:stepNames[i]];

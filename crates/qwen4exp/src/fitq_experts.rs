@@ -201,7 +201,11 @@ fn reserve_expert(
     true
 }
 impl<'a> CpuTeam<'a> {
-    #[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(all(
+        test,
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     pub(crate) fn for_test(pool: &'a sched::Pool) -> Self {
         Self {
             pool,

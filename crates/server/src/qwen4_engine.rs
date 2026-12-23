@@ -10282,6 +10282,16 @@ mod tests {
     fn native_metal_window_rejection_replays_full_logits() {
         let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
         let mut engine = Qwen4Engine::open_with_mtp(Path::new(&path), 512, 8, 8, 3, &[]).unwrap();
+        if std::env::var_os("OXE_METAL_QWEN_STEP").is_none() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            while !engine.use_metal_steps() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "resident steps unavailable"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         let prompt: Vec<u32> = (42..196).collect();
         let ids: Vec<i32> = (196..221).collect();
         let vocab = engine.logits.len();
@@ -10326,7 +10336,12 @@ mod tests {
                 .zip(reference.chunks_exact(vocab))
                 .enumerate()
             {
-                if metal_steps && actual != plain {
+                if metal_steps
+                    && actual
+                        .iter()
+                        .zip(plain)
+                        .any(|(a, b)| a.to_bits() != b.to_bits())
+                {
                     failures.push(format!("width {width} full logits row {row}"));
                 }
                 if winner(actual) != winner(plain) {

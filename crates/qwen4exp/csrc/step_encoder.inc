@@ -197,10 +197,13 @@ void export_history(ggml_tensor *hist,Buffer b,unsigned n,unsigned accepted) {
         for(unsigned t=0;t<n;++t) dst[j*n+t]=src[(accepted+t)*Channels+j];
 }
 }
+extern "C" bool oxe_qwen_vec4(size_t,size_t,const void *,void *,size_t);
 struct MetalStep {
     StepProfile profile;
     LayerBuffers layers[40];
     std::map<ggml_tensor *,Arg> weights;
+    std::map<ggml_tensor *,Buffer> panels;
+    size_t panelBytes=0;
     Buffer headNorm=nil, bounds=nil, sparse=nil;
     bool normReady=false;
     std::vector<unsigned> hot;
@@ -383,14 +386,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                    const StepIn &in,StepOut &result,bool &submitted) {
     @autoreleasepool {
         bool profile=in.gather_ms>=0;
-        static const bool host=[] {
+        static const bool digest=[] {
+            auto v=std::getenv("OXE_METAL_STEP_PROFILE");
+            return v && !strcmp(v,"digest");
+        }();
+        static const bool host=digest || [] {
             auto v=std::getenv("OXE_METAL_STEP_PROFILE");
             return v && !strcmp(v,"host");
         }();
         const auto schedule=stepSchedule();
+        const bool vec4=schedule==StepSchedule::Vec4;
+        const bool hybrid=vec4 || schedule==StepSchedule::Hybrid;
+        bool concurrentMoe=false;
         const bool serial=schedule==StepSchedule::Serial;
         const bool fuse=schedule!=StepSchedule::Default;
-        const bool single=serial || schedule==StepSchedule::Single;
+        const bool single=serial || hybrid || schedule==StepSchedule::Single;
         const bool timing=host || profile;
         using Clock=std::chrono::steady_clock;
         auto before=timing ? Clock::now() : Clock::time_point{};
@@ -484,7 +494,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
         auto encoder=[&]() {
             if(profile) return probe.begin(cmd,Norm);
-            if(serial) return [cmd computeCommandEncoder];
+            if(serial || (hybrid && !concurrentMoe)) return [cmd computeCommandEncoder];
             return [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         };
         auto enc=encoder();
@@ -500,11 +510,23 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         };
         if(!enc) return false;
         bool dispatched=false;
+        // Separate tracked passes order the residual and scratch accesses
+        // across the MoE boundary. Inside the concurrent pass the joins
+        // below still order scores -> routes -> gate/up -> down.
+        auto moePass=[&](bool enter) {
+            if(!hybrid || !ok) return;
+            concurrentMoe=enter;
+            dispatched=false;
+            if(profile) return;
+            [enc endEncoding];
+            enc=encoder();
+            if(!enc) ok=false;
+        };
         unsigned barriers=0,dispatches=0;
         auto start=[&](StepOp op,std::initializer_list<Arg> args,bool independent=false) {
             // Default to ordered dispatch. Only independent siblings may
             // share a barrier interval. Diagnostic encoders are serial.
-            if(ok && dispatched && !independent) {
+            if(ok && dispatched && !independent && (!hybrid || concurrentMoe)) {
                 if(!serial && timing) ++barriers;
                 if(!serial && !profile) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
@@ -539,6 +561,22 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             return a;
         };
+        // Only resident dense Q4_Kx8 tensors qualify. Never replace the
+        // original weight binding used by injection, replay or the head.
+        auto panel=[&](ggml_tensor *t) -> Buffer {
+            if(auto it=s.panels.find(t);it!=s.panels.end()) return it->second;
+            constexpr size_t budget=64u<<20;
+            if(s.live || !t->data || t==in.head || t->ne[0]<=0 || t->ne[0]>32768 || t->ne[0]%256 ||
+               t->ne[1]<=0 || t->ne[1]%8 || t->nb[1]!=size_t(t->ne[0]/256)*144 ||
+               size_t(t->ne[1])>(budget-s.panelBytes)/t->nb[1]) return nil;
+            size_t n=t->nb[1]*t->ne[1];
+            if(dev.currentAllocatedSize+n+(768ull<<20)>dev.recommendedMaxWorkingSetSize) return nil;
+            auto b=[dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+            if(!b || !oxe_qwen_vec4(t->ne[1],t->ne[0],t->data,b.contents,n)) return nil;
+            s.panels.emplace(t,b);
+            s.panelBytes+=n;
+            return b;
+        };
         // A three-row chain needs no duplicate activation or fourth accumulator.
         unsigned group=rows<=4 ? rows : rows<=8 ? 8 : 13;
         auto dense=[&](ggml_tensor *t,Arg x,Arg y,bool independent=false,unsigned count=0) {
@@ -552,7 +590,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     {StepOp::step_mm40_1,StepOp::step_mm40_2,StepOp::step_mm40_3,StepOp::step_mm40_4,StepOp::step_mm40_8,StepOp::step_mm40_16,StepOp::step_mm40_25},
                 };
                 unsigned col=rows<=4 ? rows-1 : rows<=8 ? 4 : rows<=16 ? 5 : 6;
-                start(low[format==3 ? 0 : format==4 ? 1 : 2][col],{weight(t),x,y},independent);
+                Buffer packed=vec4 && format==4 ? panel(t) : nil;
+                static constexpr StepOp aligned[]={StepOp::step_vec4_v1_1,StepOp::step_vec4_v1_2,StepOp::step_vec4_v1_3,
+                    StepOp::step_vec4_v1_4,StepOp::step_vec4_v1_8,StepOp::step_vec4_v1_16,StepOp::step_vec4_v1_25};
+                if(packed) start(aligned[col],{packed,x,y},independent);
+                else start(low[format==3 ? 0 : format==4 ? 1 : 2][col],{weight(t),x,y},independent);
                 bytes(3,dims,16);
                 send(dims[1]);
                 return;
@@ -828,9 +870,13 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(Norm);
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
+            moePass(true);
             unsigned routes=rows*8, expertThreads=rows>=2 ? 128 : 32;
             const bool shortMoe=moeTilesEnabled() && rows>=2 && rows<=8;
-            if(rows==4 && (routedEnabled() || shortMoe)) {
+            if(hybrid) {
+                start(StepOp::step_router_scale_v2,{mixed,weight(a.router),low,weight(a.shared_scale),scale});
+                bytes(5,&rows,4); send(257,(rows+3)/4);
+            } else if(rows==4 && (routedEnabled() || shortMoe)) {
                 start(StepOp::step_scores4,{mixed,weight(a.router),low}); send(256);
             } else {
                 start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
@@ -850,7 +896,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 dense(a.shared_up,mixed,wide,true);
                 start(StepOp::shared_act,{up,wide}); flat(rows*512);
             }
-            start(StepOp::shared_scale,{mixed,weight(a.shared_scale),scale},true); send(rows);
+            if(!hybrid) {
+                start(StepOp::shared_scale,{mixed,weight(a.shared_scale),scale},true); send(rows);
+            }
             stage(Router);
             const bool compact=rows<=4 || shortMoe;
             if(compact) {
@@ -895,6 +943,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset+12
                            threadsPerThreadgroup:MTLSizeMake(downName==StepOp::step_down_small ? 64 : expertThreads,1,1)];
             }
+            moePass(false);
             if(fusedDown) {
                 stage(Down);
                 start(StepOp::step_down_one,{l.arena,norm,picks});
@@ -990,6 +1039,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(weights.set) {
                 if(!s.warmed) for(auto &l:s.layers) weights.add(l.arena);
                 for(auto &entry:s.weights) weights.add(entry.second.b);
+                for(auto &entry:s.panels) weights.add(entry.second);
                 [weights.set commit];
                 [s.queue addResidencySet:weights.set];
                 s.resident=weights.set;
@@ -1011,17 +1061,26 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             s.live=false;
             return false;
         }
+        // Diagnostic only. The full head has completed and no subsequent
+        // replay can change these rows. Hash the raw FP32 words in place.
+        if(digest && !in.chats && !in.certHead && !in.earlyHead && !screening) {
+            unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256(logits.contents,rows*248320u*4u,hash);
+            char hex[65];
+            for(unsigned j=0;j<sizeof(hash);++j) snprintf(hex+2*j,3,"%02x",hash[j]);
+            fprintf(stderr,"metal_step_digest rows=%u base=%u sha256=%s\n",rows,base,hex);
+        }
         if(host) {
             double gpu=(cmd.GPUEndTime-(prefix ? prefix.GPUStartTime : cmd.GPUStartTime))*1000;
             double sync=elapsed(submittedAt),wall=elapsed(before);
             // Effective weight footprint, excluding KV and activation traffic.
-            uint64_t bytes=0;
+            uint64_t bytes=s.panelBytes;
             for(auto &entry:s.weights) bytes+=entry.first->nb[1]*entry.first->ne[1];
             auto grids=static_cast<const unsigned *>(grid.contents);
             for(unsigned i=0;i<40;++i) bytes+=uint64_t(grids[6*i+1])*layers[i].experts.slot;
-            fprintf(stderr,"metal_step_time rows=%u live=%u buffers=%u barriers=%u dispatches=%u serial=%u encode=%.6f ple=%.6f commit=%.6f gpu=%.6f sync=%.6f wall=%.6f weight_gbs=%.3f\n",
+            fprintf(stderr,"metal_step_time rows=%u live=%u buffers=%u barriers=%u dispatches=%u serial=%u encode=%.6f ple=%.6f commit=%.6f gpu=%.6f sync=%.6f wall=%.6f panels=%zu allocated=%llu weight_gbs=%.3f\n",
                     rows,unsigned(s.live),prefix ? 2u : 1u,barriers,dispatches,unsigned(serial),encoded-wait,wait,
-                    commit_ms,gpu,sync,wall,gpu>0 ? bytes/(gpu*1.e6) : 0);
+                    commit_ms,gpu,sync,wall,s.panelBytes,(unsigned long long)dev.currentAllocatedSize,gpu>0 ? bytes/(gpu*1.e6) : 0);
         }
         if(profile) {
             // Count explicit barriers in the selected production schedule.
