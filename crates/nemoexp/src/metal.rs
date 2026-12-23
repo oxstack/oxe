@@ -1,5 +1,6 @@
 //! Scoped, borrowed Metal views with per-matrix no-copy registrations.
 pub(crate) mod dsa;
+pub(crate) mod spectral;
 pub(crate) mod stage;
 use crate::{
     oxmx4z::{Record, TABLE},
@@ -48,6 +49,9 @@ struct Run {
     aux: *const c_void,
     na: usize,
     ids: *mut u32,
+    sparse: u32,
+    rank: u32,
+    trace: *mut f32,
 }
 struct Mapping(usize);
 impl Drop for Mapping {
@@ -61,7 +65,7 @@ impl Drop for Mapping {
 unsafe extern "C" {
     fn nemo_metal_map(ptr: *const u8, n: usize) -> usize;
     fn nemo_metal_unmap(handle: usize);
-    fn nemo_metal_init(verbose: bool, trellis: bool, sparse_w2: bool) -> bool;
+    fn nemo_metal_init(verbose: bool, trellis: bool, sparse_w2: bool, spectral: bool) -> bool;
     fn nemo_metal_submit(runs: *const Run, count: usize) -> *mut c_void;
     fn nemo_metal_complete(
         ticket: *mut c_void,
@@ -75,6 +79,7 @@ unsafe extern "C" {
 struct MetalBackend {
     zip: bool,
     experimental: bool,
+    sparse_w2: bool,
     trellis: bool,
 }
 fn backend() -> Option<&'static MetalBackend> {
@@ -91,12 +96,20 @@ fn backend() -> Option<&'static MetalBackend> {
             let trellis = std::env::var("OXE_NEMO_METAL_STQ").as_deref() == Ok("1");
             let sparse_w2 = std::env::var("OXE_NEMO_METAL_SPARSE_W2").as_deref() == Ok("1");
             // SAFETY: OnceLock publishes the immutable pipeline set after successful init.
-            unsafe { nemo_metal_init(mode == "on", trellis || cfg!(test), sparse_w2 || cfg!(test)) }
-                .then(|| MetalBackend {
-                    trellis,
-                    experimental: mode == "experimental",
-                    zip: std::env::var("OXE_NEMO_METAL_OXMX4Z").as_deref() == Ok("1"),
-                })
+            unsafe {
+                nemo_metal_init(
+                    mode == "on",
+                    trellis || cfg!(test),
+                    sparse_w2 || cfg!(test),
+                    spectral::rank().is_some() || cfg!(test),
+                )
+            }
+            .then(|| MetalBackend {
+                trellis,
+                experimental: mode == "experimental",
+                sparse_w2,
+                zip: std::env::var("OXE_NEMO_METAL_OXMX4Z").as_deref() == Ok("1"),
+            })
         })
         .as_ref()
 }
@@ -196,7 +209,49 @@ pub(crate) fn sweep(
     overlap: Option<&mut dyn FnMut()>,
     shared: Option<(&stage::Projection<'_>, &mut Batch)>,
 ) -> Option<Vec<Batch>> {
+    dispatch_shared(layers, overlap, shared, backend()?.sparse_w2, None, None)
+}
+
+pub(super) fn single(
+    layer: Layer<'_>,
+    overlap: Option<&mut dyn FnMut()>,
+    shared: Option<(&stage::Projection<'_>, &mut Batch)>,
+    screen: Option<&spectral::Screen>,
+) -> Option<Batch> {
+    dispatch_shared(
+        &[layer],
+        overlap,
+        shared,
+        backend()?.sparse_w2,
+        screen,
+        None,
+    )?
+    .pop()
+}
+
+#[cfg(test)]
+fn dispatch(
+    layers: &[Layer<'_>],
+    overlap: Option<&mut dyn FnMut()>,
+    sparse: bool,
+    screen: Option<&spectral::Screen>,
+    trace: Option<&mut [f32]>,
+) -> Option<Vec<Batch>> {
+    dispatch_shared(layers, overlap, None, sparse, screen, trace)
+}
+
+fn dispatch_shared(
+    layers: &[Layer<'_>],
+    overlap: Option<&mut dyn FnMut()>,
+    shared: Option<(&stage::Projection<'_>, &mut Batch)>,
+    sparse: bool,
+    screen: Option<&spectral::Screen>,
+    mut trace: Option<&mut [f32]>,
+) -> Option<Vec<Batch>> {
     backend()?;
+    if layers.len() != 1 && (screen.is_some() || trace.is_some()) {
+        return None;
+    }
     if !(1..=28).contains(&layers.len()) {
         return None;
     }
@@ -223,7 +278,7 @@ pub(crate) fn sweep(
         if !(1..=10).contains(&k) {
             return None;
         }
-        let images: Vec<_> = experts
+        let mut images: Vec<_> = experts
             .iter()
             .zip(weights)
             .map(|(e, &w)| e.image(d, h, w))
@@ -233,6 +288,24 @@ pub(crate) fn sweep(
             return None;
         }
         let shape = [d as u32, h as u32, k as u32, m as u32];
+        let sparse = sparse
+            && zip
+            && experts
+                .iter()
+                .all(|e| !matches!(e, Expert::Zip(r) if !r.finite_down));
+        let (rank, aux, na) = if let Some(screen) = screen {
+            if zip || (m, d, h) != (1, 768, 4096) {
+                return None;
+            }
+            screen.bind(&mut images)?
+        } else {
+            (0, TABLE.as_ptr().cast(), 512)
+        };
+        let trace_ptr = match trace.as_deref_mut() {
+            Some(t) if !zip && t.len() == m * k * h => t.as_mut_ptr(),
+            Some(_) => return None,
+            None => ptr::null_mut(),
+        };
         let input = x.concat();
         let mut out = vec![0f32; m * d];
         runs.push(Run {
@@ -243,8 +316,11 @@ pub(crate) fn sweep(
             nx: input.len() * 4,
             y: out.as_mut_ptr().cast(),
             ny: out.len() * 4,
-            aux: TABLE.as_ptr().cast(),
-            na: 512,
+            aux,
+            na,
+            sparse: sparse.into(),
+            rank,
+            trace: trace_ptr,
             ids: ptr::null_mut(),
         });
         storage.push((images, input, out, d));
@@ -438,6 +514,9 @@ pub(crate) fn project(
                 aux: aux.as_ptr().cast(),
                 na: std::mem::size_of_val(aux),
                 ids: winners,
+                sparse: 0,
+                rank: 0,
+                trace: ptr::null_mut(),
             },
             1,
         )

@@ -52,6 +52,8 @@ pub(crate) struct Stats {
     pub spectral_rows: u64,
     pub spectral_skipped: u64,
     pub route_prefetched: u64,
+    #[cfg(target_os = "macos")]
+    pub metal_spectral: bool,
     pub w1_sigma_rows_total: u64,
     pub w1_sigma_rows_pruned: u64,
     pub w1_sigma_exact_cs_pruned: u64,

@@ -14,7 +14,7 @@ static const char source[] =
 struct Backend {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[20];
+    id<MTLComputePipelineState> pipeline[22];
     id<MTLComputePipelineState> stepTopK, residual;
 };
 static Backend gpu;
@@ -25,7 +25,7 @@ extern "C" size_t nemo_metal_commits() { return commits; }
 extern "C" size_t nemo_metal_growths() { return growths; }
 
 // Called exactly once through Rust OnceLock.
-extern "C" bool nemo_metal_init(bool verbose, bool trellis, bool sparseW2) {
+extern "C" bool nemo_metal_init(bool verbose, bool trellis, bool sparseW2, bool spectral) {
     @autoreleasepool {
         gpu.device = MTLCreateSystemDefaultDevice();
         if (@available(macOS 15.0, *)) {
@@ -55,8 +55,9 @@ extern "C" bool nemo_metal_init(bool verbose, bool trellis, bool sparseW2) {
                              @"nemo_stq_project2", @"nemo_stq_sparse2",
                              @"nemo_stq_project4", @"nemo_stq_sparse4",
                              @"nemo_stq_project8", @"nemo_stq_sparse8",
-                             @"nemo_w2_compact", @"nemo_w2_sparse", @"nemo_gdp_recurrent"};
-        for (unsigned i = 0; i < 20; ++i) {
+                             @"nemo_w2_compact", @"nemo_w2_sparse", @"nemo_gdp_recurrent",
+                             @"nemo_up_screen", @"nemo_down_screen"};
+        for (unsigned i = 0; i < (spectral ? 22u : 20u); ++i) {
             if (!sparseW2 && (i == 17 || i == 18)) continue;
             if (!trellis && i >= 9 && i < 17) continue;
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
@@ -138,6 +139,8 @@ struct Run {
     const void *aux;
     size_t na;
     unsigned *ids;
+    unsigned sparse, rank;
+    float *trace;
 };
 
 // A submission owns its workspace until completion AND host copy-out.
@@ -198,7 +201,13 @@ static Buffer registeredBuffer(uintptr_t handle, const void *p, size_t n) {
 
 static bool encode(id<MTLCommandBuffer> cb, const Run &run, Workspace &ws, Result &result, size_t &staging) {
     if (@available(macOS 15.0, *)) {
-        const auto &[op, shape, images, x, nx, y, ny, aux, na, ids] = run;
+        const auto &[op, shape, images, x, nx, y, ny, aux, na, ids, sparse, rank, trace] = run;
+        if (rank && (op != 0 || shape[0] != 768 || shape[1] != 4096 || shape[3] != 1 ||
+                     (rank != 8 && rank != 16) || na != 80 || !gpu.pipeline[20] ||
+                     !gpu.pipeline[21]))
+            return false;
+        if ((sparse || rank) && (shape[0] % 32 != 0))
+            return false;
         const unsigned rows = shape[1], k = shape[2], m = shape[3];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (!enc)
@@ -245,8 +254,10 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Workspace &ws, Resul
             for (unsigned i = 0; r && i < k * m; ++i) {
                 auto &a = images[i];
                 vectorDown &= !a.rowMajor;
+                const size_t indexBytes = rank ? rows * (8 + rank / 2) : 8192 * 16;
                 r[i] = {address(a.data, a.bytes, a.mapping),
-                        a.index ? address(a.index, 8192 * 16, a.auxiliary) : 0, a.weight, a.rowMajor};
+                        a.index ? address(a.index, indexBytes, a.auxiliary) : 0,
+                        a.weight, a.rowMajor};
                 if (!r[i].data || (a.index && !r[i].index)) {
                     weights = nil;
                     break;
@@ -258,7 +269,7 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Workspace &ws, Resul
             return false;
         }
         bool q8 = op == 3 && k == 2;
-        [enc setComputePipelineState:gpu.pipeline[q8 ? 7 : op]];
+        [enc setComputePipelineState:gpu.pipeline[rank ? 20 : q8 ? 7 : op]];
         [enc setBuffer:weights offset:0 atIndex:0];
         if (nx)
             [enc setBuffer:input offset:0 atIndex:1];
@@ -282,12 +293,14 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Workspace &ws, Resul
             MTLSize group = MTLSizeMake(128, 1, 1);
             if (op == 0) {
                 [enc setBuffer:scratch offset:partialBytes atIndex:6];
-                [enc dispatchThreads:MTLSizeMake(rows, m * k, 1) threadsPerThreadgroup:group];
-                [enc setComputePipelineState:gpu.pipeline[5]];
+                if (rank) [enc setBytes:&rank length:4 atIndex:7];
+                [enc dispatchThreads:MTLSizeMake(rank ? 4 * rows : rows, m * k, 1) threadsPerThreadgroup:group];
+                [enc setComputePipelineState:gpu.pipeline[rank ? 21 : 5]];
                 MTLSize down = MTLSizeMake(vectorDown ? shape[0] / 4 : shape[0], m * k, 1);
                 [enc dispatchThreads:down
                     threadsPerThreadgroup:MTLSizeMake(vectorDown ? 32 : 128, 1, 1)];
             } else {
+                [enc setBytes:&sparse length:4 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(m * k, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
             }
@@ -433,6 +446,11 @@ struct Submission {
                     memcpy(dst[t], src + t * run.shape[1], run.shape[1] * sizeof(float));
             } else {
                 memcpy(run.y, results[i].out.contents, run.ny);
+            }
+            if (run.trace && run.op == 0) {
+                size_t offset = run.ny * run.shape[2];
+                memcpy(run.trace, static_cast<const char *>(lease.work->temporary.contents) + offset,
+                       4 * run.shape[1] * run.shape[2] * run.shape[3]);
             }
             if (runs[i].ids)
                 memcpy(runs[i].ids, results[i].winners.contents, runs[i].shape[3] * 4);

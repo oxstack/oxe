@@ -114,6 +114,9 @@ impl<'a> Projection<'a> {
             aux: (&0u16 as *const u16).cast(),
             na: 2,
             ids: ptr::null_mut(),
+            sparse: 0,
+            rank: 0,
+            trace: ptr::null_mut(),
         }
     }
 

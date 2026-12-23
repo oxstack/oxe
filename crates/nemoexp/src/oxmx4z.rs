@@ -56,6 +56,8 @@ pub(crate) const TABLE: [u16; 256] = {
 pub(crate) struct Record {
     #[cfg(target_os = "macos")]
     pub(crate) registration: crate::metal::Registration,
+    #[cfg(target_os = "macos")]
+    pub(crate) finite_down: bool,
     payload: MmapMut,
     offsets: Vec<[u32; 4]>,
     len: usize,
@@ -143,6 +145,11 @@ impl Record {
         }
         let mut record = Self::copy(&buf)?;
         if buf[0] == 1 {
+            #[cfg(target_os = "macos")]
+            if !index.is_empty() {
+                // A larger exponent can overflow before multiplication by zero.
+                record.finite_down = scales.iter().all(|&e| e <= 252);
+            }
             record.offsets = index;
         }
         Ok(record)
@@ -154,6 +161,8 @@ impl Record {
         Ok(Self {
             #[cfg(target_os = "macos")]
             registration: Default::default(),
+            #[cfg(target_os = "macos")]
+            finite_down: false,
             payload: map,
             offsets: vec![],
             len: buf.len(),
