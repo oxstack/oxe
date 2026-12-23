@@ -297,6 +297,9 @@ impl Default for DraftPolicy {
 }
 
 impl DraftPolicy {
+    // Ignore tiny synthetic durations before taking reciprocals or training confidence.
+    const MIN_MS: f64 = 1e-12;
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -354,7 +357,7 @@ impl DraftPolicy {
                 || (expected + gain) * self.cost_ms(j) > expected * self.cost_ms(j + 1))
     }
     pub fn observe(&mut self, attempts: usize, accepted: usize, ms: f64, chances: &[f64]) {
-        if !ms.is_finite() || ms <= 0. || accepted > attempts {
+        if !ms.is_finite() || ms < Self::MIN_MS || accepted > attempts {
             return;
         }
         if attempts == 0 {
@@ -368,7 +371,7 @@ impl DraftPolicy {
     /// A paid draft can stop before its first verification. Charge wall time
     /// to the draft rate without training the plain or one-row cost estimate.
     pub fn observe_draft(&mut self, verified: usize, accepted: usize, ms: f64) {
-        if !ms.is_finite() || ms <= 0. || accepted > verified {
+        if !ms.is_finite() || ms < Self::MIN_MS || accepted > verified {
             return;
         }
         if verified > 0 && verified <= MAX_DRAFT {
@@ -635,6 +638,20 @@ mod tests {
         assert_eq!(p.drafting_rate(), 4. / 14.);
         assert!(!p.may_verify(&[0.9], 1, usize::MAX));
         assert!(!p.may_verify(&[0.9], 0, 0));
+    }
+
+    #[test]
+    fn subnormal_times_do_not_train_rates_or_confidence() {
+        let mut p = DraftPolicy::default();
+        let ms = 1e-320;
+        p.observe(0, 0, ms, &[]);
+        p.observe(1, 1, ms, &[0.5]);
+        p.observe_draft(1, 1, ms);
+        assert_eq!(p.plain_rate(), 0.);
+        assert_eq!(p.drafting_rate(), 0.);
+        assert_eq!(p.cost_ms(1), 0.);
+        assert_eq!(p.chance_rate(0.5), 0.5);
+        assert!(!p.draft_next());
     }
 
     #[test]

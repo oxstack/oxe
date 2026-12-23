@@ -2015,10 +2015,13 @@ impl NemoSession {
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
     ) -> Result<(Vec<u32>, Batch)> {
         self.burst_gated(token, copy, limit, tail, |_, _, _| true)
+            .map(|(extra, rows, _)| (extra, rows))
     }
 
     /// Additional request-local veto for sequential MTP only. Copy and
     /// accelerator proposals still go through the same target verifier.
+    /// The final flag reports a sequential MTP attempt, even if the first
+    /// row failed the native confidence check before reaching `allow`.
     pub fn burst_gated(
         &mut self,
         token: u32,
@@ -2026,7 +2029,7 @@ impl NemoSession {
         limit: usize,
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
         allow: impl FnMut(u32, f64, usize) -> bool + Send,
-    ) -> Result<(Vec<u32>, Batch)> {
+    ) -> Result<(Vec<u32>, Batch, bool)> {
         self.timed(|this| this.burst_checked(token, copy, limit, tail, allow))
     }
 
@@ -2061,7 +2064,7 @@ impl NemoSession {
         limit: usize,
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
         allow: impl FnMut(u32, f64, usize) -> bool + Send,
-    ) -> Result<(Vec<u32>, Batch)> {
+    ) -> Result<(Vec<u32>, Batch, bool)> {
         let copy = proposal.0;
         self.check(&[token])?;
         let cap = if copy.len() > 7 && !proposal.1 && !self.graph.shared.plan.fleet {
@@ -2146,9 +2149,12 @@ impl NemoSession {
         } else {
             propose()?
         };
-        shared
+        // VTCM proposals can populate `mtp` but never pay for a sequential attempt.
+        let ran_mtp = proposed.attempts != 0;
+        let (extra, rows) = shared
             .verify_pool(proposed.tokens.len())
-            .install(|| self.verify_burst(cache, copy, proposed))
+            .install(|| self.verify_burst(cache, copy, proposed))?;
+        Ok((extra, rows, ran_mtp))
     }
     fn propose(
         &mut self,

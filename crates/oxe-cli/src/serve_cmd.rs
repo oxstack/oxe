@@ -2481,6 +2481,7 @@ impl Host {
             "OXE_KV_TYPE",
             "OXE_HTTP_BATCH",
             "OXE_BATCH_SPEC",
+            "OXE_SPEC_SERIES",
             "OXE_QWEN4_MULTI_BATCH",
             "OXE_VK_ATTN_F16",
             "OXE_ATTN_FUSED_MIN_KV",
@@ -2526,6 +2527,7 @@ impl Host {
             "OXE_NEMO_SPECTRAL_W1",
             "OXE_NEMO_REGISTERED_IO",
             "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
+            "OXE_NEMO_CURATED",
             "OXE_NEMO_SAM_MAX_DRAFT",
             "OXE_QWEN4_ONLINE_DISTILL",
             "OXE_QWEN4_ONLINE_DISTILL_INTERVAL",
@@ -4815,6 +4817,8 @@ margin_bytes = 1
     #[test]
     fn forwards_draft_batch_and_nano_hmx_switches_to_supervised_children() {
         let ambient = std::collections::BTreeMap::from([
+            ("OXE_SPEC_SERIES", "1"),
+            ("OXE_NEMO_CURATED", "1"),
             ("OXE_WORKSPACE_SAM", "/tmp/test repo"),
             ("OXE_ONLINE_FAST_WEIGHTS", "1"),
             ("OXE_ASYNC_DRAFT_OVERLAP", "0"),

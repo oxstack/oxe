@@ -314,7 +314,7 @@ impl Nano {
                 &gate,
             );
         }
-        let (extra, rows) = self
+        let (extra, rows, ran_mtp) = self
             .inner
             .burst_gated(
                 token,
@@ -335,6 +335,9 @@ impl Nano {
                 |id, p, n| self.draft_round.as_mut().is_none_or(|r| r.offer(id, p, n)),
             )
             .map_err(EngineError)?;
+        if let Some(round) = &mut self.draft_round {
+            round.ran_mtp = ran_mtp;
+        }
         self.sam.extend_slice(&self.inner.tokens()[base..]);
         self.episodes.commit(self.inner.tokens(), base);
         // A correction is still only a prediction until the caller commits it.

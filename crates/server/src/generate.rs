@@ -5409,6 +5409,7 @@ impl<E: Engine> Worker<E> {
                         if window == 0 {
                             depth = 0;
                         } else {
+                            series.begin_round();
                             let start = Instant::now();
                             if let Some(block) =
                                 series.propose(tok, &self.cache.tokens, &run.tokens, window)
@@ -5522,6 +5523,7 @@ impl<E: Engine> Worker<E> {
                                         look.propose(&self.cache.tokens, t, remaining >= 32)
                                     {
                                         trial = Some(Instant::now());
+                                        series_trial = None;
                                         verified = self.engine.decode_linear(&block, !run.fast)?;
                                         if verified.as_ref().is_none_or(|v| v.extra.len() != 15) {
                                             look.disable();

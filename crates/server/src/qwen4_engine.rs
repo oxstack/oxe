@@ -7053,6 +7053,10 @@ impl Qwen4Engine {
                     }
                 }
                 let (toks_i, probs_i) = if i == 0 {
+                    // A root probe alone can also feed a tree or a prompt copy.
+                    if let Some(round) = &mut self.draft_round {
+                        round.ran_mtp = true;
+                    }
                     (rtoks, rprobs)
                 } else if split {
                     // Both children attend to the verified history plus the
@@ -7163,7 +7167,7 @@ impl Qwen4Engine {
                     break;
                 }
                 if let Some(round) = &mut self.draft_round {
-                    if !round.offer(toks_i[0] as u32, f64::from(p0_step), k_chain) {
+                    if !round.offer(toks_i[0] as u32, f64::from(probs_i[0]), k_chain) {
                         break;
                     }
                 }

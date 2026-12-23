@@ -6163,16 +6163,17 @@ fn sequential_veto_and_copy_bypass_preserve_target_and_mtp_state() {
     write_st(dir.path(), tensors);
     let mut spec = model(dir.path(), 256, Q8);
     let mut plain = spec.shared().new_session().unwrap();
-    for allow in 0..=3 {
+    // Two equally likely IDs trigger the native veto before the request gate.
+    for (vocab, allow) in [(2, 0), (1, 0), (1, 1), (1, 2), (1, 3)] {
         for e in [&mut spec, &mut plain] {
             e.reset();
             e.begin_request();
-            e.draft_vocab = 1;
+            e.draft_vocab = vocab;
             e.draft_conf = Some(0.9);
             e.prefill(&[3, 4, 5]).unwrap();
         }
         let mut offers = 0;
-        let (extra, rows) = spec
+        let (extra, rows, ran_mtp) = spec
             .burst_gated(
                 7,
                 (&[], false),
@@ -6185,14 +6186,15 @@ fn sequential_veto_and_copy_bypass_preserve_target_and_mtp_state() {
                 },
             )
             .unwrap();
-        assert_eq!(offers, (allow + 1).min(3));
+        assert!(ran_mtp);
+        assert_eq!(offers, if vocab == 2 { 0 } else { (allow + 1).min(3) });
         assert_eq!(extra, vec![0; allow]);
         for (&id, row) in [7, 0, 0, 0].iter().zip(&rows) {
             assert_eq!(bits(row), bits(&plain.decode(id).unwrap()));
         }
         assert_serial_and_next_draft(&mut spec, &mut plain);
 
-        let (extra, rows) = spec
+        let (extra, rows, ran_mtp) = spec
             .burst_gated(
                 2,
                 (&[0, 0, 9], false),
@@ -6201,6 +6203,7 @@ fn sequential_veto_and_copy_bypass_preserve_target_and_mtp_state() {
                 |_, _, _| panic!("copy launched MTP"),
             )
             .unwrap();
+        assert!(!ran_mtp);
         assert_eq!(extra, [0, 0]);
         for (&id, row) in [2, 0, 0].iter().zip(&rows) {
             assert_eq!(bits(row), bits(&plain.decode(id).unwrap()));

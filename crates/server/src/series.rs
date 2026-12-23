@@ -6,6 +6,7 @@ use tokenizer::Tokenizer;
 
 pub struct Round {
     policy: DraftPolicy,
+    pub(crate) ran_mtp: bool,
     ids: Vec<u32>,
     chances: Vec<f64>,
 }
@@ -14,6 +15,7 @@ impl Default for Round {
     fn default() -> Self {
         Self {
             policy: DraftPolicy::default(),
+            ran_mtp: false,
             ids: Vec::with_capacity(MAX_DRAFT),
             chances: Vec::with_capacity(MAX_DRAFT),
         }
@@ -60,6 +62,12 @@ impl Series {
             skip_copy: false,
         }
     }
+    pub fn begin_round(&mut self) {
+        let r = self.round.as_mut().unwrap();
+        r.ran_mtp = false;
+        r.ids.clear();
+        r.chances.clear();
+    }
     pub fn propose(
         &mut self,
         tok: &Tokenizer,
@@ -103,6 +111,10 @@ impl Series {
             Trial::Copy => self.skip_copy = extra.len() == 0,
             Trial::Plain => r.policy.observe(0, 0, ms, &[]),
             Trial::Draft => {
+                // The engine may have chosen a copy, tree or accelerator instead.
+                if !r.ran_mtp {
+                    return;
+                }
                 // A sibling may win after the first rejected backbone edge.
                 // Count it for throughput but never credit it to that edge.
                 let accepted = extra.len();
@@ -113,8 +125,6 @@ impl Series {
                 r.policy.observe_draft(verified, accepted, ms);
             }
         }
-        r.ids.clear();
-        r.chances.clear();
     }
 }
 
@@ -132,12 +142,17 @@ mod tests {
         let mut s = Series::new(&[]);
         let ms = Duration::from_millis;
         s.observe(0, [].into_iter(), ms(4), Trial::Plain);
+        s.begin_round();
         let r = s.round.as_mut().unwrap();
+        r.ran_mtp = true;
         assert!(r.offer(10, 0.9, 3));
         assert!(r.offer(11, 0.8, 3));
         assert!(!r.offer(12, 0.01, 3));
         s.observe(2, [10, 42].into_iter(), ms(8), Trial::Draft);
+        s.begin_round();
+        s.round.as_mut().unwrap().ran_mtp = true;
         s.observe(0, [].into_iter(), ms(6), Trial::Draft);
+        s.begin_round();
         s.observe(5, [].into_iter(), ms(80), Trial::Copy);
         let r = s.round.as_ref().unwrap();
         assert!(r.ids.is_empty() && r.chances.is_empty());
@@ -149,6 +164,31 @@ mod tests {
         let tok = crate::tests_hotfix::synthetic_tokenizer();
         assert!(s.propose(&tok, &[], &[7; 3], 2).is_none());
         assert_eq!(s.propose(&tok, &[], &[7; 4], 2), Some(&[7; 3][..]));
+    }
+
+    #[test]
+    fn non_mtp_rounds_do_not_change_draft_cost_or_trigger_pause() {
+        let mut s = Series::new(&[]);
+        let ms = Duration::from_millis;
+        s.observe(0, [].into_iter(), ms(4), Trial::Plain);
+        s.begin_round();
+        let r = s.round.as_mut().unwrap();
+        r.ran_mtp = true;
+        assert!(r.offer(10, 0.9, 1));
+        s.observe(1, [10].into_iter(), ms(6), Trial::Draft);
+
+        // Three expensive misses would normally pause drafting.
+        for _ in 0..3 {
+            s.begin_round();
+            assert!(s.neural());
+            s.observe(1, [].into_iter(), ms(80), Trial::Draft);
+        }
+        let policy = &s.round.as_ref().unwrap().policy;
+        assert_eq!(policy.cost_ms(1), 6.);
+        assert_eq!(policy.drafting_rate(), 2. / 6.);
+        assert_eq!(policy.plain_rate(), 0.25);
+        assert!(policy.chance_rate(0.9) > 0.9);
+        assert!(s.neural());
     }
 
     struct Target {
