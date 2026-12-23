@@ -813,6 +813,7 @@ fn attention_f64_rows(
 pub struct IdeogramSession(crate::backend::HmxWindow);
 
 pub struct IdeogramHmx<'a> {
+    tensors: std::cell::RefCell<std::collections::HashMap<String, (Vec<usize>, Vec<f32>)>>,
     host: std::cell::Cell<Option<oxn::linear::stream::HostWeights>>,
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     source: &'a dyn image_dit::ideogram46::Weights,
@@ -854,6 +855,7 @@ impl<'a> IdeogramHmx<'a> {
             source,
             open,
             format,
+            tensors: Default::default(),
             current: Default::default(),
             host: Default::default(),
             disk_cache: false,
@@ -901,6 +903,25 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
         }
     }
     fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        if self.format == crate::plan::ImageFormat::W8A8 && !self.disk_cache {
+            if let Some(w) = self.current.borrow_mut().as_mut() {
+                return w.window.paired_w8(
+                    layer,
+                    x,
+                    |key, k, o| {
+                        if let Some(bytes) = self.source.bf16_rows(key, &[o, k])? {
+                            if bytes.len() != 2 * k * o {
+                                return Err("invalid BF16 weights".into());
+                            }
+                            Ok(ImageRows::Bf16(bytes, k))
+                        } else {
+                            Ok(ImageRows::Float(self.source.tensor(key, &[o, k])?, k))
+                        }
+                    },
+                    self.cancel,
+                );
+            }
+        }
         if !self.disk_cache
             || self.format != crate::plan::ImageFormat::W4A8
             || std::env::var("OXE_IDEOGRAM_SWIGLU").as_deref() != Ok("1")
@@ -913,7 +934,25 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
         }
     }
     fn tensor(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
-        self.source.tensor(key, shape)
+        if let Some((dims, data)) = self.tensors.borrow().get(key) {
+            if dims != shape {
+                return Err("inconsistent cached tensor shape".into());
+            }
+            return Ok(data.clone());
+        }
+        let data = self.source.tensor(key, shape)?;
+        if key.starts_with("layers.")
+            && key.len() < 256
+            && (key.contains("norm") || key.contains("adaln_modulation"))
+        {
+            let mut cache = self.tensors.borrow_mut();
+            if cache.len() < 512
+                && data.len() + cache.values().map(|(_, v)| v.len()).sum::<usize>() <= 12 << 20
+            {
+                cache.insert(key.into(), (shape.to_vec(), data.clone()));
+            }
+        }
+        Ok(data)
     }
     fn project(
         &self,

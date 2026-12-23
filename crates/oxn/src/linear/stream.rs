@@ -153,6 +153,9 @@ pub struct HostWeights {
     used: u64,
 }
 impl HostWeights {
+    pub fn resident_bytes(&self) -> u64 {
+        self.used
+    }
     /// Remaining host memory, limited by every visible cgroup v2 ancestor.
     pub fn available() -> u64 {
         let available = std::fs::read_to_string("/proc/meminfo")
@@ -211,19 +214,39 @@ impl HostWeights {
     }
 }
 
-fn copy_record(pool: Option<&sched::DetachedPool>, dst: &mut [u8], src: &[u8]) {
+// Hand out each disjoint band once. The lock only advances the iterator,
+// and is released before any memory traffic or activation conversion.
+pub fn image_bands<T: Send>(
+    pool: Option<&sched::DetachedPool>,
+    data: &mut [T],
+    band: usize,
+    work: impl Fn(usize, &mut [T]) -> bool + Sync,
+) -> bool {
     use sched::Team;
+    let mut parts = data.chunks_mut(band).enumerate();
+    let Some(pool) = pool else {
+        return parts.all(|(i, b)| work(i, b));
+    };
+    let parts = std::sync::Mutex::new(parts);
+    let valid = AtomicBool::new(true);
+    pool.run_job(&|_| loop {
+        let next = parts.lock().unwrap().next();
+        let Some((i, b)) = next else { break };
+        if !work(i, b) {
+            valid.store(false, Ordering::Relaxed);
+            break;
+        }
+    });
+    valid.load(Ordering::Relaxed)
+}
+fn copy_record(pool: Option<&sched::DetachedPool>, dst: &mut [u8], src: &[u8]) {
     let Some(pool) = pool.filter(|_| dst.len() >= 2 << 20) else {
         return dst.copy_from_slice(src);
     };
     let band = dst.len().div_ceil(pool.cpus().len()).next_multiple_of(4096);
-    let bands: Vec<_> = dst.chunks_mut(band).map(std::sync::Mutex::new).collect();
-    pool.run_job(&|ctx| {
-        if let Some(part) = bands.get(ctx.tid) {
-            let mut part = part.lock().unwrap();
-            let len = part.len();
-            part.copy_from_slice(&src[ctx.tid * band..][..len]);
-        }
+    image_bands(Some(pool), dst, band, |i, part| {
+        part.copy_from_slice(&src[i * band..][..part.len()]);
+        true
     });
 }
 
@@ -234,40 +257,60 @@ struct Residency {
     // retain the high-water marks of successful pinned placements.
     used: Vec<usize>,
     sealed: bool,
+    paired: bool,
 }
 
 impl Residency {
-    fn prepare(&mut self, ctx: &mut NpuCtx, bytes: usize, available: u64) -> bool {
+    fn prepare(&mut self, ctx: &mut NpuCtx, blobs: &[usize], available: u64) -> bool {
         let s = &mut ctx.sess[0];
         for (i, b) in s.weights.iter_mut().enumerate() {
             b.used = self.used.get(i).copied().unwrap_or_default();
         }
         if self.sealed
-            || available < (6 << 30) + 2 * super::WEIGHT_BYTES as u64
-            || bytes > super::WEIGHT_BYTES
+            || available < (6 << 30) + 2 * ctx.image_slab_cap.unwrap_or(super::WEIGHT_BYTES) as u64
+            || blobs.iter().any(|&bytes| bytes > super::WEIGHT_BYTES)
             || self.linears.len() >= 512
         {
             return false;
         }
-        if s.weights.is_empty()
-            && ctx
-                .reserve_session_for_blobs(None, &[super::WEIGHT_BYTES])
-                .is_err()
-        {
+        let scratch_count = if self.paired { 2 } else { 1 };
+        // A previous low-headroom miss may have created only one
+        // ordinary slab. It cannot become a two-buffer scratch prefix.
+        if !s.weights.is_empty() && s.weights.len() < scratch_count {
             self.sealed = true;
             return false;
         }
-        let scratch = &mut ctx.sess[0].weights[0];
-        scratch.used = scratch.buf.len;
-        // Count excludes the scratch slab when deciding whether one
-        // more allocation is allowed. A reservation failure seals the
-        // set for this request, avoiding repeated FastRPC allocation.
-        if ctx.sess[0].weights.len() <= 24 && ctx.reserve_session_for_blobs(None, &[bytes]).is_ok()
+        if s.weights.is_empty() {
+            if !matches!(
+                ctx.reserve_session_for_blobs(None, &[super::WEIGHT_BYTES; 2][..scratch_count]),
+                Ok(Some(_))
+            ) {
+                self.sealed = true;
+                return false;
+            }
+            if let Some(cap) = ctx.image_slab_cap {
+                ctx.sess[0].weight_slab_bytes = cap;
+            }
+        }
+        for scratch in ctx.sess[0].weights.iter_mut().take(scratch_count) {
+            scratch.used = scratch.buf.len;
+        }
+        // The allocator enforces the hard slot limit even for paired
+        // reservations. Failed reservations seal this ring for the job.
+        if ctx.sess[0].weights.len()
+            <= if ctx.image_slab_cap.is_some() {
+                ctx.weight_slot_limit
+            } else {
+                24
+            }
+            && matches!(ctx.reserve_session_for_blobs(None, blobs), Ok(Some(_)))
         {
             return true;
         }
         self.sealed = true;
-        ctx.sess[0].weights[0].used = 0;
+        for scratch in ctx.sess[0].weights.iter_mut().take(scratch_count) {
+            scratch.used = 0;
+        }
         false
     }
 }
@@ -277,11 +320,23 @@ struct Pending {
     worker: std::thread::JoinHandle<Option<Vec<u8>>>,
 }
 
+#[derive(Default)]
+struct Profile {
+    pack_copy_us: u128,
+    hmx_us: u128,
+    activation_us: u128,
+    unpack_us: u128,
+    calls: usize,
+    fused: usize,
+}
+
 pub struct Window {
+    profile: Option<Profile>,
     resident: Option<Residency>,
     outputs: Vec<Vec<f32>>,
     host: Option<HostWeights>,
     pool: Option<sched::DetachedPool>,
+    stream: bool,
     verified: HashMap<PathBuf, Stamp>,
     next: Option<(PathBuf, usize)>,
     pending: Option<Pending>,
@@ -294,9 +349,43 @@ pub struct Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        if let Some(p) = &self.profile {
+            let pinned = self
+                .resident
+                .as_ref()
+                .map_or(0, |r| r.used.iter().sum::<usize>());
+            let slots = self.ctx.sess[0].weights.len();
+            eprintln!("image pack_copy_us={} activation_us={} hmx_us={} unpack_us={} calls={} fused={} pinned_bytes={pinned} weight_slots={slots}",p.pack_copy_us,p.activation_us,p.hmx_us,p.unpack_us,p.calls,p.fused);
+        }
         if let Some(job) = self.pending.take() {
             let _ = job.worker.join();
         }
+    }
+}
+
+// A W8A8 record holds 32 output columns. Alternate whole records
+// within each K block, directly in the normal packer.
+struct Paired<R>(R, R);
+impl<R: WeightRows> Paired<R> {
+    fn row(&self, i: usize) -> (&R, usize) {
+        (
+            if i % 64 < 32 { &self.0 } else { &self.1 },
+            i / 64 * 32 + i % 32,
+        )
+    }
+}
+impl<R: WeightRows> WeightRows for Paired<R> {
+    fn shape(&self) -> (usize, usize) {
+        let (o, k) = self.0.shape();
+        (2 * o, k)
+    }
+    fn bf16_row(&self, i: usize) -> Option<&[u8]> {
+        let (w, j) = self.row(i);
+        w.bf16_row(j)
+    }
+    fn read_row(&self, i: usize, dst: &mut [f32]) -> Result<(), String> {
+        let (w, j) = self.row(i);
+        w.read_row(j, dst)
     }
 }
 
@@ -323,16 +412,35 @@ impl Window {
             out_bytes: IO_BYTES,
         };
         let mut ctx = NpuCtx::new(dev, cfg)?;
+        let stream = std::env::var("OXE_IMAGE_STREAM").as_deref() == Ok("1");
+        if stream {
+            ctx.prefill_stream(true);
+        }
+        let mut cpus = sched::placement::cluster_strided_cpus(&sched::online_allowed_cpus());
+        cpus.sort_by_key(|c| *c == 0);
+        let limit = std::env::var("OXE_IMAGE_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or_else(|| cpus.iter().filter(|&&cpu| cpu != 0).count())
+            .clamp(1, threads);
+        cpus.truncate(limit);
+        ctx.cfg.pack_threads = cpus.len().max(1);
+        let pool = (cpus.len() > 1)
+            .then(|| sched::DetachedPool::new(&cpus, std::time::Duration::ZERO).ok())
+            .flatten();
         // Count retained slabs too. Reserve three I/O mappings and one batch command.
         ctx.weight_slot_limit = crate::MAX_SLOTS - 1 - 3 - 1;
         if !fp16 && !ctx.supports_w8a8() {
             return Err("dense W8A8 unavailable".into());
         }
         Ok(Self {
+            profile: (std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1"))
+                .then(Profile::default),
             resident: None,
             outputs: Vec::new(),
             host: None,
-            pool: None,
+            pool,
+            stream,
             verified: HashMap::new(),
             next: None,
             pending: None,
@@ -340,7 +448,7 @@ impl Window {
             cache,
             fp16,
             w4: None,
-            threads,
+            threads: limit,
         })
     }
 
@@ -375,15 +483,24 @@ impl Window {
             return;
         }
         if std::env::var("OXE_IDEOGRAM_RAM_CACHE").as_deref() != Ok("0") {
-            self.resident = Some(Residency::default());
+            self.resident = Some(Residency {
+                paired: std::env::var("OXE_IDEOGRAM_SWIGLU").as_deref() == Ok("1")
+                    && self.cache.is_none()
+                    && self.ctx.supports_w8a8_swiglu()
+                    && self.ctx.supports_batch(),
+                ..Default::default()
+            });
         }
-        if self.cache.is_none() && self.resident.is_some() {
+        let available = HostWeights::available();
+        if self.cache.is_none() && self.resident.is_some() && available >= 12 << 30 {
             self.host = Some(HostWeights::default());
         }
-        let mut cpus = sched::online_allowed_cpus();
-        cpus.truncate(self.ctx.cfg.pack_threads);
-        if cpus.len() > 1 {
-            self.pool = sched::DetachedPool::new(&cpus, std::time::Duration::ZERO).ok();
+        if available >= 12 << 30 {
+            self.ctx.image_slab_cap = match std::env::var("OXE_IDEOGRAM_LARGE_SLABS").as_deref() {
+                Ok("0") => None,
+                Ok("256") => Some(256 << 20),
+                _ => Some(512 << 20),
+            };
         }
     }
 
@@ -393,7 +510,7 @@ impl Window {
 
     /// The caller must verify model identity and packing format before reuse.
     pub fn restore_host(&mut self, host: HostWeights) {
-        if self.host.is_some() {
+        if self.cache.is_none() && self.resident.is_some() && HostWeights::available() >= 4 << 30 {
             self.host = Some(host);
         }
     }
@@ -483,6 +600,7 @@ impl Window {
         };
         check()?;
         self.ctx.sess[0].weight_bytes = 0;
+        let pack = std::time::Instant::now();
         let mut pin = None;
         if let Some(ring) = &mut self.resident {
             let id = (key.len() <= 512).then(|| (key.to_owned(), k, o));
@@ -501,7 +619,7 @@ impl Window {
             } else {
                 HostWeights::available()
             };
-            if ring.prepare(&mut self.ctx, bytes, available) {
+            if ring.prepare(&mut self.ctx, &[bytes], available) {
                 pin = id;
             }
         } else {
@@ -509,6 +627,29 @@ impl Window {
                 b.used = 0;
             }
         }
+        let lin = self.place(key, k, o, read)?;
+        if let (Some(id), Some(ring)) = (pin, &mut self.resident) {
+            ring.used = self.ctx.sess[0].weights.iter().map(|b| b.used).collect();
+            ring.used[0] = 0;
+            if ring.paired && ring.used.len() > 1 {
+                ring.used[1] = 0;
+            }
+            ring.linears.insert(id, lin.clone());
+        }
+        if let Some(p) = &mut self.profile {
+            p.pack_copy_us += pack.elapsed().as_micros();
+        }
+        self.prefetch();
+        self.execute(&lin, x, o, None, check)
+    }
+
+    fn place<R: WeightRows>(
+        &mut self,
+        key: &str,
+        k: usize,
+        o: usize,
+        read: impl FnOnce() -> Result<R, String>,
+    ) -> Result<super::NpuLinear, String> {
         let read = || -> Result<R, String> {
             let rows = read()?;
             if rows.shape() != (o, k) {
@@ -608,17 +749,83 @@ impl Window {
             )?
         }
         .ok_or_else(|| format!("HMX placement failed for {key}"))?;
-        if let (Some(id), Some(ring)) = (pin, &mut self.resident) {
-            ring.used = self.ctx.sess[0].weights.iter().map(|b| b.used).collect();
-            ring.used[0] = 0;
-            ring.linears.insert(id, lin.clone());
-        }
-        self.prefetch();
-        self.execute(&lin, x, o, None, check)
+        Ok(lin)
     }
 
-    /// Pair validated gate/up strips in one weight mapping. Only the
-    /// 4608 x 12288 warm image case has been sized for this window.
+    /// Keep both linears pinned together, or stream into two reserved scratch slots.
+    pub fn paired_w8<R: WeightRows>(
+        &mut self,
+        layer: usize,
+        x: &[f32],
+        read: impl Fn(&str, usize, usize) -> Result<R, String>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Vec<f32>>, String> {
+        self.paired_w8_inner(layer, x, read, cancel, 4608, 12288)
+    }
+
+    fn paired_w8_inner<R: WeightRows>(
+        &mut self,
+        layer: usize,
+        x: &[f32],
+        read: impl Fn(&str, usize, usize) -> Result<R, String>,
+        cancel: Option<&AtomicBool>,
+        k: usize,
+        o: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        if layer >= 34
+            || x.is_empty()
+            || !x.len().is_multiple_of(k)
+            || x.len() / k > 1152
+            || !self.resident.as_ref().is_some_and(|r| r.paired)
+        {
+            return Ok(None);
+        }
+        let check = || {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                Err("image job cancelled".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let id = |w: &str| format!("layers.{layer}.feed_forward.{w}.weight");
+        let a = (id("gate_up"), k, 2 * o);
+        let b = (id("w2"), o, k);
+        let ring = self.resident.as_mut().unwrap();
+        let (pair, down) = if let (Some(g), Some(d)) = (ring.linears.get(&a), ring.linears.get(&b))
+        {
+            (g.clone(), d.clone())
+        } else {
+            let start = std::time::Instant::now();
+            let len = crate::w8a8_weight_bytes(o as u32, k as u32, 128);
+            self.ctx.sess[0].weight_bytes = 0;
+            let pin = ring.prepare(&mut self.ctx, &[2 * len, len], HostWeights::available());
+            let pair = self.place(&a.0, k, 2 * o, || {
+                let gate = read(&id("w1"), k, o)?;
+                check()?;
+                let up = read(&id("w3"), k, o)?;
+                if gate.shape() != (o, k) || up.shape() != (o, k) {
+                    return Err("invalid gate/up shape".into());
+                }
+                Ok(Paired(gate, up))
+            })?;
+            check()?;
+            let down = self.place(&b.0, o, k, || read(&b.0, o, k))?;
+            if pin {
+                let ring = self.resident.as_mut().unwrap();
+                ring.used = self.ctx.sess[0].weights.iter().map(|w| w.used).collect();
+                ring.used[..2].fill(0);
+                ring.linears.insert(a, pair.clone());
+                ring.linears.insert(b, down.clone());
+            }
+            if let Some(p) = &mut self.profile {
+                p.pack_copy_us += start.elapsed().as_micros();
+            }
+            (pair, down)
+        };
+        self.execute(&pair, x, k, Some(&down), check).map(Some)
+    }
+
     pub fn cached_ffn(
         &mut self,
         layer: usize,
@@ -742,7 +949,7 @@ impl Window {
         let len = x.len() / k * o;
         y.try_reserve_exact(len.saturating_sub(y.len()))
             .map_err(|_| "image output allocation")?;
-        y.resize(len, 0.);
+        y.truncate(len);
         // Balance the final panel to avoid re-streaming a matrix for a few rows.
         let n = x.len() / k;
         let capacity = (IO_BYTES / (2 * k.max(o)) / 32 * 32).min(1152);
@@ -750,77 +957,99 @@ impl Window {
             .div_ceil(n.div_ceil(capacity).max(1))
             .max(1)
             .next_multiple_of(32);
-        for (a, b) in x.chunks(panel * k).zip(y.chunks_mut(panel * o)) {
+        for (i, a) in x.chunks(panel * k).enumerate() {
             check()?;
             let count = a.len() / k;
             // Each full tile and each remaining row below writes all k
             // columns. Failed validation returns before dispatch.
+            let activation = std::time::Instant::now();
             let act = self.ctx.act_zero_pad(0, 0, count, k, lin.kc)?;
             let group = count.div_ceil(self.threads).next_multiple_of(32).max(128);
-            let valid = std::thread::scope(|scope| {
-                let mut handles = vec![];
-                for (j, block) in a.chunks(group * k).enumerate() {
-                    let act = &act;
-                    handles.push(scope.spawn(move || {
-                        for (i, r) in block.chunks(32 * k).enumerate() {
-                            let row = j * group + i * 32;
-                            if r.len() == 32 * k {
-                                // SAFETY: groups start on disjoint tile boundaries, and
-                                // all 32 full-width rows are in the checked activation.
-                                if !unsafe { act.put_tile_rows_checked(row / 32, 0, k, r) } {
-                                    return false;
-                                }
-                            } else {
-                                for (t, tail) in r.chunks_exact(k).enumerate() {
-                                    // SAFETY: disjoint tail rows, exclusively staged before run.
-                                    if !unsafe { act.put_checked(row + t, 0, tail) } {
-                                        return false;
-                                    }
-                                }
+            let convert = |j: usize| {
+                let start = j * group * k;
+                let block = &a[start..a.len().min(start + group * k)];
+                for (i, r) in block.chunks(32 * k).enumerate() {
+                    let row = j * group + i * 32;
+                    if r.len() == 32 * k {
+                        // SAFETY: groups start on disjoint tile boundaries, and
+                        // all 32 full-width rows are in the checked activation.
+                        if !unsafe { act.put_tile_rows_checked(row / 32, 0, k, r) } {
+                            return false;
+                        }
+                    } else {
+                        for (t, tail) in r.chunks_exact(k).enumerate() {
+                            // SAFETY: disjoint tail rows, exclusively staged before run.
+                            if !unsafe { act.put_checked(row + t, 0, tail) } {
+                                return false;
                             }
                         }
-                        true
-                    }));
+                    }
                 }
-                handles.into_iter().all(|h| h.join().unwrap_or(false))
-            });
+                true
+            };
+            let groups = count.div_ceil(group);
+            let valid = if let Some(pool) = &self.pool {
+                use sched::Team;
+                let valid = AtomicBool::new(true);
+                pool.run_job(&|ctx| {
+                    for j in (ctx.tid..groups).step_by(pool.nthreads()) {
+                        if !convert(j) {
+                            valid.store(false, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                });
+                valid.load(Ordering::Relaxed)
+            } else {
+                (0..groups).all(convert)
+            };
             if !valid {
                 return Err("invalid activation".into());
             }
+            if let Some(p) = &mut self.profile {
+                p.activation_us += activation.elapsed().as_micros();
+            }
+            let gemm = std::time::Instant::now();
             let out = if let Some(down) = down {
                 let mid = self.ctx.act(0, 1, count, down.k, down.kc)?;
                 self.ctx.run_swiglu_and_down(lin, down, &act, &mid)?
             } else {
-                self.ctx.run(lin, &act)?
+                let mut init = || y.resize(len, 0.);
+                self.ctx
+                    .run_inner(lin, &act, if self.stream { Some(&mut init) } else { None })?
             };
-            let valid = std::thread::scope(|scope| {
-                let mut handles = vec![];
-                for (j, block) in b.chunks_mut(group * o).enumerate() {
-                    let out = &out;
-                    handles.push(scope.spawn(move || {
-                        for (i, r) in block.chunks_mut(32 * o).enumerate() {
-                            let row = j * group + i * 32;
-                            // SAFETY: completed run, whole tiles within count, disjoint output slices.
-                            if r.len() == 32 * o {
-                                if !unsafe { out.tile_rows_checked(row / 32, 0, o, r) } {
-                                    return false;
-                                }
-                            } else {
-                                for (t, tail) in r.chunks_exact_mut(o).enumerate() {
-                                    // SAFETY: exact remaining rows of the same completed run.
-                                    if !unsafe { out.row_checked(row + t, 0, tail) } {
-                                        return false;
-                                    }
-                                }
+            if let Some(p) = &mut self.profile {
+                p.calls += 1;
+                p.fused += usize::from(down.is_some());
+                p.hmx_us += gemm.elapsed().as_micros();
+            }
+            let unpack = std::time::Instant::now();
+            y.resize(len, 0.);
+            let b = &mut y[i * panel * o..][..count * o];
+            let valid = image_bands(self.pool.as_ref(), b, group * o, |j, block| {
+                for (i, r) in block.chunks_mut(32 * o).enumerate() {
+                    let row = j * group + i * 32;
+                    // SAFETY: completed run, whole tiles within count, disjoint output slices.
+                    if r.len() == 32 * o {
+                        if !unsafe { out.tile_rows_checked(row / 32, 0, o, r) } {
+                            return false;
+                        }
+                    } else {
+                        for (t, tail) in r.chunks_exact_mut(o).enumerate() {
+                            // SAFETY: exact remaining rows of the same completed run.
+                            if !unsafe { out.row_checked(row + t, 0, tail) } {
+                                return false;
                             }
                         }
-                        true
-                    }));
+                    }
                 }
-                handles.into_iter().all(|h| h.join().unwrap_or(false))
+                true
             });
             if !valid {
                 return Err("invalid HMX output".into());
+            }
+            if let Some(p) = &mut self.profile {
+                p.unpack_us += unpack.elapsed().as_micros();
             }
         }
         Ok(y)
@@ -879,8 +1108,8 @@ mod tests {
         let mut w = emulated_window();
         assert_eq!(w.ctx.weight_slot_limit, 27);
         let mut ring = Residency::default();
-        assert!(!ring.prepare(&mut w.ctx, 4096, 6 << 30));
-        assert!(ring.prepare(&mut w.ctx, 4096, 12 << 30));
+        assert!(!ring.prepare(&mut w.ctx, &[4096], 6 << 30));
+        assert!(ring.prepare(&mut w.ctx, &[4096], 12 << 30));
         // Exercise the same placement and high-water marks without depending
         // on the test runner's actual memory budget.
         let fmt = DenseWFmt::W8A8 {
@@ -1037,7 +1266,7 @@ mod tests {
         }
     }
     #[test]
-    fn paired_w4_batch_matches_staged_emu() {
+    fn paired_w4_and_w8_batches_match_staged_emu() {
         struct Rows(usize, usize, usize);
         impl WeightRows for Rows {
             fn shape(&self) -> (usize, usize) {
@@ -1053,6 +1282,16 @@ mod tests {
         let caps =
             crate::CAP_GEMM_W8A8 | crate::CAP_GEMM_W4A8 | crate::CAP_BATCH | crate::CAP_W8A8_SWIGLU;
         let dev = Box::new(crate::emu::Emu::with_moe_caps(8 << 20, 1, caps));
+        let mut w8 = Window::new(
+            Box::new(crate::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+            false,
+            None,
+        )
+        .unwrap();
+        w8.resident = Some(Residency {
+            paired: true,
+            ..Default::default()
+        });
         let dir = tempfile::tempdir().unwrap();
         let mut w = Window::new_w4(dev, 128, Some(Cache(dir.path().to_owned()))).unwrap();
         let (k, o) = (256, 128);
@@ -1069,6 +1308,44 @@ mod tests {
             )
             .unwrap()
         };
+        let mut g8 = w8
+            .project("gate", &x, k, o, || Ok(Rows(o, k, 1)), None)
+            .unwrap();
+        let u8 = w8
+            .project("up", &x, k, o, || Ok(Rows(o, k, 3)), None)
+            .unwrap();
+        for (a, b) in g8.iter_mut().zip(u8) {
+            *a = *a * (1. / (1. + (-*a).exp())) * b;
+        }
+        let staged8 = w8
+            .project("down", &g8, o, k, || Ok(Rows(k, o, 2)), None)
+            .unwrap();
+        for _ in 0..2 {
+            let fused = w8
+                .paired_w8_inner(
+                    0,
+                    &x,
+                    |key, k, o| {
+                        Ok(Rows(
+                            o,
+                            k,
+                            if key.contains("w1.") {
+                                1
+                            } else if key.contains("w3.") {
+                                3
+                            } else {
+                                2
+                            },
+                        ))
+                    },
+                    None,
+                    k,
+                    o,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(staged8, fused);
+        }
         let mut g = project(1, &x, k, o);
         let u = project(3, &x, k, o);
         for (a, b) in g.iter_mut().zip(u) {

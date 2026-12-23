@@ -719,7 +719,26 @@ impl image_dit::ideogram46::Weights for Interruptible<'_> {
 impl Job {
     /// Reserve the maximum of non-overlapping stages, including retained edit inputs.
     pub fn required(&self, manifest: &Manifest, mode: &str) -> Result<u64> {
-        let base = manifest.required()?;
+        self.required_with_base(manifest, mode, manifest.required()?)
+    }
+
+    /// Working peak after a reusable W8 prompt. Cold admission still includes
+    /// the full text encoder, which has been released before transformer pack.
+    pub fn after_encoder(&self, manifest: &Manifest, mode: &str) -> Result<u64> {
+        if matches!(
+            manifest,
+            Manifest::Ideogram {
+                hmx: Some(Hmx::W8A8),
+                ..
+            }
+        ) && matches!(mode, "turbo" | "fast")
+        {
+            self.required_with_base(manifest, mode, 6 << 30)
+        } else {
+            self.required(manifest, mode)
+        }
+    }
+    fn required_with_base(&self, manifest: &Manifest, mode: &str, base: u64) -> Result<u64> {
         let pixels = self
             .width
             .checked_mul(self.height)
@@ -874,7 +893,11 @@ impl Job {
         } else {
             0
         };
+        let lookup = std::time::Instant::now();
         let (keep_host, mut warm) = stages.take_ideogram(manifest, mode, enabled, available)?;
+        if enabled {
+            stages.record("ideogram_w8", warm.is_some(), lookup);
+        }
         for sample in 0..self.n {
             if cancel.load(Ordering::Relaxed) {
                 return Err("image job cancelled".into());
@@ -935,7 +958,7 @@ impl Job {
                         let key = TextKey {
                             file: Some(Stamp::read(text_encoder)?),
                             prompt: self.prompt.clone(),
-                            mode: mode.into(),
+                            mode: if enabled { "w8".into() } else { mode.into() },
                             arithmetic: backend.arith(),
                             threads,
                             klein: false,
@@ -1033,10 +1056,10 @@ impl Job {
                                     session = hmx.into_session().map(|s| (key.clone(), s));
                                 } else if keep_host {
                                     if let Some(host) = hmx.into_host() {
-                                        if oxn::linear::stream::HostWeights::available() >= 10 << 30
+                                        if oxn::linear::stream::HostWeights::available() >= 4 << 30
                                         {
                                             stages.ideogram_w8 =
-                                                Some((key.clone(), mode.into(), host));
+                                                Some((key.clone(), cache::W8_FORMAT, host));
                                         }
                                     }
                                 }
@@ -1072,23 +1095,14 @@ impl Job {
                     } else {
                         image_vae::VaeDecoder::decode
                     };
+                    let vae_start = std::time::Instant::now();
                     let planes = decode(&dec, &stats.unpack(&z), 128, grid.0, grid.1, threads)?;
                     stages.keep_decoder(key, dec);
                     if !planes.iter().all(|v| v.is_finite()) {
                         return Err("non-finite Ideogram decode".into());
                     }
-                    let pixels = width * height;
-                    let data = (0..pixels * 3)
-                        .map(|i| {
-                            ((planes[(i % 3) * pixels + i / 3].clamp(-1., 1.) + 1.) * 127.5)
-                                .round_ties_even() as u8
-                        })
-                        .collect();
-                    Rgb {
-                        width,
-                        height,
-                        data,
-                    }
+                    profile_time("vae", vae_start);
+                    image_vae::parallel_rgb(&planes, height, width, threads, true)
                 }
                 Manifest::Klein {
                     text_encoder,
@@ -1330,13 +1344,20 @@ impl Job {
                         return Err("VAE shape".into());
                     }
                     let rgb = if packed_cpu {
-                        let planes = dec.decode_fast(&latent, 128, grid.0, grid.1, threads)?;
-                        image_vae::to_rgb(&planes, height, width)
+                        let planes = dec.decode_fast_with_headroom(
+                            &latent,
+                            128,
+                            grid.0,
+                            grid.1,
+                            threads,
+                            oxn::linear::stream::HostWeights::available(),
+                        )?;
+                        image_vae::parallel_rgb(&planes, height, width, threads, false)
                     } else {
                         image_vae::decode_with(&dec, &latent, 128, grid.0, grid.1, threads)?
                     };
                     stages.keep_decoder(key, dec);
-                    eprintln!("vae {:?}", t.elapsed());
+                    profile_time("vae", t);
                     rgb
                 }
                 #[cfg(debug_assertions)]
@@ -1402,7 +1423,9 @@ impl Job {
             if self.snapback || mask.is_some() {
                 restore(&mut rgb, &refs[0], mask.as_ref(), self.snapback)
             }
+            let png = std::time::Instant::now();
             data.push(json!({"b64_json":STANDARD.encode(image_vae::png::encode_png(&rgb)?)}));
+            profile_time("png", png);
         }
         Ok(
             json!({"created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),"data":data,"oxe":{"stage_cache":std::mem::take(&mut stages.events),"mode":mode,"seed":self.seed,"steps":steps,"skips":skips,"rejected":rejected,"pruned_patches":pruned,"frozen_patches":frozen,"last_relative_l1":drift,"snapback":self.snapback}}),
@@ -1590,4 +1613,10 @@ fn klein_manifest_defaults_and_opt_out() {
     assert_eq!(job.sample_steps(&m, "turbo"), 3);
     assert_eq!(job.sample_steps(&m, "fast"), 4);
     assert_eq!(job.sample_steps(&m, "strict"), 4);
+}
+
+fn profile_time(stage: &str, start: std::time::Instant) {
+    if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+        eprintln!("image {stage}_us={}", start.elapsed().as_micros());
+    }
 }

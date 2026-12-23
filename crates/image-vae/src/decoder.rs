@@ -33,6 +33,7 @@
 
 use std::collections::HashMap;
 use std::time::Instant;
+const STREAM_ENV: &str = "OXE_VAE_STREAM";
 
 use crate::safetensors::SafeTensors;
 
@@ -1413,6 +1414,11 @@ impl VaeDecoder {
     /// Detach the previous request and count retained weight buffers,
     /// including all convolution packs initialized by the last decode.
     pub fn into_resident(mut self, limit: usize) -> Option<Self> {
+        self.cancel = None;
+        (self.resident_bytes() <= limit).then_some(self)
+    }
+
+    pub fn resident_bytes(&self) -> usize {
         fn packed(p: &int8_gemm::Packed) -> usize {
             if p.sub.is_some() {
                 return usize::MAX;
@@ -1470,8 +1476,7 @@ impl VaeDecoder {
                 .chain(level.upsample.iter().map(conv))
                 .fold(used, usize::saturating_add);
         }
-        self.cancel = None;
-        (used <= limit).then_some(self)
+        used
     }
 
     /// Builds the decoder from `decoder.*` tensors of a safetensors file.
@@ -1720,6 +1725,18 @@ impl VaeDecoder {
         w: usize,
         threads: usize,
     ) -> Result<Vec<f32>, String> {
+        self.decode_fast_with_headroom(z, channels, h, w, threads, 0)
+    }
+
+    pub fn decode_fast_with_headroom(
+        &self,
+        z: &[f32],
+        channels: usize,
+        h: usize,
+        w: usize,
+        threads: usize,
+        available: u64,
+    ) -> Result<Vec<f32>, String> {
         self.check_latent(z, channels, h, w)?;
         if h * w > 8192 && !self.fits_flux2_budget() {
             return self.decode(z, channels, h, w, threads);
@@ -1734,7 +1751,13 @@ impl VaeDecoder {
                 winograd: winograd(),
                 int8: true,
                 vulkan: false,
-                stream: h * w > 8192,
+                // 1024² uses 4096 latent positions. Keep the legacy disk bound
+                // above 8192. Large frames can have multiple 2 GiB planes.
+                stream: h * w > 8192
+                    || (h * w >= 4096
+                        && self.fits_flux2_budget()
+                        && ((available != 0 && available < 8 << 30)
+                            || std::env::var(STREAM_ENV).as_deref() == Ok("1"))),
             },
         )
         .map(|(out, _)| out)

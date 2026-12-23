@@ -39,8 +39,8 @@ impl Service {
     fn reclaim_idle(&self) {
         let mut last = self.last_use.lock().unwrap();
         if last.is_some_and(|t| {
-            t.elapsed().as_secs() >= 30
-                || oxe_supervisor::memory::image_headroom().unwrap_or(0) < 2 << 30
+            let free = oxe_supervisor::memory::image_headroom().unwrap_or(0);
+            free < 2 << 30 || t.elapsed().as_secs() >= if free >= 6 << 30 { 300 } else { 30 }
         }) {
             self.cache.evict_all();
             *last = None;
@@ -107,21 +107,34 @@ impl Service {
             let Ok(required) = job.required(&self.manifest, mode) else {
                 return error(503, "image weights unavailable");
             };
+            let Ok(working) = job.after_encoder(&self.manifest, mode) else {
+                return error(503, "image weights unavailable");
+            };
             *self.last_use.lock().unwrap() = None;
             let mut headroom = oxe_supervisor::memory::image_headroom();
-            if !matches!(headroom,Ok(n) if n>=required) {
+            let warm_fits = |free| {
+                free >= working.saturating_add(256 << 20)
+                    && self.cache.has_w8_prompt(&job, &self.manifest, mode)
+            };
+            if !matches!(headroom,Ok(n) if n>=required || warm_fits(n)) {
                 self.cache.evict_all();
                 headroom = oxe_supervisor::memory::image_headroom();
             }
             let Ok(available) = headroom else {
                 return error(503, "image memory headroom unavailable");
             };
-            if available < required {
+            let warm_only = available < required;
+            if warm_only && !warm_fits(available) {
                 return error(503, &format!("insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",required as f64/1073741824.,available as f64/1073741824.));
             }
-            let result = self
-                .cache
-                .run(&job, &self.manifest, mode, &cancel, available - required);
+            let result = self.cache.run_admitted(
+                &job,
+                &self.manifest,
+                mode,
+                &cancel,
+                self.cache.http_surplus(available, working),
+                warm_only,
+            );
             *self.last_use.lock().unwrap() = Some(std::time::Instant::now());
             match result {
                 Ok(v) => response(200, v),

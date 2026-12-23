@@ -84,16 +84,7 @@ pub fn to_rgb(decoded_chw: &[f32], height: usize, width: usize) -> Rgb {
         "to_rgb: expected 3*{height}*{width} values"
     );
     let mut data = vec![0u8; 3 * n];
-    for i in 0..n {
-        for c in 0..3 {
-            let x = decoded_chw[c * n + i];
-            let value = (x + 1.0f32) * 0.5f32;
-            // std::max(0, std::min(1, value)) as in sd.cpp scale_tensor_to_0_1
-            let clamped = if value < 1.0 { value } else { 1.0 };
-            let clamped = if 0.0 < clamped { clamped } else { 0.0 };
-            data[3 * i + c] = float_to_u8(clamped);
-        }
-    }
+    convert_band(decoded_chw, &mut data, 0, false);
     Rgb {
         width,
         height,
@@ -208,5 +199,61 @@ mod tests {
             data: vec![0; 6],
         };
         assert!(psnr(&a, &b).is_err());
+    }
+}
+
+/// Convert independent pixel bands with the original model-specific rounding.
+pub fn parallel_rgb(
+    planes: &[f32],
+    height: usize,
+    width: usize,
+    threads: usize,
+    ideogram: bool,
+) -> Rgb {
+    let n = height * width;
+    assert_eq!(planes.len(), 3 * n);
+    let mut data = vec![0; planes.len()];
+    let band = n.div_ceil(threads.clamp(1, 12)).max(65536);
+    std::thread::scope(|scope| {
+        for (i, dst) in data.chunks_mut(3 * band).enumerate() {
+            scope.spawn(move || convert_band(planes, dst, i * band, ideogram));
+        }
+    });
+    Rgb {
+        height,
+        width,
+        data,
+    }
+}
+
+fn convert_band(planes: &[f32], dst: &mut [u8], start: usize, ideogram: bool) {
+    let n = planes.len() / 3;
+    for (i, pixel) in dst.chunks_exact_mut(3).enumerate() {
+        for (c, d) in pixel.iter_mut().enumerate() {
+            let x = planes[c * n + start + i];
+            *d = if ideogram {
+                ((x.clamp(-1., 1.) + 1.) * 127.5).round_ties_even() as u8
+            } else {
+                let v = (x + 1.) * 0.5;
+                float_to_u8(if v < 1. { v.max(0.) } else { 1. })
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_rounding_matches_serial() {
+    let n = 257 * 513;
+    let data: Vec<_> = (0..3 * n).map(|i| (i % 1024) as f32 / 400. - 1.2).collect();
+    assert_eq!(
+        parallel_rgb(&data, 257, 513, 3, false).data,
+        to_rgb(&data, 257, 513).data
+    );
+    let pixels = parallel_rgb(&data, 257, 513, 3, true);
+    for (i, &v) in pixels.data.iter().enumerate() {
+        assert_eq!(
+            v,
+            ((data[(i % 3) * n + i / 3].clamp(-1., 1.) + 1.) * 127.5).round_ties_even() as u8
+        );
     }
 }

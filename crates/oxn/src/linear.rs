@@ -449,6 +449,7 @@ impl MoeDispatch {
 
 pub struct NpuCtx {
     weight_slot_limit: usize,
+    image_slab_cap: Option<usize>,
     full_pass: bool,
     vtcm_ffn: bool,
     backend: Mutex<BackendState>,
@@ -563,6 +564,7 @@ impl NpuCtx {
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
             && backend.supports_full_pass();
         Ok(NpuCtx {
+            image_slab_cap: None,
             // Keep one slot spare after two inputs, one output and a batch command.
             weight_slot_limit: crate::MAX_SLOTS - 1 - 3 - 1,
             full_pass,
@@ -3184,6 +3186,7 @@ impl NpuCtx {
                     .next_power_of_two()
                     .min(WEIGHT_BYTES);
                 let mut slab = s.weight_slab_bytes.max(min_slab);
+                let mut retried = false;
                 let mut got = None;
                 let mut err_msg = String::new();
                 loop {
@@ -3201,6 +3204,10 @@ impl NpuCtx {
                         }
                         Err(e) => {
                             err_msg = e;
+                            if self.image_slab_cap.is_some() && (retried || slab <= WEIGHT_BYTES) {
+                                break;
+                            }
+                            retried = true;
                             if slab <= min_slab {
                                 break;
                             }
@@ -3471,6 +3478,17 @@ impl NpuCtx {
     /// Y = X W^T for `lin`: one backend GEMM per blob on `lin.session` (each writes its output tiles of its K chunk),
     /// partial sums left for `NpuOut::row`. `x` must have been made for the same session.
     pub fn run(&self, lin: &NpuLinear, x: &NpuAct) -> Result<NpuOut, String> {
+        self.run_inner(lin, x, None)
+    }
+
+    // Only a prepared, infallible host operation may run between submit
+    // and wait. No session access or cancellation point in that interval.
+    fn run_inner(
+        &self,
+        lin: &NpuLinear,
+        x: &NpuAct,
+        mut prepare: Option<&mut dyn FnMut()>,
+    ) -> Result<NpuOut, String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
         }
@@ -3546,7 +3564,16 @@ impl NpuCtx {
                                 shift_plus_1,
                                 vtcm_cap: 0,
                             };
-                            let s = st.be.gemm_w8a8(lin.session, &a)?;
+                            let s = if let Some(init) = prepare
+                                .take()
+                                .filter(|_| lin.blobs.len() == 1 && st.be.stream_ready(lin.session))
+                            {
+                                st.be.stream_submit_gemm_w8a8(lin.session, &a)?;
+                                init();
+                                st.be.stream_wait_stats(lin.session)?
+                            } else {
+                                st.be.gemm_w8a8(lin.session, &a)?
+                            };
                             calls += 1;
                             wall += s.wall_s;
                             dsp += s.dsp_us as u64;

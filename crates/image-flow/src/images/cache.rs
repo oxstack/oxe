@@ -73,6 +73,11 @@ pub(super) fn shard_key(path: &Path) -> Result<Vec<Stamp>> {
     Ok(stamps)
 }
 
+pub(super) const W8_FORMAT: oxn::wfmt::DenseWFmt = oxn::wfmt::DenseWFmt::W8A8 {
+    k_blk: 128,
+    fwht64: false,
+    two_pass: false,
+};
 type WarmIdeogram = (Vec<Stamp>, oxn::linear::stream::HostWeights);
 
 type DecoderKey = (Stamp, &'static str, bool);
@@ -82,14 +87,45 @@ pub(super) struct Stages {
     text: VecDeque<(TextKey, Conditioning)>,
     decoder: Option<(DecoderKey, Box<image_vae::VaeDecoder>)>,
     // W8A8 only. Never retain a device, activation or output between jobs.
-    pub ideogram_w8: Option<(Vec<Stamp>, String, oxn::linear::stream::HostWeights)>,
+    pub ideogram_w8: Option<(
+        Vec<Stamp>,
+        oxn::wfmt::DenseWFmt,
+        oxn::linear::stream::HostWeights,
+    )>,
     pub pool: Option<sched::DetachedPool>,
     pub transformer: Option<Transformer>,
     pub budget: u64,
+    require_prompt_hit: bool,
     pub events: Vec<Value>,
 }
 
 impl Stages {
+    fn resident_bytes(&self) -> u64 {
+        let text = self
+            .text
+            .iter()
+            .map(|(k, v)| {
+                (v.ctx.capacity() * 4
+                    + k.prompt.capacity()
+                    + k.mode.capacity()
+                    + k.arithmetic.capacity()
+                    + k.file.as_ref().map_or(0, |f| f.0.capacity())) as u64
+            })
+            .sum::<u64>();
+        let mapped = match &self.transformer {
+            Some(Transformer::NpuPacked(_, _, _, _, model)) => model.mapped_bytes(),
+            _ => 0,
+        };
+        text + mapped
+            + self
+                .decoder
+                .as_ref()
+                .map_or(0, |(_, v)| v.resident_bytes() as u64)
+            + self
+                .ideogram_w8
+                .as_ref()
+                .map_or(0, |(_, _, host)| host.resident_bytes())
+    }
     /// Only the W8A8 Ideogram transformer uses this slot. A new cache
     /// needs room for its weights. An existing one is already charged.
     pub fn take_ideogram(
@@ -111,16 +147,16 @@ impl Stages {
         if !enabled
             || !matches!(mode, "fast" | "turbo")
             || !self.can_keep_transformer()
-            || available < 10 << 30
+            || available < 4 << 30
         {
             return Ok((false, None));
         }
         if let Some((stamp, previous, host)) = cached {
-            if previous == mode && stamp == shard_key(transformer)? {
+            if previous == W8_FORMAT && stamp == shard_key(transformer)? {
                 return Ok((true, Some((stamp, host))));
             }
         }
-        Ok((available >= 16 << 30, None))
+        Ok((available >= 12 << 30, None))
     }
 
     pub fn forget_conditioning(&mut self, key: &TextKey) {
@@ -132,6 +168,12 @@ impl Stages {
         }
     }
     pub fn record(&mut self, stage: &str, hit: bool, start: Instant) {
+        if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+            eprintln!(
+                "image stage_cache {stage}_us={} hit={hit}",
+                start.elapsed().as_micros()
+            );
+        }
         self.events
             .push(json!({"stage":stage,"hit":hit,"ms":start.elapsed().as_secs_f64()*1000.}));
     }
@@ -147,6 +189,11 @@ impl Stages {
             self.text.push_front(entry);
             self.record("encoder", true, start);
             return Ok(value);
+        }
+        // Check the complete key, including actual backend arithmetic,
+        // before allowing any cold allocation after warm admission.
+        if self.require_prompt_hit {
+            return Err("image encoder changed during warm admission".into());
         }
         // FastRPC permits one live session. A new prompt may open the encoder.
         self.release_npu();
@@ -204,6 +251,56 @@ impl Stages {
 #[derive(Default)]
 pub struct ImageStageCache(Mutex<Stages>);
 impl ImageStageCache {
+    pub fn has_w8_prompt(&self, job: &Job, manifest: &Manifest, mode: &str) -> bool {
+        let Manifest::Ideogram {
+            text_encoder,
+            hmx: Some(Hmx::W8A8),
+            ..
+        } = manifest
+        else {
+            return false;
+        };
+        if !matches!(mode, "fast" | "turbo") {
+            return false;
+        }
+        let Ok(stamp) = Stamp::read(text_encoder) else {
+            return false;
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .text
+            .iter()
+            .any(|(k, _)| {
+                k.mode == "w8"
+                    && !k.klein
+                    && !k.w4
+                    && k.threads == threads
+                    && k.edit != job.refs.is_empty()
+                    && k.file.as_ref() == Some(&stamp)
+                    && k.prompt == job.prompt
+            })
+    }
+
+    pub fn http_surplus(&self, available: u64, required: u64) -> u64 {
+        let resident = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resident_bytes();
+        let surplus = if available >= 4 << 30 {
+            available.saturating_add(resident).saturating_sub(required)
+        } else {
+            0
+        };
+        if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+            eprintln!(
+                "image stage_cache available={available} resident={resident} surplus={surplus}"
+            );
+        }
+        surplus
+    }
     pub fn evict_all(&self) {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Stages::default();
@@ -217,8 +314,20 @@ impl ImageStageCache {
         cancel: &std::sync::Arc<AtomicBool>,
         surplus: u64,
     ) -> Result<Value> {
+        self.run_admitted(job, manifest, mode, cancel, surplus, false)
+    }
+    pub fn run_admitted(
+        &self,
+        job: &Job,
+        manifest: &Manifest,
+        mode: &str,
+        cancel: &std::sync::Arc<AtomicBool>,
+        surplus: u64,
+        require_prompt_hit: bool,
+    ) -> Result<Value> {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut stages = std::mem::take(&mut *guard);
+        stages.require_prompt_hit = require_prompt_hit;
         stages.budget = surplus;
         if surplus < TEXT {
             stages.pool = None;
@@ -237,6 +346,7 @@ impl ImageStageCache {
         }
         let result = job.run_stages(manifest, mode, cancel, &mut stages)?;
         if !cancel.load(Ordering::Relaxed) {
+            stages.require_prompt_hit = false;
             *guard = stages;
         }
         Ok(result)
@@ -248,7 +358,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn warm_w8_requires_identical_mode_format_files_and_headroom() {
+    fn warm_w8_shares_fast_turbo_but_requires_format_files_and_headroom() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model");
         std::fs::write(&path, b"first").unwrap();
@@ -266,15 +376,16 @@ mod tests {
         let mut s = cache.0.lock().unwrap();
         s.budget = 18 << 30;
         let seed = |s: &mut Stages| {
-            s.ideogram_w8 = Some((shard_key(&path).unwrap(), "fast".into(), Default::default()))
+            s.ideogram_w8 = Some((shard_key(&path).unwrap(), W8_FORMAT, Default::default()))
         };
         let m = manifest(Hmx::W8A8);
         for (mode, enabled, free, hit) in [
             ("fast", true, 12, true),
             ("fast", false, 20, false),
-            ("fast", true, 9, false),
+            ("fast", true, 3, false),
+            ("fast", true, 4, true),
             ("strict", true, 20, false),
-            ("turbo", true, 20, false),
+            ("turbo", true, 20, true),
         ] {
             seed(&mut s);
             assert_eq!(
@@ -337,6 +448,17 @@ mod tests {
         for i in 0..8 {
             stages.conditioning(key(i), value).unwrap();
         }
+        let resident = stages.resident_bytes();
+        assert!(resident >= 8 * 2 * 4);
+        drop(stages);
+        assert_eq!(cache.http_surplus(10 << 30, 6 << 30), (4 << 30) + resident);
+        assert_eq!(cache.http_surplus(3 << 30, 1 << 30), 0);
+        let mut stages = cache.0.lock().unwrap();
+        stages.require_prompt_hit = true;
+        assert!(stages
+            .conditioning(key(99), || panic!("unexpected cold encoder allocation"))
+            .is_err());
+        stages.require_prompt_hit = false;
         let mut hit = stages
             .conditioning(key(0), || panic!("unexpected miss"))
             .unwrap();

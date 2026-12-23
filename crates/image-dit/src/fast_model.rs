@@ -177,6 +177,19 @@ impl<T> SyncPtr<T> {
     }
 }
 
+fn balanced_panel(n: usize, cap: usize) -> usize {
+    if n <= cap {
+        n
+    } else {
+        n.div_ceil(n.div_ceil(cap)).next_multiple_of(32)
+    }
+}
+#[test]
+fn balanced_1024() {
+    assert_eq!(balanced_panel(4608, 2048), 1536);
+    assert_eq!(balanced_panel(513, 2048), 513);
+}
+
 fn even_split(n: usize, parts: usize) -> Vec<Range<usize>> {
     (0..parts)
         .map(|p| n * p / parts..n * (p + 1) / parts)
@@ -1280,6 +1293,7 @@ pub struct FastModel<'p> {
 /// Keep packed weights and their owning session together. Worker affinity, cancellation and
 /// per-prompt state belong to a single invocation.
 pub struct PackedKlein {
+    attention_store: Option<AttnStore>,
     npu: Option<NpuCtx>,
     npu_check: bool,
     cfg: FastConfig,
@@ -1315,6 +1329,26 @@ impl FastModel<'_> {
     }
     pub fn into_packed(self) -> PackedKlein {
         PackedKlein {
+            // Only export cleared, bounded int8 scratch. A cancelled forward
+            // or an experimental layout must release its prompt buffers.
+            attention_store: if self.cancelled() {
+                None
+            } else {
+                self.attention_store
+                    .filter(|a| a.n <= 4608 && a.float.is_none() && a.gpu.is_none())
+                    .map(|mut a| {
+                        for head in &mut a.heads {
+                            for m in [&mut head.q, &mut head.k] {
+                                let (codes, scales) = m.parts_mut();
+                                codes.fill(0);
+                                scales.fill(0.);
+                            }
+                            head.vt.as_mut_slice().fill(0);
+                            head.sv.as_mut_slice().fill(0);
+                        }
+                        a
+                    })
+            },
             npu: self.npu,
             npu_check: self.npu_check,
             cfg: self.cfg,
@@ -1338,6 +1372,13 @@ impl FastModel<'_> {
 }
 
 impl PackedKlein {
+    /// Live mappings already charged to the worker. Excludes any CPU copies.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.npu
+            .as_ref()
+            .map_or(0, |ctx| ctx.stats().allocated_bytes as u64)
+    }
+
     pub fn bind(self, pool: &Workers) -> FastModel<'_> {
         FastModel {
             pool,
@@ -1357,7 +1398,7 @@ impl PackedKlein {
             final_lin: self.final_lin,
             doubles: self.doubles,
             singles: self.singles,
-            attention_store: None,
+            attention_store: self.attention_store,
             txt_cache: None,
             clk: StageClock::default(),
             tune: LinTune::from_cfg(&self.cfg),
@@ -1441,6 +1482,11 @@ impl<'p> FastModel<'p> {
             ),
             None => None,
         };
+        if let Some(ctx) = &npu {
+            if std::env::var("OXE_IMAGE_STREAM").as_deref() == Ok("1") {
+                ctx.prefill_stream(true);
+            }
+        }
         // dims from the first block that exists (klein always has both kinds; tests may have one)
         let (hidden, hd, mlp) = if src.has("single_blocks.0.linear1.weight") {
             let (_, _, hd) = src.f32("single_blocks.0.norm.query_norm.scale")?;
@@ -2112,12 +2158,15 @@ impl<'p> FastModel<'p> {
     ) {
         let (h, hd) = (self.hidden, self.hd);
         if self.npu.is_some() && n_s > self.panel_rows() {
-            for (i, rows) in x.chunks(self.panel_rows() * h).enumerate() {
+            for (i, rows) in x
+                .chunks(balanced_panel(n_s, self.panel_rows()) * h)
+                .enumerate()
+            {
                 self.stream_qkv(
                     st,
                     rows,
                     rows.len() / h,
-                    off + i * self.panel_rows(),
+                    off + i * balanced_panel(n_s, self.panel_rows()),
                     shift,
                     scale,
                     pe,
@@ -2192,12 +2241,15 @@ impl<'p> FastModel<'p> {
     ) {
         let (h, mlp) = (self.hidden, self.mlp);
         if self.npu.is_some() && n_s > self.panel_rows() {
-            for (i, rows) in x.chunks_mut(self.panel_rows() * h).enumerate() {
+            for (i, rows) in x
+                .chunks_mut(balanced_panel(n_s, self.panel_rows()) * h)
+                .enumerate()
+            {
                 self.stream_post(
                     st,
                     rows,
                     rows.len() / h,
-                    off + i * self.panel_rows(),
+                    off + i * balanced_panel(n_s, self.panel_rows()),
                     attn,
                     m,
                 );
@@ -2248,7 +2300,7 @@ impl<'p> FastModel<'p> {
         // Only linears are panelled. All rows share one attention store.
         // Preserve the gated MLP branch across reuse of the DMA buffers.
         let panel = if sb.lin1.npu.is_some() || sb.lin2.npu.is_some() {
-            self.panel_rows().min(n)
+            balanced_panel(n, self.panel_rows())
         } else {
             n
         };
@@ -2379,8 +2431,7 @@ impl DitBackend for FastModel<'_> {
         times.embed = t0.elapsed().as_secs_f64();
 
         // Every block replaces all live Q/K/V rows. Padding stays zero.
-        // Head layout and precision are immutable for this model. Never
-        // export prompt scratch to PackedKlein, even on cancellation.
+        // Head layout and precision are immutable for this model. PackedKlein clears scratch before reuse.
         let mut store = self
             .attention_store
             .take()
@@ -2455,14 +2506,15 @@ impl DitBackend for FastModel<'_> {
         let ada = self.final_ada.apply(self.pool, &sv);
         let (shift, scale) = (&ada[..h], &ada[h..2 * h]);
         let mut xm = vec![0.0f32; n_img * h];
-        for t in 0..n_img {
-            layer_norm_modulate(
-                &x[(n_txt + t) * h..(n_txt + t + 1) * h],
-                shift,
-                scale,
-                &mut xm[t * h..(t + 1) * h],
-            );
-        }
+        let dst = SyncPtr(xm.as_mut_ptr());
+        let plan = even_split(n_img, self.pool.nthreads());
+        self.pool.run_job(&|ctx| {
+            for t in plan[ctx.tid].clone() {
+                // SAFETY: the plan assigns each complete h-wide row exactly once.
+                let row = unsafe { std::slice::from_raw_parts_mut(dst.get().add(t * h), h) };
+                layer_norm_modulate(&x[(n_txt + t) * h..(n_txt + t + 1) * h], shift, scale, row);
+            }
+        });
         let out = self.final_lin.apply_tokens(self.pool, &xm, n_img);
         times.final_layer = t0.elapsed().as_secs_f64();
         times.total = t_all.elapsed().as_secs_f64();
@@ -2487,6 +2539,9 @@ impl DitBackend for FastModel<'_> {
             times.npu_rows = s.npu_rows;
             times.cpu_rows = s.cpu_rows;
             times.split_cpu_s = s.split_cpu_s;
+        }
+        if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+            eprintln!("image hmx_us={:.0} unpack_us={:.0} attention_us={:.0} norm_quant_us={:.0} forward_us={:.0}",times.npu_gemm*1e6,times.npu_unpack*1e6,times.attention*1e6,times.quant*1e6,times.total*1e6);
         }
         self.last_times = times;
         out
@@ -2721,6 +2776,25 @@ mod tests {
             .bind(&pool);
         assert!(rebound.npu.is_some() && rebound.txt_cache.is_none() && !rebound.cancelled());
         assert_eq!(expected, rebound.forward(&inp));
+        assert!(rebound.into_packed().attention_store.is_none());
+        let mut int8 = FastModel::from_source(
+            &src,
+            &pool,
+            FastConfig {
+                chunk1: 32,
+                chunk2: 32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected = int8.forward(&inp);
+        let mut cleared = int8.into_packed().bind(&pool);
+        let store = cleared.attention_store.as_ref().unwrap();
+        for head in &store.heads {
+            assert!(head.q.data().iter().all(|&x| x == 0));
+            assert!(head.k.scales().iter().all(|&x| x == 0.));
+        }
+        assert_eq!(expected, cleared.forward(&inp));
     }
 
     #[test]
