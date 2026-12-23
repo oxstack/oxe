@@ -119,15 +119,7 @@ entry oxe_dspark_q2k_8x8_7lane
     ret
 
 // T=7 shares the entire unpack across the four activation pairs. The
-// final pair reads row six twice but writes just the live column.
-.macro ds_dot a,b,d
-    ldr q5,[\a],#16
-    ldr q6,[\b],#16
-    zip1 v7.2d,v5.2d,v6.2d
-    zip2 v5.2d,v5.2d,v6.2d
-    smmla v\d\().4s,v2.16b,v7.16b
-    smmla v\d\().4s,v3.16b,v5.16b
-.endm
+// last pair duplicates lane six in registers and stores only its live column.
 .macro ds_all shift
     tbl v4.16b,{v16.16b,v17.16b},v18.16b
     add v18.16b,v18.16b,v19.16b
@@ -143,10 +135,29 @@ entry oxe_dspark_q2k_8x8_7lane
     and v3.16b,v3.16b,v29.16b
     mul v2.16b,v2.16b,v4.16b
     mul v3.16b,v3.16b,v4.16b
-    ds_dot x10,x11,20
-    ds_dot x12,x13,21
-    ds_dot x14,x15,22
-    ds_dot x16,x17,23
+    ldr q5,[x10],#16
+    ldr q6,[x11],#16
+    zip1 v4.2d,v5.2d,v6.2d
+    zip2 v5.2d,v5.2d,v6.2d
+    ldr q6,[x12],#16
+    ldr q7,[x13],#16
+    smmla v20.4s,v2.16b,v4.16b
+    zip1 v4.2d,v6.2d,v7.2d
+    zip2 v6.2d,v6.2d,v7.2d
+    smmla v20.4s,v3.16b,v5.16b
+    ldr q5,[x14],#16
+    ldr q7,[x15],#16
+    smmla v21.4s,v2.16b,v4.16b
+    zip1 v4.2d,v5.2d,v7.2d
+    zip2 v5.2d,v5.2d,v7.2d
+    smmla v21.4s,v3.16b,v6.16b
+    ldr q6,[x16],#16
+    smmla v22.4s,v2.16b,v4.16b
+    zip1 v7.2d,v6.2d,v6.2d
+    zip2 v6.2d,v6.2d,v6.2d
+    smmla v22.4s,v3.16b,v5.16b
+    smmla v23.4s,v2.16b,v7.16b
+    smmla v23.4s,v3.16b,v6.16b
 .endm
 .macro ds_fold a,b,d,sum
     // bsums are signed halfwords. Multiply the signed high byte
@@ -209,7 +220,7 @@ entry oxe_dspark_q2k_8x8_7lane
     add x14,x13,x7
     add x15,x14,x7
     add x16,x15,x7
-    mov x17,x16
+    add x17,x16,#256  // Both bias pointers start at lane six bsums.
     mov x6,x4
     movi v24.4s,#0
     movi v25.4s,#0

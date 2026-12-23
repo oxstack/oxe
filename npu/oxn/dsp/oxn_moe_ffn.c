@@ -757,6 +757,22 @@ static __attribute__((noinline)) void moe_w4a8_dot_block_2pass_prebias(
     const uint32_t rem_act_rng  = rem * OXN_W8A8_ACT_BYTES - 1u;
     const uint32_t rem_wt_rng   = rem * OXN_W8A8_WT_BYTES - 1u;
 
+#ifdef OXN_MOE_W4A8_2X2
+    /* Traverse a 128 x 64 macro tile in row order. Reuse the VTCM row
+     * address for adjacent columns. Each dot still issues its own mxmem.
+     * Keep the existing column-major scratch ABI, including odd tails. */
+    for (uint32_t cc = 0; cc < C32; cc += 2u) {
+        for (uint32_t rr = 0; rr < R64; rr += 2u) {
+            for (uint32_t r = rr; r < R64 && r < rr + 2u; ++r) {
+                const uint8_t *row_base = act + (size_t)r * act_row_stride;
+                for (uint32_t c = cc; c < C32 && c < cc + 2u; ++c) {
+                    const uint32_t *b0 = bias_256_pairs + (size_t)c * 128u;
+                    const uint32_t *b1 = b0 + 64u;
+                    const int8_t *col_base = wt + (size_t)c * wt_col_stride;
+                    const size_t offset = ((size_t)c * R64 + r) * OXN_W8A8_OUT_BYTES;
+                    uint8_t *o0 = out0 + offset;
+                    uint8_t *o1 = out1 + offset;
+#else
     for (uint32_t c = 0; c < C32; ++c) {
         const uint32_t *b0      = bias_256_pairs + (size_t)c * 128u;
         const uint32_t *b1      = b0 + 64u;
@@ -766,6 +782,7 @@ static __attribute__((noinline)) void moe_w4a8_dot_block_2pass_prebias(
         uint8_t *o1 = out1 + (size_t)c * R64 * OXN_W8A8_OUT_BYTES;
 
         for (uint32_t r = 0; r < R64; ++r) {
+#endif
             const uint8_t *ap = row_base;
             const int8_t  *wp = col_base;
             asm volatile("mxclracc\n" ::: "memory");
@@ -802,9 +819,14 @@ static __attribute__((noinline)) void moe_w4a8_dot_block_2pass_prebias(
                    "r"(o0), "r"(o1), "r"(0)
                 : "memory"
             );
+#ifdef OXN_MOE_W4A8_2X2
+                }
+            }
+#else
             row_base += act_row_stride;
             o0 += OXN_W8A8_OUT_BYTES;
             o1 += OXN_W8A8_OUT_BYTES;
+#endif
         }
     }
 }

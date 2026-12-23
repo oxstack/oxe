@@ -10058,6 +10058,8 @@ impl<'a> Engine<'a> {
         if tid == 0 {
             pf.npu_moe_unpack_err[slot_idx].store(false, Relaxed);
             let mut ok = launch.complete;
+            let wait_start = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+            let mut sum_cycles = 0u64;
             let mut sum_dsp_us = 0u64;
             let mut sum_wall_us = 0.0f64;
             let mut sum_deq = 0u64;
@@ -10066,6 +10068,7 @@ impl<'a> Engine<'a> {
             for _ in 0..launch.pending {
                 match npu.wait_moe_ffn() {
                     Ok(st) => {
+                        sum_cycles += st.pcycles;
                         sum_dsp_us += st.dsp_us as u64;
                         sum_wall_us += st.wall_s * 1e6;
                         sum_deq += st.deq_pcycles;
@@ -10077,6 +10080,9 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            let wait_us = wait_start
+                .and_then(|start| pf_tracer_mut(pf, tid).map(|tr| tr.now_us() - start))
+                .unwrap_or_default();
             if !ok {
                 if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
                     wb.invalidate();
@@ -10109,7 +10115,7 @@ impl<'a> Engine<'a> {
                         start_us,
                         dur,
                         Some(format!(
-                            "\"dsp_us\":{sum_dsp_us},\"rpc_gap_us\":{rpc_gap_us:.1},\"experts\":{},\"zc\":{},\"win_hits\":{},\"deq_pcycles\":{sum_deq},\"hmx_pcycles\":{sum_hmx},\"wait_pcycles\":{sum_wait}",
+                            "\"dsp_us\":{sum_dsp_us},\"rpc_gap_us\":{rpc_gap_us:.1},\"experts\":{},\"zc\":{},\"win_hits\":{},\"pcycles\":{sum_cycles},\"host_wait_us\":{wait_us:.1},\"deq_pcycles\":{sum_deq},\"hmx_pcycles\":{sum_hmx},\"wait_pcycles\":{sum_wait}",
                             wave.entries.len(),
                             wave.zc_experts,
                             wave.window_hits

@@ -71,7 +71,7 @@ pub struct Oxf3Extent {
     pub source_offset: u64,
     pub source_bytes: u64,
     pub logical_shape: [u64; 2],
-    /// Row and block strides in bytes for each of the two planes.
+    /// Row and block strides in bytes for each plane. HmxV73Tile uses groups of eight rows.
     pub strides: [[u64; 2]; 2],
     pub storage: Dtype,
     pub accumulation: Dtype,

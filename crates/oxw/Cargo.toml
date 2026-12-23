@@ -14,3 +14,6 @@ half = "2"
 blake3 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
+
+[dev-dependencies]
+kernels-sys = { path = "../kernels-sys" }

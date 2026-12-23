@@ -218,3 +218,49 @@ fn reject_inconsistent_inventory_before_packing() {
     bad.variant.kernel_abi = 2;
     assert!(bad.describe().is_err());
 }
+
+#[test]
+fn native_hmx_q4k_strips_match_kernel_bytes() {
+    let layout = Layout::HmxV73Tile;
+    let src: Vec<_> = (0..64 * 3 * 144)
+        .map(|i: u32| i.wrapping_mul(0x9e3779b9).rotate_left(i % 19) as u8)
+        .collect();
+    let packed = pack(layout, 64, 768, &src).unwrap();
+    let mut reference = vec![0; src.len()];
+    kernels_sys::repack(kernels_sys::QType::Q4K, &src, &mut reference, 64, 768);
+    assert_eq!(packed, reference);
+    assert_eq!(unpack(layout, 64, 768, &packed).unwrap(), src);
+    assert!(pack(layout, 8, 768, &src[..8 * 3 * 144]).is_err());
+    assert!(unpack(layout, 64, 768, &packed[1..]).is_err());
+    assert!(pack(layout, 32, usize::MAX, &[]).is_err());
+}
+
+#[test]
+fn native_panel_cache_preserves_expert_and_strip_offsets() {
+    let dir = tempdir().unwrap();
+    let (_, mut root) = fixture();
+    let bytes: Vec<_> = (0..2 * 64 * 288).map(|i| (i ^ (i >> 8)) as u8).collect();
+    let mut f = tempfile().unwrap();
+    f.write_all(&bytes).unwrap();
+    let mut src = Source::bind(f).unwrap();
+    root.source_digest = src.digest();
+    root.source_bytes = bytes.len() as u64;
+    root.tensors[0].bytes = root.source_bytes;
+    root.tensors[0].shape = [2, 64, 512];
+    root.extent = Oxf3Extent::rows(0, 1, 32, 32, 4096);
+    root.variant.layout = Layout::HmxV73Tile;
+    root.variant.working_set_bytes = 1 << 16;
+    let path = publish(dir.path(), &mut src, root, COST, 1 << 16)
+        .unwrap()
+        .unwrap();
+    let mut file = File::open(path).unwrap();
+    let (manifest, offset) = verify(&mut file, src.digest()).unwrap();
+    assert_eq!(manifest.extent.strides, [[2304, 1152]; 2]);
+    file.seek(std::io::SeekFrom::Start(offset)).unwrap();
+    let mut panel = Vec::new();
+    file.read_to_end(&mut panel).unwrap();
+    assert_eq!(
+        unpack(Layout::HmxV73Tile, 32, 512, &panel).unwrap(),
+        bytes[96 * 288..]
+    );
+}

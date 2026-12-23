@@ -34,23 +34,16 @@ use std::time::Instant;
 #[derive(Clone, Copy)]
 enum Placement {
     Even(usize),
-    MiniW4a8Three,
+    MiniThree([usize; 2]),
 }
 
 impl Placement {
     fn session(self, layer: usize, sessions: usize) -> usize {
         match self {
             Self::Even(blocks) => contiguous_session_for_block(layer % blocks, blocks, sessions),
-            // PD0 runs out of contiguous mappings before the other two.
-            // Keep the first dense block and 7 expert layers there, leaving
-            // 10 layers (about 2.4 GiB of W4A8 weights) on each later PD.
-            Self::MiniW4a8Three => {
+            Self::MiniThree(cuts) => {
                 assert_eq!(sessions, 3);
-                match layer % 28 {
-                    0..=7 => 0,
-                    8..=17 => 1,
-                    _ => 2,
-                }
+                cuts.partition_point(|&end| end <= layer % 28)
             }
         }
     }
@@ -1333,6 +1326,7 @@ pub fn pack_hot_slabs_into_bufs(
 /// count already exclude staging and command headroom. Keep small pools compact.
 fn allocate_hot_pool<B>(
     sessions: usize,
+    compact: bool,
     layers: &[usize],
     experts: usize,
     slots: usize,
@@ -1355,7 +1349,7 @@ fn allocate_hot_pool<B>(
     // target within the remaining slot table. Allow one partial expert
     // per slab. A failed mapping costs neither slots nor budget.
     let target = need.min(budget);
-    let cap = if sessions >= 4 {
+    let cap = if sessions >= 4 || compact {
         target
             .div_ceil(slots.max(1))
             .saturating_add(largest)
@@ -1367,7 +1361,7 @@ fn allocate_hot_pool<B>(
     } else {
         MAX_HOT_SLAB_BYTES.max(min)
     };
-    let sizes: &[usize] = if sessions >= 4 {
+    let sizes: &[usize] = if sessions >= 4 || compact {
         &[512, 384, 256, 192, 160, 128, 64, 32, 16]
     } else {
         &[512, 384, 256, 128, 64, 32, 16]
@@ -1550,6 +1544,7 @@ pub(crate) fn contiguous_session_for_block(blk: usize, n_phys_blocks: usize, ns:
 /// Per-MoE-layer metadata for `OXN_OP_MOE_FFN`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MoeLayerMeta {
+    ycol: bool,
     pub gate_kind: u32,
     pub down_kind: u32,
     pub exp_w_bytes: usize,
@@ -2663,8 +2658,7 @@ fn plan_moe_single_wave(
         flags |= oxn::MOE_F_GATHER_ROWS;
     }
 
-    // Explicit experiment. Older skeletons reject unknown flags in oxn_moe_ffn_check.
-    if k == 2048 && ff == 512 && std::env::var("OXE_NPU_MOE_YCOL").as_deref() == Ok("1") {
+    if k == 2048 && ff == 512 && meta.ycol {
         flags |= oxn::MOE_F_YCOL;
     }
 
@@ -5048,6 +5042,7 @@ impl Prefill {
                         && moe_w4a8_src_ok(wus)
                         && moe_w4a8_src_ok(wds);
                     moe_layers[il] = Some(MoeLayerMeta {
+                        ycol: false,
                         gate_kind: oxn::MOE_KIND_W4A8,
                         down_kind: oxn::MOE_KIND_W4A8,
                         exp_w_bytes,
@@ -5095,6 +5090,7 @@ impl Prefill {
                     && wus.expert_bytes() == gate_bytes
                     && wds.expert_bytes() == down_bytes;
                 moe_layers[il] = Some(MoeLayerMeta {
+                    ycol: false,
                     gate_kind,
                     down_kind,
                     exp_w_bytes,
@@ -5103,21 +5099,34 @@ impl Prefill {
             }
         }
 
-        // Keep repeated physical blocks on the same session for both dense
-        // packing and MoE staging. Only the uniform W4A8 bank can fit ten
-        // complete layers alongside dense allocations on each later PD.
         let n_phys_blocks = plan.desc.n_blocks.max(1);
-        let placement = if ns == 3
+        let mini_three = ns == 3
             && n_phys_blocks == 28
             && native_multi_pd_eligible(&plan.desc)
             && moe_slab_supported
             && moe_layers.len() == 28
             && moe_layers[0].is_none()
+            && moe_layers[1..].iter().all(Option::is_some);
+        let calibrated = mini_three
+            && std::fs::read("/proc/device-tree/compatible")
+                .is_ok_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1p42100"));
+        let ycol = multipd::use_ycol(
+            std::env::var("OXE_NPU_MOE_YCOL").ok().as_deref(),
+            calibrated,
+            &moe_layers,
+        );
+        for meta in moe_layers.iter_mut().flatten() {
+            meta.ycol = ycol;
+        }
+        let placement = if mini_three
             && moe_layers[1..]
                 .iter()
                 .all(|m| m.is_some_and(|m| m.gate_kind == oxn::MOE_KIND_W4A8))
         {
-            Placement::MiniW4a8Three
+            Placement::MiniThree([8, 18])
+        } else if calibrated {
+            let sizes = std::array::from_fn(|i| moe_layers[i + 1].unwrap().exp_w_bytes);
+            Placement::MiniThree(multipd::balanced_cuts(sizes))
         } else {
             Placement::Even(n_phys_blocks)
         };
@@ -6281,7 +6290,12 @@ impl Prefill {
                 let max_layer_slot = slot_bytes_vec.iter().copied().max().unwrap_or(0);
                 let reserved = pd_usage.reserved_bytes(s);
                 let used_slots = pd_usage.used_slots(s);
-                let avail_bytes = HOT_TIER_PD_CAP.saturating_sub(reserved);
+                let limit = if calibrated && s == 0 {
+                    multipd::FIRST_PD_CAP
+                } else {
+                    HOT_TIER_PD_CAP
+                };
+                let avail_bytes = limit.saturating_sub(reserved);
                 // Leave one slot available even when a command buffer is already mapped.
                 let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
                 let total_need_bytes = sum_slot.saturating_mul(max_slots);
@@ -6345,6 +6359,7 @@ impl Prefill {
                 } else {
                     let pool_bufs = allocate_hot_pool(
                         ns,
+                        calibrated && s == 0,
                         &slot_bytes_vec,
                         max_slots,
                         avail_slots,
@@ -10030,6 +10045,7 @@ mod tests {
         let exp_w_bytes = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
             + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
         let meta = MoeLayerMeta {
+            ycol: false,
             gate_kind: oxn::MOE_KIND_Q4K_8X8,
             down_kind: oxn::MOE_KIND_Q6K_8X8,
             exp_w_bytes,
@@ -10112,6 +10128,7 @@ mod tests {
         large.x_len = 64 << 20;
         large.y_len = 64 << 20;
         let w4 = MoeLayerMeta {
+            ycol: false,
             gate_kind: oxn::MOE_KIND_W4A8,
             down_kind: oxn::MOE_KIND_W4A8,
             exp_w_bytes: 3 * oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, ff as u32, k as u32),
@@ -12059,6 +12076,7 @@ mod tests {
         let exp_w_bytes = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
             + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
         let meta = MoeLayerMeta {
+            ycol: false,
             gate_kind: oxn::MOE_KIND_Q4K_8X8,
             down_kind: oxn::MOE_KIND_Q6K_8X8,
             exp_w_bytes,
@@ -12999,6 +13017,7 @@ mod tests {
         let exp_w_bytes = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
             + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
         let meta = MoeLayerMeta {
+            ycol: false,
             gate_kind: oxn::MOE_KIND_Q4K_8X8,
             down_kind: oxn::MOE_KIND_Q6K_8X8,
             exp_w_bytes,
@@ -13452,6 +13471,7 @@ mod tests {
             + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
         let slot_bytes = exp_w_bytes.div_ceil(4096) * 4096;
         let meta = MoeLayerMeta {
+            ycol: false,
             gate_kind: oxn::MOE_KIND_Q4K_8X8,
             down_kind: oxn::MOE_KIND_Q6K_8X8,
             exp_w_bytes,
@@ -13979,6 +13999,7 @@ mod tests {
             + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
         let slot_bytes = exp_w_bytes.div_ceil(4096) * 4096;
         let meta = MoeLayerMeta {
+            ycol: false,
             gate_kind: oxn::MOE_KIND_Q4K_8X8,
             down_kind: oxn::MOE_KIND_Q6K_8X8,
             exp_w_bytes,
@@ -14636,7 +14657,7 @@ mod tests {
         // Two layers need just over 40 MiB. Once the first 32 MiB fits,
         // the remaining experts fit in 16 MiB without a second 32 MiB try.
         let mut attempts = Vec::new();
-        let slabs = allocate_hot_pool(1, &[128 << 10; 2], 161, 3, 256 << 20, |bytes| {
+        let slabs = allocate_hot_pool(1, false, &[128 << 10; 2], 161, 3, 256 << 20, |bytes| {
             let mib = bytes >> 20;
             attempts.push(mib);
             if mib > 32 {
@@ -16789,6 +16810,7 @@ mod tests {
             }
             .full_view();
             let meta = MoeLayerMeta {
+                ycol: false,
                 gate_kind: gk,
                 down_kind: dk,
                 shexp_in_slot0: false,
@@ -16922,12 +16944,14 @@ mod tests {
             + oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, k as u32, ff as u32);
 
         let meta_q4k = MoeLayerMeta {
+            ycol: false,
             gate_kind: oxn::MOE_KIND_Q4K_8X8,
             down_kind: oxn::MOE_KIND_Q4K_8X8,
             exp_w_bytes: q4k_exp_w,
             shexp_in_slot0: false,
         };
         let meta_w4 = MoeLayerMeta {
+            ycol: false,
             gate_kind: oxn::MOE_KIND_W4A8,
             down_kind: oxn::MOE_KIND_W4A8,
             exp_w_bytes: w4_exp_w,
@@ -18358,5 +18382,4 @@ mod tests {
 #[cfg(test)]
 mod wave17;
 
-#[cfg(any(feature = "npu-device", test))]
 mod multipd;

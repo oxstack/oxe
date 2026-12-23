@@ -2,7 +2,9 @@
 use super::Placement;
 use super::HOT_TIER_PD_CAP;
 
+#[cfg(any(feature = "npu-device", test))]
 const HOST_RESERVE: usize = 4 << 30;
+#[cfg(any(feature = "npu-device", test))]
 const CMA_RESERVE: usize = 64 << 20;
 
 #[cfg(test)]
@@ -10,6 +12,7 @@ pub(super) fn dma_budget(meminfo: &str) -> Option<usize> {
     dma_budget_with_system_heap(meminfo, false)
 }
 
+#[cfg(any(feature = "npu-device", test))]
 pub(super) fn dma_budget_with_system_heap(
     meminfo: &str,
     has_system_dma_heap: bool,
@@ -48,11 +51,13 @@ pub(super) fn live_dma_budget() -> Option<usize> {
 }
 
 // Budget the full per-PD tier, including staging, dense weights and slab rounding.
+#[cfg(any(feature = "npu-device", test))]
 fn session_attempts(budget: Option<usize>) -> impl Iterator<Item = usize> {
     let sessions = (budget.unwrap_or_default() / HOT_TIER_PD_CAP).clamp(1, 4);
     (1..=sessions).rev()
 }
 
+#[cfg(any(feature = "npu-device", test))]
 pub(super) fn prepare<T, R>(
     budget: Option<usize>,
     initial: T,
@@ -84,12 +89,109 @@ pub(super) fn prepare<T, R>(
     unreachable!("at least one PD is attempted");
 }
 
+// On X Plus the primary PD starts failing mappings around 2320 MiB.
+// Apply the reserve to the whole PD, including dense weights and staging.
+pub(super) const FIRST_PD_CAP: usize = 2176 << 20;
+
+pub(super) fn use_ycol(
+    value: Option<&str>,
+    calibrated: bool,
+    layers: &[Option<super::MoeLayerMeta>],
+) -> bool {
+    if let Some(v) = value {
+        return v == "1";
+    }
+    if !calibrated {
+        return false;
+    }
+    let native = |kind| matches!(kind, oxn::MOE_KIND_Q4K_8X8 | oxn::MOE_KIND_Q6K_8X8);
+    let mut bank = layers.iter().flatten();
+    let Some(first) = bank.next() else {
+        return false;
+    };
+    let supported = |m: &super::MoeLayerMeta| {
+        (native(m.gate_kind) && native(m.down_kind))
+            || (m.gate_kind == oxn::MOE_KIND_W4A8 && m.down_kind == oxn::MOE_KIND_W4A8)
+    };
+    supported(first)
+        && bank.all(|m| {
+            supported(m)
+                && (m.gate_kind == oxn::MOE_KIND_W4A8) == (first.gate_kind == oxn::MOE_KIND_W4A8)
+        })
+}
+
+// Maximize the minimum number of complete resident experts per layer,
+// retaining contiguous blocks. Use measured dense/staging allowances for
+// placement only. The allocator checks actual mapped bytes and free slots.
+pub(super) fn balanced_cuts(bytes: [usize; 27]) -> [usize; 2] {
+    let mut sums = [0u128; 28];
+    for (i, b) in bytes.into_iter().enumerate() {
+        sums[i + 1] = sums[i] + (b as u128).next_multiple_of(4096);
+    }
+    let budgets = [
+        FIRST_PD_CAP - (448 << 20),
+        HOT_TIER_PD_CAP - (448 << 20),
+        HOT_TIER_PD_CAP - (448 << 20),
+    ];
+    let mut best = (0, [8, 18]);
+    for a in 1..26 {
+        for b in a + 1..27 {
+            let loads = [sums[a], sums[b] - sums[a], sums[27] - sums[b]];
+            let score = loads
+                .into_iter()
+                .zip(budgets)
+                .map(|(load, budget)| ((budget as u128) << 20) / load.max(1))
+                .min()
+                .unwrap();
+            if score > best.0 {
+                best = (score, [a + 1, b + 1]);
+            }
+        }
+    }
+    best.1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::npu_prefill::{
         allocate_hot_pool, contiguous_session_for_block, pack_hot_slabs_multi_slice,
     };
+
+    #[test]
+    fn primary_pd_load_tracks_aligned_expert_bytes() {
+        let mut sizes = [2 << 20; 27];
+        let uniform = balanced_cuts(sizes);
+        assert_eq!(uniform, [6, 17]);
+        sizes[..6].fill(4 << 20);
+        let heavy = balanced_cuts(sizes);
+        assert!(heavy[0] < uniform[0]);
+        assert!(heavy[0] > 1 && heavy[1] > heavy[0] && heavy[1] < 28);
+    }
+
+    #[test]
+    fn auto_ycol_requires_calibrated_bank() {
+        let native = super::super::MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_Q4K_8X8,
+            down_kind: oxn::MOE_KIND_Q6K_8X8,
+            exp_w_bytes: 2 << 20,
+            shexp_in_slot0: true,
+            ycol: false,
+        };
+        let w4 = super::super::MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_W4A8,
+            down_kind: oxn::MOE_KIND_W4A8,
+            ..native
+        };
+        for m in [native, w4] {
+            let layers = [None, Some(m)];
+            assert!(use_ycol(None, true, &layers));
+            assert!(!use_ycol(None, false, &layers));
+            assert!(!use_ycol(Some("0"), true, &layers));
+            assert!(use_ycol(Some("1"), false, &layers));
+        }
+        assert!(!use_ycol(None, true, &[Some(native), Some(w4)]));
+    }
 
     #[test]
     fn fourth_moe_session_preserves_dense_blob_size() {
@@ -211,7 +313,15 @@ mod tests {
         for count in layers {
             let sizes = vec![2 << 20; count];
             let slots = oxn::MAX_SLOTS - 1 - 8;
-            let pool = allocate_hot_pool(4, &sizes, 161, slots, HOT_TIER_PD_CAP - (512 << 20), Ok);
+            let pool = allocate_hot_pool(
+                4,
+                false,
+                &sizes,
+                161,
+                slots,
+                HOT_TIER_PD_CAP - (512 << 20),
+                Ok,
+            );
             assert!(pool.len() <= slots);
             assert_eq!(pool[0], 128 << 20);
             assert_eq!(pack_hot_slabs_multi_slice(&sizes, 161, &pool).0, 161);
@@ -221,7 +331,7 @@ mod tests {
     #[test]
     fn failed_mapping_preserves_previous_slabs_and_retries_smaller() {
         let mut attempts = Vec::new();
-        let pool = allocate_hot_pool(4, &[2 << 20], 161, 5, 384 << 20, |bytes| {
+        let pool = allocate_hot_pool(4, false, &[2 << 20], 161, 5, 384 << 20, |bytes| {
             attempts.push(bytes >> 20);
             if attempts.len() == 2 {
                 Err("fragmented".to_string())
@@ -235,16 +345,30 @@ mod tests {
     }
 
     #[test]
+    fn first_pd_small_mappings_cover_the_uniform_bank() {
+        let sizes = [1_597_440; 7];
+        let budget = FIRST_PD_CAP - (448 << 20);
+        let slots = oxn::MAX_SLOTS - 1 - 10;
+        let pool = allocate_hot_pool(3, true, &sizes, 161, slots, budget, |bytes| {
+            assert!(bytes <= 128 << 20);
+            Ok(bytes)
+        });
+        assert!(pool.len() <= slots);
+        assert!(pool.iter().sum::<usize>() <= budget);
+        assert_eq!(pack_hot_slabs_multi_slice(&sizes, 161, &pool).0, 161);
+    }
+
+    #[test]
     fn three_session_w4a8_fits_a_smaller_first_window() {
         let mut layers = [0; 3];
         for layer in 1..28 {
-            layers[Placement::MiniW4a8Three.session(layer, 3)] += 1;
+            layers[Placement::MiniThree([8, 18]).session(layer, 3)] += 1;
         }
         assert_eq!(layers, [7, 10, 10]);
         for (count, mib) in layers.into_iter().zip([1792, 2560, 2560]) {
             let sizes = vec![1_597_440; count];
             let slots = oxn::MAX_SLOTS - 1 - 8;
-            let pool = allocate_hot_pool(3, &sizes, 161, slots, mib << 20, Ok);
+            let pool = allocate_hot_pool(3, false, &sizes, 161, slots, mib << 20, Ok);
             assert_eq!(pool.iter().sum::<usize>(), count * 161 * sizes[0]);
             assert_eq!(pack_hot_slabs_multi_slice(&sizes, 161, &pool).0, 161);
             assert!(pool.len() <= slots);
@@ -257,7 +381,7 @@ mod tests {
             let layers = [bytes; 9];
             let need = bytes * 9 * 161;
             let slots = oxn::MAX_SLOTS - 1 - 8;
-            let pool = allocate_hot_pool(3, &layers, 161, slots, need, |size| {
+            let pool = allocate_hot_pool(3, false, &layers, 161, slots, need, |size| {
                 (size <= 256 << 20)
                     .then_some(size)
                     .ok_or_else(|| "cap".into())
@@ -265,7 +389,7 @@ mod tests {
             assert_eq!(pool.iter().sum::<usize>(), need);
             assert!(pool.len() <= slots);
             assert_eq!(pack_hot_slabs_multi_slice(&layers, 161, &pool).0, 161);
-            let short = allocate_hot_pool(3, &layers, 161, slots, need - 1, Ok);
+            let short = allocate_hot_pool(3, false, &layers, 161, slots, need - 1, Ok);
             assert_eq!(short.iter().sum::<usize>(), need - bytes);
             assert_eq!(pack_hot_slabs_multi_slice(&layers, 161, &short).0, 160);
         }
@@ -295,6 +419,7 @@ mod tests {
             let allocate = |limit: usize, budget, attempts: &mut Vec<usize>| {
                 allocate_hot_pool(
                     3,
+                    false,
                     &vec![expert_bytes; n],
                     161,
                     oxn::MAX_SLOTS - 1 - 8,
