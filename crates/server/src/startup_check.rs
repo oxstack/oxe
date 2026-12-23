@@ -332,7 +332,7 @@ const KNOWN: &[(&str, Kind)] = &[
     // Off unless requested. Auto defers to explicit draft settings and memory admission.
     ("OXE_NEMO_MTP_COARSE2", Kind::Word(&["auto", "on", "off"])),
     ("OXE_NEMO_MTP_2BIT_SCREEN", Kind::Bool01),
-    ("OXE_NEMO_MTP_STAGE1_K", Kind::Uint(32, 3040)),
+    ("OXE_NEMO_MTP_STAGE1_K", Kind::Check(check_mtp_stage1_k)),
     ("OXE_NEMO_MTP_2BIT_K", Kind::Uint(8, 256)),
     ("OXE_NEMO_MTP_Q4", Kind::Bool01),
     ("OXE_NEMO_ROUTE_TRACE", Kind::Any),
@@ -542,6 +542,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_RESIDENT", Kind::Bool01),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_LAYER_STREAM", Kind::Bool01),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_RESIDENT_PROFILE", Kind::Bool01),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_WY_AUDIT", Kind::Bool01),
@@ -800,6 +801,17 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_KBENCH_CTX", Kind::Any),
     ("OXE_KBENCH_CH", Kind::Any),
 ];
+
+fn check_mtp_stage1_k(v: &str) -> Result<(), String> {
+    let trimmed = v.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Ok(());
+    }
+    match trimmed.parse::<usize>() {
+        Ok(k) if (32..=3040).contains(&k) && k.is_multiple_of(32) => Ok(()),
+        _ => Err("expected off or a multiple of 32 in 32..=3040".into()),
+    }
+}
 
 fn check_mtp_tree(v: &str) -> Result<(), String> {
     match v.trim().parse::<usize>() {

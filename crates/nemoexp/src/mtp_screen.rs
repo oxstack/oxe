@@ -472,25 +472,28 @@ impl Screen {
             return Ok(None);
         }
         if let Ok(raw) = std::env::var("OXE_NEMO_MTP_STAGE1_K") {
-            let width = raw
-                .parse::<usize>()
-                .ok()
-                .filter(|&k| k > 0 && k < D && k.is_multiple_of(32))
-                .ok_or("invalid partial MTP width")?;
-            let n = std::env::var("OXE_NEMO_DRAFT_VOCAB")
-                .map_or(Ok(32768), |s| s.parse::<usize>())
-                .map_err(|_| "invalid draft vocab")?;
-            let n = if n == 0 {
-                crate::NANO.vocab
-            } else {
-                n.min(crate::NANO.vocab)
-            };
-            let n = plan.latin.as_ref().map_or(n, |v| v.prefix(n).len());
-            if n <= 32 {
-                return Ok(None);
+            let trimmed = raw.trim();
+            if !trimmed.eq_ignore_ascii_case("off") {
+                let width = trimmed
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&k| k > 0 && k < D && k.is_multiple_of(32))
+                    .ok_or("invalid partial MTP width")?;
+                let n = std::env::var("OXE_NEMO_DRAFT_VOCAB")
+                    .map_or(Ok(32768), |s| s.parse::<usize>())
+                    .map_err(|_| "invalid draft vocab")?;
+                let n = if n == 0 {
+                    crate::NANO.vocab
+                } else {
+                    n.min(crate::NANO.vocab)
+                };
+                let n = plan.latin.as_ref().map_or(n, |v| v.prefix(n).len());
+                if n <= 32 {
+                    return Ok(None);
+                }
+                charge((n * 4 + 32768) as u64)?;
+                return Ok(Some(Self::with_rows(Rows::Partial(width), n, 32)));
             }
-            charge((n * 4 + 32768) as u64)?;
-            return Ok(Some(Self::with_rows(Rows::Partial(width), n, 32)));
         }
         if let Some(auto) = auto {
             let overridden = std::env::var_os("OXE_NEMO_MTP_2BIT_SCREEN").is_some()

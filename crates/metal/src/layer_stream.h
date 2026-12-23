@@ -1,7 +1,9 @@
 #pragma once
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 
 // Pack only validated tensor extents. No allocation or Metal binding spans
 // the full mapping, and no command outlives the caller's mapped file.
@@ -47,29 +49,40 @@ struct MetalLayerStream {
                  id<MTLComputeCommandEncoder> __strong &enc,id<MTLBuffer> __strong &arena,
                  const Slice *parts, unsigned count, size_t *offsets) {
         @autoreleasepool {
+            id<MTLBlitCommandEncoder> blit=nil;
+            auto abort=[&]() {
+                if (blit) [blit endEncoding];
+                if (enc) {
+                    [enc endEncoding];
+                    enc=nil;
+                }
+                return false;
+            };
             auto dst=banks[sequence&1];
-            if (packed(parts,count)>dst.length) return false;
+            if (packed(parts,count)>dst.length) return abort();
             auto copy=[transfer commandBuffer];
-            auto blit=[copy blitCommandEncoder];
-            if (!blit) return false;
+            blit=[copy blitCommandEncoder];
+            if (!blit) return abort();
             size_t pos=0, mask=getpagesize()-1;
             for (unsigned i=0;i<count;++i) {
                 auto [offset,n]=parts[i];
-                if (!n || offset>length || n>length-offset || ((offset|n)&3)) return false;
+                if (!n || offset>length || n>length-offset || ((offset|n)&3)) return abort();
                 size_t skip=offset&mask;
-                if (n>SIZE_MAX-skip-mask) return false;
+                if (n>SIZE_MAX-skip-mask) return abort();
                 size_t span=(skip+n+mask)&~mask;
-                if (span>queue.device.maxBufferLength) return false;
+                if (span>queue.device.maxBufferLength) return abort();
                 auto src=[queue.device newBufferWithBytesNoCopy:static_cast<char *>(base)+(offset-skip)
                              length:span options:MTLResourceStorageModeShared deallocator:nil];
-                if (!src) return false;
+                if (!src) return abort();
                 [blit copyFromBuffer:src sourceOffset:skip toBuffer:dst destinationOffset:pos size:n];
                 offsets[i]=pos;
                 pos+=(n+255)&~size_t(255);
             }
             [blit endEncoding];
+            blit=nil;
             [copy encodeSignalEvent:ready value:++sequence];
             [enc endEncoding];
+            enc=nil;
             [cmd commit];
             [copy commit];
             [cmd waitUntilCompleted];
