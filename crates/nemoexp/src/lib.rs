@@ -3,6 +3,7 @@ mod affinity;
 mod cache;
 pub mod descriptor;
 mod dispatch;
+pub mod eagle3;
 mod engine;
 pub mod fitq_nemo;
 pub mod fp8_e4m3;
@@ -13,6 +14,9 @@ mod hmx;
 pub mod hypic;
 #[cfg(target_os = "macos")]
 mod metal;
+mod route_prefetch;
+mod slru_pool;
+mod spectral_w1;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use metal::oxf3_mxfp4;
 pub mod mtp_screen;

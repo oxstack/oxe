@@ -314,12 +314,16 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_METAL_SPARSE_W2", Kind::Bool01),
     ("OXE_QWEN4_METAL_SWARM", Kind::Bool01),
     ("OXE_METAL_Q6_PLANES_AUDIT", Kind::Bool01),
+    ("OXE_NO_DIRECT_QGEMM", Kind::Bool01),
     ("OXE_NEMO_MXFP4_ZIP", Kind::Bool01),
     (
         "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
         Kind::Uint(0, usize::MAX as u64),
     ),
     ("OXE_NEMO_W1_SIGMA_PRUNE", Kind::NonnegativeF32),
+    ("OXE_NEMO_SLRU", Kind::Uint(0, 99)),
+    ("OXE_NEMO_ROUTE_PREFETCH", Kind::Bool01),
+    ("OXE_NEMO_SPECTRAL_W1", Kind::Word(&["0", "1", "8", "16"])),
     ("OXE_NEMO_REGISTERED_IO", Kind::Word(&["0", "1", "auto"])),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
     (

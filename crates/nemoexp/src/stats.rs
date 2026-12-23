@@ -48,6 +48,7 @@ pub(crate) struct Stats {
     pub committed: u64,
     pub tokens: u64,
     pub fast_sigma: bool,
+    pub spectral: bool,
     pub w1_sigma_rows_total: u64,
     pub w1_sigma_rows_pruned: u64,
     pub w1_sigma_exact_cs_pruned: u64,
