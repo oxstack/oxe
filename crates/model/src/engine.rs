@@ -1778,7 +1778,10 @@ pub trait MiniBackend: Send {
     fn split_attention(&self) -> bool {
         false
     }
-    fn draft(&mut self, _batch: crate::dflash::MiniDraft<'_>) -> bool {
+    /// # Safety
+    /// The cache is exclusive to one draft model. Clear it before dropping or
+    /// replacing any matrix, norm or KV allocation. Norms must stay immutable.
+    unsafe fn draft(&mut self, _batch: crate::dflash::MiniDraft<'_>) -> bool {
         false
     }
     /// Release the no-copy view before moving or replacing its mapping.

@@ -32,9 +32,9 @@ kernel void narrow_routes(device const float *prob, device const float *bias,
         }
         if (!tid) {
             starts[160]=base;
-            // Indirect argument triples for pair and down, four SIMD groups per TG.
-            starts[161]=512/32; starts[162]=base; starts[163]=1;
-            starts[164]=2048/32; starts[165]=base+sharedCount; starts[166]=1;
+            // Indirect argument triples for pair and down, two SIMD groups per TG.
+            starts[161]=512/16; starts[162]=base; starts[163]=1;
+            starts[164]=2048/16; starts[165]=base+sharedCount; starts[166]=1;
             if (sharedCount) {
                 for (uint i=0;i<sharedCount;++i) panels[base+i]=min(4u,rows-i*4)<<8;
                 for (uint t=0;t<rows;++t) slots[base*4+t]=256+t;
@@ -72,12 +72,14 @@ struct MiniPair4 {
 // Decode two channels in parallel in the low and high byte of each word.
 inline MiniPair4 mini_gemv_q4k_x8(device const uchar *block,uint r,uint j,
                                  float2 d,float2 m,uint4 packed) {
-    auto sc=(device const ushort *)(block+32+j*12+r%4);
+    // Six naturally aligned words per header. r is even. Select the
+    // channel pair without loading a fourth word from the next header.
+    auto sc=(device const ushort *)(block+32)+j*6+(r/2)%2;
     ushort a=sc[0],b=sc[2],c=sc[4];
     ushort scale=r<4 ? a&0x3f3f : (c&0x0f0f)|((a&0xc0c0)>>2);
     ushort bias=r<4 ? b&0x3f3f : ((c&0xf0f0)>>4)|((b&0xc0c0)>>2);
     return MiniPair4{(packed>>(j%2*4))&0x0f0f0f0fu,
-                     d*float2(scale&255,scale>>8),m*float2(bias&255,bias>>8)};
+                     d*float2(as_type<uchar2>(scale)),m*float2(as_type<uchar2>(bias))};
 }
 
 inline uint4 mini_gemv_q6k_x8(device const uchar *block,uint offset,uint j) {
