@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 /// A membership bitmap makes long prompt ingestion linear. Enumerate set bits
 /// only once per changed shortlist, even for a multi-step MTP chain.
 pub(super) struct AdaptiveDraftShortlist {
+    curated: Vec<usize>,
     groups: Vec<usize>,
     recent: VecDeque<usize>,
     bits: Vec<u64>,
@@ -57,6 +58,7 @@ impl AdaptiveDraftShortlist {
     pub(super) fn new(head: &Matrix, rows: usize) -> Self {
         let n = rows / 4;
         let mut s = Self {
+            curated: Vec::new(),
             groups: Vec::with_capacity(n),
             recent: VecDeque::with_capacity(n),
             bits: vec![0; (head.rows / 4).div_ceil(64)],
@@ -65,6 +67,22 @@ impl AdaptiveDraftShortlist {
         };
         s.reset(&[]);
         s
+    }
+
+    /// Reserve at most one quarter of the budget for syntax groups.
+    /// Leave at least one rotating group even on tiny test heads.
+    pub fn curate(&mut self, ids: &[u32], vocab: usize) {
+        self.curated.clear();
+        let n = self.rows() / 4;
+        for &id in ids.iter().take(256) {
+            if self.curated.len() >= n / 4 {
+                break;
+            }
+            let g = id as usize / 4;
+            if g >= n / 2 && g < vocab / 4 && !self.curated.contains(&g) {
+                self.curated.push(g)
+            }
+        }
     }
 
     pub fn reset(&mut self, tokens: &[u32]) {
@@ -78,6 +96,16 @@ impl AdaptiveDraftShortlist {
         self.recent.clear();
         self.recent.extend((n / 2..n).rev());
         self.dirty = false;
+        for &g in &self.curated {
+            if let Some(i) = self.recent.iter().position(|&x| x == g) {
+                self.recent.remove(i);
+            } else {
+                let old = self.recent.pop_front().unwrap();
+                self.bits[old / 64] &= !(1 << (old % 64));
+                self.bits[g / 64] |= 1 << (g % 64);
+                self.dirty = true;
+            }
+        }
         self.observe(tokens);
     }
 

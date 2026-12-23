@@ -525,6 +525,8 @@ pub trait Engine: Send + 'static {
     fn decode_argmax(&mut self, token: u32) -> Result<u32> {
         Ok(crate::sampling::argmax(self.decode(token)?))
     }
+    /// Temporarily lend the request controller to a sequential draft head.
+    fn swap_draft_round(&mut self, _round: &mut Option<Box<crate::series::Round>>) {}
     /// [`Engine::decode_spec`] for the same requests: `(extra, argmax of each row)`.
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         Ok(self
@@ -549,6 +551,9 @@ pub trait Engine: Send + 'static {
     }
     fn linear_capable(&self) -> bool {
         self.triple_capable()
+    }
+    fn linear_draft_limit(&self) -> usize {
+        24
     }
     /// As for decode_triple, with a variable number of proposed tokens.
     fn decode_linear(

@@ -139,6 +139,7 @@ impl crate::hot_session::Point for nemoexp::Snapshot {
 }
 
 pub struct Nano {
+    draft_round: Option<Box<crate::series::Round>>,
     hot: crate::hot_session::HotSessionPool<nemoexp::Snapshot>,
     hypic: bool,
     checkpoint: PathBuf,
@@ -185,6 +186,7 @@ impl Nano {
             max_depth: 3,
             depth: 3,
             inner,
+            draft_round: None,
             scope: None,
             sam: SuffixAutomaton::new(),
             episodes: Episodes::new(true),
@@ -224,6 +226,18 @@ impl Nano {
     ) -> Result<Self> {
         Self::open_with_cpus(path, ctx, max_depth, kv_grow, &[])
     }
+    pub fn curate_draft_vocab(&mut self, tok: &tokenizer::Tokenizer) {
+        let ids = [
+            "{", "}", "[", "]", ":", ",", "\"", "true", "false", "null", "id", "name", "value",
+            "key", "type", "data", "fn", "let", "if", "else", "return", "for", "in", "def",
+            "class", "self", " ->", " =", "    ", "\n", "0", "1", "2", "3", "4", "5", "6", "7",
+            "8", "9",
+        ]
+        .into_iter()
+        .flat_map(|s| tok.encode(s, false, false))
+        .collect::<Vec<_>>();
+        self.inner.curate_draft_vocab(&ids);
+    }
     pub fn open_with_cpus(
         path: &std::path::Path,
         ctx: usize,
@@ -251,6 +265,7 @@ impl Nano {
                 cpus,
             )
             .map_err(EngineError)?,
+            draft_round: None,
             scope: None,
             sam: SuffixAutomaton::new(),
             episodes: Episodes::new(
@@ -298,7 +313,7 @@ impl Nano {
         }
         let (extra, rows) = self
             .inner
-            .burst_with_sources(
+            .burst_gated(
                 token,
                 (&draft, episodic && !draft.is_empty()),
                 self.depth,
@@ -314,6 +329,7 @@ impl Nano {
                         (tail, false)
                     }
                 },
+                |id, p, n| self.draft_round.as_mut().is_none_or(|r| r.offer(id, p, n)),
             )
             .map_err(EngineError)?;
         self.sam.extend_slice(&self.inner.tokens()[base..]);
@@ -340,6 +356,9 @@ enum Point {
     Packed(crate::cache::Frame, usize, bool),
 }
 impl Engine for Nano {
+    fn swap_draft_round(&mut self, round: &mut Option<Box<crate::series::Round>>) {
+        std::mem::swap(&mut self.draft_round, round);
+    }
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
         self.scope = scope;
     }
@@ -667,6 +686,9 @@ impl Engine for Nano {
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         self.burst(token, None).map(Some)
+    }
+    fn linear_draft_limit(&self) -> usize {
+        32.min(nemoexp::MAX_VERIFY_ROWS - 1)
     }
     fn linear_capable(&self) -> bool {
         self.max_depth > 0
@@ -1652,4 +1674,26 @@ fn hot_rewind_cancel_retry_and_edit() {
     p.cache_prompt = false;
     let plain = worker.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
     assert_eq!(plain.tokens, branch.tokens);
+}
+
+#[test]
+fn series_mismatch_keeps_only_target_winners() {
+    use oxe_core::spec_policy::{propose_series, Shortlist};
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    let mut plain = nemoexp::mini_engine();
+    let history = [0, 0, 9, 7].repeat(3);
+    let (anchor, prompt) = history.split_last().unwrap();
+    nano.prefill(prompt).unwrap();
+    plain.prefill(prompt).unwrap();
+    let mut block = vec![*anchor];
+    block.extend(propose_series(&history, &Shortlist::default(), 3));
+    assert_eq!(block, [7, 0, 0, 9]);
+    let verified = nano.decode_linear(&block, true).unwrap().unwrap();
+    assert_eq!(verified.extra, [0, 0]);
+    for (i, &t) in block[..3].iter().enumerate() {
+        let row = plain.decode(t).unwrap();
+        assert_eq!(verified.winners[i], crate::sampling::argmax(&row));
+        assert_eq!(verified.rows[i], row);
+    }
+    assert_eq!(nano.inner.tokens(), plain.tokens());
 }

@@ -1336,7 +1336,7 @@ fn stage_draft(
                 remember(graph, id, row);
                 Ok(true)
             },
-            |_, _| (vec![], false),
+            (|_, _| (vec![], false), |_, _, _| true),
         )?;
         e.truncate(e.tokens.len());
         Ok(draft.tokens)
