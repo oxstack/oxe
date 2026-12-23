@@ -1339,13 +1339,13 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
         serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON body: {e}")))
     };
     match (method, path) {
-        ("GET", "/health") | ("GET", "/v1/health") | ("GET", "/v1/status") => {
+        ("GET", "/health") | ("GET", "/v1/health") | ("GET", "/v1/status") | ("GET", "/status") => {
             let quantum = st.fair.quantum();
             let mut health = json!({"status":"ok",
                 "throughput": crate::telemetry::snapshot(),
                 "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
-            if path == "/v1/status" {
+            if matches!(path, "/v1/status" | "/status") {
                 if let Some(fields) = health["throughput"]["silicon"].as_object().cloned() {
                     health.as_object_mut().unwrap().extend(fields);
                 }

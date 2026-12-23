@@ -6,36 +6,48 @@ use crate::cohort_kv::tile;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Off,
-    Auto,
+    Auto { elite: bool },
     On,
 }
 
 impl Mode {
     pub(super) fn from_env(d: &ModelDesc) -> Self {
-        #[cfg(target_os = "macos")]
-        let _ = d;
         match std::env::var("OXE_COHORT_KV").as_deref() {
             Ok("1") => Self::On,
-            #[cfg(target_os = "linux")]
             Ok("auto") | Err(_)
-                if d.arch == "minicpm5_moe"
+                if cfg!(target_os = "linux")
+                    && d.arch == "minicpm5_moe"
                     && (d.n_head, d.n_head_kv, d.head_dim, d.n_layer, d.n_embd)
-                        == (32, 2, 128, 28, 2048)
-                    && std::fs::read("/proc/device-tree/compatible")
-                        .is_ok_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1p42100")) =>
+                        == (32, 2, 128, 28, 2048) =>
             {
-                Self::Auto
+                std::fs::read("/proc/device-tree/compatible")
+                    .map_or(Self::Off, |dt| Self::automatic(&dt))
             }
             _ => Self::Off,
         }
+    }
+    fn automatic(dt: &[u8]) -> Self {
+        for id in dt.split(|&b| b == 0) {
+            match id {
+                b"qcom,x1p42100" => return Self::Auto { elite: false },
+                b"qcom,x1e80100" => return Self::Auto { elite: true },
+                _ => {}
+            }
+        }
+        Self::Off
+    }
+    pub(super) fn auto_team(self, threads: usize) -> bool {
+        matches!(
+            (self, threads),
+            (Self::Auto { .. }, 8) | (Self::Auto { elite: true }, 12)
+        )
     }
 }
 
 // The measured envelope is one decode token per continuation. Keep ragged
 // verification, mixed images and long tails opt-in until timed separately.
-pub(super) fn measured_shape(g: &Group, seqs: &[MultiSlotSeqMeta], threads: usize) -> bool {
-    threads == 8
-        && matches!(seqs.len(), 2 | 4 | 8)
+pub(super) fn measured_shape(g: &Group, seqs: &[MultiSlotSeqMeta]) -> bool {
+    matches!(seqs.len(), 2 | 4 | 8)
         && g.members.count_ones() as usize == seqs.len()
         && (512..=2048).contains(&g.shared)
         && seqs
@@ -315,10 +327,33 @@ impl Engine<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn auto_teams() {
+        for (dt, ok) in [
+            (b"qcom,x1p42100", vec![8]),
+            (b"qcom,x1e80100", vec![8, 12]),
+            (b"qcom,x1e80101", vec![]),
+        ] {
+            assert_eq!(
+                (1..=16)
+                    .filter(|&n| Mode::automatic(dt).auto_team(n))
+                    .collect::<Vec<_>>(),
+                ok
+            );
+        }
+    }
+    #[test]
     fn cohort_fork_parity() {
         let path = std::env::temp_dir().join(format!("cohort-{}.gguf", std::process::id()));
         crate::testkit::mini_minicpm5_model(&path);
         run(&path, 73, 2, 1);
+        // Exercise the promoted schedule on a small fixture without requiring
+        // a 15B checkpoint. Never oversubscribe a pinned pool on smaller hosts.
+        let available = sched::online_allowed_cpus();
+        for n in [8, 12] {
+            if (0..n).all(|cpu| available.contains(&cpu)) {
+                run(&path, 512, n, 1);
+            }
+        }
         std::fs::remove_file(path).unwrap();
     }
     #[test]
@@ -373,7 +408,11 @@ mod tests {
         eng.prefill(&pool, &prompt, 64);
         let mut slots = eng.fork_prefill(7).unwrap().0;
         let toks: Vec<_> = (0..8).map(|i| [3 + i]).collect();
-        let configured = eng.cohort;
+        let configured = if reps == 1 {
+            Mode::automatic(b"qcom,x1e80100")
+        } else {
+            eng.cohort
+        };
         let mut refs = vec![];
         for b in [2, 4, 8] {
             let mut seqs: Vec<_> = std::iter::once(None)
@@ -404,11 +443,20 @@ mod tests {
                     }
                 }
             }
-            if configured == Mode::Auto && nth == 8 && (512..=2048).contains(&len) {
+            if configured.auto_team(nth) && (512..=2048).contains(&len) {
                 eng.cohort = configured;
                 eng.cohort_hits.store(0, Relaxed);
                 eng.verify_multi_slot(&pool, &mut seqs);
                 assert!(eng.cohort_hits.load(Relaxed) > 0);
+                for (lane, expected) in refs.iter().take(b).enumerate() {
+                    assert!(
+                        eng.logits_lane(lane)
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .eq(expected.iter().copied()),
+                        "auto B={b} lane={lane} threads={nth}"
+                    );
+                }
             }
             let hash = refs[..b]
                 .iter()

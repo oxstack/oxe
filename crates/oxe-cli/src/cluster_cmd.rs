@@ -724,11 +724,12 @@ async fn discover(nodes: &[Node]) -> Vec<Report> {
 fn summary(reports: &[Report]) -> Value {
     let healthy = reports.iter().filter(|r| r.healthy);
     let total = |f: fn(&Report) -> u64| healthy.clone().map(f).fold(0, u64::saturating_add);
-    let peers: Vec<_> = reports
-        .iter()
-        .filter(|r| r.iroh_origin.is_some() || r.lease_ttl_secs.is_some())
-        .map(|r| json!({"healthy":r.healthy,"state":r.state}))
-        .collect();
+    let peers = server::routing::mesh_peers(
+        reports
+            .iter()
+            .filter(|r| r.iroh_origin.is_some() || r.lease_ttl_secs.is_some())
+            .map(|r| (r.healthy, r.state.as_str())),
+    );
     json!({"mesh_peers":peers,"nodes":reports,"healthy":healthy.clone().count(),"total":reports.len(),
         "active_streams":total(|r|r.active_streams),"queued_requests":total(|r|r.queued_requests),
         "available_memory_bytes":total(|r|r.available_memory_bytes.unwrap_or(0)),
@@ -1425,7 +1426,7 @@ impl Router {
                     error(StatusCode::SERVICE_UNAVAILABLE, "no healthy nodes")
                 };
             }
-            (&Method::GET, "/_cluster/status" | "/v1/status") => {
+            (&Method::GET, "/_cluster/status" | "/v1/status" | "/status") => {
                 let snapshot = self.snapshot();
                 let mut result = summary(&snapshot);
                 result["shared_prefill"] = self.shared.status(&snapshot);

@@ -365,9 +365,28 @@ pub struct AppleMeasurements {
     pub metal_copy_mb_s: u64,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PackForecast {
+    pub expected_reuse: u64,
+    pub saved_ms_per_run: f64,
+    pub pack_ms: f64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accelerator {
+    #[default]
+    Cpu,
+    Metal,
+    Adreno,
+    Hexagon,
+    HexagonV73,
+    HexagonV81,
+}
+
 /// Schema 1 recorded only the worker count. The CPU probe does not assume
 /// accelerator availability or an optimal software prefetch distance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlanProfile {
     #[serde(default = "legacy_schema")]
     pub schema: u8,
@@ -381,6 +400,11 @@ pub struct PlanProfile {
     pub gpu_cpu_split_pct: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apple: Option<AppleMeasurements>,
+    #[serde(default)]
+    pub accelerator: Accelerator,
+    pub roof_gbps: Option<f64>,
+    pub available_ram_bytes: Option<u64>,
+    pub forecast: Option<PackForecast>,
 }
 fn legacy_schema() -> u8 {
     1
@@ -388,8 +412,22 @@ fn legacy_schema() -> u8 {
 impl PlanProfile {
     pub fn measured(report: &CalibrationReport) -> Self {
         Self {
-            schema: 2,
+            schema: 3,
             apple: None,
+            accelerator: Accelerator::Cpu,
+            roof_gbps: report
+                .samples
+                .iter()
+                .map(|s| s.read_gb_s)
+                .filter(|n| n.is_finite() && *n > 0.)
+                .max_by(f64::total_cmp),
+            available_ram_bytes: Some(
+                report
+                    .available_ram_bytes
+                    .min(report.cgroup_free.unwrap_or(u64::MAX)),
+            ),
+            // The bandwidth probe alone cannot predict pack amortization.
+            forecast: Some(PackForecast::default()),
             core_team: report.config.workers.get(),
             ycol_3pd: false,
             prfm_distance_bytes: 0,
@@ -413,7 +451,18 @@ impl std::fmt::Display for PlanProfile {
 impl std::str::FromStr for PlanProfile {
     type Err = io::Error;
     fn from_str(s: &str) -> io::Result<Self> {
-        let p: Self = serde_json::from_str(s)?;
+        let mut p: Self = serde_json::from_str(s)?;
+        if p.forecast.is_none() || p.gpu_cpu_split_pct > 0 {
+            let fields: serde_json::Value = serde_json::from_str(s)?;
+            // Older plans stored costs at the root and only described the
+            // Adreno split. An explicit accelerator always takes precedence.
+            if p.gpu_cpu_split_pct > 0 && fields.get("accelerator").is_none() {
+                p.accelerator = Accelerator::Adreno;
+            }
+            if p.forecast.is_none() && fields.get("expected_reuse").is_some() {
+                p.forecast = Some(serde_json::from_value(fields)?);
+            }
+        }
         let distance = p.prfm_distance_bytes;
         let valid_schema = match (p.schema, p.apple) {
             (1 | 2, None) => true,
@@ -424,19 +473,44 @@ impl std::str::FromStr for PlanProfile {
                     && a.cpu_read_mb_s > 0
                     && a.metal_copy_mb_s > 0
             }
+            (3, None) => p.accelerator != Accelerator::Metal,
             _ => false,
         };
         if !valid_schema
+            || p.roof_gbps.is_some_and(|n| n <= 0. || !n.is_finite())
+            || p.forecast
+                .is_some_and(|f| f.saved_ms_per_run < 0. || f.pack_ms < 0.)
             || !(1..=1024).contains(&p.core_team)
             || p.gpu_cpu_split_pct > 50
             || distance > 65536
             || !(distance.is_power_of_two() || distance.is_multiple_of(64))
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
-                "invalid plan: expected schema 1 or 2 without hardware data or 3 with valid Apple measurements, core_team 1..=1024, gpu_cpu_split_pct 0..=50, prfm_distance_bytes 0..=65536 (power of two or multiple of 64)"));
+                "invalid plan: schema must be 1..=3 (valid Apple measurements required for Metal schema 3), positive roof and nonnegative pack costs, core_team 1..=1024, gpu_cpu_split_pct 0..=50, prfm_distance_bytes 0..=65536 (power of two or multiple of 64)"));
         }
         Ok(p)
     }
+}
+/// Bounded, optional FITQ Adreno split. Shared with the calibration round-trip test.
+pub fn plan_columns(reader: std::io::Result<impl std::io::Read>, n: usize) -> usize {
+    use std::io::Read;
+    let read = || -> io::Result<usize> {
+        let file = match reader {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            v => v?,
+        };
+        let mut json = String::new();
+        file.take(65537).read_to_string(&mut json)?;
+        if json.len() > 65536 {
+            return Err(io::Error::other("oversized plan"));
+        }
+        let plan: PlanProfile = json.parse()?;
+        Ok(plan.split_rows(n as u64) as usize)
+    };
+    read().unwrap_or_else(|e| {
+        eprintln!("warning: ignoring plan.json ({e}), using GPU-only head");
+        0
+    })
 }
 #[test]
 fn plan_schema() {
@@ -466,7 +540,7 @@ fn plan_schema() {
     }
     p.gpu_cpu_split_pct = 51;
     assert!(p.to_string().parse::<PlanProfile>().is_err());
-    p.schema = 3;
+    p.schema = 4;
     p.gpu_cpu_split_pct = 0;
     assert!(p.to_string().parse::<PlanProfile>().is_err());
 }

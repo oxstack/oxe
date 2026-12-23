@@ -168,6 +168,15 @@ impl Native {
                     }
                     let budget = available()?;
                     let checkpoint = Checkpoint::open(&path, budget)?;
+                    let bytes = checkpoint.budget(ctx)?.resident;
+                    crate::routing::configure_weights(
+                        bytes,
+                        bytes,
+                        true,
+                        None,
+                        ctx,
+                        Default::default(),
+                    );
                     let pool =
                         qwen4exp::fitq_experts::quiet_pool(threads.0.unwrap_or_else(|| {
                             sched::online_allowed_cpus()
@@ -206,6 +215,13 @@ impl Native {
                     } else {
                         132 << 20
                     };
+                    if reserved > 0 {
+                        crate::routing::opened(if backend == Some("emu") {
+                            "Hexagon emulator"
+                        } else {
+                            "Hexagon NPU prefill"
+                        });
+                    }
                     let mut session = Engine::new(
                         &checkpoint,
                         ctx,
@@ -276,6 +292,23 @@ impl Native {
                         budget
                     };
                     let mut session = NemoFitq::open(&path, residency, ctx, budget)?;
+                    let bytes = session.budget().mapped;
+                    crate::routing::configure_weights(
+                        bytes,
+                        bytes,
+                        true,
+                        None,
+                        ctx,
+                        Default::default(),
+                    );
+                    #[cfg(feature = "npu-prefill")]
+                    if stage.is_some() {
+                        crate::routing::opened(if backend == Some("emu") {
+                            "Hexagon emulator"
+                        } else {
+                            "Hexagon NPU prefill"
+                        });
+                    }
                     target_loop(requests, replies, |reset, ids| {
                         if reset {
                             session.reset()
@@ -313,6 +346,15 @@ impl Native {
             let checkpoints = if depth > 5 { depth * (80 << 20) } else { 0 };
             let budget = available()?;
             let weights = model.active_weights()?;
+            // Qwen4 selects eight of its 256 experts per token.
+            crate::routing::configure_weights(
+                weights.fixed.saturating_add(weights.experts),
+                weights.fixed.saturating_add(weights.experts / 32),
+                true,
+                None,
+                ctx,
+                Default::default(),
+            );
             let estimate = |npu| {
                 FitqAdmissionEstimate::new(
                     weights,
@@ -432,6 +474,12 @@ impl Native {
                             }
                             stage
                         };
+                        crate::routing::opened(match (kind, gpu) {
+                            ("emu", true) => "Hexagon emulator + Adreno",
+                            ("emu", false) => "Hexagon emulator",
+                            (_, true) => "Hexagon NPU prefill + Adreno",
+                            (_, false) => "Hexagon NPU prefill",
+                        });
                         eprintln!("FITQ active prefill backend {kind}");
                         run(
                             requests,
@@ -446,6 +494,9 @@ impl Native {
                     Err(e) if kind == "auto" => eprintln!("FITQ CPU fallback: {e}"),
                     Err(e) => return Err(io::Error::other(e)),
                 }
+            }
+            if gpu {
+                crate::routing::opened("CPU + Adreno");
             }
             run(
                 requests,

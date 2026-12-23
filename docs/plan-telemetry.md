@@ -1,11 +1,15 @@
 # Calibrated decode and Arcade
 
-The native GGUF server reads the configuration directory’s `plan.json` once
+The GGUF, Qwen4, FITQ2 and Nano engines read the configuration directory’s `plan.json` once
 at startup. A missing or invalid plan leaves the engine defaults in place.
 The public profile supplies `core_team` (legacy `workers`) and
-`gpu_cpu_split_pct`. This checkout’s calibration writer produces schema 2.
-The router also accepts the common fields in schema 3. It reads these
-optional measurements when present.
+`gpu_cpu_split_pct`. The writer produces schema 3. The router and FITQ Adreno head also
+accept schema 2 and legacy worker reports. For example, to use a measured
+25% split with four expected runs, 1.5 ms saved per run and a 3 ms pack cost,
+run `oxe calibrate --plan --accelerator adreno --gpu-cpu-split 25 --forecast 4 1.5 3`.
+Without an explicit accelerator, Snapdragon X and positive GPU splits select
+Adreno planning. Other hosts use CPU planning. The default forecast is zero
+because the bandwidth sweep does not measure packing costs.
 
 | Field | Use |
 | --- | --- |
@@ -13,10 +17,10 @@ optional measurements when present.
 | `accelerator` | `metal`, `adreno`, `hexagon_v73` or `hexagon_v81` for prefill planning. |
 | `available_ram_bytes`, `cgroup_free`, `memory_bytes` | Smallest supplied budget for planning. Live admission remains authoritative. |
 | `nvme_gbps` | Positive measured storage bandwidth allows a two-bank recommendation for MoE when two active sets fit. |
-| `expected_reuse`, `saved_ms_per_run`, `pack_ms` | Enable idle cache work only when projected savings exceed packing cost. Include source hashing in the cost. |
+| `forecast` object with `expected_reuse`, `saved_ms_per_run`, `pack_ms` (legacy top-level keys accepted) | Enable idle cache work only when projected savings exceed packing cost. Include source hashing in the cost. |
 
-The policy assumes a single strict request unless batching is explicitly
-configured. CLI placement, explicit CPU lists, draft settings and backend
+Startup uses strict defaults and the configured batch size. The reported
+policy follows the most recent decode mode. Prompt prefill stays strict. CLI placement, explicit CPU lists, draft settings and backend
 switches retain priority. The native loader can apply the team size,
 automatic NPU prefill on device builds, and file-backed streaming on
 memory-qualified MiniCPM5 loads. The GPU percentage and two-bank choice
@@ -25,8 +29,8 @@ staging and numerical gates.
 
 ## Reading live status
 
-`GET /v1/status` reports the same throughput object as `GET /health` and
-also exposes `throughput.silicon` fields at the top level. Arcade reads
+`GET /status` and `GET /v1/status` report the same throughput object as `GET /health` and
+also expose `throughput.silicon` fields at the top level. Arcade reads
 the existing controller stream. Its Home meter estimates effective
 weight bandwidth from active GGUF bytes per target pass divided by
 elapsed lead-worker time. A multi-row verification counts one weight pass.

@@ -4572,6 +4572,7 @@ impl<E: Engine> Worker<E> {
         n_cached: usize,
         folded_logits: Option<Vec<f32>>,
     ) -> Result<GenRun, GenError> {
+        crate::routing::decoding_mode(p.fast_mode);
         self.state_dirty = true;
         self.snaps_pending = true;
         let n = prompt.len();

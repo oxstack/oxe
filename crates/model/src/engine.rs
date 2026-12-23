@@ -7890,8 +7890,9 @@ impl<'a> Engine<'a> {
         let phases = self.phases_for_pool(pool);
         let cohorts = if n_seqs >= 2 && self.cohort != cohort::Mode::Off {
             let groups = cohort::group_by_image(&self.fork_range, seqs);
-            if self.cohort == cohort::Mode::Auto
-                && !cohort::measured_shape(&groups[0], &metas[..n_seqs], pool.nthreads())
+            if self.cohort != cohort::Mode::On
+                && (!self.cohort.auto_team(pool.nthreads())
+                    || !cohort::measured_shape(&groups[0], &metas[..n_seqs]))
             {
                 [cohort::Group::default(); MAX_BATCH_SLOTS]
             } else {

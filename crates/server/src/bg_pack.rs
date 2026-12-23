@@ -84,15 +84,40 @@ fn run(g: &Gate, model: &Path, dir: &Path) -> oxw::Result<u8> {
     let Some(t) = route.panel.clone() else {
         return Ok(0);
     };
-    let layout = match route.policy.map(|p| p.prefill) {
-        Some(oxe_ir::plan::BackendKind::Gpu) => Layout::GpuVec4Aligned,
-        Some(oxe_ir::plan::BackendKind::Npu) => Layout::HmxV73Tile,
-        _ => return Ok(0),
-    };
-    let Some(cost) = route.forecast else {
+    let Some((layout, cost)) = eligible(crate::routing::policy(), route.forecast) else {
         return Ok(0);
     };
     pack_tiles(g, model, dir, t, layout, cost)
+}
+
+/// A validated plan must select an accelerator layout and recover the
+/// packing cost before the worker spends any I/O hashing source weights.
+pub fn eligible(
+    policy: Option<oxe_ir::router::AutoRoutePolicy>,
+    forecast: Option<oxe_core::calibrate::PackForecast>,
+) -> Option<(Layout, packer::Forecast)> {
+    let layout = match policy?.prefill {
+        oxe_ir::plan::BackendKind::Gpu => Layout::GpuVec4Aligned,
+        oxe_ir::plan::BackendKind::Npu => Layout::HmxV73Tile,
+        _ => return None,
+    };
+    let f = forecast?;
+    let cost = packer::Forecast {
+        expected_reuse: f.expected_reuse,
+        saved_ms_per_run: f.saved_ms_per_run,
+        pack_ms: f.pack_ms,
+    };
+    profitable(cost).then_some((layout, cost))
+}
+
+fn profitable(cost: packer::Forecast) -> bool {
+    packer::should_pack(
+        cost.expected_reuse,
+        cost.saved_ms_per_run,
+        cost.pack_ms,
+        0,
+        0,
+    )
 }
 
 fn pack_tiles(
@@ -104,13 +129,7 @@ fn pack_tiles(
     cost: packer::Forecast,
 ) -> oxw::Result<u8> {
     // Only spend an entire source hash when calibration forecasts a win.
-    if !packer::should_pack(
-        cost.expected_reuse,
-        cost.saved_ms_per_run,
-        cost.pack_ms,
-        0,
-        0,
-    ) {
+    if !profitable(cost) {
         return Ok(0);
     }
     g.check()?;

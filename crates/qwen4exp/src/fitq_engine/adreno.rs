@@ -448,30 +448,13 @@ fn calibrated_columns(n: usize) -> Result<usize> {
         n,
     ))
 }
-fn plan_columns(reader: std::io::Result<impl std::io::Read>, n: usize) -> usize {
-    use std::io::Read;
-    let read = || -> Result<usize> {
-        let file = match reader {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            v => v?,
-        };
-        let mut json = String::new();
-        file.take(65537).read_to_string(&mut json)?;
-        if json.len() > 65536 {
-            return Err(invalid());
-        }
-        let plan: oxe_core::calibrate::PlanProfile = json.parse()?;
-        Ok(plan.split_rows(n as u64) as usize)
-    };
-    read().unwrap_or_else(|e| {
-        eprintln!("warning: ignoring plan.json ({e}), using GPU-only head");
-        0
-    })
-}
+use oxe_core::calibrate::plan_columns;
 #[test]
 fn calibrated_split_is_optional_and_bounded() {
     let json = br#"{"schema":2,"core_team":6,"gpu_cpu_split_pct":25}"#;
     assert_eq!(plan_columns(Ok(&json[..]), 2048), 512);
+    let current=br#"{"schema":3,"core_team":6,"accelerator":"adreno","gpu_cpu_split_pct":25,"forecast":{"expected_reuse":4,"saved_ms_per_run":1.5,"pack_ms":3}}"#;
+    assert_eq!(plan_columns(Ok(&current[..]), 2048), 512);
     assert_eq!(plan_columns(Ok(&b"{"[..]), 2048), 0);
     let mut oversized = json.to_vec();
     oversized.resize(65537, b' ');

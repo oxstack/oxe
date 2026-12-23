@@ -944,6 +944,19 @@ impl NemoSession {
         Ok(peer)
     }
 
+    /// Report initialized accelerators after admission and fallback.
+    pub fn active_backend(&self) -> &'static str {
+        #[cfg(feature = "npu-prefill")]
+        if self.graph.shared.hmx.is_some() {
+            return "Hexagon NPU prefill";
+        }
+        #[cfg(target_os = "macos")]
+        if crate::metal::enabled() {
+            return "Metal prefill";
+        }
+        "CPU"
+    }
+
     /// Clone the model handle so another thread can open independent chats.
     pub fn shared(&self) -> Arc<NemoShared> {
         self.graph.shared.clone()

@@ -581,6 +581,25 @@ async fn handle(
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
         }
+        (&Method::GET, "/status" | "/v1/status") => {
+            host.refresh_child_throughput().await;
+            let mut status = host.health_body();
+            status["throughput"] = host.discovery()["throughput"].take();
+            if let Some(fields) = status["throughput"]["silicon"].as_object().cloned() {
+                status.as_object_mut().unwrap().extend(fields);
+            }
+            let peers = server::routing::local_peers();
+            if !peers.is_empty()
+                || host
+                    .mesh_worker
+                    .get()
+                    .is_some_and(|w| w.decoding.load(Ordering::Acquire))
+            {
+                status["active_backend"] = json!("CPU");
+            }
+            status["mesh_peers"] = json!(peers);
+            json_response(StatusCode::OK, status)
+        }
         (&Method::GET, "/props" | "/_local/status") => {
             host.refresh_child_throughput().await;
             json_response(StatusCode::OK, host.discovery())
@@ -2374,7 +2393,24 @@ struct Host {
     ticker: AtomicBool,
 }
 
-// Compare names against the resolved child environment so prefix rules and
+fn child_environment(lookup: impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
+    [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "LANG",
+        "LC_ALL",
+    ]
+    .into_iter()
+    .chain(server::startup_check::runtime_keys())
+    .filter_map(|key| lookup(key).map(|v| (key.to_owned(), v)))
+    .collect()
+}
+
+// Compare names against the resolved child environment so runtime keys and
 // models.toml entries stay in sync. Never format parent values.
 fn ignored_names(
     names: impl IntoIterator<Item = OsString>,
@@ -2469,215 +2505,9 @@ impl Host {
         let mut auths = BTreeMap::new();
         // The child runs with a cleared environment. Forward only the harmless base it needs
         // to resolve its own caches; credentials and arbitrary ambient variables stay out.
-        let mut base_environment = BTreeMap::new();
-        for key in [
-            "HOME",
-            "PATH",
-            "TMPDIR",
-            "XDG_RUNTIME_DIR",
-            "XDG_CACHE_HOME",
-            "XDG_CONFIG_HOME",
-            "LANG",
-            "LC_ALL",
-            "OXN_ATTENDED",
-            "OXN_W4A8_MOE",
-            "OXN_W8A8",
-            "OXN_NEMO_MXFP4_HMX",
-            "OXE_NPU_ATTN",
-            "OXE_NPU_ATTN_HYBRID_GPU_PERMILLE",
-            "OXE_NPU_ATTN_HYBRID_UA_GPU_PERMILLE",
-            "OXE_NPU_ATTN_HYBRID_CPU_PERMILLE",
-            "OXE_NPU_MOE",
-            "OXE_NPU_TRIPLE_MOE",
-            "OXE_KLEIN_SELECTIVE",
-            "OXE_KLEIN_METAL",
-            "OXE_VAE_HMX",
-            "OXE_TRIPLE_AUDIT",
-            "OXE_METAL",
-            "OXE_MINI_METAL_DECODE",
-            "OXE_MINI_METAL_FLASH",
-            "OXE_MINI_METAL_VERIFY",
-            "OXE_MINI_METAL_DSPARK",
-            "OXE_SME2_ROUTERS",
-            "OXE_METAL_BATCH_QSA",
-            "OXE_MINI_METAL_PANEL8",
-            "OXE_MINI_METAL_SPANS",
-            "OXE_NEMO_METAL_BUCKETS",
-            "OXE_MLX_EXPERT_BUCKETS",
-            "OXE_MLX_DIRECT_AUDIT",
-            "OXE_QWEN4_METAL_SWARM",
-            "OXE_WEIGHTS",
-            "OXE_WEIGHTS_BACKING",
-            "OXE_THP",
-            "OXE_KV_TYPE",
-            "OXE_HTTP_BATCH",
-            "OXE_BATCH_SPEC",
-            "OXE_SPEC_SERIES",
-            "OXE_QWEN4_MULTI_BATCH",
-            "OXE_VK_ATTN_F16",
-            "OXE_ATTN_FUSED_MIN_KV",
-            "OXE_HTTP_BATCH_US",
-            "FASTRPC_LIB",
-            "DSP_LIBRARY_PATH",
-            "OXE_WORKSPACE_SAM",
-            "OXE_ONLINE_FAST_WEIGHTS",
-            "OXE_ASYNC_DRAFT_OVERLAP",
-            "OXE_METAL_KV_Q8_SELF",
-            "OXE_METAL_LONG_CHAIN_SEGMENT",
-            "OXE_TURN_STATE_LADDER",
-            "OXE_TURN_STATE_LADDER_MB",
-            "OXE_FAIR_QUANTUM_MS",
-            "OXE_COMPILER_ORACLE",
-            "OXE_QUANTUM_FORK",
-            "OXE_FUTURE_TURN",
-            "OXE_FUTURE_TURN_ROOT",
-            "OXE_NEMO_DENSE_QUANT",
-            "OXE_NEMO_EAGLE3",
-            "OXE_COMPANION_TTL_SECS",
-            "OXE_NEMO_LAST_LAYER_TAIL",
-            // Leave coarse-2 off unless the parent requests on or auto.
-            "OXE_NEMO_MTP_COARSE2",
-            "OXE_NEMO_MTP_2BIT_SCREEN",
-            "OXE_NEMO_MTP_2BIT_K",
-            "OXE_NEMO_MTP_Q4",
-            "OXE_NEMO_LMHEAD_EARLY_DROP",
-            "OXE_BATCH_MAX_SEQS",
-            "OXE_NEMO_MAX_BATCH",
-            "OXE_NEMO_EXPERT_RENDEZVOUS",
-            "OXE_QWEN4_HYBRID_COHORT",
-            "OXE_EXPERT_RENDEZVOUS",
-            "OXE_COHORT_KV_HYBRID",
-            "OXE_NEMO_SPIN_POOL",
-            "OXE_NEMO_METAL",
-            "OXE_NEMO_METAL_ASYNC",
-            "OXE_NEMO_METAL_OXMX4Z",
-            "OXE_NO_DIRECT_QGEMM",
-            "OXE_METAL_STEP_TILES",
-            "OXE_NEMO_METAL_SPARSE_W2",
-            "OXE_NEMO_METAL_SPECTRAL_W1",
-            "OXE_NEMO_MXFP4_ZIP",
-            "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
-            "OXE_NEMO_W1_SIGMA_PRUNE",
-            "OXE_NEMO_SLRU",
-            "OXE_NEMO_ROUTE_PREFETCH",
-            "OXE_NEMO_SPECTRAL_W1",
-            "OXE_NEMO_REGISTERED_IO",
-            "OXE_NEMO_RING",
-            "OXE_KLEIN_VULKAN_ATTN",
-            "OXE_VAE_VULKAN_ATTN",
-            "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
-            "OXE_NEMO_CURATED",
-            "OXE_NEMO_SAM_MAX_DRAFT",
-            "OXE_QWEN4_ONLINE_DISTILL",
-            "OXE_QWEN4_ONLINE_DISTILL_INTERVAL",
-            "OXE_QWEN4_ONLINE_DISTILL_SAVE",
-            "OXE_QWEN4_VTCM_DRAFTER",
-            "OXE_QWEN4_VERIFY_HMX",
-            "OXE_NEMO_ONLINE_DISTILL",
-            "OXE_NEMO_ONLINE_DISTILL_INTERVAL",
-            "OXE_NEMO_ONLINE_DISTILL_SAVE",
-            "OXE_NEMO_VTCM_DRAFTER",
-            "OXE_NEMO_HMX_DSA",
-            "OXN_NEMO_GDP_HVX",
-            "OXE_NEMO_HMX_PREFILL",
-            "OXE_NEMO_HMX_WIDE_KBLK",
-            "OXE_NEMO_HMX_2PASS",
-            "OXE_NEMO_MIXER_TILE",
-            "OXE_NEMO_HMX_EXPERTS",
-            "OXN_NEMO_MXFP4_HMX",
-            "OXE_NEMO_HMX_EXPERT_MIN_ROWS",
-            "OXE_NEMO_HMX_EXPERT_FRAC",
-            "OXE_NEMO_PREFILL_BATCH",
-            "OXE_NEMO_IO_CPUS",
-            "OXE_NEMO_PREFILL_IO_CPUS",
-            "OXE_NEMO_DECODE_CORES",
-            "OXE_THREADS",
-            "OXE_METAL_MMA_PREFILL",
-            "OXE_METAL_PLE_ASYNC_L0",
-            "OXE_METAL_HEAD_EARLY_STOP",
-            "OXE_QWEN4_PLE_PERSIST_CACHE_MB",
-            "OXE_QWEN4_PLE_PACKED",
-            "OXE_QWEN4_THREADS",
-            "OXE_QWEN4_DECODE_THREADS",
-            "OXE_NEMO_DECODE_THREADS",
-            "OXE_NEMO_THREADS",
-            "OXE_NEMO_DRAFT_VOCAB",
-            "OXE_NEMO_LATIN_VOCAB_ONLY",
-            "OXE_QWEN4_LATIN_VOCAB_ONLY",
-            "OXE_NEMO_DRAFT_CONF",
-            "OXE_NEMO_MTP_CONFIDENCE",
-            "OXE_NEMO_GDP_PREFIX",
-            "OXE_NEMO_DRAFT_RESIDENT_K",
-            "OXE_NEMO_DRAFT_RAW",
-            "OXE_NEMO_MISS_GATE",
-            "OXE_NEMO_MISS_GATE_MAX_COLD",
-            "OXE_NEMO_MTP_MAX_DEPTH",
-            "OXE_NEMO_ATTN_PREFETCH",
-            "OXE_NEMO_ORACLE_PREFETCH",
-            "OXE_NEMO_ORACLE_HORIZON",
-            "OXE_QWEN4_ATTN_PREFETCH",
-            "OXE_NEMO_EXPERT_OVERLAP",
-            "OXE_NEMO_MTP_SLOTS",
-            "OXE_HYPIC_STITCH",
-            "OXE_NEMO_PACK_CACHE",
-            "OXE_NEMO_PACK_VERIFY",
-            "OXE_NEMO_ROUTE_TRACE",
-            "OXE_NEMO_LAN_ADDR",
-            "OXE_NEMO_LAN_QUICKACK",
-            "OXE_NEMO_LAN_BUSY_POLL_US",
-            "OXE_TOOL_ESCAPE_SAM",
-            "OXE_TOOL_SCHEMA_SPEC",
-            "OXE_MESH_WAVEFRONT",
-            "OXE_MESH_THUNDERBOLT_PREF",
-            "OXE_NEMO_FLEET_SPEC_AHEAD",
-            "OXE_NEMO_STQ_PATH",
-            "OXE_NEMO_KV_FP8",
-            "OXE_KV_TQ4",
-            "OXE_ADAPTIVE_DRAFTER",
-            "OXE_HOT_REWIND_RING",
-            "OXE_HOT_REWIND_RING_MB",
-            "OXE_SNAPSHOT_DELTA_ZSTD",
-            "OXE_NEMO_STATS",
-            "OXE_QWEN4_OXQ2H",
-            "OXE_QWEN4_OXQ2H_SKIP_R4",
-            "OXE_QWEN4_STQ",
-            "OXE_QWEN4_STQ_PATH",
-            "OXE_QWEN4_STQ_SIDECAR",
-            "OXE_QWEN4_LAST_LAYER_TAIL",
-            "OXE_QWEN4_MTP_2BIT_SCREEN",
-            "OXE_QWEN4_MTP_2BIT_K",
-            "OXE_QWEN4_MTP_TAIL",
-            "OXE_QWEN4_NVME_KV",
-            "OXE_QWEN4_NVME_KV_CACHE_MB",
-            "OXE_QWEN4_KV_PAGE_DIR",
-        ] {
-            if let Some(value) = lookup(key) {
-                base_environment.insert(key.to_string(), value);
-            }
-        }
-        for (name, _) in std::env::vars_os() {
-            let Some(key) = name.to_str() else {
-                continue;
-            };
-            if let Some(suffix) = key.strip_prefix("OXE_") {
-                if [
-                    "NPU_ATTN_HYBRID_",
-                    "VK_",
-                    "METAL_",
-                    "MINI_METAL_",
-                    "WEIGHTS",
-                    "ATTN",
-                    "HTTP_BATCH",
-                ]
-                .iter()
-                .any(|prefix| suffix.starts_with(prefix))
-                {
-                    if let Some(value) = lookup(key) {
-                        base_environment.insert(key.to_owned(), value);
-                    }
-                }
-            }
-        }
+        let mut base_environment = child_environment(&lookup);
+        // Resolve once per catalog, never on the request path. Arcade and login
+        // services both start this router, so neither needs a frozen settings copy.
         // Resolve once per catalog, never on the request path. Arcade and login
         // services both start this router, so neither needs a frozen settings copy.
         let settings = crate::preferences::load().unwrap_or_default();
@@ -4816,6 +4646,79 @@ margin_bytes = 1
             ),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn documented_runtime_environment_survives_scrubbing() {
+        let host = super::Host::with_child_env(long_context_config(), None, |key| {
+            (key.starts_with("OX") || key == "SSH_AUTH_SOCK").then(|| format!("value-{key}"))
+        })
+        .unwrap();
+        let env = &host.models["demo"].config.environment;
+        for key in server::startup_check::runtime_keys() {
+            let value = format!("value-{key}");
+            assert_eq!(host.base_environment.get(key), Some(&value), "{key}");
+            // The stub must not activate the Qwen-only pager. Admission
+            // resolves this one switch separately for each model.
+            if key != "OXE_QWEN4_NVME_KV" {
+                assert_eq!(
+                    env.get(std::ffi::OsStr::new(key)).and_then(|v| v.to_str()),
+                    Some(value.as_str()),
+                    "{key}"
+                );
+            }
+        }
+        for line in include_str!("../../../docs/ENVIRONMENT.md").lines() {
+            let Some(key) = line
+                .strip_prefix("| `")
+                .and_then(|s| s.split_once('`'))
+                .map(|(k, _)| k)
+            else {
+                continue;
+            };
+            if !(key.starts_with("OXE_") || key.starts_with("OXN_"))
+                || line.ends_with(" build |")
+                || (line.ends_with(" test |") && key != "OXE_FITQ_DECODE_3WAY")
+                || matches!(
+                    key,
+                    "OXE_API_KEY"
+                        | "OXE_API_KEY_FILE"
+                        | "OXE_AUDIO_EXCLUSIVE"
+                        | "OXE_CHANNEL"
+                        | "OXE_CLUSTER_GATE_URL"
+                        | "OXE_CLUSTER_IROH_KEY"
+                        | "OXE_CLUSTER_IROH_LOCAL"
+                        | "OXE_CLUSTER_JOIN_KEY_FILE"
+                        | "OXE_CLUSTER_RELAY_URL"
+                        | "OXE_MODELS_DIR"
+                        | "OXE_MODEL_DIR"
+                        | "OXE_MODEL_SHA256"
+                        | "OXE_SERVE_FAKE_MEMORY"
+                        | "OXE_UPDATE_BASE_URL"
+                        | "OXE_UPDATE_CHANNEL"
+                        | "OXE_WITH_MODEL"
+                )
+            {
+                continue;
+            }
+            assert!(host.base_environment.contains_key(key), "{key}");
+        }
+        for key in [
+            "OXE_API_KEY",
+            "OXE_API_KEY_FILE",
+            "OXE_CLUSTER_IROH_KEY",
+            "OXE_METAL_SECRET",
+            "OXN_TOKEN",
+            "OXE_TEST_MODEL",
+            "OXE_MODEL_SHA256",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert_ne!(
+                env.get(std::ffi::OsStr::new(key)).and_then(|v| v.to_str()),
+                Some(format!("value-{key}").as_str()),
+                "{key}"
+            );
+        }
     }
 
     #[test]

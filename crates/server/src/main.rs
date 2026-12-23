@@ -1356,7 +1356,12 @@ fn main() {
                 } else {
                     match model::desc::ModelDesc::from_header(&gguf.header) {
                         Ok(desc) => {
-                            server::routing::configure(&gguf, &desc, n_ctx);
+                            server::routing::configure(
+                                &gguf,
+                                Some(&desc),
+                                n_ctx,
+                                Default::default(),
+                            );
                             #[cfg(feature = "npu-device")]
                             {
                                 mini_npu = model::npu_prefill::native_multi_pd_eligible(&desc);
@@ -1387,6 +1392,22 @@ fn main() {
                      oxe-server: pass --engine stub (protocol/template tests only, no weights) to serve without a model."
                 );
                 std::process::exit(1)
+            }
+        }
+    }
+    if matches!(engine.as_str(), "qwen4" | "nemochonk") {
+        if let Ok(g) = gguf::Gguf::open(&model) {
+            server::routing::configure(&g, None, n_ctx, Default::default());
+        } else if engine == "nemochonk" {
+            if let Ok(bytes) = nemoexp::inspect(model.as_ref()) {
+                server::routing::configure_weights(
+                    bytes,
+                    bytes,
+                    true,
+                    None,
+                    n_ctx,
+                    Default::default(),
+                );
             }
         }
     }
@@ -1769,6 +1790,7 @@ fn main() {
                         eprintln!("Nano: {e}");
                         std::process::exit(1)
                     });
+            server::routing::opened(eng.active_backend());
             if std::env::var("OXE_NEMO_CURATED").as_deref() == Ok("1") {
                 eng.curate_draft_vocab(&tok);
             }
@@ -2436,6 +2458,8 @@ fn main() {
             } else {
                 None
             };
+            let backend = backend.unwrap_or_else(|| server::routing::backend("qwen4", &arithmetic));
+            server::routing::opened(backend);
             status["active_backend"] = serde_json::json!(backend);
             if let Some((slots, total)) = eng.expert_residency() {
                 status["expert_slots_per_layer"] = serde_json::json!(slots);
@@ -2719,6 +2743,7 @@ fn serve<E: Engine>(
     mtp_sampled: bool,
     mut access: server::http::Access,
 ) {
+    server::routing::opened(server::routing::backend(&engine, &eng.arith_id()));
     let mut w = Worker::new(eng, sess.checkpoints);
     w.ubatch = ubatch;
     w.spec_table = spec_table;

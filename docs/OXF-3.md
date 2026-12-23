@@ -91,7 +91,7 @@ and their admission limits unchanged.
 `oxe calibrate --plan --json` measures each available team in the fixed
 sweep, including 6, 7, 8, 10 and 12 where available. The highest measured
 stream bandwidth selects `core_team`. The command atomically writes a
-schema 2 profile to `oxe/plan.json` in the config directory. Use
+schema 3 profile to `oxe/plan.json` in the config directory. Use
 `--write PATH` to save an independent candidate and `oxe settings plan
 [PATH]` to validate and display it. A legacy JSON report with `workers`
 is readable as schema 1. The flat `oxe.toml` workflow is unchanged.
