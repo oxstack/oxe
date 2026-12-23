@@ -756,3 +756,30 @@ pub(crate) fn qwen36_tokenizer() -> tokenizer::Tokenizer {
         .collect();
     tokenizer::Tokenizer::from_metadata(&metadata).unwrap()
 }
+
+#[tokio::test]
+async fn silicon_status_keeps_health_and_throughput() {
+    let st = synthetic_state("ok", 4096, None);
+    for path in ["/health", "/v1/status"] {
+        let Reply::Json(200, body) = handle(st.clone(), "GET", path, "", &[]).await else {
+            panic!("status unavailable")
+        };
+        assert_eq!(body["status"], "ok");
+        let live = &body["throughput"];
+        assert!(live["phase"].is_string());
+        for field in [
+            "achieved_gbps",
+            "roof_gbps",
+            "roof_pct",
+            "active_backend",
+            "critical_path_breakdown",
+            "oxf3_pack_state",
+            "mesh_peers",
+        ] {
+            assert!(live["silicon"].get(field).is_some());
+            if path == "/v1/status" {
+                assert_eq!(body.get(field), live["silicon"].get(field));
+            }
+        }
+    }
+}

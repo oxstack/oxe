@@ -724,7 +724,12 @@ async fn discover(nodes: &[Node]) -> Vec<Report> {
 fn summary(reports: &[Report]) -> Value {
     let healthy = reports.iter().filter(|r| r.healthy);
     let total = |f: fn(&Report) -> u64| healthy.clone().map(f).fold(0, u64::saturating_add);
-    json!({"nodes":reports,"healthy":healthy.clone().count(),"total":reports.len(),
+    let peers: Vec<_> = reports
+        .iter()
+        .filter(|r| r.iroh_origin.is_some() || r.lease_ttl_secs.is_some())
+        .map(|r| json!({"healthy":r.healthy,"state":r.state}))
+        .collect();
+    json!({"mesh_peers":peers,"nodes":reports,"healthy":healthy.clone().count(),"total":reports.len(),
         "active_streams":total(|r|r.active_streams),"queued_requests":total(|r|r.queued_requests),
         "available_memory_bytes":total(|r|r.available_memory_bytes.unwrap_or(0)),
         "memory_reporting_nodes":healthy.filter(|r|r.available_memory_bytes.is_some()).count()})
@@ -1420,7 +1425,7 @@ impl Router {
                     error(StatusCode::SERVICE_UNAVAILABLE, "no healthy nodes")
                 };
             }
-            (&Method::GET, "/_cluster/status") => {
+            (&Method::GET, "/_cluster/status" | "/v1/status") => {
                 let snapshot = self.snapshot();
                 let mut result = summary(&snapshot);
                 result["shared_prefill"] = self.shared.status(&snapshot);
@@ -1703,6 +1708,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mesh_summary_excludes_standalone_and_private_details() {
+        let local = node("local", 0, 1);
+        let mut remote = node("remote", 0, 1);
+        remote.lease_ttl_secs = Some(15);
+        remote.state = "online".into();
+        let report = summary(&[local, remote]);
+        assert_eq!(
+            report["mesh_peers"],
+            json!([{"healthy":true,"state":"online"}])
+        );
+        assert_eq!(report["total"], 2);
+    }
     #[test]
     fn fleet_catalog_requires_consistent_route_identity() {
         for (kind, mode) in [("image", "fast"), ("audio", "strict"), ("text", "turbo")] {

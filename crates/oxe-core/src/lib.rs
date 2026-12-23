@@ -7,6 +7,7 @@ pub mod plan;
 pub mod receipt;
 pub mod state;
 pub mod tape;
+pub mod telemetry;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]

@@ -5,6 +5,16 @@ use super::*;
 mod rendering {
     use super::*;
     #[test]
+    fn roof_is_live_and_clamps_bar_only() {
+        let mut local = json!({"hardware":{"throughput":{"phase":"decode","silicon":{"achieved_gbps":150,"roof_gbps":135,"active_backend":"CPU"}}}});
+        let (text, bar) = roof_gauge(&local).unwrap();
+        assert!(text.contains("CPU") && text.contains("111%"));
+        assert_eq!(bar, 1.);
+        local["hardware"]["throughput"]["phase"] = "idle".into();
+        assert!(roof_gauge(&local).is_none());
+        assert!(roof_gauge(&Json::Null).is_none());
+    }
+    #[test]
     fn capability_labels_require_reported_data() {
         assert_eq!(latin_status(&Json::Null), None);
         assert_eq!(

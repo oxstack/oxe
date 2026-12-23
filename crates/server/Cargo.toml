@@ -11,10 +11,12 @@ name = "oxe-server"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dependencies]
 oxe-core = { path = "../oxe-core" }
+oxe-ir = { path = "../oxe-ir" }
+oxw = { path = "../oxw" }
 arc-swap = "1"
 oxe-control = { path = "../oxe-control" }
 zstd = { version = "0.13", default-features = false }

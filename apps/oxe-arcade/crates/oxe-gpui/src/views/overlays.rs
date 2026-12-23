@@ -46,6 +46,25 @@ impl OxeArcadeView {
         } else if let Some(addr) = &f.address {
             modal = modal
                 .child(title("Copy Pairing Details").text_size(px(18.)))
+                .child(key(
+                    p,
+                    "Copy Private Invite (includes Join Key)",
+                    true,
+                    cx,
+                    |v, _, cx| {
+                        if let Some(addr) = &v.fleet.address {
+                            v.fleet.status = match crate::fleet::copy_key() {
+                                Ok(key) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                                        "oxe-pair-v1 {addr} {key}"
+                                    )));
+                                    "Invite copied · Share privately"
+                                }
+                                Err(e) => e,
+                            };
+                        }
+                    },
+                ))
                 .child(label("1   MASTER ADDRESS", p.secondary))
                 .child(label(addr.clone(), p.text))
                 .child(key(p, "Copy Address", false, cx, |v, _, cx| {

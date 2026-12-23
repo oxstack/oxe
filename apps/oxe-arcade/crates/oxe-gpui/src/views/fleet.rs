@@ -1,4 +1,5 @@
 use super::*;
+use gpui::prelude::FluentBuilder;
 
 impl OxeArcadeView {
     pub(super) fn fleet(&self, cx: &Cx) -> Div {
@@ -61,12 +62,35 @@ impl OxeArcadeView {
         if self.fleet.agent.is_some() {
             actions = actions.child(key(p, "Disconnect", false, cx, |v, _, cx| v.disconnect(cx)));
         } else if !self.fleet.stopping {
+            actions = actions.child(key(p, "Join from Private Invite", true, cx, |v, w, cx| {
+                let item = cx.read_from_clipboard().and_then(|item| item.text());
+                let Some((addr, secret)) = item.as_deref().and_then(crate::fleet::invitation)
+                else {
+                    v.fleet.status = "Copy a private Mesh invite first";
+                    return;
+                };
+                v.mesh
+                    .update(cx, |s, cx| s.set_value(addr.to_owned(), w, cx));
+                v.join_key
+                    .update(cx, |s, cx| s.set_value(secret.to_owned(), w, cx));
+                v.start_fleet(true, w, cx);
+            }));
             actions = actions.child(key(p, "Start as Fleet Master", false, cx, |v, w, cx| {
                 v.start_fleet(false, w, cx)
             }));
         }
         col()
             .child(actions.child(label(self.fleet.status, p.secondary)))
+            .when(cluster, |v| {
+                v.child(label(
+                    format!(
+                        "Mesh · {} of {} nodes online",
+                        nodes.iter().filter(|n| n["healthy"] == true).count(),
+                        nodes.len()
+                    ),
+                    p.secondary,
+                ))
+            })
             .child(
                 row()
                     .items_stretch()

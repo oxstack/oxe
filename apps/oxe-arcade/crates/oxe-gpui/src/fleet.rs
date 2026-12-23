@@ -322,3 +322,24 @@ mod tests {
         ));
     }
 }
+
+/// Only accept a private invitation on an explicit click. HTTP stays in the
+/// manual flow with its transport warning and peer pin.
+pub fn invitation(text: &str) -> Option<(&str, &str)> {
+    let (address, key) = text.trim().strip_prefix("oxe-pair-v1 ")?.split_once(' ')?;
+    (mesh_address(address) && valid_key(key)).then_some((address, key))
+}
+#[test]
+fn invitation_requires_mesh_and_valid_key() {
+    let addr = format!("oxe://{}", "a".repeat(64));
+    let key = "x".repeat(32);
+    let text = format!("oxe-pair-v1 {addr} {key}");
+    assert_eq!(invitation(&text), Some((addr.as_str(), key.as_str())));
+    for bad in [
+        format!("oxe-pair-v1 http://127.0.0.1 {key}"),
+        format!("oxe-pair-v1 {addr} short"),
+        format!("{text} extra"),
+    ] {
+        assert!(invitation(&bad).is_none())
+    }
+}
