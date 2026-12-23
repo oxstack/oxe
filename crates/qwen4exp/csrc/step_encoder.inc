@@ -1123,7 +1123,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 if(!ok) return false;
                 [cmd commit];
                 [cmd waitUntilCompleted];
-                if(cmd.status!=MTLCommandBufferStatusCompleted) { s.live=false; return false; }
+                if(cmd.status!=MTLCommandBufferStatusCompleted) {
+                    for(unsigned j=0;j<streams;++j) states[j]->live=false;
+                    return false;
+                }
             }
         }
         for(unsigned j=0;j<streams;++j) {

@@ -7856,7 +7856,7 @@ impl<'a> Engine<'a> {
                 })
                 .expect("packed resident MiniCPM5 command failed");
             let mut argmax = [u32::MAX; MAX_BATCH_ROWS];
-            for (i, row) in logits.chunks_exact(130560).enumerate() {
+            for (i, row) in logits.as_chunks::<130560>().0.iter().enumerate() {
                 assert!(row.iter().all(|v| v.is_finite()));
                 let mut best = (f32::NEG_INFINITY, u32::MAX);
                 let mut second = best;

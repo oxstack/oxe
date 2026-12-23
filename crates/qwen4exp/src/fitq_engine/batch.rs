@@ -155,7 +155,8 @@ impl FitqQwen4Engine<'_> {
             self.with_bank(c.slot.as_deref_mut(), |e| {
                 if e.broken
                     || e.last.is_empty()
-                    || c.ids.len() + c.neural > e.capacity - e.pos
+                    || e.identity != Some(e.backend(exec))
+                    || c.ids.len() + c.neural > e.capacity.saturating_sub(e.pos)
                     || c.ids.iter().any(|&id| id as usize >= e.s.vocab)
                 {
                     return Err(invalid());

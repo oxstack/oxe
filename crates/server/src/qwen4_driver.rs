@@ -41,7 +41,11 @@ pub(super) fn propose(
         if sam.len() < slot.prompt.len() {
             sam.extend_slice(&slot.prompt);
         }
-        sam.extend_slice(&slot.tokens[sam.len() - slot.prompt.len()..slot.tokens.len() - 1]);
+        let start = sam.len().saturating_sub(slot.prompt.len());
+        let end = slot.tokens.len().saturating_sub(1);
+        if start < end {
+            sam.extend_slice(&slot.tokens[start..end]);
+        }
         sam.try_draft(anchor, 6, 1, cap, &mut tokens);
         tokens.insert(0, anchor);
         let neural = if tokens.len() == 1 {

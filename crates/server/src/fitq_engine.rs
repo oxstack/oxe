@@ -758,7 +758,7 @@ impl BatchEngine for Native {
         false
     }
     fn continuous_http(&self) -> bool {
-        self.multi && !self.turbo
+        self.multi && !self.turbo && !self.accelerated
     }
     fn neural_depth(&self) -> usize {
         self.max_depth

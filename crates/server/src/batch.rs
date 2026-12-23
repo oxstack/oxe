@@ -2152,7 +2152,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     .saturating_add(oxe.additional_scratch_bytes(max_seqs));
                 let fork_neural = oxe.has_dspark_drafter()
                     && spec.budgets(engine_max_lanes, 1 + forks.ready.len()).1 > 0;
-if st.batch.packed && !fork_neural {
+                if st.batch.packed && !fork_neural {
                     let logits: Arc<[f32]> = std::mem::take(&mut forks.logits).into();
                     let lanes = std::mem::take(&mut forks.ready)
                         .into_iter()

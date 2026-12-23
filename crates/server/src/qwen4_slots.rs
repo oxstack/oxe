@@ -865,62 +865,8 @@ mod continuous {
             }
             Ok(experts.pause_prewarm())
         }
-    }
 
-    impl BatchEngine for Qwen4Engine {
-        type Chat = Chat;
-        fn continuous_cpu(&self) -> bool {
-            cfg!(all(target_os = "linux", target_arch = "aarch64")) && self.continuous_http()
-        }
-
-        fn continuous_http(&self) -> bool {
-            (cfg!(all(target_os = "linux", target_arch = "aarch64"))
-                || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                    && self.use_metal_steps()
-                    && std::env::var("OXE_QWEN4_METAL_SWARM").as_deref() == Ok("1")))
-                && !self.npu_active()
-                && self._gpu.is_none()
-                && self.profile_graph.is_none()
-                && self._experts.is_some()
-        }
-
-        fn chat_fits(&self, count: usize, history: usize, shared: usize) -> bool {
-            // Account for untouched KV in every context, the optional 32 MiB
-            // index directory, graph workspaces, and one joining prefill.
-            let overhead = if self.use_metal_steps() { 768 } else { 192 };
-            let bytes = self
-                .ctx
-                .state_bytes()
-                .saturating_add(overhead << 20)
-                .saturating_add(self.ctx.kv_pager_budget().map_or(0, |b| b.total_ram_bytes));
-            cow_pool::require(
-                cow_pool::headroom(),
-                &[
-                    cow_pool::reserve(self.context),
-                    bytes
-                        .saturating_mul(count)
-                        .saturating_sub(shared)
-                        .saturating_sub(self.ctx.cohort_credit()),
-                    history,
-                    512 << 20,
-                ],
-            )
-            .is_ok()
-        }
-
-        fn fork_chats(&self, count: usize, _limit: usize) -> Result<Vec<Chat>> {
-            (0..count)
-                .map(|_| {
-                    let mut peer = self.new_chat()?;
-                    peer.ctx.copy_state_from(&self.ctx).map_err(EngineError)?;
-                    // A target-only fork has no independent draft prefix.
-                    peer.parent.clear();
-                    Ok(peer)
-                })
-                .collect()
-        }
-
-        fn new_chat(&self) -> Result<Chat> {
+        fn new_chat_with_mtp(&self, init_mtp: bool) -> Result<Chat> {
             let experts = self
                 ._experts
                 .as_deref()
@@ -943,7 +889,7 @@ mod continuous {
                 );
             }
             ctx.set_expert_async(true);
-            let parent = if self.mtp.is_some() {
+            let parent = if init_mtp {
                 ctx.mtp_init().map_err(EngineError)?;
                 vec![0.; ctx.h_dim()]
             } else {
@@ -954,6 +900,67 @@ mod continuous {
                 ctx,
                 logits: vec![0.; self.n_vocab()],
             })
+        }
+    }
+
+    impl BatchEngine for Qwen4Engine {
+        type Chat = Chat;
+        fn continuous_cpu(&self) -> bool {
+            cfg!(all(target_os = "linux", target_arch = "aarch64")) && self.continuous_http()
+        }
+
+        fn continuous_http(&self) -> bool {
+            (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    && self.use_metal_steps()
+                    && std::env::var("OXE_QWEN4_METAL_SWARM").as_deref() == Ok("1")))
+                && !self.npu_active()
+                && self._gpu.is_none()
+                && self.profile_graph.is_none()
+                && self._experts.is_some()
+        }
+
+        fn chat_fits(&self, count: usize, history: usize, shared: usize) -> bool {
+            // Account for untouched KV in every context, optional per-peer MTP
+            // state, the 32 MiB index directory, graph workspaces, and one
+            // joining prefill.
+            let overhead = if self.use_metal_steps() { 768 } else { 192 };
+            let mtp_bytes = if self.mtp.is_some() { 128 << 20 } else { 0 };
+            let bytes = self
+                .ctx
+                .state_bytes()
+                .saturating_add(overhead << 20)
+                .saturating_add(mtp_bytes)
+                .saturating_add(self.ctx.kv_pager_budget().map_or(0, |b| b.total_ram_bytes));
+            cow_pool::require(
+                cow_pool::headroom(),
+                &[
+                    cow_pool::reserve(self.context),
+                    bytes
+                        .saturating_mul(count)
+                        .saturating_sub(shared)
+                        .saturating_sub(self.ctx.cohort_credit()),
+                    history,
+                    512 << 20,
+                ],
+            )
+            .is_ok()
+        }
+
+        fn fork_chats(&self, count: usize, _limit: usize) -> Result<Vec<Chat>> {
+            (0..count)
+                .map(|_| {
+                    let mut peer = self.new_chat_with_mtp(false)?;
+                    peer.ctx.copy_state_from(&self.ctx).map_err(EngineError)?;
+                    // A target-only fork has no independent draft prefix.
+                    peer.parent.clear();
+                    Ok(peer)
+                })
+                .collect()
+        }
+
+        fn new_chat(&self) -> Result<Chat> {
+            self.new_chat_with_mtp(self.mtp.is_some())
         }
 
         fn chat_prefill(&self, chat: &mut Chat, tokens: &[u32], last: bool) -> Result<()> {

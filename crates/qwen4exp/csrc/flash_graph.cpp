@@ -18974,7 +18974,9 @@ int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int co
     auto & base = *ctxs[0];
     auto & m = *base.m;
     // The single-token graph cache must never retain pointers to temporary peers.
-    const size_t nodes = 16384 + (count - 1) * 8192;
+    const size_t nodes = 16384 + std::max<size_t>(
+        (size_t) (count - 1) * 8192,
+        (size_t) total * 2048);
     // ggml initializes each tensor itself. Avoid zeroing an entire worst-case
     // metadata arena on each tick (especially for short contexts).
     const size_t bytes = ggml_tensor_overhead() * nodes * 2 + ggml_graph_overhead_custom(nodes, false);
@@ -19052,12 +19054,16 @@ int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int co
         p.tree_mode=p.rewind_ok=false;
         p.active=true;
         p.committed=0;
-        if(fg_commit(ctxs[i],kept[i])) return -3;
+        if(fg_commit(ctxs[i],kept[i])) {
+            for (int j = 0; j < count; ++j) ctxs[j]->rs_dirty = true;
+            return -3;
+        }
         auto &c=*ctxs[i];
         c.deferred.finish();
         if (c.kv_paged && kept[i]<lengths[i] &&
             (!c.kv_pager.truncate_to || c.kv_pager.truncate_to(bases[i]+kept[i],c.kv_pager.userdata))) {
             c.restore_failed=true;
+            for (int j = 0; j < count; ++j) ctxs[j]->rs_dirty = true;
             return -3;
         }
     }
