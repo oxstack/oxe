@@ -774,7 +774,72 @@ mod continuous {
 
     pub(crate) struct Chat {
         ctx: GraphCtx,
+        parent: Vec<f32>,
         logits: Vec<f32>,
+    }
+
+    // Recompute the draft KV from verified parent states. Speculative
+    // MTP rows beyond this cursor are overwritten on the next proposal.
+    fn teach(
+        ctx: &mut GraphCtx,
+        parent: &mut [f32],
+        ids: &[i32],
+        hidden: &[f32],
+        threads: usize,
+    ) -> Result<()> {
+        let width = parent.len();
+        if width == 0 {
+            return Ok(());
+        }
+        let base = ctx.pos() - ids.len();
+        for (chunk, tokens) in ids
+            .chunks(crate::qwen4_engine::MTP_CATCHUP_CHUNK)
+            .enumerate()
+        {
+            let start = chunk * crate::qwen4_engine::MTP_CATCHUP_CHUNK;
+            let h = &hidden[start * width..(start + tokens.len()) * width];
+            let mut inputs = Vec::with_capacity(h.len());
+            inputs.extend_from_slice(parent);
+            inputs.extend_from_slice(&h[..h.len() - width]);
+            ctx.mtp_step(tokens, &inputs, base + start, threads, false, &mut [])
+                .map_err(EngineError)?;
+            parent.copy_from_slice(&h[h.len() - width..]);
+        }
+        Ok(())
+    }
+
+    fn propose_mtp(
+        ctx: &mut GraphCtx,
+        parent: &[f32],
+        chain: &mut crate::batch::qwen4_driver::Chain,
+        threads: usize,
+    ) -> Result<()> {
+        if parent.is_empty() || chain.neural == 0 {
+            return Ok(());
+        }
+        let mut prev = parent.to_vec();
+        let mut next = vec![0.; prev.len()];
+        for j in 0..chain.neural {
+            let Some((t, _)) = ctx
+                .mtp_step(
+                    &[chain.tokens[j] as i32],
+                    &prev,
+                    ctx.pos() + j,
+                    threads,
+                    true,
+                    &mut next,
+                )
+                .map_err(EngineError)?
+            else {
+                break;
+            };
+            if t < 0 || t as usize >= qwen4exp::model::N_VOCAB {
+                break;
+            }
+            chain.tokens.push(t as u32);
+            std::mem::swap(&mut prev, &mut next);
+        }
+        Ok(())
     }
 
     impl ChatState for Chat {
@@ -813,11 +878,8 @@ mod continuous {
                 || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
                     && self.use_metal_steps()
                     && std::env::var("OXE_QWEN4_METAL_SWARM").as_deref() == Ok("1")))
-                && self.mtp.is_none()
-                && self.dflash2.is_none()
                 && !self.npu_active()
                 && self._gpu.is_none()
-                && !self.ctx.is_kv_paged()
                 && self.profile_graph.is_none()
                 && self._experts.is_some()
         }
@@ -826,7 +888,11 @@ mod continuous {
             // Account for untouched KV in every context, the optional 32 MiB
             // index directory, graph workspaces, and one joining prefill.
             let overhead = if self.use_metal_steps() { 768 } else { 192 };
-            let bytes = self.ctx.state_bytes().saturating_add(overhead << 20);
+            let bytes = self
+                .ctx
+                .state_bytes()
+                .saturating_add(overhead << 20)
+                .saturating_add(self.ctx.kv_pager_budget().map_or(0, |b| b.total_ram_bytes));
             cow_pool::require(
                 cow_pool::headroom(),
                 &[
@@ -847,6 +913,8 @@ mod continuous {
                 .map(|_| {
                     let mut peer = self.new_chat()?;
                     peer.ctx.copy_state_from(&self.ctx).map_err(EngineError)?;
+                    // A target-only fork has no independent draft prefix.
+                    peer.parent.clear();
                     Ok(peer)
                 })
                 .collect()
@@ -861,7 +929,7 @@ mod continuous {
                 &self._model,
                 self.context.next_multiple_of(256) as u32,
                 self.kv_v_q4,
-                None,
+                self.ctx.peer_pager_config(),
             )
             .map_err(EngineError)?;
             ctx.set_executor_cpus(self.ctx.executor_cpus());
@@ -875,7 +943,14 @@ mod continuous {
                 );
             }
             ctx.set_expert_async(true);
+            let parent = if self.mtp.is_some() {
+                ctx.mtp_init().map_err(EngineError)?;
+                vec![0.; ctx.h_dim()]
+            } else {
+                vec![]
+            };
             Ok(Chat {
+                parent,
                 ctx,
                 logits: vec![0.; self.n_vocab()],
             })
@@ -889,7 +964,22 @@ mod continuous {
             let ids: Vec<_> = tokens.iter().map(|&t| t as i32).collect();
             let threads =
                 qwen4exp::graph::active_threads(ids.len(), self.threads, self.threads_batch);
-            if last {
+            if !chat.parent.is_empty() {
+                let mut hidden = vec![0.; ids.len() * chat.parent.len()];
+                if last {
+                    chat.ctx
+                        .decode_h(&ids, threads, &mut chat.logits, &mut hidden)
+                        .map_err(EngineError)?;
+                } else {
+                    chat.ctx
+                        .decode_h_quiet(&ids, threads, &mut hidden)
+                        .map_err(EngineError)?;
+                }
+                teach(&mut chat.ctx, &mut chat.parent, &ids, &hidden, threads)?;
+                if last {
+                    chat.ctx.release_prefill_scratch();
+                }
+            } else if last {
                 chat.ctx
                     .decode(&ids, threads, &mut chat.logits, None)
                     .map_err(EngineError)?;
@@ -900,7 +990,92 @@ mod continuous {
             Ok(())
         }
 
-        fn chat_step<'a>(
+        fn neural_depth(&self) -> usize {
+            self.mtp.as_ref().map_or(0, |m| m.max_depth)
+        }
+        fn reset_after_batch(&self) -> bool {
+            self.dflash2.is_some()
+        }
+        fn ragged(&self) -> bool {
+            true
+        }
+        fn row_limit(&self) -> usize {
+            25
+        }
+        fn chat_step(
+            &mut self,
+            primary: bool,
+            peers: &mut [&mut Chat],
+            chains: &mut [crate::batch::qwen4_driver::Chain],
+        ) -> Result<Vec<Vec<Vec<f32>>>> {
+            if primary {
+                self.flush_mtp_catchup()?;
+            }
+            let offset = usize::from(primary);
+            if primary {
+                if let Some(m) = self.mtp.as_ref().filter(|m| m.synced) {
+                    propose_mtp(&mut self.ctx, &m.pending_h, &mut chains[0], self.threads)?;
+                }
+            }
+            for (peer, chain) in peers.iter_mut().zip(&mut chains[offset..]) {
+                propose_mtp(&mut peer.ctx, &peer.parent, chain, self.threads)?;
+            }
+            let mut hidden = if self.mtp.is_some() {
+                vec![Vec::new(); chains.len()]
+            } else {
+                vec![]
+            };
+            let pause = Self::pause_chat(
+                self._experts.as_deref().expect("chat admission"),
+                self.use_metal_steps(),
+            )?;
+            let mut contexts: Vec<_> = primary
+                .then_some(&mut self.ctx)
+                .into_iter()
+                .chain(peers.iter_mut().map(|p| &mut p.ctx))
+                .collect();
+            let ids: Vec<_> = chains.iter().map(|c| c.tokens.as_slice()).collect();
+            let threads = qwen4exp::graph::active_threads(
+                ids.iter().map(|c| c.len()).sum(),
+                self.threads,
+                self.threads_batch,
+            );
+            let scores = GraphCtx::step_ragged(&mut contexts, &ids, threads, &mut hidden)
+                .map_err(EngineError)?;
+            drop(contexts);
+            drop(pause);
+            for (i, h) in hidden.iter().enumerate() {
+                let tokens: Vec<_> = ids[i][..scores[i].len()]
+                    .iter()
+                    .map(|&t| t as i32)
+                    .collect();
+                if i < offset {
+                    if let Some(m) = self.mtp.as_mut().filter(|m| m.synced) {
+                        m.invalidate();
+                        teach(&mut self.ctx, &mut m.pending_h, &tokens, h, threads)?;
+                        m.synced = true;
+                    }
+                } else {
+                    let peer = &mut peers[i - offset];
+                    teach(&mut peer.ctx, &mut peer.parent, &tokens, h, threads)?;
+                }
+            }
+            if primary {
+                self.spec_win.invalidate();
+                self.logits_dirty_row = None;
+                self.logits.clone_from(scores[0].last().unwrap());
+                let kept = &ids[0][..scores[0].len()];
+                if !self.pending_history {
+                    self.lookup.extend(kept);
+                }
+                self.observe_workspace_sam(kept);
+            }
+            for (chat, rows) in peers.iter_mut().zip(&scores[usize::from(primary)..]) {
+                chat.logits.clone_from(rows.last().unwrap());
+            }
+            Ok(scores)
+        }
+        fn chat_decode<'a>(
             &mut self,
             primary: Option<u32>,
             peers: impl Iterator<Item = (&'a mut Chat, u32)>,
@@ -914,6 +1089,7 @@ mod continuous {
                 rows.push((&mut self.ctx, token, self.logits.as_mut_slice()));
             }
             for (chat, token) in peers {
+                chat.parent.clear();
                 rows.push((&mut chat.ctx, token, chat.logits.as_mut_slice()));
             }
             let threads =
@@ -930,6 +1106,9 @@ mod continuous {
             drop(rows);
             drop(pause);
             if let Some(t) = primary {
+                if let Some(m) = &mut self.mtp {
+                    m.invalidate();
+                }
                 self.spec_win.invalidate();
                 self.logits_dirty_row = None;
                 if !self.pending_history {
@@ -993,7 +1172,7 @@ mod continuous {
             for tick in 1..=8 {
                 let start = std::time::Instant::now();
                 let primary = e
-                    .chat_step(
+                    .chat_decode(
                         Some(next[0]),
                         peers.iter_mut().zip(next[1..].iter().copied()),
                     )
@@ -1072,7 +1251,7 @@ mod continuous {
                 peers.push(c);
             }
             let primary = e
-                .chat_step(
+                .chat_decode(
                     Some(next[0]),
                     peers.iter_mut().zip(next[1..].iter().copied()),
                 )

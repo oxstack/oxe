@@ -129,6 +129,7 @@ struct BatchQueue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BatchSpec {
     Auto,
+    Depths([u8; 4]),
     On,
     Off,
 }
@@ -138,27 +139,41 @@ impl BatchSpec {
         match value.trim().to_ascii_lowercase().as_str() {
             "on" => Self::On,
             "off" => Self::Off,
-            _ => Self::Auto,
+            curve => {
+                let mut values = curve.split(',');
+                let mut depths = [0; 4];
+                for d in &mut depths {
+                    let Some(n) = values.next().and_then(|v| v.trim().parse::<u8>().ok()) else {
+                        return Self::Auto;
+                    };
+                    *d = n;
+                }
+                if values.next().is_none() {
+                    Self::Depths(depths)
+                } else {
+                    Self::Auto
+                }
+            }
         }
     }
 
-    // Reserve one anchor per slot. Keep the existing conservative neural
-    // policy for sparse models in auto, where extra rows route more experts.
-    fn budgets(self, lanes: usize, b: usize, moe: bool) -> (usize, usize) {
+    // Copy hits cost no neural draft pass. Reserve an anchor for every
+    // slot and cap the neural work separately from the packed row count.
+    fn budgets(self, lanes: usize, b: usize) -> (usize, usize) {
         if self == Self::Off {
             return (0, 0);
         }
         let sam = (lanes / b)
             .saturating_sub(1)
             .min(model::engine::MAX_LANES - 1);
-        let neural = if moe && self == Self::Auto {
-            if b == 2 {
-                sam.min(3)
-            } else {
-                0
-            }
-        } else {
-            sam
+        let neural = match self {
+            Self::Auto => sam.min(match b {
+                1 => 3,
+                2 | 3 => 2,
+                _ => 1,
+            }),
+            Self::Depths(d) => sam.min(d[b.min(4) - 1] as usize),
+            _ => sam,
         };
         (sam, neural)
     }
@@ -171,6 +186,12 @@ pub struct BatchCoordinator {
     adaptive: bool,
     #[cfg(feature = "flash")]
     qwen4: bool,
+    #[cfg(all(
+        feature = "flash",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "aarch64", feature = "fitq-testkit")
+    ))]
+    fitq: bool,
     nano: bool,
     spec: BatchSpec,
     max_seqs: AtomicUsize,
@@ -197,6 +218,12 @@ impl BatchCoordinator {
             hasher: None,
             packed: false,
             adaptive: false,
+            #[cfg(all(
+                feature = "flash",
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "aarch64", feature = "fitq-testkit")
+            ))]
+            fitq: false,
             nano: false,
             spec: BatchSpec::Auto,
             max_seqs: AtomicUsize::new(max_seqs.clamp(1, MAX_BATCH_SEQS)),
@@ -273,6 +300,20 @@ impl BatchCoordinator {
     #[cfg(feature = "flash")]
     pub(crate) fn enable_qwen4<E: Engine>(&mut self, engine: &E) {
         use qwen4_driver::BatchEngine;
+        #[cfg(all(
+            feature = "flash",
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "aarch64", feature = "fitq-testkit")
+        ))]
+        if self.is_explicit()
+            && self.max_seqs() > 1
+            && (engine as &dyn Any)
+                .downcast_ref::<crate::fitq_engine::Native>()
+                .is_some_and(BatchEngine::continuous_http)
+        {
+            self.fitq = true;
+            self.set_max_seqs(self.max_seqs().min(4));
+        }
         if self.max_seqs() > 1
             && std::env::var("OXE_QWEN4_MULTI_BATCH").as_deref() == Ok("1")
             && (engine as &dyn Any)
@@ -303,6 +344,16 @@ impl BatchCoordinator {
     /// True if continuous batching should handle requests for engine type `E`.
     #[inline]
     pub fn handles_engine<E: Engine>(&self) -> bool {
+        #[cfg(all(
+            feature = "flash",
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "aarch64", feature = "fitq-testkit")
+        ))]
+        if self.fitq {
+            return self.max_seqs() > 1
+                && std::any::TypeId::of::<E>()
+                    == std::any::TypeId::of::<crate::fitq_engine::Native>();
+        }
         if self.nano {
             return self.max_seqs() > 1
                 && std::any::TypeId::of::<E>() == std::any::TypeId::of::<crate::nemo::Nano>();
@@ -716,12 +767,7 @@ impl ActiveSlot {
 
     #[inline]
     fn greedy_spec_ok(&self) -> bool {
-        self.gp.sampling.temperature <= 0.0
-            && !self.gp.sampling.adjusts_logits()
-            && self.gp.n_probs == 0
-            && self.thinking_budget.is_none()
-            && self.forced_tool.is_none()
-            && self.gp.spec_depth != Some(0)
+        self.gp.sampling.temperature == 0.0 && !self.needs_logits() && self.gp.spec_depth != Some(0)
     }
 
     #[inline]
@@ -1948,6 +1994,21 @@ pub(crate) mod qwen4_driver;
 /// Main continuous batching loop executed while holding `Worker<E>` for `OxeEngine`.
 fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
+    #[cfg(all(
+        feature = "flash",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "aarch64", feature = "fitq-testkit")
+    ))]
+    if st.batch.fitq {
+        use crate::fitq_engine::Native;
+        let state = (st.as_ref() as &dyn Any)
+            .downcast_ref::<State<Native>>()
+            .expect("FITQ batch state");
+        let worker = (w as &mut dyn Any)
+            .downcast_mut::<Worker<Native>>()
+            .expect("FITQ batch worker");
+        return qwen4_driver::drive(state, worker);
+    }
     if st.batch.nano {
         use crate::nemo::Nano;
         let state = (st.as_ref() as &dyn Any)
@@ -2090,11 +2151,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     .saturating_mul(crate::cow_pool::resident(oxe.core_engine(), forks.longest))
                     .saturating_add(oxe.additional_scratch_bytes(max_seqs));
                 let fork_neural = oxe.has_dspark_drafter()
-                    && spec
-                        .budgets(engine_max_lanes, 1 + forks.ready.len(), oxe.is_moe())
-                        .1
-                        > 0;
-                if st.batch.packed && !fork_neural {
+                    && spec.budgets(engine_max_lanes, 1 + forks.ready.len()).1 > 0;
+if st.batch.packed && !fork_neural {
                     let logits: Arc<[f32]> = std::mem::take(&mut forks.logits).into();
                     let lanes = std::mem::take(&mut forks.ready)
                         .into_iter()
@@ -2220,8 +2278,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             }
             let capture_dspark_kv = {
                 let oxe = downcast_oxe_mut(&mut w.engine);
-                oxe.has_dspark_drafter()
-                    && spec.budgets(engine_max_lanes, target_b, oxe.is_moe()).1 > 0
+                oxe.has_dspark_drafter() && spec.budgets(engine_max_lanes, target_b).1 > 0
             };
             let oxe = downcast_oxe_mut(&mut w.engine);
             if st.batch.packed
@@ -2394,15 +2451,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         let mut status = [SlotStep::Continue; MAX_BATCH_SEQS];
         for (active, slot_status) in active.chunks_mut(width).zip(status.chunks_mut(width)) {
             let b = active.len();
-            let (sam_cap, neural_cap) = spec.budgets(engine_max_lanes, b, oxe.is_moe());
+            let (sam_cap, neural_cap) = spec.budgets(engine_max_lanes, b);
             // Use remainder rows for verified SAM proposals. Always reserve
             // the anchors and base budgets of all later slots in this sweep.
             let mut spare = if spec == BatchSpec::Off { 0 } else { lanes % b };
-            let greedy = active.iter().all(|s| {
-                (s.gp.fast_mode == FastMode::Strict || batch_mode.is_fast())
-                    && s.gp.sampling.temperature == 0.0
-                    && !s.needs_logits()
-            });
             // All chains share a single bounded token buffer. No per-slot heap allocations.
             let mut packed = [0u32; MAX_BATCH_ROWS];
             let mut ends = [0usize; MAX_BATCH_SLOTS + 1];
@@ -2420,7 +2472,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 let start = ends[i];
                 packed[start] = anchor;
                 ends[i + 1] = start + 1;
-                if greedy && cap > 0 {
+                if slot.greedy_spec_ok()
+                    && (slot.gp.fast_mode == FastMode::Strict || batch_mode.is_fast())
+                    && cap > 0
+                {
                     oxe.propose_bounded_drafts(
                         slot.draft_mut(),
                         anchor,
@@ -4744,19 +4799,54 @@ mod tests {
     }
 
     #[test]
+    fn mixed_sweep_preserves_greedy_copy() {
+        let mut slots = std::array::from_fn::<_, 4, _>(|_| {
+            let mut slot = make_slot(FastMode::Strict);
+            slot.gp = crate::tests::greedy();
+            slot.gp.n_predict = 24;
+            slot.gp.spec_depth = None;
+            slot.prompt = vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 2, 3, 4, 5, 6];
+            slot.pending_tok = Some(7);
+            slot.tokens = vec![7];
+            slot.n_decoded = 1;
+            slot
+        });
+        slots[1].gp.sampling.temperature = 0.7;
+        slots[2].gp.n_probs = 1;
+        slots[3].gp.spec_depth = Some(0);
+        let limits = BatchSpec::Auto.budgets(64, slots.len());
+        let chains = slots
+            .each_mut()
+            .map(|s| qwen4_driver::propose(s, 15, 64, limits));
+        assert!(chains[0].tokens.starts_with(&[7, 8, 9, 10, 11]));
+        for c in &chains[1..] {
+            assert_eq!(c.tokens, [7]);
+            assert_eq!(c.neural, 0);
+        }
+    }
+
+    #[test]
     fn batch_spec_budgets() {
         assert_eq!(BatchSpec::parse(" OFF "), BatchSpec::Off);
         assert_eq!(BatchSpec::parse(""), BatchSpec::Auto);
+        assert_eq!(BatchSpec::parse("3,2,1"), BatchSpec::Auto);
+        let custom = BatchSpec::parse("4,3,1,0");
+        assert_eq!(custom.budgets(64, 1), (31, 4));
+        assert_eq!(custom.budgets(64, 4), (15, 0));
+        assert_eq!(custom.budgets(64, 12), (4, 0));
         for b in 2..=MAX_BATCH_SLOTS {
             for lanes in b..=MAX_BATCH_ROWS {
-                let (k, neural) = BatchSpec::On.budgets(lanes, b, true);
+                let (k, neural) = BatchSpec::On.budgets(lanes, b);
                 assert_eq!(neural, k);
                 assert!(b * (k + 1) <= lanes);
-                assert_eq!(BatchSpec::Off.budgets(lanes, b, false), (0, 0));
+                assert_eq!(BatchSpec::Off.budgets(lanes, b), (0, 0));
             }
         }
-        assert_eq!(BatchSpec::Auto.budgets(32, 2, true), (15, 3));
-        assert_eq!(BatchSpec::Auto.budgets(32, 4, true), (7, 0));
+        for (i, expected) in [3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1].into_iter().enumerate() {
+            let (copy, neural) = BatchSpec::Auto.budgets(64, i + 1);
+            assert_eq!(neural, expected);
+            assert_eq!(copy, (64 / (i + 1) - 1).min(31));
+        }
     }
 
     #[test]

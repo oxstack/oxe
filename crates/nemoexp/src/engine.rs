@@ -1736,6 +1736,121 @@ impl NemoSession {
         })
     }
 
+    /// Score packed causal chains, returning the retained target logits
+    /// per session. A mismatch commits its input, never the rejected draft.
+    pub fn verify_batch(sessions: &mut [&mut Self], chains: &[&[u32]]) -> Result<Vec<Batch>> {
+        if !(1..=8).contains(&sessions.len())
+            || sessions.len() != chains.len()
+            || chains.iter().any(|c| !(1..=17).contains(&c.len()))
+            || chains.iter().map(|c| c.len()).sum::<usize>() > 64
+        {
+            return Err("invalid Nano verify batch".into());
+        }
+        let shared = sessions[0].shared();
+        for (e, c) in sessions.iter().zip(chains) {
+            if !Arc::ptr_eq(&shared, &e.graph.shared) || e.graph.remote.is_some() {
+                return Err("Nano batch requires a single local arena".into());
+            }
+            e.check(c)?;
+            crate::graph::check_cancel(e.graph.cancel.as_deref())?;
+        }
+        let tokens: Vec<_> = chains.iter().flat_map(|c| c.iter().copied()).collect();
+        let mut arena = shared.lock()?;
+        for (e, c) in sessions.iter_mut().zip(chains) {
+            e.ensure(&mut arena, c.len())?;
+        }
+        let cache = &mut arena.cache;
+        let bases: Vec<_> = sessions
+            .iter()
+            .map(|e| (e.tokens.len(), e.last.clone()))
+            .collect();
+        let result = shared.verify_pool(tokens.len()).install(|| {
+            let (first, rest) = sessions.split_first_mut().unwrap();
+            let mut peers: Vec<_> = rest
+                .iter_mut()
+                .zip(&chains[1..])
+                .map(|(e, c)| crate::graph::Peer {
+                    rows: c.len(),
+                    bank: &e.bank,
+                    scratch: &mut e.scratch,
+                    kv: &mut e.graph.kv,
+                })
+                .collect();
+            let mut journal: Journal = (0..40).map(|_| Vec::new()).collect();
+            let hidden = first.graph.sessions(
+                cache,
+                &tokens,
+                &mut first.scratch,
+                &first.bank,
+                &mut peers,
+                &mut journal,
+            )?;
+            let mut logits = first.head(&hidden, false)?.into_iter();
+            let mut offset = 0;
+            let mut out = Vec::with_capacity(chains.len());
+            for (e, c) in sessions.iter_mut().zip(chains) {
+                let mut rows: Batch = logits.by_ref().take(c.len()).collect();
+                let keep = 1 + c[1..]
+                    .iter()
+                    .zip(&rows)
+                    .take_while(|(t, row)| **t == winner(row))
+                    .count();
+                if keep < c.len() {
+                    e.truncate(e.tokens.len() + keep);
+                    replay(
+                        &shared.plan,
+                        e.graph.s,
+                        &mut e.scratch,
+                        &e.bank,
+                        &journal,
+                        &mut e.graph.gdp_buffers,
+                        offset..offset + keep,
+                        #[cfg(feature = "npu-prefill")]
+                        shared.hmx.as_ref(),
+                        #[cfg(feature = "npu-prefill")]
+                        &mut e.graph.stats,
+                    )?;
+                }
+                rows.truncate(keep);
+                out.push(rows);
+                offset += c.len();
+            }
+            let mut offset = 0;
+            for ((e, c), rows) in sessions.iter_mut().zip(chains).zip(&out) {
+                e.commit_rows(
+                    cache,
+                    &c[..rows.len()],
+                    &hidden[offset..offset + rows.len()],
+                    false,
+                    None,
+                )?;
+                offset += c.len();
+            }
+            for ((e, c), rows) in sessions.iter_mut().zip(chains).zip(&out) {
+                e.window = None;
+                std::mem::swap(&mut e.bank, &mut e.scratch);
+                if let Some(list) = &mut e.adaptive {
+                    for (t, row) in c.iter().zip(rows) {
+                        list.observe(std::slice::from_ref(t));
+                        list.learn(row);
+                    }
+                }
+                e.graph.stats.tokens += c.len() as u64;
+                e.graph.stats.decode_tokens += c.len() as u64;
+                e.graph.stats.committed += rows.len() as u64;
+            }
+            Ok(out)
+        });
+        if result.is_err() {
+            for (e, (n, last)) in sessions.iter_mut().zip(bases) {
+                e.last = last;
+                e.truncate(n);
+                e.window = None;
+            }
+        }
+        result
+    }
+
     fn batch_inner(
         sessions: &mut [&mut Self],
         tokens: &[u32],
@@ -1749,15 +1864,20 @@ impl NemoSession {
         let mut peers: Vec<_> = rest
             .iter_mut()
             .map(|e| crate::graph::Peer {
+                rows: 1,
                 bank: &e.bank,
                 scratch: &mut e.scratch,
                 kv: &mut e.graph.kv,
             })
             .collect();
-        let hidden =
-            first
-                .graph
-                .sessions(cache, tokens, &mut first.scratch, &first.bank, &mut peers)?;
+        let hidden = first.graph.sessions(
+            cache,
+            tokens,
+            &mut first.scratch,
+            &first.bank,
+            &mut peers,
+            &mut vec![],
+        )?;
         let logits = first.head(&hidden, false)?;
         if teacher && rest.is_empty() {
             if !first.last.is_empty() {
@@ -2117,6 +2237,22 @@ impl NemoSession {
         shared
             .verify_pool(proposed.tokens.len())
             .install(|| self.verify_burst(cache, copy, proposed))
+    }
+    /// Generate only draft IDs. No proposal KV survives this call.
+    pub fn batch_draft(&mut self, anchor: u32, depth: usize) -> Result<Vec<u32>> {
+        self.check(&[anchor])?;
+        let shared = self.shared();
+        let room = depth.min(7).min(self.ctx - self.tokens.len() - 1);
+        if room == 0 || !shared.mtp_enabled {
+            return Ok(vec![anchor]);
+        }
+        let mut arena = shared.lock()?;
+        self.ensure(&mut arena, room + 1)?;
+        self.graph.stats.prefilling = false;
+        let cache = &mut arena.cache;
+        shared
+            .pool
+            .install(|| self.propose(cache, anchor, &[], room))
     }
     fn propose(
         &mut self,

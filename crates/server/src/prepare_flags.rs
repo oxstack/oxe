@@ -46,7 +46,11 @@ impl Flags {
     // Quiet omits that final core. All overrides the default decode cap.
     #[cfg(any(
         test,
-        all(feature = "flash", target_os = "linux", target_arch = "aarch64")
+        all(
+            feature = "flash",
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "aarch64"
+        )
     ))]
     pub fn fitq_threads(
         &self,

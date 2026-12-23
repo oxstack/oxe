@@ -17,7 +17,11 @@ pub mod echo;
 pub mod engine;
 mod ev_depth;
 pub mod fair;
-#[cfg(all(feature = "flash", target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "flash",
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "aarch64", feature = "fitq-testkit")
+))]
 pub mod fitq_engine;
 #[cfg(feature = "flash")]
 pub mod flash_engine;

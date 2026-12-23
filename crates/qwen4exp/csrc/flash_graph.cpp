@@ -11355,6 +11355,7 @@ struct G {
     bool skip_index_q = false;
     bool skip_index_q_a = false, skip_index_q_b = false;
     int cols_fallback = 0;
+    bool chat_hidden = false;
     ggml_tensor * h_src = nullptr; // [m.shape.embedding, HC, rows] pre-head residual (output-flagged)
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pend_gdn; // (state tensor, GDN result)
     std::vector<int> pend_gdn_two_bank; // layer indices using 2-bank zero-copy GDN verify
@@ -12156,7 +12157,7 @@ struct G {
         ggml_tensor * normalized = grouped_norm(ggml_reshape_2d(ctx0, gated, hc_dim, n_tokens), L.ple_norm_conv);
         normalized = ggml_reshape_2d(ctx0, normalized, hc_dim, n_tokens);
         ggml_tensor * conv = slots
-            ? join_rows(n_tokens, 2, [&](int i) { return slots[i]->ple_history(column(normalized, i), il); })
+            ? join_rows(chat_count, 2, [&](int i) { return slots[i]->ple_history(span(normalized, i, slots), il); })
             : ple_history(normalized, il);
         return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv));
     }
@@ -12543,6 +12544,12 @@ struct G {
         return mm(L.wo, attn_out);
     }
 
+    int chat_count = 0;
+    int chat_start[8] = {};
+    ggml_tensor * span(ggml_tensor * t, int i, G ** slots) {
+        return t ? ggml_view_2d(ctx0,t,t->ne[0],slots[i]->n_tokens,t->nb[1],chat_start[i]*t->nb[1]) : nullptr;
+    }
+
     ggml_tensor * column(ggml_tensor * t, int i) {
         return t ? ggml_view_2d(ctx0, t, t->ne[0], 1, t->nb[1], i * t->nb[1]) : nullptr;
     }
@@ -12555,9 +12562,10 @@ struct G {
     }
 
     // Split the fused pre/post nodes at the projection boundaries. Each state
-    // operation still sees a single token and its own position and history.
+    // operation still sees a single chain and its own positions and history.
     struct Projections {
         ggml_tensor *qkv, *z, *beta, *alpha, *q, *k, *v, *ik, *iq;
+        bool gates_ready = false;
     };
 
     ggml_tensor * multi_attention(G ** slots, ggml_tensor * cur, int il) {
@@ -12572,11 +12580,11 @@ struct G {
         const auto vd = ggml_get_type_traits_cpu(wo->type)->vec_dot_type;
         if (m.shape.layers != qwen4_35b_shape.layers || vd == GGML_TYPE_F32 ||
             wo->ne[0] % 256 || 256 % ggml_blck_size(vd)) {
-            for (int i = 0; i < n_tokens; ++i) {
+            for (int i = 0; i < chat_count; ++i) {
                 const auto & opts = slots[i]->c.opts;
                 if (linear ? (opts.fuse & FG_FUSE_GDN) && opts.rs_view : (opts.fuse & FG_FUSE_ATTN)) {
-                    return join_rows(n_tokens, 1, [&](int j) {
-                        auto * x = column(cur, j);
+                    return join_rows(chat_count, 1, [&](int j) {
+                        auto * x = span(cur, j, slots);
                         return linear ? slots[j]->build_layer_attn_linear(x, il)
                                       : slots[j]->build_layer_attn(x, il);
                     });
@@ -12587,11 +12595,21 @@ struct G {
         if (is_recr(il)) {
             auto * qkv = mm(l.wqkv, cur);
             auto * z = mm(l.wqkv_gate, cur);
-            auto * beta = mm(l.ssm_beta, cur);
-            auto * alpha = mm(l.ssm_alpha, cur);
-            auto * rows = join_rows(n_tokens, 1, [&](int i) {
-                Projections p{column(qkv, i), column(z, i), column(beta, i), column(alpha, i)};
-                return slots[i]->build_layer_attn_linear(column(cur, i), il, &p);
+            // Keep the solo gate reduction and sigmoid rounding for all
+            // rows, including those that seed the recurrent replay.
+            ggml_tensor *beta = nullptr, *alpha = nullptr;
+            bool gates_ready = try_build_ssm_beta_alpha(l, cur, n_tokens, il, beta, alpha);
+            if (gates_ready) {
+                beta = ggml_reshape_2d(ctx0, beta, m.shape.value_heads, n_tokens);
+                alpha = ggml_reshape_2d(ctx0, alpha, m.shape.value_heads, n_tokens);
+            } else {
+                beta = mm(l.ssm_beta, cur);
+                alpha = mm(l.ssm_alpha, cur);
+            }
+            auto * rows = join_rows(chat_count, 1, [&](int i) {
+                Projections p{span(qkv, i, slots), span(z, i, slots), span(beta, i, slots), span(alpha, i, slots)};
+                p.gates_ready = gates_ready;
+                return slots[i]->build_layer_attn_linear(span(cur, i, slots), il, &p);
             });
             return mm(l.ssm_out, rows);
         }
@@ -12600,14 +12618,14 @@ struct G {
         auto * v = mm(l.wv, cur);
         auto * ik = mm(l.index_k_proj, cur);
         auto * iq = mm(l.index_q_proj, cur);
-        auto * rows = join_rows(n_tokens, 1, [&](int i) {
+        auto * rows = join_rows(chat_count, 1, [&](int i) {
             Projections p{};
-            p.q = column(q, i);
-            p.k = column(k, i);
-            p.v = column(v, i);
-            p.ik = column(ik, i);
-            p.iq = ggml_reshape_3d(ctx0, column(iq, i), IDX_D, IDX_H, 1);
-            return slots[i]->build_layer_attn(column(cur, i), il, &p);
+            p.q = span(q, i, slots);
+            p.k = span(k, i, slots);
+            p.v = span(v, i, slots);
+            p.ik = span(ik, i, slots);
+            p.iq = ggml_reshape_3d(ctx0, span(iq, i, slots), IDX_D, IDX_H, slots[i]->n_tokens);
+            return slots[i]->build_layer_attn(span(cur, i, slots), il, &p);
         });
         return mm(l.wo, rows);
     }
@@ -12968,7 +12986,10 @@ struct G {
             cb(qkv_mixed, "linear_attn_qkv_mixed", il);
             z = p ? p->z : mm(L.wqkv_gate, cur);
             cb(z, "z", il);
-            if (p || !try_build_ssm_beta_alpha(L, cur, n_seq_tokens, il, beta, gate)) {
+            if (p && p->gates_ready) {
+                beta = ggml_reshape_4d(ctx0, p->beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+                gate = ggml_reshape_4d(ctx0, p->alpha, 1, num_v_heads, n_seq_tokens, n_seqs);
+            } else if (p || !try_build_ssm_beta_alpha(L, cur, n_seq_tokens, il, beta, gate)) {
                 beta = p ? p->beta : mm(L.ssm_beta, cur);
                 beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
                 ggml_tensor * alpha = p ? p->alpha : mm(L.ssm_alpha, cur);
@@ -15165,7 +15186,7 @@ struct G {
         cb(inpL, "model.input_embed", -1);
         ggml_build_forward_expand(gf, inpL);
         if (slots) {
-            for (int i = 0; i < n_tokens; ++i) slots[i]->build_state_inputs();
+            for (int i = 0; i < chat_count; ++i) slots[i]->build_state_inputs();
         } else {
             build_state_inputs();
         }
@@ -15333,7 +15354,7 @@ struct G {
         ggml_tensor * h = ggml_reshape_2d(ctx0, res_hc, m.shape.embedding * HC, res_hc->ne[2]);
         cb(h, "h_nextn", -1);
         ggml_build_forward_expand(gf, h);
-        if (vmode) {
+        if (vmode || chat_hidden) {
             // res_hc is the last hc_combine's own tensor: flag it so its rows survive the graph
             GGML_ASSERT(res_hc->view_src == nullptr);
             ggml_set_output(res_hc);
@@ -18754,37 +18775,38 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     return 0;
 }
 
-// One position per context. Unlike verify there is no provisional state,
-// ancestry or common prefix. The packed builder owns only stateless nodes.
-static void fg_multi_inputs(G & g) {
-    const uint32_t pos = g.c.toks.size();
-    const uint32_t real = (pos + 1) / KPOOL;
+// Each sequence sees its own completed pools and a causal partial tail.
+static void fg_multi_inputs(G & g, unsigned pos) {
+    const unsigned n = g.n_tokens, real = (pos+n)/KPOOL;
     const auto sentinel = (int32_t) g.n_kv;
-    if (auto * p = (int32_t *) g.inp_pos->data) {
-        p[0] = p[1] = p[2] = pos;
-        p[3] = 0;
+    for(unsigned t=0;t<n;++t) {
+        if(auto *p=(int32_t *)g.inp_pos->data) {
+            p[t]=p[n+t]=p[2*n+t]=pos+t;
+            p[3*n+t]=0;
+        }
+        for(auto *idx:{g.k_idxs,g.v_idxs,g.idx_k_idxs})
+            if(idx->data) ((int64_t *)idx->data)[t]=pos+t;
+        auto *tail=(int32_t *)g.tail_idxs->data+t*(KPOOL-1);
+        for(unsigned k=0;k<KPOOL-1;++k) tail[k]=k<(pos+t+1)%KPOOL ? int(pos+t-k) : sentinel;
+        auto *mask=(ggml_fp16_t *)g.pool_mask->data+t*g.n_pool;
+        for(unsigned j=0;j<g.n_pool;++j) mask[j]=ggml_fp32_to_fp16(j<(pos+t+1)/KPOOL ? 0.f : -INFINITY);
     }
-    for (auto * t : {g.k_idxs, g.v_idxs, g.idx_k_idxs})
-        if (t->data) *(int64_t *) t->data = pos;
-    if (g.s_copy->data) *(int32_t *) g.s_copy->data = 0;
-    const bool complete = (pos + 1) % KPOOL == 0;
-    const uint32_t start = complete ? pos + 1 - KPOOL : 0;
-    if (auto * idx = (int32_t *) g.new_pool_idxs->data)
-        for (unsigned k = 0; k < KPOOL; ++k) idx[k] = complete ? start + k : 0;
-    if (g.new_pool_rep->data) *(int64_t *) g.new_pool_rep->data = complete ? pos : 0;
-    if (auto * p = (int32_t *) g.new_pool_pos->data) std::fill_n(p, 4, start);
-    auto * cells = (int32_t *) g.pool_cells->data;
-    auto * indices = (int32_t *) g.pool_idxs->data;
-    auto * mask = (ggml_fp16_t *) g.pool_mask->data;
-    for (unsigned j = 0; j < g.n_pool; ++j) {
-        cells[j] = j < real ? (j + 1) * KPOOL - 1 : 0;
-        mask[j] = ggml_fp32_to_fp16(j < real ? 0.f : -INFINITY);
-        for (unsigned k = 0; k < KPOOL; ++k)
-            indices[j * KPOOL + k] = j < real ? j * KPOOL + k : sentinel;
+    if(g.s_copy->data) *(int32_t *)g.s_copy->data=0;
+    for(unsigned j=0;j<g.n_new_g;++j) {
+        const bool valid=pos/KPOOL+j<real;
+        unsigned start=valid ? (pos/KPOOL+j)*KPOOL : 0;
+        if(auto *idx=(int32_t *)g.new_pool_idxs->data)
+            for(unsigned k=0;k<KPOOL;++k) idx[j*KPOOL+k]=valid ? start+k : 0;
+        if(auto *rep=(int64_t *)g.new_pool_rep->data) rep[j]=valid ? start+KPOOL-1 : 0;
+        if(auto *p=(int32_t *)g.new_pool_pos->data)
+            for(unsigned k=0;k<4;++k) p[k*g.n_new_g+j]=start;
     }
-    auto * tail = (int32_t *) g.tail_idxs->data;
-    for (unsigned k = 0; k < KPOOL - 1; ++k)
-        tail[k] = k < (pos + 1) % KPOOL ? pos - k : sentinel;
+    auto *cells=(int32_t *)g.pool_cells->data;
+    auto *indices=(int32_t *)g.pool_idxs->data;
+    for(unsigned j=0;j<g.n_pool;++j) {
+        cells[j]=j<real ? (j+1)*KPOOL-1 : 0;
+        for(unsigned k=0;k<KPOOL;++k) indices[j*KPOOL+k]=j<real ? int(j*KPOOL+k) : sentinel;
+    }
 }
 
 #if defined(__linux__)
@@ -18850,38 +18872,97 @@ static void fg_share_pages(fg_ctx & a, fg_ctx & b) {
 #endif
 
 int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, float ** logits) {
-    if (!ctxs || !tokens || !logits || count < 1 || count > 8 || nth < 1) return -1;
-    for (int i = 0; i < count; ++i) {
-        auto * c = ctxs[i];
-        if (!c || !logits[i] || c->m != ctxs[0]->m || tokens[i] < 0 ||
-            tokens[i] >= c->m->tok_embd->ne[1] || c->toks.size() >= c->n_ctx ||
-            c->restore_failed || c->rs_dirty || c->pend.active) return -1;
-        if (count == 1) return fg_decode(c, tokens, 1, nth, logits[0], nullptr);
-        if (c->fresh || c->kv_paged || c->npu_mm_fn || c->gpu_mm_fn || c->dflash_taps.active ||
+    const int lengths[8]={1,1,1,1,1,1,1,1};
+    int kept[8];
+    return fg_step_ragged(ctxs,tokens,lengths,count,nth,logits,kept,nullptr);
+}
+
+int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int count,int nth,float **logits,int *kept,float **hidden) {
+    if(!ctxs || !tokens || !logits || !lengths || !kept || count<1 || count>8 || nth<1) return -1;
+    int starts[8],total=0;
+    unsigned bases[8];
+    for(int i=0;i<count;++i) {
+        auto *c=ctxs[i];
+        int n=lengths[i];
+        if(!c || !logits[i] || c->m!=ctxs[0]->m || n<1 || n>17 || total+n>FG_GRAPH_SLOTS ||
+           c->toks.size()+n>c->n_ctx || c->restore_failed || c->rs_dirty || c->pend.active) return -1;
+        starts[i]=total;
+        bases[i]=c->toks.size();
+        total+=n;
+        for(int t=starts[i];t<total;++t) if(tokens[t]<0 || tokens[t]>=c->m->tok_embd->ne[1]) return -1;
+        if(count==1 && n==1 && !hidden) {kept[0]=1;return fg_decode(c,tokens,1,nth,logits[0],nullptr);}
+        if (c->fresh || c->kv_paged != ctxs[0]->kv_paged || c->npu_mm_fn || c->gpu_mm_fn ||
             !c->head_rows.empty() || c->opts.profile || c->trace || c->qsa_fast_top_pools ||
             c->moe_prune_tau != 0 || c->moe_prune_tau_solo != 0 || c->fused_am.relax_delta > 0 ||
             c->expert_fn != ctxs[0]->expert_fn || c->expert_ud != ctxs[0]->expert_ud ||
             fg_cancelled(c->abort_flag)) return -5;
         for (int j = 0; j < i; ++j) if (ctxs[j] == c) return -1;
     }
-#ifdef __APPLE__
-    // A verifier tree shares one KV prefix and cannot represent independent
-    // chats. Advance private banks separately, sharing only the read-only head.
-    if (metal_option(std::getenv("OXE_QWEN4_METAL_SWARM"))=="1" &&
-        fg_metal_step_enabled() && step_layout(ctxs[0]) && ctxs[0]->expert_fn) {
-        ChatHead batch{};
-        batch.count = unsigned(count);
-        for (int i = 0; i < count; ++i) {
-            auto *c = ctxs[i];
-            batch.index = unsigned(i);
-            int rc = fg_decode_impl(c, tokens+i, 1, nth, logits[i], nullptr, nullptr, &batch);
-            if (rc || !batch.mixed[i]) {
-                for (int j = 0; j <= i; ++j) ctxs[j]->rs_dirty = true;
-                return rc ? rc : -3;
-            }
-            batch.outputs[i] = logits[i];
+    // Draft features belong to one history. Never feed packed residuals
+    // into that history, even on an allocation or graph failure.
+    struct PauseTaps {
+        fg_ctx **contexts;
+        int count;
+        bool active[8]{};
+        ~PauseTaps() {
+            for (int i=0; i<count; ++i) contexts[i]->dflash_taps.active=active[i];
         }
-        return 0;
+    } pause{ctxs,count};
+    for (int i=0; i<count; ++i) {
+        auto &taps=ctxs[i]->dflash_taps;
+        pause.active[i]=taps.active;
+        taps.active=false;
+        taps.last_n_tokens=0;
+    }
+    auto accepted=[&](int i) {
+        int n=1;
+        while(n<lengths[i]) {
+            const auto *row=logits[i]+(n-1)*N_VOCAB;
+            if(std::max_element(row,row+N_VOCAB)-row!=tokens[starts[i]+n]) break;
+            ++n;
+        }
+        return n;
+    };
+    auto append=[&](int i,int32_t *ple) {
+        auto &c=*ctxs[i];
+        auto *ids=tokens+starts[i];
+        c.toks.insert(c.toks.end(),ids,ids+lengths[i]);
+        fg_compute_ple_rows(*c.m,c,ids,lengths[i],bases[i],false,ple+starts[i]*PLE_HEADS);
+    };
+#ifdef __APPLE__
+    if(metal_option(std::getenv("OXE_QWEN4_METAL_SWARM"))=="1" &&
+       !ctxs[0]->kv_paged && fg_metal_step_enabled() && step_layout(ctxs[0]) && ctxs[0]->expert_fn) {
+        ChatHead batch{};
+        batch.count=count;
+        std::vector<RecurrentLayer> layers(40*count);
+        std::vector<int32_t> ple(total*PLE_HEADS);
+        for(int i=0;i<count;++i) {
+            auto *c=ctxs[i];
+            if(c->m->shape.layers!=40 || c->n_ctx>65536 || !step_layout(c)) return -5;
+            c->deferred.finish();
+            batch.steps[i]=&c->step;
+            batch.layers[i]=layers.data()+40*i;
+            batch.history[i]=c->p_l;
+            batch.base[i]=bases[i];
+            batch.rows[i]=lengths[i];
+            batch.outputs[i]=logits[i];
+            batch.hidden[i]=hidden ? hidden[i] : nullptr;
+            for(int l=0;l<40;++l) if(!chain_layer(c,l,batch.layers[i][l])) return -5;
+        }
+        for(int i=0;i<count;++i) append(i,ple.data());
+        int rc=run_step(ctxs[0],tokens,total,bases[0],ple.data(),nullptr,logits[0],&batch);
+        for(int i=0;i<count;++i) {
+            auto *c=ctxs[i];
+            c->pend.rewind_ok=c->stepVerify=c->metal_sparse=false;
+            c->last_verify_logits=nullptr;
+            c->last_verify_n=c->skipped_head=0;
+            c->invalidate_bounds();
+            if(rc) { c->rs_dirty=true; continue; }
+            kept[i]=accepted(i);
+            fg_step_accept(c->step,kept[i]);
+            c->toks.resize(bases[i]+kept[i]);
+        }
+        return rc ? -3 : 0;
     }
 #endif
 #if defined(__linux__)
@@ -18903,8 +18984,11 @@ int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, fl
     if (!arena) return -2;
     std::unique_ptr<ggml_context, decltype(&ggml_free)> guard(arena, ggml_free);
     auto * gf = ggml_new_graph_custom(arena, nodes, false);
-    G packed{m, base, arena, gf, count, count, 0, 0, 0, 0};
+    G packed{m, base, arena, gf, total, total, 0, 0, 0, 0};
     packed.cols_exact = true;
+    packed.chat_count=count;
+    packed.chat_hidden=hidden!=nullptr;
+    std::copy_n(starts,count,packed.chat_start);
     std::unique_ptr<G> storage[8];
     G * lanes[8];
     for (int i = 0; i < count; ++i) {
@@ -18912,30 +18996,33 @@ int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, fl
         c.finish_recurrent();
         c.fuse_bars.clear();
         c.cur_bars = &c.fuse_bars;
-        c.active_lanes.store(i ? 1 : count, std::memory_order_relaxed);
+        c.active_lanes.store(i ? lengths[i] : total, std::memory_order_relaxed);
         c.lane_drop_enabled = c.lane_drop_armed = 0;
         c.fused_am.active = false;
         c.tree.active = c.qwen4_attn->tree_active = false;
         c.pend.rewind_ok = false;
-        const uint32_t cells = (uint32_t) c.toks.size() + 1;
+        const uint32_t cells = bases[i] + lengths[i];
         const uint32_t kv = std::min(c.n_ctx, GGML_PAD(cells, 256u));
         const uint32_t pools = kpool_pad(cells / KPOOL);
         const uint32_t top = std::min<uint32_t>(pools, IDX_TOP_K / KPOOL);
         const uint32_t sel = KPOOL * top + KPOOL - 1;
-        storage[i].reset(new G{m, c, arena, gf, 1, 1, kv, pools, 1, sel});
+        storage[i].reset(new G{m, c, arena, gf, lengths[i], lengths[i], kv, pools, std::max<uint32_t>(1,cells/KPOOL-bases[i]/KPOOL), sel});
         lanes[i] = storage[i].get();
         lanes[i]->rs_z = -1;
+        if(lengths[i]>1) {
+            lanes[i]->vmode=1;
+            lanes[i]->cols_exact=true;
+            for(auto &n:c.pend.layer_n) n=lengths[i];
+        }
         lanes[i]->skip_index_q = fg_is_qwen4_fast(m) && fg_qsa_skip_iq_enabled() && cells / KPOOL <= top;
     }
     GGML_ASSERT(base.moe_prune_tau_solo == 0);
     auto * out = packed.build(lanes);
     if (packed.cols_fallback || !ggml_gallocr_alloc_graph(base.galloc, gf)) return -2;
-    std::memcpy(packed.inp_tokens->data, tokens, sizeof(int32_t) * count);
+    std::memcpy(packed.inp_tokens->data, tokens, sizeof(int32_t) * total);
     for (int i = 0; i < count; ++i) {
-        auto & c = *ctxs[i];
-        fg_multi_inputs(*lanes[i]);
-        fg_compute_ple_rows(m, c, tokens + i, 1, c.toks.size(), false,
-                            (int32_t *) packed.ple_rows->data + i * PLE_HEADS);
+        fg_multi_inputs(*lanes[i],bases[i]);
+        append(i,(int32_t *)packed.ple_rows->data);
     }
     ggml_backend_cpu_set_n_threads(base.backend, nth);
     if (ggml_backend_graph_compute(base.backend, gf) != GGML_STATUS_SUCCESS) {
@@ -18943,8 +19030,36 @@ int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, fl
         return -3;
     }
     for (int i = 0; i < count; ++i) {
-        ctxs[i]->toks.push_back(tokens[i]);
-        std::memcpy(logits[i], (const char *) out->data + i * out->nb[1], sizeof(float) * N_VOCAB);
+        for(int j=0;j<lengths[i];++j)
+            std::memcpy(logits[i]+j*N_VOCAB,(const char *)out->data+(starts[i]+j)*out->nb[1],sizeof(float)*N_VOCAB);
+        kept[i]=accepted(i);
+        if(hidden && hidden[i]) {
+            size_t width=m.shape.embedding*HC;
+            std::memcpy(hidden[i],(float *)packed.h_src->data+starts[i]*width,kept[i]*width*sizeof(float));
+        }
+        if(lengths[i]==1) continue;
+        auto &g=*lanes[i];
+        auto &p=ctxs[i]->pend;
+        p.gdn.clear();
+        p.gdn_layers=g.pend_gdn_two_bank;
+        p.two_bank=!p.gdn_layers.empty();
+        p.conv.clear();
+        for(auto &e:g.pend_gdn)
+            p.gdn.push_back({(float *)e.first->data,(const float *)e.second->data+SSM_D*m.shape.value_heads*lengths[i]});
+        for(auto &e:g.pend_conv) p.conv.push_back({(float *)e.state->data,(const float *)e.input->data,e.cols,e.ch});
+        p.n=p.active_n=lengths[i];
+        p.p0=bases[i];
+        p.tree_mode=p.rewind_ok=false;
+        p.active=true;
+        p.committed=0;
+        if(fg_commit(ctxs[i],kept[i])) return -3;
+        auto &c=*ctxs[i];
+        c.deferred.finish();
+        if (c.kv_paged && kept[i]<lengths[i] &&
+            (!c.kv_pager.truncate_to || c.kv_pager.truncate_to(bases[i]+kept[i],c.kv_pager.userdata))) {
+            c.restore_failed=true;
+            return -3;
+        }
     }
     return 0;
 }
@@ -21208,6 +21323,33 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
             if (rc) break;
             solo += width * N_VOCAB;
             packed += width * N_VOCAB;
+        }
+        // Force a correction at the first draft in each nontrivial
+        // lane, then check the next step for leaked recurrent or KV rows.
+        if (!rc) {
+            const int lengths[] = {1, 4, 2, 3};
+            int kept[4]{};
+            int32_t ids[10]{};
+            std::vector<float> target(4 * N_VOCAB), actual(10 * N_VOCAB);
+            float *rows[4];
+            int offset = 0;
+            for (int i = 0; i < 4; ++i) {
+                ids[offset] = 37 + i;
+                rows[i] = actual.data() + offset * N_VOCAB;
+                float *ref = target.data() + i * N_VOCAB;
+                if (fg_decode(refs[i], ids + offset, 1, nth, ref, nullptr)) rc = 3;
+                if (lengths[i] > 1) ids[offset+1] = std::max_element(ref, ref+N_VOCAB) == ref ? 1 : 0;
+                offset += lengths[i];
+            }
+            if (!rc) rc = fg_step_ragged(lanes, ids, lengths, 4, nth, rows, kept, nullptr);
+            for (int i = 0; !rc && i < 4; ++i) {
+                float *ref = target.data() + i * N_VOCAB;
+                if (kept[i] != 1 || std::memcmp(ref, rows[i], N_VOCAB * sizeof(float))) rc = 4;
+                const int32_t next = 41 + i;
+                if (fg_decode(refs[i], &next, 1, nth, ref, nullptr) ||
+                    fg_decode(lanes[i], &next, 1, nth, rows[i], nullptr) ||
+                    std::memcmp(ref, rows[i], N_VOCAB * sizeof(float))) rc = 5;
+            }
         }
         for (int i = 0; i < 8; ++i) {
             fg_ctx_free(refs[i]);

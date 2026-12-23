@@ -1,6 +1,13 @@
 //! Immutable FITQ shards use Linux direct I/O or positional reads on macOS.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "fitq-testkit")))]
 use crate::uring::Ring;
+// The synthetic fixture also runs under emulation without io_uring.
+#[cfg(all(target_os = "linux", feature = "fitq-testkit"))]
+#[allow(dead_code, unused_imports)]
+#[path = "pread.rs"]
+mod fixture_io;
+#[cfg(all(target_os = "linux", feature = "fitq-testkit"))]
+use fixture_io::Ring;
 #[cfg(target_os = "linux")]
 use memmap2::MmapMut;
 use std::{
@@ -65,10 +72,11 @@ impl Reader {
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn direct(path: &Path) -> Result<File> {
-    File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
-        .open(path)
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_DIRECT | libc::O_NOFOLLOW;
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_NOFOLLOW;
+    File::options().read(true).custom_flags(flags).open(path)
 }
 #[cfg(target_os = "linux")]
 pub(crate) struct Reader {
@@ -83,6 +91,7 @@ impl Reader {
             buf: Some(MmapMut::map_anon(PAGE)?),
         })
     }
+    #[cfg(target_os = "linux")]
     pub fn read(&mut self, file: &File, offset: u64, len: usize) -> Result<&[u8]> {
         let skip = (offset % 4096) as usize;
         let n = skip

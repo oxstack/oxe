@@ -1742,12 +1742,23 @@ fn pack_routers(
         .collect()
 }
 
+/// One independently committed KV mapping in a packed Metal burst.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub struct MiniSlot<'b> {
+    pub base: usize,
+    pub rows: usize,
+    pub kv: &'b mut [u8],
+}
+
 /// A synchronous target executor borrows the current slot only for one burst.
 /// Positions before `base` are committed. Lane i owns provisional row base+i.
 /// The engine retains the only commit, compact, rollback and snapshot logic.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[non_exhaustive]
 pub struct MiniBurst<'b> {
+    /// Empty for a single sequence. Otherwise masks restart at each slot
+    /// and these mappings replace the single base and KV fields.
+    pub slots: &'b mut [MiniSlot<'b>],
     /// In strict greedy scope, return winner and runner-up IDs followed by
     /// their FP32 score bits. Outside that scope fill every logit instead.
     pub top: Option<&'b mut [[u32; 4]]>,
@@ -5696,6 +5707,7 @@ impl<'a> Engine<'a> {
         let mut top = [[0; 4]; MAX_LANES];
         backend
             .run(MiniBurst {
+                slots: &mut [],
                 top: greedy.then_some(&mut top[..n]),
                 tokens,
                 masks: &masks[..n],
@@ -7713,7 +7725,7 @@ impl<'a> Engine<'a> {
         if needed > self.lanes {
             self.ensure_packed_lanes(needed);
         }
-        let phases = self.phases_for_pool(pool);
+
         let mut toks_buf = [0u32; MAX_BATCH_ROWS];
         let mut lane_starts = [0usize; MAX_BATCH_SLOTS];
         let mut lane_counts = [0usize; MAX_BATCH_SLOTS];
@@ -7794,6 +7806,81 @@ impl<'a> Engine<'a> {
         }
         self.pend[2].store(0, Relaxed);
         self.reset_cand_vals();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(backend) = &mut self.mini {
+            let bytes = 2 * (self.kcache.len + self.vcache.len);
+            let mut slots = Vec::with_capacity(n_seqs);
+            let mut masks = [0; MAX_BATCH_ROWS];
+            let mut positions = [0; MAX_BATCH_ROWS];
+            for (i, seq) in seqs.iter_mut().enumerate() {
+                let arena = match &mut seq.slot {
+                    Some(sl) => &sl._arena,
+                    None => &self._kv_arena,
+                };
+                let base = metas[i].kv.pos0;
+                let rows = lane_counts[i];
+                assert!(arena.len() >= bytes);
+                for j in 0..rows {
+                    masks[lane_starts[i] + j] = u32::MAX >> (31 - j);
+                    positions[lane_starts[i] + j] = (base + j) as u32;
+                }
+                // SAFETY: unique arenas checked above, with the F16 plane
+                // layout validated at install and by check_slot_compat.
+                let kv = unsafe { std::slice::from_raw_parts_mut(arena.base(), bytes) };
+                slots.push(MiniSlot { base, rows, kv });
+            }
+            let n = total_lanes;
+            let stride = self.hidden_tap.stride();
+            // SAFETY: exclusive run with scratch grown to cover all n rows.
+            let (logits, hidden) = unsafe {
+                (
+                    self.scratch.logits.raw.at(0..n * 130560),
+                    self.scratch.hout.raw.at(0..n * 2048),
+                )
+            };
+            backend
+                .get_mut()
+                .unwrap()
+                .run(MiniBurst {
+                    slots: &mut slots,
+                    top: None,
+                    tokens: &toks_buf[..n],
+                    masks: &masks[..n],
+                    pos_ids: &positions[..n],
+                    base: 0,
+                    stride: self.v_stride,
+                    kv: &mut [],
+                    logits,
+                    taps: &mut self.hidden_tap.lane_buf.get_mut()[..n * stride],
+                    hidden,
+                })
+                .expect("packed resident MiniCPM5 command failed");
+            let mut argmax = [u32::MAX; MAX_BATCH_ROWS];
+            for (i, row) in logits.chunks_exact(130560).enumerate() {
+                assert!(row.iter().all(|v| v.is_finite()));
+                let mut best = (f32::NEG_INFINITY, u32::MAX);
+                let mut second = best;
+                head_top2(row, 0, &mut best, &mut second);
+                argmax[i] = best.1;
+                // SAFETY: no worker owns these lanes after synchronous completion.
+                unsafe {
+                    self.scratch
+                        .argmax
+                        .at(i, 0..2)
+                        .copy_from_slice(&[best, second]);
+                }
+            }
+            self.last_run_nthreads.store(1, Relaxed);
+            self.last_verify_drop_layer.store(28, Relaxed);
+            return MultiSlotVerifyOut {
+                routes: [[0; 4]; MAX_BATCH_SLOTS],
+                argmax,
+                lane_starts,
+                lane_counts,
+                n_seqs,
+            };
+        }
+        let phases = self.phases_for_pool(pool);
         let cohorts = if n_seqs >= 2 && self.cohort != cohort::Mode::Off {
             let groups = cohort::group_by_image(&self.fork_range, seqs);
             if self.cohort == cohort::Mode::Auto
