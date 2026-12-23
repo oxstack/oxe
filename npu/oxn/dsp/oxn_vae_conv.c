@@ -6,6 +6,7 @@
 #include "dma-queue.h"
 #include "hvx-base.h"
 #include "oxn_hvx_pool.h"
+#include "oxn_proto.h"
 #include <HAP_perf.h>
 
 enum { ROW = 1024 * 128, PLANE = 18 * ROW, TILE = 64 * 128 };
@@ -254,12 +255,31 @@ struct moments {
 // The row is still live in VTCM. Emit FP32 channel sums followed by
 // sums of squares, without reloading the intermediate from DDR.
 static __attribute__((noinline)) void vae_stats_worker(void *arg, uint32_t tid, uint32_t nw) {
-    struct moments *s = arg;
+    const struct moments *s = arg;
+    HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
+    if (s->groups < nw) {
+        // Give sums and squares separate tasks when there are fewer channel
+        // groups than workers. Each task keeps the ascending pixel order.
+        for (unsigned t = tid; t < 2 * s->groups; t += nw) {
+            unsigned c = t % s->groups;
+            int square = t >= s->groups;
+            HVX_Vector a = Q6_V_vzero(), b = a;
+            for (unsigned x = 0; x < s->width; ++x) {
+                HVX_Vector v = Q6_Vh_vshuff_Vh(s->row[x*s->groups+c]);
+                HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(v, square ? v : one);
+                a = Q6_Vqf32_vadd_Vqf32Vqf32(a, Q6_V_lo_W(p));
+                b = Q6_Vqf32_vadd_Vqf32Vqf32(b, Q6_V_hi_W(p));
+            }
+            s->dst[2*t] = Q6_Vsf_equals_Vqf32(a);
+            s->dst[2*t+1] = Q6_Vsf_equals_Vqf32(b);
+        }
+        return;
+    }
     for (unsigned c = tid; c < s->groups; c += nw) {
         HVX_Vector a = Q6_V_vzero(), b = a, aa = a, bb = a;
         for (unsigned x = 0; x < s->width; ++x) {
             HVX_Vector v = Q6_Vh_vshuff_Vh(s->row[x*s->groups+c]);
-            HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(v, Q6_Vh_vsplat_R(0x3c00));
+            HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(v, one);
             HVX_VectorPair sq = Q6_Wqf32_vmpy_VhfVhf(v, v);
             a = Q6_Vqf32_vadd_Vqf32Vqf32(a, Q6_V_lo_W(p));
             b = Q6_Vqf32_vadd_Vqf32Vqf32(b, Q6_V_hi_W(p));
@@ -286,14 +306,25 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
     unsigned out_pitch = width * n;
     unsigned pitch = width * k, rows = pitch > 131072 || kind == 3 ? 4 : 8;
     unsigned plane = (rows + 2) * pitch, groups = n / 32;
-    _Static_assert(3 * 6 * 262144 + 9 * 512 * 512 + 16 * 768 + 3 * 262144 <= (8u << 20),
+    _Static_assert(3 * 6 * 262144 + 9 * 512 * 512 + 16 * 768 + 3 * 262144 <= OXN_VAE_VTCM_BYTES,
                    "wide VAE band overflow");
-    _Static_assert(3 * 6 * 131072 + 16 * 512 * 512 + 64 * 768 + 3 * 131072 <= (8u << 20),
-                   "folded VAE band overflow");
-    unsigned wb = phases * taps * k * n, bytes = wb + phases * groups * 768;
-    uint8_t *w = base + 3 * plane, *bias = w + wb, *result;
-    // Align the readout row even for four bias tiles.
-    result = bias + ((phases * groups * 768 + 2047) & ~2047u);
+    _Static_assert(30 * 131072 + 9 * 512 * 512 + 16 * 768 + 3 * 131072 +
+                   2 * (2 * 131072 + 8 * 512) + 5 * 2048 <= OXN_VAE_VTCM_BYTES,
+                   "FP32 affine VAE band overflow");
+    _Static_assert(4 * 6 * 131072 + 16 * 512 * 512 + 64 * 768 + 7 * 131072 +
+                   32 * 512 <= OXN_VAE_VTCM_BYTES, "interleaved VAE band overflow");
+    unsigned wb = phases * taps * k * n, bb = phases * groups * 768, bytes = wb + bb;
+    unsigned skip = kind == 2 ? pitch : 0, load = plane - 2 * skip;
+    int fused = kind >= 4, residual = kind == 5;
+    unsigned meta = fused ? (12 + 4*wide) * k + 128 : half * phases * n * 8, wire = (3 - half) * out_pitch;
+    unsigned transfer = wire * (1 + interleave) + stats;
+    struct oxn_vae_vtcm v;
+    if (!oxn_vae_vtcm_layout(&v, plane, wb, bb, half ? 3 * out_pitch : 0, transfer,
+                             meta, interleave, fused))
+        return -1;
+    uint8_t *w = base + 3 * plane, *bias = w + wb, *result = base + v.result;
+    uint8_t *params = base + v.params, *extra = base + v.extra;
+    // Keep the filter resident across the entire mapped batch.
     for (unsigned off = 0; off < bytes;) {
         unsigned chunk = bytes - off > (2u << 20) ? (2u << 20) : bytes - off;
         if (!dma_queue_push(dq, dma_make_data(w + off, weights + off), chunk, chunk, chunk, 1))
@@ -301,42 +332,18 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
         dma_queue_pop(dq);
         off += chunk;
     }
-    // Keep the filter resident across the entire mapped batch.
-    unsigned skip = kind == 2 ? pitch : 0, load = plane - 2 * skip;
-    // Alternate center planes. Both shifted planes are rebuilt in place.
-    int fused = kind >= 4, residual = kind == 5;
-    unsigned meta = fused ? (12 + 4*wide) * k + 128 : half * phases * n * 8, wire = (3 - half) * out_pitch;
-    if ((unsigned)(result - base) + (3 + 2*half)*out_pitch + meta > (8u << 20))
-        return -1;
-    uint8_t *converted = result + 3 * out_pitch;
-    // The phase pair shares a single interleaved row. A statistics
-    // trailer extends each output row before rounding its slot to 2 KiB.
-    unsigned slot = ((wire * (1 + interleave) + stats + 2047u) & ~2047u);
-    unsigned used = (unsigned)((half ? converted : result) - base);
-    unsigned aligned_meta = (meta + 2047u) & ~2047u;
-    if (used + slot + aligned_meta > (8u << 20)) return -1;
-    uint8_t *params = base + used + slot;
-    uint8_t *extra = params + aligned_meta;
-    // The widest 512-channel bands have room for just one output row.
-    // Both wire layouts are multiples of the HMX tile alignment.
-    int pingpong = !interleave && (unsigned)(extra - base) + slot <= (8u << 20);
-    if (pingpong) {
-        params += slot;
-        extra += slot;
-    }
     int workers = half || kind != 2;
     unsigned nw = workers ? oxn_hvx_pool_enter(pool) : 0;
     if (workers && !nw)
         return -1;
-    int overlap = !fused && (unsigned)(extra - base) + plane <= (8u << 20);
     for (unsigned band = 0; band < count; ++band) {
-        uint8_t *center = overlap && (band & 1) ? extra : base;
+        uint8_t *center = v.overlap && (band & 1) ? extra : base;
         unsigned span = fused ? 2 * plane : plane;
         if (fused) {
             if (!dma_queue_push(dq, dma_make_data(base + plane, input), span, span, span, 1))
                 goto failed;
             dma_queue_pop(dq);
-        } else if (!overlap || !band) {
+        } else if (!v.overlap || !band) {
             if (!dma_queue_push(dq, dma_make_data(center + skip, input + skip), load, load, load, 1))
                 goto failed;
             dma_queue_pop(dq);
@@ -376,13 +383,15 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
             oxn_hvx_pool_submit(pool, vae_shift_worker, &s);
             oxn_hvx_pool_wait(pool);
         }
-        int prefetch = overlap && band + 1 < count;
+        int prefetch = v.overlap && band + 1 < count;
         uint8_t *next = center == base ? extra : base;
         if (prefetch && !dma_queue_push(dq, dma_make_data(next + skip, input + plane + meta + skip),
                                         load, load, load, 1))
             goto failed;
         for (unsigned i = 0; i < rows * phases; ++i) {
-            uint8_t *row = (half ? converted : result) + (pingpong && (i & 1) ? slot : 0);
+            // Both horizontal phases write different pixels in one DMA row.
+            unsigned out_row = i >> interleave;
+            uint8_t *row = base + v.output + (v.pingpong && (out_row & 1) ? v.slot : 0);
             unsigned y = i / phases, phase = i % phases;
             for (unsigned x = 0; x < width / 64; ++x) {
                 for (unsigned c = 0; c < groups; ++c) {
@@ -410,7 +419,7 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
                 asm volatile("syncht" ::: "memory");
             }
             if (residual) {
-                if (pingpong && i) {
+                if (v.pingpong && i) {
                     dma_queue_pop(dq);
                     asm volatile("syncht" ::: "memory");
                 }
@@ -425,26 +434,23 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
                                       (HVX_Vector *)(row + (interleave && (i & 1) ? 2*n : 0)), width / 64 * groups / 2, groups, residual, interleave};
                 oxn_hvx_pool_submit(pool, vae_readout_worker, &job);
                 oxn_hvx_pool_wait(pool);
-                asm volatile("syncht" ::: "memory");
             }
             if (interleave && !(i & 1)) continue;
             if (stats) {
                 struct moments m = {(HVX_Vector *)row, (HVX_Vector *)(row + wire), width, k/64};
                 oxn_hvx_pool_submit(pool, vae_stats_worker, &m);
                 oxn_hvx_pool_wait(pool);
-                asm volatile("syncht" ::: "memory");
             }
             // Prefetch retired during row zero. Drain the prior write before
             // reusing its slot, leaving one DMA in flight during compute.
-            if (pingpong && i && !residual) {
+            if (v.pingpong && out_row && !residual) {
                 dma_queue_pop(dq);
                 asm volatile("syncht" ::: "memory");
             }
-            unsigned transfer = wire * (1 + interleave) + stats;
-            if (!dma_queue_push(dq, dma_make_data(output + (i >> interleave) * transfer, row),
+            if (!dma_queue_push(dq, dma_make_data(output + out_row * transfer, row),
                                 transfer, transfer, transfer, 1))
                 goto failed;
-            if (!pingpong || i + 1 == rows * phases) {
+            if (!v.pingpong || i + 1 == rows * phases) {
                 dma_queue_pop(dq);
                 asm volatile("syncht" ::: "memory");
             }

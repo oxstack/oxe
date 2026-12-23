@@ -214,6 +214,8 @@ enum {
 #define OXN_CAP2_CAP_INFO 4u
 #define OXN_CAP2_MOE_YCOL 8u
 #define OXN_CAP2_RMS_QUANT 16u
+#define OXN_CAP2_ALL (OXN_CAP2_POWER_PROFILE | OXN_CAP2_RING_DOORBELL | OXN_CAP2_CAP_INFO | \
+                      OXN_CAP2_MOE_YCOL | OXN_CAP2_RMS_QUANT)
 #define OXN_POWER_PREFILL_BURST 1u
 #define OXN_POWER_DECODE_QUIET 0u
 struct oxn_cap_info {
@@ -483,6 +485,32 @@ static inline int oxn_vae_layout(uint32_t width, uint32_t shape, uint32_t bytes[
         bytes[0] = count*((op == 8 ? 36u : 20u)*width*k + 16*k + 128);
     bytes[1] = phases*(taps*k+24)*out;
     bytes[2] = count*phases*(3-half)*rows*width*out + (op >= 7 ? count*rows*8*k : 0);
+    return 1;
+}
+
+#define OXN_VAE_VTCM_BYTES (8u << 20)
+struct oxn_vae_vtcm {
+    unsigned result, output, slot, params, extra;
+    int pingpong, overlap;
+};
+
+/* Take sizes derived from an oxn_vae_layout-validated shape. */
+static inline int oxn_vae_vtcm_layout(struct oxn_vae_vtcm *v, unsigned plane, unsigned weights,
+                                     unsigned bias, unsigned readout, unsigned transfer,
+                                     unsigned meta, int interleave, int fused) {
+    v->result = 3 * plane + weights + ((bias + 2047u) & ~2047u);
+    v->output = v->result + readout;
+    v->slot = (transfer + 2047u) & ~2047u;
+    v->params = v->output + v->slot;
+    v->extra = v->params + ((meta + 2047u) & ~2047u);
+    if (v->extra > OXN_VAE_VTCM_BYTES) return 0;
+    /* Keep input prefetch when adding a second interleaved output slot. */
+    v->pingpong = v->extra + v->slot + (interleave ? plane : 0) <= OXN_VAE_VTCM_BYTES;
+    if (v->pingpong) {
+        v->params += v->slot;
+        v->extra += v->slot;
+    }
+    v->overlap = !fused && v->extra + plane <= OXN_VAE_VTCM_BYTES;
     return 1;
 }
 

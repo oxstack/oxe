@@ -13,13 +13,15 @@ model batch executor.
 
 * Band 6 (Up2xPhase) uses the four folded convolution filters. Each horizontal
   phase writes alternate pixels in the same FP16 VTCM row. DMA transfers the
-  row only after both phases finish. No expanded nearest-neighbor input is
-  materialized.
+  row only after both phases finish. When a second output slot fits alongside
+  the prefetched input plane, DMA writes one row while the DSP fills the other.
+  No expanded nearest-neighbor input is materialized.
 * Bands 7 and 8 (NormStats and ResAct) carry FP32 gain and folded bias, in
   even and odd channel order for HVX. The host uses one rounded multiply-add
   for the bias. ResAct reads the skip into the output slot and adds it during
   readout. A separate pool job reduces the live row into FP32 channel sums
-  and sums of squares before DMA.
+  and sums of squares before DMA. At K = 128 four workers can split the two
+  groups' sums and squares while preserving the pixel accumulation order.
 * GroupNorm depends on the full frame. The host merges row moments in FP64.
   The two convolutions share one growable FP16 workspace capped at 256 MiB
   per decode. Adjacent equal-width blocks keep the residual in the first
@@ -123,6 +125,7 @@ for i in 0 1 2 3 4 5; do
 done
 cargo test --offline --locked -p oxn --lib rms_quant_edge
 cargo test --offline --locked -p oxn --features device --lib rms_quant_live -- --ignored --nocapture
+cargo test --offline --locked -p oxn --features device --lib vae_readout -- --ignored
 OXN_DOORBELL=on cargo test --offline --locked -p oxn --features device --lib ring_term -- --ignored
 ```
 
@@ -149,7 +152,7 @@ compact residuals. Preserving the affine coefficients in FP32 alone did
 not resolve the lattice error. The text vetoes also occurred on the CPU
 reference. No OCR improvement is claimed.
 
-## Verification
+## Verification of the original graph build
 
 The linked Open LLVM skeleton passed the control-flow audit with 249 T0
 symbols and zero HVX instructions. All five audit fixtures passed. The
@@ -171,9 +174,10 @@ FP16 intermediate matched all 32,768 reference words exactly, the mapped
 input remained intact and the W8A8 output passed the one-ULP check.
 No end-to-end LLM speedup or default path change is claimed.
 
-The image measurements preceded the final capability and operand checks.
-The final linked build was used for the RMS, VAE identity and shutdown
-probes. Workspace formatting, Clippy with warnings denied, device-feature
+The image measurements preceded the ping-pong, worker scheduling, capability
+and operand changes.
+The RMS, VAE identity and shutdown probes used the linked build from before
+the audit fixes. Workspace formatting, Clippy with warnings denied, device-feature
 Clippy, environment documentation and tree scans passed. The three package
 suites passed 336 tests with 14 ignored. The Apple Silicon dependency tree
 kept the device feature disabled. Only Linux was built and run.

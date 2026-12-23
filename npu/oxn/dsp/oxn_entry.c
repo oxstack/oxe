@@ -212,7 +212,7 @@ static int op_start(const struct oxn_cmd * c, struct oxn_rsp * r) {
     r->v[4] = (uint32_t) g.res.v1;
     r->v[5] = (uint32_t) (uintptr_t) g.res.vtcm;
     r->v[6] = OXN_CAPS_ALL;
-    r->v[7] = OXN_CAP2_RMS_QUANT;
+    r->v[7] = OXN_CAP2_ALL;
     return 0;
 }
 
@@ -1643,8 +1643,7 @@ static int op_profile(const struct oxn_cmd *c, struct oxn_rsp *r) {
 static int op_cap_info(const struct oxn_cmd *c, struct oxn_rsp *r) {
     if (c->a[0] != 1 || c->a[1] > 1) return fail(r, OXN_E_MODE_ARGS, c->a[1]);
     const struct oxn_cap_info info = {
-        1, sizeof(info), {OXN_CAPS_ALL, OXN_CAP2_CAP_INFO | OXN_CAP2_POWER_PROFILE |
-                          OXN_CAP2_RING_DOORBELL | OXN_CAP2_MOE_YCOL | OXN_CAP2_RMS_QUANT},
+        1, sizeof(info), {OXN_CAPS_ALL, OXN_CAP2_ALL},
         g.res.vtcm_bytes, ((uint32_t)qurt_hvx_get_units() >> 8) & 255u,
         g.started, OXN_MAX_SLOTS, 1, DMA_MAX_2D_STRIDE, 3584, {0}
     };

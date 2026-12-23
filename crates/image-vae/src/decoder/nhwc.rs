@@ -2560,6 +2560,7 @@ impl VaeDecoder {
             }
             let t0 = Instant::now();
             cx.hmx_spare.take();
+            cx.hmx_hidden.take();
             group_norm_inplace(&mut x, &self.norm_out, true, &cx);
             tm.push("norm_out", t0);
             let t0 = Instant::now();

@@ -4710,7 +4710,9 @@ pub fn selective_klein_enabled() -> bool {
 }
 
 fn selective_klein(name: &str) -> Option<wfmt::W8a8Config> {
-    if !(name.starts_with("double_blocks.") || name.starts_with("single_blocks."))
+    if !(name.starts_with("double_blocks.")
+        || name.starts_with("single_blocks.")
+        || name.starts_with("proj_out."))
         || !selective_klein_enabled()
     {
         return None;

@@ -6393,6 +6393,8 @@ struct rms_job {
 // FP16. The consuming W8A8 prep worker performs the dynamic INT8 pack.
 static inline HVX_Vector rms_inverse(float sum, unsigned chunks) {
     union { float f; uint32_t u; } x = {.f=sum}, scale;
+    if ((x.u & 0x7fffffffu) >= 0x7f800000u)
+        return Q6_V_vsplat_R((x.u & 0x007fffffu) ? 0x7fc00000u : 0);
     scale.u = (127u - 5u - __builtin_ctz(chunks)) << 23;
     x.f = x.f * scale.f + 1e-6f;
     // Match two separately rounded FP32 operations, sqrt then reciprocal.
@@ -6422,6 +6424,30 @@ static inline HVX_Vector rms_inverse(float sum, unsigned chunks) {
     return Q6_V_vsplat_R(((125u - (e >> 1)) << 23) + q);
 }
 
+static inline float rms_half_magnitude(uint32_t u) {
+    // Widening by adding the bias maps half exponent 31 to a normal FP32
+    // exponent. Decode those lanes explicitly before the sum of squares.
+    if (u >= (143u << 23)) {
+        uint16_t v = (u - (112u << 23)) >> 13;
+        return oxn_h2f(v);
+    }
+    union { uint32_t u; float f; } x = {u};
+    return u < (113u << 23) ? x.f + x.f - 0x1p-14f : x.f;
+}
+
+static inline HVX_VectorPred rms_subnormal(HVX_Vector v) {
+    HVX_Vector mag = Q6_V_vand_VV(v, Q6_V_vsplat_R(0x7fffffff));
+    HVX_Vector exp = Q6_V_vand_VV(mag, Q6_V_vsplat_R(0x7f800000));
+    return Q6_Q_and_QQ(Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R(113u << 23), exp),
+                       Q6_Q_vcmp_gt_VwVw(mag, Q6_V_vzero()));
+}
+
+static inline uint16_t rms_to_half(float v) {
+    uint16_t h = oxn_f2h(v);
+    // Keep the private edge's NaN encoding independent of FP32 NaN propagation.
+    return (h & 0x7fff) > 0x7c00 ? 0x7e00 : h;
+}
+
 static __attribute__((noinline)) void w8a8_rms_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct rms_job *j = arg;
     for (unsigned r = tid; r < j->pairs; r += nw) {
@@ -6434,45 +6460,55 @@ static __attribute__((noinline)) void w8a8_rms_worker(void *arg, uint32_t tid, u
             // half lanes in qfloat shifts some half rounding boundaries.
             HVX_Vector v = Q6_V_vand_VV(p[16*k], Q6_Vh_vsplat_R(0x7fff));
             HVX_Vector bias = Q6_V_vsplat_R(112 << 23);
-            union { HVX_Vector v; float f[32]; } l, h;
+            union { HVX_Vector v; uint32_t u[32]; } l, h;
             l.v = Q6_Vw_vadd_VwVw(bias,Q6_Vw_vasl_VwR(Q6_V_vand_VV(v,Q6_V_vsplat_R(32767)),13));
             h.v = Q6_Vw_vadd_VwVw(bias,Q6_Vuw_vlsr_VuwR(Q6_V_vand_VV(v,Q6_V_vsplat_R(0x7fff0000)),3));
             for (unsigned i = 0; i < 32; ++i) {
-                float x=l.f[i], y=h.f[i];
-                if (x < 0x1p-14f) x = x + x - 0x1p-14f;
-                if (y < 0x1p-14f) y = y + y - 0x1p-14f;
+                float x = rms_half_magnitude(l.u[i]), y = rms_half_magnitude(h.u[i]);
                 even += x*x;
                 odd += y*y;
             }
         }
         HVX_Vector a = rms_inverse(even, j->chunks);
         HVX_Vector b = rms_inverse(odd, j->chunks);
+        union { float f; uint32_t u; } ea = {even}, eb = {odd};
+        int nonfinite = (ea.u & 0x7fffffffu) >= 0x7f800000u ||
+                        (eb.u & 0x7fffffffu) >= 0x7f800000u;
         for (unsigned k = 0; k < j->chunks; ++k) {
-            HVX_VectorPair v = Q6_Wqf32_vmpy_VhfVhf(p[16*k], Q6_Vh_vsplat_R(0x3c00));
-            HVX_Vector lo = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(v)), a);
-            HVX_Vector hi = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(v)), b);
-            lo = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(lo), j->gamma[k]);
-            hi = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(hi), j->gamma[k]);
-            // A qfloat product can land on the opposite side of a half
-            // midpoint. Replay only vectors near a rounding boundary.
-            HVX_Vector l = Q6_Vsf_equals_Vqf32(lo), h = Q6_Vsf_equals_Vqf32(hi);
-            HVX_Vector mask = Q6_V_vsplat_R(8191), mid = Q6_V_vsplat_R(4096);
-            HVX_Vector dl = Q6_Vw_vabs_Vw(Q6_Vw_vsub_VwVw(Q6_V_vand_VV(l,mask),mid));
-            HVX_Vector dh = Q6_Vw_vabs_Vw(Q6_Vw_vsub_VwVw(Q6_V_vand_VV(h,mask),mid));
-            HVX_Vector dist = Q6_Vw_vmin_VwVw(dl,dh);
-            for (unsigned i = 64; i >= 4; i >>= 1)
-                dist = Q6_Vw_vmin_VwVw(dist,Q6_V_vror_VR(dist,i));
-            if (Q6_R_vextract_VR(dist,0) <= 8) {
-                union { HVX_Vector v; uint16_t bits[64]; } tmp = {p[16*k]};
-                union { HVX_Vector v; float f[32]; } g = {j->gamma[k]}, u = {a}, w = {b};
-                for (unsigned i = 0; i < 32; ++i) {
-                    tmp.bits[2*i] = oxn_f2h(oxn_h2f(tmp.bits[2*i])*u.f[0]*g.f[i]);
-                    tmp.bits[2*i+1] = oxn_f2h(oxn_h2f(tmp.bits[2*i+1])*w.f[0]*g.f[i]);
+            HVX_Vector input = p[16*k];
+            // A non-finite row always uses the exact scalar path.
+            if (!nonfinite) {
+                HVX_VectorPair v = Q6_Wqf32_vmpy_VhfVhf(input, Q6_Vh_vsplat_R(0x3c00));
+                HVX_Vector lo = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(v)), a);
+                HVX_Vector hi = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(v)), b);
+                lo = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(lo), j->gamma[k]);
+                hi = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(hi), j->gamma[k]);
+                // Replay near half midpoints, for half subnormals and for input -0.
+                HVX_Vector l = Q6_Vsf_equals_Vqf32(lo), h = Q6_Vsf_equals_Vqf32(hi);
+                HVX_Vector mask = Q6_V_vsplat_R(8191), mid = Q6_V_vsplat_R(4096);
+                HVX_Vector dl = Q6_Vw_vabs_Vw(Q6_Vw_vsub_VwVw(Q6_V_vand_VV(l,mask),mid));
+                HVX_Vector dh = Q6_Vw_vabs_Vw(Q6_Vw_vsub_VwVw(Q6_V_vand_VV(h,mask),mid));
+                HVX_Vector dist = Q6_Vw_vmin_VwVw(dl,dh);
+                dist = Q6_V_vmux_QVV(Q6_Q_or_QQ(rms_subnormal(l), rms_subnormal(h)), Q6_V_vzero(), dist);
+                HVX_Vector mag = Q6_V_vand_VV(input, Q6_Vh_vsplat_R(0x7fff));
+                HVX_VectorPred tiny = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R(0x400), mag),
+                                                 Q6_Q_not_Q(Q6_Q_vcmp_eq_VhVh(input, Q6_V_vzero())));
+                HVX_Vector force = Q6_V_vand_QR(tiny, -1);
+                dist = Q6_V_vand_VV(dist, Q6_V_vnot_V(Q6_V_vor_VV(force, Q6_V_vror_VR(force, 2))));
+                for (unsigned i = 64; i >= 4; i >>= 1)
+                    dist = Q6_Vw_vmin_VwVw(dist,Q6_V_vror_VR(dist,i));
+                if (Q6_R_vextract_VR(dist,0) > 8) {
+                    p[16*k] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
+                    continue;
                 }
-                p[16*k] = tmp.v;
-            } else {
-                p[16*k] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
             }
+            union { HVX_Vector v; uint16_t bits[64]; } tmp = {input};
+            union { HVX_Vector v; float f[32]; } g = {j->gamma[k]}, u = {a}, w = {b};
+            for (unsigned i = 0; i < 32; ++i) {
+                tmp.bits[2*i] = rms_to_half(oxn_h2f(tmp.bits[2*i])*u.f[0]*g.f[i]);
+                tmp.bits[2*i+1] = rms_to_half(oxn_h2f(tmp.bits[2*i+1])*w.f[0]*g.f[i]);
+            }
+            p[16*k] = tmp.v;
         }
     }
 }
