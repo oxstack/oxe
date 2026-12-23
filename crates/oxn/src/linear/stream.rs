@@ -482,9 +482,18 @@ impl Window {
         if self.fp16 || self.w4.is_some() {
             return;
         }
+        // Automatic doorbell use is confined to W8 image projections.
+        // Other consumers of Window retain their existing transport.
+        if !self.stream
+            && std::env::var_os("OXE_IMAGE_STREAM").is_none()
+            && self.ctx.supports_stream()
+        {
+            self.ctx.prefill_stream(true);
+            self.stream = true;
+        }
         if std::env::var("OXE_IDEOGRAM_RAM_CACHE").as_deref() != Ok("0") {
             self.resident = Some(Residency {
-                paired: std::env::var("OXE_IDEOGRAM_SWIGLU").as_deref() == Ok("1")
+                paired: std::env::var("OXE_IDEOGRAM_SWIGLU").as_deref() != Ok("0")
                     && self.cache.is_none()
                     && self.ctx.supports_w8a8_swiglu()
                     && self.ctx.supports_batch(),
@@ -497,9 +506,9 @@ impl Window {
         }
         if available >= 12 << 30 {
             self.ctx.image_slab_cap = match std::env::var("OXE_IDEOGRAM_LARGE_SLABS").as_deref() {
-                Ok("0") => None,
                 Ok("256") => Some(256 << 20),
-                _ => Some(512 << 20),
+                Ok("1" | "512") => Some(512 << 20),
+                _ => None,
             };
         }
     }
@@ -1101,6 +1110,18 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn image_window_limit_seals_without_losing_scratch() {
+        let mut w = emulated_window();
+        let mut ring = Residency::default();
+        // Force the next slab over the aggregate limit without mapping it.
+        w.ctx.image_slab_cap = Some(3328 << 20);
+        assert!(!ring.prepare(&mut w.ctx, &[4096], 20 << 30));
+        assert!(ring.sealed);
+        assert_eq!(w.ctx.sess[0].weights.len(), 1);
+        assert_eq!(w.ctx.sess[0].weights[0].used, 0);
     }
 
     #[test]

@@ -1483,7 +1483,7 @@ impl<'p> FastModel<'p> {
             None => None,
         };
         if let Some(ctx) = &npu {
-            if std::env::var("OXE_IMAGE_STREAM").as_deref() == Ok("1") {
+            if std::env::var("OXE_IMAGE_STREAM").as_deref() != Ok("0") && ctx.supports_stream() {
                 ctx.prefill_stream(true);
             }
         }

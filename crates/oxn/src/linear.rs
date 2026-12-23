@@ -3186,6 +3186,16 @@ impl NpuCtx {
                     .next_power_of_two()
                     .min(WEIGHT_BYTES);
                 let mut slab = s.weight_slab_bytes.max(min_slab);
+                // The image streaming ring reserves the scratch prefix first.
+                // Leave 256 MiB of the host 3.5 GiB window for I/O and commands.
+                // Include any slabs already reserved by this same group.
+                if self.image_slab_cap.is_some() {
+                    let mapped = s.weights.iter().map(|w| w.buf.len).sum::<usize>();
+                    if mapped.saturating_add(slab) > 3328 << 20 {
+                        failed = Some(("image weight window exhausted".into(), min_slab));
+                        break;
+                    }
+                }
                 let mut retried = false;
                 let mut got = None;
                 let mut err_msg = String::new();
