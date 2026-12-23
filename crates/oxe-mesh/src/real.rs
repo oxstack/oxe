@@ -1,10 +1,12 @@
 //! Greedy MLX and GGUF inference. Persistent GGUF KV is scoped to one authenticated peer.
+mod attune;
 use crate::{
     codec::Codec,
-    coordinator::{Link, Peer},
+    coordinator::{GroupLinks, Link, Peer},
     wire::{self, LayerShardBackend, Op, Plan, Worker, DEADLINE},
     Result,
 };
+pub use attune::AttunedStage;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use model::engine::GgufWeights;
 use model::mlx::{LayerRange, LayerShard};
@@ -879,7 +881,7 @@ impl<'a> PersistentPrefix<'a> {
         self.epoch.bind(&mut plan);
         self.valid = false;
         let result = h
-            .run(ep, addr, &mut self.stage, delta, plan, &mut 0)
+            .run(ep, addr, &mut self.stage, delta, plan, &mut 0, None)
             .await?;
         self.epoch.append(delta);
         self.epoch.commit();
@@ -965,7 +967,16 @@ impl<'a> RemotePrefixes<'a> {
             slot.epoch = cold;
         }
         let reused = slot.epoch.len;
-        let result = serve_epoch(request, &mut slot.stage, 0, n, None, Some(&mut slot.epoch)).await;
+        let result = serve_epoch(
+            request,
+            &mut slot.stage,
+            0,
+            n,
+            None,
+            Some(&mut slot.epoch),
+            None,
+        )
+        .await;
         if let Err(e) = result {
             slot.stage.rewind(0)?;
             return Err(e);
@@ -1034,12 +1045,28 @@ pub async fn serve_handoff_with_disconnect(
     n: usize,
     disconnect_after: Option<usize>,
 ) -> Result<()> {
+    serve_handoff_group(ep, id, stage, mid, n, disconnect_after, None).await
+}
+
+/// Supply authenticated direct streams for an optional grouped raw KV return.
+pub async fn serve_handoff_group(
+    ep: &Endpoint,
+    id: EndpointId,
+    stage: &mut GgufStage<'_>,
+    mid: usize,
+    n: usize,
+    disconnect_after: Option<usize>,
+    links: Option<GroupLinks>,
+) -> Result<()> {
+    if let Some(g) = &links {
+        g.validate()?;
+    }
     if stage.pos() != 0 {
         return Err("fresh helper required".into());
     }
     handoff_plan(stage, mid, n)?;
     let request = IncomingHandoff::accept(ep, id).await?;
-    let result = serve_epoch(request, stage, mid, n, disconnect_after, None).await;
+    let result = serve_epoch(request, stage, mid, n, disconnect_after, None, links).await;
     if result.is_err() {
         stage.rewind(0)?;
     }
@@ -1053,6 +1080,7 @@ async fn serve_epoch(
     n: usize,
     disconnect_after: Option<usize>,
     mut epoch: Option<&mut Epoch>,
+    mut links: Option<GroupLinks>,
 ) -> Result<()> {
     let mut chunks = 0;
     let mut plan = handoff_plan(stage, mid, n)?;
@@ -1156,6 +1184,29 @@ async fn serve_epoch(
                     compute_ns: t.elapsed().as_nanos() as u64,
                 };
             }
+            Op::FetchGroup { id, lanes }
+                if epoch.is_none()
+                    && n <= LEGACY_MAX
+                    && stream.is_none()
+                    && !fetched
+                    && stage.pos() == n
+                    && pending.is_none() =>
+            {
+                let group = links.take().ok_or("no grouped transport")?;
+                if group.direct.len() != lanes {
+                    return Err("stripe count mismatch".into());
+                }
+                let payload = stage.export_kv_range(n)?;
+                timeout(DEADLINE, group.send(&conn, id, &payload.bytes)).await??;
+                h.op = Op::GroupDone {
+                    id,
+                    checksum: payload.checksum,
+                };
+                h.payload_bytes = 0;
+                timeout(DEADLINE, wire::write(&mut tx, &h, &[])).await??;
+                fetched = true;
+                continue;
+            }
             Op::FetchKv { codec }
                 if epoch.is_none()
                     && n <= LEGACY_MAX
@@ -1253,6 +1304,22 @@ impl Handoff {
         stage: &mut GgufStage<'_>,
         ids: &[u32],
     ) -> Result<(Vec<f32>, HandoffStats)> {
+        self.prefill_group(ep, addr, stage, ids, None).await
+    }
+    pub async fn prefill_group(
+        &self,
+        ep: &Endpoint,
+        addr: EndpointAddr,
+        stage: &mut GgufStage<'_>,
+        ids: &[u32],
+        links: Option<GroupLinks>,
+    ) -> Result<(Vec<f32>, HandoffStats)> {
+        if let Some(g) = &links {
+            g.validate()?;
+            if self.streaming_kv || ids.len() > LEGACY_MAX || self.codec != KvCodec::Raw {
+                return Err("grouped return requires non-streaming raw KV".into());
+            }
+        }
         if stage.pos() != 0 {
             return Err("fresh decode stage required".into());
         }
@@ -1266,7 +1333,7 @@ impl Handoff {
         let start = Instant::now();
         let mut returned_chunks = 0;
         let result = self
-            .run(ep, addr, stage, ids, plan, &mut returned_chunks)
+            .run(ep, addr, stage, ids, plan, &mut returned_chunks, links)
             .await;
         if let Err(ref error) = result {
             stage.rewind(0)?;
@@ -1292,6 +1359,7 @@ impl Handoff {
         }
         result
     }
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         ep: &Endpoint,
@@ -1300,6 +1368,7 @@ impl Handoff {
         ids: &[u32],
         plan: Plan,
         returned_chunks: &mut usize,
+        links: Option<GroupLinks>,
     ) -> Result<(Vec<f32>, HandoffStats)> {
         let d = stage.desc();
         let persistent = plan.version == PREFIX_VERSION;
@@ -1394,6 +1463,8 @@ impl Handoff {
             let mut tail = shape;
             tail[2] = total - base;
             peer.receive_chunk(tail, base, self.codec).await??
+        } else if let Some(group) = links {
+            peer.fetch_group(shape, group).await?
         } else {
             peer.fetch(shape, self.codec).await?
         };

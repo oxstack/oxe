@@ -360,7 +360,8 @@ fn kv_handoff_atomic_validation_and_retry() -> Result<()> {
 async fn handoff_loopback_exact() -> Result<()> {
     use model::{engine::GgufWeights, mlx::LayerRange};
     use oxe_mesh::{
-        real::{serve_handoff_with_disconnect, Handoff},
+        coordinator::GroupLinks,
+        real::{serve_handoff_group, Handoff},
         wire::KvCodec,
     };
     let path = std::env::temp_dir().join(format!("oxe-kv-loop-{}.gguf", std::process::id()));
@@ -388,24 +389,38 @@ async fn handoff_loopback_exact() -> Result<()> {
             let id = a.id();
             let addr = b.addr();
             let p = path.clone();
+            let grouped = !streaming_kv && codec == KvCodec::Raw;
+            let group = move || {
+                grouped.then(|| GroupLinks {
+                    direct: vec![None, None],
+                    probe_budget: std::time::Duration::ZERO,
+                })
+            };
             let job = tokio::task::spawn_blocking(move || -> Result<()> {
                 let weights = GgufWeights::open(&p, LayerRange::new(mid, 3, 3), 256)?;
                 let mut s = weights.stage()?;
-                tokio::runtime::Handle::current().block_on(serve_handoff_with_disconnect(
-                    &b, id, &mut s, mid, 131, drop_after,
+                tokio::runtime::Handle::current().block_on(serve_handoff_group(
+                    &b,
+                    id,
+                    &mut s,
+                    mid,
+                    131,
+                    drop_after,
+                    group(),
                 ))
             });
             let mut stage = full.stage()?;
-            let (y, stats) = Handoff {
+            let handoff = Handoff {
                 streaming_kv,
                 serial: false,
                 mid,
                 chunk: 64,
                 link: Link::default(),
                 codec,
-            }
-            .prefill_handoff(&a, addr, &mut stage, &ids)
-            .await?;
+            };
+            let (y, stats) = handoff
+                .prefill_group(&a, addr, &mut stage, &ids, group())
+                .await?;
             job.await??;
             assert_eq!(
                 stats.fallback.is_some(),
@@ -418,6 +433,82 @@ async fn handoff_loopback_exact() -> Result<()> {
             } else {
                 assert_eq!(stats.returned_chunks, if streaming_kv { 3 } else { 1 });
                 assert_eq!(stats.tail_tokens, if streaming_kv { 3 } else { 131 });
+            }
+            if grouped {
+                use oxe_mesh::attune_kv::{Attention, Measurements, Model, Request, RopeKind};
+                use std::time::Duration;
+                let d = stage.desc();
+                let hash = *blake3::Hash::from_hex(&stage.weights().info.model_sha256)?.as_bytes();
+                let model = Model {
+                    weight_hash: hash,
+                    tokenizer_hash: hash,
+                    rope: RopeKind::Fixed {
+                        base: d.rope_freq_base as f64,
+                    },
+                    head_dim: d.head_dim as u32,
+                    kv_heads: d.n_head_kv as u32,
+                    kv_format: "gguf-f16-vt",
+                    kv_bytes_per_token: (3 * d.n_head_kv * d.head_dim * 4) as u64,
+                    layers: &[Attention::Full; 3],
+                };
+                let request = Request {
+                    mode: oxe_core::Mode::Fast,
+                    allow_approx: true,
+                    sender: model,
+                    receiver: model,
+                    measured: Some(Measurements {
+                        transport: Duration::from_millis(1),
+                        recompute: Duration::from_millis(1),
+                        probe: Duration::from_millis(1),
+                        full_prefill: Duration::from_millis(10),
+                    }),
+                    source_start: 0,
+                    receiver_start: 0,
+                    max_position: 256,
+                    available_bytes: 1 << 28,
+                    recompute_scratch_bytes: 1 << 20,
+                    percent: Some(10),
+                };
+                let mass = [1.; 131];
+                for invalid in [
+                    Request {
+                        mode: oxe_core::Mode::Strict,
+                        ..request
+                    },
+                    Request {
+                        mode: oxe_core::Mode::Turbo,
+                        ..request
+                    },
+                    Request {
+                        available_bytes: 0,
+                        ..request
+                    },
+                    Request {
+                        receiver: Model {
+                            rope: RopeKind::Unsupported,
+                            ..model
+                        },
+                        ..request
+                    },
+                ] {
+                    assert!(handoff
+                        .attune(&stage, full.stage()?, &ids, invalid, &mass)
+                        .is_err());
+                }
+                let mut receiver = full.stage()?;
+                receiver.tokens(&[3])?;
+                let (mut fast, row) = handoff.attune(
+                    &stage,
+                    receiver,
+                    &ids,
+                    Request {
+                        receiver_start: 1,
+                        ..request
+                    },
+                    &mass,
+                )?;
+                assert_eq!(row.len(), 64);
+                assert!(fast.decode(9)?.iter().all(|v| v.is_finite()));
             }
             a.close().await;
             for (v, r) in [(y, &last), (stage.tokens(&[9])?, &expected)] {

@@ -789,3 +789,16 @@ fn memo_bench() {
         );
     }
 }
+
+#[test]
+fn lazy_healing_index_excludes_specials() {
+    let tok = build_synthetic_bpe_tokenizer("minicpm5", &[("the_special", 4)]);
+    let tokens = tok.encode("th", false, false);
+    assert!(tok.heal_index.get().is_none());
+    let last = *tokens.last().unwrap();
+    let candidates = tok.healing_candidates(last);
+    assert!(candidates.iter().any(|p| p.bytes == b"the"));
+    assert!(candidates.iter().all(|p| p.bytes != b"the_special"));
+    assert!(tok.heal_index.get().is_some());
+    assert_eq!(tok.encode("th", false, false), tokens);
+}

@@ -61,7 +61,13 @@ fn e(s: impl Into<String>) -> Error {
     Error(s.into())
 }
 
+struct Piece {
+    id: Token,
+    bytes: Box<[u8]>,
+}
+
 pub struct Tokenizer {
+    heal_index: std::sync::OnceLock<Vec<Piece>>,
     pre: PreType,
     tokens: Vec<String>,
     attrs: Vec<u32>,
@@ -383,6 +389,7 @@ impl Tokenizer {
         }
 
         Ok(Tokenizer {
+            heal_index: Default::default(),
             pre,
             tokens,
             attrs,
@@ -983,6 +990,61 @@ impl Tokenizer {
                 }
             }
         }
+    }
+
+    /// Confirm that the last ordinary piece is an open boundary. The
+    /// planner only needs the decoded tail for its ends-with check.
+    pub fn healing_plan<'a>(
+        &self,
+        prompt: &[Token],
+        candidates: &'a [oxe_core::token_heal::Piece<'a>],
+    ) -> Option<oxe_core::token_heal::Healing<'a>> {
+        use oxe_core::token_heal::{Piece as View, TokenHealer};
+        if prompt.len() < 2 || candidates.is_empty() {
+            return None;
+        }
+        let id = *prompt.last()?;
+        let bytes = self.piece(id, false);
+        TokenHealer::new(candidates)?.plan(true, true, &bytes, prompt, View { id, bytes: &bytes })
+    }
+
+    /// Borrow only the matching range. Keeping owned bytes in the index avoids
+    /// self-references and lets the entire vocabulary drop with its tokenizer.
+    pub fn healing_candidates(&self, last: Token) -> Vec<oxe_core::token_heal::Piece<'_>> {
+        let ordinary = |id| {
+            self.token_attr(id) & (attr::NORMAL | attr::BYTE) != 0
+                && self.token_attr(id) & (attr::UNKNOWN | attr::CONTROL | attr::USER_DEFINED) == 0
+                && !self.is_eog(id)
+                && ![self.bos, self.pad, self.eos, self.eot].contains(&Some(id))
+        };
+        if !ordinary(last) {
+            return vec![];
+        }
+        let prefix = self.piece(last, false);
+        if prefix.is_empty() {
+            return vec![];
+        }
+        let index = self.heal_index.get_or_init(|| {
+            let mut entries: Vec<_> = (0..self.n_vocab())
+                .filter_map(|i| Token::try_from(i).ok())
+                .filter(|&id| ordinary(id))
+                .map(|id| Piece {
+                    id,
+                    bytes: self.piece(id, false).into_boxed_slice(),
+                })
+                .collect();
+            entries.sort_unstable_by(|a, b| a.bytes.cmp(&b.bytes).then(a.id.cmp(&b.id)));
+            entries
+        });
+        let start = index.partition_point(|p| p.bytes.as_ref() < prefix.as_slice());
+        index[start..]
+            .iter()
+            .take_while(|p| p.bytes.starts_with(&prefix))
+            .map(|p| oxe_core::token_heal::Piece {
+                id: p.id,
+                bytes: &p.bytes,
+            })
+            .collect()
     }
 
     /// `llama_token_to_piece(token, lstrip=0, special)` as raw bytes.

@@ -223,6 +223,11 @@ impl<G: Graph> Coordinator<G> {
             return Err(error("invalid Qwen4 round"));
         }
         self.reap();
+        use oxe_core::verify_forest::{DraftSource, VerifyForest, VerifyRow};
+        let generations: [u64; LIMIT] =
+            std::array::from_fn(|i| self.roots.get(i).map_or(0, |r| r.pos() as u64));
+        let mut forest =
+            VerifyForest::new(&generations).ok_or_else(|| error("invalid slot count"))?;
         let mut plan = [None; LIMIT];
         for (id, t) in inputs {
             if !id.live() {
@@ -237,10 +242,24 @@ impl<G: Graph> Coordinator<G> {
             if !r.ready()
                 || r.pos() >= self.context
                 || *t as usize >= self.vocab
-                || plan[i].replace(*t).is_some()
+                || plan[i].is_some()
             {
                 return Err(error("invalid decode input"));
             }
+            plan[i] = Some(
+                forest
+                    .push(VerifyRow {
+                        slot_id: i,
+                        slot_generation: generations[i],
+                        token_id: *t,
+                        depth: 0,
+                        parent_row: None,
+                        state_destination: 0,
+                        proposal_prob: 1.,
+                        source: DraftSource::Series,
+                    })
+                    .ok_or_else(|| error("invalid decode row"))?,
+            );
         }
         // Start with the resident decoder to avoid a round-boundary
         // snapshot. Idle roots retain their own cursor and decode credit.
@@ -250,7 +269,11 @@ impl<G: Graph> Coordinator<G> {
             .position(|r| self.current.as_ptr() == Arc::as_ptr(&r.id.0))
             .unwrap_or(0);
         for i in (first..self.roots.len()).chain(0..first) {
-            if let Some(token) = plan[i] {
+            if let Some(row) = plan[i] {
+                let token = forest
+                    .resolve(row, i, self.roots[i].pos() as u64)
+                    .ok_or_else(|| error("stale decode row"))?
+                    .token_id;
                 if self.roots[i].id.live() {
                     self.dispatch(i, Some(token))?;
                     let r = &mut self.roots[i];
