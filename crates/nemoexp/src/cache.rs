@@ -687,6 +687,8 @@ fn slru_demotes_cold_protected_across_layers() {
 }
 
 pub struct Cache {
+    #[cfg(target_os = "macos")]
+    spectral: crate::metal::spectral::Spectral,
     slru: Option<Slru>,
     oracle_gate: Option<OracleGate>,
     quarter: bool,
@@ -831,6 +833,8 @@ impl Cache {
         Ok(Self {
             #[cfg(test)]
             completion_order: None,
+            #[cfg(target_os = "macos")]
+            spectral: crate::metal::spectral::Spectral::load(plan, s),
             slru: (std::env::var("OXE_NEMO_SLRU").as_deref() == Ok("1")).then(|| Slru {
                 protected: vec![false; n],
             }),
@@ -2248,8 +2252,10 @@ impl Cache {
         })
     }
     #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn metal_experts(
         &mut self,
+        spectral: bool,
         b: usize,
         ids: &[usize],
         weights: &[f32],
@@ -2274,20 +2280,22 @@ impl Cache {
                 }
             })
             .collect::<Option<Vec<_>>>()?;
+        let screen = if spectral && latent.len() == 1 {
+            self.spectral.prepare(b, ids, &images, &latent[0])
+        } else {
+            None
+        };
+        let layer = crate::metal::Layer {
+            experts: &images,
+            weights,
+            x: latent,
+            h: self.s.hidden,
+        };
         let result = if let Some(work) = overlap {
             let stats = resident_stats.as_deref_mut()?;
-            crate::metal::scoped_sweep(
-                &[crate::metal::Layer {
-                    experts: &images,
-                    weights,
-                    x: latent,
-                    h: self.s.hidden,
-                }],
-                Some(&mut || work(stats)),
-            )?
-            .pop()?
+            crate::metal::single(layer, Some(&mut || work(stats)), screen.as_ref())?
         } else {
-            crate::metal::moe(&images, weights, latent, self.s.hidden)?
+            crate::metal::single(layer, None, screen.as_ref())?
         };
         let Some(stats) = resident_stats else {
             return Some(result);

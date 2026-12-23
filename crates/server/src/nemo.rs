@@ -338,6 +338,22 @@ impl Nano {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn metal_spectral_decode(mode: FastMode, stq_loaded: bool) -> bool {
+    mode.is_fast() && !mode.is_turbo() && !stq_loaded
+}
+
+#[test]
+fn metal_spectral_fast_only() {
+    use crate::engine::FastConfig;
+    let fast = FastMode::NearLossless(FastConfig::default_near_lossless());
+    let turbo = FastMode::Turbo(FastConfig::default_turbo());
+    assert!(metal_spectral_decode(fast, false));
+    assert!(!metal_spectral_decode(fast, true));
+    assert!(!metal_spectral_decode(turbo, false));
+    assert!(!metal_spectral_decode(FastMode::Strict, false));
+}
+
 pub struct NanoPoint(Point);
 enum Point {
     Raw(nemoexp::Snapshot),
@@ -369,11 +385,16 @@ impl Engine for Nano {
             self.inner.set_distill_fast(false);
         }
         self.inner.set_adaptive_verify(false);
+        #[cfg(target_os = "macos")]
+        self.inner.set_metal_spectral_decode(false);
         self.inner.set_fast_sigma_decode(false);
         self.inner.set_fast_stq_decode(false);
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.inner.set_adaptive_verify(mode.is_fast());
+        #[cfg(target_os = "macos")]
+        self.inner
+            .set_metal_spectral_decode(metal_spectral_decode(mode, self.stq_loaded));
         self.inner
             .set_fast_sigma_decode(mode.is_fast() && !self.stq_loaded);
         self.inner

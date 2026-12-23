@@ -307,6 +307,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_METAL", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_METAL_OXMX4Z", Kind::Bool01),
     ("OXE_NEMO_METAL_SPARSE_W2", Kind::Bool01),
+    ("OXE_NEMO_METAL_SPECTRAL_W1", Kind::Word(&["0", "8", "16"])),
     ("OXE_QWEN4_METAL_SWARM", Kind::Bool01),
     ("OXE_METAL_Q6_PLANES_AUDIT", Kind::Bool01),
     ("OXE_NEMO_MXFP4_ZIP", Kind::Bool01),
@@ -1125,6 +1126,10 @@ fn nano_accelerator_settings() {
     }
     assert_eq!(check("OXE_HYPIC_STITCH", "auto"), 1);
     assert_eq!(check("OXE_NEMO_METAL", "enabled"), 1);
+    for rank in ["0", "8", "16"] {
+        assert_eq!(check("OXE_NEMO_METAL_SPECTRAL_W1", rank), 0);
+    }
+    assert_eq!(check("OXE_NEMO_METAL_SPECTRAL_W1", "1"), 1);
     assert_eq!(check("OXE_NEMO_METAL_OXMX4Z", "on"), 1);
     for v in ["0", "1"] {
         assert_eq!(check("OXE_NEMO_METAL_OXMX4Z", v), 0);

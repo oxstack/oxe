@@ -3032,6 +3032,7 @@ fn moe(
             let start = Instant::now();
             let mut shared_result = None;
             let mut shared_time = std::time::Duration::ZERO;
+            let spectral = stats.metal_spectral && !stats.prefilling && r.len() == 1 && b < 40;
             let sum = if cache.metal_ready(b, &ids) {
                 static ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let enabled = *ASYNC
@@ -3043,6 +3044,7 @@ fn moe(
                     shared_time = begin.elapsed();
                 };
                 cache.metal_experts(
+                    spectral,
                     b,
                     &ids,
                     &weights,
@@ -3061,6 +3063,7 @@ fn moe(
                     let offset = i * size;
                     let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
                     let Some(y) = cache.metal_experts(
+                        spectral,
                         b,
                         group,
                         &weights[offset..][..group.len()],

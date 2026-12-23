@@ -94,6 +94,9 @@ fn unpack(record: &Record) {
                 aux: TABLE.as_ptr().cast(),
                 na: 512,
                 ids: ptr::null_mut(),
+                sparse: 0,
+                rank: 0,
+                trace: ptr::null_mut(),
             },
             1,
         )
@@ -596,5 +599,73 @@ fn sparse_w2() {
                 );
             }
         }
+    }
+}
+
+pub(super) fn abba(mut run: impl FnMut(bool, usize) -> Batch) {
+    for i in 0..8 {
+        std::hint::black_box(run(i % 2 == 1, i));
+    }
+    let mut times = Vec::new();
+    for b in [false, true, true, false] {
+        let mut samples = Vec::new();
+        for i in 0..48 {
+            let start = Instant::now();
+            std::hint::black_box(run(b, i));
+            samples.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        samples.sort_by(f64::total_cmp);
+        times.push((samples[23] + samples[24]) / 2.);
+    }
+    println!(
+        "ABBA wall us {times:.2?} speedup {:.4}x",
+        (times[0] + times[3]) / (times[1] + times[2])
+    );
+}
+
+#[test]
+#[ignore = "Apple Silicon, enable Nano Metal and OXMX4Z"]
+fn w4c_zip() {
+    assert!(compressed());
+    let mut raw = fixture(768, 4096);
+    let x = inputs(1, 768);
+    let weights = vec![0.1; 10];
+    for zero in [0, 3072] {
+        raw[..zero * 408].fill(0);
+        let records: Vec<_> = (0..10).map(|_| Record::encode(&raw).unwrap()).collect();
+        let experts: Vec<_> = records.iter().map(Expert::Zip).collect();
+        let layer = Layer {
+            experts: &experts,
+            weights: &weights,
+            x: &x,
+            h: 4096,
+        };
+        let run = |sparse| {
+            dispatch(&[layer], None, sparse, None, None)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        assert!(records
+            .iter()
+            .all(|r| r.finite_down && r.indexed().is_some()));
+        assert_eq!(metrics("compressed", &run(false), &run(true)).1, 0);
+        println!("forced zero rows {zero}");
+        abba(|b, _| run(b));
+    }
+    raw[4096 * 408] = 255;
+    // Force an overflow in the first (zero activation) W2 row. The
+    // nonfinite result must be rejected even with sparse dispatch requested.
+    raw[4096 * 408 + 4096 * 24] = 7;
+    let extreme = Record::encode(&raw).unwrap();
+    assert!(!extreme.finite_down && extreme.indexed().is_some());
+    let layer = Layer {
+        experts: &[Expert::Zip(&extreme)],
+        weights: &[1.],
+        x: &x,
+        h: 4096,
+    };
+    for sparse in [false, true] {
+        assert!(dispatch(&[layer], None, sparse, None, None).is_none());
     }
 }

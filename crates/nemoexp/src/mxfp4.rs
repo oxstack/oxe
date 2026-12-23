@@ -22,7 +22,7 @@ pub fn dequant(e: u8, code: u8) -> f32 {
     }
 }
 #[inline]
-fn nibble(block: &[u8], j: usize) -> u8 {
+pub(crate) fn nibble(block: &[u8], j: usize) -> u8 {
     (block[1 + j % 16] >> (4 * (j / 16))) & 15
 }
 

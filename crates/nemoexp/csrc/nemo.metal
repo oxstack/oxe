@@ -41,6 +41,7 @@ inline uint pairs(device const uchar *p, thread uint &pos, constant ushort *tabl
 kernel void nemo_oxmx4z_decode_and_moe(device const Route *routes [[buffer(0)]],
     device const float *x [[buffer(1)]], constant uint4 &shape [[buffer(3)]],
     constant ushort *table [[buffer(4)]], device float *partials [[buffer(5)]],
+    constant uint &sparse [[buffer(7)]],
     uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float h[4096];
     threadgroup uint tile[3072];
@@ -86,16 +87,34 @@ kernel void nemo_oxmx4z_decode_and_moe(device const Route *routes [[buffer(0)]],
             if (zip) {
                 // One tile of 32 hidden neurons, never a materialized expert.
                 for (uint t=tid; t<128; t+=1024) {
+                    // Four lanes own one independent bitstream quartet.
+                    // The host checked every W2 exponent before enabling skips.
+                    if (sparse && h[b*32+t/4]==0.f) continue;
                     uint pos=r.index[hidden+b*32+t/4][t%4];
                     for (uint j=0; j<stride; ++j)
                         tile[(t/4*stride+j)*4+t%4]=pairs(p,pos,table);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            if (tid<d && r.rowMajor) {
+            if (zip && sparse && tid<d) {
+                // Build a uniform bit mask in each SIMD group and consume
+                // live neurons in increasing order, preserving FP32 sums.
+                uint bit=tid&31;
+                uint live=simd_sum(h[b*32+bit]!=0.f ? 1u<<bit : 0u);
+                uchar e=sc[b*d+tid];
+                uint off=tid/32*16+tid%16;
+                while (live) {
+                    uint j=ctz(live);
+                    live&=live-1;
+                    uint idx=j*(d/2)+off;
+                    uint v=tile[idx/4]>>(8*(idx%4));
+                    sum+=mx(e,(v>>(tid%32>=16 ? 4 : 0))&15)*h[b*32+j];
+                }
+            } else if (tid<d && r.rowMajor) {
                 device const uchar *v=sc+(tid*(hidden/32)+b)*17;
                 #pragma unroll 8
                 for (uint j=0;j<32;++j) {
+                    if (sparse && h[b*32+j]==0.f && v[0]<=252) continue;
                     uint c=(v[1+j%16]>>(4*(j/16)))&15;
                     sum+=mx(v[0],c)*h[b*32+j];
                 }
@@ -104,6 +123,7 @@ kernel void nemo_oxmx4z_decode_and_moe(device const Route *routes [[buffer(0)]],
                 uint off=tid/32*16+tid%16;
                 #pragma unroll 8
                 for (uint j=0; j<32; ++j) {
+                    if (sparse && h[b*32+j]==0.f && e<=252) continue;
                     uint idx=j*(d/2)+off;
                     uint v=zip ? tile[idx/4]>>(8*(idx%4)) : sc[blocks+b*16*d+idx];
                     sum+=mx(e,(v>>(tid%32>=16 ? 4 : 0))&15)*h[b*32+j];
@@ -138,6 +158,90 @@ kernel void nemo_up(device const Route *routes [[buffer(0)]], device const float
     }
     float a=precise::tanh(max((acc.x+acc.y)+(acc.z+acc.w),0.f)/16.f)*16.f;
     hidden[id.y*s.y+id.x]=a*a;
+}
+
+struct Projection {
+    float z[16], perp, abs_z, c;
+    uint trace;
+};
+
+template<uint R>
+inline bool skip_row(device const uchar *base, uint i, constant Projection &p) {
+    device const uchar *row=base+i*(8+R/2);
+    float p0=*(device const float *)row;
+    float alpha=float(*(device const half *)(row+4));
+    float scale=float(*(device const half *)(row+6));
+    // Rust has already rejected nonfinite inputs and projections.
+    if (!isfinite(p.c)) return false;
+    if (alpha<0.f) return true;
+    float sum=0;
+    #pragma unroll
+    for (uint j=0; j<R/2; ++j) {
+        uint code=row[8+j];
+        int lo=int((code&15)^8)-8, hi=int((code>>4)^8)-8;
+        sum+=float(lo)*p.z[2*j]+float(hi)*p.z[2*j+1];
+    }
+    float upper=p0*p.z[0]+scale*sum+0.5f*scale*p.abs_z+p.c*alpha*p.perp;
+    return isfinite(upper) && upper<=0.f;
+}
+
+kernel void nemo_up_screen(device const Route *routes [[buffer(0)]], device const float *x [[buffer(1)]],
+    constant uint4 &s [[buffer(3)]], constant Projection &p [[buffer(4)]],
+    device float *hidden [[buffer(6)]], constant uint &rank [[buffer(7)]],
+    uint2 id [[thread_position_in_grid]]) {
+    // Raw routes have no compressed index. This dispatch binds sketches there.
+    device const uchar *base=(device const uchar *)routes[id.y].index;
+    uint lane=id.x&3;
+    id.x>>=2;
+    uint dst=id.y*s.y+id.x;
+    if (rank==8 ? skip_row<8>(base,id.x,p) : skip_row<16>(base,id.x,p)) {
+        // A negative zero tags skips only for diagnostic readback.
+        if (!lane) hidden[dst]=p.trace ? -0.f : 0.f;
+        return;
+    }
+    // Preserve the four independent FP32 chains and pairwise reduction.
+    device const uchar *w=routes[id.y].image+id.x*408;
+    float acc=0;
+    for (uint b=0; b<24; ++b,w+=17) {
+        uchar e=w[0];
+        #pragma unroll
+        for (uint j=0; j<8; ++j) {
+            uint code=(w[1+lane+(j%4)*4]>>(4*(j/4)))&15;
+            acc+=mx(e,code)*x[b*32+j*4+lane];
+        }
+    }
+    acc+=simd_shuffle_xor(acc,1);
+    acc+=simd_shuffle_xor(acc,2);
+    if (!lane) {
+        float a=precise::tanh(max(acc,0.f)/16.f)*16.f;
+        hidden[dst]=a*a;
+    }
+}
+
+// M=1 packed routes. Turn the shared activation vector into one live
+// mask per SIMD group. Preserve ascending W2 order and exceptional weights.
+kernel void nemo_down_screen(device const Route *routes [[buffer(0)]], constant uint4 &s [[buffer(3)]],
+    device float *partials [[buffer(5)]], device const float *hidden [[buffer(6)]],
+    uint2 id [[thread_position_in_grid]]) {
+    Route r=routes[id.y];
+    uint d=s.x, n=s.y/32, blocks=n*d, i=id.x;
+    device const uchar *sc=r.image+17*blocks;
+    device const float *h=hidden+id.y*s.y;
+    uint off=i/32*16+i%16;
+    float sum=0;
+    for (uint b=0;b<n;++b) {
+        uchar e=sc[b*d+i];
+        device const uchar *p=sc+blocks+b*16*d+off;
+        uint bit=i&31;
+        uint live=simd_sum(h[b*32+bit]!=0.f ? 1u<<bit : 0u);
+        if (e>252) live=~0u;
+        while (live) {
+            uint j=ctz(live);
+            live&=live-1;
+            sum+=mx(e,(p[j*(d/2)]>>(i%32>=16 ? 4 : 0))&15)*h[b*32+j];
+        }
+    }
+    partials[id.y*d+i]=sum*r.weight;
 }
 
 kernel void nemo_down(device const Route *routes [[buffer(0)]], constant uint4 &s [[buffer(3)]],
