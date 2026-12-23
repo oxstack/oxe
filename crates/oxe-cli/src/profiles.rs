@@ -43,13 +43,20 @@ fn device_caps(cfg: &Config) -> u32 {
     static CAPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     if cfg!(test)
         || !cfg.models.values().any(|m| {
-            m.arguments.windows(2).any(|a| {
+            let explicit_npu = m.arguments.windows(2).any(|a| {
                 a[0] == "--oxe-npu-prefill"
                     && matches!(
                         a[1].as_str(),
                         "auto" | "device" | "device:w8" | "device:fp16"
                     )
-            }) && !m.arguments.windows(2).any(|a| a == ["--engine", "stub"])
+            });
+            let fitq_auto = m.arguments.windows(2).any(|a| a == ["--engine", "fitq2"])
+                && !m
+                    .arguments
+                    .windows(2)
+                    .any(|a| a == ["--oxe-npu-prefill", "off"]);
+            (explicit_npu || fitq_auto)
+                && !m.arguments.windows(2).any(|a| a == ["--engine", "stub"])
         })
     {
         return CAPS.get().copied().unwrap_or(0);

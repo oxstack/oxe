@@ -14,7 +14,7 @@ if grep -Ei '[[:space:]](tbl|tbx)([.]|[[:space:]])' "$d/asm"; then exit 1; fi
 for file in "$d"/fitq_dot_*.o; do
     "${OBJDUMP:-objdump}" -d "$file" > "$d/object"
     sed -n '/<Lt15>:/,/<fitq_strip_.*>:/p' "$d/object" > "$d/dot"
-    grep -q '<Ldual_dot>:' "$d/dot"
+    grep -Eq '<Ldual_(dot|1)>:' "$d/dot"
     if grep -Ei '\[sp' "$d/dot"; then exit 1; fi
 done
 for op in sdot smmla fcvtns; do grep -q "[[:space:]]$op[[:space:]]" "$d/asm"; done
