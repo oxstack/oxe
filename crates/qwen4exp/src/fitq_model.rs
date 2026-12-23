@@ -519,7 +519,7 @@ impl Views<'_> {
         self.maps.get(&i).map(|m| &m[..])
     }
     // Reclaim the file-backed source after interleaving BF16 panels.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn release_pages(&self, name: &str) -> Result<()> {
         if matches!(self.model.source, Source::V2(_)) {
             let data = self.part(name, "data")?;

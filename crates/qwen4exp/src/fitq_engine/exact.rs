@@ -133,12 +133,9 @@ impl Exact<'_> {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-core::arch::global_asm!(include_str!("fitq_bf16.S"));
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 pub(super) struct Panels(Vec<u16>);
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 impl Panels {
     pub(super) fn new(w: &Exact<'_>, k: usize) -> Result<Self> {
         let mut packed = Vec::new();

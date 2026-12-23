@@ -112,11 +112,32 @@ fn rms(x: &mut [f32], w: &[f32]) {
         *v *= scale * a
     }
 }
+// Keep each sum in dimension order. Four independent groups let LLVM
+// overlap the add chains without reassociation.
 fn grouped(x: &mut [f32], w: &[f32], d: usize) {
+    if w.len() == 4 * d && x.len().is_multiple_of(4 * d) {
+        for rows in x.chunks_exact_mut(4 * d) {
+            let mut sums = [0f32; 4];
+            for i in 0..d {
+                for h in 0..4 {
+                    let a = rows[h * d + i];
+                    sums[h] += a * a;
+                }
+            }
+            for ((r, weights), sum) in rows.chunks_exact_mut(d).zip(w.chunks_exact(d)).zip(sums) {
+                let scale = (sum / d as f32 + 1e-6).sqrt().recip();
+                for (a, b) in r.iter_mut().zip(weights) {
+                    *a *= scale * b;
+                }
+            }
+        }
+        return;
+    }
     for (i, row) in x.chunks_exact_mut(d).enumerate() {
         rms(row, &w[(i % (w.len() / d)) * d..])
     }
 }
+
 struct Exact<'a> {
     bytes: &'a [u8],
     dtype: &'a str,
@@ -225,7 +246,7 @@ fn finish_bf16(
 enum Weight<'a> {
     Packed(Box<Matrix<'a>>),
     Exact(Exact<'a>),
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(target_arch = "aarch64")]
     Panels(exact::Panels),
 }
 struct Linear<'a> {
@@ -247,7 +268,7 @@ impl<'a> Linear<'a> {
             Weight::Packed(Box::new(m))
         } else {
             let w = Exact::load(v, name, &[n, k])?;
-            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            #[cfg(target_arch = "aarch64")]
             if w.dtype == "BF16" && n.is_multiple_of(8) && n >= 32 && k > 0 {
                 let panels = exact::Panels::new(&w, k)?;
                 v.release_pages(name)?;
@@ -310,7 +331,7 @@ impl<'a> Linear<'a> {
         }
         match &self.weight {
             Weight::Packed(m) => exec.dense(m, x, y)?,
-            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            #[cfg(target_arch = "aarch64")]
             Weight::Panels(p) => p.project(exec, x, self.k, self.n, y)?,
             Weight::Exact(w) => w.project(exec, x, self.k, self.n, y)?,
         }
@@ -401,7 +422,7 @@ fn project_group(
             return Ok(());
         }
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     if let (Some(team), Weight::Packed(first)) = (exec.team(), &layers[0].weight) {
         let k = first.plan.k;
         let t = x.len() / k;
@@ -522,7 +543,7 @@ impl<'a> Mix<'a> {
                 return Ok((lo, tmp));
             }
         }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(target_arch = "aarch64")]
         if let (
             Some(team),
             Weight::Panels(down),
@@ -780,8 +801,6 @@ impl Conv {
         self.history.rotate_left(n);
     }
 }
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-core::arch::global_asm!(include_str!("fitq_engine/fitq_ordered.S"));
 
 struct Gdn<'a> {
     checkpoints: Vec<Vec<f32>>,
@@ -983,13 +1002,12 @@ impl<'a> Gdn<'a> {
                     let h = base / 128 + local;
                     let (state, copy, mut slots) =
                         states[h].lock().unwrap().take().ok_or_else(invalid)?;
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    #[cfg(not(target_arch = "aarch64"))]
                     if let Some(src) = copy.as_ref() {
                         state.copy_from_slice(&src[..]);
                     }
                     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
                     if chunked {
-                        #[cfg(target_os = "linux")]
                         if let Some(src) = copy.as_ref() {
                             state.copy_from_slice(&src[..]);
                         }
@@ -1016,7 +1034,7 @@ impl<'a> Gdn<'a> {
                             (-self.a[h].exp() * (a.max(0.) + (-a.abs()).exp().ln_1p())).exp();
                         let b = sigmoid(beta[idx]);
                         let mut y = [0.; 128];
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        #[cfg(target_arch = "aarch64")]
                         {
                             unsafe extern "C" {
                                 fn fitq_delta_from(
@@ -1058,7 +1076,7 @@ impl<'a> Gdn<'a> {
                                 );
                             }
                         }
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        #[cfg(not(target_arch = "aarch64"))]
                         {
                             // State is key-major. Independent value lanes vectorize without
                             // changing the reduction order or contracting multiply and add.
@@ -1080,7 +1098,7 @@ impl<'a> Gdn<'a> {
                                 }
                             }
                         }
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        #[cfg(not(target_arch = "aarch64"))]
                         if recording && t + 1 < tokens {
                             slots[t].copy_from_slice(state);
                         }
@@ -1125,13 +1143,54 @@ impl<'a> Gdn<'a> {
         self.out.run_into(exec, z, out)
     }
 }
+// Query and key heads at a position share the same rotation.
 fn rope(x: &mut [f32], pos: usize) {
-    for i in 0..32 {
-        let (s, c) = (pos as f32 * 10000000f32.powf(-(i as f32) / 32.)).sin_cos();
-        let a = x[i];
-        let b = x[32 + i];
-        x[i] = a * c - b * s;
-        x[32 + i] = b * c + a * s;
+    static FREQ: std::sync::LazyLock<[f32; 32]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|i| 10000000f32.powf(-(i as f32) / 32.)));
+    thread_local! {
+        static ROTATION: std::cell::RefCell<(Option<usize>,[f32;32],[f32;32])> =
+            const {std::cell::RefCell::new((None,[0.;32],[0.;32]))};
+    }
+    ROTATION.with_borrow_mut(|(cached, s, c)| {
+        if *cached != Some(pos) {
+            for (i, &freq) in FREQ.iter().enumerate() {
+                (s[i], c[i]) = (pos as f32 * freq).sin_cos();
+            }
+            *cached = Some(pos);
+        }
+        let (lo, hi) = x[..64].split_at_mut(32);
+        for i in 0..32 {
+            let (a, b) = (lo[i], hi[i]);
+            lo[i] = a * c[i] - b * s[i];
+            hi[i] = b * c[i] + a * s[i];
+        }
+    })
+}
+
+fn router_top(row: &[f32], ids: &mut [usize]) {
+    // Inputs are finite. Only strict improvements displace an earlier
+    // equal expert, with total_cmp preserving the signed-zero order.
+    let k = ids.len();
+    for (i, id) in ids.iter_mut().enumerate() {
+        *id = i;
+    }
+    let order = |&i: &usize, &j: &usize| row[j].total_cmp(&row[i]).then(i.cmp(&j));
+    ids.sort_unstable_by(order);
+    for (chunk, values) in row[k..].chunks(8).enumerate() {
+        let floor = row[ids[k - 1]];
+        if values.len() == 8 && values.iter().fold(true, |less, &x| less & (x < floor)) {
+            continue;
+        }
+        for (j, &value) in values.iter().enumerate() {
+            if value.total_cmp(&row[ids[k - 1]]).is_gt() {
+                let mut idx = k - 1;
+                while idx > 0 && value.total_cmp(&row[ids[idx - 1]]).is_gt() {
+                    ids[idx] = ids[idx - 1];
+                    idx -= 1;
+                }
+                ids[idx] = k + 8 * chunk + j;
+            }
+        }
     }
 }
 struct Ple<'a> {
@@ -1292,14 +1351,14 @@ struct Layer<'a> {
     shared_gate: Linear<'a>,
     s: Shape,
 }
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[cfg(target_arch = "aarch64")]
 struct SharedPanels<'a> {
     x: &'a [f32],
     gate: &'a exact::Panels,
     up: &'a exact::Panels,
     down: &'a exact::Panels,
 }
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[cfg(target_arch = "aarch64")]
 impl crate::fitq_experts::SharedProjection for SharedPanels<'_> {
     fn gate_up(&self, start: usize, out: &mut [f32]) {
         let mut up = [0.; 64];
@@ -1373,7 +1432,7 @@ impl<'a> Layer<'a> {
         FFN.with_borrow_mut(|[logits, y, gates, shared_z, shared_out]| {
             shared_z.clear();
             shared_out.clear();
-            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            #[cfg(target_arch = "aarch64")]
             let panels = shared.and_then(|[g, u, d]| match (&g.weight, &u.weight, &d.weight) {
                 (Weight::Panels(gate), Weight::Panels(up), Weight::Panels(down))
                     if self.s.d == 2048 && self.s.ff == 512 && f.len() == 2048 =>
@@ -1438,16 +1497,12 @@ impl<'a> Layer<'a> {
                 if !row.iter().all(|a| a.is_finite()) || !g.is_finite() {
                     return Err(invalid());
                 }
-                let mut all: [usize; 256] = std::array::from_fn(|i| i);
-                let ids = &mut all[..row.len()];
-                ids.select_nth_unstable_by(self.s.active - 1, |&i, &j| {
-                    row[j].total_cmp(&row[i]).then(i.cmp(&j))
-                });
-                ids[..self.s.active]
-                    .sort_unstable_by(|&i, &j| row[j].total_cmp(&row[i]).then(i.cmp(&j)));
+                let mut all = [0; 256];
+                let ids = &mut all[..self.s.active];
+                router_top(row, ids);
                 let max = row[ids[0]];
                 let start = routes.len();
-                routes.extend(ids[..self.s.active].iter().map(|&expert| Route {
+                routes.extend(ids.iter().map(|&expert| Route {
                     expert,
                     weight: (row[expert] - max).exp(),
                 }));
@@ -1471,7 +1526,7 @@ impl<'a> Layer<'a> {
                 for (slot, row) in slices.iter_mut().zip(routes.chunks_exact(len)) {
                     *slot = row;
                 }
-                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                #[cfg(target_arch = "aarch64")]
                 let work = panels
                     .as_ref()
                     .map(|projection| crate::fitq_experts::SharedWork {
@@ -1479,7 +1534,7 @@ impl<'a> Layer<'a> {
                         hidden: shared_z,
                         output: shared_out,
                     });
-                #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+                #[cfg(not(target_arch = "aarch64"))]
                 let work = None;
                 experts.forward_with_shared(exec, l, &f, &slices[..gates.len()], y, work)?;
             } else {

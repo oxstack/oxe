@@ -178,6 +178,17 @@ impl Index {
         Ok(())
     }
 }
+#[cfg(target_arch = "aarch64")]
+fn pool_dots(q: &[[f32; 4]; 128], key: &[f16; 128]) -> [f32; 4] {
+    unsafe extern "C" {
+        fn fitq_pool4(q: *const f32, k: *const f16, out: *mut f32);
+    }
+    let mut sums = [0.; 4];
+    // SAFETY: fixed arrays supply all 128 four-lane queries, 128 half
+    // elements and four disjoint output floats. Loads permit unaligned data.
+    unsafe { fitq_pool4(q.as_ptr().cast(), key.as_ptr(), sums.as_mut_ptr()) }
+    sums
+}
 impl Selection {
     fn select(
         &mut self,
@@ -185,6 +196,7 @@ impl Selection {
         proj: &mut [f32],
         keys: &[[f16; 128]],
         qn: &[f32],
+        team: Option<&crate::fitq_experts::CpuTeam<'_>>,
     ) -> Result<()> {
         // Later keys from the same ubatch must never enter this causal prefix.
         let keys = &keys[..(pos + 1) / 4];
@@ -200,15 +212,26 @@ impl Selection {
             rope(row, pos)
         }
         let scored = &mut self.scored;
-        scored.clear();
-        for (id, pool) in keys.iter().enumerate() {
-            let key = pool.map(f16::to_f32);
-            let score = q
-                .iter()
-                .map(|row| dot(row, &key).max(0.) / 128f32.sqrt())
-                .sum::<f32>();
-            scored.push((id, score));
-        }
+        scored.resize(keys.len(), (0, 0.));
+        #[cfg(target_arch = "aarch64")]
+        let transposed: [[f32; 4]; 128] = std::array::from_fn(|i| std::array::from_fn(|h| q[h][i]));
+        parallel(team, scored, 128, |off, part| {
+            for (i, dst) in part.iter_mut().enumerate() {
+                let id = off + i;
+                #[cfg(target_arch = "aarch64")]
+                let dots = pool_dots(&transposed, &keys[id]);
+                #[cfg(not(target_arch = "aarch64"))]
+                let dots: [f32; 4] = {
+                    let key = keys[id].map(f16::to_f32);
+                    std::array::from_fn(|h| dot(&q[h], &key))
+                };
+                *dst = (
+                    id,
+                    dots.into_iter().map(|x| x.max(0.) / 128f32.sqrt()).sum(),
+                );
+            }
+            Ok(())
+        })?;
         scored.select_nth_unstable_by(512, |(i, a), (j, b)| b.total_cmp(a).then(i.cmp(j)));
         scored.truncate(512);
         scored.sort_unstable_by_key(|&(i, _)| i);
@@ -233,7 +256,37 @@ thread_local! {
     static PICKS:std::cell::RefCell<Vec<Selection>>=const{std::cell::RefCell::new(Vec::new())};
 }
 impl Block {
+    // Each cell holds eight ggml Q8_0 and Q4_0 blocks. Expand the four
+    // keys straight into QK lane order, without four temporary FP32 rows.
     fn read(&mut self, cells: &[Cell], kv: usize, base: usize) -> Result<()> {
+        if base + 3 * kv >= cells.len() {
+            return self.read_rows(cells, kv, base);
+        }
+        let group: [&Cell; 4] = std::array::from_fn(|i| &cells[base + i * kv]);
+        for (b, keys) in self.k.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let blocks = group.map(|c| &c.key.as_chunks::<34>().0[b]);
+            let scales = blocks.map(|q| f16::from_le_bytes([q[0], q[1]]).to_f32());
+            for (j, k) in keys.iter_mut().enumerate() {
+                *k = std::array::from_fn(|h| (blocks[h][j + 2] as i8) as f32 * scales[h]);
+            }
+        }
+        for (v, c) in self.v.iter_mut().zip(group) {
+            for (dst, q) in v
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .zip(c.value.as_chunks::<18>().0)
+            {
+                let d = f16::from_le_bytes([q[0], q[1]]).to_f32();
+                for i in 0..16 {
+                    dst[i] = ((q[i + 2] & 15) as i32 - 8) as f32 * d;
+                    dst[i + 16] = ((q[i + 2] >> 4) as i32 - 8) as f32 * d;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn read_rows(&mut self, cells: &[Cell], kv: usize, base: usize) -> Result<()> {
         let mut key = [0.; 256];
         for lane in 0..4 {
             if let Some(cell) = cells.get(base + lane * kv) {
@@ -246,8 +299,6 @@ impl Block {
         Ok(())
     }
 }
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-core::arch::global_asm!(".set FITQ_DARWIN, 1", include_str!("fitq_ordered.S"));
 
 fn attend(
     query: &[f32],
@@ -683,7 +734,9 @@ impl<'a> Qsa<'a> {
                             let t = start + off + j;
                             let mut proj = [0.; 512];
                             proj.copy_from_slice(&index[t * 640..][..512]);
-                            pick.select(first + t, &mut proj, &self.index.keys, &self.iqn)?;
+                            // A single item runs inline. Never nest pool dispatch.
+                            let inner = if end - start == 1 { team } else { None };
+                            pick.select(first + t, &mut proj, &self.index.keys, &self.iqn, inner)?;
                         }
                         Ok(())
                     })?;
@@ -716,11 +769,7 @@ impl<'a> Qsa<'a> {
                     if dense {
                         ready = count;
                     }
-                    let width = if group.is_multiple_of(4) && end - start >= 2 {
-                        4
-                    } else {
-                        1
-                    };
+                    let width = if group.is_multiple_of(4) { 4 } else { 1 };
                     parallel(
                         team,
                         &mut out[start * row..end * row],
@@ -758,6 +807,7 @@ fn pool_ties_keep_lowest_and_tail() {
         &mut [0.; 512],
         &vec![[f16::ZERO; 128]; 520],
         &[1.; 128],
+        None,
     )
     .unwrap();
     assert_eq!(pick.ids.len(), 2049);
@@ -859,3 +909,6 @@ fn single_head_latency() {
         eprintln!("one head, 2048 keys, native={native} {:?}", times[50]);
     }
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod parity;

@@ -503,7 +503,7 @@ fn burst_rejects_at_each_depth() {
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 fn ordered_bf16_panels_match_across_token_tails() {
     let n = 136;
     for k in [128, 256, 2048, 8192] {
@@ -534,7 +534,7 @@ fn ordered_bf16_panels_match_across_token_tails() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn delta_preserves_ordered_state_and_output() {
     unsafe extern "C" {
@@ -644,6 +644,50 @@ fn batched_convolution_preserves_history_and_order() {
                 .unwrap();
             assert_eq!(x, y);
             assert_eq!(serial.history, batch.history);
+        }
+    }
+}
+
+#[test]
+fn ordered_group_norm_rotation_and_router() {
+    let data = |i: usize| (i * 71 % 137) as f32 / 73. - 0.75;
+    for d in [128, 256, 2048] {
+        let mut x: Vec<_> = (0..8 * d).map(data).collect();
+        let w: Vec<_> = (0..4 * d).map(|i| data(i + 9)).collect();
+        let mut expected = x.clone();
+        for (i, r) in expected.chunks_exact_mut(d).enumerate() {
+            rms(r, &w[i % 4 * d..]);
+        }
+        grouped(&mut x, &w, d);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u32>(&x),
+            bytemuck::cast_slice::<_, u32>(&expected)
+        );
+        for pos in [0, 16, 256, 2052, 4096, 4096, 1_048_575, 16] {
+            for i in 0..32 {
+                let (s, c) = (pos as f32 * 10000000f32.powf(-(i as f32) / 32.)).sin_cos();
+                let (a, b) = (expected[i], expected[32 + i]);
+                expected[i] = a * c - b * s;
+                expected[32 + i] = b * c + a * s;
+            }
+            rope(&mut x, pos);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u32>(&x[..64]),
+                bytemuck::cast_slice::<_, u32>(&expected[..64])
+            );
+        }
+    }
+    for row in [
+        (0..256).map(data).collect(),
+        vec![1.; 256],
+        vec![-0., 0., -0., 0., 0., -0., 1., 1., 0.],
+    ] {
+        let mut all: Vec<_> = (0..row.len()).collect();
+        all.sort_by(|&i, &j| row[j].total_cmp(&row[i]));
+        for k in 1..=8 {
+            let mut ids = vec![0; k];
+            router_top(&row, &mut ids);
+            assert_eq!(ids, all[..k]);
         }
     }
 }

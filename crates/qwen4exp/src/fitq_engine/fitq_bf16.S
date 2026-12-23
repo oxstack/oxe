@@ -4,9 +4,14 @@
 // Keep each FP32 lane ordered. A horizontal FMLA reduction changes router bits.
 .text
 .p2align 5
+.ifdef FITQ_DARWIN
+.globl _fitq_bf16_ordered
+_fitq_bf16_ordered:
+.else
 .global fitq_bf16_ordered
 .hidden fitq_bf16_ordered
 fitq_bf16_ordered:
+.endif
     lsl x6, x3, #2
     add x7, x1, x6
     add x8, x7, x6
@@ -213,10 +218,15 @@ fitq_bf16_ordered:
 .endr
 
 // Decode four adjacent panels in parallel, sharing each activation.
+.p2align 5
+.ifdef FITQ_DARWIN
+.globl _fitq_bf16_decode
+_fitq_bf16_decode:
+.else
 .global fitq_bf16_decode
 .hidden fitq_bf16_decode
-.p2align 5
 fitq_bf16_decode:
+.endif
     add x4,x0,x3,lsl #4
     add x5,x4,x3,lsl #4
     add x6,x5,x3,lsl #4
