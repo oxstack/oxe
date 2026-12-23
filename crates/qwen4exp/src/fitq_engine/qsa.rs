@@ -143,6 +143,7 @@ struct Selection {
     scored: Vec<(usize, f32)>,
 }
 struct Index {
+    recent: Box<[[f32; 128]; 9]>,
     keys: Vec<[f16; 128]>,
     pending: [f32; 128],
 }
@@ -164,6 +165,7 @@ impl Index {
             self.keys.push(self.pending.map(f16::from_f32));
             self.pending.fill(0.);
         }
+        self.recent[pos % 9] = self.pending;
         Ok(())
     }
 }
@@ -480,6 +482,7 @@ impl<'a> Qsa<'a> {
             qn: gamma(v, &format!("{p}.q_norm.weight"), &[256])?,
             kn: gamma(v, &format!("{p}.k_norm.weight"), &[256])?,
             index: Index {
+                recent: Box::new([[0.; 128]; 9]),
                 keys: Vec::new(),
                 pending: [0.; 128],
             },
@@ -496,6 +499,10 @@ impl<'a> Qsa<'a> {
     }
     pub(super) fn mark(&self) -> [f32; 128] {
         self.index.pending
+    }
+    // Only immediately after a burst of at most nine rows.
+    pub(super) fn truncate_recent(&mut self, pos: usize) {
+        self.rewind(pos, self.index.recent[(pos - 1) % 9]);
     }
     pub(super) fn rewind(&mut self, pos: usize, pending: [f32; 128]) {
         self.cells.truncate(pos * self.s.kv);

@@ -1,7 +1,7 @@
 #version 450
 #extension GL_EXT_integer_dot_product : require
 // One lane decodes four consecutive K steps for a column, reusing each
-// packed weight across up to eight activation rows. No unpacked weight arena.
+// packed weight across up to nine activation rows. No unpacked weight arena.
 layout(local_size_x=64) in;
 layout(binding=0,std430) readonly buffer Streams { uint w[]; };
 layout(binding=1,std430) readonly buffer Input {
@@ -65,7 +65,10 @@ uvec4 decode(uint base, uint r) {
 }
 
 #if ROWS >= 6
-shared int cache[32*ROWS];
+// Alternate two banks so loading the next contiguous activation stripes
+// cannot overwrite a slower lane's current block. The intervening barrier
+// also orders reads before the same bank is reused two iterations later.
+shared int cache[2*32*ROWS];
 #define ACT cache
 #else
 #define ACT data
@@ -92,17 +95,24 @@ void main() {
     uint stripes = raw!=0 ? blocks : 1;
     uint first = gl_GlobalInvocationID.y/stripes*ROWS;
     // Constant initializers avoid a dynamic array clear in each K block.
-#if ROWS >= 6
+#if ROWS == 9
+    precise float z[9] = float[9](0,0,0,0,0,0,0,0,0);
+#elif ROWS >= 6
     precise float z[8] = float[8](0,0,0,0,0,0,0,0);
 #else
     precise float z[4] = float[4](0,0,0,0);
 #endif
     for (uint b=gl_GlobalInvocationID.y%stripes; b<blocks; b+=stripes) {
 #if ROWS >= 6
+        uint bank = (b & 1u)*32*ROWS;
         for (uint i=gl_LocalInvocationIndex; i<32*ROWS; i+=64)
-            cache[i] = data[total+((first+i/32)*blocks+b)*34+2+i%32];
+            cache[bank+i] = data[total+((first+i/32)*blocks+b)*34+2+i%32];
         barrier();
+#if ROWS == 9
+        int acc[9] = int[9](0,0,0,0,0,0,0,0,0);
+#else
         int acc[8] = int[8](0,0,0,0,0,0,0,0);
+#endif
 #else
         int acc[4] = int[4](0,0,0,0);
 #endif
@@ -110,7 +120,7 @@ void main() {
             uint tile = (8*b+j)*(cols/16)+n/16;
             uvec4 q = decode(tile*(2*B+8*F),n%16);
 #if ROWS >= 6
-            uint stride = 32, a = j*4;
+            uint stride = 32, a = bank+j*4;
 #else
             uint stride = blocks*34;
             uint a = total+(first*blocks+b)*34+2+j*4;
@@ -126,9 +136,12 @@ void main() {
             acc[4] = dot16(acc[4],a+4*stride,q);
             acc[5] = dot16(acc[5],a+5*stride,q);
 #endif
-#if ROWS == 8
+#if ROWS >= 8
             acc[6] = dot16(acc[6],a+6*stride,q);
             acc[7] = dot16(acc[7],a+7*stride,q);
+#endif
+#if ROWS == 9
+            acc[8] = dot16(acc[8],a+8*stride,q);
 #endif
         }
         for (uint i=0; i<ROWS && first+i<rows; ++i) {
@@ -155,9 +168,6 @@ void main() {
                 z[i] += (intBitsToFloat(data[total+mb*34+1])*inv)*dotValue;
             }
         }
-#if ROWS >= 6
-        if (b+stripes<blocks) barrier();
-#endif
     }
 #if ROWS >= 6
     if (!activeLane) return;

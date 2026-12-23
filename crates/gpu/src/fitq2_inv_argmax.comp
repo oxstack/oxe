@@ -1,13 +1,13 @@
 #version 450
 layout(local_size_x=64) in;
-layout(binding=1,std430) readonly buffer Input {
+layout(binding=1,std430) buffer Input {
     uint total, blocks, rows, raw;
     float unit;
     uint width;
     uint data[];
 };
 layout(binding=2,std430) buffer Output { uint y[]; };
-layout(push_constant) uniform Panel { uint start; };
+layout(push_constant) uniform Panel { uint command; };
 shared float v[128];
 shared uint ids[64];
 
@@ -17,13 +17,50 @@ bool wins(float a, uint i, float b, uint j) {
     if (isnan(b) || isinf(b)) return false;
     return a > b || (a == b && i < j);
 }
+void reducePairs(uint i) {
+    barrier();
+    for (uint step=32; step>0; step/=2) {
+        if (i<step && wins(v[i+step],ids[i+step],v[i],ids[i])) {
+            v[i] = v[i+step];
+            ids[i] = ids[i+step];
+        }
+        barrier();
+    }
+}
 void main() {
     uint row = gl_WorkGroupID.y;
     if (row >= rows) return;
+    uint start = command & 0x7fffffffu;
     uint cols = min(width, total-start);
     uint block = gl_WorkGroupID.x;
     uint base = row*cols + block*128;
     uint i = gl_LocalInvocationIndex;
+    if ((command & 0x80000000u) != 0u) {
+        // Fold all rotation blocks into the same pair across ordered panels.
+        uint dst = data.length()-total/32-128+row*2;
+        float best = uintBitsToFloat(0xff7fffffu);
+        uint winner = 0xffffffffu;
+        if (i == 0 && start != 0) {
+            best = uintBitsToFloat(data[dst]);
+            winner = data[dst+1];
+        }
+        for (uint j=i; j<cols/128; j+=64) {
+            uint src = rows*cols+(row*(cols/128)+j)*2;
+            float score = uintBitsToFloat(y[src]);
+            if (wins(score,y[src+1],best,winner)) {
+                best = score;
+                winner = y[src+1];
+            }
+        }
+        v[i] = best;
+        ids[i] = winner;
+        reducePairs(i);
+        if (i==0) {
+            data[dst] = floatBitsToUint(v[0]);
+            data[dst+1] = ids[0];
+        }
+        return;
+    }
     v[i] = uintBitsToFloat(y[base+i]);
     v[i+64] = uintBitsToFloat(y[base+i+64]);
     barrier();
@@ -44,14 +81,7 @@ void main() {
     bool hi = wins(b,id+64,a,id);
     v[i] = hi ? b : a;
     ids[i] = hi ? id+64 : id;
-    barrier();
-    for (uint step=32; step>0; step/=2) {
-        if (i<step && wins(v[i+step],ids[i+step],v[i],ids[i])) {
-            v[i] = v[i+step];
-            ids[i] = ids[i+step];
-        }
-        barrier();
-    }
+    reducePairs(i);
     if (i==0) {
         uint outIndex = rows*cols + base/64;
         y[outIndex] = floatBitsToUint(v[0]);

@@ -358,6 +358,67 @@ mod arm {
         }
     }
     #[test]
+    fn register_fwht_matches_ordered_fp32() {
+        unsafe extern "C" {
+            fn fitq_inverse(x: *mut f32, signs: *const u8);
+        }
+        let mut seed = 2562u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for i in 0..512 {
+            let signs: [u8; 16] = std::array::from_fn(|_| random() as u8);
+            let input: [f32; 128] = std::array::from_fn(|_| match i {
+                0 => 0.,
+                1 => -0.,
+                _ => (random() as i32) as f32 * 2f32.powi(-30),
+            });
+            let flip = |x: &mut [f32; 128]| {
+                for (j, v) in x.iter_mut().enumerate() {
+                    if signs[j / 8] & (1 << (j % 8)) != 0 {
+                        *v = -*v;
+                    }
+                }
+            };
+            let transform = |x: &mut [f32; 128]| {
+                for stage in 0..7 {
+                    let n = 1 << stage;
+                    for group in x.chunks_exact_mut(2 * n) {
+                        for j in 0..n {
+                            let (a, b) = (group[j], group[j + n]);
+                            group[j] = a + b;
+                            group[j + n] = a - b;
+                        }
+                    }
+                }
+                for v in x {
+                    *v *= 0.088388346;
+                }
+            };
+            let mut expected = input;
+            transform(&mut expected);
+            flip(&mut expected);
+            let mut actual = input;
+            // SAFETY: complete mutable output and distinct sign block.
+            unsafe { fitq_inverse(actual.as_mut_ptr(), signs.as_ptr()) };
+            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            for s in [None, Some(&signs)] {
+                let mut x = input;
+                if s.is_some() {
+                    flip(&mut x);
+                    transform(&mut x);
+                }
+                let peak = x.iter().fold(1e-8f32, |p, v| p.max(v.abs()));
+                let q = x.map(|v| (v * (127. / peak)).round_ties_even() as i8);
+                let actual = Activation128::prepare(&input, s).unwrap();
+                assert_eq!(actual.scale.to_bits(), (peak / 127.).to_bits());
+                assert_eq!(actual.q, q);
+                assert_eq!(actual.sum, q.iter().map(|&v| i32::from(v)).sum::<i32>());
+            }
+        }
+    }
+    #[test]
     fn transform_and_epilogue() {
         let x = std::array::from_fn(|i| i as f32 - 64.);
         let s: [u8; 16] = bytes(16).try_into().unwrap();

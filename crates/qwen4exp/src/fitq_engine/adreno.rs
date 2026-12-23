@@ -1,11 +1,10 @@
-//! The device produces scaled FP32 in the rotated domain. Use the same native
-//! inverse transform as CPU projection, once per complete output block.
+//! Greedy verification reduces inverse-rotated scores on the device.
+//! Full-logit callers use the native CPU inverse on complete output blocks.
 use super::*;
 use oxe_gpu::fitq2::{CodeId, Mode, Output, OwnedResidentPlan, Plan, Shape};
 
 pub(super) struct Head {
     plan: OwnedResidentPlan,
-    staging: Staging,
     // Two single rows can coexist during sampled verification. Keep burst
     // storage separate so a draft never shrinks the initialized verify slab.
     single: [Vec<f32>; 2],
@@ -18,7 +17,7 @@ impl Head {
             if let Some(slot) = self.single.iter_mut().find(|v| v.is_empty()) {
                 *slot = out;
             }
-        } else if out.len() <= 6 * self.width {
+        } else if out.len() <= 9 * self.width {
             self.burst = out;
         }
     }
@@ -45,46 +44,57 @@ pub(super) fn load(m: &Matrix<'_>) -> Result<Head> {
         Ok(())
     })
     .map_err(Error::other)?;
+    eprintln!("FITQ Vulkan subgroup_size={}", plan.subgroup_size());
     Ok(Head {
         plan: OwnedResidentPlan::new(plan, &m.scales)
             .map_err(Error::other)?
             .with_inverse(m.out_signs.ok_or_else(invalid)?)
             .map_err(Error::other)?,
-        staging: Default::default(),
         single: Default::default(),
         burst: Vec::new(),
         width: m.plan.n,
     })
 }
-#[derive(Default)]
-struct Staging {
-    row: Vec<fitq::activation::Activation128>,
-    bytes: Vec<i8>,
-    sums: Vec<i32>,
-    scales: Vec<f32>,
-}
-impl Staging {
-    fn prepare(&mut self, exec: &Executor<'_, '_>, m: &Matrix<'_>, src: &[f32]) -> Result<()> {
-        let t = src.len() / m.plan.k;
-        let Staging {
-            row,
-            bytes,
-            sums,
-            scales,
-        } = self;
-        crate::fitq_experts::prepare_team(exec.team(), m, src, row)?;
-        bytes.clear();
-        sums.clear();
-        scales.clear();
-        for r in 0..t {
-            for block in row.iter().skip(r).step_by(t) {
-                bytes.extend_from_slice(&block.q);
-                sums.push(block.sum);
-                scales.push(block.scale);
-            }
-        }
-        Ok(())
+// Write each A8 block directly into its final coherent Vulkan record.
+fn submit<'a>(
+    head: &'a mut Head,
+    exec: &Executor<'_, '_>,
+    m: &Matrix<'_>,
+    src: &[f32],
+    greedy: bool,
+) -> Result<oxe_gpu::fitq2::PendingBatch<'a>> {
+    let k = m.plan.k;
+    if !matches!(m.desc.rot_in, 1 | 128)
+        || m.signs.len() != if m.desc.rot_in == 128 { k / 8 } else { 0 }
+    {
+        return Err(invalid());
     }
+    let rows = src.len() / k;
+    let signs = m.signs.as_chunks::<16>().0;
+    head.plan
+        .submit_packed(rows, m.plan.unit, greedy, |records| {
+            crate::fitq_experts::parallel(
+                exec.team().filter(|_| rows >= 8),
+                records,
+                k / 128,
+                |off, dst| {
+                    for (i, record) in dst.iter_mut().enumerate() {
+                        let start = (off + i) * 128;
+                        let block = fitq::activation::Activation128::prepare(
+                            src[start..][..128].try_into().unwrap(),
+                            signs.get(start % k / 128),
+                        )?;
+                        record[0] = block.sum as u32;
+                        record[1] = block.scale.to_bits();
+                        bytemuck::cast_slice_mut::<u32, i8>(&mut record[2..])
+                            .copy_from_slice(&block.q);
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_string())
+        })
+        .map_err(Error::other)
 }
 
 pub(super) fn run_greedy(
@@ -101,19 +111,7 @@ pub(super) fn run_greedy(
     let mut work = Some(during);
     let mut winners = Vec::with_capacity(rows);
     for src in x.chunks(64 * m.plan.k) {
-        let s = &mut head.staging;
-        s.prepare(exec, m, src)?;
-        let pending = head
-            .plan
-            .submit_greedy(
-                src.len() / m.plan.k,
-                &s.bytes,
-                &s.sums,
-                &s.scales,
-                m.plan.unit,
-                true,
-            )
-            .map_err(Error::other)?;
+        let pending = submit(head, exec, m, src, true)?;
         if let Some(f) = work.take() {
             f(exec)?;
         }
@@ -148,7 +146,7 @@ pub(super) fn run(
             .find(|v| !v.is_empty())
             .map(std::mem::take)
             .unwrap_or_default()
-    } else if rows <= 6 {
+    } else if rows <= 9 {
         std::mem::take(&mut head.burst)
     } else {
         Vec::new()
@@ -158,13 +156,7 @@ pub(super) fn run(
     out.resize(len, 0.);
     let mut work = Some(during);
     for (src, y) in x.chunks(64 * m.plan.k).zip(out.chunks_mut(64 * m.plan.n)) {
-        let t = src.len() / m.plan.k;
-        let s = &mut head.staging;
-        s.prepare(exec, m, src)?;
-        let pending = head
-            .plan
-            .submit_async(t, &s.bytes, &s.sums, &s.scales, m.plan.unit, true)
-            .map_err(Error::other)?;
+        let pending = submit(head, exec, m, src, false)?;
         if let Some(f) = work.take() {
             f(exec)?
         }
@@ -220,7 +212,7 @@ fn native_rotated_head_parity() {
     let mut cpu = testkit::session(&views).unwrap();
     let mut gpu = testkit::session(&views).unwrap();
     gpu.enable_adreno().unwrap();
-    for rows in [1, 2, 3, 4, 5, 6, 8, 16, 33, 64, 65, 128] {
+    for rows in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 33, 64, 65, 128] {
         let x: Vec<_> = (0..rows * cpu.s.d)
             .map(|i| ((i * 19) % 257) as f32 / 128. - 1.)
             .collect();
@@ -247,8 +239,8 @@ fn native_rotated_head_parity() {
             .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     // Recycled storage must be completely overwritten, including a partial
-    // dispatch bucket. Check both draft and K=5 verification sizes.
-    for rows in [1, 6] {
+    // dispatch bucket. Check both draft and K=5 and K=8 verification sizes.
+    for rows in [1, 6, 9] {
         let x = vec![0.25; rows * cpu.s.d];
         let mut first = gpu.logits(&mut Executor::Cpu, &x).unwrap();
         let ptr = first.as_ptr();

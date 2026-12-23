@@ -24,6 +24,10 @@ fn main() -> std::io::Result<()> {
     let team = CpuTeam::new(&pool)?;
     let mut exec = Executor::CpuTeam(&team);
     let mut out = std::io::stdout().lock();
+    // Certificate coordinates are the actual dequantized A8 inputs.
+    // Probe the linear operator after the input rotation, before A8 rounding
+    // can make basis probes differ from a real query.
+    let rotated = std::env::args_os().nth(2).is_some_and(|a| a == "--rotated");
     let mut x = vec![0.; 16 * plan.k];
     let mut y = vec![0.; 16 * plan.n];
     // A signed Hadamard transform of a basis vector has constant absolute
@@ -33,7 +37,25 @@ fn main() -> std::io::Result<()> {
         for i in 0..16 {
             x[i * plan.k + col + i] = 1.;
         }
-        exec.dense(&m, &x, &mut y)?;
+        if rotated {
+            let mut a = vec![
+                fitq::activation::Activation128 {
+                    q: [0; 128],
+                    scale: 1.,
+                    sum: 0,
+                };
+                16 * plan.k / 128
+            ];
+            for i in 0..16 {
+                let block = &mut a[col / 128 * 16 + i];
+                block.q[(col + i) % 128] = 1;
+                block.sum = 1;
+            }
+            m.projection()
+                .project(&a, &mut y, fitq::cpu::Backend::Auto)?;
+        } else {
+            exec.dense(&m, &x, &mut y)?;
+        }
         out.write_all(bytemuck::cast_slice(&y))?;
     }
     Ok(())

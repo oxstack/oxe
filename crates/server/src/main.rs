@@ -20,7 +20,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--oxe-kv-quant f16|q8_0|q4_0 (Nano: f16, FP8 or TQ4 respectively. oxe: all three, q4_0 uses Q8_0 K + Q4_0 V. Qwen4 with flash: q8_0 or q4_0. Both compressed formats are lossy)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
-  [--spec-type mtp|draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, up to 5 Qwen4 MTP, 1-7 dspark, up to 15 Qwen4 dflash2 with chaining)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
+  [--spec-type mtp|draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, up to 5 Qwen4 MTP, up to 8 FITQ2 Qwen4 MTP, 1-7 dspark, up to 15 Qwen4 dflash2 with chaining)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--threads N] [--threads-batch N] (oxe or qwen4 decode, qwen4 verification/prefill, 1–64)
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prompt-cache on|off (off disables prompt reuse and disk stores)]
@@ -1646,7 +1646,7 @@ fn main() {
             let depth = if spec_mtp == Some(false) {
                 0
             } else {
-                draft_n_max.unwrap_or(5).min(5)
+                draft_n_max.unwrap_or(5).min(8)
             };
             let eng = server::fitq_engine::Native::open(
                 model.as_ref(),

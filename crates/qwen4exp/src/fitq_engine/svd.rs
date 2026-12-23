@@ -1,4 +1,5 @@
-//! Optional proposal-only truncated SVD, produced by examples/fitq-head-svd.py.
+//! Optional proposal-only heads from fitq-head-svd.py and fitq-head-plus.py.
+//! Sampled decoding bypasses this module and always uses full probabilities.
 use super::{invalid, Executor, FitqQwen4Engine, Result, Timer, QWEN};
 use crate::fitq_experts::parallel;
 use fitq::{
@@ -9,6 +10,25 @@ use fitq::{
 };
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, io::Read, path::Path};
+
+mod plus;
+pub(super) enum Proposal {
+    Legacy(DraftHead),
+    Plus(plus::Plus),
+}
+impl Proposal {
+    pub(super) fn propose(
+        &self,
+        exec: &Executor<'_, '_>,
+        h: &[f32],
+        output: &super::Linear<'_>,
+    ) -> Result<usize> {
+        match self {
+            Self::Legacy(head) => head.propose(exec, h, output),
+            Self::Plus(head) => head.winner(exec, h, output).map(|v| v.0),
+        }
+    }
+}
 
 const EXACT: usize = 8;
 const N: usize = QWEN.vocab;
@@ -39,6 +59,33 @@ pub(super) struct DraftHead {
 }
 
 impl FitqQwen4Engine<'_> {
+    /// Only the plus format carries both certificate norms.
+    pub fn has_plus_head(&self) -> bool {
+        matches!(self.draft_head, Some(Proposal::Plus(_)))
+    }
+
+    /// Compare every held-out A8 winner with an exhaustive packed CPU head.
+    pub fn audit_plus(
+        &self,
+        exec: &mut Executor<'_, '_>,
+        hidden: &[f32],
+    ) -> Result<(usize, usize)> {
+        let Some(Proposal::Plus(head)) = &self.draft_head else {
+            return Err(invalid());
+        };
+        if hidden.is_empty() || !hidden.len().is_multiple_of(D) {
+            return Err(invalid());
+        }
+        let mut touched = 0;
+        let mut misses = 0;
+        for h in hidden.as_chunks::<D>().0 {
+            let (id, count) = head.winner(exec, h, &self.output)?;
+            let logits = self.output.run(exec, h)?;
+            misses += usize::from(id != super::greedy(&logits)?);
+            touched += count;
+        }
+        Ok((touched, misses))
+    }
     /// Load a fixed-size 35B sidecar. Only recursive greedy proposals use it.
     pub fn load_draft_head(&mut self, path: &Path, rerank: bool) -> Result<()> {
         let key = self.head_digest.as_deref().ok_or_else(invalid)?;
@@ -51,9 +98,29 @@ impl FitqQwen4Engine<'_> {
             return Err(invalid());
         }
         let mut file = std::fs::File::open(path)?;
+        use std::io::Seek;
+        let mut magic = [0; 9];
+        file.read_exact(&mut magic)?;
+        file.rewind()?;
+        // A v2 key may also begin with '+'. Its fixed file lengths differ
+        // from every supported plus geometry.
+        let len = file.metadata()?.len();
+        if &magic == b"FQSV2562+"
+            && [256, 384].into_iter().any(|rank| {
+                (8..=16).any(|exact| {
+                    len == (81 + 4 * D * (rank + exact) + N * (rank + 4 * (exact + 4))) as u64
+                })
+            })
+        {
+            if !matches!(self.output.weight, super::Weight::Packed(_)) {
+                return Err(invalid());
+            }
+            self.draft_head = Some(Proposal::Plus(plus::Plus::read(file, key)?));
+            return Ok(());
+        }
         let mut head = DraftHead::read(&mut file, key)?;
         head.rerank = rerank;
-        self.draft_head = Some(head);
+        self.draft_head = Some(Proposal::Legacy(head));
         Ok(())
     }
 }
