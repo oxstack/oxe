@@ -5,6 +5,7 @@ pub mod metal;
 use super::*;
 use half::{f16, slice::HalfFloatSliceExt};
 
+pub(super) const VAE_ATTN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vae_attn.spv"));
 const ATTN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/image_attn.spv"));
 const ATTN_HALF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/image_attn_half.spv"));
 const CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/conv.spv"));
@@ -157,7 +158,7 @@ pub(super) fn open_compute(
                 {
                     return None;
                 }
-                if code == ATTN || code == ATTN_HALF {
+                if code == ATTN || code == ATTN_HALF || code == VAE_ATTN {
                     let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
                     i.get_physical_device_properties2(
                         p,
@@ -441,6 +442,54 @@ impl Convolver {
     }
 }
 
+/// One Klein QK panel. Inputs use the CPU 8-row by 8-channel packed
+/// layout. Signed bytes and all partial sums (128 * 128² at most) are
+/// exactly representable in FP16 operands and FP32 accumulators respectively.
+/// Leave row scaling to the calling CPU kernel.
+pub fn klein_qk(qcodes: &[u8], kcodes: &[u8], out: &mut [f32]) -> Option<std::time::Duration> {
+    const M: usize = 128;
+    const N: usize = 4608;
+    const D: usize = 128;
+    if qcodes.len() != M * D || kcodes.len() != N * D || out.len() != M * N {
+        return None;
+    }
+    let mut slot = resident();
+    let q = acquire(
+        &mut slot,
+        TILE,
+        None,
+        [16 + M * D * 2, N * D * 2, M * N * 4],
+        [(N / 32) as u32, (M / 32) as u32],
+    )?;
+    q.shape([M, D, N, 0]);
+    for (binding, src) in [qcodes, kcodes].into_iter().enumerate() {
+        // SAFETY: the checked binding lengths include the shape header.
+        let dst = unsafe {
+            &mut q.mapped::<f16>(binding)[if binding == 0 { 8 } else { 0 }..][..src.len()]
+        };
+        for (g, rows) in dst.as_chunks_mut::<{ 8 * D }>().0.iter_mut().enumerate() {
+            for (r, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
+                for (i, v) in row.iter_mut().enumerate() {
+                    let offset = g * 8 * D + i / 8 * 64 + r * 8 + i % 8;
+                    *v = f16::from_f32(src[offset] as i8 as f32);
+                }
+            }
+        }
+    }
+    let start = std::time::Instant::now();
+    if q.dispatch().is_err() {
+        *slot = None;
+        return None;
+    }
+    let elapsed = start.elapsed();
+    if elapsed >= std::time::Duration::from_millis(15) {
+        eprintln!("Klein QK stopped at {elapsed:?}");
+        return None;
+    }
+    q.read(0, out);
+    out.iter().all(|v| v.is_finite()).then_some(elapsed)
+}
+
 /// A projection is split along M. The same packed weights serve every panel.
 pub fn project(x: &[f32], weights: &[f32], k: usize, n: usize) -> Option<Vec<f32>> {
     if !enabled() || k.checked_mul(n)? != weights.len() {
@@ -559,14 +608,46 @@ pub fn attention128_profiled(
     if qkv.len() != 3 * len || out.len() != len {
         return None;
     }
+    attention_panels(qkv, heads, n, half, out, false)
+}
+
+/// Single 512-channel head. The input contains a 256-row query panel
+/// (pre-scaled) followed by all 16384 keys and values, position-major.
+pub fn vae_attention(qkv: &[f32], out: &mut [f32]) -> Option<std::time::Duration> {
+    if out.len() != 256 * 512 || qkv.len() != out.len() + 2 * 16384 * 512 {
+        return None;
+    }
+    attention_panels(qkv, 1, 16384, true, out, true)
+}
+
+fn attention_panels(
+    qkv: &[f32],
+    heads: usize,
+    n: usize,
+    half: bool,
+    out: &mut [f32],
+    vae: bool,
+) -> Option<std::time::Duration> {
+    let len = out.len();
+    let rows = if vae { 256 } else { 128 };
     let bytes = len * if half { 2 } else { 4 };
     let mut slot = resident();
     let q = acquire(
         &mut slot,
-        if half { ATTN_HALF } else { ATTN },
+        if vae {
+            VAE_ATTN
+        } else if half {
+            ATTN_HALF
+        } else {
+            ATTN
+        },
         None,
-        [16 + bytes, 2 * bytes, 4 * len],
-        [(n / 32).min(32) as u32, 1],
+        [
+            16 + bytes,
+            if vae { 4 * n * 512 } else { 2 * bytes },
+            4 * len + if vae { 16 * rows } else { 0 },
+        ],
+        [if vae { 32 } else { (n / 32).min(4) as u32 }, 1],
     )?;
 
     for (i, src) in [&qkv[..len], &qkv[len..]].into_iter().enumerate() {
@@ -581,17 +662,20 @@ pub fn attention128_profiled(
         }
     }
     let mut peak = std::time::Duration::ZERO;
-    // Limit each submit to one head and at most 1024 query rows.
-    for head in 0..heads {
-        for base in (0..n).step_by(1024) {
-            q.shape([n, heads, head, base]);
+    // Limit each submit to one head and a bounded panel of query rows.
+    let panels = if vae { n / 1024 } else { heads };
+    let queries = if vae { rows } else { n };
+    for panel in 0..panels {
+        for base in (0..queries).step_by(rows) {
+            q.shape([n, heads, if vae { panel * 1024 } else { panel }, base]);
             let start = std::time::Instant::now();
             if q.dispatch().is_err() {
                 *slot = None;
                 return None;
             }
             peak = peak.max(start.elapsed());
-            if peak >= std::time::Duration::from_millis(90) {
+            if peak >= std::time::Duration::from_millis(15) {
+                eprintln!("Vulkan attention stopped at {peak:?}");
                 return None;
             }
         }
@@ -603,6 +687,83 @@ pub fn attention128_profiled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires hardware Vulkan with FP16 storage"]
+    fn klein_qk_exact() {
+        let codes = |n| {
+            (0..n * 128)
+                .map(|i| (i * 79 + i / 71) as u8)
+                .collect::<Vec<_>>()
+        };
+        let q = codes(128);
+        let k = codes(4608);
+        let mut out = vec![0.; 128 * 4608];
+        let peak = klein_qk(&q, &k, &mut out).unwrap();
+        eprintln!("Klein QK peak={peak:?}");
+        let at = |data: &[u8], r: usize, i: usize| {
+            data[r / 8 * 1024 + i / 8 * 64 + r % 8 * 8 + i % 8] as i8 as i32
+        };
+        for row in 0..128 {
+            for col in 0..4608 {
+                let expected: i32 = (0..128).map(|i| at(&q, row, i) * at(&k, col, i)).sum();
+                assert_eq!(out[row * 4608 + col], expected as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn attention_shape_guards() {
+        assert!(vae_attention(&[], &mut []).is_none());
+        assert!(attention128(&[], 1, 4608, true, &mut []).is_none());
+        assert!(attention128(&[], 1, 33, true, &mut []).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires hardware Vulkan with FP16 storage"]
+    fn vae_uniform_attention() {
+        let len = 256 * 512;
+        let kv = 16384 * 512;
+        let mut x = vec![0.; len + 2 * kv];
+        for (i, v) in x[len + kv..].iter_mut().enumerate() {
+            *v = (i % 512) as f32 / 512. + (i / 512 % 2) as f32;
+        }
+        let mut out = vec![f32::NAN; len];
+        let peak = vae_attention(&x, &mut out).unwrap();
+        eprintln!("VAE uniform attention peak={peak:?}");
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v, (i % 512) as f32 / 512. + 0.5);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires hardware Vulkan with FP16 storage"]
+    fn vae_panel_rescales_mass() {
+        let len = 256 * 512;
+        let kv = 16384 * 512;
+        let mut x = vec![0.; len + 2 * kv];
+        // Only the last channel contributes to the score. The second
+        // half raises the running maximum for every other query.
+        for row in 0..256 {
+            x[row * 512 + 511] = if row % 2 == 0 { 1. } else { -1. };
+        }
+        for key in 8192..16384 {
+            x[len + key * 512 + 511] = 2.;
+            x[len + kv + key * 512..][..512].fill(1.);
+        }
+        let mut out = vec![f32::NAN; len];
+        vae_attention(&x, &mut out).unwrap();
+        for (i, &y) in out.iter().enumerate() {
+            let expected = 1.
+                / (1.
+                    + if i / 512 % 2 == 0 {
+                        (-2f32).exp()
+                    } else {
+                        2f32.exp()
+                    });
+            assert!((y - expected).abs() < 0.0002);
+        }
+    }
 
     #[test]
     #[ignore = "requires hardware Vulkan and 2 GiB RAM"]

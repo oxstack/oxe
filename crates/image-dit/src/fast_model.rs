@@ -787,6 +787,8 @@ struct AttnStore {
     // Optional post-RoPE rows for the explicit Vulkan experiment. Retain
     // the regular store so a failed dispatch can fall back immediately.
     gpu: Option<(AlignedBytes, bool)>,
+    qk_panel: bool,
+    qk_failed: bool,
     heads: Vec<HeadStore>,
     float: Option<FloatStore>,
     n: usize,
@@ -825,6 +827,8 @@ impl AttnStore {
         AttnStore {
             hmx: None,
             gpu,
+            qk_panel: false,
+            qk_failed: false,
             heads,
             float,
             n,
@@ -1008,7 +1012,10 @@ fn attention(pool: &Workers, store: &mut AttnStore, key_chunk: usize, out: &mut 
     if let Some((buf, half)) = &store.gpu {
         // SAFETY: all producer jobs have joined. Storage is f32 aligned.
         let qkv = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<f32>(), buf.len() / 4) };
-        if oxe_gpu::image::attention128(qkv, 24, store.n, *half, out).is_some() {
+        if let Some(peak) = oxe_gpu::image::attention128_profiled(qkv, 24, store.n, *half, out) {
+            if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+                eprintln!("Klein Vulkan attention peak={peak:?}");
+            }
             return;
         }
         store.gpu = None;
@@ -1020,6 +1027,29 @@ fn attention(pool: &Workers, store: &mut AttnStore, key_chunk: usize, out: &mut 
     let (n, n_pad, hd, nsteps) = (store.n, store.n_pad, store.hd, store.nsteps);
     let h = store.heads.len() * hd;
     assert_eq!(out.len(), n * h);
+    // Bound temporary scores to 54 MiB. A failed panel invalidates the
+    // entire batch before any CPU worker consumes its results.
+    const ROWS: usize = 128;
+    let mut panels = Vec::new();
+    if store.qk_panel && !store.qk_failed && n == 4608 && hd == 128 && store.heads.len() == 24 {
+        panels.resize(24 * ROWS * n, 0.);
+        let mut peak = std::time::Duration::ZERO;
+        for (hs, panel) in store.heads.iter().zip(panels.chunks_exact_mut(ROWS * n)) {
+            let Some(elapsed) =
+                oxe_gpu::image::klein_qk(&hs.q.data()[..ROWS * hd], hs.k.data(), panel)
+            else {
+                store.qk_failed = true;
+                break;
+            };
+            peak = peak.max(elapsed);
+        }
+        if store.qk_failed {
+            panels.clear();
+            eprintln!("Klein QK unavailable, using CPU");
+        } else if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+            eprintln!("Klein QK peak={peak:?}");
+        }
+    }
     let groups = n_pad / G;
     let out_ptr = SyncPtr(out.as_mut_ptr());
     let kc_max = key_chunk.min(n_pad);
@@ -1042,14 +1072,25 @@ fn attention(pool: &Workers, store: &mut AttnStore, key_chunk: usize, out: &mut 
                 let mut c0 = 0;
                 while c0 < n_pad {
                     let kc = key_chunk.min(n_pad - c0);
-                    gemm_rows1(
-                        &hs.q,
-                        &hs.k,
-                        g,
-                        c0 / G..(c0 + kc) / G,
-                        &mut scores[..(G - 1) * kc_max + kc],
-                        kc_max,
-                    );
+                    if !panels.is_empty() && g * G < ROWS {
+                        for qi in 0..G {
+                            let row = g * G + qi;
+                            let start = (head * ROWS + row) * n + c0;
+                            let scale = hs.q.scales()[row];
+                            for (j, dst) in scores[qi * kc_max..][..kc].iter_mut().enumerate() {
+                                *dst = panels[start + j] * (scale * hs.k.scales()[c0 + j]);
+                            }
+                        }
+                    } else {
+                        gemm_rows1(
+                            &hs.q,
+                            &hs.k,
+                            g,
+                            c0 / G..(c0 + kc) / G,
+                            &mut scores[..(G - 1) * kc_max + kc],
+                            kc_max,
+                        );
+                    }
                     let mut sp = [0.0f32; G];
                     for qi in 0..G {
                         let s = &mut scores[qi * kc_max..qi * kc_max + kc];
@@ -2861,7 +2902,14 @@ impl DitBackend for FastModel<'_> {
         let mut gated = Vec::new();
         // double blocks
         let t0 = Instant::now();
-        for db in &self.doubles {
+        // Dependent blocks must finish in order. Only offload QK for the
+        // selected double blocks. Keep projections and MLPs on their original backend.
+        let chunk = match std::env::var("OXE_KLEIN_VULKAN_ATTN").as_deref() {
+            Ok("chunk2") => 2,
+            Ok("chunk4") => 4,
+            _ => 0,
+        };
+        for (index, db) in self.doubles.iter().enumerate() {
             if self.cancelled() {
                 return vec![0.0; n_img * self.final_lin.rows];
             }
@@ -2888,7 +2936,9 @@ impl DitBackend for FastModel<'_> {
             );
 
             let ta = Instant::now();
+            store.qk_panel = index < chunk && oxe_gpu::image::enabled();
             let projected = self.image_attention(&mut store, &mut attn, Some(db));
+            store.qk_panel = false;
             times.attention += ta.elapsed().as_secs_f64();
 
             self.stream_post(&db.img, &mut img, n_img, n_txt, &attn, &m_img, projected);

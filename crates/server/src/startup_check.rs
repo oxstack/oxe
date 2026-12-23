@@ -282,6 +282,12 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_HOT_REWIND_RING", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING_MB", Kind::Uint(0, 2048)),
     ("OXE_SNAPSHOT_DELTA_ZSTD", Kind::Bool01),
+    ("OXE_NEMO_RING", Kind::Word(&["defer", "sqpoll"])),
+    ("OXE_VAE_VULKAN_ATTN", Kind::Bool01),
+    (
+        "OXE_KLEIN_VULKAN_ATTN",
+        Kind::Word(&["f16", "f32", "chunk2", "chunk4"]),
+    ),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_ONLINE_DISTILL", ONLINE_MODE),
     ("OXE_QWEN4_ONLINE_DISTILL", ONLINE_MODE),
