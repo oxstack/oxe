@@ -309,38 +309,38 @@ fn index_tile(q: &[f32], tile: &[f32; 2048], scale: &[f32; 4], dst: &mut [f32; 1
     unsafe { nemo_index(q.as_ptr(), tile.as_ptr(), scale.as_ptr(), dst.as_mut_ptr()) }
 }
 
-// Decode reads the rounded FP16 cache directly. Each Rayon job reuses
+// Decode reads the rounded FP16 cache directly. Each worker reuses
 // a single 8 KiB tile, independent of the context length.
 #[cfg(nemo_graph_asm)]
 pub(super) fn rank(q: &[f32], proj: &[f32], keys: &[half::f16]) -> Vec<f32> {
-    use rayon::prelude::*;
     let proj: &[f32; 4] = proj.try_into().unwrap();
     let scale = proj.map(|p| p / 512f32.sqrt());
     let mut ranked = vec![0.; keys.len() / 128];
-    ranked
-        .par_chunks_mut(16)
-        .with_min_len(8)
-        .enumerate()
-        .for_each_init(
-            || vec![0.; 2048],
-            |tile, (i, dst)| {
-                let block = &keys[i * 2048..][..dst.len() * 128];
-                if dst.len() == 16 {
-                    stage(block, tile, 128, 128);
-                } else {
-                    // The last group has no readable padding. Unused lanes
-                    // are independent and never enter selection.
-                    for (j, row) in block.as_chunks::<128>().0.iter().enumerate() {
-                        for (c, x) in row.iter().enumerate() {
-                            tile[c * 16 + j] = x.to_f32();
-                        }
+    let per = ranked
+        .len()
+        .div_ceil(16 * crate::dispatch::workers())
+        .max(1);
+    crate::dispatch::chunks(&mut ranked, per * 16, 1, |part, chunk| {
+        let mut tile = vec![0.; 2048];
+        for (j, dst) in chunk.chunks_mut(16).enumerate() {
+            let i = part * per + j;
+            let block = &keys[i * 2048..][..dst.len() * 128];
+            if dst.len() == 16 {
+                stage(block, &mut tile, 128, 128);
+            } else {
+                // The last group has no readable padding. Unused lanes
+                // are independent and never enter selection.
+                for (j, row) in block.as_chunks::<128>().0.iter().enumerate() {
+                    for (c, x) in row.iter().enumerate() {
+                        tile[c * 16 + j] = x.to_f32();
                     }
                 }
-                let mut scores = [0.; 16];
-                index_tile(q, tile.as_slice().try_into().unwrap(), &scale, &mut scores);
-                dst.copy_from_slice(&scores[..dst.len()]);
-            },
-        );
+            }
+            let mut scores = [0.; 16];
+            index_tile(q, tile.as_slice().try_into().unwrap(), &scale, &mut scores);
+            dst.copy_from_slice(&scores[..dst.len()]);
+        }
+    });
     ranked
 }
 

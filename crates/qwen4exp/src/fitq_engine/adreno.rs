@@ -1,9 +1,30 @@
 //! The device produces scaled FP32 in the rotated domain. Use the same native
 //! inverse transform as CPU projection, once per complete output block.
 use super::*;
-use oxe_gpu::fitq2::{CodeId, Input, Mode, Output, Plan, Shape};
+use oxe_gpu::fitq2::{CodeId, Mode, Output, OwnedResidentPlan, Plan, Shape};
 
-pub(super) fn load(m: &Matrix<'_>) -> Result<Plan> {
+pub(super) struct Head {
+    plan: OwnedResidentPlan,
+    staging: Staging,
+    // Two single rows can coexist during sampled verification. Keep burst
+    // storage separate so a draft never shrinks the initialized verify slab.
+    single: [Vec<f32>; 2],
+    burst: Vec<f32>,
+    width: usize,
+}
+impl Head {
+    pub(super) fn recycle(&mut self, out: Vec<f32>) {
+        if out.len() == self.width {
+            if let Some(slot) = self.single.iter_mut().find(|v| v.is_empty()) {
+                *slot = out;
+            }
+        } else if out.len() <= 6 * self.width {
+            self.burst = out;
+        }
+    }
+}
+
+pub(super) fn load(m: &Matrix<'_>) -> Result<Head> {
     if m.plan.code != fitq::code::CodeId::Fq6
         || m.plan.order != fitq::descriptor::TileOrder::InputMajor
         || m.desc.rot_out != 128
@@ -17,13 +38,20 @@ pub(super) fn load(m: &Matrix<'_>) -> Result<Plan> {
         k: m.plan.k,
         n: m.plan.n,
     };
-    Plan::load(shape, Mode::Scaled, |offset, dst| {
+    let plan = Plan::load(shape, Mode::Scaled, |offset, dst| {
         for (word, b) in dst.iter_mut().zip(&m.weights.as_chunks::<4>().0[offset..]) {
             *word = u32::from_le_bytes(*b);
         }
         Ok(())
     })
-    .map_err(Error::other)
+    .map_err(Error::other)?;
+    Ok(Head {
+        plan: OwnedResidentPlan::new(plan, &m.scales).map_err(Error::other)?,
+        staging: Default::default(),
+        single: Default::default(),
+        burst: Vec::new(),
+        width: m.plan.n,
+    })
 }
 #[derive(Default)]
 struct Staging {
@@ -32,11 +60,8 @@ struct Staging {
     sums: Vec<i32>,
     scales: Vec<f32>,
 }
-thread_local! {
-    static STAGING: std::cell::RefCell<Staging> = Default::default();
-}
 pub(super) fn run(
-    plan: &mut Plan,
+    head: &mut Head,
     m: &Matrix<'_>,
     x: &[f32],
     exec: &mut Executor<'_, '_>,
@@ -50,59 +75,87 @@ pub(super) fn run(
     if !m.plan.n.is_multiple_of(128) || signs.len() != m.plan.n / 8 {
         return Err(invalid());
     }
-    let mut out = vec![0.; rows * m.plan.n];
+    let mut out = if rows == 1 {
+        head.single
+            .iter_mut()
+            .find(|v| !v.is_empty())
+            .map(std::mem::take)
+            .unwrap_or_default()
+    } else if rows <= 6 {
+        std::mem::take(&mut head.burst)
+    } else {
+        Vec::new()
+    };
+    let len = rows * m.plan.n;
+    out.reserve_exact(len.saturating_sub(out.len()));
+    out.resize(len, 0.);
+    let Staging {
+        row,
+        bytes,
+        sums,
+        scales,
+    } = &mut head.staging;
     let mut work = Some(during);
     for (src, y) in x.chunks(64 * m.plan.k).zip(out.chunks_mut(64 * m.plan.n)) {
         let t = src.len() / m.plan.k;
-        let pending = STAGING.with_borrow_mut(
-            |Staging {
-                 row,
-                 bytes,
-                 sums,
-                 scales,
-             }| {
-                crate::fitq_experts::prepare_team(exec.team(), m, src, row)?;
-                bytes.clear();
-                sums.clear();
-                scales.clear();
-                for r in 0..t {
-                    for block in row.iter().skip(r).step_by(t) {
-                        bytes.extend_from_slice(&block.q);
-                        sums.push(block.sum);
-                        scales.push(block.scale);
-                    }
-                }
-                plan.submit_async(
-                    t,
-                    &Input {
-                        a_i8: bytes,
-                        sum_a: sums,
-                        alpha_b: scales,
-                        s_row: &m.scales,
-                        unit: m.plan.unit,
-                    },
-                    true,
-                )
-                .map_err(Error::other)
-            },
-        )?;
+        crate::fitq_experts::prepare_team(exec.team(), m, src, row)?;
+        bytes.clear();
+        sums.clear();
+        scales.clear();
+        for r in 0..t {
+            for block in row.iter().skip(r).step_by(t) {
+                bytes.extend_from_slice(&block.q);
+                sums.push(block.sum);
+                scales.push(block.scale);
+            }
+        }
+        let pending = head
+            .plan
+            .submit_async(t, bytes, sums, scales, m.plan.unit, true)
+            .map_err(Error::other)?;
         if let Some(f) = work.take() {
             f(exec)?
         }
         pending.finish(Output::Scaled(y)).map_err(Error::other)?;
     }
+    inverse(exec, &mut out, signs, m.plan.n)?;
+    Ok(out)
+}
+
+fn inverse(exec: &Executor<'_, '_>, out: &mut [f32], signs: &[u8], width: usize) -> Result<()> {
     unsafe extern "C" {
         fn fitq_inverse(x: *mut f32, s: *const u8);
     }
-    parallel(exec.team(), &mut out, 2048, |base, part| {
+    parallel(exec.team(), out, 2048, |base, part| {
         for (j, block) in part.as_chunks_mut::<128>().0.iter_mut().enumerate() {
-            let i = (base + j * 128) % m.plan.n / 8;
+            let i = (base + j * 128) % width / 8;
             // SAFETY: one full block and 16 corresponding sign bytes.
             unsafe { fitq_inverse(block.as_mut_ptr(), signs[i..i + 16].as_ptr()) }
         }
         Ok(())
-    })?;
-    Ok(out)
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn inverse_team_matches_serial() {
+    let cpus = sched::online_allowed_cpus();
+    if cpus.len() < 2 {
+        return;
+    }
+    let pool = sched::Pool::new(&cpus[..cpus.len().min(8)], std::time::Duration::ZERO).unwrap();
+    let team = crate::fitq_experts::CpuTeam::new(&pool).unwrap();
+    let width = 248320;
+    let signs: Vec<_> = (0..width / 8).map(|i| (i * 73) as u8).collect();
+    for rows in [1, 2, 6] {
+        let mut a: Vec<_> = (0..rows * width)
+            .map(|i| ((i * 19) % 257) as f32 / 127. - 1.)
+            .collect();
+        let mut b = a.clone();
+        inverse(&Executor::Cpu, &mut a, &signs, width).unwrap();
+        inverse(&Executor::CpuTeam(&team), &mut b, &signs, width).unwrap();
+        assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
 }
 
 #[test]
@@ -125,6 +178,22 @@ fn native_rotated_head_parity() {
         assert!(target
             .iter()
             .zip(&actual)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    // Recycled storage must be completely overwritten, including a partial
+    // dispatch bucket. Check both draft and K=5 verification sizes.
+    for rows in [1, 6] {
+        let x = vec![0.25; rows * cpu.s.d];
+        let mut first = gpu.logits(&mut Executor::Cpu, &x).unwrap();
+        let ptr = first.as_ptr();
+        first.fill(f32::NAN);
+        gpu.recycle_logits(first);
+        let next = gpu.logits(&mut Executor::Cpu, &x).unwrap();
+        assert_eq!(ptr, next.as_ptr());
+        let reference = cpu.logits(&mut Executor::Cpu, &x).unwrap();
+        assert!(next
+            .iter()
+            .zip(reference)
             .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     for token in [1, 17, 93] {

@@ -1,7 +1,7 @@
 //! Four output rows by P token pairs from the native SDOT layout.
 //! Each activation panel is reused across all rows. Weights stay compressed.
 use super::{correction, Batch, Block, Inputs};
-use rayon::prelude::*;
+
 use std::arch::aarch64::*;
 
 #[repr(C)]
@@ -198,35 +198,36 @@ pub(crate) fn planes8(x: &[Block], k: usize, hi: &[u8], bits: &[u8], flat: &mut 
         );
     }
     assert!(std::arch::is_aarch64_feature_detected!("i8mm"));
-    assert!(k > 0 && x.len() / 8 == k && x.len().is_multiple_of(8));
+    assert!(k > 0 && x.len().is_multiple_of(k));
+    let width = x.len() / k;
+    assert!(width >= 4);
     let mut packed = pack::<false, 4>(x, k);
     for p in packed.iter_mut().flatten() {
         p.bias = p.bias.map(|v| 2 * v);
     }
-    flat.par_chunks_exact_mut(32)
-        .with_min_len(64)
-        .enumerate()
-        .for_each(|(t, dst)| {
-            let w = &hi[t * k * 72..][..k * 72];
-            let b = &bits[t * k * 16..][..k * 16];
+    crate::dispatch::chunks(flat, 4 * width, 64, |t, dst| {
+        let w = &hi[t * k * 72..][..k * 72];
+        let b = &bits[t * k * 16..][..k * 16];
+        for (panel, inputs) in packed.chunks_exact(k).enumerate() {
             let mut sums = [[0.; 4]; 8];
             // SAFETY: checked CPU, k complete four-row tiles in both planes,
             // four pairs per K block and 32 writable floats.
             unsafe {
                 nemo_q5_planes_i8mm_p4(
                     w.as_ptr(),
-                    packed.as_ptr().cast(),
+                    inputs.as_ptr().cast(),
                     k,
                     sums.as_mut_ptr().cast(),
                     b.as_ptr(),
                 )
             }
-            for (i, lane) in sums.iter().enumerate() {
-                for (row, &v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(lane) {
-                    row[i] = v;
+            for (i, lane) in sums.iter().take(width - panel * 8).enumerate() {
+                for (row, &v) in dst.chunks_exact_mut(width).zip(lane) {
+                    row[panel * 8 + i] = v;
                 }
             }
-        });
+        }
+    });
 }
 
 pub(super) fn run<const Q5: bool, const P: usize>(
@@ -240,31 +241,26 @@ pub(super) fn run<const Q5: bool, const P: usize>(
     let size = k * if Q5 { crate::q5::BYTES } else { super::BYTES };
     let mut flat = buffers.output(b, rows);
     let packed = pack::<Q5, P>(x, k);
-    flat.par_chunks_mut(4 * b)
-        .with_min_len(4)
-        .enumerate()
-        .for_each(|(i, dst)| {
-            let row = i * 4;
-            if dst.len() == 4 * b {
-                for (t, panel) in packed.chunks(k).enumerate() {
-                    // SAFETY: project checked i8mm before selecting this path.
-                    unsafe {
-                        kernel::<Q5, P>(panel, &w[row * size..][..4 * size], dst, b, t * 2 * P)
-                    }
-                }
-            } else {
-                for (r, y) in dst.chunks_mut(b).enumerate() {
-                    for (z, v) in y.iter_mut().zip(x.chunks(k)) {
-                        let a = Inputs([v]);
-                        *z = if Q5 {
-                            crate::q5::scalar(&a, w, row + r)[0]
-                        } else {
-                            a.scalar(w, row + r)[0]
-                        };
-                    }
+    crate::dispatch::chunks(&mut flat, 4 * b, 4, |i, dst| {
+        let row = i * 4;
+        if dst.len() == 4 * b {
+            for (t, panel) in packed.chunks(k).enumerate() {
+                // SAFETY: project checked i8mm before selecting this path.
+                unsafe { kernel::<Q5, P>(panel, &w[row * size..][..4 * size], dst, b, t * 2 * P) }
+            }
+        } else {
+            for (r, y) in dst.chunks_mut(b).enumerate() {
+                for (z, v) in y.iter_mut().zip(x.chunks(k)) {
+                    let a = Inputs([v]);
+                    *z = if Q5 {
+                        crate::q5::scalar(&a, w, row + r)[0]
+                    } else {
+                        a.scalar(w, row + r)[0]
+                    };
                 }
             }
-        });
+        }
+    });
     buffers.finish(flat, b)
 }
 

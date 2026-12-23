@@ -111,8 +111,7 @@ pub fn project<const Q5: bool>(
             4 => return i8mm::run::<Q5, 2>(input.rotated(), k, w, rows, buffers),
             5 if !Q5 => return i8mm::run::<Q5, 3>(input.rotated(), k, w, rows, buffers),
             6 => return i8mm::run::<Q5, 3>(input.rotated(), k, w, rows, buffers),
-            7 if !Q5 => return i8mm::run::<Q5, 4>(input.rotated(), k, w, rows, buffers),
-            8..=16 => return i8mm::run::<Q5, 4>(input.rotated(), k, w, rows, buffers),
+            7..=16 => return i8mm::run::<Q5, 4>(input.rotated(), k, w, rows, buffers),
             _ => {}
         }
     }
@@ -144,6 +143,23 @@ pub fn project<const Q5: bool>(
             }
         })
         .collect()
+}
+
+#[cfg(all(test, target_arch = "aarch64", nemo_q4_asm, target_os = "linux"))]
+pub(crate) fn compare_q5_seven(input: &Shared<'_>, w: &[u8], rows: usize, paired: bool) -> Batch {
+    let x = input.rotated();
+    let k = x.len() / 7;
+    assert!(k > 0 && x.len() == k * 7);
+    if paired {
+        assert!(std::arch::is_aarch64_feature_detected!("i8mm"));
+        i8mm::run::<true, 4>(x, k, w, rows, &mut Default::default())
+    } else {
+        Inputs::<7>(std::array::from_fn(|i| &x[i * k..][..k])).multiply::<true>(
+            w,
+            rows,
+            &mut Default::default(),
+        )
+    }
 }
 
 pub(crate) struct Inputs<'a, const B: usize>(pub(crate) [&'a [Block]; B]);
