@@ -46,13 +46,21 @@ fn main() -> Result<(), String> {
             .max_by(|a, b| a.1.total_cmp(b.1))
             .and_then(|(i, _)| u32::try_from(i).ok())
             .ok_or("invalid output vocabulary")?;
+        let before = session.expert_counters();
         let mut ids = Vec::with_capacity(32);
         let start = Instant::now();
         for _ in 0..32 {
             ids.push(token);
             token = session.decode_top1(token)?.0;
         }
-        println!("decode={} {ids:?}", 32. / start.elapsed().as_secs_f64());
+        let rate = 32. / start.elapsed().as_secs_f64();
+        let after = session.expert_counters();
+        let [misses, hits, cold, us]: [u64; 4] = std::array::from_fn(|i| after[i] - before[i]);
+        println!(
+            "decode={rate} misses={misses} hits={hits} cold={cold} hmx_gdp_dsp_ms={} {ids:?} {}",
+            us as f64 / 1000.,
+            session.stats()
+        );
     }
     Ok(())
 }

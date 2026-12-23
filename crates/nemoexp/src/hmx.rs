@@ -72,13 +72,30 @@ pub(crate) fn matrices(desc: &Descriptor, s: Shape) -> Vec<Placement> {
     }
     list
 }
-pub(crate) fn planned(list: &[Placement]) -> usize {
+const MOE_LAYERS: usize = 28;
+fn moe_index(layer: usize) -> Result<usize> {
+    static MAP: std::sync::OnceLock<[Option<usize>; 40]> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut i = 0;
+        crate::descriptor::Descriptor::nano().trunk.map(|b| {
+            (b.ffn == Ffn::Moe).then(|| {
+                i += 1;
+                i - 1
+            })
+        })
+    })
+    .get(layer)
+    .copied()
+    .flatten()
+    .ok_or_else(|| "expected Nano MoE layer".into())
+}
+pub(crate) fn planned(list: &[Placement], wide: bool) -> usize {
     // Each record is 32 rows of K_blk INT8 weights and 256 bytes of metadata.
     let bytes: usize = list
         .iter()
         .copied()
         .map(|(_, _, o, k)| {
-            let (o, k, blk) = geometry(o, k, false);
+            let (o, k, blk) = geometry(o, k, wide);
             oxn::w8a8_weight_bytes(o as u32, k as u32, blk)
         })
         .sum();
@@ -209,7 +226,7 @@ impl HmxRuntime {
             && backend.supports_w8a8_xu8()
             && backend.supports_vtcm_ffn()
             && backend.vtcm_bytes() >= (4 << 20) + oxn::W8A8_LUT_BYTES as u32;
-        let budget = planned(list);
+        let budget = planned(list, policy.wide);
         let mut ctx = NpuCtx::single_activation(
             backend,
             NpuConfig {
@@ -232,7 +249,7 @@ impl HmxRuntime {
         ctx.alloc_batch_cmd_buf(0)?;
         let mut lens = vec![];
         for &(_, _, o, k) in list {
-            let (o, k, k_blk) = geometry(o, k, false);
+            let (o, k, k_blk) = geometry(o, k, policy.wide);
             let fmt = DenseWFmt::W8A8 {
                 k_blk,
                 fwht64: true,
@@ -427,7 +444,7 @@ impl HmxRuntime {
 
     pub fn check(&self, list: &[Placement]) -> Result<()> {
         if self.ctx.stats().allocated_bytes
-            > planned(list) + (self.ctx.sessions() - 1) * (ACT + OUT + COMMANDS)
+            > planned(list, self.policy.wide) + (self.ctx.sessions() - 1) * (ACT + OUT + COMMANDS)
         {
             return Err("Nano HMX exceeded planned allocation".into());
         }
@@ -448,7 +465,15 @@ impl HmxRuntime {
 
     fn stream(&mut self, active: bool) {
         let ctx = &mut self.ctx;
-        self.submit.install(move || ctx.prefill_stream(active));
+        self.submit.install(move || {
+            if active {
+                ctx.nano_power(true);
+            }
+            ctx.prefill_stream(active);
+            if !active {
+                ctx.nano_power(false);
+            }
+        });
     }
 
     fn project_group_into(
@@ -1030,7 +1055,15 @@ mod tests {
         for (k, b) in [(3072, 1536), (4096, 1024), (12288, 1024), (768, 384)] {
             assert_eq!(geometry(32, k, true).2, b);
         }
-        assert_eq!(planned(&list), 24 * SLAB + ACT + OUT + COMMANDS);
+        assert_eq!(
+            (0..40)
+                .filter_map(|b| moe_index(b).ok())
+                .collect::<Vec<_>>(),
+            (0..MOE_LAYERS).collect::<Vec<_>>()
+        );
+        assert!(moe_index(40).is_err());
+        assert!(planned(&list, true) <= planned(&list, false));
+        assert_eq!(planned(&list, false), 24 * SLAB + ACT + OUT + COMMANDS);
     }
 
     #[test]

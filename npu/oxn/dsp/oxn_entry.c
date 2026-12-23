@@ -1469,6 +1469,22 @@ static int op_hmxclk(const struct oxn_cmd * c, struct oxn_rsp * r) {
 static int op_power(const struct oxn_cmd * c, struct oxn_rsp * r) {
     if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
     const uint32_t m = c->a[0];
+    if (m == OXN_PWR_NONE) {
+        /* Keep the session and mappings live. Firmware may reject HMX v2. */
+        HAP_power_request_t rq;
+        memset(&rq, 0, sizeof(rq));
+        rq.type = HAP_power_set_HMX_v2;
+        rq.hmx_v2.set_clock = TRUE;
+        r->v[1] = (uint32_t) HAP_power_set((void *)&g, &rq);
+        memset(&rq, 0, sizeof(rq));
+        rq.type = HAP_power_set_DCVS_v3;
+        rq.dcvs_v3.set_dcvs_enable = TRUE;
+        rq.dcvs_v3.dcvs_enable = TRUE;
+        rq.dcvs_v3.set_sleep_disable = TRUE;
+        rq.dcvs_v3.sleep_disable = FALSE;
+        r->v[0] = (uint32_t) HAP_power_set((void *)&g, &rq);
+        return 0;
+    }
     if (m != OXN_PWR_HIGH && m != OXN_PWR_BURST) return fail(r, OXN_E_MODE_ARGS, m);
     int err = power_vote((int) m);
     if (err) return fail(r, OXN_E_POWER, (uint32_t) err);

@@ -178,7 +178,7 @@ const fn nemo_au2048(v: u32) -> u32 {
 pub const fn nemo_mxfp4_vtcm_min(k: u32, ff: u32) -> u64 {
     let nkt = k / 32;
     let nff = ff / 32;
-    let pbuf_sz = nemo_au2048(nemo_mxfp4_matrix_bytes(k, ff) as u32 + 128) as u64;
+    let pbuf_sz = nemo_au2048((if nkt > nff { nkt } else { nff }) * 32 * 17 + 128) as u64;
     let raw_chunk_sz = nemo_au2048(32 * k * 4) as u64;
     let w1_s = (nkt as u64) * 2048;
     let w2_s = (nff as u64) * 2048;
@@ -1984,6 +1984,9 @@ pub trait Backend: Send {
     fn set_resmode(&mut self, _session: usize, _hold: bool) -> Result<(), String> {
         Ok(())
     }
+    /// Best-effort phase vote for Nano CPU decode and accelerated prefill.
+    fn nano_power(&mut self, _active: bool) {}
+
     /// Vote explicit HMX clock corner on `session` (`OXN_OP_HMXCLK = 12`):
     /// `enable == true` requests `HAP_power_set_HMX_v2` at `HAP_DCVS_EXP_VCORNER_MAX` /
     /// `HAP_CLK_PERF_HIGH`; `enable == false` restores plain HMX power-on vote.
@@ -2066,7 +2069,10 @@ mod attn_wire_tests {
         assert_eq!(size_of::<NemoMxfp4Desc>(), 32);
         assert_eq!(size_of::<NemoMxfp4Route>(), 16);
         assert_eq!(nemo_mxfp4_matrix_bytes(768, 4096), 1_671_168);
-        assert!(nemo_mxfp4_vtcm_min(768, 4096) <= 8 * 1024 * 1024);
+        assert_eq!(
+            nemo_mxfp4_vtcm_min(768, 4096),
+            65536 + 2 * 71680 + 2 * 98304 + 176 * 2048 + 2 * 262144
+        );
         assert_eq!(CAP_NEMO_MXFP4_MOE, 1 << 26);
         assert_eq!(CAP_NEMO_GDP, 1 << 27);
         assert_eq!(CAPS_ALL, u32::MAX);

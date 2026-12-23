@@ -79,18 +79,18 @@ impl Mode {
         match self {
             Self::Off => {}
             Self::Auto => {
-                h.update(b":mxfp4_hmx:auto:fp16-strip-v2");
+                h.update(b":mxfp4_hmx:auto:fp16-strip-v3");
             }
             Self::Accum(n) => {
-                h.update(b":mxfp4_hmx:accum:fp16-expert-order-v1");
+                h.update(b":mxfp4_hmx:accum:fp16-expert-order-v2");
                 h.update(&[n]);
             }
             Self::Slabs(n) => {
-                h.update(b":mxfp4_hmx:slabs:fp16-strip-v2");
+                h.update(b":mxfp4_hmx:slabs:fp16-strip-v3");
                 h.update(&[n]);
             }
             Self::On => {
-                h.update(b":mxfp4_hmx:on:fp16-strip-v2");
+                h.update(b":mxfp4_hmx:on:fp16-strip-v3");
             }
         }
     }
@@ -180,7 +180,7 @@ fn tile_maxima(w1: &[u8], w2: &[u8], k: usize, ff: usize, dst: &mut [u8]) {
 }
 
 fn slab_range(layer: usize, pools: usize, capacity: usize) -> std::ops::Range<usize> {
-    let layers = 40usize.div_ceil(pools);
+    let layers = MOE_LAYERS.div_ceil(pools);
     let i = layer / pools;
     i * capacity / layers..(i + 1) * capacity / layers
 }
@@ -194,8 +194,6 @@ struct Staging {
     pinned: HashMap<(usize, usize), usize>,
     per_slab: usize,
     used: [usize; 40],
-    #[cfg(target_os = "linux")]
-    ring: Option<io_uring::IoUring>,
     pools: usize,
 }
 
@@ -223,12 +221,6 @@ impl Staging {
             pinned: HashMap::new(),
             per_slab,
             used: [0; 40],
-            #[cfg(target_os = "linux")]
-            ring: if count > 0 {
-                io_uring::IoUring::new(64).ok()
-            } else {
-                None
-            },
             pools,
         })
     }
@@ -240,6 +232,7 @@ impl Staging {
         scratch: usize,
         sweep: &Mxfp4Sweep<'_>,
         bytes: usize,
+        image: Option<&Image>,
     ) -> Result<(u32, usize, [u32; 2])> {
         let pair = 2 * bytes;
         let locate = |index: usize| {
@@ -253,30 +246,11 @@ impl Staging {
             return Ok((buf.slot, off, [EMAX_TAG, 0]));
         }
         let cache = sweep.cache;
-        let image;
+
         let (w1, w2) = if cache.resident(layer, id) {
             cache.weights(layer, id)
         } else {
-            // The slab policy depends only on route counts. LFU churn must
-            // never switch an expert between CPU and FP16 arithmetic.
-            let s = cache.shape();
-            let key = layer * s.experts + id;
-            let expert = &sweep.weights[id];
-            #[cfg(target_os = "linux")]
-            {
-                image = crate::cache::load_with_ring(
-                    key,
-                    expert,
-                    s,
-                    cache.sidecar.as_deref(),
-                    &mut self.ring,
-                )?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                image = crate::cache::load_hint(key, expert, s, cache.sidecar.as_deref())?;
-            }
-            let data: &[u8] = match &image {
+            let data: &[u8] = match image.ok_or("missing cold expert")? {
                 Image::Slot(v) => v,
                 Image::Converted(v) => v,
             };
@@ -288,7 +262,11 @@ impl Staging {
         if w1.len() != bytes || w2.len() != bytes {
             return Err("unexpected cached MXFP4 expert size".into());
         }
-        let mut range = slab_range(layer, self.pools, self.slabs.len() * self.per_slab);
+        let mut range = slab_range(
+            moe_index(layer)?,
+            self.pools,
+            self.slabs.len() * self.per_slab,
+        );
         let index = range.nth(self.used[layer]);
         let (buf, off) = index.map(locate).unwrap_or((self.w_buf, scratch * pair));
         let len = pair + if index.is_some() { EMAX_BYTES } else { 0 };
@@ -322,6 +300,7 @@ pub(crate) struct Mxfp4Experts {
     pub mode: Mode,
     layout: Layout,
     staging: Vec<Mutex<Staging>>,
+    aux: Option<oxn::linear::NanoAux>,
 }
 
 impl Mxfp4Experts {
@@ -332,7 +311,6 @@ impl Mxfp4Experts {
             staging.push(Mutex::new(Staging::new(ctx, 0, 0, layout)?));
         } else {
             for session in 1..=mode.pools() {
-                ctx.alloc_batch_cmd_buf(session)?;
                 let count = (mode.slabs() + mode.pools() - session) / mode.pools();
                 staging.push(Mutex::new(Staging::new(ctx, session, count, layout)?));
             }
@@ -341,6 +319,15 @@ impl Mxfp4Experts {
             mode,
             layout,
             staging,
+            aux: ctx.nano_aux(),
+        })
+    }
+
+    pub fn pinned(&self, layer: usize, id: usize) -> bool {
+        moe_index(layer).is_ok_and(|i| {
+            self.staging[i % self.staging.len()]
+                .lock()
+                .is_ok_and(|s| s.pinned.contains_key(&(layer, id)))
         })
     }
 
@@ -382,7 +369,7 @@ impl Mxfp4Sweep<'_> {
         if self.layer.1 >= 40 || n_x == 0 || n_x > MAX_X_ROWS {
             return Err("invalid Nano MXFP4 HMX latent row count".into());
         }
-        let mut staging = experts.staging[self.layer.1 % experts.staging.len()]
+        let mut staging = experts.staging[moe_index(self.layer.1)? % experts.staging.len()]
             .lock()
             .map_err(|_| "MXFP4 HMX staging poisoned")?;
         let x_off = 0usize;
@@ -409,9 +396,8 @@ impl Mxfp4Sweep<'_> {
                 n_x * l.k,
             );
             x_slice
-                .par_chunks_exact_mut(l.k)
-                .zip(self.latent.par_iter())
-                .with_min_len(16)
+                .chunks_exact_mut(l.k)
+                .zip(self.latent.iter())
                 .try_for_each(|(row_dst, src)| -> Result<()> {
                     if src.len() != l.k || src.iter().any(|v| !v.is_finite()) {
                         FAILED.store(true, Ordering::Release);
@@ -436,6 +422,61 @@ impl Mxfp4Sweep<'_> {
         let mut idx = 0usize;
         while idx < flat.len() {
             check_cancel(self.cancel)?;
+            // Bound outstanding images to four pairs, matching the planned
+            // transient budget. Use the dedicated I/O pool, not compute workers.
+            let cache = self.cache;
+            let layer = self.layer.1;
+            let mut end = idx;
+            let mut rows = 0;
+            for &(_, routes) in flat[idx..].iter().take(BATCH_E) {
+                if rows + routes.len() > MAX_R_PER_BATCH {
+                    break;
+                }
+                rows += routes.len();
+                end += 1;
+            }
+            let shape = cache.shape();
+            let sidecar = cache.sidecar.as_deref();
+            let weights = self.weights;
+            let mut staged = Vec::with_capacity(end - idx);
+            for group in flat[idx..end].chunks(4) {
+                check_cancel(self.cancel)?;
+                let missing: Vec<_> = group
+                    .iter()
+                    .map(|j| j.0)
+                    .filter(|&id| {
+                        !staging.pinned.contains_key(&(layer, id)) && !cache.resident(layer, id)
+                    })
+                    .collect();
+                let images = if missing.is_empty() {
+                    HashMap::new()
+                } else {
+                    cache.io.readers.install(|| {
+                        missing
+                            .par_iter()
+                            .map(|&id| {
+                                crate::cache::load_hint(
+                                    layer * shape.experts + id,
+                                    &weights[id],
+                                    shape,
+                                    sidecar,
+                                )
+                                .map(|v| (id, v))
+                            })
+                            .collect::<Result<HashMap<_, _>>>()
+                    })?
+                };
+                for &(id, _) in group {
+                    staged.push(staging.weight(
+                        layer,
+                        id,
+                        staged.len(),
+                        self,
+                        l.mat_bytes,
+                        images.get(&id),
+                    )?);
+                }
+            }
             let mut batch_e = 0usize;
             let mut total_r = 0usize;
             let session = staging.io_buf.session as usize;
@@ -449,13 +490,8 @@ impl Mxfp4Sweep<'_> {
                     staging.io_buf.ptr.add(r_off).cast::<NemoMxfp4Route>(),
                     MAX_R_PER_BATCH,
                 );
-                while idx < flat.len()
-                    && batch_e < BATCH_E
-                    && total_r + flat[idx].1.len() <= MAX_R_PER_BATCH
-                {
-                    let (id, routes) = flat[idx];
-                    let (slot, w_off, reserved) =
-                        staging.weight(self.layer.1, id, batch_e, self, l.mat_bytes)?;
+                for (slot, w_off, reserved) in staged {
+                    let (_, routes) = flat[idx];
                     d_slice[batch_e] = NemoMxfp4Desc {
                         w1_slot: slot,
                         w1_off: w_off as u32,
@@ -510,32 +546,23 @@ impl Mxfp4Sweep<'_> {
                 total_r: total_r as u32,
             };
             let result = self.layer.0.submit.project(Priority::Normal, || {
-                let mut rt = self
-                    .layer
-                    .0
-                    .runtime
-                    .lock()
-                    .map_err(|_| "HMX mutex poisoned")?;
-                let ctx = &mut rt.ctx;
-                let (res, failed) = self.layer.0.submit.install(move || {
-                    let res = if session == 0 {
-                        ctx.nemo_mxfp4_moe(&args)
+                let (res, failed) = self.layer.0.submit.install(|| -> Result<_> {
+                    if let Some(aux) = &experts.aux {
+                        let res = aux.run(session, &args);
+                        let failed = res.is_err() && aux.failed();
+                        Ok((res, failed))
                     } else {
-                        args.try_to_wire_args().and_then(|a| {
-                            let cmd = oxn::BatchCmd {
-                                op: oxn::OP_NEMO_MXFP4_MOE,
-                                ver: oxn::OXN_PROTO_VER,
-                                a,
-                            };
-                            let res = ctx.run_batch_cmds(session, &[cmd]);
-                            // Direct GDP/DSA calls on PD 0 require the resource back.
-                            ctx.release_resmode()?;
-                            res
-                        })
-                    };
-                    let failed = res.is_err() && ctx.session_failed();
-                    (res, failed)
-                });
+                        let mut rt = self
+                            .layer
+                            .0
+                            .runtime
+                            .lock()
+                            .map_err(|_| "HMX mutex poisoned")?;
+                        let res = rt.ctx.nemo_mxfp4_moe(&args);
+                        let failed = res.is_err() && rt.ctx.session_failed();
+                        Ok((res, failed))
+                    }
+                })?;
                 if failed {
                     FAILED.store(true, Ordering::Release);
                 }
@@ -619,7 +646,7 @@ mod tests {
         for pools in 1..=2 {
             for capacity in [1, 39, 78, 624] {
                 for pd in 0..pools {
-                    let slots: Vec<_> = (pd..40)
+                    let slots: Vec<_> = (pd..MOE_LAYERS)
                         .step_by(pools)
                         .flat_map(|layer| slab_range(layer, pools, capacity))
                         .collect();

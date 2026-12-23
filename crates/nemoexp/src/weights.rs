@@ -2123,7 +2123,7 @@ impl Files {
             let hmx_bytes = if placements.is_empty() {
                 0
             } else {
-                crate::hmx::planned(&placements) as u64
+                crate::hmx::planned(&placements, policy.wide) as u64
             };
             if expert_config.is_some() {
                 plan.bytes = plan
