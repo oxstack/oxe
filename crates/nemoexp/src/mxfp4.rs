@@ -1328,6 +1328,74 @@ unsafe extern "C" {
     fn nemo_mx_up1(w: *const u8, x: *const f32, stride: usize, y: *mut f32) -> u32;
 }
 
+/// Four independent resident rows. A short survivor tail repeats its last
+/// pointer, never reading an unselected row or allocating a staging panel.
+#[inline]
+pub(crate) fn up_rows_4ptr<const STRIDE: usize>(
+    rows: [&[u8; STRIDE]; 4],
+    x: &Input<'_>,
+) -> [f32; 4] {
+    const { assert!(STRIDE > 0 && STRIDE.is_multiple_of(17)) };
+    if x.blocks.is_empty() {
+        assert_eq!(x.x.len(), STRIDE / 17 * 32);
+    } else {
+        assert_eq!(x.blocks.len(), STRIDE / 17);
+    }
+    #[cfg(nemo_block_asm)]
+    {
+        unsafe extern "C" {
+            fn mxfp4_up_rows_4ptr(
+                r0: *const u8,
+                r1: *const u8,
+                r2: *const u8,
+                r3: *const u8,
+                input: *const f32,
+                stride: usize,
+                sums: *mut f32,
+            ) -> u32;
+            fn mxfp4_up_rows_4ptr_q8(
+                r0: *const u8,
+                r1: *const u8,
+                r2: *const u8,
+                r3: *const u8,
+                input: *const crate::q8::Block,
+                stride: usize,
+                sums: *mut f32,
+            );
+        }
+        let [a, b, c, d] = rows.map(|r| r.as_ptr());
+        let mut sums = [0.; 4];
+        // SAFETY: each cursor spans STRIDE bytes, the checked input supplies
+        // one 32-value block per 17 bytes and both kernels write four sums.
+        if x.blocks.is_empty() {
+            assert_eq!(
+                unsafe { mxfp4_up_rows_4ptr(a, b, c, d, x.x.as_ptr(), STRIDE, sums.as_mut_ptr()) },
+                1
+            );
+        } else {
+            assert!(std::arch::is_aarch64_feature_detected!("dotprod"));
+            // SAFETY: same extents as above, Q8 uses the checked SDOT extension.
+            unsafe {
+                mxfp4_up_rows_4ptr_q8(a, b, c, d, x.blocks.as_ptr(), STRIDE, sums.as_mut_ptr())
+            };
+        }
+        sums.map(squared_relu)
+    }
+    #[cfg(not(nemo_block_asm))]
+    rows.map(|r| {
+        let sum = if x.blocks.is_empty() {
+            scalar(r, x.x)
+        } else {
+            let mut sum = 0.;
+            for (b, v) in r.as_chunks::<17>().0.iter().zip(&x.blocks) {
+                sum += (integer_dot(b, &v.values) as f32 * scale(b[0])) * v.scale;
+            }
+            sum
+        };
+        squared_relu(sum)
+    })
+}
+
 #[cfg(nemo_block_asm)]
 #[repr(C)]
 struct MxPair {
@@ -1942,6 +2010,8 @@ impl DecodeScratch {
                 } else {
                     32
                 };
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let skipped = AtomicUsize::new(0);
                 let spectral = projection.as_ref().map(|p| {
                     std::array::from_fn::<_, WAVE, _>(|i| {
                         let r = *ranks.get(i)?;
@@ -1958,7 +2028,10 @@ impl DecodeScratch {
                         let offset = i * tile % s.hidden;
                         let up = &weights[lane].0[offset * stride..][..tile * stride];
                         if let Some(prepared) = spectral.as_ref().and_then(|v| v[lane].as_ref()) {
-                            prepared.run(offset, up, &inputs[0], dst);
+                            let count = prepared.run(offset, up, &inputs[0], dst);
+                            if count != 0 {
+                                skipped.fetch_add(count, Ordering::Relaxed);
+                            }
                         } else {
                             up_rows(up, stride, &[&inputs[ranks[lane] / 10]], &mut [dst]);
                         }
@@ -1967,6 +2040,10 @@ impl DecodeScratch {
                         }
                     },
                 );
+                if let Some(prepared) = spectral {
+                    stats.spectral_rows += (prepared.iter().flatten().count() * s.hidden) as u64;
+                    stats.spectral_skipped += skipped.into_inner() as u64;
+                }
             }
             stats.expert_decode_ns += begin.elapsed().as_nanos();
             let begin = std::time::Instant::now();
@@ -2964,6 +3041,40 @@ impl Rotated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_rows_match_dense() {
+        const STRIDE: usize = 24 * 17;
+        let mut seed = 831_527u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let x: Vec<_> = (0..768).map(|_| f32::from(next() as i8) / 128.).collect();
+        let mut bytes = vec![0; 1 + STRIDE * 11];
+        let w = &mut bytes[1..];
+        for (j, block) in w.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+            block[0] = if j % 24 == 0 {
+                [0, 1, 113, 129][(j / 24) % 4]
+            } else {
+                114 + next() % 12
+            };
+            block[1..].fill_with(&mut next);
+        }
+        let rows = w.as_chunks::<STRIDE>().0;
+        for compact in [false, true] {
+            let x = Input::new(&x, compact);
+            let mut expected = [0.; 11];
+            up_rows(w, STRIDE, &[&x], &mut [&mut expected]);
+            for indices in [[10, 1, 8, 3], [4, 7, 0, 9], [5, 2, 6, 6], [10; 4]] {
+                let got = up_rows_4ptr(indices.map(|i| &rows[i]), &x);
+                assert_eq!(
+                    got.map(f32::to_bits),
+                    indices.map(|i| expected[i].to_bits())
+                );
+            }
+        }
+    }
 
     #[cfg(nemo_block_asm)]
     #[test]

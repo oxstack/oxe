@@ -24,6 +24,7 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
     }
     println!("cargo:rustc-check-cfg=cfg(nemo_block_asm)");
+    println!("cargo:rerun-if-changed=src/spectral_w1.S");
     println!("cargo:rerun-if-changed=src/mxfp4_decode.S");
     println!("cargo:rerun-if-changed=src/mxfp4_fp16.S");
     println!("cargo:rerun-if-changed=src/mxfp4_sdot.S");
@@ -71,6 +72,7 @@ fn main() {
             };
             mxfp4()
                 .files([
+                    "src/spectral_w1.S",
                     "src/mxfp4_decode.S",
                     "src/e4m3.S",
                     "src/quant32.S",

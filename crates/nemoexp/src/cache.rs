@@ -1660,7 +1660,7 @@ impl Cache {
         while staging.len() + issued < active + usize::from(zipped) {
             staging.push(MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?);
         }
-        queue.start(&mut cold);
+        stats.route_prefetched += queue.start(&mut cold) as u64;
         let mut cold = cold.into_iter();
         for id in cold.by_ref().take(active - issued) {
             submit(id, staging.pop().unwrap());
