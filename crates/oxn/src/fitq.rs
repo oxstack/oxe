@@ -131,7 +131,13 @@ pub(crate) mod sealed {
     }
 }
 fn pack_rows(data: &mut [u8], act: &[i8], m: usize, k: usize) {
-    for r in (0..m).step_by(4) {
+    pack_quads(data, act, m, m, k);
+}
+
+// The MoE panel has a fixed 64-row stride, including the padded last panel.
+// Dense input uses the same crouton layout across all M rows.
+fn pack_quads(data: &mut [u8], act: &[i8], rows: usize, m: usize, k: usize) {
+    for r in (0..rows).step_by(4) {
         for b in 0..k / 128 {
             let off = (b * m + r / 64 * 64) * 128 + r % 64 / 4 * 128;
             let mut sums = [0i32; 4];
@@ -258,6 +264,11 @@ pub enum PreparedOutput<'a> {
 }
 
 impl<'a> Staging<'a> {
+    /// Scope auto doorbell dispatch to a prefill pass. Explicit on/off
+    /// choices remain under the control of the FastRPC host.
+    pub fn prefill_stream(&mut self, active: bool) {
+        self.banks.backend.prefill_stream(active);
+    }
     fn idle(&self) -> Result<(), String> {
         if self.pending.is_some() || self.banks.busy() || self.banks.backend.session_failed() {
             Err("FITQ2: busy or failed".into())
@@ -867,34 +878,11 @@ fn pack_panels(data: &mut [u8], pos: &mut usize, k: usize, act: &[i8], alpha: &[
         }
         let rows = 64.min(m - r);
         let full = rows / 4 * 4;
-        // Write complete four-row croutons contiguously instead of walking
-        // the output at byte stride four once per source row.
-        for row in (0..full).step_by(4) {
-            for b in 0..k / 128 {
-                let base = (r + row) * k + b * 128;
-                let a: [&[i8]; 4] = std::array::from_fn(|i| &act[base + i * k..][..128]);
-                let mut sums = [0i32; 4];
-                for l in 0..4 {
-                    let off = b * 8192 + l * 2048 + row / 4 * 128;
-                    for (j, quad) in panel[off..off + 128]
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        for i in 0..4 {
-                            let v = a[i][l * 32 + j];
-                            sums[i] += i32::from(v);
-                            quad[i] = v as u8 ^ 128;
-                        }
-                    }
-                }
-                for (i, sum) in sums.iter().enumerate() {
-                    let off = 64 * k + (b * 64 + row + i) * 4;
-                    panel[off..off + 4].copy_from_slice(&sum.to_le_bytes());
-                    panel[off + 2 * k..off + 2 * k + 4]
-                        .copy_from_slice(&alpha[(r + row + i) * (k / 128) + b].to_le_bytes());
-                }
+        pack_quads(panel, &act[r * k..], full, 64, k);
+        for b in 0..k / 128 {
+            let scales = &mut panel[66 * k + b * 256..][..full * 4];
+            for (row, dst) in scales.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                dst.copy_from_slice(&alpha[(r + row) * (k / 128) + b].to_le_bytes());
             }
         }
         for row in full..rows {
@@ -1104,6 +1092,46 @@ pub fn reference_step(shape: Shape, w: &[u8], n: usize, k: usize) -> [i8; 4] {
 mod tests {
     use super::{sealed::Engine, *};
     use crate::emu::Emu;
+
+    #[test]
+    fn moe_interleaving_and_padding() {
+        for k in [128, 512, 2048] {
+            for m in [1, 3, 4, 63, 64, 65, 127, 132] {
+                let act: Vec<_> = (0..m * k).map(|i| (i * 17 + i / k) as i8).collect();
+                let alpha: Vec<_> = (0..m * k / 128).map(|i| i as f32 + 0.5).collect();
+                let mut buf = vec![99; (m + 63) / 64 * 68 * k];
+                let mut pos = 0;
+                pack_panels(&mut buf, &mut pos, k, &act, &alpha);
+                assert_eq!(pos, buf.len());
+                for (p, panel) in buf.chunks_exact(68 * k).enumerate() {
+                    for r in 0..64 {
+                        for b in 0..k / 128 {
+                            let index = (64 * p + r) * (k / 128) + b;
+                            let mut sum = 0i32;
+                            for j in 0..128 {
+                                let x = act.get(index * 128 + j).copied().unwrap_or(0);
+                                sum += i32::from(x);
+                                assert_eq!(
+                                    panel[b * 8192
+                                        + j / 32 * 2048
+                                        + r / 4 * 128
+                                        + j % 32 * 4
+                                        + r % 4],
+                                    x as u8 ^ 128
+                                );
+                            }
+                            let off = 64 * k + (b * 64 + r) * 4;
+                            assert_eq!(&panel[off..off + 4], &sum.to_le_bytes());
+                            assert_eq!(
+                                &panel[off + 2 * k..off + 2 * k + 4],
+                                &alpha.get(index).copied().unwrap_or_default().to_le_bytes()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn wire_rejects_bad_shapes_modes_codes_slots_and_missing_metadata() {

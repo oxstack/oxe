@@ -314,6 +314,63 @@ mod tests {
     #[cfg(feature = "npu-device")]
     #[test]
     #[ignore = "requires a Hexagon v73 FITQ skeleton"]
+    fn live_fq6_scale_order() {
+        let mut device = oxn::device::Device::open(1).unwrap();
+        {
+            let mut stage = Staging::new(&mut device, CAPACITY).unwrap();
+            for k in [128, 2048, 8192] {
+                let code = CodeId::Fq6;
+                let plan = MatrixPlan {
+                    code,
+                    k,
+                    n: 384,
+                    unit: code.spec().unit,
+                    order: TileOrder::InputMajor,
+                };
+                let w: Vec<_> = (0..plan.bytes().unwrap())
+                    .map(|i| (i * 97 + i / 17) as u8)
+                    .collect();
+                let scales: Vec<_> = (0..plan.n).map(|i| (i + 1) as f32 / 131.).collect();
+                let p = Projection {
+                    plan,
+                    weights: &w,
+                    scales: &scales,
+                    out_signs: Some(&[0x53; 48]),
+                };
+                let mut a: Vec<_> = (0..k / 128 * 16)
+                    .map(|b| {
+                        Activation128::prepare(
+                            &std::array::from_fn(|i| ((i + b * 7) % 31) as f32 - 15.),
+                            None,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                for exponent in [-65, -63, 0, 33, 34] {
+                    for (i, x) in a.iter_mut().enumerate() {
+                        x.scale = (1. + (i % 7) as f32 / 13.) * 2f32.powi(exponent);
+                    }
+                    let mut got = vec![0.; 16 * plan.n];
+                    let mut want = vec![0.; 16 * plan.n];
+                    project(&mut stage, &p, 16, &a, &mut want).unwrap();
+                    p.project_hexagon_order(0, plan.n, &a, &mut got, Backend::Sdot)
+                        .unwrap();
+                    for (lane, (x, y)) in got.iter().zip(&want).enumerate() {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "K={k}, exponent={exponent}, lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
+        device.close().unwrap();
+    }
+
+    #[cfg(feature = "npu-device")]
+    #[test]
+    #[ignore = "requires a Hexagon v73 FITQ skeleton"]
     fn live_fitq() {
         let mut d = oxn::device::Device::open(1).unwrap();
         parity(&mut Staging::new(&mut d, CAPACITY).unwrap());

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "oxn_hmx_fitq.h"
 #include "oxn_fitq_decode.h"
+#include "../common/oxn_fitq_panels.h"
 #include "oxn_gemm.h"
 #include "HAP_perf.h"
 
@@ -17,8 +18,7 @@ struct fitq_prefix {
     float unit;
 } __attribute__((aligned(2048)));
 
-enum { ROW_BYTES = 2 * 128 + (2 * 3 + 4) * 256 };
-_Static_assert(sizeof(struct fitq_prefix) + 64 * ROW_BYTES <= FITQ_MIN_VTCM, "FITQ2 VTCM minimum");
+_Static_assert(sizeof(struct fitq_prefix) + 64 * FITQ_ROW_BYTES <= FITQ_MIN_VTCM, "FITQ2 VTCM minimum");
 
 /* Lane addresses, not a decoded weight table. The coarse stream is MSB-first
  * within each little-endian word, with an independent ring per 16x16 tile. */
@@ -96,8 +96,12 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     /* Per row: ping/pong 128-byte activations, two 3-pass 256-column
      * readouts, and a 256-column int32/FP32 accumulator. */
     unsigned limit = 2048;
-    while (limit && (fixed + limit * ROW_BYTES > bytes || limit / 2 >= m)) limit /= 2;
+    while (limit && (fixed + limit * FITQ_ROW_BYTES > bytes || limit / 2 >= m)) limit /= 2;
     if (limit < 64) return 1;
+    unsigned panels = resident_scale ? m / 64 : 1;
+    if (panels > 1 && (history || mode != 3 || elem != 4 || limit != m)) {
+        return 1;
+    }
     unsigned workers = oxn_hvx_pool_enter(pool);
     if (!workers) return 2;
     /* The first scale fence also retires any queued MoE metadata. */
@@ -114,7 +118,7 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     unsigned panel = limit * blocks;
     unsigned packed_bytes = (panel * 136 + 2047) & ~2047u;
     unsigned pin = !resident_scale && n > 256 &&
-                   fixed + limit * (ROW_BYTES - 256) + packed_bytes <= bytes;
+                   fixed + limit * (FITQ_ROW_BYTES - 256) + packed_bytes <= bytes;
     unsigned act_bytes = pin ? packed_bytes : limit * 256;
     uint8_t *act = v + fixed, *out = act + act_bytes;
     int32_t *cached_sums = (void *)(act + (pin ? panel * 128 : 0));
@@ -136,22 +140,27 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                            .out = out,
                            .repeats = 1,
                            .centre_delta2 = code == 3 && !(mode & 1) ? 0 : fitq_delta(code)};
+    /* The caller reserves full-width scratch for the entire resident group.
+     * Each HMX readout stays in its original M64 layout. */
+    struct fitq_panels group = {&job, panels, 68 * k, 64 * n};
     stats[4] = 0;
     unsigned dma = 0, hmx = 0, store = 0;
     uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
     stats[5] = workers;
-    stats[6] = fixed + limit * (ROW_BYTES - 256) + act_bytes;
+    stats[6] = fixed + limit * (FITQ_ROW_BYTES - 256) + act_bytes;
     if (!job.packed && (code == 3 || code == 5 || code == 7 || code == 16)) addresses(job.indices, code);
-    const uint8_t *sums = x + m * k, *alpha = sums + m * k / 32, *unit = (mode & 1) ? alpha + m * k / 32 : 0;
+    unsigned pitch = resident_scale ? 64 : m;
+    const uint8_t *sums = x + pitch * k, *alpha = sums + pitch * k / 32, *unit = (mode & 1) ? alpha + pitch * k / 32 : 0;
 #define COPY(dst, src, len) push(dq, &pending, dst, src, len, len, len, 1)
     /* For a fused M64 panel, x already lives in VTCM. Gate/up use the
      * destination panel as their accumulator. Only down has a DDR write. */
     if (resident_scale) unit = resident_scale;
     for (unsigned row = 0; row < m; row += limit) {
-        unsigned rows = job.rows = m - row < limit ? m - row : limit;
+        unsigned rows = m - row < limit ? m - row : limit;
+        job.rows = rows / panels;
         for (unsigned col = 0; col < n; col += 256) {
             unsigned cols = job.cols = n - col < 256 ? n - col : 256;
-            if (resident_scale && !write_rows) job.acc = (int32_t *)y + col * m;
+            if (resident_scale && !write_rows) job.acc = (int32_t *)y + col * pitch;
             if (mode & 1) {
                 if (!COPY(&p->unit, unit, 4) || !COPY(job.scale, unit + 4 + col * 4, cols * 4) ||
                     (job.fused != 1 && !COPY(job.sign, unit + 4 + n * 4 + col / 8, cols / 8)))
@@ -236,7 +245,10 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                         goto bad;
                     stats[4] += cols;
                 }
-                if (job.decode || job.combine) oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_worker, &job);
+                if (job.decode || job.combine) {
+                    if (panels > 1) oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_panels, &group);
+                    else oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_worker, &job);
+                }
                 if (i && i <= blocks) {
                     unsigned prev = (i - 1) & 1;
                     struct fitq_bank *b = banks + prev;
@@ -244,7 +256,9 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                     if (history) o = history + ((i - 1) * n + col) * 64 * 3;
                     stamp = HAP_perf_get_pcycles();
                     const uint8_t *a0 = resident_scale ? x + (i - 1) * 8192 : act + (pin ? i - 1 : prev) * limit * 128;
-                    oxn_hmx_fitq_dot(b, a0, o, rows, cols);
+                    for (unsigned t = 0; t < panels; ++t)
+                        oxn_hmx_fitq_dot(b, a0 + t * group.input_bytes, o + t * 3 * job.rows * cols,
+                                         job.rows, cols);
                     hmx += (unsigned)HAP_perf_get_pcycles() - stamp;
                 }
                 if (job.decode || job.combine) oxn_hvx_pool_wait(pool);

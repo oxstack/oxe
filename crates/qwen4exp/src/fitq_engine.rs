@@ -302,6 +302,11 @@ impl<'a> Linear<'a> {
         Ok(())
     }
 }
+#[cfg(feature = "npu-prefill")]
+thread_local! {
+    static GROUP: std::cell::RefCell<[Vec<fitq::activation::Activation128>; 2]> = Default::default();
+}
+
 /// One activation per input block, one pool join for all four projections.
 /// Charge the entire mixed GDN group (including both BF16 gates) to packed.
 fn project_group(
@@ -336,7 +341,6 @@ fn project_group(
                     unreachable!()
                 };
                 // Share the activation only across identical rotations.
-                thread_local! {static GROUP:std::cell::RefCell<[Vec<fitq::activation::Activation128>;2]>=Default::default();}
                 return GROUP.with_borrow_mut(|[a, other]| {
                     crate::fitq_experts::prepare_team(Some(team), first, x, a)?;
                     for (i, (l, y)) in layers[..wide].iter().zip(dense).enumerate() {
@@ -751,52 +755,54 @@ impl<'a> Gdn<'a> {
                 && crate::fitq_experts::hmx_wide(&q.projection(), mode)
                 && crate::fitq_experts::hmx_wide(&gate.projection(), mode)
             {
-                // Submit the wide projection first. Drain it even when a CPU gate fails.
-                if let Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) = exec
-                {
-                    let mut input = Vec::new();
-                    crate::fitq_experts::prepare_team(Some(team), q, x, &mut input)?;
-                    qkv.resize(tokens * self.qkv.n, 0.);
-                    crate::fitq_npu_prefill::submit(
-                        stage,
-                        Some(team),
-                        &q.projection(),
-                        tokens,
-                        Some(&input),
-                        mode.is_some(),
-                    )?;
-                    let mut cpu = Executor::CpuTeam(team);
-                    let gates = self
-                        .alpha
-                        .run_into(&mut cpu, x, alpha)
-                        .and_then(|_| self.beta.run_into(&mut cpu, x, beta));
-                    crate::fitq_npu_prefill::wait(stage, Some(team), tokens, qkv)?;
-                    gates?;
-                }
-                z.resize(tokens * self.z.n, 0.);
-                let mut other = vec![];
-                let input = if q.signs == gate.signs
-                    && q.desc.rot_in == gate.desc.rot_in
-                    && q.plan.k == gate.plan.k
-                {
-                    None
-                } else {
-                    crate::fitq_experts::prepare_team(exec.team(), gate, x, &mut other)?;
-                    Some(other.as_slice())
-                };
-                match exec {
-                    Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) => {
+                GROUP.with_borrow_mut(|[input, other]| -> Result<()> {
+                    // Submit the wide projection first. Drain it even when a CPU gate fails.
+                    if let Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) =
+                        exec
+                    {
+                        crate::fitq_experts::prepare_team(Some(team), q, x, input)?;
+                        qkv.resize(tokens * self.qkv.n, 0.);
                         crate::fitq_npu_prefill::submit(
                             stage,
                             Some(team),
-                            &gate.projection(),
+                            &q.projection(),
                             tokens,
-                            input,
+                            Some(input.as_slice()),
                             mode.is_some(),
-                        )?
+                        )?;
+                        let mut cpu = Executor::CpuTeam(team);
+                        let gates = self
+                            .alpha
+                            .run_into(&mut cpu, x, alpha)
+                            .and_then(|_| self.beta.run_into(&mut cpu, x, beta));
+                        crate::fitq_npu_prefill::wait(stage, Some(team), tokens, qkv)?;
+                        gates?;
                     }
-                    _ => unreachable!(),
-                }
+                    z.resize(tokens * self.z.n, 0.);
+                    let input = if q.signs == gate.signs
+                        && q.desc.rot_in == gate.desc.rot_in
+                        && q.plan.k == gate.plan.k
+                    {
+                        None
+                    } else {
+                        crate::fitq_experts::prepare_team(exec.team(), gate, x, other)?;
+                        Some(other.as_slice())
+                    };
+                    match exec {
+                        Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) => {
+                            crate::fitq_npu_prefill::submit(
+                                stage,
+                                Some(team),
+                                &gate.projection(),
+                                tokens,
+                                input,
+                                mode.is_some(),
+                            )?
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                })?;
                 true
             } else {
                 false
@@ -1640,7 +1646,17 @@ impl<'a> FitqQwen4Engine<'a> {
     }
     /// Return full logits for the final position. Decode always uses ARM64 A8.
     pub fn prefill(&mut self, exec: &mut Executor<'_, '_>, tokens: &[u32]) -> Result<Vec<f32>> {
-        let logits = self.forward(exec, tokens, false)?;
+        #[cfg(feature = "npu-prefill")]
+        if tokens.len() >= 64 {
+            exec.prefill_stream(true);
+        }
+        let logits = self.forward(exec, tokens, false);
+        // Join the doorbell worker before decode, including on a failed layer.
+        #[cfg(feature = "npu-prefill")]
+        if tokens.len() >= 64 {
+            exec.prefill_stream(false);
+        }
+        let logits = logits?;
         if let Some(copy) = &mut self.copy {
             copy.history.extend_from_slice(tokens);
         }

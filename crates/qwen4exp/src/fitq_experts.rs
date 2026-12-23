@@ -365,12 +365,24 @@ fn column_window(
     })
 }
 #[cfg(feature = "npu-prefill")]
-pub(super) fn hmx_wide(p: &Projection<'_>, qfloat: Option<usize>) -> bool {
+fn wide_fq6(p: &Projection<'_>, qfloat: Option<usize>) -> bool {
     p.plan.code == CodeId::Fq6
         && p.plan.order == fitq::descriptor::TileOrder::InputMajor
         && p.plan.n.is_multiple_of(128)
         && p.out_signs.is_some()
         && (qfloat.unwrap_or(4096)..=8192).contains(&p.plan.n)
+}
+
+#[cfg(feature = "npu-prefill")]
+fn host_fq6() -> bool {
+    static HOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(all(target_arch = "aarch64", target_os = "linux"))
+        && *HOST.get_or_init(|| std::env::var("OXE_FITQ_HOST_FQ6").as_deref() != Ok("0"))
+}
+
+#[cfg(feature = "npu-prefill")]
+pub(super) fn hmx_wide(p: &Projection<'_>, qfloat: Option<usize>) -> bool {
+    (qfloat.is_some() || !host_fq6()) && wide_fq6(p, qfloat)
 }
 /// CPU accepts up to 16 contiguous rows per input block; HMX accepts a full ubatch.
 pub enum Executor<'s, 'b> {
@@ -385,6 +397,13 @@ pub enum Executor<'s, 'b> {
     Hexagon(&'s mut oxn::fitq::Staging<'b>),
 }
 impl Executor<'_, '_> {
+    #[cfg(feature = "npu-prefill")]
+    pub(super) fn prefill_stream(&mut self, active: bool) {
+        if let Self::Hybrid(_, stage) | Self::HybridQFloat(_, stage, _) = self {
+            stage.prefill_stream(active);
+        }
+    }
+
     pub(super) fn team(&self) -> Option<&CpuTeam<'_>> {
         match self {
             Self::CpuTeam(t) => Some(t),
@@ -427,8 +446,15 @@ impl Executor<'_, '_> {
             }
         }
         let unit = if p.out_signs.is_some() { 128 } else { 16 };
+        #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+        let ordered =
+            tokens >= 64 && matches!(self, Self::Hybrid(..)) && host_fq6() && wide_fq6(&p, None);
         let project = |start, rows: &[Activation128], dst: &mut [f32], t| {
             let be = backend(p.plan.code, t);
+            #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+            if ordered {
+                return p.project_hexagon_order(start, dst.len() / t, rows, dst, be);
+            }
             if let Some(v) = checked {
                 v.project_range(&p, start, rows, dst, be)
             } else {
@@ -976,8 +1002,17 @@ impl<'a> Experts<'a> {
                                     })
                                     .collect::<Result<Vec<_>>>()?;
                                 result.resize(act.len(), 0.);
-                                stage
-                                    .prepare_moe_native(k, rows[0][0].plan.n, &experts, 0)
+                                let ff = rows[0][0].plan.n;
+                                static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                                let staged = if turbo
+                                    && *PACK.get_or_init(|| {
+                                        std::env::var("OXE_FITQ_PACK_MOE").as_deref() != Ok("0")
+                                    }) {
+                                    stage.prepare_moe(k, ff, &experts, 0)
+                                } else {
+                                    stage.prepare_moe_native(k, ff, &experts, 0)
+                                };
+                                staged
                                     .and_then(|mut batch| {
                                         if turbo {
                                             batch.run_qfloat(result)

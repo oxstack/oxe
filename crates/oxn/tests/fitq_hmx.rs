@@ -1471,3 +1471,115 @@ fn direct_live() {
     d.prefill_stream(false);
     d.close().unwrap();
 }
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "requires Hexagon v73"]
+fn live_qfloat_panels() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    let (k, ff) = (2048, 512);
+    for codes in [[T1p5; 3], [Fq2p5, Fq3p5, Fq2p5], [Fq6; 3]] {
+        let f = Fixture::new(1025, k, ff, codes);
+        let mut stage = Staging::for_moe(&mut d, k, ff, &[f.expert(1025)]).unwrap();
+        let mut want = vec![0.0f32; 1025 * k];
+        for (i, dst) in want.chunks_mut(64 * k).enumerate() {
+            let mut e = f.expert(dst.len() / k);
+            e.act = &f.a[i * 64 * k..][..dst.len()];
+            e.alpha = &f.alpha[i * 64 * k / 128..][..dst.len() / 128];
+            stage
+                .prepare_moe_native(k, ff, &[e], 0)
+                .unwrap()
+                .run_qfloat(dst)
+                .unwrap();
+        }
+        for m in [65, 192, 511, 512, 1025] {
+            let mut got = vec![0.0f32; m * k];
+            let experts = [f.expert(m)];
+            for packed in [false, true] {
+                let mut batch = if packed {
+                    stage.prepare_moe(k, ff, &experts, 0)
+                } else {
+                    stage.prepare_moe_native(k, ff, &experts, 0)
+                }
+                .unwrap();
+                let stats = batch.run_qfloat(&mut got).unwrap();
+                eprintln!(
+                    "codes={codes:?} m={m} packed={packed} us={} vtcm={}",
+                    stats.us, stats.vtcm
+                );
+                assert!(got
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+    }
+    d.close().unwrap();
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "requires Hexagon v73 with FITQ batch support"]
+fn live_fitq_batch() {
+    use oxn::{
+        Backend, BatchArgs, BatchCmd, OP_BF16_GEMM, OP_FITQ2_GEMM, OP_FITQ2_MOE, OXN_PROTO_VER,
+    };
+    let mut d = oxn::device::Device::open(1).unwrap();
+    let [x, w, y, cmd] = std::array::from_fn(|_| d.alloc(0, 32768).unwrap());
+    let make = |op, m, code, mode| BatchCmd {
+        op,
+        ver: OXN_PROTO_VER,
+        a: [
+            x.slot, w.slot, y.slot, m, 128, 128, code, mode, 0, 0, 0, 0, 0, 0,
+        ],
+    };
+    let list = [
+        make(OP_FITQ2_GEMM, 64, 4, 0),
+        make(OP_FITQ2_MOE, 1, 0, 8),
+        make(OP_BF16_GEMM, 64, 0, 2),
+    ];
+    let args = BatchArgs {
+        cmd_slot: cmd.slot,
+        cmd_off: 0,
+        count: 3,
+        flags: 0,
+    };
+    // SAFETY: exclusive, page-aligned 32 KiB mappings. The descriptor and
+    // three wire commands fit, and no operation is outstanding during writes.
+    unsafe {
+        x.ptr.write_bytes(0, x.len);
+        w.ptr.write_bytes(0, w.len);
+        x.ptr.cast::<u32>().write(64);
+        x.ptr.cast::<u32>().add(1).write(0x040404);
+    }
+    for (field, value) in [(2, cmd.slot), (2, x.slot), (3, 0), (8, 1)] {
+        let mut invalid = list;
+        invalid[2].a[field] = value;
+        // SAFETY: as above. BatchCmd is the 64-byte wire representation.
+        unsafe {
+            cmd.ptr
+                .cast::<BatchCmd>()
+                .copy_from_nonoverlapping(invalid.as_ptr(), invalid.len())
+        };
+        assert!(d.batch(0, &args).is_err());
+    }
+    for count in 1..=3 {
+        // SAFETY: the preceding synchronous call returned before buffer reuse.
+        unsafe {
+            y.ptr.write_bytes(0xff, y.len);
+            cmd.ptr
+                .cast::<BatchCmd>()
+                .copy_from_nonoverlapping(list.as_ptr(), list.len());
+        }
+        let stats = d.batch(0, &BatchArgs { count, ..args }).unwrap();
+        assert_eq!(stats.steps, count);
+        if count >= 2 {
+            // SAFETY: the final operation writes zeros throughout its output.
+            let bytes = if count == 2 { 32768 } else { 16384 };
+            assert!(unsafe { std::slice::from_raw_parts(y.ptr, bytes) }
+                .iter()
+                .all(|&v| v == 0));
+        }
+    }
+    d.close().unwrap();
+}

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "oxn_moe_fitq.h"
 #include "oxn_fitq_decode.h"
+#include "../common/oxn_fitq_panels.h"
 #include "HAP_perf.h"
 
 static int load(dma_queue *dq, void *dst, const void *src, unsigned len) {
@@ -48,20 +49,18 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
         return 3;
     }
     uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
-    uint8_t *act = v + FITQ_MIN_VTCM, *gate = act + cap, *up = gate + 256 * ff;
-    /* Only bank one is free: bank zero holds prefetched down weights. */
+    /* Keep history and FP16 writeback on their M64 layouts. In the
+     * no-history path compact down inputs into consumed activation panels.
+     * Each extra panel needs at most 64 * ROW_BYTES in the GEMM workspace. */
+    unsigned depth = 1;
+    if ((a[7] & 10) == 8 && !down_off && !(panel & 2047) && !((68 * ff) & 2047)) {
+        while (depth < 16 && fitq_scratch(2 * depth) +
+               2 * depth * (cap + 512 * ff) <= bytes) depth *= 2;
+    }
     uint8_t *idle = v + sizeof(struct fitq_bank);
-    uint8_t *history = (a[7] & 8) ? 0 : up + 256 * ff;
-    struct fitq_mid mid = {.relaxed = a[7] & 8, .gate = (float *)gate,
-                           .up = (float *)up,
-                           .panel = act + down_off,
-                           .blocks = k / 128,
-                           .history = history,
-                           .sums = (const int32_t *)(act + 64 * k),
-                           .alpha = (const float *)(act + 66 * k),
-                           .scales = (float *)(idle + 16384),
-                           .sign = idle + 8192,
-                           .width = ff};
+    unsigned replay = !(a[7] & 8);
+    struct fitq_mid mid = {.relaxed = a[7] & 8, .blocks = k / 128,
+                           .scales = (float *)(idle + 16384), .width = ff};
     unsigned vectors = 0, refined = 0, refine_cycles = 0;
     unsigned dma = 0, hmx = 0, store = 0, combine = 0, middle = 0;
     stats[8] = stats[9] = stats[10] = 0;
@@ -80,11 +79,18 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
         }
         const uint8_t *in_sign = w;
         w += ff / 8;
-        for (unsigned r = 0; r < m; r += 64) {
+        for (unsigned r = 0; r < m;) {
+            unsigned panels;
         reload:
-            if (!load(dq, act, x, panel)) goto done;
-            x += panel;
-            unsigned rows = m - r < 64 ? m - r : 64;
+            panels = replay ? 1 : depth;
+            while ((panels - 1) * 64 >= m - r) panels /= 2;
+            unsigned rows = m - r < 64 * panels ? m - r : 64 * panels;
+            unsigned scratch = fitq_scratch(panels);
+            uint8_t *act = v + scratch, *gate = act + panels * cap, *up = gate + panels * 256 * ff;
+            uint8_t *history = replay ? up + 256 * ff : 0;
+            unsigned used = replay ? full : scratch + panels * (cap + 512 * ff);
+            if (used > need) need = used;
+            if (!load(dq, act, x, panel * panels)) goto done;
             for (unsigned p = 0; p < 3; p++) {
                 /* For narrow up streams the second compressed bank has
                  * room above the last DMA. Queue metadata during up setup.
@@ -109,7 +115,13 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                         next.metadata_pending = queued;
                     }
                 }
-                if (p == 2) {
+                if (p == 2) for (unsigned t = 0; t < panels; ++t) {
+                    mid.gate = (float *)(gate + t * 256 * ff);
+                    mid.up = (float *)(up + t * 256 * ff);
+                    mid.panel = act + down_off + t * 68 * ff;
+                    mid.sums = (const int32_t *)(act + t * panel + 64 * k);
+                    mid.alpha = (const float *)(act + t * panel + 66 * k);
+                    mid.history = history;
                     atomic_init(&mid.next, 0);
                     unsigned stamp = HAP_perf_get_pcycles();
                     oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_mid, &mid);
@@ -119,11 +131,8 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                     for (unsigned t = 0; t < workers; t++) {
                         if (mid.refined[t] == ~0u) {
                             if (history || bytes < full) goto done;
-                            need = full;
-                            history = up + 256 * ff;
-                            mid.history = history;
+                            replay = 1;
                             next.ready = 0;
-                            x -= panel;
                             goto reload;
                         }
                         refined += mid.refined[t];
@@ -132,14 +141,14 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                     refine_cycles += longest;
                 }
                 uint32_t args[8] = {
-                    a[7], 0, 0, 64, p == 2 ? ff : k, p == 2 ? k : ff, (codes >> (8 * p)) & 255, (a[7] & 8) ? 3 : 1};
+                    a[7], 0, 0, 64 * panels, p == 2 ? ff : k, p == 2 ? k : ff, (codes >> (8 * p)) & 255, (a[7] & 8) ? 3 : 1};
                 uint32_t st[10];
                 next.k = p == 1 ? ff : k;
                 next.n = p == 1 ? k : ff;
                 if (p < 2) {
                     next.stream = stream[p + 1];
                     next.code = (codes >> (8 * (p + 1))) & 255;
-                } else if (r + 64 < m) {
+                } else if (r + rows < m) {
                     next.stream = stream[0];
                     next.code = codes & 255;
                 } else if (e + 1 < count) {
@@ -147,7 +156,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                     next.code = desc[2 * (e + 1) + 1] & 255;
                 } else
                     next.stream = 0;
-                if (oxn_fitq_run(v, FITQ_MIN_VTCM, dq, pool, p == 2 ? mid.panel : act, stream[p],
+                if (oxn_fitq_run(v, scratch, dq, pool, p == 2 ? act + down_off : act, stream[p],
                                  p == 0   ? gate
                                  : p == 1 ? up
                                           : y,
@@ -161,6 +170,8 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                 hmx += st[8];
                 store += st[9];
             }
+            r += rows;
+            x += panel * panels;
             y += rows * k * elem;
         }
     }

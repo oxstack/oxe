@@ -9,11 +9,21 @@ mod bench {
         fitq_model::FitqModel,
         fitq_tokenizer, FitqQwen4Engine,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::{
         io::{Error, Result},
         path::PathBuf,
         time::Instant,
     };
+
+    static TERMINATE: AtomicBool = AtomicBool::new(false);
+
+    // Never tear down a FastRPC mapping from the signal handler. Observe
+    // cancellation only between complete submissions and join before close.
+    extern "C" fn request_stop(_: libc::c_int) {
+        TERMINATE.store(true, Ordering::Relaxed);
+    }
+
     fn usage() -> Error {
         Error::other("usage: fitq-qwen4 --model DIR [--diagnostics on|off --prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
     }
@@ -230,7 +240,22 @@ mod bench {
             rss()?,
             o.spin_us
         );
+        if o.npu {
+            // SAFETY: process-lifetime C handler, one lock-free atomic store.
+            let previous = unsafe {
+                libc::signal(
+                    libc::SIGTERM,
+                    request_stop as *const () as libc::sighandler_t,
+                )
+            };
+            if previous == libc::SIG_ERR {
+                return Err(Error::last_os_error());
+            }
+        }
         for pass in 0..=usize::from(o.warmup) {
+            if TERMINATE.load(Ordering::Relaxed) {
+                break;
+            }
             println!(
                 "pass={pass} threads={} draft_k={} warm={}",
                 o.threads,
@@ -248,7 +273,13 @@ mod bench {
                 let t = Instant::now();
                 let mut logits = Vec::new();
                 for chunk in prompt.chunks(2048) {
+                    if TERMINATE.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
                     logits = engine.prefill(exec, chunk)?;
+                    if TERMINATE.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
                 }
                 println!(
                     "prefill_tokens={} prefill_tok_s={:.4}",
@@ -256,6 +287,11 @@ mod bench {
                     prompt.len() as f64 / t.elapsed().as_secs_f64()
                 );
                 profile(prompt.len());
+                // Include every FP32 bit, including signed zero, outside the timed interval.
+                println!(
+                    "prefill_logits_blake3={}",
+                    blake3::hash(bytemuck::cast_slice(&logits))
+                );
                 println!(
                     "prefill_minor_faults={}",
                     minor_faults()?.saturating_sub(faults)
@@ -305,6 +341,9 @@ mod bench {
                 let t = Instant::now();
                 let mut proposals = 0;
                 while generated.len() < o.gen {
+                    if TERMINATE.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
                     let token = *generated.last().unwrap();
                     let k = o.k.min(o.gen - generated.len() - 1);
                     if o.copy {
@@ -328,7 +367,11 @@ mod bench {
                 let steps = o.gen - 1;
                 println!(
                     "decode_steps={steps} decode_tok_s={:.4} rss_mib={:.3}",
-                    steps as f64 / t.elapsed().as_secs_f64(),
+                    if steps == 0 {
+                        0.0
+                    } else {
+                        steps as f64 / t.elapsed().as_secs_f64()
+                    },
                     rss()?
                 );
                 if let Some((bursts, copied)) = engine.context_copy_stats() {
@@ -403,7 +446,11 @@ mod bench {
                         }
                     })();
                     device.close().map_err(Error::other)?;
-                    result?
+                    result?;
+                    if TERMINATE.load(Ordering::Relaxed) {
+                        eprintln!("SIGTERM received, FastRPC session closed");
+                        break;
+                    }
                 }
                 #[cfg(not(feature = "npu-device"))]
                 return Err(usage());
