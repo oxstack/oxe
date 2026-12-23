@@ -45,6 +45,20 @@ impl VariantProfile {
         Ok(())
     }
 
+    /// Only an unset turbo profile inherits the additional W8A8 capability.
+    pub fn resolve_turbo(
+        &self,
+        context: u32,
+        automatic_w4a8: bool,
+        caps: &HostCapabilities,
+    ) -> LaunchProfile {
+        let mut launch = self.resolve(context, automatic_w4a8);
+        if self.prefill.is_none() && automatic_w4a8 && caps.w8a8_supported {
+            launch.prefill = PrefillMode::W4a8W8a8Hmx;
+        }
+        launch
+    }
+
     pub fn resolve(&self, context: u32, automatic_w4a8: bool) -> LaunchProfile {
         LaunchProfile {
             context_window: self.context_window.unwrap_or(context),
@@ -320,6 +334,33 @@ mod tests {
                 .unwrap()
                 .advertise_config
         );
+    }
+
+    #[test]
+    fn turbo_inherits_w8a8_only_on_eligible_launches() {
+        use PrefillMode::*;
+        let mut profile = VariantProfile::default();
+        let caps = HostCapabilities {
+            w8a8_supported: true,
+            ..Default::default()
+        };
+        assert_eq!(profile.resolve(4096, false).prefill, Auto);
+        assert_eq!(profile.resolve(4096, true).prefill, W4a8Hmx);
+        assert_eq!(profile.resolve_turbo(4096, false, &caps).prefill, Auto);
+        assert_eq!(
+            profile
+                .resolve_turbo(4096, true, &Default::default())
+                .prefill,
+            W4a8Hmx
+        );
+        assert_eq!(
+            profile.resolve_turbo(4096, true, &caps).prefill,
+            W4a8W8a8Hmx
+        );
+        for mode in [Auto, CpuOnly, W4a8Hmx] {
+            profile.prefill = Some(mode);
+            assert_eq!(profile.resolve_turbo(4096, true, &caps).prefill, mode);
+        }
     }
 
     #[test]

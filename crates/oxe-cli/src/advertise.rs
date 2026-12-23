@@ -119,7 +119,12 @@ fn describe(
             if alias.len() > 128 {
                 continue;
             }
-            let launch = p.resolve(m.context_window, mode != "strict" && hw.automatic(m, caps));
+            let auto = mode != "strict" && hw.automatic(m, caps);
+            let launch = if mode == "turbo" {
+                p.resolve_turbo(m.context_window, auto, caps)
+            } else {
+                p.resolve(m.context_window, auto)
+            };
             let row = installed.as_array().and_then(|rows| {
                 rows.iter().find(|r| {
                     r["id"] == alias

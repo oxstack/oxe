@@ -188,14 +188,10 @@ pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, 
             | "--margin-bytes"
             | "--session-ram-bytes"
             | "--ctx-checkpoints" => {}
-            "--oxe-cpus" | "--oxe-prefill-cpus" | "--cache-type-k" | "-ctk" | "--cache-type-v"
-            | "-ctv" | "--mtp-head" | "--mtp-tune"
-                if !qwen4 =>
-            {
-                if flag == "--oxe-cpus" {
-                    has_cpus = true;
-                }
-            }
+            "--oxe-cpus" => has_cpus = true,
+            "--oxe-prefill-cpus" | "--cache-type-k" | "-ctk" | "--cache-type-v" | "-ctv"
+            | "--mtp-head" | "--mtp-tune"
+                if !qwen4 => {}
             "--oxe-placement" => {
                 let value = words
                     .next()
@@ -214,7 +210,7 @@ pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, 
             .ok_or_else(|| format!("{flag} needs a value"))?;
         opts.extend([flag.clone(), value.clone()]);
     }
-    if !qwen4 && !has_cpus {
+    if !has_cpus {
         let team = match placement.as_deref() {
             Some("quiet") => sched::placement::quiet_profile_team(),
             Some("all") => Some(sched::online_allowed_cpus()),
@@ -381,6 +377,7 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
             | "-c"
             | "--engine"
             | "--margin-bytes"
+            | "--oxe-cpus"
             | "--oxe-npu-go-file"
             | "--draft-model"
             | "-md"
@@ -495,6 +492,10 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
         "oxe serve counts the backbone tensors across all shards; the n-gram table is read by row"
     };
     let mut arguments = parsed.launch_args("qwen4", ctx);
+    if let Some(list) = &parsed.cpus {
+        cpu_count("--oxe-cpus", list)?;
+        arguments.extend(["--oxe-cpus".into(), list.clone()]);
+    }
     arguments.extend([
         "--ubatch-size".to_string(),
         ubatch.to_string(),
@@ -1179,6 +1180,8 @@ mod tests {
         assert_eq!(
             super::profile_args(&args, true).unwrap(),
             [
+                "--oxe-cpus",
+                "0-3",
                 "--spec-type",
                 "draft-mtp",
                 "--session-ram-bytes",
@@ -1321,6 +1324,20 @@ mod tests {
             format!("0-{}", expected_n - 1)
         };
         assert_eq!(list, expected);
+    }
+
+    #[test]
+    fn qwen4_auto_keeps_companion_discovery_until_mtp_is_requested() {
+        let mut args = ["--engine", "qwen4", "--oxe-npu-prefill", "auto"]
+            .map(String::from)
+            .to_vec();
+        let auto = super::parse(&args).unwrap();
+        assert_eq!(auto.draft_model, None);
+        assert_eq!(auto.spec_mtp, None);
+        args.extend(["--spec-type".into(), "mtp".into()]);
+        let mtp = super::parse(&args).unwrap();
+        assert_eq!(mtp.draft_model.as_deref(), Some("none"));
+        assert_eq!(mtp.spec_mtp, Some(true));
     }
 
     #[test]

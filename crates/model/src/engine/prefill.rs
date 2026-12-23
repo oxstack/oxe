@@ -3325,6 +3325,23 @@ impl<'a> Engine<'a> {
 
     // ------------------------------------------------------------ shared building blocks
 
+    // Mixed prompt projections stage float rows before choosing a device
+    // split. CPU-only tails can still use the prefill-only F32 override.
+    #[inline]
+    fn pf_only_q8k(&self, w: &WeightRef, device_projection: bool) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        if self
+            .npu_prefill
+            .as_ref()
+            .is_some_and(|p| device_projection || p.cpu_f32_selected(w.ptr, false))
+        {
+            return false;
+        }
+        #[cfg(not(feature = "npu-prefill"))]
+        let _ = device_projection;
+        self.only_q8k(w)
+    }
+
     // For complete, non-final dense layers the CPU mixer and FFN always run
     // consecutively over the same rows. Move the residual into the ordered
     // sum-of-squares pass. Final-layer cropping/replay must see finalized x1.
@@ -3339,7 +3356,7 @@ impl<'a> Engine<'a> {
             && l + 1 < d.n_layer
             && n.is_multiple_of(4)
             && matches!(&self.plan.layers[l].ffn,Ffn::Dense(f)
-                if self.only_q8k(self.ws.get(f.gate)) && self.only_q8k(self.ws.get(f.up)))
+                if self.pf_only_q8k(self.ws.get(f.gate), true) && self.pf_only_q8k(self.ws.get(f.up), true))
     }
 
     /// RMS-norm rows of `src` (x or x1) into xn and quantise them for the activation types in
@@ -3367,7 +3384,9 @@ impl<'a> Engine<'a> {
         // Routed layers also need xn for the float router.
         let packed_only = routed.is_none()
             && !weights.is_empty()
-            && weights.iter().all(|&id| self.only_q8k(self.ws.get(id)));
+            && weights
+                .iter()
+                .all(|&id| self.pf_only_q8k(self.ws.get(id), true));
         let fuse4 = packed_only && kernels_sys::fused::enabled();
         let add = std::ptr::eq(src, &pf.x1) && self.defer_residual(l, rows.n);
         let ng = rows.n.div_ceil(4);
@@ -5077,7 +5096,7 @@ impl<'a> Engine<'a> {
                 unsafe {
                     if let Some((nv, hv)) = zgate {
                         if hv.is_multiple_of(4)
-                            && self.only_q8k(&w)
+                            && self.pf_only_q8k(&w, false)
                             && kernels_sys::fused::enabled()
                         {
                             let rb = ActType::Q8K.bytes(width);
@@ -7613,7 +7632,8 @@ impl<'a> Engine<'a> {
         #[cfg(not(feature = "npu-prefill"))]
         let (npu_down, t_npu_d, _chunk_d) = (false, 0usize, 0usize);
 
-        let pack_down = !d.is_gemma() && self.only_q8k(&wd) && kernels_sys::fused::enabled();
+        let pack_down =
+            !d.is_gemma() && self.pf_only_q8k(&wd, npu_down) && kernels_sys::fused::enabled();
         let full = n - n % 4;
         for g in share(pf, ts, n.div_ceil(4), 1, tid) {
             let (a, b) = (4 * g, (4 * g + 4).min(n));
@@ -7979,7 +7999,7 @@ impl<'a> Engine<'a> {
 
         let pack_shared = ffs > 0
             && !shared_overlap
-            && self.only_q8k(self.ws.get(lt.down_shexp))
+            && self.pf_only_q8k(self.ws.get(lt.down_shexp), false)
             && kernels_sys::fused::enabled();
         // [3] routing per token; shared expert swiglu + its down activations
         let exp_bias = lt.exp_probs_b.map(|id| self.ws.get(id).f32_slice());
@@ -8291,7 +8311,7 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 let h = &mut ts.kq[..ffe];
-                if self.only_q8k(&wde)
+                if self.pf_only_q8k(&wde, false)
                     && kernels_sys::fused::gate(
                         pf.g.s(s * ffe..(s + 1) * ffe),
                         pf.u.s(s * ffe..(s + 1) * ffe),
@@ -16478,7 +16498,7 @@ impl<'a> Engine<'a> {
                 let norm = self.ws.get(self.plan.out_norm).f32_slice();
                 let xn = pf.xn.s(0..de);
                 let act = pf.act_k.s(0..at.bytes(de));
-                if self.only_q8k(&w) {
+                if self.pf_only_q8k(&w, false) {
                     ops::rms_norm_mul_q8k(
                         src,
                         norm,
@@ -17111,6 +17131,78 @@ mod tests {
         let cpus: Vec<usize> = (0..nth).map(|i| avail - 1 - (i % avail)).collect();
         let pool = Pool::new(&cpus, Duration::from_micros(50)).unwrap();
         (plan, ws, pool)
+    }
+
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+    #[test]
+    fn only_q8k_tracks_the_projection_consumer() {
+        use crate::npu_prefill::{Config, RecurrentMode};
+        use crate::testkit::{mini_dense_model, mini_minicpm5_mixed_model};
+        let path = std::env::temp_dir().join(format!("packed-input-{}.gguf", std::process::id()));
+        for (write, recurrent) in [
+            (
+                mini_minicpm5_mixed_model as fn(&Path),
+                RecurrentMode::Native,
+            ),
+            (write_nanbeige_gqa6_1l, RecurrentMode::Native),
+            (mini_dense_model, RecurrentMode::F32Both),
+            (mini_dense_model, RecurrentMode::F32Prefill),
+        ] {
+            write(&path);
+            let (plan, ws, pool) = load_prefill_test_parts(&path, 2);
+            let mut engine = Engine::new(
+                &plan,
+                &ws,
+                EngineConfig {
+                    n_ctx: 512,
+                    logits: false,
+                    trace: false,
+                    profile: false,
+                },
+            )
+            .unwrap();
+            engine
+                .enable_npu_prefill(
+                    &Gguf::open(&path).unwrap(),
+                    &ws.info.model_sha256,
+                    Box::new(oxn::emu::Emu::with_moe_caps(
+                        8 << 20,
+                        1,
+                        oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+                    )),
+                    Config {
+                        recurrent,
+                        recurrent_mask: u64::MAX,
+                        dense_verify: true,
+                        pack_threads: 2,
+                        ..Default::default()
+                    },
+                    pool.cpus(),
+                )
+                .unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let w = ws.get(match plan.layers[0].mixer {
+                Mixer::Attention { out, .. } | Mixer::Recurrent { out, .. } => out,
+            });
+            assert!(!engine.pf_only_q8k(w, true));
+            assert_eq!(engine.only_q8k(w), recurrent != RecurrentMode::F32Both);
+            assert_eq!(
+                engine.pf_only_q8k(w, false),
+                recurrent == RecurrentMode::Native
+            );
+            if recurrent == RecurrentMode::Native {
+                for lanes in 1..=16 {
+                    let active = engine.npu_dense_verify_active(lanes);
+                    assert_eq!(
+                        active,
+                        plan.desc.n_expert == 0
+                            && lanes >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
+                    );
+                    engine.verifying_on_npu.store(active, Relaxed);
+                    assert_eq!(engine.only_q8k(w), !active);
+                }
+            }
+        }
     }
 
     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]

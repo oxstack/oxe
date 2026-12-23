@@ -274,15 +274,16 @@ fn npu_prefill_keeps_cpu_projection_available_and_strict_resets_planar() {
     engine.reset();
     engine.set_fast_config_v2(FastModeV2Config::fast());
     assert!(engine.cpu_projection_available());
-    assert!(!engine.expert_panel_input(engine.w(plan.output)));
-    // Simulate a mapped pack on the small fixture. The Q6_K row can use
-    // packed input locally while other consumers still require float rows.
+    assert!(engine.only_q8k(engine.w(plan.output)));
+    assert!(engine.expert_panel_input(engine.w(plan.output)));
+    // Simulate a mapped pack. CPU decode can use packed rows with or
+    // without it, and strict mode must still clear the planar selection.
     engine.planar_active = true;
     assert!(engine.expert_panel_input(engine.w(plan.output)));
-    assert!(!engine.only_q8k(engine.w(plan.output)));
     engine.set_fast_config_v2(FastModeV2Config::strict());
     assert!(!engine.oxq3p_active());
-    assert!(!engine.expert_panel_input(engine.w(plan.output)));
+    assert!(engine.only_q8k(engine.w(plan.output)));
+    assert!(engine.expert_panel_input(engine.w(plan.output)));
     assert!(engine.npu_prefill_stats().is_some());
     engine.step(&pool, 3);
     assert_eq!(engine.logits(), expected);

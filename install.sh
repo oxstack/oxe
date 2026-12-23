@@ -312,7 +312,6 @@ shell_escape() {
 register_model() {
     set -- models add "$model" --id "$alias" --ctx "$ctx" --oxe-npu-prefill "$npu"
     if [ -n "$draft" ]; then set -- "$@" --draft-model "$draft"; fi
-    if [ -n "$with_model" ] && [ "$preset" = qwen4 ]; then set -- "$@" --spec-type mtp; fi
     if [ "$mode" = --dry-run ]; then
         printf 'Would run "%s/bin/oxe"' "$(shell_escape "$prefix")"
         for arg do printf ' "%s"' "$(shell_escape "$arg")"; done
@@ -512,9 +511,6 @@ main() {
         esac
     fi
     args="--alias $alias --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill $npu"
-    if [ -n "$with_model" ] && [ "$preset" = qwen4 ]; then
-        args="$args --spec-type mtp"
-    fi
     lib=$prefix/lib/oxe
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
     unit=$units/oxe.service

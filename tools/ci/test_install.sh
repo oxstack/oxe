@@ -146,7 +146,7 @@ OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model qwen4 --model-dir "my m
 contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf"
 if grep -Eq 'DFlash2|--draft-model' out; then exit 1; fi
-contains out '"--spec-type" "mtp"'
+if grep -q -- '--spec-type' out; then exit 1; fi
 if grep -q -- '--draft 3' out; then exit 1; fi
 OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model minicpm5 --model-dir "my models" >out
 contains out "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf -> $root/my models/minicpm5/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
@@ -288,7 +288,7 @@ contains "$dir/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf" fixture
 sh install.sh --with-model auto --model-dir "my models" >out
 if grep -q huggingface network; then exit 1; fi
 contains add.log "models add $first --id qwen4 --ctx 262144"
-contains add.log '--spec-type mtp'
+if grep -Eq -- '--spec-type|--draft-model' add.log; then exit 1; fi
 contains "$unit" '/bin/oxe" serve --allow-empty --listen 127.0.0.1:8090'
 if grep -q -- '--draft' "$unit"; then exit 1; fi
 contains systemctl.log 'restart oxe.service'
@@ -362,7 +362,8 @@ if grep -q oxe.update launchctl.log; then exit 1; fi
 mv managed.plist "$agent"
 touch running
 os=Darwin arch=arm64 sh install.sh --with-model qwen4 >out
-contains add.log '--spec-type mtp'
+contains add.log '--id qwen4 --ctx 262144'
+if grep -Eq -- '--spec-type|--draft-model' add.log; then exit 1; fi
 if grep -q -- '<string>--draft</string>' "$agents/eu.oxstack.oxe.plist"; then exit 1; fi
 if grep -q -- '--draft-model' "$agents/eu.oxstack.oxe.plist"; then exit 1; fi
 os=Darwin arch=arm64 mock_ram=8589934592 sh install.sh --with-model auto >out

@@ -315,7 +315,8 @@ fn configure(m: &mut ModelConfig, launch: LaunchProfile, hw: &Hardware) -> Resul
     let changed = hybrid
         || m.context_window != launch.context_window
         || matches!(launch.kv_mode, KvMode::Q4 | KvMode::Q8)
-        || (!hw.qwen4 && (launch.placement != CpuPlacement::Auto || had_placement));
+        || launch.placement != CpuPlacement::Auto
+        || had_placement;
     let args = &mut m.arguments;
     remove_flags(args, &["--fast-alias", "--no-fast-alias", "--turbo-alias"]);
     launch.configure(args);
@@ -445,7 +446,7 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
         for (alias, mode) in variants {
             let launch = match mode {
                 "fast" => m.fast_profile.resolve(m.context_window, auto),
-                "turbo" => m.turbo_profile.resolve(m.context_window, auto),
+                "turbo" => m.turbo_profile.resolve_turbo(m.context_window, auto, caps),
                 "1m" => LaunchProfile {
                     context_window: 1_048_576,
                     kv_mode: KvMode::NvmePaged,
@@ -566,6 +567,20 @@ mod tests {
         assert!(explicit.windows(2).any(|w| w == ["--oxe-cpus", "1,2"]));
 
         let qwen = crate::admission_cmd::profile_args(&args, true).unwrap();
-        assert!(!qwen.iter().any(|a| a == "--oxe-cpus"));
+        assert_eq!(qwen, native);
+        assert_eq!(
+            crate::admission_cmd::profile_args(&explicit_args, true).unwrap(),
+            explicit
+        );
+        let auto = [
+            "--engine".into(),
+            "qwen4".into(),
+            "--oxe-placement".into(),
+            "auto".into(),
+        ];
+        assert_eq!(
+            crate::admission_cmd::profile_args(&auto, true).unwrap(),
+            &auto[..2]
+        );
     }
 }
