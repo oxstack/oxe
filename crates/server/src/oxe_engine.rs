@@ -484,7 +484,7 @@ impl OxeEngine {
         let verify_nthreads = verify_pool(&prefill_pool).map_or(0, |p| p.nthreads());
         let batch_max = crate::batch::batch_max_seqs_from_env();
         let batch_rows = if batch_max > 1 && plan.desc.n_recurrent() == 0 {
-            (batch_max * 8).min(model::engine::MAX_BATCH_ROWS)
+            (batch_max * 8).clamp(64, model::engine::MAX_BATCH_ROWS)
         } else {
             0
         };

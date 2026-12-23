@@ -46,6 +46,9 @@ pub fn tokenizer(path: &Path) -> io::Result<(tokenizer::Tokenizer, &'static str)
     Ok((tok, kv))
 }
 fn available() -> io::Result<u64> {
+    #[cfg(target_os = "macos")]
+    return sched::available_memory();
+    #[cfg(target_os = "linux")]
     qwen4exp::pf_plan::mem_available_bytes()
         .and_then(crate::cache::launch_available_memory)
         .ok_or_else(|| io::Error::other("missing FITQ memory budget"))
@@ -79,7 +82,11 @@ fn target_loop(
     }
     Ok(())
 }
+use crate::batch::qwen4_driver::{BatchEngine, Chain, ChatState};
+use qwen4exp::fitq_engine::batch::{Chain as FitqChain, Slot};
 enum Op {
+    Peer(Option<Box<Slot>>),
+    Verify(Vec<FitqChain>),
     Rewind(usize, Vec<u32>),
     Prompt,
     Decode,
@@ -87,6 +94,7 @@ enum Op {
     Sample(f64, [f64; 3]),
 }
 enum Output {
+    Chats(Vec<FitqChain>),
     Ready(bool),
     Row(Vec<f32>),
     Tokens(Vec<u32>),
@@ -100,6 +108,7 @@ struct Batch {
     tokens: Vec<u32>,
 }
 pub struct Native {
+    multi: bool,
     tx: Option<SyncSender<Batch>>,
     owner: Option<std::thread::JoinHandle<()>>,
     accelerated: bool,
@@ -132,6 +141,15 @@ impl Native {
         backend: Option<&'static str>,
     ) -> io::Result<Self> {
         let arch = architecture(path)?;
+        #[cfg(target_os = "macos")]
+        if !matches!(arch, Architecture::Qwen)
+            || mode != FitqExpertResidency::Resident
+            || backend.is_some()
+        {
+            return Err(io::Error::other(
+                "FITQ on macOS requires resident Qwen4 and CPU prefill",
+            ));
+        }
         if depth > 8 {
             return Err(io::Error::other("FITQ MTP depth exceeds eight"));
         }
@@ -345,7 +363,20 @@ impl Native {
                     }
                 });
             eprintln!("FITQ validated draft head={head}");
+            #[cfg(target_os = "linux")]
             let data = sched::placement::read_cpu_tree(Path::new("/sys/devices/system/cpu"))?;
+            #[cfg(target_os = "macos")]
+            let (decode, prefill) = {
+                let cpus = sched::online_allowed_cpus();
+                let team = |n: Option<usize>| {
+                    cpus.iter()
+                        .copied()
+                        .take(n.unwrap_or(cpus.len()).clamp(1, 64))
+                        .collect::<Vec<_>>()
+                };
+                (team(threads.0), team(threads.1))
+            };
+            #[cfg(target_os = "linux")]
             let (decode, prefill) = sched::placement::fitq_pools(
                 &data,
                 &sched::online_allowed_cpus(),
@@ -381,20 +412,26 @@ impl Native {
                     _ => Err("FITQ device support unavailable".into()),
                 };
                 match stage {
-                    Ok(mut stage) => {
-                        let room = room - if head { 176 << 20 } else { 0 };
-                        let banks = std::env::var("OXE_FITQ_TURBO_PREFILL").as_deref() == Ok("1")
-                            || (mtp
-                                && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref()
-                                    == Ok("1"));
-                        if kind != "emu" && banks {
-                            if let Some(ple) = [true, false].into_iter().find(|&ple| {
-                                plan.with_bf16(ple, mtp).is_ok_and(|p| p.total <= room)
-                            }) {
-                                session.stage_turbo(&mut stage, ple)?;
-                                eprintln!("FITQ resident turbo BF16 ple={ple}");
+                    Ok(stage) => {
+                        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                        let stage = {
+                            let mut stage = stage;
+                            let room = room - if head { 176 << 20 } else { 0 };
+                            let banks = std::env::var("OXE_FITQ_TURBO_PREFILL").as_deref()
+                                == Ok("1")
+                                || (mtp
+                                    && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref()
+                                        == Ok("1"));
+                            if kind != "emu" && banks {
+                                if let Some(ple) = [true, false].into_iter().find(|&ple| {
+                                    plan.with_bf16(ple, mtp).is_ok_and(|p| p.total <= room)
+                                }) {
+                                    session.stage_turbo(&mut stage, ple)?;
+                                    eprintln!("FITQ resident turbo BF16 ple={ple}");
+                                }
                             }
-                        }
+                            stage
+                        };
                         eprintln!("FITQ active prefill backend {kind}");
                         run(
                             requests,
@@ -421,6 +458,7 @@ impl Native {
             );
             Ok(())
         })?;
+        native.multi = true;
         native.max_depth = depth;
         native.depth = depth;
         Ok(native)
@@ -443,6 +481,7 @@ impl Native {
             return Err(io::Error::other("FITQ startup failed"));
         };
         Ok(Self {
+            multi: false,
             tx: Some(tx),
             owner: Some(owner),
             accelerated,
@@ -575,7 +614,7 @@ fn run<'a>(
     // Stop sequences usually end the request. Restore the retained boundary
     // immediately and materialize the bounded suffix only on continuation.
     let mut retained = Vec::new();
-    for batch in requests {
+    for mut batch in requests {
         if batch.reset {
             retained.clear();
             session.reset();
@@ -605,8 +644,24 @@ fn run<'a>(
                 }
                 retained.clear();
             }
+            let decode = matches!(batch.op, Op::Decode | Op::Sample(..));
+            let prefill = matches!(batch.op, Op::Prompt | Op::Peer(_));
             let mut execute = |exec: &mut Executor<'_, '_>| -> io::Result<Output> {
                 Ok(match batch.op {
+                    Op::Peer(ref mut state) => {
+                        let mut slot = state.take().unwrap_or_else(|| session.new_slot());
+                        let row = session.prefill_slot(&mut slot, exec, tokens)?;
+                        Output::Chats(vec![FitqChain {
+                            slot: Some(slot),
+                            ids: vec![],
+                            neural: 0,
+                            rows: vec![row],
+                        }])
+                    }
+                    Op::Verify(ref mut chains) => {
+                        session.verify_chats(exec, chains)?;
+                        Output::Chats(std::mem::take(chains))
+                    }
                     Op::Prompt | Op::Decode => Output::Row(session.prefill(exec, tokens)?),
                     Op::Greedy(k, limit) => {
                         let ids = if session.context_copy_stats().is_some()
@@ -633,14 +688,14 @@ fn run<'a>(
                     }
                 })
             };
-            if matches!(batch.op, Op::Decode | Op::Sample(..)) {
+            if decode {
                 return execute(&mut cpu);
             }
             #[cfg(feature = "npu-prefill")]
             if let Some(exec) = &mut hybrid {
                 return execute(exec);
             }
-            if matches!(batch.op, Op::Prompt) {
+            if prefill {
                 execute(&mut prompt)
             } else {
                 execute(&mut cpu)
@@ -654,6 +709,163 @@ fn run<'a>(
     if active {
         let [calls, experts, rows] = qwen4exp::fitq_experts::take_fused_counts();
         eprintln!("FITQ fused_commands={calls} fused_experts={experts} fused_rows={rows}");
+    }
+}
+
+pub(crate) struct Chat {
+    slot: Option<Box<Slot>>,
+    pos: usize,
+    logits: Vec<f32>,
+}
+
+impl ChatState for Chat {
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+}
+
+impl Native {
+    fn dispatch_chats(&self, op: Op, tokens: &[u32]) -> Result<Vec<FitqChain>> {
+        self.tx
+            .as_ref()
+            .ok_or_else(stopped)?
+            .send(Batch {
+                #[cfg(feature = "npu-prefill")]
+                turbo: false,
+                op,
+                reset: false,
+                tokens: tokens.to_vec(),
+            })
+            .map_err(|_| stopped())?;
+        match self
+            .rx
+            .recv()
+            .map_err(|_| stopped())?
+            .map_err(|e| EngineError(e.to_string()))?
+        {
+            Output::Chats(rows) => Ok(rows),
+            _ => Err(stopped()),
+        }
+    }
+}
+
+impl BatchEngine for Native {
+    type Chat = Chat;
+    fn continuous_cpu(&self) -> bool {
+        false
+    }
+    fn continuous_http(&self) -> bool {
+        self.multi && !self.turbo && !self.accelerated
+    }
+    fn neural_depth(&self) -> usize {
+        self.max_depth
+    }
+    fn ragged(&self) -> bool {
+        true
+    }
+    fn chat_fits(&self, count: usize, history: usize, _: usize) -> bool {
+        // KV including MTP, two GDN banks, convolution, transient logits
+        // and packed workspace. Charge unmaterialized pages on every join.
+        let slot = self
+            .ctx
+            .next_multiple_of(2048)
+            .saturating_mul(9856)
+            .saturating_add(256 << 20);
+        count <= 4
+            && available().is_ok_and(|free| {
+                free >= slot
+                    .saturating_mul(count)
+                    .saturating_add(history)
+                    .saturating_add(512 << 20) as u64
+            })
+    }
+    fn fork_chats(&self, _: usize, _: usize) -> Result<Vec<Chat>> {
+        Err(EngineError("FITQ requires private prefill".into()))
+    }
+    fn new_chat(&self) -> Result<Chat> {
+        Ok(Chat {
+            slot: None,
+            pos: 0,
+            logits: vec![],
+        })
+    }
+    fn chat_prefill(&self, c: &mut Chat, tokens: &[u32], _: bool) -> Result<()> {
+        if tokens.is_empty() || tokens.len() > self.ctx - c.pos {
+            return Err(EngineError("invalid peer prefill".into()));
+        }
+        let mut out = self
+            .dispatch_chats(Op::Peer(c.slot.take()), tokens)?
+            .pop()
+            .ok_or_else(stopped)?;
+        c.slot = out.slot;
+        c.pos += tokens.len();
+        c.logits = out.rows.pop().ok_or_else(stopped)?;
+        Ok(())
+    }
+    fn chat_decode<'a>(
+        &mut self,
+        primary: Option<u32>,
+        peers: impl Iterator<Item = (&'a mut Chat, u32)>,
+    ) -> Result<&[f32]> {
+        let (mut chats, ids): (Vec<_>, Vec<_>) = peers.unzip();
+        let mut chains: Vec<_> = primary
+            .into_iter()
+            .chain(ids)
+            .map(|t| Chain {
+                tokens: vec![t],
+                neural: 0,
+            })
+            .collect();
+        self.chat_step(primary.is_some(), &mut chats, &mut chains)?;
+        Ok(&self.logits)
+    }
+    fn chat_step(
+        &mut self,
+        primary: bool,
+        peers: &mut [&mut Chat],
+        chains: &mut [Chain],
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        let offset = usize::from(primary);
+        if chains.len() != peers.len() + offset
+            || chains.len() > 4
+            || peers.iter().any(|p| p.slot.is_none())
+        {
+            return Err(stopped());
+        }
+        let work = chains
+            .iter_mut()
+            .enumerate()
+            .map(|(i, c)| FitqChain {
+                slot: if i < offset {
+                    None
+                } else {
+                    peers[i - offset].slot.take()
+                },
+                ids: std::mem::take(&mut c.tokens),
+                neural: c.neural.min(self.max_depth),
+                rows: vec![],
+            })
+            .collect();
+        let out = self.dispatch_chats(Op::Verify(work), &[])?;
+        let mut rows = vec![];
+        for (i, c) in out.into_iter().enumerate() {
+            let last = c.rows.last().ok_or_else(stopped)?;
+            if i < offset {
+                self.tokens.extend_from_slice(&c.ids[..c.rows.len()]);
+                self.logits.clone_from(last);
+            } else {
+                let chat = &mut peers[i - offset];
+                chat.slot = c.slot;
+                chat.pos += c.rows.len();
+                chat.logits.clone_from(last);
+            }
+            chains[i].tokens = c.ids;
+            rows.push(c.rows);
+        }
+        Ok(rows)
     }
 }
 
@@ -1138,6 +1350,102 @@ mod tests {
         assert_eq!(engine.n_past(), 0);
         assert!(engine.logits.is_empty());
         assert_eq!(engine.prefill(&[0]).unwrap(), &[1.]);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fitq_ragged_chats_match_independent_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        testkit::write(dir.path());
+        let model = FitqModel::open(dir.path(), false).unwrap();
+        let views = model.load().unwrap();
+        for b in [2, 4] {
+            let path = dir.path().to_owned();
+            let mut native = Native::launch(64, 128, move |requests, replies| {
+                let model = FitqModel::open(&path, false)?;
+                let views = model.load()?;
+                let mut target = testkit::mtp_session(&views)?;
+                target.set_context_copy(true)?;
+                run(
+                    requests,
+                    replies,
+                    &mut target,
+                    Executor::Cpu,
+                    Executor::Cpu,
+                    #[cfg(feature = "npu-prefill")]
+                    None,
+                );
+                Ok(())
+            })
+            .unwrap();
+            native.multi = true;
+            native.max_depth = 3;
+            let mut solo: Vec<_> = (0..b).map(|_| testkit::session(&views).unwrap()).collect();
+            let mut peers: Vec<_> = (1..b).map(|_| native.new_chat().unwrap()).collect();
+            for (i, session) in solo.iter_mut().enumerate() {
+                let ids = vec![3 + i as u32; i + 2];
+                let row = session.prefill(&mut Executor::Cpu, &ids).unwrap();
+                if i == 0 {
+                    assert_eq!(native.prefill(&ids).unwrap(), row);
+                } else {
+                    native.chat_prefill(&mut peers[i - 1], &ids, true).unwrap();
+                    assert_eq!(peers[i - 1].logits, row);
+                }
+            }
+            for step in 0..5 {
+                let mut expected = vec![];
+                let mut chains = vec![];
+                for (i, e) in solo.iter_mut().enumerate() {
+                    let mut ids = vec![7 + i as u32];
+                    let mut rows = vec![];
+                    if step == 3 {
+                        // Saturate all 64 rows at B=4, then check that a
+                        // correction in every slot survives another burst.
+                        let row = e.step(ids[0]).unwrap();
+                        ids.resize(16, (crate::sampling::argmax(&row) + 1) % 128);
+                        rows.push(row);
+                    } else if step != 2 {
+                        for j in 0..=i + 1 {
+                            let row = e.step(ids[j]).unwrap();
+                            let t = crate::sampling::argmax(&row);
+                            rows.push(row);
+                            if j == i + 1 {
+                                break;
+                            }
+                            if step == 1 && i % 2 == 0 {
+                                ids.push((t + 1) % 128);
+                                break;
+                            }
+                            ids.push(t);
+                        }
+                    }
+                    expected.push(rows);
+                    chains.push(Chain {
+                        tokens: ids,
+                        neural: if step == 2 { 1 } else { 0 },
+                    });
+                }
+                let got = native
+                    .chat_step(true, &mut peers.iter_mut().collect::<Vec<_>>(), &mut chains)
+                    .unwrap();
+                for i in 0..b {
+                    if step == 2 {
+                        for &id in &chains[i].tokens[..got[i].len()] {
+                            expected[i].push(solo[i].step(id).unwrap());
+                        }
+                    }
+                    assert_eq!(got[i], expected[i]);
+                    assert_eq!(
+                        solo[i].position(),
+                        if i == 0 {
+                            native.n_past()
+                        } else {
+                            peers[i - 1].pos
+                        }
+                    );
+                }
+            }
+        }
     }
 
     #[test]

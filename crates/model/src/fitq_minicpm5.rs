@@ -420,7 +420,7 @@ impl<'a> Engine<'a> {
             .admit(available)?;
         Self::bind_mode(checkpoint, MODEL, context, pool, mode)
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "aarch64"))]
     fn bind(
         c: &'a Checkpoint,
         g: Geometry,

@@ -148,6 +148,7 @@ struct MiniPath {
 };
 
 // 15 offsets per block: norms and attention, shared/dense FFN, routed FFN.
+struct MiniSpan { void *kv; uint32_t base, first, rows; };
 struct Mini {
     size_t offsets[28][15], norm, head;
     uint32_t types[28][2], context, stride;
@@ -162,6 +163,7 @@ struct Mini {
     float *hidden;
     uint32_t *top;
     MiniPath path;
+    const MiniSpan *spans;
 };
 
 // Encode one routed probe, cold prompt or resident target burst using checked offsets.
@@ -241,16 +243,28 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             !experts || !tokens || !hidden || !projected)
             return false;
         bool borrowedTaps=false;
+        Buffer banks[16] = {};
         Buffer kv, rope, norm, a, b, k, v, query, context, shared, taps, scores;
         if (model) {
-            if (model->context < rows || model->context > 32768 || model->stride < model->context ||
+            if ((!model->spans && model->context < rows) || model->context > 32768 || model->stride < model->context ||
                 model->stride > 65536 || (uintptr_t(model->kv) & mask))
                 return false;
             size_t len = 28 * 256 * 2 * (model->context + model->stride);
             if ((len & mask) || len > device.maxBufferLength) return false;
             // The engine unbinds before slot swaps or remapping. Never
             // retain views of inactive slots whose owner could unmap them.
-            if (session) kv=session->kv;
+            if (model->spans) {
+                if (!session || rows>16) return false;
+                for (unsigned i=0, left=rows; left; ++i) {
+                    const auto &span=model->spans[i];
+                    if (!span.rows || span.rows>left || (uintptr_t(span.kv)&mask)) return false;
+                    banks[i]=[device newBufferWithBytesNoCopy:span.kv length:len
+                                     options:MTLResourceStorageModeShared deallocator:nil];
+                    if (!banks[i]) return false;
+                    left-=span.rows;
+                }
+                kv=banks[0];
+            } else if (session) kv=session->kv;
             if (!kv || kv.contents!=model->kv || kv.length!=len) {
                 kv=[device newBufferWithBytesNoCopy:model->kv length:len
                                            options:MTLResourceStorageModeShared deallocator:nil];
@@ -542,31 +556,56 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #ifdef MINI_GEMV
                     if (session) {
                         if (!stage(MiniProfile::Attention)) return false;
-                        MiniPath path=model->path;
-                        path.layer=l;
-                        const unsigned base=program.gemvBase;
-                        if (rows>1) {
-                            bind(base+MiniProgram::Append,{a,k,v,query,kv,rope});
-                            [enc setBytes:&path length:sizeof(path) atIndex:6];
-                            send(64,rows);
-                        }
-                        if (session->flash) {
-                            bind(base+MiniProgram::Flash,{query,kv,scores});
-                            [enc setBytes:&path length:sizeof(path) atIndex:3];
-                            send((path.base+path.first+rows+255)/256,rows*8,256);
-                            bind(base+MiniProgram::FlashMerge,{scores,b,context});
-                            [enc setBytes:&path length:sizeof(path) atIndex:3];
-                            send(rows*32);
-                        } else {
-                            bind(base+MiniProgram::Scores,{query,kv,scores});
-                            [enc setBytes:&path length:sizeof(path) atIndex:3];
-                            send((path.base+path.first+rows+3)/4,rows*4,128);
-                            bind(base+MiniProgram::Softmax,{scores});
-                            [enc setBytes:&path length:sizeof(path) atIndex:1];
-                            send(rows*32,1,128);
-                            bind(base+MiniProgram::Values,{scores,kv,b,context});
-                            [enc setBytes:&path length:sizeof(path) atIndex:4];
-                            send(8,rows*8,128);
+                        // Projections and experts stay packed. Only attention
+                        // is segmented, reusing score scratch in encoder order.
+                        for (unsigned start=0, i=0; start<rows; ++i) {
+                            MiniPath path=model->path;
+                            path.layer=l;
+                            const unsigned n=model->spans ? model->spans[i].rows : rows;
+                            Buffer bank=model->spans ? banks[i] : kv;
+                            if (model->spans) {
+                                path.base=model->spans[i].base;
+                                path.first=model->spans[i].first;
+                                for (unsigned j=0; j<n; ++j) {
+                                    path.masks[j]=model->path.masks[start+j];
+                                    path.positions[j]=model->path.positions[start+j];
+                                }
+                            }
+                            const unsigned base=program.gemvBase;
+                            if (rows>1) {
+                                bind(base+MiniProgram::Append,{a,k,v,query,bank,rope});
+                                if (start) [enc setBufferOffset:start*4096*4 atIndex:0];
+                                if (start) [enc setBufferOffset:start*256*4 atIndex:1];
+                                if (start) [enc setBufferOffset:start*256*4 atIndex:2];
+                                if (start) [enc setBufferOffset:start*4096*4 atIndex:3];
+                                [enc setBytes:&path length:sizeof(path) atIndex:6];
+                                send(64,n);
+                            }
+                            if (session->flash) {
+                                bind(base+MiniProgram::Flash,{query,bank,scores});
+                                if (start) [enc setBufferOffset:start*4096*4 atIndex:0];
+                                [enc setBytes:&path length:sizeof(path) atIndex:3];
+                                send((path.base+path.first+n+255)/256,n*8,256);
+                                bind(base+MiniProgram::FlashMerge,{scores,b,context});
+                                if (start) [enc setBufferOffset:start*4096*4 atIndex:1];
+                                if (start) [enc setBufferOffset:start*4096*4 atIndex:2];
+                                [enc setBytes:&path length:sizeof(path) atIndex:3];
+                                send(n*32);
+                            } else {
+                                bind(base+MiniProgram::Scores,{query,bank,scores});
+                                if (start) [enc setBufferOffset:start*4096*4 atIndex:0];
+                                [enc setBytes:&path length:sizeof(path) atIndex:3];
+                                send((path.base+path.first+n+3)/4,n*4,128);
+                                bind(base+MiniProgram::Softmax,{scores});
+                                [enc setBytes:&path length:sizeof(path) atIndex:1];
+                                send(n*32,1,128);
+                                bind(base+MiniProgram::Values,{scores,bank,b,context});
+                                if (start) [enc setBufferOffset:start*4096*4 atIndex:2];
+                                if (start) [enc setBufferOffset:start*4096*4 atIndex:3];
+                                [enc setBytes:&path length:sizeof(path) atIndex:4];
+                                send(8,n*8,128);
+                            }
+                            start+=n;
                         }
                     } else
 #endif

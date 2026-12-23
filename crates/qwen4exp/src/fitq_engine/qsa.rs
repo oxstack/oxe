@@ -142,6 +142,15 @@ struct Selection {
     ids: Vec<usize>,
     scored: Vec<(usize, f32)>,
 }
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            recent: Box::new([[0.; 128]; 9]),
+            keys: vec![],
+            pending: [0.; 128],
+        }
+    }
+}
 struct Index {
     recent: Box<[[f32; 128]; 9]>,
     keys: Vec<[f16; 128]>,
@@ -457,6 +466,11 @@ fn parallel_pack_matches_serial_at_nonzero_position() {
         }
     }
 }
+#[derive(Default)]
+pub(super) struct Bank {
+    index: Index,
+    cells: Vec<Cell>,
+}
 pub(super) struct Qsa<'a> {
     q: Linear<'a>,
     pub(super) k: Linear<'a>,
@@ -472,6 +486,11 @@ pub(super) struct Qsa<'a> {
     s: Shape,
 }
 impl<'a> Qsa<'a> {
+    pub(super) fn exchange(&mut self, bank: &mut Bank) {
+        std::mem::swap(&mut self.index, &mut bank.index);
+        std::mem::swap(&mut self.cells, &mut bank.cells);
+    }
+
     pub(super) fn load(v: &'a Views<'_>, p: &str, s: Shape) -> Result<Self> {
         let mat = |name: &str, k, n| Linear::load(v, &format!("{p}.{name}_proj.weight"), k, n);
         Ok(Self {
@@ -493,7 +512,7 @@ impl<'a> Qsa<'a> {
             s,
         })
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "aarch64"))]
     pub(super) fn len(&self) -> usize {
         self.cells.len() / self.s.kv
     }

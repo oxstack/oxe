@@ -208,7 +208,7 @@ struct MetalStep {
     Buffer replayInput=nil;
     Arg replayWeight;
     unsigned replayRows=0;
-    Buffer scratch[24]={}, ple[2]={};
+    Buffer scratch[24]={}, ple[2]={}, packedQkv=nil;
     ggml_tensor *pleHist=nullptr;
     unsigned bank=0,accepted=0,pos=0;
     bool live=false;
@@ -445,11 +445,30 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(!s.live) import_history(current,ple.hist,9);
         if(profile) history_ms+=elapsed(stamp);
         memcpy(mixed.contents,in.embedding,rows*2048*4);
+        const unsigned streams=in.chats ? in.chats->count : 1;
+        MetalStep *states[8]={&s};
+        unsigned lengths[8]={rows},bases[8]={base};
         if(auto *batch=in.chats) {
-            if(rows!=1 || batch->count>8 || batch->index>=batch->count || in.sampleK) return false;
-            if(batch->index+1==batch->count)
-                for(unsigned i=0;i<batch->index;++i)
-                    memcpy(fp(mixed)+(i+1)*2048,batch->mixed[i],2048*4);
+            if(!streams || streams>8 || in.parents || in.sampleK) return false;
+            unsigned total=0;
+            for(unsigned j=0;j<streams;++j) {
+                auto &peer=*batch->steps[j];
+                if(!peer) peer=new(std::nothrow) MetalStep;
+                if(!peer || !batch->rows[j]) return false;
+                states[j]=peer;
+                lengths[j]=batch->rows[j];
+                bases[j]=batch->base[j];
+                total+=lengths[j];
+                if(!j) continue;
+                peer->pleHist=batch->history[j];
+                auto dst=alloc(peer->ple[peer->bank^1],34*8192);
+                if(!ok) return false;
+                if(!peer->live) import_history(dst,peer->pleHist,9);
+                for(unsigned i=0;i<40;++i) peer->layers[i].layer=batch->layers[j][i];
+            }
+            if(total!=rows || states[0]!=&s) return false;
+            alloc(s.packedQkv,25*8192);
+            if(!ok) return false;
         }
         memcpy(tokens.contents,in.tokens,rows*4);
         // Queue residency must not extend a borrowed arena's lifetime
@@ -574,7 +593,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bytes(3,dims,16);
             send(grouped ? 1 : tiles,dims[1]/channels,grouped ? 32*tiles : 32);
         };
-        auto history=[&](Buffer old,Buffer dst,unsigned n) {
+        auto history=[&](MetalStep &s,Buffer old,Buffer dst,unsigned n) {
             if(!s.live) return;
             // Private per-layer ping-pong banks. Neither the preceding HC
             // raise nor the previous layer touches this history. The next
@@ -613,9 +632,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         start(StepOp::hc_init,{mixed,res}); flat(rows*2048);
         // Consume a completed advance only at the next verification.
         // If it failed, inline replay still has the untouched base.
-        bool advanced=s.drain() && s.live;
-        unsigned span[]={s.live ? s.accepted : 0,rows};
-        unsigned gdnSpan[]={advanced ? 0 : span[0],rows};
+        bool advances[8]={};
+        for(unsigned j=0;j<streams;++j) advances[j]=states[j]->drain() && states[j]->live;
         // Validate all borrowed arenas before submitting any GPU work.
         for(unsigned i=0;i<40;++i) {
             auto &l=s.layers[i];
@@ -675,11 +693,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             auto &l=s.layers[i];
             auto &a=l.layer;
-            auto &b=l.bank[next],&old=l.bank[prev];
             auto &e=a.experts;
             if(i==1) {
                 stage(Ple);
-                history(s.ple[prev],current,9);
+
                 if(in.table) {
                     start(StepOp::step_embedding,{in.table->data,emb});
                     bytes(2,in.pleRows,rows*16*sizeof(int32_t));
@@ -689,119 +706,152 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start(StepOp::hc_norm,{wide,weight(ple.kn),norm}); send(rows*4);
                 start(StepOp::hc_norm,{res,weight(ple.qn),proj},true); send(rows*4);
                 start(StepOp::ple_mix,{norm,proj,out,wide}); send(rows*4);
-                start(StepOp::hc_norm,{wide,weight(ple.cn),Arg(current,9*8192*4)}); send(rows*4);
-                start(ple.conv->type==GGML_TYPE_BF16 ? StepOp::step_ple_bf16 : StepOp::step_ple,{current,weight(ple.conv),wide,res,paths}); flat(rows*8192);
+                for(unsigned j=0,off=0;j<streams;off+=lengths[j++]) {
+                    auto &peer=*states[j];
+                    auto dst=peer.ple[peer.bank^1];
+                    history(peer,peer.ple[peer.bank],dst,9);
+                    Arg gated(wide,off*8192*4);
+                    start(StepOp::hc_norm,{gated,weight(ple.cn),Arg(dst,9*8192*4)}); send(lengths[j]*4);
+                    start(ple.conv->type==GGML_TYPE_BF16 ? StepOp::step_ple_bf16 : StepOp::step_ple,
+                          {dst,weight(ple.conv),gated,Arg(res,off*8192*4),paths}); flat(lengths[j]*8192);
+                }
             }
             stage(Norm);
             mix(a.norm[0],a.down[0],a.up[0],a.inject[0],false);
-            if(!a.query) {
-                alloc(b.conv,28*8192); alloc(b.key,25*2048); alloc(b.delta,25*4096);
-                alloc(b.gate,25*64); alloc(l.state,524288);
-                if(!ok) break;
-                if(!s.live) {
-                    if(profile) stamp=Clock::now();
-                    import_history(b.conv,a.history,3);
-                    if(profile) { history_ms+=elapsed(stamp); stamp=Clock::now(); }
-                    memcpy(l.state.contents,a.state,524288*4);
-                    if(profile) state_ms+=elapsed(stamp);
-                }
-                if(s.live) stage(Conv);
-                history(old.conv,b.conv,3);
+            auto packed=s.packedQkv;
+            if(in.chats && !a.query) {
                 stage(GdnQkv);
-                // QKV and Z read mixed and write disjoint projections.
-                dense(a.qkv,mixed,Arg(b.conv,3*8192*4));
+                dense(a.qkv,mixed,packed);
                 stage(Z);
                 dense(a.z,mixed,wide,true);
-                stage(Conv);
-                start(StepOp::recurrent_conv,{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
-                // The first threadgroup sees three preceding columns.
-                send(64,rows);
-                start(recurrentGates(a),{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate},true);
-                send(32,rows);
-                auto &prior=s.live ? old : b;
-                stage(Gdn);
-                start(StepOp::step_gdn,{q,b.key,v,b.gate,advanced ? l.advanced : l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
-                bytes(11,gdnSpan,8); send(64,32);
-                stage(Norm);
-                start(StepOp::recurrent_norm,{norm,weight(a.g_norm),wide}); send(rows*32);
-            } else {
-                auto cache=[&](ggml_tensor *t,unsigned j) {
-                    auto &view=l.cache[j];
-                    if(!view.b) {
-                        size_t size=t->nb[1]*t->ne[1];
-                        if(!in.forceOwnedKv) view.b=qwen_scratch().view(dev,t,size,view.offset);
-                        if(!view.b) {
-                            view.b=[dev newBufferWithLength:size options:MTLResourceStorageModeShared];
-                            l.owned[j]=true;
-                        }
+            }
+            // Row-local dispatches reuse the packed linear path starting
+            // at zero. Offset only the shared activation planes.
+            auto mixedRows=mixed, normRows=norm, wideRows=wide;
+            for(unsigned j=0,off=0;j<streams;off+=lengths[j++]) {
+                auto &s=*states[j];
+                auto &l=s.layers[i];
+                auto &a=l.layer;
+                auto &b=l.bank[s.bank^1], &old=l.bank[s.bank];
+                unsigned rows=lengths[j], base=bases[j];
+                bool advanced=advances[j];
+                unsigned span[]={s.live ? s.accepted : 0,rows};
+                unsigned gdnSpan[]={advanced ? 0 : span[0],rows};
+                Arg mixed(mixedRows,off*2048*4),norm(normRows,off*4096*4),wide(wideRows,off*4096*4);
+                if(!a.query) {
+                    alloc(b.conv,28*8192); alloc(b.key,25*2048); alloc(b.delta,25*4096);
+                    alloc(b.gate,25*64); alloc(l.state,524288);
+                    if(!ok) break;
+                    if(!s.live) {
+                        if(profile) stamp=Clock::now();
+                        import_history(b.conv,a.history,3);
+                        if(profile) { history_ms+=elapsed(stamp); stamp=Clock::now(); }
+                        memcpy(l.state.contents,a.state,524288*4);
+                        if(profile) state_ms+=elapsed(stamp);
                     }
-                    if(view.b && l.owned[j] && !s.live)
-                        memcpy(view.b.contents,t->data,(j==2 ? base/4 : base)*t->nb[1]);
-                    return view;
-                };
-                if(profile) stamp=Clock::now();
-                auto kc=cache(a.kc,0),vc=cache(a.vc,1),pk=cache(a.pk,2);
-                auto tail=alloc(b.conv,57*128/2);
-                if(!ok) break;
-                if(!s.live) {
-                    auto src=static_cast<const uint16_t *>(a.tail->data);
-                    for(unsigned t=0;t<32;++t)
-                        memcpy(static_cast<uint16_t *>(tail.contents)+t*128,src+((base+t)%32)*128,256);
-                }
-                if(profile) cache_ms+=elapsed(stamp);
-                auto rope=[&](Buffer x,ggml_tensor *gamma,Buffer dst,unsigned d,unsigned heads,
-                              unsigned stride,unsigned step,unsigned pos,unsigned n,bool independent=false) {
-                    unsigned shape[]={d,heads,stride,step};
-                    start(StepOp::qsa_rope,{x,weight(gamma),dst,paths},independent);
-                    bytes(4,shape,16); bytes(5,&pos,4); send(heads,n);
-                };
-                stage(Index);
-                // After HC raise, q, norm and out are free until attention.
-                // Keep index projections there so all five projections can
-                // read mixed together. The second group consumes disjoint
-                // outputs for KV append, index query rotation and tail copy.
-                const bool search=base+rows>=2052;
-                dense(a.ik,mixed,q);
-                if(search) dense(a.iq,mixed,norm,true);
-                stage(Key);
-                dense(a.key,mixed,low,true);
-                stage(Value);
-                dense(a.value,mixed,up,true);
-                stage(Query);
-                dense(a.query,mixed,wide,true);
-                stage(Rope);
-                start(StepOp::step_qkv,{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
-                bytes(9,&base,4); send(20,rows);
-                stage(Index);
-                if(search) rope(norm,a.iq_norm,out,128,4,128,1,base,rows,true);
-                start(StepOp::step_tail,{s.live ? old.conv : tail,tail,q},true); bytes(3,span,8);
-                flat((32+rows)*128);
-                unsigned off=base%4,pools=(off+rows)/4;
-                if(in.parents) {
-                    // Each node can end a distinct pool even at equal depth.
-                    alloc(l.pools,25*64);
-                    start(StepOp::step_tree_pool,{tail,up,paths}); flat(rows*128);
-                    rope(up,a.ik_norm,low,128,1,128,0,base,rows);
-                    start(StepOp::qsa_pool_store,{low,l.pools}); flat(rows*128);
-                } else if(pools) {
-                    start(StepOp::step_pool,{tail,up}); bytes(2,&off,4); flat(pools*128);
-                    rope(up,a.ik_norm,low,128,1,128,4,base-off,pools);
-                    start(StepOp::qsa_pool_store,{low,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
-                }
-                unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
-                start(StepOp::step_indices,{out,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
-                bytes(6,indexing,8); send(rows,1,256);
-                stage(Attention);
-                if(stepTilesEnabled()) {
-                    // The head runs after all layers. Borrow its scratch for
-                    // 2 KV heads x 260 fragments x 64 floats per token.
-                    start(StepOp::step_qk,{v,kc,proj,logits});
-                    send(4*((std::min(base+rows,2051u)+31)/32),2*rows);
-                    start(StepOp::step_pv,{logits,vc,proj,wide,norm}); send(8,2*rows);
+                    if(s.live) stage(Conv);
+                    history(s,old.conv,b.conv,3);
+                    stage(GdnQkv);
+                    // QKV and Z read mixed and write disjoint projections.
+                    if(in.chats) {
+                        start(StepOp::step_history,{packed,Arg(b.conv,3*8192*4)});
+                        bytes(2,&off,4); flat(rows*8192);
+                    } else {
+                        dense(a.qkv,mixed,Arg(b.conv,3*8192*4));
+                        stage(Z);
+                        dense(a.z,mixed,wide,true);
+                    }
+                    stage(Conv);
+                    start(StepOp::recurrent_conv,{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
+                    // The first threadgroup sees three preceding columns.
+                    send(64,rows);
+                    start(recurrentGates(a),{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate},true);
+                    send(32,rows);
+                    auto &prior=s.live ? old : b;
+                    stage(Gdn);
+                    start(StepOp::step_gdn,{q,b.key,v,b.gate,advanced ? l.advanced : l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
+                    bytes(11,gdnSpan,8); send(64,32);
+                    stage(Norm);
+                    start(StepOp::recurrent_norm,{norm,weight(a.g_norm),wide}); send(rows*32);
                 } else {
-                    unsigned shape[]={2052,16,8,0};
-                    start(StepOp::qsa,{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
-                    start(StepOp::qsa_gate,{norm,wide}); flat(rows*4096);
+                    auto cache=[&](ggml_tensor *t,unsigned j) {
+                        auto &view=l.cache[j];
+                        if(!view.b) {
+                            size_t size=t->nb[1]*t->ne[1];
+                            if(!in.forceOwnedKv) view.b=qwen_scratch().view(dev,t,size,view.offset);
+                            if(!view.b) {
+                                view.b=[dev newBufferWithLength:size options:MTLResourceStorageModeShared];
+                                l.owned[j]=true;
+                            }
+                        }
+                        if(view.b && l.owned[j] && !s.live)
+                            memcpy(view.b.contents,t->data,(j==2 ? base/4 : base)*t->nb[1]);
+                        return view;
+                    };
+                    if(profile) stamp=Clock::now();
+                    auto kc=cache(a.kc,0),vc=cache(a.vc,1),pk=cache(a.pk,2);
+                    auto tail=alloc(b.conv,57*128/2);
+                    if(!ok) break;
+                    if(!s.live) {
+                        auto src=static_cast<const uint16_t *>(a.tail->data);
+                        for(unsigned t=0;t<32;++t)
+                            memcpy(static_cast<uint16_t *>(tail.contents)+t*128,src+((base+t)%32)*128,256);
+                    }
+                    if(profile) cache_ms+=elapsed(stamp);
+                    auto rope=[&](Arg x,ggml_tensor *gamma,Arg dst,unsigned d,unsigned heads,
+                                  unsigned stride,unsigned step,unsigned pos,unsigned n,bool independent=false) {
+                        unsigned shape[]={d,heads,stride,step};
+                        start(StepOp::qsa_rope,{x,weight(gamma),dst,paths},independent);
+                        bytes(4,shape,16); bytes(5,&pos,4); send(heads,n);
+                    };
+                    stage(Index);
+                    // After HC raise, q, norm and out are free until attention.
+                    // Keep index projections there so all five projections can
+                    // read mixed together. The second group consumes disjoint
+                    // outputs for KV append, index query rotation and tail copy.
+                    const bool search=base+rows>=2052;
+                    dense(a.ik,mixed,q,false,rows);
+                    if(search) dense(a.iq,mixed,norm,true,rows);
+                    stage(Key);
+                    dense(a.key,mixed,low,true,rows);
+                    stage(Value);
+                    dense(a.value,mixed,up,true,rows);
+                    stage(Query);
+                    dense(a.query,mixed,wide,true,rows);
+                    stage(Rope);
+                    start(StepOp::step_qkv,{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
+                    bytes(9,&base,4); send(20,rows);
+                    stage(Index);
+                    if(search) rope(norm,a.iq_norm,out,128,4,128,1,base,rows,true);
+                    start(StepOp::step_tail,{s.live ? old.conv : tail,tail,q},true); bytes(3,span,8);
+                    flat((32+rows)*128);
+                    unsigned off=base%4,pools=(off+rows)/4;
+                    if(in.parents) {
+                        // Each node can end a distinct pool even at equal depth.
+                        alloc(l.pools,25*64);
+                        start(StepOp::step_tree_pool,{tail,up,paths}); flat(rows*128);
+                        rope(up,a.ik_norm,low,128,1,128,0,base,rows);
+                        start(StepOp::qsa_pool_store,{low,l.pools}); flat(rows*128);
+                    } else if(pools) {
+                        start(StepOp::step_pool,{tail,up}); bytes(2,&off,4); flat(pools*128);
+                        rope(up,a.ik_norm,low,128,1,128,4,base-off,pools);
+                        start(StepOp::qsa_pool_store,{low,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
+                    }
+                    unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
+                    start(StepOp::step_indices,{out,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
+                    bytes(6,indexing,8); send(rows,1,256);
+                    stage(Attention);
+                    if(stepTilesEnabled()) {
+                        // The head runs after all layers. Borrow its scratch for
+                        // 2 KV heads x 260 fragments x 64 floats per token.
+                        start(StepOp::step_qk,{v,kc,proj,logits});
+                        send(4*((std::min(base+rows,2051u)+31)/32),2*rows);
+                        start(StepOp::step_pv,{logits,vc,proj,wide,norm}); send(8,2*rows);
+                    } else {
+                        unsigned shape[]={2052,16,8,0};
+                        start(StepOp::qsa,{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
+                        start(StepOp::qsa_gate,{norm,wide}); flat(rows*4096);
+                    }
                 }
             }
             stage(Output);
@@ -908,11 +958,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ok) [enc setBuffer:scores offset:0 atIndex:5];
             send(n,1,256);
         };
-        if(auto *batch=in.chats) {
-            if(batch->index+1==batch->count) {
-                stage(Head);
-                dense(in.head,mixed,logits,false,batch->count);
-            }
+        if(in.chats) {
+            stage(Head);
+            dense(in.head,mixed,logits);
         } else if(!in.certHead) head(0,in.earlyHead ? 2 : rows);
         if(in.sampleK) {
             // Reuse the projection scratch for final (logit, ID) pairs.
@@ -1075,11 +1123,17 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 if(!ok) return false;
                 [cmd commit];
                 [cmd waitUntilCompleted];
-                if(cmd.status!=MTLCommandBufferStatusCompleted) { s.live=false; return false; }
+                if(cmd.status!=MTLCommandBufferStatusCompleted) {
+                    for(unsigned j=0;j<streams;++j) states[j]->live=false;
+                    return false;
+                }
             }
         }
-        if(advanced) for(auto &l:s.layers) if(!l.layer.query) std::swap(l.state,l.advanced);
-        s.bank=next; s.pos=base; s.live=false;
+        for(unsigned j=0;j<streams;++j) {
+            auto &peer=*states[j];
+            if(advances[j]) for(auto &l:peer.layers) if(!l.layer.query) std::swap(l.state,l.advanced);
+            peer.bank^=1; peer.pos=bases[j]; peer.live=false;
+        }
         // Only speculative calls can overlap the next CPU draft. One
         // extra 2 MiB state per recurrent layer, allocated once.
         if(!s.triedAdvance && in.rows>1) {
@@ -1092,7 +1146,6 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ready) s.advance=pipes[StepOp::step_advance];
             if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
         }
-        if(in.chats) in.chats->mixed[in.chats->index]=fp(mixed);
         result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents),in.certHead && rows>1 ? fp(low) : nullptr};
         return true;
     }

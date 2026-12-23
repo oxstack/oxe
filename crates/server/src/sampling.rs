@@ -682,7 +682,11 @@ pub(crate) fn next_f64(rng: &mut u64) -> f64 {
 }
 
 impl Sampler {
-    #[cfg(all(feature = "flash", target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        feature = "flash",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "aarch64", feature = "fitq-testkit")
+    ))]
     pub(crate) fn fitq_draws(&mut self) -> [f64; 3] {
         std::array::from_fn(|_| next_f64(&mut self.rng))
     }
