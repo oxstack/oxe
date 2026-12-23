@@ -39,3 +39,12 @@ pub fn klein_fixture() -> (fast_model::MemSource, model::ModelInput) {
         prod_model_fixture::klein_input(512, 4096, 7680, &mut rng),
     )
 }
+
+#[cfg(feature = "test-fixtures")]
+pub fn klein_full_fixture() -> (fast_model::MemSource, model::ModelInput) {
+    let mut rng = prod_fixture::Rng(0x1234_5678_9abc_def1);
+    (
+        prod_model_fixture::klein_source(5, 20, 7680, &mut rng),
+        prod_model_fixture::klein_input(512, 4096, 7680, &mut rng),
+    )
+}

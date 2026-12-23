@@ -2971,6 +2971,95 @@ mod metal {
         Ok(plan.read()?)
     }
     impl VaeDecoder {
+        /// Prepare the 1024-square decoder once. The returned runner owns all Metal scratch.
+        pub fn resident_metal(
+            &self,
+        ) -> Result<impl FnMut(&[f32]) -> Result<Vec<f32>, String> + '_, String> {
+            let check = move || -> Result<(), String> {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                {
+                    return Err("image job cancelled".into());
+                }
+                Ok(())
+            };
+            check()?;
+            let groups = self.groups;
+            let a = &self.mid_attn;
+            let weights = [a.q.w.as_slice(), &a.k.w, &a.v.w].concat();
+            let bias = [a.q.b.as_slice(), &a.k.b, &a.v.b].concat();
+            let mut ops = vec![
+                Stage::Pointwise {
+                    weights: &self.post_quant.w,
+                    bias: &self.post_quant.b,
+                },
+                conv(&self.conv_in),
+            ];
+            block(&mut ops, &self.mid1, groups);
+            ops.extend([
+                Stage::Save,
+                Stage::Norm {
+                    gain: &a.norm.w,
+                    bias: &a.norm.b,
+                    groups,
+                },
+                Stage::Pointwise {
+                    weights: &weights,
+                    bias: &bias,
+                },
+                Stage::MidFlash,
+                Stage::Pointwise {
+                    weights: &a.proj.w,
+                    bias: &a.proj.b,
+                },
+                Stage::Add,
+            ]);
+            block(&mut ops, &self.mid2, groups);
+            for level in &self.up {
+                for b in &level.blocks {
+                    block(&mut ops, b, groups);
+                }
+                if let Some(up) = &level.upsample {
+                    ops.extend([Stage::Upsample, conv(up)]);
+                }
+            }
+            ops.extend([norm(&self.norm_out, groups), conv(&self.conv_out)]);
+            let mut fused = Vec::new();
+            let mut iter = ops.into_iter().peekable();
+            while let Some(op) = iter.next() {
+                match op {
+                    Stage::Conv { weights, bias } if bias.len() != 3 => {
+                        let add = matches!(iter.peek(), Some(Stage::Add));
+                        if add {
+                            iter.next();
+                        }
+                        fused.push(Stage::Winograd { weights, bias, add });
+                    }
+                    other => fused.push(other),
+                }
+            }
+            let mut batch = Batch::new([128, 128, 32], &fused, true)?;
+            Ok(move |z: &[f32]| {
+                check()?;
+                self.check_latent(z, 128, 64, 64)?;
+                let x = unpack(z, 128, 64, 64);
+                batch.run(x.data())?;
+                check()?;
+                let y = batch.read()?;
+                if y.len() != 3 * 1024 * 1024 {
+                    return Err("unexpected Metal output".into());
+                }
+                let mut out = vec![0.; y.len()];
+                for (i, px) in y.as_chunks::<3>().0.iter().enumerate() {
+                    for (j, &v) in px.iter().enumerate() {
+                        out[j * 1024 * 1024 + i] = v;
+                    }
+                }
+                Ok(out)
+            })
+        }
         /// Explicit mixed-precision decode. CPU post-quant and middle attention
         /// separate two resident Metal chains. Fail on any unsupported stage.
         pub fn decode_metal(

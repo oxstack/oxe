@@ -2123,6 +2123,62 @@ mod tests {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     #[ignore = "requires Metal and full decoder scratch"]
+    fn metal_resident_abba() {
+        let (dec, z) = synthetic_decoder(1024);
+        let want = dec.decode_cpu(&z, 128, 64, 64, 8).unwrap();
+        let peak = want.iter().map(|x| x.abs() as f64).fold(0., f64::max);
+        let setup = Instant::now();
+        let mut run = dec.resident_metal().unwrap();
+        eprintln!("plan {:.5}s", setup.elapsed().as_secs_f64());
+        let y = run(&z).unwrap();
+        let bytes = oxe_gpu::image::metal::allocated_bytes();
+        let mut patches = vec![0.; 256];
+        for (i, (a, b)) in want.iter().zip(&y).enumerate() {
+            patches[i / 65536 % 16 * 16 + i % 1024 / 64] += f64::from(a - b).powi(2);
+        }
+        let psnr = |mse: f64| 10. * (peak * peak / mse).log10();
+        let rgb = psnr(patches.iter().sum::<f64>() / want.len() as f64);
+        let worst = psnr(patches.into_iter().fold(0., f64::max) / 12288.);
+        eprintln!("Winograd RGB={rgb:.3} patch={worst:.3}");
+        for b in [false, true, true, false] {
+            let start = Instant::now();
+            let out = if b {
+                run(&z)
+            } else {
+                dec.decode_metal(&z, 128, 64, 64, 8)
+            }
+            .unwrap();
+            eprintln!("resident={b} {:.5}s", start.elapsed().as_secs_f64());
+            if b {
+                assert!(out == y);
+                let after = oxe_gpu::image::metal::allocated_bytes();
+                eprintln!("growth={} B", after as i64 - bytes as i64);
+                assert_eq!(after, bytes);
+            }
+        }
+        assert!(rgb >= 48. && worst >= 41.);
+        drop(run);
+        // Production constructs a plan once for each decode. Include that cost.
+        for resident in [false, true, true, false] {
+            let start = Instant::now();
+            let rgb = if resident {
+                dec.resident_metal().unwrap()(&z)
+            } else {
+                dec.decode_metal(&z, 128, 64, 64, 8)
+            }
+            .unwrap();
+            eprintln!(
+                "including setup resident={resident} {:.5}s",
+                start.elapsed().as_secs_f64()
+            );
+            if resident {
+                assert!(rgb == y);
+            }
+        }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Metal and full decoder scratch"]
     fn metal_decode_parity() {
         for side in [64, 1024] {
             let (dec, z) = synthetic_decoder(side);

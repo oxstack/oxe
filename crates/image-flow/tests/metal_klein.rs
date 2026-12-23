@@ -65,3 +65,95 @@ fn metal_klein_end_to_end() {
     eprintln!("Klein 1024 PSNR DiT={dit:.2} RGB={rgb:.2}");
     assert!(dit >= 48. && rgb >= 48.);
 }
+
+use image_dit::fast_model::resident::{allocated_bytes, ResidentKlein};
+
+#[test]
+#[ignore = "physical 1024-square FP32 reference"]
+fn resident_parity() {
+    let (src, input) = image_dit::klein_full_fixture();
+    let pool = sched::Pool::new(&[0, 1, 2, 3, 4, 5, 6, 7], Duration::from_millis(2)).unwrap();
+    let mut gpu = ResidentKlein::from_source(&src, &pool).unwrap();
+    let start = Instant::now();
+    let y = gpu.step(&input).unwrap();
+    eprintln!("resident step {:?}", start.elapsed());
+    let bytes = allocated_bytes();
+    let replay = gpu.step(&input).unwrap();
+    assert!(replay == y);
+    assert_eq!(bytes, allocated_bytes());
+    drop(gpu);
+    let mut reference = RefModel::from_source(&src, 8).unwrap();
+    drop(src);
+    let x = reference.forward(&input);
+    let peak = x
+        .iter()
+        .zip(&y)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f32::max);
+    let dot = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+            .sum::<f64>()
+    };
+    let cosine = dot(&x, &y) / (dot(&x, &x) * dot(&y, &y)).sqrt();
+    let db = psnr(&x, &y);
+    eprintln!("DiT PSNR={db:.4} max={peak:.7} cosine={cosine:.9} growth=0 B");
+    assert!(db >= 48. && peak < 0.01 && cosine >= 0.9999);
+}
+
+#[test]
+#[ignore = "full synthetic Klein 4B, requires 48 GiB unified memory"]
+fn resident_full_abba() {
+    let (src, mut input) = image_dit::klein_full_fixture();
+    let pool = sched::Pool::new(&[0, 1, 2, 3, 4, 5, 6, 7], Duration::from_millis(2)).unwrap();
+    let mut gpu = ResidentKlein::from_source(&src, &pool).unwrap();
+    let cfg = FastConfig {
+        chunk1: 32,
+        chunk2: 32,
+        ..Default::default()
+    };
+    let mut baseline = FastModel::from_source(&src, &pool, cfg).unwrap();
+    drop(src);
+    let sigmas = image_flow::schedule::flux2_sigmas(4, 4096);
+    let initial = input.img.clone();
+    let mut results = [None, None];
+    for resident in [false, true, true, false] {
+        input.img.clone_from(&initial);
+        let bytes = allocated_bytes();
+        let start = Instant::now();
+        for pair in sigmas.windows(2) {
+            input.timestep = pair[0];
+            let t = Instant::now();
+            let v = if resident {
+                gpu.step(&input).unwrap()
+            } else {
+                baseline.forward_metal(&input).unwrap()
+            };
+            eprintln!(
+                "resident={resident} step {:.3} ms",
+                t.elapsed().as_secs_f64() * 1000.
+            );
+            for (x, v) in input.img.iter_mut().zip(v) {
+                *x += (pair[1] - pair[0]) * v;
+            }
+        }
+        eprintln!(
+            "resident={resident} 4 steps {:.5} s growth={} B",
+            start.elapsed().as_secs_f64(),
+            allocated_bytes() as i64 - bytes as i64
+        );
+        let slot = &mut results[usize::from(resident)];
+        if let Some(prev) = slot {
+            assert!(*prev == input.img);
+            if resident {
+                assert_eq!(bytes, allocated_bytes())
+            }
+        }
+        *slot = Some(input.img.clone());
+    }
+    eprintln!(
+        "trajectory PSNR vs baseline {:.3}",
+        psnr(results[0].as_ref().unwrap(), results[1].as_ref().unwrap())
+    );
+}

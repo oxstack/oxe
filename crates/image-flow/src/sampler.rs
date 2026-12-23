@@ -286,4 +286,55 @@ mod tests {
             assert!((c - want).abs() < 1e-5, "step {i}: fit {c} want {want}");
         }
     }
+
+    #[cfg(all(
+        feature = "metal-fixtures",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    #[test]
+    #[ignore = "requires Metal and full synthetic Klein 4B weights"]
+    fn resident_klein_to_rgb() {
+        use image_dit::fast_model::resident::ResidentKlein;
+        let (src, input) = image_dit::klein_full_fixture();
+        let pool = sched::Pool::new(
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            std::time::Duration::from_millis(2),
+        )
+        .unwrap();
+        let mut model = ResidentKlein::from_source(&src, &pool).unwrap();
+        drop(src);
+        let flow = FlowInputs {
+            n_img: 4096,
+            n_txt: 512,
+            img0: input.img,
+            txt: input.txt,
+            pe: crate::pe::flux2_pe(512, (64, 64)),
+            sigmas: crate::schedule::flux2_sigmas(4, 4096)[..4].to_vec(),
+            sigma_end: 0.,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let tokens =
+            run_checked(&flow, &cancel, &mut |_, _, _| {}, |input| model.step(input)).unwrap();
+        drop(model);
+        let planes = crate::latent::tokens_to_nchw(&tokens, 128, 64, 64).unwrap();
+        let z = crate::latent::diffusion_to_vae_latents(&planes, 128, 64, 64).unwrap();
+        let (dec, _) = image_vae::decoder::synthetic_decoder(1024);
+        let rgb = dec.resident_metal().unwrap()(&z).unwrap();
+        let reference = dec.decode_cpu(&z, 128, 64, 64, 8).unwrap();
+        assert_eq!(rgb.len(), 3 * 1024 * 1024);
+        let peak = reference
+            .iter()
+            .map(|v| f64::from(v.abs()))
+            .fold(0., f64::max);
+        let mse = reference
+            .iter()
+            .zip(&rgb)
+            .map(|(x, y)| f64::from(x - y).powi(2))
+            .sum::<f64>()
+            / rgb.len() as f64;
+        let psnr = 10. * (peak * peak / mse).log10();
+        eprintln!("Four-step latent RGB PSNR vs CPU decoder {psnr:.3} dB");
+        assert!(psnr >= 48.);
+    }
 }

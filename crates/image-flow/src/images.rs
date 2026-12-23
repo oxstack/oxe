@@ -781,7 +781,17 @@ impl Job {
             }
             Manifest::Klein { npu_dit, .. } => {
                 // Fast load overlaps mapped Q8_0, packed rows, float embedders and DMA.
-                let floor = if mode == "strict" { 8 } else { 10 };
+                // Resident loading may overlap the mapped Q8 source, FP16
+                // weights, a dequantized panel and FP32 time conditioning.
+                let floor = if mode == "strict" {
+                    8
+                } else if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    && std::env::var("OXE_KLEIN_METAL").as_deref() == Ok("resident")
+                {
+                    14
+                } else {
+                    10
+                };
                 base.max(floor << 30)
                     + rows * 3072 * 4 * 20
                     + if *npu_dit && mode != "strict" && klein_cpu_rows() > 0 {
@@ -1275,10 +1285,13 @@ impl Job {
                         return Err("klein supports generation only".into());
                     }
                     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    let metal =
-                        threshold > 0. && std::env::var("OXE_KLEIN_METAL").as_deref() == Ok("1");
+                    let (metal, resident) = match std::env::var("OXE_KLEIN_METAL").as_deref() {
+                        Ok("resident") if threshold > 0. => (true, true),
+                        Ok("1") if threshold > 0. => (true, false),
+                        _ => (false, false),
+                    };
                     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-                    let metal = false;
+                    let (metal, resident) = (false, false);
                     if metal
                         && (!packed_cpu || grid != (64, 64) || vae_hmx || *npu_dit || *npu_encoder)
                     {
@@ -1372,7 +1385,51 @@ impl Job {
                         })
                     };
                     let mut transient = None;
-                    let z = if packed_cpu {
+                    let z = if resident {
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                        {
+                            use image_dit::fast_model::{resident::ResidentKlein, GgufSource};
+                            stages.transformer = None;
+                            let mut cpus = sched::placement::cluster_strided_cpus(
+                                &sched::online_allowed_cpus(),
+                            );
+                            cpus.truncate(threads);
+                            if cpus.is_empty() || te.n != 512 || te.ctx_dim != 7680 {
+                                return Err(
+                                    "unsupported Metal Klein conditioning or placement".into()
+                                );
+                            }
+                            let pool = sched::DetachedPool::new(
+                                &cpus,
+                                std::time::Duration::from_micros(200),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let mut model = {
+                                let g = gguf::Gguf::open(transformer).map_err(|e| e.0)?;
+                                let src = GgufSource(&g);
+                                crate::full_ref::check_klein(&src, te.ctx_dim)?;
+                                ResidentKlein::from_source(&src, &pool)?
+                            };
+                            let load_ms = load.elapsed().as_secs_f64() * 1000.;
+                            let sampling = std::time::Instant::now();
+                            let result = crate::sampler::run_checked(
+                                &inp,
+                                cancel,
+                                &mut |_, _, _| {},
+                                |input| model.step(input),
+                            )?;
+                            stages.events.push(json!({
+                                "stage": "dit",
+                                "hit": false,
+                                "ms": load_ms,
+                                "sample_ms": sampling.elapsed().as_secs_f64()*1000.,
+                                "backend": "metal-resident"
+                            }));
+                            result
+                        }
+                        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                        unreachable!()
+                    } else if packed_cpu {
                         use image_dit::fast_model::{FastModel, GgufSource};
                         let mut cpus =
                             sched::placement::cluster_strided_cpus(&sched::online_allowed_cpus());
@@ -1601,7 +1658,9 @@ impl Job {
                             Ok("fused" | "graph")
                         );
                         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                        let planes = if metal {
+                        let planes = if resident {
+                            Some(dec.resident_metal()?(&latent)?)
+                        } else if metal {
                             Some(dec.decode_metal(&latent, 128, grid.0, grid.1, threads)?)
                         } else {
                             None
