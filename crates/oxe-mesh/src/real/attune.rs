@@ -25,6 +25,7 @@ fn compatible(stage: &GgufStage<'_>, model: Model<'_>) -> bool {
         && d.layers.iter().all(|l| matches!(l, LayerKind::Attention))
         && d.transformer.is_none()
         && !d.is_imrope
+        && d.rope_sections[3] == 0
         && d.n_rot > 0
         && d.n_rot <= d.head_dim
         && d.n_rot.is_multiple_of(2)

@@ -63,7 +63,7 @@ type Result<T> = std::result::Result<T, String>;
 type Row = Vec<f32>;
 type Batch = Vec<Row>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Shape {
     d: usize,
     vocab: usize,

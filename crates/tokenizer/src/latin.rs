@@ -114,7 +114,7 @@ pub fn classes(tok: &Tokenizer) -> Vec<Class> {
 }
 
 /// Strictly increasing original IDs. Padding has no ID and never participates in sampling.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CompactVocab {
     kept_ids: Vec<u32>,
     vocab: usize,

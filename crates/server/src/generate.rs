@@ -4531,7 +4531,9 @@ impl<E: Engine> Worker<E> {
                 .take(3)
                 .collect();
             tail.reverse();
-            run.dec.push(&tail[tokenizer::utf8_valid_prefix(&tail)..]);
+            let seed = &tail[tokenizer::utf8_valid_prefix(&tail)..];
+            run.seeded_tail = seed.len();
+            run.dec.push(seed);
             run.heal_prefix = Some(bytes.to_vec());
         }
         let done = self.gen_steps(tok, p, &mut run, on_partial, &mut || false)?;
@@ -4746,6 +4748,7 @@ impl<E: Engine> Worker<E> {
             spec_q: Default::default(),
             spec_used: 0,
             sampler: Sampler::with_prompt(p.sampling.clone(), prompt),
+            seeded_tail: 0,
             dec: StreamDecoder::default(),
             generated: String::new(),
             n_sent: 0,
@@ -4955,7 +4958,8 @@ impl<E: Engine> Worker<E> {
                     }],
                 });
             }
-            run.generated.push_str(&run.dec.push(&piece));
+            let decoded = run.decode_piece(&piece);
+            run.generated.push_str(&decoded);
             let incomplete = run.dec.has_pending();
             let mut has_next = true;
             let mut send = true;
@@ -5279,7 +5283,7 @@ impl<E: Engine> Worker<E> {
             }
             // process_token: append text, stop strings, send the partial
             let piece = piece_for(t);
-            let decoded = run.dec.push(&piece);
+            let decoded = run.decode_piece(&piece);
             if let Some(o) = &mut run.oracle {
                 o.commit(&decoded, t);
             }
@@ -5810,9 +5814,8 @@ impl<E: Engine> Worker<E> {
         let n_cached = run.n_cached;
         let n_decoded = run.n_decoded;
         let stop = run.stop;
-        let tail = run.dec.finish();
-        if stop != StopType::Word {
-            run.generated.push_str(&tail);
+        if stop != StopType::Word && run.seeded_tail == 0 {
+            run.generated.push_str(&run.dec.finish());
         }
         // active time only: the time suspended is fair_wait_ms
         let loop_ms =
@@ -6028,6 +6031,8 @@ pub struct GenRun {
     spec_q: std::collections::VecDeque<(u32, NextRow)>,
     spec_used: usize,
     sampler: Sampler,
+    // Pending bytes owned entirely by the prompt until output extends them.
+    seeded_tail: usize,
     dec: StreamDecoder,
     generated: String,
     n_sent: usize,
@@ -6075,6 +6080,13 @@ pub struct GenRun {
 }
 
 impl GenRun {
+    fn decode_piece(&mut self, piece: &[u8]) -> String {
+        if !piece.is_empty() {
+            self.seeded_tail = 0;
+        }
+        self.dec.push(piece)
+    }
+
     fn set_next_row(&mut self, row: NextRow, engine: &mut impl Engine) {
         match row {
             NextRow::Logits(r) => engine.recycle_logits(std::mem::replace(&mut self.logits, r)),
@@ -6196,12 +6208,15 @@ mod v055_ttft_tests {
     #[test]
     fn healing_stream_preserves_boundary_and_isolates_cache() {
         use tokenizer::gguf_meta::Meta;
-        for (prior, prefix, full, suffix) in [
-            ("P", "hel", "hello", "lo"),
-            ("P", "\"na", "\"name\":", "me\":"),
-            ("P", "Ã", "Ã©x", "éx"),
+        for (prior, prefix, full, winner, suffix) in [
+            ("P", "hel", "hello", 4, "lo"),
+            ("P", "\"na", "\"name\":", 4, "me\":"),
+            ("P", "Ã", "Ã©x", 4, "éx"),
             // E9 | 9B | AA is a single scalar split across three pieces.
-            ("é", "Ľ", "Ľªx", "雪x"),
+            ("é", "Ľ", "Ľªx", 4, "雪x"),
+            // Re-selecting the original token at the length limit adds no bytes.
+            ("P", "Ã", "Ã©x", 3, ""),
+            ("é", "Ľ", "Ľªx", 3, ""),
         ] {
             let pieces = ["<s>", "</s>", prior, prefix, full];
             let tok = Tokenizer::from_metadata(&std::collections::HashMap::from([
@@ -6220,7 +6235,7 @@ mod v055_ttft_tests {
                 ("tokenizer.ggml.eos_token_id".into(), Meta::UInt(1)),
             ]))
             .unwrap();
-            let mut w = Worker::new(StubEngine::new(128, 5, 1, vec![4]), 2);
+            let mut w = Worker::new(StubEngine::new(128, 5, 1, vec![winner]), 2);
             w.cache.park_budget = 1 << 20;
             let mut gp = GenParams {
                 n_predict: 1,
@@ -6237,12 +6252,12 @@ mod v055_ttft_tests {
                     true
                 })
                 .unwrap();
-            assert_eq!(healed.tokens, [4]);
+            assert_eq!(healed.tokens, [winner]);
             assert_eq!(stream, healed.text);
             assert_eq!(stream, suffix);
             let mut reconstructed = tok.decode_bytes(&[2, 3], false);
-            reconstructed.extend_from_slice(&tok.piece(4, false)[tok.piece(3, false).len()..]);
-            assert_eq!(reconstructed, tok.decode_bytes(&[2, 4], false));
+            reconstructed.extend_from_slice(&tok.piece(winner, false)[tok.piece(3, false).len()..]);
+            assert_eq!(reconstructed, tok.decode_bytes(&[2, winner], false));
             assert_eq!(cached, w.cache.tokens);
             gp.token_heal = false;
             assert_eq!(

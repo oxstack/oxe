@@ -69,7 +69,3 @@ flash-npu-device = ["flash-npu", "npu-device", "qwen4exp/npu-device"]
 [[example]]
 name = "resident_parity"
 required-features = ["resident"]
-
-[[test]]
-name = "env_documented"
-path = "../gguf/tests/env_documented.rs"

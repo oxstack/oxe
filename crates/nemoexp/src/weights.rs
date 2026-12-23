@@ -1360,7 +1360,7 @@ impl Weights {
         self.packed_only + self.experts.len()
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accelerator {
     Device,
     Emu,
