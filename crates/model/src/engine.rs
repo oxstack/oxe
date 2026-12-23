@@ -1993,6 +1993,10 @@ pub struct Engine<'a> {
     npu_verify_req: bool,
     #[cfg(feature = "npu-prefill")]
     pub(crate) batch_npu: bool,
+    // Published before the team starts so every residual producer and
+    // consumer agrees on whether the run needs float rows.
+    #[cfg(feature = "npu-prefill")]
+    verifying_on_npu: std::sync::atomic::AtomicBool,
     #[cfg(all(test, feature = "npu-prefill"))]
     batch_probe_quarter_tile: bool,
     /// v0.5.11 Nanbeige cascaded split-loop verify toggle (`false` = strict full 2-loop).
@@ -3252,6 +3256,8 @@ impl<'a> Engine<'a> {
             npu_verify_req: false,
             #[cfg(feature = "npu-prefill")]
             batch_npu: batch_npu_enabled(),
+            #[cfg(feature = "npu-prefill")]
+            verifying_on_npu: Default::default(),
             #[cfg(all(test, feature = "npu-prefill"))]
             batch_probe_quarter_tile: false,
             fast_loop1_cascade: false,
@@ -7144,7 +7150,12 @@ impl<'a> Engine<'a> {
             if self.tiles.rows != 0 {
                 self.tiles.head.store(0, Relaxed);
             }
+            #[cfg(feature = "npu-prefill")]
+            self.verifying_on_npu
+                .store(self.verify_on_npu(&run), Relaxed);
             pool.run_job(&|ctx| self.thread_run::<true>(ctx, &run, input, None));
+            #[cfg(feature = "npu-prefill")]
+            self.verifying_on_npu.store(false, Relaxed);
             return [u32::MAX; MAX_LANES];
         }
         self.dispatch_run(pool, &run);
@@ -7910,7 +7921,40 @@ impl<'a> Engine<'a> {
         if self.tiles.rows != 0 {
             self.tiles.head.store(0, Relaxed);
         }
+        #[cfg(feature = "npu-prefill")]
+        self.verifying_on_npu
+            .store(self.verify_on_npu(run), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run::<false>(ctx, run, &[], placement));
+        #[cfg(feature = "npu-prefill")]
+        self.verifying_on_npu.store(false, Relaxed);
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    fn verify_on_npu(&self, run: &Run<'_>) -> bool {
+        let active = run.toks.len();
+        self.plan.desc.n_recurrent() == 0
+            && !run.mtp
+            && !run.seed
+            && run.lane_offset == 0
+            && self.trace.is_none()
+            && active >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
+            && self.npu_prefill.as_ref().is_some_and(|p| {
+                if let Some(ms) = run.multi_slot {
+                    // Approximate HMX is never a strict target. Only dispatch
+                    // homogeneous relaxed batches with a full hardware tile.
+                    let min_rows = 32;
+                    #[cfg(test)]
+                    let min_rows = if self.batch_probe_quarter_tile {
+                        8
+                    } else {
+                        min_rows
+                    };
+                    self.batch_npu && self.is_fast_mode() && ms.n_seqs >= 2 && active >= min_rows
+                } else {
+                    self.plan.desc.n_expert == 0
+                        && p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws)
+                }
+            })
     }
 
     fn thread_run<const SHARD: bool>(
@@ -7966,29 +8010,7 @@ impl<'a> Engine<'a> {
         let mut skip_next_attn_out = false;
         let mut skip_next_dense_down = false;
         #[cfg(feature = "npu-prefill")]
-        let npu_dense_verify = self.plan.desc.n_recurrent() == 0
-            && !run.mtp
-            && !run.seed
-            && run.lane_offset == 0
-            && self.trace.is_none()
-            && active >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
-            && self.npu_prefill.as_ref().is_some_and(|p| {
-                if let Some(ms) = run.multi_slot {
-                    // Approximate HMX is never a strict target. Only dispatch
-                    // homogeneous relaxed batches with a full hardware tile.
-                    let min_rows = 32;
-                    #[cfg(test)]
-                    let min_rows = if self.batch_probe_quarter_tile {
-                        8
-                    } else {
-                        min_rows
-                    };
-                    self.batch_npu && self.is_fast_mode() && ms.n_seqs >= 2 && active >= min_rows
-                } else {
-                    self.plan.desc.n_expert == 0
-                        && p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws)
-                }
-            });
+        let npu_dense_verify = self.verifying_on_npu.load(Relaxed);
         #[cfg(not(feature = "npu-prefill"))]
         let npu_dense_verify = false;
         for (pi, phase) in run.phases.iter().enumerate() {
@@ -8474,7 +8496,11 @@ impl<'a> Engine<'a> {
     #[inline]
     fn only_q8k(&self, w: &WeightRef) -> bool {
         #[cfg(feature = "npu-prefill")]
-        if self.npu_prefill.is_some() {
+        if self
+            .npu_prefill
+            .as_ref()
+            .is_some_and(|p| self.verifying_on_npu.load(Relaxed) || p.cpu_f32_selected(w.ptr, true))
+        {
             return false;
         }
         self.cpu_projection_available() && !w.is_f32() && w.qtype().act() == ActType::Q8K
