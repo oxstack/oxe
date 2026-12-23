@@ -12,9 +12,12 @@ pub(super) enum Mode {
 
 impl Mode {
     pub(super) fn from_env(d: &ModelDesc) -> Self {
-        match std::env::var("OXE_COHORT_KV").as_deref() {
-            Ok("1") => Self::On,
-            Ok("auto") | Err(_)
+        let raw = std::env::var("OXE_COHORT_KV")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+        match raw.as_deref() {
+            Some("1") => Self::On,
+            Some("auto") | None
                 if cfg!(target_os = "linux")
                     && d.arch == "minicpm5_moe"
                     && (d.n_head, d.n_head_kv, d.head_dim, d.n_layer, d.n_embd)

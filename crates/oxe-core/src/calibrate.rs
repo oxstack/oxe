@@ -459,7 +459,11 @@ impl std::str::FromStr for PlanProfile {
             if p.gpu_cpu_split_pct > 0 && fields.get("accelerator").is_none() {
                 p.accelerator = Accelerator::Adreno;
             }
-            if p.forecast.is_none() && fields.get("expected_reuse").is_some() {
+            if p.forecast.is_none()
+                && fields.get("expected_reuse").is_some_and(|v| !v.is_null())
+                && fields.get("saved_ms_per_run").is_some_and(|v| !v.is_null())
+                && fields.get("pack_ms").is_some_and(|v| !v.is_null())
+            {
                 p.forecast = Some(serde_json::from_value(fields)?);
             }
         }
@@ -543,6 +547,11 @@ fn plan_schema() {
     p.schema = 4;
     p.gpu_cpu_split_pct = 0;
     assert!(p.to_string().parse::<PlanProfile>().is_err());
+    let partial_legacy: PlanProfile = r#"{"schema":2,"core_team":8,"expected_reuse":null}"#
+        .parse()
+        .unwrap();
+    assert_eq!(partial_legacy.core_team, 8);
+    assert!(partial_legacy.forecast.is_none());
 }
 
 #[test]

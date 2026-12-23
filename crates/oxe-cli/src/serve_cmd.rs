@@ -596,8 +596,14 @@ async fn handle(
                     .is_some_and(|w| w.decoding.load(Ordering::Acquire))
             {
                 status["active_backend"] = json!("CPU");
+                if let Some(silicon) = status["throughput"]["silicon"].as_object_mut() {
+                    silicon.insert("active_backend".into(), json!("CPU"));
+                }
             }
             status["mesh_peers"] = json!(peers);
+            if let Some(silicon) = status["throughput"]["silicon"].as_object_mut() {
+                silicon.insert("mesh_peers".into(), json!(peers));
+            }
             json_response(StatusCode::OK, status)
         }
         (&Method::GET, "/props" | "/_local/status") => {
@@ -2403,6 +2409,9 @@ fn child_environment(lookup: impl Fn(&str) -> Option<String>) -> BTreeMap<String
         "XDG_CONFIG_HOME",
         "LANG",
         "LC_ALL",
+        "FASTRPC_LIB",
+        "DSP_LIBRARY_PATH",
+        "OXF_IO",
     ]
     .into_iter()
     .chain(server::startup_check::runtime_keys())
@@ -4651,10 +4660,21 @@ margin_bytes = 1
     #[test]
     fn documented_runtime_environment_survives_scrubbing() {
         let host = super::Host::with_child_env(long_context_config(), None, |key| {
-            (key.starts_with("OX") || key == "SSH_AUTH_SOCK").then(|| format!("value-{key}"))
+            (key.starts_with("OX")
+                || matches!(key, "FASTRPC_LIB" | "DSP_LIBRARY_PATH" | "SSH_AUTH_SOCK"))
+            .then(|| format!("value-{key}"))
         })
         .unwrap();
         let env = &host.models["demo"].config.environment;
+        for key in ["FASTRPC_LIB", "DSP_LIBRARY_PATH", "OXF_IO"] {
+            let value = format!("value-{key}");
+            assert_eq!(host.base_environment.get(key), Some(&value), "{key}");
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(key)).and_then(|v| v.to_str()),
+                Some(value.as_str()),
+                "{key}"
+            );
+        }
         for key in server::startup_check::runtime_keys() {
             let value = format!("value-{key}");
             assert_eq!(host.base_environment.get(key), Some(&value), "{key}");

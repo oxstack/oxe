@@ -46,7 +46,7 @@ fn serve_emits_one_warning_without_values() {
         .env_clear()
         .env("HOME", dir.path())
         .env("OXE_DEFINED", "parent")
-        .env("OXE_VK_EXAMPLE", "1")
+        .env("OXE_VK_ATTN_F16", "1")
         .env("OXN_ATTENDED", "1")
         .env("OXE_UNKNOWN", "private-value")
         .env("OXN_UNKNOWN", "private-value")
@@ -68,7 +68,7 @@ fn serve_emits_one_warning_without_values() {
     for omitted in [
         "private-value",
         "OXE_DEFINED",
-        "OXE_VK_EXAMPLE",
+        "OXE_VK_ATTN_F16",
         "OXN_ATTENDED",
     ] {
         assert!(!stderr.contains(omitted), "{stderr}");
