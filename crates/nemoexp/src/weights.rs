@@ -2265,9 +2265,12 @@ pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
     }
 }
 pub(crate) fn slots(bytes: u64, positions: usize, avail: u64) -> usize {
-    (avail.saturating_sub(bytes + positions as u64 * kv_budget_mode(kv_mode()) + RESERVE)
-        / Descriptor::expert_bytes(1).unwrap() as u64)
-        .min(29 * 512) as usize
+    let remaining = avail
+        .min(crate::slru_pool::ENGINE_BYTES)
+        .saturating_sub(bytes)
+        .saturating_sub((positions as u64).saturating_mul(kv_budget_mode(kv_mode())))
+        .saturating_sub(RESERVE);
+    crate::slru_pool::capacity(remaining, Descriptor::expert_bytes(1).unwrap() as u64)
 }
 pub(crate) fn prefill_scratch(batch: usize, fleet_or_hmx: bool, mixer_tile: usize) -> u64 {
     // One shared cache lock serializes forwards. Reserve wide scratch before
