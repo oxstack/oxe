@@ -1969,6 +1969,7 @@ pub(crate) async fn run_choices<E: Engine>(
     n: usize,
     mut render: impl FnMut(&mut GenResult) -> Result<Json, Reply>,
 ) -> Reply {
+    let clock = oxe_core::receipt::RequestClock::start();
     let queued = std::time::Instant::now();
     let work = st.begin_work();
     let owner = st;
@@ -2034,7 +2035,7 @@ pub(crate) async fn run_choices<E: Engine>(
     }
     totals.draft_n = results.iter().map(|r| r.timings.draft_n).sum();
     totals.draft_n_accepted = results.iter().map(|r| r.timings.draft_n_accepted).sum();
-    crate::decision::record_text(owner, &totals);
+    crate::decision::record_text(owner, &totals, clock, false);
     response["timings"] = api::timings_json(&totals);
     response["timings"]["evaluated_prompt_tokens"] = evaluated.into();
     Reply::Json(200, response)
@@ -2047,6 +2048,7 @@ async fn run_final<E: Engine>(
     gp: GenParams,
     digest: Option<crate::prefix_store::Sha256>,
 ) -> Result<GenResult, GenError> {
+    let memo_clock = oxe_core::receipt::RequestClock::start();
     let mut miss = None;
     if let (Some(memo), Some(key)) = (
         &st.memo,
@@ -2054,7 +2056,7 @@ async fn run_final<E: Engine>(
     ) {
         let (epoch, hit) = memo.lock().unwrap().lookup(&key, &gp);
         if let Some(result) = hit {
-            crate::decision::record_text(st, &result.timings);
+            crate::decision::record_text(st, &result.timings, memo_clock, true);
             return Ok(result);
         }
         miss = Some((memo, epoch, key));
@@ -2079,6 +2081,7 @@ where
     F: FnMut(Partial) -> bool + Send + 'static,
 {
     // `timings.queue_ms`: from here until the generation first holds the worker
+    let clock = oxe_core::receipt::RequestClock::start();
     let queued = std::time::Instant::now();
     let flag = gp
         .cancel
@@ -2132,7 +2135,7 @@ where
     });
     guard.1 = true;
     if let Ok(result) = &r {
-        crate::decision::record_text(&owner, &result.timings);
+        crate::decision::record_text(&owner, &result.timings, clock, false);
     }
     r
 }

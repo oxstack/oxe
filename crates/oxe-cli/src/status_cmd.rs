@@ -369,11 +369,26 @@ pub fn decisions(args: &[String]) -> Result<(), String> {
     }
     for row in rows {
         let field = |key: &str| row[key].as_str().unwrap_or("unknown");
-        let state = match row["receipt"]["fallback_reason"].as_str() {
+        let mut state = match row["receipt"]["fallback_reason"].as_str() {
             Some(reason) if reason != "Incomplete" => format!("fallback ({reason})"),
             _ if row["warm"] == true => "warm".to_owned(),
             _ => "cold".to_owned(),
         };
+        let r = &row["receipt"];
+        if r["status"] == "Complete" {
+            let (value, unit) = if let Some(ms) = r["image_ms"].as_f64() {
+                (ms, "ms")
+            } else {
+                (r["tok_per_s"].as_f64().unwrap_or_default(), "tok/s")
+            };
+            state.push_str(&format!(
+                " Complete {value:.2} {unit} {:.3}% unexplained",
+                r["unexplained_pct"].as_f64().unwrap_or_default()
+            ));
+            if let Some(fp) = r["calibration_fingerprint"].as_str() {
+                state.push_str(&format!(" profile {fp}"));
+            }
+        }
         println!(
             "#{} {} {} {} {state} — {}",
             row["seq"],

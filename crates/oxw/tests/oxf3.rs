@@ -97,6 +97,15 @@ fn immutable_publication_quota_and_corruption() {
     let mut reader = File::open(&path).unwrap();
     let (manifest, start) = verify(&mut reader, src.digest()).unwrap();
     assert_eq!(manifest.extent.source_offset, 432);
+    let mut mapped = fs::read(&path).unwrap();
+    let (_, panel) = verified_panel(&mapped, src.digest()).unwrap();
+    assert_eq!(panel.as_ptr(), mapped[start as usize..].as_ptr());
+    assert_eq!(panel.len(), 144);
+    mapped[0] ^= 1;
+    assert!(verified_panel(&mapped, src.digest()).is_err());
+    mapped[0] ^= 1;
+    mapped[start as usize] ^= 1;
+    assert!(verified_panel(&mapped, src.digest()).is_err());
     assert_eq!(start, 4096);
     assert!(verify(&mut reader, [0; 32]).is_err());
     assert!(publish(d, &mut src, root.clone(), COST, quota * 2).is_err());
@@ -263,4 +272,37 @@ fn native_panel_cache_preserves_expert_and_strip_offsets() {
         unpack(Layout::HmxV73Tile, 32, 512, &panel).unwrap(),
         bytes[96 * 288..]
     );
+}
+
+#[test]
+fn smmla_pair_order_and_panel_header() {
+    let layout = Layout::OryonSmmla;
+    let bytes: Vec<_> = (0..576).map(|i| i as u8).collect();
+    let packed = pack(layout, 4, 144, &bytes).unwrap();
+    assert_eq!(&packed[..8], &bytes[..8]);
+    assert_eq!(&packed[8..16], &bytes[144..152]);
+    assert_eq!(&packed[16..24], &bytes[8..16]);
+    assert_eq!(unpack(layout, 4, 144, &packed).unwrap(), bytes);
+    assert!(pack(layout, 3, 192, &bytes).is_err());
+    assert!(pack(layout, 4, 143, &bytes).is_err());
+    let dir = tempdir().unwrap();
+    let (_, mut root) = fixture();
+    let mut f = tempfile().unwrap();
+    f.write_all(&bytes).unwrap();
+    let mut source = Source::bind(f).unwrap();
+    root.source_digest = source.digest();
+    root.tensors[0].shape = [1, 4, 144];
+    root.tensors[0].dtype = Dtype::I8;
+    root.variant.layout = layout;
+    root.extent = Oxf3Extent::rows(0, 0, 0, 4, 128);
+    let path = publish(dir.path(), &mut source, root, COST, 8192)
+        .unwrap()
+        .unwrap();
+    let mapped = fs::read(&path).unwrap();
+    assert_eq!(verified_panel(&mapped, source.digest()).unwrap().1, packed);
+    let mut reader = File::open(path).unwrap();
+    let (manifest, start) = verify(&mut reader, source.digest()).unwrap();
+    assert_eq!(start % 16, 0);
+    assert_eq!(manifest.extent.strides, [[288, 16], [0, 0]]);
+    assert_eq!(manifest.extent.crc32, Some(crc32fast::hash(&packed)));
 }

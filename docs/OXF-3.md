@@ -38,13 +38,29 @@ and quantization block stride in bytes.
 | ABI 1 layout | First plane | Second plane | Tail |
 | --- | --- | --- | --- |
 | GpuVec4Aligned | 128 nibble bytes per 256 weights | Two binary16 factors and 12 scale/min bytes per block, forming one 16-byte record | None |
+| OryonSmmla | Two signed I8 rows interleaved in eight-column groups | None | None |
 | Mxfp4PlusEmax | 16 nibble bytes per 32 weights | One E8M0 byte per block | Zero pad to 128 bytes, then 128 bytes of tile maxima |
 
 For MXFP4 each maximum covers up to 32 successive rows of the selected
 expert. A panel holds at most 4096 rows. Reserved scale 255 is preserved in
-the scale plane and excluded from maxima. Empty slots are zero. Both
-layouts preserve the source bits. HMX, SMMLA and quantized provenance
+the scale plane and excluded from maxima. Empty slots are zero. All
+layouts preserve the source bits. HMX and quantized provenance
 have schema entries only. The packer rejects unsupported combinations.
+
+For SMMLA, select an even number of rows with K divisible by eight.
+Each 16-byte operand holds eight consecutive weights of the first row
+then eight of its partner. The two strides advance one row pair and one
+operand respectively. Accumulation is I32. GPU panels align both Q4_K
+planes to vec4 boundaries for Metal and Adreno. New panels include an
+extent CRC32. Readers also accept older manifests without this field and
+always check the BLAKE3 digests. Older strict readers may reject manifests
+with the additional field.
+
+`verified_panel` returns a borrowed payload from a complete immutable
+mapping after header, length, alignment and integrity checks. Keep the
+mapping alive through the last fence. Apple Silicon consumers must match
+the specific layout and kernel ABI before binding the bytes. SME2 kernel
+qualification remains device-specific.
 
 ## Publication and reuse
 
@@ -70,3 +86,19 @@ the recommendations and capture the measurements in one run.
 Measure with an optimized build inside the intended memory limits.
 The values are recommendations. Saving a file leaves running services
 and their admission limits unchanged.
+
+`oxe calibrate --plan --json` measures each available team in the fixed
+sweep, including 6, 7, 8, 10 and 12 where available. The highest measured
+stream bandwidth selects `core_team`. The command atomically writes a
+schema 2 profile to `oxe/plan.json` in the config directory. Use
+`--write PATH` to save an independent candidate and `oxe settings plan
+[PATH]` to validate and display it. A legacy JSON report with `workers`
+is readable as schema 1. The flat `oxe.toml` workflow is unchanged.
+
+Supply independently measured policies with `--ycol-3pd` (three sessions
+instead of the default four), `--prfm-distance BYTES` and
+`--gpu-cpu-split PCT` (0 through 50, rounded down to whole 128-row tiles).
+Defaults leave prefetch distance and split at zero. The offline CPU sweep
+does not benchmark accelerators. A decision log reads the default profile
+once at creation and reports its canonical fingerprint. The fingerprint
+identifies the loaded recommendation. It does not certify kernel selection.

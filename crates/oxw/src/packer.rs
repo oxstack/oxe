@@ -45,6 +45,7 @@ impl Geometry {
     fn new(layout: Layout, rows: usize, cols: usize) -> Result<Self> {
         let (width, nibbles, meta) = match layout {
             Layout::GpuVec4Aligned | Layout::HmxV73Tile => (256, 128, 16),
+            Layout::OryonSmmla if rows.is_multiple_of(2) => (8, 8, 0),
             Layout::Mxfp4PlusEmax => (32, 16, 1),
             _ => return Err("unsupported OXF-3 packer".into()),
         };
@@ -192,6 +193,18 @@ pub fn pack(layout: Layout, rows: usize, cols: usize, src: &[u8]) -> Result<Vec<
         return Ok(hmx_q4k(src, cols, false));
     }
     let mut out = vec![0; g.bytes];
+    if layout == Layout::OryonSmmla {
+        for (pair, tile) in src
+            .chunks_exact(2 * cols)
+            .zip(out.chunks_exact_mut(2 * cols))
+        {
+            for (i, op) in tile.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                op[..8].copy_from_slice(&pair[i * 8..][..8]);
+                op[8..].copy_from_slice(&pair[cols + i * 8..][..8]);
+            }
+        }
+        return Ok(out);
+    }
     let (values, scales) = out.split_at_mut(g.scales);
     for (i, b) in src.chunks_exact(q + m).enumerate() {
         values[i * q..][..q].copy_from_slice(&b[m..]);
@@ -211,6 +224,19 @@ pub fn unpack(layout: Layout, rows: usize, cols: usize, packed: &[u8]) -> Result
         return Ok(hmx_q4k(packed, cols, true));
     }
     let (q, m) = (g.nibbles, g.meta);
+    if layout == Layout::OryonSmmla {
+        let mut out = vec![0; g.bytes];
+        for (pair, tile) in out
+            .chunks_exact_mut(2 * cols)
+            .zip(packed.chunks_exact(2 * cols))
+        {
+            for (i, op) in tile.as_chunks::<16>().0.iter().enumerate() {
+                pair[i * 8..][..8].copy_from_slice(&op[..8]);
+                pair[cols + i * 8..][..8].copy_from_slice(&op[8..]);
+            }
+        }
+        return Ok(out);
+    }
     let mut src = Vec::with_capacity(g.blocks * (q + m));
     for i in 0..g.blocks {
         src.extend_from_slice(&packed[g.scales + i * m..][..m]);
@@ -234,6 +260,7 @@ impl Oxf3Root {
         let layout = self.variant.layout;
         let (dtype, width, q, m) = match layout {
             Layout::GpuVec4Aligned | Layout::HmxV73Tile => (Dtype::Q4K, 256, 128, 16),
+            Layout::OryonSmmla => (Dtype::I8, 8, 8, 0),
             Layout::Mxfp4PlusEmax => (Dtype::Mxfp4, 32, 16, 1),
             _ => return Err("unimplemented kernel layout".into()),
         };
@@ -251,6 +278,7 @@ impl Oxf3Root {
         let blocks = cols / width;
         let row_bytes = blocks * (q + m);
         ensure((experts * rows).checked_mul(row_bytes) == Some(t.bytes))?;
+        let paired = layout == Layout::OryonSmmla;
         Ok(Oxf3Extent {
             tensor: e.tensor,
             expert: e.expert,
@@ -261,14 +289,17 @@ impl Oxf3Root {
             strides: if layout == Layout::HmxV73Tile {
                 // Both components share the same 8-row record and block stride.
                 [[blocks * 1152, 1152]; 2]
+            } else if paired {
+                [[2 * cols, 16], [0, 0]]
             } else {
                 [[blocks * q, q], [blocks * m, m]]
             },
             storage: dtype,
-            accumulation: Dtype::F32,
+            accumulation: if paired { Dtype::I32 } else { Dtype::F32 },
             permutation: [0, 1],
             padding: [0, 0],
-            scale_block: [1, width as u32],
+            scale_block: if paired { [0, 0] } else { [1, width as u32] },
+            crc32: e.crc32,
             alignment: e.alignment,
             byte_length: g.bytes as u64,
             digest: e.digest,
@@ -284,6 +315,24 @@ fn offset(len: usize, alignment: u32) -> usize {
 /// Callers must also match graph, tokenizer, features and working set before use.
 pub fn verify(file: &mut File, source: Digest) -> Result<(Oxf3Root, u64)> {
     file.rewind()?;
+    let (root, start) = header(file, file.metadata()?.len(), source)?;
+    let mut data = vec![0; root.extent.byte_length.try_into()?];
+    file.read_exact(&mut data)?;
+    payload(&root, &data)?;
+    Ok((root, start as u64))
+}
+
+/// Borrow directly from an immutable mapping. Keep it alive until the last
+/// device fence retires. As with verify, check ISA and graph before dispatch.
+pub fn verified_panel(mut mapping: &[u8], source: Digest) -> Result<(Oxf3Root, &[u8])> {
+    let len = mapping.len() as u64;
+    let (root, _) = header(&mut mapping, len, source)?;
+    ensure(mapping.as_ptr().align_offset(16) == 0)?;
+    payload(&root, mapping)?;
+    Ok((root, mapping))
+}
+
+fn header(file: &mut impl Read, file_len: u64, source: Digest) -> Result<(Oxf3Root, usize)> {
     let mut header = [0; HEADER];
     file.read_exact(&mut header)?;
     ensure(header[..4] == MAGIC)?;
@@ -296,16 +345,21 @@ pub fn verify(file: &mut File, source: Digest) -> Result<(Oxf3Root, u64)> {
     let e = &root.extent;
     ensure(root.source_digest == source && root.describe()? == *e)?;
     let start = offset(len, e.alignment);
-    ensure(file.metadata()?.len() == start as u64 + e.byte_length)?;
+    ensure(file_len == start as u64 + e.byte_length)?;
     let mut gap = vec![0; start - HEADER - len];
     file.read_exact(&mut gap)?;
     ensure(gap.iter().all(|&b| b == 0))?;
-    let mut data = vec![0; e.byte_length as usize];
-    file.read_exact(&mut data)?;
-    ensure(blake3::hash(&data).as_bytes() == &e.digest)?;
+    Ok((root, start))
+}
+
+fn payload(root: &Oxf3Root, data: &[u8]) -> Result<()> {
+    let e = &root.extent;
+    if let Some(crc) = e.crc32 {
+        ensure(crc32fast::hash(data) == crc)?;
+    }
+    ensure(blake3::hash(data).as_bytes() == &e.digest)?;
     let [rows, cols] = e.logical_shape;
-    Geometry::new(root.variant.layout, rows as usize, cols as usize)?.validate_sidecar(&data)?;
-    Ok((root, start as u64))
+    Geometry::new(root.variant.layout, rows.try_into()?, cols.try_into()?)?.validate_sidecar(data)
 }
 
 /// Pack from an immutable source. Quota covers all regular files in this
@@ -321,6 +375,7 @@ pub fn publish(
     // A zero digest gives the smallest possible JSON envelope. Reject
     // impossible quotas before reading weights, then charge the exact size.
     root.extent.digest = [0; 32];
+    root.extent.crc32 = None;
     let e = &root.extent;
     let worth = |bytes| {
         should_pack(
@@ -360,6 +415,7 @@ pub fn publish(
     let [rows, cols] = e.logical_shape;
     let packed = pack(root.variant.layout, rows as usize, cols as usize, &data)?;
     drop(data);
+    root.extent.crc32 = Some(crc32fast::hash(&packed));
     root.extent.digest = *blake3::hash(&packed).as_bytes();
     let json = serde_json::to_vec(&root)?;
     ensure(json.len() <= MAX_MANIFEST)?;

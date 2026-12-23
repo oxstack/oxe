@@ -20,7 +20,9 @@ pub enum SourceKind {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Layout {
     HmxV73Tile,
+    /// Q4_K blocks with aligned 128-byte values and 16-byte metadata planes.
     GpuVec4Aligned,
+    /// Signed I8 row pairs interleaved at K=8, 16 bytes per SMMLA operand.
     OryonSmmla,
     Mxfp4PlusEmax,
 }
@@ -81,6 +83,9 @@ pub struct Oxf3Extent {
     pub scale_block: [u32; 2],
     pub alignment: u32,
     pub byte_length: u64,
+    /// Optional for legacy panels. BLAKE3 remains mandatory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32: Option<u32>,
     pub digest: Digest,
 }
 
@@ -214,6 +219,7 @@ impl Oxf3Extent {
             padding: [0; 2],
             scale_block: [0; 2],
             byte_length: 0,
+            crc32: None,
             digest: [0; 32],
         }
     }

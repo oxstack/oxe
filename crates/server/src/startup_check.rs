@@ -515,7 +515,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_IDEOGRAM_ATTN", Kind::Bool01),
     ("OXE_IMAGE_HMX_FAST_EXP", Kind::Bool01),
     ("OXE_KLEIN_FBC", Kind::NonnegativeF32),
-    ("OXE_KLEIN_ATTN", Kind::Bool01),
+    ("OXE_KLEIN_ATTN", Kind::Word(&["0", "1", "f16"])),
     ("OXE_KLEIN_SWIGLU", Kind::Bool01),
     ("OXE_VAE_I8_ATTN", Kind::Bool01),
     ("OXE_VAE_VULKAN", Kind::Bool01),
@@ -1393,5 +1393,13 @@ fn launch_policy_values_pass_startup_validation() {
         assert!(!check_env(&[("OXE_DFLASH2_CONF_THRESH".into(), v.into())])
             .errors
             .is_empty());
+    }
+}
+
+#[test]
+fn klein_attention_precision() {
+    for value in ["0", "1", "f16", "f32"] {
+        let report = check_env(&[("OXE_KLEIN_ATTN".into(), value.into())]);
+        assert_eq!(report.errors.is_empty(), value != "f32");
     }
 }

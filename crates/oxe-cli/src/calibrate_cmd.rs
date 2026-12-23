@@ -1,10 +1,12 @@
 use oxe_control::settings::write_calibration;
-use oxe_core::calibrate::{calibrate, CalibrationReport};
+use oxe_core::calibrate::{calibrate, CalibrationReport, PlanProfile};
 use serde_json::{json, Value};
 use std::path::Path;
 
-const HELP: &str = "usage: oxe calibrate [--write PATH] [--json] [--verbose]
-Measure memory speed on Linux and preview oxe.toml. Use --write oxe.toml to save it.";
+const HELP: &str = "usage: oxe calibrate [--plan] [--write PATH] [--json] [--verbose]
+Measure memory speed on Linux and preview oxe.toml. Use --write oxe.toml to save it.
+--plan saves a whole-plan profile (default oxe/plan.json in the config directory).
+Set measured device policy with --ycol-3pd, --prfm-distance BYTES and --gpu-cpu-split PCT (0..50).";
 
 fn hardware(compatible: &[u8]) -> &'static str {
     for id in compatible.split(|&b| b == 0) {
@@ -42,6 +44,8 @@ fn report(r: &CalibrationReport, chip: &str) -> Value {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut args = args.iter();
+    let mut plan = false;
+    let (mut ycol, mut prfm, mut split) = (false, None, None);
     let (mut json, mut verbose, mut path) = (false, false, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -49,6 +53,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 path = Some(
                     args.next()
                         .filter(|v| !v.starts_with('-') && !v.is_empty())
+                        .ok_or(HELP)?,
+                )
+            }
+            "--plan" => plan = true,
+            "--ycol-3pd" => ycol = true,
+            "--prfm-distance" if prfm.is_none() => {
+                prfm = Some(args.next().ok_or(HELP)?.parse::<u32>().map_err(|_| HELP)?)
+            }
+            "--gpu-cpu-split" if split.is_none() => {
+                split = Some(
+                    args.next()
+                        .and_then(|x| x.parse::<u8>().ok())
+                        .filter(|x| *x <= 50)
                         .ok_or(HELP)?,
                 )
             }
@@ -61,11 +78,38 @@ pub fn run(args: &[String]) -> Result<(), String> {
             _ => return Err(HELP.into()),
         }
     }
+    if !plan && (ycol || prfm.is_some() || split.is_some()) {
+        return Err(HELP.into());
+    }
     if !cfg!(target_os = "linux") {
         return Err("Calibration currently requires Linux.".into());
     }
     let chip = hardware(&std::fs::read("/proc/device-tree/compatible").unwrap_or_default());
     let r = calibrate().map_err(|e| format!("Cannot measure this system: {e}"))?;
+    if plan {
+        let mut profile = PlanProfile::measured(&r);
+        profile.ycol_3pd = ycol;
+        profile.prfm_distance_bytes = prfm.unwrap_or_default();
+        profile.gpu_cpu_split_pct = split.unwrap_or_default();
+        let default = oxe_control::settings::config().with_file_name("plan.json");
+        if path.is_none() {
+            std::fs::create_dir_all(default.parent().unwrap()).map_err(|e| e.to_string())?;
+        }
+        let dest = path.map(Path::new).unwrap_or(&default);
+        write_calibration(dest, &profile).map_err(|e| format!("Cannot save plan: {e}"))?;
+        if json {
+            let mut value = report(&r, chip);
+            value["plan"] = json!(profile);
+            value["fingerprint"] = profile.fingerprint().into();
+            println!("{value}");
+        } else {
+            println!(
+                "Saved plan {profile}\nFingerprint {}",
+                profile.fingerprint()
+            );
+        }
+        return Ok(());
+    }
     let body = r.config.to_string();
     if let Some(p) = path {
         write_calibration(Path::new(p), &r.config)
@@ -109,6 +153,7 @@ fn generic_labels_and_arguments() {
         "Snapdragon X Plus"
     );
     assert_eq!(hardware(b"qcom,x1e80100"), "Snapdragon X Elite");
+    assert!(run(&["--plan".into(), "--gpu-cpu-split".into(), "51".into()]).is_err());
     assert!(run(&["--write".into(), "--json".into()]).is_err());
 }
 
@@ -123,4 +168,18 @@ fn calibration_file_round_trip() {
     assert_eq!(read_calibration::<EngineConfig>(&file).unwrap(), config);
     std::fs::write(&file, "workers=0\nmemory_bytes=123").unwrap();
     assert!(read_calibration::<EngineConfig>(&file).is_err());
+}
+
+#[test]
+fn atomic_plan_round_trip() {
+    use oxe_control::settings::read_calibration;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("plan.json");
+    let mut p:PlanProfile=r#"{"schema":2,"core_team":7,"ycol_3pd":true,"prfm_distance_bytes":256,"gpu_cpu_split_pct":25}"#.parse().unwrap();
+    write_calibration(&file, &p).unwrap();
+    let original = read_calibration::<PlanProfile>(&file).unwrap();
+    assert_eq!(original, p);
+    p.gpu_cpu_split_pct = 100;
+    assert!(write_calibration(&file, &p).is_err());
+    assert_eq!(read_calibration::<PlanProfile>(&file).unwrap(), original);
 }

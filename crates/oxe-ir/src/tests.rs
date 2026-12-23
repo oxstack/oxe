@@ -54,7 +54,12 @@ fn parity(g: SemanticGraph, p: PhysicalPlan) {
         assert_eq!(receipt.tile_count, 26 * 16 + 4);
         assert_eq!(receipt.copied_bytes, 864);
     } else {
-        assert_eq!(receipt.copied_bytes, 40 * n as u64 * 4);
+        let copies = g
+            .regions
+            .iter()
+            .filter(|r| matches!(r.op, MacroOp::GatedAttn { .. } | MacroOp::SparseAttn { .. }))
+            .count();
+        assert_eq!(receipt.copied_bytes, (copies * n * 4) as u64);
     }
     assert_eq!(arena, intermediate);
     println!(
@@ -166,7 +171,10 @@ fn overhead() {
         }
         direct.sort_by(f64::total_cmp);
         replay.sort_by(f64::total_cmp);
+        let ns_op = (replay[10] - direct[10]) / steps.len() as f64;
+        println!("dispatch delta {ns_op:.3} ns/op");
         println!("rows={rows} iterations={iterations} samples=21 direct={:.2} ns tape+receipt={:.2} ns delta={:+.3}%",direct[10],replay[10],100.*(replay[10]/direct[10]-1.));
+        assert!(ns_op < 1000. && replay[10] <= direct[10] * 1.005);
     }
 }
 
@@ -218,6 +226,29 @@ fn invalid_extents_and_shape_mismatch() {
             }
             .bytes(),
             Err(Error::Graph)
+        );
+    }
+}
+
+#[test]
+fn family_reservations() {
+    use family::Family::*;
+    assert_eq!(std::mem::size_of::<TapeStep>(), 64);
+    for (family, peak) in [
+        (MiniCpm5, 1024),
+        (Flux2Klein, 704),
+        (Qwen4Fitq2, 1024),
+        (Nano95B, 1024),
+    ] {
+        assert!(matches!(
+            family.compile(16, KEY, peak - 1),
+            Err(Error::Budget)
+        ));
+        let program = family.compile(16, KEY, peak).unwrap();
+        assert_eq!(program.peak, peak);
+        parity(
+            family.graph(16).unwrap(),
+            family.plan(16, KEY, peak).unwrap(),
         );
     }
 }

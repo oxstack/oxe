@@ -1,5 +1,5 @@
 //! Fixed-weight pilot kernels, eight channels per row. This ABI is
-//! deliberately closed over the two adapters, not a GGUF loader.
+//! deliberately closed over the pilot adapters, not a GGUF loader.
 use crate::{
     adapters::{klein, minicpm5},
     graph::*,
@@ -29,6 +29,12 @@ pub fn bind(
     let mut catalog = vec![];
     for &op in ops {
         let id = match op {
+            crate::family::GDN => 9,
+            crate::family::GDP => 10,
+            crate::family::QSA => 11,
+            crate::family::DSA => 12,
+            crate::family::QMOE => 13,
+            crate::family::NMOE => 14,
             klein::DOUBLE => 6,
             klein::SINGLE => 7,
             klein::DECODE => 8,
@@ -50,7 +56,7 @@ pub fn bind(
             kernel: KernelId(id.try_into().unwrap()),
             run,
             scratch: match id {
-                3 => t.bytes()?,
+                3 | 11 | 12 => t.bytes()?,
                 8 => 6 * 32,
                 _ => 0,
             },
@@ -59,7 +65,7 @@ pub fn bind(
             // INT8 tiles stage four rows, two halo rows (except the
             // zero-padded right edge), and save the next left halo.
             copied_bytes: match id {
-                3 => t.bytes()?,
+                3 | 11 | 12 => t.bytes()?,
                 8 => (u64::from(t.rows) / 4 * 7).saturating_sub(1) * 32,
                 _ => 0,
             },
@@ -100,9 +106,10 @@ fn run(s: &TapeStep, arena: &mut [u8]) -> Result<(), Fault> {
         }
         return Ok(());
     }
-    if id == 3 {
+    if matches!(id, 3 | 11 | 12) {
         tmp[..x.len()].copy_from_slice(x)
     }
+    let mut state = [0f32; 8];
     for (r, row) in x.as_chunks_mut::<32>().0.iter_mut().enumerate() {
         let a: [f32; 8] = std::array::from_fn(|i| read(row, i));
         match id {
@@ -139,6 +146,34 @@ fn run(s: &TapeStep, arena: &mut [u8]) -> Result<(), Fault> {
                     for j in 0..4 {
                         write(row, h + j, sum[j] / den / (1. + (-a[h + j]).exp()))
                     }
+                }
+            }
+            9 | 10 => {
+                for i in 0..8 {
+                    state[i] = state[i] * if id == 9 { 0.5 } else { 0.25 } + a[i];
+                    write(row, i, state[i]);
+                }
+            }
+            // Fixed two-key causal selection for the fixture indexer.
+            11 | 12 => {
+                let other = if id == 11 { r.saturating_sub(1) } else { 0 };
+                for (i, v) in a.iter().enumerate() {
+                    write(row, i, (v + read(tmp, other * 8 + i)) * 0.5)
+                }
+            }
+            13 | 14 => {
+                for (i, &v) in a.iter().enumerate() {
+                    let mut sum = v;
+                    for e in 1..=if id == 13 { 9 } else { 11 } {
+                        let z = v * (e as f32 / 32.);
+                        let act = if id == 13 {
+                            z / (1. + (-z).exp())
+                        } else {
+                            z.max(0.) * z.max(0.)
+                        };
+                        sum += act * v / 32.;
+                    }
+                    write(row, i, sum)
                 }
             }
             4..=7 => {

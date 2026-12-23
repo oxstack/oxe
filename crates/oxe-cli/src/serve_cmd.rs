@@ -1025,7 +1025,7 @@ async fn chat(
                     return Some((Ok::<_, Infallible>(Frame::data(Bytes::from(out))), state));
                 }
                 if state.decoder.done() {
-                    state.finish_clean().await;
+                    state.finish_clean();
                     return None;
                 }
                 if state.finished {
@@ -1033,7 +1033,7 @@ async fn chat(
                 }
             }
             if state.decoder.done() {
-                state.finish_clean().await;
+                state.finish_clean();
                 return None;
             }
             let read = {
@@ -1050,7 +1050,7 @@ async fn chat(
             match read {
                 Ok(Ok(0)) => {
                     if state.decoder.complete() {
-                        state.finish_clean().await;
+                        state.finish_clean();
                     } else {
                         state.finish_error();
                     }
@@ -1062,9 +1062,8 @@ async fn chat(
                         state.finish_error();
                         return None;
                     }
-                    if state.decoder.done() {
-                        state.finish_clean().await;
-                    }
+                    // Return the final frame before collecting child telemetry.
+                    // The next poll observes decoder.done() above.
                     if !out.is_empty() {
                         return Some((Ok::<_, Infallible>(Frame::data(Bytes::from(out))), state));
                     }
@@ -1504,7 +1503,7 @@ struct UpstreamStream {
 }
 
 impl UpstreamStream {
-    async fn finish_clean(&mut self) {
+    fn finish_clean(&mut self) {
         self.finished = true;
         if self.keep_alive && self.decoder.clean_eof() {
             if let Some(stream) = self.stream.take() {
@@ -1523,41 +1522,49 @@ impl UpstreamStream {
         if let Some(active) = self.active.as_mut() {
             active.clean = true;
         }
-        // Pin the child until its completed decisions are collected. Concurrent
-        // streams share a cursor and coalesce snapshots taken after this finish.
+        // An image job owns its transient child until collection. Text
+        // telemetry must release the request slot and catalog immediately.
+        // The endpoint cursor coalesces concurrent snapshots.
         if let Some((endpoint, log)) = self.decisions.take() {
+            let image = self.active.take().filter(|active| active.image.is_some());
+            let pid = self.pid;
             let finished_at = Instant::now();
-            let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                let mut cursor = endpoint.decision_cursor.lock().await;
-                if cursor.pid != self.pid {
-                    *cursor = DecisionCursor {
-                        pid: self.pid,
-                        ..Default::default()
-                    };
-                } else if cursor.collected_at.is_some_and(|at| at >= finished_at) {
-                    return Some(());
-                }
-                let after = (cursor.instance != 0 || cursor.seq != 0)
-                    .then_some((cursor.instance, cursor.seq));
-                let requested_at = Instant::now();
-                let body = Host::child_get(
-                    &endpoint,
-                    "/_control/v1/decisions?limit=256",
-                    2 << 20,
-                    after,
-                )
-                .await?;
-                let payload: Value = serde_json::from_slice(&body).ok()?;
-                let inst = payload["instance"].as_u64().unwrap_or(0);
-                if inst != 0 && inst != cursor.instance {
-                    cursor.instance = inst;
-                    cursor.seq = 0;
-                }
-                log.ingest(&payload, &mut cursor.seq);
-                cursor.collected_at = Some(requested_at);
-                Some(())
-            })
-            .await;
+            tokio::spawn(async move {
+                let _pin = image;
+                let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                    let mut cursor = endpoint.decision_cursor.lock().await;
+                    // A delayed task may run after a newer child was sampled.
+                    if cursor.collected_at.is_some_and(|at| at >= finished_at) {
+                        return Some(());
+                    }
+                    if cursor.pid != pid {
+                        *cursor = DecisionCursor {
+                            pid,
+                            ..Default::default()
+                        };
+                    }
+                    let after = (cursor.instance != 0 || cursor.seq != 0)
+                        .then_some((cursor.instance, cursor.seq));
+                    let requested_at = Instant::now();
+                    let body = Host::child_get(
+                        &endpoint,
+                        "/_control/v1/decisions?limit=256",
+                        2 << 20,
+                        after,
+                    )
+                    .await?;
+                    let payload: Value = serde_json::from_slice(&body).ok()?;
+                    let inst = payload["instance"].as_u64().unwrap_or(0);
+                    if inst != 0 && inst != cursor.instance {
+                        cursor.instance = inst;
+                        cursor.seq = 0;
+                    }
+                    log.ingest(&payload, &mut cursor.seq);
+                    cursor.collected_at = Some(requested_at);
+                    Some(())
+                })
+                .await;
+            });
         }
         self.active.take();
     }

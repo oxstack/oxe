@@ -504,9 +504,38 @@ fn decisions_http_is_bounded_and_private() {
     };
     let mut result = json!({"data":"private-output","oxe":{"prompt":"private-input","stage_cache":[
         {"stage":"dit","hit":false,"backend":secret},{"stage":"vae","hit":false,"backend":"/Users/private"},{"stage":"arbitrary","hit":true}]}});
-    crate::decision::attach(&st.decisions, &mut result, &manifest, 1, "turbo");
+    crate::decision::attach(
+        oxe_core::receipt::RequestClock::start(),
+        &st.decisions,
+        &mut result,
+        &manifest,
+        1,
+        "turbo",
+    );
     let all = get("", 200);
     assert_eq!(all["count"], 3);
+    let proxy = crate::decision::DecisionLog::default();
+    let mut cursor = 0;
+    proxy.ingest(&all, &mut cursor);
+    let snapshot = proxy.snapshot(3, 0);
+    for (direct, copied) in all["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(snapshot["decisions"].as_array().unwrap())
+    {
+        let receipt = &direct["receipt"];
+        assert_eq!(receipt["status"], "Complete");
+        assert!(receipt["ledger"]["wall_ns"].as_u64().unwrap() > 0);
+        assert!(receipt["ledger"]["page_faults_minor"].is_u64());
+        assert!(receipt[if direct["kind"] == "image" {
+            "image_ms"
+        } else {
+            "tok_per_s"
+        }]
+        .is_number());
+        assert_eq!(receipt, &copied["receipt"]);
+    }
     assert_eq!(all["decisions"][0]["kind"], "image");
     assert_eq!(
         all["decisions"][0]["plan_key"],
