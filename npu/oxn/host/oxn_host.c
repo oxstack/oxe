@@ -97,7 +97,7 @@ struct oxn_host {
     frpc_mmap_fn mmap_;
     frpc_munmap_fn munmap_;
     int n;                                   /* sessions set up so far (the last one may be partial while opening) */
-    int failed;                              /* sticky kill switch, all sessions */
+    _Atomic int failed;                              /* sticky kill switch, all sessions */
     struct oxn_sess s[OXN_HOST_MAX_SESSIONS];
 };
 
@@ -972,6 +972,7 @@ int oxn_host_open(struct oxn_host ** out, int n_sessions, char * err, size_t err
     struct oxn_host * h = calloc(1, sizeof *h);
     if (!h) { set_err(err, errlen, "out of memory"); return -1; }
 
+    atomic_init(&h->failed, 0);
     struct oxn_host *expected = NULL;
     if (!atomic_compare_exchange_strong(&g_host, &expected, h)) {
         free(h);

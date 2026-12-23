@@ -9,6 +9,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub mod mxfp6;
+
 const MAX_PANEL: usize = 64 << 20;
 const HEADER: usize = 40;
 
@@ -47,6 +49,7 @@ impl Geometry {
             Layout::GpuVec4Aligned | Layout::HmxV73Tile => (256, 128, 16),
             Layout::OryonSmmla if rows.is_multiple_of(2) => (8, 8, 0),
             Layout::Mxfp4PlusEmax => (32, 16, 1),
+            Layout::Mxfp6Vec4 => (32, 24, 1),
             _ => return Err("unsupported OXF-3 packer".into()),
         };
         ensure(rows > 0 && cols > 0 && cols.is_multiple_of(width))?;
@@ -58,7 +61,11 @@ impl Geometry {
             .checked_mul(cols / width)
             .ok_or("panel shape overflow")?;
         ensure(blocks <= MAX_PANEL / (nibbles + meta))?;
-        let scales = blocks * nibbles;
+        let scales = if layout == Layout::Mxfp6Vec4 {
+            (blocks * nibbles).next_multiple_of(16)
+        } else {
+            blocks * nibbles
+        };
         let end = scales + blocks * meta;
         let sidecar = end.next_multiple_of(128);
         let bytes = if layout == Layout::Mxfp4PlusEmax {
@@ -81,7 +88,13 @@ impl Geometry {
 
     fn validate_sidecar(self, packed: &[u8]) -> Result<()> {
         ensure(packed.len() == self.bytes)?;
-        if self.meta == 1 {
+        if self.nibbles == 24 {
+            ensure(
+                packed[self.blocks * 24..self.scales]
+                    .iter()
+                    .all(|&b| b == 0),
+            )?;
+        } else if self.meta == 1 {
             ensure(
                 packed[self.scales + self.blocks..self.sidecar]
                     .iter()
@@ -262,6 +275,7 @@ impl Oxf3Root {
             Layout::GpuVec4Aligned | Layout::HmxV73Tile => (Dtype::Q4K, 256, 128, 16),
             Layout::OryonSmmla => (Dtype::I8, 8, 8, 0),
             Layout::Mxfp4PlusEmax => (Dtype::Mxfp4, 32, 16, 1),
+            Layout::Mxfp6Vec4 => (Dtype::Mxfp6, 32, 24, 1),
         };
         ensure(
             t.dtype == dtype
@@ -358,6 +372,9 @@ fn header(file: &mut impl Read, file_len: u64, source: Digest) -> Result<(Oxf3Ro
 
 fn payload(root: &Oxf3Root, data: &[u8]) -> Result<()> {
     let e = &root.extent;
+    if root.variant.layout == Layout::Mxfp6Vec4 {
+        ensure(e.crc32.is_some())?;
+    }
     if let Some(crc) = e.crc32 {
         ensure(crc32fast::hash(data) == crc)?;
     }

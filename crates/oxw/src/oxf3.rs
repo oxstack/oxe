@@ -25,12 +25,15 @@ pub enum Layout {
     /// Signed I8 row pairs interleaved at K=8, 16 bytes per SMMLA operand.
     OryonSmmla,
     Mxfp4PlusEmax,
+    /// Paired 24-byte E2M3 blocks followed by an aligned E8M0 plane.
+    Mxfp6Vec4,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Dtype {
     Q4K,
     Mxfp4,
+    Mxfp6,
     F16,
     F32,
     I8,
@@ -152,6 +155,7 @@ impl Oxf3Root {
             let (width, bytes) = match t.dtype {
                 Dtype::Q4K => (256, 144),
                 Dtype::Mxfp4 => (32, 17),
+                Dtype::Mxfp6 => (32, 25),
                 Dtype::F16 => (1, 2),
                 Dtype::F32 | Dtype::I32 => (1, 4),
                 Dtype::I8 => (1, 1),

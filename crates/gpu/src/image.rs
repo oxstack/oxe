@@ -163,7 +163,7 @@ pub(super) fn open_compute(
                         p,
                         &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sub),
                     );
-                    if sub.subgroup_size != 128
+                    if !matches!(sub.subgroup_size, 32 | 64 | 128)
                         || !sub.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
                         || !sub
                             .supported_operations
@@ -541,6 +541,17 @@ pub fn attention128(
     half: bool,
     out: &mut [f32],
 ) -> Option<()> {
+    attention128_profiled(qkv, heads, n, half, out).map(|_| ())
+}
+
+/// Returns peak wall time from submit through fence wait.
+pub fn attention128_profiled(
+    qkv: &[f32],
+    heads: usize,
+    n: usize,
+    half: bool,
+    out: &mut [f32],
+) -> Option<std::time::Duration> {
     if !(1..=24).contains(&heads) || !(32..=4608).contains(&n) || !n.is_multiple_of(32) {
         return None;
     }
@@ -555,9 +566,9 @@ pub fn attention128(
         if half { ATTN_HALF } else { ATTN },
         None,
         [16 + bytes, 2 * bytes, 4 * len],
-        [(n / 32) as u32, heads as u32],
+        [(n / 32).min(32) as u32, 1],
     )?;
-    q.shape([n, heads, 0, 0]);
+
     for (i, src) in [&qkv[..len], &qkv[len..]].into_iter().enumerate() {
         let offset = if i == 0 { 16 } else { 0 };
         // SAFETY: the checked layout above includes the binding zero header.
@@ -569,12 +580,24 @@ pub fn attention128(
             }
         }
     }
-    if q.dispatch().is_err() {
-        *slot = None;
-        return None;
+    let mut peak = std::time::Duration::ZERO;
+    // Limit each submit to one head and at most 1024 query rows.
+    for head in 0..heads {
+        for base in (0..n).step_by(1024) {
+            q.shape([n, heads, head, base]);
+            let start = std::time::Instant::now();
+            if q.dispatch().is_err() {
+                *slot = None;
+                return None;
+            }
+            peak = peak.max(start.elapsed());
+            if peak >= std::time::Duration::from_millis(90) {
+                return None;
+            }
+        }
     }
     q.read(0, out);
-    out.iter().all(|x| x.is_finite()).then_some(())
+    out.iter().all(|x| x.is_finite()).then_some(peak)
 }
 
 #[cfg(test)]
@@ -650,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a 128-lane Vulkan device"]
+    #[ignore = "requires Vulkan subgroup shuffle"]
     fn bidirectional_attention() {
         for half in [false, true] {
             for n in [96, 32] {

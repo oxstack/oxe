@@ -279,7 +279,9 @@ impl Nano {
         let base = self.n_past();
         let gate = self.inner.row_gate();
         let mut draft = if proposal.is_none() {
-            copy_proposal(&self.sam, token, self.depth)
+            self.inner
+                .cycle_draft(token, self.depth)
+                .unwrap_or_else(|| copy_proposal(&self.sam, token, self.depth))
         } else {
             Vec::new()
         };

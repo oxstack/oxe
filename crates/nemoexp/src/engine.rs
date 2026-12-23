@@ -499,6 +499,7 @@ fn compute_pool(cpus: &[usize], n: usize) -> Result<Arc<rayon::ThreadPool>> {
 }
 /// One independent sequence, including tentative MTP and replay state.
 pub struct NemoSession {
+    cycle_copy: bool,
     #[cfg(feature = "npu-prefill")]
     draft_id: Arc<()>,
     #[cfg(test)]
@@ -637,7 +638,51 @@ fn attn_prefetch_defaults_off() {
     assert!(attn_prefetch_mode(Ok("invalid".into())).is_err());
 }
 
+// Look only at committed history. Require two consecutive copies and
+// agreement with the already verified anchor before proposing a third.
+fn cycle_proposal(history: &[u32], anchor: u32, limit: usize) -> Option<Vec<u32>> {
+    if limit < 7 {
+        return None;
+    }
+    for width in 1..=12.min(history.len() / 2) {
+        let (prev, cycle) = history[history.len() - 2 * width..].split_at(width);
+        if cycle[0] == anchor && prev == cycle {
+            return Some(
+                cycle
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .skip(1)
+                    .take(limit.min(11))
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+#[test]
+fn cycle_copy_needs_two_committed_repeats_and_matching_anchor() {
+    assert_eq!(
+        cycle_proposal(&[8, 1, 2, 1, 2], 1, 7),
+        Some(vec![2, 1, 2, 1, 2, 1, 2])
+    );
+    assert_eq!(cycle_proposal(&[1, 2, 1, 2], 2, 11), None);
+    assert_eq!(cycle_proposal(&[2, 1, 2], 1, 11), None);
+    assert_eq!(cycle_proposal(&[1, 1], 1, 99), Some(vec![1; 11]));
+    assert_eq!(cycle_proposal(&[1, 1], 1, 0), None);
+}
+
 impl NemoSession {
+    /// Optional periodic continuation. Every proposed ID must still
+    /// pass the normal target verifier and its rollback checks.
+    pub fn cycle_draft(&self, anchor: u32, limit: usize) -> Option<Vec<u32>> {
+        if !self.cycle_copy || self.graph.shared.plan.fleet {
+            return None;
+        }
+        cycle_proposal(&self.tokens, anchor, limit)
+    }
+
     pub fn open(path: &Path, ctx: usize, available: u64) -> Result<Self> {
         Self::open_with_memory(path, ctx, available, false, 7, system_available)
     }
@@ -995,6 +1040,7 @@ impl NemoSession {
             draft_vocab,
             window: None,
             depth: mtp_max,
+            cycle_copy: std::env::var("OXE_NEMO_CYCLE_COPY").as_deref() == Ok("1"),
             control: Default::default(),
             counts: (0, 0),
         })

@@ -7,7 +7,7 @@
 #define Operand vec4
 #endif
 
-// One 128-lane subgroup, four lanes per query. Q already includes 1/sqrt(128).
+// 128 lanes in groups of 32, 64 or 128, four lanes per query. Q already includes 1/sqrt(128).
 layout(local_size_x=128) in;
 layout(std430,binding=0) readonly buffer Queries { uvec4 shape; Operand q[]; };
 layout(std430,binding=1) readonly buffer KeysValues { Operand kv[]; };
@@ -16,8 +16,8 @@ shared vec4 keys[256];
 shared vec4 values[256];
 
 void main() {
-    uint n=shape.x, heads=shape.y, head=gl_WorkGroupID.y;
-    uint base=gl_WorkGroupID.x*32;
+    uint n=shape.x, heads=shape.y, head=shape.z;
+    uint base=shape.w+gl_WorkGroupID.x*32;
     // Uniform across the entire group, including high-water dispatches.
     if (base>=n || head>=heads) return;
     uint id=gl_LocalInvocationIndex, lane=id%4, row=base+id/4;

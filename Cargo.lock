@@ -3181,6 +3181,7 @@ dependencies = [
  "int8-gemm",
  "kernels-sys",
  "oxe-ane",
+ "oxe-gpu",
  "oxn",
  "sched",
  "serde_json",

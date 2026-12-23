@@ -320,9 +320,29 @@ impl Session {
     }
 }
 
+// The state mutex controls admission. General commands drain outstanding
+// auxiliary leases while holding it, so no new lease can start until they
+// finish. Only independent PEROP work on PD 0 may skip the drain.
+struct BackendGate {
+    state: Mutex<BackendState>,
+    epoch: std::sync::RwLock<()>,
+    pd: Vec<Mutex<()>>,
+}
+
+impl BackendGate {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BackendState>> {
+        let state = self.state.lock();
+        if !matches!(&state, Ok(s) if !s.nano_perop) {
+            drop(self.epoch.write().unwrap_or_else(|e| e.into_inner()));
+        }
+        state
+    }
+}
+
 struct BackendState {
     #[cfg(test)]
     last_batch: Option<BatchArgs>,
+    nano_perop: bool,
     be: Box<dyn Backend>,
     /// One shared command mapping per session, including full passes.
     batch_cmd: Vec<Option<Buf>>,
@@ -340,17 +360,16 @@ impl BackendState {
         if self.active_hold_session == Some(session) {
             return Ok(());
         }
-        if let Some(prev) = self.active_hold_session.take() {
-            self.be.set_resmode(prev, false)?;
-        }
+        self.release_resmode()?;
         self.be.set_resmode(session, true)?;
         self.active_hold_session = Some(session);
         Ok(())
     }
 
     fn release_resmode(&mut self) -> Result<(), String> {
-        if let Some(prev) = self.active_hold_session.take() {
+        if let Some(prev) = self.active_hold_session {
             self.be.set_resmode(prev, false)?;
+            self.active_hold_session = None;
         }
         Ok(())
     }
@@ -404,7 +423,14 @@ impl BackendState {
             BATCH_MAX as usize
         };
         let cmd_buf = self.batch_cmd_buf(session)?;
-        self.ensure_hold_session(session)?;
+        if self.nano_perop
+            && session == 0
+            && matches!(flags, crate::BATCH_F_VTCM_FFN | crate::BATCH_F_MULTI_FFN)
+        {
+            self.release_resmode()?;
+        } else {
+            self.ensure_hold_session(session)?;
+        }
         let mut tot = GemmStats::default();
         for chunk in cmds.chunks(limit) {
             let bytes = std::mem::size_of_val(chunk);
@@ -598,7 +624,7 @@ pub struct NpuCtx {
     image_slab_cap: Option<usize>,
     full_pass: bool,
     vtcm_ffn: bool,
-    backend: Arc<Mutex<BackendState>>,
+    backend: Arc<BackendGate>,
     cfg: NpuConfig,
     sess: Vec<Session>,
     stats: Mutex<NpuStats>,
@@ -608,7 +634,7 @@ pub struct NpuCtx {
 }
 
 /// Narrow synchronous dispatch for Nano auxiliary PDs.
-pub struct NanoAux(Weak<Mutex<BackendState>>);
+pub struct NanoAux(Weak<BackendGate>);
 impl NanoAux {
     pub fn run(
         &self,
@@ -616,12 +642,30 @@ impl NanoAux {
         args: &crate::NemoMxfp4Args,
     ) -> Result<crate::GemmStats, String> {
         let backend = self.0.upgrade().ok_or("closed Nano context")?;
-        let mut st = backend.lock().map_err(|_| "npu: poisoned backend")?;
-        if session == 0 || session >= st.be.sessions() {
-            return Err("invalid Nano auxiliary session".into());
-        }
-        // Auxiliary PDs remain in PEROP. Release PD 0 only at a transition.
+        let index = session
+            .checked_sub(1)
+            .ok_or("invalid Nano auxiliary session")?;
+        let _pd = backend
+            .pd
+            .get(index)
+            .ok_or("invalid Nano auxiliary session")?
+            .lock()
+            .map_err(|_| "poisoned Nano PD")?;
+        let mut st = backend.state.lock().map_err(|_| "npu: poisoned backend")?;
         st.release_resmode()?;
+        #[cfg(feature = "device")]
+        if let Some(device) =
+            (&*st.be as &dyn std::any::Any).downcast_ref::<crate::device::Device>()
+        {
+            let ticket = device.nano_call(session, args)?;
+            let _lease = backend.epoch.read().map_err(|_| "poisoned Nano epoch")?;
+            st.nano_perop = true;
+            drop(st);
+            // SAFETY: backend owns Device until this Arc drops. _pd serializes
+            // this handle, _lease excludes stream changes, HOLD, mapping and
+            // teardown. Host failure and invocation counters are atomic.
+            return unsafe { ticket.invoke(args) };
+        }
         st.be.nemo_mxfp4_moe(session, args)
     }
     pub fn failed(&self) -> bool {
@@ -801,13 +845,18 @@ impl NpuCtx {
             full_pass,
             vtcm_ffn: std::env::var("OXN_WAVE18_FFN").is_ok_and(|s| s == "1")
                 && backend.supports_vtcm_ffn(),
-            backend: Arc::new(Mutex::new(BackendState {
-                #[cfg(test)]
-                last_batch: None,
-                be: backend,
-                batch_cmd: vec![None; n],
-                active_hold_session: None,
-            })),
+            backend: Arc::new(BackendGate {
+                pd: (1..n).map(|_| Mutex::new(())).collect(),
+                epoch: Default::default(),
+                state: Mutex::new(BackendState {
+                    #[cfg(test)]
+                    last_batch: None,
+                    nano_perop: false,
+                    be: backend,
+                    batch_cmd: vec![None; n],
+                    active_hold_session: None,
+                }),
+            }),
             cfg,
             sess,
             stats: Mutex::new(stats),
@@ -886,6 +935,7 @@ impl NpuCtx {
         }
         Ok(Arc::get_mut(&mut self.backend)
             .ok_or("shared draft backend")?
+            .state
             .get_mut()
             .map_err(|_| "npu: poisoned backend")?
             .be
@@ -983,11 +1033,9 @@ impl NpuCtx {
             .nano_power(active);
     }
     pub fn prefill_stream(&self, active: bool) {
-        self.backend
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .be
-            .prefill_stream(active);
+        let mut st = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        st.nano_perop = false;
+        st.be.prefill_stream(active);
     }
 
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_STREAM`.
@@ -1292,10 +1340,29 @@ impl NpuCtx {
 
     /// One atomic validation boundary. Never split a list across submissions.
     pub fn run_vtcm_ffns(&self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
-        let mut st = self
-            .backend
-            .lock()
-            .map_err(|_| "npu: backend mutex poisoned")?;
+        let mut st = if session == 0 {
+            let st = self
+                .backend
+                .state
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?;
+            if st.nano_perop
+                && (st.batch_cmd.first().is_some_and(Option::is_none)
+                    || st.active_hold_session.is_some())
+            {
+                drop(
+                    self.backend
+                        .epoch
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+            st
+        } else {
+            self.backend
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?
+        };
         let flags = match cmds.len() {
             2 if st.be.supports_vtcm_ffn() => crate::BATCH_F_VTCM_FFN,
             n if (4..=BATCH_MAX as usize).contains(&n)
@@ -7441,6 +7508,30 @@ mod tests {
         fn free_last(&mut self, buf: Buf) -> Result<(), String> {
             self.inner.free_last(buf)
         }
+    }
+
+    #[test]
+    fn nano_epoch_excludes_mapping_changes_but_allows_distinct_pds() {
+        let ctx = NpuCtx::new(
+            Box::new(Emu::new(8 << 20, 3)),
+            NpuConfig {
+                act_bytes: 1 << 20,
+                out_bytes: 1 << 20,
+                ..emu_cfg(3 * (64 << 20), 1, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        let gate = &ctx.backend;
+        let pd = gate.pd[0].lock().unwrap();
+        let lease = gate.epoch.read().unwrap();
+        gate.state.lock().unwrap().nano_perop = true;
+        assert!(gate.pd[0].try_lock().is_err());
+        assert!(gate.pd[1].try_lock().is_ok());
+        assert!(gate.epoch.try_read().is_ok());
+        assert!(gate.epoch.try_write().is_err());
+        drop(lease);
+        drop(pd);
+        assert!(gate.lock().is_ok());
     }
 
     #[test]
