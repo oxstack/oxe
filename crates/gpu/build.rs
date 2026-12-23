@@ -8,6 +8,7 @@ fn main() {
                 .file("src/image_metal.mm")
                 .compile("oxe_image_metal");
             println!("cargo:rerun-if-changed=src/image_metal.mm");
+            println!("cargo:rerun-if-changed=src/klein.h");
             println!("cargo:rustc-link-lib=framework=Metal");
             println!("cargo:rustc-link-lib=framework=Foundation");
         }

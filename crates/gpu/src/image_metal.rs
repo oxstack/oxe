@@ -1,5 +1,9 @@
 //! Optional Metal implementations for the existing image dispatch points.
-const SOURCE: &str = concat!(include_str!("image.metal"), "\0");
+const SOURCE: &str = concat!(
+    include_str!("image.metal"),
+    include_str!("klein.metal"),
+    "\0"
+);
 unsafe extern "C" {
     fn oxe_image_prepare(source: *const u8, w: *const f32, bytes: usize) -> usize;
     fn oxe_image_release(handle: usize);
@@ -247,6 +251,32 @@ fn chunked(
 /// convolution weights use the existing 16-channel NHWC packing.
 #[derive(Clone, Copy)]
 pub enum Stage<'a> {
+    /// Retain the input or its 1x1 output-major projection until Add.
+    Save,
+    Shortcut {
+        weights: &'a [f32],
+        bias: &'a [f32],
+    },
+    Add,
+    Upsample,
+    /// [3, heads, tokens, 128] pre-scaled QKV to token-major output.
+    Attention128,
+    MidFlash,
+    Pointwise {
+        weights: &'a [f32],
+        bias: &'a [f32],
+    },
+    Norm {
+        gain: &'a [f32],
+        bias: &'a [f32],
+        groups: usize,
+    },
+    Winograd {
+        weights: &'a [f32],
+        bias: &'a [f32],
+        add: bool,
+    },
+
     Dit {
         weights: &'a [f32],
         channels: usize,
@@ -314,7 +344,7 @@ impl Batch {
         Self::prepare(shape, stages, compact, true)
     }
     fn prepare(
-        [h, w, mut k]: [usize; 3],
+        [mut h, mut w, mut k]: [usize; 3],
         stages: &[Stage<'_>],
         compact: bool,
         replayable: bool,
@@ -332,8 +362,82 @@ impl Batch {
         let mut peak = input;
         let stride = if compact { 2 } else { 4 };
         let mut params = 0;
+        let mut residual = None;
+        let mut has_skip = false;
         for stage in stages {
+            let special = match *stage {
+                Stage::MidFlash if compact && k == 1536 && (h * w).is_multiple_of(8) => {
+                    Some((7, 512, &[][..], None))
+                }
+                Stage::Save => Some((2, k, &[][..], None)),
+                Stage::Shortcut { weights, bias }
+                    if k.checked_mul(bias.len()) == Some(weights.len()) =>
+                {
+                    Some((3, bias.len(), weights, Some(bias)))
+                }
+                Stage::Add => Some((4, k, &[][..], None)),
+                Stage::Attention128 if stages.len() == 1 && h == 1 && k.is_multiple_of(384) => {
+                    Some((6, k / 3, &[][..], None))
+                }
+                Stage::Upsample => Some((5, k, &[][..], None)),
+                _ => None,
+            };
+            if let Some((op, n, weights, bias)) = special {
+                if !(1..=16384).contains(&n) {
+                    return Err(INVALID);
+                }
+                match op {
+                    6 | 7 => {}
+                    2 | 3 if residual.is_none() => {
+                        residual = Some((h, w, n));
+                        has_skip = true;
+                    }
+                    4 if residual.take() == Some((h, w, k)) => {}
+                    5 if residual.is_none() && h <= 4096 && w <= 65536 => {
+                        h *= 2;
+                        w *= 2;
+                    }
+                    _ => return Err(INVALID),
+                }
+                peak = peak.max(h * w * n);
+                params += weights.len() + bias.map_or(0, <[f32]>::len);
+                raw.push(RawStage {
+                    shape: [h, w, k, n].map(|v| v as u32),
+                    taps: op,
+                    weights: weights.as_ptr(),
+                    bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                });
+                if op == 6 || op == 7 {
+                    k = n;
+                }
+                continue;
+            }
             let (taps, n, groups, weights, bias) = match *stage {
+                Stage::Pointwise { weights, bias }
+                    if compact && (h * w).is_multiple_of(32) && bias.len().is_multiple_of(32) =>
+                {
+                    (8, bias.len(), 0, weights, Some(bias))
+                }
+                Stage::Norm { gain, bias, groups }
+                    if groups > 0 && k.is_multiple_of(groups) && bias.len() == k =>
+                {
+                    (10, k, groups, gain, Some(bias))
+                }
+                Stage::Winograd { weights, bias, add }
+                    if compact
+                        && k <= 512
+                        && k.is_multiple_of(32)
+                        && bias.len() <= 512
+                        && (h * w).is_multiple_of(16384)
+                        && w.is_multiple_of(32)
+                        && h.is_multiple_of(2)
+                        && bias.len().is_multiple_of(32) =>
+                {
+                    if add && residual.take() != Some((h, w, bias.len())) {
+                        return Err(INVALID);
+                    }
+                    (13 + usize::from(add), bias.len(), 0, weights, Some(bias))
+                }
                 Stage::Dit { weights, channels } => (1, channels, 0, weights, None),
                 Stage::Conv { weights, bias } => (9, bias.len(), 0, weights, Some(bias)),
                 Stage::NormSilu { gain, bias, groups }
@@ -345,28 +449,51 @@ impl Batch {
             };
             if !(1..=16384).contains(&n)
                 || (taps != 0 && !k.is_multiple_of(16))
-                || (taps == 9 && !n.is_multiple_of(16))
-                || weights.len() != if taps == 0 { k } else { taps * k * n }
+                || (taps == 9 && n != 3 && !n.is_multiple_of(16))
+                || weights.len()
+                    != if taps == 0 || taps == 10 {
+                        k
+                    } else if taps == 9 || taps >= 13 {
+                        9 * k * n.next_multiple_of(16)
+                    } else {
+                        k * n
+                    }
             {
                 return Err(INVALID);
             }
             peak = peak.max(h * w * n);
             params += weights.len() + bias.map_or(0, <[f32]>::len);
-            let activations = if replayable {
-                input + stages.len().min(2) * peak
-            } else {
-                2 * peak
-            };
-            if activations * stride + params * 4 > 320 << 20 {
-                return Err("Metal image batch exceeds 320 MiB");
-            }
             raw.push(RawStage {
-                shape: [h, w, k, if taps == 0 { groups } else { n }].map(|v| v as u32),
+                shape: [h, w, k, if taps == 0 || taps == 10 { groups } else { n }]
+                    .map(|v| v as u32),
                 taps: taps as u32,
                 weights: weights.as_ptr(),
                 bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
             });
             k = n;
+        }
+        if residual.is_some() {
+            return Err(INVALID);
+        }
+        let activations = if replayable {
+            input + stages.len().min(2) * peak
+        } else {
+            2 * peak
+        };
+        let extra = if raw.iter().any(|s| s.taps >= 13) {
+            128 << 20
+        } else {
+            0
+        };
+        let limit = if compact && has_skip {
+            2048usize << 20
+        } else {
+            320 << 20
+        };
+        if (activations + usize::from(has_skip) * peak) * stride + params * 4 + extra > limit
+            || peak * stride > 512 << 20
+        {
+            return Err("Metal image batch exceeds memory budget");
         }
         // SAFETY: all planes have checked lengths. The constructor copies parameters.
         let handle = unsafe {
@@ -491,6 +618,67 @@ mod tests {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    #[test]
+    fn invalid_branches_rejected_before_submission() {
+        for ops in [
+            &[Stage::Save][..],
+            &[Stage::Add],
+            &[Stage::Save, Stage::Save, Stage::Add],
+            &[Stage::Save, Stage::Upsample, Stage::Add],
+            &[Stage::Attention128],
+        ] {
+            assert!(Batch::new([8, 8, 16], ops, true).is_err());
+        }
+        assert!(Batch::new([8192, 8192, 128], &[Stage::Upsample], true).is_err());
+    }
+
+    #[test]
+    fn reject_incomplete_stripes_and_malformed_mid_attention() {
+        let w = vec![0.; 9 * 32 * 32];
+        let conv = Stage::Winograd {
+            weights: &w,
+            bias: &[0.; 32],
+            add: false,
+        };
+        assert!(Batch::new([64, 128, 32], &[conv], true).is_err());
+        assert!(Batch::new([128, 128, 512], &[Stage::MidFlash], true).is_err());
+        assert!(Batch::new([1, 7, 1536], &[Stage::MidFlash], true).is_err());
+        assert!(Batch::new([1, 8, 1536], &[Stage::MidFlash], false).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires Metal"]
+    fn winograd_edges_and_stripe_reuse() {
+        let mut w = vec![0.; 9 * 32 * 32];
+        // Sample one pixel above and to the left in the matching channel.
+        for c in 0..32 {
+            w[(c / 16 * 9 * 32 + c) * 16 + c % 16] = 1.;
+        }
+        let mut plan = Batch::new(
+            [256, 128, 32],
+            &[
+                Stage::Save,
+                Stage::Winograd {
+                    weights: &w,
+                    bias: &[0.; 32],
+                    add: true,
+                },
+            ],
+            true,
+        )
+        .unwrap();
+        let x: Vec<_> = (0..256 * 128 * 32).map(|i| (i % 97) as f32).collect();
+        plan.run(&x).unwrap();
+        for (i, y) in plan.read().unwrap().into_iter().enumerate() {
+            let shifted = if i < 128 * 32 || i / 32 % 128 == 0 {
+                0.
+            } else {
+                x[i - 129 * 32]
+            };
+            assert_eq!(y, x[i] + shifted);
+        }
+    }
+
     fn psnr(want: &[f32], got: &[f32]) -> f64 {
         assert_eq!(want.len(), got.len());
         let peak = want.iter().copied().map(f32::abs).fold(0., f32::max);
@@ -706,5 +894,84 @@ mod batch_tests {
                 }
             }
         }
+    }
+}
+
+unsafe extern "C" {
+    fn oxe_klein_new(src: *const u8, doubles: u32, singles: u32) -> usize;
+    fn oxe_klein_load(plan: usize, data: *const f32, n: usize) -> bool;
+    fn oxe_klein_step(
+        plan: usize,
+        txt: *const f32,
+        img: *const f32,
+        pe: *const f32,
+        mods: *const f32,
+        out: *mut f32,
+    ) -> bool;
+    fn oxe_klein_delete(plan: usize);
+    fn oxe_image_allocated(src: *const u8) -> u64;
+}
+
+/// Current device allocation, including other Metal clients in this process.
+pub fn allocated_bytes() -> u64 {
+    // SAFETY: static NUL-terminated shader source.
+    unsafe { oxe_image_allocated(SOURCE.as_ptr()) }
+}
+
+/// Fixed-shape resident graph. Parameters are checked against the graph's
+/// ordered list of tensor sizes before copying to persistent buffers.
+pub struct KleinGraph(usize);
+impl Drop for KleinGraph {
+    fn drop(&mut self) {
+        // SAFETY: unique ownership, all commands complete before step returns.
+        unsafe { oxe_klein_delete(self.0) }
+    }
+}
+impl KleinGraph {
+    pub fn new(doubles: u32, singles: u32) -> Result<Self, String> {
+        // SAFETY: static NUL-terminated source, native code bounds block counts.
+        let handle = unsafe { oxe_klein_new(SOURCE.as_ptr(), doubles, singles) };
+        if handle == 0 {
+            return Err("Metal Klein initialization failed".into());
+        }
+        Ok(Self(handle))
+    }
+    pub fn load(&mut self, x: &[f32]) -> Result<(), String> {
+        // SAFETY: synchronous copy of the provided slice, validated by length.
+        if !unsafe { oxe_klein_load(self.0, x.as_ptr(), x.len()) } {
+            return Err("Metal Klein weight rejected".into());
+        }
+        Ok(())
+    }
+    pub fn step(
+        &mut self,
+        txt: &[f32],
+        img: &[f32],
+        pe: &[f32],
+        mods: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        if txt.len() != 512 * 7680
+            || img.len() != 4096 * 128
+            || pe.len() != 4608 * 256
+            || mods.len() != 17 * 3072
+        {
+            return Err("invalid Metal Klein input".into());
+        }
+        let mut out = vec![0.; 4096 * 128];
+        // SAFETY: fixed plane lengths checked above. No pointers survive this call.
+        if !unsafe {
+            oxe_klein_step(
+                self.0,
+                txt.as_ptr(),
+                img.as_ptr(),
+                pe.as_ptr(),
+                mods.as_ptr(),
+                out.as_mut_ptr(),
+            )
+        } || out.iter().any(|v| !v.is_finite())
+        {
+            return Err("Metal Klein execution failed".into());
+        }
+        Ok(out)
     }
 }

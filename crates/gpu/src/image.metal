@@ -137,8 +137,10 @@ kernel void image_halo(device const Storage *x,device const float *w,device Stor
     uint2 f=image_coords(tid%32);
     for (uint i=0;i<8;++i) {
         uint a=r+sg*2+i/4,b=c+i/2%2*8+f.x,ch=tile.z*16+i%2*8+f.y;
-        if (a<d.x && b<d.y)
+        if (a<d.x && b<d.y && ch+1<n)
             store_fragment(acc[i],y,(a*d.y+b)*n+ch,float2(bias[ch],bias[ch+1]),bad);
+        else if (a<d.x && b<d.y && ch<n)
+            publish(y,(a*d.y+b)*n+ch,acc[i].thread_elements()[0]+bias[ch],bad);
     }
 }
 
@@ -190,7 +192,7 @@ kernel void image_tile(device const Storage *x, device const float *w, device St
 // variances accurate when a group has a large common offset.
 kernel void image_norm(device const Storage *x, device const float *gain, device Storage *y,
                        constant uint4 &d, device const float *bias,
-                       device atomic_uint *bad, uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                       device atomic_uint *bad, constant uint &plain, uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float partial[8];
     uint k=d.z, width=k/d.w,count=d.x*d.y*width;
     float mean=0,inv=0;
@@ -211,6 +213,184 @@ kernel void image_norm(device const Storage *x, device const float *gain, device
     for (uint i=tid;i<count;i+=256) {
         uint c=group*width+i%width,j=i/width*k+c;
         float v=(x[j]-mean)*inv*gain[c]+bias[c];
-        publish(y,j,v/(1.f+exp(-v)),bad);
+        publish(y,j,plain ? v : v/(1.f+exp(-v)),bad);
+    }
+}
+
+kernel void image_branch(device const Storage *x, device const float *w, device Storage *y,
+                         constant uint4 &d, device const float *bias, device atomic_uint *bad,
+                         constant uint &op, device const Storage *skip, uint i [[thread_position_in_grid]]) {
+    if (i>=d.x*d.y*d.w) return;
+    if (op==2) y[i]=x[i];
+    else if (op==3) {
+        uint row=i/d.w, ch=i%d.w;
+        float v=bias[ch];
+        for (uint j=0;j<d.z;++j) v+=float(x[row*d.z+j])*w[ch*d.z+j];
+        publish(y,i,v,bad);
+    } else if (op==4) publish(y,i,float(x[i])+float(skip[i]),bad);
+    else {
+        uint p=i/d.w;
+        y[i]=x[((p/d.y/2)*(d.y/2)+(p%d.y)/2)*d.w+i%d.w];
+    }
+}
+
+// Noncausal attention. Q already includes 1/sqrt(128). Online softmax
+// maintains only the running maximum, mass and four values per lane.
+kernel void image_attention(device const Storage *x [[buffer(0)]],
+                            device Storage *y [[buffer(2)]], constant uint4 &d [[buffer(3)]],
+                            device atomic_uint *bad [[buffer(5)]],
+                            uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint n=d.y, plane=n*d.w, base=p.y*n*128+lane*4;
+    float4 q=float4(x[base+p.x*128],x[base+p.x*128+1],x[base+p.x*128+2],x[base+p.x*128+3]);
+    float peak=-INFINITY,mass=0;
+    float4 sum=0;
+    for (uint i=0;i<n;++i) {
+        uint k=plane+base+i*128,v=k+plane;
+        float score=simd_sum(dot(q,float4(x[k],x[k+1],x[k+2],x[k+3])));
+        float next=max(peak,score),a=exp(peak-next),b=exp(score-next);
+        sum=a*sum+b*float4(x[v],x[v+1],x[v+2],x[v+3]);
+        mass=a*mass+b;
+        peak=next;
+    }
+    for (uint j=0;j<4;++j) publish(y,p.x*d.w+p.y*128+lane*4+j,sum[j]/mass,bad);
+}
+
+// Eight queries per SIMD group. Each row spans four lanes (bits 0 and 3).
+// Rescale the unnormalized numerator whenever the running maximum changes.
+template<uint D>
+inline void flash(device const half *qkv, device half *out, uint tokens, uint stride,
+                  uint2 tile, uint lane, device atomic_uint *bad) {
+    uint width=D==512 ? 512 : 3072;
+    uint2 f=image_coords(lane);
+    uint start=tile.x*8, head=tile.y*D;
+    float peak=-INFINITY, mass=0;
+    simdgroup_float8x8 sum[D/8];
+    for(uint j=0;j<D/8;j++) sum[j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint t=0;t<tokens;t+=8) {
+        simdgroup_float8x8 s=make_filled_simdgroup_matrix<float,8,8>(0.f);
+        for(uint j=0;j<D;j+=8) {
+            simdgroup_half8x8 q,k;
+            simdgroup_load(q,qkv+start*3*width+head+j,3*width);
+            simdgroup_load(k,qkv+t*3*width+width+head+j,3*width,ulong2(0),true);
+            simdgroup_multiply_accumulate(s,q,k,s);
+        }
+        float2 score=float2(s.thread_elements()[0],s.thread_elements()[1])*rsqrt(float(D));
+        float top=max(score.x,score.y);
+        top=max(top,simd_shuffle_xor(top,1));
+        top=max(top,simd_shuffle_xor(top,8));
+        top=max(top,peak);
+        float scale=exp(peak-top);
+        float2 prob=exp(score-top);
+        float z=prob.x+prob.y;
+        z+=simd_shuffle_xor(z,1);
+        z+=simd_shuffle_xor(z,8);
+        mass=mass*scale+z;
+        peak=top;
+        simdgroup_half8x8 p;
+        p.thread_elements()[0]=half(prob.x);
+        p.thread_elements()[1]=half(prob.y);
+        for(uint j=0;j<D/8;j++) {
+            simdgroup_half8x8 v;
+            simdgroup_load(v,qkv+t*3*width+2*width+head+j*8,3*width);
+            sum[j].thread_elements()[0]*=scale;
+            sum[j].thread_elements()[1]*=scale;
+            simdgroup_multiply_accumulate(sum[j],p,v,sum[j]);
+        }
+    }
+    for(uint j=0;j<D/8;j++) for(uint e=0;e<2;e++) {
+        half val=half(sum[j].thread_elements()[e]/mass);
+        if(!isfinite(val)) atomic_store_explicit(bad,1u,memory_order_relaxed);
+        out[(start+f.x)*stride+head+j*8+f.y+e]=val;
+    }
+}
+kernel void mid_flash(device const half *x [[buffer(0)]],device half *y [[buffer(2)]],
+    constant uint4 &d [[buffer(3)]],device atomic_uint *bad [[buffer(5)]],
+    uint2 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    flash<512>(x,y,d.x*d.y,512,tile,lane,bad);
+}
+
+// Output-major 1x1 with bias. One SIMD group covers 32 positions by 32 channels.
+kernel void pointwise(device const half *x,device const float *w,device half *y,
+    constant uint4 &d,device const float *bias,device atomic_uint *bad,
+    uint2 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint2 f=image_coords(lane);
+    simdgroup_float8x8 acc[16];
+    for(uint i=0;i<16;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint h=0;h<d.z;h+=8) {
+        simdgroup_half8x8 a[4],b[4];
+        for(uint i=0;i<4;i++) {
+            simdgroup_load(a[i],x+(tile.y*32+i*8)*d.z+h,d.z);
+            for(uint e=0;e<2;e++)
+                b[i].thread_elements()[e]=half(w[(tile.x*32+i*8+f.y+e)*d.z+h+f.x]);
+        }
+        for(uint i=0;i<16;i++) simdgroup_multiply_accumulate(acc[i],a[i/4],b[i%4],acc[i]);
+    }
+    for(uint i=0;i<16;i++) for(uint e=0;e<2;e++) {
+        uint c=tile.x*32+i%4*8+f.y+e;
+        half v=half(acc[i].thread_elements()[e]+bias[c]);
+        if(!isfinite(v)) atomic_store_explicit(bad,1u,memory_order_relaxed);
+        y[(tile.y*32+i/4*8+f.x)*d.w+c]=v;
+    }
+}
+
+// F(2,3) input transform B^T x. Apply by rows and then columns.
+inline float4 bt(float4 x) { return float4(x.x-x.z,x.y+x.z,x.z-x.y,x.y-x.w); }
+inline float2 at(float4 x) { return float2(x.x+x.y+x.z,x.y-x.z-x.w); }
+// Each stripe holds 4096 two-by-two tiles. Reuse the input transform
+// across all output channels and the weight transform across all stripes.
+kernel void win_input(device const half *x,device half *y,constant uint4 &d,
+    constant uint &start,uint2 p [[thread_position_in_grid]]) {
+    uint pos=start+p.y,r=pos/(d.y/2)*2,c=pos%(d.y/2)*2;
+    float4 rows[4];
+    for(uint i=0;i<4;i++) {
+        float4 v;
+        for(uint j=0;j<4;j++) {
+            uint u=r+i-1,b=c+j-1;
+            v[j]=u<d.x && b<d.y ? float(x[(u*d.y+b)*d.z+p.x]) : 0.f;
+        }
+        rows[i]=bt(v);
+    }
+    for(uint j=0;j<4;j++) {
+        float4 v=bt(float4(rows[0][j],rows[1][j],rows[2][j],rows[3][j]));
+        for(uint i=0;i<4;i++) y[((4*i+j)*4096+p.y)*d.z+p.x]=half(v[i]);
+    }
+}
+
+kernel void win_product(device const half *x,device const half *w,device half *y,
+    constant uint4 &d,uint3 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint row=tile.z*4096+tile.y*32,col=tile.x*32;
+    simdgroup_float8x8 acc[16];
+    for(uint i=0;i<16;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint h=0;h<d.z;h+=8) {
+        simdgroup_half8x8 a[4],b[4];
+        for(uint i=0;i<4;i++) {
+            simdgroup_load(a[i],x+(row+8*i)*d.z+h,d.z);
+            simdgroup_load(b[i],w+(tile.z*d.z+h)*d.w+col+8*i,d.w);
+        }
+        for(uint i=0;i<16;i++) simdgroup_multiply_accumulate(acc[i],a[i/4],b[i%4],acc[i]);
+    }
+    uint2 f=image_coords(lane);
+    for(uint i=0;i<16;i++) for(uint e=0;e<2;e++)
+        y[(row+i/4*8+f.x)*d.w+col+i%4*8+f.y+e]=half(acc[i].thread_elements()[e]);
+}
+
+kernel void win_output(device const half *x,constant uint &start,device half *y,
+    constant uint4 &d,device atomic_uint *bad,device const float *bias,
+    constant uint &add,device const half *skip,uint2 p [[thread_position_in_grid]]) {
+    uint pos=start+p.y,r=pos/(d.y/2)*2,c=pos%(d.y/2)*2;
+    float2 rows[4];
+    for(uint i=0;i<4;i++) {
+        float4 v;
+        for(uint j=0;j<4;j++) v[j]=x[((4*i+j)*4096+p.y)*d.w+p.x];
+        rows[i]=at(v);
+    }
+    for(uint j=0;j<2;j++) {
+        float2 v=at(float4(rows[0][j],rows[1][j],rows[2][j],rows[3][j]));
+        for(uint i=0;i<2;i++) {
+            uint idx=((r+i)*d.y+c+j)*d.w+p.x;
+            half value=half(v[i]+bias[p.x]+(add ? float(skip[idx]) : 0.f));
+            if(!isfinite(value)) atomic_store_explicit(bad,1u,memory_order_relaxed);
+            y[idx]=value;
+        }
     }
 }

@@ -164,9 +164,9 @@ fn main() -> Result<(), String> {
     assert_eq!(long.len(), 4096);
     if matches!(
         sidecar.to_str(),
-        Some("--profile" | "--profile512" | "--profile2048")
+        Some("--profile128" | "--profile" | "--profile512" | "--profile2048")
     ) {
-        if sidecar.as_os_str() == "--profile512" {
+        if matches!(sidecar.to_str(), Some("--profile512" | "--profile128")) {
             long.truncate(512);
         } else if sidecar.as_os_str() == "--profile2048" {
             long.truncate(2048);
@@ -190,7 +190,12 @@ fn main() -> Result<(), String> {
             )
         );
         let _head = e.argmax_head_scope();
-        for step in 0..32 {
+        let steps = if sidecar.as_os_str() == "--profile128" {
+            128
+        } else {
+            32
+        };
+        for step in 0..steps {
             let start = Instant::now();
             t = e.step(&pool, t);
             println!(

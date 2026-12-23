@@ -43,10 +43,26 @@ fn invalid() -> Error {
 }
 #[cfg(target_os = "macos")]
 pub(crate) fn direct(path: &Path) -> Result<File> {
-    File::options()
+    open_stream(
+        path,
+        std::env::var("OXE_FITQ_NOCACHE").as_deref() == Ok("1"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn open_stream(path: &Path, nocache: bool) -> Result<File> {
+    let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+        .open(path)?;
+    if nocache && file.metadata()?.len() > 64 << 20 {
+        // SAFETY: this newly opened descriptor remains owned for the call.
+        // F_NOCACHE takes an integer flag and affects only this open file.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+            return Err(Error::last_os_error());
+        }
+    }
+    Ok(file)
 }
 
 #[cfg(target_os = "macos")]
@@ -473,5 +489,20 @@ fn overlapped_gather_matches_serial_with_evictions() {
         for part in actual.as_chunks::<2048>().0 {
             assert!(part.iter().zip(row).all(|(a, b)| *a == b * 0.25));
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn nocache_stream_reads_unaligned_tail() {
+    use std::os::unix::fs::FileExt;
+    let f = tempfile::NamedTempFile::new().unwrap();
+    let offset = (64 << 20) + 3;
+    f.as_file().write_all_at(&[5, 7, 9], offset).unwrap();
+    for enabled in [false, true] {
+        let input = open_stream(f.path(), enabled).unwrap();
+        let mut reader = Reader::new().unwrap();
+        assert_eq!(reader.read(&input, offset, 3).unwrap(), [5, 7, 9]);
+        assert!(reader.read(&input, offset, 4).is_err());
     }
 }

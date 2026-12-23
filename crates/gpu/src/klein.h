@@ -1,0 +1,180 @@
+// Fixed 512 text + 4096 image graph. Keep all dimensions and offsets
+// internal so tensors from a file cannot control dispatch or allocation.
+namespace {
+using Buffer = id<MTLBuffer>;
+constexpr size_t H = 3072, T = 512, I = 4096, N = T + I;
+constexpr unsigned InputCount = T * 7680 + I * 128;
+static void splitHalf(__fp16 *dst, const float *src, size_t n, size_t stride) {
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = src[i];
+        dst[stride + i] = src[i] - float(dst[i]);
+    }
+}
+struct Klein {
+    ImageQueue *gpu;
+    unsigned doubles, singles, loaded;
+    Buffer weights[3 + 10 * 5 + 3 * 20];
+    Buffer hidden, projected, joined, qkv, normalized, pe, mods, input, bad;
+    size_t expected(unsigned index) const {
+        constexpr size_t embeds[] = {7680 * H, 128 * H, H * 128};
+        constexpr size_t stream[] = {3 * H * H, 256, H * H, 6 * H * H, 3 * H * H};
+        constexpr size_t single[] = {9 * H * H, 256, 4 * H * H};
+        if (index < 3)
+            return embeds[index];
+        index -= 3;
+        if (index < 10 * doubles)
+            return stream[index % 5];
+        index -= 10 * doubles;
+        return index < singles * 3 ? single[index % 3] : 0;
+    }
+};
+} // namespace
+
+extern "C" Klein *oxe_klein_new(const char *source, unsigned nd, unsigned ns) {
+    @autoreleasepool {
+        auto &gpu = compactQueue(source);
+        if (!gpu.queue || nd > 5 || ns > 20 || !nd || !ns)
+            return nullptr;
+        for (auto op : {gpu.kgemm, gpu.kembed, gpu.knorm, gpu.kres, gpu.krope, gpu.kgate, gpu.kflash})
+            if (op.threadExecutionWidth != 32)
+                return nullptr;
+        auto p = std::unique_ptr<Klein>(new (std::nothrow) Klein{});
+        if (!p)
+            return nullptr;
+        p->gpu = &gpu;
+        p->doubles = nd;
+        p->singles = ns;
+        auto alloc = [&](size_t bytes) {
+            return [gpu.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        };
+        p->hidden = alloc(N * H * 4);
+        p->projected = alloc(N * 9 * H * 4);
+        p->joined = alloc(N * 4 * H * 2);
+        p->qkv = alloc(N * 3 * H * 2);
+        p->normalized = alloc(N * H * 2);
+        p->pe = alloc(N * 256 * 4);
+        p->mods = alloc(17 * H * 4);
+        p->input = alloc(InputCount * 4);
+        p->bad = alloc(4);
+        if (!p->hidden || !p->projected || !p->joined || !p->qkv || !p->normalized || !p->pe ||
+            !p->mods || !p->input || !p->bad)
+            return nullptr;
+        return p.release();
+    }
+}
+extern "C" void oxe_klein_delete(Klein *p) { delete p; }
+extern "C" bool oxe_klein_load(Klein *p, const float *src, size_t n) {
+    @autoreleasepool {
+        if (!n || p->expected(p->loaded) != n)
+            return false;
+        bool embed = p->loaded < 2;
+        auto b = [p->gpu->device newBufferWithLength:n * (embed ? 4 : 2)
+                                             options:MTLResourceStorageModeShared];
+        if (!b)
+            return false;
+        auto dst = static_cast<__fp16 *>(b.contents);
+        if (embed)
+            splitHalf(dst, src, n, n);
+        else
+            for (size_t i = 0; i < n; i++)
+                dst[i] = src[i];
+        p->weights[p->loaded++] = b;
+        return true;
+    }
+}
+
+extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, const float *pe,
+                               const float *mods, float *output) {
+    @autoreleasepool {
+        if (p->expected(p->loaded))
+            return false;
+        auto in = static_cast<__fp16 *>(p->input.contents);
+        splitHalf(in, text, T * 7680, InputCount);
+        splitHalf(in + T * 7680, image, I * 128, InputCount);
+        memcpy(p->pe.contents, pe, N * 256 * 4);
+        memcpy(p->mods.contents, mods, 17 * H * 4);
+        auto bad = static_cast<unsigned *>(p->bad.contents);
+        *bad = 0;
+        auto &g = *p->gpu;
+        auto cmd = [g.queue commandBuffer];
+        auto enc = [cmd computeCommandEncoder];
+        if (!enc)
+            return false;
+        using Shape = std::array<unsigned, 4>;
+        auto launch = [&](id<MTLComputePipelineState> op, Buffer x, Buffer w, Buffer y, Shape shape,
+                          size_t cols, size_t rows, size_t xo = 0, size_t wo = 0, size_t yo = 0) {
+            [enc setComputePipelineState:op];
+            [enc setBuffer:x offset:xo atIndex:0];
+            [enc setBuffer:w offset:wo atIndex:1];
+            [enc setBuffer:y offset:yo atIndex:2];
+            [enc setBytes:shape.data() length:16 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(cols, rows, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        };
+        [enc setBuffer:p->bad offset:0 atIndex:5];
+        auto gemm = [&](Buffer x, unsigned wi, Buffer y, size_t m, unsigned k, unsigned n,
+                        size_t off = 0) {
+            launch(wi < 2 ? g.kembed : g.kgemm, x, p->weights[wi], y,
+                   {k, n, wi < 2 ? InputCount : 0u, wi < 2 ? k * n : 0u}, n / 32, m / 32, off);
+        };
+        auto residual = [&](size_t start, size_t m, size_t mod, bool add = true) {
+            launch(g.kres, p->projected, p->mods, p->hidden, {unsigned(add)}, m * H / 32, 1, 0,
+                   mod * H * 4, start * H * 4);
+        };
+        auto norm = [&](size_t start, size_t m, size_t mod) {
+            launch(g.knorm, p->hidden, p->mods, p->normalized, {}, m, 1, start * H * 4, mod * H * 4);
+        };
+        auto rope = [&](size_t start, size_t m, unsigned wi, unsigned stride) {
+            [enc setBuffer:p->pe offset:start * 256 * 4 atIndex:4];
+            launch(g.krope, p->projected, p->weights[wi], p->qkv, {stride}, m, 24, 0, 0,
+                   start * 3 * H * 2);
+        };
+        auto flash = [&](unsigned stride) {
+            launch(g.kflash, p->qkv, p->bad, p->joined, {stride}, N / 8, 24);
+        };
+        gemm(p->input, 0, p->projected, T, 7680, H);
+        residual(0, T, 0, false);
+        gemm(p->input, 1, p->projected, I, 128, H, T * 7680 * 2);
+        residual(T, I, 0, false);
+        unsigned wi = 3;
+        for (unsigned block = 0; block < p->doubles; block++, wi += 10) {
+            for (unsigned s = 0; s < 2; s++) {
+                size_t start = s ? T : 0, m = s ? I : T;
+                norm(start, m, s * 6);
+                gemm(p->normalized, wi + s * 5, p->projected, m, H, 3 * H);
+                rope(start, m, wi + s * 5 + 1, 3 * H);
+            }
+            flash(H);
+            for (unsigned s = 0; s < 2; s++) {
+                size_t start = s ? T : 0, m = s ? I : T;
+                unsigned base = wi + s * 5;
+                gemm(p->joined, base + 2, p->projected, m, H, H, start * H * 2);
+                residual(start, m, s * 6 + 2);
+                norm(start, m, s * 6 + 3);
+                gemm(p->normalized, base + 3, p->projected, m, H, 6 * H);
+                launch(g.kgate, p->projected, p->bad, p->qkv, {6 * H, 0, 3 * H, 0}, m * 3 * H / 32, 1);
+                gemm(p->qkv, base + 4, p->projected, m, 3 * H, H);
+                residual(start, m, s * 6 + 5);
+            }
+        }
+        for (unsigned block = 0; block < p->singles; block++, wi += 3) {
+            norm(0, N, 12);
+            gemm(p->normalized, wi, p->projected, N, H, 9 * H);
+            rope(0, N, wi + 1, 9 * H);
+            flash(4 * H);
+            launch(g.kgate, p->projected, p->bad, p->joined, {9 * H, 3 * H, 4 * H, H}, N * 3 * H / 32,
+                   1);
+            gemm(p->joined, wi + 2, p->projected, N, 4 * H, H);
+            residual(0, N, 14);
+        }
+        norm(T, I, 15);
+        gemm(p->normalized, 2, p->projected, I, H, 128);
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted || *bad)
+            return false;
+        memcpy(output, p->projected.contents, I * 128 * 4);
+        return true;
+    }
+}

@@ -1,12 +1,15 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <memory>
+#include <array>
 #include <string>
 
 struct ImageQueue {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> conv, gemm, tile, norm, small, large, halo;
+    id<MTLComputePipelineState> conv, gemm, tile, norm, small, large, halo, branch, attention, mid,
+        point, win, transform, inverse;
+    id<MTLComputePipelineState> kgemm, kembed, knorm, kres, krope, kgate, kflash;
     explicit ImageQueue(const char *src) {
         device = MTLCreateSystemDefaultDevice();
         if (!device.hasUnifiedMemory)
@@ -18,13 +21,31 @@ struct ImageQueue {
                                         options:options
                                           error:&err];
         if (!lib) { NSLog(@"Image Metal: %@",err); return; }
-        conv = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"vae"] error:&err];
-        gemm = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"dit"] error:&err];
-        tile = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_tile"] error:&err];
-        norm = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_norm"] error:&err];
-        small = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_small"] error:&err];
-        large = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_large"] error:&err];
-        halo = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_halo"] error:&err];
+        auto pipeline = [&](NSString *name) -> id<MTLComputePipelineState> {
+            auto fn = [lib newFunctionWithName:name];
+            return fn ? [device newComputePipelineStateWithFunction:fn error:nullptr] : nil;
+        };
+        mid = pipeline(@"mid_flash");
+        point = pipeline(@"pointwise");
+        transform = pipeline(@"win_input");
+        inverse = pipeline(@"win_output");
+        win = pipeline(@"win_product");
+        kembed = pipeline(@"klein_embed");
+        kgemm = pipeline(@"klein_gemm");
+        knorm = pipeline(@"klein_norm");
+        kres = pipeline(@"klein_residual");
+        krope = pipeline(@"klein_rope");
+        kgate = pipeline(@"klein_gate");
+        kflash = pipeline(@"klein_flash");
+        conv = pipeline(@"vae");
+        gemm = pipeline(@"dit");
+        tile = pipeline(@"image_tile");
+        norm = pipeline(@"image_norm");
+        small = pipeline(@"image_small");
+        large = pipeline(@"image_large");
+        halo = pipeline(@"image_halo");
+        attention = pipeline(@"image_attention");
+        branch = pipeline(@"image_branch");
         if (conv && gemm.threadExecutionWidth == 32)
             queue = [device newCommandQueue];
     }
@@ -111,10 +132,11 @@ struct Dispatch {
     id<MTLComputePipelineState> op;
     MTLSize grid, threads;
     bool flagFirst;
+    unsigned branch, option;
 };
 struct Batch {
     ImageQueue *gpu;
-    id<MTLBuffer> input, scratch[2], bad;
+    id<MTLBuffer> input, scratch[2], bad, skip, result, tiles, products;
     size_t count, inputCount, outputCount;
     bool halfStorage;
     Dispatch stages[128];
@@ -129,7 +151,7 @@ static ImageQueue &compactQueue(const char *source) {
 extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, size_t count,
                                  size_t capacity, bool halfStorage, bool replayable) {
     @autoreleasepool {
-        if (!count || count>128 || !capacity || capacity>(160u<<20)) return nullptr;
+        if (!count || count>128 || !capacity || capacity>(512u<<20)) return nullptr;
         auto &gpu=halfStorage ? compactQueue(source) : imageQueue(source);
         if (!gpu.queue) return nullptr;
         auto plan=std::unique_ptr<Batch>(new(std::nothrow) Batch{});
@@ -141,7 +163,11 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
             return [gpu.device newBufferWithLength:len options:MTLResourceStorageModeShared];
         };
         size_t stride=halfStorage ? 2 : 4;
-        plan->inputCount=size_t(stages->shape[0])*stages->shape[1]*stages->shape[2];
+        if (stages->taps==5 && ((stages->shape[0]&1) || (stages->shape[1]&1))) return nullptr;
+        size_t inH=stages->taps==5 ? stages->shape[0]/2 : stages->shape[0];
+        size_t inW=stages->taps==5 ? stages->shape[1]/2 : stages->shape[1];
+        plan->inputCount=inH*inW*stages->shape[2];
+        if (plan->inputCount>capacity/stride) return nullptr;
         // One-shot calls can overwrite the input on the second stage.
         plan->input=alloc(replayable ? plan->inputCount*stride : capacity);
         plan->bad=alloc(4);
@@ -154,20 +180,97 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
             auto &stage=plan->stages[i];
             memcpy(stage.shape,op.shape,16);
             const auto *d=op.shape;
-            const size_t m=size_t(d[0])*d[1], k=d[2], n=op.taps ? d[3] : k;
+            const size_t m=size_t(d[0])*d[1], k=d[2], n=op.taps && op.taps!=10 ? d[3] : k;
             if (m*k>capacity/stride || m*n>capacity/stride) return nullptr;
             auto copy=[&](const float *src,size_t len) {
                 return [gpu.device newBufferWithBytes:src length:len*4 options:MTLResourceStorageModeShared];
             };
-            stage.weights=copy(op.weights,op.taps ? op.taps*k*n : k);
+            if (op.taps == 13 || op.taps == 14) {
+                if (!plan->tiles || !plan->products) {
+                    plan->tiles = alloc(64u << 20);
+                    plan->products = alloc(64u << 20);
+                    if (!plan->tiles || !plan->products || !gpu.transform || !gpu.inverse)
+                        return nullptr;
+                }
+                stage.option = op.taps == 14;
+                stage.op = gpu.win;
+                stage.threads = MTLSizeMake(32, 1, 1);
+                stage.flagFirst = true;
+                stage.bias = copy(op.bias, n);
+                stage.weights = alloc(16 * k * n * 2);
+                if (!stage.weights || !stage.bias || stage.op.threadExecutionWidth != 32)
+                    return nullptr;
+                auto dst = static_cast<__fp16 *>(stage.weights.contents);
+                // Transform the packed 3x3 weights once into G g G^T.
+                const float G[4][3] = {{1, 0, 0}, {.5, .5, .5}, {.5, -.5, .5}, {0, 0, 1}};
+                for (size_t j = 0; j < k; j++)
+                    for (size_t c = 0; c < n; c++) {
+                        auto weight = [&](size_t t) {
+                            return op.weights[((c / 16 * 9 + t) * k + j) * 16 + c % 16];
+                        };
+                        for (size_t t = 0; t < 16; t++) {
+                            float v = 0;
+                            for (size_t q = 0; q < 9; q++)
+                                v += G[t / 4][q / 3] * weight(q) * G[t % 4][q % 3];
+                            dst[(t * k + j) * n + c] = v;
+                        }
+                    }
+                plan->outputCount = m * n;
+                continue;
+            }
+            if (op.taps == 7 || op.taps == 8) {
+                stage.weights = op.taps == 8 ? copy(op.weights, k * n) : plan->bad;
+                stage.bias = op.taps == 8 ? copy(op.bias, n) : plan->bad;
+                stage.op = op.taps == 8 ? gpu.point : gpu.mid;
+                stage.grid = op.taps == 8 ? MTLSizeMake(n / 32, m / 32, 1) : MTLSizeMake(m / 8, 1, 1);
+                stage.threads = MTLSizeMake(32, 1, 1);
+                if (!stage.weights || !stage.bias || stage.op.threadExecutionWidth != 32)
+                    return nullptr;
+                plan->outputCount = m * n;
+                continue;
+            }
+            if (op.taps==6) {
+                stage.weights=stage.bias=plan->bad;
+                stage.op=gpu.attention;
+                if (stage.op.threadExecutionWidth!=32) return nullptr;
+                stage.grid=MTLSizeMake(m,n/128,1);
+                stage.threads=MTLSizeMake(32,1,1);
+                plan->outputCount=m*n;
+                continue;
+            }
+            if (op.taps>=2 && op.taps<=5) {
+                stage.branch=op.taps;
+                if (op.taps<=3 && !plan->skip) plan->skip=alloc(capacity);
+                if (op.taps!=5 && !plan->skip) return nullptr;
+                stage.weights=op.taps==3 ? copy(op.weights,k*n) : plan->bad;
+                stage.bias=op.taps==3 ? copy(op.bias,n) : plan->bad;
+                if (op.taps == 3 && plan->tiles && halfStorage && m % 32 == 0 && n % 32 == 0 &&
+                    k % 8 == 0) {
+                    stage.op = gpu.point;
+                    stage.grid = MTLSizeMake(n / 32, m / 32, 1);
+                    stage.threads = MTLSizeMake(32, 1, 1);
+                    if (!stage.weights || !stage.bias || stage.op.threadExecutionWidth != 32)
+                        return nullptr;
+                    continue;
+                }
+                stage.op=gpu.branch;
+                stage.grid=MTLSizeMake((m*n+255)/256,1,1);
+                stage.threads=MTLSizeMake(256,1,1);
+                if (!stage.weights || !stage.bias || stage.op.maxTotalThreadsPerThreadgroup<256)
+                    return nullptr;
+                plan->outputCount=m*n;
+                continue;
+            }
+            stage.weights=copy(op.weights,op.taps==9 ? 9*k*((n+15)/16*16) : op.taps==1 ? k*n : k);
             stage.bias=op.bias ? copy(op.bias,n) : stage.weights;
             if (!stage.weights || !stage.bias) return nullptr;
             stage.threads=MTLSizeMake(128,1,1);
             stage.flagFirst=true;
             if (op.taps==9) {
                 stage.op=gpu.halo;
-                stage.grid=MTLSizeMake((d[1]+15)/16,(d[0]+7)/8,n/16);
-            } else if (!op.taps) {
+                stage.grid=MTLSizeMake((d[1]+15)/16,(d[0]+7)/8,(n+15)/16);
+            } else if (!op.taps || op.taps==10) {
+                stage.option=op.taps==10;
                 stage.op=gpu.norm;
                 stage.flagFirst=false;
                 stage.threads=MTLSizeMake(256,1,1);
@@ -210,17 +313,57 @@ extern "C" bool oxe_image_batch(Batch *plan, const float *input) {
         auto a=plan->input;
         for (size_t i=0;i<plan->count;++i) {
             const auto &stage=plan->stages[i];
-            auto b=plan->scratch[i%2];
+            bool save=stage.branch==2 || stage.branch==3;
+            auto b=save ? plan->skip : plan->scratch[a==plan->scratch[0] ? 1 : 0];
+            if (stage.op == plan->gpu->win) {
+                const auto *d = stage.shape;
+                auto threads = MTLSizeMake(32, 1, 1);
+                for (unsigned start = 0; start < d[0] * d[1] / 4; start += 4096) {
+                    [enc setComputePipelineState:plan->gpu->transform];
+                    [enc setBuffer:a offset:0 atIndex:0];
+                    [enc setBuffer:plan->tiles offset:0 atIndex:1];
+                    [enc setBytes:d length:16 atIndex:2];
+                    [enc setBytes:&start length:4 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(d[2] / 32, 4096, 1)
+                        threadsPerThreadgroup:threads];
+                    [enc setComputePipelineState:stage.op];
+                    [enc setBuffer:plan->tiles offset:0 atIndex:0];
+                    [enc setBuffer:stage.weights offset:0 atIndex:1];
+                    [enc setBuffer:plan->products offset:0 atIndex:2];
+                    [enc setBytes:d length:16 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(d[3] / 32, 128, 16)
+                        threadsPerThreadgroup:threads];
+                    [enc setComputePipelineState:plan->gpu->inverse];
+                    [enc setBuffer:plan->products offset:0 atIndex:0];
+                    [enc setBytes:&start length:4 atIndex:1];
+                    [enc setBuffer:b offset:0 atIndex:2];
+                    [enc setBuffer:plan->bad offset:0 atIndex:4];
+                    [enc setBuffer:stage.bias offset:0 atIndex:5];
+                    [enc setBytes:&stage.option length:4 atIndex:6];
+                    [enc setBuffer:plan->skip ?: plan->bad offset:0 atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(d[3] / 32, 4096, 1)
+                        threadsPerThreadgroup:threads];
+                }
+                a = b;
+                continue;
+            }
             [enc setComputePipelineState:stage.op];
             [enc setBuffer:a offset:0 atIndex:0];
             [enc setBuffer:stage.weights offset:0 atIndex:1];
             [enc setBuffer:b offset:0 atIndex:2];
             [enc setBytes:stage.shape length:16 atIndex:3];
+            if (stage.op == plan->gpu->norm)
+                [enc setBytes:&stage.option length:4 atIndex:6];
+            if (stage.branch) {
+                [enc setBytes:&stage.branch length:4 atIndex:6];
+                [enc setBuffer:plan->skip ?: plan->bad offset:0 atIndex:7];
+            }
             [enc setBuffer:stage.bias offset:0 atIndex:stage.flagFirst ? 5 : 4];
             [enc setBuffer:plan->bad offset:0 atIndex:stage.flagFirst ? 4 : 5];
             [enc dispatchThreadgroups:stage.grid threadsPerThreadgroup:stage.threads];
-            a=b;
+            if (!save) a=b;
         }
+        plan->result=a;
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
@@ -230,9 +373,15 @@ extern "C" bool oxe_image_batch(Batch *plan, const float *input) {
 }
 
 extern "C" void oxe_image_read(Batch *plan, float *output) {
-    auto src=plan->scratch[(plan->count-1)%2].contents;
+    auto src=plan->result.contents;
     if (plan->halfStorage) {
         auto data=static_cast<const __fp16 *>(src);
         for (size_t i=0;i<plan->outputCount;++i) output[i]=data[i];
     } else memcpy(output,src,plan->outputCount*4);
+}
+
+#include "klein.h"
+
+extern "C" uint64_t oxe_image_allocated(const char *source) {
+    @autoreleasepool { return compactQueue(source).device.currentAllocatedSize; }
 }

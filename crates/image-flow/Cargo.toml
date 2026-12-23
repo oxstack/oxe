@@ -26,6 +26,7 @@ qwen3-te = { path = "../qwen3-te" }
 
 [features]
 default = []
+metal-fixtures = ["image-dit/test-fixtures","image-vae/test-fixtures"]
 # oxi --npu device: the DSP backend of oxn (the build needs FASTRPC_INC; the SDK is BYO)
 npu-device = ["oxn/device", "qwen3-te/npu-device"]
 

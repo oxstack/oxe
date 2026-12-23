@@ -18,7 +18,7 @@ mod route_prefetch;
 mod slru_pool;
 mod spectral_w1;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use metal::oxf3_mxfp4;
+pub use metal::{oxf3_mxfp4, oxf3_mxfp4_batch};
 pub mod mtp_screen;
 pub mod mxfp4;
 mod oracle;

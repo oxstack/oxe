@@ -2490,6 +2490,7 @@ impl Host {
             "OXE_NPU_MOE",
             "OXE_NPU_TRIPLE_MOE",
             "OXE_KLEIN_SELECTIVE",
+            "OXE_KLEIN_METAL",
             "OXE_VAE_HMX",
             "OXE_TRIPLE_AUDIT",
             "OXE_METAL",

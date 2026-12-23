@@ -1929,6 +1929,92 @@ impl DecodeTimes {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn synthetic_decoder(side: usize) -> (VaeDecoder, Vec<f32>) {
+    let mut seed = 123456789;
+    let c = if side == 64 { 32 } else { 512 };
+    let norm = |n| Norm {
+        w: vec![1.; n],
+        b: vec![0.; n],
+    };
+    let mut conv = |i: usize, o: usize, k: usize| {
+        let scale = 1. / ((i * k * k) as f32).sqrt();
+        Conv::new(
+            rand_vec(i * o * k * k, &mut seed)
+                .into_iter()
+                .map(|x| x * scale)
+                .collect(),
+            rand_vec(o, &mut seed)
+                .into_iter()
+                .map(|x| x * 0.01)
+                .collect(),
+            o,
+            i,
+            k,
+        )
+    };
+    let post_quant = conv(32, 32, 1);
+    let conv_in = conv(32, c, 3);
+    let mid_attn = Attn {
+        norm: norm(c),
+        q: conv(c, c, 1),
+        k: conv(c, c, 1),
+        v: conv(c, c, 1),
+        proj: conv(c, c, 1),
+    };
+    let block = |i, o, conv: &mut dyn FnMut(usize, usize, usize) -> Conv| ResBlock {
+        norm1: norm(i),
+        conv1: conv(i, o, 3),
+        norm2: norm(o),
+        conv2: conv(o, o, 3),
+        shortcut: (i != o).then(|| conv(i, o, 1)),
+    };
+    let mid1 = block(c, c, &mut conv);
+    let mid2 = block(c, c, &mut conv);
+    let mut prev = c;
+    let mut up = vec![];
+    for (idx, o) in [c, c, c.min(256), c.min(128)].into_iter().enumerate() {
+        let blocks = (0..3)
+            .map(|_| {
+                let b = block(prev, o, &mut conv);
+                prev = o;
+                b
+            })
+            .collect();
+        up.push(UpLevel {
+            blocks,
+            upsample: (idx < 3).then(|| conv(o, o, 3)),
+        });
+    }
+    let dec = VaeDecoder {
+        cancel: None,
+        groups: 32,
+        post_quant,
+        conv_in,
+        mid1,
+        mid2,
+        mid_attn,
+        up,
+        norm_out: norm(prev),
+        conv_out: conv(prev, 3, 3),
+    };
+    let l = side / 16;
+    let z = rand_vec(128 * l * l, &mut seed);
+    (dec, z)
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+fn rand_vec(n: usize, seed: &mut u64) -> Vec<f32> {
+    (0..n)
+        .map(|_| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1974,75 +2060,8 @@ mod tests {
     #[ignore = "requires a hardware Vulkan device and production-sized scratch"]
     fn vulkan_decode_parity() {
         for side in [64, 512, 1024] {
-            let mut seed = 123456789;
-            let c = if side == 64 { 32 } else { 512 };
-            let norm = |n| Norm {
-                w: vec![1.; n],
-                b: vec![0.; n],
-            };
-            let mut conv = |i: usize, o: usize, k: usize| {
-                let scale = 1. / ((i * k * k) as f32).sqrt();
-                Conv::new(
-                    rand_vec(i * o * k * k, &mut seed)
-                        .into_iter()
-                        .map(|x| x * scale)
-                        .collect(),
-                    rand_vec(o, &mut seed)
-                        .into_iter()
-                        .map(|x| x * 0.01)
-                        .collect(),
-                    o,
-                    i,
-                    k,
-                )
-            };
-            let post_quant = conv(32, 32, 1);
-            let conv_in = conv(32, c, 3);
-            let mid_attn = Attn {
-                norm: norm(c),
-                q: conv(c, c, 1),
-                k: conv(c, c, 1),
-                v: conv(c, c, 1),
-                proj: conv(c, c, 1),
-            };
-            let block = |i, o, conv: &mut dyn FnMut(usize, usize, usize) -> Conv| ResBlock {
-                norm1: norm(i),
-                conv1: conv(i, o, 3),
-                norm2: norm(o),
-                conv2: conv(o, o, 3),
-                shortcut: (i != o).then(|| conv(i, o, 1)),
-            };
-            let mid1 = block(c, c, &mut conv);
-            let mid2 = block(c, c, &mut conv);
-            let mut prev = c;
-            let mut up = vec![];
-            for (idx, o) in [c, c, c.min(256), c.min(128)].into_iter().enumerate() {
-                let blocks = (0..3)
-                    .map(|_| {
-                        let b = block(prev, o, &mut conv);
-                        prev = o;
-                        b
-                    })
-                    .collect();
-                up.push(UpLevel {
-                    blocks,
-                    upsample: (idx < 3).then(|| conv(o, o, 3)),
-                });
-            }
-            let dec = VaeDecoder {
-                cancel: None,
-                groups: 32,
-                post_quant,
-                conv_in,
-                mid1,
-                mid2,
-                mid_attn,
-                up,
-                norm_out: norm(prev),
-                conv_out: conv(prev, 3, 3),
-            };
+            let (dec, z) = synthetic_decoder(side);
             let l = side / 16;
-            let z = rand_vec(128 * l * l, &mut seed);
             let (a, cpu) = dec
                 .decode_nhwc(
                     &z,
@@ -2101,15 +2120,88 @@ mod tests {
         }
     }
 
-    fn rand_vec(n: usize, seed: &mut u64) -> Vec<f32> {
-        (0..n)
-            .map(|_| {
-                *seed ^= *seed << 13;
-                *seed ^= *seed >> 7;
-                *seed ^= *seed << 17;
-                ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-            })
-            .collect()
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Metal and full decoder scratch"]
+    fn metal_resident_abba() {
+        let (dec, z) = synthetic_decoder(1024);
+        let want = dec.decode_cpu(&z, 128, 64, 64, 8).unwrap();
+        let peak = want.iter().map(|x| x.abs() as f64).fold(0., f64::max);
+        let setup = Instant::now();
+        let mut run = dec.resident_metal().unwrap();
+        eprintln!("plan {:.5}s", setup.elapsed().as_secs_f64());
+        let y = run(&z).unwrap();
+        let bytes = oxe_gpu::image::metal::allocated_bytes();
+        let mut patches = vec![0.; 256];
+        for (i, (a, b)) in want.iter().zip(&y).enumerate() {
+            patches[i / 65536 % 16 * 16 + i % 1024 / 64] += f64::from(a - b).powi(2);
+        }
+        let psnr = |mse: f64| 10. * (peak * peak / mse).log10();
+        let rgb = psnr(patches.iter().sum::<f64>() / want.len() as f64);
+        let worst = psnr(patches.into_iter().fold(0., f64::max) / 12288.);
+        eprintln!("Winograd RGB={rgb:.3} patch={worst:.3}");
+        for b in [false, true, true, false] {
+            let start = Instant::now();
+            let out = if b {
+                run(&z)
+            } else {
+                dec.decode_metal(&z, 128, 64, 64, 8)
+            }
+            .unwrap();
+            eprintln!("resident={b} {:.5}s", start.elapsed().as_secs_f64());
+            if b {
+                assert!(out == y);
+                let after = oxe_gpu::image::metal::allocated_bytes();
+                eprintln!("growth={} B", after as i64 - bytes as i64);
+                assert_eq!(after, bytes);
+            }
+        }
+        assert!(rgb >= 48. && worst >= 41.);
+        drop(run);
+        // Production constructs a plan once for each decode. Include that cost.
+        for resident in [false, true, true, false] {
+            let start = Instant::now();
+            let rgb = if resident {
+                dec.resident_metal().unwrap()(&z)
+            } else {
+                dec.decode_metal(&z, 128, 64, 64, 8)
+            }
+            .unwrap();
+            eprintln!(
+                "including setup resident={resident} {:.5}s",
+                start.elapsed().as_secs_f64()
+            );
+            if resident {
+                assert!(rgb == y);
+            }
+        }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Metal and full decoder scratch"]
+    fn metal_decode_parity() {
+        for side in [64, 1024] {
+            let (dec, z) = synthetic_decoder(side);
+            let l = side / 16;
+            let start = Instant::now();
+            let actual = dec.decode_metal(&z, 128, l, l, 8).unwrap();
+            let metal = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let want = dec.decode_cpu(&z, 128, l, l, 8).unwrap();
+            let cpu = start.elapsed().as_secs_f64();
+            assert_eq!(actual.len(), 3 * side * side);
+            assert_eq!(actual.len(), want.len());
+            let peak = want.iter().fold(0f64, |p, v| p.max(f64::from(v.abs())));
+            let mse = want
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| f64::from(a - b).powi(2))
+                .sum::<f64>()
+                / want.len() as f64;
+            let psnr = 10. * (peak * peak / mse).log10();
+            eprintln!("VAE {side} CPU={cpu:.4}s Metal={metal:.4}s PSNR={psnr:.2}");
+            assert!(psnr >= 48.);
+        }
     }
 
     #[test]

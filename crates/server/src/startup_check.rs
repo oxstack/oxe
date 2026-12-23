@@ -538,6 +538,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_KLEIN_ATTN", Kind::Word(&["0", "1", "f16"])),
     ("OXE_KLEIN_SWIGLU", Kind::Bool01),
     ("OXE_KLEIN_SELECTIVE", Kind::Bool01),
+    ("OXE_KLEIN_METAL", Kind::Word(&["0", "1", "resident"])),
     (
         "OXE_VAE_HMX",
         Kind::Word(&["0", "off", "1", "resnet", "hvx", "fused", "graph"]),
