@@ -70,7 +70,10 @@ fn describe(
         kv.push(KvMode::NvmePaged);
     }
     let mut placement = vec![CpuPlacement::Auto];
-    if chat && fitq.is_none() && !m.arguments.iter().any(|a| a == "--oxe-cpus") {
+    if chat
+        && fitq.as_ref().is_none_or(|f| f.format == "fitq2")
+        && !m.arguments.iter().any(|a| a == "--oxe-cpus")
+    {
         if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             placement.push(CpuPlacement::Quiet);
         }

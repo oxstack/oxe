@@ -13,7 +13,7 @@ static inline int32_t fitq_delta(unsigned code) {
  * to the next projection, row panel or expert. */
 struct fitq_prefetch {
     const uint8_t *stream;
-    unsigned k, n, code, ready;
+    unsigned k, n, code, ready, metadata_pending;
 };
 int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool *pool, const uint8_t *x,
                  const uint8_t *w, uint8_t *y, const uint32_t *a, uint32_t *stats,

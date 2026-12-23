@@ -2033,6 +2033,20 @@ fn fitq_advertise_round_trip_preserves_legacy_fields() {
     assert_eq!(row["disk_bytes"], 16384);
     assert_eq!(row["residency_mode"], "resident");
     assert_eq!(row["default_precision"], "a8_verified");
+    assert!(row["placement_choices"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("all_cores")));
+    let (code, result) = put_editor(
+        f.listen,
+        &json!({"revision":state["revision"],"models":[{"id":"fitq","strict":{"placement":"all_cores"}}]}),
+    );
+    assert_eq!(code, 200, "{result}");
+    let state = read_local(f.listen, editor);
+    assert_eq!(
+        state["models"][0]["variants"]["strict"]["effective_placement"],
+        "all_cores"
+    );
     assert!(state["host_capabilities"]["npu_fitq_supported"].is_boolean());
     assert_eq!(row["variants"]["strict"]["enabled"], true);
     assert!(row["variants"].get("fast").is_none());

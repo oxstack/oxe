@@ -43,13 +43,20 @@ fn device_caps(cfg: &Config) -> u32 {
     static CAPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     if cfg!(test)
         || !cfg.models.values().any(|m| {
-            m.arguments.windows(2).any(|a| {
+            let explicit_npu = m.arguments.windows(2).any(|a| {
                 a[0] == "--oxe-npu-prefill"
                     && matches!(
                         a[1].as_str(),
                         "auto" | "device" | "device:w8" | "device:fp16"
                     )
-            }) && !m.arguments.windows(2).any(|a| a == ["--engine", "stub"])
+            });
+            let fitq_auto = m.arguments.windows(2).any(|a| a == ["--engine", "fitq2"])
+                && !m
+                    .arguments
+                    .windows(2)
+                    .any(|a| a == ["--oxe-npu-prefill", "off"]);
+            (explicit_npu || fitq_auto)
+                && !m.arguments.windows(2).any(|a| a == ["--engine", "stub"])
         })
     {
         return CAPS.get().copied().unwrap_or(0);
@@ -87,6 +94,54 @@ fn device_caps(cfg: &Config) -> u32 {
     })
 }
 
+pub(super) fn adreno_vulkan() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use ash::vk;
+        static DEVICE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        // SAFETY: the loader outlives the instance. Only query devices enumerated
+        // by this instance and destroy it before returning the owned name.
+        DEVICE
+            .get_or_init(|| unsafe {
+                let entry = ash::Entry::load().ok()?;
+                let instance = entry
+                    .create_instance(&vk::InstanceCreateInfo::default(), None)
+                    .ok()?;
+                let name = instance
+                    .enumerate_physical_devices()
+                    .ok()
+                    .and_then(|devices| {
+                        devices.into_iter().find_map(|device| {
+                            let props = instance.get_physical_device_properties(device);
+                            if props.vendor_id != 0x5143
+                                || !instance
+                                    .get_physical_device_queue_family_properties(device)
+                                    .iter()
+                                    .any(|q| {
+                                        q.queue_count > 0
+                                            && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                                    })
+                            {
+                                return None;
+                            }
+                            Some(
+                                props
+                                    .device_name_as_c_str()
+                                    .ok()?
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            )
+                        })
+                    });
+                instance.destroy_instance(None);
+                name
+            })
+            .clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 pub(super) fn capabilities(cfg: &Config) -> HostCapabilities {
     let npu = cfg!(all(target_os = "linux", feature = "npu-device"))
         && model::dflash::probe_npu_device().is_some();
@@ -110,6 +165,7 @@ pub(super) fn capabilities(cfg: &Config) -> HostCapabilities {
         npu_fitq_supported: fitq,
         w4a8_moe_supported: w4,
         w8a8_supported: w8,
+        adreno_vulkan: adreno_vulkan(),
         kv_quant_supported: true,
         nvme_kv_supported: cfg!(target_os = "linux"),
     }
@@ -323,7 +379,8 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                             matches!(v, PrefillMode::W4a8Hmx | PrefillMode::W4a8W8a8Hmx)
                                 || (!matches!(v, PrefillMode::Auto | PrefillMode::CpuOnly)
                                     && !hw.npu)
-                        }) || p.placement.is_some_and(|v| v != CpuPlacement::Auto)
+                        }) || (target.format != "fitq2"
+                            && p.placement.is_some_and(|v| v != CpuPlacement::Auto))
                             || p.kv_mode == Some(KvMode::NvmePaged)
                             || (target.format == "fitq2" && p.kv_mode == Some(KvMode::Q8))
                             || (!hw.quant && p.kv_mode == Some(KvMode::Q4))

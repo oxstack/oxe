@@ -2731,6 +2731,7 @@ dependencies = [
 name = "oxe-cli"
 version = "0.9.8"
 dependencies = [
+ "ash",
  "base64 0.22.1",
  "bytes",
  "flate2",

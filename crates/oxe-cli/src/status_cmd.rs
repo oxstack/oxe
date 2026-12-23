@@ -87,7 +87,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         println!("English-only boost unknown");
     }
+    if let Some(name) = &snapshot.hardware.adreno_vulkan {
+        println!("GPU compute available · {name} (Vulkan)");
+    }
     if let Some(h) = snapshot.hardware.engine.hexagon_v73 {
+        for (label, available) in [
+            ("FITQ2 prompt acceleration", h.fitq_hmx),
+            ("8-bit weights and inputs (W8A8)", h.w8a8),
+        ] {
+            if let Some(yes) = available {
+                println!(
+                    "{label} · {}",
+                    if yes { "available" } else { "unavailable" }
+                );
+            }
+        }
         if verbose {
             println!(
                 "Hexagon v73  HMX W4A8={}  DSA={}  VTCM Draft={}",

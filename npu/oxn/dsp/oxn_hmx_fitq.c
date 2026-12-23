@@ -100,14 +100,19 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     if (limit < 64) return 1;
     unsigned workers = oxn_hvx_pool_enter(pool);
     if (!workers) return 2;
+    /* The first scale fence also retires any queued MoE metadata. */
+    if (next) {
+        pending = next->metadata_pending;
+        next->metadata_pending = 0;
+    }
     struct fitq_prefix *p = (void *)v;
     struct fitq_bank *banks = p->banks;
     struct fitq_meta *meta = p->meta;
-    /* Populate a block-major activation panel during the first strip.
-     * Keep the original M blocking and ping/pong fallback on smaller VTCM. */
+    /* Populate a block-major activation panel during the first strip when it
+     * fits in VTCM without shrinking row depth (repeating weight DMA). */
     unsigned blocks = k / 128;
     unsigned panel = limit * blocks;
-    unsigned packed_bytes = (panel * 136 + 2047) & ~2047u; /* HMX output alignment */
+    unsigned packed_bytes = (panel * 136 + 2047) & ~2047u;
     unsigned pin = !resident_scale && n > 256 &&
                    fixed + limit * (ROW_BYTES - 256) + packed_bytes <= bytes;
     unsigned act_bytes = pin ? packed_bytes : limit * 256;

@@ -4,7 +4,7 @@
 // preserve x3, x5 and x16-x17. Resolve the codec just once per strip.
 .globl STRIP
 STRIP:
- stp x29,x30,[sp,#-112]!
+ stp x29,x30,[sp,#-128]!
  mov x29,sp
  stp x19,x20,[sp,#16]
  stp x21,x22,[sp,#32]
@@ -13,6 +13,20 @@ STRIP:
  stp x27,x28,[sp,#80]
 #ifdef PACKED_MM
  sub sp,sp,#2048
+ // A single tile has no adjacent columns to amortize the phase walk.
+ // Reserve the extra decoded tile and callee saves only in this case.
+ ldr x8,[x6]
+ cmp x8,#1
+ ccmp x3,#8,#2,eq
+ cset x12,ls
+ str x12,[x29,#104]
+ b.hi 1f
+ stp d8,d9,[sp,#-64]!
+ stp d10,d11,[sp,#16]
+ stp d12,d13,[sp,#32]
+ stp d14,d15,[sp,#48]
+ sub sp,sp,#2048
+1:
 #endif
  mov x19,x0
  mov x20,x1
@@ -21,6 +35,18 @@ STRIP:
  mov x23,x7
  lsr x24,x5,#7
  select_dot
+ // All strip decoders emit two banks. Initialize partials in phase
+ // zero instead of clearing and then rereading the entire panel.
+ mov x12,x14
+ adr x8,Linit_offsets
+#ifdef PACKED_MM
+ lsr x9,x3,#1
+#else
+ mov x9,x3
+#endif
+ ldrsw x14,[x8,x9,lsl #2]
+ add x14,x8,x14
+ stp x14,x12,[x29,#112]
  adr x27,Ldispatch
  ldrsw x8,[x27,w4,uxtw #2]
  add x27,x27,x8
@@ -35,29 +61,9 @@ STRIP:
  fdiv s7,s0,s7
  str s7,[x29,#96]
 Lblock:
- ldr x26,[x22]
- mul x26,x26,x3
- mov x16,x23
- movi v0.16b,#0
- // Each scratch row is 64 bytes. Clear pairs without stepping
- // outside the final odd-sized strip.
- tbz x26,#0,1f
- stp q0,q0,[x16]
- stp q0,q0,[x16,#32]
- add x16,x16,#64
-1:
- lsr x26,x26,#1
- cbz x26,3f
-2:
- stp q0,q0,[x16]
- stp q0,q0,[x16,#32]
- stp q0,q0,[x16,#64]
- stp q0,q0,[x16,#96]
- add x16,x16,#128
- subs x26,x26,#1
- b.ne 2b
-3:
+ ldp x14,x12,[x29,#112]
 #ifdef PACKED_MM
+ ldr x13,[x29,#104]
  // Phase-major scratch, 16 tokens maximum. Walk each pair once.
  mov x8,x20
  add x9,sp,#1024
@@ -82,11 +88,22 @@ Lblock:
 3:
  tbz x3,#0,4f
  sub x9,x9,#1024
+ cbz x13,5f
+ .irp phase,0,1,2,3,4,5,6,7
+ ldr q0,[x8,#(16*\phase)]
+ zip1 v1.2d,v0.2d,v0.2d
+ zip2 v2.2d,v0.2d,v0.2d
+ str q1,[x9,#(256*\phase)]
+ str q2,[x9,#(256*\phase+16)]
+ .endr
+ b 4f
+5:
  .irp phase,0,1,2,3,4,5,6,7
  ldr q0,[x8,#(16*\phase)]
  str q0,[x9,#(256*\phase)]
  .endr
 4:
+ cbnz x13,Lregister_tiles
 #endif
  // Plain8 is row-major. Consume all 128 bytes of each row before
  // moving across columns to avoid revisiting strided cache lines.
@@ -111,6 +128,7 @@ Ltile:
  add x16,x16,x3,lsl #6
  subs x26,x26,#1
  b.ne Ltile
+ mov x14,x12
  ldr x8,[x22,#16]
  add x19,x19,x8
  add x25,x25,#16
@@ -118,10 +136,13 @@ Ltile:
  b.ne Lphase
  b Lcorrect
 Lplain_block:
+ cmp x3,#3
+ b.ls Lplain_short
  mov x16,x23
  mov x28,x19
  ldp x26,x17,[x22]
 Lplain_tile:
+ ldr x14,[x29,#112]
  mov x25,#0
 Lplain_phase:
  add x0,x28,x25
@@ -132,6 +153,7 @@ Lplain_phase:
  add x1,x20,x25
 #endif
  bl Lplain
+ mov x14,x12
  add x25,x25,#16
  cmp x25,#128
  b.ne Lplain_phase
@@ -256,6 +278,14 @@ Lnext_block:
  subs x24,x24,#1
  b.ne Lblock
 #ifdef PACKED_MM
+ ldr x12,[x29,#104]
+ cbz x12,1f
+ add sp,sp,#2048
+ ldp d10,d11,[sp,#16]
+ ldp d12,d13,[sp,#32]
+ ldp d14,d15,[sp,#48]
+ ldp d8,d9,[sp],#64
+1:
  add sp,sp,#2048
 #endif
  ldp x19,x20,[sp,#16]
@@ -263,5 +293,150 @@ Lnext_block:
  ldp x23,x24,[sp,#48]
  ldp x25,x26,[sp,#64]
  ldp x27,x28,[sp,#80]
- ldp x29,x30,[sp],112
+ ldp x29,x30,[sp],128
  ret
+
+// Short Plain8 strips can consume four consecutive rows directly,
+// avoiding the full 16-column transpose and all partial sum reloads.
+.p2align 5
+Lplain_short:
+ mov x16,x23
+ mov x28,x19
+ ldr x26,[x22]
+Lshort_tile:
+ add x11,x20,#136
+ cmp x3,#1
+ csel x11,x20,x11,eq
+ add x13,x11,#136
+ cmp x3,#3
+ csel x13,x11,x13,lo
+ mov x0,x28
+ mov x9,x16
+ mov x10,#4
+.macro short_group extra
+Lshort_group\extra:
+ add x1,x0,x5
+ add x2,x1,x5
+ add x4,x2,x5
+ movi v16.4s,#0
+ movi v17.4s,#0
+.if \extra
+ movi v18.4s,#0
+ movi v19.4s,#0
+#ifndef PACKED_MM
+ movi v20.4s,#0
+ movi v21.4s,#0
+ movi v22.4s,#0
+ movi v23.4s,#0
+ movi v24.4s,#0
+ movi v25.4s,#0
+ movi v26.4s,#0
+ movi v28.4s,#0
+#endif
+.else
+#ifndef PACKED_MM
+ movi v18.4s,#0
+ movi v19.4s,#0
+#endif
+.endif
+ .irp off,0,16,32,48,64,80,96,112
+ ldr q0,[x0,#\off]
+ ldr q1,[x1,#\off]
+ ldr q2,[x2,#\off]
+ ldr q3,[x4,#\off]
+ ldr q4,[x20,#\off]
+ eor v0.16b,v0.16b,v27.16b
+ eor v1.16b,v1.16b,v27.16b
+ eor v2.16b,v2.16b,v27.16b
+ eor v3.16b,v3.16b,v27.16b
+#ifdef PACKED_MM
+ ldr q5,[x11,#\off]
+ zip1 v6.2d,v4.2d,v5.2d
+ zip2 v7.2d,v4.2d,v5.2d
+ trn1 v4.2d,v0.2d,v1.2d
+ trn2 v5.2d,v0.2d,v1.2d
+ trn1 v0.2d,v2.2d,v3.2d
+ trn2 v1.2d,v2.2d,v3.2d
+ smmla v16.4s,v4.16b,v6.16b
+ smmla v17.4s,v0.16b,v6.16b
+ smmla v16.4s,v5.16b,v7.16b
+ smmla v17.4s,v1.16b,v7.16b
+.if \extra
+ ldr q2,[x13,#\off]
+ zip1 v6.2d,v2.2d,v2.2d
+ zip2 v7.2d,v2.2d,v2.2d
+ smmla v18.4s,v4.16b,v6.16b
+ smmla v19.4s,v0.16b,v6.16b
+ smmla v18.4s,v5.16b,v7.16b
+ smmla v19.4s,v1.16b,v7.16b
+.endif
+#else
+ sdot v16.4s,v0.16b,v4.16b
+ sdot v17.4s,v1.16b,v4.16b
+ sdot v18.4s,v2.16b,v4.16b
+ sdot v19.4s,v3.16b,v4.16b
+.if \extra
+ ldr q5,[x11,#\off]
+ ldr q6,[x13,#\off]
+ sdot v20.4s,v0.16b,v5.16b
+ sdot v21.4s,v1.16b,v5.16b
+ sdot v22.4s,v2.16b,v5.16b
+ sdot v23.4s,v3.16b,v5.16b
+ sdot v24.4s,v0.16b,v6.16b
+ sdot v25.4s,v1.16b,v6.16b
+ sdot v26.4s,v2.16b,v6.16b
+ sdot v28.4s,v3.16b,v6.16b
+.endif
+#endif
+ .endr
+#ifdef PACKED_MM
+ cmp x3,#1
+ b.eq 1f
+ str q17,[x9,#64]
+.if \extra
+ uzp1 v18.4s,v18.4s,v19.4s
+ str q18,[x9,#128]
+.endif
+ b 2f
+1:
+ uzp1 v16.4s,v16.4s,v17.4s
+2:
+#else
+ addp v0.4s,v16.4s,v17.4s
+ addp v1.4s,v18.4s,v19.4s
+ addp v16.4s,v0.4s,v1.4s
+.if \extra
+ addp v0.4s,v20.4s,v21.4s
+ addp v1.4s,v22.4s,v23.4s
+ addp v20.4s,v0.4s,v1.4s
+ str q20,[x9,#64]
+ cmp x3,#3
+ b.ne 1f
+ addp v0.4s,v24.4s,v25.4s
+ addp v1.4s,v26.4s,v28.4s
+ addp v24.4s,v0.4s,v1.4s
+ str q24,[x9,#128]
+1:
+.endif
+#endif
+ str q16,[x9],16
+ add x0,x4,x5
+ subs x10,x10,#1
+ b.ne Lshort_group\extra
+ b Lshort_end
+.endm
+#ifdef PACKED_MM
+ cmp x3,#2
+#else
+ cmp x3,#1
+#endif
+ b.hi Lshort_group1
+ short_group 0
+ short_group 1
+Lshort_end:
+ add x16,x16,x3,lsl #6
+ mov x28,x0
+ subs x26,x26,#1
+ b.ne Lshort_tile
+ add x19,x19,#128
+ b Lcorrect

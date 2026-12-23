@@ -158,7 +158,21 @@ impl Block {
         Ok(())
     }
 }
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+core::arch::global_asm!(".set FITQ_DARWIN, 1", include_str!("fitq_ordered.S"));
+
 fn attend(
+    query: &[f32],
+    y: &mut [f32],
+    ids: &[usize],
+    blocks: &[Block],
+    dense: bool,
+    kv: usize,
+) -> Result<()> {
+    attention::<true>(query, y, ids, blocks, dense, kv)
+}
+
+fn attention<const NATIVE: bool>(
     query: &[f32],
     y: &mut [f32],
     ids: &[usize],
@@ -175,8 +189,20 @@ fn attend(
         for i in 0..ids.len().div_ceil(4) {
             let k = &blocks[index(i) * kv].k;
             let mut dots = [[0.; 4]; 4];
-            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-            if heads == 4 {
+            #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+            if NATIVE && heads == 1 {
+                unsafe extern "C" {
+                    fn fitq_qk1(q: *const f32, k: *const f32, dst: *mut f32);
+                }
+                // SAFETY: 256 query elements, 256 transposed keys of four lanes and four output lanes.
+                unsafe {
+                    fitq_qk1(
+                        query[..256].as_ptr(),
+                        k.as_ptr().cast(),
+                        dots[0].as_mut_ptr(),
+                    )
+                }
+            } else if NATIVE && heads == 4 {
                 unsafe extern "C" {
                     fn fitq_qk4(q: *const f32, k: *const f32, dst: *mut f32);
                 }
@@ -190,7 +216,13 @@ fn attend(
                     );
                 }
             }
-            if heads != 4 || !cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            if !NATIVE
+                || !matches!(heads, 1 | 4)
+                || !cfg!(all(
+                    target_arch = "aarch64",
+                    any(target_os = "linux", target_os = "macos")
+                ))
+            {
                 for (dst, q) in dots.iter_mut().zip(query.as_chunks::<512>().0.iter()) {
                     for (&q, key) in q.iter().zip(k) {
                         for lane in 0..4 {
@@ -219,8 +251,23 @@ fn attend(
         }
         y.fill(0.);
         for i in 0..ids.len().div_ceil(4) {
-            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-            if heads == 4 && ids.len() - 4 * i >= 4 {
+            #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+            if NATIVE && heads == 1 {
+                unsafe extern "C" {
+                    fn fitq_pv1(y: *mut f32, v: *const f32, p: *const f32, rows: usize);
+                }
+                // SAFETY: one 256-element output, four allocated value rows
+                // and a padded score tile. Only live lanes contribute.
+                unsafe {
+                    fitq_pv1(
+                        y[..256].as_mut_ptr(),
+                        blocks[index(i) * kv].v.as_ptr().cast(),
+                        scores[0][4 * i..][..4].as_ptr(),
+                        (ids.len() - 4 * i).min(4),
+                    )
+                }
+                continue;
+            } else if NATIVE && heads == 4 && ids.len() - 4 * i >= 4 {
                 unsafe extern "C" {
                     fn fitq_pv4(y: *mut f32, v: *const f32, p: *const f32);
                 }
@@ -625,6 +672,11 @@ fn ordered_attention_sparse_tail_and_nan() {
     let mut q: Vec<_> = (0..2048).map(sample).collect();
     for n in 4..=7 {
         let ids = &[0, 1, 2, 3, 8, 9, 10][..n];
+        let mut one = [0.; 256];
+        let mut scalar = [0.; 256];
+        attend(&q[..512], &mut one, ids, &blocks, true, 1).unwrap();
+        attention::<false>(&q[..512], &mut scalar, ids, &blocks, true, 1).unwrap();
+        assert_eq!(one.map(f32::to_bits), scalar.map(f32::to_bits));
         let mut y = vec![0.; 1024];
         attend(&q, &mut y, ids, &blocks, true, 1).unwrap();
         for (head, actual) in q
@@ -658,4 +710,34 @@ fn ordered_attention_sparse_tail_and_nan() {
     q[0] = f32::from_bits(0x7fc00001);
     assert!(attend(&q, &mut [0.; 1024], &[0], &blocks, true, 1).is_err());
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "single-head attention timing, run in release mode"]
+fn single_head_latency() {
+    let blocks: Vec<_> = (0..512)
+        .map(|i| Block {
+            k: [[i as f32 / 1024.; 4]; 256],
+            v: [[0.1; 256]; 4],
+        })
+        .collect();
+    let ids: Vec<_> = (0..2048).collect();
+    for native in [false, true] {
+        let mut y = [0.; 256];
+        let run = if native {
+            attention::<true>
+        } else {
+            attention::<false>
+        };
+        let mut times = [std::time::Duration::ZERO; 101];
+        for elapsed in &mut times {
+            let start = std::time::Instant::now();
+            run(&[0.125; 512], &mut y, &ids, &blocks, true, 1).unwrap();
+            std::hint::black_box(&y);
+            *elapsed = start.elapsed();
+        }
+        times.sort();
+        eprintln!("one head, 2048 keys, native={native} {:?}", times[50]);
+    }
 }

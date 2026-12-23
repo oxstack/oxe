@@ -12,6 +12,12 @@ mod rendering {
             "English-only boost on server · Qwen4 Off · Nano On"
         );
         assert_eq!(hexagon_status(&Json::Null), None);
+        assert_eq!(accelerator_status(&Json::Null), None);
+        let status = json!({"hardware":{"adreno_vulkan":"Adreno","hexagon_v73":{"fitq_hmx":true,"w8a8":false}}});
+        assert_eq!(
+            accelerator_status(&status).unwrap(),
+            "FITQ2 prompts available · 8-bit compute (W8A8) unavailable · GPU compute · Adreno (Vulkan)"
+        );
         assert_eq!(stq_badge(&Json::Null), None);
         assert_eq!(
             stq_badge(&json!({"stq_sidecar_bytes": 1250000000})).unwrap(),

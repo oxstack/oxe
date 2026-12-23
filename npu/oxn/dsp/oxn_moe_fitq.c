@@ -86,14 +86,30 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
             x += panel;
             unsigned rows = m - r < 64 ? m - r : 64;
             for (unsigned p = 0; p < 3; p++) {
+                /* For narrow up streams the second compressed bank has
+                 * room above the last DMA. Queue metadata during up setup.
+                 * Wider streams must release the bank before it is reused. */
+                unsigned early = ((codes >> 8) & 255) <= 8 && ff <= 1024;
+                if (p == (early ? 1 : 2)) {
+                    mid.sign = idle + (early ? 28672 : 8192);
+                    unsigned len = 4 + 4 * ff, signs = ff / 8;
+                    void *dst[] = {mid.scales, mid.scales + ff + 1, mid.sign,
+                                   mid.sign + signs, mid.sign + 2 * signs};
+                    const void *src[] = {scale[0], scale[1], in_sign, scale[0] + len, scale[1] + len};
+                    unsigned queued = 0;
+                    for (; queued < 5; queued++) {
+                        unsigned size = queued < 2 ? len : signs;
+                        if (!dma_queue_push(dq, dma_make_data(dst[queued], (void *)src[queued]),
+                                            size, size, size, 1)) break;
+                    }
+                    if (queued != 5 || !early) {
+                        for (unsigned i = 0; i < queued; i++) dma_queue_pop(dq);
+                        if (queued != 5) goto done;
+                    } else {
+                        next.metadata_pending = queued;
+                    }
+                }
                 if (p == 2) {
-                    /* Only bank one is idle during the epilogue. */
-                    if (!load(dq, mid.scales, scale[0], 4 + 4 * ff) ||
-                        !load(dq, mid.scales + ff + 1, scale[1], 4 + 4 * ff) ||
-                        !load(dq, mid.sign, in_sign, ff / 8) ||
-                        !load(dq, mid.sign + ff / 8, scale[0] + 4 + ff * 4, ff / 8) ||
-                        !load(dq, mid.sign + 2 * ff / 8, scale[1] + 4 + ff * 4, ff / 8))
-                        goto done;
                     atomic_init(&mid.next, 0);
                     unsigned stamp = HAP_perf_get_pcycles();
                     oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_mid, &mid);
@@ -150,6 +166,8 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
     }
     rc = 0;
 done:
+    /* Setup can fail before the projection takes over the FIFO. */
+    for (unsigned i = 0; i < next.metadata_pending; i++) dma_queue_pop(dq);
     stats[1] = HAP_perf_get_pcycles() - cycles;
     stats[0] = HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - start);
     stats[4] = vectors;
