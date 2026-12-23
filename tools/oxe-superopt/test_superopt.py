@@ -1,14 +1,45 @@
 # SPDX-License-Identifier: MIT
 import itertools
+import json
 import platform
 import tempfile
 import unittest
 from pathlib import Path
 
-from superopt import ASM, FLAGS, HERE, generate, portable, run
+from superopt import ASM, FLAGS, HERE, generate, portable, run, rank, score, WORKLOAD
 
 
 class Ordered(unittest.TestCase):
+    def test_scorecard(self):
+        base = dict.fromkeys(WORKLOAD, 100)
+        self.assertEqual(score(dict(zip(WORKLOAD, [1, 2, 3, 4, 5]))), 2.4)
+        rows = [
+            {"kernel": name, "n": 32, "times": times}
+            for name, times in [
+                ("baseline", base),
+                ("bad", dict(base, B1=1, tail=101)),
+                ("b", dict(base, B1=99)),
+                ("a", dict(base, B1=99)),
+            ]
+        ]
+        # The final measurement round shuffles the baseline too.
+        rows.reverse()
+        rank(rows)
+        self.assertEqual([r["kernel"] for r in rows], ["a", "b", "baseline", "bad"])
+        self.assertEqual(rows[-1]["regressions"], ["tail"])
+
+    def test_recorded_scorecard(self):
+        report = json.loads((HERE / "xplus-v3.json").read_text())
+        rows = report["results"]
+        self.assertEqual(len(rows), 121)
+        # The final measurement round shuffles the baseline too.
+        rows.reverse()
+        rank(rows)
+        best = rows[0]
+        self.assertEqual(report["winner"], [best["kernel"], best["n"]])
+        self.assertFalse(best["regressions"])
+        self.assertTrue(all(r["samples"]["B1"] for r in rows))
+
     def test_schedule(self):
         src = ASM.read_text()
         for u, op in itertools.product((2, 4, 8), ("ldr", "ld1r")):

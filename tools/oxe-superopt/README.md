@@ -24,21 +24,31 @@ and vectorization, checks T=1..8 and K=1..31, and compares every byte including
 stride padding. Guard pages follow weights, input and output. A fault or a
 mismatch disqualifies the kernel across all five outer-loop widths.
 
-Use `--tile 1` through `--tile 8` to measure different row counts. Each run times complete tiles only. The oracle also checks the four-panel decoder with guarded inputs and outputs for K=1..31.
-
-The default benchmark traverses a 4 MiB weight matrix and 128 tokens. Each call
-computes an 8 by 8 output tile with K=2048. The baseline streams all 1,024
-columns before advancing eight tokens. The other widths bound that traversal.
+Version 3 traverses a 4 MiB weight matrix with K=2048 and N=1024.
+It reports median nanoseconds per token per eight output channels.
+The baseline streams all 1,024 columns before advancing eight tokens.
+The other widths bound that traversal. The weighted score uses B1 (35%),
+B4 (25%), B12 (15%), 128-token prefill (15%) and a seven-token tail (10%).
+B12 exercises a full tile followed by a partial tile. Any median above
+baseline disqualifies a candidate, even with a lower overall score.
+Ties favor baseline, then kernel name and stripe width.
+The oracle also checks the four-panel decoder with guarded inputs and outputs for K=1..31.
 After warmup the driver waits for five readings within 2 °C on systems with
-CPU thermal sensors. The JSON records warmup and pre-round temperatures,
-individual ns/call samples in shuffled rounds, median latency, rejection
-reasons and logical weight throughput (32,768 bytes per call divided by ns).
-This includes cache hits. It does not measure DRAM traffic.
+CPU thermal sensors. The JSON records temperatures, shuffled round samples,
+medians, regressions and the winner. Ordering and scoring are deterministic
+for a given set of measurements. Live timings vary.
 
 A winning candidate produces a raw assembly file alongside the JSON. Apply its
 N width separately in the caller. Recheck full-model logits before promotion.
 
 ## Snapdragon X Plus measurements
+
+The [v3 scorecard](xplus-v3.json) records three shuffled rounds at 8 ms per
+workload on core 7. The baseline won at 1228.938 ns per token per
+eight channels. Every generated configuration regressed on at least one
+workload. The production kernel remains unchanged.
+
+### Earlier prefill-only search
 
 Compared with `1a12f9b4` on Linux AArch64, eight Oryon cores and Hexagon
 v73. See [all 121 schedules](xplus.json). The CPU 7 median over seven

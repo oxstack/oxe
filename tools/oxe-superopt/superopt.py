@@ -91,6 +91,38 @@ def run(*args):
     ).stdout
 
 
+# Timings are ns per token per eight output channels.
+WORKLOAD = {
+    "B1": (1, 35),
+    "B4": (4, 25),
+    "B12": (12, 15),
+    "prefill": (128, 15),
+    "tail": (7, 10),
+}
+
+
+def score(times):
+    return round(sum(times[k] * w for k, (_, w) in WORKLOAD.items()) / 100, 6)
+
+
+def rank(rows):
+    baseline = next(r["times"] for r in rows if r["kernel"] == "baseline")
+    for row in rows:
+        row["score_ns"] = score(row["times"])
+        row["regressions"] = [k for k in WORKLOAD if row["times"][k] > baseline[k]]
+        if row["regressions"]:
+            row["rejection"] = "workload regression"
+    rows.sort(
+        key=lambda r: (
+            bool(r["regressions"]),
+            r["score_ns"],
+            r["kernel"] != "baseline",
+            r["kernel"],
+            r["n"],
+        )
+    )
+
+
 def search(args, tmp):
     src = args.source.read_text()
     rows = []
@@ -120,7 +152,8 @@ def search(args, tmp):
                 f"exit {e.returncode} " + e.stderr.replace(str(tmp), "<build>")[:160]
             )
         for n in [1024] if not spec else [32, 64, 128, 256, 1024]:
-            rows.append({"kernel": name, "n": n, "rejection": reason, "samples": []})
+            samples = {k: [] for k in WORKLOAD}
+            rows.append({"kernel": name, "n": n, "rejection": reason, "samples": samples})
     good = [r for r in rows if not r["rejection"]]
     if not good or good[0]["kernel"] != "baseline":
         raise RuntimeError(rows[0])
@@ -151,19 +184,18 @@ def search(args, tmp):
             thermal.append(sample())
             rng.shuffle(good)
             for r in good:
-                r["samples"].append(
-                    float(run(tmp / r["kernel"], str(r["n"]), str(args.ms), str(args.tile)))
-                )
+                for key, (tokens, _) in WORKLOAD.items():
+                    ns = run(tmp / r["kernel"], str(r["n"]), str(args.ms), str(tokens))
+                    r["samples"][key].append(float(ns))
         for r in good:
-            r["ns"] = median(r["samples"])
-            r["weight_GBs"] = round(32768 / r["ns"], 3)
-        good.sort(key=lambda r: r["ns"])
+            r["times"] = {k: median(v) for k, v in r["samples"].items()}
+        rank(good)
         best = good[0]["kernel"]
         if best != "baseline":
             u, op, d = best.split("-")
             Path(args.out + ".S").write_text(generate(src, int(u), op, int(d)))
         for r in good[1:]:
-            r["rejection"] = "slower median"
+            r["rejection"] = r["rejection"] or "higher score or tie"
     report = {
         "config": {
             key: val for key, val in vars(args).items() if key not in ("source", "out")
@@ -171,10 +203,13 @@ def search(args, tmp):
         "sha256": hashlib.sha256(src.encode()).hexdigest(),
         "peak_cpu_milliC": thermal,
         "compiler": run("clang", "--version").splitlines()[0],
-        "shape": "T128 K2048 N1024",
+        "version": 3,
+        "shape": "K2048 N1024",
+        "tokens_and_percent": WORKLOAD,
+        "winner": None if args.verify else [good[0]["kernel"], good[0]["n"]],
         "results": rows,
     }
-    Path(args.out + ".json").write_text(json.dumps(report, indent=2) + "\n")
+    Path(args.out + ".json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     print(len(good), "verified of", len(rows), good[0], rows[0])
 
 

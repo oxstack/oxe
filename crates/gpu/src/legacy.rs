@@ -5,6 +5,9 @@ pub mod image;
 #[cfg(feature = "image")]
 #[path = "llm.rs"]
 pub mod llm;
+#[cfg(all(feature = "image", target_os = "linux", target_arch = "aarch64"))]
+#[path = "te.rs"]
+pub mod te;
 type R<T> = Result<T, String>;
 #[cfg(feature = "hyperdrive")]
 use oxn::shared_memory::MutableMemory;
@@ -711,14 +714,25 @@ impl Queue {
                 &[],
             );
         }
+        let dst = (vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
+        // Klein retains activations in binding 2 across ordered submissions.
+        #[cfg(all(feature = "image", target_os = "linux", target_arch = "aarch64"))]
+        let dst = if kernel.code == te::CODE {
+            (
+                dst.0 | COMPUTE,
+                dst.1 | vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            )
+        } else {
+            dst
+        };
         d.cmd_pipeline_barrier(
             self.cmd,
             COMPUTE,
-            vk::PipelineStageFlags::HOST,
+            dst.0,
             Default::default(),
             &[vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)],
+                .dst_access_mask(dst.1)],
             &[],
             &[],
         );

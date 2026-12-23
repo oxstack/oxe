@@ -3080,6 +3080,55 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live Vulkan benchmark"]
+    fn benchmark_half_attention() {
+        let cpus = sched::online_allowed_cpus();
+        let pool = Pool::new(&cpus[..cpus.len().min(8)], Duration::ZERO).unwrap();
+        for n in [1024, 4096] {
+            let len = 24 * n * 128;
+            let x: Vec<_> = (0..len * 3)
+                .map(|i| ((i as f32) * 0.023).sin() * 0.27)
+                .collect();
+            let prec = AttnPrec::F32;
+            let mut store = AttnStore::new(24, 128, n, prec);
+            let fs = store.float.as_ref().unwrap();
+            for h in 0..24 {
+                for t in 0..n {
+                    let row = |i: usize| &x[i * len + (h * n + t) * 128..][..128];
+                    // SAFETY: single writer to complete rows before attention.
+                    unsafe {
+                        fs.put_q(h, t, row(0));
+                        fs.put_k(h, t, row(1));
+                        fs.put_v(h, t, row(2));
+                    }
+                }
+            }
+            let mut expected = vec![0.; len];
+            let start = std::time::Instant::now();
+            attention(&pool, &mut store, 64, &mut expected);
+            let cpu = start.elapsed();
+            let mut actual = vec![0.; len];
+            let start = std::time::Instant::now();
+            let peak = oxe_gpu::image::attention128_profiled(&x, 24, n, true, &mut actual).unwrap();
+            let gpu = start.elapsed();
+            let dot = |x: &[f32], y: &[f32]| {
+                x.iter()
+                    .zip(y)
+                    .map(|(&a, &b)| a as f64 * b as f64)
+                    .sum::<f64>()
+            };
+            let cosine = dot(&actual, &expected)
+                / (dot(&actual, &actual) * dot(&expected, &expected)).sqrt();
+            assert!(cosine >= 0.999);
+            let worst = expected
+                .iter()
+                .zip(actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            eprintln!("n={n} cpu={cpu:?} gpu={gpu:?} peak={peak:?} cosine={cosine} max={worst}");
+        }
+    }
+    #[test]
     fn parallel_pack_matches_serial_with_permutation_and_tail() {
         use crate::prod_fixture::{random_q8, Rng};
         let cpus = sched::online_allowed_cpus();

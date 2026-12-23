@@ -15,6 +15,7 @@ fn main() {
         for (src, name, flag) in [
             ("src/llm.comp", "llm.spv", "-DSCALAR"),
             ("src/llm.comp", "llm_coop.spv", "-DCOOP"),
+            ("src/te.comp", "te.spv", "-DTE"),
             ("src/image_attn.comp", "image_attn.spv", "-DFULL"),
             ("src/image_attn.comp", "image_attn_half.spv", "-DHALF"),
             ("src/image_conv.comp", "conv.spv", "-DCONV"),

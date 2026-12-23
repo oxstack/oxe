@@ -530,6 +530,10 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Word(&["0", "1", "256", "512"]),
     ),
     ("OXE_IMAGE_VULKAN", Kind::Word(&["auto", "on", "off"])),
+    (
+        "OXE_TE_BACKEND",
+        Kind::Word(&["cpu-f32", "cpu-q8", "cpu-ggml", "adreno", "npu"]),
+    ),
     ("OXE_MTP_DRAFT_K", Kind::Uint(1, u64::MAX)),
     ("OXE_OXE2_SIDECAR", Kind::Word(&["auto", "on", "off"])),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
