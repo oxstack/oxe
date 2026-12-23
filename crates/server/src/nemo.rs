@@ -264,7 +264,11 @@ impl Nano {
         let base = self.n_past();
         let gate = self.inner.row_gate();
         let mut draft = proposal.map_or_else(
-            || copy_proposal(&self.sam, token, self.depth),
+            || {
+                self.inner
+                    .cycle_draft(token, self.depth)
+                    .unwrap_or_else(|| copy_proposal(&self.sam, token, self.depth))
+            },
             <[u32]>::to_vec,
         );
         // Only propose IDs. The burst verifier still owns every committed row.
