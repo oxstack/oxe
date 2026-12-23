@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 pub mod calibrate;
 pub mod config;
+pub mod lazy_multimodal;
+pub mod leviathan;
 pub mod memory;
 pub mod plan;
 pub mod receipt;
