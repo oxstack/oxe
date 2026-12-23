@@ -1,0 +1,282 @@
+//! Linux calibration for the current process. Stream disjoint slices of
+//! a shared, pre-faulted buffer. Exclude thread creation and warmup.
+use crate::config::EngineConfig;
+use std::{
+    fs,
+    hint::black_box,
+    io,
+    path::{Component, Path},
+    sync::{mpsc, Barrier},
+    thread,
+    time::Instant,
+};
+const MIB: u64 = 1 << 20;
+#[derive(Debug)]
+pub struct Sample {
+    pub workers: usize,
+    pub read_gb_s: f64,
+    /// Mean wall time per synchronized barrier, including scheduling.
+    pub barrier_ns: f64,
+    /// Mean time from last arrival to last return in a separate timed run.
+    pub wake_ns: f64,
+}
+#[derive(Debug)]
+pub struct CalibrationReport {
+    pub online_cpus: usize,
+    pub available_cpus: usize,
+    pub ram_bytes: u64,
+    pub available_ram_bytes: u64,
+    pub cgroup_max: Option<u64>,
+    pub cgroup_free: Option<u64>,
+    pub cgroup_swap_max: Option<u64>,
+    pub stream_bytes: u64,
+    pub samples: Vec<Sample>,
+    pub config: EngineConfig,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid hardware counters")
+}
+fn meminfo(text: &str, key: &str) -> io::Result<u64> {
+    text.lines()
+        .find_map(|s| s.strip_prefix(key))
+        .and_then(|s| {
+            s.split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        })
+        .ok_or_else(invalid)
+}
+fn online(text: &str) -> io::Result<usize> {
+    text.trim()
+        .split(',')
+        .try_fold(0usize, |count, item| {
+            let (lo, hi) = item.split_once('-').unwrap_or((item, item));
+            let n = hi.parse::<usize>().ok()?.checked_sub(lo.parse().ok()?)?;
+            count.checked_add(n)?.checked_add(1)
+        })
+        .filter(|&n| n > 0)
+        .ok_or_else(invalid)
+}
+#[derive(Default)]
+struct Limits {
+    memory: Option<u64>,
+    free: Option<u64>,
+    swap: Option<u64>,
+}
+fn limit(path: &Path, name: &str) -> io::Result<Option<u64>> {
+    match fs::read_to_string(path.join(name)) {
+        Ok(v) if v.trim() == "max" => Ok(None),
+        Ok(v) => Ok(Some(v.trim().parse().map_err(|_| invalid())?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn tighten(value: &mut Option<u64>, n: u64) {
+    *value = Some(n.min(value.unwrap_or(u64::MAX)))
+}
+fn cgroup(
+    root: &Path,
+    relative: &str,
+    limit: impl Fn(&Path, &str) -> io::Result<Option<u64>>,
+) -> io::Result<Limits> {
+    let mut result = Limits::default();
+    let mut dir = root.to_owned();
+    for part in Path::new(relative).components() {
+        match part {
+            Component::Normal(p) => dir.push(p),
+            Component::RootDir => {}
+            _ => return Err(invalid()),
+        }
+    }
+    while dir != root {
+        if let Some(n) = limit(&dir, "memory.max")? {
+            tighten(&mut result.memory, n);
+            let used = limit(&dir, "memory.current")?.ok_or_else(invalid)?;
+            tighten(&mut result.free, n.saturating_sub(used));
+        }
+        if let Some(n) = limit(&dir, "memory.swap.max")? {
+            tighten(&mut result.swap, n)
+        }
+        dir.pop();
+    }
+    Ok(result)
+}
+fn stream(slice: &[u64]) {
+    black_box(
+        black_box(slice)
+            .iter()
+            .fold(0u64, |sum, &word| sum.wrapping_add(word)),
+    );
+}
+fn measure(data: &[u64], workers: usize) -> io::Result<Sample> {
+    const ROUNDS: usize = 1024;
+    let barrier = Barrier::new(workers);
+    thread::scope(|scope| {
+        // Gate startup so partially spawned teams never block on a barrier.
+        let mut gates = Vec::new();
+        let mut handles = Vec::new();
+        let barrier = &barrier;
+        for i in 0..workers {
+            let slice = &data[data.len() * i / workers..data.len() * (i + 1) / workers];
+            let (tx, rx) = mpsc::channel::<()>();
+            gates.push(tx);
+            handles.push(thread::Builder::new().spawn_scoped(scope, move || {
+                rx.recv().ok()?;
+                let mut timestamps = Vec::with_capacity(ROUNDS);
+                stream(slice);
+                barrier.wait();
+                let start = Instant::now();
+                for _ in 0..ROUNDS {
+                    barrier.wait();
+                }
+                let latency = start.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64;
+                barrier.wait();
+                let start = Instant::now();
+                let mut passes = 0u64;
+                loop {
+                    stream(slice);
+                    passes += 1;
+                    if start.elapsed().as_millis() >= 160 {
+                        break;
+                    }
+                }
+                let end = Instant::now();
+                barrier.wait();
+                for _ in 0..ROUNDS {
+                    let arrival = Instant::now();
+                    barrier.wait();
+                    timestamps.push((arrival, Instant::now()));
+                }
+                Some((
+                    passes * size_of_val(slice) as u64,
+                    start,
+                    end,
+                    latency,
+                    timestamps,
+                ))
+            })?);
+        }
+        for tx in gates {
+            tx.send(()).map_err(|_| invalid())?;
+        }
+        let mut bytes = 0;
+        let mut first = None;
+        let mut last = None;
+        let mut timings = Vec::with_capacity(workers);
+        let mut total = 0.;
+        for h in handles {
+            let (count, start, end, ns, timestamps) =
+                h.join().map_err(|_| invalid())?.ok_or_else(invalid)?;
+            bytes += count;
+            first = Some(first.unwrap_or(start).min(start));
+            last = Some(last.unwrap_or(end).max(end));
+            timings.push(timestamps);
+            total += ns;
+        }
+        let secs = last
+            .ok_or_else(invalid)?
+            .duration_since(first.ok_or_else(invalid)?)
+            .as_secs_f64();
+        let wake_ns = (0..ROUNDS)
+            .map(|i| {
+                let arrival = timings.iter().map(|t| t[i].0).max().unwrap();
+                let returned = timings.iter().map(|t| t[i].1).max().unwrap();
+                returned.duration_since(arrival).as_secs_f64() * 1e9
+            })
+            .sum::<f64>()
+            / ROUNDS as f64;
+        Ok(Sample {
+            workers,
+            wake_ns,
+            read_gb_s: bytes as f64 / secs / 1e9,
+            barrier_ns: total / workers as f64,
+        })
+    })
+}
+pub fn calibrate() -> io::Result<CalibrationReport> {
+    let online_cpus = online(&fs::read_to_string("/sys/devices/system/cpu/online")?)?;
+    let available_cpus = thread::available_parallelism()?.get().min(online_cpus);
+    let mem = fs::read_to_string("/proc/meminfo")?;
+    let ram_bytes = meminfo(&mem, "MemTotal:")?;
+    let available_ram_bytes = meminfo(&mem, "MemAvailable:")?;
+    let groups = fs::read_to_string("/proc/self/cgroup")?;
+    let limits = match groups.lines().find_map(|s| s.strip_prefix("0::")) {
+        Some(path) => cgroup(Path::new("/sys/fs/cgroup"), path, limit)?,
+        None => return Err(io::Error::other("requires Linux cgroup v2")),
+    };
+    let free = available_ram_bytes.min(limits.free.unwrap_or(u64::MAX));
+    let stream_bytes = (256 * MIB).min(free / 8) / 8 * 8;
+    if stream_bytes < 64 * MIB {
+        return Err(io::Error::other("insufficient memory for bandwidth probe"));
+    }
+    let mut data = Vec::new();
+    let words = (stream_bytes / 8) as usize;
+    data.try_reserve_exact(words).map_err(io::Error::other)?;
+    data.extend((0..words).map(|i| i as u64 + 1));
+    let mut samples = vec![];
+    for n in [1, 2, 4, 6, 7, 8, 10, 12] {
+        if n <= available_cpus {
+            samples.push(measure(&data, n)?);
+        }
+    }
+    let best = samples
+        .iter()
+        .max_by(|a, b| a.read_gb_s.total_cmp(&b.read_gb_s))
+        .ok_or_else(invalid)?;
+    let ceiling = free.min(ram_bytes).min(limits.memory.unwrap_or(u64::MAX));
+    let config = EngineConfig {
+        workers: best.workers.try_into().map_err(|_| invalid())?,
+        memory_bytes: (ceiling / 4 * 3).try_into().map_err(|_| invalid())?,
+    };
+    Ok(CalibrationReport {
+        online_cpus,
+        available_cpus,
+        ram_bytes,
+        available_ram_bytes,
+        cgroup_max: limits.memory,
+        cgroup_free: limits.free,
+        cgroup_swap_max: limits.swap,
+        stream_bytes,
+        samples,
+        config,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn topology() {
+        assert_eq!(online("0-3,6,8-10").unwrap(), 8);
+        assert!(online("4-1").is_err());
+        assert!(meminfo("MemTotal: 18446744073709551615 kB", "MemTotal:").is_err());
+        assert!(cgroup(Path::new("."), "../bad", limit).is_err());
+    }
+    #[test]
+    fn nested_zero_swap() {
+        let limits = cgroup(Path::new("root"), "/service/job", |dir, name| {
+            let parent = dir.ends_with("service");
+            Ok(match (parent, name) {
+                (true, "memory.max") => Some(100),
+                (true, "memory.current") => Some(95),
+                (true, "memory.swap.max") => Some(0),
+                (false, "memory.max") => Some(20),
+                (false, "memory.current") => Some(1),
+                _ => None,
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            (limits.memory, limits.free, limits.swap),
+            (Some(20), Some(5), Some(0))
+        );
+    }
+    #[test]
+    fn live_team() {
+        let sample = measure(&vec![1; 1 << 16], 2).unwrap();
+        assert!(sample.read_gb_s.is_finite() && sample.read_gb_s > 0. && sample.barrier_ns > 0.);
+    }
+}
