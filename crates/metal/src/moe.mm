@@ -100,7 +100,7 @@ struct MiniMetalSession {
     bool flash=false;
     Buffer lastTaps;
     unsigned tapRows=0;
-    struct MiniDsparkSession { Buffer buffers[12], scales[22]; } draft;
+    struct MiniDsparkSession { Buffer buffers[12]; } draft;
 };
 
 static Buffer mini_weights(id<MTLDevice> device,void *mapping,size_t bytes) {
@@ -389,9 +389,11 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     [enc setBufferOffset:off[2] atIndex:0];
                     [enc setBufferOffset:off[3] atIndex:1];
                     auto dispatchExperts = [&](unsigned n, unsigned args) {
-                        if (direct) send(n/32,16+(session && n==2048),128);
+                        // Two SIMD groups per threadgroup, eight outputs each.
+                        // Keep the indirect grids in narrow_routes in sync.
+                        if (direct) send(n/16,16+(session && n==2048),64);
                         else [enc dispatchThreadgroupsWithIndirectBuffer:starts indirectBufferOffset:args*4
-                                  threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                                  threadsPerThreadgroup:MTLSizeMake(64,1,1)];
                     };
                     dispatchExperts(512,161);
                     unsigned downOp=direct ? (kind==4 ? MiniProgram::DirectDown4 : MiniProgram::DirectDown6)
@@ -805,44 +807,65 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
 }
 #endif
 
-// All borrowed bindings are scoped to this synchronous submission. Only
-// fixed-size intermediate activations survive a draft or KV rewind.
-extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
+// A binding set lives only while both the DSpark allocations and the
+// target session are live. ARC releases partially built sets on failure.
+struct DraftViews {
+    Buffer weights[37], scales[22], keys, values;
+};
+
+extern "C" size_t oxe_mini_allocated(const MiniMetalSession *s) {
+    return s->program->device.currentAllocatedSize;
+}
+
+extern "C" void oxe_mini_free_draft(DraftViews *views) {
+    @autoreleasepool { delete views; }
+}
+
+extern "C" DraftViews *oxe_mini_bind_draft(MiniMetalSession *s,
                                 const uint8_t *const *matrices, const float *const *norms,
-                                const uint32_t *ids, const float *features, uint16_t *k, uint16_t *v,
-                                const uint32_t *shape, float *hidden, uint32_t *top) {
-#ifndef MINI_GEMV
-    return false;
-#else
+                                uint16_t *k, uint16_t *v, const uint32_t *shape) {
     @autoreleasepool {
-        const auto &program=*s->program;
-        auto device=program.device;
-        const unsigned base=program.gemvBase, rows=shape[0], pending=shape[1], total=rows+pending;
+        auto device=s->program->device;
         auto view=[&](const void *ptr,size_t bytes)->Buffer {
             if ((uintptr_t(ptr)|bytes)&(getpagesize()-1)) return nil;
             return [device newBufferWithBytesNoCopy:const_cast<void *>(ptr) length:bytes
                                              options:MTLResourceStorageModeShared deallocator:nil];
         };
-        auto keys=view(k,(size_t(shape[2])*2560+16383)&~size_t(16383));
-        auto values=view(v,(size_t(shape[3])*2560+16383)&~size_t(16383));
-        if (!keys || !values) return false;
-        Buffer weights[37];
-        auto &scales=s->draft.scales;
+        DraftViews bindings{};
+        bindings.keys=view(k,(size_t(shape[2])*2560+16383)&~size_t(16383));
+        bindings.values=view(v,(size_t(shape[3])*2560+16383)&~size_t(16383));
+        if (!bindings.keys || !bindings.values) return nullptr;
         const unsigned widths[]={4096,256,256,4096,8192,8192,8192};
         for (unsigned i=0;i<37;++i) {
             unsigned width=i==0 ? 10240 : i==36 ? 16384 : widths[(i-1)%7];
-            weights[i]=view(matrices[i],width*1152);
-            if (!weights[i]) return false;
+            bindings.weights[i]=view(matrices[i],width*1152);
+            if (!bindings.weights[i]) return nullptr;
         }
         for (unsigned i=0;i<22;++i) {
             unsigned width=i==21 || i%4<2 ? 2048 : 128;
-            // Reuse storage only. A new sidecar may supply different norms.
-            if (!scales[i]) {
-                scales[i]=[device newBufferWithLength:width*4 options:MTLResourceStorageModeShared];
-                if (!scales[i]) return false;
-            }
-            memcpy(scales[i].contents,norms[i],width*4);
+            bindings.scales[i]=[device newBufferWithBytes:norms[i] length:width*4
+                                                   options:MTLResourceStorageModeShared];
+            if (!bindings.scales[i]) return nullptr;
         }
+        return new DraftViews(bindings);
+    }
+}
+
+extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, size_t embedding,
+                                const uint32_t *ids, const float *features,
+                                const uint32_t *shape, float *hidden, uint32_t *top) {
+#ifndef MINI_GEMV
+    return false;
+#else
+    @autoreleasepool {
+        using Clock=std::chrono::steady_clock;
+        auto start=s->profile.wall ? Clock::now() : Clock::time_point{};
+        const auto &program=*s->program;
+        auto device=program.device;
+        const unsigned base=program.gemvBase, rows=shape[0], pending=shape[1], total=rows+pending;
+        const auto &weights=views->weights;
+        const auto &scales=views->scales;
+        auto keys=views->keys, values=views->values;
         auto &draft=s->draft;
         unsigned next=0;
         auto scratch=[&](unsigned count)->Buffer {
@@ -884,7 +907,6 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
             // features can come from CPU prefill. Reuse only an exact prefix.
             size_t bytes=pending*10240*4;
             if (s->lastTaps && pending<=s->tapRows && !memcmp(s->lastTaps.contents,features,bytes)) input=s->lastTaps;
-            else if (auto borrowed=view(features,bytes)) input=borrowed;
             else memcpy(input.contents,features,bytes);
             linear(0,input,fc,10240,2048,pending);
             bind(7,{fc,scales[0],norm});
@@ -938,8 +960,10 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
         memcpy(hidden,norm.contents,rows*2048*4);
         memcpy(top,proj.contents,rows*64*8);
         if (s->profile.wall)
-            fprintf(stderr,"mini_draft rows=%u pending=%u gpu_ms=%.4f\n",
-                    rows,pending,1000*(cmd.GPUEndTime-cmd.GPUStartTime));
+            fprintf(stderr,"mini_draft rows=%u pending=%u gpu_ms=%.4f wall_ms=%.4f allocated=%zu\n",
+                    rows,pending,1000*(cmd.GPUEndTime-cmd.GPUStartTime),
+                    std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(),
+                    oxe_mini_allocated(s));
         return true;
     }
 #endif
