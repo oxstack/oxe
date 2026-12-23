@@ -571,25 +571,19 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     ("OXE_MTP_DRAFT_K", Kind::Uint(1, u64::MAX)),
     ("OXE_OXE2_SIDECAR", Kind::Word(&["auto", "on", "off"])),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    // Keep validation and the supervised launch contract independent of the
+    // build host. The selected engine gates execution on the actual device.
     ("OXE_METAL_PREFILL", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_SME2_ROUTERS", Kind::Bool01),
     ("OXE_SILICON_ROUTER", Kind::Word(&["auto", "strict", "off"])),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_RESIDENT", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_LAYER_STREAM", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     (
         "OXE_METAL_RESIDENT_PROFILE",
         Kind::Word(&["0", "1", "wall", "decode"]),
     ),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_WY_AUDIT", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_QWEN_PREFILL", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_QWEN_STEP", Kind::Bool01),
     ("OXE_METAL_MMA_PREFILL", Kind::Word(&["auto", "on", "off"])),
     ("OXE_METAL_MOE_TILES", Kind::Bool01),
