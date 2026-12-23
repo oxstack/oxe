@@ -210,7 +210,8 @@ static int stream_eligible(uint32_t op) {
     return op == OXN_OP_GEMM || op == OXN_OP_GEMM_W8A8 || op == OXN_OP_BATCH ||
            op == OXN_OP_MOE_FFN || op == OXN_OP_HC_CHAIN || op == OXN_OP_ATTN ||
            op == OXN_OP_DSA || op == OXN_OP_VTCM_DRAFT ||
-           op == OXN_OP_BF16_GEMM || op == OXN_OP_FITQ2_GEMM || op == OXN_OP_FITQ2_MOE;
+           op == OXN_OP_BF16_GEMM || op == OXN_OP_FITQ2_GEMM || op == OXN_OP_FITQ2_MOE ||
+           op == OXN_OP_NEMO_MXFP4_MOE || op == OXN_OP_NEMO_GDP;
 }
 
 static int stream_spawn_rpc(struct oxn_sess *s, uint32_t seq) {
