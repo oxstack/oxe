@@ -1749,13 +1749,62 @@ pub fn executor_cpus_with_stride(
     cpus
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+extern "C" {
+    fn fg_set_fuse_three_way(enabled: c_int) -> c_int;
+}
+
+fn three_way_l2(cpus: &[usize], topology: &[sched::placement::CpuData]) -> bool {
+    if !(8..=12).contains(&cpus.len()) {
+        return false;
+    }
+    let mut groups = [None; 3];
+    for (i, &cpu) in cpus.iter().enumerate() {
+        let Some(id) = topology
+            .iter()
+            .find(|c| c.id == cpu)
+            .and_then(|c| c.l2_cluster)
+        else {
+            return false;
+        };
+        if i < 3 {
+            if groups.contains(&Some(id)) {
+                return false;
+            }
+            groups[i] = Some(id);
+        } else if groups[i % 3] != Some(id) {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn fuse_groups_follow_executor_order() {
+    let topology: Vec<_> = (0..12)
+        .map(|id| sched::placement::CpuData {
+            id,
+            online: true,
+            capacity: None,
+            l2_cluster: Some(id / 4 * 4),
+        })
+        .collect();
+    let cpus = [4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 0];
+    for n in 8..=12 {
+        assert!(three_way_l2(&cpus[..n], &topology));
+    }
+    assert!(!three_way_l2(&cpus, &topology[..11]));
+    assert!(!three_way_l2(&[0, 1, 2, 3, 4, 5, 6, 7], &topology));
+    assert!(!three_way_l2(&[4, 8, 1, 5, 9, 2, 10, 6], &topology));
+}
+
 /// Persistent L2-cluster-strided `sched::Pool` cache backing `ex_run` in `flash_graph.cpp`.
 /// Lazily constructs a pinned pool large enough for the configured wide step,
 /// saving and restoring caller thread affinity so other thread pools / OpenMP never inherit a 1-core mask.
 pub(crate) struct ExPoolCache {
     short_phases: std::sync::atomic::AtomicBool,
     cpus: Vec<usize>,
-    pools: std::sync::Mutex<Vec<(usize, usize, sched::Pool)>>,
+    pools: std::sync::Mutex<Vec<(usize, usize, sched::Pool, bool)>>,
 }
 
 impl ExPoolCache {
@@ -1812,7 +1861,7 @@ impl ExPoolCache {
         // `try_lock` prevents deadlock if a custom op ever re-entered `ex_run` (falls back to OpenMP).
         let mut guard = self.pools.try_lock().map_err(|_| ())?;
         let size = nth.max(self.cpus.len());
-        let idx = if let Some(i) = guard.iter().position(|(n, _, _)| *n >= size) {
+        let idx = if let Some(i) = guard.iter().position(|(n, _, _, _)| *n >= size) {
             i
         } else {
             let base = sched::online_allowed_cpus();
@@ -1838,11 +1887,27 @@ impl ExPoolCache {
             if let Some(ref set) = saved {
                 let _ = sched::set_thread_affinity(0, set);
             }
-            guard.push((size, cpu0, pool));
+            let strided = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && (8..=12).contains(&size)
+                && sched::placement::read_cpu_tree(std::path::Path::new("/sys/devices/system/cpu"))
+                    .is_ok_and(|data| three_way_l2(&cpus, &data));
+            guard.push((size, cpu0, pool, strided));
             guard.len() - 1
         };
-        let (_, cpu0, ref pool) = guard[idx];
+        let (_, cpu0, ref pool, _strided) = guard[idx];
         let _pin = PinCpuGuard::enter(cpu0);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if _strided && nth >= 8 {
+            pool.run_active(nth, |ctx| {
+                // SAFETY: the setter only exchanges a thread-local flag. Restore
+                // the caller's state before any subsequent unpinned graph.
+                let previous = unsafe { fg_set_fuse_three_way(1) };
+                job(ctx);
+                // SAFETY: same worker, no borrowed state crosses the ABI.
+                unsafe { fg_set_fuse_three_way(previous) };
+            });
+            return Ok(());
+        }
         pool.run_active(nth, job);
         Ok(())
     }
@@ -1900,11 +1965,13 @@ pub struct Dump {
 
 impl GraphCtx {
     // The graph calls the executor synchronously. Choose once per graph,
-    // outside the barrier loop. Wide prefill retains the normal wait policy.
+    // outside the barrier loop. Include the anchor in a full Burst-24 graph.
+    // Wide prefill retains the normal wait policy.
     pub(crate) fn set_phase_width(&self, rows: usize) {
         if let Some(cache) = &self._ex_pool {
             cache.short_phases.store(
-                cfg!(all(target_os = "linux", target_arch = "aarch64")) && rows <= 16,
+                cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                    && rows <= crate::mtp_graph::MAX_VERIFY,
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
@@ -4509,6 +4576,8 @@ mod s1_tests {
         // Test 1-thread inline, 2-thread, 4-thread, and full-machine pinned sched::Pool ex_run,
         // plus oversubscribed fallback (`allowed + 2`, which must cleanly fall back to OpenMP without deadlock).
         let mut widths = vec![1usize, 2usize.min(allowed), 4usize.min(allowed), allowed];
+        // Include partial final L2 rotations, not just a full machine.
+        widths.extend([8, 10, 11, 12].into_iter().filter(|&n| n <= allowed));
         widths.sort_unstable();
         widths.dedup();
         for nth in widths {

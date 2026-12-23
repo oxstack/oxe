@@ -24,10 +24,21 @@ inline std::atomic<bool> & fuse_trace_on() { static std::atomic<bool> v{false}; 
 inline std::atomic<uint64_t> & fuse_spin_ns() { static std::atomic<uint64_t> v{0}; return v; }
 inline std::atomic<uint64_t> & fuse_waits() { static std::atomic<uint64_t> v{0}; return v; }
 
+#if defined(__linux__) && defined(__aarch64__)
+// The executor establishes the same policy on every worker for one pool job.
+// No CPU sampling in wait(): migration must never change a group's quorum.
+static thread_local bool fuse_three_way = false;
+extern "C" int fg_set_fuse_three_way(int enabled) {
+    const bool previous = fuse_three_way;
+    fuse_three_way = enabled != 0;
+    return previous;
+}
+#endif
+
 struct FuseBarrier {
     // 2-level hierarchical spin barrier tuned for 12-core Snapdragon X Elite (3 x 4-core Oryon clusters):
-    //   - nth <= 4: single flat atomic counter (stays inside one 4-core cluster's local L2).
-    //   - nth >  4: 4 threads per cluster reduce on a dedicated 64 B cache-line slot (local L2),
+    //   - nth <= 4: single flat atomic counter.
+    //   - nth >  4: groups of up to 4 reduce on a dedicated 64 B cache-line slot,
     //               only cluster leaders arrive at the global counter, then one release store wakes all.
     static constexpr int CLUSTER_SZ = 4;
     static constexpr int MAX_CLUSTERS = 8; // up to 32 threads hierarchically; falls back to flat above
@@ -103,11 +114,18 @@ struct FuseBarrier {
 
     void wait_hier(int ith, int nth) {
         const uint32_t g = gen.load(std::memory_order_acquire);
-        const int c = ith / CLUSTER_SZ;
-        const int c_start = c * CLUSTER_SZ;
-        const int c_end = std::min(nth, c_start + CLUSTER_SZ);
-        const int c_size = c_end - c_start;
-        const int n_clusters = (nth + CLUSTER_SZ - 1) / CLUSTER_SZ;
+        int c = ith / CLUSTER_SZ;
+        int c_size = std::min(CLUSTER_SZ, nth - c * CLUSTER_SZ);
+        int n_clusters = (nth + CLUSTER_SZ - 1) / CLUSTER_SZ;
+#if defined(__linux__) && defined(__aarch64__)
+        if (nth >= 8 && nth <= 12 && fuse_three_way) {
+            // The active prefix visits three distinct L2s in rotation. The
+            // first nth % 3 groups each contain one extra worker.
+            c = ith % 3;
+            c_size = (nth + 2 - c) / 3;
+            n_clusters = 3;
+        }
+#endif
 
         bool is_leader = (c_size == 1);
         if (!is_leader) {
