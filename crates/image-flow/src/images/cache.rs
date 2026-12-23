@@ -76,6 +76,7 @@ pub(super) fn shard_key(path: &Path) -> Result<Vec<Stamp>> {
 pub(super) struct WarmIdeogram {
     pub stamp: Vec<Stamp>,
     pub format: oxn::wfmt::DenseWFmt,
+    pub session: Option<image_npu::hybrid::IdeogramSession>,
     pub host: oxn::linear::stream::HostWeights,
     pub tensors: image_npu::hybrid::IdeogramTensors,
 }
@@ -86,7 +87,7 @@ type DecoderKey = (Stamp, &'static str, bool);
 pub(super) struct Stages {
     text: VecDeque<(TextKey, Conditioning)>,
     decoder: Option<(DecoderKey, Box<image_vae::VaeDecoder>)>,
-    // W8A8 only. Never retain a device, activation or output between jobs.
+    // W8A8 only. Complete sessions have all activation and output mappings cleared.
     pub ideogram_w8: Option<WarmIdeogram>,
     pub pool: Option<sched::DetachedPool>,
     pub transformer: Option<Transformer>,
@@ -119,6 +120,7 @@ impl Stages {
                 .map_or(0, |(_, v)| v.resident_bytes() as u64)
             + self.ideogram_w8.as_ref().map_or(0, |w| {
                 w.host.resident_bytes()
+                    + w.session.as_ref().map_or(0, |s| s.mapped_bytes())
                     + w.tensors
                         .iter()
                         .map(|(k, (s, v))| {
@@ -182,6 +184,9 @@ impl Stages {
         self.events
             .push(json!({"stage":stage,"hit":hit,"ms":start.elapsed().as_secs_f64()*1000.}));
     }
+    pub fn has_text(&self, key: &TextKey) -> bool {
+        self.text.iter().any(|(k, _)| k == key)
+    }
     pub fn conditioning(
         &mut self,
         key: TextKey,
@@ -243,6 +248,10 @@ impl Stages {
                 .map(|v| (key, Box::new(v)));
         }
     }
+    pub fn ideogram_device_budget(&self) -> u64 {
+        // Leave room for conditioning, the decoder and cached modulation tensors.
+        self.budget.saturating_sub(TEXT + VAE + (64 << 20))
+    }
     pub fn can_keep_split(&self) -> bool {
         self.budget >= TEXT + VAE + DIT + SPLIT_RESERVE
     }
@@ -255,6 +264,20 @@ impl Stages {
 /// Failed or cancelled runs drop their entire working set.
 #[derive(Default)]
 pub struct ImageStageCache(Mutex<Stages>);
+impl TextKey {
+    pub fn ideogram_w8(job: &Job, stamp: Stamp, threads: usize) -> Self {
+        Self {
+            file: Some(stamp),
+            prompt: job.prompt.clone(),
+            mode: "w8".into(),
+            arithmetic: qwen3_te::ggml_arithmetic(oxn::wfmt::WFmt::W8, super::ENCODER_BUDGET),
+            threads,
+            klein: false,
+            edit: !job.refs.is_empty(),
+            w4: false,
+        }
+    }
+}
 impl ImageStageCache {
     pub fn has_w8_prompt(&self, job: &Job, manifest: &Manifest, mode: &str) -> bool {
         let Manifest::Ideogram {
@@ -275,18 +298,7 @@ impl ImageStageCache {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .text
-            .iter()
-            .any(|(k, _)| {
-                k.mode == "w8"
-                    && k.arithmetic == "npu-W8-ggml-335544320"
-                    && !k.klein
-                    && !k.w4
-                    && k.threads == threads
-                    && k.edit != job.refs.is_empty()
-                    && k.file.as_ref() == Some(&stamp)
-                    && k.prompt == job.prompt
-            })
+            .has_text(&TextKey::ideogram_w8(job, stamp, threads))
     }
 
     pub fn http_surplus(&self, available: u64, required: u64) -> u64 {
@@ -385,6 +397,7 @@ mod tests {
             s.ideogram_w8 = Some(WarmIdeogram {
                 stamp: shard_key(&path).unwrap(),
                 format: oxn::linear::stream::ideogram_format(),
+                session: None,
                 host: Default::default(),
                 tensors: Default::default(),
             })

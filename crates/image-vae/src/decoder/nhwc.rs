@@ -1317,7 +1317,7 @@ fn attention_gemm(q: &[f32], k: Vec<f32>, v: Vec<f32>, l: usize, c: usize, cx: &
     if cx.int8
         && matches!(l, 4096 | 16384)
         && c == 512
-        && std::env::var("OXE_VAE_I8_ATTN").as_deref() == Ok("1")
+        && std::env::var("OXE_VAE_I8_ATTN").as_deref() != Ok("0")
     {
         return tiled_attention(q, &k, &v, l, cx);
     }
@@ -1465,10 +1465,11 @@ fn tiled_attention(q: &[f32], k: &[f32], v: &[f32], l: usize, cx: &Ctx) -> Vec<f
         panels[b].get_or_init(|| (kp, vp));
     });
     let mut out = vec![0.; l * C];
-    if panels.iter().any(|p| p.get().is_none()) {
+    if cx.par.check().is_err() || panels.iter().any(|p| p.get().is_none()) {
         return out;
     }
     let bands = std::sync::Mutex::new(out.as_chunks_mut::<{ Q * C }>().0.iter_mut().enumerate());
+    let cancelled = cx.par.cancel.clone();
     cx.par.run(l / Q, &|_| {
         let (i, dst) = bands.lock().unwrap().next().unwrap();
         let q = Packed::from_f32(&q[i * Q * C..][..Q * C], Q, C, 128);
@@ -1478,6 +1479,12 @@ fn tiled_attention(q: &[f32], k: &[f32], v: &[f32], l: usize, cx: &Ctx) -> Vec<f
         let mut scores = vec![0.; Q * B];
         let mut partial = vec![0.; Q * C];
         for p in &panels {
+            if cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return;
+            }
             let (k, v) = p.get().unwrap();
             gemm(&q, k, 0..Q / G, 0..B / G, &mut scores, B, Order::Fma, false);
             for (r, row) in scores.as_chunks_mut::<B>().0.iter_mut().enumerate() {

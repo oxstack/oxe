@@ -331,6 +331,7 @@ pub enum Hmx {
 
 // Row sharing keeps CPU copies of up to 3.5 GiB of device weights,
 // plus quantization scales and alignment.
+const ENCODER_BUDGET: usize = 320 << 20;
 const SPLIT_RESERVE: u64 = 4 << 30;
 fn klein_cpu_rows() -> u32 {
     std::env::var("OXE_KLEIN_CPU_ROWS_PCT")
@@ -904,6 +905,22 @@ impl Job {
         if enabled {
             stages.record("ideogram_w8", warm.is_some(), lookup);
         }
+        // A live transformer owns the FastRPC sessions. Release it before
+        // a cold encoder allocation, including on a changed encoder stamp.
+        if let (Some(w), Manifest::Ideogram { text_encoder, .. }) = (&mut warm, manifest) {
+            if let Some(device) = w.session.take() {
+                let key = TextKey::ideogram_w8(self, Stamp::read(text_encoder)?, threads);
+                if stages.has_text(&key) {
+                    prompt = Some((
+                        stages
+                            .conditioning(key, || Err("missing cached encoder".into()))?
+                            .ctx,
+                        true,
+                    ));
+                    session = Some((w.stamp.clone(), device));
+                }
+            }
+        }
         for sample in 0..self.n {
             if cancel.load(Ordering::Relaxed) {
                 return Err("image job cancelled".into());
@@ -950,7 +967,7 @@ impl Job {
                                     } else {
                                         oxn::wfmt::WFmt::W8
                                     },
-                                    budget_bytes: 320 << 20,
+                                    budget_bytes: ENCODER_BUDGET,
                                     kc_max: 0,
                                     pack_threads: threads,
                                     io_threads: threads,
@@ -1002,7 +1019,9 @@ impl Job {
                         #[cfg(feature = "npu-device")]
                         if enabled {
                             let available = oxn::linear::stream::HostWeights::available();
-                            let limit = if available >= 16 << 30 {
+                            let limit = if available >= 18 << 30 {
+                                4
+                            } else if available >= 16 << 30 {
                                 3
                             } else if available >= 12 << 30 {
                                 2
@@ -1012,7 +1031,16 @@ impl Job {
                             let requested = std::env::var("OXE_IDEOGRAM_PDS")
                                 .ok()
                                 .and_then(|s| s.parse::<usize>().ok())
-                                .unwrap_or(3);
+                                .unwrap_or(
+                                    if matches!(
+                                        oxn::linear::stream::ideogram_format(),
+                                        oxn::wfmt::DenseWFmt::W8A8 { k_blk: 512, .. }
+                                    ) {
+                                        3
+                                    } else {
+                                        4
+                                    },
+                                );
                             for count in (2..=limit.min(requested)).rev() {
                                 drop(spare.borrow_mut().take());
                                 if let Ok(dev) = oxn::device::Device::open(count) {
@@ -1055,6 +1083,10 @@ impl Job {
                                 let mut hmx =
                                     image_npu::hybrid::IdeogramHmx::new(&source, &open, format)
                                         .with_cache(transformer);
+                                hmx.default_attention = enabled
+                                    && grid == (32, 32)
+                                    && refs.is_empty()
+                                    && matches!((mode, steps), ("turbo", 6) | ("fast", 8));
                                 hmx.resume(
                                     session
                                         .take()
@@ -1081,17 +1113,29 @@ impl Job {
                                 threshold,
                             }
                             .run(text, &packed, &grids, seed)?;
-                            if let Some(hmx) = accelerated {
+                            if let Some(mut hmx) = accelerated {
                                 if sample + 1 < self.n {
                                     session = hmx.into_session().map(|s| (key.clone(), s));
                                 } else if keep_host {
                                     let tensors = hmx.tensors.take();
-                                    if let Some(host) = hmx.into_host() {
+                                    let mut resident =
+                                        if oxn::linear::stream::HostWeights::available() >= 6 << 30
+                                        {
+                                            hmx.take_resident(stages.ideogram_device_budget())
+                                        } else {
+                                            None
+                                        };
+                                    if let Some(host) = if let Some(window) = &mut resident {
+                                        Some(window.take_host().unwrap_or_default())
+                                    } else {
+                                        hmx.into_host()
+                                    } {
                                         if oxn::linear::stream::HostWeights::available() >= 4 << 30
                                         {
                                             stages.ideogram_w8 = Some(cache::WarmIdeogram {
                                                 stamp: key.clone(),
                                                 format: oxn::linear::stream::ideogram_format(),
+                                                session: resident,
                                                 host,
                                                 tensors,
                                             });
@@ -1101,7 +1145,7 @@ impl Job {
                             }
                             result
                         };
-                        // Keep GGUF mappings and device sessions request-local.
+                        // Keep GGUF mappings request-local.
                         if stages.can_keep_transformer()
                             && transformer.extension().is_none_or(|e| e != "gguf")
                             && !cfg!(all(target_os = "macos", target_arch = "aarch64"))
@@ -1169,7 +1213,7 @@ impl Job {
                                     backend,
                                     opts: qwen3_te::npu::NpuOpts {
                                         weights: oxn::wfmt::WFmt::W8,
-                                        budget_bytes: 320 << 20,
+                                        budget_bytes: ENCODER_BUDGET,
                                         kc_max: 0,
                                         pack_threads: threads,
                                         io_threads: threads,
@@ -1334,6 +1378,9 @@ impl Job {
                             )?
                         }
                         .with_cancel(cancel.clone());
+                        if mode == "turbo" && steps == 3 {
+                            model.enable_first_block_cache();
+                        }
                         let load_ms = load.elapsed().as_secs_f64() * 1000.;
                         let result = sample(&mut model)?;
                         if let Some(stats) = model.npu_stats() {

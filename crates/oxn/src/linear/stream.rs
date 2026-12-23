@@ -147,13 +147,21 @@ type Stamp = (u64, u64, i64, i64, u64, [u8; 32]);
 pub fn ideogram_format() -> DenseWFmt {
     let option = std::env::var("OXE_IDEOGRAM_W8").unwrap_or_default();
     DenseWFmt::W8A8 {
-        k_blk: if matches!(option.as_str(), "512" | "certified") {
+        k_blk: if option == "256-cert" {
+            256
+        } else if matches!(
+            option.as_str(),
+            "512" | "certified" | "512-cert" | "512-fwht"
+        ) {
             512
         } else {
             128
         },
-        fwht64: option == "certified",
-        two_pass: false,
+        fwht64: matches!(
+            option.as_str(),
+            "certified" | "512-cert" | "512-fwht" | "256-cert"
+        ),
+        two_pass: matches!(option.as_str(), "certified" | "512-cert" | "256-cert"),
     }
 }
 type Record = (String, usize, usize, usize, usize, usize, usize, bool);
@@ -335,6 +343,7 @@ struct Pending {
 
 #[derive(Default)]
 struct Profile {
+    shifts: [usize; 9],
     pack_copy_us: u128,
     hmx_us: u128,
     activation_us: u128,
@@ -349,6 +358,7 @@ pub struct Window {
     inactive: Vec<Option<Residency>>,
     block: u32,
     rotate: bool,
+    certify: bool,
     outputs: Vec<Vec<f32>>,
     host: Option<HostWeights>,
     pool: Option<sched::DetachedPool>,
@@ -363,9 +373,15 @@ pub struct Window {
     threads: usize,
 }
 
-impl Drop for Window {
-    fn drop(&mut self) {
-        if let Some(p) = &self.profile {
+impl Window {
+    fn report(&mut self) {
+        if let Some(p) = self.profile.as_mut().map(std::mem::take) {
+            if p.calls == 0 && p.pack_copy_us == 0 {
+                return;
+            }
+            if p.shifts.iter().any(|&v| v > 0) {
+                eprintln!("image shift_histogram_fallback_then_1_to_8={:?}", p.shifts);
+            }
             let pinned = self
                 .resident
                 .iter()
@@ -379,6 +395,69 @@ impl Drop for Window {
                 p.pack_copy_us, p.activation_us, p.hmx_us, p.unpack_us, p.calls, p.fused
             );
         }
+    }
+
+    pub fn mapped_bytes(&self) -> u64 {
+        self.ctx
+            .sess
+            .iter()
+            .map(|s| {
+                s.act
+                    .iter()
+                    .chain([&s.out])
+                    .chain(s.weights.iter().map(|w| &w.buf))
+                    .map(|b| b.len as u64)
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
+    /// Keep only synchronous W8 windows. Incomplete rings retain their
+    /// host backing for streaming misses. Never export prompt buffers.
+    pub fn prepare_reuse(&mut self, budget: u64) -> bool {
+        let pinned = self
+            .resident
+            .iter()
+            .chain(self.inactive.iter().flatten())
+            .map(|r| r.linears.len())
+            .sum::<usize>();
+        let complete = pinned == 34 * 4 && self.resident.as_ref().is_some_and(|r| r.paired);
+        let host_bytes = if complete {
+            0
+        } else {
+            self.host.as_ref().map_or(0, HostWeights::resident_bytes)
+        };
+        if self.mapped_bytes().saturating_add(host_bytes) > budget
+            || self.ctx.sessions() < 3
+            || pinned == 0
+            || self.pending.is_some()
+            || self.cache.is_some()
+        {
+            return false;
+        }
+        if self.ctx.release_resmode().is_err() {
+            return false;
+        }
+        self.outputs.clear();
+        if complete {
+            self.host = None;
+        }
+        for s in &mut self.ctx.sess {
+            for buf in s.act.iter_mut().chain([&mut s.out]) {
+                // SAFETY: all synchronous projections and pool workers have
+                // finished. Each live mapping is exclusively owned here.
+                unsafe {
+                    buf.ptr.write_bytes(0, buf.len);
+                }
+            }
+        }
+        self.report();
+        true
+    }
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.report();
         if let Some(job) = self.pending.take() {
             let _ = job.worker.join();
         }
@@ -418,7 +497,7 @@ impl Window {
         cache: Option<Cache>,
     ) -> Result<Self, String> {
         let sessions = dev.sessions();
-        if !(1..=3).contains(&sessions) || (sessions > 1 && fp16) {
+        if !(1..=4).contains(&sessions) || (sessions > 1 && fp16) {
             return Err("invalid image session count".into());
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
@@ -463,6 +542,7 @@ impl Window {
             inactive: (0..ctx.sessions()).map(|_| None).collect(),
             block: 128,
             rotate: false,
+            certify: false,
             outputs: Vec::new(),
             host: None,
             pool,
@@ -509,9 +589,15 @@ impl Window {
             return;
         }
         if self.cache.is_none() {
-            if let DenseWFmt::W8A8 { k_blk, fwht64, .. } = ideogram_format() {
+            if let DenseWFmt::W8A8 {
+                k_blk,
+                fwht64,
+                two_pass,
+            } = ideogram_format()
+            {
                 self.block = k_blk;
                 self.rotate = fwht64;
+                self.certify = two_pass;
             }
         }
         // Automatic doorbell use is confined to W8 image projections.
@@ -534,7 +620,16 @@ impl Window {
         }
         if self.ctx.sessions() > 1 {
             self.ctx.image_session = Some(0);
-            self.ctx.image_slab_cap = Some(256 << 20);
+            // Keep two 128 MiB scratch slabs. Twelve 247 MiB K512 layers
+            // leave room for I/O, the stream ring and the command mapping.
+            self.ctx.image_slab_cap = Some(
+                match self.block {
+                    512 => 247,
+                    256 => 251,
+                    _ if self.ctx.sessions() == 4 => 259,
+                    _ => 256,
+                } << 20,
+            );
             if let Some(r) = &self.resident {
                 for slot in self.inactive.iter_mut().skip(1) {
                     *slot = Some(Residency {
@@ -561,7 +656,11 @@ impl Window {
         let Some(old) = self.ctx.image_session else {
             return 0;
         };
-        let pd = (layer / 12).min(self.ctx.sessions() - 1);
+        let pd = if self.ctx.sessions() == 4 {
+            usize::from(layer >= 9) + usize::from(layer >= 18) + usize::from(layer >= 26)
+        } else {
+            (layer / 12).min(self.ctx.sessions() - 1)
+        };
         if old != pd {
             self.inactive[old] = self.resident.take();
             self.resident = self.inactive[pd].take();
@@ -690,6 +789,7 @@ impl Window {
             return Ok(None);
         }
         let lin = self.projection(key, D, D, read)?;
+        let start = std::time::Instant::now();
         let pd = lin.session;
         let buf = self.ctx.act_buf_info(pd, 0)?;
         let mid = self.ctx.act(pd, 1, n, D, D)?;
@@ -718,11 +818,18 @@ impl Window {
             hkv: 18,
             head_dim: 256,
             kv_head_stride_elems: (n * 256) as u32,
-            flags: crate::AttnFlags::OUT_HMX_TILES | crate::AttnFlags::FAST_EXP,
+            flags: crate::AttnFlags::OUT_HMX_TILES
+                | if std::env::var("OXE_IMAGE_HMX_FAST_EXP").as_deref() == Ok("0") {
+                    crate::AttnFlags(0)
+                } else {
+                    crate::AttnFlags::FAST_EXP
+                },
             ..Default::default()
         }
         .with_scale(1. / 16.);
+        let launch = std::time::Instant::now();
         let out = self.ctx.run_attn_and_linear(&params, &lin, &mid)?;
+        let unpack = std::time::Instant::now();
         let mut y = vec![0.; n * D];
         if !image_bands(self.pool.as_ref(), &mut y, 32 * D, |i, rows| {
             // SAFETY: completed projection, each group owns distinct rows.
@@ -739,6 +846,12 @@ impl Window {
             }
         }) {
             return Err("invalid attention output".into());
+        }
+        if let Some(p) = &mut self.profile {
+            p.activation_us += (launch - start).as_micros();
+            p.hmx_us += (unpack - launch).as_micros();
+            p.unpack_us += unpack.elapsed().as_micros();
+            p.calls += 1;
         }
         Ok(Some(y))
     }
@@ -829,6 +942,14 @@ impl Window {
                     two_pass: false,
                 }
             };
+            // When the full model fits, avoid a second 8+ GiB host copy.
+            // A sealed ring still needs host backing for its streaming misses.
+            let device_only = (self.ctx.sessions() == 4
+                || (self.ctx.sessions() == 3 && self.block == 512))
+                && self
+                    .resident
+                    .as_ref()
+                    .is_some_and(|r| r.paired && !r.sealed);
             self.ctx.place_linear_fmt(
                 key,
                 o,
@@ -846,7 +967,7 @@ impl Window {
                             copy_record(self.pool.as_ref(), dst, data);
                             return Ok(0);
                         }
-                        if host.admit(HostWeights::available(), dst.len()) {
+                        if !device_only && host.admit(HostWeights::available(), dst.len()) {
                             insert = Some(id);
                         }
                     }
@@ -884,7 +1005,7 @@ impl Window {
                         ot,
                         threads,
                         cpus,
-                        self.rotate.then_some(&peak),
+                        self.certify.then_some(&peak),
                         self.pool.as_ref(),
                     )?;
                     if let (Some(id), Some(host)) = (insert, &mut self.host) {
@@ -907,8 +1028,11 @@ impl Window {
             )?
         }
         .ok_or_else(|| format!("HMX placement failed for {key}"))?;
-        if self.rotate {
+        if self.certify {
             lin.certify_image(peak.into_inner());
+            if let Some(p) = &mut self.profile {
+                p.shifts[lin.certified_shift().unwrap_or(0) as usize] += 1;
+            }
         }
         Ok(lin)
     }
@@ -961,7 +1085,12 @@ impl Window {
             let start = std::time::Instant::now();
             let len = crate::w8a8_weight_bytes(o as u32, k as u32, self.block);
             self.ctx.sess[pd].weight_bytes = 0;
-            let pin = ring.prepare(&mut self.ctx, &[2 * len, len], HostWeights::available());
+            let available = if ring.sealed {
+                0
+            } else {
+                HostWeights::available()
+            };
+            let pin = ring.prepare(&mut self.ctx, &[2 * len, len], available);
             let pair = self.place(&a.0, k, 2 * o, || {
                 let gate = read(&id("w1"), k, o)?;
                 check()?;
@@ -1269,6 +1398,39 @@ mod tests {
     }
 
     #[test]
+    fn four_sessions_balance_layers() {
+        let mut w = Window::new(
+            Box::new(crate::emu::Emu::with_moe_caps(
+                8 << 20,
+                4,
+                crate::CAP_GEMM_W8A8,
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        w.ctx.image_session = Some(0);
+        let mut groups = [0; 4];
+        for l in 0..34 {
+            groups[w.select_layer(l)] += 1;
+        }
+        assert_eq!(groups, [9, 9, 8, 8]);
+    }
+
+    #[test]
+    fn image_window_uses_tail_headroom() {
+        let mut w = emulated_window();
+        w.ctx.image_slab_cap = Some(256 << 20);
+        let s = &mut w.ctx.sess[0];
+        let old = s.out.len;
+        s.out.len += s.weight_headroom() - (288 << 20);
+        let mut ring = Residency::default();
+        assert!(ring.prepare(&mut w.ctx, &[96 << 20], 20 << 30));
+        w.ctx.sess[0].out.len = old;
+        assert_eq!(w.ctx.sess[0].weights[1].buf.len, 128 << 20);
+    }
+
+    #[test]
     fn separate_image_sessions_keep_independent_pinned_rows() {
         let mut w = Window::new(
             Box::new(crate::emu::Emu::with_moe_caps(
@@ -1300,8 +1462,12 @@ mod tests {
         let mut w = emulated_window();
         let mut ring = Residency::default();
         // Force the next slab over the aggregate limit without mapping it.
-        w.ctx.image_slab_cap = Some(3328 << 20);
+        w.ctx.image_slab_cap = Some(256 << 20);
+        let spare = w.ctx.sess[0].weight_headroom() - (128 << 20);
+        let old = w.ctx.sess[0].out.len;
+        w.ctx.sess[0].out.len += spare;
         assert!(!ring.prepare(&mut w.ctx, &[4096], 20 << 30));
+        w.ctx.sess[0].out.len = old;
         assert!(ring.sealed);
         assert_eq!(w.ctx.sess[0].weights.len(), 1);
         assert_eq!(w.ctx.sess[0].weights[0].used, 0);

@@ -75,6 +75,10 @@ pub enum TeBackend {
     },
 }
 
+pub fn ggml_arithmetic(weights: oxn::wfmt::WFmt, budget: usize) -> String {
+    format!("npu-{weights:?}-ggml-{budget}")
+}
+
 impl TeBackend {
     /// Arithmetic class, part of the encoder identity (cache namespace).
     pub fn arith(&self) -> String {
@@ -83,9 +87,7 @@ impl TeBackend {
             TeBackend::CpuQ8 => "cpu-q8".into(),
             TeBackend::CpuGgml => "cpu-ggml".into(),
             TeBackend::CpuAuto => "cpu-auto".into(),
-            TeBackend::NpuGgml { opts, .. } => {
-                format!("npu-{:?}-ggml-{}", opts.weights, opts.budget_bytes)
-            }
+            TeBackend::NpuGgml { opts, .. } => ggml_arithmetic(opts.weights, opts.budget_bytes),
             TeBackend::Npu { opts, .. } => {
                 format!(
                     "npu-{}",

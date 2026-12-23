@@ -809,12 +809,22 @@ fn attention_f64_rows(
     out
 }
 
-/// One lazily opened PD for all synchronous projections in a generation.
+/// One lazily opened window, potentially spanning several PDs, per generation.
 pub struct IdeogramSession(crate::backend::HmxWindow);
+
+impl IdeogramSession {
+    pub fn take_host(&mut self) -> Option<oxn::linear::stream::HostWeights> {
+        self.0.window.take_host()
+    }
+    pub fn mapped_bytes(&self) -> u64 {
+        self.0.window.mapped_bytes()
+    }
+}
 
 pub type IdeogramTensors = std::collections::HashMap<String, (Vec<usize>, Vec<f32>)>;
 pub struct IdeogramHmx<'a> {
     pub tensors: std::cell::RefCell<IdeogramTensors>,
+    pub default_attention: bool,
     host: std::cell::Cell<Option<oxn::linear::stream::HostWeights>>,
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     source: &'a dyn image_dit::ideogram46::Weights,
@@ -831,10 +841,21 @@ impl<'a> IdeogramHmx<'a> {
         host: Option<oxn::linear::stream::HostWeights>,
     ) {
         *self.current.get_mut() = session.map(|s| s.0);
-        self.host.set(host);
+        match (self.current.get_mut().as_mut(), host) {
+            (Some(w), Some(records)) => w.window.restore_host(records),
+            (_, host) => self.host.set(host),
+        }
     }
     pub fn into_session(self) -> Option<IdeogramSession> {
         self.current.into_inner().map(IdeogramSession)
+    }
+    pub fn take_resident(&mut self, budget: u64) -> Option<IdeogramSession> {
+        let slot = self.current.get_mut();
+        if slot.as_mut()?.window.prepare_reuse(budget) {
+            slot.take().map(IdeogramSession)
+        } else {
+            None
+        }
     }
     pub fn into_host(self) -> Option<oxn::linear::stream::HostWeights> {
         self.current.into_inner()?.window.take_host()
@@ -857,6 +878,7 @@ impl<'a> IdeogramHmx<'a> {
             open,
             format,
             tensors: Default::default(),
+            default_attention: false,
             current: Default::default(),
             host: Default::default(),
             disk_cache: false,
@@ -905,7 +927,7 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
     }
     fn attention_projection(&self, key: &str, qkv: &[f32]) -> Result<Option<Vec<f32>>, String> {
         if self.format != crate::plan::ImageFormat::W8A8
-            || std::env::var("OXE_IDEOGRAM_ATTN").as_deref() != Ok("1")
+            || !std::env::var("OXE_IDEOGRAM_ATTN").map_or(self.default_attention, |v| v == "1")
         {
             return Ok(None);
         }
@@ -971,6 +993,7 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
             && (key.contains("norm") || key.contains("adaln_modulation"))
         {
             let mut cache = self.tensors.borrow_mut();
+            // Bound cached FP32 elements to 48 MiB across the generation.
             if cache.len() < 512
                 && data.len() + cache.values().map(|(_, v)| v.len()).sum::<usize>() <= 12 << 20
             {

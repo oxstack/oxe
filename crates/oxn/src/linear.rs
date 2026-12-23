@@ -123,14 +123,14 @@ impl NpuLinear {
     // Leave the three-pass descriptor intact unless every dot fits.
     fn certify_image(&mut self, max_l1: usize) {
         if let DenseWFmt::W8A8 {
-            k_blk: 512,
+            k_blk: k_blk @ (256 | 512),
             fwht64: true,
             ref mut two_pass,
         } = self.fmt
         {
             let bound = 127usize.saturating_mul(max_l1);
             self.certified_shift =
-                (crate::w8a8_auto_shift(512)..=8).find(|s| bound < (1usize << (15 + s)));
+                (crate::w8a8_auto_shift(k_blk)..=8).find(|s| bound < (1usize << (15 + s)));
             *two_pass = self.certified_shift.is_some();
         }
     }
@@ -2537,22 +2537,7 @@ impl NpuCtx {
                         |_, _, _, _, threads, _| Ok(threads - 1),
                     )?;
                     if let Some(lin) = &placed {
-                        let perm = perm.map(std::sync::Arc::<[u32]>::from);
-                        for &blob in &lin.blobs {
-                            let count = blob.nt as usize * (lin.kc / 512);
-                            for start in (0..count).step_by(16) {
-                                sender
-                                    .send(Q8Job {
-                                        q8,
-                                        k,
-                                        kc: lin.kc,
-                                        perm: perm.clone(),
-                                        blob,
-                                        records: start..(start + 16).min(count),
-                                    })
-                                    .map_err(|_| "npu: pack workers stopped")?;
-                            }
-                        }
+                        queue_records(sender, lin, q8, k, perm, None)?;
                     }
                     return Ok(placed);
                 }
@@ -3227,7 +3212,11 @@ impl NpuCtx {
                     .next_power_of_two()
                     .min(WEIGHT_BYTES);
                 let mut slab = s.weight_slab_bytes.max(min_slab);
-                if slab > s.weight_headroom() {
+                let headroom = s.weight_headroom();
+                while self.image_slab_cap.is_some() && slab > headroom && slab > min_slab {
+                    slab = (slab / 2).max(min_slab);
+                }
+                if slab > headroom {
                     failed = Some(("session weight window exhausted".into(), min_slab));
                     break;
                 }
@@ -4169,7 +4158,47 @@ impl WeightRows for Q8LinearRows<'_> {
         Ok(())
     }
 }
+// A single maximum per matrix. Dropping the last worker reference
+// wakes the loader even if a pack worker fails.
+struct PackPeak {
+    peak: AtomicUsize,
+    done: std::sync::mpsc::SyncSender<usize>,
+}
+impl Drop for PackPeak {
+    fn drop(&mut self) {
+        let _ = self.done.send(*self.peak.get_mut());
+    }
+}
+
+fn queue_records<'a>(
+    sender: &std::sync::mpsc::SyncSender<Q8Job<'a>>,
+    lin: &NpuLinear,
+    q8: &'a [u8],
+    k: usize,
+    perm: Option<&[u32]>,
+    report: Option<std::sync::Arc<PackPeak>>,
+) -> Result<(), String> {
+    let perm = perm.map(std::sync::Arc::<[u32]>::from);
+    for &blob in &lin.blobs {
+        let count = blob.nt as usize * (lin.kc / 512);
+        for start in (0..count).step_by(16) {
+            sender
+                .send(Q8Job {
+                    q8,
+                    report: report.clone(),
+                    k,
+                    kc: lin.kc,
+                    perm: perm.clone(),
+                    blob,
+                    records: start..(start + 16).min(count),
+                })
+                .map_err(|_| "npu: pack workers stopped")?;
+        }
+    }
+    Ok(())
+}
 struct Q8Job<'a> {
+    report: Option<std::sync::Arc<PackPeak>>,
     q8: &'a [u8],
     k: usize,
     kc: usize,
@@ -4186,7 +4215,9 @@ impl Q8Job<'_> {
             perm,
             blob,
             records,
+            report,
         } = self;
+        let mut peak = 0;
         let perm = perm.as_deref();
         let nt = blob.nt as usize;
         let bytes = crate::w8a8_kblk_col_bytes(512);
@@ -4223,8 +4254,19 @@ impl Q8Job<'_> {
                     }
                 }
 
-                wfmt::pack_w8a8_worker_row(rec, nl, &src, &mut scratch);
+                if report.is_some() {
+                    peak =
+                        peak.max(
+                            wfmt::pack_w8a8_record_row(rec, nl, &src, 512, true, &mut scratch)
+                                as usize,
+                        );
+                } else {
+                    wfmt::pack_w8a8_worker_row(rec, nl, &src, &mut scratch);
+                }
             }
+        }
+        if let Some(report) = report {
+            report.peak.fetch_max(peak, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -4291,6 +4333,9 @@ impl<'a> Q8PackBatch<'_, 'a> {
                 Some(0),
                 1,
                 |dst, kc, chunk, ot, threads, cpus| {
+                    if self.sender.is_some() {
+                        return Ok(threads - 1);
+                    }
                     pack_w8a8_rows_blob(
                         dst,
                         &rows,
@@ -4309,7 +4354,21 @@ impl<'a> Q8PackBatch<'_, 'a> {
                 },
             )?;
             if let Some(lin) = &mut placed {
-                lin.certify_image(peak.into_inner());
+                if let Some(sender) = self.sender {
+                    // Closing the last job sender joins this matrix before certification.
+                    let (done, rx) = std::sync::mpsc::sync_channel(1);
+                    queue_records(
+                        sender,
+                        lin,
+                        q8,
+                        k,
+                        perm,
+                        Some(std::sync::Arc::new(PackPeak { peak, done })),
+                    )?;
+                    lin.certify_image(rx.recv().map_err(|_| "pack workers stopped")?);
+                } else {
+                    lin.certify_image(peak.into_inner());
+                }
             }
             return Ok(placed);
         }
