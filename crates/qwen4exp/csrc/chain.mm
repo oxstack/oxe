@@ -45,13 +45,28 @@ struct Arg {
     size_t offset;
     Arg(Buffer buf=nil,size_t off=0):b(buf),offset(off){}
 };
-static bool stepTilesEnabled() {
-    static const bool enabled=[] {
+// "auto" isolates the shape-gated attention schedule. Keep it opt-in
+// until end-to-end decode wins on both sampled and greedy workloads.
+// "1" retains the combined attention and hyperconnection experiment.
+enum class StepTiles { Off, Attention, All };
+static StepTiles stepTiles() {
+    static const auto mode=[] {
         const char *v=std::getenv("OXE_METAL_STEP_TILES");
-        return v && !strcmp(v,"1");
+        if(v && !strcmp(v,"auto")) return StepTiles::Attention;
+        return v && !strcmp(v,"1") ? StepTiles::All : StepTiles::Off;
     }();
-    return enabled;
+    return mode;
 }
+static constexpr bool stepAttentionTiles(StepTiles mode,unsigned rows) {
+    return mode==StepTiles::All || (mode==StepTiles::Attention && rows>=4);
+}
+static_assert(!stepAttentionTiles(StepTiles::Off,6));
+static_assert(!stepAttentionTiles(StepTiles::Attention,1));
+static_assert(!stepAttentionTiles(StepTiles::Attention,2));
+static_assert(!stepAttentionTiles(StepTiles::Attention,3));
+static_assert(stepAttentionTiles(StepTiles::Attention,4));
+static_assert(stepAttentionTiles(StepTiles::Attention,6));
+static_assert(stepAttentionTiles(StepTiles::All,1));
 static bool moeTilesEnabled() {
     static const bool enabled=[] {
         const char *v=std::getenv("OXE_METAL_MOE_TILES");
@@ -88,7 +103,7 @@ struct Chain {
         slabPrefill=!step && mma && !strcmp(mma,"on");
         auto macros=[NSMutableDictionary dictionary];
         if(slabPrefill) macros[@"QWEN_SLAB_PREFILL"]=@1;
-        if(step && stepTilesEnabled()) macros[@"QWEN_STEP_TILES"]=@1;
+        if(step && stepTiles()==StepTiles::All) macros[@"QWEN_STEP_TILES"]=@1;
         if(step && moeTilesEnabled()) macros[@"QWEN_MOE_TILES"]=@1;
         if(routedEnabled()) macros[@"QWEN_ROUTED"]=@1;
         opt.preprocessorMacros=macros;
@@ -237,7 +252,7 @@ struct StepPipelines {
         for(size_t i=0;i<std::size(stepNames);++i) {
             if(!moeTilesEnabled() && i>=size_t(StepOp::step_quad4) && i<=size_t(StepOp::step_short23)) continue;
             if(i==size_t(StepOp::step_scores4) && !routedEnabled() && !moeTilesEnabled()) continue;
-            if(!stepTilesEnabled() && (i==size_t(StepOp::step_qk) || i==size_t(StepOp::step_pv))) continue;
+            if(stepTiles()==StepTiles::Off && (i==size_t(StepOp::step_qk) || i==size_t(StepOp::step_pv))) continue;
             NSString *name=[NSString stringWithUTF8String:stepNames[i]];
             auto fn=[lib newFunctionWithName:name];
             if(!fn || ![fn.name isEqualToString:name]) {
