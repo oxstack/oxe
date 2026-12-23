@@ -3824,7 +3824,7 @@ impl Host {
         {
             self.pool.clear();
             self.clear_healthy();
-            if idle.is_some() {
+            if idle.is_some() || audio_resident {
                 return TickOutcome::Ready;
             }
             self.ticker.store(false, Ordering::SeqCst);

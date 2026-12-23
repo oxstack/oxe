@@ -200,9 +200,28 @@ enum Weights {
     Fixture(Box<audio_realtime::s2::Model>),
 }
 
+/// Drops `inner` before `_pages` so glibc returns freed arena pages on both
+/// idle TTL expiration and memory-pressure eviction (Rust drops fields in
+/// declaration order).
+struct CachedWeights {
+    inner: Weights,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    _pages: ReleasePages,
+}
+
+impl CachedWeights {
+    fn new(inner: Weights) -> Self {
+        Self {
+            inner,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            _pages: ReleasePages,
+        }
+    }
+}
+
 /// One pool per configured weighted audio model. The fixture transcriber
 /// uses an analytic decoder and has no model to load.
-pub struct Companion(LazyCompanionPool<Weights, String>);
+pub struct Companion(LazyCompanionPool<CachedWeights, String>);
 
 impl Companion {
     pub fn new(ttl: Duration) -> Self {
@@ -285,11 +304,11 @@ impl Worker {
                                 let mut speech = audio_realtime::fish::Speech::open(root)
                                     .map_err(|e| e.to_string())?;
                                 speech.prepare(pool);
-                                Ok(Weights::Speech(Box::new(speech)))
+                                Ok(CachedWeights::new(Weights::Speech(Box::new(speech))))
                             } else {
-                                Ok(Weights::Fixture(Box::new(
+                                Ok(CachedWeights::new(Weights::Fixture(Box::new(
                                     audio_realtime::s2::Model::synthetic(),
-                                )))
+                                ))))
                             }
                         })
                     })
@@ -328,7 +347,7 @@ impl Worker {
                             }
                         }
                     };
-                    let ok = match (weights.as_deref(), &pool) {
+                    let ok = match (weights.as_deref().map(|w| &w.inner), &pool) {
                         (Some(Weights::Speech(speech)), Some(pool)) => {
                             speech.generate(pool, &text, send).is_ok()
                         }

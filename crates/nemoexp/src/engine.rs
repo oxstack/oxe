@@ -1636,7 +1636,7 @@ impl NemoSession {
                     if i == 0 {
                         &w.previous
                     } else {
-                        &w.hidden[i - 1]
+                        &w.hidden.hidden[i - 1]
                     },
                     edge,
                 );

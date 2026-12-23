@@ -124,18 +124,43 @@ impl Service {
             let Ok(working) = job.after_encoder(&self.manifest, mode) else {
                 return error(503, "image weights unavailable");
             };
-            let mut cache = self.cache.acquire(|| Ok(Companion::default())).unwrap();
             let mut headroom = oxe_supervisor::memory::image_headroom();
+            if !matches!(headroom, Ok(n) if n >= required)
+                && self.cache.state() != oxe_core::lazy_multimodal::State::Resident
+            {
+                return match headroom {
+                    Ok(available) => error(
+                        503,
+                        &format!(
+                            "insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",
+                            required as f64 / 1073741824.,
+                            available as f64 / 1073741824.
+                        ),
+                    ),
+                    Err(_) => error(503, "image memory headroom unavailable"),
+                };
+            }
+            let mut cache = self.cache.acquire(|| Ok(Companion::default())).unwrap();
             let warm_fits = |cache: &ImageStageCache, free| {
                 free >= working.saturating_add(256 << 20)
                     && cache.has_w8_prompt(&job, &self.manifest, mode)
             };
-            if !matches!(headroom,Ok(n) if n>=required || warm_fits(&cache.0, n)) {
+            if !matches!(headroom, Ok(n) if n >= required || warm_fits(&cache.0, n)) {
                 self.cache.pressure();
                 drop(cache);
                 headroom = oxe_supervisor::memory::image_headroom();
                 if !matches!(headroom, Ok(n) if n >= required) {
-                    return error(503, "insufficient image memory headroom");
+                    return match headroom {
+                        Ok(available) => error(
+                            503,
+                            &format!(
+                                "insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",
+                                required as f64 / 1073741824.,
+                                available as f64 / 1073741824.
+                            ),
+                        ),
+                        Err(_) => error(503, "image memory headroom unavailable"),
+                    };
                 }
                 cache = self.cache.acquire(|| Ok(Companion::default())).unwrap();
             }
@@ -143,9 +168,6 @@ impl Service {
                 return error(503, "image memory headroom unavailable");
             };
             let warm_only = available < required;
-            if warm_only && !warm_fits(&cache.0, available) {
-                return error(503, &format!("insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",required as f64/1073741824.,available as f64/1073741824.));
-            }
             let result = cache.0.run_admitted(
                 &job,
                 &self.manifest,
