@@ -677,7 +677,6 @@ pub struct Experts<'a> {
     tasks: Vec<Vec<usize>>,
     groups: Vec<(&'a [u8], Vec<Activation128>)>,
     stride: usize,
-    #[cfg(any(target_os = "linux", feature = "npu-prefill"))]
     pub(super) routed_stripes: Option<usize>,
     descriptors: Vec<[ExpertProjDesc; 3]>,
     matrices: Vec<[Matrix<'a>; 3]>,
@@ -830,7 +829,6 @@ impl<'a> Experts<'a> {
             tasks: Vec::new(),
             groups: Vec::new(),
             stride,
-            #[cfg(any(target_os = "linux", feature = "npu-prefill"))]
             routed_stripes: None,
             descriptors,
             matrices,
