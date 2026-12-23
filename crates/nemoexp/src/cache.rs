@@ -799,7 +799,7 @@ impl Cache {
             },
             sigma,
             route_prefetch: std::env::var("OXE_NEMO_ROUTE_PREFETCH").as_deref() == Ok("1"),
-            spectral: crate::spectral_w1::Spectral::load(plan),
+            spectral: crate::spectral_w1::Spectral::load(plan, s),
             slru: crate::slru_pool::SlruExpertPool::configured()?,
             norms: Default::default(),
             io,
@@ -1269,12 +1269,11 @@ impl Cache {
         let [trunk, mtp] = self.policy.limits(total);
         // Reserve norm storage even if every raw trunk slot fills. Leave
         // enough staging space for a complete submit wave.
-        let reserve = (trunk * self.spectral.charge()).div_ceil(self.stride)
-            + if self.sigma > 0. {
-                (trunk * self.s.hidden * 4).div_ceil(self.stride)
-            } else {
-                0
-            };
+        let reserve = if self.sigma > 0. {
+            (trunk * self.s.hidden * 4).div_ceil(self.stride)
+        } else {
+            (trunk * self.spectral.charge()).div_ceil(self.stride)
+        };
         let raw = trunk
             .saturating_sub(reserve)
             .min(self.zip.hot.unwrap_or(usize::MAX).max(80));
@@ -1285,12 +1284,11 @@ impl Cache {
             return 0;
         }
         let [raw, mtp] = self.raw_limits(total);
-        let norms = raw * self.spectral.charge()
-            + if self.sigma > 0. {
-                raw * self.s.hidden * 4
-            } else {
-                0
-            };
+        let norms = if self.sigma > 0. {
+            raw * self.s.hidden * 4
+        } else {
+            raw * self.spectral.charge()
+        };
         // Two slots cover the encoder scratch and one outgoing record.
         ((total - raw - mtp).saturating_sub(2) * self.stride).saturating_sub(norms)
     }
@@ -1571,12 +1569,13 @@ impl Cache {
     fn stream_budget(&self) -> usize {
         let budget = STREAM_SLOTS;
         #[cfg(target_os = "linux")]
-        let budget = budget
-            - std::iter::once(&self.io)
+        let budget = budget.saturating_sub(
+            std::iter::once(&self.io)
                 .chain(&self.prefill_io)
                 .filter_map(|r| r.registered.as_ref())
                 .map(|r| r.slots)
-                .sum::<usize>();
+                .sum::<usize>(),
+        );
         budget
     }
     fn stage_route(
@@ -2298,10 +2297,18 @@ impl Cache {
         let Some(stats) = resident_stats else {
             return Some(result);
         };
-        let tick = self.next_tick(self.partition(base));
+        let part = self.partition(base);
+        let tick = self.next_tick(part);
+        let limit = self.limits()[part];
         for &id in ids {
-            self.count[base + id] = self.count[base + id].saturating_add(1);
-            self.age[base + id] = tick;
+            let k = base + id;
+            self.count[k] = self.count[k].saturating_add(1);
+            self.age[k] = tick;
+            if part == 0 {
+                if let Some(pool) = self.slru.as_mut() {
+                    pool.hit(k, tick, limit);
+                }
+            }
         }
         stats.routes += ids.len() as u64;
         stats.hits += ids.len() as u64;

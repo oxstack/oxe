@@ -3,6 +3,7 @@
 use crate::{
     mxfp4,
     weights::{MatrixPolicy, Plan},
+    Shape,
 };
 use half::f16;
 use std::{collections::HashMap, sync::OnceLock};
@@ -14,12 +15,32 @@ const STRIDE: usize = K / 32 * 17;
 fn dot(x: &[f32], y: &[f32]) -> f32 {
     debug_assert_eq!(x.len(), y.len());
     let mut sums = [0.; 8];
-    for (a, b) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0) {
+    let (xc, xr) = x.as_chunks::<8>();
+    let (yc, yr) = y.as_chunks::<8>();
+    for (a, b) in xc.iter().zip(yc) {
         for i in 0..8 {
             sums[i] += a[i] * b[i];
         }
     }
-    sums.iter().sum()
+    let mut tail = 0.;
+    for (&a, &b) in xr.iter().zip(yr) {
+        tail += a * b;
+    }
+    sums.iter().sum::<f32>() + tail
+}
+fn f16_ceil(v: f32) -> f16 {
+    if v <= 0. {
+        return f16::ZERO;
+    }
+    if !v.is_finite() || v > f16::MAX.to_f32() {
+        return f16::INFINITY;
+    }
+    let h = f16::from_f32(v);
+    if h.to_f32() < v {
+        f16::from_bits(h.to_bits() + 1)
+    } else {
+        h
+    }
 }
 fn add(dst: &mut [f32], src: &[f32], factor: f32) {
     for (v, w) in dst.iter_mut().zip(src) {
@@ -187,7 +208,7 @@ impl<const B: usize> Row<B> {
         let dead = w.iter().all(|&a| a == 0.);
         let p = basis.project(&w);
         let peak = p.z[1..2 * B].iter().fold(0f32, |a, x| a.max(x.abs()));
-        let scale = f16::from_f32((peak / 7.).max(f16::MIN_POSITIVE.to_f32()));
+        let scale = f16_ceil((peak / 7.).max(f16::MIN_POSITIVE.to_f32()));
         let mut codes = [0; B];
         for (i, &a) in p.z.iter().enumerate().take(2 * B).skip(1) {
             let q = (a / scale.to_f32()).round().clamp(-7., 7.) as i8;
@@ -198,7 +219,7 @@ impl<const B: usize> Row<B> {
             alpha: if dead {
                 f16::from_f32(-1.)
             } else {
-                f16::from_f32(p.perp)
+                f16_ceil(p.perp)
             },
             scale,
             codes,
@@ -208,14 +229,22 @@ impl<const B: usize> Row<B> {
     fn skip(&self, p: &Projection, c: f32, tau: f32) -> bool {
         let a = self.alpha.to_f32();
         if a < 0. {
-            return true;
+            return c.is_finite()
+                && p.perp.is_finite()
+                && p.z[..2 * B].iter().all(|v| v.is_finite());
         }
         let mut sum = 0.;
+        let mut abs_z = 0.;
         for (i, &code) in self.codes.iter().enumerate() {
             sum += ((code << 4) as i8 >> 4) as f32 * p.z[i * 2]
                 + (code as i8 >> 4) as f32 * p.z[i * 2 + 1];
+            if i > 0 {
+                abs_z += p.z[i * 2].abs();
+            }
+            abs_z += p.z[i * 2 + 1].abs();
         }
-        self.p0 * p.z[0] + self.scale.to_f32() * sum + c * a * p.perp <= tau
+        let scale = self.scale.to_f32();
+        self.p0 * p.z[0] + scale * sum + 0.5 * scale * abs_z + c * a * p.perp <= tau
     }
 }
 enum Sketch {
@@ -274,18 +303,31 @@ fn apply<const B: usize>(
 }
 #[derive(Default)]
 pub(crate) struct Spectral {
+    hidden: usize,
+    experts: usize,
+    row_bytes: usize,
     bases: HashMap<usize, Basis>,
     rows: HashMap<usize, OnceLock<Sketch>>,
 }
 impl Spectral {
-    pub fn load(plan: Option<&Plan>) -> Self {
+    pub fn load(plan: Option<&Plan>, s: Shape) -> Self {
         let mut state = Self::default();
+        if s.latent != K || s.d != D || s.experts == 0 || s.hidden == 0 {
+            return state;
+        }
         let rank = match std::env::var("OXE_NEMO_SPECTRAL_W1").as_deref() {
             Ok("8") => 8,
             Ok("1" | "16") => 16,
             _ => return state,
         };
         let Some(plan) = plan else { return state };
+        state.hidden = s.hidden;
+        state.experts = s.experts;
+        state.row_bytes = if rank == 8 {
+            size_of::<Row<4>>()
+        } else {
+            size_of::<Row<8>>()
+        };
         for (b, (_, layer)) in plan.blocks.iter().enumerate().take(37).skip(4) {
             let Some(m) = layer.m.get("ffn_latent_down") else {
                 continue;
@@ -321,14 +363,14 @@ impl Spectral {
         if self.bases.is_empty() {
             0
         } else {
-            4096 * 16 + 256
+            self.hidden * self.row_bytes + 256
         }
     }
     pub fn remove(&mut self, k: usize) {
         self.rows.remove(&k);
     }
     pub fn admit(&mut self, k: usize) {
-        if self.bases.contains_key(&(k / 512)) {
+        if self.experts > 0 && self.bases.contains_key(&(k / self.experts)) {
             self.rows.insert(k, OnceLock::new());
         }
     }
@@ -357,7 +399,7 @@ impl Spectral {
         let basis = self.bases.get(&b)?;
         let rows = self
             .rows
-            .get(&(b * 512 + id))?
+            .get(&(b * self.experts + id))?
             .get_or_init(|| Sketch::build(basis, w));
         Some(Prepared { rows, p })
     }
@@ -542,5 +584,25 @@ mod tests {
                 measure::<8>(&basis, &up);
             }
         }
+    }
+    #[test]
+    fn f16_ceil_and_nonfinite_parity() {
+        assert_eq!(f16_ceil(0.), f16::ZERO);
+        for &v in &[1e-10_f32, 1e-6, 1e-4, 0.333_333_34, 1.0001, 65503.9] {
+            let h = f16_ceil(v);
+            assert!(h.to_f32() >= v, "f16_ceil({v})={} < {v}", h.to_f32());
+        }
+        assert!(f16_ceil(1e6).is_infinite());
+        assert!(f16_ceil(f32::NAN).is_infinite());
+        let (w, _) = fixture();
+        let basis = Basis::build(&w, 8).unwrap();
+        let zero_row = vec![0u8; STRIDE];
+        let dead = Row::<4>::pack(&basis, &zero_row);
+        let finite_p = basis.project(&[0.5; K]);
+        assert!(dead.skip(&finite_p, 1., 0.));
+        assert!(!dead.skip(&finite_p, f32::INFINITY, 0.));
+        let mut nan_p = finite_p;
+        nan_p.z[0] = f32::NAN;
+        assert!(!dead.skip(&nan_p, 1., 0.));
     }
 }

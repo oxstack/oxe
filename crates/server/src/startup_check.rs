@@ -320,6 +320,9 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Uint(0, usize::MAX as u64),
     ),
     ("OXE_NEMO_W1_SIGMA_PRUNE", Kind::NonnegativeF32),
+    ("OXE_NEMO_SLRU", Kind::Uint(0, 99)),
+    ("OXE_NEMO_ROUTE_PREFETCH", Kind::Bool01),
+    ("OXE_NEMO_SPECTRAL_W1", Kind::Word(&["0", "1", "8", "16"])),
     ("OXE_NEMO_REGISTERED_IO", Kind::Word(&["0", "1", "auto"])),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
     (
