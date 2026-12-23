@@ -911,7 +911,7 @@ impl Job {
             && (paired
                 || matches!(
                     std::env::var("OXE_VAE_HMX").as_deref(),
-                    Ok("1" | "resnet" | "hvx" | "fused")
+                    Ok("1" | "resnet" | "hvx" | "fused" | "graph")
                 ));
         let mut session = None;
         let mut prompt = None;
@@ -1567,7 +1567,10 @@ impl Job {
                             }
                             _ => transient.as_mut().and_then(|p| p.vae_context()),
                         };
-                        let fused = std::env::var("OXE_VAE_HMX").as_deref() == Ok("fused");
+                        let fused = matches!(
+                            std::env::var("OXE_VAE_HMX").as_deref(),
+                            Ok("fused" | "graph")
+                        );
                         if fused && ctx.is_none() {
                             return Err("fused VAE requires a retained HMX session".into());
                         }

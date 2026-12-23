@@ -527,6 +527,11 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_KLEIN_FBC", Kind::NonnegativeF32),
     ("OXE_KLEIN_ATTN", Kind::Word(&["0", "1", "f16"])),
     ("OXE_KLEIN_SWIGLU", Kind::Bool01),
+    ("OXE_KLEIN_SELECTIVE", Kind::Bool01),
+    (
+        "OXE_VAE_HMX",
+        Kind::Word(&["0", "off", "1", "resnet", "hvx", "fused", "graph"]),
+    ),
     ("OXE_VAE_I8_ATTN", Kind::Bool01),
     ("OXE_VAE_VULKAN", Kind::Bool01),
     ("OXE_IMAGE_THREADS", Kind::Uint(1, 16)),
@@ -1415,6 +1420,11 @@ fn launch_policy_values_pass_startup_validation() {
         ("OXE_DFLASH2_CONF_THRESH", &["0", "0.5", "1"][..]),
         ("OXE_SPEC_2BLOCK", &["on", "OFF", "yes", "0"][..]),
         ("OXE_QWEN4_EXPERT_LIMIT_MIB", &["16384"][..]),
+        ("OXE_KLEIN_SELECTIVE", &["0", "1"][..]),
+        (
+            "OXE_VAE_HMX",
+            &["0", "off", "1", "resnet", "hvx", "fused", "graph"][..],
+        ),
     ] {
         for &value in values {
             let report = check_env(&[(key.into(), value.into())]);

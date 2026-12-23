@@ -299,6 +299,21 @@ static inline void oxn_w8a8_pack_wt_from_f32(uint8_t * dst, const float * w,
     }
 }
 
+/* X is tiled FP16. Gamma is K FP32 values. The X mapping serves as
+ * the logical edge identifier but is never overwritten. */
+static inline int oxn_rms_check(const uint32_t *a, const struct oxn_slot_view *sv, uint32_t flags) {
+    if (flags != OXN_BATCH_F_VTCM_FFN && flags != OXN_BATCH_F_MULTI_FFN) return OXN_E_BATCH_ARGS;
+    if (a[0] >= OXN_MAX_SLOTS || a[2] >= OXN_MAX_SLOTS || a[0] != a[4] || a[1] != a[5] ||
+        ((a[1] | a[3]) & 127) || !a[6] || a[6] > 512 || a[6] % 64 ||
+        !a[7] || a[7] > 8192 || (a[7] & (a[7]-1)) || a[7] < 64 ||
+        a[1] + 2ull*a[6]*a[7] > sv[a[0]].bytes || a[3] + 4ull*a[7] > sv[a[2]].bytes)
+        return OXN_E_BATCH_ARGS;
+    // Optional parity check reads reference tiles immediately after gamma.
+    if (a[8] > 1 || (a[8] && a[3]+4ull*a[7]+2ull*a[6]*a[7] > sv[a[2]].bytes)) return OXN_E_BATCH_ARGS;
+    for (unsigned i = 9; i < 14; ++i) if (a[i]) return OXN_E_BATCH_ARGS;
+    return 0;
+}
+
 /* Wave 18. Call after checking both records. The shared edge is private
  * scratch, never observable in the mapped slot. Keep 2 MiB for either
  * strip planner, including double buffers and per-worker scratch. */
@@ -306,6 +321,14 @@ static inline uint32_t oxn_ffn_edge_bytes(const struct oxn_cmd *pair, uint32_t v
     const uint32_t *g = pair[0].a, *d = pair[1].a;
     const uint32_t activations = OXN_W8A8_F_SWIGLU | OXN_W8A8_F_RELU2T16;
     const uint32_t producer = g[OXN_W8A8_FLAGS] & (activations | OXN_W8A8_F_YCOL);
+    if (pair[0].op == OXN_OP_RMS_QUANT) {
+        if (pair[1].op != OXN_OP_GEMM_W8A8 || g[4] != d[0] || g[5] != d[1] ||
+            g[6] != d[6] || g[7] != d[7] || d[12] || d[7] > 8192 || d[6] > 512 ||
+            (d[10] & (activations | OXN_W8A8_F_X_TILES | OXN_W8A8_F_X_NONNEG)) != OXN_W8A8_F_X_TILES)
+            return 0;
+        uint32_t bytes = 2*g[6]*g[7];
+        return bytes <= (2u<<20) && bytes + (2u<<20) <= vtcm ? bytes : 0;
+    }
     const int relu2 = producer == OXN_W8A8_F_RELU2T16;
     if (pair[0].op != OXN_OP_GEMM_W8A8 || pair[1].op != OXN_OP_GEMM_W8A8 ||
         (!relu2 && (producer != OXN_W8A8_F_SWIGLU || (d[OXN_W8A8_FLAGS] & OXN_W8A8_F_X_NONNEG))) ||

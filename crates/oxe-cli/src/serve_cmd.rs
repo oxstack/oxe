@@ -2467,6 +2467,8 @@ impl Host {
             "OXE_NPU_ATTN_HYBRID_CPU_PERMILLE",
             "OXE_NPU_MOE",
             "OXE_NPU_TRIPLE_MOE",
+            "OXE_KLEIN_SELECTIVE",
+            "OXE_VAE_HMX",
             "OXE_TRIPLE_AUDIT",
             "OXE_METAL",
             "OXE_MINI_METAL_DECODE",

@@ -51,6 +51,7 @@ pub const OP_NATIVE_BATCH: u32 = 14;
 pub const OP_MOE_FFN: u32 = 15;
 pub const OP_HC_CHAIN: u32 = 16;
 pub const OP_BATCH: u32 = 17;
+pub const OP_RMS_QUANT: u32 = 36;
 pub const OP_GEMM_W8A8: u32 = 18;
 pub const OP_ATTN: u32 = 19;
 pub const OP_DSA: u32 = 25;
@@ -1185,6 +1186,7 @@ pub const CAP2_POWER_PROFILE: u32 = 1;
 pub const CAP2_RING_DOORBELL: u32 = 2;
 pub const CAP2_CAP_INFO: u32 = 4;
 pub const CAP2_MOE_YCOL: u32 = 8;
+pub const CAP2_RMS_QUANT: u32 = 16;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy)]
@@ -1486,6 +1488,29 @@ fn ffn_edge_bytes(cmds: &[BatchCmd], vtcm: u32) -> Option<usize> {
     let [gate, down] = cmds else { return None };
     let (g, d) = (&gate.a, &down.a);
     let activations = W8A8_F_SWIGLU | W8A8_F_RELU2T16;
+    if gate.op == OP_RMS_QUANT {
+        if !(64..=512).contains(&g[6])
+            || !g[6].is_multiple_of(64)
+            || !(64..=8192).contains(&g[7])
+            || !g[7].is_power_of_two()
+        {
+            return None;
+        }
+        let bytes = 2 * g[6] * g[7];
+        return (g[0] < MAX_SLOTS as u32
+            && g[2] < MAX_SLOTS as u32
+            && down.op == OP_GEMM_W8A8
+            && g[0..2] == g[4..6]
+            && g[4..8] == [d[0], d[1], d[6], d[7]]
+            && (g[1] | g[3]) & 127 == 0
+            && g[8] <= 1
+            && g[9..].iter().all(|&v| v == 0)
+            && d[12] == 0
+            && d[10] & (activations | W8A8_F_X_TILES | W8A8_F_X_NONNEG) == W8A8_F_X_TILES
+            && bytes <= 2 << 20
+            && bytes + (2 << 20) <= vtcm)
+            .then_some(bytes as usize);
+    }
     let (factor, lut) = match g[10] & (activations | W8A8_F_YCOL) {
         W8A8_F_SWIGLU if d[10] & W8A8_F_X_NONNEG == 0 => (2, 0),
         W8A8_F_RELU2T16 => (1, 0),
@@ -1574,6 +1599,28 @@ impl BatchCmd {
         cmd.a[10] |= W8A8_F_RELU2T16;
         cmd.a[W8A8_AUX_OFF] = aux_off;
         cmd
+    }
+
+    /// Private VTCM pair. X contains FP16 activation tiles, gamma is FP32
+    /// and epsilon is 1e-6. The consumer dynamically quantizes the result.
+    pub fn rms_quant_pair(
+        w: &GemmW8a8Args,
+        gamma_slot: u32,
+        gamma_off: u32,
+        vtcm: u32,
+    ) -> Option<[Self; 2]> {
+        let pair = [
+            Self {
+                op: OP_RMS_QUANT,
+                ver: OXN_PROTO_VER,
+                a: [
+                    w.x_slot, w.x_off, gamma_slot, gamma_off, w.x_slot, w.x_off, w.t, w.k, 0, 0, 0,
+                    0, 0, 0,
+                ],
+            },
+            Self::gemm_w8a8(w),
+        ];
+        ffn_edge_bytes(&pair, vtcm).map(|_| pair)
     }
 
     pub const fn gemm_w8a8(w: &GemmW8a8Args) -> Self {
