@@ -284,6 +284,23 @@ struct Session {
     alloc_full: bool,
 }
 
+impl Session {
+    fn weight_headroom(&self) -> usize {
+        // Reserve the host stream ring (OXN_RING_BYTES) and the largest
+        // lazy command mapping even before the first batch is submitted.
+        const RING_BYTES: usize = 16 << 10;
+        let commands = align_up_page(crate::FULL_PASS_MAX * std::mem::size_of::<BatchCmd>());
+        self.weights
+            .iter()
+            .map(|w| w.buf.len)
+            .chain(self.act.iter().map(|b| b.len))
+            .chain([self.out.len])
+            .fold((3328usize << 20) - RING_BYTES - commands, |left, bytes| {
+                left.saturating_sub(bytes.div_ceil(PAGE).saturating_mul(PAGE))
+            })
+    }
+}
+
 struct BackendState {
     be: Box<dyn Backend>,
     /// One shared command mapping per session, including full passes.
@@ -3210,21 +3227,9 @@ impl NpuCtx {
                     .next_power_of_two()
                     .min(WEIGHT_BYTES);
                 let mut slab = s.weight_slab_bytes.max(min_slab);
-                // The image streaming ring reserves the scratch prefix first.
-                // Leave 256 MiB of the host 3.5 GiB window for I/O and commands.
-                // Include any slabs already reserved by this same group.
-                {
-                    let mapped = s
-                        .weights
-                        .iter()
-                        .map(|w| w.buf.len)
-                        .chain(s.act.iter().map(|b| b.len))
-                        .fold(s.out.len, usize::saturating_add);
-                    let remaining = (3328usize << 20).saturating_sub(mapped);
-                    if slab > remaining {
-                        failed = Some(("image weight window exhausted".into(), min_slab));
-                        break;
-                    }
+                if slab > s.weight_headroom() {
+                    failed = Some(("session weight window exhausted".into(), min_slab));
+                    break;
                 }
                 let mut retried = false;
                 let mut got = None;
@@ -5763,8 +5768,23 @@ mod tests {
     }
 
     #[test]
+    fn session_window_reserves_ring_and_command_pages() {
+        let mut ctx = emu_ctx(1 << 26, 1);
+        let s = &mut ctx.sess[0];
+        let io = s.act.iter().map(|b| align_up_page(b.len)).sum::<usize>();
+        let commands = align_up_page(crate::FULL_PASS_MAX * std::mem::size_of::<BatchCmd>());
+        let old = s.out.len;
+        s.out.len = (3328usize << 20) - (16 << 10) - commands - io - PAGE;
+        assert_eq!(s.weight_headroom(), PAGE);
+        s.out.len += 1;
+        assert_eq!(s.weight_headroom(), 0);
+        s.out.len = old;
+    }
+
+    #[test]
     fn image_readout_requires_strict_signed_bound() {
         let mut ctx = emu_ctx(1 << 26, 1);
+        ctx.cfg.kc_max = 512;
         let mut lin = ctx
             .place_linear_fmt(
                 "image",
