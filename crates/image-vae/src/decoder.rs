@@ -1407,6 +1407,29 @@ fn flux_decoder_layouts() {
     }
 }
 
+// Reserve 4 GiB per 4096 latent positions for live planes, packed
+// activations, attention and scratch. Beyond 2048² retain disk streaming.
+fn stream_packed(area: usize, available: u64, forced: bool) -> bool {
+    if area < 4096 {
+        return false;
+    }
+    if forced || area > 16384 {
+        return true;
+    }
+    available < (area.div_ceil(4096) as u64) * (4 << 30)
+}
+
+#[test]
+fn packed_plane_admission() {
+    assert!(stream_packed(4096, 0, false));
+    assert!(stream_packed(4096, (4 << 30) - 1, false));
+    assert!(!stream_packed(4096, 4 << 30, false));
+    assert!(stream_packed(16384, 12 << 30, false));
+    assert!(!stream_packed(16384, 16 << 30, false));
+    assert!(stream_packed(16384, 32 << 30, true));
+    assert!(stream_packed(16385, u64::MAX, false));
+}
+
 impl VaeDecoder {
     pub fn with_cancel(mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.cancel = Some(cancel);
@@ -1727,7 +1750,8 @@ impl VaeDecoder {
         w: usize,
         threads: usize,
     ) -> Result<Vec<f32>, String> {
-        self.decode_fast_with_headroom(z, channels, h, w, threads, 0)
+        // Without admission information keep the legacy 1024² in-memory path.
+        self.decode_fast_with_headroom(z, channels, h, w, threads, 4 << 30)
     }
 
     pub fn decode_fast_with_headroom(
@@ -1756,13 +1780,12 @@ impl VaeDecoder {
                     && h * w <= 4096
                     && oxe_gpu::image::enabled()
                     && std::env::var(VULKAN_ENV).as_deref() == Ok("1"),
-                // 1024² uses 4096 latent positions. Keep the legacy disk bound
-                // above 8192. Large frames can have multiple 2 GiB planes.
-                stream: h * w > 8192
-                    || (h * w >= 4096
-                        && self.fits_flux2_budget()
-                        && ((available != 0 && available < 4 << 30)
-                            || std::env::var(STREAM_ENV).as_deref() == Ok("1"))),
+                stream: self.fits_flux2_budget()
+                    && stream_packed(
+                        h * w,
+                        available,
+                        std::env::var(STREAM_ENV).as_deref() == Ok("1"),
+                    ),
             },
         )
         .map(|(out, times)| {

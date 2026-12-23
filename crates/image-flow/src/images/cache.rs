@@ -334,6 +334,31 @@ impl Stages {
         key: TextKey,
         load: impl FnOnce() -> Result<Conditioning>,
     ) -> Result<Conditioning> {
+        self.conditioning_inner(key, true, load)
+    }
+
+    // An encoder cache hit never needs a session. On a Klein miss keep the
+    // transformer mapped and cache CPU output under its own arithmetic key.
+    pub fn klein_conditioning(
+        &mut self,
+        mut key: TextKey,
+        requested: bool,
+        load: impl FnOnce(bool) -> Result<Conditioning>,
+    ) -> Result<Conditioning> {
+        let resident = matches!(self.transformer, Some(Transformer::NpuPacked(..)));
+        let use_npu = requested && (!resident || self.has_text(&key));
+        if requested && !use_npu {
+            key.arithmetic = "klein-512-true-false".into();
+        }
+        self.conditioning_inner(key, use_npu, || load(use_npu))
+    }
+
+    fn conditioning_inner(
+        &mut self,
+        key: TextKey,
+        may_open_session: bool,
+        load: impl FnOnce() -> Result<Conditioning>,
+    ) -> Result<Conditioning> {
         let start = Instant::now();
         if let Some(i) = self.text.iter().position(|(k, _)| *k == key) {
             let entry = self.text.remove(i).unwrap();
@@ -348,7 +373,9 @@ impl Stages {
             return Err("image encoder changed during warm admission".into());
         }
         // FastRPC permits one live session. A new prompt may open the encoder.
-        self.release_npu();
+        if may_open_session {
+            self.release_npu();
+        }
         let value = load()?;
         let size = |k: &TextKey, v: &Conditioning| {
             v.ctx.len() * 4
@@ -785,4 +812,56 @@ fn pressure_and_cancellation_discard_warm_entries() {
         false
     );
     assert!(cache.0.lock().unwrap().text.is_empty());
+}
+
+#[cfg(all(test, feature = "npu-device", target_arch = "aarch64"))]
+#[test]
+#[ignore = "run the test binary from a Klein model directory with manifest.json and live HMX"]
+fn unique_klein_prompt_keeps_hmx() -> Result<()> {
+    let manifest: Manifest =
+        serde_json::from_slice(&std::fs::read("manifest.json").map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    assert!(matches!(
+        manifest,
+        Manifest::Klein {
+            npu_encoder: true,
+            npu_dit: true,
+            ..
+        }
+    ));
+    let cache = ImageStageCache::default();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for (i, prompt) in ["OPEN 24", "CLOSED 12", "CLOSED 12", "OPEN 24"]
+        .iter()
+        .enumerate()
+    {
+        let mut job = super::parse(
+            "application/json",
+            json!({"model":"art","prompt":prompt,"size":"512x512"})
+                .to_string()
+                .as_bytes(),
+            false,
+        )?;
+        job.steps = Some(1);
+        let result = cache.run(&job, &manifest, "fast", &cancel, TEXT + VAE + DIT)?;
+        let events = result["oxe"]["stage_cache"].as_array().unwrap();
+        for (stage, hit) in [("encoder", i >= 2), ("dit", i != 0)] {
+            assert_eq!(
+                events.iter().find(|e| e["stage"] == stage).unwrap()["hit"],
+                hit
+            );
+        }
+        let guard = cache.0.lock().unwrap();
+        assert!(matches!(
+            guard.transformer,
+            Some(Transformer::NpuPacked(..))
+        ));
+        if i == 1 {
+            assert_eq!(
+                guard.text.front().unwrap().0.arithmetic,
+                "klein-512-true-false"
+            );
+        }
+    }
+    Ok(())
 }
