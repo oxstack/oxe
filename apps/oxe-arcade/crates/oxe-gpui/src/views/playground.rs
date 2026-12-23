@@ -7,7 +7,8 @@ impl OxeArcadeView {
             .id("transcript")
             .track_scroll(&self.chat_scroll)
             .overflow_y_scroll()
-            .h((height - px(428.)).clamp(px(145.), px(360.)))
+            .flex_1()
+            .min_h(px(160.))
             .p_3();
         if self.chat.turns.is_empty() {
             transcript = transcript
@@ -16,16 +17,44 @@ impl OxeArcadeView {
                 .child(title("What are you exploring?"))
                 .child(label("Conversations stay in this window.", p.muted));
         }
-        for turn in &self.chat.turns {
+        for (index, turn) in self.chat.turns.iter().enumerate() {
             let user = turn["role"] == "user";
             transcript = transcript.child(
                 col()
                     .gap_1()
                     .flex_shrink_0()
-                    .child(label(
-                        if user { "YOU" } else { "OXA" },
-                        if user { p.muted } else { p.accent },
-                    ))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(label(
+                                if user { "YOU" } else { "OXA" },
+                                if user { p.muted } else { p.accent },
+                            ))
+                            .child(
+                                key_id(
+                                    p,
+                                    ("copy-turn", index),
+                                    "Copy",
+                                    false,
+                                    cx,
+                                    move |v, _, cx| {
+                                        if let Some(text) = v
+                                            .chat
+                                            .turns
+                                            .get(index)
+                                            .and_then(|t| t["content"].as_str())
+                                        {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                text.to_owned(),
+                                            ));
+                                            v.note = "Copied".into();
+                                        }
+                                    },
+                                )
+                                .py_1()
+                                .text_size(px(12.)),
+                            ),
+                    )
                     .child(turn["content"].as_str().unwrap_or_default().to_owned()),
             )
         }
@@ -53,21 +82,63 @@ impl OxeArcadeView {
             .unwrap_or("—".into());
         let cached = t["cache_n"].as_u64().unwrap_or_default();
         let total = cached.saturating_add(t["prompt_n"].as_u64().unwrap_or_default());
+        let base = self.base_id(&self.model);
+        let tiers = row()
+            .flex_wrap()
+            .children(opt_ins::MODES.iter().take(3).filter_map(|d| {
+                let id = self.snapshot.as_ref()?.models.iter().find(|r| {
+                    r["kind"] == "text"
+                        && r["advertised"] != false
+                        && r["base_id"] == base
+                        && r["mode"] == d.id
+                })?["id"]
+                    .as_str()?
+                    .to_owned();
+                Some(pill_id(
+                    p,
+                    d.id,
+                    d.title.into(),
+                    id == self.model,
+                    cx,
+                    move |v, _, _| v.switch_model(id.clone(), Mode::Chat),
+                ))
+            }))
+            .child(div().flex_1())
+            .child(label(
+                format!("{} / 32 turns", self.chat.turns.len() / 2),
+                p.muted,
+            ))
+            .child(pill(p, "Thinking".into(), self.thinking, cx, |v, _, _| {
+                v.thinking = !v.thinking
+            }));
         col()
-            .child(panel(p).p_1().child(transcript))
+            .gap_2()
+            .child(tiers)
+            .children(
+                self.selected()["mode"]
+                    .as_str()
+                    .and_then(opt_ins::mode)
+                    .map(|d| label(format!("{}  ·  {}", d.benefit, d.downside), p.secondary)),
+            )
+            .child(
+                panel(p)
+                    .p_1()
+                    .h((height - px(460.)).max(px(170.)))
+                    .child(transcript),
+            )
             .child(
                 screen(p).p_3().child(
                     row()
                         .flex_wrap()
                         .justify_between()
-                        .child(label(format!("TOK/S   {speed}"), p.phosphor))
-                        .child(label(format!("TTFT   {ttft}"), CYAN))
+                        .child(label(format!("Speed   {speed} tokens/s"), p.phosphor))
+                        .child(label(format!("First word   {ttft}"), CYAN))
                         .child(
                             col()
                                 .w(px(180.))
                                 .gap_1()
                                 .child(label(
-                                    format!("KV CACHE   {cached} / {total}"),
+                                    format!("Reused   {cached} / {total} tokens"),
                                     NIGHT.secondary,
                                 ))
                                 .child(meter(cached as f32 / total.max(1) as f32, p.phosphor)),
@@ -89,7 +160,7 @@ impl OxeArcadeView {
                     .child(key(p, "−", false, cx, |v, _, _| {
                         v.temperature = v.temperature.saturating_sub(1)
                     }))
-                    .child(format!("T = {:.1}", self.temperature as f32 / 10.))
+                    .child(format!("Creativity   {:.1}", self.temperature as f32 / 10.))
                     .child(key(p, "+", false, cx, |v, _, _| {
                         v.temperature = (v.temperature + 1).min(20)
                     }))
@@ -113,10 +184,29 @@ impl OxeArcadeView {
         let preview = if let Some(png) = &self.png {
             preview.child(img(png.clone()).size_full().object_fit(ObjectFit::Contain))
         } else {
-            preview.child(label("IMAGE STUDIO    /    DARKROOM", NIGHT.muted))
+            preview.child(label("Your image will appear here", NIGHT.muted))
         };
-        col()
+        let (width, height) = dimensions(side, self.aspect);
+        let mut page = col()
             .child(preview)
+            .child(label(self.render_info.clone(), p.secondary))
+            .child(
+                row()
+                    .flex_wrap()
+                    .children(["1:1", "16:9", "4:3", "3:4"].into_iter().enumerate().map(
+                        |(i, ratio)| {
+                            pill_id(
+                                p,
+                                ("aspect", i),
+                                ratio.into(),
+                                self.aspect == i,
+                                cx,
+                                move |v, _, _| v.aspect = i,
+                            )
+                        },
+                    ))
+                    .child(label(format!("{width} × {height}"), p.secondary)),
+            )
             .child(
                 row()
                     .flex_wrap()
@@ -141,15 +231,15 @@ impl OxeArcadeView {
                     )
                     .child(div().flex_1())
                     .children(sizes.iter().enumerate().map(|(i, s)| {
-                        key(p, format!("{s}²"), resolution == i, cx, move |v, _, _| {
+                        key(p, format!("{s} px"), resolution == i, cx, move |v, _, _| {
                             v.resolution = i
                         })
                     })),
             )
             .child(label(
                 format!(
-                    "{} MiB per RGBA output buffer · model and working RAM additional{}",
-                    side * side * 4 / (1 << 20),
+                    "Image uses {:.1} MiB · Drawing needs additional memory{}",
+                    (width * height * 4) as f64 / 1048576.,
                     if side == 4096 {
                         "   /   Experimental 4K · peak RAM unverified, may take hours"
                     } else {
@@ -160,7 +250,6 @@ impl OxeArcadeView {
             ))
             .child(
                 row()
-                    .child(field(p, &self.source))
                     .child(key(
                         p,
                         self.seed
@@ -184,7 +273,69 @@ impl OxeArcadeView {
                     .child(key(p, "Export PNG", self.png.is_some(), cx, |v, _, cx| {
                         v.export(cx)
                     })),
-            )
+            );
+        if let Some(d) = opt_ins::IMAGE_MODES
+            .iter()
+            .find(|d| d.id == QUALITY[self.quality])
+        {
+            page = page.child(label(
+                format!("{} · {}", d.benefit, d.downside),
+                p.secondary,
+            ));
+        }
+        if self.supports_edit() {
+            let name = match &self.source {
+                Some(Source::File(path)) => path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                Some(Source::Generated(_)) => "Generated PNG".into(),
+                None => "Optional edit input · PNG or JPEG".into(),
+            };
+            page = page.child(
+                row()
+                    .flex_wrap()
+                    .child(label(name, p.secondary))
+                    .child(key(p, "Browse image…", false, cx, |v, _, cx| {
+                        let model = v.model.clone();
+                        let paths = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Choose edit image".into()),
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(Ok(Some(paths))) = paths.await
+                                && let Some(file) = paths.into_iter().next()
+                            {
+                                let _ = this.update(cx, |v, cx| {
+                                    if v.model == model && v.supports_edit() {
+                                        v.source = Some(Source::File(file));
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    }))
+                    .children(
+                        self.source
+                            .is_some()
+                            .then(|| key(p, "Clear", false, cx, |v, _, _| v.source = None)),
+                    )
+                    .children(self.png.is_some().then(|| {
+                        key(
+                            p,
+                            "Use generated PNG as edit input",
+                            false,
+                            cx,
+                            |v, _, _| v.source = v.png.clone().map(Source::Generated),
+                        )
+                    })),
+            );
+        }
+        page
     }
     pub(super) fn playground(&self, height: Pixels, cx: &Cx) -> Div {
         let p = self.p;
@@ -283,19 +434,28 @@ impl OxeArcadeView {
             ),
             Mode::Create => (self.studio(cx), "Develop"),
         };
-        page.child(body)
-            .child(
-                row()
-                    .child(field(p, &self.prompt))
-                    .child(if self.model.is_empty() {
-                        div().child(key(p, "Browse models", true, cx, |v, _, cx| {
-                            v.open(Page::Models, cx)
-                        }))
-                    } else if self.busy.is_some() {
-                        muted_key(p, name)
-                    } else {
-                        div().child(key(p, name, true, cx, |v, w, cx| v.submit(w, cx)))
-                    }),
-            )
+        page.child(body).child(
+            row()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(gpui_component::input::Textarea::new(&self.prompt)),
+                )
+                .child(if self.model.is_empty() {
+                    div().child(key(p, "Browse models", true, cx, |v, _, cx| {
+                        v.open(Page::Models, cx)
+                    }))
+                } else if self.generating() {
+                    div().child(
+                        key_id(p, "stop-composer", "Stop", true, cx, |v, _, _| v.stop())
+                            .border_color(rgb(RED)),
+                    )
+                } else if self.busy.is_some() {
+                    muted_key(p, name)
+                } else {
+                    div().child(key(p, name, true, cx, |v, w, cx| v.submit(w, cx)))
+                }),
+        )
     }
 }

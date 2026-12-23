@@ -23,6 +23,7 @@ pub struct Checkpoint {
     pub vision_bytes: u64,
     pub ple_bytes: u64,
     pub mtp_bytes: u64,
+    pub attention_shape: Option<(u64, u64, u64)>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +98,32 @@ impl Checkpoint {
         Ok(Self {
             format: format.into(),
             architecture: architecture.into(),
+            attention_shape: {
+                let config = &meta["config"];
+                let dim = |key: &str, limit: u64| -> io::Result<Option<u64>> {
+                    let Some(value) = config
+                        .get(key)
+                        .or_else(|| meta.get(key))
+                        .filter(|v| !v.is_null())
+                    else {
+                        return Ok(None);
+                    };
+                    value
+                        .as_u64()
+                        .filter(|d| (1..=limit).contains(d))
+                        .map(Some)
+                        .ok_or_else(|| io::Error::other("invalid FITQ attention dimensions"))
+                };
+                if architecture.starts_with("minicpm") {
+                    Some((
+                        dim("num_hidden_layers", 1024)?.unwrap_or(28),
+                        dim("num_key_value_heads", 256)?.unwrap_or(8),
+                        dim("head_dim", 4096)?.unwrap_or(128),
+                    ))
+                } else {
+                    None
+                }
+            },
             config_sha256: hash,
             dflash2: ["kind", "role", "architecture", "model_type"]
                 .iter()
@@ -164,12 +191,13 @@ pub fn inspect(path: &Path) -> io::Result<Option<Checkpoint>> {
         let meta = &f.manifest()["meta"];
         let mut model = Checkpoint::new(meta, "fitq2")?;
         // Some published manifests nest identity alongside the model config.
-        if model.architecture == "unknown" && meta["model"]["model_type"] == "qwen4_moe" {
+        if model.architecture == "unknown" && meta["model"]["model_type"].is_string() {
             let nested = Checkpoint::new(&meta["model"], "fitq2")?;
             if nested.config_sha256.is_none() {
                 return Err(io::Error::other("invalid FITQ model identity"));
             }
             model.architecture = nested.architecture;
+            model.attention_shape = nested.attention_shape;
             model.config_sha256 = nested.config_sha256;
         }
         model.a8_block_size = f.a8_block_size();

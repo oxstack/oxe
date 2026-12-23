@@ -9,7 +9,7 @@ mod rendering {
         assert_eq!(latin_status(&Json::Null), None);
         assert_eq!(
             latin_status(&json!({"latin_vocab_only":{"qwen4":false,"nemo":true}})).unwrap(),
-            "English-only boost on server · Qwen4 Off · Nemo On"
+            "English-only boost on server · Qwen4 Off · Nano On"
         );
         assert_eq!(hexagon_status(&Json::Null), None);
         assert_eq!(stq_badge(&Json::Null), None);
@@ -250,7 +250,7 @@ mod alignment {
     fn status_and_child_health_keep_zero_distinct_from_missing() {
         assert_eq!(
             silicon_name(&json!({"platform":"linux","silicon":"apple,t8103"})),
-            "Apple Silicon · apple,t8103 · Linux"
+            "Apple silicon · Linux"
         );
         assert!(silicon_name(&json!({"silicon":"qcom,x1e80100"})).starts_with("Snapdragon X"));
         let child: oxe_control::status::EngineTelemetry =

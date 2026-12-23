@@ -723,6 +723,20 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
     })
 }
 
+/// Resolve by route metadata so custom aliases work without guessing suffixes.
+pub fn resolve_catalog_fast_alias<'a>(
+    model: &str,
+    routes: impl IntoIterator<Item = (&'a str, String, &'a str)>,
+) -> Option<String> {
+    let rows: Vec<_> = routes.into_iter().collect();
+    let base = rows
+        .iter()
+        .find(|(_, id, _)| id == model)
+        .map_or(model, |r| r.0);
+    rows.iter()
+        .find(|(b, id, mode)| *b == base && *mode == "fast" && id != model)
+        .map(|r| r.1.clone())
+}
 pub fn list() -> Result<Vec<Entry>> {
     let dir = home()?;
     Ok(AGENTS
@@ -1115,6 +1129,22 @@ mod tests {
         assert!(!marker(dir.path(), Agent::ClaudeCode).exists());
     }
 
+    #[test]
+    fn custom_names_resolve_within_a_single_model() {
+        let routes = || {
+            [
+                ("a", "quick".into(), "fast"),
+                ("b", "main".into(), "strict"),
+                ("b", "speed".into(), "fast"),
+            ]
+        };
+        assert_eq!(
+            resolve_catalog_fast_alias("main", routes()).as_deref(),
+            Some("speed")
+        );
+        assert_eq!(resolve_catalog_fast_alias("speed", routes()), None);
+        assert_eq!(resolve_catalog_fast_alias("unknown", routes()), None);
+    }
     #[test]
     fn opencode_and_continue_register_configured_fast_route_only() {
         let dual = Options {

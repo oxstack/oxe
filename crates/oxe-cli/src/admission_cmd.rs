@@ -529,6 +529,7 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
     Ok(json!({
         "schema": SCHEMA,
         "engine": "qwen4",
+        "speculative": !spec_disabled && (has_dflash2 || has_mtp),
         "engine_version": env!("CARGO_PKG_VERSION"),
         "model": {
             "path": model,
@@ -603,18 +604,28 @@ fn report_with_memory(
             && gguf::Gguf::open(&model).is_ok_and(|g| g.header.architecture() == Some("nemochonk")))
     {
         let bytes = nemoexp::inspect(&model)?;
-        let kv_mode = nemoexp::kv_mode();
+        let kv_mode = match p.kv_quant.as_deref() {
+            Some("q4_0") => nemoexp::KvMode::Tq4,
+            Some("q8_0") => nemoexp::KvMode::Fp8,
+            Some("f16") => nemoexp::KvMode::F16,
+            _ => nemoexp::kv_mode(),
+        };
         let ctx = p.ctx.unwrap_or(8192);
         if !(1..=1048576).contains(&ctx)
             || p.draft_model.as_deref().is_some_and(|d| d != "none")
             || p.engine.as_deref() == Some("qwen4")
             || p.npu_prefill
                 .as_deref()
-                .is_some_and(|x| !matches!(x, "auto" | "none"))
+                .is_some_and(|x| !matches!(x, "auto" | "none" | "off"))
         {
             return Err("unsupported Nano launch options".into());
         }
-        let tok = tokenizer::Tokenizer::from_gguf(&model).map_err(|e| e.to_string())?;
+        let tok = if model.is_dir() {
+            tokenizer::Tokenizer::from_hf(&model)
+        } else {
+            tokenizer::Tokenizer::from_gguf(&model)
+        }
+        .map_err(|e| e.to_string())?;
         if tok.n_vocab() != 262144 {
             return Err("invalid Nano vocabulary".into());
         }
@@ -623,6 +634,12 @@ fn report_with_memory(
             .checked_add(session_ram)
             .ok_or("Nano session budget overflow")?;
         let mut arguments = p.launch_args("nemochonk", ctx);
+        if let Some(q) = &p.kv_quant {
+            arguments.extend(["--oxe-kv-quant".into(), q.clone()]);
+        }
+        if let Some(npu) = &p.npu_prefill {
+            arguments.extend(["--oxe-npu-prefill".into(), npu.clone()]);
+        }
         arguments.extend([
             "--spec-draft-n-max".into(),
             p.nemo_depth().to_string(),
@@ -635,6 +652,7 @@ fn report_with_memory(
         return Ok(json!({
             "schema": SCHEMA,
             "engine": "nemochonk",
+            "speculative": p.nemo_depth() > 0,
             "engine_version": env!("CARGO_PKG_VERSION"),
             "model": {
                 "path": model,
@@ -669,7 +687,7 @@ fn report_with_memory(
             || p.spec_mtp == Some(true)
             || p.npu_prefill
                 .as_deref()
-                .is_some_and(|x| !matches!(x, "auto" | "none"))
+                .is_some_and(|x| !matches!(x, "auto" | "none" | "off"))
             || p.engine.as_deref() == Some("qwen4")
         {
             return Err("checkpoint directories use automatic SAM".into());
@@ -692,6 +710,7 @@ fn report_with_memory(
         return Ok(json!({
             "schema": SCHEMA,
             "engine": "oxe",
+            "speculative": p.spec_mtp != Some(false),
             "engine_version": env!("CARGO_PKG_VERSION"),
             "model": {
                 "path": model,
@@ -985,6 +1004,7 @@ fn report_with_memory(
     Ok(json!({
         "schema": SCHEMA,
         "engine": "oxe",
+        "speculative": !arguments.windows(2).any(|pair| pair == ["--spec-type", "none"]),
         "engine_version": env!("CARGO_PKG_VERSION"),
         "model": {
             "path": model.display().to_string(),

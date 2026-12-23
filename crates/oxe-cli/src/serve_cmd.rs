@@ -595,7 +595,7 @@ async fn handle(
         }
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
             let mut catalog = host.models_body();
-            catalog["recommended"] = json!(host.recommended());
+            catalog["recommended"] = json!(host.client_recommendation());
             if server::responses::has_client_version(request.uri().query().unwrap_or("")) {
                 catalog["models"] = json!(host.codex_models());
             }
@@ -2227,6 +2227,7 @@ struct Host {
     mesh_worker: std::sync::OnceLock<Arc<mesh_worker::Worker>>,
     jobs: Arc<Jobs>,
     image_active: Mutex<Option<String>>,
+    editable_images: BTreeSet<String>,
     declarative_images: BTreeSet<String>,
     audio_active: Mutex<Option<String>>,
     cfg: Config,
@@ -2604,6 +2605,7 @@ impl Host {
                 ignored.join(", ")
             );
         }
+        let mut editable_images = BTreeSet::new();
         let mut declarative_images = BTreeSet::new();
         let mut image_bytes = BTreeMap::new();
         for (id, model) in &mut cfg.models {
@@ -2613,6 +2615,9 @@ impl Host {
             if model.image() {
                 let manifest = image_flow::images::Manifest::open(&model.model)?;
                 image_bytes.insert(id.clone(), manifest.required()?);
+                if matches!(manifest, image_flow::images::Manifest::Ideogram { .. }) {
+                    editable_images.insert(id.clone());
+                }
                 if manifest.is_declarative() {
                     // Older catalogues enabled turbo for every image model.
                     model.turbo_mode = false;
@@ -2660,24 +2665,13 @@ impl Host {
         }
         for (id, route) in launches {
             let model = &cfg.models[id];
-            let mut environment = base_environment.clone();
-            use oxe_control::advertise::KvMode;
-            match route.launch.kv_mode {
-                KvMode::NvmePaged => {
-                    environment.insert("OXE_QWEN4_NVME_KV".into(), "on".into());
-                }
-                KvMode::Q4 | KvMode::Q8 => {
-                    environment.insert("OXE_QWEN4_NVME_KV".into(), "off".into());
-                }
-                KvMode::Default => (),
-            }
             let (model, endpoint, auth) = prepare_model(
                 id,
                 model,
                 image_bytes.get(id).copied(),
                 route,
                 &binary,
-                &environment,
+                &base_environment,
                 &run_dir,
                 cfg.startup_timeout_seconds,
             )?;
@@ -2689,6 +2683,7 @@ impl Host {
             direct: false,
             jobs: Arc::default(),
             image_active: Mutex::default(),
+            editable_images,
             declarative_images,
             idle_image: Mutex::default(),
             closing: AtomicBool::new(false),
@@ -2957,6 +2952,9 @@ impl Host {
         for r in &self.public {
             let model = &self.cfg.models[&r.child];
             let mut entry = row(&r.alias, model);
+            if model.image() {
+                entry["supports_edit"] = json!(self.editable_images.contains(&r.base));
+            }
             if self.declarative_images.contains(&r.base) {
                 entry["max_image_side"] = json!(1024);
             }
@@ -3896,6 +3894,39 @@ fn prepare_model(
                     || (weights.is_file()
                         && gguf::Gguf::open(&model.model)
                             .is_ok_and(|g| g.header.architecture() == Some("nemochonk"))))));
+    let mut child_env = environment.clone();
+    use oxe_control::advertise::KvMode;
+    if qwen4 {
+        match route.launch.kv_mode {
+            KvMode::NvmePaged => {
+                child_env.insert("OXE_QWEN4_NVME_KV".into(), "on".into());
+            }
+            KvMode::Q4 | KvMode::Q8 => {
+                child_env.insert("OXE_QWEN4_NVME_KV".into(), "off".into());
+            }
+            KvMode::Default => (),
+        }
+    } else {
+        child_env.remove("OXE_QWEN4_NVME_KV");
+    }
+    if nemo {
+        if let Some(q) = model
+            .arguments
+            .windows(2)
+            .rfind(|p| p[0] == "--oxe-kv-quant")
+            .map(|p| p[1].as_str())
+        {
+            child_env.insert(
+                "OXE_NEMO_KV_FP8".into(),
+                if q == "q8_0" { "1" } else { "0" }.into(),
+            );
+            child_env.insert(
+                "OXE_KV_TQ4".into(),
+                if q == "q4_0" { "on" } else { "off" }.into(),
+            );
+        }
+    }
+    let environment = &child_env;
     let resident_bytes = if let Some(bytes) = route.fitq_weights.or(image_bytes) {
         bytes
     } else if nemo {
@@ -4757,10 +4788,10 @@ margin_bytes = 1
             .arguments
             .windows(2)
             .any(|a| a[0] == "--ctx-size" && a[1] == "1048576"));
-        assert_eq!(
-            launch.environment[std::ffi::OsStr::new("OXE_QWEN4_NVME_KV")],
-            "on"
-        );
+        // The fixture uses a stub. A non-Qwen child must never inherit paging.
+        assert!(!launch
+            .environment
+            .contains_key(std::ffi::OsStr::new("OXE_QWEN4_NVME_KV")));
         let mut m = host.cfg.models[id].clone();
         let fixed = m.allocation_budget.scratch_bytes + 1;
         let cost = |m: &crate::models_cmd::ModelConfig, mode: &str, mb: &str| {

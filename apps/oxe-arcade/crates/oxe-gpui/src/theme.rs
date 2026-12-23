@@ -60,8 +60,8 @@ impl Appearance for Settings {
                 line: 0xD3CEC1,
                 text: 0x202724,
                 secondary: 0x444B48,
-                muted: 0x60665F,
-                accent: 0x08734D,
+                muted: 0x535952,
+                accent: 0x076844,
                 phosphor: GREEN,
             },
             2 => Palette {
@@ -156,13 +156,19 @@ fn daylight_and_omarchy_preserve_the_display() {
     .palette();
     assert_eq!(
         (p.display, p.accent, p.phosphor),
-        (0x142421, 0x08734D, GREEN)
+        (0x142421, 0x076844, GREEN)
     );
     let p = omarchy("background='#123456'\nforeground='#abcdef'\naccent='#667788'").unwrap();
     assert_eq!(p.canvas, 0x123456);
     let light = omarchy("background='#fffcfa'\nforeground='#fafafa'\naccent='#66ffaa'").unwrap();
     assert!(luminance(light.surface) > 0.8 && luminance(p.surface) < 0.2);
-    for palette in [p, light] {
+    for palette in [p, light].into_iter().chain((0..4).map(|theme| {
+        Settings {
+            theme,
+            ..Default::default()
+        }
+        .palette()
+    })) {
         for bg in [
             palette.canvas,
             palette.surface,
@@ -176,9 +182,19 @@ fn daylight_and_omarchy_preserve_the_display() {
                 palette.muted,
                 palette.accent,
             ] {
-                assert!(contrast(fg, bg) >= 4.5);
+                assert!(contrast(fg, bg) >= 4.5, "{fg:x} on {bg:x}");
             }
         }
-        assert!(contrast(palette.display, palette.phosphor) >= 4.5);
+        for fg in [
+            palette.phosphor,
+            GREEN,
+            CYAN,
+            AMBER,
+            WHITE,
+            NIGHT.secondary,
+            NIGHT.muted,
+        ] {
+            assert!(contrast(palette.display, fg) >= 4.5);
+        }
     }
 }

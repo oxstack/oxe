@@ -6,9 +6,15 @@ pub(super) fn silicon_name(node: &Json) -> String {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("Silicon unavailable");
     let family = if chip.starts_with("qcom,x1") || chip.starts_with("qcom,x2") {
-        format!("Snapdragon X · {chip}")
+        if chip.starts_with("qcom,x1e") {
+            "Snapdragon X Elite".into()
+        } else if chip.starts_with("qcom,x1p") {
+            "Snapdragon X Plus".into()
+        } else {
+            "Snapdragon X".into()
+        }
     } else if chip.starts_with("apple,t") {
-        format!("Apple Silicon · {chip}")
+        "Apple silicon".into()
     } else {
         chip.to_owned()
     };
@@ -23,7 +29,7 @@ pub(super) fn latin_status(local: &Json) -> Option<String> {
     let switches = &local["latin_vocab_only"];
     let state = |on| if on { "On" } else { "Off" };
     Some(format!(
-        "English-only boost on server · Qwen4 {} · Nemo {}",
+        "English-only boost on server · Qwen4 {} · Nano {}",
         state(switches["qwen4"].as_bool()?),
         state(switches["nemo"].as_bool()?),
     ))
@@ -137,9 +143,9 @@ pub(super) fn residency(local: &Json) -> String {
         (Some(n), Some(total)) if n <= total && total > 0 => format!("{n}/{total} slots per layer"),
         _ => "unreported".into(),
     };
-    let mut line = format!("Engine swap {swap}   ·   Experts {experts}");
+    let mut line = format!("Disk swap {swap}   ·   Active experts {experts}");
     if let Some(tokens) = local["warm_kv_tokens"].as_u64() {
-        line.push_str(&format!("   ·   Warm KV {tokens} tokens"));
+        line.push_str(&format!("   ·   Remembered {tokens} tokens"));
     }
     line
 }

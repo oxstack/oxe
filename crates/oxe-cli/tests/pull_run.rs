@@ -608,7 +608,7 @@ fn fitq1_pull_checks_lfs_before_registration() {
 }
 
 #[test]
-fn fitq2_without_tables_disables_mtp_and_matching_external_draft() {
+fn fitq2_uses_native_mtp_unless_disabled_and_ignores_external_draft() {
     let home = Home::new();
     let target = home.0.join("target");
     for (name, kind, group) in [
@@ -621,11 +621,11 @@ fn fitq2_without_tables_disables_mtp_and_matching_external_draft() {
         fs::write(dir.join("fitq_manifest.json"), manifest).unwrap();
         fs::write(dir.join("core.safetensors"), shard).unwrap();
     }
-    for external in [false, true] {
+    for disabled in [false, true] {
         let mut cmd = home.cli();
         cmd.args(["admission", "--model"]).arg(&target);
-        if !external {
-            cmd.args(["--draft-model", "none"]);
+        if disabled {
+            cmd.args(["--spec-type", "none"]);
         }
         let output = cmd.output().unwrap();
         assert!(
@@ -634,13 +634,18 @@ fn fitq2_without_tables_disables_mtp_and_matching_external_draft() {
             String::from_utf8_lossy(&output.stderr)
         );
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["model"]["active_bytes"], 0);
+        assert_eq!(
+            report["model"]["active_bytes"],
+            if disabled { 0 } else { 16384 }
+        );
         assert_eq!(report["model"]["draft_bytes"], 0);
-        assert_eq!(report["speculative"], false);
+        assert_eq!(report["speculative"], !disabled);
         let args = report["arguments"].as_array().unwrap();
-        assert!(args
-            .windows(2)
-            .any(|a| a == [json!("--spec-type"), json!("none")]));
+        assert!(args.windows(2).any(|a| a
+            == [
+                json!("--spec-type"),
+                json!(if disabled { "none" } else { "mtp" })
+            ]));
         assert!(args
             .windows(2)
             .any(|a| a == [json!("--oxe-kv-quant"), json!("q4_0")]));

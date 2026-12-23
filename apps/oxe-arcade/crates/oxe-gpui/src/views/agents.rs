@@ -19,6 +19,15 @@ pub(super) fn agent_model<'a>(
 }
 
 impl OxeArcadeView {
+    fn agent_models(&self) -> impl Iterator<Item = (&str, Mode)> {
+        self.models().filter(|(id, _)| {
+            self.snapshot
+                .iter()
+                .flat_map(|s| &s.models)
+                .any(|r| r["id"] == *id && r["mode"] != "turbo")
+        })
+    }
+
     pub(super) fn agent_action(
         &mut self,
         action: Option<(setup::Agent, AgentAction)>,
@@ -35,7 +44,7 @@ impl OxeArcadeView {
         };
         if matches!(action, Some((_, AgentAction::Connect))) {
             let Some(model) = agent_model(
-                self.models(),
+                self.agent_models(),
                 self.client_default(),
                 self.local()["active_model"].as_str(),
             ) else {
@@ -44,6 +53,25 @@ impl OxeArcadeView {
                 return;
             };
             opts.model = model.to_owned();
+            if matches!(
+                action,
+                Some((setup::Agent::Opencode | setup::Agent::Continue, _))
+            ) {
+                opts.fast_model = setup::resolve_catalog_fast_alias(
+                    model,
+                    self.snapshot
+                        .iter()
+                        .flat_map(|s| &s.models)
+                        .filter(|r| r["kind"] == "text" && r["advertised"] != false)
+                        .filter_map(|r| {
+                            Some((
+                                r["base_id"].as_str()?,
+                                r["id"].as_str()?.to_owned(),
+                                r["mode"].as_str()?,
+                            ))
+                        }),
+                );
+            }
             opts.mcp_command = self
                 .cli_binary
                 .to_str()
@@ -94,7 +122,7 @@ impl OxeArcadeView {
     pub(super) fn agent_settings(&self, cx: &Cx) -> Div {
         let p = self.p;
         let model = agent_model(
-            self.models(),
+            self.agent_models(),
             self.client_default(),
             self.local()["active_model"].as_str(),
         )
@@ -120,7 +148,7 @@ impl OxeArcadeView {
                 let (status, color) = match entry.status {
                     setup::Status::ConfiguredByOxe => ("Connected", p.accent),
                     setup::Status::NotConfigured => ("Not configured", p.muted),
-                    setup::Status::Conflict => ("Conflict", p.text),
+                    setup::Status::Conflict => ("Existing settings need review", p.text),
                 };
                 let action = if entry.status == setup::Status::ConfiguredByOxe {
                     AgentAction::Remove
@@ -139,13 +167,22 @@ impl OxeArcadeView {
                             .py_1(),
                     )
                     .children([AgentAction::Check, action].into_iter().map(|op| {
-                        let label = format!("{op:?}");
+                        let label = match op {
+                            AgentAction::Check => "Test connection",
+                            AgentAction::Connect => "Connect",
+                            AgentAction::Remove => "Disconnect",
+                        };
                         if self.agent_busy {
                             return muted_key(p, label);
                         }
-                        div().child(key(p, label, false, cx, move |v, _, cx| {
-                            v.agent_action(Some((a, op)), cx)
-                        }))
+                        div().child(key_id(
+                            p,
+                            (a.id(), op as usize),
+                            label,
+                            false,
+                            cx,
+                            move |v, _, cx| v.agent_action(Some((a, op)), cx),
+                        ))
                     }))
             }))
             .child(label(self.agent_note.clone(), p.secondary))

@@ -288,11 +288,10 @@ write_unit() {
 # Managed by oxe install.sh
 [Unit]
 Description=oxe local inference
-ConditionPathExists=$(printf '%s' "$model" | sed 's/%/%%/g')
 
 [Service]
 ${pager:+Environment=$pager}
-ExecStart=:$(unit_arg "$prefix/bin/oxe-server") --model $(unit_arg "$model")${draft:+ --draft-model $(unit_arg "$draft")} $args
+ExecStart=:$(unit_arg "$prefix/bin/oxe") serve --allow-empty --listen 127.0.0.1:8090
 MemoryMax=$limit
 MemorySwapMax=0
 LimitMEMLOCK=infinity
@@ -310,6 +309,19 @@ shell_escape() {
     printf '%s' "$1" | sed 's/[\\`"$]/\\&/g'
 }
 
+register_model() {
+    set -- models add "$model" --id "$alias" --ctx "$ctx" --oxe-npu-prefill "$npu"
+    if [ -n "$draft" ]; then set -- "$@" --draft-model "$draft"; fi
+    if [ -n "$with_model" ] && [ "$preset" = qwen4 ]; then set -- "$@" --spec-type mtp; fi
+    if [ "$mode" = --dry-run ]; then
+        printf 'Would run "%s/bin/oxe"' "$(shell_escape "$prefix")"
+        for arg do printf ' "%s"' "$(shell_escape "$arg")"; done
+        echo
+    else
+        "$prefix/bin/oxe" "$@"
+    fi
+}
+
 foreground() {
     printf 'Run %s"%s/bin/oxe-server" --model "%s"%s %s\n' "${pager:+$pager }" "$(shell_escape "$prefix")" "$(shell_escape "$model")" "${draft:+ --draft-model \"$(shell_escape "$draft")\"}" "$args"
 }
@@ -322,6 +334,8 @@ examples() {
 check_managed() {
     if [ -e "$1" ] || [ -L "$1" ]; then
         if [ -L "$1" ] || ! grep -Fqx "$2" "$1"; then
+            if [ "$1" = "$unit" ] && [ ! -L "$1" ] && grep -Fqx '# Managed by OXE Arcade' "$1"; then return; fi
+            if [ "$1" = "$agents/eu.oxstack.oxe.plist" ] && [ ! -L "$1" ] && grep -Fqx '<!-- Managed by OXE Arcade -->' "$1"; then return; fi
             die "existing $1, try --no-service"
         fi
     fi
@@ -404,15 +418,16 @@ load_agent() {
 install_agents() {
     mkdir -p "$agents" "$logs" "$prefix/share/oxe"
     domain=gui/$(id -u)
-    if [ -f "$model" ]; then
-        set -- --model "$model"
-        if [ -n "$draft" ]; then set -- "$@" --draft-model "$draft"; fi
-        # args consists only of fixed flags, sanitized aliases and integers.
-        # shellcheck disable=SC2086
-        load_agent eu.oxstack.oxe "$prefix/bin/oxe-server" "$@" $args
-    else
-        foreground
+    # Retire the previous Arcade label before registering the shared router.
+    old=$agents/eu.oxstack.oxe.serve.plist
+    if [ -f "$old" ] && [ ! -L "$old" ] && grep -Fqx '<!-- Managed by OXE Arcade -->' "$old"; then
+        if launchctl print "$domain/eu.oxstack.oxe.serve" >/dev/null 2>&1; then
+            launchctl bootout "$domain/eu.oxstack.oxe.serve"
+        fi
+        backup=$(mktemp "$old.disabled.XXXXXXXX")
+        mv "$old" "$backup"
     fi
+    load_agent eu.oxstack.oxe "$prefix/bin/oxe" serve --allow-empty --listen 127.0.0.1:8090
     if [ "$auto_update" = yes ]; then
         load_agent eu.oxstack.oxe.update "$prefix/bin/oxe" update --if-idle
     elif [ -f "$agents/eu.oxstack.oxe.update.plist" ] && [ ! -L "$agents/eu.oxstack.oxe.update.plist" ] &&
@@ -507,11 +522,12 @@ main() {
     logs=$HOME/Library/Logs
     if [ "$mode" = --dry-run ]; then
         printf 'Would verify and install latest %s release into %s and %s/bin\n' "$channel" "$lib" "$prefix"
-        if [ -n "$with_model" ]; then
-            weights plan
-            echo "Would run $prefix/bin/oxe models add \"$model\" --id $alias --ctx $ctx"
+        if [ -n "$with_model" ]; then weights plan; fi
+        if [ -n "$with_model" ] || { [ "$service" = yes ] && [ -f "$model" ]; }; then register_model; fi
+        if [ "$service" = no ]; then foreground
+        elif [ "$platform" = linux ]; then write_unit
+        else write_agent eu.oxstack.oxe "$prefix/bin/oxe" serve --allow-empty --listen 127.0.0.1:8090
         fi
-        if [ "$service" = yes ] && [ "$platform" = linux ]; then write_unit; else foreground; fi
         if [ "$service:$auto_update" = yes:yes ]; then echo 'Schedule oxe update --if-idle every six hours'; fi
         examples
         next_step
@@ -540,7 +556,7 @@ For the terminal-only tarball installer, install GitHub CLI (gh) to verify relea
         fi
     elif [ "$service" = yes ]; then
         command -v launchctl >/dev/null || die 'launchctl unavailable, try --no-service'
-        if [ -n "$with_model" ] || [ -f "$model" ]; then check_managed "$agents/eu.oxstack.oxe.plist" '<!-- Managed by oxe install.sh -->'; fi
+        check_managed "$agents/eu.oxstack.oxe.plist" '<!-- Managed by oxe install.sh -->'
         if [ "$auto_update" = yes ]; then check_managed "$agents/eu.oxstack.oxe.update.plist" '<!-- Managed by oxe install.sh -->'; fi
     fi
     for exe in oxe oxe-server; do
@@ -557,7 +573,9 @@ For the terminal-only tarball installer, install GitHub CLI (gh) to verify relea
     if [ -n "$with_model" ]; then
         mkdir -p "$model_dir"
         weights install
-        "$prefix/bin/oxe" models add "$model" --id "$alias" --ctx "$ctx"
+    fi
+    if [ -n "$with_model" ] || { [ "$service" = yes ] && [ -f "$model" ]; }; then
+        register_model
     fi
     if [ "$service:$platform" = yes:darwin ]; then
         install_agents
@@ -574,16 +592,12 @@ For the terminal-only tarball installer, install GitHub CLI (gh) to verify relea
             systemctl --user disable --now oxe-update.timer
         fi
         systemctl --user enable oxe.service
-        if [ -f "$model" ]; then
-            systemctl --user restart oxe.service
-            echo "Started oxe.service ($chip, $limit limit, $ctx context). Check systemctl --user status oxe.service"
-        else
-            echo "Place your GGUF at $model then run systemctl --user start oxe.service"
-        fi
+        systemctl --user restart oxe.service
+        echo "Started oxe.service on 127.0.0.1:8090 ($chip, $limit limit)"
     else
         foreground
     fi
-    if [ "$service" = yes ] && [ -n "$with_model" ]; then verify_service; fi
+    if [ "$service" = yes ]; then verify_service; fi
     examples
     next_step
 }

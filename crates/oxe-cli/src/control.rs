@@ -321,6 +321,23 @@ impl Host {
         })
     }
 
+    // Client discovery can honor an explicit Turbo choice. Coding integrations
+    // still use the conservative recommendation below.
+    pub(super) fn client_recommendation(&self) -> Option<String> {
+        self.cfg
+            .recommended_model
+            .as_ref()
+            .filter(|id| {
+                self.public.iter().any(|route| {
+                    route.alias == **id
+                        && self.cfg.models[&route.child]
+                            .route_metadata(&route.base, route.mode)
+                            .playground_text()
+                })
+            })
+            .cloned()
+            .or_else(|| self.recommended())
+    }
     pub(super) fn recommended(&self) -> Option<String> {
         if let Some(lifecycle) = self.try_lifecycle() {
             self.observe_lifecycle(&lifecycle);

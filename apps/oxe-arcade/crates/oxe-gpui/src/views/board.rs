@@ -129,25 +129,88 @@ impl OxeArcadeView {
         };
         let toggle = format!("{} {}", if v.enabled { "✓" } else { "○" }, info.title);
         let subtitle = v.alias.clone();
+        let model_toggle = m.id.clone();
         let mut header = row()
             .flex_wrap()
             .child(key(p, toggle, v.enabled, cx, move |view, _, _| {
                 if let Some(d) = &mut view.advertise {
+                    let mut disabled = false;
                     d.update(i, |m| {
                         if let Some(v) = m.variants.get_mut(mode) {
                             v.enabled = !v.enabled;
+                            disabled = !v.enabled;
                         }
                     });
+                    if disabled && view.alias_edit.as_ref() == Some(&(model_toggle.clone(), mode)) {
+                        view.alias_edit = None;
+                    }
                 }
             }))
             .child(label(
                 subtitle,
                 if v.enabled { p.secondary } else { p.muted },
             ));
+        let model = m.id.clone();
+        if self.alias_edit.as_ref() == Some(&(model.clone(), mode)) {
+            header = header
+                .child(field(p, &self.alias_input))
+                .child(key_id(
+                    p,
+                    ("set-name", i),
+                    "Use name",
+                    true,
+                    cx,
+                    move |view, _, cx| {
+                        let alias = view.alias_input.read(cx).value().trim().to_owned();
+                        if !oxe_control::advertise::valid_alias(&alias) {
+                            view.note = "Use a short name without spaces or slashes.".into();
+                            return;
+                        }
+                        if let Some(d) = &mut view.advertise
+                            && !d.saving
+                        {
+                            let was_default = d.data.recommended_client_model.as_ref()
+                                == Some(&d.data.models[i].variants[mode].alias);
+                            d.update(i, |m| {
+                                if let Some(v) = m.variants.get_mut(mode) {
+                                    v.alias = alias.clone();
+                                    v.profile.alias = Some(alias.clone());
+                                }
+                            });
+                            if was_default {
+                                d.data.recommended_client_model = Some(alias);
+                            }
+                            view.alias_edit = None;
+                        }
+                    },
+                ))
+                .child(key_id(
+                    p,
+                    ("cancel-name", i),
+                    "Cancel",
+                    false,
+                    cx,
+                    |v, _, _| v.alias_edit = None,
+                ));
+        } else {
+            let name = v.alias.clone();
+            header = header.child(key_id(
+                p,
+                ("edit-name", i),
+                "Rename",
+                false,
+                cx,
+                move |view, w, cx| {
+                    view.alias_input
+                        .update(cx, |s, cx| s.set_value(name.clone(), w, cx));
+                    view.alias_edit = Some((model.clone(), mode));
+                },
+            ));
+        }
         if v.reload_on_switch {
             header = header.child(badge(p, "Reload on switch"));
         }
-        if v.enabled && matches!(mode, "strict" | "fast") {
+        if v.enabled && matches!(mode, "strict" | "fast" | "turbo") {
             let alias = v.alias.clone();
             let selected = self
                 .advertise
@@ -155,10 +218,15 @@ impl OxeArcadeView {
                 .and_then(|d| d.data.recommended_client_model.as_ref())
                 == Some(&alias);
             header = header.child(
-                key(
+                key_id(
                     p,
+                    ("default", i),
                     if selected {
-                        "★ Default for clients"
+                        if mode == "turbo" {
+                            "★ Default · agents use Exact or Fast"
+                        } else {
+                            "★ Default for clients"
+                        }
                     } else {
                         "☆ Set default"
                     },
@@ -183,7 +251,7 @@ impl OxeArcadeView {
         header = header.child(label(
             fit_label(v),
             match v.fit {
-                Some(Fit::ExceedsMemory) => RED,
+                Some(Fit::ExceedsMemory) => p.text,
                 Some(Fit::FitsComfortably) => p.accent,
                 _ => p.secondary,
             },
@@ -234,13 +302,14 @@ impl OxeArcadeView {
                 .find(|choice| choice.selected(v))
                 .map(|choice| choice.descriptor());
             let pills = row()
-                .id(group)
+                .id((group, i))
                 .gap_1()
                 .flex_wrap()
                 .child(label(group, p.muted))
-                .children(options.into_iter().map(|choice| {
-                    pill(
+                .children(options.into_iter().enumerate().map(|(index, choice)| {
+                    pill_id(
                         p,
+                        (group, index),
                         choice.label(),
                         choice.selected(v),
                         cx,
@@ -347,13 +416,10 @@ impl OxeArcadeView {
             ));
         }
         for (i, m) in d.data.models.iter().enumerate() {
-            let name = PRESETS
+            let name = CATALOG
                 .iter()
-                .find(|(_, id, _, _)| *id == m.id)
-                .map_or_else(
-                    || m.id.clone(),
-                    |(name, _, _, _)| format!("{name} · {}", m.id),
-                );
+                .find(|c| c.id == m.id)
+                .map_or_else(|| m.id.clone(), |c| format!("{} · {}", c.name, m.id));
             let tint = if !m.advertised {
                 p.muted
             } else if m.variants.values().any(|v| {
@@ -389,7 +455,10 @@ impl OxeArcadeView {
                 card = card.child(
                     row()
                         .flex_wrap()
-                        .child(badge(p, f.format.to_ascii_uppercase()))
+                        .child(badge(
+                            p,
+                            format!("{} · Compact model folder", f.format.to_ascii_uppercase()),
+                        ))
                         .child(label(weight_sizes(f), p.secondary)),
                 );
                 if f.residency_mode == "streamed-experts" {
@@ -411,7 +480,14 @@ impl OxeArcadeView {
                 && m.fitq.is_none()
                 && let Some(format) = format_name(record)
             {
-                card = card.child(row().child(badge(p, format)));
+                card = card.child(
+                    row().child(badge(p, format)).children(
+                        opt_ins::FORMAT_EXPLANATIONS
+                            .iter()
+                            .find(|d| d.id.eq_ignore_ascii_case(format))
+                            .map(|d| label(d.summary, p.secondary)),
+                    ),
+                );
             }
             if d.changed(&m.id)
                 && self.local()["active_model"]
@@ -423,10 +499,86 @@ impl OxeArcadeView {
                 ));
             }
             if m.advertised {
-                for mode in opt_ins::MODES.iter().map(|d| d.id) {
-                    if let Some(v) = m.variants.get(mode) {
-                        card =
-                            card.child(div().id(mode).child(self.variant_row(i, m, mode, v, cx)));
+                if m.kind == "image" && m.variants.contains_key("fast") {
+                    let fast = m.variants["fast"].enabled;
+                    let mut bar = row()
+                        .flex_wrap()
+                        .child(label("Default image quality", p.secondary));
+                    for (id, name, on) in [
+                        ("image-exact", "Exact", false),
+                        ("image-fast", "Fast", true),
+                    ] {
+                        bar = bar.child(pill_id(
+                            p,
+                            (id, i),
+                            name.into(),
+                            fast == on,
+                            cx,
+                            move |view, _, _| {
+                                if let Some(d) = &mut view.advertise {
+                                    d.update(i, |m| {
+                                        m.variants.get_mut("fast").unwrap().enabled = on
+                                    })
+                                }
+                            },
+                        ));
+                    }
+                    if let Some(turbo) = m.variants.get("turbo") {
+                        bar = bar.child(pill_id(
+                            p,
+                            ("image-turbo", i),
+                            "Offer Turbo".into(),
+                            turbo.enabled,
+                            cx,
+                            move |view, _, _| {
+                                if let Some(d) = &mut view.advertise {
+                                    d.update(i, |m| {
+                                        if let Some(t) = m.variants.get_mut("turbo") {
+                                            t.enabled = !t.enabled
+                                        }
+                                    })
+                                }
+                            },
+                        ));
+                    }
+                    card = card
+                        .child(bar)
+                        .child(explanation(p, opt_ins::IMAGE_MODES[usize::from(fast)]));
+                } else if m.kind == "chat" {
+                    let modes = || {
+                        opt_ins::MODES
+                            .iter()
+                            .filter(|info| m.variants.contains_key(info.id))
+                    };
+                    let focus = self
+                        .focused
+                        .get(&m.id)
+                        .copied()
+                        .filter(|id| m.variants.contains_key(*id))
+                        .or_else(|| modes().next().map(|d| d.id));
+                    card = card.child(row().children(modes().map(|info| {
+                        let id = m.id.clone();
+                        let mode = info.id;
+                        pill_id(
+                            p,
+                            (mode, i),
+                            info.title.into(),
+                            focus == Some(mode),
+                            cx,
+                            move |v, _, _| {
+                                v.focused.insert(id.clone(), mode);
+                                v.alias_edit = None;
+                            },
+                        )
+                    })));
+                    if let Some(mode) = focus {
+                        card = card.child(div().id(("tier", i)).child(self.variant_row(
+                            i,
+                            m,
+                            mode,
+                            &m.variants[mode],
+                            cx,
+                        )));
                     }
                 }
                 if m.supports_long_memory()

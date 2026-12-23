@@ -46,7 +46,6 @@ impl OxeArcadeView {
     fn tools(&self, cx: &Cx) -> Div {
         let p = self.p;
         let tools = col().child(title("Command Line & Tools").text_size(px(18.)));
-        #[cfg(target_os = "macos")]
         let tools = tools.children(self.desktop.as_ref().map(|d| {
             let installed = d.terminal_installed;
             col()
@@ -63,7 +62,11 @@ impl OxeArcadeView {
                 ))
                 .child(label(
                     if installed {
-                        "Installed · open a new terminal to run oxe"
+                        if cfg!(target_os = "linux") {
+                            "Installed in ~/.local/bin · include this directory in PATH"
+                        } else {
+                            "Installed · open a new terminal to run oxe"
+                        }
                     } else {
                         "Not installed"
                     },
@@ -127,7 +130,10 @@ impl OxeArcadeView {
                     terminal::TERMINALS
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| oxe_control::settings::TERMINALS.contains(i))
+                        .filter(|(i, _)| {
+                            (*i != 1 || cfg!(target_os = "macos"))
+                                && oxe_control::settings::TERMINALS.contains(i)
+                        })
                         .map(|(i, name)| {
                             key(p, *name, self.settings.terminal == i, cx, move |v, _, _| {
                                 let _ = v.save(|s| s.terminal = i);

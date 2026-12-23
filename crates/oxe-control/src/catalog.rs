@@ -14,6 +14,10 @@ impl ModelRoute<'_> {
         !self.base_id.is_empty() && self.mode == "strict" && self.kind == "text"
     }
 
+    pub fn playground_text(&self) -> bool {
+        self.selectable_text()
+            || (!self.base_id.is_empty() && self.kind == "text" && self.mode == "turbo")
+    }
     /// Text routes directly selectable by coding agents (`strict` and `fast`).
     pub fn selectable_text(&self) -> bool {
         !self.base_id.is_empty() && matches!(self.mode, "strict" | "fast") && self.kind == "text"
@@ -22,6 +26,18 @@ impl ModelRoute<'_> {
 
 #[test]
 fn selectable_text_allows_strict_and_fast_only() {
+    assert!(ModelRoute {
+        base_id: "demo",
+        mode: "turbo",
+        kind: "text"
+    }
+    .playground_text());
+    assert!(!ModelRoute {
+        base_id: "demo",
+        mode: "turbo",
+        kind: "image"
+    }
+    .playground_text());
     assert!(ModelRoute {
         base_id: "nano",
         mode: "strict",
@@ -59,6 +75,10 @@ pub struct Cartridge {
     pub id: &'static str,
     pub name: &'static str,
     pub kind: &'static str,
+    pub summary: &'static str,
+    pub supports_edit: bool,
+    pub supports_turbo: bool,
+    pub pull_spec: Option<&'static str>,
     pub draft: Option<&'static str>,
     pub estimate: Estimate,
 }
@@ -67,6 +87,10 @@ pub struct Cartridge {
 pub const CATALOG: &[Cartridge] = &[
     Cartridge {
         id: "qwen4",
+        summary: "One file with a built-in helper · 34 GB on disk",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: Some("qwen4"),
         name: "Qwen4-35B-A3B",
         kind: "text",
         draft: Some("single-file built-in blk.40 MTP + SAM"),
@@ -79,6 +103,10 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "qwen4-gsq-q3-k",
+        summary: "Built-in helper and shared files",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: Some("qwen4-gsq-q3-k"),
         name: "Qwen4-35B-A3B-GSQ-RCO-Q3_K",
         kind: "text",
         draft: Some("built-in MTP + SAM, shared BF16 PLE"),
@@ -91,6 +119,10 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "qwen4-gsq-q3-k-xxs",
+        summary: "About 55 GB on disk including 41 GB of shared files",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: Some("qwen4-gsq-q3-k-xxs"),
         name: "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS",
         kind: "text",
         draft: Some("built-in MTP + SAM, shared BF16 PLE"),
@@ -103,6 +135,10 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "qwen4-gsq-q4-k-s",
+        summary: "Built-in helper and shared files",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: Some("qwen4-gsq-q4-k-s"),
         name: "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S",
         kind: "text",
         draft: Some("built-in MTP + SAM, shared BF16 PLE"),
@@ -115,6 +151,10 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "minicpm5",
+        summary: "Separate helper for faster replies",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: Some("minicpm5"),
         name: "MiniCPM5-15B",
         kind: "text",
         draft: Some("DSpark"),
@@ -127,6 +167,10 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "nanbeige",
+        summary: "Small chat model with a separate helper",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: Some("nanbeige"),
         name: "Nanbeige4.3-3B",
         kind: "text",
         draft: Some("DFlash2"),
@@ -139,6 +183,10 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "flux2-klein",
+        summary: "Generate images · 8.92 GB on disk",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: Some("flux2-klein"),
         name: "FLUX.2 Klein",
         kind: "image",
         draft: None,
@@ -152,6 +200,10 @@ pub const CATALOG: &[Cartridge] = &[
     },
     Cartridge {
         id: "ideogram",
+        summary: "Generate and edit · oxe image add PATH",
+        supports_edit: true,
+        supports_turbo: true,
+        pull_spec: None,
         name: "Ideogram 4.6",
         kind: "image",
         draft: None,
@@ -160,6 +212,54 @@ pub const CATALOG: &[Cartridge] = &[
             draft_mib: 0,
             kv_mib: 0,
             context: 0,
+        },
+    },
+    Cartridge {
+        id: "nano",
+        name: "Mistral 5 Nano-95B",
+        kind: "text",
+        summary: "Local checkpoint · oxe models add PATH",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: None,
+        draft: None,
+        estimate: Estimate {
+            resident_mib: 24576,
+            draft_mib: 0,
+            kv_mib: 94,
+            context: 8192,
+        },
+    },
+    Cartridge {
+        id: "qwen4-fitq2",
+        name: "Qwen4-35B FITQ2",
+        kind: "text",
+        summary: "Local checkpoint · oxe models add PATH",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: None,
+        draft: None,
+        estimate: Estimate {
+            resident_mib: 18432,
+            draft_mib: 0,
+            kv_mib: 140,
+            context: 16384,
+        },
+    },
+    Cartridge {
+        id: "minicpm5-fitq2",
+        name: "MiniCPM5-15B FITQ2",
+        kind: "text",
+        summary: "Local checkpoint · oxe models add PATH",
+        supports_edit: false,
+        supports_turbo: true,
+        pull_spec: None,
+        draft: None,
+        estimate: Estimate {
+            resident_mib: 9728,
+            draft_mib: 0,
+            kv_mib: 1024,
+            context: 16384,
         },
     },
 ];

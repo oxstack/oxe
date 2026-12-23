@@ -166,6 +166,9 @@ fn hardware(r: &mut Report) {
     if let Ok(exe) = env::current_exe() {
         dirs.push(exe.with_file_name("dsp"));
     }
+    if cfg!(target_os = "linux") && Path::new("/dev/fastrpc-cdsp").exists() {
+        r.tips.push(r#"On Linux and Omarchy, TAG+="uaccess" grants AI chip access to the active desktop session. Headless services or services running after logout may need a udev group rule."#.into());
+    }
     r.accelerators.insert(
         "Hexagon v73 CDSP (/dev/fastrpc-cdsp)".into(),
         Path::new("/dev/fastrpc-cdsp").exists(),

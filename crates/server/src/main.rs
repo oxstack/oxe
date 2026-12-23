@@ -18,7 +18,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--oxe-npu-attn auto|hybrid|only|off] [--oxe-placement auto|quiet|all]
   [--oxe-npu-prefill auto|device|emu|none|off --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
-  [--oxe-kv-quant f16|q8_0|q4_0 (oxe: all three, q4_0 uses Q8_0 K + Q4_0 V. Qwen4 with flash: q8_0 or q4_0. Both compressed formats are lossy)]
+  [--oxe-kv-quant f16|q8_0|q4_0 (Nano: f16, FP8 or TQ4 respectively. oxe: all three, q4_0 uses Q8_0 K + Q4_0 V. Qwen4 with flash: q8_0 or q4_0. Both compressed formats are lossy)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
   [--spec-type mtp|draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, up to 5 Qwen4 MTP, 1-7 dspark, up to 15 Qwen4 dflash2 with chaining)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--threads N] [--threads-batch N] (oxe or qwen4 decode, qwen4 verification/prefill, 1–64)
@@ -310,6 +310,21 @@ fn session_ram_bytes(explicit: Option<usize>) -> usize {
     explicit.unwrap_or_else(|| {
         server::cache::default_session_ram_bytes(server::cache::meminfo().0) as usize
     })
+}
+
+fn nano_kv_flags(quant: &str) -> (&'static str, &'static str) {
+    match quant {
+        "q8_0" => ("1", "off"),
+        "q4_0" => ("0", "on"),
+        _ => ("0", "off"),
+    }
+}
+
+#[test]
+fn nano_kv_overrides_reset_both_formats() {
+    assert_eq!(nano_kv_flags("f16"), ("0", "off"));
+    assert_eq!(nano_kv_flags("q8_0"), ("1", "off"));
+    assert_eq!(nano_kv_flags("q4_0"), ("0", "on"));
 }
 
 fn nano_prefill(mode: Option<&str>) -> Result<&'static str, String> {
@@ -1194,7 +1209,9 @@ fn main() {
         if engine == "oxe" {
             cache_k = if v == "f16" { "f16" } else { "q8_0" }.into();
             cache_v = v.into();
-        } else if engine != "qwen4" || v == "f16" || !cfg!(feature = "flash") {
+        } else if engine != "nemochonk"
+            && (engine != "qwen4" || v == "f16" || !cfg!(feature = "flash"))
+        {
             eprintln!("oxe-server: unsupported --oxe-kv-quant {v} for engine={engine}");
             std::process::exit(2);
         }
@@ -1661,6 +1678,11 @@ fn main() {
             )
         }
         "nemochonk" => {
+            if let Some(q) = kv_quant.as_deref() {
+                let (fp8, tq4) = nano_kv_flags(q);
+                std::env::set_var("OXE_NEMO_KV_FP8", fp8);
+                std::env::set_var("OXE_KV_TQ4", tq4);
+            }
             if let Some(value) = nano_prefill_override(
                 prefill_flag.as_deref(),
                 std::env::var_os("OXE_NEMO_HMX_PREFILL").is_some(),

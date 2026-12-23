@@ -85,7 +85,20 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
     }
     if !remove && !fast_explicit && matches!(agent, setup::Agent::Opencode | setup::Agent::Continue)
     {
-        opts.fast_model = resolve_catalog_fast_alias(&opts.model);
+        if let Ok(cfg) = crate::models_cmd::Config::load(&crate::models_cmd::default_config_path())
+        {
+            opts.fast_model = setup::resolve_catalog_fast_alias(
+                &opts.model,
+                cfg.models
+                    .iter()
+                    .filter(|(_, m)| m.advertised && !m.image() && m.audio_kind().is_none())
+                    .flat_map(|(base, m)| {
+                        m.routes(base)
+                            .into_iter()
+                            .map(move |(id, mode)| (base.as_str(), id, mode))
+                    }),
+            );
+        }
     }
     if (remove && (apply || check || dry || explicit)) || (live && !check) || (dry && check) {
         return Err(HELP.into());
@@ -124,11 +137,4 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn resolve_catalog_fast_alias(model: &str) -> Option<String> {
-    let cfg = crate::models_cmd::Config::load(&crate::models_cmd::default_config_path()).ok()?;
-    cfg.models
-        .get(model)
-        .and_then(|entry| entry.resolved_fast_alias(model))
 }
