@@ -244,10 +244,26 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
             };
             x.len() / 128
         ];
-        Activation128::prepare_rows(&x, k, None, &mut acts).unwrap();
+        // Prepare each independent block-major tile just as project() does.
+        let tile = 16 * k / 128;
+        for (input, a) in x.chunks(16 * k).zip(acts.chunks_mut(tile)) {
+            Activation128::prepare_rows(input, k, None, a).unwrap();
+        }
+        let submit = |head: &mut Head<'_>, greedy| {
+            let mut out = Vec::new();
+            for a in acts.chunks(tile) {
+                out.extend(head.submit(a, greedy).unwrap());
+            }
+            out
+        };
+        let reference = |cpu: &mut [f32]| {
+            for (a, y) in acts.chunks(tile).zip(cpu.chunks_mut(16 * n)) {
+                p.project(a, y, Backend::Auto).unwrap();
+            }
+        };
         let mut cpu = vec![0.; rows * n];
-        p.project(&acts, &mut cpu, Backend::Auto).unwrap();
-        let gpu = head.submit(&acts, false).unwrap();
+        reference(&mut cpu);
+        let gpu = submit(&mut head, false);
         for (i, (&a, &b)) in cpu.iter().zip(&gpu).enumerate() {
             assert_eq!(
                 a.to_bits(),
@@ -256,7 +272,7 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
                 f32::from_bits(b)
             );
         }
-        let top = head.submit(&acts, true).unwrap();
+        let top = submit(&mut head, true);
         for (row, r) in cpu.chunks_exact(n).zip(top.as_chunks::<12>().0.iter()) {
             let mut ids: Vec<_> = (0..n).collect();
             ids.sort_by(|&i, &j| row[j].partial_cmp(&row[i]).unwrap());
@@ -279,9 +295,9 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
             let start = std::time::Instant::now();
             for _ in 0..reps {
                 if mode == 0 {
-                    p.project(&acts, &mut cpu, Backend::Auto).unwrap();
+                    reference(&mut cpu);
                 } else {
-                    std::hint::black_box(head.submit(&acts, mode == 2).unwrap());
+                    std::hint::black_box(submit(&mut head, mode == 2));
                 }
             }
             let us = start.elapsed().as_secs_f64() * 1e6 / reps as f64;

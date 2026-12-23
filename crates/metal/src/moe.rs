@@ -62,6 +62,7 @@ unsafe extern "C" {
         angles: *const f32,
         context: u32,
         flash: bool,
+        unretained: bool,
     ) -> *mut c_void;
     fn oxe_mini_draft(
         session: *mut c_void,
@@ -613,6 +614,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
             angles.as_ptr(),
             model.context,
             flash,
+            std::env::var("OXE_MINI_METAL_UNRETAINED").as_deref() == Ok("on"),
         )
     };
     if model.session.is_null() {

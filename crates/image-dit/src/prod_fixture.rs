@@ -9,9 +9,13 @@
 //! `cargo test --release -p image-dit -- --ignored --nocapture prod_shape`
 //! (`OXI_DIT_FIXTURE_4608=1` adds the 4608-token case).
 
+#[cfg(test)]
 use crate::backend::SingleBlockBackend;
+#[cfg(test)]
 use crate::fast::{FastBlock, FastConfig};
+#[cfg(test)]
 use crate::types::{BlockInput, Dims};
+#[cfg(test)]
 use std::time::Duration;
 
 pub(crate) struct Rng(pub u64);
@@ -43,6 +47,7 @@ pub(crate) fn random_q8(rows: usize, k: usize, rng: &mut Rng) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn input(dims: &Dims, n: usize, rng: &mut Rng) -> BlockInput {
     let h = dims.hidden;
     let mut pe = Vec::with_capacity(n * (dims.head_dim / 2) * 4);

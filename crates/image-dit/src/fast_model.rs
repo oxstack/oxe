@@ -512,6 +512,8 @@ fn run_plain<F>(
 /// The activation of one linear: the CPU's int8 `Packed`, the accelerator's fp16 tiles, or (token-row
 /// split) both: tokens `< n_npu` in the tiles, the others in the `Packed`.
 struct ActBuf {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal: Option<(AlignedBytes, usize)>,
     packed: Option<Packed>,
     npu: Option<NpuAct>,
     /// tokens below this go to `npu`, the rest to `packed` (0 when there is no accelerator view)
@@ -568,6 +570,19 @@ impl ActBuf {
     /// One writer per (token, column range) at a time, and no reader while this runs (as `Packed::quantize_unsync`).
     #[expect(clippy::manual_is_multiple_of)]
     unsafe fn put(&self, t: usize, k0: usize, row: &[f32]) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some((buf, width)) = &self.metal {
+            assert!(t < buf.len() / 4 / width && k0 <= *width && row.len() <= width - k0);
+            // SAFETY: the caller owns this disjoint range until the workers join.
+            unsafe {
+                buf.as_ptr()
+                    .cast_mut()
+                    .cast::<f32>()
+                    .add(t * width + k0)
+                    .copy_from_nonoverlapping(row.as_ptr(), row.len())
+            };
+            return;
+        }
         if let (Some(a), true) = (&self.npu, t < self.n_npu) {
             a.put(t, k0, row);
             if let Some(au) = &self.audit {
@@ -787,6 +802,7 @@ struct AttnStore {
     // Optional post-RoPE rows for the explicit Vulkan experiment. Retain
     // the regular store so a failed dispatch can fall back immediately.
     gpu: Option<(AlignedBytes, bool)>,
+    metal_only: bool,
     heads: Vec<HeadStore>,
     float: Option<FloatStore>,
     n: usize,
@@ -825,6 +841,7 @@ impl AttnStore {
         AttnStore {
             hmx: None,
             gpu,
+            metal_only: false,
             heads,
             float,
             n,
@@ -884,6 +901,9 @@ impl AttnStore {
                     .cast::<f32>()
                     .add(off)
                     .copy_from_nonoverlapping(vals.as_ptr(), 128);
+            }
+            if self.metal_only {
+                return;
             }
         }
         let dst = if is_q {
@@ -955,6 +975,9 @@ impl AttnStore {
                     .cast::<f32>()
                     .add(off)
                     .copy_from_nonoverlapping(row[..128].as_ptr(), 128);
+            }
+            if self.metal_only {
+                return;
             }
         }
         let vt = hs.vt.as_ptr() as *mut u8;
@@ -1319,6 +1342,8 @@ pub struct ModelTimes {
 
 /// The whole DiT, int8 fast path.
 pub struct FastModel<'p> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal: bool,
     pool: &'p Workers,
     cfg: FastConfig,
     hidden: usize,
@@ -1507,6 +1532,8 @@ impl PackedKlein {
 
     pub fn bind(self, pool: &Workers) -> FastModel<'_> {
         FastModel {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal: false,
             pool,
             cfg: self.cfg,
             hidden: self.hidden,
@@ -1812,6 +1839,8 @@ impl<'p> FastModel<'p> {
             }
         }
         let m = FastModel {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal: false,
             pool,
             cfg,
             hidden,
@@ -1886,6 +1915,17 @@ impl<'p> FastModel<'p> {
         k: usize,
         chunk: usize,
     ) -> ActBuf {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal {
+            assert!(n <= 4608 && (1..=16384).contains(&k));
+            return ActBuf {
+                metal: Some((AlignedBytes::zeroed(4 * n * k), k)),
+                packed: None,
+                npu: None,
+                n_npu: 0,
+                audit: None,
+            };
+        }
         match (lin_npu, &self.npu) {
             (Some(nl), Some(ctx)) => {
                 let audit = ctx.audit_on().then(|| ActAudit {
@@ -1898,6 +1938,8 @@ impl<'p> FastModel<'p> {
                             .act_zero_pad(nl.session, id, n_npu, k, nl.kc)
                             .unwrap_or_else(|e| panic!("npu activation: {e}"));
                         ActBuf {
+                            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                            metal: None,
                             packed: Some(Packed::zeroed(n, k, chunk)),
                             npu: Some(a),
                             n_npu,
@@ -1909,6 +1951,8 @@ impl<'p> FastModel<'p> {
                             .act_zero_pad(nl.session, id, n, k, nl.kc)
                             .unwrap_or_else(|e| panic!("npu activation: {e}"));
                         ActBuf {
+                            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                            metal: None,
                             packed: None,
                             npu: Some(a),
                             n_npu: n,
@@ -1918,6 +1962,8 @@ impl<'p> FastModel<'p> {
                 }
             }
             _ => ActBuf {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                metal: None,
                 packed: Some(Packed::zeroed(n, k, chunk)),
                 npu: None,
                 n_npu: 0,
@@ -1986,12 +2032,36 @@ impl<'p> FastModel<'p> {
 
     /// `run_units` for either path. On the accelerator: one run, then the outputs are delivered to
     /// the same sinks in the same (unit, token) contract, on the CPU pool.
-    fn run_units_any<F>(&self, ul: &UnitLinear, act: &ActBuf, n: usize, scratch_len: usize, sink: F)
+    fn run_units_any<F>(
+        &self,
+        ul: &UnitLinear,
+        act: &ActBuf,
+        n: usize,
+        scratch_len: usize,
+        sink: F,
+    ) -> Result<(), &'static str>
     where
         F: Fn(UnitKind, usize, &[f32], &mut [f32]) + Sync,
     {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal {
+            let w = ul.w.as_ref().ok_or("missing packed weights")?;
+            let result = metal_linear(self.pool, act, w, n)?;
+            let mut vals = vec![0.; scratch_len];
+            for (t, row) in result.chunks_exact(w.n()).enumerate() {
+                for unit in &ul.units {
+                    sink(
+                        unit.kind,
+                        t,
+                        &row[unit.rg.start * G..unit.rg.end * G],
+                        &mut vals,
+                    );
+                }
+            }
+            return Ok(());
+        }
         let Some(nl) = &ul.npu else {
-            return run_units(
+            run_units(
                 self.pool,
                 &self.clk,
                 &self.tune,
@@ -2002,6 +2072,7 @@ impl<'p> FastModel<'p> {
                 scratch_len,
                 sink,
             );
+            return Ok(());
         };
         let t_all = Instant::now();
         if self.full_image_rows(ul, n) {
@@ -2040,7 +2111,7 @@ impl<'p> FastModel<'p> {
             }
             clk_add(&self.clk.units, t_all);
             self.note_rows(n, 0, 0.);
-            return;
+            return Ok(());
         }
         match self.split_of(ul.npu.as_ref(), n) {
             None => {
@@ -2077,15 +2148,32 @@ impl<'p> FastModel<'p> {
                 self.note_rows(n_npu, n - n_npu, cpu_s);
             }
         }
+        Ok(())
     }
 
     /// `run_plain` for either path (see [`FastModel::run_units_any`]).
-    fn run_plain_any<F>(&self, pl: &PlainLinear, act: &ActBuf, n: usize, sink: F)
+    fn run_plain_any<F>(
+        &self,
+        pl: &PlainLinear,
+        act: &ActBuf,
+        n: usize,
+        sink: F,
+    ) -> Result<(), &'static str>
     where
         F: Fn(usize, usize, &[f32]) + Sync,
     {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal {
+            let w = pl.w.as_ref().ok_or("missing packed weights")?;
+            let result = metal_linear(self.pool, act, w, n)?;
+            for (t, row) in result.chunks_exact(w.n()).enumerate() {
+                sink(t, 0, row);
+            }
+            return Ok(());
+        }
         let Some(nl) = &pl.npu else {
-            return run_plain(self.pool, &self.clk, &self.tune, act.cpu(), pl, n, 0, sink);
+            run_plain(self.pool, &self.clk, &self.tune, act.cpu(), pl, n, 0, sink);
+            return Ok(());
         };
         let t_all = Instant::now();
         match self.split_of(pl.npu.as_ref(), n) {
@@ -2120,6 +2208,7 @@ impl<'p> FastModel<'p> {
                 self.note_rows(n_npu, n - n_npu, cpu_s);
             }
         }
+        Ok(())
     }
 
     /// Delivers the accelerator output of a unit linear `nl`: every (unit, real token) once. The row tiles
@@ -2391,7 +2480,7 @@ impl<'p> FastModel<'p> {
         scale: &[f32],
         pe: &[f32],
         store: &AttnStore,
-    ) {
+    ) -> Result<(), &'static str> {
         let (h, hd) = (self.hidden, self.hd);
         if self.npu.is_some() && n_s > self.panel_rows() && !self.full_image_rows(&st.qkv, n_s) {
             for (i, rows) in x
@@ -2407,9 +2496,9 @@ impl<'p> FastModel<'p> {
                     scale,
                     pe,
                     store,
-                );
+                )?;
             }
-            return;
+            return Ok(());
         }
         let x1 = self.act_for(st.qkv.npu.as_ref(), 0, n_s, h, self.cfg.chunk1);
         norm_mod_quant(self.pool, &self.clk, x, n_s, h, shift, scale, &x1);
@@ -2441,7 +2530,8 @@ impl<'p> FastModel<'p> {
                     UnitKind::Mlp(_) => unreachable!("qkv linear has no MLP units"),
                 }
             }
-        });
+        })?;
+        Ok(())
     }
 
     /// `x += gate * W x_q` for a plain linear, in place on the residual stream `x` (`[n][h]`).
@@ -2452,7 +2542,7 @@ impl<'p> FastModel<'p> {
         n_s: usize,
         gate: &[f32],
         x: &mut [f32],
-    ) {
+    ) -> Result<(), &'static str> {
         let h = self.hidden;
         let ptr = SyncPtr(x.as_mut_ptr());
         self.run_plain_any(pl, xq, n_s, |t, c0, z| {
@@ -2461,7 +2551,8 @@ impl<'p> FastModel<'p> {
             for j in 0..z.len() {
                 dst[j] += gate[c0 + j] * z[j];
             }
-        });
+        })?;
+        Ok(())
     }
 
     fn image_attention(
@@ -2469,10 +2560,22 @@ impl<'p> FastModel<'p> {
         store: &mut AttnStore,
         out: &mut [f32],
         double: Option<&Double>,
-    ) -> bool {
+    ) -> Result<bool, &'static str> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal {
+            use oxe_gpu::image::metal::{Batch, Stage};
+            let (buf, _) = store.gpu.as_ref().ok_or("missing Metal QKV")?;
+            // SAFETY: all per-row producers have joined. Storage is f32 aligned.
+            let x =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<f32>(), buf.len() / 4) };
+            let mut plan = Batch::new([1, store.n, 3 * 3072], &[Stage::Attention128], true)?;
+            plan.run(x)?;
+            out.copy_from_slice(&plan.read()?);
+            return Ok(false);
+        }
         let Some(src) = &store.hmx else {
             attention(self.pool, store, self.cfg.key_chunk, out);
-            return false;
+            return Ok(false);
         };
         // SAFETY: Q/K/V producers have joined and no writer runs during dispatch.
         let src = unsafe { std::slice::from_raw_parts(src.as_ptr(), src.len()) };
@@ -2578,7 +2681,7 @@ impl<'p> FastModel<'p> {
             }
             start += count;
         }
-        pair.is_some()
+        Ok(pair.is_some())
     }
 
     /// Second half of a double-block stream: proj of the attention rows, then the gated MLP.
@@ -2592,7 +2695,7 @@ impl<'p> FastModel<'p> {
         attn: &[f32],
         m: &[f32],
         projected: bool,
-    ) {
+    ) -> Result<(), &'static str> {
         let (h, mlp) = (self.hidden, self.mlp);
         if self.npu.is_some() && n_s > self.panel_rows() {
             for (i, rows) in x
@@ -2607,9 +2710,9 @@ impl<'p> FastModel<'p> {
                     attn,
                     m,
                     projected,
-                );
+                )?;
             }
-            return;
+            return Ok(());
         }
         let (gate1, shift2, scale2, gate2) = (
             &m[2 * h..3 * h],
@@ -2627,7 +2730,7 @@ impl<'p> FastModel<'p> {
         } else {
             let xa = self.act_for(st.proj.npu.as_ref(), 0, n_s, h, self.cfg.chunk2);
             quant_rows(self.pool, &self.clk, attn, off, h, n_s, &xa, 0);
-            self.plain_residual(&st.proj, &xa, n_s, gate1, x);
+            self.plain_residual(&st.proj, &xa, n_s, gate1, x)?;
         }
         let xm = self.act_for(st.mlp0.npu.as_ref(), 0, n_s, h, self.cfg.chunk1);
         norm_mod_quant(self.pool, &self.clk, x, n_s, h, shift2, scale2, &xm);
@@ -2653,7 +2756,7 @@ impl<'p> FastModel<'p> {
                     dst[i] += gate2[c + i] * z[i];
                 }
             });
-            return;
+            return Ok(());
         }
         self.run_units_any(&st.mlp0, &xm, n_s, u_len, |kind, t, row, vals| {
             if let UnitKind::Mlp(u) = kind {
@@ -2661,8 +2764,9 @@ impl<'p> FastModel<'p> {
                 // SAFETY: (MLP unit u, token t) is delivered exactly once; whole chunks of columns u*U.. of token t.
                 unsafe { xh.put(t, u * u_len, &vals[..u_len]) };
             }
-        });
-        self.plain_residual(&st.mlp2, &xh, n_s, gate2, x);
+        })?;
+        self.plain_residual(&st.mlp2, &xh, n_s, gate2, x)?;
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2677,7 +2781,7 @@ impl<'p> FastModel<'p> {
         store: &mut AttnStore,
         attn: &mut [f32],
         gated: &mut Vec<f32>,
-    ) {
+    ) -> Result<(), &'static str> {
         let (h, hd, mlp) = (self.hidden, self.hd, self.mlp);
         let (shift, scale, gate) = (&m[..h], &m[h..2 * h], &m[2 * h..3 * h]);
         let t_al = Instant::now();
@@ -2746,10 +2850,10 @@ impl<'p> FastModel<'p> {
                         }
                     }
                 }
-            });
+            })?;
         }
         let t0 = Instant::now();
-        self.image_attention(store, attn, None);
+        self.image_attention(store, attn, None)?;
         *attn_secs += t0.elapsed().as_secs_f64();
         for (i, rows) in x.chunks_mut(panel * h).enumerate() {
             let count = rows.len() / h;
@@ -2764,8 +2868,9 @@ impl<'p> FastModel<'p> {
             if panel < n {
                 quant_rows(self.pool, &self.clk, gated, i * panel, mlp, count, dst, h);
             }
-            self.plain_residual(&sb.lin2, dst, count, gate, rows);
+            self.plain_residual(&sb.lin2, dst, count, gate, rows)?;
         }
+        Ok(())
     }
 }
 
@@ -2791,12 +2896,108 @@ impl FastModel<'_> {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn metal_linear(
+    pool: &Workers,
+    x: &ActBuf,
+    w: &Packed,
+    n: usize,
+) -> Result<Vec<f32>, &'static str> {
+    use oxe_gpu::image::metal::{Batch, Stage};
+    let (buf, k) = x.metal.as_ref().ok_or("missing Metal activation")?;
+    let k = *k;
+    if buf.len() != 4 * n * k || w.k() != k || n > 4608 || k > 16384 || w.n() > 32768 || k == 0 {
+        return Err("unsupported Metal projection");
+    }
+    // SAFETY: producers have joined and the full aligned activation is initialized.
+    let input = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<f32>(), n * k) };
+    let mut result = vec![0.; n * w.n()];
+    // Keep input, output and weights within the batch allocation limit.
+    let width = ((320usize << 20) - 4 * input.len()) / (4 * k + 2 * n);
+    let width = width.min(16384) / 64 * 64;
+    if width == 0 {
+        return Err("Metal projection exceeds budget");
+    }
+    for start in (0..w.n()).step_by(width) {
+        let count = width.min(w.n() - start);
+        let mut weights = vec![0.; count * k];
+        panel_chunks(pool, &mut weights, 32 * k, |i, part| {
+            for (j, row) in part.chunks_exact_mut(k).enumerate() {
+                row.copy_from_slice(&w.dequantize(start + i * 32 + j));
+            }
+        });
+        let mut plan = Batch::new(
+            [1, n, k],
+            &[Stage::Dit {
+                weights: &weights,
+                channels: count,
+            }],
+            true,
+        )?;
+        plan.run(input)?;
+        for (row, src) in result
+            .chunks_exact_mut(w.n())
+            .zip(plan.read()?.chunks_exact(count))
+        {
+            row[start..start + count].copy_from_slice(src);
+        }
+    }
+    Ok(result)
+}
+
 impl DitBackend for FastModel<'_> {
     fn name(&self) -> &'static str {
         "cpu-int8-smmla"
     }
 
     fn forward(&mut self, input: &ModelInput) -> Vec<f32> {
+        self.try_forward(input).expect("CPU or NPU DiT forward")
+    }
+}
+impl FastModel<'_> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    /// Explicit mixed precision Klein forward. Per-call attention and prompt
+    /// state cannot be reused by the regular backend.
+    pub fn forward_metal(&mut self, input: &ModelInput) -> Result<Vec<f32>, &'static str> {
+        if self.npu.is_some()
+            || self.cfg.chunk1 != 32
+            || self.cfg.chunk2 != 32
+            || self.mlp != 9216
+            || self.first_block.is_some()
+            || self.heads != 24
+            || self.hd != 128
+            || input.n_img != 4096
+            || input.n_txt != 512
+        {
+            return Err("unsupported Metal Klein configuration");
+        }
+        self.attention_store = None;
+        self.txt_cache = None;
+        self.metal = true;
+        let result = self.try_forward(input);
+        self.metal = false;
+        self.attention_store = None;
+        self.txt_cache = None;
+        result
+    }
+    fn token_projection(&self, m: &Mat, x: &[f32], n: usize) -> Result<Vec<f32>, &'static str> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal {
+            use oxe_gpu::image::metal::{Batch, Stage};
+            let mut batch = Batch::new(
+                [1, n, m.k],
+                &[Stage::Dit {
+                    weights: &m.w,
+                    channels: m.rows,
+                }],
+                true,
+            )?;
+            batch.run(x)?;
+            return batch.read();
+        }
+        Ok(m.apply_tokens(self.pool, x, n))
+    }
+    fn try_forward(&mut self, input: &ModelInput) -> Result<Vec<f32>, &'static str> {
         let (h, hd) = (self.hidden, self.hd);
         let (n_img, n_txt) = (input.n_img, input.n_txt);
         let n = n_img + n_txt;
@@ -2804,7 +3005,7 @@ impl DitBackend for FastModel<'_> {
         assert_eq!(input.txt.len(), n_txt * self.txt_in.k, "txt shape");
         assert_eq!(input.pe.len(), n * (hd / 2) * 4, "pe shape");
         if self.cancelled() {
-            return vec![0.0; n_img * self.final_lin.rows];
+            return Ok(vec![0.0; n_img * self.final_lin.rows]);
         }
         let mut times = ModelTimes::default();
         if let Some(ctx) = &self.npu {
@@ -2814,10 +3015,10 @@ impl DitBackend for FastModel<'_> {
 
         // embedders and modulation (f32)
         let t0 = Instant::now();
-        let mut img = self.img_in.apply_tokens(self.pool, &input.img, n_img);
+        let mut img = self.token_projection(&self.img_in, &input.img, n_img)?;
         let cached = matches!(&self.txt_cache, Some((key, _)) if key == &input.txt);
         if !cached {
-            let v = self.txt_in.apply_tokens(self.pool, &input.txt, n_txt);
+            let v = self.token_projection(&self.txt_in, &input.txt, n_txt)?;
             self.txt_cache = Some((input.txt.clone(), v));
         }
         let mut txt = self.txt_cache.as_ref().expect("set above").1.clone();
@@ -2838,6 +3039,12 @@ impl DitBackend for FastModel<'_> {
             .take()
             .filter(|s| s.n == n)
             .unwrap_or_else(|| AttnStore::new(self.heads, hd, n, self.cfg.attn_prec));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal {
+            store = AttnStore::new(24, 128, n, AttnPrec::Int8);
+            store.metal_only = true;
+            store.gpu = Some((AlignedBytes::zeroed(3 * 24 * n * 128 * 4), true));
+        }
         let attn_mode = std::env::var("OXE_KLEIN_ATTN");
         let fp16 = attn_mode.as_deref().is_ok_and(klein_f16);
         if store.hmx.is_none()
@@ -2863,7 +3070,7 @@ impl DitBackend for FastModel<'_> {
         let t0 = Instant::now();
         for db in &self.doubles {
             if self.cancelled() {
-                return vec![0.0; n_img * self.final_lin.rows];
+                return Ok(vec![0.0; n_img * self.final_lin.rows]);
             }
 
             self.stream_qkv(
@@ -2875,7 +3082,7 @@ impl DitBackend for FastModel<'_> {
                 &m_txt[h..2 * h],
                 &input.pe,
                 &store,
-            );
+            )?;
             self.stream_qkv(
                 &db.img,
                 &img,
@@ -2885,14 +3092,14 @@ impl DitBackend for FastModel<'_> {
                 &m_img[h..2 * h],
                 &input.pe,
                 &store,
-            );
+            )?;
 
             let ta = Instant::now();
-            let projected = self.image_attention(&mut store, &mut attn, Some(db));
+            let projected = self.image_attention(&mut store, &mut attn, Some(db))?;
             times.attention += ta.elapsed().as_secs_f64();
 
-            self.stream_post(&db.img, &mut img, n_img, n_txt, &attn, &m_img, projected);
-            self.stream_post(&db.txt, &mut txt, n_txt, 0, &attn, &m_txt, projected);
+            self.stream_post(&db.img, &mut img, n_img, n_txt, &attn, &m_img, projected)?;
+            self.stream_post(&db.txt, &mut txt, n_txt, 0, &attn, &m_txt, projected)?;
         }
         times.double_blocks = t0.elapsed().as_secs_f64();
 
@@ -2909,7 +3116,7 @@ impl DitBackend for FastModel<'_> {
         let mut cache = cache;
         for (idx, sb) in self.singles.iter().enumerate() {
             if self.cancelled() {
-                return vec![0.0; n_img * self.final_lin.rows];
+                return Ok(vec![0.0; n_img * self.final_lin.rows]);
             }
             self.single_block(
                 sb,
@@ -2921,7 +3128,7 @@ impl DitBackend for FastModel<'_> {
                 &mut store,
                 &mut attn,
                 &mut gated,
-            );
+            )?;
             if idx == 0 && cache.as_deref_mut().is_some_and(|c| c.reuse(&mut x)) {
                 break;
             }
@@ -2948,7 +3155,7 @@ impl DitBackend for FastModel<'_> {
                 layer_norm_modulate(&x[(n_txt + t) * h..(n_txt + t + 1) * h], shift, scale, row);
             }
         });
-        let out = self.final_lin.apply_tokens(self.pool, &xm, n_img);
+        let out = self.token_projection(&self.final_lin, &xm, n_img)?;
         times.final_layer = t0.elapsed().as_secs_f64();
         times.total = t_all.elapsed().as_secs_f64();
         let c = &self.clk;
@@ -2984,7 +3191,7 @@ impl DitBackend for FastModel<'_> {
             );
         }
         self.last_times = times;
-        out
+        Ok(out)
     }
 }
 

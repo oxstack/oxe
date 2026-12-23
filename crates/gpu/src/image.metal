@@ -137,8 +137,10 @@ kernel void image_halo(device const Storage *x,device const float *w,device Stor
     uint2 f=image_coords(tid%32);
     for (uint i=0;i<8;++i) {
         uint a=r+sg*2+i/4,b=c+i/2%2*8+f.x,ch=tile.z*16+i%2*8+f.y;
-        if (a<d.x && b<d.y)
+        if (a<d.x && b<d.y && ch+1<n)
             store_fragment(acc[i],y,(a*d.y+b)*n+ch,float2(bias[ch],bias[ch+1]),bad);
+        else if (a<d.x && b<d.y && ch<n)
+            publish(y,(a*d.y+b)*n+ch,acc[i].thread_elements()[0]+bias[ch],bad);
     }
 }
 
@@ -213,4 +215,42 @@ kernel void image_norm(device const Storage *x, device const float *gain, device
         float v=(x[j]-mean)*inv*gain[c]+bias[c];
         publish(y,j,v/(1.f+exp(-v)),bad);
     }
+}
+
+kernel void image_branch(device const Storage *x, device const float *w, device Storage *y,
+                         constant uint4 &d, device const float *bias, device atomic_uint *bad,
+                         constant uint &op, device const Storage *skip, uint i [[thread_position_in_grid]]) {
+    if (i>=d.x*d.y*d.w) return;
+    if (op==2) y[i]=x[i];
+    else if (op==3) {
+        uint row=i/d.w, ch=i%d.w;
+        float v=bias[ch];
+        for (uint j=0;j<d.z;++j) v+=float(x[row*d.z+j])*w[ch*d.z+j];
+        publish(y,i,v,bad);
+    } else if (op==4) publish(y,i,float(x[i])+float(skip[i]),bad);
+    else {
+        uint p=i/d.w;
+        y[i]=x[((p/d.y/2)*(d.y/2)+(p%d.y)/2)*d.w+i%d.w];
+    }
+}
+
+// Noncausal attention. Q already includes 1/sqrt(128). Online softmax
+// maintains only the running maximum, mass and four values per lane.
+kernel void image_attention(device const Storage *x [[buffer(0)]],
+                            device Storage *y [[buffer(2)]], constant uint4 &d [[buffer(3)]],
+                            device atomic_uint *bad [[buffer(5)]],
+                            uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint n=d.y, plane=n*d.w, base=p.y*n*128+lane*4;
+    float4 q=float4(x[base+p.x*128],x[base+p.x*128+1],x[base+p.x*128+2],x[base+p.x*128+3]);
+    float peak=-INFINITY,mass=0;
+    float4 sum=0;
+    for (uint i=0;i<n;++i) {
+        uint k=plane+base+i*128,v=k+plane;
+        float score=simd_sum(dot(q,float4(x[k],x[k+1],x[k+2],x[k+3])));
+        float next=max(peak,score),a=exp(peak-next),b=exp(score-next);
+        sum=a*sum+b*float4(x[v],x[v+1],x[v+2],x[v+3]);
+        mass=a*mass+b;
+        peak=next;
+    }
+    for (uint j=0;j<4;++j) publish(y,p.x*d.w+p.y*128+lane*4+j,sum[j]/mass,bad);
 }

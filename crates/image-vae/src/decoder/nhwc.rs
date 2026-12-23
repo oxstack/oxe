@@ -1013,15 +1013,16 @@ unsafe fn wino_out(
     use core::arch::aarch64::*;
     for co in (0..cout).step_by(4) {
         let mut s = [[vdupq_n_f32(0.0); 4]; 2];
-        for j in 0..4 {
+        let [top, bottom] = &mut s;
+        for (j, (a, b)) in top.iter_mut().zip(bottom).enumerate() {
             let (m0, m1, m2, m3) = (
                 vld1q_f32(m.add(j * pstride + co)),
                 vld1q_f32(m.add((4 + j) * pstride + co)),
                 vld1q_f32(m.add((8 + j) * pstride + co)),
                 vld1q_f32(m.add((12 + j) * pstride + co)),
             );
-            s[0][j] = vaddq_f32(vaddq_f32(m0, m1), m2);
-            s[1][j] = vsubq_f32(vsubq_f32(m1, m2), m3);
+            *a = vaddq_f32(vaddq_f32(m0, m1), m2);
+            *b = vsubq_f32(vsubq_f32(m1, m2), m3);
         }
         let b = vld1q_f32(bias.add(co));
         for (r, sr) in s.iter().enumerate() {
@@ -2410,6 +2411,31 @@ fn upsample_conv(conv: &Conv, mut x: F, cx: &Ctx) -> Result<F, String> {
     Ok(o)
 }
 
+fn unpack(z: &[f32], channels: usize, h: usize, w: usize) -> F {
+    let base_c = channels / (PATCH * PATCH);
+    let (hh, ww) = (PATCH * h, PATCH * w);
+
+    let mut d = vec![0f32; base_c * hh * ww];
+    for cc in 0..base_c {
+        for b in 0..PATCH {
+            for a in 0..PATCH {
+                let in_c = cc * PATCH * PATCH + b * PATCH + a;
+                for y in 0..h {
+                    let src = &z[(in_c * h + y) * w..][..w];
+                    for (xx, v) in src.iter().enumerate() {
+                        d[((PATCH * y + b) * ww + PATCH * xx + a) * base_c + cc] = *v;
+                    }
+                }
+            }
+        }
+    }
+    F {
+        c: base_c,
+        h: hh,
+        w: ww,
+        d,
+    }
+}
 pub(super) struct DecodeOptions<'a> {
     pub hmx: Option<&'a mut oxn::linear::NpuCtx>,
     pub winograd: bool,
@@ -2447,29 +2473,8 @@ impl VaeDecoder {
                 Default::default()
             }));
         }
-        let base_c = channels / (PATCH * PATCH);
-        let (hh, ww) = (PATCH * h, PATCH * w);
         let t0 = Instant::now();
-        let mut d = vec![0f32; base_c * hh * ww];
-        for cc in 0..base_c {
-            for b in 0..PATCH {
-                for a in 0..PATCH {
-                    let in_c = cc * PATCH * PATCH + b * PATCH + a;
-                    for y in 0..h {
-                        let src = &z[(in_c * h + y) * w..][..w];
-                        for (xx, v) in src.iter().enumerate() {
-                            d[((PATCH * y + b) * ww + PATCH * xx + a) * base_c + cc] = *v;
-                        }
-                    }
-                }
-            }
-        }
-        let x = F {
-            c: base_c,
-            h: hh,
-            w: ww,
-            d,
-        };
+        let x = unpack(z, channels, h, w);
         let x = conv_f32(&self.post_quant, &x, false, None, &cx);
         tm.push("unpatchify+post_quant", t0);
         let t0 = Instant::now();
@@ -2880,6 +2885,100 @@ pub(super) mod testing {
             y
         } else {
             group_norm(x, norm, silu, &cx)
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal {
+    use super::*;
+    use oxe_gpu::image::metal::{Batch, Stage};
+
+    fn conv(c: &Conv) -> Stage<'_> {
+        Stage::Conv {
+            weights: c.packed(),
+            bias: &c.b,
+        }
+    }
+    fn norm(n: &Norm, groups: usize) -> Stage<'_> {
+        Stage::NormSilu {
+            gain: &n.w,
+            bias: &n.b,
+            groups,
+        }
+    }
+    fn block<'a>(ops: &mut Vec<Stage<'a>>, b: &'a ResBlock, groups: usize) {
+        ops.extend([
+            b.shortcut
+                .as_ref()
+                .map_or(Stage::Save, |sc| Stage::Shortcut {
+                    weights: &sc.w,
+                    bias: &sc.b,
+                }),
+            norm(&b.norm1, groups),
+            conv(&b.conv1),
+            norm(&b.norm2, groups),
+            conv(&b.conv2),
+            Stage::Add,
+        ]);
+    }
+    fn execute(x: F, ops: &[Stage<'_>]) -> Result<Vec<f32>, String> {
+        let mut plan = Batch::new([x.h, x.w, x.c], ops, true)?;
+        plan.run(x.data())?;
+        drop(x);
+        Ok(plan.read()?)
+    }
+    impl VaeDecoder {
+        /// Explicit mixed-precision decode. CPU post-quant and middle attention
+        /// separate two resident Metal chains. Fail on any unsupported stage.
+        pub fn decode_metal(
+            &self,
+            z: &[f32],
+            channels: usize,
+            h: usize,
+            w: usize,
+            threads: usize,
+        ) -> Result<Vec<f32>, String> {
+            self.check_latent(z, channels, h, w)?;
+            let mut cx = Ctx::new(threads, self.groups, false, false);
+            cx.par.cancel = self.cancel.clone();
+            let check = || cx.par.check().map_err(|e| e.to_string());
+            check()?;
+            let input = unpack(z, channels, h, w);
+            let x = conv_f32(&self.post_quant, &input, false, None, &cx);
+            let mut ops = vec![conv(&self.conv_in)];
+            block(&mut ops, &self.mid1, self.groups);
+            let x = F {
+                h: x.h,
+                w: x.w,
+                c: self.mid1.conv2.cout,
+                d: execute(x, &ops)?,
+            };
+            check()?;
+            let x = attn_block(&self.mid_attn, x, &cx);
+            check()?;
+            ops.clear();
+            block(&mut ops, &self.mid2, self.groups);
+            for level in &self.up {
+                for b in &level.blocks {
+                    block(&mut ops, b, self.groups);
+                }
+                if let Some(up) = &level.upsample {
+                    ops.extend([Stage::Upsample, conv(up)]);
+                }
+            }
+            ops.extend([norm(&self.norm_out, self.groups), conv(&self.conv_out)]);
+            let y = execute(x, &ops)?;
+            check()?;
+            let c = self.conv_out.cout;
+            let pixels = y.len() / c;
+            let mut out = vec![0.; y.len()];
+            for (i, px) in y.chunks_exact(c).enumerate() {
+                for (j, &v) in px.iter().enumerate() {
+                    out[j * pixels + i] = v;
+                }
+            }
+            Ok(out)
         }
     }
 }

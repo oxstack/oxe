@@ -352,7 +352,7 @@ fn check_metal_planes(rows: usize, k: usize) {
         (Layout::GpuVec4Aligned, Dtype::Q4K, 256, 144),
         (Layout::Mxfp4PlusEmax, Dtype::Mxfp4, 32, 17),
     ] {
-        if k < width {
+        if k < width || (rows > 1024 && width != 32) {
             continue;
         }
         let mut w: Vec<u8> = (0..rows * k / width * bytes)
@@ -375,10 +375,10 @@ fn check_metal_planes(rows: usize, k: usize) {
         root.tensors[0].shape = [1, rows as u64, k as u64];
         root.tensors[0].dtype = dtype;
         root.variant.layout = layout;
-        root.variant.working_set_bytes = 1 << 20;
+        root.variant.working_set_bytes = 128 << 20;
         root.extent = Oxf3Extent::rows(0, 0, 0, rows as u64, 4096);
         let dir = tempdir().unwrap();
-        let path = publish(dir.path(), &mut src, root, COST, 1 << 20)
+        let path = publish(dir.path(), &mut src, root, COST, 128 << 20)
             .unwrap()
             .unwrap();
         let mut f = File::open(path).unwrap();
@@ -417,7 +417,61 @@ fn check_metal_planes(rows: usize, k: usize) {
                 ((acc[0] + acc[1]) + (acc[2] + acc[3])).to_bits()
             );
         }
+        if width == 32 {
+            let panel = oxw::metal::Panel::bind(&map, len, src.digest(), layout).unwrap();
+            for m in [1, 2, 3, 4, 8, 13, 16, 64] {
+                let batch: Vec<_> = (0..m)
+                    .flat_map(|t| x.iter().map(move |v| if t % 2 == 0 { *v } else { -*v }))
+                    .collect();
+                let ys =
+                    oxw::metal::project_rows(&map, len, src.digest(), layout, &batch, m).unwrap();
+                let mut noise = 0f64;
+                let mut peak = 0f64;
+                for (t, row) in ys.chunks_exact(rows).enumerate() {
+                    for (&y, &reference) in row.iter().zip(&got) {
+                        let target = if t % 2 == 0 { reference } else { -reference };
+                        if m <= 4 {
+                            assert_eq!(target, y);
+                        }
+                        peak = peak.max(f64::from(target.abs()));
+                        noise += f64::from(y - target).powi(2);
+                    }
+                }
+                let psnr = 10. * (peak * peak * ys.len() as f64 / noise).log10();
+                eprintln!("MXFP4 {rows}x{k} M={m} PSNR={psnr:.2}");
+                assert!(psnr >= 48.);
+                if rows > 1024 && matches!(m, 1 | 16 | 64) {
+                    for batched in [false, true] {
+                        let start = std::time::Instant::now();
+                        let reps = if batched { 10 } else { 2 };
+                        for _ in 0..reps {
+                            if batched {
+                                std::hint::black_box(panel.project_rows(&batch, m).unwrap());
+                            } else {
+                                for v in batch.chunks_exact(k) {
+                                    std::hint::black_box(panel.project(v).unwrap());
+                                }
+                            }
+                        }
+                        let sec = start.elapsed().as_secs_f64() / f64::from(reps);
+                        eprintln!(
+                            "MXFP4 batch={batched} M={m} ms={:.3} GB/s={:.2} TFLOP/s={:.3}",
+                            sec * 1e3,
+                            w.len() as f64 / sec / 1e9,
+                            (2 * rows * k * m) as f64 / sec / 1e12
+                        );
+                    }
+                }
+            }
+        }
         map[len - 1] ^= 1;
         assert!(oxw::metal::project(&map, len, src.digest(), layout, &x).is_err());
     }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Metal and a large verified panel"]
+fn metal_mxfp4_wall() {
+    check_metal_planes(4096, 16384);
 }

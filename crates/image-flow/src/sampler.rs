@@ -120,6 +120,16 @@ pub fn run_flow_inputs_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
     on_step: &mut dyn FnMut(usize, &[f32], &[f32]),
 ) -> Result<Vec<f32>, String> {
+    run_checked(inp, cancel, on_step, |input| Ok(model.forward(input)))
+}
+
+#[expect(clippy::type_complexity)]
+pub(crate) fn run_checked(
+    inp: &FlowInputs,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_step: &mut dyn FnMut(usize, &[f32], &[f32]),
+    mut forward: impl FnMut(&ModelInput) -> Result<Vec<f32>, String>,
+) -> Result<Vec<f32>, String> {
     let mut x = inp.img0.clone();
     for i in 0..inp.steps() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -134,7 +144,7 @@ pub fn run_flow_inputs_cancellable(
             timestep: sigma,
             pe: inp.pe.clone(),
         };
-        let v = model.forward(&input);
+        let v = forward(&input)?;
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("image job cancelled".into());
         }
