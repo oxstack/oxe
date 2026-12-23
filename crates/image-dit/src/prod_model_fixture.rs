@@ -8,13 +8,20 @@
 //! Env: `OXI_DIT_TOKENS=1536,4608` (default both), `OXI_FIXTURE_THREADS` (12), `OXI_DIT_DOUBLE` (1),
 //! `OXI_DIT_SINGLE` (1), `OXI_DIT_REPS` (4), `OXI_DIT_CHUNK` (256).
 
+#[cfg(test)]
 use crate::fast::FastConfig;
-use crate::fast_model::{FastModel, LinTune, MemSource, ModelTimes};
-use crate::model::{DitBackend, ModelInput};
+use crate::fast_model::MemSource;
+#[cfg(test)]
+use crate::fast_model::{FastModel, LinTune, ModelTimes};
+#[cfg(test)]
+use crate::model::DitBackend;
+use crate::model::ModelInput;
 use crate::prod_fixture::{random_q8, Rng};
 use crate::types::Dims;
+#[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -32,17 +39,21 @@ fn put_q(src: &mut MemSource, name: String, rows: usize, k: usize, rng: &mut Rng
 }
 
 const IN_CH: usize = 128;
-const CTX: usize = 64; // klein's is 7680; the text embedder is not what this fixture measures
 const OUT_CH: usize = 128;
 
-pub(crate) fn klein_source(n_double: usize, n_single: usize, rng: &mut Rng) -> MemSource {
+pub(crate) fn klein_source(
+    n_double: usize,
+    n_single: usize,
+    ctx: usize,
+    rng: &mut Rng,
+) -> MemSource {
     let d = Dims::KLEIN_4B;
     let (h, hd) = (d.hidden, d.head_dim);
     let mlp = d.lin2_in() - h;
     let mut src = MemSource::default();
     let fi = |k: usize| 1.0 / (k as f32).sqrt();
     put_f(&mut src, "img_in.weight", h, IN_CH, fi(IN_CH), rng);
-    put_f(&mut src, "txt_in.weight", h, CTX, fi(CTX), rng);
+    put_f(&mut src, "txt_in.weight", h, ctx, fi(ctx), rng);
     put_f(&mut src, "time_in.in_layer.weight", h, 256, fi(256), rng);
     put_f(&mut src, "time_in.out_layer.weight", h, h, fi(h), rng);
     put_f(
@@ -146,7 +157,7 @@ pub(crate) fn klein_source(n_double: usize, n_single: usize, rng: &mut Rng) -> M
     src
 }
 
-pub(crate) fn klein_input(n_txt: usize, n_img: usize, rng: &mut Rng) -> ModelInput {
+pub(crate) fn klein_input(n_txt: usize, n_img: usize, ctx: usize, rng: &mut Rng) -> ModelInput {
     let d = Dims::KLEIN_4B;
     let n = n_txt + n_img;
     let mut pe = Vec::with_capacity(n * (d.head_dim / 2) * 4);
@@ -158,12 +169,13 @@ pub(crate) fn klein_input(n_txt: usize, n_img: usize, rng: &mut Rng) -> ModelInp
         n_img,
         n_txt,
         img: (0..n_img * IN_CH).map(|_| rng.unit()).collect(),
-        txt: (0..n_txt * CTX).map(|_| rng.unit()).collect(),
+        txt: (0..n_txt * ctx).map(|_| rng.unit()).collect(),
         timestep: 0.6,
         pe,
     }
 }
 
+#[cfg(test)]
 fn hash(v: &[f32]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for x in v {
@@ -190,7 +202,7 @@ fn prod_shape_model_linears() {
         .filter_map(|s| s.parse().ok())
         .collect();
     let mut rng = Rng(0x1234_5678_9abc_def1);
-    let src = klein_source(nd, ns, &mut rng);
+    let src = klein_source(nd, ns, 64, &mut rng);
     let cpus: Vec<usize> = (0..threads).collect();
     let pool = sched::Pool::new(&cpus, Duration::from_millis(2)).expect("pool");
     let cfg = FastConfig {
@@ -221,7 +233,7 @@ fn prod_shape_model_linears() {
     for &n in &tokens {
         let n_txt = 512usize;
         let n_img = n - n_txt;
-        let inp = klein_input(n_txt, n_img, &mut rng);
+        let inp = klein_input(n_txt, n_img, 64, &mut rng);
         let first = model.forward(&inp);
         assert!(first.iter().all(|v| v.is_finite()), "non-finite output");
         let mut all: Vec<Vec<ModelTimes>> = vec![Vec::new(); variants.len()];

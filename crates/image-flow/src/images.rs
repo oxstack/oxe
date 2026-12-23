@@ -1274,6 +1274,18 @@ impl Job {
                     if !refs.is_empty() {
                         return Err("klein supports generation only".into());
                     }
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    let metal =
+                        threshold > 0. && std::env::var("OXE_KLEIN_METAL").as_deref() == Ok("1");
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    let metal = false;
+                    if metal
+                        && (!packed_cpu || grid != (64, 64) || vae_hmx || *npu_dit || *npu_encoder)
+                    {
+                        return Err(
+                            "Metal Klein requires 1024-square packed generation without NPU".into(),
+                        );
+                    }
                     // Keep strict arithmetic unchanged. One bounded placement leaves
                     // CMA room for activation, output and FastRPC command buffers.
                     let key = TextKey {
@@ -1392,7 +1404,7 @@ impl Job {
                         let key = Stamp::read(transformer)?;
                         let cached = match stages.transformer.take() {
                             Some(Transformer::Packed(k, dim, w))
-                                if !*npu_dit && k == key && dim == te.ctx_dim =>
+                                if !metal && !*npu_dit && k == key && dim == te.ctx_dim =>
                             {
                                 Some(w)
                             }
@@ -1463,7 +1475,15 @@ impl Job {
                             FastModel::from_source_hmx(
                                 &src,
                                 pool,
-                                Default::default(),
+                                if metal {
+                                    image_dit::fast::FastConfig {
+                                        chunk1: 32,
+                                        chunk2: 32,
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    Default::default()
+                                },
                                 device,
                                 true,
                             )?
@@ -1477,11 +1497,20 @@ impl Job {
                         {
                             return Err("selective Klein requires 80 resident W8A8 projections and no CPU split".into());
                         }
-                        if mode == "turbo" && steps == 3 {
+                        if !metal && mode == "turbo" && steps == 3 {
                             model.enable_first_block_cache();
                         }
                         let load_ms = load.elapsed().as_secs_f64() * 1000.;
                         let sampling = std::time::Instant::now();
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                        let result = if metal {
+                            crate::sampler::run_checked(&inp, cancel, &mut |_, _, _| {}, |input| {
+                                model.forward_metal(input).map_err(String::from)
+                            })?
+                        } else {
+                            sample(&mut model)?
+                        };
+                        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
                         let result = sample(&mut model)?;
                         let sample_ms = sampling.elapsed().as_secs_f64() * 1000.;
                         if let Some(stats) = model.npu_stats() {
@@ -1502,8 +1531,8 @@ impl Job {
                         let packed = model.into_packed();
                         stages
                             .events
-                            .push(json!({"stage":"dit","hit":hit,"ms":load_ms,"sample_ms":sample_ms,"backend":if accelerated{"npu"}else{"cpu"}}));
-                        if retain {
+                            .push(json!({"stage":"dit","hit":hit,"ms":load_ms,"sample_ms":sample_ms,"backend":if metal{"metal"}else if accelerated{"npu"}else{"cpu"}}));
+                        if retain && !metal {
                             let packed = Box::new(packed);
                             stages.transformer = Some(if accelerated {
                                 Transformer::NpuPacked(key, te.ctx_dim, cpu_rows_pct, full, packed)
@@ -1571,21 +1600,34 @@ impl Job {
                             std::env::var("OXE_VAE_HMX").as_deref(),
                             Ok("fused" | "graph")
                         );
-                        if fused && ctx.is_none() {
-                            return Err("fused VAE requires a retained HMX session".into());
-                        }
-                        let (planes, calls) = dec.decode_fast_hmx(
-                            &latent,
-                            128,
-                            grid.0,
-                            grid.1,
-                            threads,
-                            oxn::linear::stream::HostWeights::available(),
-                            ctx,
-                        )?;
-                        if fused && calls == 0 {
-                            return Err("no fused Klein VAE dispatch".into());
-                        }
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                        let planes = if metal {
+                            Some(dec.decode_metal(&latent, 128, grid.0, grid.1, threads)?)
+                        } else {
+                            None
+                        };
+                        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                        let planes: Option<Vec<f32>> = None;
+                        let (planes, calls) = if let Some(planes) = planes {
+                            (planes, 0)
+                        } else {
+                            if fused && ctx.is_none() {
+                                return Err("fused VAE requires a retained HMX session".into());
+                            }
+                            let (planes, calls) = dec.decode_fast_hmx(
+                                &latent,
+                                128,
+                                grid.0,
+                                grid.1,
+                                threads,
+                                oxn::linear::stream::HostWeights::available(),
+                                ctx,
+                            )?;
+                            if fused && calls == 0 {
+                                return Err("no fused Klein VAE dispatch".into());
+                            }
+                            (planes, calls)
+                        };
                         if calls > 0 {
                             stages.record_vae_hmx(t);
                         }

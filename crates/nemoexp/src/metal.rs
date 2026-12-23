@@ -677,3 +677,23 @@ pub fn oxf3_mxfp4(
     )
     .map_err(|e| e.to_string())
 }
+
+/// Explicit batched projection. M >= 8 selects rounded FP16 operands.
+#[cfg(target_arch = "aarch64")]
+pub fn oxf3_mxfp4_batch(
+    mapping: &[u8],
+    file_len: usize,
+    digest: [u8; 32],
+    x: &[f32],
+    m: usize,
+) -> Result<Vec<f32>, String> {
+    oxw::metal::project_rows(
+        mapping,
+        file_len,
+        digest,
+        oxw::oxf3::Layout::Mxfp4PlusEmax,
+        x,
+        m,
+    )
+    .map_err(|e| e.to_string())
+}

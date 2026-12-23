@@ -13,3 +13,6 @@ int8-gemm = { path = "../int8-gemm" }
 bytemuck = "1"
 tempfile = "3"
 rustix = { version = "1", features = ["fs"] }
+
+[features]
+test-fixtures = []

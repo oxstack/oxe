@@ -247,6 +247,17 @@ fn chunked(
 /// convolution weights use the existing 16-channel NHWC packing.
 #[derive(Clone, Copy)]
 pub enum Stage<'a> {
+    /// Retain the input or its 1x1 output-major projection until Add.
+    Save,
+    Shortcut {
+        weights: &'a [f32],
+        bias: &'a [f32],
+    },
+    Add,
+    Upsample,
+    /// [3, heads, tokens, 128] pre-scaled QKV to token-major output.
+    Attention128,
+
     Dit {
         weights: &'a [f32],
         channels: usize,
@@ -314,7 +325,7 @@ impl Batch {
         Self::prepare(shape, stages, compact, true)
     }
     fn prepare(
-        [h, w, mut k]: [usize; 3],
+        [mut h, mut w, mut k]: [usize; 3],
         stages: &[Stage<'_>],
         compact: bool,
         replayable: bool,
@@ -332,7 +343,53 @@ impl Batch {
         let mut peak = input;
         let stride = if compact { 2 } else { 4 };
         let mut params = 0;
+        let mut residual = None;
+        let mut has_skip = false;
         for stage in stages {
+            let special = match *stage {
+                Stage::Save => Some((2, k, &[][..], None)),
+                Stage::Shortcut { weights, bias }
+                    if k.checked_mul(bias.len()) == Some(weights.len()) =>
+                {
+                    Some((3, bias.len(), weights, Some(bias)))
+                }
+                Stage::Add => Some((4, k, &[][..], None)),
+                Stage::Attention128 if stages.len() == 1 && h == 1 && k.is_multiple_of(384) => {
+                    Some((6, k / 3, &[][..], None))
+                }
+                Stage::Upsample => Some((5, k, &[][..], None)),
+                _ => None,
+            };
+            if let Some((op, n, weights, bias)) = special {
+                if !(1..=16384).contains(&n) {
+                    return Err(INVALID);
+                }
+                match op {
+                    6 => {}
+                    2 | 3 if residual.is_none() => {
+                        residual = Some((h, w, n));
+                        has_skip = true;
+                    }
+                    4 if residual.take() == Some((h, w, k)) => {}
+                    5 if residual.is_none() && h <= 4096 && w <= 65536 => {
+                        h *= 2;
+                        w *= 2;
+                    }
+                    _ => return Err(INVALID),
+                }
+                peak = peak.max(h * w * n);
+                params += weights.len() + bias.map_or(0, <[f32]>::len);
+                raw.push(RawStage {
+                    shape: [h, w, k, n].map(|v| v as u32),
+                    taps: op,
+                    weights: weights.as_ptr(),
+                    bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                });
+                if op == 6 {
+                    k = n;
+                }
+                continue;
+            }
             let (taps, n, groups, weights, bias) = match *stage {
                 Stage::Dit { weights, channels } => (1, channels, 0, weights, None),
                 Stage::Conv { weights, bias } => (9, bias.len(), 0, weights, Some(bias)),
@@ -345,21 +402,20 @@ impl Batch {
             };
             if !(1..=16384).contains(&n)
                 || (taps != 0 && !k.is_multiple_of(16))
-                || (taps == 9 && !n.is_multiple_of(16))
-                || weights.len() != if taps == 0 { k } else { taps * k * n }
+                || (taps == 9 && n != 3 && !n.is_multiple_of(16))
+                || weights.len()
+                    != if taps == 0 {
+                        k
+                    } else if taps == 9 {
+                        9 * k * n.next_multiple_of(16)
+                    } else {
+                        taps * k * n
+                    }
             {
                 return Err(INVALID);
             }
             peak = peak.max(h * w * n);
             params += weights.len() + bias.map_or(0, <[f32]>::len);
-            let activations = if replayable {
-                input + stages.len().min(2) * peak
-            } else {
-                2 * peak
-            };
-            if activations * stride + params * 4 > 320 << 20 {
-                return Err("Metal image batch exceeds 320 MiB");
-            }
             raw.push(RawStage {
                 shape: [h, w, k, if taps == 0 { groups } else { n }].map(|v| v as u32),
                 taps: taps as u32,
@@ -367,6 +423,24 @@ impl Batch {
                 bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
             });
             k = n;
+        }
+        if residual.is_some() {
+            return Err(INVALID);
+        }
+        let activations = if replayable {
+            input + stages.len().min(2) * peak
+        } else {
+            2 * peak
+        };
+        let limit = if compact && has_skip {
+            2048usize << 20
+        } else {
+            320 << 20
+        };
+        if (activations + usize::from(has_skip) * peak) * stride + params * 4 > limit
+            || peak * stride > 512 << 20
+        {
+            return Err("Metal image batch exceeds memory budget");
         }
         // SAFETY: all planes have checked lengths. The constructor copies parameters.
         let handle = unsafe {
@@ -491,6 +565,20 @@ mod tests {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    #[test]
+    fn invalid_branches_rejected_before_submission() {
+        for ops in [
+            &[Stage::Save][..],
+            &[Stage::Add],
+            &[Stage::Save, Stage::Save, Stage::Add],
+            &[Stage::Save, Stage::Upsample, Stage::Add],
+            &[Stage::Attention128],
+        ] {
+            assert!(Batch::new([8, 8, 16], ops, true).is_err());
+        }
+        assert!(Batch::new([8192, 8192, 128], &[Stage::Upsample], true).is_err());
+    }
+
     fn psnr(want: &[f32], got: &[f32]) -> f64 {
         assert_eq!(want.len(), got.len());
         let peak = want.iter().copied().map(f32::abs).fold(0., f32::max);
