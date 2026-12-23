@@ -67,6 +67,17 @@ static_assert(!stepAttentionTiles(StepTiles::Attention,3));
 static_assert(stepAttentionTiles(StepTiles::Attention,4));
 static_assert(stepAttentionTiles(StepTiles::Attention,6));
 static_assert(stepAttentionTiles(StepTiles::All,1));
+enum class StepSchedule { Default, Fused, Single, Serial };
+static StepSchedule stepSchedule() {
+    static const auto mode=[] {
+        const char *v=std::getenv("OXE_METAL_STEP_SCHEDULE");
+        if(v && !strcmp(v,"fused")) return StepSchedule::Fused;
+        if(v && !strcmp(v,"single")) return StepSchedule::Single;
+        if(v && !strcmp(v,"serial")) return StepSchedule::Serial;
+        return StepSchedule::Default;
+    }();
+    return mode;
+}
 static bool moeTilesEnabled() {
     static const bool enabled=[] {
         const char *v=std::getenv("OXE_METAL_MOE_TILES");
@@ -212,7 +223,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
 
 // One spelling defines both the slot and its Metal host name.
 #define STEP_KERNELS(X) \
-    X(expert_choose) X(expert_post) X(expert_scores) X(hc_init) X(hc_inject) X(hc_inject3)\
+    X(expert_choose) X(expert_post) X(step_expert_norm) X(expert_scores) X(hc_init) X(hc_inject) X(hc_inject3)\
     X(hc_inject4) X(hc_inject40) X(hc_inject_bf16) X(hc_mix) X(hc_norm) X(hc_silu)\
     X(head_bound5) X(head_bound6) X(head_bound8) X(head_input) X(head_second) X(head_cut) X(head_norm5) X(head_norm6)\
     X(head_norm8) X(head_refine5) X(head_refine6) X(head_refine8) X(ple_mix) X(qsa)\
@@ -250,6 +261,7 @@ struct StepPipelines {
     bool ready=false;
     explicit StepPipelines(id<MTLLibrary> lib) {
         for(size_t i=0;i<std::size(stepNames);++i) {
+            if(i==size_t(StepOp::step_expert_norm) && stepSchedule()==StepSchedule::Default) continue;
             if(!moeTilesEnabled() && i>=size_t(StepOp::step_quad4) && i<=size_t(StepOp::step_short23)) continue;
             if(i==size_t(StepOp::step_scores4) && !routedEnabled() && !moeTilesEnabled()) continue;
             if(stepTiles()==StepTiles::Off && (i==size_t(StepOp::step_qk) || i==size_t(StepOp::step_pv))) continue;

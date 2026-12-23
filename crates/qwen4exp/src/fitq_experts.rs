@@ -148,6 +148,7 @@ fn check_threads(n: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, target_os = "linux", feature = "npu-prefill"))]
 fn reserve(space: &mut u64, bytes: u64) -> bool {
     if bytes > *space {
         return false;
@@ -196,7 +197,7 @@ fn reserve_expert(
     true
 }
 impl<'a> CpuTeam<'a> {
-    #[cfg(all(test, target_arch = "aarch64"))]
+    #[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
     pub(crate) fn for_test(pool: &'a sched::Pool) -> Self {
         Self {
             pool,
@@ -662,6 +663,7 @@ pub struct Experts<'a> {
     tasks: Vec<Vec<usize>>,
     groups: Vec<(&'a [u8], Vec<Activation128>)>,
     stride: usize,
+    #[cfg(any(target_os = "linux", feature = "npu-prefill"))]
     pub(super) routed_stripes: Option<usize>,
     descriptors: Vec<[ExpertProjDesc; 3]>,
     matrices: Vec<[Matrix<'a>; 3]>,
@@ -814,6 +816,7 @@ impl<'a> Experts<'a> {
             tasks: Vec::new(),
             groups: Vec::new(),
             stride,
+            #[cfg(any(target_os = "linux", feature = "npu-prefill"))]
             routed_stripes: None,
             descriptors,
             matrices,
