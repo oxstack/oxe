@@ -329,7 +329,7 @@ pub enum Hmx {
     W4A8,
 }
 
-// Row sharing keeps CPU copies of up to 3090 MiB of device weights,
+// Row sharing keeps CPU copies of up to 3.5 GiB of device weights,
 // plus quantization scales and alignment.
 const SPLIT_RESERVE: u64 = 4 << 30;
 fn klein_cpu_rows() -> u32 {
@@ -338,6 +338,25 @@ fn klein_cpu_rows() -> u32 {
         .and_then(|v| v.parse().ok())
         .filter(|&n| n <= 35)
         .unwrap_or(0)
+}
+
+// Switching the final blocks between CPU and HMX changes rounding.
+// Include this choice in the warm weight key even on encoder cache hits.
+fn klein_full_hmx(mode: &str, split: u32, setting: Option<&str>) -> bool {
+    match setting {
+        Some("1") => true,
+        None | Some("auto") => mode == "turbo" && split == 0,
+        _ => false,
+    }
+}
+
+#[test]
+fn klein_placement_isolates_fast() {
+    assert!(!klein_full_hmx("fast", 0, None));
+    assert!(klein_full_hmx("turbo", 0, None));
+    assert!(!klein_full_hmx("turbo", 10, None));
+    assert!(!klein_full_hmx("turbo", 0, Some("0")));
+    assert!(klein_full_hmx("fast", 0, Some("1")));
 }
 
 fn klein_hmx_budget(meminfo: &str) -> usize {
@@ -350,6 +369,9 @@ fn klein_hmx_budget(meminfo: &str) -> usize {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .and_then(|kb| kb.checked_mul(1024))
         .unwrap_or_default();
+    if available >= 12 << 30 && usize::BITS >= 64 {
+        return (4096u64 << 20) as usize;
+    }
     available
         .saturating_sub(6 << 30)
         .clamp(768 << 20, 3090 << 20) as usize
@@ -359,7 +381,7 @@ fn klein_hmx_budget(meminfo: &str) -> usize {
 fn klein_hmx_budget_tracks_available_memory() {
     assert_eq!(
         klein_hmx_budget("MemTotal: 33554432 kB\nMemAvailable: 24000000 kB"),
-        3090 << 20
+        (4096u64 << 20) as usize
     );
     assert_eq!(klein_hmx_budget("MemAvailable: 8388608 kB"), 2048 << 20);
     for info in ["", "MemAvailable: 1024 kB", "MemAvailable: invalid kB"] {
@@ -378,15 +400,22 @@ pub fn klein_npu_default() -> bool {
 }
 
 /// Omission keeps a portable manifest eligible for later device upgrades.
-pub fn klein_manifest(mut manifest: Value) -> Value {
-    if klein_npu_default() {
-        for key in ["npu_encoder", "npu_dit"] {
-            if manifest.get(key).is_none() {
-                manifest[key] = json!(true);
-            }
+pub fn klein_manifest(manifest: Value) -> Value {
+    manifest
+}
+
+fn klein_device(requested: bool) -> Result<Option<Box<dyn oxn::Backend>>> {
+    if !requested {
+        return Ok(None);
+    }
+    match open_hmx() {
+        Ok(dev) => Ok(Some(dev)),
+        Err(e) if std::env::var("OXE_KLEIN_REQUIRE_HMX").as_deref() == Ok("1") => Err(e),
+        Err(e) => {
+            eprintln!("Klein using CPU fallback ({e})");
+            Ok(None)
         }
     }
-    manifest
 }
 
 fn open_hmx() -> Result<Box<dyn oxn::Backend>> {
@@ -1025,23 +1054,26 @@ impl Job {
                         edit: false,
                         w4: false,
                     };
-                    let te = stages.conditioning(key, || {
-                        let backend = if *npu_encoder && packed_cpu {
-                            qwen3_te::TeBackend::NpuGgml {
-                                backend: open_hmx()?,
-                                opts: qwen3_te::npu::NpuOpts {
-                                    weights: oxn::wfmt::WFmt::W8,
-                                    budget_bytes: 320 << 20,
-                                    kc_max: 0,
-                                    pack_threads: threads,
-                                    io_threads: threads,
-                                },
-                            }
-                        } else if packed_cpu {
-                            qwen3_te::TeBackend::CpuAuto
-                        } else {
-                            qwen3_te::TeBackend::CpuF32
-                        };
+                    let mut fallback = false;
+                    let te = stages.conditioning(key.clone(), || {
+                        let backend =
+                            if let Some(backend) = klein_device(*npu_encoder && packed_cpu)? {
+                                qwen3_te::TeBackend::NpuGgml {
+                                    backend,
+                                    opts: qwen3_te::npu::NpuOpts {
+                                        weights: oxn::wfmt::WFmt::W8,
+                                        budget_bytes: 320 << 20,
+                                        kc_max: 0,
+                                        pack_threads: threads,
+                                        io_threads: threads,
+                                    },
+                                }
+                            } else if packed_cpu {
+                                fallback = *npu_encoder;
+                                qwen3_te::TeBackend::CpuAuto
+                            } else {
+                                qwen3_te::TeBackend::CpuF32
+                            };
                         let te = qwen3_te::encode_prompt(
                             text_encoder,
                             &self.prompt,
@@ -1056,6 +1088,10 @@ impl Job {
                             ctx_dim: te.ctx_dim,
                         })
                     })?;
+                    // Never reuse CPU output under the accelerated encoder key.
+                    if fallback {
+                        stages.forget_conditioning(&key);
+                    }
                     let inp = crate::FlowInputs {
                         n_img: count,
                         n_txt: te.n,
@@ -1100,6 +1136,11 @@ impl Job {
                             );
                         }
                         let cpu_rows_pct = if *npu_dit { klein_cpu_rows() } else { 0 };
+                        let full = klein_full_hmx(
+                            mode,
+                            cpu_rows_pct,
+                            std::env::var("OXE_KLEIN_FULL_HMX").ok().as_deref(),
+                        );
                         let retain = if cpu_rows_pct > 0 {
                             stages.can_keep_split()
                         } else {
@@ -1113,8 +1154,9 @@ impl Job {
                             {
                                 Some(w)
                             }
-                            Some(Transformer::NpuPacked(k, dim, pct, w))
+                            Some(Transformer::NpuPacked(k, dim, pct, was_full, w))
                                 if *npu_dit
+                                    && was_full == full
                                     && pct == cpu_rows_pct
                                     && k == key
                                     && dim == te.ctx_dim =>
@@ -1131,15 +1173,21 @@ impl Job {
                             let src = GgufSource(&g);
                             crate::full_ref::check_klein(&src, te.ctx_dim)?;
                             // FastModel panels the linears while preserving global attention.
-                            let device = if *npu_dit {
-                                Some((
-                                    open_hmx()?,
+                            let device = klein_device(*npu_dit)?.map(|backend| {
+                                let mut budget_bytes = klein_hmx_budget(
+                                    std::fs::read_to_string("/proc/meminfo")
+                                        .as_deref()
+                                        .unwrap_or_default(),
+                                );
+                                if !full {
+                                    budget_bytes = budget_bytes.min(3090 << 20);
+                                }
+                                // 2048-token FP16 panels. The widest input is h+mlp,
+                                // and the widest output is 3*h+2*mlp.
+                                (
+                                    backend,
                                     image_dit::npu::NpuConfig {
-                                        budget_bytes: klein_hmx_budget(
-                                            std::fs::read_to_string("/proc/meminfo")
-                                                .as_deref()
-                                                .unwrap_or_default(),
-                                        ),
+                                        budget_bytes,
                                         kc_max: 3072,
                                         ycol: true,
                                         pack_threads: threads,
@@ -1147,13 +1195,11 @@ impl Job {
                                         weights: oxn::wfmt::WFmt::W8,
                                         max_blob_bytes: 0,
                                         audit: false,
-                                        act_bytes: 0,
-                                        out_bytes: 0,
+                                        act_bytes: 48 << 20,
+                                        out_bytes: 108 << 20,
                                     },
-                                ))
-                            } else {
-                                None
-                            };
+                                )
+                            });
                             FastModel::from_source_hmx(
                                 &src,
                                 pool,
@@ -1169,14 +1215,15 @@ impl Job {
                             eprintln!("klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.6} reserve_s={:.6} slots={} last_step_calls={} dsp_us={}",
                                 stats.linears,stats.w8a8_linears,stats.cpu_linears,stats.weights_bytes,stats.pack_s,stats.reserve_s,stats.mapped_slots,stats.calls,stats.dsp_us);
                         }
+                        let accelerated = model.npu_stats().is_some();
                         let packed = model.into_packed();
                         stages
                             .events
                             .push(json!({"stage":"dit","hit":hit,"ms":load_ms}));
                         if retain {
                             let packed = Box::new(packed);
-                            stages.transformer = Some(if *npu_dit {
-                                Transformer::NpuPacked(key, te.ctx_dim, cpu_rows_pct, packed)
+                            stages.transformer = Some(if accelerated {
+                                Transformer::NpuPacked(key, te.ctx_dim, cpu_rows_pct, full, packed)
                             } else {
                                 Transformer::Packed(key, te.ctx_dim, packed)
                             });
@@ -1450,6 +1497,7 @@ fn memory_budget_scales_with_output_and_reference() {
 fn klein_manifest_defaults_and_opt_out() {
     let mut raw =
         json!({"architecture":"flux2-klein","transformer":"d","vae":"v","text_encoder":"t"});
+    assert_eq!(klein_manifest(raw.clone()), raw);
     for value in [raw.clone(), klein_manifest(raw.clone())] {
         let Manifest::Klein {
             npu_encoder,

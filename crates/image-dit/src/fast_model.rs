@@ -668,7 +668,23 @@ fn norm_mod_quant(
     let plan = even_split(n.div_ceil(G), pool.nthreads());
     pool.run_job(&|ctx| {
         let mut buf = vec![0.0f32; h];
+        #[cfg(target_arch = "aarch64")]
+        let mut odd = vec![0.; h];
         for g in plan[ctx.tid].clone() {
+            #[cfg(target_arch = "aarch64")]
+            if let Some(a) = dst
+                .npu
+                .as_ref()
+                .filter(|_| dst.audit.is_none() && (g + 1) * G <= dst.n_npu)
+            {
+                for t in (g * G..(g + 1) * G).step_by(2) {
+                    layer_norm_modulate(&x[t * h..][..h], shift, scale, &mut buf);
+                    layer_norm_modulate(&x[(t + 1) * h..][..h], shift, scale, &mut odd);
+                    // SAFETY: G is eight. The worker owns both complete rows.
+                    unsafe { a.put_pair(t, &buf, &odd) };
+                }
+                continue;
+            }
             for t in g * G..((g + 1) * G).min(n) {
                 let row = &x[t * h..(t + 1) * h];
                 layer_norm_modulate(row, shift, scale, &mut buf);
@@ -709,6 +725,22 @@ fn quant_rows(
     k0: usize,
 ) {
     let t_run = Instant::now();
+    if let Some(a) = dst
+        .npu
+        .as_ref()
+        .filter(|_| dst.audit.is_none() && dst.n_npu == n && n.is_multiple_of(32))
+    {
+        let plan = even_split(n / 32, pool.nthreads());
+        pool.run_job(&|ctx| {
+            for rt in plan[ctx.tid].clone() {
+                let rows = &src[(off + rt * 32) * width..][..32 * width];
+                // SAFETY: each worker owns complete disjoint row tiles.
+                unsafe { a.put_tile_rows(rt, k0, width, rows) };
+            }
+        });
+        clk_add(&clk.quant, t_run);
+        return;
+    }
     let plan = even_split(n.div_ceil(G), pool.nthreads());
     pool.run_job(&|ctx| {
         for g in plan[ctx.tid].clone() {
@@ -736,6 +768,9 @@ struct HeadStore {
 
 /// q, k, v of all heads for `n` tokens: int8, or (F-IMG-ATTN) f16/f32 in `float` with `heads` empty.
 struct AttnStore {
+    // Optional post-RoPE rows for the explicit Vulkan experiment. Retain
+    // the regular store so a failed dispatch can fall back immediately.
+    gpu: Option<(AlignedBytes, bool)>,
     heads: Vec<HeadStore>,
     float: Option<FloatStore>,
     n: usize,
@@ -753,7 +788,7 @@ impl AttnStore {
         } else {
             None
         };
-        let heads = (0..if float.is_some() { 0 } else { heads })
+        let heads: Vec<_> = (0..if float.is_some() { 0 } else { heads })
             .map(|_| HeadStore {
                 q: Packed::zeroed(n, hd, hd),
                 k: Packed::zeroed(n, hd, hd),
@@ -761,7 +796,18 @@ impl AttnStore {
                 sv: AlignedBytes::zeroed(n_pad * 4),
             })
             .collect();
+        let gpu = if hd == 128 && heads.len() == 24 && n == 4608 && oxe_gpu::image::enabled() {
+            match std::env::var("OXE_KLEIN_VULKAN_ATTN").as_deref() {
+                Ok(p @ ("f16" | "f32")) => {
+                    Some((AlignedBytes::zeroed(3 * 24 * n * 128 * 4), p == "f16"))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         AttnStore {
+            gpu,
             heads,
             float,
             n,
@@ -806,6 +852,18 @@ impl AttnStore {
             }
             return;
         }
+        if let Some((buf, _)) = &self.gpu {
+            assert!(head < 24 && t < self.n);
+            let off = ((usize::from(!is_q) * 24 + head) * self.n + t) * 128;
+            // SAFETY: the producer owns this complete (Q/K,head,token) row.
+            unsafe {
+                buf.as_ptr()
+                    .cast_mut()
+                    .cast::<f32>()
+                    .add(off)
+                    .copy_from_nonoverlapping(vals.as_ptr(), 128);
+            }
+        }
         let dst = if is_q {
             &self.heads[head].q
         } else {
@@ -825,6 +883,18 @@ impl AttnStore {
             return;
         }
         let hs = &self.heads[head];
+        if let Some((buf, _)) = &self.gpu {
+            assert!(t < self.n);
+            let off = ((48 + head) * self.n + t) * 128;
+            // SAFETY: the producer owns this complete (V,head,token) row.
+            unsafe {
+                buf.as_ptr()
+                    .cast_mut()
+                    .cast::<f32>()
+                    .add(off)
+                    .copy_from_nonoverlapping(row[..128].as_ptr(), 128);
+            }
+        }
         let vt = hs.vt.as_ptr() as *mut u8;
         let mut codes = [0i8; 512];
         if self.hd <= codes.len() {
@@ -859,6 +929,14 @@ impl AttnStore {
 /// int8 flash attention; writes `out[t * h + head * hd + d]` for all tokens (`h = heads * hd`).
 #[expect(clippy::needless_range_loop)]
 fn attention(pool: &Workers, store: &AttnStore, key_chunk: usize, out: &mut [f32]) {
+    if let Some((buf, half)) = &store.gpu {
+        // SAFETY: all producer jobs have joined. Storage is f32 aligned.
+        let qkv = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<f32>(), buf.len() / 4) };
+        if oxe_gpu::image::attention128(qkv, 24, store.n, *half, out).is_some() {
+            return;
+        }
+        eprintln!("Klein Vulkan attention unavailable, using CPU");
+    }
     if let Some(fs) = &store.float {
         return attention_float(pool, fs, store.hd, key_chunk, out);
     }
@@ -1347,9 +1425,11 @@ impl<'p> FastModel<'p> {
         prefer_int8: bool,
     ) -> Result<FastModel<'p>, String> {
         let npu = match npu {
-            Some((backend, ncfg)) => {
-                Some(NpuCtx::new(backend, ncfg)?.with_pack_cpus(pool.pinned_cpus()))
-            }
+            Some((backend, ncfg)) => Some(
+                NpuCtx::new(backend, ncfg)?
+                    .with_image_slabs()
+                    .with_pack_cpus(pool.pinned_cpus()),
+            ),
             None => None,
         };
         // dims from the first block that exists (klein always has both kinds; tests may have one)
@@ -1576,7 +1656,7 @@ impl<'p> FastModel<'p> {
                 match self.split_of(lin_npu, n) {
                     Some((n_npu, _)) => {
                         let a = ctx
-                            .act(nl.session, id, n_npu, k, nl.kc)
+                            .act_zero_pad(nl.session, id, n_npu, k, nl.kc)
                             .unwrap_or_else(|e| panic!("npu activation: {e}"));
                         ActBuf {
                             packed: Some(Packed::zeroed(n, k, chunk)),
@@ -1587,7 +1667,7 @@ impl<'p> FastModel<'p> {
                     }
                     None => {
                         let a = ctx
-                            .act(nl.session, id, n, k, nl.kc)
+                            .act_zero_pad(nl.session, id, n, k, nl.kc)
                             .unwrap_or_else(|e| panic!("npu activation: {e}"));
                         ActBuf {
                             packed: None,
@@ -2138,6 +2218,7 @@ impl<'p> FastModel<'p> {
         self.plain_residual(&st.mlp2, &xh, n_s, gate2, x);
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn single_block(
         &self,
         sb: &Single,
@@ -2146,6 +2227,9 @@ impl<'p> FastModel<'p> {
         pe: &[f32],
         m: &[f32],
         attn_secs: &mut f64,
+        store: &AttnStore,
+        attn: &mut [f32],
+        gated: &mut Vec<f32>,
     ) {
         let (h, hd, mlp) = (self.hidden, self.hd, self.mlp);
         let (shift, scale, gate) = (&m[..h], &m[h..2 * h], &m[2 * h..3 * h]);
@@ -2153,20 +2237,17 @@ impl<'p> FastModel<'p> {
         // buffer 0: linear1's input; buffer 1: linear2's input (filled during linear1)
         // Only linears are panelled. All rows share one attention store.
         // Preserve the gated MLP branch across reuse of the DMA buffers.
-        let panel = if self.npu.is_some() {
+        let panel = if sb.lin1.npu.is_some() || sb.lin2.npu.is_some() {
             self.panel_rows().min(n)
         } else {
             n
         };
-        let mut gated = if panel < n {
-            vec![0f32; n.checked_mul(mlp).expect("MLP scratch overflow")]
-        } else {
-            Vec::new()
-        };
+        if panel < n {
+            gated.resize(n.checked_mul(mlp).expect("MLP scratch overflow"), 0.);
+        }
         let scratch = SyncPtr(gated.as_mut_ptr());
-        let store = AttnStore::new(self.heads, hd, n, self.cfg.attn_prec);
-        let x2 = self.act_for(sb.lin2.npu.as_ref(), 1, panel, h + mlp, self.cfg.chunk2);
-        let mut attn = vec![0.0f32; n * h];
+        let mut x2 = (panel == n)
+            .then(|| self.act_for(sb.lin2.npu.as_ref(), 1, panel, h + mlp, self.cfg.chunk2));
         clk_add(&self.clk.alloc, t_al);
         for (i, rows) in x.chunks(panel * h).enumerate() {
             let count = rows.len() / h;
@@ -2202,7 +2283,7 @@ impl<'p> FastModel<'p> {
                         UnitKind::Mlp(u) => {
                             sinks::silu_gate(&row[..2 * u_len], &mut vals[..u_len]);
                             if panel == n {
-                                x2.put(t, h + u * u_len, &vals[..u_len]);
+                                x2.as_ref().unwrap().put(t, h + u * u_len, &vals[..u_len]);
                             } else {
                                 // Each delivered token/unit owns this distinct in-bounds slice.
                                 scratch
@@ -2216,19 +2297,20 @@ impl<'p> FastModel<'p> {
             });
         }
         let t0 = Instant::now();
-        attention(self.pool, &store, self.cfg.key_chunk, &mut attn);
+        attention(self.pool, store, self.cfg.key_chunk, attn);
         *attn_secs += t0.elapsed().as_secs_f64();
-        let t_al = Instant::now();
-        drop(store);
-        clk_add(&self.clk.alloc, t_al);
         for (i, rows) in x.chunks_mut(panel * h).enumerate() {
             let count = rows.len() / h;
             let tail = (count != panel)
                 .then(|| self.act_for(sb.lin2.npu.as_ref(), 1, count, h + mlp, self.cfg.chunk2));
-            let dst = tail.as_ref().unwrap_or(&x2);
-            quant_rows(self.pool, &self.clk, &attn, i * panel, h, count, dst, 0);
+            let dst = tail.as_ref().unwrap_or_else(|| {
+                x2.get_or_insert_with(|| {
+                    self.act_for(sb.lin2.npu.as_ref(), 1, panel, h + mlp, self.cfg.chunk2)
+                })
+            });
+            quant_rows(self.pool, &self.clk, attn, i * panel, h, count, dst, 0);
             if panel < n {
-                quant_rows(self.pool, &self.clk, &gated, i * panel, mlp, count, dst, h);
+                quant_rows(self.pool, &self.clk, gated, i * panel, mlp, count, dst, h);
             }
             self.plain_residual(&sb.lin2, dst, count, gate, rows);
         }
@@ -2286,13 +2368,17 @@ impl DitBackend for FastModel<'_> {
         let m_single = self.mod_single.apply(self.pool, &sv);
         times.embed = t0.elapsed().as_secs_f64();
 
+        // Every block replaces all live Q/K/V rows. Padding stays zero.
+        let store = AttnStore::new(self.heads, hd, n, self.cfg.attn_prec);
+        let mut attn = vec![0.; n * h];
+        let mut gated = Vec::new();
         // double blocks
         let t0 = Instant::now();
         for db in &self.doubles {
             if self.cancelled() {
                 return vec![0.0; n_img * self.final_lin.rows];
             }
-            let store = AttnStore::new(self.heads, hd, n, self.cfg.attn_prec);
+
             self.stream_qkv(
                 &db.txt,
                 &txt,
@@ -2313,11 +2399,11 @@ impl DitBackend for FastModel<'_> {
                 &input.pe,
                 &store,
             );
-            let mut attn = vec![0.0f32; n * h];
+
             let ta = Instant::now();
             attention(self.pool, &store, self.cfg.key_chunk, &mut attn);
             times.attention += ta.elapsed().as_secs_f64();
-            drop(store);
+
             self.stream_post(&db.img, &mut img, n_img, n_txt, &attn, &m_img);
             self.stream_post(&db.txt, &mut txt, n_txt, 0, &attn, &m_txt);
         }
@@ -2332,10 +2418,21 @@ impl DitBackend for FastModel<'_> {
             if self.cancelled() {
                 return vec![0.0; n_img * self.final_lin.rows];
             }
-            self.single_block(sb, &mut x, n, &input.pe, &m_single, &mut times.attention);
+            self.single_block(
+                sb,
+                &mut x,
+                n,
+                &input.pe,
+                &m_single,
+                &mut times.attention,
+                &store,
+                &mut attn,
+                &mut gated,
+            );
         }
         times.single_blocks = t0.elapsed().as_secs_f64();
 
+        drop((store, attn, gated));
         // final layer on the image tokens (f32)
         let t0 = Instant::now();
         let ada = self.final_ada.apply(self.pool, &sv);
@@ -2398,6 +2495,49 @@ impl FastModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a 128-lane Vulkan device"]
+    fn vulkan_matches_float_attention() {
+        let cpus = sched::online_allowed_cpus();
+        let pool = Pool::new(&cpus[..cpus.len().min(4)], Duration::ZERO).unwrap();
+        let n = 128;
+        let len = n * 128;
+        let x: Vec<_> = (0..len * 3)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.27)
+            .collect();
+        for prec in [AttnPrec::F32, AttnPrec::F16] {
+            let store = AttnStore::new(1, 128, n, prec);
+            let fs = store.float.as_ref().unwrap();
+            for t in 0..n {
+                let row = |i: usize| &x[i * len + t * 128..][..128];
+                // SAFETY: single writer to complete rows before attention.
+                unsafe {
+                    fs.put_q(0, t, row(0));
+                    fs.put_k(0, t, row(1));
+                    fs.put_v(0, t, row(2));
+                }
+            }
+            let mut expected = vec![0.; len];
+            attention(&pool, &store, 64, &mut expected);
+            let mut actual = vec![0.; len];
+            oxe_gpu::image::attention128(&x, 1, n, prec == AttnPrec::F16, &mut actual).unwrap();
+            let worst = expected
+                .iter()
+                .zip(actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            eprintln!("{prec:?} maximum absolute error {worst}");
+            assert!(
+                worst
+                    < if prec == AttnPrec::F16 {
+                        0.001
+                    } else {
+                        0.00001
+                    }
+            );
+        }
+    }
 
     #[test]
     fn parallel_pack_matches_serial_with_permutation_and_tail() {

@@ -2,6 +2,7 @@
 //! window, so the same weight mappings can be overwritten after each run.
 use super::{pack_w8a8_rows_blob, DenseWFmt, NpuConfig, NpuCtx, WeightRows};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,15 +77,46 @@ impl Cache {
         ))
     }
 
-    fn load(path: &Path, dst: &mut [u8]) -> std::io::Result<bool> {
+    fn load(
+        path: &Path,
+        dst: &mut [u8],
+        verified: &mut HashMap<PathBuf, Stamp>,
+    ) -> std::io::Result<bool> {
         let mut file = std::fs::File::open(path)?;
         if file.metadata()?.len() != dst.len() as u64 + 32 {
             return Ok(false);
         }
         let mut check = [0; 32];
         file.read_exact(&mut check)?;
-        file.read_exact(dst)?;
-        Ok(check == Self::digest(path, dst))
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileExt, MetadataExt};
+            let stamp = || -> std::io::Result<Stamp> {
+                let m = file.metadata()?;
+                Ok((m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len(), check))
+            };
+            let before = stamp()?;
+            file.read_exact_at(dst, 32)?;
+            if stamp()? != before {
+                return Ok(false);
+            }
+            if verified.get(path) == Some(&before) {
+                return Ok(true);
+            }
+            if check != Self::digest(path, dst) {
+                return Ok(false);
+            }
+            if verified.len() < 512 {
+                verified.insert(path.to_owned(), before);
+            }
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = verified;
+            file.read_exact(dst)?;
+            Ok(check == Self::digest(path, dst))
+        }
     }
     // Hash disjoint ranges in parallel. Fixed partitioning makes the file
     // portable across different worker counts and CPU affinity masks.
@@ -111,12 +143,73 @@ impl Cache {
     }
 }
 
+type Stamp = (u64, u64, i64, i64, u64, [u8; 32]);
+type Record = (String, usize, usize, usize, usize, usize, usize);
+
+#[derive(Default)]
+struct HostWeights {
+    data: HashMap<Record, Vec<u8>>,
+    used: u64,
+}
+impl HostWeights {
+    fn room(&mut self, bytes: usize) -> bool {
+        let available = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|info| {
+                info.lines()
+                    .find_map(|l| l.strip_prefix("MemAvailable:"))?
+                    .trim()
+                    .strip_suffix("kB")?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+            .saturating_mul(1024);
+        // MemAvailable is host-wide. A service can have a lower memory.max
+        // at any ancestor of its cgroup v2 directory.
+        let mut available = available;
+        if let Ok(group) = std::fs::read_to_string("/proc/self/cgroup") {
+            if let Some(path) = group.lines().find_map(|l| l.strip_prefix("0::/")) {
+                for part in Path::new(path).ancestors() {
+                    let dir = Path::new("/sys/fs/cgroup").join(part);
+                    let read = |name: &str| {
+                        std::fs::read_to_string(dir.join(name))
+                            .ok()?
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                    };
+                    if let Some(cap) = read("memory.max") {
+                        available = available
+                            .min(cap.saturating_sub(read("memory.current").unwrap_or(cap)));
+                    }
+                }
+            }
+        }
+        self.admit(available, bytes)
+    }
+    fn admit(&mut self, available: u64, bytes: usize) -> bool {
+        if available < 6 << 30 {
+            self.data.clear();
+            self.used = 0;
+            return false;
+        }
+        available >= (6 << 30) + bytes as u64
+            && self.used + bytes as u64 <= 10 << 30
+            && self.data.len() < 512
+    }
+}
+
 struct Pending {
     file: PathBuf,
     worker: std::thread::JoinHandle<Option<Vec<u8>>>,
 }
 
 pub struct Window {
+    host: Option<HostWeights>,
+    pool: Option<sched::DetachedPool>,
+    verified: HashMap<PathBuf, Stamp>,
     next: Option<(PathBuf, usize)>,
     pending: Option<Pending>,
     ctx: NpuCtx,
@@ -163,6 +256,9 @@ impl Window {
             return Err("dense W8A8 unavailable".into());
         }
         Ok(Self {
+            host: None,
+            pool: None,
+            verified: HashMap::new(),
             next: None,
             pending: None,
             ctx,
@@ -198,6 +294,21 @@ impl Window {
         Ok(w)
     }
 
+    /// Enable only for a single request with immutable, uniquely named weights.
+    pub fn cache_image_weights(&mut self) {
+        if self.fp16 || self.w4.is_some() {
+            return;
+        }
+        if self.cache.is_none() && std::env::var("OXE_IDEOGRAM_RAM_CACHE").as_deref() != Ok("0") {
+            self.host = Some(HostWeights::default());
+        }
+        let mut cpus = sched::online_allowed_cpus();
+        cpus.truncate(self.ctx.cfg.pack_threads);
+        if cpus.len() > 1 {
+            self.pool = sched::DetachedPool::new(&cpus, std::time::Duration::ZERO).ok();
+        }
+    }
+
     /// Cap staging and packing parallelism. Zero retains the host default.
     pub fn limit_workers(&mut self, pack: usize, io: usize) {
         if pack > 0 {
@@ -208,12 +319,14 @@ impl Window {
         }
     }
 
-    /// Stage at most one validated host record during the following publish.
+    /// W4 stages one validated record. W8 reads directly into the mapped slab.
     /// A change in execution order (e.g. a Taylor skip) discards that record.
     pub fn hint_next(&mut self, key: &str, k: usize, o: usize) {
         self.next = None;
-        if self.fp16
-            || !(128..=13824).contains(&k)
+        let Some(k_blk) = self.w4 else {
+            return;
+        };
+        if !(128..=13824).contains(&k)
             || !(32..=13824).contains(&o)
             || !k.is_multiple_of(128)
             || !o.is_multiple_of(32)
@@ -221,10 +334,7 @@ impl Window {
             return;
         }
         if let Some(cache) = &self.cache {
-            let bytes = self.w4.map_or_else(
-                || crate::w8a8_weight_bytes(o as u32, k as u32, 128),
-                |k_blk| DenseWFmt::W4A8 { k_blk }.strip_bytes(k) * (o / 32),
-            );
+            let bytes = DenseWFmt::W4A8 { k_blk }.strip_bytes(k) * (o / 32);
             if bytes <= 128 << 20 {
                 self.next = Some((cache.record(key, (o, k), (k, 0, 0), bytes), bytes));
             }
@@ -239,7 +349,9 @@ impl Window {
             let src = file.clone();
             let worker = std::thread::Builder::new().spawn(move || {
                 let mut data = vec![0; len];
-                Cache::load(&src, &mut data).ok()?.then_some(data)
+                Cache::load(&src, &mut data, &mut HashMap::new())
+                    .ok()?
+                    .then_some(data)
             });
             if let Ok(worker) = worker {
                 self.pending = Some(Pending { file, worker });
@@ -309,6 +421,18 @@ impl Window {
                 None,
                 1,
                 |dst, kc, c, ot, threads, cpus| {
+                    let mut insert = None;
+                    if let Some(host) = self.host.as_mut().filter(|_| key.len() <= 512) {
+                        let id = (key.to_owned(), o, k, kc, c, ot, dst.len());
+                        let room = host.room(dst.len());
+                        if let Some(data) = host.data.get(&id) {
+                            dst.copy_from_slice(data);
+                            return Ok(0);
+                        }
+                        if room {
+                            insert = Some(id);
+                        }
+                    }
                     let file = self
                         .cache
                         .as_ref()
@@ -324,7 +448,7 @@ impl Window {
                     }
                     if file
                         .as_ref()
-                        .is_some_and(|p| Cache::load(p, dst).unwrap_or(false))
+                        .is_some_and(|p| Cache::load(p, dst, &mut self.verified).unwrap_or(false))
                     {
                         return Ok(0);
                     }
@@ -344,7 +468,16 @@ impl Window {
                         threads,
                         cpus,
                         None,
+                        self.pool.as_ref(),
                     )?;
+                    if let (Some(id), Some(host)) = (insert, &mut self.host) {
+                        let mut data = Vec::new();
+                        if data.try_reserve_exact(dst.len()).is_ok() {
+                            data.extend_from_slice(dst);
+                            host.used += dst.len() as u64;
+                            host.data.insert(id, data);
+                        }
+                    }
                     if let Some(file) = file {
                         if let Err(e) = Cache::save(&file, dst) {
                             eprintln!("Disabling packed weight cache after write failure ({e})");
@@ -414,7 +547,9 @@ impl Window {
                 }
             }
             let mut data = vec![0; len];
-            Cache::load(&file, &mut data).ok()?.then_some(data)
+            Cache::load(&file, &mut data, &mut self.verified)
+                .ok()?
+                .then_some(data)
         };
         let Some(gate) = load(1, k, o) else {
             return Ok(None);
@@ -565,6 +700,20 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_cache_respects_headroom_and_drops_under_pressure() {
+        let mut host = HostWeights::default();
+        assert!(host.admit(12 << 30, 128 << 20));
+        assert!(!host.admit(6 << 30, 1));
+        host.data
+            .insert(("x".into(), 32, 128, 128, 0, 0, 1), vec![1]);
+        host.used = 10 << 30;
+        assert!(!host.admit(20 << 30, 1));
+        assert!(!host.admit(0, 1));
+        assert!(host.data.is_empty());
+        assert_eq!(host.used, 0);
+    }
+
     struct Constant(f32);
     impl WeightRows for Constant {
         fn shape(&self) -> (usize, usize) {
@@ -685,6 +834,65 @@ mod tests {
         std::fs::write(path, vec![0; len + 32]).unwrap();
         assert!(w.cached_ffn_inner(0, &x, None, k, o).unwrap().is_none());
     }
+    #[cfg(feature = "device")]
+    #[test]
+    #[ignore = "requires an attended W8A8 device and 6 GiB of headroom"]
+    fn image_record_round_trip() -> Result<(), String> {
+        const K: usize = 4608;
+        struct Rows(Vec<u8>);
+        impl WeightRows for Rows {
+            fn shape(&self) -> (usize, usize) {
+                (K, K)
+            }
+            fn bf16_row(&self, r: usize) -> Option<&[u8]> {
+                self.0
+                    .as_chunks::<{ 2 * K }>()
+                    .0
+                    .get(r)
+                    .map(|row| row.as_slice())
+            }
+            fn read_row(&self, r: usize, out: &mut [f32]) -> Result<(), String> {
+                for (d, v) in out
+                    .iter_mut()
+                    .zip(self.bf16_row(r).unwrap().as_chunks::<2>().0)
+                {
+                    *d = f32::from_bits((u16::from_le_bytes(*v) as u32) << 16);
+                }
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let x: Vec<_> = (0..33 * K).map(|i| (i % 19) as f32 / 19. - 0.5).collect();
+        let mut expected = None;
+        for disk in [false, true] {
+            let cache = disk.then(|| Cache(dir.path().to_owned()));
+            let mut w = Window::new(Box::new(crate::device::Device::open(1)?), false, cache)?;
+            w.cache_image_weights();
+            let mut rows = Some(Rows(
+                (0..K * K)
+                    .flat_map(|i| {
+                        let v = (i % 257) as f32 / 4096. - 0.03;
+                        ((v.to_bits() >> 16) as u16).to_le_bytes()
+                    })
+                    .collect(),
+            ));
+            for i in 0..3 {
+                let start = std::time::Instant::now();
+                let y = w.project(
+                    "matrix",
+                    &x,
+                    K,
+                    K,
+                    || rows.take().ok_or("unexpected repack".into()),
+                    None,
+                )?;
+                eprintln!("disk={disk} pass={i} elapsed={:?}", start.elapsed());
+                assert_eq!(&y, expected.get_or_insert_with(|| y.clone()));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn reuse_validates_cache_and_replaces_stale_cma() {
         let dir = tempfile::tempdir().unwrap();
@@ -733,7 +941,7 @@ mod tests {
         };
         w.hint_next("one", 128, 32);
         assert_eq!(first, hit(&mut w));
-        assert!(w.pending.is_some());
+        assert!(w.pending.is_none());
         assert_eq!(first, hit(&mut w));
         assert!(w.pending.is_none());
         drop(w);

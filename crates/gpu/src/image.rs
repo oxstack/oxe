@@ -5,6 +5,8 @@ pub mod metal;
 use super::*;
 use half::{f16, slice::HalfFloatSliceExt};
 
+const ATTN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/image_attn.spv"));
+const ATTN_HALF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/image_attn_half.spv"));
 const CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/conv.spv"));
 const QCOOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qcoop.spv"));
 const QTILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qtile.spv"));
@@ -74,7 +76,7 @@ fn open(code: &'static [u8], lengths: [usize; 3], groups: [u32; 2]) -> Option<Qu
         code,
         lengths,
         Some(groups),
-        code != CONV,
+        code != CONV && code != ATTN,
         code == COOP || code == QCOOP,
     )
 }
@@ -126,6 +128,21 @@ pub(super) fn open_compute(
                     .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
                     .map(|q| (p, q as u32))
             })?;
+        if code == ATTN || code == ATTN_HALF {
+            let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
+            i.get_physical_device_properties2(
+                p,
+                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sub),
+            );
+            if sub.subgroup_size != 128
+                || !sub.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+                || !sub
+                    .supported_operations
+                    .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+            {
+                return None;
+            }
+        }
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.])];
@@ -211,6 +228,11 @@ fn resident() -> std::sync::MutexGuard<'static, Option<Resident>> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Release the shared image queue and its high-water buffers.
+pub fn evict() {
+    *resident() = None;
 }
 
 fn acquire<'a>(
@@ -418,7 +440,10 @@ fn gemm(
         let a = unsafe { &mut q.mapped::<f16>(0)[8..] };
         a[..input.len()].convert_from_f32_slice(input);
         a[input.len()..input.len().next_multiple_of(32 * k)].fill(f16::ZERO);
-        q.dispatch().ok()?;
+        if q.dispatch().is_err() {
+            *slot = None;
+            return None;
+        }
         q.read(0, output);
         if output.iter().any(|v| !v.is_finite()) {
             return None;
@@ -427,9 +452,98 @@ fn gemm(
     Some(out)
 }
 
+/// Non-causal attention with scaled Q. Input is [Q/K/V,head,token,128],
+/// output is [token,head,128]. The caller owns CPU fallback.
+pub fn attention128(
+    qkv: &[f32],
+    heads: usize,
+    n: usize,
+    half: bool,
+    out: &mut [f32],
+) -> Option<()> {
+    if !(1..=24).contains(&heads) || !(32..=4608).contains(&n) || !n.is_multiple_of(32) {
+        return None;
+    }
+    let len = heads * n * 128;
+    if qkv.len() != 3 * len || out.len() != len {
+        return None;
+    }
+    let bytes = len * if half { 2 } else { 4 };
+    let mut slot = resident();
+    let q = acquire(
+        &mut slot,
+        if half { ATTN_HALF } else { ATTN },
+        None,
+        [16 + bytes, 2 * bytes, 4 * len],
+        [(n / 32) as u32, heads as u32],
+    )?;
+    q.shape([n, heads, 0, 0]);
+    for (i, src) in [&qkv[..len], &qkv[len..]].into_iter().enumerate() {
+        let offset = if i == 0 { 16 } else { 0 };
+        // SAFETY: the checked layout above includes the binding zero header.
+        unsafe {
+            if half {
+                q.mapped::<f16>(i)[offset / 2..][..src.len()].convert_from_f32_slice(src);
+            } else {
+                q.mapped::<f32>(i)[offset / 4..][..src.len()].copy_from_slice(src);
+            }
+        }
+    }
+    if q.dispatch().is_err() {
+        *slot = None;
+        return None;
+    }
+    q.read(0, out);
+    out.iter().all(|x| x.is_finite()).then_some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a 128-lane Vulkan device"]
+    fn bidirectional_attention() {
+        for half in [false, true] {
+            for n in [96, 32] {
+                let len = 2 * n * 128;
+                let x: Vec<_> = (0..3 * len)
+                    .map(|i| ((i as f32) * 0.031).sin() * 0.3)
+                    .collect();
+                let mut out = vec![0.; len];
+                attention128(&x, 2, n, half, &mut out).unwrap();
+                let mut worst = 0f32;
+                for h in 0..2 {
+                    for t in 0..n {
+                        let q = &x[(h * n + t) * 128..][..128];
+                        let weights: Vec<_> = (0..n)
+                            .map(|j| {
+                                q.iter()
+                                    .zip(&x[len + (h * n + j) * 128..])
+                                    .map(|(a, b)| a * b)
+                                    .sum::<f32>()
+                                    .exp()
+                            })
+                            .collect();
+                        let sum = weights.iter().sum::<f32>();
+                        for d in 0..128 {
+                            let expected = weights
+                                .iter()
+                                .enumerate()
+                                .map(|(j, w)| w * x[2 * len + (h * n + j) * 128 + d])
+                                .sum::<f32>()
+                                / sum;
+                            worst = worst.max((expected - out[(t * 2 + h) * 128 + d]).abs());
+                        }
+                    }
+                }
+                eprintln!("attention n={n} half={half} max_error={worst}");
+                assert!(worst < if half { 0.0005 } else { 0.00001 });
+            }
+        }
+        evict();
+    }
+
     #[test]
     fn invalid_shapes_fall_back_before_upload() {
         assert!(project(&[], &[], usize::MAX, 32).is_none());

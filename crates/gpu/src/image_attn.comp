@@ -1,0 +1,59 @@
+#version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef HALF
+#extension GL_EXT_shader_16bit_storage : require
+#define Operand f16vec4
+#else
+#define Operand vec4
+#endif
+
+// One 128-lane subgroup, four lanes per query. Q already includes 1/sqrt(128).
+layout(local_size_x=128) in;
+layout(std430,binding=0) readonly buffer Queries { uvec4 shape; Operand q[]; };
+layout(std430,binding=1) readonly buffer KeysValues { Operand kv[]; };
+layout(std430,binding=2) writeonly buffer Output { vec4 result[]; };
+shared vec4 keys[256];
+shared vec4 values[256];
+
+void main() {
+    uint n=shape.x, heads=shape.y, head=gl_WorkGroupID.y;
+    uint base=gl_WorkGroupID.x*32;
+    // Uniform across the entire group, including high-water dispatches.
+    if (base>=n || head>=heads) return;
+    uint id=gl_LocalInvocationIndex, lane=id%4, row=base+id/4;
+    uint start=head*n*32;
+    vec4 query[8], acc[8];
+    for(uint d=0;d<8;d++) {
+        query[d]=vec4(q[start+row*32+4*d+lane]);
+        acc[d]=vec4(0);
+    }
+    float maxScore=-3.402823e38, denom=0;
+    for(uint t=0;t<n;t+=8) {
+        for(uint j=id;j<256;j+=128) {
+            uint at=start+t*32+j;
+            keys[j]=vec4(kv[at]);
+            values[j]=vec4(kv[heads*n*32+at]);
+        }
+        barrier();
+        float scores[8], peak=maxScore;
+        for(uint s=0;s<8;s++) {
+            float a=0;
+            for(uint d=0;d<8;d++) a+=dot(query[d],keys[s*32+4*d+lane]);
+            a+=subgroupShuffleXor(a,1);
+            a+=subgroupShuffleXor(a,2);
+            scores[s]=a;
+            peak=max(peak,a);
+        }
+        float scale=exp(maxScore-peak);
+        maxScore=peak;
+        denom*=scale;
+        for(uint d=0;d<8;d++) acc[d]*=scale;
+        for(uint s=0;s<8;s++) {
+            float weight=exp(scores[s]-peak);
+            denom+=weight;
+            for(uint d=0;d<8;d++) acc[d]+=weight*values[s*32+4*d+lane];
+        }
+        barrier();
+    }
+    for(uint d=0;d<8;d++) result[(row*heads+head)*32+4*d+lane]=acc[d]/denom;
+}

@@ -706,10 +706,52 @@ fn pack_512_neon(rec: &mut [u8], nl: usize, src: &[f32; 512], scratch: &mut [f32
             }
         }
     }
+    store_neon(rec, nl, scratch, vmaxvq_f32(peak));
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[target_feature(enable = "neon")]
+pub(crate) fn pack_bf16_128(rec: &mut [u8], nl: usize, src: &[u8; 256]) -> Result<(), String> {
+    use std::arch::aarch64::*;
+    let mut scratch = [0f32; 128];
+    let mut peak = vdupq_n_f32(0.);
+    for (bytes, vals) in src
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(scratch.as_chunks_mut::<4>().0)
+    {
+        // SAFETY: exactly four BF16 values and four writable FP32 lanes.
+        unsafe {
+            let bits = vreinterpret_u16_u8(vld1_u8(bytes.as_ptr()));
+            let v = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(bits)));
+            peak = vmaxq_f32(peak, vabsq_f32(v));
+            vst1q_f32(vals.as_mut_ptr(), v);
+        }
+    }
     let amax = vmaxvq_f32(peak);
+    if !amax.is_finite() {
+        return Err("npu: row contains non-finite weight".into());
+    }
+    store_neon(rec, nl, &scratch, amax);
+    Ok(())
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[target_feature(enable = "neon")]
+fn store_neon(rec: &mut [u8], nl: usize, scratch: &[f32], amax: f32) {
+    use std::arch::aarch64::*;
     let inv = if amax > 0. { 127. / amax } else { 0. };
     let mut sum = vdupq_n_s32(0);
-    let (tiles, meta) = rec.split_at_mut(512 * TILE);
+    let (tiles, meta) = rec.split_at_mut(scratch.len() * TILE);
     for (v, tile) in scratch
         .as_chunks::<4>()
         .0
@@ -1071,6 +1113,38 @@ mod tests {
     use crate::emu::Emu;
     use crate::{Backend, GemmArgs, GF_YCOL};
 
+    #[test]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    fn bf16_records_match_scalar() {
+        let mut expected = vec![0; crate::w8a8_kblk_col_bytes(128)];
+        let mut actual = vec![0xff; expected.len()];
+        for row in 0..32 {
+            let mut bytes = [0; 256];
+            let mut data = [0.; 128];
+            for (i, x) in data.iter_mut().enumerate() {
+                let value = (((i * 71 + row * 37) % 255) as f32 - 127.) * row as f32 / 64.;
+                let word = (value.to_bits() >> 16) as u16;
+                *x = f32::from_bits((word as u32) << 16);
+                bytes[i * 2..i * 2 + 2].copy_from_slice(&word.to_le_bytes());
+            }
+            pack_w8a8_record_row(&mut expected, row, &data, 128, false, &mut [0.; 128]);
+            // SAFETY: this test is compiled only with NEON.
+            unsafe {
+                pack_bf16_128(&mut actual, row, &bytes).unwrap();
+            }
+        }
+        assert_eq!(actual, expected);
+        for word in [0x7f80u16, 0xff80, 0x7fc0] {
+            let mut bad = [0; 256];
+            bad[28..30].copy_from_slice(&word.to_le_bytes());
+            // SAFETY: this test is compiled only with NEON.
+            assert!(unsafe { pack_bf16_128(&mut actual, 0, &bad) }.is_err());
+        }
+    }
     #[test]
     #[should_panic(expected = "fp16 strip size overflow")]
     fn fp16_strip_size_rejects_overflow() {

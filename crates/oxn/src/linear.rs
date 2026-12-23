@@ -75,6 +75,11 @@ pub struct NpuConfig {
 /// at a time; accelerator packing never needs a full f32 tensor copy. The source
 /// must stay immutable while packing workers read distinct rows concurrently.
 pub trait WeightRows: Sync {
+    /// Optional little-endian BF16 view for streamed image weights.
+    fn bf16_row(&self, _row: usize) -> Option<&[u8]> {
+        None
+    }
+
     fn shape(&self) -> (usize, usize);
     /// Fill every element of `dst`, or return an error.
     fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String>;
@@ -464,6 +469,16 @@ impl Drop for NpuCtx {
 }
 
 impl NpuCtx {
+    /// Increase allocation granularity only for fully budgeted image models.
+    pub fn with_image_slabs(mut self) -> Self {
+        if self.cfg.budget_bytes as u64 >= 4096u64 << 20 {
+            for s in &mut self.sess {
+                s.weight_slab_bytes = 256 << 20;
+            }
+        }
+        self
+    }
+
     pub fn new(backend: Box<dyn Backend>, cfg: NpuConfig) -> Result<NpuCtx, String> {
         Self::with_activations(backend, cfg, 2)
     }
@@ -2838,6 +2853,7 @@ impl NpuCtx {
                     threads,
                     cpus,
                     None,
+                    None,
                 )
             },
         )
@@ -2948,6 +2964,7 @@ impl NpuCtx {
                         threads,
                         cpus,
                         Some(&max_l1),
+                        None,
                     )?;
                     // For every activation in [-127,127], |dot| <= 127 * sum |qw|.
                     // Signed 24 bits are always enough at <=512. For two passes
@@ -3166,7 +3183,7 @@ impl NpuCtx {
                     .max(16 << 20)
                     .next_power_of_two()
                     .min(WEIGHT_BYTES);
-                let mut slab = s.weight_slab_bytes.max(min_slab).min(WEIGHT_BYTES);
+                let mut slab = s.weight_slab_bytes.max(min_slab);
                 let mut got = None;
                 let mut err_msg = String::new();
                 loop {
@@ -4242,6 +4259,7 @@ fn pack_w8a8_rows_blob(
     threads: usize,
     cpus: &[usize],
     max_l1: Option<&AtomicUsize>,
+    pool: Option<&sched::DetachedPool>,
 ) -> Result<usize, String> {
     let nkb = kc / k_blk;
     let rec_bytes = if w4 {
@@ -4252,32 +4270,63 @@ fn pack_w8a8_rows_blob(
     let strip = nkb * rec_bytes;
     let nt = dst.len() / strip;
     debug_assert_eq!(dst.len(), nt * strip);
-    let recs: Vec<Mutex<&mut [u8]>> = dst.chunks_exact_mut(rec_bytes).map(Mutex::new).collect();
-    debug_assert_eq!(recs.len(), nkb * nt);
+    // Each worker owns a disjoint contiguous band of output tiles in
+    // every K block. Transfer those slices once per worker.
+    let n = threads.clamp(1, nt.max(1));
+    let mut bands: Vec<_> = (0..n).map(|_| Vec::with_capacity(nkb)).collect();
+    for plane in dst.chunks_exact_mut(nt * rec_bytes) {
+        let mut rest = plane;
+        for (i, band) in bands.iter_mut().enumerate() {
+            let count = (i + 1) * nt / n - i * nt / n;
+            let (part, tail) = rest.split_at_mut(count * rec_bytes);
+            band.push(part);
+            rest = tail;
+        }
+    }
+    let bands: Vec<_> = bands.into_iter().map(Mutex::new).collect();
     let k0 = chunk * kc;
-    let next = AtomicUsize::new(0);
-    let worker = || -> Result<(), String> {
+    let worker = |i: usize| -> Result<(), String> {
+        let mut band = bands[i].lock().map_err(|_| "npu pack poisoned")?;
         let mut full_row = vec![0f32; k];
         let mut blk_buf = vec![0f32; k_blk];
         let mut peak = 0;
-        loop {
-            let ot = next.fetch_add(1, Ordering::Relaxed);
-            if ot >= nt {
-                if let Some(max_l1) = max_l1 {
-                    max_l1.fetch_max(peak, Ordering::Relaxed);
+        let start = i * nt / n;
+        for ot in start..(i + 1) * nt / n {
+            let offset = (ot - start) * rec_bytes;
+            let mut tile_recs: Vec<_> = band
+                .iter_mut()
+                .map(|plane| &mut plane[offset..offset + rec_bytes])
+                .collect();
+            if w4 {
+                for rec in &mut tile_recs {
+                    rec.fill(0);
                 }
-                return Ok(());
-            }
-            let mut tile_recs = Vec::with_capacity(nkb);
-            for kb in 0..nkb {
-                let mut g = recs[kb * nt + ot]
-                    .lock()
-                    .map_err(|_| "npu: w8a8 record poisoned")?;
-                g.fill(0);
-                tile_recs.push(g);
             }
             for nl in 0..tiles::TILE {
-                rows.read_row((ot0 + ot) * tiles::TILE + nl, &mut full_row)?;
+                let row = (ot0 + ot) * tiles::TILE + nl;
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                if !w4 && !fwht64 && k_blk == 128 && max_l1.is_none() {
+                    if let Some(bytes) = rows.bf16_row(row) {
+                        if bytes.len() != 2 * k {
+                            return Err("invalid BF16 row".into());
+                        }
+                        for (rec, src) in tile_recs
+                            .iter_mut()
+                            .zip(bytes[2 * k0..][..2 * kc].as_chunks::<256>().0)
+                        {
+                            // SAFETY: the target enables NEON.
+                            unsafe {
+                                wfmt::pack_bf16_128(rec, nl, src)?;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                rows.read_row(row, &mut full_row)?;
                 let chunk_row = &full_row[k0..k0 + kc];
                 if chunk_row.iter().any(|x| !x.is_finite()) {
                     return Err("npu: row contains non-finite weight".into());
@@ -4294,11 +4343,27 @@ fn pack_w8a8_rows_blob(
                 }
             }
         }
+        if let Some(max_l1) = max_l1 {
+            max_l1.fetch_max(peak, Ordering::Relaxed);
+        }
+        Ok(())
     };
-    let n = threads.clamp(1, nt.max(1));
     if n == 1 && cpus.is_empty() {
-        worker()?;
+        worker(0)?;
         return Ok(1);
+    }
+    if let Some(pool) = pool.filter(|p| p.cpus().len() >= n && cpus.is_empty()) {
+        use sched::Team;
+        let result = Mutex::new(Ok(()));
+        pool.run_job(&|ctx| {
+            if ctx.tid < n {
+                if let Err(e) = worker(ctx.tid) {
+                    *result.lock().unwrap() = Err(e);
+                }
+            }
+        });
+        result.into_inner().unwrap()?;
+        return Ok(n);
     }
     std::thread::scope(|scope| {
         let handles = (0..n)
@@ -4314,7 +4379,7 @@ fn pack_w8a8_rows_blob(
                             return Err(format!("npu pack: CPU {cpu} affinity was not applied"));
                         }
                     }
-                    worker()
+                    worker(i)
                 })
             })
             .collect();
@@ -4510,6 +4575,24 @@ impl NpuAct {
             k0,
             row,
         )
+    }
+
+    /// Write two adjacent full rows, starting at an even token.
+    ///
+    /// # Safety
+    /// As for [`NpuAct::put`], with exclusive access to both rows.
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe fn put_pair(&self, t: usize, even: &[f32], odd: &[f32]) {
+        // SAFETY: caller owns both complete rows in this activation view.
+        unsafe {
+            tiles::write_act_pair(
+                self.ptr.add(self.buf_off as usize / 2),
+                &self.lay,
+                t,
+                even,
+                odd,
+            )
+        };
     }
 
     /// Like [`NpuAct::put`], returning `false` if any input float is non-finite or `|x| > 65504.0`.
