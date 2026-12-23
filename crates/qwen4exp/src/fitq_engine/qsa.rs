@@ -60,6 +60,83 @@ impl Cell {
         }
     }
 }
+#[cfg(all(feature = "npu-prefill", target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn q8_prompt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OXE_FITQ_Q8_ATTN").as_deref() == Ok("1"))
+}
+
+#[cfg(all(feature = "npu-prefill", target_os = "linux", target_arch = "aarch64"))]
+fn q8_prompt(
+    stage: &mut oxn::fitq::Staging<'_>,
+    team: &crate::fitq_experts::CpuTeam<'_>,
+    cells: &[Cell],
+    q: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+) -> Result<()> {
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+    let tokens = cells.len() / 2;
+    if v.len() != tokens * 512 || q.len() != tokens * 8192 || out.len() != tokens * 4096 {
+        return Err(invalid());
+    }
+    let raw = stage
+        .gated_q8_prompt(tokens, |queries, kv| {
+            // [Q, gate] x KV head x token x eight query heads.
+            parallel(Some(team), queries, 2048, |off, part| {
+                for (i, dst) in part.chunks_exact_mut(256).enumerate() {
+                    let r = off / 256 + i;
+                    let gate = r / (tokens * 16);
+                    let head = r / (tokens * 8) % 2;
+                    let t = r / 8 % tokens;
+                    let start = 512 * (t * 16 + head * 8 + r % 8) + gate * 256;
+                    let src = &q[start..start + 256];
+                    if !src.iter().all(|x| x.abs() <= 65504.) {
+                        return Err(invalid());
+                    }
+                    dst.reinterpret_cast_mut::<f16>()
+                        .convert_from_f32_slice(src);
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+            // Retain the ordinary Q8/Q4 cache for decode. Fresh FP32 V goes
+            // directly to temporary Q8 rows without an intermediate Q4 decode.
+            parallel(Some(team), kv, 272, |off, part| {
+                for (i, dst) in part.chunks_exact_mut(272).enumerate() {
+                    let r = off / 272 + i;
+                    let index = 2 * (r % tokens) + (r / tokens) % 2;
+                    if r < tokens * 2 {
+                        dst.copy_from_slice(&cells[index].key);
+                    } else {
+                        // SAFETY: each aligned row holds eight Q8_0 blocks. Cell
+                        // packing validated the corresponding 256 input values.
+                        unsafe {
+                            fg_from_float(
+                                Q8_0,
+                                v[index * 256..].as_ptr(),
+                                dst.as_mut_ptr().cast(),
+                                256,
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+        })
+        .map_err(Error::other)?;
+    parallel(Some(team), out, 4096, |off, part| {
+        raw[off..off + part.len()]
+            .reinterpret_cast::<f16>()
+            .convert_to_f32_slice(part);
+        if !part.iter().all(|x| x.is_finite()) {
+            return Err(invalid());
+        }
+        Ok(())
+    })
+}
+
 #[derive(Default)]
 struct Selection {
     ids: Vec<usize>,
@@ -546,6 +623,21 @@ impl<'a> Qsa<'a> {
             Ok(())
         })?;
         append_cells(team, &mut self.cells, kv, &self.kn, k, v)?;
+        // Only the initial ubatch has fresh V for every key. Above 512
+        // complete four-token pools the model also requires sparse selection.
+        #[cfg(all(feature = "npu-prefill", target_os = "linux", target_arch = "aarch64"))]
+        if first == 0
+            && (64..=2048).contains(&tokens)
+            && tokens.is_multiple_of(64)
+            && kv == 2
+            && group == 8
+            && q8_prompt_enabled()
+        {
+            if let Executor::HybridQFloat(team, stage, _) = exec {
+                q8_prompt(stage, team, &self.cells, q, v, out)?;
+                return self.out.run_into(exec, out, result);
+            }
+        }
         // Bound the dense working set to 16 MiB. Beyond that, unpack only
         // selected pools, keeping the cost independent of context length.
         let dense = first + tokens <= 4096 && (tokens > 1 || first < 2051);

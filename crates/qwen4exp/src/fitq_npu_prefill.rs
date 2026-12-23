@@ -94,7 +94,19 @@ pub(super) fn submit(
     a: Option<&[Activation128]>,
     qfloat: bool,
 ) -> Result<()> {
-    let s = shape(p, tokens)?;
+    submit_columns(stage, team, p, tokens, a, qfloat, 0)
+}
+
+pub(super) fn submit_columns(
+    stage: &mut Staging<'_>,
+    team: Team<'_>,
+    p: &Projection<'_>,
+    tokens: usize,
+    a: Option<&[Activation128]>,
+    qfloat: bool,
+    first: usize,
+) -> Result<()> {
+    let mut s = shape(p, tokens)?;
     let signs = p.out_signs.ok_or_else(unsupported)?;
     if !p.plan.unit.is_normal()
         || p.plan.unit <= 0.
@@ -103,6 +115,12 @@ pub(super) fn submit(
         || !p.scales.iter().all(|&x| x.is_normal() && x > 0.)
     {
         return Err(unsupported());
+    }
+    if first != 0 {
+        if first >= s.n || !first.is_multiple_of(128) || p.plan.code != CodeId::Fq6 {
+            return Err(unsupported());
+        }
+        s.n -= first;
     }
     let slot = stage
         .prepare_buffers(s, true, a.is_none())
@@ -136,9 +154,22 @@ pub(super) fn submit(
     }
     let (scales, tail) = slot.tail.split_at_mut(4 * (1 + s.n));
     scales[..4].copy_from_slice(&p.plan.unit.to_le_bytes());
-    scales[4..].copy_from_slice(bytemuck::cast_slice(p.scales));
-    tail.copy_from_slice(signs);
-    copy(team, p.weights, slot.weights, 1 << 20).map_err(Error::other)?;
+    scales[4..].copy_from_slice(bytemuck::cast_slice(&p.scales[first..]));
+    tail.copy_from_slice(&signs[first / 8..]);
+    if first == 0 {
+        copy(team, p.weights, slot.weights, 1 << 20).map_err(Error::other)?;
+    } else {
+        // Input-major FQ6 stores twelve bytes per column per 16 K values.
+        let stride = p.plan.n * 12;
+        let width = s.n * 12;
+        parallel(team, slot.weights, width, |off, part| {
+            let src = &p.weights[off / width * stride..];
+            for (dst, row) in part.chunks_exact_mut(width).zip(src.chunks_exact(stride)) {
+                dst.copy_from_slice(&row[first * 12..]);
+            }
+            Ok(())
+        })?;
+    }
     stage.submit_scaled(qfloat).map_err(Error::other)
 }
 pub(super) fn wait(
@@ -311,6 +342,63 @@ mod tests {
             .unwrap(),
         );
     }
+    #[cfg(feature = "npu-device")]
+    #[test]
+    #[ignore = "requires a Hexagon v73 FITQ skeleton"]
+    fn live_fq6_scale_order() {
+        let mut device = oxn::device::Device::open(1).unwrap();
+        {
+            let mut stage = Staging::new(&mut device, CAPACITY).unwrap();
+            for k in [128, 2048, 8192] {
+                let code = CodeId::Fq6;
+                let plan = MatrixPlan {
+                    code,
+                    k,
+                    n: 384,
+                    unit: code.spec().unit,
+                    order: TileOrder::InputMajor,
+                };
+                let w: Vec<_> = (0..plan.bytes().unwrap())
+                    .map(|i| (i * 97 + i / 17) as u8)
+                    .collect();
+                let scales: Vec<_> = (0..plan.n).map(|i| (i + 1) as f32 / 131.).collect();
+                let p = Projection {
+                    plan,
+                    weights: &w,
+                    scales: &scales,
+                    out_signs: Some(&[0x53; 48]),
+                };
+                let mut a: Vec<_> = (0..k / 128 * 16)
+                    .map(|b| {
+                        Activation128::prepare(
+                            &std::array::from_fn(|i| ((i + b * 7) % 31) as f32 - 15.),
+                            None,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                for exponent in [-65, -63, 0, 33, 34] {
+                    for (i, x) in a.iter_mut().enumerate() {
+                        x.scale = (1. + (i % 7) as f32 / 13.) * 2f32.powi(exponent);
+                    }
+                    let mut got = vec![0.; 16 * plan.n];
+                    let mut want = vec![0.; 16 * plan.n];
+                    project(&mut stage, &p, 16, &a, &mut want).unwrap();
+                    p.project_hexagon_order(0, plan.n, &a, &mut got, Backend::Sdot)
+                        .unwrap();
+                    for (lane, (x, y)) in got.iter().zip(&want).enumerate() {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "K={k}, exponent={exponent}, lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
+        device.close().unwrap();
+    }
+
     #[cfg(feature = "npu-device")]
     #[test]
     #[ignore = "requires a Hexagon v73 FITQ skeleton"]

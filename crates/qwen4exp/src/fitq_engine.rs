@@ -6,6 +6,8 @@ mod exact;
 mod qsa;
 mod schema;
 mod svd;
+#[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+mod wy;
 use crate::fitq_experts::parallel;
 use crate::{
     fitq_admission::FitqExpertResidency,
@@ -302,6 +304,11 @@ impl<'a> Linear<'a> {
         Ok(())
     }
 }
+#[cfg(feature = "npu-prefill")]
+thread_local! {
+    static GROUP: std::cell::RefCell<[Vec<fitq::activation::Activation128>; 2]> = Default::default();
+}
+
 /// One activation per input block, one pool join for all four projections.
 /// Charge the entire mixed GDN group (including both BF16 gates) to packed.
 fn project_group(
@@ -336,7 +343,6 @@ fn project_group(
                     unreachable!()
                 };
                 // Share the activation only across identical rotations.
-                thread_local! {static GROUP:std::cell::RefCell<[Vec<fitq::activation::Activation128>;2]>=Default::default();}
                 return GROUP.with_borrow_mut(|[a, other]| {
                     crate::fitq_experts::prepare_team(Some(team), first, x, a)?;
                     for (i, (l, y)) in layers[..wide].iter().zip(dense).enumerate() {
@@ -610,12 +616,24 @@ impl Conv {
             }
             return Ok(());
         }
+        self.convolve(exec.team(), x, scratch)?;
+        std::mem::swap(x, scratch);
+        Ok(())
+    }
+
+    fn convolve(
+        &mut self,
+        team: Option<&crate::fitq_experts::CpuTeam<'_>>,
+        x: &[f32],
+        scratch: &mut Vec<f32>,
+    ) -> Result<()> {
+        let n = self.w.len() / 4;
         // Immutable source rows let workers evaluate independent time windows.
         // Commit just the final three dilated history rows after the join.
         scratch.resize(x.len(), 0.);
         let h = self.history.len();
         let stride = n * self.dilation;
-        parallel(exec.team(), scratch, n, |base, part| {
+        parallel(team, scratch, n, |base, part| {
             // Carry four channels across a short time tile. Each dilation
             // phase has its own three-vector window. Short tiles bound TLB use.
             for (tile, dst) in part.chunks_mut(16 * stride).enumerate() {
@@ -653,7 +671,6 @@ impl Conv {
             self.history.copy_within(x.len().., 0)
         }
         self.history[keep..].copy_from_slice(&x[x.len() - (h - keep)..]);
-        std::mem::swap(x, scratch);
         Ok(())
     }
     fn step(&mut self, x: &mut [f32]) {
@@ -751,52 +768,63 @@ impl<'a> Gdn<'a> {
                 && crate::fitq_experts::hmx_wide(&q.projection(), mode)
                 && crate::fitq_experts::hmx_wide(&gate.projection(), mode)
             {
-                // Submit the wide projection first. Drain it even when a CPU gate fails.
-                if let Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) = exec
-                {
-                    let mut input = Vec::new();
-                    crate::fitq_experts::prepare_team(Some(team), q, x, &mut input)?;
-                    qkv.resize(tokens * self.qkv.n, 0.);
-                    crate::fitq_npu_prefill::submit(
-                        stage,
-                        Some(team),
-                        &q.projection(),
-                        tokens,
-                        Some(&input),
-                        mode.is_some(),
-                    )?;
-                    let mut cpu = Executor::CpuTeam(team);
-                    let gates = self
-                        .alpha
-                        .run_into(&mut cpu, x, alpha)
-                        .and_then(|_| self.beta.run_into(&mut cpu, x, beta));
-                    crate::fitq_npu_prefill::wait(stage, Some(team), tokens, qkv)?;
-                    gates?;
-                }
-                z.resize(tokens * self.z.n, 0.);
-                let mut other = vec![];
-                let input = if q.signs == gate.signs
-                    && q.desc.rot_in == gate.desc.rot_in
-                    && q.plan.k == gate.plan.k
-                {
-                    None
-                } else {
-                    crate::fitq_experts::prepare_team(exec.team(), gate, x, &mut other)?;
-                    Some(other.as_slice())
-                };
-                match exec {
-                    Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) => {
+                GROUP.with_borrow_mut(|[input, other]| -> Result<()> {
+                    let _packed = Timer::start(3);
+                    // Submit the wide projection first. Drain it even when a CPU gate fails.
+                    if let Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) =
+                        exec
+                    {
+                        crate::fitq_experts::prepare_team(Some(team), q, x, input)?;
+                        qkv.resize(tokens * self.qkv.n, 0.);
                         crate::fitq_npu_prefill::submit(
                             stage,
                             Some(team),
-                            &gate.projection(),
+                            &q.projection(),
                             tokens,
-                            input,
+                            Some(input.as_slice()),
                             mode.is_some(),
-                        )?
+                        )?;
+                        let mut cpu = Executor::CpuTeam(team);
+                        let gates = self
+                            .alpha
+                            .run_into(&mut cpu, x, alpha)
+                            .and_then(|_| self.beta.run_into(&mut cpu, x, beta));
+                        let raw = stage.wait_scaled_view().map_err(Error::other)?;
+                        gates?;
+                        // The next submission reuses the output slot. Consume the
+                        // unpadded QKV rows before staging Z.
+                        let _conv = Timer::start(0);
+                        self.conv.convolve(
+                            Some(team),
+                            raw.get(..qkv.len()).ok_or_else(invalid)?,
+                            qkv,
+                        )?;
                     }
-                    _ => unreachable!(),
-                }
+                    z.resize(tokens * self.z.n, 0.);
+                    let input = if q.signs == gate.signs
+                        && q.desc.rot_in == gate.desc.rot_in
+                        && q.plan.k == gate.plan.k
+                    {
+                        None
+                    } else {
+                        crate::fitq_experts::prepare_team(exec.team(), gate, x, other)?;
+                        Some(other.as_slice())
+                    };
+                    match exec {
+                        Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) => {
+                            crate::fitq_npu_prefill::submit(
+                                stage,
+                                Some(team),
+                                &gate.projection(),
+                                tokens,
+                                input,
+                                mode.is_some(),
+                            )?
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                })?;
                 true
             } else {
                 false
@@ -817,7 +845,9 @@ impl<'a> Gdn<'a> {
         let recurrent = (|| -> Result<()> {
             let nk = 128 * self.s.keys;
             let nv = 128 * self.s.values;
-            self.conv.step_batch(exec, qkv, delta)?;
+            if !pending {
+                self.conv.step_batch(exec, qkv, delta)?;
+            }
             parallel(exec.team(), qkv, 2 * nk + nv, |_, part| {
                 for row in part.chunks_exact_mut(2 * nk + nv) {
                     for z in row.iter_mut() {
@@ -832,6 +862,11 @@ impl<'a> Gdn<'a> {
                 }
                 Ok(())
             })?;
+            #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+            let chunked = pending
+                && tokens.is_multiple_of(64)
+                && matches!(exec, Executor::HybridQFloat(..))
+                && wy::enabled();
             // The column scheduler gives each head one owner for the full batch.
             // Take each disjoint state slice once, outside the recurrence.
             let mut heads = self.state.as_chunks_mut::<16384>().0.iter_mut();
@@ -848,6 +883,19 @@ impl<'a> Gdn<'a> {
                 for local in 0..width / 128 {
                     let h = base / 128 + local;
                     let state = states[h].lock().unwrap().take().ok_or_else(invalid)?;
+                    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+                    if chunked {
+                        wy::head(
+                            self.s,
+                            h,
+                            state,
+                            (self.a[h], self.dt[h], &self.norm),
+                            [qkv, alpha, beta],
+                            &mut part[local * 128..],
+                            width,
+                        )?;
+                        continue;
+                    }
                     for (t, row) in qkv.chunks_exact(2 * nk + nv).enumerate() {
                         // Source V rows are grouped by key head, not tiled as in GGUF.
                         let off = h / (self.s.values / self.s.keys) * 128;
@@ -926,20 +974,27 @@ impl<'a> Gdn<'a> {
         if pending {
             match exec {
                 Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) => {
-                    crate::fitq_npu_prefill::wait(stage, Some(team), tokens, z)?
+                    let gates = {
+                        let _packed = Timer::start(3);
+                        stage.wait_scaled_view().map_err(Error::other)?
+                    };
+                    recurrent?;
+                    if gates.len() < z.len() {
+                        return Err(invalid());
+                    }
+                    parallel(Some(team), z, 4096, |off, part| {
+                        for ((g, &v), &raw) in part.iter_mut().zip(&delta[off..]).zip(&gates[off..])
+                        {
+                            *g = sigmoid(raw) * v
+                        }
+                        Ok(())
+                    })?;
+                    return self.out.run_into(exec, z, out);
                 }
                 _ => unreachable!(),
-            };
+            }
         }
         recurrent?;
-        if pending {
-            parallel(exec.team(), z, 4096, |off, part| {
-                for (g, &v) in part.iter_mut().zip(&delta[off..]) {
-                    *g = sigmoid(*g) * v
-                }
-                Ok(())
-            })?;
-        }
         self.out.run_into(exec, z, out)
     }
 }
@@ -1640,7 +1695,17 @@ impl<'a> FitqQwen4Engine<'a> {
     }
     /// Return full logits for the final position. Decode always uses ARM64 A8.
     pub fn prefill(&mut self, exec: &mut Executor<'_, '_>, tokens: &[u32]) -> Result<Vec<f32>> {
-        let logits = self.forward(exec, tokens, false)?;
+        #[cfg(feature = "npu-prefill")]
+        if tokens.len() >= 64 {
+            exec.prefill_stream(true);
+        }
+        let logits = self.forward(exec, tokens, false);
+        // Join the doorbell worker before decode, including on a failed layer.
+        #[cfg(feature = "npu-prefill")]
+        if tokens.len() >= 64 {
+            exec.prefill_stream(false);
+        }
+        let logits = logits?;
         if let Some(copy) = &mut self.copy {
             copy.history.extend_from_slice(tokens);
         }
@@ -1651,6 +1716,17 @@ impl<'a> FitqQwen4Engine<'a> {
             Executor::Cpu | Executor::CpuTeam(_) => PrefillIdentity::OryonA8_128,
             #[cfg(feature = "npu-prefill")]
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Executor::HybridQFloat(_, _, n) if qsa::q8_prompt_enabled() || wy::enabled() => {
+                PrefillIdentity::HexagonExperimental {
+                    q8_attention: qsa::q8_prompt_enabled(),
+                    wy: wy::enabled(),
+                    min_n: *n,
+                    packed: matches!(self.head.down.panel, Some((_, Some(_)))),
+                    ple: matches!(self.ple.key.panel, Some((_, Some(_)))),
+                    routed_stripes: self.experts.routed_stripes,
+                }
+            }
+            #[cfg(all(feature = "npu-prefill", target_os = "linux", target_arch = "aarch64"))]
             Executor::HybridQFloat(_, _, n)
                 if matches!(self.head.down.panel, Some((_, Some(_)))) =>
             {

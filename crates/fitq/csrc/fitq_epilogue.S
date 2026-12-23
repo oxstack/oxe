@@ -25,8 +25,10 @@ ACC:
  b.ne 1b
  ret
 #ifdef __APPLE__
+#define ORDERED _fitq_scale_ordered
 #define SCALE _fitq_scale
 #else
+#define ORDERED fitq_scale_ordered
 #define SCALE fitq_scale
 #endif
 .globl SCALE
@@ -35,6 +37,19 @@ SCALE:
  ldr q1,[x1],16
  ldr q2,[x0]
  fmul v1.4s,v1.4s,v0.s[0]
+ fmul v2.4s,v2.4s,v1.4s
+ str q2,[x0],16
+ subs x2,x2,#4
+ b.ne 1b
+ ret
+
+// Round accumulator * unit before applying each column scale.
+.globl ORDERED
+ORDERED:
+1:
+ ldr q1,[x1],16
+ ldr q2,[x0]
+ fmul v2.4s,v2.4s,v0.s[0]
  fmul v2.4s,v2.4s,v1.4s
  str q2,[x0],16
  subs x2,x2,#4

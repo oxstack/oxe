@@ -3,6 +3,7 @@
 #include "HAP_perf.h"
 #include "oxn_fitq_decode.h"
 #include "oxn_moe_fitq.h"
+#include "../common/oxn_fitq_panels.h"
 
 typedef HVX_Vector V;
 static const int32_t lanes[32]
@@ -527,6 +528,33 @@ void oxn_hvx_w8a8_fitq_worker(void *ctx, uint32_t tid, uint32_t nw) {
     }
 }
 
+/* Decode one compressed bank, then combine each independent M64 readout.
+ * Only the decoder touches the shared completion counters. */
+void oxn_hvx_w8a8_fitq_panels(void *ctx, uint32_t tid, uint32_t nw) {
+    const struct fitq_panels *group = ctx;
+    struct fitq_job *j = group->job;
+    unsigned start = HAP_perf_get_pcycles();
+    if (j->decode) oxn_hvx_w8a8_fitq_decode(j, tid, nw);
+    unsigned mid = HAP_perf_get_pcycles();
+    if (j->combine) {
+        struct fitq_job local = {.rows = 64, .cols = j->cols, .mode = j->mode, .code = j->code,
+                                 .centre_delta2 = j->centre_delta2, .first = j->first, .last = j->last,
+                                 .unit = j->unit, .scale = j->scale, .sign = j->sign, .fused = j->fused};
+        unsigned out_stride = group->history_bytes ? group->history_bytes : 3 * 64 * j->cols;
+        for (unsigned t = 0; t < group->count; ++t) {
+            local.sums = j->sums + t * (group->input_bytes / 4);
+            local.alpha = j->alpha + t * (group->input_bytes / 4);
+            local.out = j->out + t * out_stride;
+            local.acc = j->acc + t * (j->fused == 1 ? group->output_words : 64 * j->cols);
+            oxn_hvx_w8a8_fitq_combine(&local, tid, nw);
+        }
+    }
+    if (!tid) {
+        if (j->combine) j->combine_cycles += (unsigned)HAP_perf_get_pcycles() - mid;
+        if (j->decode) j->decode_cycles += mid - start;
+    }
+}
+
 /* exp(-|g|) via nearest ln2 range reduction, then Newton reciprocal on [1,2]. */
 static inline V swiglu(V g, V u, unsigned relaxed) {
     V a = Q6_Vsf_vmin_VsfVsf(g & Q6_V_vsplat_R(0x7fffffff), fp(relaxed ? 104 : 80));
@@ -720,6 +748,42 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_fitq_scaled(struct fitq_job *
     for (unsigned m = tid * 4; m < rows; m += nw * 4) {
         V correction = mul32(((const V *)j->sums)[m / 32], (uint32_t)j->centre_delta2);
         V alpha = ((const V *)j->alpha)[m / 32];
+        /* A power-of-two rescale is exact for an ordinary A8 exponent.
+         * Guard the four broadcasts and all previous accumulators together,
+         * before overwriting any lane. In this range nonzero products have
+         * biased exponent [64, 181] for FQ6. For corrected dots the
+         * conservative range is [56, 191] including the T1p5 shift.
+         * Keep both binary32 roundings and signed zero, eliding only
+         * range checks on the interior blocks. */
+        if (!j->last && (j->code == 12 || j->code == 3 || j->code == 5 || j->code == 7)) {
+            V bad = Q6_V_vzero();
+            V factor[4], bias[4];
+            for (unsigned r = 0; r < 4; ++r) {
+                V perm = ctl ^ Q6_Vb_vsplat_R(((m + r) % 32) * 4);
+                V a = Q6_V_vdelta_VV(alpha, perm);
+                V e = exponent(a);
+                bad |= Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(e - Q6_V_vsplat_R(64), Q6_V_vsplat_R(96)), -1);
+                factor[r] = a - Q6_V_vsplat_R((j->code == 3 ? 8 : 1) << 23);
+                bias[r] = Q6_V_vdelta_VV(correction, perm);
+            }
+            if (!j->first)
+                for (unsigned t = m * step; t < (m + 4) * step; ++t) checked_input(acc[t], &bad);
+            if (!exceptional(bad)) {
+                for (unsigned n = 0; n < step; ++n) {
+                    unsigned i = n * (rows / 4) + m / 4;
+                    V dots[4];
+                    unpack(out[i], out[stride + i], out[2 * stride + i], dots, dots + 1, dots + 2, dots + 3);
+                    for (unsigned r = 0; r < 4; ++r) {
+                        V *y = acc + (m + r) * step + n;
+                        V prev = j->first ? Q6_V_vzero() : *y;
+                        V dot = (j->code == 3 ? Q6_Vw_vasl_VwR(dots[r], 8) : dots[r] + dots[r]) + bias[r];
+                        V val = replay_mul(Q6_Vsf_equals_Vw(dot), factor[r], &bad);
+                        *y = replay_add(prev, val, &bad);
+                    }
+                }
+                continue;
+            }
+        }
         V bias[4], scale[4], flags[4];
 #pragma unroll
         for (unsigned r = 0; r < 4; r++) {

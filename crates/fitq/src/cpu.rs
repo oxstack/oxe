@@ -45,6 +45,7 @@ mod native {
         );
         #[cfg(test)]
         fn fitq_i8mm(w: *const u8, a: *const i8, y: *mut i32, t: usize, c: CodeId, stride: usize);
+        fn fitq_scale_ordered(x: *mut f32, scales: *const f32, n: usize, unit: f32);
         fn fitq_scale(x: *mut f32, scales: *const f32, n: usize, unit: f32);
         fn fitq_inverse(x: *mut f32, s: *const u8);
     }
@@ -154,7 +155,7 @@ mod native {
         }
         Ok(())
     }
-    pub(super) fn project(
+    pub(super) fn project<const HMX_ORDER: bool>(
         start: usize,
         len: usize,
         m: &Projection<'_>,
@@ -252,8 +253,15 @@ mod native {
             };
         }
         for row in out.chunks_exact_mut(len) {
-            // SAFETY: both slices have N lanes, a positive multiple of 16.
-            unsafe { fitq_scale(row.as_mut_ptr(), m.scales[start..].as_ptr(), len, p.unit) };
+            if HMX_ORDER {
+                // SAFETY: both slices span len lanes, a positive multiple of 16.
+                unsafe {
+                    fitq_scale_ordered(row.as_mut_ptr(), m.scales[start..].as_ptr(), len, p.unit)
+                };
+            } else {
+                // SAFETY: both slices have N lanes, a positive multiple of 16.
+                unsafe { fitq_scale(row.as_mut_ptr(), m.scales[start..].as_ptr(), len, p.unit) };
+            }
             if let Some(signs) = m.out_signs {
                 for (x, s) in row
                     .as_chunks_mut::<128>()
@@ -282,6 +290,20 @@ impl Projection<'_> {
     pub fn project(&self, a: &[Activation128], out: &mut [f32], backend: Backend) -> Result<()> {
         self.project_range(0, self.plan.n, a, out, backend)
     }
+    /// Native A8 projection with the strict Hexagon scaling order for wide FQ6 layers.
+    #[cfg(target_arch = "aarch64")]
+    pub fn project_hexagon_order(
+        &self,
+        start: usize,
+        len: usize,
+        a: &[Activation128],
+        out: &mut [f32],
+        backend: Backend,
+    ) -> Result<()> {
+        crate::check(self.plan.code == crate::code::CodeId::Fq6)?;
+        native::project::<true>(start, len, self, a, out, backend, None)
+    }
+
     /// Compact token-major output for a complete set of aligned output tiles.
     pub fn project_range(
         &self,
@@ -293,7 +315,7 @@ impl Projection<'_> {
     ) -> Result<()> {
         #[cfg(target_arch = "aarch64")]
         {
-            native::project(start, len, self, a, out, backend, None)
+            native::project::<false>(start, len, self, a, out, backend, None)
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -331,7 +353,7 @@ impl<'a> ValidatedScales<'a> {
         let len = out.len().checked_div(t).ok_or_else(crate::invalid)?;
         #[cfg(target_arch = "aarch64")]
         {
-            native::project(start, len, p, a, out, backend, Some(self))
+            native::project::<false>(start, len, p, a, out, backend, Some(self))
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -372,4 +394,50 @@ fn scale_proof_is_bound_to_slice() {
         .project_range(&p, 0, &a, &mut out, Backend::Sdot)
         .is_err());
     assert!(p.project(&a, &mut out, Backend::Sdot).is_err());
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn fq6_hexagon_order_rounds_after_unit_before_row_scale() {
+    use crate::{code::CodeId, descriptor::TileOrder};
+    let plan = MatrixPlan {
+        code: CodeId::Fq6,
+        k: 256,
+        n: 128,
+        order: TileOrder::InputMajor,
+        unit: CodeId::Fq6.spec().unit,
+    };
+    let weights: Vec<_> = (0..plan.bytes().unwrap())
+        .map(|i| (i * 53 + i / 17) as u8)
+        .collect();
+    let scales: [f32; 128] = std::array::from_fn(|i| (i + 1) as f32 / 131.);
+    let a: Vec<_> = (0..32)
+        .map(|b| {
+            let x = std::array::from_fn(|i| ((i + b * 7) % 31) as f32 - 15.);
+            Activation128::prepare(&x, None).unwrap()
+        })
+        .collect();
+    let p = Projection {
+        plan,
+        weights: &weights,
+        scales: &scales,
+        out_signs: None,
+    };
+    let raw = Projection {
+        plan: MatrixPlan { unit: 1., ..plan },
+        scales: &[1.; 128],
+        ..p
+    };
+    let mut reference = vec![0.; 16 * 128];
+    raw.project(&a, &mut reference, Backend::Sdot).unwrap();
+    let mut ordered = vec![0.; reference.len()];
+    p.project_hexagon_order(0, 128, &a, &mut ordered, Backend::Sdot)
+        .unwrap();
+    let mut different = false;
+    for (i, (&x, &y)) in reference.iter().zip(&ordered).enumerate() {
+        let scale = scales[i % 128];
+        assert_eq!(y.to_bits(), ((x * plan.unit) * scale).to_bits());
+        different |= y.to_bits() != (x * (plan.unit * scale)).to_bits();
+    }
+    assert!(different);
 }

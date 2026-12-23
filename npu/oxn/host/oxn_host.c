@@ -614,6 +614,16 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
             int sc = 0;
             uint32_t y_slot = OXN_MAX_SLOTS;
             switch (sub->op) {
+                case OXN_OP_BF16_GEMM:
+                case OXN_OP_FITQ2_GEMM:
+                case OXN_OP_FITQ2_MOE:
+                    y_slot = sub->a[2];
+                    if (a[OXN_BATCH_FLAGS] || !valid_tile(&h->s[si], sub->op, sub->a, 8) ||
+                        h->s[si].bufs[y_slot].fd == cbuf->fd)
+                        sc = OXN_E_BATCH_ARGS;
+                    for (unsigned j = 8; j < OXN_NARGS; ++j)
+                        if (sub->a[j]) sc = OXN_E_BATCH_ARGS;
+                    break;
                 case OXN_OP_ECHO:
                     if (a[OXN_BATCH_FLAGS]) sc = OXN_E_BATCH_ARGS;
                     break;
