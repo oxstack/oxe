@@ -1,4 +1,4 @@
-//! Strict, greedy MLX and GGUF inference. Each authenticated stream owns fresh shard KV.
+//! Greedy MLX and GGUF inference. Persistent GGUF KV is scoped to one authenticated peer.
 use crate::{
     codec::Codec,
     coordinator::{Link, Peer},
@@ -696,23 +696,298 @@ use wire::KvCodec;
 
 fn handoff_plan(stage: &GgufStage<'_>, mid: usize, n: usize) -> Result<Plan> {
     let d = stage.desc();
-    if !(1..=8192).contains(&n)
+    if !(1..=model::engine::MAX_N_CTX).contains(&n)
+        || n > stage.context_capacity()
         || mid >= stage.total()
         || d.num_loops != 1
-        || stage.pos() != 0
         || d.n_vocab > wire::LIMIT / 4
     {
-        return Err("requires fresh single-pass GGUF stages and 1..8192 tokens".into());
+        return Err(
+            "requires single-pass GGUF stages and 1..1048576 tokens within capacity".into(),
+        );
     }
     let mut p = Plan::new(mid..stage.total(), Codec::Fp32Raw);
     p.version = 3;
     p.context = n;
     p.model = stage.weights().info.model_sha256.clone();
     p.tokenizer = p.model.clone();
-    p.backend = "gguf-cpu-diagonal".into();
+    p.backend = format!("gguf-cpu-diagonal-v2-{}", std::env::consts::ARCH);
     p.kv_layout = "gguf-f16-vt".into();
     p.memory_budget = GGUF_BUDGET;
     Ok(p)
+}
+
+/// Fast explicitly permits different CPU architectures. Both modes
+/// require lossless F16 KV and raw FP32 activation lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixMode {
+    Strict,
+    Fast,
+}
+
+struct Epoch {
+    mode: PrefixMode,
+    codec: KvCodec,
+    hash: blake3::Hasher,
+    schedule: blake3::Hash,
+    len: usize,
+}
+impl Epoch {
+    fn new(model: &str, mode: PrefixMode, codec: KvCodec) -> Self {
+        let mut hash = blake3::Hasher::new_derive_key("oxe mesh prefix v1");
+        hash.update(
+            format!(
+                "{model}:{}:{mode:?}:{codec:?}:f16-vt:fp32:tile16",
+                Self::backend(mode)
+            )
+            .as_bytes(),
+        );
+        Self {
+            mode,
+            codec,
+            hash,
+            schedule: blake3::hash(b"tile16"),
+            len: 0,
+        }
+    }
+    fn backend(mode: PrefixMode) -> String {
+        let isa = match mode {
+            PrefixMode::Strict => std::env::consts::ARCH,
+            PrefixMode::Fast => "any",
+        };
+        format!("gguf-cpu-prefix-v1-{isa}")
+    }
+    fn append(&mut self, ids: &[u32]) {
+        for id in ids {
+            self.hash.update(&id.to_le_bytes());
+        }
+        self.len += ids.len();
+    }
+    // Distinguish identical tokens processed across different turn
+    // boundaries, including partial final tiles and readout calls.
+    fn commit(&mut self) {
+        let mut h = blake3::Hasher::new();
+        h.update(self.schedule.as_bytes());
+        h.update(&(self.len as u64).to_le_bytes());
+        self.schedule = h.finalize();
+    }
+    fn bind(&self, p: &mut Plan) {
+        p.version = 4;
+        p.strict = self.mode == PrefixMode::Strict;
+        p.backend = Self::backend(self.mode);
+        p.kv_layout = format!(
+            "gguf-f16-vt:{:?}:{}:{}:{}",
+            self.codec,
+            self.len,
+            self.schedule,
+            self.hash.finalize()
+        );
+    }
+}
+
+/// One resident epoch per authenticated session. Appending supersedes
+/// its predecessor without duplicating KV. Drop the session to evict it.
+/// A failed or cancelled exchange invalidates the session on that side.
+pub struct PersistentPrefix<'a> {
+    stage: GgufStage<'a>,
+    peer: EndpointId,
+    epoch: Epoch,
+    valid: bool,
+}
+impl<'a> PersistentPrefix<'a> {
+    pub fn new(
+        stage: GgufStage<'a>,
+        peer: EndpointId,
+        mode: PrefixMode,
+        codec: KvCodec,
+    ) -> Result<Self> {
+        if stage.pos() != 0 || stage.layers() != (0..stage.total()) {
+            return Err("fresh full stage required".into());
+        }
+        let epoch = Epoch::new(&stage.weights().info.model_sha256, mode, codec);
+        Ok(Self {
+            stage,
+            peer,
+            epoch,
+            valid: true,
+        })
+    }
+
+    /// Check the local token prefix before sending only its extension.
+    pub async fn prefill(
+        &mut self,
+        ep: &Endpoint,
+        addr: EndpointAddr,
+        h: &Handoff,
+        ids: &[u32],
+    ) -> Result<(Vec<f32>, HandoffStats)> {
+        let base = self.epoch.len;
+        if ids.len() <= base {
+            return Err("missing delta".into());
+        }
+        let mut check = Epoch::new(
+            &self.stage.weights().info.model_sha256,
+            self.epoch.mode,
+            self.epoch.codec,
+        );
+        check.append(&ids[..base]);
+        if check.hash.finalize() != self.epoch.hash.finalize() {
+            return Err("prefix mismatch".into());
+        }
+        self.append(ep, addr, h, &ids[base..]).await
+    }
+
+    /// Append to this session's committed epoch without rescanning old tokens.
+    pub async fn append(
+        &mut self,
+        ep: &Endpoint,
+        addr: EndpointAddr,
+        h: &Handoff,
+        delta: &[u32],
+    ) -> Result<(Vec<f32>, HandoffStats)> {
+        let base = self.epoch.len;
+        let n = base.checked_add(delta.len()).ok_or("delta overflow")?;
+        if !self.valid
+            || addr.id != self.peer
+            || h.mid != 0
+            || !h.streaming_kv
+            || !matches!(h.chunk, 64 | 128 | 256)
+            || h.codec != self.epoch.codec
+            || delta.is_empty()
+            || n > self.stage.context_capacity()
+            || delta
+                .iter()
+                .any(|&id| id as usize >= self.stage.desc().n_vocab)
+        {
+            return Err("invalid delta request".into());
+        }
+        self.stage.rewind(base)?;
+        let mut plan = handoff_plan(&self.stage, 0, n)?;
+        self.epoch.bind(&mut plan);
+        self.valid = false;
+        let result = h
+            .run(ep, addr, &mut self.stage, delta, plan, &mut 0)
+            .await?;
+        self.epoch.append(delta);
+        self.epoch.commit();
+        self.valid = true;
+        Ok(result)
+    }
+
+    /// Local generation never advances the shared prompt boundary.
+    pub fn decode(&mut self, id: u32) -> Result<Vec<f32>> {
+        if !self.valid || self.epoch.len == 0 {
+            return Err("uncommitted prefix".into());
+        }
+        Ok(self.stage.tokens(&[id])?)
+    }
+}
+
+/// Fixed-capacity LRU. Each slot is a caller-admitted full stage, so
+/// incoming requests can never allocate additional resident KV arenas.
+/// An endpoint belongs to one authenticated peer and one arithmetic mode.
+pub struct RemotePrefixes<'a> {
+    peer: EndpointId,
+    slots: std::collections::VecDeque<PersistentPrefix<'a>>,
+}
+impl<'a> RemotePrefixes<'a> {
+    pub fn new(
+        stages: Vec<GgufStage<'a>>,
+        peer: EndpointId,
+        mode: PrefixMode,
+        codec: KvCodec,
+    ) -> Result<Self> {
+        let first = stages.first().ok_or("empty prefix pool")?;
+        if stages.iter().any(|s| {
+            s.weights().info.model_sha256 != first.weights().info.model_sha256
+                || s.context_capacity() != first.context_capacity()
+        }) {
+            return Err("inconsistent prefix pool".into());
+        }
+        let slots = stages
+            .into_iter()
+            .map(|s| PersistentPrefix::new(s, peer, mode, codec))
+            .collect::<Result<_>>()?;
+        Ok(Self { peer, slots })
+    }
+
+    /// Match PREPARE before disturbing the LRU. A failed or cancelled
+    /// exchange leaves its slot invalid until a new cold request resets it.
+    pub async fn serve_next(&mut self, ep: &Endpoint) -> Result<usize> {
+        let mut request = IncomingHandoff::accept(ep, self.peer).await?;
+        let Op::Prepare(ref p) = request.header.op else {
+            return Err("expected prefix plan".into());
+        };
+        let n = p.context;
+        let slot = &self.slots[0];
+        let cold = Epoch::new(
+            &slot.stage.weights().info.model_sha256,
+            slot.epoch.mode,
+            slot.epoch.codec,
+        );
+        let mut expected = handoff_plan(&slot.stage, 0, n)?;
+        cold.bind(&mut expected);
+        let fresh = *p == expected;
+        let index = if fresh {
+            0
+        } else {
+            let Some(hit) = self.slots.iter().rposition(|s| {
+                s.epoch.bind(&mut expected);
+                s.valid && s.epoch.len < n && s.epoch.len == s.stage.pos() && *p == expected
+            }) else {
+                request.header.op = Op::Reject;
+                timeout(DEADLINE, wire::write(&mut request.tx, &request.header, &[])).await??;
+                request.tx.finish()?;
+                let _ = timeout(DEADLINE, request.tx.stopped()).await;
+                return Err("unknown or incompatible prefix".into());
+            };
+            hit
+        };
+        let slot = &mut self.slots[index];
+        slot.valid = false;
+        if fresh {
+            slot.stage.rewind(0)?;
+            slot.epoch = cold;
+        }
+        let reused = slot.epoch.len;
+        let result = serve_epoch(request, &mut slot.stage, 0, n, None, Some(&mut slot.epoch)).await;
+        if let Err(e) = result {
+            slot.stage.rewind(0)?;
+            return Err(e);
+        }
+        slot.epoch.commit();
+        slot.valid = true;
+        let committed = self.slots.remove(index).unwrap();
+        self.slots.push_back(committed);
+        Ok(reused)
+    }
+}
+
+struct IncomingHandoff {
+    conn: iroh::endpoint::Connection,
+    tx: iroh::endpoint::SendStream,
+    rx: iroh::endpoint::RecvStream,
+    header: wire::Header,
+}
+impl IncomingHandoff {
+    async fn accept(ep: &Endpoint, id: EndpointId) -> Result<Self> {
+        let incoming = timeout(DEADLINE, ep.accept()).await?.ok_or("closed")?;
+        let conn = timeout(DEADLINE, incoming).await??;
+        if conn.remote_id() != id || conn.alpn() != wire::ALPN {
+            return Err("unauthorized".into());
+        }
+        let (tx, mut rx) = timeout(DEADLINE, conn.accept_bi()).await??;
+        let (header, b, _) = timeout(DEADLINE, wire::read(&mut rx)).await??;
+        if header.sequence != 0 || !b.is_empty() {
+            return Err("invalid handoff header".into());
+        }
+        Ok(Self {
+            conn,
+            tx,
+            rx,
+            header,
+        })
+    }
 }
 
 /// Single-use worker. The only valid transition after export is CANCEL.
@@ -736,7 +1011,12 @@ pub async fn serve_handoff_with_disconnect(
     n: usize,
     disconnect_after: Option<usize>,
 ) -> Result<()> {
-    let result = serve_epoch(ep, id, stage, mid, n, disconnect_after).await;
+    if stage.pos() != 0 {
+        return Err("fresh helper required".into());
+    }
+    handoff_plan(stage, mid, n)?;
+    let request = IncomingHandoff::accept(ep, id).await?;
+    let result = serve_epoch(request, stage, mid, n, disconnect_after, None).await;
     if result.is_err() {
         stage.rewind(0)?;
     }
@@ -744,28 +1024,29 @@ pub async fn serve_handoff_with_disconnect(
 }
 
 async fn serve_epoch(
-    ep: &Endpoint,
-    id: EndpointId,
+    request: IncomingHandoff,
     stage: &mut GgufStage<'_>,
     mid: usize,
     n: usize,
     disconnect_after: Option<usize>,
+    mut epoch: Option<&mut Epoch>,
 ) -> Result<()> {
     let mut chunks = 0;
-    let plan = handoff_plan(stage, mid, n)?;
+    let mut plan = handoff_plan(stage, mid, n)?;
+    if let Some(e) = epoch.as_ref() {
+        e.bind(&mut plan);
+    }
     if stage.layers() != plan.layers {
         return Err("wrong worker range".into());
     }
     let width = if mid == 0 { 1 } else { stage.desc().n_embd };
-    // Bound the wait even when the owner vanishes before opening QUIC.
-    let incoming = timeout(DEADLINE, ep.accept()).await?.ok_or("closed")?;
-    let conn = timeout(DEADLINE, incoming).await??;
-    if conn.remote_id() != id || conn.alpn() != wire::ALPN {
-        return Err("unauthorized".into());
-    }
-    let (mut tx, mut rx) = timeout(DEADLINE, conn.accept_bi()).await??;
-    let (mut h, _, _) = timeout(DEADLINE, wire::read(&mut rx)).await??;
-    if h.sequence != 0 || h.op != Op::Prepare(plan) {
+    let IncomingHandoff {
+        conn,
+        mut tx,
+        mut rx,
+        header: mut h,
+    } = request;
+    if h.op != Op::Prepare(plan) || stage.pos() >= n {
         return Err("invalid handoff plan".into());
     }
     h.op = Op::Ready;
@@ -784,7 +1065,9 @@ async fn serve_epoch(
         let mut reply = vec![];
         let completed;
         match h.op {
-            Op::StreamKv { codec } if h.sequence == 1 => {
+            Op::StreamKv { codec }
+                if h.sequence == 1 && epoch.as_ref().is_none_or(|e| e.codec == codec) =>
+            {
                 stream = Some(codec);
                 continue;
             }
@@ -792,7 +1075,13 @@ async fn serve_epoch(
                 base,
                 rows,
                 width: w,
-            } if !fetched && base == stage.pos() && rows <= n - base && width == w => {
+            } if !fetched
+                && base == stage.pos()
+                && (1..=256).contains(&rows)
+                && rows <= n - base
+                && width == w
+                && (stream.is_some() || (epoch.is_none() && n <= 8192)) =>
+            {
                 if disconnect_after == Some(chunks) {
                     eprintln!(
                         "Injecting QUIC helper disconnect after {chunks} chunks at position {base}"
@@ -823,6 +1112,9 @@ async fn serve_epoch(
                             }
                             *id = v as u32;
                         }
+                        if let Some(e) = epoch.as_mut() {
+                            e.append(&tokens[..len]);
+                        }
                         stage.prompt_tile(&tokens[..len], &[], last)?
                     } else {
                         stage.prompt_tile(&[0; 16][..len], tile, last)?
@@ -842,13 +1134,35 @@ async fn serve_epoch(
                 };
             }
             Op::FetchKv { codec }
-                if stream.is_none() && !fetched && stage.pos() == n && pending.is_none() =>
+                if epoch.is_none()
+                    && n <= 8192
+                    && stream.is_none()
+                    && !fetched
+                    && stage.pos() == n
+                    && pending.is_none() =>
             {
                 wire::send_kv(&mut tx, &h, stage.export_kv_range(n)?, codec).await?;
                 fetched = true;
                 continue;
             }
-            Op::Cancel => {
+            Op::Commit { accepted_count }
+                if epoch.is_some()
+                    && accepted_count == n
+                    && stage.pos() == n
+                    && pending.is_none()
+                    && stream.is_some() =>
+            {
+                if let Some(task) = sender.take() {
+                    task.await??;
+                }
+                h.op = Op::Ack { pos: n };
+                h.payload_bytes = 0;
+                wire::write(&mut tx, &h, &[]).await?;
+                tx.finish()?;
+                let _ = timeout(DEADLINE, tx.stopped()).await;
+                return Ok(());
+            }
+            Op::Cancel if epoch.is_none() => {
                 if let Some(task) = sender.take() {
                     task.await??;
                 }
@@ -890,6 +1204,7 @@ async fn serve_epoch(
 #[derive(Default, Serialize)]
 pub struct HandoffStats {
     pub fallback: Option<String>,
+    pub reused_tokens: usize,
     pub returned_chunks: usize,
     pub tail_tokens: usize,
     pub tiles: Vec<(f64, f64, usize)>,
@@ -932,7 +1247,7 @@ impl Handoff {
             .await;
         if let Err(ref error) = result {
             stage.rewind(0)?;
-            if self.streaming_kv {
+            if self.streaming_kv || ids.len() > 8192 {
                 let mut logits = Vec::new();
                 for tile in ids.chunks(16) {
                     let last = stage.pos() + tile.len() == ids.len();
@@ -964,7 +1279,11 @@ impl Handoff {
         returned_chunks: &mut usize,
     ) -> Result<(Vec<f32>, HandoffStats)> {
         let d = stage.desc();
-        let shape = [self.mid, stage.total(), ids.len(), d.n_head_kv, d.head_dim];
+        let persistent = plan.version == 4;
+        let reused_tokens = stage.pos();
+        let total = plan.context;
+        let streaming = self.streaming_kv || total > 8192;
+        let shape = [self.mid, stage.total(), total, d.n_head_kv, d.head_dim];
         let mut peer = Peer::prepare(
             ep,
             addr,
@@ -979,12 +1298,12 @@ impl Handoff {
         let mut transfer = crate::coordinator::Transfer::default();
         let mut import_ms = 0.;
         let mut pending: Option<crate::coordinator::ChunkJob> = None;
-        if self.streaming_kv {
+        if streaming {
             peer.stream_kv(self.codec).await?;
         }
         let mut tiles = vec![];
         if self.mid == 0 {
-            stage.begin_remote_prefill(ids.len())?;
+            stage.extend_remote_prefill(total)?;
         }
         let mut parts = ids.chunks(self.chunk);
         let prefix = |stage: &mut GgufStage<'_>, part: &[u32]| -> Result<_> {
@@ -999,7 +1318,7 @@ impl Handoff {
             Ok((x, t.elapsed().as_secs_f64() * 1000.))
         };
         let mut current = prefix(stage, parts.next().ok_or("empty prompt")?)?;
-        let mut base = 0;
+        let mut base = reused_tokens;
         let logits = loop {
             let (x, ms) = current;
             let part = parts.next();
@@ -1033,7 +1352,7 @@ impl Handoff {
             let (y, remote, bytes) = result?;
             tiles.push((ms, remote, bytes));
             if let Some(tile) = next {
-                if self.streaming_kv {
+                if streaming {
                     let mut chunk_shape = shape;
                     chunk_shape[2] = self.chunk;
                     pending = Some(peer.receive_chunk(chunk_shape, base, self.codec));
@@ -1048,9 +1367,9 @@ impl Handoff {
             return Err("nonfinite handoff logits".into());
         }
         let pipeline_ms = start.elapsed().as_secs_f64() * 1000.;
-        let (payload, stats) = if self.streaming_kv {
+        let (payload, stats) = if streaming {
             let mut tail = shape;
-            tail[2] = ids.len() - base;
+            tail[2] = total - base;
             peer.receive_chunk(tail, base, self.codec).await??
         } else {
             peer.fetch(shape, self.codec).await?
@@ -1060,22 +1379,29 @@ impl Handoff {
         let t = Instant::now();
         stage.import_kv_chunk(
             self.mid..stage.total(),
-            if self.streaming_kv { base } else { 0 },
+            if streaming { base } else { 0 },
             payload,
         )?;
         import_ms += t.elapsed().as_secs_f64() * 1000.;
         *returned_chunks += 1;
-        peer.control(Op::Cancel, 0).await?;
+        if persistent {
+            peer.control(
+                Op::Commit {
+                    accepted_count: total,
+                },
+                total,
+            )
+            .await?;
+        } else {
+            peer.control(Op::Cancel, 0).await?;
+        }
         Ok((
             logits,
             HandoffStats {
                 fallback: None,
+                reused_tokens,
                 returned_chunks: *returned_chunks,
-                tail_tokens: if self.streaming_kv {
-                    ids.len() - base
-                } else {
-                    ids.len()
-                },
+                tail_tokens: if streaming { total - base } else { total },
                 tiles,
                 pipeline_ms,
                 transfer,
@@ -1084,4 +1410,20 @@ impl Handoff {
             },
         ))
     }
+}
+
+#[test]
+fn prefix_fingerprint_separates_arithmetic_codec_model_and_content() {
+    let key = |model, mode, codec, ids: &[u32]| {
+        let mut e = Epoch::new(model, mode, codec);
+        e.append(ids);
+        e.hash.finalize()
+    };
+    use KvCodec::{ByteShuffleZstd, Raw};
+    use PrefixMode::{Fast, Strict};
+    let baseline = key("a", Strict, Raw, &[1, 2]);
+    assert_ne!(baseline, key("b", Strict, Raw, &[1, 2]));
+    assert_ne!(baseline, key("a", Fast, Raw, &[1, 2]));
+    assert_ne!(baseline, key("a", Strict, ByteShuffleZstd, &[1, 2]));
+    assert_ne!(baseline, key("a", Strict, Raw, &[2, 1]));
 }

@@ -4879,15 +4879,11 @@ impl<'a> Engine<'a> {
     }
 
     /// Freeze just the initialized rows of a completed strict prefill. One sparse,
-    /// sealed RAM file backs all B private mappings. Attention sees the ordinary
+    /// snapshot backs all B private mappings. Attention sees the ordinary
     /// contiguous layout (including V padding), so the reduction order is unchanged.
     /// No live mapping is replaced until every allocation and copy has succeeded.
-    #[cfg(target_os = "linux")]
     pub fn fork_prefill(&mut self, followers: usize) -> std::io::Result<(Vec<SlotKv>, usize)> {
         use std::io::Error;
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::fs::FileExt;
-
         let invalid = || Error::other("invalid prefill fork layout");
         let pos = self.pos();
         let cur = self.cur_slot.load(Relaxed);
@@ -4933,19 +4929,30 @@ impl<'a> Engine<'a> {
             return Err(invalid());
         }
         let len = self._kv_arena.len();
-        // SAFETY: static NUL-terminated name. File exclusively owns the returned fd.
-        let fd = unsafe {
-            libc::memfd_create(
-                c"oxe-prefix".as_ptr(),
-                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-            )
+        #[cfg(target_os = "linux")]
+        use std::os::{fd::AsRawFd, unix::fs::FileExt};
+        #[cfg(target_os = "linux")]
+        let file = {
+            use std::os::fd::FromRawFd;
+            // SAFETY: static NUL-terminated name. File exclusively owns the returned fd.
+            let fd = unsafe {
+                libc::memfd_create(
+                    c"oxe-prefix".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            if fd < 0 {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: successful memfd_create above transferred a fresh descriptor.
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            file.set_len(u64::try_from(len).map_err(|_| invalid())?)?;
+            file
         };
-        if fd < 0 {
-            return Err(Error::last_os_error());
-        }
-        // SAFETY: successful memfd_create above transferred a fresh descriptor.
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
-        file.set_len(u64::try_from(len).map_err(|_| invalid())?)?;
+        // Build a sparse, zero-padded anonymous snapshot on Darwin. Copy
+        // only initialized rows, never speculative or discarded tails.
+        #[cfg(target_os = "macos")]
+        let snapshot = Mapping::anon(len, false)?;
         let mut copied = 0usize;
         // Reuse the state serializer's exact layout walk. Preserve each row's
         // original arena offset instead of packing out the unused context.
@@ -4956,16 +4963,29 @@ impl<'a> Engine<'a> {
             if off.checked_add(bytes.len()).is_none_or(|end| end > len) {
                 return Err(invalid());
             }
+            #[cfg(target_os = "macos")]
+            // SAFETY: disjoint fresh mapping and checked row bounds above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    snapshot.base().add(off),
+                    bytes.len(),
+                );
+            }
+            #[cfg(target_os = "linux")]
             file.write_all_at(bytes, u64::try_from(off).map_err(|_| invalid())?)?;
             copied = copied.checked_add(bytes.len()).ok_or_else(invalid)?;
             Ok(())
         })?;
-        // SAFETY: no writable shared mappings, valid fd. Prevent truncation/SIGBUS
-        // and mutation even if a descriptor is reopened via /proc.
-        let seals =
-            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-            return Err(Error::last_os_error());
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: no writable shared mappings, valid fd. Prevent truncation/SIGBUS
+            // and mutation even if a descriptor is reopened via /proc.
+            let seals =
+                libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+                return Err(Error::last_os_error());
+            }
         }
         let image = std::sync::Arc::new(());
         let mut slots = Vec::with_capacity(followers + 1);
@@ -4974,20 +4994,57 @@ impl<'a> Engine<'a> {
             if s._arena.len() != len {
                 return Err(invalid());
             }
-            // SAFETY: replace exactly this fresh, page-aligned, unexposed mapping.
-            // Mapping retains sole munmap ownership. All Raw offsets are identical.
-            let addr = unsafe {
-                libc::mmap(
-                    s._arena.base().cast(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_FIXED | libc::MAP_PRIVATE,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if addr == libc::MAP_FAILED {
-                return Err(Error::last_os_error());
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: replace exactly this fresh, page-aligned, unexposed mapping.
+                // Mapping retains sole munmap ownership. All Raw offsets are identical.
+                let addr = unsafe {
+                    libc::mmap(
+                        s._arena.base().cast(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_FIXED | libc::MAP_PRIVATE,
+                        file.as_raw_fd(),
+                        0,
+                    )
+                };
+                if addr == libc::MAP_FAILED {
+                    return Err(Error::last_os_error());
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                unsafe extern "C" {
+                    fn mach_vm_copy(
+                        task: libc::mach_port_t,
+                        source: u64,
+                        size: u64,
+                        dest: u64,
+                    ) -> i32;
+                }
+                // SAFETY: both private mmap regions cover len rounded to
+                // native pages. Whole-page copies let Mach share pages
+                // copy-on-write. Mapping keeps ownership of the destination.
+                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                if page <= 0 {
+                    return Err(invalid());
+                }
+                let size = len
+                    .checked_next_multiple_of(page as usize)
+                    .ok_or_else(invalid)?;
+                // SAFETY: fresh, equally sized destination as checked above.
+                #[allow(deprecated)] // libc still exposes the Mach task port accessor.
+                let status = unsafe {
+                    mach_vm_copy(
+                        libc::mach_task_self(),
+                        snapshot.base() as u64,
+                        size as u64,
+                        s._arena.base() as u64,
+                    )
+                };
+                if status != 0 {
+                    return Err(Error::other(format!("mach_vm_copy failed ({status})")));
+                }
             }
             s.shared_prefix = true;
             s.fork_range = ForkRange {
@@ -17605,10 +17662,25 @@ impl GgufStage<'_> {
         }
         Ok(())
     }
+    pub fn context_capacity(&self) -> usize {
+        self.owner.context
+    }
+
     /// Reserve a cold, full-model return. As with prefix(), the cursor
     /// advances but all decode/readout stays locked until import completes.
     pub fn begin_remote_prefill(&mut self, n: usize) -> Result<(), String> {
-        if self.pos() != 0
+        if self.pos() != 0 {
+            return Err("cold handoff requires empty KV".into());
+        }
+        self.extend_remote_prefill(n)
+    }
+
+    /// Preserve a fully committed prefix and lock decode until the
+    /// contiguous suffix starting at that cursor has been imported.
+    pub fn extend_remote_prefill(&mut self, n: usize) -> Result<(), String> {
+        if self.pos() >= n
+            || self.pass != 0
+            || self.rows != 0
             || self.split.is_some()
             || self.layers() != (0..self.total())
             || self.desc().num_loops != 1
@@ -17616,6 +17688,7 @@ impl GgufStage<'_> {
         {
             return Err("invalid remote prefill".into());
         }
+        self.imported = self.pos();
         self.split = Some(0);
         self.engine.pos.store(n, Relaxed);
         Ok(())
@@ -22146,7 +22219,7 @@ mod w5c_tests {
     }
 
     #[test]
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     fn multi_slot_fork_four_steps_exact_state_and_logits() {
         let dir = std::env::temp_dir().join(format!("oxe-fork-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

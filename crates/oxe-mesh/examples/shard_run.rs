@@ -645,11 +645,12 @@ use oxe_mesh::{
 fn local_trace(stage: &mut GgufStage<'_>, first: Vec<f32>) -> Result<(Vec<Vec<f32>>, f64)> {
     let mut trace = vec![first];
     let t = Instant::now();
-    for _ in 0..32 {
+    let steps = 32.min(stage.context_capacity() - stage.pos());
+    for _ in 0..steps {
         let token = winner(trace.last().unwrap());
         trace.push(stage.tokens(&[token])?);
     }
-    Ok((trace, 32. / t.elapsed().as_secs_f64()))
+    Ok((trace, steps as f64 / t.elapsed().as_secs_f64()))
 }
 
 async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
@@ -661,7 +662,10 @@ async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
         .map(str::parse)
         .transpose()?
         .unwrap_or(total / 2);
-    if !(1..=8192).contains(&n) || !matches!(chunk, 64 | 128 | 256) || mid >= total {
+    if !(1..=model::engine::MAX_N_CTX).contains(&n)
+        || !matches!(chunk, 64 | 128 | 256)
+        || mid >= total
+    {
         return Err("invalid prompt length, split or chunk".into());
     }
     let codec = match opt("--kv-codec").unwrap_or("raw") {
@@ -670,7 +674,8 @@ async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
         _ => return Err("expected raw or zstd".into()),
     };
     let serial = args.iter().any(|s| s == "--serial");
-    let streaming_kv = args.iter().any(|s| s == "--streaming-kv");
+    let capacity = (n + 32).min(model::engine::MAX_N_CTX);
+    let streaming_kv = n > 8192 || args.iter().any(|s| s == "--streaming-kv");
     let disconnect_after = opt("--disconnect-after").map(str::parse).transpose()?;
     let role = opt("--role").unwrap_or("local");
     if disconnect_after
@@ -685,7 +690,7 @@ async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
     };
     let worker_range = LayerRange::new(mid, total, total);
     if role == "worker" {
-        let weights = GgufWeights::open(path, worker_range, n + 32)?;
+        let weights = GgufWeights::open(path, worker_range, capacity)?;
         let mut stage = weights.stage()?;
         let ep = wire::handoff_endpoint(&net).await?;
         eprintln!("Worker ID {}", ep.id());
@@ -698,7 +703,7 @@ async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
         )
         .await;
     }
-    let weights = GgufWeights::open(path, LayerRange::new(0, total, total), n + 32)?;
+    let weights = GgufWeights::open(path, LayerRange::new(0, total, total), capacity)?;
     let (ids, reference, baseline_ms, baseline_tps, sha) = {
         let mut stage = weights.stage()?;
         let ids: Vec<u32> = (0..n)
@@ -750,7 +755,8 @@ async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
             let path = path.to_owned();
             let (ready, rx) = tokio::sync::oneshot::channel();
             job = Some(tokio::task::spawn_blocking(move || -> Result<()> {
-                let weights = GgufWeights::open_for_pipeline(&path, worker_range, n + 32, !serial)?;
+                let weights =
+                    GgufWeights::open_for_pipeline(&path, worker_range, capacity, !serial)?;
                 let mut stage = weights.stage()?;
                 ready.send(()).map_err(|_| "driver dropped")?;
                 tokio::runtime::Handle::current().block_on(serve_handoff_with_disconnect(

@@ -304,6 +304,9 @@ pub struct QsaPagerStats {
     pub coalesced_read_ops: u64,
     /// Number of additional adjacent sectors absorbed into coalesced contiguous read ops.
     pub coalesced_pages_merged: u64,
+    pub gap_pages: u64,
+    pub prefetch_ops: u64,
+    pub prefetch_hits: u64,
     pub truncate_calls: u64,
     pub copy_row_calls: u64,
 }
@@ -376,7 +379,7 @@ impl QsaRamBudget {
         let dma_pages = cfg.effective_dma_batch_pages();
         let max_pages_per_layer = cfg.n_ctx.div_ceil(cfg.tokens_per_page);
         let bitmap_bytes = cfg.n_layers * max_pages_per_layer.div_ceil(64) * 8;
-        let dma_and_meta_bytes = dma_pages * page_bytes + bitmap_bytes;
+        let dma_and_meta_bytes = dma_pages * page_bytes + bitmap_bytes + lookahead_bytes(cfg);
         let total_ram_bytes = indexer_k_bytes + hot_cache_bytes + dma_and_meta_bytes;
         let unpaged_kv_ram_bytes = cfg.n_layers * cfg.n_ctx * (cfg.k_row_bytes + cfg.v_row_bytes);
         let unpaged_total = unpaged_kv_ram_bytes + indexer_k_bytes;
@@ -920,6 +923,65 @@ struct CoalescedRun {
     file_off: u64,
 }
 
+// A single owned buffer moves between the reader and the pager. No
+// borrowed DMA slots, outstanding writes, or unbounded work queue.
+const WINDOW: usize = 32;
+fn lookahead_bytes(cfg: &QsaKvPagerConfig) -> usize {
+    if cfg.page_bytes() == PAGE_ALIGN && cfg.n_layers > 1 {
+        (256 << 10)
+            + WINDOW * PAGE_ALIGN
+            + cfg.n_layers * (WINDOW * 4 + std::mem::size_of::<Vec<u32>>())
+    } else {
+        0
+    }
+}
+type Window = (usize, u32, usize);
+struct Lookahead {
+    history: Vec<Vec<u32>>,
+    pending: Option<Window>,
+    submit: std::sync::mpsc::SyncSender<(AlignedBuf, u64, usize)>,
+    done: std::sync::mpsc::Receiver<(AlignedBuf, bool)>,
+    idle: Option<AlignedBuf>,
+}
+
+impl Lookahead {
+    fn new(fd: i32, layers: usize) -> io::Result<Self> {
+        use std::os::fd::BorrowedFd;
+        use std::os::unix::fs::FileExt;
+        // SAFETY: the backing file is live through this duplication.
+        let file = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
+        let buf = AlignedBuf::new(WINDOW * PAGE_ALIGN)?;
+        let (submit, requests) = std::sync::mpsc::sync_channel::<(AlignedBuf, u64, usize)>(1);
+        let (results, done) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                for (mut buf, off, len) in requests {
+                    let ok = file
+                        .read_exact_at(&mut buf.as_mut_slice()[..len], off)
+                        .is_ok();
+                    if results.send((buf, ok)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            history: vec![vec![]; layers],
+            pending: None,
+            submit,
+            done,
+            idle: Some(buf),
+        })
+    }
+
+    fn finish(&mut self) -> Option<Window> {
+        let window = self.pending.take()?;
+        let (buf, ok) = self.done.recv().ok()?;
+        self.idle = Some(buf);
+        ok.then_some(window)
+    }
+}
+
 /// Bit-exact NVMe-paged QSA KV cache with bounded RAM hot-page Clock cache and batched
 /// `io_uring` `IORING_OP_READ_FIXED` cold-page gather.
 pub struct QsaKvPager {
@@ -944,6 +1006,9 @@ pub struct QsaKvPager {
     scratch_misses: Vec<MissRef>,
     scratch_unique_pages: Vec<u32>,
     scratch_runs: Vec<CoalescedRun>,
+    ahead: Option<Lookahead>,
+    bridge_gaps: bool,
+    history_enabled: bool,
     stats: QsaPagerStats,
 }
 
@@ -1008,6 +1073,9 @@ impl QsaKvPager {
             page_bytes,
             dma_batch_pages,
             file,
+            // Bridging trades extra bytes for fewer submissions. It helps
+            // serial pread, but can reduce queue parallelism on io_uring.
+            bridge_gaps: ring.is_none(),
             ring,
             dma_failed: false,
             dma_buf,
@@ -1018,12 +1086,26 @@ impl QsaKvPager {
             scratch_misses: Vec::with_capacity(2048),
             scratch_unique_pages: Vec::with_capacity(512),
             scratch_runs: Vec::with_capacity(512),
+            ahead: None,
+            history_enabled: true,
             stats: QsaPagerStats::default(),
         })
         .map(|mut p| {
             p.on_disk = DiskBitset::new(p.cfg.n_layers);
             p
         })
+    }
+
+    /// Compare against adjacent-only reads or disable speculative I/O
+    /// on a bandwidth-limited device. Neither changes the backing layout.
+    pub fn set_read_policy(&mut self, bridge_gaps: bool, history: bool) {
+        self.bridge_gaps = bridge_gaps;
+        self.history_enabled = history;
+        if !history {
+            if let Some(mut a) = self.ahead.take() {
+                a.finish();
+            }
+        }
     }
 
     pub fn config(&self) -> &QsaKvPagerConfig {
@@ -1073,7 +1155,8 @@ impl QsaKvPager {
         let indexer_k_bytes =
             QsaRamBudget::exact_indexer_k_bytes(self.cfg.n_layers, self.cfg.n_ctx);
         let hot_cache_bytes = self.cache.approx_bytes();
-        let dma_and_meta_bytes = self.dma_buf.len + self.on_disk.approx_bytes();
+        let dma_and_meta_bytes =
+            self.dma_buf.len + self.on_disk.approx_bytes() + lookahead_bytes(&self.cfg);
         let total_ram_bytes = indexer_k_bytes + hot_cache_bytes + dma_and_meta_bytes;
         let unpaged_kv_ram_bytes =
             self.cfg.n_layers * self.cfg.n_ctx * (self.cfg.k_row_bytes + self.cfg.v_row_bytes);
@@ -1170,6 +1253,9 @@ impl QsaKvPager {
     /// Flush dirty pages and evict all cached pages from RAM (forcing 100% NVMe misses on the
     /// next gather — ideal for NVMe benchmark measurements).
     pub fn flush_and_drop_cache(&mut self) -> io::Result<()> {
+        if let Some(a) = &mut self.ahead {
+            a.finish();
+        }
         self.flush_all_dirty()?;
         self.cache.drop_pages_from(0);
         Ok(())
@@ -1198,6 +1284,19 @@ impl QsaKvPager {
         let n = positions.len();
         if n == 0 {
             return Ok(());
+        }
+        // An overlapping rewrite invalidates the whole speculative read,
+        // even if the dirty replacement is evicted before the next gather.
+        if let Some(a) = &mut self.ahead {
+            if a.pending.is_some_and(|(l, first, count)| {
+                l == layer
+                    && positions.iter().any(|&p| {
+                        (first as usize..first as usize + count)
+                            .contains(&(p as usize / self.cfg.tokens_per_page))
+                    })
+            }) {
+                a.finish();
+            }
         }
         let kb = self.cfg.k_row_bytes;
         let vb = self.cfg.v_row_bytes;
@@ -1293,7 +1392,100 @@ impl QsaKvPager {
         k_out: &mut [u8],
         v_out: &mut [u8],
     ) -> io::Result<()> {
-        self.gather_staged(layer, positions, k_out, v_out, &[])
+        if self.dma_failed {
+            return Err(io::Error::other("KV DMA unavailable after ring failure"));
+        }
+        let mut staged = [(0, 0); WINDOW];
+        let mut used = 0;
+        if let Some(a) = &mut self.ahead {
+            if let Some((_, first, count)) = a.finish().filter(|w| w.0 == layer) {
+                let buf = a.idle.as_ref().unwrap().as_slice();
+                let mut requested = 0u32;
+                for &pos in positions {
+                    let index =
+                        (pos as usize / self.cfg.tokens_per_page).wrapping_sub(first as usize);
+                    if index < count {
+                        requested |= 1 << index;
+                    }
+                }
+                while requested != 0 {
+                    let i = requested.trailing_zeros() as usize;
+                    requested &= requested - 1;
+                    let pid = first + i as u32;
+                    if self.cache.lookup(pack_key(layer, pid)).is_none() {
+                        let off = i * self.page_bytes;
+                        self.dma_buf.as_mut_slice()[off..off + self.page_bytes]
+                            .copy_from_slice(&buf[off..off + self.page_bytes]);
+                        staged[used] = (pid, i);
+                        used += 1;
+                        self.stats.prefetch_hits += 1;
+                    }
+                }
+            }
+        }
+        self.gather_staged(layer, positions, k_out, v_out, &staged[..used])?;
+        if !positions.is_empty() {
+            self.predict(layer, positions);
+        }
+        Ok(())
+    }
+
+    // Remember a bounded sample of each layer's selected pages. Predict
+    // the next layer from its own last step, only reading a dense cold run.
+    fn predict(&mut self, layer: usize, positions: &[u32]) {
+        if !self.history_enabled
+            || self.page_bytes != PAGE_ALIGN
+            || self.cfg.n_layers < 2
+            || self.dma_batch_pages < 2
+        {
+            return;
+        }
+        if self.ahead.is_none() {
+            self.ahead = Lookahead::new(self.file.fd, self.cfg.n_layers).ok();
+        }
+        let Some(a) = &mut self.ahead else { return };
+        let pages = &mut a.history[layer];
+        pages.clear();
+        for &p in positions {
+            let pid = (p as usize / self.cfg.tokens_per_page) as u32;
+            if !pages.contains(&pid) {
+                pages.push(pid);
+            }
+            if pages.len() == WINDOW.min(self.dma_batch_pages) {
+                break;
+            }
+        }
+        pages.sort_unstable();
+        let next = (layer + 1) % self.cfg.n_layers;
+        let mut best = (0, 0);
+        let mut run = 0;
+        let mut prev = None;
+        for &pid in &a.history[next] {
+            if !self.on_disk.contains(next, pid) || self.cache.lookup(pack_key(next, pid)).is_some()
+            {
+                run = 0;
+                continue;
+            }
+            if prev != pid.checked_sub(1) || (pid as u64).is_multiple_of(STRIPE_SECTORS) {
+                run = 0;
+            }
+            prev = Some(pid);
+            run += 1;
+            if run > best.1 {
+                best = (pid - (run - 1) as u32, run);
+            }
+        }
+        let (first, count) = best;
+        if count >= 2 {
+            let Some(buf) = a.idle.take() else { return };
+            let off = striped_file_offset(self.cfg.n_layers, next, first, self.page_bytes);
+            if a.submit.send((buf, off, count * self.page_bytes)).is_ok() {
+                a.pending = Some((next, first, count));
+                self.stats.prefetch_ops += 1;
+                self.stats.nvme_pages_read += count as u64;
+                self.stats.nvme_bytes_read += (count * self.page_bytes) as u64;
+            }
+        }
     }
 
     // Staged pages are sorted (page id, completed DMA slot) pairs. Consume
@@ -1391,6 +1583,20 @@ impl QsaKvPager {
         let mut prev_pid = u32::MAX;
         for m in &self.scratch_misses {
             if m.page_id != prev_pid {
+                // Bridge a single 4 KiB hole within a stripe if both
+                // sectors fit this DMA batch. Never publish the gap bytes.
+                if self.bridge_gaps
+                    && self.page_bytes == PAGE_ALIGN
+                    && prev_pid.checked_add(2) == Some(m.page_id)
+                    // Unwritten holes may split the read inside the filesystem.
+                    && self.on_disk.contains(layer,prev_pid+1)
+                    && prev_pid as u64 / STRIPE_SECTORS == m.page_id as u64 / STRIPE_SECTORS
+                    && self.scratch_unique_pages.len() % self.dma_batch_pages + 2
+                        <= self.dma_batch_pages
+                {
+                    self.scratch_unique_pages.push(prev_pid + 1);
+                    self.stats.gap_pages += 1;
+                }
                 self.scratch_unique_pages.push(m.page_id);
                 prev_pid = m.page_id;
             }
@@ -1409,6 +1615,9 @@ impl QsaKvPager {
             // then populate the hot-page Clock cache for subsequent decode steps.
             for bi in 0..batch_len {
                 let pid = self.scratch_unique_pages[u_off + bi];
+                if self.scratch_misses[miss_cursor].page_id != pid {
+                    continue;
+                }
                 let dma_off = bi * self.page_bytes;
                 let dma_page = &self.dma_buf.as_slice()[dma_off..dma_off + self.page_bytes];
 
@@ -1568,8 +1777,36 @@ impl QsaKvPager {
         if count == 0 {
             return Ok(());
         }
-        let positions: Vec<u32> = (0..count).map(|i| start_pos + i as u32).collect();
-        self.gather_selected_positions(layer, &positions, k_out, v_out)
+        let kb = self.cfg.k_row_bytes;
+        let vb = self.cfg.v_row_bytes;
+        if count > k_out.len() / kb
+            || count > v_out.len() / vb
+            || count > self.cfg.n_ctx.saturating_sub(start_pos as usize)
+            || count - 1 > (u32::MAX - start_pos) as usize
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid KV range",
+            ));
+        }
+        if let Some(a) = &mut self.ahead {
+            a.finish();
+        }
+        // A persistence scan should neither allocate a context-sized
+        // position list nor replace the attention predictor's history.
+        let mut positions = Vec::with_capacity(count.min(2048));
+        for first in (0..count).step_by(2048) {
+            positions.clear();
+            positions.extend((first..count.min(first + 2048)).map(|i| start_pos + i as u32));
+            self.gather_staged(
+                layer,
+                &positions,
+                &mut k_out[first * kb..],
+                &mut v_out[first * vb..],
+                &[],
+            )?;
+        }
+        Ok(())
     }
 
     /// Copy one KV row from `src_pos` to `dst_pos` within `layer` (used by `fg_commit_tree`).
@@ -1587,6 +1824,10 @@ impl QsaKvPager {
     /// Atomically truncate all QSA layers to `new_pos` (discards every position `>= new_pos` in
     /// both RAM cache and NVMe backing file — used for rewind / checkpoint restore / clear).
     pub fn truncate_to(&mut self, new_pos: usize) -> io::Result<()> {
+        if let Some(a) = &mut self.ahead {
+            a.finish();
+            a.history.iter_mut().for_each(Vec::clear);
+        }
         self.stats.truncate_calls += 1;
         let tpp = self.cfg.tokens_per_page;
         let full_pages = new_pos / tpp;
@@ -2388,6 +2629,139 @@ mod tests {
                 st.coalesced_pages_merged > 0,
                 "expected adjacent 4 KiB sectors to coalesce during selftest gathers"
             );
+        }
+    }
+
+    #[test]
+    fn long_context_sparse_sweep_read_counts() {
+        for use_io_uring in [false, true] {
+            for n in [262144, 1048576] {
+                let mut pager = QsaKvPager::open(QsaKvPagerConfig {
+                    page_dir: Some(preferred_nvme_test_dir()),
+                    max_cached_pages: Some(32),
+                    dma_batch_pages: 31,
+                    use_io_uring,
+                    ..QsaKvPagerConfig::qwen4_35b(n, true)
+                })
+                .unwrap();
+                // 64 disjoint stripes across the entire ten-layer address space.
+                let populated: Vec<_> = (0..64)
+                    .flat_map(|stripe| (0..32).map(move |j| (stripe * (n / 64) + 4 * j) as u32))
+                    .collect();
+                let positions: Vec<_> = populated.iter().copied().step_by(2).rev().collect();
+                for rows in populated.chunks(32) {
+                    let keys: Vec<_> = rows
+                        .iter()
+                        .flat_map(|&p| synthetic_kv_row(9, p, false, 544))
+                        .collect();
+                    let values: Vec<_> = rows
+                        .iter()
+                        .flat_map(|&p| synthetic_kv_row(9, p, true, 288))
+                        .collect();
+                    pager.write_rows(9, rows, &keys, &values).unwrap();
+                }
+                let k: Vec<_> = positions
+                    .iter()
+                    .flat_map(|&p| synthetic_kv_row(9, p, false, 544))
+                    .collect();
+                let v: Vec<_> = positions
+                    .iter()
+                    .flat_map(|&p| synthetic_kv_row(9, p, true, 288))
+                    .collect();
+                for (merge, ops) in [(false, 1024), (true, 64)] {
+                    pager.flush_and_drop_cache().unwrap();
+                    pager.set_read_policy(merge, false);
+                    let mut ko = vec![0; k.len()];
+                    let mut vo = vec![0; v.len()];
+                    let before = pager.stats();
+                    pager
+                        .gather_selected_positions(9, &positions, &mut ko, &mut vo)
+                        .unwrap();
+                    let after = pager.stats();
+                    assert_eq!(after.coalesced_read_ops - before.coalesced_read_ops, ops);
+                    assert_eq!(ko, k);
+                    assert_eq!(vo, v);
+                    assert!(pager.ram_budget().total_ram_bytes < 960 << 20);
+                    eprintln!(
+                        "ring={} context={n} bridge={merge} reads={ops} miss_ns={}",
+                        pager.has_io_uring(),
+                        after.miss_io_ns - before.miss_io_ns
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn long_context_gap_and_history_exact() {
+        for n in [262144, 1048576] {
+            let mut pager = QsaKvPager::open(QsaKvPagerConfig {
+                page_dir: Some(preferred_nvme_test_dir()),
+                max_cached_pages: Some(8),
+                n_layers: 2,
+                ..QsaKvPagerConfig::qwen4_35b(n, true)
+            })
+            .unwrap();
+            pager.set_read_policy(true, true);
+            let positions: Vec<_> = (0..32).map(|i| n as u32 - 128 + i * 4).collect();
+            let keys: Vec<_> = positions
+                .iter()
+                .flat_map(|&p| synthetic_kv_row(1, p, false, 544))
+                .collect();
+            let vals: Vec<_> = positions
+                .iter()
+                .flat_map(|&p| synthetic_kv_row(1, p, true, 288))
+                .collect();
+            pager.write_rows(1, &positions, &keys, &vals).unwrap();
+            pager.flush_and_drop_cache().unwrap();
+            let mut k = vec![0; keys.len()];
+            let mut v = vec![0; vals.len()];
+            let sparse: Vec<_> = positions.iter().copied().step_by(2).rev().collect();
+            pager
+                .gather_selected_positions(1, &sparse, &mut k, &mut v)
+                .unwrap();
+            assert_eq!(pager.stats().coalesced_read_ops, 1);
+            assert_eq!(pager.stats().gap_pages, 15);
+            for (i, &p) in sparse.iter().enumerate() {
+                assert_eq!(k[i * 544..][..544], synthetic_kv_row(1, p, false, 544));
+                assert_eq!(v[i * 288..][..288], synthetic_kv_row(1, p, true, 288));
+            }
+            pager
+                .gather_selected_positions(1, &positions, &mut k, &mut v)
+                .unwrap();
+            pager.flush_and_drop_cache().unwrap();
+            pager
+                .gather_selected_positions(0, &positions, &mut k, &mut v)
+                .unwrap();
+            let before = pager.stats();
+            pager
+                .gather_selected_positions(1, &positions, &mut k, &mut v)
+                .unwrap();
+            assert_eq!(before.prefetch_ops, 1);
+            assert_eq!(pager.stats().prefetch_hits, 32);
+            assert_eq!(pager.stats().coalesced_read_ops, before.coalesced_read_ops);
+            assert_eq!(k, keys);
+            assert_eq!(v, vals);
+            assert!(pager.ram_budget().dma_and_meta_bytes < 4 << 20);
+            pager.flush_and_drop_cache().unwrap();
+            pager
+                .gather_selected_positions(0, &positions, &mut k, &mut v)
+                .unwrap();
+            pager
+                .write_rows(1, &positions[..1], &[7; 544], &[3; 288])
+                .unwrap();
+            pager
+                .gather_selected_positions(1, &positions, &mut k, &mut v)
+                .unwrap();
+            assert_eq!(k[..544], [7; 544]);
+            assert_eq!(v[..288], [3; 288]);
+            pager.write_rows(0, &[0, 8], &[4; 1088], &[5; 576]).unwrap();
+            pager.flush_and_drop_cache().unwrap();
+            let gaps = pager.stats().gap_pages;
+            pager
+                .gather_selected_positions(0, &[0, 8], &mut k, &mut v)
+                .unwrap();
+            assert_eq!(pager.stats().gap_pages, gaps);
+            assert_eq!(k[..1088], [4; 1088]);
         }
     }
 
