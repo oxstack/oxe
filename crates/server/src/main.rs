@@ -1344,6 +1344,8 @@ fn main() {
     let mut is_nanbeige_looped = false;
     let mut transformer_sam = false;
     let mut tight_mini = None;
+    #[cfg(feature = "npu-device")]
+    let mut mini_npu = false;
     if engine == "oxe" {
         match gguf::Gguf::open(&model) {
             Ok(gguf) => {
@@ -1354,6 +1356,10 @@ fn main() {
                 } else {
                     match model::desc::ModelDesc::from_header(&gguf.header) {
                         Ok(desc) => {
+                            #[cfg(feature = "npu-device")]
+                            {
+                                mini_npu = model::npu_prefill::native_multi_pd_eligible(&desc);
+                            }
                             tight_mini = model::weights::TightMiniCpm5::detect(&desc, &gguf);
                             transformer_sam = desc.transformer.is_some();
                             is_nanbeige_looped = desc.arch_kind() == model::desc::Arch::Nanbeige
@@ -1858,6 +1864,19 @@ fn main() {
                     }
                     (None, None) => server::cpu_pools::default_oxe_cpu_pools(),
                 };
+            // Reuse the quiet eight-core decode team on 12-core W4A8 MiniCPM5
+            // hosts. Explicit prefill placement below still takes priority.
+            #[cfg(feature = "npu-device")]
+            let default_pcpus = if mini_npu
+                && oxn::wfmt::w4a8_moe_env_mode() == oxn::wfmt::W4a8MoeMode::On
+                && oxe_npu_prefill.is_some_and(|m| matches!(m, "auto" | "device"))
+                && cpus.len() == 8
+                && sched::online_allowed_cpus().len() == 12
+            {
+                None
+            } else {
+                default_pcpus
+            };
             let pcpus = match oxe_prefill_cpus.as_deref() {
                 Some(l) => {
                     let parsed = sched::parse_cpu_list(l).unwrap_or_else(|e| {
@@ -2121,6 +2140,18 @@ fn main() {
                         pcpus.as_deref().unwrap_or(&cpus),
                     ) {
                         Ok(()) => {
+                            let core = eng.core_engine();
+                            let size = if !ubatch_set
+                                && eff_mode == "device"
+                                && model::npu_prefill::native_multi_pd_eligible(&core.plan.desc)
+                                && matches!(sched::online_allowed_cpus().len(), 8 | 12)
+                                && core.npu_prefill_stats().is_some_and(|s| {
+                                    s.moe_hot_slots_per_layer == 161 && s.moe_w4a8_layers == 27
+                                }) {
+                                2048
+                            } else {
+                                size
+                            };
                             eng.set_prefill_ubatch(size);
                             oxe_ubatch = size;
                         }

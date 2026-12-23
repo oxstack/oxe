@@ -2188,6 +2188,7 @@ impl Backend for Emu {
             || !kind_ok(m.gate_kind)
             || !kind_ok(m.down_kind)
             || (is_w4a8 && m.gate_kind != m.down_kind)
+            || (m.flags & crate::MOE_F_YCOL != 0 && m.flags & MOE_F_GATE_ONLY != 0)
             || (m.flags & !MOE_F_KNOWN) != 0
         {
             return Err("MOE_DIMS: invalid moe_ffn dimensions, kinds, or flags".into());
@@ -2517,7 +2518,11 @@ impl Backend for Emu {
                                 acc += mr[fi] as i32 * wdr[fi] as i32;
                             }
                             let h = f32_to_half(acc as f32 * (msc[row] * wd_s[kk])).to_le_bytes();
-                            let tile = (row / 32) * nkt_k + kk / 32;
+                            let tile = if m.flags & crate::MOE_F_YCOL != 0 {
+                                (kk / 32) * r_tiles + row / 32
+                            } else {
+                                (row / 32) * nkt_k + kk / 32
+                            };
                             let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
                             unsafe {
                                 std::ptr::copy_nonoverlapping(h.as_ptr(), y_dst.add(pos), 2);
@@ -2622,7 +2627,11 @@ impl Backend for Emu {
                                 acc += ar[fi] * wdr[fi];
                             }
                             let h = f32_to_half(acc).to_le_bytes();
-                            let tile = (row / 32) * nkt_k + kk / 32;
+                            let tile = if m.flags & crate::MOE_F_YCOL != 0 {
+                                (kk / 32) * r_tiles + row / 32
+                            } else {
+                                (row / 32) * nkt_k + kk / 32
+                            };
                             let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
                             unsafe {
                                 std::ptr::copy_nonoverlapping(h.as_ptr(), y_dst.add(pos), 2);
@@ -4430,6 +4439,16 @@ mod tests {
         }
     }
 
+    fn assert_ycol(row: &[u16], col: &[u16], rows: usize, cols: usize) {
+        for r in 0..rows {
+            for c in 0..cols {
+                let i = (r * cols + c) * TILE_ELMS;
+                let j = (c * rows + r) * TILE_ELMS;
+                assert_eq!(row[i..i + TILE_ELMS], col[j..j + TILE_ELMS]);
+            }
+        }
+    }
+
     fn read_u16(buf: &Buf, byte_off: usize, count: usize) -> Vec<u16> {
         let s = unsafe { std::slice::from_raw_parts(buf.ptr.add(byte_off), 2 * count) };
         (0..count).map(|i| u16_at(s, 2 * i)).collect()
@@ -5555,9 +5574,9 @@ mod tests {
             let mut seed = seed_init;
             let e_cnt = if use_per_slot { 2usize } else { 1usize };
             let r_tiles_list = if use_per_slot {
-                vec![1usize, 1]
+                vec![1usize, 2]
             } else {
-                vec![1usize]
+                vec![2usize]
             };
             let total_r: usize = r_tiles_list.iter().sum();
             let nkt_k = k / 32;
@@ -5642,6 +5661,23 @@ mod tests {
                 },
                 ..Default::default()
             };
+            emu.moe_ffn(0, &args).unwrap();
+
+            let row_major = read_u16(&y_buf, 0, total_r * nkt_k * TILE_ELMS);
+            emu.moe_ffn(
+                0,
+                &MoeFfnArgs {
+                    flags: args.flags | crate::MOE_F_YCOL,
+                    ..args
+                },
+            )
+            .unwrap();
+            let column_major = read_u16(&y_buf, 0, row_major.len());
+            let mut base = 0;
+            for &rows in &r_tiles_list {
+                assert_ycol(&row_major[base..], &column_major[base..], rows, nkt_k);
+                base += rows * nkt_k * TILE_ELMS;
+            }
             emu.moe_ffn(0, &args).unwrap();
 
             // Verify every single output element against exact scalar FP32 reference!
@@ -8154,23 +8190,40 @@ mod tests {
                 flags |= MOE_F_GATE_ONLY;
             }
 
-            emu.moe_ffn(
+            let args = MoeFfnArgs {
+                x_slot: xb.slot,
+                w_slot: wb.slot,
+                y_slot: yb.slot,
+                d_slot: dbuf.slot,
+                k: k as u32,
+                ff: ff as u32,
+                experts: 1,
+                gate_kind: MOE_KIND_W4A8,
+                down_kind: MOE_KIND_W4A8,
+                flags,
+                ..Default::default()
+            };
+            emu.moe_ffn(0, &args).unwrap();
+            let row_major = read_u16(&yb, 0, t_rows * out_cols);
+            let col = emu.moe_ffn(
                 0,
                 &MoeFfnArgs {
-                    x_slot: xb.slot,
-                    w_slot: wb.slot,
-                    y_slot: yb.slot,
-                    d_slot: dbuf.slot,
-                    k: k as u32,
-                    ff: ff as u32,
-                    experts: 1,
-                    gate_kind: MOE_KIND_W4A8,
-                    down_kind: MOE_KIND_W4A8,
-                    flags,
-                    ..Default::default()
+                    flags: flags | crate::MOE_F_YCOL,
+                    ..args
                 },
-            )
-            .expect("W4A8 moe_ffn failed");
+            );
+            if gate_only {
+                assert!(col.is_err());
+            } else {
+                col.unwrap();
+                assert_ycol(
+                    &row_major,
+                    &read_u16(&yb, 0, t_rows * out_cols),
+                    r_tiles,
+                    k / 32,
+                );
+                emu.moe_ffn(0, &args).unwrap();
+            }
 
             // Compute pure FP32 reference and check cosine similarity
             let nkt_out = out_cols / 32;

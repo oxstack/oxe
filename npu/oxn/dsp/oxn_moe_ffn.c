@@ -399,7 +399,7 @@ struct moe_next_pref {
     uint32_t next_n_rows;
 };
 
-static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
+static int moe_run_proj(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t *popped,
                         struct oxn_hvx_pool *pool, int use_pool, int t0_hvx,
                         const uint16_t *scales, const uint16_t *act_vtcm,
                         const uint8_t *w_ddr, uint32_t K, uint32_t O, uint32_t R,
@@ -688,7 +688,7 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                 oxn_hmx_dot_block(vtcm_out + (size_t)(cb * C) * 1024u, no, 1u,
                                   act_vtcm, wbuf[w_slot], scales, R, Cb, nkt);
             } else {
-                oxn_hmx_dot_block(obuf[s & 1u], C, 1u,
+                oxn_hmx_dot_block(obuf[s & 1u], ycol ? 1u : C, ycol ? R : 1u,
                                   act_vtcm, wbuf[w_slot], scales, R, Cb, nkt);
             }
             asm volatile("syncht" ::: "memory");
@@ -700,12 +700,12 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
              * 1) R == 1 or full-width contiguous single-step -> 1 single 1D DMA (zero stride limit).
              * 2) no * 2048 <= 65535 -> 1 single 2D DMA across all R rows.
              * 3) Otherwise (e.g. O=2048 -> 131072 B > 16-bit hardware stride) -> R contiguous 1D DMAs. */
-            if (R == 1u || (Cb == no && C == no && (uint64_t)R * Cb * OXN_TB <= DMA_SAFE_CHUNK_SIZE)) {
-                uint8_t *dst = ddr_out + (size_t)(cb * C) * OXN_TB;
+            if (ycol || R == 1u || (Cb == no && C == no && (uint64_t)R * Cb * OXN_TB <= DMA_SAFE_CHUNK_SIZE)) {
+                uint8_t *dst = ddr_out + (size_t)(cb * C) * (ycol ? R : 1u) * OXN_TB;
                 const uint32_t nb_out = R * Cb * OXN_TB;
                 MPUSH(dst, obuf[s & 1u], nb_out, nb_out, nb_out, 1);
             } else if (no * OXN_TB <= 65535u) {
-                uint8_t *dst = ddr_out + (size_t)(cb * C) * OXN_TB;
+                uint8_t *dst = ddr_out + (size_t)(cb * C) * (ycol ? R : 1u) * OXN_TB;
                 MPUSH(dst, obuf[s & 1u], no * OXN_TB, C * OXN_TB, Cb * OXN_TB, R);
             } else {
                 for (uint32_t r = 0; r < R; r++) {
@@ -847,7 +847,7 @@ struct moe_w4a8_quant_opt {
     int                       *out_done;
 };
 
-static int moe_w4a8_push_obuf(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
+static int moe_w4a8_push_obuf(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t *popped,
                               uint8_t *ddr_out, const uint16_t *obuf_ptr,
                               uint32_t cb, uint32_t C, uint32_t Cb, uint32_t no, uint32_t R,
                               struct oxn_gemm_stats *st) {
@@ -861,12 +861,12 @@ static int moe_w4a8_push_obuf(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
     } \
     (*pushed)++; \
 } while (0)
-    if (R == 1u || (Cb == no && C == no && (uint64_t)R * Cb * OXN_TB <= DMA_SAFE_CHUNK_SIZE)) {
-        uint8_t *dst = ddr_out + (size_t)(cb * C) * OXN_TB;
+    if (ycol || R == 1u || (Cb == no && C == no && (uint64_t)R * Cb * OXN_TB <= DMA_SAFE_CHUNK_SIZE)) {
+        uint8_t *dst = ddr_out + (size_t)(cb * C) * (ycol ? R : 1u) * OXN_TB;
         const uint32_t nb_out = R * Cb * OXN_TB;
         W4_MPUSH(dst, obuf_ptr, nb_out, nb_out, nb_out, 1);
     } else if (no * OXN_TB <= 65535u) {
-        uint8_t *dst = ddr_out + (size_t)(cb * C) * OXN_TB;
+        uint8_t *dst = ddr_out + (size_t)(cb * C) * (ycol ? R : 1u) * OXN_TB;
         W4_MPUSH(dst, obuf_ptr, no * OXN_TB, C * OXN_TB, Cb * OXN_TB, R);
     } else {
         for (uint32_t r = 0; r < R; r++) {
@@ -879,7 +879,7 @@ static int moe_w4a8_push_obuf(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
     return 0;
 }
 
-static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
+static int moe_w4a8_run_proj(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t *popped,
                              struct oxn_hvx_pool *pool, int use_pool, int t0_hvx, uint32_t t0_tid,
                              const uint8_t *act_ub, const uint64_t *act_pa,
                              const uint8_t *w_ddr, uint32_t K, uint32_t O, uint32_t R,
@@ -1099,6 +1099,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             pjob.comb_R          = R;
             pjob.comb_R64        = R64;
             pjob.comb_Cb         = prev_Cb;
+            pjob.comb_ycol      = ycol;
             pjob.comb_dst_stride = vtcm_out ? no : C;
             pjob.comb_c0         = vtcm_out ? (prev_cb * C) : 0u;
             atomic_store_explicit(&pjob.next_comb, 0u, memory_order_relaxed);
@@ -1119,6 +1120,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             pjob.comb_R          = in_tail->R;
             pjob.comb_R64        = in_tail->R64;
             pjob.comb_Cb         = in_tail->Cb;
+            pjob.comb_ycol      = ycol;
             pjob.comb_dst_stride = in_tail->vtcm_out ? in_tail->no : in_tail->C;
             pjob.comb_c0         = in_tail->vtcm_out ? (in_tail->cb * in_tail->C) : 0u;
             atomic_store_explicit(&pjob.next_comb, 0u, memory_order_relaxed);
@@ -1153,7 +1155,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                 defer_ns_slot = ns_slot;
                 defer_nw_slot = nw_slot;
             }
-        } else if (use_pool && n_steps >= 2u && next_p && next_n_steps > 0u &&
+        } else if (use_pool && next_p && next_n_steps > 0u &&
                    out_pre && out_pre->count >= 1u) {
             if (moe_dma_ready(dq, popped, out_pre->seq[0])) {
                 const uint32_t next_w   = w_slot ^ 1u;
@@ -1291,7 +1293,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             }
             if (push_prev_obuf) {
                 const uint32_t po_slot = ((s - 1u) + o_base) & 1u;
-                int wrc = moe_w4a8_push_obuf(dq, pushed, popped, ddr_out, obuf[po_slot],
+                int wrc = moe_w4a8_push_obuf(dq, ycol, pushed, popped, ddr_out, obuf[po_slot],
                                              prev_cb, C, prev_Cb, no, R, st);
                 if (wrc) {
                     if (pool_busy) oxn_hvx_pool_wait(pool);
@@ -1300,7 +1302,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                 out_seq[po_slot]   = *pushed - 1u;
                 out_valid[po_slot] = 1;
             } else {
-                int wrc = moe_w4a8_push_obuf(dq, pushed, popped, in_tail->ddr_out, obuf[in_tail->o_slot],
+                int wrc = moe_w4a8_push_obuf(dq, ycol, pushed, popped, in_tail->ddr_out, obuf[in_tail->o_slot],
                                              in_tail->cb, in_tail->C, in_tail->Cb, in_tail->no, in_tail->R, st);
                 if (wrc) {
                     if (pool_busy) oxn_hvx_pool_wait(pool);
@@ -1409,6 +1411,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             pjob.comb_R          = R;
             pjob.comb_R64        = R64;
             pjob.comb_Cb         = prev_Cb;
+            pjob.comb_ycol      = ycol;
             pjob.comb_dst_stride = vtcm_out ? no : C;
             pjob.comb_c0         = vtcm_out ? (prev_cb * C) : 0u;
             atomic_store_explicit(&pjob.next_comb, 0u, memory_order_relaxed);
@@ -1428,7 +1431,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             st->deq_pcycles += moe_cycles() - d0;
 
             if (ddr_out) {
-                int wrc = moe_w4a8_push_obuf(dq, pushed, popped, ddr_out, obuf[lo_slot],
+                int wrc = moe_w4a8_push_obuf(dq, ycol, pushed, popped, ddr_out, obuf[lo_slot],
                                              prev_cb, C, prev_Cb, no, R, st);
                 if (wrc) return wrc;
             }
@@ -1681,8 +1684,18 @@ static int w4a8_scan_tokens(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         while (e_batch_end < e_end && n_pushed < max_batch) {
             const struct oxn_moe_desc d = descs[e_batch_end];
             const uint32_t rt = oxn_moe_desc_rtiles(d.r_tiles, flags);
-            const uint32_t ib = rt * 64u;
+            uint32_t ib = rt * 64u;
             if (off + ib > scratch_bytes) break;
+            /* The host normally packs adjacent index lists. Fetch each contiguous
+             * run once, retaining the individual descriptor bounds checks below. */
+            while (e_batch_end + 1u < e_end) {
+                const struct oxn_moe_desc next = descs[e_batch_end + 1u];
+                const uint32_t nb = oxn_moe_desc_rtiles(next.r_tiles, flags) * 64u;
+                if ((uint64_t)d.x_off + ib != next.x_off ||
+                    off + ib + nb > scratch_bytes || ib + nb > DMA_SAFE_CHUNK_SIZE) break;
+                ib += nb;
+                e_batch_end++;
+            }
             if (!dma_queue_push(dq, dma_make_data(vtcm_scratch + off, desc_ddr + d.x_off),
                                 ib, ib, ib, 1)) {
                 return OXN_GEMM_EDMA;
@@ -1947,6 +1960,8 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     if (!w4a8_plan_view(vtcm, vtcm_bytes, act_pa_buf, K, FF, max_r, (E > 1u) ? 1 : 0, 0, &tall_view)) {
         return OXN_GEMM_EVTCM;
     }
+    /* A YCOL descriptor is one complete column-major rectangle. */
+    if ((flags & OXN_MOE_F_YCOL) && tall_view.R_cap < max_r) return OXN_GEMM_EVTCM;
     const uint32_t tall_score = w4a8_view_score(&tall_view);
 
     struct w4a8_vtcm_view short_view;
@@ -2056,7 +2071,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         struct w4a8_tok_scan tscan;
         int src_rc = w4a8_scan_tokens(dq, &pushed, &popped,
                                       vtcm + 8192u, vtcm_bytes - 8192u,
-                                      descs, scan_e, E, desc_ddr, flags, max_tok_x,
+                                      descs, 0u, E, desc_ddr, flags, max_tok_x,
                                       &tscan, st);
         if (src_rc) return src_rc;
 
@@ -2068,10 +2083,15 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             struct w4a8_vtcm_view cand_noraw;
             const uint32_t skew_stride = ((K & 2047u) == 0u) ? (K + 128u) : K;
             int got_full = 0;
-            if (n_span <= W4A8_PREQ_MAX_TOKS &&
-                w4a8_plan_view(vtcm, vtcm_bytes, act_pa_buf, K, FF, scan_r, 1, 1, &cand_noraw) &&
-                cand_noraw.R_cap >= scan_r &&
-                w4a8_view_score(&cand_noraw) >= tall_score) {
+            /* Try one no-raw view first so shared and routed experts share
+             * prequantized tokens and can pipeline across the boundary. */
+            uint32_t start = scan_e;
+            for (int pass = scan_e ? 0 : 1; pass <= 1 && !got_full; ++pass) {
+                const uint32_t rows = pass ? scan_r : max_r;
+                if (n_span > W4A8_PREQ_MAX_TOKS ||
+                    !w4a8_plan_view(vtcm, vtcm_bytes, act_pa_buf, K, FF, rows, 1, 1, &cand_noraw) ||
+                    cand_noraw.R_cap < rows || w4a8_view_score(&cand_noraw) < tall_score) continue;
+                start = pass ? scan_e : 0u;
                 const uint32_t free_b = vtcm_bytes - cand_noraw.vtcm_used;
                 const uint32_t need_skew = au2048(n_span * skew_stride);
                 const uint32_t need_tight = au2048(n_span * K);
@@ -2090,8 +2110,9 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 preq_cap      = n_span;
                 preq_ub       = vtcm + (vtcm_bytes - preq_bytes);
                 preq_full     = 1;
-                preq_start_e  = scan_e;
-                if (scan_e == 0u && !has_short_view) {
+                preq_start_e  = start;
+                if (start == 0u) {
+                    has_short_view = 0;
                     tall_view = cand_noraw;
                 } else {
                     short_view     = cand_noraw;
@@ -2432,7 +2453,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 struct moe_w4a8_prefetched next_gate_pre;
                 uint32_t next_raw_seq = 0u;
                 int has_next_raw = 0;
-                rc = moe_w4a8_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
+                rc = moe_w4a8_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                        act_ub[cur_a], act_pa[cur_a],
                                        w_gate, K, FF, R, C_gu,
                                        sbuf, wbuf, wt_sc, wt_bias2, out_slot,
@@ -2486,7 +2507,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             struct moe_w4a8_tail_comb  gate_tail;
             uint32_t flushed_obuf_seq = 0u;
             int      flushed_has_obuf = 0;
-            rc = moe_w4a8_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
+            rc = moe_w4a8_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                    act_ub[cur_a], act_pa[cur_a],
                                    w_gate, K, FF, R, C_gu,
                                    sbuf, wbuf, wt_sc, wt_bias2, out_slot,
@@ -2539,7 +2560,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             int      up_has_raw = 0;
             struct moe_w4a8_prefetched dn_pre;
             struct moe_w4a8_tail_comb  up_tail;
-            rc = moe_w4a8_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
+            rc = moe_w4a8_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                    act_ub[cur_a], act_pa[cur_a],
                                    w_up, K, FF, R, C_gu,
                                    sbuf, wbuf, wt_sc, wt_bias2, out_slot,
@@ -2612,13 +2633,6 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             /* Keep uqj and its buffers live while T0 prepares the next expert.
              * Only the next index slot and scalar descriptors are touched here.
              * Join before Down reads mid_ub/mid_pa or reuses the pool. */
-            /* In full pre-quant mode, copy already-landed next_idx_buf -> idx_l1_buf NOW so
-             * Down s==0 launches 4xHVX in-VTCM pack immediately with ZERO UDMA wait! */
-            if (e_preq_full && has_next_item && !same_next_x && has_next_idx) {
-                st->wait_pcycles += moe_wait(dq, &popped, next_idx_seq);
-                memcpy(idx_l1_buf[next_idx_slot], idx_buf[next_idx_slot], (size_t)next_nR * 64u);
-            }
-
             /* 4. Down: mid_ub -> Y_e in DDR, overlapping next-expert act_ub[next_a] pack/quant across
              *    Down steps, prefetching w_gate(e+1)[0..1], and deferring Down tail to Gate(e+1)! */
             uint8_t *y_ptr = y_base + d.y_off + (size_t)r0 * nkt_k * OXN_TB;
@@ -2654,7 +2668,11 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 next_qj.act_ub          = act_ub[next_a];
                 next_qj.act_pa          = act_pa[next_a];
                 next_qj.src             = raw_buf;
-                next_qj.tok_idx         = gather_rows ? idx_l1_buf[next_idx_slot] : NULL;
+                /* Full prequant uses the other VTCM index bank directly. Down
+                 * polls its DMA sequence before publishing any work to HVX.
+                 * The bank stays live through the final pool join. */
+                next_qj.tok_idx = !gather_rows ? NULL :
+                    (e_preq_full ? idx_buf[next_idx_slot] : idx_l1_buf[next_idx_slot]);
                 next_qj.preq_ub         = e_preq_on ? preq_ub : NULL;
                 next_qj.preq_sc         = e_preq_on ? g_w4a8_preq_sc : NULL;
                 next_qj.preq_tok_base   = preq_tok_base;
@@ -2667,8 +2685,8 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 next_qj.quant_limit     = next_qj.R64 * 16u;
                 atomic_init(&next_qj.next_quad, 0u);
                 qopt.job         = &next_qj;
-                qopt.raw_seq     = e_preq_full ? 0u : up_raw_seq;
-                qopt.has_raw_seq = e_preq_full ? 0 : up_has_raw;
+                qopt.raw_seq     = e_preq_full ? next_idx_seq : up_raw_seq;
+                qopt.has_raw_seq = e_preq_full ? has_next_idx : up_has_raw;
                 qopt.raw_pushed  = (e_preq_full || !overlay_rg) ? 1 : 0;
                 qopt.done_quads  = 0u;
                 qopt.extra_steps = 0u;
@@ -2679,7 +2697,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 oxn_hvx_pool_wait(pool);
                 st->deq_pcycles += moe_cycles() - q0;
             }
-            rc = moe_w4a8_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
+            rc = moe_w4a8_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                    mid_ub, mid_pa,
                                    w_down, FF, K, R, C_dn,
                                    sbuf, wbuf, wt_sc, wt_bias2, out_slot,
@@ -2881,7 +2899,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         }
         if (found_cfg) break;
     }
-    if (!found_cfg) return OXN_GEMM_EVTCM;
+    if (!found_cfg || ((flags & OXN_MOE_F_YCOL) && R_cap < max_r)) return OXN_GEMM_EVTCM;
 
     const uint32_t gu_strip  = oxn_moe_strip32_bytes(gate_kind, K);
     const uint32_t dn_strip  = oxn_moe_strip32_bytes(down_kind, FF);
@@ -3120,7 +3138,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 struct moe_prefetched next_gate_pre;
                 uint32_t next_act_seq = 0u;
                 int has_next_act = 0;
-                rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
+                rc = moe_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
                                   w_gate, K, FF, R, gate_kind, C_gu,
                                   vtcm_luts, sbuf, wbuf, NULL, obuf, y_ptr,
                                   cur_act_seq, cur_act_need_wait,
@@ -3164,7 +3182,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             up_next.kind  = gate_kind;
             up_next.nb    = K / 256u;
             struct moe_prefetched up_pre;
-            rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
+            rc = moe_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
                               w_gate, K, FF, R, gate_kind, C_gu,
                               vtcm_luts, sbuf, wbuf, gbuf, obuf, NULL,
                               cur_act_seq, cur_act_need_wait,
@@ -3213,7 +3231,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             uint32_t up_gather_seq = 0u;
             int      up_has_gather = 0;
             struct moe_prefetched dn_pre;
-            rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
+            rc = moe_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
                               w_up, K, FF, R, gate_kind, C_gu,
                               vtcm_luts, sbuf, wbuf, ubuf, obuf, NULL,
                               0u, 0,
@@ -3277,7 +3295,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 ropt.has_raw_seq = up_has_gather;
                 ropt.out_done    = &repack_done;
             }
-            rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, gbuf,
+            rc = moe_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, scales, gbuf,
                               w_down, FF, K, R, down_kind, C_dn,
                               vtcm_luts, sbuf, wbuf, NULL, obuf, y_ptr,
                               0u, 0,

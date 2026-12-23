@@ -97,7 +97,10 @@ pub const MOE_F_PER_EXPERT_WSLOT: u32 = 2;
 /// W9-1: X slot holds shared row-major fp16 `[T, K]`; `MoeDesc::x_off` is 64B-aligned byte offset
 /// inside `d_slot` (from `d_off`) to `u16 tok_idx[R_e * 32]` (`MOE_GATHER_PAD` = zero-pad row).
 pub const MOE_F_GATHER_ROWS: u32 = 4;
-pub const MOE_F_KNOWN: u32 = MOE_F_GATE_ONLY | MOE_F_PER_EXPERT_WSLOT | MOE_F_GATHER_ROWS;
+/// Down output tiles in [K/32][R] order within each descriptor.
+pub const MOE_F_YCOL: u32 = 8;
+pub const MOE_F_KNOWN: u32 =
+    MOE_F_GATE_ONLY | MOE_F_PER_EXPERT_WSLOT | MOE_F_GATHER_ROWS | MOE_F_YCOL;
 
 /// Sentinel token index in `u16 tok_idx[R_e * 32]` for `MOE_F_GATHER_ROWS` (emits exact 0.0 row).
 pub const MOE_GATHER_PAD: u16 = 0xffff;

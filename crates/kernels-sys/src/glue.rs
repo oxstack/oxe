@@ -10,6 +10,7 @@ unsafe extern "C" {
         tiles: usize,
         odd: usize,
         init: usize,
+        tile_stride_bytes: usize,
         w: f32,
     ) -> u32;
     fn oxe_weighted_f32(src: *const f32, dst: *mut f32, len: usize, init: usize, w: f32);

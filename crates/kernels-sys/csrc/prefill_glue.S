@@ -87,13 +87,14 @@ finish SYM(oxe_half_pair)
 // Read exactly one interleaved pair per tile. Multiplication rounds before addition.
 .macro weighted odd,init
 1:
-    prfm pldl1strm, [x0, #2048]
-    prfm pldl1strm, [x0, #2112]
-    mov x5, x0
+    mov x7, x0
+    add x0, x0, x5
+    prfm pldl1strm, [x0]
+    prfm pldl1strm, [x0, #64]
     mov w6, #2
 2:
-    ldp q1, q2, [x5], #32
-    ldp q3, q4, [x5], #32
+    ldp q1, q2, [x7], #32
+    ldp q3, q4, [x7], #32
     .if \odd
     uzp2 v16.8h, v1.8h, v2.8h
     uzp2 v17.8h, v3.8h, v4.8h
@@ -124,11 +125,11 @@ finish SYM(oxe_half_pair)
     stp q3, q4, [x1], #32
     subs w6, w6, #1
     b.ne 2b
-    add x0, x0, #2048
     subs x2, x2, #1
     b.ne 1b
     b 9f
 .endm
+// x5 is the byte stride between successive K tiles.
 entry SYM(oxe_weighted)
     movi v31.8h, #0
     cbnz x3, 5f

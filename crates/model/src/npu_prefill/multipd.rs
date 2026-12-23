@@ -47,7 +47,7 @@ pub(super) fn live_dma_budget() -> Option<usize> {
 
 // Budget the full per-PD tier, including staging, dense weights and slab rounding.
 fn session_attempts(budget: Option<usize>) -> impl Iterator<Item = usize> {
-    let sessions = (budget.unwrap_or_default() / HOT_TIER_PD_CAP).clamp(1, 3);
+    let sessions = (budget.unwrap_or_default() / HOT_TIER_PD_CAP).clamp(1, 4);
     (1..=sessions).rev()
 }
 
@@ -88,6 +88,14 @@ mod tests {
     use crate::npu_prefill::{
         allocate_hot_pool, contiguous_session_for_block, pack_hot_slabs_multi_slice,
     };
+
+    #[test]
+    fn fourth_moe_session_preserves_dense_blob_size() {
+        use super::super::dense_blob_limit;
+        assert_eq!(dense_blob_limit(3, true), 128 << 20);
+        assert_eq!(dense_blob_limit(4, true), 128 << 20);
+        assert_eq!(dense_blob_limit(4, false), 64 << 20);
+    }
 
     #[test]
     fn reserved_bytes_track_all_sessions_and_release() {
@@ -140,7 +148,7 @@ mod tests {
         // System DMA heap ignores low CmaFree (movable page cache in CMA) and budgets by MemAvailable.
         assert_eq!(
             session_attempts(sys_heap_budget(21, 2, 0)).collect::<Vec<_>>(),
-            [3, 2, 1]
+            [4, 3, 2, 1]
         );
         assert_eq!(sys_heap_budget(21, 2, 0), Some(17 << 30));
     }
@@ -184,6 +192,44 @@ mod tests {
         assert_eq!(live.get(), 1);
         drop(backend);
         assert_eq!(live.get(), 0);
+    }
+
+    #[test]
+    fn fourth_session_requires_a_full_tier_and_leaves_command_headroom() {
+        assert_eq!(
+            session_attempts(Some(4 * HOT_TIER_PD_CAP - 1)).next(),
+            Some(3)
+        );
+        assert_eq!(session_attempts(Some(4 * HOT_TIER_PD_CAP)).next(), Some(4));
+        let mut layers = [0; 4];
+        for layer in 1..28 {
+            layers[contiguous_session_for_block(layer, 28, 4)] += 1;
+        }
+        assert_eq!(layers, [6, 7, 7, 7]);
+        for count in layers {
+            let sizes = vec![2 << 20; count];
+            let slots = oxn::MAX_SLOTS - 1 - 8;
+            let pool = allocate_hot_pool(4, &sizes, 161, slots, HOT_TIER_PD_CAP - (512 << 20), Ok);
+            assert!(pool.len() <= slots);
+            assert_eq!(pool[0], 128 << 20);
+            assert_eq!(pack_hot_slabs_multi_slice(&sizes, 161, &pool).0, 161);
+        }
+    }
+
+    #[test]
+    fn failed_mapping_preserves_previous_slabs_and_retries_smaller() {
+        let mut attempts = Vec::new();
+        let pool = allocate_hot_pool(4, &[2 << 20], 161, 5, 384 << 20, |bytes| {
+            attempts.push(bytes >> 20);
+            if attempts.len() == 2 {
+                Err("fragmented".to_string())
+            } else {
+                Ok(bytes)
+            }
+        });
+        assert_eq!(attempts, [128, 128, 64, 64, 64, 16]);
+        assert_eq!(pool.len(), 5);
+        assert_eq!(pack_hot_slabs_multi_slice(&[2 << 20], 161, &pool).0, 161);
     }
 
     #[test]
