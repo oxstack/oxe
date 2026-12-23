@@ -115,6 +115,22 @@ extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+    fn oxn_host_alloc_commands(
+        h: *mut Opaque,
+        session: c_int,
+        bytes: usize,
+        slot: *mut u32,
+        ptr: *mut *mut c_void,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn oxn_host_cap_info(
+        h: *mut Opaque,
+        session: c_int,
+        info: *mut crate::OxnCapInfo,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
     fn oxn_host_unmap_keep(
         h: *mut Opaque,
         session: c_int,
@@ -699,7 +715,74 @@ impl Device {
         Ok(rsp.v[0])
     }
 
+    fn alloc_storage(
+        &mut self,
+        commands: bool,
+        session: usize,
+        bytes: usize,
+    ) -> Result<Buf, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        self.admit_window(session, bytes)?;
+        let mut slot: u32 = 0;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut err = [0 as c_char; ERR_LEN];
+        let allocate = if commands {
+            oxn_host_alloc_commands
+        } else {
+            oxn_host_alloc_map
+        };
+        // SAFETY: synchronous host allocation initializes both outputs on success.
+        let rc = unsafe {
+            allocate(
+                self.h,
+                session as c_int,
+                bytes,
+                &mut slot,
+                &mut ptr,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn_host_alloc_map: {}", err_text(&err)));
+        }
+        Ok(Buf {
+            session: session as u32,
+            slot,
+            ptr: ptr as *mut u8,
+            len: bytes,
+        })
+    }
+
+    /// Query session zero, falling back only after a confirmed unknown opcode.
+    pub fn cap_info(&mut self) -> Result<crate::OxnCapInfo, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        let mut info = crate::OxnCapInfo::default();
+        let mut err = [0 as c_char; ERR_LEN];
+        // SAFETY: both fixed-size outputs stay live throughout the synchronous query.
+        let rc = unsafe { oxn_host_cap_info(self.h, 0, &mut info, err.as_mut_ptr(), ERR_LEN) };
+        if rc == 0 {
+            Ok(info)
+        } else {
+            Err(err_text(&err))
+        }
+    }
+
+    /// Return the firmware vote results (power, HMX clock) for session zero.
+    pub fn power_profile(&mut self, profile: crate::PowerProfile) -> Result<[u32; 2], String> {
+        let r = self.control(34, Some(profile as u32))?;
+        Ok([r.v[0], r.v[1]])
+    }
+
     fn diagnostic(&mut self, echo: Option<u32>) -> Result<OxnRsp, String> {
+        self.control(if echo.is_some() { 1 } else { 7 }, echo)
+    }
+
+    fn control(&mut self, op: u32, argument: Option<u32>) -> Result<OxnRsp, String> {
         if self.failed() {
             return Err("device failed or closed".into());
         }
@@ -711,15 +794,17 @@ impl Device {
             pad: 0,
         };
         let mut err = [0 as c_char; ERR_LEN];
-        // SAFETY: session zero exists on an open device. INFO and ECHO use
+        // SAFETY: session zero exists on an open device. These controls use
         // at most one input word and complete before these buffers expire.
         let rc = unsafe {
             oxn_host_cmd(
                 self.h,
                 0,
-                if echo.is_some() { 1 } else { 7 }, // OXN_OP_ECHO or OXN_OP_INFO
-                echo.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-                c_int::from(echo.is_some()),
+                op,
+                argument
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+                c_int::from(argument.is_some()),
                 &mut rsp,
                 std::ptr::null_mut(),
                 err.as_mut_ptr(),
@@ -1563,33 +1648,11 @@ impl Backend for Device {
     }
 
     fn alloc(&mut self, session: usize, bytes: usize) -> Result<Buf, String> {
-        if self.failed() {
-            return Err("device failed or closed".into());
-        }
-        self.admit_window(session, bytes)?;
-        let mut slot: u32 = 0;
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        let mut err = [0 as c_char; ERR_LEN];
-        let rc = unsafe {
-            oxn_host_alloc_map(
-                self.h,
-                session as c_int,
-                bytes,
-                &mut slot,
-                &mut ptr,
-                err.as_mut_ptr(),
-                ERR_LEN,
-            )
-        };
-        if rc != 0 {
-            return Err(format!("oxn_host_alloc_map: {}", err_text(&err)));
-        }
-        Ok(Buf {
-            session: session as u32,
-            slot,
-            ptr: ptr as *mut u8,
-            len: bytes,
-        })
+        self.alloc_storage(false, session, bytes)
+    }
+
+    fn alloc_commands(&mut self, session: usize, bytes: usize) -> Result<Buf, String> {
+        self.alloc_storage(true, session, bytes)
     }
 
     fn gemm(&mut self, session: usize, g: &GemmArgs) -> Result<GemmStats, String> {

@@ -82,6 +82,12 @@ impl Backend for CountingBackend {
             .fetch_add(b.len as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(b)
     }
+    fn alloc_commands(&mut self, session: usize, bytes: usize) -> Result<oxn::Buf, String> {
+        let b = self.inner.alloc_commands(session, bytes)?;
+        self.bytes
+            .fetch_add(b.len as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(b)
+    }
     fn gemm(&mut self, session: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
         self.inner.gemm(session, a)
     }

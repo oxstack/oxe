@@ -33,7 +33,7 @@ workers = re.compile(
     r"vdraft_(?:.*_worker|hvx_.*)|vd2_(?:worker|mv|norm|attention)|"
     r"nemo_(?:mxfp4_.*_worker|hvx_.*|relu2_pair_sf|gdp_.*)"
 )
-required = {"oxn_native_batch", "op_stream", "oxn_skel_handle_invoke", "oxn_gemm_hmx3", "oxn_gemm_w8a8_hmx",
+required = {"op_fitq2", "op_cap_info", "op_profile", "op_ring_drain", "oxn_bf16_run", "oxn_moe_fitq_run", "oxn_fitq_run", "oxn_native_batch", "op_stream", "oxn_skel_handle_invoke", "oxn_gemm_hmx3", "oxn_gemm_w8a8_hmx",
             "oxn_attn_run", "oxn_dsa_run", "oxn_hc_chain_run", "oxn_moe_ffn_run",
             "oxn_vdraft_load", "oxn_vdraft_step", "oxn_vdraft_reset_kv", "oxn_vdraft_rewind_kv", "oxn_vdraft_crc",
             "oxn_nemo_mxfp4_run", "oxn_nemo_gdp_run"}
@@ -42,41 +42,100 @@ vector = re.compile(r"\b(?:v\d+|q[0-3]|vmem\w*|vgather|vscatter)\b")
 # independently of the lowering pass, ignoring only Rs and Rt.
 packets = {0xa6e0e004: "hf", 0x920040e0: "activation", 0x9200e0e0: "weight", 0xa6e0c006: "ub",
            0xa6e0c00e: "retain", 0xa6e0e00b: "uh", 0xa6e0c011: "clear"}
-seen = set()
-counts = Counter()
-pending = None
-driver = name = None
-for line in sys.stdin:
-    label = re.match(r"[\da-f]+ <([^>]+)>:", line)
-    if label:
-        name = label[1].split(".")[0]
-        driver = name if drivers.fullmatch(name) else None
-        if driver:
-            seen.add(driver)
-        continue
-    insn = re.match(r"\s*([\da-f]+):\s+(?:[\da-f]{2}\s+){4}([\da-f]{8})\s+(.*)", line)
-    if not insn:
-        if driver and re.match(r"\s*[0-9a-f]+:", line):
-            sys.exit(f"unparsed T0 instruction in {driver}: {line}")
-        continue
-    address, raw, text = insn.groups()
-    if name == "w8a8_prep_worker" and "<memcpy@plt>" in text:
-        sys.exit("out-of-line bit copy in W8A8 preparation: " + line)
-    word = int(raw, 16)
-    op = packets.get(word & 0xffe0e0ff)
-    if op == "clear" and word != 0xa6e0c011:
-        sys.exit("invalid clear encoding: " + line)
-    if pending is not None and (op != "weight" or pending != int(address, 16)):
-        sys.exit("unterminated HMX packet: " + line)
-    if op == "weight" and pending is None:
-        sys.exit("orphan HMX weight: " + line)
-    pending = int(address, 16) + 4 if op == "activation" else None
-    if op:
-        counts[op] += 1
-    if not driver and vector.search(text) and not workers.fullmatch(name or ""):
-        sys.exit(f"unclassified HVX in {name}: {line}")
-    if driver and (vector.search(text) or ("<unknown>" in text and word and not op)):
-        sys.exit(f"unsafe T0 instruction in {driver}: {line}")
-if pending or required - seen or set(packets.values()) - counts.keys():
-    sys.exit(f"incomplete disassembly: missing {required - seen}, HMX {counts}")
-print(f"Checked {len(seen)} T0 symbols, zero HVX. HMX words: {dict(counts)}")
+# Explicit direct worker calls in lock-owning or serial fallback paths.
+# Do not stop at arbitrary worker-looking callees, including clones.
+worker_calls = {
+    "hc_run_w8_pregated_stage3": {'hc_pregated_step_worker'},
+    "hc_run_w8_proj": {'hc_w8_deq_worker'},
+    "moe_run_proj": {'moe_deq_worker'},
+    "moe_w4a8_run_proj": {'moe_w4a8_pipe_work'},
+    "oxn_attn_run": {'attn_epilogue_worker', 'attn_merge_worker', 'attn_pack_kv_worker', 'attn_prep_q_worker', 'attn_softmax_worker'},
+    "oxn_dsa_run": {'dsa_epilogue_worker', 'dsa_merge_worker', 'dsa_pack_kv_worker', 'dsa_softmax_worker'},
+    "oxn_dsa_run_stream": {'dsa_epilogue_worker', 'dsa_merge_worker', 'dsa_pack_idxk_worker', 'dsa_pack_kv_batch_worker', 'dsa_prep_q_worker', 'dsa_softmax_worker', 'dsa_topk_stream_mask_worker', 'dsa_topk_stream_worker'},
+    "oxn_gemm_hmx3": {'gemm_deq_worker', 'gemm_swiglu_worker'},
+    "oxn_gemm_w8a8_hmx": {'dense_unpack_worker', 'oxn_hvx_w8a8_build_bias_worker', 'w8a8_combine_worker', 'w8a8_prep_worker'},
+    "oxn_hc_chain_run": {'hc_silu_worker'},
+    "oxn_hmx_w8a8_dot_block_fp16": {'oxn_hvx_w8a8_hf_aux_worker'},
+    "oxn_moe_ffn_run": {'moe_repack_work', 'moe_swiglu_rect_work', 'moe_w4a8_quant_work', 'moe_w4a8_up_quant_work'},
+    "oxn_native_batch": {'native_dequant_worker'},
+    "w4a8_run_prequant_pass": {'moe_w4a8_prequant_work'},
+}
+
+header = re.compile(r"\s*([\da-f]+) <([^>]+)>:\s*$")
+instruction = re.compile(r"\s*([\da-f]+):\s+(?:[\da-f]{2}\s+){4}([\da-f]{8})\s+(.*)")
+branch = re.compile(r"\b(?:call|jump)(?::[nt])?\s+0x([\da-f]+)\b")
+
+
+def audit(lines, complete=True):
+    # Address identity keeps local symbols and optimized clones distinct.
+    names, owners, edges, hazards, symbols = {}, {}, {}, {}, {}
+    counts = Counter()
+    pending = symbol = None
+    for line in lines:
+        label = header.fullmatch(line)
+        if label:
+            symbol = int(label[1], 16)
+            symbols[symbol] = label[2]
+            names[symbol] = label[2].split(".")[0]
+            edges[symbol] = set()
+            continue
+        if symbol is None:
+            continue
+        name = names[symbol]
+        insn = instruction.match(line)
+        if not insn:
+            if re.match(r"\s*[0-9a-f]+:", line):
+                sys.exit(f"unparsed instruction in {name}: {line}")
+            continue
+        addr, raw, asm = insn.groups()
+        address = int(addr, 16)
+        owners[address] = symbol
+        # Semicolon separates duplex instructions. '#' denotes immediates.
+        asm = re.split(r"//|/\*", asm)[0]
+        code = re.sub(r"<[^>]*>", "", asm)
+        edges[symbol].update(int(dst, 16) for dst in branch.findall(code))
+        if name == "w8a8_prep_worker" and "<memcpy@plt>" in asm:
+            sys.exit("out-of-line bit copy in W8A8 preparation: " + line)
+        word = int(raw, 16)
+        op = packets.get(word & 0xffe0e0ff)
+        if op == "clear" and word != 0xa6e0c011:
+            sys.exit("invalid clear encoding: " + line)
+        if pending is not None and (op != "weight" or pending != address):
+            sys.exit("unterminated HMX packet: " + line)
+        if op == "weight" and pending is None:
+            sys.exit("orphan HMX weight: " + line)
+        pending = address + 4 if op == "activation" else None
+        if op:
+            counts[op] += 1
+        if vector.search(code) or ("<unknown>" in asm and word and not op):
+            hvx = bool(vector.search(code))
+            if hvx or symbol not in hazards:
+                hazards[symbol] = (line, hvx)
+
+    todo = [addr for addr, name in names.items() if drivers.fullmatch(name)]
+    reached = set()
+    while todo:
+        addr = todo.pop()
+        if addr in reached:
+            continue
+        reached.add(addr)
+        if addr in hazards:
+            sys.exit(f"unsafe T0 instruction in {names[addr]}: {hazards[addr][0]}")
+        for t in edges[addr]:
+            if t not in owners:
+                continue
+            target = owners[t]
+            if t == target and symbols[target] in worker_calls.get(symbols[addr], ()):
+                continue
+            todo.append(target)
+    for addr, (line, hvx) in hazards.items():
+        if hvx and not workers.fullmatch(names[addr]):
+            sys.exit(f"unclassified HVX in {names[addr]}: {line}")
+    seen = {names[a] for a in reached if a in owners}
+    if pending or (complete and (required - seen or set(packets.values()) - counts.keys())):
+        sys.exit(f"incomplete disassembly: missing {required - seen}, HMX {counts}")
+    return f"Checked {len(reached)} T0 symbols, zero HVX. HMX words: {dict(counts)}"
+
+
+if __name__ == "__main__":
+    print(audit(sys.stdin))

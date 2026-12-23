@@ -106,16 +106,6 @@ unknown=$(comm -23 "$work/imports" <(sort "$work/allowed"))
 awk '$7!="UND" && $5=="GLOBAL" {print $8}' "$work/symbols" | grep -x oxn_skel_handle_invoke
 "$bin/llvm-objdump" -d --mcpu=hexagonv73 --mattr=+hvxv73,+hvx-length128b,+hmx "$so" |
     python3 -I "$abi/audit.py"
-# Require the FITQ driver in the linked image, including a complete scalar
-# disassembly. Only the separate W8A8 pool jobs may issue vector instructions.
-"$bin/llvm-objdump" -d --mcpu=hexagonv73 --mattr=+hvxv73,+hvx-length128b,+hmx \
-    --disassemble-symbols=oxn_bf16_run,oxn_moe_fitq_run,oxn_fitq_run,op_fitq2 "$so" >"$work/fitq-t0"
-for symbol in op_fitq2 oxn_bf16_run oxn_moe_fitq_run oxn_fitq_run; do grep -Fq "<$symbol>:" "$work/fitq-t0"; done
-grep -E '^[[:space:]]*[0-9a-f]+:' "$work/fitq-t0" >"$work/fitq-t0-insns"
-[[ -s "$work/fitq-t0-insns" ]] || { echo "Empty FITQ T0 disassembly" >&2; exit 1; }
-if grep -E '<unknown>|\b(v[0-9]+|q[0-3]|vmem[a-z]*|vgather|vscatter)\b' "$work/fitq-t0-insns"; then
-    echo "Unsafe FITQ T0 instruction" >&2; exit 1
-fi
 if ((lab)); then
     # Never replace an installed skeleton, even if --out points at it.
     ln -T "$so" "$out/$name"

@@ -54,6 +54,7 @@ struct oxn_buf {
     int host_mapped;   /* fastrpc_mmap done */
     int pending;       /* DSP may own this slot until detach or close */
     int dsp_mapped;    /* OXN_OP_MMAP done */
+    int command_store;
     int borrowed_readonly; /* CPU allocation owned independently, never freed here */
 };
 
@@ -364,7 +365,8 @@ static int check_rsp(int si, uint32_t op, int rc, const struct oxn_rsp *rsp, cha
             ((e == OXN_E_BAD_OP && op != OXN_OP_MMAP && op != OXN_OP_MUNMAP && op != OXN_OP_RESMODE) ||
              (op == OXN_OP_VTCM_DRAFT && e == OXN_E_VDRAFT_ARGS) ||
              (op == OXN_OP_NEMO_GDP && e == OXN_E_NEMO_GDP_ARGS) ||
-             ((tile_op(op) || op == OXN_OP_POWER) && e == OXN_E_MODE_ARGS) ||
+             ((tile_op(op) || op == OXN_OP_POWER || op == OXN_OP_RING_DRAIN ||
+               op == OXN_OP_CAP_INFO || op == OXN_OP_POWER_PROFILE) && e == OXN_E_MODE_ARGS) ||
              (op == OXN_OP_K1 && e == OXN_E_K1_ARGS) ||
              (op == OXN_OP_DMATEST && e == OXN_E_DMATEST_ARGS) ||
              (op == OXN_OP_BATCH && e == OXN_E_BATCH_ARGS) ||
@@ -458,6 +460,12 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
     if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
     if (h->s[si].inflight) return fail(NULL, err, errlen, "stream command still in flight");
     if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(NULL, err, errlen, "cmd: bad argument count %d", na);
+    if (op == OXN_OP_POWER_PROFILE && (na != 1 || a[0] > OXN_POWER_PREFILL_BURST))
+        return fail(NULL, err, errlen, "invalid power profile");
+    if (op == OXN_OP_RING_DRAIN &&
+        (na != 5 || a[0] >= h->s[si].nbuf || !h->s[si].bufs[a[0]].command_store ||
+         !h->s[si].bufs[a[0]].dsp_mapped || h->s[si].sv[a[0]].bytes < sizeof(struct oxn_queue)))
+        return fail(NULL, err, errlen, "ring requires mapped command storage");
     if (op == OXN_OP_STREAM) return fail(NULL, err, errlen, "stream setup is internal");
     if (tile_op(op) && !valid_tile(&h->s[si], op, a, na))
         return fail(NULL, err, errlen, "invalid tile command or read-only output");
@@ -1000,7 +1008,15 @@ int oxn_host_window_admit(const struct oxn_host*h,int session,size_t bytes,char*
     return 0;
 }
 
-int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t * slot, void ** ptr, char * err, size_t errlen) {
+/* A mapped command buffer allocated early already satisfies the reservation. */
+static int reserved_for_commands(const struct oxn_sess *s, uint32_t slot) {
+    if (slot != OXN_DATA_SLOTS) return 0;
+    for (uint32_t i = 0; i < slot; ++i)
+        if (s->bufs[i].command_store && s->bufs[i].dsp_mapped) return 0;
+    return 1;
+}
+
+static int alloc_map(int commands, struct oxn_host * h, int session, size_t bytes, uint32_t * slot, void ** ptr, char * err, size_t errlen) {
     if (!h) return -1;
     if (session < 0 || session >= h->n) { set_err(err, errlen, "alloc_map: session %d out of range", session); return -1; }
     if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
@@ -1010,12 +1026,15 @@ int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t 
     if (oxn_host_window_admit(h,session,bytes,err,errlen)) return -1;
     struct oxn_sess * s = &h->s[session];
     if (s->inflight) return fail(NULL, err, errlen, "alloc_map: stream command still in flight");
+    if (!commands && reserved_for_commands(s, s->nbuf))
+        return fail(NULL, err, errlen, "alloc_map: reserved command slot");
     if (s->nbuf >= OXN_MAX_SLOTS) return fail(NULL, err, errlen, "alloc_map: session %d: all %d slots in use", session, OXN_MAX_SLOTS);
 
     const uint32_t sl = s->nbuf;
     struct oxn_buf * b = &s->bufs[sl];
     memset(b, 0, sizeof *b);
     b->bytes = bytes;
+    b->command_store = commands;
     b->p = h->alloc(RPCMEM_HEAP_ID_SYSTEM_, RPCMEM_DEFAULT_FLAGS_, (int) bytes);
     if (!b->p) {
         memset(b, 0, sizeof *b);
@@ -1048,6 +1067,14 @@ int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t 
     *slot = sl;
     *ptr = b->p;
     return 0;
+}
+
+int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t * slot, void ** ptr, char * err, size_t errlen) {
+    return alloc_map(0, h, session, bytes, slot, ptr, err, errlen);
+}
+
+int oxn_host_alloc_commands(struct oxn_host * h, int session, size_t bytes, uint32_t * slot, void ** ptr, char * err, size_t errlen) {
+    return alloc_map(1, h, session, bytes, slot, ptr, err, errlen);
 }
 
 /* Window-latency probe: preserve host allocation/CPU pointers across map cycles.
@@ -1111,7 +1138,7 @@ int oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint32_t *
     if (session < 0 || session >= h->n) { set_err(err, errlen, "cmd: session %d out of range", session); return -1; }
     if (!rsp) return fail(NULL, err, errlen, "cmd: null response");
     int rc = checked_cmd(h, session, op, a, na, rsp, wall_s, err, errlen);
-    if (!rc && op == OXN_OP_POWER && a && na == 1)
+    if (!rc && (op == OXN_OP_POWER || (op == OXN_OP_POWER_PROFILE && rsp->v[0] == 0)) && a && na == 1)
         set_session_poll(h, session, a[0] == OXN_PWR_NONE ? 0 : poll_mode_latency_us());
     return rc;
 }
@@ -1291,6 +1318,8 @@ int oxn_host_import_weight(struct oxn_host*h,int session,int fd,void*ptr,size_t 
     if (s->inflight) { set_err(err, errlen, "import: stream command still in flight"); return -1; }
     for(uint32_t i=0;i<s->nbuf;i++)if(s->bufs[i].p==ptr&&s->bufs[i].fd==fd){set_err(err,errlen,"import: CPU buffer already belongs to this session");return -1;}
     while(sl<s->nbuf&&s->bufs[sl].p)sl++;
+    if (reserved_for_commands(s, sl))
+        return fail(NULL, err, errlen, "import: reserved command slot");
     if(sl>=OXN_MAX_SLOTS){set_err(err,errlen,"import: no free slot");return -1;}
     if(sl==s->nbuf)s->nbuf++;
     struct oxn_buf*b=&s->bufs[sl];memset(b,0,sizeof(*b));
@@ -1339,4 +1368,31 @@ int oxn_native_reference_sample(const uint8_t*w,size_t nw,const uint16_t*x,size_
   sum+=(double)oxn_native_value(b,kind,n%8,k%256)*(double)oxn_h2f(oxn_act_get(x+(size_t)e*T*K,K,m,k));
  }
  *out=sum;return 0;
+}
+
+int oxn_host_cap_info(struct oxn_host *h, int session, struct oxn_cap_info *info,
+                      char *err, size_t errlen) {
+    if (!info) return -1;
+    struct oxn_cap_info out = {0};
+    for (uint32_t page = 0; page < 2; ++page) {
+        struct oxn_rsp r = {0};
+        uint32_t args[] = {1, page};
+        if (oxn_host_cmd(h, session, OXN_OP_CAP_INFO, args, 2, &r, NULL, err, errlen)) {
+            if (page || h->failed || r.status != OXN_E_BAD_OP ||
+                oxn_host_cmd(h, session, OXN_OP_INFO, NULL, 0, &r, NULL, err, errlen))
+                return -1;
+            out.struct_bytes = sizeof(out);
+            out.cap_words[0] = r.v[4];
+            out.vtcm_bytes = r.v[0];
+            out.max_slots = OXN_MAX_SLOTS;
+            out.reserved_cmd_slots = 1;
+            *info = out;
+            return 0;
+        }
+        memcpy((uint8_t *)&out + page*32, r.v, 32);
+    }
+    if (out.abi_version != 1 || out.struct_bytes != sizeof(out) || !(out.cap_words[1] & OXN_CAP2_CAP_INFO))
+        return fail(NULL, err, errlen, "invalid CAP_INFO response");
+    *info = out;
+    return 0;
 }

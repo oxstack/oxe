@@ -274,6 +274,10 @@ impl Backend for ManagedBackend {
         self.sync_resmode(session);
         self.inner.alloc(session, bytes)
     }
+    fn alloc_commands(&mut self, session: usize, bytes: usize) -> Result<oxn::Buf, String> {
+        self.sync_resmode(session);
+        self.inner.alloc_commands(session, bytes)
+    }
     fn gemm(&mut self, session: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
         self.sync_resmode(session);
         self.inner.gemm(session, a)

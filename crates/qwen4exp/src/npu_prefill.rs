@@ -458,17 +458,8 @@ struct BoundedBackend {
     usage: Arc<PdUsage>,
 }
 
-impl Backend for BoundedBackend {
-    fn name(&self) -> &'static str {
-        self.inner.name()
-    }
-    fn sessions(&self) -> usize {
-        self.inner.sessions()
-    }
-    fn vtcm_bytes(&self) -> u32 {
-        self.inner.vtcm_bytes()
-    }
-    fn alloc(&mut self, s: usize, bytes: usize) -> Result<oxn::Buf, String> {
+impl BoundedBackend {
+    fn alloc_inner(&mut self, s: usize, bytes: usize, commands: bool) -> Result<oxn::Buf, String> {
         let used = self
             .usage
             .reserved
@@ -488,7 +479,11 @@ impl Backend for BoundedBackend {
         if next > MAX_PD_BYTES {
             return Err("qwen4-npu: exceeded 3.5 GiB per-PD reserved-capacity bound".into());
         }
-        let b = self.inner.alloc(s, bytes)?;
+        let b = if commands {
+            self.inner.alloc_commands(s, bytes)?
+        } else {
+            self.inner.alloc(s, bytes)?
+        };
         self.usage.reserved[s].store(next, Ordering::Release);
         self.usage.slots[s].store(used_slots + 1, Ordering::Release);
         if used_slots == 2 {
@@ -499,6 +494,24 @@ impl Backend for BoundedBackend {
             }
         }
         Ok(b)
+    }
+}
+
+impl Backend for BoundedBackend {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn sessions(&self) -> usize {
+        self.inner.sessions()
+    }
+    fn vtcm_bytes(&self) -> u32 {
+        self.inner.vtcm_bytes()
+    }
+    fn alloc(&mut self, s: usize, bytes: usize) -> Result<oxn::Buf, String> {
+        self.alloc_inner(s, bytes, false)
+    }
+    fn alloc_commands(&mut self, s: usize, bytes: usize) -> Result<oxn::Buf, String> {
+        self.alloc_inner(s, bytes, true)
     }
     fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
         #[cfg(test)]
