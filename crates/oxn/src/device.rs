@@ -381,6 +381,17 @@ pub struct Device {
     held_session: Option<usize>,
 }
 
+// A non-owning ticket used only while linear's session and lifetime gates
+// are held. No reference to Device crosses the mutex boundary.
+pub(crate) struct NanoCall(*mut Opaque, usize);
+
+impl NanoCall {
+    /// SAFETY: keep the host live and this session exclusive through return.
+    pub(crate) unsafe fn invoke(self, p: &crate::NemoMxfp4Args) -> Result<GemmStats, String> {
+        Device::nano_rpc(self.0, self.1, p)
+    }
+}
+
 // The session is only moved between threads, never used from two at once.
 unsafe impl Send for Device {}
 
@@ -889,6 +900,16 @@ impl Device {
         session: usize,
         p: &crate::NemoMxfp4Args,
     ) -> Result<GemmStats, String> {
+        let call = self.nano_call(session, p)?;
+        // SAFETY: exclusive access to the open device.
+        unsafe { call.invoke(p) }
+    }
+
+    pub(crate) fn nano_call(
+        &self,
+        session: usize,
+        p: &crate::NemoMxfp4Args,
+    ) -> Result<NanoCall, String> {
         if self.failed() {
             return Err("device failed or closed".into());
         }
@@ -898,6 +919,14 @@ impl Device {
         if self.imports.is_readonly(session as u32, p.y_slot) {
             return Err("nemo_mxfp4_moe output is read-only weight slot".into());
         }
+        Ok(NanoCall(self.h, session))
+    }
+
+    fn nano_rpc(
+        h: *mut Opaque,
+        session: usize,
+        p: &crate::NemoMxfp4Args,
+    ) -> Result<GemmStats, String> {
         let a = p.try_to_wire_args()?;
         let mut rsp = OxnRsp {
             status: 0,
@@ -910,7 +939,7 @@ impl Device {
         let mut err = [0 as c_char; ERR_LEN];
         let rc = unsafe {
             oxn_host_cmd(
-                self.h,
+                h,
                 session as c_int,
                 OP_NEMO_MXFP4_MOE,
                 a.as_ptr(),

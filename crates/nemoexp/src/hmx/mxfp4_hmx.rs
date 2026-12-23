@@ -246,8 +246,9 @@ struct Staging {
     w_buf: Buf,
     io_buf: Buf,
     slabs: Vec<Buf>,
-    // Immutable once populated. Each layer gets an equal share, filled in
-    // descending route count. A later miss cannot evict an in-flight weight.
+    // A layer's first sweep measures the demand beyond its guaranteed
+    // share. Freeze the weights before lending any spare slots.
+    demand: Option<[usize; MOE_LAYERS]>,
     pinned: HashMap<(usize, usize), (usize, u32)>,
     per_slab: usize,
     used: [usize; 40],
@@ -261,6 +262,46 @@ struct Staging {
     sync_wait: Duration,
     rpc: Duration,
     dsp_us: u64,
+}
+
+fn slab_slots(
+    layer: usize,
+    pools: usize,
+    capacity: usize,
+    demand: Option<&[usize; MOE_LAYERS]>,
+) -> impl ExactSizeIterator<Item = usize> {
+    let base = if demand.is_some() {
+        capacity * 3 / 4
+    } else {
+        capacity
+    };
+    let fixed = slab_range(layer, pools, base);
+    let mut bonus = 0..0;
+    if let Some(scores) = demand {
+        let mut total = 0;
+        let mut before = 0;
+        for i in (layer % pools..MOE_LAYERS).step_by(pools) {
+            if scores[i] == 0 {
+                total = 0;
+                break;
+            }
+            if i < layer {
+                before += scores[i];
+            }
+            total += scores[i];
+        }
+        if total > 0 {
+            let boundary = |n| base + (capacity - base) * n / total;
+            bonus = boundary(before)..boundary(before + scores[layer]);
+        }
+    }
+    (0..fixed.len() + bonus.len()).map(move |i| {
+        if i < fixed.len() {
+            fixed.start + i
+        } else {
+            bonus.start + (i - fixed.len())
+        }
+    })
 }
 
 impl Staging {
@@ -290,6 +331,8 @@ impl Staging {
             w_buf,
             io_buf,
             slabs,
+            demand: (std::env::var("OXE_NEMO_HOT_SLABS").as_deref() == Ok("1"))
+                .then_some([0; MOE_LAYERS]),
             pinned: HashMap::with_capacity(count * per_slab),
             per_slab,
             used: [0; 40],
@@ -361,21 +404,17 @@ impl Staging {
             }
         };
         let (left, right) = valid[..batch.len()].split_at_mut(batch.len() / 2);
-        let parallel = std::thread::scope(|scope| {
-            // Keep validation independent of the shared projection pool.
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, || validate(0, left))
-                .is_err()
-            {
-                // No worker started. Fall through to serial validation below.
-                return false;
-            }
+        let workers = sweep
+            .layer
+            .0
+            .mxfp4_experts
+            .as_ref()
+            .and_then(|e| e.workers.as_ref())
+            .ok_or("missing Nano slab workers")?;
+        workers.in_place_scope(|scope| {
+            scope.spawn(|_| validate(0, left));
             validate(batch.len() / 2, right);
-            true
         });
-        if !parallel {
-            validate(0, &mut valid[..batch.len()]);
-        }
         let mut staged = [(0, 0, [0; 2]); BATCH_E];
         for (i, &(id, _)) in batch.iter().enumerate() {
             let key = layer * sweep.cache.shape().experts + id;
@@ -421,10 +460,11 @@ impl Staging {
         }
         let cache = sweep.cache;
 
-        let mut range = slab_range(
+        let mut range = slab_slots(
             moe_index(layer)?,
             self.pools,
             self.slabs.len() * self.per_slab,
+            self.demand.as_ref(),
         );
         let index = range.nth(self.used[layer]);
         let (buf, off) = if let Some(index) = index {
@@ -520,6 +560,8 @@ pub(crate) struct Mxfp4Experts {
     #[cfg(target_os = "linux")]
     stream: Option<Mutex<crate::cache::SlabStream>>,
     aux: Option<oxn::linear::NanoAux>,
+    #[cfg(target_os = "linux")]
+    workers: Option<rayon::ThreadPool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -560,17 +602,33 @@ impl Mxfp4Experts {
                 staging.push(Mutex::new(Staging::new(ctx, session, count, layout)?));
             }
         }
+        #[cfg(target_os = "linux")]
+        let stream = open_stream(
+            &std::env::var("OXE_NEMO_EARLY_SLAB_IO").unwrap_or_default(),
+            mode,
+            layout,
+            crate::cache::SlabStream::new,
+        )?;
+        #[cfg(target_os = "linux")]
+        let workers = stream
+            .as_ref()
+            .map(|_| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .thread_name(|i| format!("nano-slab-{i}"))
+                    .build()
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             mode,
             layout,
             staging,
             #[cfg(target_os = "linux")]
-            // Two sessions already budget a full pending batch each.
-            stream: open_stream(
-                &std::env::var("OXE_NEMO_EARLY_SLAB_IO").unwrap_or_default(),
-                mode, layout, crate::cache::SlabStream::new,
-            )?,
+            stream,
             aux: ctx.nano_aux(),
+            #[cfg(target_os = "linux")]
+            workers,
         })
     }
 
@@ -676,6 +734,21 @@ impl Mxfp4Sweep<'_> {
         let mut staging = experts.staging[moe_index(self.layer.1)? % experts.staging.len()]
             .lock()
             .map_err(|_| "MXFP4 HMX staging poisoned")?;
+        let ordinal = moe_index(self.layer.1)?;
+        let cap = staging.slabs.len() * staging.per_slab;
+        let guaranteed = slab_range(ordinal, staging.pools, cap * 3 / 4).len();
+        if let Some(scores) = staging.demand.as_mut() {
+            // Jobs are ranked by route count. Bound the score even for
+            // synthetic inputs. Zero denotes a layer not yet observed.
+            if scores[ordinal] == 0 {
+                scores[ordinal] = 1 + jobs
+                    .iter()
+                    .skip(guaranteed)
+                    .map(|j| j.1.len())
+                    .sum::<usize>()
+                    .min(10 * MAX_X_ROWS);
+            }
+        }
         let x_off = 0usize;
         let y_off = l.x_bytes;
         let d_off = y_off + l.y_bytes;
@@ -812,10 +885,11 @@ impl Mxfp4Sweep<'_> {
                     && end < flat.len()
                     && !staging.slabs.is_empty()
                     && staging.used[layer]
-                        == slab_range(
+                        == slab_slots(
                             moe_index(layer)?,
                             staging.pools,
                             staging.slabs.len() * staging.per_slab,
+                            staging.demand.as_ref(),
                         )
                         .len()
                 {
@@ -897,23 +971,27 @@ impl Mxfp4Sweep<'_> {
             };
             let start = Instant::now();
             let dispatch = || {
+                if let Some(aux) = &experts.aux {
+                    // Auxiliary sessions own disjoint mappings. They do
+                    // not use the dense bank or its single submit worker.
+                    self.layer.0.submit.mark_vtcm_evicted();
+                    let result = aux.run(session, &args);
+                    if result.is_err() && aux.failed() {
+                        FAILED.store(true, Ordering::Release);
+                    }
+                    return (result, start.elapsed());
+                }
                 let result = self.layer.0.submit.project(Priority::Normal, || {
                     let (res, failed) = self.layer.0.submit.install(|| -> Result<_> {
-                        if let Some(aux) = &experts.aux {
-                            let res = aux.run(session, &args);
-                            let failed = res.is_err() && aux.failed();
-                            Ok((res, failed))
-                        } else {
-                            let mut rt = self
-                                .layer
-                                .0
-                                .runtime
-                                .lock()
-                                .map_err(|_| "HMX mutex poisoned")?;
-                            let res = rt.ctx.nemo_mxfp4_moe(&args);
-                            let failed = res.is_err() && rt.ctx.session_failed();
-                            Ok((res, failed))
-                        }
+                        let mut rt = self
+                            .layer
+                            .0
+                            .runtime
+                            .lock()
+                            .map_err(|_| "HMX mutex poisoned")?;
+                        let res = rt.ctx.nemo_mxfp4_moe(&args);
+                        let failed = res.is_err() && rt.ctx.session_failed();
+                        Ok((res, failed))
                     })?;
                     if failed {
                         FAILED.store(true, Ordering::Release);
@@ -927,10 +1005,13 @@ impl Mxfp4Sweep<'_> {
                 if let Some((r, pack)) = stream.as_mut().filter(|_| idx < flat.len()) {
                     // Only descriptors, routes and the current scratch bank are live.
                     // Join before touching output, even if the next read fails.
-                    std::thread::scope(|scope| -> Result<_> {
-                        let call = std::thread::Builder::new()
-                            .spawn_scoped(scope, dispatch)
-                            .map_err(|e| format!("Nano dispatch worker: {e}"))?;
+                    let workers = experts
+                        .workers
+                        .as_ref()
+                        .ok_or("missing Nano slab workers")?;
+                    let mut done = None;
+                    workers.in_place_scope(|scope| {
+                        scope.spawn(|_| done = Some(dispatch()));
                         let end = batch_end(idx);
                         let next = staging.prepare(
                             self,
@@ -940,10 +1021,10 @@ impl Mxfp4Sweep<'_> {
                             r,
                             pack,
                         );
-                        let done = call.join().map_err(|_| "Nano dispatch panicked")?;
                         ready = Some(next?);
-                        Ok(done)
-                    })?
+                        Ok::<_, String>(())
+                    })?;
+                    done.ok_or("Nano dispatch did not finish")?
                 } else {
                     dispatch()
                 };
@@ -1040,6 +1121,26 @@ mod tests {
             data[0] = e;
             assert_eq!(trailer(&data, k, ff, &mut dst), FULL_TAG);
             assert_eq!((dst[0], dst[128]), (e, 201));
+        }
+    }
+
+    #[test]
+    fn weighted_slots_are_disjoint_and_stable() {
+        let mut scores = [1; MOE_LAYERS];
+        scores[0] = 100;
+        scores[26] = 0;
+        let first = slab_slots(0, 2, 560, Some(&scores)).collect::<Vec<_>>();
+        assert_eq!(first.len(), 30);
+        scores[26] = 1;
+        let warmed = slab_slots(0, 2, 560, Some(&scores)).collect::<Vec<_>>();
+        assert!(warmed.starts_with(&first) && warmed.len() > 40);
+        for pd in 0..2 {
+            let mut all: Vec<_> = (pd..MOE_LAYERS)
+                .step_by(2)
+                .flat_map(|i| slab_slots(i, 2, 560, Some(&scores)))
+                .collect();
+            all.sort_unstable();
+            assert_eq!(all, (0..560).collect::<Vec<_>>());
         }
     }
 

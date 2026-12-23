@@ -3137,6 +3137,10 @@ fn moe(
         detail: stats.detail,
         ..Default::default()
     };
+    // At eight rows the union can still span all 80 ranks. Use the
+    // grouped loader once and preserve the original FP32 reduction order.
+    let wide = !stats.prefilling
+        && ((r.len() == 8 && b < 40) || (9..=crate::MAX_VERIFY_ROWS).contains(&r.len()));
     type PendingRoutes = (Vec<usize>, Vec<f32>, Option<crate::cache::Pending>);
     let mut route = |cache: &mut Cache, stats: &mut Stats| -> Result<PendingRoutes> {
         let start = Instant::now();
@@ -3217,7 +3221,7 @@ fn moe(
             stats.rendezvous_weight_bytes_saved +=
                 reused * (2 * s.hidden * s.latent / 32 * 17) as u64;
             cache.submit(b, &w.experts, &keys[..n.min(trunk)], stats)?
-        } else if stq || resident_only || r.len() > 8 {
+        } else if stq || resident_only || wide || r.len() > 8 {
             None
         } else {
             cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
@@ -3242,7 +3246,7 @@ fn moe(
             start.elapsed().as_nanos(),
         )
     };
-    let wide = !stats.prefilling && (9..=crate::MAX_VERIFY_ROWS).contains(&r.len());
+
     // Group repeated ranks by expert. Reserve only distinct slots and pin
     // every resident input until its output has been materialized.
     let submit_wide =

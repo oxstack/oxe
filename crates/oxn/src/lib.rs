@@ -1726,7 +1726,7 @@ pub struct GemmStats {
     pub c: u32,
 }
 
-pub trait Backend: Send {
+pub trait Backend: Send + std::any::Any {
     /// Bracket multi-token prefill. Device backends join any automatic stream on exit.
     fn prefill_stream(&mut self, _active: bool) {}
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_STREAM`.
