@@ -109,10 +109,19 @@ void main() {
 #else
     if (n>=cols) return;
 #endif
+#if HEAD
+    // Exact M=13..16, K=2048, scaled FQ6 only. One workgroup in Y,
+    // one forward walk of the packed panel, no padded row arithmetic.
+    const uint stripes = 1, first = 0, blockCount = 16;
+    uint base = (n/16)*48;
+    uint step = (cols/16)*48;
+#else
+    uint blockCount = blocks;
     uint stripes = raw!=0 ? blocks : 1;
     uint first = gl_GlobalInvocationID.y/stripes*ROWS;
+#endif
     // Constant initializers avoid a dynamic array clear in each K block.
-#if ROWS == 16
+#if ROWS >= 13
     precise float z[16] = float[16](0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
 #elif ROWS == 12
     precise float z[12] = float[12](0,0,0,0,0,0,0,0,0,0,0,0);
@@ -123,13 +132,13 @@ void main() {
 #else
     precise float z[4] = float[4](0,0,0,0);
 #endif
-    for (uint b=gl_GlobalInvocationID.y%stripes; b<blocks; b+=stripes) {
+    for (uint b=gl_GlobalInvocationID.y%stripes; b<blockCount; b+=stripes) {
 #if ROWS >= 6
         uint bank = (b & 1u)*8*ROWS;
         for (uint i=gl_LocalInvocationIndex; i<8*ROWS; i+=gl_WorkGroupSize.x)
-            cache[bank+i] = activation(8+total+((first+i/8)*blocks+b)*34+4*(i%8));
+            cache[bank+i] = activation(8+total+((first+i/8)*blockCount+b)*34+4*(i%8));
         barrier();
-#if ROWS == 16
+#if ROWS >= 13
         int acc[16] = int[16](0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
 #elif ROWS == 12
         int acc[12] = int[12](0,0,0,0,0,0,0,0,0,0,0,0);
@@ -142,8 +151,13 @@ void main() {
         int acc[4] = int[4](0,0,0,0);
 #endif
         for (uint j=0; j<8; ++j) {
+#if HEAD
+            uvec4 q = decode(base,n%16);
+            base += step;
+#else
             uint tile = (8*b+j)*(cols/16)+n/16;
             uvec4 q = decode(tile*(2*B+8*F),n%16);
+#endif
 #if ROWS >= 6
             uint stride = 8, a = bank+j;
 #else
@@ -170,16 +184,29 @@ void main() {
             acc[9] = dot16(acc[9],a+9*stride,q);
             acc[10] = dot16(acc[10],a+10*stride,q);
             acc[11] = dot16(acc[11],a+11*stride,q);
-#if ROWS == 16
+#if ROWS >= 13
             acc[12] = dot16(acc[12],a+12*stride,q);
+#endif
+#if ROWS >= 14
             acc[13] = dot16(acc[13],a+13*stride,q);
+#endif
+#if ROWS >= 15
             acc[14] = dot16(acc[14],a+14*stride,q);
+#endif
+#if ROWS == 16
             acc[15] = dot16(acc[15],a+15*stride,q);
 #endif
 #elif ROWS == 9
             acc[8] = dot16(acc[8],a+8*stride,q);
 #endif
         }
+#if HEAD
+        for (uint i=0; i<ROWS; ++i) {
+            uint mb = i*blockCount+b;
+            int R = 2*acc[i]-CENTER2*data[total+mb*34];
+            z[i] += (intBitsToFloat(data[total+mb*34+1])*0.5)*float(R);
+        }
+#else
         for (uint i=0; i<ROWS && first+i<rows; ++i) {
             uint mb = (first+i)*blocks+b;
 #if Q == 0
@@ -204,6 +231,7 @@ void main() {
                 z[i] += (intBitsToFloat(data[total+mb*34+1])*inv)*dotValue;
             }
         }
+#endif
     }
 #if ROWS >= 6
     if (!activeLane) return;

@@ -62,6 +62,12 @@ pub(super) fn load(m: &Matrix<'_>, split: bool) -> Result<Head> {
         cpu_cols,
     })
 }
+fn pack(record: &mut [u32; 34], block: &fitq::activation::Activation128) {
+    record[0] = block.sum as u32;
+    record[1] = block.scale.to_bits();
+    bytemuck::cast_slice_mut::<u32, i8>(&mut record[2..]).copy_from_slice(&block.q);
+}
+
 // Write each A8 block directly into its final coherent Vulkan record.
 fn submit<'a>(
     head: &'a mut Head,
@@ -91,10 +97,7 @@ fn submit<'a>(
                             src[start..][..128].try_into().unwrap(),
                             signs.get(start % k / 128),
                         )?;
-                        record[0] = block.sum as u32;
-                        record[1] = block.scale.to_bits();
-                        bytemuck::cast_slice_mut::<u32, i8>(&mut record[2..])
-                            .copy_from_slice(&block.q);
+                        pack(record, &block);
                     }
                     Ok(())
                 },
@@ -134,9 +137,7 @@ pub(super) fn run_greedy(
         return Err(invalid());
     }
     if head.cpu_cols != 0 && (6..=16).contains(&rows) {
-        // Finish MTP before assigning the same worker pool to the CPU suffix.
-        during(exec)?;
-        return split_greedy(head, m, x, exec);
+        return split_greedy(head, m, x, exec, during);
     }
     let mut work = Some(during);
     let mut winners = Vec::with_capacity(rows);
@@ -159,16 +160,37 @@ fn split_greedy(
     head: &mut Head,
     m: &Matrix<'_>,
     x: &[f32],
-    exec: &Executor<'_, '_>,
+    exec: &mut Executor<'_, '_>,
+    during: impl FnOnce(&mut Executor<'_, '_>) -> Result<()>,
 ) -> Result<Vec<Option<u32>>> {
     let rows = x.len() / m.plan.k;
     let suffix = head.cpu_cols;
     let prefix = m.plan.n - suffix;
-    let pending = submit(head, exec, m, x, PackedOutput::GreedyPrefix(prefix))?;
+    // Quantize once. CPU tiles are block-major, Vulkan records are row-major.
     let mut a = Vec::new();
-    crate::fitq_experts::prepare_into(m, x, &mut a)?;
-    // Fixed stripes keep the temporary scores bounded and allow a single join.
-    const STRIPE: usize = 128 * 32;
+    crate::fitq_experts::prepare_team(exec.team(), m, x, &mut a)?;
+    let pending = head
+        .plan
+        .submit_packed(
+            rows,
+            m.plan.unit,
+            PackedOutput::GreedyPrefix(prefix),
+            |records| {
+                for (r, row) in records.chunks_exact_mut(m.plan.k / 128).enumerate() {
+                    for (record, block) in row.iter_mut().zip(a[r..].iter().step_by(rows)) {
+                        pack(record, block);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(Error::other)?;
+    // Both jobs use the same pinned team. Run them in order while the GPU
+    // works. PendingBatch drains the fence on either error path.
+    during(exec)?;
+    // At most 64 KiB per worker. Smaller stripes also limit imbalance
+    // when a half-vocabulary suffix is divided between six workers.
+    const STRIPE: usize = 128 * 8;
     let mut local = vec![None; suffix.div_ceil(STRIPE) * rows];
     parallel(exec.team(), &mut local, rows, |off, dst| {
         let mut scores = vec![0.; STRIPE * rows];
@@ -375,13 +397,30 @@ fn native_rotated_head_parity_split() {
         m.scales = std::borrow::Cow::Borrowed(values);
         m.checked = Default::default();
         let mut head = load(&m, true).unwrap();
-        for rows in [1, 6, 7, 8, 9, 10, 12, 15, 16] {
+        for rows in [1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
             let x: Vec<_> = (0..m.plan.k * rows)
                 .map(|i| (i % 31) as f32 - 15.)
                 .collect();
             let mut exec = Executor::Cpu;
             let reference = run(&mut head, &m, &x, &mut exec, |_| Ok(())).unwrap();
-            let ids = run_greedy(&mut head, &m, &x, &mut exec, |_| Ok(())).unwrap();
+            if rows >= 6 {
+                let mut bad = x.clone();
+                bad[0] = f32::NAN;
+                assert!(run_greedy(&mut head, &m, &bad, &mut exec, |_| {
+                    panic!("invalid GPU input must not advance MTP")
+                })
+                .is_err());
+                // Failed MTP catch-up must drain the GPU before the next call.
+                let err = run_greedy(&mut head, &m, &x, &mut exec, |_| Err(Error::other("prime")));
+                assert_eq!(err.unwrap_err().to_string(), "prime");
+            }
+            let mut calls = 0;
+            let ids = run_greedy(&mut head, &m, &x, &mut exec, |_| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
             for (id, row) in ids.iter().zip(reference.chunks_exact(m.plan.n)) {
                 assert_eq!(*id, Some(greedy(row).unwrap() as u32));
                 assert_eq!(id.unwrap() >= 128, boost);

@@ -108,7 +108,15 @@ fn fitq_shaders() {
             ("_nine", 9),
             ("_twelve", 12),
             ("_sixteen", 16),
+            ("_head13", 13),
+            ("_head14", 14),
+            ("_head15", 15),
+            ("_head16", 16),
         ] {
+            let head = suffix.starts_with("_head");
+            if head && id != "fq6" {
+                continue;
+            }
             let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
                 .join(format!("{id}{suffix}.spv"));
             // Use glslang's integrated SPIRV-Tools on headless builders too.
@@ -127,6 +135,7 @@ fn fitq_shaders() {
                     &format!("-DQ={q}"),
                     &format!("-DCENTER2={c}"),
                     &format!("-DROWS={rows}"),
+                    &format!("-DHEAD={}", u8::from(head)),
                     "src/fitq2.comp",
                     "-o",
                 ])

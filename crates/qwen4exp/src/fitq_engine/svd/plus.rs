@@ -2,6 +2,11 @@
 //! verifies every proposal, even if a producer supplied bad error norms.
 use super::*;
 use crate::fitq_engine::{Linear, Weight};
+use crate::fitq_model::Matrix;
+use std::sync::Mutex;
+
+#[cfg(feature = "fitq-fused-shortlist")]
+mod fused;
 
 const FIRST_RANK: usize = 192;
 
@@ -13,14 +18,18 @@ pub(in crate::fitq_engine) struct Plus {
     suffix: Vec<i8>,
     draft_bias: Vec<[u16; 4]>,
     scales: Vec<[f32; 4]>,
-    scratch: Box<std::sync::Mutex<PlusScratch>>,
+    scratch: Box<Mutex<PlusScratch>>,
 }
 
 struct PlusScratch {
     input: Vec<Activation128>,
     x: Vec<f32>,
+    #[cfg(not(feature = "fitq-fused-shortlist"))]
     z: Vec<f32>,
+    #[cfg(not(feature = "fitq-fused-shortlist"))]
     q: Vec<i8>,
+    #[cfg(feature = "fitq-fused-shortlist")]
+    scan: fused::Scratch,
     peaks: Vec<(usize, f32)>,
     scores: Vec<f32>,
 }
@@ -114,7 +123,7 @@ impl Plus {
         }
         #[cfg(target_arch = "aarch64")]
         if !std::arch::is_aarch64_feature_detected!("dotprod") {
-            eprintln!("warning: FQSV2562+ using scalar draft dots because dotprod is unavailable");
+            return Err(std::io::Error::other("FQSV2562+ requires ARM dotprod"));
         }
         // Truncated BF16 is confined to proposal ranking. Certification
         // retains the original FP32 bias, scale and three error terms.
@@ -137,11 +146,15 @@ impl Plus {
             suffix,
             draft_bias,
             scales,
-            scratch: Box::new(std::sync::Mutex::new(PlusScratch {
+            scratch: Box::new(Mutex::new(PlusScratch {
                 input: Vec::with_capacity(D / 128),
                 x: vec![0.; D],
-                z: vec![0.; rank + exact],
+                #[cfg(not(feature = "fitq-fused-shortlist"))]
+                z: vec![0.; exact + rank],
+                #[cfg(not(feature = "fitq-fused-shortlist"))]
                 q: vec![0; rank],
+                #[cfg(feature = "fitq-fused-shortlist")]
+                scan: fused::Scratch::new(),
                 peaks: vec![(0, 0.); N / 128],
                 scores: vec![0.; 32 * 128],
             })),
@@ -166,6 +179,32 @@ impl Plus {
         if !matches!(b, 16 | 32) {
             return Err(invalid());
         }
+        let mut scratch = self.scratch.lock().map_err(|_| invalid())?;
+        let PlusScratch { input, x, .. } = &mut *scratch;
+        crate::fitq_experts::prepare_into(m, h, input)?;
+        // Expand the rounded query once. Folding the scale into a later
+        // reduction would change the original eight FP32 partial sums.
+        for (dst, a) in x.as_chunks_mut::<128>().0.iter_mut().zip(input.iter()) {
+            *dst = a.q.map(|v| f32::from(v) * a.scale);
+        }
+        #[cfg(feature = "fitq-fused-shortlist")]
+        {
+            self.fused_shortlist(exec, m, &mut scratch, b)
+        }
+        #[cfg(not(feature = "fitq-fused-shortlist"))]
+        {
+            self.staged_shortlist(exec, m, &mut scratch, b)
+        }
+    }
+
+    #[cfg(not(feature = "fitq-fused-shortlist"))]
+    fn staged_shortlist(
+        &self,
+        exec: &Executor<'_, '_>,
+        m: &Matrix<'_>,
+        scratch: &mut PlusScratch,
+        b: usize,
+    ) -> Result<(usize, f32)> {
         let PlusScratch {
             input,
             x,
@@ -173,11 +212,7 @@ impl Plus {
             q,
             peaks,
             scores,
-        } = &mut *self.scratch.lock().map_err(|_| invalid())?;
-        crate::fitq_experts::prepare_into(m, h, input)?;
-        for (dst, a) in x.as_chunks_mut::<128>().0.iter_mut().zip(input.iter()) {
-            *dst = a.q.map(|v| f32::from(v) * a.scale);
-        }
+        } = scratch;
         parallel(exec.team(), z, 8, |off, out| {
             for (v, axis) in out.iter_mut().zip(self.basis[off * D..].as_chunks::<D>().0) {
                 *v = basis_dot(axis, x);
@@ -416,13 +451,19 @@ fn basis_dot(axis: &[f32; D], x: &[f32]) -> f32 {
 #[inline]
 fn four_dots(codes: &[i8], q: &[i8]) -> [i32; 4] {
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("dotprod") {
+    {
+        assert!(
+            std::arch::is_aarch64_feature_detected!("dotprod"),
+            "FQSV2562+ requires ARM dotprod"
+        );
         // SAFETY: checked the required instruction set above.
-        return unsafe { signed_dots(codes, q) };
+        unsafe { signed_dots(codes, q) }
     }
+    #[cfg(not(target_arch = "aarch64"))]
     std::array::from_fn(|j| scalar_dot(&codes[j * q.len()..][..q.len()], q))
 }
 
+#[cfg(any(test, not(target_arch = "aarch64")))]
 fn scalar_dot(a: &[i8], b: &[i8]) -> i32 {
     a.iter()
         .zip(b)
@@ -474,7 +515,7 @@ fn shortlist_dots_are_ordered() {
         basis_dot(&a, &x).to_bits(),
         sums.iter().sum::<f32>().to_bits()
     );
-    for n in [128, 256, 384] {
+    for n in [64, 128, 192, 256, 384] {
         let a: Vec<_> = (0..4 * n).map(|i| (i * 3 + i / n) as i8).collect();
         let b: Vec<_> = (0..n).map(|i| (i * 73) as i8).collect();
         let expected = std::array::from_fn(|i| scalar_dot(&a[i * n..][..n], &b));
@@ -485,4 +526,63 @@ fn shortlist_dots_are_ordered() {
             assert_eq!(unsafe { signed_dots(&a, &b) }, expected);
         }
     }
+}
+
+#[test]
+#[ignore = "run from a fixture directory containing model/ and plus.bin"]
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn live_shortlist() -> Result<()> {
+    use crate::fitq_experts::{quiet_pool, CpuTeam};
+    assert!(std::arch::is_aarch64_feature_detected!("dotprod"));
+    let model = crate::fitq_model::FitqModel::open_preverified(Path::new("model"), true)?;
+    let views = model.load()?;
+    let key = model.manifest()["meta"]["tensor_sha256"]["lm_head.weight"]
+        .as_str()
+        .unwrap();
+    let head = Plus::read(std::fs::File::open("plus.bin")?, key)?;
+    let output = Linear::load(&views, "lm_head.weight", D, N)?;
+    let pool = quiet_pool(6)?;
+    let team = CpuTeam::new(&pool)?;
+    let exec = Executor::CpuTeam(&team);
+    let mut seed = 73u32;
+    let queries: Vec<[f32; D]> = (0..64)
+        .map(|_| {
+            std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32) as f32 / 2147483648.
+            })
+        })
+        .collect();
+    for b in [16, 32] {
+        let mut reference = Vec::new();
+        let mut digest = blake3::Hasher::new();
+        for x in &queries {
+            let (id, gap) = head.shortlist(&exec, x, &output, b)?;
+            digest.update(&(id as u32).to_le_bytes());
+            digest.update(&gap.to_le_bytes());
+            reference.push((id, gap.to_bits()));
+        }
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            for (x, &expected) in queries.iter().zip(&reference) {
+                let start = std::time::Instant::now();
+                let (id, gap) = head.shortlist(&exec, x, &output, b)?;
+                times.push(start.elapsed());
+                assert_eq!((id, gap.to_bits()), expected);
+            }
+        }
+        times.sort_unstable();
+        eprintln!(
+            "blocks={b} median_us={:.3} mean_us={:.3} hash={}",
+            times[times.len() / 2].as_secs_f64() * 1e6,
+            times.iter().sum::<std::time::Duration>().as_secs_f64() * 1e6 / times.len() as f64,
+            digest.finalize()
+        );
+        for (x, expected) in queries.iter().zip(reference) {
+            let (id, gap) = head.shortlist(&Executor::Cpu, x, &output, b)?;
+            assert_eq!((id, gap.to_bits()), expected);
+        }
+    }
+    assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+    Ok(())
 }
