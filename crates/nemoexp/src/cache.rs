@@ -605,7 +605,90 @@ fn frequent_quarter_survives_scan() {
     }
 }
 
+// Membership is separate from frequency. A newly admitted page always
+// starts in probation, even if the prefill profile ranked it highly.
+struct Slru {
+    protected: Vec<bool>,
+}
+impl Slru {
+    fn select(&mut self, keys: &mut [usize], need: usize, counts: &[u32], ages: &[u64]) {
+        if need >= keys.len() {
+            return;
+        }
+        let rank = |&k: &usize| (counts[k], ages[k], k);
+        let split = keys.len() / 4;
+        // Bound the protected segment to three quarters of eligible
+        // pages. Pinned pages participate again at the next selection.
+        if split > 0 {
+            keys.select_nth_unstable_by_key(split, |&k| (self.protected[k], rank(&k)));
+            for &k in &keys[..split] {
+                self.protected[k] = false;
+            }
+        }
+        keys.select_nth_unstable_by_key(need, |&k| (self.protected[k], ages[k], counts[k], k));
+    }
+}
+
+#[derive(Default)]
+struct OracleGate {
+    submitted: u64,
+    hits: u64,
+    pause: u8,
+}
+impl OracleGate {
+    fn begin(&mut self, submitted: u64, hits: u64) {
+        self.pause = self.pause.saturating_sub(1);
+        if submitted < self.submitted || hits < self.hits {
+            *self = Self::default();
+        }
+        let window = submitted - self.submitted;
+        if window >= 32 {
+            self.pause = if hits - self.hits < window.div_ceil(2) {
+                8
+            } else {
+                0
+            };
+            self.submitted = submitted;
+            self.hits = hits;
+        }
+    }
+}
+
+#[test]
+fn oracle_gate_recovers_after_a_bad_window() {
+    let mut gate = OracleGate::default();
+    gate.begin(32, 15);
+    assert_eq!(gate.pause, 8);
+    for _ in 0..8 {
+        gate.begin(32, 15);
+    }
+    assert_eq!(gate.pause, 0);
+    gate.begin(64, 31);
+    assert_eq!(gate.pause, 0);
+}
+
+#[test]
+fn slru_demotes_cold_protected_across_layers() {
+    let mut tier = Slru {
+        protected: vec![true; 8],
+    };
+    tier.protected[7] = false;
+    let mut keys = [0, 1, 2, 3, 4, 5, 6, 7];
+    tier.select(
+        &mut keys,
+        1,
+        &[8, 8, 8, 8, 1, 8, 8, 1000],
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+    );
+    assert_eq!(keys[0], 4);
+    assert!(tier.protected[0]);
+    assert!(!tier.protected[4]);
+    assert!(!tier.protected[7]);
+}
+
 pub struct Cache {
+    slru: Option<Slru>,
+    oracle_gate: Option<OracleGate>,
     quarter: bool,
     #[cfg(test)]
     pub(crate) completion_order: Option<bool>,
@@ -748,6 +831,11 @@ impl Cache {
         Ok(Self {
             #[cfg(test)]
             completion_order: None,
+            slru: (std::env::var("OXE_NEMO_SLRU").as_deref() == Ok("1")).then(|| Slru {
+                protected: vec![false; n],
+            }),
+            oracle_gate: (std::env::var("OXE_NEMO_ORACLE_GATE").as_deref() == Ok("1"))
+                .then(OracleGate::default),
             quarter: std::env::var("OXE_NEMO_PROTECT_QUARTER").as_deref() == Ok("1"),
             zip: crate::oxmx4z::Tier {
                 hot,
@@ -1002,7 +1090,12 @@ impl Cache {
         } else {
             let slots = &self.slots[0];
             let zip_records = &self.zip.records;
-            let n = if predict {
+            if let Some(gate) = self.oracle_gate.as_mut() {
+                gate.begin(stats.oracle_enqueued, stats.oracle_hits);
+            }
+            // Gated operation learns from the token history but issues
+            // reads only after seeing the actual upstream router.
+            let n = if predict && self.oracle_gate.is_none() {
                 rt.fill_predictions_begin(tokens, |b, id| {
                     let k = b * n_experts + id;
                     slots.contains_key(&k) || zip_records.contains_key(&k)
@@ -1079,7 +1172,7 @@ impl Cache {
         } else {
             let slots = &self.slots[0];
             let zip_records = &self.zip.records;
-            let n = if predict {
+            let n = if predict && self.oracle_gate.as_ref().is_none_or(|g| g.pause == 0) {
                 rt.fill_predictions_after_route(b, ids, |lb, id| {
                     let k = lb * n_experts + id;
                     slots.contains_key(&k) || zip_records.contains_key(&k)
@@ -1089,15 +1182,30 @@ impl Cache {
                 0
             };
             if let Some(worker) = &rt.worker {
-                let jobs = rt.preds[..n].iter().filter_map(|pred| {
-                    let lb = pred.block as usize;
-                    let id = pred.expert as usize;
-                    let expert = blocks.get(lb)?.1.experts.get(id)?;
-                    Some(crate::oracle::PrefetchJob {
-                        key: lb * n_experts + id,
-                        expert: expert.clone(),
+                // Predictions are emitted in MoE order. Skip intervening
+                // dense layers, never issue beyond the next router.
+                let next = blocks
+                    .iter()
+                    .enumerate()
+                    .skip(b + 1)
+                    .find(|(_, (_, w))| !w.experts.is_empty())
+                    .map(|(i, _)| i);
+                let gated = self.oracle_gate.is_some();
+                let jobs = rt.preds[..n]
+                    .iter()
+                    .filter(|pred| {
+                        !gated || (Some(pred.block as usize) == next && pred.score >= 0.5)
                     })
-                });
+                    .take(if gated { 2 } else { n })
+                    .filter_map(|pred| {
+                        let lb = pred.block as usize;
+                        let id = pred.expert as usize;
+                        let expert = blocks.get(lb)?.1.experts.get(id)?;
+                        Some(crate::oracle::PrefetchJob {
+                            key: lb * n_experts + id,
+                            expert: expert.clone(),
+                        })
+                    });
                 stats.oracle_enqueued += worker.enqueue(jobs);
                 stats.oracle_evicted_unused += worker.take_evicted_unused();
             }
@@ -1646,7 +1754,12 @@ impl Cache {
     fn next_tick(&mut self, part: usize) -> u64 {
         self.tick[part] += 1;
         let tick = self.tick[part];
-        if tick.is_multiple_of(8192) {
+        let period = if part == 0 && self.slru.is_some() {
+            1024
+        } else {
+            8192
+        };
+        if tick.is_multiple_of(period) {
             let (trunk, mtp) = self.count.split_at_mut(40 * self.s.experts);
             for v in if part == 0 { trunk } else { mtp } {
                 *v /= 2
@@ -1670,6 +1783,13 @@ impl Cache {
         for (rank, &id) in ids.iter().enumerate() {
             let k = start + id;
             if self.slots[part].contains_key(&k) {
+                if let Some(tier) = self
+                    .slru
+                    .as_mut()
+                    .filter(|_| part == 0 && !stats.prefilling)
+                {
+                    tier.protected[k] = true;
+                }
                 self.count[k] = self.count[k].saturating_add(1);
                 self.age[k] = tick;
                 order.push(rank);
@@ -1734,6 +1854,13 @@ impl Cache {
             self.count[k] = self.count[k].saturating_add(1);
             self.age[k] = tick;
             if slots.contains_key(&k) {
+                if let Some(tier) = self
+                    .slru
+                    .as_mut()
+                    .filter(|_| part == 0 && !stats.prefilling)
+                {
+                    tier.protected[k] = true;
+                }
                 stats.hits += 1
             } else {
                 cold |= 1 << rank;
@@ -1778,13 +1905,21 @@ impl Cache {
                 })
                 .collect();
             let need = needed - available;
-            select_victims(
-                &mut victims,
-                need,
-                &self.count,
-                &self.age,
-                self.quarter && part == 0 && !stats.prefilling,
-            );
+            if let Some(tier) = self
+                .slru
+                .as_mut()
+                .filter(|_| part == 0 && !stats.prefilling)
+            {
+                tier.select(&mut victims, need, &self.count, &self.age);
+            } else {
+                select_victims(
+                    &mut victims,
+                    need,
+                    &self.count,
+                    &self.age,
+                    self.quarter && part == 0 && !stats.prefilling,
+                );
+            }
             for k in victims.into_iter().take(need) {
                 let slot = slots.remove(&k).unwrap();
                 self.norms.remove(&k);
@@ -2078,6 +2213,9 @@ impl Cache {
         }
         self.zip.remove(k);
         self.free.pop();
+        if let Some(tier) = self.slru.as_mut() {
+            tier.protected[k] = false;
+        }
         self.slots[part].insert(k, slot);
         if self.sigma > 0. && part == 0 && k < 40 * self.s.experts {
             let up = self.weights(k / self.s.experts, k % self.s.experts).0;
@@ -2176,6 +2314,31 @@ impl Cache {
             .as_deref()
             .unwrap_or_else(|| &self.arena.as_ref().unwrap()[off..][..self.stride])
     }
+}
+
+#[test]
+fn slru_second_touch_and_decay() {
+    let mut cache = Cache::new(
+        Shape {
+            latent: 32,
+            hidden: 32,
+            ..crate::NANO
+        },
+        80,
+    )
+    .unwrap();
+    cache.slru = Some(Slru {
+        protected: vec![false; cache.count.len()],
+    });
+    cache.admit_hint(0, &vec![0; cache.stride]);
+    let mut stats = crate::stats::Stats::default();
+    assert!(!cache.slru.as_ref().unwrap().protected[0]);
+    cache.resident_ranks(0, &[0], &mut stats);
+    assert!(cache.slru.as_ref().unwrap().protected[0]);
+    cache.count[0] = 9;
+    cache.tick[0] = 1023;
+    cache.next_tick(0);
+    assert_eq!(cache.count[0], 4);
 }
 
 #[test]

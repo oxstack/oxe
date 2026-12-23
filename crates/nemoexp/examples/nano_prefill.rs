@@ -126,19 +126,23 @@ fn main() -> Result<(), String> {
                 return Ok(());
             }
             let history = session.tokens();
-            let limit = (31 - replay.len()).min(7);
+            let remaining = 31 - replay.len();
+            let cycle = session.cycle_draft(next, remaining);
+            let limit = remaining.min(if cycle.is_some() { 11 } else { 7 });
             // Propose continuations only from committed history.
-            let copy = history
-                .windows(4)
-                .rposition(|w| w[..3] == history[history.len() - 3..] && w[3] == next)
-                .map(|i| {
-                    history[i + 4..]
-                        .iter()
-                        .take(limit)
-                        .copied()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let copy = cycle.unwrap_or_else(|| {
+                history
+                    .windows(4)
+                    .rposition(|w| w[..3] == history[history.len() - 3..] && w[3] == next)
+                    .map(|i| {
+                        history[i + 4..]
+                            .iter()
+                            .take(limit)
+                            .copied()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            });
             let (extra, rows) = session.burst(next, &copy, limit)?;
             replay.push(next);
             replay.extend(extra);

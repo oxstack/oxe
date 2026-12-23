@@ -95,3 +95,41 @@ recency for the remainder. This affects the mutable cache only. The
 `mxfp4-load-pair` Cargo feature uses a single pointer update per 17-byte
 block in the AArch64 SDOT and FP32 decode loops. It preserves the load
 bounds and arithmetic order. All three experiments default to off.
+
+## Concurrent sessions and cache experiments
+
+On a multi-session device, a Nano auxiliary call releases any resource
+hold, then takes a shared lease and keeps its own PD locked until the
+synchronous command returns. General backend operations drain these
+leases before changing mappings, streams or resource ownership. A private
+PD 0 FFN batch can use its own buffers in PEROP mode during this interval.
+The accelerator still arbitrates access to HMX and VTCM. The early I/O
+path uses two persistent workers for validation and dispatch. Its single
+ring still owns both staging banks and admits one sweep at a time.
+
+The following controls default to off.
+
+* `OXE_NEMO_HOT_SLABS=1` leaves three quarters of each PD's slots evenly
+  distributed. After each layer on that PD has submitted work, the spare
+  quarter is assigned by the first sweep's route counts beyond each
+  guaranteed share. Slots never move. A pool with an unobserved layer
+  keeps its reserve unused. The tags, alignment and slab budget stay fixed.
+* `OXE_NEMO_SLRU=1` uses probationary admission across the trunk. A decode
+  hit promotes the page. Under eviction pressure, frequency and recency
+  determine demotion before LRU eviction. Current and in-flight ranks
+  stay pinned. MTP retains its own partition.
+* `OXE_NEMO_ORACLE_GATE=1` with `OXE_NEMO_ORACLE_PREFETCH=auto` limits
+  asynchronous reads to two high-scoring candidates for the next routed
+  layer. The worker owns predictions separately until demand consumes
+  them. A poor hit rate pauses submissions while training continues.
+* `OXE_NEMO_CYCLE_COPY=1` tests a repeated suffix against the next anchor.
+  Matching cycles can propose up to eleven tokens. The verifier may
+  shorten the window or reject any proposal. Record committed tokens
+  per round alongside throughput, since repetitive outputs can favor
+  this experiment.
+
+Eight-row local trunk verification can group repeated routes like wider
+windows. Each distinct expert needs only one read per group. The CPU
+retains the target reduction order. The FP16 prefill kernel has a different
+arithmetic identity. Its limit of 16 descriptors counts experts, while
+eight tokens can require as many as 80 distinct experts.
