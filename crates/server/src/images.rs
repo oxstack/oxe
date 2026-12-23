@@ -4,6 +4,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, Request, Response};
 use image_flow::images::{parse, ImageStageCache, Manifest};
+use oxe_core::lazy_multimodal::{LazyCompanionPool, State};
 use serde_json::{json, Value};
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::Semaphore;
@@ -22,9 +23,17 @@ struct Service {
     access: Access,
     models: Vec<(String, &'static str)>,
     manifest: Manifest,
-    cache: ImageStageCache,
-    last_use: std::sync::Mutex<Option<std::time::Instant>>,
+    cache: LazyCompanionPool<Companion, ()>,
     slot: Arc<Semaphore>,
+}
+
+#[derive(Default)]
+struct Companion(ImageStageCache);
+
+impl Drop for Companion {
+    fn drop(&mut self) {
+        self.0.evict_all();
+    }
 }
 type Reply = Response<Full<Bytes>>;
 fn response(status: u16, v: Value) -> Reply {
@@ -39,13 +48,8 @@ fn error(status: u16, msg: &str) -> Reply {
 }
 impl Service {
     fn reclaim_idle(&self) {
-        let mut last = self.last_use.lock().unwrap();
-        if last.is_some_and(|t| {
-            let free = oxe_supervisor::memory::image_headroom().unwrap_or(0);
-            free < 2 << 30 || t.elapsed().as_secs() >= if free >= 6 << 30 { 300 } else { 30 }
-        }) {
-            self.cache.evict_all();
-            *last = None;
+        if oxe_supervisor::memory::image_headroom().unwrap_or(0) < 2 << 30 {
+            self.cache.pressure();
         }
     }
 
@@ -120,32 +124,58 @@ impl Service {
             let Ok(working) = job.after_encoder(&self.manifest, mode) else {
                 return error(503, "image weights unavailable");
             };
-            *self.last_use.lock().unwrap() = None;
             let mut headroom = oxe_supervisor::memory::image_headroom();
-            let warm_fits = |free| {
+            if !matches!(headroom, Ok(n) if n >= required)
+                && self.cache.state() != oxe_core::lazy_multimodal::State::Resident
+            {
+                return match headroom {
+                    Ok(available) => error(
+                        503,
+                        &format!(
+                            "insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",
+                            required as f64 / 1073741824.,
+                            available as f64 / 1073741824.
+                        ),
+                    ),
+                    Err(_) => error(503, "image memory headroom unavailable"),
+                };
+            }
+            let mut cache = self.cache.acquire(|| Ok(Companion::default())).unwrap();
+            let warm_fits = |cache: &ImageStageCache, free| {
                 free >= working.saturating_add(256 << 20)
-                    && self.cache.has_w8_prompt(&job, &self.manifest, mode)
+                    && cache.has_w8_prompt(&job, &self.manifest, mode)
             };
-            if !matches!(headroom,Ok(n) if n>=required || warm_fits(n)) {
-                self.cache.evict_all();
+            if !matches!(headroom, Ok(n) if n >= required || warm_fits(&cache.0, n)) {
+                self.cache.pressure();
+                drop(cache);
                 headroom = oxe_supervisor::memory::image_headroom();
+                if !matches!(headroom, Ok(n) if n >= required) {
+                    return match headroom {
+                        Ok(available) => error(
+                            503,
+                            &format!(
+                                "insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",
+                                required as f64 / 1073741824.,
+                                available as f64 / 1073741824.
+                            ),
+                        ),
+                        Err(_) => error(503, "image memory headroom unavailable"),
+                    };
+                }
+                cache = self.cache.acquire(|| Ok(Companion::default())).unwrap();
             }
             let Ok(available) = headroom else {
                 return error(503, "image memory headroom unavailable");
             };
             let warm_only = available < required;
-            if warm_only && !warm_fits(available) {
-                return error(503, &format!("insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",required as f64/1073741824.,available as f64/1073741824.));
-            }
-            let result = self.cache.run_admitted(
+            let result = cache.0.run_admitted(
                 &job,
                 &self.manifest,
                 mode,
                 &cancel,
-                self.cache.http_surplus(available, working),
+                cache.0.http_surplus(available, working),
                 warm_only,
             );
-            *self.last_use.lock().unwrap() = Some(std::time::Instant::now());
             match result {
                 Ok(mut v) => {
                     crate::decision::attach(
@@ -204,8 +234,9 @@ pub fn serve(
                 access,
                 models,
                 manifest,
-                cache: ImageStageCache::default(),
-                last_use: Default::default(),
+                cache: LazyCompanionPool::new(crate::service::companion_ttl(
+                    std::env::var("OXE_COMPANION_TTL_SECS").ok().as_deref(),
+                )),
                 slot: Arc::new(Semaphore::new(1)),
             });
             let mut reclaim = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -213,7 +244,7 @@ pub fn serve(
                 let (stream, _) = tokio::select! {
                 accept=listener.accept()=>accept.map_err(|e|e.to_string())?,
                 _=reclaim.tick()=>{
-                    if state.slot.available_permits()>0 {
+                    if state.cache.state() == State::Resident {
                         let worker=state.clone();
                         tokio::task::spawn_blocking(move || worker.reclaim_idle());
                     }
@@ -223,7 +254,7 @@ pub fn serve(
                     state.stopping.send_replace(true);
                     // A disconnected request still holds the slot in spawn_blocking.
                     let _drained = state.slot.acquire().await;
-                    state.cache.evict_all();
+                    state.cache.pressure();
                     return Ok(())
                 }
                 };

@@ -274,12 +274,20 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_HYPIC_STITCH", Kind::Word(&["off", "on", "0", "1"])),
     // Nano opens or creates this file. Relative paths and arbitrary extensions are valid.
     ("OXE_NEMO_PACK_CACHE", Kind::Any),
+    ("OXE_NEMO_EAGLE3", Kind::Any),
+    ("OXE_COMPANION_TTL_SECS", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_KV_FP8", Kind::Bool01),
     ("OXE_KV_TQ4", Kind::Word(&["off", "on", "0", "1"])),
     ("OXE_ADAPTIVE_DRAFTER", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING_MB", Kind::Uint(0, 2048)),
     ("OXE_SNAPSHOT_DELTA_ZSTD", Kind::Bool01),
+    ("OXE_NEMO_RING", Kind::Word(&["defer", "sqpoll"])),
+    ("OXE_VAE_VULKAN_ATTN", Kind::Bool01),
+    (
+        "OXE_KLEIN_VULKAN_ATTN",
+        Kind::Word(&["f16", "f32", "chunk2", "chunk4"]),
+    ),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_ONLINE_DISTILL", ONLINE_MODE),
     ("OXE_QWEN4_ONLINE_DISTILL", ONLINE_MODE),
@@ -893,6 +901,13 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
     if name == "OXE_NEMO_STQ_PATH" && v.trim().is_empty() {
         return Err(format!("{name} must name an STQ file"));
     }
+    if name == "OXE_NEMO_EAGLE3" {
+        return if v.trim().is_empty() {
+            Err(format!("{name} must name an EAGLE-3 safetensors file"))
+        } else {
+            Ok(J::String(v.to_string()))
+        };
+    }
     // Nano parses the raw CPU list, including empty values and whitespace.
     #[cfg(target_os = "linux")]
     if name == "OXE_NEMO_DECODE_CORES" {
@@ -1020,6 +1035,23 @@ pub fn check_env(env: &[(String, String)]) -> EnvReport {
         }
     }
     r
+}
+
+#[test]
+fn recognizes_runtime_overlay_and_companion_ttl() {
+    let check = |name: &str, value: &str| check_env(&[(name.into(), value.into())]);
+    let overlay = "OXE_NEMO_EAGLE3";
+    let report = check(overlay, "overlays/three taps.safetensors");
+    assert!(report.warnings.is_empty() && report.errors.is_empty());
+    assert_eq!(
+        report.effective[overlay]["effective"],
+        "overlays/three taps.safetensors"
+    );
+    assert_eq!(check(overlay, "").errors.len(), 1);
+    let ttl = "OXE_COMPANION_TTL_SECS";
+    assert_eq!(check(ttl, "0").effective[ttl]["effective"], 0);
+    assert_eq!(check(ttl, "300").effective[ttl]["effective"], 300);
+    assert_eq!(check(ttl, "-1").errors.len(), 1);
 }
 
 /// Flag names (`-x`, `--name`) that appear in `usage`.

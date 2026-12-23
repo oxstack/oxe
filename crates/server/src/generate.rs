@@ -1280,12 +1280,19 @@ fn leviathan_verify_batch(
     let mut chosen = Vec::with_capacity(k);
     let mut all_accepted = true;
     for i in 0..k {
-        let tok = sampler
-            .verify_dense(&rows[i], extra[i], &draft_probs[i])
-            .token;
+        let decision = sampler.verify_dense(&rows[i], extra[i], &draft_probs[i]);
+        let (tok, accepted) = match decision {
+            Some(d) => (d.token as u32, d.accepted_edge.is_some()),
+            None => {
+                // An invalid draft law leaves the already verified target
+                // row usable. Sample it and reuse the row only on a match.
+                let tok = sampler.sample(&rows[i]);
+                (tok, tok == extra[i])
+            }
+        };
         sampler.accept(tok);
         chosen.push(tok);
-        if tok != extra[i] {
+        if !accepted {
             all_accepted = false;
             break;
         }

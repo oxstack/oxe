@@ -9,9 +9,11 @@ use hyper::{
     Request, Response, StatusCode,
 };
 use hyper_util::rt::TokioIo;
+use oxe_core::lazy_multimodal::LazyCompanionPool;
 use serde_json::{json, Value};
 use std::{
     convert::Infallible,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -193,6 +195,48 @@ enum AudioFailure {
 
 type AudioResult = Result<(), AudioFailure>;
 
+enum Weights {
+    Speech(Box<audio_realtime::fish::Speech>),
+    Fixture(Box<audio_realtime::s2::Model>),
+}
+
+/// Drops `inner` before `_pages` so glibc returns freed arena pages on both
+/// idle TTL expiration and memory-pressure eviction (Rust drops fields in
+/// declaration order).
+struct CachedWeights {
+    inner: Weights,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    _pages: ReleasePages,
+}
+
+impl CachedWeights {
+    fn new(inner: Weights) -> Self {
+        Self {
+            inner,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            _pages: ReleasePages,
+        }
+    }
+}
+
+/// One pool per configured weighted audio model. The fixture transcriber
+/// uses an analytic decoder and has no model to load.
+pub struct Companion(LazyCompanionPool<CachedWeights, String>);
+
+impl Companion {
+    pub fn new(ttl: Duration) -> Self {
+        Self(LazyCompanionPool::new(ttl))
+    }
+
+    pub fn pressure(&self) {
+        self.0.pressure();
+    }
+
+    pub fn resident(&self) -> bool {
+        self.0.state() == oxe_core::lazy_multimodal::State::Resident
+    }
+}
+
 struct AudioJob {
     text: String,
     tx: mpsc::Sender<Bytes>,
@@ -224,11 +268,12 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start(
-        full: bool,
+        companion: Option<Arc<Companion>>,
         root: Option<std::path::PathBuf>,
         lease: impl Send + 'static,
     ) -> std::io::Result<Self> {
         let real = root.is_some();
+        let full = companion.is_some();
         let (jobs, mut rx) = mpsc::channel::<AudioJob>(1);
         let (ready, wait) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
@@ -237,18 +282,6 @@ impl Worker {
                 let _lease = lease;
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 let _pages = if full { Some(ReleasePages) } else { None };
-                let mut speech = match root
-                    .as_deref()
-                    .map(audio_realtime::fish::Speech::open)
-                    .transpose()
-                {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = ready.send(Err(e));
-                        return;
-                    }
-                };
-                let weights = (full && !real).then(audio_realtime::s2::Model::synthetic);
                 let pool = if full {
                     let mut cpus = sched::online_allowed_cpus();
                     cpus.truncate(8);
@@ -262,9 +295,31 @@ impl Worker {
                 } else {
                     None
                 };
-                if let (Some(speech), Some(pool)) = (&mut speech, &pool) {
-                    speech.prepare(pool);
-                }
+                let weights = match companion
+                    .as_ref()
+                    .zip(pool.as_ref())
+                    .map(|(companion, pool)| {
+                        companion.0.acquire(|| {
+                            if let Some(root) = root.as_deref() {
+                                let mut speech = audio_realtime::fish::Speech::open(root)
+                                    .map_err(|e| e.to_string())?;
+                                speech.prepare(pool);
+                                Ok(CachedWeights::new(Weights::Speech(Box::new(speech))))
+                            } else {
+                                Ok(CachedWeights::new(Weights::Fixture(Box::new(
+                                    audio_realtime::s2::Model::synthetic(),
+                                ))))
+                            }
+                        })
+                    })
+                    .transpose()
+                {
+                    Ok(weights) => weights,
+                    Err(e) => {
+                        let _ = ready.send(Err(std::io::Error::other(e)));
+                        return;
+                    }
+                };
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
@@ -292,12 +347,14 @@ impl Worker {
                             }
                         }
                     };
-                    let ok = if let (Some(speech), Some(pool)) = (&speech, &pool) {
-                        speech.generate(pool, &text, send).is_ok()
-                    } else if let (Some(model), Some(pool)) = (&weights, &pool) {
-                        audio_realtime::loopback_full(model, pool, &text, send).is_ok()
-                    } else {
-                        Synthesis::new(&text).is_ok_and(|mut synth| synth.all(send))
+                    let ok = match (weights.as_deref().map(|w| &w.inner), &pool) {
+                        (Some(Weights::Speech(speech)), Some(pool)) => {
+                            speech.generate(pool, &text, send).is_ok()
+                        }
+                        (Some(Weights::Fixture(model)), Some(pool)) => {
+                            audio_realtime::loopback_full(model, pool, &text, send).is_ok()
+                        }
+                        _ => Synthesis::new(&text).is_ok_and(|mut synth| synth.all(send)),
                     };
                     let result = if stalled {
                         Err(AudioFailure::Cancelled)

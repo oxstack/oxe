@@ -1,5 +1,5 @@
 //! A single outstanding layer, at most 80 experts x four physical tensors.
-//! No SQPOLL. The registered issuer owns all ring operations.
+//! The registered issuer owns all ring operations.
 use super::{Expert, Slot, Source, Span};
 use io_uring::{opcode, types, IoUring};
 use memmap2::MmapMut;
@@ -10,6 +10,7 @@ struct Region {
     span: Span,
     data: Slot,
     skip: usize,
+    destination: Option<Slot>,
 }
 pub(super) struct Reads(Vec<Region>);
 impl Reads {
@@ -28,6 +29,7 @@ impl Reads {
             span,
             data,
             skip: 0,
+            destination: None,
         }]))
     }
     pub(super) fn into_slot(mut self) -> Slot {
@@ -54,6 +56,7 @@ impl Reads {
                 span,
                 data: Slot::Plain(data),
                 skip,
+                destination: None,
             })
         }
         Some(Self(regions))
@@ -202,7 +205,17 @@ impl Flight {
                 self.remaining -= 1;
                 let i = (c.user_data() >> 32) as usize;
                 if let Some(ok) = self.parts[i].complete(c.result(), c.user_data() as u32) {
-                    let data = Reads(std::mem::take(&mut self.reads[i].0));
+                    let mut data = Reads(std::mem::take(&mut self.reads[i].0));
+                    // All writes for this expert have drained. Return the pinned
+                    // mapping before publishing, even when the cache retains data.
+                    if ok {
+                        for r in &mut data.0 {
+                            if let Some(mut dst) = r.destination.take() {
+                                dst.copy_from_slice(&r.data);
+                                r.data = dst;
+                            }
+                        }
+                    }
                     return Some((i, ok.then_some(data)));
                 }
             } else if let Err(e) = self.ring.submit_and_wait(1) {
@@ -333,21 +346,27 @@ pub(super) fn memlock_slots() -> usize {
     }
     buffer_count(usize::MAX, limit.rlim_cur)
 }
-fn buffers(ring: &IoUring, budget: usize) -> Option<Vec<Home>> {
+const BOUNCE: usize = 4 << 20;
+fn buffers(ring: &IoUring, budget: usize, bounce: bool) -> Option<Vec<Home>> {
     let n = budget.min(memlock_slots());
+    let (n, size) = if bounce {
+        (n.min(1), BOUNCE)
+    } else {
+        (n, SIZE)
+    };
     if n == 0 {
         return None;
     }
     let mut pool = Vec::new();
     let mut iov = Vec::new();
     for _ in 0..n {
-        let mut m = MmapMut::map_anon(SIZE + HUGE).ok()?;
+        let mut m = MmapMut::map_anon(size + HUGE).ok()?;
         let base = m.as_ptr().align_offset(HUGE);
         // Only advise the complete huge page. Avoid faulting padding into RAM.
         let _ = m.advise_range(memmap2::Advice::HugePage, base, HUGE);
         iov.push(libc::iovec {
             iov_base: m.as_mut_ptr().wrapping_add(base).cast(),
-            iov_len: SIZE,
+            iov_len: size,
         });
         pool.push(Arc::new(Mutex::new(Some((m, base)))));
     }
@@ -367,6 +386,7 @@ struct Issuer {
     pool: Vec<Home>,
     files: Vec<Arc<Source>>,
     try_files: bool,
+    bounce: bool,
 }
 impl Drop for Issuer {
     fn drop(&mut self) {
@@ -384,23 +404,55 @@ impl Drop for Issuer {
 }
 impl Issuer {
     fn new(budget: usize) -> Option<Self> {
-        let ring = IoUring::builder()
-            .setup_single_issuer()
-            .setup_coop_taskrun()
-            .build(512)
-            .or_else(|_| IoUring::new(512))
-            .ok()?;
-        #[cfg(test)]
-        eprintln!(
-            "single issuer + coop taskrun: {}",
-            ring.params().is_setup_single_issuer()
-        );
-        let pool = buffers(&ring, budget).unwrap_or_default();
+        let mode = std::env::var("OXE_NEMO_RING").unwrap_or_default();
+        Self::open(budget, &mode)
+    }
+    fn open(budget: usize, mode: &str) -> Option<Self> {
+        let bounce = matches!(mode, "defer" | "sqpoll");
+        // SQPOLL and DEFER_TASKRUN are mutually exclusive. Only the
+        // dedicated issuer thread may enter a deferred ring.
+        let (ring, active) = if mode == "sqpoll" {
+            IoUring::builder()
+                .setup_sqpoll(20)
+                .build(512)
+                .ok()
+                .map(|r| (r, "sqpoll"))
+        } else {
+            None
+        }
+        .or_else(|| {
+            if !bounce {
+                return None;
+            }
+            IoUring::builder()
+                .setup_single_issuer()
+                .setup_defer_taskrun()
+                .build(512)
+                .ok()
+                .map(|r| (r, "defer"))
+        })
+        .or_else(|| {
+            IoUring::builder()
+                .setup_single_issuer()
+                .setup_coop_taskrun()
+                .build(512)
+                .ok()
+                .map(|r| (r, "coop"))
+        })
+        .or_else(|| IoUring::new(512).ok().map(|r| (r, "plain")))?;
+        let pool = buffers(&ring, budget, bounce).unwrap_or_default();
+        if bounce {
+            eprintln!(
+                "Nano ring mode={active} bounce_bytes={}",
+                pool.len() * BOUNCE
+            );
+        }
         Some(Self {
             ring: Some(ring),
             pool,
             files: vec![],
             try_files: true,
+            bounce,
         })
     }
     fn register(&mut self, reads: &[Reads]) {
@@ -451,11 +503,15 @@ impl Issuer {
             for home in &self.pool {
                 let mapping = home.lock().unwrap().take();
                 if mapping.is_some() {
-                    r.data = Slot::Fixed(Lease {
+                    let fixed = Slot::Fixed(Lease {
                         home: home.clone(),
                         mapping,
                         len,
                     });
+                    let old = std::mem::replace(&mut r.data, fixed);
+                    if self.bounce {
+                        r.destination = Some(old);
+                    }
                     break;
                 }
             }
@@ -589,6 +645,48 @@ mod tests {
     fn packed(src: &Arc<Source>, i: usize) -> Reads {
         Reads::packed(Span::new(src, (i * SIZE) as u64, SIZE).unwrap(), None).unwrap()
     }
+    #[test]
+    fn deferred_bounce_registration_failure_preserves_reads() {
+        let (_file, src) = fixture(2);
+        FAIL_BUFFERS.set(true);
+        let issuer = Issuer::open(2, "defer");
+        FAIL_BUFFERS.set(false);
+        let Some(mut issuer) = issuer else {
+            return;
+        };
+        assert!(issuer.pool.is_empty());
+        let data = issuer.read(vec![packed(&src, 1)]).unwrap();
+        assert!(data[0].0[0].data.iter().all(|&b| b == 2));
+    }
+
+    #[test]
+    #[ignore = "physical direct IO, requires 4 MiB memlock"]
+    fn bounce_abba() {
+        let (_file, src) = fixture(64);
+        assert!(src.direct.is_some());
+        for mode in [
+            "baseline", "defer", "defer", "baseline", "baseline", "sqpoll", "sqpoll", "baseline",
+        ] {
+            let mut issuer = Issuer::open(2, mode).unwrap();
+            if issuer.bounce {
+                assert_eq!(issuer.pool.len(), 1);
+            }
+            let mut retained = Vec::new();
+            let start = std::time::Instant::now();
+            for i in 0..64 {
+                let data = issuer.read(vec![packed(&src, i)]).unwrap();
+                if issuer.bounce {
+                    assert!(issuer.pool[0].lock().unwrap().is_some());
+                }
+                retained.push(data);
+            }
+            eprintln!("{mode} us/expert {}", start.elapsed().as_micros() / 64);
+            for (i, data) in retained.iter().enumerate() {
+                assert!(data[0].0[0].data.iter().all(|&b| b == i as u8 + 1));
+            }
+        }
+    }
+
     #[test]
     fn limits_and_registration_errors() {
         assert_eq!(buffer_count(8, SIZE as u64 - 1), 0);

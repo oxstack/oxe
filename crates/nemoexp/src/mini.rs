@@ -524,6 +524,104 @@ fn bits(row: &Row) -> Vec<u32> {
     row.iter().map(|x| x.to_bits()).collect()
 }
 #[test]
+fn eagle3_taps_draft_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let open = |overlay| {
+        let mut e = model(dir.path(), 464, Bf16);
+        if overlay {
+            let plan = &mut Arc::get_mut(&mut e.graph.shared).unwrap().plan;
+            plan.eagle3 = Some(crate::eagle3::Eagle3Graft::synthetic(S.d));
+            plan.fingerprint[0] ^= 1;
+        }
+        e.draft_conf = Some(0.);
+        e.graph.stats.draft_resident = None;
+        e
+    };
+    let prompt = [1, 3, 4, 6];
+    let mut reference = open(false);
+    reference.prefill(&prompt[..3]).unwrap();
+    let taps = {
+        let shared = reference.shared();
+        let mut arena = shared.lock().unwrap();
+        let cache = &mut arena.cache;
+        shared.pool.install(|| {
+            let mut streams = reference.graph.embed(&prompt[3..]).unwrap();
+            let mut journal = Journal::new();
+            [0..1, 1..20, 20..40].map(|range| {
+                reference
+                    .graph
+                    .layers(
+                        cache,
+                        range,
+                        &mut streams,
+                        &mut reference.bank,
+                        &mut journal,
+                        None,
+                    )
+                    .unwrap();
+                crate::graph::read(&streams, &shared.plan.root.v["hc_head_read"], None)
+                    .0
+                    .remove(0)
+            })
+        })
+    };
+
+    let (mut stock, mut serial, mut spec) = (open(false), open(true), open(true));
+    assert_eq!(
+        bits(&stock.prefill(&prompt).unwrap()),
+        bits(&spec.prefill(&prompt).unwrap())
+    );
+    serial.prefill(&prompt).unwrap();
+    for (i, &value) in spec.last_mtp.iter().enumerate() {
+        let projected = f64::from(taps[0][i]) * 0.25
+            + f64::from(taps[1][i]) * 0.50
+            + f64::from(taps[2][i]) * 0.75;
+        assert!((f64::from(value) - projected).abs() < 1e-5);
+    }
+    assert_eq!(spec.graph.kv.len(), 41);
+    assert!(!spec.graph.shared.plan.blocks[40].1.experts.is_empty());
+
+    let saved = checkpoint(&spec);
+    assert_eq!(saved.len(), spec.state_size());
+    let mut restored = open(true);
+    restored
+        .load_state(&mut saved.as_slice(), prompt.len())
+        .unwrap();
+    assert_eq!(restored.last_mtp, spec.last_mtp);
+    assert!(stock
+        .load_state(&mut saved.as_slice(), prompt.len())
+        .is_err());
+    let snapshot = spec.snapshot();
+    let (extra, rows) = spec.burst(0, &[], 3).unwrap();
+    assert!(
+        !extra.is_empty(),
+        "the native draft must contribute a verified row"
+    );
+    assert_eq!(rows, restored.burst(0, &[], 3).unwrap().1);
+    assert!(spec.graph.stats.attempted[0] > 0);
+    for (row, token) in rows.iter().zip(std::iter::once(0).chain(extra)) {
+        assert_eq!(bits(row), bits(&serial.decode(token).unwrap()));
+    }
+    spec.rewind(0).unwrap();
+    assert_eq!(checkpoint(&spec), saved);
+    spec.restore(&snapshot).unwrap();
+    let (_, replayed) = spec.burst(0, &[], 3).unwrap();
+    assert_eq!(rows, replayed);
+    spec.rewind(1).unwrap();
+    restored.rewind(1).unwrap();
+    assert_eq!(checkpoint(&spec), checkpoint(&restored));
+    let mut plain = open(true);
+    plain.prefill(&prompt).unwrap();
+    plain.decode(0).unwrap();
+    assert_eq!(
+        bits(&spec.decode(2).unwrap()),
+        bits(&plain.decode(2).unwrap())
+    );
+    assert_eq!(spec.last_mtp, plain.last_mtp);
+}
+
+#[test]
 fn formats_streaming_and_rollback() {
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)

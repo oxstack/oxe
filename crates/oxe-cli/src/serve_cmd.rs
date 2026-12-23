@@ -695,9 +695,18 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
     let acquire = async {
         let slot = AUDIO.acquire().await.map_err(|_| ServeError::Busy)?;
         let h = host.clone();
-        let shared = tokio::task::spawn_blocking(move || h.try_audio_group(required))
-            .await
-            .map_err(|_| ServeError::Busy)?;
+        let audio_id = model.clone();
+        let shared = tokio::task::spawn_blocking(move || {
+            let headroom = oxe_supervisor::memory::image_headroom().unwrap_or(0);
+            for (id, companion) in &h.audio_companions {
+                if *id != audio_id || headroom < required {
+                    companion.pressure();
+                }
+            }
+            h.try_audio_group(required)
+        })
+        .await
+        .map_err(|_| ServeError::Busy)?;
         let (lease, limit) = match shared {
             Some(group) => {
                 let limit = host.cfg.models[&group.id].max_concurrent;
@@ -713,6 +722,7 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
     };
     let activity = Activity::new(&host, limit);
     let audio_id = model.clone();
+    let ticker = host.clone();
     let admitted = tokio::task::spawn_blocking(move || -> io::Result<_> {
         host.evict_image()?;
         let mut resident = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -752,10 +762,15 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
         }
         host.observe_lifecycle(&resident);
         drop(resident);
+        let companion = host
+            .audio_companions
+            .get(&audio_id)
+            .filter(|_| needs_model)
+            .cloned();
         *host.audio_active.lock().unwrap_or_else(|e| e.into_inner()) = Some(audio_id);
         host.jobs.notify(Event::Status);
         server::realtime::Worker::start(
-            needs_model,
+            companion,
             real,
             AudioLease {
                 _slot: slot,
@@ -766,7 +781,12 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
     })
     .await;
     match admitted {
-        Ok(Ok(worker)) => server::realtime::respond(model, job, worker).await,
+        Ok(Ok(worker)) => {
+            if needs_model {
+                ticker.start_ticker();
+            }
+            server::realtime::respond(model, job, worker).await
+        }
         _ => busy_response(false),
     }
 }
@@ -2323,6 +2343,8 @@ struct Host {
     editable_images: BTreeSet<String>,
     declarative_images: BTreeSet<String>,
     audio_active: Mutex<Option<String>>,
+    audio_companions: BTreeMap<String, Arc<server::realtime::Companion>>,
+    companion_ttl: Duration,
     cfg: Config,
     binary: PathBuf,
     models: BTreeMap<String, Model>,
@@ -2504,6 +2526,8 @@ impl Host {
             "OXE_FUTURE_TURN",
             "OXE_FUTURE_TURN_ROOT",
             "OXE_NEMO_DENSE_QUANT",
+            "OXE_NEMO_EAGLE3",
+            "OXE_COMPANION_TTL_SECS",
             "OXE_NEMO_LAST_LAYER_TAIL",
             // Leave coarse-2 off unless the parent requests on or auto.
             "OXE_NEMO_MTP_COARSE2",
@@ -2529,6 +2553,9 @@ impl Host {
             "OXE_NEMO_ROUTE_PREFETCH",
             "OXE_NEMO_SPECTRAL_W1",
             "OXE_NEMO_REGISTERED_IO",
+            "OXE_NEMO_RING",
+            "OXE_KLEIN_VULKAN_ATTN",
+            "OXE_VAE_VULKAN_ATTN",
             "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
             "OXE_NEMO_CURATED",
             "OXE_NEMO_SAM_MAX_DRAFT",
@@ -2782,6 +2809,20 @@ impl Host {
             endpoints.insert(id.clone(), endpoint);
             auths.insert(id.clone(), auth);
         }
+        let ttl = server::service::companion_ttl(
+            base_environment
+                .get("OXE_COMPANION_TTL_SECS")
+                .map(String::as_str),
+        );
+        let audio_companions = cfg
+            .models
+            .iter()
+            .filter(|(_, model)| {
+                model.audio_kind().is_some()
+                    && (model.model.is_absolute() || model.model == Path::new("s2-q8-fixture-v1"))
+            })
+            .map(|(id, _)| (id.clone(), Arc::new(server::realtime::Companion::new(ttl))))
+            .collect();
         Ok(Host {
             direct: false,
             jobs: Arc::default(),
@@ -2810,6 +2851,8 @@ impl Host {
             pool: Arc::new(UpstreamPool::default()),
             sleeping: Mutex::new(None),
             audio_active: Mutex::new(None),
+            audio_companions,
+            companion_ttl: ttl,
             mesh_worker: Default::default(),
             epoch_key: Default::default(),
             prefix: Mutex::default(),
@@ -3131,13 +3174,16 @@ impl Host {
         Ok(None)
     }
 
+    fn pressure_audio(&self) {
+        for companion in self.audio_companions.values() {
+            companion.pressure();
+        }
+    }
+
     // Drive the normal supervisor pressure guard while an image child is parked.
     fn reusable_image(&self, image: &mut ImageChild, required: u64) -> Option<u32> {
         let free = oxe_supervisor::memory::image_headroom().ok()?;
-        let cap = if free >= 6 << 30 { 300 } else { 30 };
-        if image.since.elapsed() >= Duration::from_secs(self.cfg.idle_unload_seconds.min(cap))
-            || free < required.max(2 << 30)
-        {
+        if image.since.elapsed() >= self.companion_ttl || free < required.max(2 << 30) {
             return None;
         }
         let pid = image.child.status().pid?;
@@ -3162,6 +3208,7 @@ impl Host {
         let host = self.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
+            host.pressure_audio();
             let mut model = host.models[&id].clone();
             let (manifest, manifest_bytes) =
                 image_flow::images::Manifest::open_with_bytes(&host.cfg.models[&id].model)
@@ -3445,6 +3492,7 @@ impl Host {
             // Ready on the same model; skip the redundant host /proc read.
             Err(io::Error::other("resident model re-check"))
         } else {
+            self.pressure_audio();
             self.pool.clear();
             self.clear_healthy();
             self.probe.host()
@@ -3702,6 +3750,14 @@ impl Host {
         if self.active_requests.load(Ordering::Acquire) > 0 {
             return TickOutcome::Ready;
         }
+        let mut audio_resident = self
+            .audio_companions
+            .values()
+            .any(|companion| companion.resident());
+        if audio_resident && oxe_supervisor::memory::image_headroom().unwrap_or(0) < 2 << 30 {
+            self.pressure_audio();
+            audio_resident = false;
+        }
         let mut idle = self.idle_image.lock().unwrap_or_else(|e| e.into_inner());
         if idle
             .as_mut()
@@ -3724,7 +3780,7 @@ impl Host {
         {
             self.pool.clear();
             self.clear_healthy();
-            if idle.is_some() {
+            if idle.is_some() || audio_resident {
                 return TickOutcome::Ready;
             }
             self.ticker.store(false, Ordering::SeqCst);
@@ -3774,7 +3830,7 @@ impl Host {
         {
             self.pool.clear();
             self.clear_healthy();
-            if idle.is_some() {
+            if idle.is_some() || audio_resident {
                 return TickOutcome::Ready;
             }
             self.ticker.store(false, Ordering::SeqCst);
@@ -3852,6 +3908,7 @@ impl Host {
     /// refuses to die, so the parent-death signal is the last resort, never the first.
     fn shutdown(&self) -> io::Result<()> {
         self.closing.store(true, Ordering::Release);
+        self.pressure_audio();
         self.evict_image()?;
         self.pool.clear();
         self.clear_healthy();
@@ -3861,6 +3918,7 @@ impl Host {
     }
 
     fn unload_idle(&self) -> io::Result<(Option<String>, Value)> {
+        self.pressure_audio();
         let image = self.evict_image()?;
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let status = lifecycle.status();
@@ -4769,6 +4827,8 @@ margin_bytes = 1
             ("OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS", "128"),
             ("OXE_NEMO_W1_SIGMA_PRUNE", "3.5"),
             ("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"),
+            ("OXE_NEMO_EAGLE3", "/models/overlay.safetensors"),
+            ("OXE_COMPANION_TTL_SECS", "120"),
             ("OXE_METAL_MMA_PREFILL", "on"),
             ("OXE_METAL_PLE_ASYNC_L0", "off"),
             ("OXE_METAL_HEAD_EARLY_STOP", "1"),

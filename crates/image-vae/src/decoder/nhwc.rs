@@ -1496,9 +1496,37 @@ fn tiled_attention(q: &[f32], k: &[f32], v: &[f32], l: usize, cx: &Ctx) -> Vec<f
     if cx.par.check().is_err() || panels.iter().any(|p| p.get().is_none()) {
         return out;
     }
-    let bands = std::sync::Mutex::new(out.as_chunks_mut::<{ Q * C }>().0.iter_mut().enumerate());
+    // A full FP16 replacement drifts from the tiled INT8 decoder. Bound
+    // the offload to one panel and leave all other queries on the CPU.
+    // Skip those CPU bands only after every key panel has completed.
+    let mut skip = 0;
+    if l == 16384
+        && oxe_gpu::image::enabled()
+        && std::env::var("OXE_VAE_VULKAN_ATTN").as_deref() == Ok("1")
+    {
+        const ROWS: usize = 256;
+        let mut qkv = Vec::with_capacity(ROWS * C + 2 * l * C);
+        let scale = (C as f32).sqrt().recip();
+        qkv.extend(q[..ROWS * C].iter().map(|x| x * scale));
+        qkv.extend_from_slice(k);
+        qkv.extend_from_slice(v);
+        if let Some(peak) = oxe_gpu::image::vae_attention(&qkv, &mut out[..ROWS * C]) {
+            eprintln!("VAE Vulkan attention peak={peak:?}");
+            skip = ROWS / Q;
+        } else {
+            out[..ROWS * C].fill(0.);
+            eprintln!("VAE Vulkan attention unavailable, using CPU");
+        }
+    }
+    let bands = std::sync::Mutex::new(
+        out.as_chunks_mut::<{ Q * C }>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .skip(skip),
+    );
     let cancelled = cx.par.cancel.clone();
-    cx.par.run(l / Q, &|_| {
+    cx.par.run(l / Q - skip, &|_| {
         let (i, dst) = bands.lock().unwrap().next().unwrap();
         let q = Packed::from_f32(&q[i * Q * C..][..Q * C], Q, C, 128);
         let mut peak = [f32::NEG_INFINITY; Q];

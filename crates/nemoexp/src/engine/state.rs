@@ -137,7 +137,8 @@ impl NemoSession {
             + if n == 0 {
                 0
             } else {
-                4 * self.graph.s.d + self.layers(Mixer::Gdp).count() * (1 + 4 * (state + conv))
+                4 * self.graph.s.d * (1 + usize::from(self.graph.shared.plan.eagle3.is_some()))
+                    + self.layers(Mixer::Gdp).count() * (1 + 4 * (state + conv))
             }
     }
 
@@ -165,9 +166,15 @@ impl NemoSession {
         full: bool,
         stream: &mut dyn Write,
     ) -> Result<()> {
-        let (tokens, last, bank, depth) = match snap {
-            Some(s) => (&s.tokens, &s.last, &s.gdp, s.depth),
-            None => (&self.tokens, &self.last, &self.bank, self.depth),
+        let (tokens, last, last_mtp, bank, depth) = match snap {
+            Some(s) => (&s.tokens, &s.last, &s.last_mtp, &s.gdp, s.depth),
+            None => (
+                &self.tokens,
+                &self.last,
+                &self.last_mtp,
+                &self.bank,
+                self.depth,
+            ),
         };
         let n = tokens.len();
         let mut w = Checked {
@@ -181,6 +188,8 @@ impl NemoSession {
         w.write_all(bytemuck::cast_slice(tokens))
             .map_err(io_error)?;
         w.write_all(bytemuck::cast_slice(last)).map_err(io_error)?;
+        w.write_all(bytemuck::cast_slice(last_mtp))
+            .map_err(io_error)?;
         if n > 0 {
             for i in self.layers(Mixer::Gdp) {
                 let g = &bank[i];
@@ -309,6 +318,16 @@ impl NemoSession {
         let mut last = vec![0f32; if n == 0 { 0 } else { s.d }];
         r.read_exact(bytemuck::cast_slice_mut(&mut last))
             .map_err(io_error)?;
+        let mut last_mtp = vec![
+            0.;
+            if self.graph.shared.plan.eagle3.is_some() {
+                last.len()
+            } else {
+                0
+            }
+        ];
+        r.read_exact(bytemuck::cast_slice_mut(&mut last_mtp))
+            .map_err(io_error)?;
         let mut bank = vec![Gdp::default(); MTP];
         if n > 0 {
             for i in self.layers(Mixer::Gdp) {
@@ -401,6 +420,7 @@ impl NemoSession {
             list.reset(&self.tokens);
         }
         self.last = last;
+        self.last_mtp = last_mtp;
         self.depth = depth.min(self.graph.shared.mtp_max);
         self.control = Default::default();
         self.window = None;
