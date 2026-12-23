@@ -1054,7 +1054,7 @@ impl NemoSession {
     }
     pub fn curate_draft_vocab(&mut self, ids: &[u32]) {
         if let Some(list) = &mut self.adaptive {
-            list.curate(ids, self.graph.shared.plan.root.m["output"].rows);
+            list.curate(ids);
             list.reset(&self.tokens);
         }
     }

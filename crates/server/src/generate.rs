@@ -670,6 +670,7 @@ pub struct Worker<E: Engine> {
     /// diagnostic env knobs, read once when the worker is built
     pub diag: DiagKnobs,
     pub(crate) compiler_oracle: bool,
+    pub(crate) spec_series: bool,
     /// repetition-loop watchdog (`--repeat-watchdog N`, 0 = off): stop with finish_reason
     /// "length" when the last N generated tokens end in a loop (see [`repeat_loop`])
     pub repeat_watchdog: usize,
@@ -1412,6 +1413,7 @@ impl<E: Engine> Worker<E> {
             mtp_sampled: false,
             diag: DiagKnobs::from_env(),
             compiler_oracle: std::env::var("OXE_COMPILER_ORACLE").as_deref() == Ok("1"),
+            spec_series: std::env::var("OXE_SPEC_SERIES").as_deref() == Ok("1"),
             msg_split: false,
             warm: None,
             states: None,
@@ -4683,13 +4685,18 @@ impl<E: Engine> Worker<E> {
                 None
             },
             tool_sam: None,
-            series: (fast
+            series: (self.spec_series
+                && fast
                 && p.fast_mode == FastMode::Strict
                 && max_d > 0
+                && p.spec_depth != Some(0)
+                && !prefill_only
+                && !self.compiler_oracle
+                && !p.tool_escape_sam
+                && p.tool_templates.is_none()
                 && p.thinking_budget.is_none()
                 && p.forced_tool.is_none()
-                && self.engine.linear_capable()
-                && std::env::var("OXE_SPEC_SERIES").as_deref() == Ok("1"))
+                && self.engine.linear_capable())
             .then(|| Box::new(crate::series::Series::new(prompt))),
             triple,
             cur_depth: usize::MAX, // depth last set on the engine
@@ -5368,27 +5375,6 @@ impl<E: Engine> Worker<E> {
                     }
                     depth = depth.min(self.engine.spec_budget(p.n_predict, run.n_decoded));
                     depth = run.adaptive.cap(depth);
-                    let mut series_trial = None;
-                    let mut block = None;
-                    if let Some(series) = run.series.as_mut().filter(|_| {
-                        depth > 0
-                            && popped.is_none()
-                            && run.oracle.is_none()
-                            && run.tool_sam.is_none()
-                    }) {
-                        let left = usize::try_from(p.n_predict)
-                            .unwrap_or(usize::MAX)
-                            .saturating_sub(run.n_decoded + 1);
-                        let window = depth
-                            .min(left)
-                            .min(n_ctx.saturating_sub(self.engine.n_past() + 1))
-                            .min(self.engine.linear_draft_limit());
-                        series_trial = Some(Instant::now());
-                        block = series.propose(tok, &self.cache.tokens, &run.tokens, window);
-                        if block.is_none() && !series.neural() {
-                            depth = 0
-                        }
-                    }
                     let adaptive = run.adaptive.report.mode != "off";
                     let costs = adaptive.then(|| self.engine.spec_times());
                     if depth > 0 && depth != run.cur_depth {
@@ -5406,11 +5392,34 @@ impl<E: Engine> Worker<E> {
                         && depth > 0
                         && run.thinking_budget.is_none()
                         && run.forced_tool.is_none();
-                    let mut linear = if let Some(ids) = &block {
-                        self.engine.decode_linear(ids, false)?
-                    } else {
-                        None
-                    };
+                    let mut linear = None;
+                    let mut series_trial = None;
+                    if let Some(series) = run
+                        .series
+                        .as_mut()
+                        .filter(|_| depth > 0 && popped.is_none())
+                    {
+                        let left = usize::try_from(p.n_predict)
+                            .unwrap_or(usize::MAX)
+                            .saturating_sub(run.n_decoded + 1);
+                        let window = depth
+                            .min(left)
+                            .min(n_ctx.saturating_sub(self.engine.n_past() + 1))
+                            .min(self.engine.linear_draft_limit());
+                        if window == 0 {
+                            depth = 0;
+                        } else {
+                            let start = Instant::now();
+                            if let Some(block) =
+                                series.propose(tok, &self.cache.tokens, &run.tokens, window)
+                            {
+                                linear = self.engine.decode_linear(block, false)?;
+                            }
+                            // A declined linear block leaves the ordinary scheduler
+                            // in charge. Only an executed copy bypasses its policy.
+                            series_trial = Some((start, crate::series::Trial::Copy));
+                        }
+                    }
                     if popped.is_none() && depth > 0 {
                         if let Some(o) = &mut run.oracle {
                             let cap = depth.min(n_ctx.saturating_sub(self.engine.n_past() + 1));
@@ -5538,13 +5547,19 @@ impl<E: Engine> Worker<E> {
                                 };
                                 Some((e, rows))
                             } else if run.fast {
-                                let result = if let Some(series) =
-                                    run.series.as_mut().filter(|_| series_trial.is_some())
+                                let result = if let (Some(series), Some((_, trial))) =
+                                    (&mut run.series, &mut series_trial)
                                 {
-                                    self.engine.swap_draft_round(&mut series.round);
-                                    let result = self.engine.decode_spec_argmax(t);
-                                    self.engine.swap_draft_round(&mut series.round);
-                                    result
+                                    if series.neural() {
+                                        *trial = crate::series::Trial::Draft;
+                                        self.engine.swap_draft_round(&mut series.round);
+                                        let result = self.engine.decode_spec_argmax(t);
+                                        self.engine.swap_draft_round(&mut series.round);
+                                        result
+                                    } else {
+                                        *trial = crate::series::Trial::Plain;
+                                        Ok(None)
+                                    }
                                 } else {
                                     self.engine.decode_spec_argmax(t)
                                 };
@@ -5674,14 +5689,14 @@ impl<E: Engine> Worker<E> {
                             }
                         }
                     }
-                    if let (Some(start), Some(series)) = (series_trial, &mut run.series) {
-                        let attempts =
-                            self.engine.spec_counters().0.saturating_sub(drafted0) as usize;
+                    if let (Some((start, trial)), Some(series)) = (series_trial, &mut run.series) {
+                        let attempts = self.engine.spec_counters().0.saturating_sub(drafted0);
+                        let attempts = usize::try_from(attempts).unwrap_or(usize::MAX);
                         series.observe(
                             attempts,
                             run.spec_q.iter().map(|(id, _)| *id),
                             start.elapsed(),
-                            block.is_some(),
+                            trial,
                         );
                     }
                     if let Some((d, v)) = costs {

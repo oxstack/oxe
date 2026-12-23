@@ -557,7 +557,7 @@ fn fitq_head_discovery_stays_in_checkpoint_and_skips_links() {
     assert!(discover_head(&dir, |p| p == local));
 }
 
-fn run<'a>(
+fn run<#[cfg(feature = "npu-prefill")] 'a>(
     requests: Receiver<Batch>,
     replies: &Replies,
     session: &mut FitqQwen4Engine<'_>,
