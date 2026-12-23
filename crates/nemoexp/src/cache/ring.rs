@@ -1138,7 +1138,7 @@ pub(crate) mod slab {
         stream.finish().unwrap();
         for i in 0..N {
             let data = stream.get(0, 5 + i).unwrap();
-            for part in data.chunks_exact(CHUNK) {
+            for part in data.as_chunks::<CHUNK>().0 {
                 assert_eq!(part[CHUNK - 1], if i % 2 == 0 { 7 } else { 13 });
             }
         }

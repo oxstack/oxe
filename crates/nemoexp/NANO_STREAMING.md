@@ -58,9 +58,13 @@ mismatch. These measurements do not establish cross-backend numerical parity.
 On Linux, set `OXE_NEMO_EARLY_SLAB_IO=1` with 17–32 slabs and a populated
 packed sidecar to use two anonymous staging banks shared across the two
 sessions. They use the existing pending-batch allowance of 102 MiB.
-The first batch waits for the router and its own data. The next read
-starts before the host copies the current batch into RPC memory and
-continues during the synchronous HMX call. A batch holds at most 16 pairs.
+The first batch waits for the router and its own data. Once the current
+bank drains, the other bank starts reading the following batch. During
+each synchronous HMX call the host drains, validates and copies the next
+batch. Immutable slab fills use fresh slots. Scratch rows alternate between
+the weight buffer and the auxiliary session’s existing activation and
+output mappings. Dense operations use session 0. The caller joins the RPC
+before recycling descriptors or reading results. A batch holds at most 16 pairs.
 Each pair has four 816 KiB requests at Nano dimensions.
 The fixed buffer count depends on the locked-memory limit. The counters
 `slab_fixed_pairs` and `slab_ordinary_pairs` count submitted pairs.
@@ -79,7 +83,7 @@ Session totals include submission and waiting for packed completions
 (`copy_pack_ms`, including any synchronous fallback reads), and dispatch
 through synchronous RPC return (`aux_session_ms`, including queueing).
 The device-reported `mxfp4_hmx_dsp_ms` is inside the dispatch interval.
-These times can overlap other engine work. Subtract earlier totals to
+Wait and copy can overlap dispatch. Do not add them to estimate wall time. Subtract earlier totals to
 isolate a second pass. The example reports `nvme_gbps` in decimal GB/s
 and `read_MB_per_tok` from process read counters. Both are observed I/O
 over the measured wall interval. A is committed tokens per round,
