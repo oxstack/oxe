@@ -97,7 +97,7 @@ struct MiniMetalSession {
     id<MTLCommandQueue> queue;
     Buffer weights, angles, kv, scratch[24];
     MiniProfile profile;
-    bool flash=false;
+    bool flash=false, unretained=false;
     Buffer lastTaps;
     unsigned tapRows=0;
     struct MiniDsparkSession { Buffer buffers[12]; } draft;
@@ -114,12 +114,13 @@ static Buffer mini_weights(id<MTLDevice> device,void *mapping,size_t bytes) {
 }
 
 extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, size_t bytes,
-                                           const float *angles, unsigned context, bool flash) {
+                                           const float *angles, unsigned context, bool flash, bool unretained) {
     @autoreleasepool {
         auto &program=mini_program(source,true);
         if (!program.ops || !context || context>32768) return nullptr;
         auto session=new MiniMetalSession{};
         session->flash=flash;
+        session->unretained=unretained;
         session->program=&program;
         session->queue=[program.device newCommandQueue];
         session->weights=mini_weights(program.device,mapping,bytes);
@@ -320,7 +321,10 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 return probe && probe->wall ? duration<double,std::milli>(steady_clock::now().time_since_epoch()).count() : 0.;
             };
             double start=stamp();
-            auto cmd = [queue commandBuffer];
+            // The session owns every buffer through waitUntilCompleted.
+            // Keep normal retention for borrowed tap views and callbacks.
+            bool stable=session && session->unretained && !borrowedTaps && model && !model->ready;
+            auto cmd = stable ? [queue commandBufferWithUnretainedReferences] : [queue commandBuffer];
             id<MTLComputeCommandEncoder> enc=nil;
             auto stage=[&](MiniProfile::Stage next) {
                 return !probe || probe->begin(cmd,enc,next);

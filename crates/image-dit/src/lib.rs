@@ -26,7 +26,16 @@ pub mod types;
 pub mod weights;
 
 pub mod ideogram46;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 mod prod_fixture;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 mod prod_model_fixture;
+
+#[cfg(feature = "test-fixtures")]
+pub fn klein_fixture() -> (fast_model::MemSource, model::ModelInput) {
+    let mut rng = prod_fixture::Rng(0x1234_5678_9abc_def1);
+    (
+        prod_model_fixture::klein_source(1, 1, 7680, &mut rng),
+        prod_model_fixture::klein_input(512, 4096, 7680, &mut rng),
+    )
+}
