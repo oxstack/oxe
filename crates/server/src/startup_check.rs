@@ -249,6 +249,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_FITQ_Q8_ATTN", Kind::Bool01),
     ("OXE_FITQ_SPLIT_FQ6", Kind::Bool01),
     ("OXE_FITQ_DECODE_3WAY", Kind::Bool01),
+    ("OXE_FITQ_NOCACHE", Kind::Bool01),
+    ("OXE_MINI_METAL_UNRETAINED", Kind::Word(&["on", "off"])),
     ("OXE_FITQ_HOST_FQ6", Kind::Bool01),
     ("OXE_FITQ_PACK_MOE", Kind::Bool01),
     ("OXE_FITQ_PACK_HMX", Kind::Bool01),
