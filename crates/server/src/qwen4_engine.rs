@@ -180,7 +180,10 @@ impl Qwen4SpecCost {
         self.inner.set_expert_bytes(eb);
     }
 
-    fn observe_streak(&mut self, accepted: usize) {
+    fn observe_streak(&mut self, accepted: usize, exact_copy: bool) {
+        if exact_copy {
+            return;
+        }
         let n = accepted.min(7) as f64;
         self.mean_acc = Some(self.mean_acc.map_or(n, |old| 0.75 * old + 0.25 * n));
     }
@@ -2295,7 +2298,9 @@ fn ecospec_two_block_verify_cap(
     b1_nodes: usize,
     b1_draft_ms: f64,
 ) -> Option<usize> {
-    if two_block_disabled_by_env || (fast_mode && !(s7 >= 0.55 && b1_draft_ms <= 6.0)) {
+    if two_block_disabled_by_env
+        || (!two_block_explicit && fast_mode && !(s7 >= 0.55 && b1_draft_ms <= 6.0))
+    {
         return None;
     }
     if two_block_explicit
@@ -2329,8 +2334,8 @@ fn ecospec_two_block_verify_cap(
 
 /// Decide whether to chain Block 2 (`T = 15`) for DFlash2.
 /// In `:strict`, delegates to the exact `SpecCostModel::should_chain_second_block_cost`.
-/// In `:fast` / `:turbo`, unlocks 2-block chaining (`T = 15`) even when `draft_ms > 4.5`
-/// (up to `6.0 ms`) whenever depth-7 survival `S_7 >= 0.55`.
+/// Automatic fast chaining requires depth-7 survival of at least 0.55
+/// and a first block costing at most 6 ms. Explicit opt-in keeps the budget gate.
 #[allow(clippy::too_many_arguments)]
 fn should_chain_second_block_for_mode(
     spec_cost: &model::dflash::SpecCostModel,
@@ -2343,7 +2348,7 @@ fn should_chain_second_block_for_mode(
     b1_nodes: usize,
     b1_draft_ms: f64,
 ) -> bool {
-    if fast_mode && !(s7 >= 0.55 && b1_draft_ms <= 6.0) {
+    if !two_block_explicit && fast_mode && !(s7 >= 0.55 && b1_draft_ms <= 6.0) {
         return false;
     }
     if spec_cost.should_chain_second_block_cost(
@@ -3398,6 +3403,13 @@ impl VerifyHmxModeGate {
             0
         }
     }
+}
+
+// A planned route may only be reused with the same exact target.
+// Check possible approximations before consulting either planner, even
+// when the burst later turns out to be a protected copy.
+fn exact_route_target(tau: f32, solo: f32, qsa: usize, union: bool, w4a8: bool, hmx: bool) -> bool {
+    tau == 0. && solo == 0. && qsa == 0 && !union && !w4a8 && !hmx
 }
 
 type TreeChoice<'a> = &'a mut dyn FnMut(usize, &[f32], Option<u32>) -> u32;
@@ -4914,6 +4926,17 @@ impl Qwen4Engine {
         rank: i32,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         let pos = self.ctx.pos();
+        let exact_routes = exact_route_target(
+            self.fast_moe_prune_tau,
+            self.fast_moe_prune_tau_solo,
+            self.fast_qsa_top_k,
+            self.governor.budget() > 0,
+            self.fast_w4a8,
+            self.fast_npu_verify.npu_verify,
+        );
+        if !exact_routes {
+            self.end_extent_request();
+        }
         let drafting = (self.adaptive_limit != usize::MAX).then(std::time::Instant::now);
         // The first output is supplied by prefill. Avoid building a wide
         // tree just to discard and rewind its suffix at the output limit.
@@ -4998,7 +5021,11 @@ impl Qwen4Engine {
         if !adaptive {
             self.repair = None;
         }
-        if adaptive && self.route_repair_enabled && self.repair.is_none() && self._experts.is_some()
+        if exact_routes
+            && adaptive
+            && self.route_repair_enabled
+            && self.repair.is_none()
+            && self._experts.is_some()
         {
             if let Some(binding) = self.extent_binding(0) {
                 self.repair =
@@ -5915,7 +5942,8 @@ impl Qwen4Engine {
         // Copy verification needs neither candidate logits nor a relaxed wave B.
         let mut pruned = false;
         let exact_copy = used_sam || used_hybrid || used_cheap_tree;
-        let protect_copy = !need_all_logits && exact_copy && self.is_fast_mode_active();
+        let protect_copy =
+            choose.is_none() && !need_all_logits && exact_copy && self.is_fast_mode_active();
         let (tau, solo) = self
             .spec_cost
             .streak_thresholds(self.fast_moe_prune_tau, self.fast_moe_prune_tau_solo);
@@ -6040,7 +6068,8 @@ impl Qwen4Engine {
                     })
                     .map(|npu| npu.begin_prefill_lease(n))
             };
-            if std::env::var("OXE_DSPARK_LOG").as_deref() == Ok("1") {
+            static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *LOG.get_or_init(|| std::env::var("OXE_DSPARK_LOG").as_deref() == Ok("1")) {
                 #[cfg(feature = "flash-npu")]
                 let hmx = _npu_lease.is_some();
                 #[cfg(not(feature = "flash-npu"))]
@@ -6189,7 +6218,7 @@ impl Qwen4Engine {
         self.spec_win.record_commit(commit_m, &path);
         self.spec_win.full_rows = need_all_logits && rank == 0;
         if !need_all_logits {
-            self.spec_cost.observe_streak(accepted);
+            self.spec_cost.observe_streak(accepted, exact_copy);
         }
         if let (Some(guard), Some(repair)) = (capture, &mut self.repair) {
             repair.record_commit(
@@ -7599,6 +7628,11 @@ impl Qwen4Engine {
 
 impl Qwen4Engine {
     fn configure_request_controls(&mut self, mode: FastMode) {
+        // A strict prefill may install a fresh extent. Preserve it only
+        // across strict controls, never across an approximate target.
+        if self.spec_cost.is_fast || mode.is_fast() {
+            self.end_extent_request();
+        }
         self.fast_npu_verify.set_mode(mode);
         match mode {
             FastMode::Strict => {
@@ -7644,6 +7678,8 @@ impl Qwen4Engine {
                 );
             }
         }
+        // Reset the selected mode after configure_fast_mode_v2 switches it.
+        self.spec_cost.mean_acc = None;
     }
 }
 
@@ -12138,6 +12174,17 @@ mod tests {
     }
 
     #[test]
+    fn approximate_targets_cannot_reuse_route_plans() {
+        assert!(exact_route_target(0., 0., 0, false, false, false));
+        assert!(!exact_route_target(0.01, 0., 0, false, false, false));
+        assert!(!exact_route_target(0., 0.01, 0, false, false, false));
+        assert!(!exact_route_target(0., 0., 512, false, false, false));
+        assert!(!exact_route_target(0., 0., 0, true, false, false));
+        assert!(!exact_route_target(0., 0., 0, false, true, false));
+        assert!(!exact_route_target(0., 0., 0, false, false, true));
+    }
+
+    #[test]
     fn v0511_fast_two_block_unlock_sam3_and_hot_prefix_32k() {
         assert_eq!(DFLASH2_DEFAULT_HOT_PREFIX, 32_768);
 
@@ -12146,7 +12193,13 @@ mod tests {
             cost.observe_draft(6.5);
         }
         let chain =
-            |s, ms| should_chain_second_block_for_mode(&cost, true, true, true, 16, s, 4.5, 8, ms);
+            |s, ms| should_chain_second_block_for_mode(&cost, true, true, false, 16, s, 4.5, 8, ms);
+        let explicit = |off, budget| {
+            ecospec_two_block_verify_cap(&cost, true, true, off, budget, 0.40, 4.5, 8, 6.5)
+        };
+        assert_eq!(explicit(false, 16), Some(16));
+        assert_eq!(explicit(true, 16), None);
+        assert_eq!(explicit(false, 4), None);
         assert!(chain(0.55, 6.));
         assert!(!chain(0.54, 6.));
         assert!(!chain(0.55, 6.1));
@@ -12155,10 +12208,12 @@ mod tests {
         ));
         let mut modes = ModeSpecCost::new();
         modes.set_fast(true);
-        modes.observe_streak(5);
+        modes.observe_streak(7, true);
+        assert_eq!(modes.mean_acc, None);
+        modes.observe_streak(5, false);
         assert_eq!(modes.streak_thresholds(0.035, 0.055), (0.015, 0.020));
         for _ in 0..4 {
-            modes.observe_streak(7);
+            modes.observe_streak(7, false);
         }
         assert_eq!(modes.streak_thresholds(0.035, 0.055), (0., 0.));
         modes.set_fast(false);

@@ -3448,6 +3448,12 @@ impl<'a> Engine<'a> {
             && self.plan.desc.n_expert_used >= 16
     }
 
+    // Exact copy disables token relaxation. A fixed-width copy still
+    // verifies the same expert weights used to generate the continuation.
+    fn use_cpm_store(&self, multi_slot: bool, exact_copy: bool) -> bool {
+        self.cpm_decode && !multi_slot && (!exact_copy || self.fixed_router_width())
+    }
+
     pub fn oxq3p_active(&self) -> bool {
         self.planar_active
     }
@@ -13839,7 +13845,7 @@ impl<'a> Engine<'a> {
         let store = self
             .cpm_store
             .as_ref()
-            .filter(|_| self.cpm_decode && run.multi_slot.is_none() && !run.exact_copy);
+            .filter(|_| self.use_cpm_store(run.multi_slot.is_some(), run.exact_copy));
         #[cfg(feature = "llm-vulkan")]
         if let Some(v) = self.vk_layer(l).filter(|_| store.is_none()) {
             if tid == 0 {
@@ -17749,6 +17755,17 @@ mod w5c_tests {
         cfg.moe_k_floor = 14;
         cfg.allow_oxq3p = false;
         e.set_fast_config_v2(cfg);
+        assert!(!e.use_cpm_store(false, true));
+        e.cpm_decode = true;
+        assert!(e.use_cpm_store(false, false));
+        assert!(e.use_cpm_store(false, true));
+        assert!(!e.use_cpm_store(true, true));
+        assert!(!e.use_cpm_store(true, false));
+        e.moe_k_floor = 12;
+        assert!(!e.use_cpm_store(false, true));
+        assert!(e.use_cpm_store(false, false));
+        e.set_fast_config_v2(cfg);
+        assert!(!e.use_cpm_store(false, true));
         assert!(!e.fused_at(2048, 1));
         assert!(!e.fused_at(2048, 8));
         assert!(e.fused_at(4096, 1));

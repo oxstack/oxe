@@ -2687,7 +2687,7 @@ impl GraphCtx {
     pub unsafe fn set_npu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_npu_mm_fn(self.c, f, ud, min_tokens as c_int)
     }
-    /// Set opt-in minimum verify width (`0` disables; e.g. `4` enables `M=4..31` async HMX overlap).
+    /// Set opt-in minimum verify width (`0` disables; `16` enables `M=16..31` async HMX overlap).
     pub fn set_npu_verify_min_tokens(&mut self, min_tokens: usize) {
         // SAFETY: valid context; plain scalar threshold update.
         unsafe { fg_ctx_set_npu_verify_min_tokens(self.c, min_tokens as c_int) }
