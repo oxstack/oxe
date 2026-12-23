@@ -149,6 +149,7 @@ fn contrast(a: u32, b: u32) -> f64 {
 
 #[test]
 fn daylight_and_omarchy_preserve_the_display() {
+    assert!(contrast(NIGHT.canvas, AMBER) >= 4.5);
     let p = Settings {
         theme: 1,
         ..Default::default()

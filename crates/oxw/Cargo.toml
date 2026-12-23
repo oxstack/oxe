@@ -11,3 +11,6 @@ sha2.workspace = true
 tempfile = "3"
 memmap2.workspace = true
 half = "2"
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true

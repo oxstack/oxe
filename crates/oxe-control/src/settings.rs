@@ -193,3 +193,43 @@ fn arcade_json_round_trip_preserves_legacy_keys() {
     let settings: Settings = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(serde_json::to_value(settings).unwrap(), legacy);
 }
+
+/// Keep the calibration file distinct from Arcade preferences and the
+/// model registry. The engine supplies the schema through its FromStr.
+pub fn read_calibration<T>(path: &std::path::Path) -> std::io::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    use std::io::{Error, ErrorKind, Read};
+    let mut body = String::new();
+    std::fs::File::open(path)?
+        .take(4097)
+        .read_to_string(&mut body)?;
+    if body.len() > 4096 {
+        return Err(Error::new(ErrorKind::InvalidData, "oxe.toml exceeds 4 KiB"));
+    }
+    body.parse::<T>()
+        .map_err(|e| Error::new(ErrorKind::InvalidData, e.to_string()))
+}
+
+/// Check that the generated TOML round-trips before replacing a previous result.
+pub fn write_calibration<T>(path: &std::path::Path, config: &T) -> std::io::Result<()>
+where
+    T: std::fmt::Display + std::str::FromStr + PartialEq,
+    T::Err: std::fmt::Display,
+{
+    use std::io::{Error, ErrorKind, Write};
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+    write!(tmp, "{config}")?;
+    tmp.as_file().sync_all()?;
+    if read_calibration::<T>(tmp.path())? != *config {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "calibration did not round-trip",
+        ));
+    }
+    tmp.persist(path)?;
+    Ok(())
+}

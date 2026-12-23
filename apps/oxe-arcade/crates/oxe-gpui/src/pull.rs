@@ -47,9 +47,7 @@ impl Drop for ActivePull {
 
 impl ActivePull {
     pub fn new(spec: String, dry: bool) -> Self {
-        let title = oxe_control::catalog::CATALOG
-            .iter()
-            .find(|c| c.id == spec)
+        let title = oxe_control::catalog::cartridge(&spec)
             .map(|c| c.name)
             .unwrap_or_else(|| spec.trim_start_matches("hf:"))
             .to_owned();
@@ -110,7 +108,8 @@ impl ActivePull {
         ) {
             return;
         }
-        let mode = if self.spec == "flux2-klein" {
+        let mode = if oxe_control::catalog::cartridge(&self.spec).is_some_and(|c| c.kind == "image")
+        {
             super::Mode::Create
         } else {
             super::Mode::Chat

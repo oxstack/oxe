@@ -513,8 +513,8 @@ impl OxeArcadeView {
                         .flex_wrap()
                         .child(label("Default image quality", p.secondary));
                     for (id, name, on) in [
-                        ("image-exact", "Exact", false),
-                        ("image-fast", "Fast", true),
+                        ("image-exact", opt_ins::IMAGE_MODES[0].title, false),
+                        ("image-fast", opt_ins::IMAGE_MODES[1].title, true),
                     ] {
                         bar = bar.child(pill_id(
                             p,

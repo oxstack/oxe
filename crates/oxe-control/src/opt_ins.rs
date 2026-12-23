@@ -121,9 +121,9 @@ pub const MODES: &[Descriptor] = &[
     option!(
         "fast",
         "Fast",
-        "Uses checked shortcuts to read prompts and write replies.",
+        "Uses shortcuts when writing replies.",
         "Get answers sooner on supported models.",
-        "Small wording changes are possible on repeat runs.",
+        "Wording and accuracy can change.",
         ":fast"
     ),
     option!(

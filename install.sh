@@ -200,6 +200,10 @@ verify_service() {
     else
         launchctl print "$domain/eu.oxstack.oxe" | grep -q 'state = running' || die 'oxe LaunchAgent is inactive'
     fi
+    # A raw inference server can pass /health without the local control routes.
+    "$prefix/bin/oxe" status --endpoint http://127.0.0.1:8090 --json >/dev/null ||
+        die 'the local model manager did not respond, check oxe serve --allow-empty'
+    echo "Check the local service with oxe status"
     echo "oxe is healthy at http://127.0.0.1:8090"
 }
 
@@ -326,7 +330,7 @@ foreground() {
 }
 
 examples() {
-    echo 'One resident LLM | strict lossless decoding'
+    echo 'One model at a time | Exact (strict lossless decoding)'
     printf "curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"%s\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":64}'\n" "$alias"
 }
 

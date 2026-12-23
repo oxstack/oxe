@@ -51,9 +51,14 @@ impl Render for OxeArcadeView {
             if let Some(job) = self.busy {
                 if self.generating() {
                     return actions.child(
-                        key_id(p, "stop-generation", "■  Stop", true, cx, |v, _, _| {
-                            v.stop()
-                        })
+                        key_id(
+                            p,
+                            "stop-generation",
+                            "Stop generation",
+                            true,
+                            cx,
+                            |v, _, _| v.stop(),
+                        )
                         .bg(rgb(AMBER))
                         .text_color(rgb(NIGHT.canvas))
                         .hover(|s| s.bg(rgb(WHITE))),
