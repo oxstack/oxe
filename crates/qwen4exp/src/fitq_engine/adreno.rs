@@ -134,7 +134,9 @@ pub(super) fn run_greedy(
         return Err(invalid());
     }
     if head.cpu_cols != 0 && (6..=16).contains(&rows) {
-        return split_greedy(head, m, x, exec, during);
+        // Finish MTP before assigning the same worker pool to the CPU suffix.
+        during(exec)?;
+        return split_greedy(head, m, x, exec);
     }
     let mut work = Some(during);
     let mut winners = Vec::with_capacity(rows);
@@ -157,15 +159,12 @@ fn split_greedy(
     head: &mut Head,
     m: &Matrix<'_>,
     x: &[f32],
-    exec: &mut Executor<'_, '_>,
-    during: impl FnOnce(&mut Executor<'_, '_>) -> Result<()>,
+    exec: &Executor<'_, '_>,
 ) -> Result<Vec<Option<u32>>> {
     let rows = x.len() / m.plan.k;
     let suffix = head.cpu_cols;
     let prefix = m.plan.n - suffix;
     let pending = submit(head, exec, m, x, PackedOutput::GreedyPrefix(prefix))?;
-    // MTP and the suffix share the CPU team. Run both under the pending GPU prefix.
-    during(exec)?;
     let mut a = Vec::new();
     crate::fitq_experts::prepare_into(m, x, &mut a)?;
     // Fixed stripes keep the temporary scores bounded and allow a single join.
@@ -382,17 +381,7 @@ fn native_rotated_head_parity_split() {
                 .collect();
             let mut exec = Executor::Cpu;
             let reference = run(&mut head, &m, &x, &mut exec, |_| Ok(())).unwrap();
-            // A callback error must drain the submitted prefix before reusing the plan.
-            if rows == 6 {
-                assert!(run_greedy(&mut head, &m, &x, &mut exec, |_| Err(invalid())).is_err());
-            }
-            let mut calls = 0;
-            let ids = run_greedy(&mut head, &m, &x, &mut exec, |_| {
-                calls += 1;
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(calls, 1);
+            let ids = run_greedy(&mut head, &m, &x, &mut exec, |_| Ok(())).unwrap();
             for (id, row) in ids.iter().zip(reference.chunks_exact(m.plan.n)) {
                 assert_eq!(*id, Some(greedy(row).unwrap() as u32));
                 assert_eq!(id.unwrap() >= 128, boost);

@@ -10798,8 +10798,8 @@ mod imp {
             s.mt_shared_kv = false;
             s.mt_use_zc_dset = any_zc || packed.is_some();
             s.mt_zc_q = false;
-            s.mt_zc_k = zc_k_info.is_some();
-            s.mt_zc_v = zc_v_info.is_some();
+            s.mt_zc_k = zc_k_info.is_some() || packed.is_some();
+            s.mt_zc_v = zc_v_info.is_some() || packed.is_some();
             s.mt_zc_out = false;
             s.mt_zc_gate = false;
             s.mt_n_grp = n_splits as u32;
@@ -11434,6 +11434,7 @@ mod imp {
         eng: UnsafeCell<Option<Box<VkGqaAttn>>>,
         sync_lock: Mutex<()>,
         slot_ok: [AtomicBool; 2],
+        slot_zc: [AtomicBool; 2],
     }
 
     // SAFETY: `sync_lock` serializes standalone `try_run_*` calls, while cooperative `mt_*`
@@ -11450,6 +11451,7 @@ mod imp {
                 eng: UnsafeCell::new(eng),
                 sync_lock: Mutex::new(()),
                 slot_ok: [AtomicBool::new(false), AtomicBool::new(false)],
+                slot_zc: [AtomicBool::new(false), AtomicBool::new(false)],
             }
         })
     }
@@ -11601,6 +11603,12 @@ mod imp {
     #[inline]
     pub fn mt_slot_ok(slot: usize) -> bool {
         global_state().slot_ok[slot].load(Ordering::Acquire)
+    }
+
+    /// Check whether `slot` uses host-imported zero-copy KV buffers.
+    #[inline]
+    pub fn mt_slot_uses_zc(slot: usize) -> bool {
+        global_state().slot_zc[slot].load(Ordering::Acquire)
     }
 
     /// Cooperative MT staging for F16 `K` / `V^T` (called by ALL threads after `mt_prepare` barrier).
@@ -11902,6 +11910,8 @@ mod imp {
         } else {
             false
         };
+        let zc = ok && eng_opt.as_ref().is_some_and(|e| e.slots[0].mt_use_zc_dset);
+        st.slot_zc[0].store(zc, Ordering::Release);
         st.slot_ok[0].store(ok, Ordering::Release);
         ok
     }
@@ -11978,6 +11988,8 @@ mod imp {
         } else {
             false
         };
+        let zc = ok && eng_opt.as_ref().is_some_and(|e| e.slots[0].mt_use_zc_dset);
+        st.slot_zc[0].store(zc, Ordering::Release);
         st.slot_ok[0].store(ok, Ordering::Release);
         ok
     }
@@ -16018,6 +16030,10 @@ mod imp {
         false
     }
 
+    pub fn mt_slot_uses_zc(_slot: usize) -> bool {
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// # Safety
     /// This backend is unavailable and never dereferences the supplied pointers.
@@ -16278,8 +16294,8 @@ mod imp {
 
 pub use imp::{
     evict_host_range, mixed_gqa16_active, mt_copy_out, mt_copy_out_heads, mt_prepare,
-    mt_prepare_head_range, mt_slot_ok, mt_stage_f16_vt, mt_stage_f16_vt_heads, mt_stage_q8,
-    mt_stage_q8_heads, mt_submit, mt_verify_merge_f16_vt, mt_verify_merge_q8,
+    mt_prepare_head_range, mt_slot_ok, mt_slot_uses_zc, mt_stage_f16_vt, mt_stage_f16_vt_heads,
+    mt_stage_q8, mt_stage_q8_heads, mt_submit, mt_verify_merge_f16_vt, mt_verify_merge_q8,
     mt_verify_stage_kv_f16_vt, mt_verify_stage_kv_q8, mt_verify_stage_q_head, mt_wait,
     try_run_f16_vt, try_run_q8, verify_zerocopy_active, VkAttnPending, VkGqaAttn,
 };

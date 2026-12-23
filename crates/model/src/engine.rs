@@ -10481,13 +10481,21 @@ impl<'a> Engine<'a> {
                 );
             }
         }
+        // Zero-copy VerifyKv::Packed imports the live KV8 slab where row
+        // pos0 - 1 (GPU read) and row pos0 (CPU write_k) share a 64 B cache
+        // line (Q8_0_ROW_BYTES = 136). Only defer write_k across GPU execution
+        // when prefix KV was staged into a disjoint GPU buffer.
+        let defer_write_k = overlap && !crate::vk_attn::mt_slot_uses_zc(0);
+        if overlap && !defer_write_k {
+            self.write_k(tss, l, pos0, qheads.clone());
+        }
         self.ibar(ctx);
 
         // SAFETY: the staging barrier publishes Q and prefix KV to thread 0.
         let submitted = tid == 0 && unsafe { crate::vk_attn::mt_verify_submit_only() };
-        // GPU reads only [0,pos0). Workers own disjoint rows at pos0 and
-        // beyond. The barrier after the fence publishes both to the merge.
-        if overlap {
+        // Disjoint staging buffer guarantees CPU writes to [pos0..) never share
+        // a cache line with GPU reads of [0..pos0). The post-wait ibar publishes both.
+        if defer_write_k {
             self.write_k(tss, l, pos0, qheads.clone());
         }
         if tid == 0 {
