@@ -1,0 +1,10 @@
+[package]
+name = "oxe-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+oxe-core = { path = "../oxe-core" }
+blake3 = "1"

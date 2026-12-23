@@ -137,7 +137,10 @@ impl Service {
             );
             *self.last_use.lock().unwrap() = Some(std::time::Instant::now());
             match result {
-                Ok(v) => response(200, v),
+                Ok(mut v) => {
+                    crate::decision::attach(&mut v, &self.manifest, job.shape_bucket(), mode);
+                    response(200, v)
+                }
                 Err(e) => {
                     eprintln!("image worker: {e}");
                     error(503, "image inference failed")

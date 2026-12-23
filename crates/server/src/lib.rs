@@ -10,6 +10,7 @@ pub mod cache;
 mod compiler_oracle;
 mod cow_pool;
 pub mod cpu_pools;
+mod decision;
 pub mod defaults;
 pub mod echo;
 pub mod engine;
