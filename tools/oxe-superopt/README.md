@@ -121,7 +121,7 @@ to measure total decode time, including target verification and draft acceptance
 ### Hexagon v73 MoE traversal experiment
 
 Build two skeletons in separate output directories. From the repository root
-run `bash npu/oxn/dsp/build-open-llvm.sh --out target/column` and
+run `bash npu/oxn/dsp/build-open-llvm.sh --moe-linear --out target/column` and
 `bash npu/oxn/dsp/build-open-llvm.sh --moe-2x2 --out target/paired`.
 Select one directory at a time in the DSP runtime search path. Restart the
 server between measurements. The second build visits adjacent columns of

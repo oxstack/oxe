@@ -17362,8 +17362,8 @@ mod tests {
             unsafe {
                 pf.x.s(0..16 * 256).fill(3.0);
                 pf.w.s(0..32).fill(1.0);
-                for ids in pf.ids.s(0..32).chunks_exact_mut(2) {
-                    ids.copy_from_slice(&[0, 1]);
+                for ids in pf.ids.s(0..32).as_chunks_mut::<2>().0 {
+                    *ids = [0, 1];
                 }
                 let y = std::slice::from_raw_parts_mut(view.y_ptr.cast::<u16>(), 32 * 256);
                 y.fill(0x3c00);
