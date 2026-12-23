@@ -1371,7 +1371,7 @@ pub struct FitqQwen4Engine<'a> {
     head_digest: Option<String>,
     draft_head: Option<svd::DraftHead>,
     #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
-    gpu: Option<oxe_gpu::fitq2::Plan>,
+    gpu: Option<adreno::Head>,
     mtp: Option<Mtp<'a>>,
     copy: Option<context_copy::ContextCopy>,
     serial_head: bool,
@@ -1592,6 +1592,13 @@ impl<'a> FitqQwen4Engine<'a> {
         Err(Error::other(
             "Adreno requires ARM64 and feature fitq-adreno",
         ))
+    }
+    fn recycle_logits(&mut self, logits: Vec<f32>) {
+        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+        if let Some(head) = &mut self.gpu {
+            return head.recycle(logits);
+        }
+        drop(logits);
     }
     fn logits(&mut self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<Vec<f32>> {
         #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
@@ -1890,7 +1897,12 @@ impl<'a> FitqQwen4Engine<'a> {
                 let start = std::time::Instant::now();
                 let id = match &self.draft_head {
                     Some(head) => head.propose(exec, &h, &self.output)?,
-                    None => greedy(&self.logits(exec, &h)?)?,
+                    None => {
+                        let logits = self.logits(exec, &h)?;
+                        let id = greedy(&logits)?;
+                        self.recycle_logits(logits);
+                        id
+                    }
                 };
                 DRAFT_TIME.set(
                     DRAFT_TIME
@@ -1934,6 +1946,7 @@ impl<'a> FitqQwen4Engine<'a> {
             return Err(invalid());
         }
         let digest = blake3::hash(bytemuck::cast_slice(&logits));
+        self.recycle_logits(logits);
         Ok((self.last_head_ns, *digest.as_bytes()))
     }
     fn checkpoint_spec(&mut self, exec: &Executor<'_, '_>) -> Result<()> {
@@ -2029,7 +2042,8 @@ impl<'a> FitqQwen4Engine<'a> {
     fn replay_verified(&mut self, exec: &mut Executor<'_, '_>, ids: &[u32]) -> Result<()> {
         // Keep exact replay below the fused prefill threshold as well.
         for chunk in ids.chunks(32) {
-            self.prefill(exec, chunk)?;
+            let logits = self.prefill(exec, chunk)?;
+            self.recycle_logits(logits);
         }
         Ok(())
     }
@@ -2042,7 +2056,7 @@ impl<'a> FitqQwen4Engine<'a> {
         let logits = self.forward(exec, ids, true)?;
         self.broken = true;
         let emitted = burst_winners(&logits, self.s.vocab, ids)?;
-        drop(logits);
+        self.recycle_logits(logits);
         if emitted.len() < ids.len() {
             self.restore_spec()?;
             // A correction may itself contain a stop sequence.
@@ -2066,7 +2080,10 @@ impl<'a> FitqQwen4Engine<'a> {
     ) -> Result<(usize, bool)> {
         let (target, draft) = self.verify_logits(exec, token, false)?;
         let winner = greedy(&target)?;
-        Ok((winner, winner == greedy(&draft)?))
+        let matched = winner == greedy(&draft)?;
+        self.recycle_logits(target);
+        self.recycle_logits(draft);
+        Ok((winner, matched))
     }
     /// Three independent uniforms for draft sampling, acceptance and residual sampling.
     pub fn sampled_step(&mut self, token: u32, temperature: f64, draws: [f64; 3]) -> Result<usize> {
@@ -2087,8 +2104,8 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         let (target, draft) = self.verify_logits(exec, token, true)?;
         let mut totals = [0.; 2];
-        for ((z, masses), total) in [target, draft]
-            .iter()
+        for ((z, masses), total) in [&target, &draft]
+            .into_iter()
             .zip(&mut self.sampled_probs)
             .zip(&mut totals)
         {
@@ -2123,6 +2140,8 @@ impl<'a> FitqQwen4Engine<'a> {
             })?;
             *total = partial.iter().sum::<f64>();
         }
+        self.recycle_logits(target);
+        self.recycle_logits(draft);
         let [p, q] = &self.sampled_probs;
         let mut r = draws[0] * totals[1];
         let mut candidate = None;

@@ -427,28 +427,24 @@ impl Q5Planes {
         let mut flat = buffers.output(width, rows);
         let full = rows / 4 * 4;
         #[cfg(all(target_arch = "aarch64", nemo_q4_asm))]
-        if width == 8 && rows.is_multiple_of(4) && std::arch::is_aarch64_feature_detected!("i8mm") {
-            crate::q4::i8mm::planes8(blocks, k, &self.hi, &self.b0, &mut flat);
-            return buffers.finish(flat, width);
-        }
-        if width == 1 {
-            flat[..full]
-                .par_chunks_exact_mut(4)
-                .with_min_len(64)
-                .enumerate()
-                .for_each(|(t, dst)| {
-                    let mut out = [0.0f32; 4];
-                    self.exact_tile_m1(t, blocks, &mut out);
-                    dst.copy_from_slice(&out);
-                });
-        } else {
-            flat[..full * width]
-                .par_chunks_exact_mut(4 * width)
-                .with_min_len(64)
-                .enumerate()
-                .for_each(|(t, dst)| {
-                    self.exact_tile_lanes(t, blocks, width, dst);
-                });
+        // On Oryon a padded p4 beats SDOT for five through seven lanes.
+        // Keep narrow remainders on the existing m1/m4 tile path.
+        let paired = width >= 5
+            && matches!(width % 8, 0 | 5..=7)
+            && std::arch::is_aarch64_feature_detected!("i8mm");
+        #[cfg(not(all(target_arch = "aarch64", nemo_q4_asm)))]
+        let paired = false;
+        if paired {
+            #[cfg(all(target_arch = "aarch64", nemo_q4_asm))]
+            crate::q4::i8mm::planes8(blocks, k, &self.hi, &self.b0, &mut flat[..full * width]);
+        } else if width == 1 {
+            crate::dispatch::chunks(&mut flat[..full], 4, 64, |t, dst| {
+                self.exact_tile_m1(t, blocks, dst.try_into().unwrap());
+            });
+        } else if width > 0 {
+            crate::dispatch::chunks(&mut flat[..full * width], 4 * width, 64, |t, dst| {
+                self.exact_tile_lanes(t, blocks, width, dst);
+            });
         }
         for r in full..rows {
             for lane in 0..width {
@@ -778,6 +774,152 @@ mod tests {
     use super::*;
     use crate::{q5, q8, Row};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_spin_matches_rayon() {
+        compare_exact(516, 256, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "full Nano vocabulary projection timings"]
+    fn bench_exact_spin() {
+        compare_exact(262144, 3072, 7);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn compare_exact(rows: usize, cols: usize, reps: usize) {
+        let cpus = sched::online_allowed_cpus();
+        if cpus.len() < 2 {
+            return;
+        }
+        let k = cols / 32;
+        let mut data = vec![0; rows * k * q5::BYTES];
+        for (i, tile) in data.as_chunks_mut::<88>().0.iter_mut().enumerate() {
+            tile[..8].copy_from_slice(&[0, 60, 0, 56, 0, 188, 0, 52]);
+            for (j, b) in tile[8..].iter_mut().enumerate() {
+                *b = (i * 31 + j * 73) as u8;
+            }
+        }
+        let planes = Q5Planes::from_interleaved_q5(&data, rows, cols);
+        let batch: Batch = (0..8)
+            .map(|l| (0..cols).map(|i| ((i * 19 + l * 7) as f32).sin()).collect())
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let run = |label: &str| {
+            let shared = q8::Shared::new(&batch);
+            let mut result = Vec::new();
+            for w in [1, 4, 8] {
+                let x = &shared.blocks()[..w * k];
+                let mut times = Vec::new();
+                for i in 0..=reps {
+                    let start = std::time::Instant::now();
+                    let out = planes.project_exact(x, rows, &mut Default::default());
+                    if i != 0 {
+                        times.push(start.elapsed().as_micros());
+                    }
+                    if i == reps {
+                        result.extend(out.into_iter().flatten().map(f32::to_bits));
+                    }
+                }
+                times.sort_unstable();
+                println!("{label} Q5 width={w} median_us={}", times[reps / 2]);
+            }
+            result
+        };
+        let reference = pool.install(|| run("rayon1"));
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    crate::dispatch::start(&cpus[..cpus.len().min(8)]).unwrap();
+                    assert!(reference == run("spin"));
+                })
+                .join()
+                .unwrap()
+        });
+    }
+
+    #[cfg(all(target_arch = "aarch64", nemo_q4_asm, target_os = "linux"))]
+    #[test]
+    #[ignore = "compare padded I8MM to SDOT on Nano head tiles"]
+    fn bench_padded_pairs() {
+        if !std::arch::is_aarch64_feature_detected!("i8mm") {
+            return;
+        }
+        let cpus = sched::online_allowed_cpus();
+        let (rows, k) = (32768, 96);
+        let mut data = vec![0; rows * k * q5::BYTES];
+        for (i, tile) in data.as_chunks_mut::<88>().0.iter_mut().enumerate() {
+            tile[..8].copy_from_slice(&[0, 60, 0, 56, 0, 188, 0, 52]);
+            for (j, b) in tile[8..].iter_mut().enumerate() {
+                *b = (i * 31 + j * 73) as u8;
+            }
+        }
+        let planes = Q5Planes::from_interleaved_q5(&data, rows, k * 32);
+        let batch: Batch = (0..8)
+            .map(|l| {
+                (0..k * 32)
+                    .map(|i| ((i * 19 + l * 7) as f32).sin())
+                    .collect()
+            })
+            .collect();
+        crate::dispatch::start(&cpus[..cpus.len().min(8)]).unwrap();
+        for w in 4..=8 {
+            let shared = q8::Shared::new(&batch[..w]);
+            let x = shared.blocks();
+            let mut out = [vec![0.; rows * w], vec![0.; rows * w]];
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..21 {
+                for j in [i % 2, 1 - i % 2] {
+                    let start = std::time::Instant::now();
+                    if j == 0 {
+                        crate::dispatch::chunks(&mut out[j], 4 * w, 64, |t, dst| {
+                            planes.exact_tile_lanes(t, x, w, dst)
+                        });
+                    } else {
+                        crate::q4::i8mm::planes8(x, k, &planes.hi, &planes.b0, &mut out[j]);
+                    }
+                    times[j].push(start.elapsed().as_micros());
+                }
+            }
+            assert!(out[0]
+                .iter()
+                .zip(&out[1])
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            println!(
+                "planes w={w} sdot/i8mm us {:?}",
+                times.map(|mut v| {
+                    v.sort_unstable();
+                    v[10]
+                })
+            );
+            if w == 7 {
+                let mut times = [Vec::new(), Vec::new()];
+                for i in 0..21 {
+                    for j in [i % 2, 1 - i % 2] {
+                        let start = std::time::Instant::now();
+                        let result = crate::q4::compare_q5_seven(&shared, &data, rows, j == 1);
+                        times[j].push(start.elapsed().as_micros());
+                        out[j] = result.into_iter().flatten().collect();
+                    }
+                }
+                assert!(out[0]
+                    .iter()
+                    .zip(&out[1])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                println!(
+                    "interleaved w=7 sdot/i8mm us {:?}",
+                    times.map(|mut v| {
+                        v.sort_unstable();
+                        v[10]
+                    })
+                );
+            }
+        }
+    }
     #[test]
     fn q5_planes_exact_parity_and_adversarial_bounds() {
         let rows = 512;
@@ -936,13 +1078,13 @@ mod tests {
         assert!(nan_planes.argmax_m1(zero, rows, 16).0 .1.is_nan());
         assert!(nan_score.is_nan(), "expected NaN sentinel, got {nan_score}");
         // Verify vectorized multi-lane `project_exact` and `tile_exact` match `q5::scalar` 0-ULP
-        // across every width 1..=9 (covering m1, m4, m8, partial-lane clamping, and tail rows).
-        let many: Vec<Vec<f32>> = (0..9)
+        // across every width 1..=17 (covering m1, m4, m8, partial-lane clamping, and tail rows).
+        let many: Vec<Vec<f32>> = (0..17)
             .map(|l| (0..cols).map(|i| ((i * 19 + l * 7) as f32).sin()).collect())
             .collect();
         let sh_many = q8::Shared::new(&many);
         let bl_many = sh_many.blocks();
-        for w in 1..=9 {
+        for w in 1..=17 {
             let got = planes.project_exact(&bl_many[..w * k], rows - 1, &mut Default::default());
             for (lane, row) in got.iter().enumerate() {
                 assert_eq!(row.len(), rows - 1);

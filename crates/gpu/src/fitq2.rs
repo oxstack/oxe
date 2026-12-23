@@ -137,6 +137,49 @@ impl ResidentPlan<'_> {
     }
 }
 
+/// An exclusive plan bound to an immutable scale snapshot for its lifetime.
+/// Like ResidentPlan, the first submission goes through normal validation.
+pub struct OwnedResidentPlan {
+    plan: Plan,
+    scales: Box<[f32]>,
+    uploaded: bool,
+}
+
+impl OwnedResidentPlan {
+    pub fn new(plan: Plan, scales: &[f32]) -> R<Self> {
+        if scales.len() != plan.shape.n {
+            return Err("FITQ row scale count".into());
+        }
+        Ok(Self {
+            plan,
+            scales: scales.into(),
+            uploaded: false,
+        })
+    }
+
+    pub fn submit_async(
+        &mut self,
+        rows: usize,
+        a_i8: &[i8],
+        sum_a: &[i32],
+        alpha_b: &[f32],
+        unit: f32,
+        prechecked: bool,
+    ) -> R<PendingBatch<'_>> {
+        let input = Input {
+            a_i8,
+            sum_a,
+            alpha_b,
+            s_row: &self.scales,
+            unit,
+        };
+        let reuse = std::mem::take(&mut self.uploaded);
+        let pending = self.plan.submit(rows, &input, prechecked, reuse)?;
+        self.uploaded = true;
+        Ok(pending)
+    }
+}
+
 impl Plan {
     /// Explicit one-time upload from [K/16,N/16,W].
     pub fn upload(shape: Shape, mode: Mode, streams: &[u32]) -> R<Self> {

@@ -46,15 +46,18 @@
     zip2 v17.2d, v16.2d, v17.2d
     zip1 v29.2d, v18.2d, v19.2d
     zip2 v19.2d, v18.2d, v19.2d
-    mov v16.16b, v28.16b
-    mov v18.16b, v29.16b
-.endif
+    and v20.16b, v28.16b, v31.16b
+    ushr v21.16b, v28.16b, #4
+    and v24.16b, v29.16b, v31.16b
+    ushr v25.16b, v29.16b, #4
+.else
     and v20.16b, v16.16b, v31.16b
     ushr v21.16b, v16.16b, #4
-    and v22.16b, v17.16b, v31.16b
-    ushr v23.16b, v17.16b, #4
     and v24.16b, v18.16b, v31.16b
     ushr v25.16b, v18.16b, #4
+.endif
+    and v22.16b, v17.16b, v31.16b
+    ushr v23.16b, v17.16b, #4
     and v26.16b, v19.16b, v31.16b
     ushr v27.16b, v19.16b, #4
     tbl v20.16b, {v30.16b}, v20.16b

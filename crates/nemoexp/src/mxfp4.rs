@@ -294,6 +294,19 @@ pub(crate) fn apply(
     a: &[f32],
     y: &mut [f32],
 ) -> Result<usize, &'static str> {
+    apply_strips::<false>(hidden, outputs, scales, codes, a, y)
+}
+
+// A routed batch already assigns experts to workers. Keep each expert's
+// strips local instead of starting a second worker pool inside the first.
+pub(crate) fn apply_strips<const OUTER: bool>(
+    hidden: usize,
+    outputs: usize,
+    scales: &[u8],
+    codes: &[u8],
+    a: &[f32],
+    y: &mut [f32],
+) -> Result<usize, &'static str> {
     if a.len() != hidden || y.len() != outputs || hidden > crate::descriptor::Descriptor::HIDDEN {
         return Err("invalid w2 buffers");
     }
@@ -303,9 +316,14 @@ pub(crate) fn apply(
         *mask = activity(values);
     }
     let width = strip_width(1);
-    y.par_chunks_mut(width)
-        .enumerate()
-        .for_each(|(i, dst)| strip(outputs, scales, codes, a, masks, i * width, dst));
+    let run = |i, dst: &mut [f32]| strip(outputs, scales, codes, a, masks, i * width, dst);
+    if OUTER {
+        for (i, dst) in y.chunks_mut(width).enumerate() {
+            run(i, dst);
+        }
+    } else {
+        crate::dispatch::chunks(y, width, 1, run);
+    }
     Ok(hidden - masks.iter().map(|m| m.count_ones() as usize).sum::<usize>())
 }
 
@@ -1318,9 +1336,9 @@ struct MxPair {
 }
 
 #[cfg(nemo_block_asm)]
-fn mx_panel(inputs: &[&Input<'_>], blocks: usize) -> Vec<MxPair> {
+fn append_panel(packed: &mut Vec<MxPair>, inputs: &[&Input<'_>], blocks: usize) {
     const _: () = assert!(size_of::<MxPair>() == 72);
-    let mut packed = Vec::with_capacity(blocks * inputs.len().div_ceil(2));
+
     for j in 0..blocks {
         for pair in inputs.chunks(2) {
             let tokens = [&pair[0].blocks[j], &pair[pair.len() - 1].blocks[j]];
@@ -1336,6 +1354,12 @@ fn mx_panel(inputs: &[&Input<'_>], blocks: usize) -> Vec<MxPair> {
             });
         }
     }
+}
+
+#[cfg(nemo_block_asm)]
+fn mx_panel(inputs: &[&Input<'_>], blocks: usize) -> Vec<MxPair> {
+    let mut packed = Vec::with_capacity(blocks * inputs.len().div_ceil(2));
+    append_panel(&mut packed, inputs, blocks);
     packed
 }
 
@@ -1378,6 +1402,7 @@ fn up_rows_i8_asm(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut
             inputs,
             a,
             std::arch::is_aarch64_feature_detected!("i8mm"),
+            None,
         )
     }
 }
@@ -1389,6 +1414,7 @@ unsafe fn up_rows_kernel(
     inputs: &[&Input<'_>],
     a: &mut [&mut [f32]],
     i8mm: bool,
+    packed: Option<&[MxPair]>,
 ) -> bool {
     let n = inputs.len();
     if !(1..=8).contains(&n)
@@ -1445,7 +1471,12 @@ unsafe fn up_rows_kernel(
     let dot = verify::DOT[n - 2];
     let mma = verify::MMA[(n - 1) / 2];
     // Bound scratch to 36 KiB even for atypically large matrices.
-    let panel = (i8mm && blocks <= 128 && full != 0).then(|| mx_panel(inputs, blocks));
+    let local =
+        (packed.is_none() && i8mm && blocks <= 128 && full != 0).then(|| mx_panel(inputs, blocks));
+    let panel = packed.or(local.as_deref());
+    if let Some(p) = panel {
+        assert!(i8mm && p.len() == blocks * n.div_ceil(2));
+    }
     let mut ptrs = [std::ptr::null(); 8];
     for (p, v) in ptrs.iter_mut().zip(inputs) {
         *p = v.blocks.as_ptr();
@@ -1645,6 +1676,8 @@ const WAVE: usize = 35;
 const ROUTES: usize = 80;
 #[derive(Default)]
 pub(crate) struct DecodeScratch {
+    #[cfg(nemo_block_asm)]
+    panels: Vec<MxPair>,
     hidden: Vec<f32>,
     masks: Vec<u32>,
     active: Vec<(Vec<f32>, Vec<u32>)>,
@@ -1664,6 +1697,8 @@ impl DecodeScratch {
             s.hidden <= crate::NANO.hidden && s.latent <= crate::NANO.latent && s.experts <= 512
         );
         Self {
+            #[cfg(nemo_block_asm)]
+            panels: Vec::new(),
             hidden: vec![0.; WAVE * s.hidden],
             masks: vec![0; WAVE * (s.hidden / 32)],
             active: (0..WAVE)
@@ -1808,6 +1843,28 @@ impl DecodeScratch {
             } else if shared {
                 // Fuse activity mask extraction inline with W1 (eliminates Barrier #2!).
                 inline_masks = true;
+                let groups = || {
+                    ranks
+                        .chunk_by(|&a, &b| ids[a] == ids[b])
+                        .flat_map(|g| g.chunks(8))
+                };
+                #[cfg(nemo_block_asm)]
+                let panels = {
+                    self.panels.clear();
+                    if compact
+                        && std::arch::is_aarch64_feature_detected!("dotprod")
+                        && std::arch::is_aarch64_feature_detected!("i8mm")
+                    {
+                        // At most WAVE pairs of 24 blocks. All tiles share the same order.
+                        for group in groups().filter(|g| g.len() > 1) {
+                            let refs: [_; 8] = std::array::from_fn(|j| {
+                                &inputs[group.get(j).copied().unwrap_or(0) / 10]
+                            });
+                            append_panel(&mut self.panels, &refs[..group.len()], stride / 17);
+                        }
+                    }
+                    self.panels.as_slice()
+                };
                 crate::dispatch::chunks_pair(
                     hidden,
                     wave_masks,
@@ -1816,10 +1873,9 @@ impl DecodeScratch {
                     |i, dst, m_out| {
                         let mut rows = dst.as_chunks_mut::<32>().0.iter_mut();
                         let mut first = 0;
-                        for group in ranks
-                            .chunk_by(|&a, &b| ids[a] == ids[b])
-                            .flat_map(|g| g.chunks(8))
-                        {
+                        #[cfg(nemo_block_asm)]
+                        let mut remaining = panels;
+                        for group in groups() {
                             let up = &weights[first].0[i * 32 * stride..][..32 * stride];
                             let x: [_; 8] = std::array::from_fn(|j| {
                                 &inputs[group.get(j).copied().unwrap_or(0) / 10]
@@ -1831,7 +1887,23 @@ impl DecodeScratch {
                                     &mut []
                                 }
                             });
-                            up_rows(up, stride, &x[..group.len()], &mut y[..group.len()]);
+                            let x = &x[..group.len()];
+                            let y = &mut y[..group.len()];
+                            #[cfg(nemo_block_asm)]
+                            let done = if group.len() > 1 && !panels.is_empty() {
+                                let (panel, rest) =
+                                    remaining.split_at(group.len().div_ceil(2) * (stride / 17));
+                                remaining = rest;
+                                // SAFETY: panel construction checked dotprod and I8MM.
+                                unsafe { up_rows_kernel(up, stride, x, y, true, Some(panel)) }
+                            } else {
+                                false
+                            };
+                            #[cfg(not(nemo_block_asm))]
+                            let done = false;
+                            if !done {
+                                up_rows(up, stride, x, y);
+                            }
                             for j in 0..group.len() {
                                 m_out[first + j] = activity(y[j]);
                             }
@@ -3262,6 +3334,113 @@ mod tests {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_spin_matches_rayon() {
+        compare_shared(
+            crate::Shape {
+                latent: 128,
+                hidden: 288,
+                ..crate::NANO
+            },
+            1,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "Nano shared-expert verify timings"]
+    fn bench_shared_spin() {
+        compare_shared(crate::NANO, 21);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn compare_shared(s: crate::Shape, reps: usize) {
+        let cpus = sched::online_allowed_cpus();
+        if cpus.len() < 2 {
+            return;
+        }
+        let mut cache = crate::cache::Cache::new(s, 10).unwrap();
+        let mut blob = weights(s.latent, s.hidden);
+        let len = blob.len();
+        blob.resize(len * 2, 0);
+        PackedW2::pack(&weights(s.hidden, s.latent), s.hidden, s.latent)
+            .unwrap()
+            .store(&mut blob[len..]);
+        for id in 0..10 {
+            cache.admit_hint(id, &blob);
+        }
+        let x: crate::Batch = (0..8).map(|i| acts(s.latent, i * 10)).collect();
+        let run = |label: &str| {
+            let mut scratch = DecodeScratch::new(s);
+            let mut result = Vec::new();
+            for m in [3, 4, 8] {
+                let ids: Vec<_> = (0..m * 10).map(|i| i % 10).collect();
+                let mut times = Vec::new();
+                for i in 0..=reps {
+                    let start = std::time::Instant::now();
+                    scratch.run(
+                        &cache,
+                        0,
+                        &ids,
+                        &x[..m],
+                        true,
+                        !0,
+                        0,
+                        &mut Default::default(),
+                    );
+                    if i != 0 {
+                        times.push(start.elapsed().as_micros());
+                    }
+                }
+                times.sort_unstable();
+                println!("{label} shared width={m} median_us={}", times[reps / 2]);
+                for r in 0..ids.len() {
+                    result.extend(scratch.row(r).iter().map(|v| v.to_bits()));
+                }
+                if reps == 1 {
+                    // One token at a time bypasses all shared packing. Compare
+                    // original route order across odd groups and wave splits.
+                    let mut single = DecodeScratch::new(s);
+                    for (t, token) in x[..m].iter().enumerate() {
+                        single.run(
+                            &cache,
+                            0,
+                            &ids[..10],
+                            std::slice::from_ref(token),
+                            true,
+                            !0,
+                            0,
+                            &mut Default::default(),
+                        );
+                        for r in 0..10 {
+                            assert!(scratch
+                                .row(t * 10 + r)
+                                .iter()
+                                .zip(single.row(r))
+                                .all(|(a, b)| a.to_bits() == b.to_bits()));
+                        }
+                    }
+                }
+            }
+            result
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let reference = pool.install(|| run("rayon1"));
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    crate::dispatch::start(&cpus[..cpus.len().min(8)]).unwrap();
+                    assert!(reference == run("spin"));
+                })
+                .join()
+                .unwrap()
+        });
+    }
+
     #[test]
     fn decode_mask_reuse_across_experts() {
         let s = crate::Shape {
@@ -4544,7 +4723,7 @@ mod tests {
                         let mut dst: Vec<_> = out.iter_mut().map(Vec::as_mut_slice).collect();
                         // SAFETY: both CPU features checked above.
                         assert!(unsafe {
-                            up_rows_kernel(&up, stride, &refs[..n], &mut dst, paired)
+                            up_rows_kernel(&up, stride, &refs[..n], &mut dst, paired, None)
                         });
                         for (r, y) in expected.iter().enumerate() {
                             for t in 0..n {
@@ -4578,7 +4757,9 @@ mod tests {
                 for j in [i % 2, 1 - i % 2] {
                     let t = std::time::Instant::now();
                     // SAFETY: both CPU features checked above.
-                    assert!(unsafe { up_rows_kernel(&up, stride, &refs[..n], &mut dst, j == 1) });
+                    assert!(unsafe {
+                        up_rows_kernel(&up, stride, &refs[..n], &mut dst, j == 1, None)
+                    });
                     times[j].push(t.elapsed().as_secs_f64() * 1e6);
                     std::hint::black_box(&dst);
                 }

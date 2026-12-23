@@ -1349,11 +1349,16 @@ fn widen(src: &[f16], dst: &mut [f32]) {
 
 fn append_keys(keys: &mut [f32], src: &[f16], stride: usize, width: usize, old: usize) {
     let base = old / LANES * LANES;
-    keys[base * width..]
-        .par_chunks_mut(width * LANES)
-        .zip(src[base * stride..].par_chunks(stride * LANES))
-        .enumerate()
-        .for_each(|(tile, (dst, block))| {
+    // The staging slab can already cover later appends. Dispatch only
+    // tiles with source rows, including the last partially populated tile.
+    let end = (src.len() / stride).next_multiple_of(LANES) * width;
+    crate::dispatch::chunks(
+        &mut keys[base * width..end],
+        width * LANES,
+        1,
+        |tile, dst| {
+            let src = &src[(base + tile * LANES) * stride..];
+            let block = &src[..src.len().min(stride * LANES)];
             let skip = if tile == 0 { old - base } else { 0 };
             #[cfg(nemo_graph_asm)]
             if skip == 0 && block.len() == stride * LANES && matches!(width, 128 | 256) {
@@ -1364,7 +1369,8 @@ fn append_keys(keys: &mut [f32], src: &[f16], stride: usize, width: usize, old: 
                     dst[c * LANES + i] = v.to_f32();
                 }
             }
-        });
+        },
+    );
 }
 
 // Owned by one layer of one forward. Never persisted in Kv or snapshots.
@@ -1513,7 +1519,9 @@ fn attend(s: Shape, row: &mut [f32], keys: &[f32], values: &[f32], ids: &[usize]
 }
 
 fn independent(s: Shape, row: &mut [f32], keys: &[f32], values: &[f32], ids: &[usize], n: usize) {
-    row.par_chunks_mut(s.att).for_each(|head| {
+    // The query rows are already distributed by wide(). Keep the inner
+    // heads local so worker zero never re-enters its own spin pool.
+    row.chunks_mut(s.att).for_each(|head| {
         let mut scores = ordered_scores_wide(head, keys, n);
         // Ascending ids ensure compaction cannot overwrite a later score.
         for (j, &i) in ids.iter().enumerate() {
@@ -1640,37 +1648,40 @@ impl Kv {
             return append_keys(keys, src, stride, width, old);
         }
         let base = old / LANES * LANES;
-        keys[base * width..]
-            .par_chunks_mut(width * LANES)
-            .zip(src[base * stride..].par_chunks(stride * LANES))
-            .enumerate()
-            .for_each_init(
-                || vec![0.; width],
-                |tmp, (tile, (dst, block))| {
-                    for (i, row) in block.chunks_exact(stride).enumerate().skip(if tile == 0 {
-                        old - base
-                    } else {
-                        0
-                    }) {
-                        match self.mode {
-                            crate::KvMode::Fp8 => {
-                                if stride == self.index_words(width) {
-                                    unpack_index(row, tmp)
-                                } else {
-                                    unpack_head(&row[..self.words(width)], tmp);
-                                }
+        let end = (src.len() / stride).next_multiple_of(LANES) * width;
+        let keys = &mut keys[base * width..end];
+        let tiles = keys.len().div_ceil(width * LANES);
+        let per = tiles.div_ceil(crate::dispatch::workers()).max(1);
+        crate::dispatch::chunks(keys, per * width * LANES, 1, |part, chunk| {
+            let tmp = &mut vec![0.; width];
+            for (j, dst) in chunk.chunks_mut(width * LANES).enumerate() {
+                let tile = part * per + j;
+                let src = &src[(base + tile * LANES) * stride..];
+                let block = &src[..src.len().min(stride * LANES)];
+                for (i, row) in block.chunks_exact(stride).enumerate().skip(if tile == 0 {
+                    old - base
+                } else {
+                    0
+                }) {
+                    match self.mode {
+                        crate::KvMode::Fp8 => {
+                            if stride == self.index_words(width) {
+                                unpack_index(row, tmp)
+                            } else {
+                                unpack_head(&row[..self.words(width)], tmp);
                             }
-                            crate::KvMode::Tq4 => {
-                                crate::tq4::unpack_vec_words(&row[..self.words(width)], tmp);
-                            }
-                            crate::KvMode::F16 => unreachable!(),
                         }
-                        for (c, &v) in tmp.iter().enumerate() {
-                            dst[c * LANES + i] = v;
+                        crate::KvMode::Tq4 => {
+                            crate::tq4::unpack_vec_words(&row[..self.words(width)], tmp);
                         }
+                        crate::KvMode::F16 => unreachable!(),
                     }
-                },
-            );
+                    for (c, &v) in tmp.iter().enumerate() {
+                        dst[c * LANES + i] = v;
+                    }
+                }
+            }
+        });
     }
 
     fn wide(
@@ -1713,46 +1724,40 @@ impl Kv {
         }
         stats.dsa_convert_ns += start.elapsed().as_nanos();
         let start = Instant::now();
-        let ids: Vec<_> = (0..q.len())
-            .into_par_iter()
-            .map(|t| {
-                let n = first + t;
-                if n <= s.top {
-                    return (0..n).collect();
-                }
+        let mut ids = vec![Vec::new(); q.len()];
+        crate::dispatch::chunks(&mut ids, 1, 1, |t, out| {
+            let n = first + t;
+            out[0] = if n <= s.top {
+                (0..n).collect()
+            } else {
                 let scores = index_scores(s, &iq[t], &proj[t], &stage.index, n);
                 dsa::select(&scores, s.top)
-            })
-            .collect();
+            };
+        });
         if !retain {
             stage.index = vec![];
         }
         stats.dsa_index_ns += start.elapsed().as_nanos();
         let start = Instant::now();
         let DsaStage { keys, values, .. } = stage;
-        rayon::join(
-            || {
-                keys.reserve_exact(padded * s.att - keys.len());
-                keys.resize(padded * s.att, 0.);
-                self.stage_keys(keys, &self.rows, stored, s.att, old);
-            },
-            || {
-                values.reserve_exact(end * s.att - values.len());
-                values.resize(end * s.att, 0.);
-                values[old * s.att..]
-                    .par_chunks_mut(s.att)
-                    .zip(self.rows[old * stored..].par_chunks_exact(stored))
-                    .for_each(|(dst, row)| match self.mode {
-                        crate::KvMode::Fp8 => unpack_head(&row[stored / 2..], dst),
-                        crate::KvMode::Tq4 => crate::tq4::unpack_vec_words(&row[stored / 2..], dst),
-                        crate::KvMode::F16 => widen(&row[s.att..], dst),
-                    });
-            },
-        );
+        keys.reserve_exact(padded * s.att - keys.len());
+        keys.resize(padded * s.att, 0.);
+        self.stage_keys(keys, &self.rows, stored, s.att, old);
+        values.reserve_exact(end * s.att - values.len());
+        values.resize(end * s.att, 0.);
+        crate::dispatch::chunks(&mut values[old * s.att..], s.att, 1, |i, dst| {
+            let row = &self.rows[(i + old) * stored..][..stored];
+            match self.mode {
+                crate::KvMode::Fp8 => unpack_head(&row[stored / 2..], dst),
+                crate::KvMode::Tq4 => crate::tq4::unpack_vec_words(&row[stored / 2..], dst),
+                crate::KvMode::F16 => widen(&row[s.att..], dst),
+            }
+        });
         stage.positions = end;
         stats.dsa_convert_ns += start.elapsed().as_nanos();
         let start = Instant::now();
-        q.par_iter_mut().enumerate().for_each(|(t, row)| {
+        crate::dispatch::chunks(q, 1, 1, |t, rows| {
+            let row = &mut rows[0];
             let ids = &ids[t];
             let n = first + t;
             attend(s, row, keys, values, ids, n);
@@ -1982,28 +1987,32 @@ impl Kv {
                 pending.next().unwrap()
             } else {
                 let reference = || {
-                    index_head
-                        .par_chunks_exact(index_words)
-                        .with_min_len(128)
-                        .chain(index_tail.par_chunks_exact(index_words).with_min_len(128))
-                        .map_init(
-                            || vec![0.; s.idx],
-                            |key, half| {
-                                if src.mode == crate::KvMode::Fp8 {
-                                    unpack_index(half, key)
-                                } else {
-                                    widen(half, key);
-                                }
-                                iq[t]
-                                    .chunks(s.idx)
-                                    .zip(&proj[t])
-                                    .map(|(q, p)| {
-                                        dot(q, key).max(0.) * (p / ((s.idx * s.ih) as f32).sqrt())
-                                    })
-                                    .sum::<f32>()
-                            },
-                        )
-                        .collect()
+                    let mut scores = vec![0.; n];
+                    let per = n.div_ceil(crate::dispatch::workers()).max(128);
+                    crate::dispatch::chunks(&mut scores, per, 1, |part, out| {
+                        let key = &mut vec![0.; s.idx];
+                        for (j, score) in out.iter_mut().enumerate() {
+                            let i = part * per + j;
+                            let half = if i < src.shared {
+                                &index_head[i * index_words..][..index_words]
+                            } else {
+                                &index_tail[(i - src.shared) * index_words..][..index_words]
+                            };
+                            if src.mode == crate::KvMode::Fp8 {
+                                unpack_index(half, key)
+                            } else {
+                                widen(half, key);
+                            }
+                            *score = iq[t]
+                                .chunks(s.idx)
+                                .zip(&proj[t])
+                                .map(|(q, p)| {
+                                    dot(q, key).max(0.) * (p / ((s.idx * s.ih) as f32).sqrt())
+                                })
+                                .sum();
+                        }
+                    });
+                    scores
                 };
                 #[cfg(nemo_graph_asm)]
                 let scores = if packed_index {
@@ -2025,18 +2034,16 @@ impl Kv {
             stats.dsa_index_ns += start.elapsed().as_nanos();
             let start = Instant::now();
             let mut selected = vec![0.; ids.len() * stride];
-            selected
-                .par_chunks_mut(stride)
-                .zip(&ids)
-                .for_each(|(dst, &i)| {
-                    if src.mode == crate::KvMode::Fp8 {
-                        let row = kv(i);
-                        unpack_head(&row[..stored / 2], &mut dst[..s.att]);
-                        unpack_head(&row[stored / 2..], &mut dst[s.att..]);
-                    } else {
-                        widen(kv(i), dst);
-                    }
-                });
+            crate::dispatch::chunks(&mut selected, stride, 1, |j, dst| {
+                let i = ids[j];
+                if src.mode == crate::KvMode::Fp8 {
+                    let row = kv(i);
+                    unpack_head(&row[..stored / 2], &mut dst[..s.att]);
+                    unpack_head(&row[stored / 2..], &mut dst[s.att..]);
+                } else {
+                    widen(kv(i), dst);
+                }
+            });
             stats.dsa_convert_ns += start.elapsed().as_nanos();
             let start = Instant::now();
             if s.att == 256 && row.len() == 16 * 256 && ids.len() >= 512 {
@@ -2044,7 +2051,7 @@ impl Kv {
                 stats.dsa_score_ns += start.elapsed().as_nanos();
                 continue;
             }
-            row.par_chunks_mut(s.att).for_each(|head| {
+            crate::dispatch::chunks(row, s.att, 1, |_, head| {
                 let mut scores: Row = if count > 8 {
                     ordered_scores(head, &selected, stride)
                 } else {
@@ -2086,7 +2093,7 @@ impl Kv {
             if OUTER {
                 v.chunks_mut(width).enumerate().for_each(f)
             } else {
-                v.par_chunks_mut(width).enumerate().for_each(f)
+                crate::dispatch::chunks(v, width, 1, |i, dst| f((i, dst)))
             }
         }
         let stored = 2 * self.words(s.att);
@@ -2326,11 +2333,16 @@ fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
     w.m[down].apply(&h)
 }
 fn activate(h: &mut Batch, shared: bool, stats: &mut Stats) {
-    h.par_iter_mut().for_each(|row| {
-        row.par_iter_mut()
-            .with_min_len(512)
-            .for_each(|a| *a = mxfp4::squared_relu(*a))
-    });
+    let activate_row = |row: &mut [f32]| {
+        for a in row {
+            *a = mxfp4::squared_relu(*a);
+        }
+    };
+    if let [row] = h.as_mut_slice() {
+        crate::dispatch::chunks(row, 512, 1, |_, dst| activate_row(dst));
+    } else {
+        crate::dispatch::chunks(h, 1, 1, |_, rows| activate_row(&mut rows[0]));
+    }
     if stats.detail {
         let counts = if shared {
             &mut stats.shared_ffn
@@ -3483,28 +3495,28 @@ fn evaluate_order(
     if mxfp4::sigma::enabled(cache.sigma, b, x.len(), stats) {
         let s = cache.shape();
         let rem: Vec<_> = x.iter().map(mxfp4::sigma::tail).collect();
-        let results: Vec<_> = order
-            .par_iter()
-            .map(|&rank| {
-                let id = ids[rank];
-                let t = rank / 10;
-                let (up, down) = cache.weights(b, id);
-                let mut a = vec![0.; s.hidden];
-                let mut y = vec![0.; s.latent];
-                let counts = mxfp4::sigma::run(
-                    up,
-                    cache.tail_norms(b, id),
-                    &x[t],
-                    rem[t],
-                    cache.sigma,
-                    &mut a,
-                );
-                let (scales, codes) = down.split_at(s.hidden * s.latent / 32);
-                let zeros = mxfp4::apply(s.hidden, s.latent, scales, codes, &a, &mut y).unwrap();
-                (rank, y, counts, zeros)
-            })
-            .collect();
-        for (rank, y, counts, zeros) in results {
+        let mut results = vec![(Vec::new(), mxfp4::sigma::Counts::default(), 0); order.len()];
+        crate::dispatch::chunks(&mut results, 1, 1, |i, out| {
+            let rank = order[i];
+            let id = ids[rank];
+            let t = rank / 10;
+            let (up, down) = cache.weights(b, id);
+            let mut a = vec![0.; s.hidden];
+            let mut y = vec![0.; s.latent];
+            let counts = mxfp4::sigma::run(
+                up,
+                cache.tail_norms(b, id),
+                &x[t],
+                rem[t],
+                cache.sigma,
+                &mut a,
+            );
+            let (scales, codes) = down.split_at(s.hidden * s.latent / 32);
+            let zeros =
+                mxfp4::apply_strips::<true>(s.hidden, s.latent, scales, codes, &a, &mut y).unwrap();
+            out[0] = (y, counts, zeros);
+        });
+        for (&rank, (y, counts, zeros)) in order.iter().zip(results) {
             outputs[rank] = y;
             counts.record(stats, s.hidden);
             stats.zeros += zeros as u64;

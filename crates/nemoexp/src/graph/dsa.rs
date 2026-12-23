@@ -89,32 +89,32 @@ fn index<const M: usize, const H: usize>(
     let words = kv.index_words(128);
     let (prefix, tail) = kv.parts(true, words);
     let end = first + M - 1;
-    let scores: Vec<[f32; M]> = prefix
-        .par_chunks_exact(words)
-        .chain(tail[..(end - kv.shared) * words].par_chunks_exact(words))
-        .with_min_len(128)
-        .map(|packed| {
-            let mut k = [0.; 128];
-            if kv.mode == crate::KvMode::Fp8 {
-                unpack_index(packed, &mut k)
-            } else {
-                widen(packed, &mut k)
-            }
-            let sums = dots(&queries, &k);
-            std::array::from_fn(|m| {
-                (4 * m..4 * m + 4)
-                    .map(|j| sums[j].max(0.) * scales[j])
-                    .sum()
-            })
+    let mut scores = vec![[0.; M]; end];
+    crate::dispatch::chunks(&mut scores, 1, 128, |i, dst| {
+        let packed = if i < kv.shared {
+            &prefix[i * words..][..words]
+        } else {
+            &tail[(i - kv.shared) * words..][..words]
+        };
+        let mut k = [0.; 128];
+        if kv.mode == crate::KvMode::Fp8 {
+            unpack_index(packed, &mut k)
+        } else {
+            widen(packed, &mut k)
+        }
+        let sums = dots(&queries, &k);
+        dst[0] = std::array::from_fn(|m| {
+            (4 * m..4 * m + 4)
+                .map(|j| sums[j].max(0.) * scales[j])
+                .sum()
         })
-        .collect();
-    (0..M)
-        .into_par_iter()
-        .map(|m| {
-            let x: Row = scores[..first + m].iter().map(|r| r[m]).collect();
-            select(&x, top)
-        })
-        .collect()
+    });
+    let mut ids = vec![Vec::new(); M];
+    crate::dispatch::chunks(&mut ids, 1, 1, |m, out| {
+        let x: Row = scores[..first + m].iter().map(|r| r[m]).collect();
+        out[0] = select(&x, top);
+    });
+    ids
 }
 
 pub(super) fn batch(
@@ -142,23 +142,20 @@ pub(super) fn attention(row: &mut [f32], selected: &[f32]) {
     let queries: Vec<[f32; 16]> = (0..256)
         .map(|i| std::array::from_fn(|h| row[h * 256 + i]))
         .collect();
-    let scores: Vec<_> = pairs
-        .par_iter()
-        .with_min_len(32)
-        .map(|pair| dots(&queries, &pair[..256]))
-        .collect();
-    let weights: Batch = (0..16)
-        .into_par_iter()
-        .map(|h| {
-            let mut p: Row = scores.iter().map(|v| v[h] / 16.).collect();
-            softmax(&mut p);
-            p
-        })
-        .collect();
+    let mut scores = vec![[0.; 16]; pairs.len()];
+    crate::dispatch::chunks(&mut scores, 1, 32, |i, dst| {
+        dst[0] = dots(&queries, &pairs[i][..256])
+    });
+    let mut weights: Batch = vec![Vec::new(); 16];
+    crate::dispatch::chunks(&mut weights, 1, 1, |h, out| {
+        let mut p: Row = scores.iter().map(|v| v[h] / 16.).collect();
+        softmax(&mut p);
+        out[0] = p;
+    });
     // Each task owns eight heads and a strip of eight channels. Each
     // value load feeds eight ordered accumulations, without a partial sum.
     let mut strips = vec![[[0.; 8]; 8]; 64];
-    strips.par_iter_mut().enumerate().for_each(|(i, out)| {
+    crate::dispatch::chunks(&mut strips, 1, 1, |i, out| {
         let start = 256 + i % 32 * 8;
         let heads = &weights[i / 32 * 8..][..8];
         let mut sums = [[0.; 8]; 8];
@@ -170,7 +167,7 @@ pub(super) fn attention(row: &mut [f32], selected: &[f32]) {
                 }
             }
         }
-        *out = sums;
+        out[0] = sums;
     });
     for (i, strip) in strips.iter().enumerate() {
         for (j, v) in strip.iter().enumerate() {
@@ -313,6 +310,13 @@ mod tests {
 
     #[test]
     fn shared_attention_bits() {
+        #[cfg(target_os = "linux")]
+        {
+            let cpus = sched::online_allowed_cpus();
+            if cpus.len() > 1 {
+                crate::dispatch::start(&cpus[..cpus.len().min(8)]).unwrap();
+            }
+        }
         let selected = samples(2048 * 512);
         let mut q = samples(4096);
         let mut expected = q.clone();
