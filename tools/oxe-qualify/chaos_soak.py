@@ -1,6 +1,7 @@
 """Sample a foreground workload through repeated SIGTERM drains."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -8,7 +9,11 @@ import subprocess
 import sys
 import time
 
-from abba_hil import start, drain, fields
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from abba_hil import start, drain, fields, group_alive
 
 
 def sample(pid):
@@ -21,13 +26,24 @@ def sample(pid):
         except FileNotFoundError:
             continue
     return dict(rss=data['VmRSS'], swap=data['VmSwap'], fds=len(links),
-                dma=sum('dmabuf' in link or 'dma_buf' in link for link in links))
+                dma=sum('dmabuf' in link or 'dma_buf' in link or 'dma_heap' in link
+                        for link in links))
+
+
+def bounded_growth(rows, key, limit):
+    low = rows[0][key]
+    for row in rows[1:]:
+        if row[key] - low > limit:
+            return False
+        if row[key] < low:
+            low = row[key]
+    return True
 
 
 def clean(rows, tolerance=0):
     return (len(rows) >= 2 and all(r['code'] == 0 and r['active'] and r['swap'] == 0
                                    for r in rows)
-            and all(max(r[k] for r in rows)-rows[0][k] <= limit
+            and all(bounded_growth(rows, k, limit)
                     for k, limit in [('rss', tolerance), ('fds', 0), ('dma', 0),
                                      ('parent_fds', 0)]))
 
@@ -50,11 +66,9 @@ def cycle(command, duration, grace):
         row['active'] = False
     finally:
         row['code'] = drain(proc, grace)
-    try:
-        os.killpg(proc.pid, 0)
+    if row['code'] is None or group_alive(proc.pid):
         row['active'] = False  # surviving descendants
-    except ProcessLookupError:
-        pass
+        row['code'] = None
     row['parent_fds'] = len(list(Path('/proc/self/fd').iterdir()))
     return row
 
@@ -70,8 +84,11 @@ def main():
     p.add_argument('--grace', type=float, default=15)
     p.add_argument('--rss-tolerance-kib', type=int, default=0)
     args = p.parse_args()
-    if not (2 <= args.cycles <= 10000 and 0 < args.min_load <= args.max_load
-            and args.grace > 0 and args.rss_tolerance_kib >= 0):
+    if not (2 <= args.cycles <= 10000
+            and math.isfinite(args.min_load) and math.isfinite(args.max_load)
+            and 0 < args.min_load <= args.max_load
+            and math.isfinite(args.grace) and args.grace > 0
+            and args.rss_tolerance_kib >= 0):
         p.error('invalid limits')
     if args.scope:
         return subprocess.call(['systemd-run', '--user', '--scope', '-p', 'MemorySwapMax=0',

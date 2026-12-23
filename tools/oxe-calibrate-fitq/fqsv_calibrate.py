@@ -127,6 +127,8 @@ def quantize(values, exact):
 
 
 def fit(weights, hidden, exact=8, rank=256):
+    if not weights:
+        raise ValueError('empty weights')
     n = len(weights[0])
     pack(n, exact, rank)
     w = [checked(row, n) for row in weights]
@@ -217,7 +219,8 @@ def fixture(rank=256, exact=8):
 
 
 def energy(h, basis):
-    return sum(math.hypot(*project(basis, x))**2 for x in h)/sum(dot(x, x) for x in h)
+    total = sum(dot(x, x) for x in h)
+    return 0.0 if total == 0 else sum(math.hypot(*project(basis, x))**2 for x in h)/total
 
 
 def main():
@@ -228,7 +231,8 @@ def main():
     args = p.parse_args()
     begin = time.monotonic()
     if args.input:
-        data = json.load(args.input)
+        with args.input as handle:
+            data = json.load(handle)
         w, h = data['weights'], data['hidden']
     else:
         w, h = fixture(args.rank, args.exact)

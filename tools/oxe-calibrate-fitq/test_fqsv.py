@@ -76,3 +76,6 @@ class Calibration(unittest.TestCase):
         for x in [math.nan, math.inf, -math.inf]:
             with self.assertRaises(ValueError):
                 head.greedy([x]*n)
+        with self.assertRaises(ValueError):
+            f.fit([], [[0.]*272])
+        self.assertEqual(f.energy([[0.]*n], b), 0.0)

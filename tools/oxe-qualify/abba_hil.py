@@ -39,20 +39,37 @@ def snapshot():
 
 
 def start(command):
-    return subprocess.Popen(shlex.split(command), stdin=subprocess.DEVNULL,
+    argv = shlex.split(command)
+    if not argv:
+        raise ValueError('empty command')
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True)
 
 
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 def drain(proc, grace):
+    deadline = time.monotonic() + grace
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
     try:
-        return proc.wait(timeout=grace)
+        code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         return None
+    while group_alive(proc.pid):
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(.01)
+    return code
 
 
 def measure(command, timeout, grace):
@@ -68,7 +85,11 @@ def measure(command, timeout, grace):
                     raise subprocess.TimeoutExpired('benchmark', timeout)
                 time.sleep(.001)
             code = proc.returncode
-            status = 'ok' if code == 0 else 'failed'
+            if group_alive(proc.pid):
+                drain(proc, grace)
+                status = 'undrained'
+            else:
+                status = 'ok' if code == 0 else 'failed'
         except subprocess.TimeoutExpired:
             code = drain(proc, grace)
             status = 'timeout' if code is not None else 'undrained'
@@ -95,17 +116,27 @@ def matched(pair, limit):
     return bool(a) and a.keys() == b.keys() and all(abs(a[k]-b[k]) <= limit for k in a)
 
 
+def valid_arm(arm):
+    seconds = arm.get('seconds')
+    return (arm.get('status') == 'ok'
+            and isinstance(seconds, (int, float))
+            and not isinstance(seconds, bool)
+            and math.isfinite(seconds)
+            and seconds > 0)
+
+
 def gate(pairs, limit=None):
-    valid = [p for p in pairs if len(p) == 2 and all(x['status'] == 'ok' for x in p.values())
-             and matched(p, limit)]
+    valid = [p for p in pairs if set(p) == {'A', 'B'}
+             and all(valid_arm(x) for x in p.values()) and matched(p, limit)]
     result = dict(planned=len(pairs), valid=len(valid), rejected=len(pairs)-len(valid),
                   promote=False)
     if valid:
-        ratios = [p['A']['seconds']/p['B']['seconds'] for p in valid]
-        ci = bootstrap(ratios)
+        log_ratios = [math.log(p['A']['seconds']/p['B']['seconds']) for p in valid]
+        ci = [math.exp(x) for x in bootstrap(log_ratios)]
         a, b = [sorted(p[k]['seconds'] for p in valid)[math.ceil(.95*len(valid))-1]
                 for k in 'AB']
-        result.update(mean_ratio=statistics.fmean(ratios), ci95=ci, p95_seconds=[a, b],
+        result.update(mean_ratio=math.exp(statistics.fmean(log_ratios)), ci95=ci,
+                      p95_seconds=[a, b],
                       promote=len(valid) == len(pairs) >= 2 and ci[0] > 1 and b <= a)
     return result
 
@@ -134,7 +165,11 @@ def main():
     p.add_argument('--timeout', type=float, default=60)
     p.add_argument('--grace', type=float, default=15)
     args = p.parse_args()
-    if not 2 <= args.pairs <= 1000 or not (args.cooldown >= 0 and args.timeout > 0 and args.grace > 0):
+    if (not 2 <= args.pairs <= 1000
+            or not (math.isfinite(args.cooldown) and args.cooldown >= 0
+                    and math.isfinite(args.timeout) and args.timeout > 0
+                    and math.isfinite(args.grace) and args.grace > 0)
+            or (args.max_delta_mc is not None and args.max_delta_mc < 0)):
         p.error('invalid limits')
     rng = random.Random(args.seed)
     pairs = [{} for _ in range(args.pairs)]
