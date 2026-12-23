@@ -9,6 +9,8 @@ use std::collections::VecDeque;
 /// A membership bitmap makes long prompt ingestion linear. Enumerate set bits
 /// only once per changed shortlist, even for a multi-step MTP chain.
 pub(super) struct AdaptiveDraftShortlist {
+    vocab_groups: usize,
+    curated: Vec<usize>,
     groups: Vec<usize>,
     recent: VecDeque<usize>,
     bits: Vec<u64>,
@@ -57,6 +59,8 @@ impl AdaptiveDraftShortlist {
     pub(super) fn new(head: &Matrix, rows: usize) -> Self {
         let n = rows / 4;
         let mut s = Self {
+            vocab_groups: head.rows / 4,
+            curated: Vec::with_capacity((n / 4).min(256)),
             groups: Vec::with_capacity(n),
             recent: VecDeque::with_capacity(n),
             bits: vec![0; (head.rows / 4).div_ceil(64)],
@@ -67,32 +71,65 @@ impl AdaptiveDraftShortlist {
         s
     }
 
+    /// Reserve at most one quarter of the budget for syntax groups.
+    /// Leave at least one rotating group even on tiny test heads.
+    pub fn curate(&mut self, ids: &[u32]) {
+        self.curated.clear();
+        let n = self.rows() / 4;
+        for &id in ids.iter().take(256) {
+            if self.curated.len() >= n / 4 {
+                break;
+            }
+            let g = id as usize / 4;
+            if g >= n / 2 && g < self.vocab_groups && !self.curated.contains(&g) {
+                self.curated.push(g)
+            }
+        }
+    }
+
     pub fn reset(&mut self, tokens: &[u32]) {
         let n = self.scratch.scores.len() / 4;
         self.groups.clear();
         self.groups.extend(0..n);
         self.bits.fill(0);
-        for i in 0..n {
+        self.recent.clear();
+        self.dirty = false;
+        for i in 0..n / 2 {
             self.bits[i / 64] |= 1 << (i % 64);
         }
-        self.recent.clear();
-        self.recent.extend((n / 2..n).rev());
-        self.dirty = false;
+        // Pin before filling the rotating partition. A high curated group
+        // cannot accidentally evict a later pin inside the original prefix.
+        for &g in &self.curated {
+            self.bits[g / 64] |= 1 << (g % 64);
+            self.dirty |= g >= n;
+        }
+        let rotating = n - n / 2 - self.curated.len();
+        for g in n / 2..n {
+            if self.recent.len() == rotating {
+                break;
+            }
+            if self.bits[g / 64] & (1 << (g % 64)) == 0 {
+                self.bits[g / 64] |= 1 << (g % 64);
+                self.recent.push_front(g);
+            }
+        }
         self.observe(tokens);
     }
 
     pub fn contains(&self, id: u32) -> bool {
         let g = id as usize / 4;
-        self.bits[g / 64] & (1 << (g % 64)) != 0
+        g < self.vocab_groups && self.bits[g / 64] & (1 << (g % 64)) != 0
     }
 
     pub fn observe(&mut self, tokens: &[u32]) {
         for &id in tokens {
-            if self.contains(id) {
+            let g = id as usize / 4;
+            if g >= self.vocab_groups || self.contains(id) {
                 continue;
             }
-            let g = id as usize / 4;
-            let old = self.recent.pop_front().unwrap();
+            let Some(old) = self.recent.pop_front() else {
+                break;
+            };
             self.bits[old / 64] &= !(1 << (old % 64));
             self.recent.push_back(g);
             self.bits[g / 64] |= 1 << (g % 64);
@@ -105,7 +142,7 @@ impl AdaptiveDraftShortlist {
     pub fn learn(&mut self, row: &[f32]) {
         let mut top = [(f32::NEG_INFINITY, 0); 4];
         for (id, &v) in row.iter().enumerate() {
-            if v <= top[3].0 {
+            if !v.is_finite() || v <= top[3].0 {
                 continue;
             }
             let mut j = 3;

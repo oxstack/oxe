@@ -8,6 +8,7 @@ pub mod leviathan;
 pub mod memory;
 pub mod plan;
 pub mod receipt;
+pub mod spec_policy;
 pub mod state;
 pub mod tape;
 pub mod telemetry;

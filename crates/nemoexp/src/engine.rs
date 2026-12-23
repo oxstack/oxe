@@ -1052,6 +1052,12 @@ impl NemoSession {
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
     }
+    pub fn curate_draft_vocab(&mut self, ids: &[u32]) {
+        if let Some(list) = &mut self.adaptive {
+            list.curate(ids);
+            list.reset(&self.tokens);
+        }
+    }
     pub fn counters(&self) -> (u64, u64) {
         self.counts
     }
@@ -2128,7 +2134,23 @@ impl NemoSession {
         limit: usize,
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
     ) -> Result<(Vec<u32>, Batch)> {
-        self.timed(|this| this.burst_checked(token, copy, limit, tail))
+        self.burst_gated(token, copy, limit, tail, |_, _, _| true)
+            .map(|(extra, rows, _)| (extra, rows))
+    }
+
+    /// Additional request-local veto for sequential MTP only. Copy and
+    /// accelerator proposals still go through the same target verifier.
+    /// The final flag reports a sequential MTP attempt, even if the first
+    /// row failed the native confidence check before reaching `allow`.
+    pub fn burst_gated(
+        &mut self,
+        token: u32,
+        copy: (&[u32], bool),
+        limit: usize,
+        tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
+        allow: impl FnMut(u32, f64, usize) -> bool + Send,
+    ) -> Result<(Vec<u32>, Batch, bool)> {
+        self.timed(|this| this.burst_checked(token, copy, limit, tail, allow))
     }
 
     pub fn row_gate(&self) -> impl Fn(usize, f64, f64) -> bool + use<> {
@@ -2161,7 +2183,8 @@ impl NemoSession {
         proposal: (&[u32], bool),
         limit: usize,
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
-    ) -> Result<(Vec<u32>, Batch)> {
+        allow: impl FnMut(u32, f64, usize) -> bool + Send,
+    ) -> Result<(Vec<u32>, Batch, bool)> {
         let copy = proposal.0;
         self.check(&[token])?;
         let cap = if copy.len() > 7 && !proposal.1 && !self.graph.shared.plan.fleet {
@@ -2231,16 +2254,27 @@ impl NemoSession {
         self.graph.stats.prefilling = false;
         // MTP drafts one row at a time. Confidence gates and fused tails
         // can change the actual verify width in either direction.
-        let propose =
-            || self.propose_with_tail(cache, token, proposal, (room, draft), |_, _| Ok(true), tail);
+        let propose = || {
+            self.propose_with_tail(
+                cache,
+                token,
+                proposal,
+                (room, draft),
+                |_, _| Ok(true),
+                (tail, allow),
+            )
+        };
         let proposed = if copy.is_empty() && draft > 0 {
             shared.pool.install(propose)?
         } else {
             propose()?
         };
-        shared
+        // VTCM proposals can populate `mtp` but never pay for a sequential attempt.
+        let ran_mtp = proposed.attempts != 0;
+        let (extra, rows) = shared
             .verify_pool(proposed.tokens.len())
-            .install(|| self.verify_burst(cache, copy, proposed))
+            .install(|| self.verify_burst(cache, copy, proposed))?;
+        Ok((extra, rows, ran_mtp))
     }
     /// Generate only draft IDs. No proposal KV survives this call.
     pub fn batch_draft(&mut self, anchor: u32, depth: usize) -> Result<Vec<u32>> {
@@ -2272,7 +2306,7 @@ impl NemoSession {
                 (copy, false),
                 (room, self.depth.min(self.graph.shared.mtp_max)),
                 |_, _| Ok(true),
-                |_, _| (Vec::new(), false),
+                (|_, _| (Vec::new(), false), |_, _, _| true),
             )
             .map(|draft| draft.tokens);
         // Fleet proposals have no local commit transaction.
@@ -2286,7 +2320,10 @@ impl NemoSession {
         proposal: (&[u32], bool),
         (room, draft): (usize, usize),
         mut prepare_embedding: impl FnMut(&mut Graph, u32) -> Result<bool>,
-        tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool),
+        (tail, mut allow): (
+            impl FnOnce(&[u32], usize) -> (Vec<u32>, bool),
+            impl FnMut(u32, f64, usize) -> bool,
+        ),
     ) -> Result<DraftProposal> {
         let base = self.tokens.len();
         let mut t = Vec::with_capacity(1 + room);
@@ -2417,6 +2454,7 @@ impl NemoSession {
                                 && self.control.worth_verifying(i, survival)
                         }
                     };
+                    let passed = passed && allow(best, *prob, room.min(draft));
                     let elapsed = paid.elapsed();
                     self.graph.stats.draft_time += elapsed;
                     self.control

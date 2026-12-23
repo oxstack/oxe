@@ -291,6 +291,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_LATIN_VOCAB_ONLY", Kind::Bool01),
     ("OXE_QWEN4_LATIN_VOCAB_ONLY", Kind::Bool01),
     ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", Kind::Uint(0, u64::MAX)),
+    ("OXE_NEMO_CURATED", Kind::Bool01),
     ("OXE_NEMO_LMHEAD_EARLY_DROP", Kind::Bool01),
     ("OXE_NEMO_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_QWEN4_VTCM_DRAFTER", VTCM_PACK),
@@ -759,6 +760,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_ROUTE_REPAIR", Kind::Word(&["auto", "0", "1"])),
     ("OXE_SPEC_TREE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_SPEC_HORIZON", Kind::Word(&["auto", "0", "1"])),
+    ("OXE_SPEC_SERIES", Kind::Bool01),
     (
         "OXE_SPEC_2BLOCK",
         Kind::Word(&["0", "1", "true", "false", "yes", "no", "on", "off"]),
@@ -1388,6 +1390,8 @@ fn adaptive_and_rewind_settings() {
 #[test]
 fn boolean_switches() {
     for key in [
+        "OXE_SPEC_SERIES",
+        "OXE_NEMO_CURATED",
         "OXE_NPU_FULL_HOT",
         "OXE_NEMO_EXPERT_RENDEZVOUS",
         "OXE_QWEN4_HYBRID_COHORT",

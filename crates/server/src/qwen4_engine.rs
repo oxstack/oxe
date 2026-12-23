@@ -3318,6 +3318,7 @@ pub struct Qwen4Engine {
     spec_drafted: u64,
     spec_accepted: u64,
     spec_cost: ModeSpecCost,
+    draft_round: Option<Box<crate::series::Round>>,
     horizon: bool,
     auto_horizon: bool,
     spec_tree: horizon::TreeMode,
@@ -4248,6 +4249,7 @@ impl Qwen4Engine {
             spec_drafted: 0,
             spec_accepted: 0,
             spec_cost,
+            draft_round: None,
             horizon: horizon::enabled(),
             auto_horizon: false,
             spec_tree: horizon::TreeMode::from_env(),
@@ -5149,7 +5151,9 @@ impl Qwen4Engine {
                 }
             });
 
-            if adaptive && linear_copy_hit.is_some() {
+            // A caller-supplied linear block already won arbitration. An
+            // episodic veto must not turn it into an implicit neural launch.
+            if adaptive && triple.is_none() && linear_copy_hit.is_some() {
                 df.episodic
                     .filter_copy(df.sam.tokens(), token, &mut df.sam_draft_buf);
             }
@@ -6640,14 +6644,18 @@ impl Qwen4Engine {
             metal_steps || resident_cpu,
             sampler.is_some() || choose.is_some() || triple.is_some(),
         );
-        let mut copies = self.lookup.native_copies(
-            pos,
-            token,
-            copy_cap,
-            self.sam_scope.as_ref(),
-            &self.lexicon,
-            wide_greedy,
-        );
+        let mut copies = if triple.is_some() {
+            [None, None]
+        } else {
+            self.lookup.native_copies(
+                pos,
+                token,
+                copy_cap,
+                self.sam_scope.as_ref(),
+                &self.lexicon,
+                wide_greedy,
+            )
+        };
         let ready = self.lookup.sources.ready.take();
         let mut hint = if wide_greedy && copy_cap >= 4 && self.lookup.toks.len() == pos {
             ready
@@ -6678,19 +6686,20 @@ impl Qwen4Engine {
         let mut ran_mtp_root = false;
         let can_probe = mtp_best.is_some() && triple.is_none() && vdraft.is_none();
         let mut cold_tiny = false;
-        let mut fallback = if hint.is_none() && copies.iter().all(Option::is_none) {
-            let ready = self.lookup.cooldown == 0;
-            let mut proposal = self.lookup.propose_matched(token, pl_max);
-            if ready && can_probe && proposal.0.is_empty() {
-                if let Some(ids) = self.lookup.cold_tiny(token, pl_max) {
-                    proposal = (ids, 3);
-                    cold_tiny = true;
+        let mut fallback =
+            if triple.is_none() && hint.is_none() && copies.iter().all(Option::is_none) {
+                let ready = self.lookup.cooldown == 0;
+                let mut proposal = self.lookup.propose_matched(token, pl_max);
+                if ready && can_probe && proposal.0.is_empty() {
+                    if let Some(ids) = self.lookup.cold_tiny(token, pl_max) {
+                        proposal = (ids, 3);
+                        cold_tiny = true;
+                    }
                 }
-            }
-            proposal
-        } else {
-            (Vec::new(), 0)
-        };
+                proposal
+            } else {
+                (Vec::new(), 0)
+            };
         // Probe once. Keep the root KV and top-k for the normal tree/chain on disagreement.
         let short = hint.map_or_else(
             || {
@@ -7044,6 +7053,10 @@ impl Qwen4Engine {
                     }
                 }
                 let (toks_i, probs_i) = if i == 0 {
+                    // A root probe alone can also feed a tree or a prompt copy.
+                    if let Some(round) = &mut self.draft_round {
+                        round.ran_mtp = true;
+                    }
                     (rtoks, rprobs)
                 } else if split {
                     // Both children attend to the verified history plus the
@@ -7147,13 +7160,20 @@ impl Qwen4Engine {
                     {
                         break;
                     }
-                    greedy_bins[i] = bin;
-                    greedy_len = i + 1;
                 } else if p0_step < MTP_PROB_FLOOR
                     || next_cum < MTP_CUM_PROB_FLOOR
                     || (i > 0 && next_cum < required)
                 {
                     break;
+                }
+                if let Some(round) = &mut self.draft_round {
+                    if !round.offer(toks_i[0] as u32, f64::from(probs_i[0]), k_chain) {
+                        break;
+                    }
+                }
+                if calibrate {
+                    greedy_bins[i] = bin;
+                    greedy_len = i + 1;
                 }
                 // Record zero-draft-cost sibling candidates that clear the sibling probability floor.
                 for r in 1..MTP_TREE_TOPK {
@@ -7684,6 +7704,9 @@ impl Qwen4Engine {
 }
 
 impl Engine for Qwen4Engine {
+    fn swap_draft_round(&mut self, round: &mut Option<Box<crate::series::Round>>) {
+        std::mem::swap(&mut self.draft_round, round);
+    }
     type Snapshot = Qwen4Snapshot;
     fn n_ctx(&self) -> usize {
         self.context
@@ -8349,6 +8372,10 @@ impl Engine for Qwen4Engine {
     fn linear_capable(&self) -> bool {
         self.spec_enabled && self.verify_cap() >= 3 && self.extent.is_none()
     }
+    fn linear_draft_limit(&self) -> usize {
+        let rows = if self.dflash2.is_some() { 25 } else { 16 };
+        self.verify_cap().min(rows).saturating_sub(1)
+    }
     fn decode_linear(
         &mut self,
         block: &[u32],
@@ -8361,8 +8388,7 @@ impl Engine for Qwen4Engine {
         {
             return Ok(None);
         }
-        let limit = if self.dflash2.is_some() { 25 } else { 16 };
-        let block = &block[..block.len().min(self.verify_cap()).min(limit)];
+        let block = &block[..block.len().min(1 + self.linear_draft_limit())];
         Ok(self
             .run_spec_cycle(Some(block), block[0], retain, None, 0, None)?
             .map(|(e, m, g)| {

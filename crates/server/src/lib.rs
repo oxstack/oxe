@@ -43,6 +43,7 @@ pub mod qwen4_engine;
 pub mod responses;
 pub mod routing;
 pub mod sampling;
+pub mod series;
 pub mod service;
 mod telemetry;
 // Exercise the pure Rust planner even when native graph kernels are unavailable.
