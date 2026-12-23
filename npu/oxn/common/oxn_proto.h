@@ -68,6 +68,7 @@ enum oxn_op {
     OXN_OP_BF16_GEMM = 32,
     OXN_OP_CAP_INFO = 33, /* [ABI, page 0..1] -> eight words in v[0..7] */
     OXN_OP_POWER_PROFILE = 34, /* [profile] -> DCVS and HMX vote results */
+    OXN_OP_RMS_QUANT = 36, /* private batch producer, followed by tiled W8A8 */
     OXN_OP_RING_DRAIN = 35, /* [slot, epoch, first, count, cancel] */
     OXN_OP_FITQ2_MOE = 31,
     OXN_OP_FITQ2_GEMM = 30, /* see FITQ2 wire contract below */
@@ -212,6 +213,7 @@ enum {
 #define OXN_CAP2_RING_DOORBELL 2u
 #define OXN_CAP2_CAP_INFO 4u
 #define OXN_CAP2_MOE_YCOL 8u
+#define OXN_CAP2_RMS_QUANT 16u
 #define OXN_POWER_PREFILL_BURST 1u
 #define OXN_POWER_DECODE_QUIET 0u
 struct oxn_cap_info {
@@ -460,12 +462,16 @@ struct oxn_cmd {
  * halving 3x3, halving 1x1, or four folded 2x2 upsample phases. */
 #define OXN_VAE_BAND_V1 0x56414504u
 #define OXN_VAE_RESBLOCK_V1 0x56414505u
+#define OXN_VAE_GRAPH_V1 0x56414506u
 static inline int oxn_vae_layout(uint32_t width, uint32_t shape, uint32_t bytes[3]) {
     uint32_t k = shape & 65535u, half = (shape >> 23) & 1, kind = (shape >> 16) & 127, count = 1 + (shape >> 24);
     if (count > 32) return 0;
-    if ((k != 128 && k != 256 && k != 512) || kind > 5 || (kind >= 4 && !half) || !width || width % 64 ||
+    if ((k != 128 && k != 256 && k != 512) || kind > 8 || (kind >= 4 && !half) || !width || width % 64 ||
         width > (kind >= 3 ? 131072u : 262144u) / k ||
         ((kind == 1 || kind == 2) && k == 128)) return 0;
+    /* 6 interleaves folded phases. 7 emits row moments, 8 consumes a skip. */
+    unsigned op = kind;
+    if (kind == 6) kind = 3;
     uint32_t rows = width*k > 131072u || kind == 3 ? 4 : 8;
     uint32_t out = kind == 1 || kind == 2 ? k/2 : k;
     uint32_t phases = kind == 3 ? 4 : 1;
@@ -473,8 +479,10 @@ static inline int oxn_vae_layout(uint32_t width, uint32_t shape, uint32_t bytes[
     bytes[0] = count*((rows+2)*width*k + half*8*phases*out);
     if (kind >= 4)
         bytes[0] = count*((kind == 5 ? 36u : 20u)*width*k + 12*k + 128);
+    if (op >= 7)
+        bytes[0] = count*((op == 8 ? 36u : 20u)*width*k + 16*k + 128);
     bytes[1] = phases*(taps*k+24)*out;
-    bytes[2] = count*phases*(3-half)*rows*width*out;
+    bytes[2] = count*phases*(3-half)*rows*width*out + (op >= 7 ? count*rows*8*k : 0);
     return 1;
 }
 

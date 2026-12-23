@@ -74,7 +74,7 @@ struct oxn_sess {
     int handle_open;
     int poll_mode;                           /* 1 if RPC_POLL_QOS enabled on this session */
     uint32_t vtcm;
-    uint32_t caps;
+    uint32_t caps, caps2;
     uint32_t nbuf;                           /* buffers in slot order: slot i == bufs[i] */
     struct oxn_buf bufs[OXN_MAX_SLOTS];
     struct oxn_slot_view sv[OXN_MAX_SLOTS];  /* mapped slots, for oxn_gemm_check */
@@ -690,6 +690,13 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
                     sc = oxn_hc_chain_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
                     y_slot = sub->a[OXN_HC_Y_SLOT];
                     break;
+                case OXN_OP_RMS_QUANT:
+                    if (!(h->s[si].caps2 & OXN_CAP2_RMS_QUANT))
+                        return fail(NULL, err, errlen, "BATCH: missing RMS_QUANT capability");
+                    sc = oxn_rms_check(sub->a, h->s[si].sv, a[OXN_BATCH_FLAGS]);
+                    if (!sc && h->s[si].bufs[sub->a[2]].fd == cbuf->fd) sc = OXN_E_BATCH_ARGS;
+                    y_slot = sub->a[4];
+                    break;
                 case OXN_OP_GEMM_W8A8:
                     if ((sub->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_X_NONNEG) &&
                         !(h->s[si].caps & OXN_CAP_W8A8_XU8))
@@ -933,6 +940,7 @@ static int session_start(struct oxn_host * h, int si, int n_sessions, char * err
     if (raw_cmd(h, si, OXN_OP_START, sa, 3, &r, NULL, err, errlen, 1)) return -7;
     h->s[si].vtcm = r.v[0];
     h->s[si].caps = r.v[6];
+    h->s[si].caps2 = r.v[7];
     if (r.v[1] != 1) {
         set_err(err, errlen, "session %d: START reports HMX %u (need 1)", si, (unsigned) r.v[1]);
         return -8;

@@ -6382,3 +6382,121 @@ void oxn_hvx_w8a8_cert_worker(void *ctx, uint32_t tid, uint32_t nw) {
         y[i*4+3] = d;
     }
 }
+
+struct rms_job {
+    HVX_Vector *tiles;
+    const HVX_Vector *gamma;
+    unsigned pairs, chunks;
+};
+
+// K is a power of two. Reduce each row independently before rounding to
+// FP16. The consuming W8A8 prep worker performs the dynamic INT8 pack.
+static inline HVX_Vector rms_inverse(float sum, unsigned chunks) {
+    union { float f; uint32_t u; } x = {.f=sum}, scale;
+    scale.u = (127u - 5u - __builtin_ctz(chunks)) << 23;
+    x.f = x.f * scale.f + 1e-6f;
+    // Match two separately rounded FP32 operations, sqrt then reciprocal.
+    // Epsilon and finite half inputs keep the mean square normal. Compute
+    // the root one base-four digit at a time, retaining the remainder.
+    int e = (int)(x.u >> 23) - 127;
+    uint32_t mant = (x.u & 0x7fffffu) | 0x800000u;
+    uint64_t rad = (uint64_t)mant << (23 + (e & 1));
+    uint32_t root = 0, rem = 0;
+    for (int i = 46; i >= 0; i -= 2) {
+        rem = (rem << 2) | ((rad >> i) & 3);
+        root <<= 1;
+        unsigned trial = 2*root + 1;
+        if (rem >= trial) { rem -= trial; ++root; }
+    }
+    root += rem > root;
+    // Round 2^47 / root. A halfway tie would require an odd divisor
+    // of a power of two, so there is no tie in this mantissa range.
+    uint32_t q = 0;
+    rem = 1u << 23;
+    for (unsigned i = 0; i < 25; ++i) {
+        q <<= 1;
+        if (rem >= root) { rem -= root; ++q; }
+        rem <<= 1;
+    }
+    q += rem > root;
+    return Q6_V_vsplat_R(((125u - (e >> 1)) << 23) + q);
+}
+
+static __attribute__((noinline)) void w8a8_rms_worker(void *arg, uint32_t tid, uint32_t nw) {
+    struct rms_job *j = arg;
+    for (unsigned r = tid; r < j->pairs; r += nw) {
+        HVX_Vector *p = j->tiles + (r/16)*16*j->chunks + r%16;
+        // Quantization boundaries amplify even a single reduction-order
+        // difference. Match the host's ascending FP32 accumulation.
+        float even = 0, odd = 0;
+        for (unsigned k = 0; k < j->chunks; ++k) {
+            // Widen the magnitude bits before squaring. Multiplying
+            // half lanes in qfloat shifts some half rounding boundaries.
+            HVX_Vector v = Q6_V_vand_VV(p[16*k], Q6_Vh_vsplat_R(0x7fff));
+            HVX_Vector bias = Q6_V_vsplat_R(112 << 23);
+            union { HVX_Vector v; float f[32]; } l, h;
+            l.v = Q6_Vw_vadd_VwVw(bias,Q6_Vw_vasl_VwR(Q6_V_vand_VV(v,Q6_V_vsplat_R(32767)),13));
+            h.v = Q6_Vw_vadd_VwVw(bias,Q6_Vuw_vlsr_VuwR(Q6_V_vand_VV(v,Q6_V_vsplat_R(0x7fff0000)),3));
+            for (unsigned i = 0; i < 32; ++i) {
+                float x=l.f[i], y=h.f[i];
+                if (x < 0x1p-14f) x = x + x - 0x1p-14f;
+                if (y < 0x1p-14f) y = y + y - 0x1p-14f;
+                even += x*x;
+                odd += y*y;
+            }
+        }
+        HVX_Vector a = rms_inverse(even, j->chunks);
+        HVX_Vector b = rms_inverse(odd, j->chunks);
+        for (unsigned k = 0; k < j->chunks; ++k) {
+            HVX_VectorPair v = Q6_Wqf32_vmpy_VhfVhf(p[16*k], Q6_Vh_vsplat_R(0x3c00));
+            HVX_Vector lo = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(v)), a);
+            HVX_Vector hi = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(v)), b);
+            lo = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(lo), j->gamma[k]);
+            hi = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(hi), j->gamma[k]);
+            // A qfloat product can land on the opposite side of a half
+            // midpoint. Replay only vectors near a rounding boundary.
+            HVX_Vector l = Q6_Vsf_equals_Vqf32(lo), h = Q6_Vsf_equals_Vqf32(hi);
+            HVX_Vector mask = Q6_V_vsplat_R(8191), mid = Q6_V_vsplat_R(4096);
+            HVX_Vector dl = Q6_Vw_vabs_Vw(Q6_Vw_vsub_VwVw(Q6_V_vand_VV(l,mask),mid));
+            HVX_Vector dh = Q6_Vw_vabs_Vw(Q6_Vw_vsub_VwVw(Q6_V_vand_VV(h,mask),mid));
+            HVX_Vector dist = Q6_Vw_vmin_VwVw(dl,dh);
+            for (unsigned i = 64; i >= 4; i >>= 1)
+                dist = Q6_Vw_vmin_VwVw(dist,Q6_V_vror_VR(dist,i));
+            if (Q6_R_vextract_VR(dist,0) <= 8) {
+                union { HVX_Vector v; uint16_t bits[64]; } tmp = {p[16*k]};
+                union { HVX_Vector v; float f[32]; } g = {j->gamma[k]}, u = {a}, w = {b};
+                for (unsigned i = 0; i < 32; ++i) {
+                    tmp.bits[2*i] = oxn_f2h(oxn_h2f(tmp.bits[2*i])*u.f[0]*g.f[i]);
+                    tmp.bits[2*i+1] = oxn_f2h(oxn_h2f(tmp.bits[2*i+1])*w.f[0]*g.f[i]);
+                }
+                p[16*k] = tmp.v;
+            } else {
+                p[16*k] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
+            }
+        }
+    }
+}
+
+int oxn_rms_quant(struct oxn_hvx_pool *pool, dma_queue *dq, uint8_t *base, uint8_t *edge,
+                  const uint8_t *x, const uint8_t *gamma, unsigned t, unsigned k, unsigned verify) {
+    unsigned bytes = 2*t*k;
+    if (!dma_queue_push(dq, dma_make_data(edge, x), bytes, bytes, bytes, 1)) return OXN_GEMM_EDMA;
+    dma_queue_pop(dq);
+    if (!dma_queue_push(dq, dma_make_data(base, gamma), 4*k, 4*k, 4*k, 1)) return OXN_GEMM_EDMA;
+    dma_queue_pop(dq);
+    asm volatile("syncht" ::: "memory");
+    struct rms_job job = {(HVX_Vector *)edge, (HVX_Vector *)base, t/2, k/32};
+    oxn_hvx_pool_submit(pool, w8a8_rms_worker, &job);
+    oxn_hvx_pool_wait(pool);
+    asm volatile("syncht" ::: "memory");
+    if (verify) {
+        // Gamma is dead. Reuse the head for the host's FP16 reference.
+        if (!dma_queue_push(dq, dma_make_data(base, gamma+4*k), bytes, bytes, bytes, 1))
+            return OXN_GEMM_EDMA;
+        dma_queue_pop(dq);
+        asm volatile("syncht" ::: "memory");
+        for (unsigned i = 0; i < bytes/2; ++i)
+            if (((uint16_t *)edge)[i] != ((uint16_t *)base)[i]) return OXN_GEMM_EDIM;
+    }
+    return 0;
+}

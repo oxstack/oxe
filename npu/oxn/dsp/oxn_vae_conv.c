@@ -131,14 +131,23 @@ failed:
 // The two shifted views are scratch until the packed center is ready.
 struct resblock {
     HVX_Vector *raw, *packed, *params;
-    unsigned pitch, k, padding, inv;
+    unsigned pitch, k, padding, inv, wide;
     unsigned peak[OXN_POOL_MAX_WORKERS];
 };
+
+// Channel pairs are stored even lanes first, then odd lanes.
+static inline HVX_Vector affine32(HVX_Vector v, const HVX_Vector *a, const HVX_Vector *b) {
+    HVX_VectorPair x = Q6_Wqf32_vmpy_VhfVhf(v, Q6_Vh_vsplat_R(0x3c00));
+    HVX_Vector lo = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(x)), a[0]);
+    HVX_Vector hi = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(x)), a[1]);
+    return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_Vqf32Vsf(hi, b[1]),
+                                                Q6_Vqf32_vadd_Vqf32Vsf(lo, b[0])));
+}
 
 static __attribute__((noinline)) void vae_norm_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct resblock *s = arg;
     unsigned stride = s->pitch / 64, groups = s->k / 64;
-    const HVX_Vector *a = s->params + s->k / 16, *b = a + groups;
+    const HVX_Vector *a = s->params + s->k / 16, *b = a + groups * (1 + s->wide);
     HVX_Vector peak = Q6_V_vzero();
     for (unsigned row = tid; row < 10; row += nw) {
         int pad = (!row && (s->padding & 1)) || (row == 9 && (s->padding & 2));
@@ -149,8 +158,8 @@ static __attribute__((noinline)) void vae_norm_worker(void *arg, uint32_t tid, u
                 continue;
             }
             unsigned c = j % groups;
-            HVX_Vector x = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(p[0], a[c]), b[c]));
-            HVX_Vector y = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(p[1], a[c+1]), b[c+1]));
+            HVX_Vector x = s->wide ? affine32(p[0], a + 2*c, b + 2*c) : Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(p[0], a[c]), b[c]));
+            HVX_Vector y = s->wide ? affine32(p[1], a + 2*c+2, b + 2*c+2) : Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(p[1], a[c+1]), b[c+1]));
             HVX_VectorPair sig = oxn_moe_sigmoid_hf_pair(x, y);
             p[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(x, Q6_V_lo_W(sig)));
             p[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(y, Q6_V_hi_W(sig)));
@@ -184,6 +193,7 @@ static __attribute__((noinline)) void vae_pack_worker(void *arg, uint32_t tid, u
                 HVX_Vector shift = Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(24), exponent);
                 HVX_Vector twice = Q6_Vh_vlsr_VhVh(mant, Q6_Vh_vmin_VhVh(shift, Q6_Vh_vsplat_R(15)));
                 HVX_Vector q = Q6_Vh_vavg_VhVh_rnd(twice, Q6_V_vzero());
+                q = Q6_Vh_vmin_VhVh(q, Q6_Vh_vsplat_R(127));
                 v[r] = Q6_V_vxor_VV(Q6_Vh_vsub_VhVh(Q6_V_vxor_VV(q, sign), sign), offset);
             }
             HVX_Vector lo = Q6_Vb_vshuffe_VbVb(v[1], v[0]);
@@ -198,7 +208,7 @@ static __attribute__((noinline)) void vae_pack_worker(void *arg, uint32_t tid, u
 struct readout {
     const HVX_Vector *src, *scale, *bias;
     HVX_Vector *dst;
-    unsigned tiles, groups, residual;
+    unsigned tiles, groups, residual, interleave;
 };
 
 // Each task converts two adjacent channel tiles into 64 complete NHWC
@@ -222,15 +232,44 @@ static __attribute__((noinline)) void vae_readout_worker(void *arg, uint32_t tid
             for (unsigned i = 0; i < 2; ++i) {
                 HVX_VectorPair rows = Q6_W_vdeal_VVR(pairs[1][i], pairs[0][i], -2);
                 unsigned off = ((64*x + 4*m + 2*i) * s->groups + c) / 2;
+                if (s->interleave)
+                    off = (64*x + 4*m + 2*i) * s->groups + c/2;
                 if (s->residual) {
                     HVX_Vector lo = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(Q6_V_lo_W(rows), s->dst[off]));
                     HVX_Vector hi = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(Q6_V_hi_W(rows), s->dst[off + s->groups/2]));
                     rows = Q6_W_vcombine_VV(hi, lo);
                 }
                 s->dst[off] = Q6_V_lo_W(rows);
-                s->dst[off + s->groups/2] = Q6_V_hi_W(rows);
+                s->dst[off + (s->interleave ? s->groups : s->groups/2)] = Q6_V_hi_W(rows);
             }
         }
+    }
+}
+
+struct moments {
+    HVX_Vector *row, *dst;
+    unsigned width, groups;
+};
+
+// The row is still live in VTCM. Emit FP32 channel sums followed by
+// sums of squares, without reloading the intermediate from DDR.
+static __attribute__((noinline)) void vae_stats_worker(void *arg, uint32_t tid, uint32_t nw) {
+    struct moments *s = arg;
+    for (unsigned c = tid; c < s->groups; c += nw) {
+        HVX_Vector a = Q6_V_vzero(), b = a, aa = a, bb = a;
+        for (unsigned x = 0; x < s->width; ++x) {
+            HVX_Vector v = Q6_Vh_vshuff_Vh(s->row[x*s->groups+c]);
+            HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(v, Q6_Vh_vsplat_R(0x3c00));
+            HVX_VectorPair sq = Q6_Wqf32_vmpy_VhfVhf(v, v);
+            a = Q6_Vqf32_vadd_Vqf32Vqf32(a, Q6_V_lo_W(p));
+            b = Q6_Vqf32_vadd_Vqf32Vqf32(b, Q6_V_hi_W(p));
+            aa = Q6_Vqf32_vadd_Vqf32Vqf32(aa, Q6_V_lo_W(sq));
+            bb = Q6_Vqf32_vadd_Vqf32Vqf32(bb, Q6_V_hi_W(sq));
+        }
+        s->dst[2*c] = Q6_Vsf_equals_Vqf32(a);
+        s->dst[2*c+1] = Q6_Vsf_equals_Vqf32(b);
+        s->dst[2*(c+s->groups)] = Q6_Vsf_equals_Vqf32(aa);
+        s->dst[2*(c+s->groups)+1] = Q6_Vsf_equals_Vqf32(bb);
     }
 }
 
@@ -239,6 +278,9 @@ static __attribute__((noinline)) void vae_readout_worker(void *arg, uint32_t tid
 int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_t *input, uint8_t *weights,
                  uint8_t *output, unsigned width, unsigned shape) {
     unsigned half = (shape >> 23) & 1, kind = (shape >> 16) & 127, count = 1 + (shape >> 24), k = shape & 65535;
+    unsigned interleave = kind == 6, wide = kind >= 7, stats = wide ? 8*k : 0;
+    if (interleave) kind = 3;
+    if (wide) kind -= 3;
     unsigned n = kind == 1 || kind == 2 ? k / 2 : k;
     unsigned phases = kind == 3 ? 4 : 1, taps = kind == 3 ? 4 : kind == 2 ? 1 : 9;
     unsigned out_pitch = width * n;
@@ -263,18 +305,24 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
     unsigned skip = kind == 2 ? pitch : 0, load = plane - 2 * skip;
     // Alternate center planes. Both shifted planes are rebuilt in place.
     int fused = kind >= 4, residual = kind == 5;
-    unsigned meta = fused ? 12 * k + 128 : half * phases * n * 8, wire = (3 - half) * out_pitch;
+    unsigned meta = fused ? (12 + 4*wide) * k + 128 : half * phases * n * 8, wire = (3 - half) * out_pitch;
     if ((unsigned)(result - base) + (3 + 2*half)*out_pitch + meta > (8u << 20))
         return -1;
     uint8_t *converted = result + 3 * out_pitch;
-    uint8_t *params = converted + half * 2 * out_pitch;
-    uint8_t *extra = params + ((meta + 2047u) & ~2047u);
+    // The phase pair shares a single interleaved row. A statistics
+    // trailer extends each output row before rounding its slot to 2 KiB.
+    unsigned slot = ((wire * (1 + interleave) + stats + 2047u) & ~2047u);
+    unsigned used = (unsigned)((half ? converted : result) - base);
+    unsigned aligned_meta = (meta + 2047u) & ~2047u;
+    if (used + slot + aligned_meta > (8u << 20)) return -1;
+    uint8_t *params = base + used + slot;
+    uint8_t *extra = params + aligned_meta;
     // The widest 512-channel bands have room for just one output row.
     // Both wire layouts are multiples of the HMX tile alignment.
-    int pingpong = (unsigned)(extra - base) + wire <= (8u << 20);
+    int pingpong = !interleave && (unsigned)(extra - base) + slot <= (8u << 20);
     if (pingpong) {
-        params += wire;
-        extra += wire;
+        params += slot;
+        extra += slot;
     }
     int workers = half || kind != 2;
     unsigned nw = workers ? oxn_hvx_pool_enter(pool) : 0;
@@ -301,7 +349,7 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
         }
         if (fused) {
             struct resblock job = {(HVX_Vector *)(base + plane), (HVX_Vector *)base, (HVX_Vector *)params,
-                                   pitch, k, params[12*k], 0, {0}};
+                                   pitch, k, params[meta-128], 0, wide, {0}};
             oxn_hvx_pool_submit(pool, vae_norm_worker, &job);
             oxn_hvx_pool_wait(pool);
             unsigned peak = 0x1c00; // floor 1/256 keeps the reciprocal finite
@@ -334,7 +382,7 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
                                         load, load, load, 1))
             goto failed;
         for (unsigned i = 0; i < rows * phases; ++i) {
-            uint8_t *row = (half ? converted : result) + (pingpong && (i & 1) ? wire : 0);
+            uint8_t *row = (half ? converted : result) + (pingpong && (i & 1) ? slot : 0);
             unsigned y = i / phases, phase = i % phases;
             for (unsigned x = 0; x < width / 64; ++x) {
                 for (unsigned c = 0; c < groups; ++c) {
@@ -362,8 +410,10 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
                 asm volatile("syncht" ::: "memory");
             }
             if (residual) {
-                if (pingpong && i)
+                if (pingpong && i) {
                     dma_queue_pop(dq);
+                    asm volatile("syncht" ::: "memory");
+                }
                 if (!dma_queue_push(dq, dma_make_data(row, input + span + meta + i * wire), wire, wire, wire, 1))
                     goto failed;
                 dma_queue_pop(dq);
@@ -372,8 +422,15 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
             if (half) {
                 HVX_Vector *sc = (HVX_Vector *)params + phase * groups;
                 struct readout job = {(HVX_Vector *)result, sc, sc + phases * groups,
-                                      (HVX_Vector *)row, width / 64 * groups / 2, groups, residual};
+                                      (HVX_Vector *)(row + (interleave && (i & 1) ? 2*n : 0)), width / 64 * groups / 2, groups, residual, interleave};
                 oxn_hvx_pool_submit(pool, vae_readout_worker, &job);
+                oxn_hvx_pool_wait(pool);
+                asm volatile("syncht" ::: "memory");
+            }
+            if (interleave && !(i & 1)) continue;
+            if (stats) {
+                struct moments m = {(HVX_Vector *)row, (HVX_Vector *)(row + wire), width, k/64};
+                oxn_hvx_pool_submit(pool, vae_stats_worker, &m);
                 oxn_hvx_pool_wait(pool);
                 asm volatile("syncht" ::: "memory");
             }
@@ -383,8 +440,9 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
                 dma_queue_pop(dq);
                 asm volatile("syncht" ::: "memory");
             }
-            if (!dma_queue_push(dq, dma_make_data(output + i * wire, row),
-                                wire, wire, wire, 1))
+            unsigned transfer = wire * (1 + interleave) + stats;
+            if (!dma_queue_push(dq, dma_make_data(output + (i >> interleave) * transfer, row),
+                                transfer, transfer, transfer, 1))
                 goto failed;
             if (!pingpong || i + 1 == rows * phases) {
                 dma_queue_pop(dq);
@@ -392,7 +450,7 @@ int oxn_vae_band(uint8_t *base, struct oxn_hvx_pool *pool, dma_queue *dq, uint8_
             }
         }
         input += span + meta + residual * rows * wire;
-        output += rows * phases * wire;
+        output += rows * phases * (wire + stats);
     }
     if (workers)
         oxn_hvx_pool_leave(pool);

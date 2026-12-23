@@ -2761,7 +2761,13 @@ impl Backend for Emu {
             }
             if !matches!(
                 c.op,
-                OP_GEMM | OP_MOE_FFN | OP_HC_CHAIN | OP_GEMM_W8A8 | OP_ATTN | OP_DSA
+                OP_GEMM
+                    | OP_MOE_FFN
+                    | OP_HC_CHAIN
+                    | OP_GEMM_W8A8
+                    | OP_ATTN
+                    | OP_DSA
+                    | crate::OP_RMS_QUANT
             ) {
                 return Err(format!("BATCH[{i}]: unsupported sub-op {}", c.op));
             }
@@ -2823,6 +2829,48 @@ impl Backend for Emu {
                         flags: c.a[13],
                     },
                 ),
+                crate::OP_RMS_QUANT => {
+                    if !resident
+                        || c.a[2] == b.cmd_slot
+                        || i % 2 != 0
+                        || crate::ffn_edge_bytes(&emu.snapshot[i..i + 2], emu.vtcm).is_none()
+                    {
+                        return Err("invalid RMS_QUANT edge".into());
+                    }
+                    let (t, k) = (c.a[6] as usize, c.a[7] as usize);
+                    let input = |slot: u32, off: u32, bytes: usize| -> Result<&[u8], String> {
+                        let b = emu.sessions[session].get(slot as usize).ok_or("RMS slot")?;
+                        if bytes > b.len.saturating_sub(off as usize) {
+                            return Err("RMS span".into());
+                        }
+                        // SAFETY: checked mapped span. Only the separate private edge is written.
+                        Ok(unsafe { std::slice::from_raw_parts(b.ptr.add(off as usize), bytes) })
+                    };
+                    let x = input(c.a[0], c.a[1], 2 * t * k)?;
+                    let data = input(c.a[2], c.a[3], 4 * k + c.a[8] as usize * 2 * t * k)?;
+                    let (gamma, reference) = data.split_at(4 * k);
+                    if !emu.validating {
+                        let edge = emu.ffn_edge.as_mut().ok_or("missing RMS edge")?;
+                        for m in 0..t {
+                            let pos =
+                                |j: usize| 2 * ((m / 32 * k / 32 + j / 32) * 1024 + tile_idx(m, j));
+                            let value = |j| half_to_f32(u16_at(x, pos(j)));
+                            let scale = ((0..k).map(|j| value(j) * value(j)).sum::<f32>()
+                                / k as f32
+                                + 1e-6)
+                                .sqrt()
+                                .recip();
+                            for (j, g) in gamma.as_chunks::<4>().0.iter().enumerate() {
+                                let v = f32_to_half(value(j) * scale * f32::from_le_bytes(*g));
+                                edge[pos(j)..][..2].copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                        if !reference.is_empty() && reference != &edge[..2 * t * k] {
+                            return Err("RMS parity".into());
+                        }
+                    }
+                    Ok(GemmStats::default())
+                }
                 OP_GEMM_W8A8 => emu.gemm_w8a8_with_aux(
                     session,
                     &GemmW8a8Args {
@@ -4448,6 +4496,133 @@ mod tests {
             let b = v.to_le_bytes();
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), buf.ptr.add(byte_off + 2 * i), 2) };
         }
+    }
+
+    #[test]
+    fn rms_quant_edge() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        check_rms(&mut emu);
+        assert!(emu.ffn_edge.is_none());
+    }
+
+    #[cfg(all(feature = "device", target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    #[ignore = "attended v73 RMSNorm and W8A8 parity"]
+    fn rms_quant_live() {
+        check_rms(&mut crate::device::Device::open(1).unwrap());
+    }
+
+    fn check_rms(be: &mut dyn Backend) {
+        const T: usize = 64;
+        const K: usize = 512;
+        const O: usize = 256;
+        be.set_resmode(0, true).unwrap();
+        let mut seed = 713;
+        let weights: Vec<_> = (0..K * O).map(|_| rand_f(&mut seed, 0.125)).collect();
+        let mut packed = vec![0; w8a8_weight_bytes(O as u32, K as u32, 256)];
+        crate::wfmt::pack_w8a8_from_f32(&mut packed, &weights, O, K, 256, false);
+        let w = be.alloc(0, round_up(packed.len())).unwrap();
+        let gamma = be.alloc(0, round_up(4 * K + 2 * T * K)).unwrap();
+        let x = be.alloc(0, 2 * T * K).unwrap();
+        let y = be.alloc(0, 2 * T * O).unwrap();
+        let cmd = be.alloc(0, 4096).unwrap();
+        let scales: Vec<_> = (0..K).map(|i| 0.5 + (i % 5) as f32 * 0.125).collect();
+        let args = GemmW8a8Args {
+            x_slot: x.slot,
+            w_slot: w.slot,
+            y_slot: y.slot,
+            t: T as u32,
+            k: K as u32,
+            o: O as u32,
+            k_blk: 256,
+            flags: W8A8_F_X_TILES,
+            ..Default::default()
+        };
+        let pair = BatchCmd::rms_quant_pair(&args, gamma.slot, 0, be.vtcm_bytes()).unwrap();
+        for (idx, value) in [
+            (1, 1),
+            (2, u32::MAX),
+            (3, 1),
+            (4, u32::MAX),
+            (6, 0),
+            (7, 768),
+            (8, 2),
+            (13, 1),
+        ] {
+            let mut bad = pair;
+            bad[0].a[idx] = value;
+            assert!(crate::ffn_edge_bytes(&bad, 8 << 20).is_none());
+        }
+        // SAFETY: fresh exclusive mappings cover the packed bytes, 512
+        // aligned floats and two 64-byte commands respectively.
+        unsafe {
+            std::ptr::copy_nonoverlapping(packed.as_ptr(), w.ptr, packed.len());
+            std::ptr::copy_nonoverlapping(scales.as_ptr(), gamma.ptr.cast(), K);
+            std::ptr::copy_nonoverlapping(pair.as_ptr(), cmd.ptr.cast(), 2);
+        }
+        let input: Vec<_> = (0..T * K)
+            .map(|_| f32_to_half(rand_f(&mut seed, 2.)))
+            .collect();
+        let batch = BatchArgs {
+            cmd_slot: cmd.slot,
+            cmd_off: 0,
+            count: 2,
+            flags: crate::BATCH_F_VTCM_FFN,
+        };
+        assert!(BatchCmd::rms_quant_pair(&args, gamma.slot, 0, 2 << 20).is_none());
+        let mut norm = vec![0; T * K];
+        let mut plain = Vec::new();
+        let mut fused = Vec::new();
+        for iter in 0..12 {
+            let start = Instant::now();
+            for m in 0..T {
+                let pos = |j: usize| (m / 32 * K / 32 + j / 32) * 1024 + tile_idx(m, j);
+                let value = |j| half_to_f32(input[pos(j)]);
+                let inv = ((0..K).map(|j| value(j) * value(j)).sum::<f32>() / K as f32 + 1e-6)
+                    .sqrt()
+                    .recip();
+                for (j, &g) in scales.iter().enumerate() {
+                    norm[pos(j)] = f32_to_half(value(j) * inv * g);
+                }
+            }
+            write_u16(&x, 0, &norm);
+            be.gemm_w8a8(0, &args).unwrap();
+            plain.push(start.elapsed().as_micros());
+            let want = read_u16(&y, 0, T * O);
+            write_u16(&x, 0, &input);
+            write_u16(&y, 0, &vec![0; T * O]);
+            let start = Instant::now();
+            if iter == 0 {
+                write_u16(&gamma, 4 * K, &norm);
+                let mut checked = pair;
+                checked[0].a[8] = 1;
+                // SAFETY: the previous operation completed and the command mapping holds two records.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(checked.as_ptr(), cmd.ptr.cast(), 2);
+                }
+                be.batch(0, &batch).unwrap();
+                // SAFETY: synchronous completion releases the command mapping.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pair.as_ptr(), cmd.ptr.cast(), 2);
+                }
+                plain.clear();
+                continue;
+            }
+            be.batch(0, &batch).unwrap();
+            fused.push(start.elapsed().as_micros());
+            assert_eq!(read_u16(&x, 0, T * K), input);
+            let got = read_u16(&y, 0, T * O);
+            let max = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(max <= 1, "max output ULP {max}");
+        }
+        plain.sort_unstable();
+        fused.sort_unstable();
+        eprintln!("64x512x256 median_us host={} batch={}", plain[5], fused[5]);
     }
 
     fn assert_ycol(row: &[u16], col: &[u16], rows: usize, cols: usize) {
