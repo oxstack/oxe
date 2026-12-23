@@ -18872,19 +18872,32 @@ static void fg_share_pages(fg_ctx & a, fg_ctx & b) {
 #endif
 
 int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, float ** logits) {
-    const int lengths[8]={1,1,1,1,1,1,1,1};
-    int kept[8];
+    const int lengths[16]={1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
+    int kept[16];
     return fg_step_ragged(ctxs,tokens,lengths,count,nth,logits,kept,nullptr);
 }
 
+static int step_chats(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int count,int nth,float **logits,int *kept,float **hidden,int32_t *winners);
+
 int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int count,int nth,float **logits,int *kept,float **hidden) {
-    if(!ctxs || !tokens || !logits || !lengths || !kept || count<1 || count>8 || nth<1) return -1;
-    int starts[8],total=0;
-    unsigned bases[8];
+    return step_chats(ctxs,tokens,lengths,count,nth,logits,kept,hidden,nullptr);
+}
+
+int fg_step_winners(fg_ctx **ctxs,const int32_t *tokens,int count,int nth,int32_t *winners) {
+    if(!winners || count<2 || count>16) return -1;
+    int lengths[16],kept[16];
+    std::fill_n(lengths,count,1);
+    return step_chats(ctxs,tokens,lengths,count,nth,nullptr,kept,nullptr,winners);
+}
+
+static int step_chats(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int count,int nth,float **logits,int *kept,float **hidden,int32_t *winners) {
+    if(!ctxs || !tokens || (!logits && !winners) || !lengths || !kept || count<1 || count>16 || nth<1) return -1;
+    int starts[16],total=0;
+    unsigned bases[16];
     for(int i=0;i<count;++i) {
         auto *c=ctxs[i];
         int n=lengths[i];
-        if(!c || !logits[i] || c->m!=ctxs[0]->m || n<1 || n>17 || total+n>FG_GRAPH_SLOTS ||
+        if(!c || (!winners && !logits[i]) || c->m!=ctxs[0]->m || n<1 || n>17 || total+n>FG_GRAPH_SLOTS ||
            c->toks.size()+n>c->n_ctx || c->restore_failed || c->rs_dirty || c->pend.active) return -1;
         starts[i]=total;
         bases[i]=c->toks.size();
@@ -18903,7 +18916,7 @@ int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int co
     struct PauseTaps {
         fg_ctx **contexts;
         int count;
-        bool active[8]{};
+        bool active[16]{};
         ~PauseTaps() {
             for (int i=0; i<count; ++i) contexts[i]->dflash_taps.active=active[i];
         }
@@ -18930,10 +18943,13 @@ int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int co
         fg_compute_ple_rows(*c.m,c,ids,lengths[i],bases[i],false,ple+starts[i]*PLE_HEADS);
     };
 #ifdef __APPLE__
-    if(metal_option(std::getenv("OXE_QWEN4_METAL_SWARM"))=="1" &&
-       !ctxs[0]->kv_paged && fg_metal_step_enabled() && step_layout(ctxs[0]) && ctxs[0]->expert_fn) {
+    if(metal_option(std::getenv("OXE_QWEN4_METAL_SWARM"))=="1") {
+        // A requested resident batch must never silently enter the CPU graph.
+        if(ctxs[0]->kv_paged || !fg_metal_step_enabled() || !step_layout(ctxs[0]) ||
+           !ctxs[0]->expert_fn) return -5;
         ChatHead batch{};
         batch.count=count;
+        batch.winners=winners;
         std::vector<RecurrentLayer> layers(40*count);
         std::vector<int32_t> ple(total*PLE_HEADS);
         for(int i=0;i<count;++i) {
@@ -18945,12 +18961,12 @@ int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int co
             batch.history[i]=c->p_l;
             batch.base[i]=bases[i];
             batch.rows[i]=lengths[i];
-            batch.outputs[i]=logits[i];
+            batch.outputs[i]=winners ? nullptr : logits[i];
             batch.hidden[i]=hidden ? hidden[i] : nullptr;
             for(int l=0;l<40;++l) if(!chain_layer(c,l,batch.layers[i][l])) return -5;
         }
         for(int i=0;i<count;++i) append(i,ple.data());
-        int rc=run_step(ctxs[0],tokens,total,bases[0],ple.data(),nullptr,logits[0],&batch);
+        int rc=run_step(ctxs[0],tokens,total,bases[0],ple.data(),nullptr,winners ? nullptr : logits[0],&batch);
         for(int i=0;i<count;++i) {
             auto *c=ctxs[i];
             c->pend.rewind_ok=c->stepVerify=c->metal_sparse=false;
@@ -18958,13 +18974,14 @@ int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int co
             c->last_verify_n=c->skipped_head=0;
             c->invalidate_bounds();
             if(rc) { c->rs_dirty=true; continue; }
-            kept[i]=accepted(i);
+            kept[i]=winners ? 1 : accepted(i);
             fg_step_accept(c->step,kept[i]);
             c->toks.resize(bases[i]+kept[i]);
         }
         return rc ? -3 : 0;
     }
 #endif
+    if(winners || count>8) return -5; // CPU graph has eight lane descriptors.
 #if defined(__linux__)
     for (int i = 0; i < count; ++i) {
         if (!ctxs[i]->cohort.base) continue;

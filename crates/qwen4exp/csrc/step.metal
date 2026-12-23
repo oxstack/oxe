@@ -109,6 +109,16 @@ MM(25,6)
 // projections need more independent groups than a four-output tile gives.
 #define SMALL(W) template [[host_name("step_small_" #W)]] kernel void step_mm<W,8,1>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 SMALL(1) SMALL(2) SMALL(3) SMALL(4) SMALL(8) SMALL(13)
+// Packed QSA. One output per SIMD group keeps the full row panel
+// in registers, with the exact GEMV K sequence and no repeated tail loads.
+#define QSA_MM(Q,W) template [[host_name("step_qsa" #Q "_" #W)]] kernel void step_mm<W,Q,1,true>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
+#define QSA_WIDTHS(Q) QSA_MM(Q,8) QSA_MM(Q,16) QSA_MM(Q,25)
+QSA_WIDTHS(5)
+QSA_WIDTHS(6)
+QSA_WIDTHS(8)
+QSA_WIDTHS(17)
+#undef QSA_WIDTHS
+#undef QSA_MM
 #undef SMALL
 #undef WIDTHS
 #undef MM
@@ -1117,3 +1127,10 @@ kernel void step_pv(device const float2 *tiles,device const QsaInput *v,device c
         *(device float2 *)(out+index)=y*float2(logistic(full[gate]),logistic(full[gate+1]));
     }
 }
+
+#ifdef BATCH_MMA_PROBE
+inline float4 batch_weight(device const uchar *w,uint n,uint k,uint stride) {
+    return float4(unpack4(w,8,n,k,stride));
+}
+inline float batch_post(float v) { return v; }
+#endif

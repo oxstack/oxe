@@ -78,6 +78,13 @@ static StepSchedule stepSchedule() {
     }();
     return mode;
 }
+static bool batchQsaEnabled() {
+    static const bool enabled=[] {
+        auto v=std::getenv("OXE_METAL_BATCH_QSA");
+        return v && !strcmp(v,"1");
+    }();
+    return enabled;
+}
 static bool moeTilesEnabled() {
     static const bool enabled=[] {
         const char *v=std::getenv("OXE_METAL_MOE_TILES");
@@ -245,6 +252,10 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_scores4)\
     X(step_shared_1) X(step_shared_2) X(step_shared_3) X(step_shared_4) X(step_shared_6)\
     X(step_small_1) X(step_small_2) X(step_small_3) X(step_small_4) X(step_tail) X(step_tiles)\
+    X(step_qsa5_8) X(step_qsa5_16) X(step_qsa5_25)\
+    X(step_qsa6_8) X(step_qsa6_16) X(step_qsa6_25)\
+    X(step_qsa8_8) X(step_qsa8_16) X(step_qsa8_25)\
+    X(step_qsa17_8) X(step_qsa17_16) X(step_qsa17_25)\
     X(step_tree_pool)
 #define STEP_SLOT(name) name,
 enum class StepOp { STEP_KERNELS(STEP_SLOT) Count };
@@ -261,6 +272,7 @@ struct StepPipelines {
     bool ready=false;
     explicit StepPipelines(id<MTLLibrary> lib) {
         for(size_t i=0;i<std::size(stepNames);++i) {
+            if(!batchQsaEnabled() && i>=size_t(StepOp::step_qsa5_8) && i<=size_t(StepOp::step_qsa17_25)) continue;
             if(i==size_t(StepOp::step_expert_norm) && stepSchedule()==StepSchedule::Default) continue;
             if(!moeTilesEnabled() && i>=size_t(StepOp::step_quad4) && i<=size_t(StepOp::step_short23)) continue;
             if(i==size_t(StepOp::step_scores4) && !routedEnabled() && !moeTilesEnabled()) continue;

@@ -125,8 +125,9 @@ struct Graph {
     }
 
     void project(id<MTLComputeCommandEncoder> enc, const Matrix &a, Buffer src, Buffer dst, unsigned in,
-                 unsigned out, unsigned count, unsigned offset = 0) {
-        bool tile = count > 16 && out % 32 == 0;
+                 unsigned out, unsigned count, unsigned offset = 0, bool probeTile = false) {
+        // The diagnostic can compare short tiles without changing strict KV.
+        bool tile = (count > 16 || (probeTile && count >= 4)) && out % 32 == 0;
         [enc setComputePipelineState:pipe[tile ? Gemm : (count == 1 ? Gemv : Verify)]];
         [enc setBuffer:a.w offset:0 atIndex:0];
         [enc setBuffer:a.s offset:0 atIndex:1];
@@ -146,7 +147,7 @@ struct Graph {
     }
 
     bool step(const unsigned *tokens, unsigned m, unsigned pos, unsigned rows, float *output,
-              unsigned *argmax) {
+              unsigned *argmax, float *auditX, float *auditY) {
         auto cmd = [queue commandBuffer];
         auto enc = [cmd computeCommandEncoder];
         if (!enc)
@@ -206,8 +207,11 @@ struct Graph {
             dispatch(m * p.h);
         }
         if (rows) {
-            rms(x, norm, z, p.h, m);
-            project(enc, head, z, logits, p.h, cfg.vocab, rows, (m - rows) * p.h);
+            // The up plane is dead after SwiGLU. Preserve the last down
+            // result in z only for an admitted Apple10 audit.
+            Buffer headInput=auditX ? up : z;
+            rms(x, norm, headInput, p.h, m);
+            project(enc, head, headInput, logits, p.h, cfg.vocab, rows, (m - rows) * p.h);
             if (argmax) {
                 bind(Winner, {logits, winner});
                 [enc setBytes:&cfg.vocab length:4 atIndex:2];
@@ -219,6 +223,10 @@ struct Graph {
         [cmd waitUntilCompleted];
         if (cmd.status != MTLCommandBufferStatusCompleted)
             return false;
+        if (auditX) {
+            memcpy(auditX,gate.contents,size_t(m)*p.f*4);
+            memcpy(auditY,z.contents,size_t(m)*p.h*4);
+        }
         if (argmax)
             memcpy(argmax, winner.contents, 4);
         else if (rows)
@@ -236,9 +244,10 @@ extern "C" void *oxe_mlx_open(const Config *cfg, const Tensor *t, const char *so
     }
 }
 extern "C" bool oxe_mlx_step(Graph *g, const unsigned *tokens, unsigned m, unsigned pos, unsigned rows,
-                             float *out, unsigned *argmax) {
+                             float *out, unsigned *argmax, float *auditX, float *auditY) {
     @autoreleasepool {
-        return g->step(tokens, m, pos, rows, out, argmax);
+        if (auditX && (!auditY || m>Batch || g->cfg.p.f<g->cfg.p.h)) return false;
+        return g->step(tokens, m, pos, rows, out, argmax, auditX, auditY);
     }
 }
 extern "C" void oxe_mlx_drop(Graph *g) {
@@ -248,7 +257,7 @@ extern "C" void oxe_mlx_drop(Graph *g) {
 }
 
 // Exercise the exact projection encoder in isolation on a small fixture.
-extern "C" bool oxe_mlx_test_project(Graph *g, const float *input, float *output, unsigned m) {
+extern "C" bool oxe_mlx_test_project(Graph *g, const float *input, float *output, unsigned m, bool tile, double *micros) {
     @autoreleasepool {
         unsigned h = g->cfg.p.h;
         if (!m || m > Batch || g->cfg.vocab != h)
@@ -258,12 +267,15 @@ extern "C" bool oxe_mlx_test_project(Graph *g, const float *input, float *output
         if (!enc)
             return false;
         memcpy(g->x.contents, input, m * h * 4);
-        g->project(enc, g->embed, g->x, g->z, h, h, m);
+        unsigned repeat=micros ? 64 : 1;
+        for(unsigned i=0;i<repeat;++i)
+            g->project(enc, g->embed, g->x, g->z, h, h, m, 0, tile);
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
         if (cmd.status != MTLCommandBufferStatusCompleted)
             return false;
+        if(micros) *micros=(cmd.GPUEndTime-cmd.GPUStartTime)*1e6/repeat;
         memcpy(output, g->z.contents, m * h * 4);
         return true;
     }

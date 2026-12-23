@@ -1087,6 +1087,14 @@ mod continuous {
             primary: Option<u32>,
             peers: impl Iterator<Item = (&'a mut Chat, u32)>,
         ) -> Result<&[f32]> {
+            self.chat_decode_output(primary, peers, None)
+        }
+        fn chat_decode_output<'a>(
+            &mut self,
+            primary: Option<u32>,
+            peers: impl Iterator<Item = (&'a mut Chat, u32)>,
+            winners: Option<&mut Vec<u32>>,
+        ) -> Result<&[f32]> {
             let pause = Self::pause_chat(
                 self._experts.as_deref().expect("chat admission"),
                 self.use_metal_steps(),
@@ -1108,7 +1116,9 @@ mod continuous {
                     rows.len() > 1 && std::env::var("OXE_EXPERT_RENDEZVOUS").as_deref() == Ok("1")
                 })
                 .map(|e| e.rendezvous());
-            GraphCtx::step_multi(&mut rows, threads).map_err(EngineError)?;
+            let compact = winners.is_some() && compact_metal_enabled();
+            GraphCtx::step_multi_output(&mut rows, threads, winners.filter(|_| compact))
+                .map_err(EngineError)?;
             drop(guard);
             drop(rows);
             drop(pause);
@@ -1127,6 +1137,11 @@ mod continuous {
         }
     }
 
+    fn compact_metal_enabled() -> bool {
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && std::env::var("OXE_METAL_BATCH_QSA").as_deref() == Ok("1")
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     #[ignore = "resident Qwen4, OXE_MODEL_QWEN4 and OXE_QWEN4_METAL_SWARM=1"]
@@ -1136,7 +1151,7 @@ mod continuous {
         let mut e = Qwen4Engine::open(std::path::Path::new(&path), 512, 8, 8).unwrap();
         assert!(e.continuous_http() && e.use_metal_steps());
         e.set_decode_mode(FastMode::Strict);
-        let prompts: Vec<Vec<_>> = (0..8)
+        let prompts: Vec<Vec<_>> = (0..16)
             .map(|i| (1..=16 + i).map(|t| t + 100 * i).collect())
             .collect();
         let mut reference = Vec::new();
@@ -1161,12 +1176,13 @@ mod continuous {
             );
             argmax(row)
         };
-        for width in [1, 4, 8] {
+        for width in [1, 2, 4, 8, 16] {
             e.reset();
-            assert!(
-                e.chat_fits(width, 0, 0),
-                "insufficient headroom for {width}"
-            );
+            if !e.chat_fits(width, 0, 0) && width == 16 {
+                println!("B=16 skipped by memory admission");
+                continue;
+            }
+            assert!(e.chat_fits(width, 0, 0));
             let mut next = vec![check(e.prefill(&prompts[0]).unwrap(), 0, 0)];
             let mut peers = Vec::new();
             for (i, prompt) in prompts.iter().enumerate().take(width).skip(1) {
@@ -1176,15 +1192,33 @@ mod continuous {
                 peers.push(c);
             }
             let mut elapsed = std::time::Duration::ZERO;
+            unsafe extern "C" {
+                fn oxe_mlx_allocated_bytes() -> usize;
+            }
+            // SAFETY: process-wide allocation query takes no pointers.
+            let allocated = || unsafe { oxe_mlx_allocated_bytes() };
+            let mut warm = 0;
+            let mut winners = Vec::new();
             for tick in 1..=8 {
                 let start = std::time::Instant::now();
                 let primary = e
-                    .chat_decode(
+                    .chat_decode_output(
                         Some(next[0]),
                         peers.iter_mut().zip(next[1..].iter().copied()),
+                        (width > 1 && tick > 4 && compact_metal_enabled()).then_some(&mut winners),
                     )
                     .unwrap();
                 elapsed += start.elapsed();
+                if tick == 4 {
+                    warm = allocated();
+                }
+                if !winners.is_empty() {
+                    for (i, &id) in winners.iter().enumerate() {
+                        assert_eq!(id, argmax(&reference[i][tick]));
+                        next[i] = id;
+                    }
+                    continue;
+                }
                 for (i, row) in std::iter::once(primary)
                     .chain(peers.iter().map(ChatState::logits))
                     .enumerate()
@@ -1192,8 +1226,10 @@ mod continuous {
                     next[i] = check(row, i, tick);
                 }
             }
+            let growth = allocated() as i64 - warm as i64;
+            assert_eq!(growth, 0, "Metal allocation growth B={width}");
             println!(
-                "B={width} full logits exact, 8 ticks {:.3} aggregate tok/s",
+                "B={width} growth={growth} parity passed, 8 ticks {:.3} aggregate tok/s",
                 (8 * width) as f64 / elapsed.as_secs_f64()
             );
         }
