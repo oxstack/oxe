@@ -526,7 +526,6 @@ mod tests {
             ends: req.calls().map(|c| c.0).collect(),
             logits: Arc::from([1.]),
             views: Vec::new(),
-            #[cfg(target_os = "linux")]
             charge: 1,
         };
         assert!(image.matches(&req));
