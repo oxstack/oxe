@@ -286,7 +286,7 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv,
-               audit && greedy && supported && !chats,screen,early && greedy && !screen && !audit && !profile && rows>=4, topk ? unsigned(c->fused_am.sample_k) : 0,
+               audit && greedy && supported && !chats,screen,early && greedy && !screen && !audit && !profile && rows>=4, topk && !chats ? unsigned(c->fused_am.sample_k) : 0,
                isolate,chats};
     StepOut out{};
     // Before submission the CPU graph can resume from the last accepted
@@ -324,14 +324,12 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
         if(profile) fprintf(stderr,"metal_topk rows=%u k=%u valid=%d\n",rows,in.sampleK,valid);
     }
     if(chats) {
-        // The last slot has row zero. Rows 1..B-1 belong to preceding slots.
-        auto &batch=*chats;
-        if(batch.index+1==batch.count) {
-            memcpy(logits,out.logits,N_VOCAB*4);
-            for(unsigned i=0;i<batch.index;++i)
-                memcpy(batch.outputs[i],out.logits+(i+1)*N_VOCAB,N_VOCAB*4);
+        unsigned offset=0;
+        for(unsigned i=0;i<chats->count;++i) {
+            memcpy(chats->outputs[i],out.logits+offset*N_VOCAB,chats->rows[i]*N_VOCAB*4);
+            if(chats->hidden[i]) memcpy(chats->hidden[i],out.hidden+offset*8192,chats->rows[i]*8192*4);
+            offset+=chats->rows[i];
         }
-        fg_step_accept(c->step,1);
         c->metal_sparse=false;
         c->last_verify_logits=nullptr;
         c->last_verify_n=0;

@@ -1208,7 +1208,45 @@ impl crate::batch::qwen4_driver::BatchEngine for Nano {
         chat.logits = chat.engine.prefill(tokens).map_err(EngineError)?;
         Ok(())
     }
-    fn chat_step<'a>(
+    fn neural_depth(&self) -> usize {
+        self.max_depth
+    }
+    fn ragged(&self) -> bool {
+        true
+    }
+    fn chat_step(
+        &mut self,
+        primary: bool,
+        peers: &mut [&mut NanoChat],
+        chains: &mut [crate::batch::qwen4_driver::Chain],
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        let mut sessions: Vec<_> = primary
+            .then_some(&mut self.inner)
+            .into_iter()
+            .chain(peers.iter_mut().map(|p| &mut p.engine))
+            .collect();
+        for (session, c) in sessions.iter_mut().zip(chains.iter_mut()) {
+            if c.neural > 0 {
+                c.tokens = session
+                    .batch_draft(c.tokens[0], c.neural)
+                    .map_err(EngineError)?;
+            }
+        }
+        let inputs: Vec<_> = chains.iter().map(|c| c.tokens.as_slice()).collect();
+        let scores = nemoexp::Engine::verify_batch(&mut sessions, &inputs).map_err(EngineError)?;
+        if primary {
+            let keep = scores[0].len();
+            self.sam.extend_slice(&inputs[0][..keep]);
+            self.episodes
+                .commit(self.inner.tokens(), self.n_past() - keep);
+            self.logits.clone_from(scores[0].last().unwrap());
+        }
+        for (chat, rows) in peers.iter_mut().zip(&scores[usize::from(primary)..]) {
+            chat.logits.clone_from(rows.last().unwrap());
+        }
+        Ok(scores)
+    }
+    fn chat_decode<'a>(
         &mut self,
         primary: Option<u32>,
         peers: impl Iterator<Item = (&'a mut NanoChat, u32)>,
