@@ -6,6 +6,7 @@ mod adaptive_drafter;
 pub mod anthropic;
 pub mod api;
 pub mod batch;
+pub mod bg_pack;
 pub mod cache;
 mod compiler_oracle;
 mod cow_pool;
@@ -36,6 +37,7 @@ mod qwen4_batch;
 #[cfg(feature = "flash")]
 pub mod qwen4_engine;
 pub mod responses;
+pub mod routing;
 pub mod sampling;
 pub mod service;
 mod telemetry;

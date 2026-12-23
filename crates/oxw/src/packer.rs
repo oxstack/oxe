@@ -7,7 +7,6 @@ use std::{
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
 pub mod mxfp6;
 
@@ -383,14 +382,78 @@ fn payload(root: &Oxf3Root, data: &[u8]) -> Result<()> {
     Geometry::new(root.variant.layout, rows.try_into()?, cols.try_into()?)?.validate_sidecar(data)
 }
 
+fn open_real_dir(dir: &Path) -> Result<File> {
+    let lmeta = fs::symlink_metadata(dir)?;
+    if !lmeta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "oxf3 directory must be a real directory, not a symlink",
+        )
+        .into());
+    }
+    let file = File::open(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fmeta = file.metadata()?;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "oxf3 directory changed during open",
+            )
+            .into());
+        }
+    }
+    Ok(file)
+}
+
 /// Pack from an immutable source. Quota covers all regular files in this
 /// dedicated directory, including other variants and interrupted writes.
+/// Only the directory lock owner can have live temporary files.
+pub fn recover(dir: &Path) -> Result<()> {
+    let directory = open_real_dir(dir)?;
+    directory.try_lock()?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with(".panel-") && s.ends_with(".oxf3.tmp"))
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 pub fn publish(
+    dir: &Path,
+    source: &mut Source,
+    root: Oxf3Root,
+    cost: Forecast,
+    quota: u64,
+) -> Result<Option<PathBuf>> {
+    publish_inner(dir, source, root, cost, quota, false, || Ok(()))
+}
+pub fn publish_idle(
+    dir: &Path,
+    source: &mut Source,
+    root: Oxf3Root,
+    cost: Forecast,
+    quota: u64,
+    checkpoint: impl FnMut() -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
+    publish_inner(dir, source, root, cost, quota, true, checkpoint)
+}
+fn publish_inner(
     dir: &Path,
     source: &mut Source,
     mut root: Oxf3Root,
     cost: Forecast,
     quota: u64,
+    idle: bool,
+    mut checkpoint: impl FnMut() -> std::io::Result<()>,
 ) -> Result<Option<PathBuf>> {
     root.extent = root.describe()?;
     // A zero digest gives the smallest possible JSON envelope. Reject
@@ -410,10 +473,25 @@ pub fn publish(
     if !worth(e.byte_length) {
         return Ok(None);
     }
-    let directory = File::open(dir)?;
-    directory.lock()?;
+    let directory = open_real_dir(dir)?;
+    checkpoint()?;
+    if idle {
+        loop {
+            checkpoint()?;
+            match directory.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::park_timeout(std::time::Duration::from_millis(10))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    } else {
+        directory.lock()?;
+    }
     let mut used = 0u64;
     for entry in fs::read_dir(dir)? {
+        checkpoint()?;
         let entry = entry?;
         ensure(entry.file_type()?.is_file())?;
         used = used
@@ -432,8 +510,10 @@ pub fn publish(
         .file
         .seek(std::io::SeekFrom::Start(e.source_offset))?;
     let mut data = vec![0; e.source_bytes as usize];
+    checkpoint()?;
     source.file.read_exact(&mut data)?;
     let [rows, cols] = e.logical_shape;
+    checkpoint()?;
     let packed = pack(root.variant.layout, rows as usize, cols as usize, &data)?;
     drop(data);
     root.extent.crc32 = Some(crc32fast::hash(&packed));
@@ -447,16 +527,35 @@ pub fn publish(
     }
     let hash = blake3::hash(&json);
     let path = dir.join(format!("{}.oxf3", hash.to_hex()));
-    let mut tmp = NamedTempFile::new_in(dir)?;
+    checkpoint()?;
+    if idle && path.try_exists()? {
+        if !fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "oxf3 panel must be a regular file, not a symlink",
+            )
+            .into());
+        }
+        ensure(verify(&mut File::open(&path)?, root.source_digest)?.0 == root)?;
+        return Ok(Some(path));
+    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".panel-")
+        .suffix(".oxf3.tmp")
+        .tempfile_in(dir)?;
     tmp.write_all(&MAGIC)?;
     tmp.write_all(&(json.len() as u32).to_le_bytes())?;
     tmp.write_all(hash.as_bytes())?;
     tmp.write_all(&json)?;
     tmp.write_all(&vec![0; start - HEADER - json.len()])?;
+    checkpoint()?;
     tmp.write_all(&packed)?;
     drop(packed);
+    checkpoint()?;
     ensure(verify(tmp.as_file_mut(), root.source_digest)?.0 == root)?;
+    checkpoint()?;
     tmp.as_file().sync_all()?;
+    checkpoint()?;
     tmp.persist_noclobber(&path)?;
     directory.sync_all()?;
     Ok(Some(path))

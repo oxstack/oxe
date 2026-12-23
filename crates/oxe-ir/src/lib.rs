@@ -5,6 +5,7 @@ pub mod graph;
 pub mod lower;
 pub mod plan;
 pub mod reference;
+pub mod router;
 pub mod adapters {
     pub mod klein;
     pub mod minicpm5;

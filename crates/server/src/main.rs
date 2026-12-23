@@ -1356,6 +1356,7 @@ fn main() {
                 } else {
                     match model::desc::ModelDesc::from_header(&gguf.header) {
                         Ok(desc) => {
+                            server::routing::configure(&gguf, &desc, n_ctx);
                             #[cfg(feature = "npu-device")]
                             {
                                 mini_npu = model::npu_prefill::native_multi_pd_eligible(&desc);
@@ -1411,6 +1412,14 @@ fn main() {
             }
         }
     }
+    let route = server::routing::policy();
+    let oxe_npu_prefill = oxe_npu_prefill.or_else(|| {
+        (engine == "oxe"
+            && cfg!(feature = "npu-device")
+            && prefill_flag.is_none()
+            && route.is_some_and(|r| r.prefill == oxe_ir::plan::BackendKind::Npu))
+        .then_some("auto")
+    });
     // O-27 / F122: the Flash cache tier is decided here, before anything of the model (tokenizer included) is read;
     // the engine then opens the chosen size, and /props reports the decision as engine_status.flash_cache
     #[allow(unused_mut)]
@@ -1841,29 +1850,46 @@ fn main() {
                 kept
             };
             let env_cpus = std::env::var("OXE_DECODE_CPUS").ok();
-            let (cpus, default_pcpus) =
-                match (oxe_cpus.as_deref().or(env_cpus.as_deref()), qwen4_decode) {
-                    (Some(spec), _) => {
-                        let flag = if oxe_cpus.is_some() {
-                            "--oxe-cpus"
-                        } else {
-                            "OXE_DECODE_CPUS"
-                        };
-                        let parsed = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
-                            eprintln!("{flag}: {e}");
-                            std::process::exit(2)
-                        });
-                        (clamp(flag, parsed), None)
+            let (cpus, default_pcpus) = match (
+                oxe_cpus.as_deref().or(env_cpus.as_deref()),
+                qwen4_decode,
+                route.map(|r| r.workers),
+            ) {
+                (Some(spec), _, _) => {
+                    let flag = if oxe_cpus.is_some() {
+                        "--oxe-cpus"
+                    } else {
+                        "OXE_DECODE_CPUS"
+                    };
+                    let parsed = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
+                        eprintln!("{flag}: {e}");
+                        std::process::exit(2)
+                    });
+                    (clamp(flag, parsed), None)
+                }
+                (None, Some(threads), _) => {
+                    let all = sched::online_allowed_cpus();
+                    let mut cpus = sched::placement::quiet_decode_team(threads)
+                        .unwrap_or_else(|| sched::placement::cluster_strided_cpus(&all));
+                    cpus.truncate(threads);
+                    (cpus, None)
+                }
+                (None, None, Some(threads)) => {
+                    let (mut cpus, pcpus) = server::cpu_pools::default_oxe_cpu_pools();
+                    let all = sched::online_allowed_cpus();
+                    let limit = std::thread::available_parallelism()
+                        .map_or(all.len(), |n| all.len().min(n.get()));
+                    let want = threads.clamp(1, limit.max(1));
+                    if let Some(mut team) = sched::placement::quiet_decode_team(want) {
+                        team.truncate(want);
+                        cpus = team;
+                    } else {
+                        cpus.truncate(want);
                     }
-                    (None, Some(threads)) => {
-                        let all = sched::online_allowed_cpus();
-                        let mut cpus = sched::placement::quiet_decode_team(threads)
-                            .unwrap_or_else(|| sched::placement::cluster_strided_cpus(&all));
-                        cpus.truncate(threads);
-                        (cpus, None)
-                    }
-                    (None, None) => server::cpu_pools::default_oxe_cpu_pools(),
-                };
+                    (cpus, pcpus)
+                }
+                (None, None, None) => server::cpu_pools::default_oxe_cpu_pools(),
+            };
             // Reuse the quiet eight-core decode team on 12-core W4A8 MiniCPM5
             // hosts. Explicit prefill placement below still takes priority.
             #[cfg(feature = "npu-device")]
@@ -1981,6 +2007,19 @@ fn main() {
                 Some(true) => {
                     draft_n_max.unwrap_or(if model_default > 0 { model_default } else { 2 })
                 }
+                None if draft_n_max.is_none()
+                    && explicit_head_path.is_none()
+                    && std::env::var_os("OXE_DSPARK_MODEL").is_none()
+                    && std::env::var_os("OXE_DFLASH2_MODEL").is_none()
+                    && std::env::var_os("OXE_MTP_FROM").is_none()
+                    && pressure.is_none()
+                    && std::env::var_os("OXE_NANBEIGE_SPEC").is_none()
+                    && table.is_none()
+                    && std::env::var_os("OXE_DSPARK_SAM").is_none()
+                    && route.is_some_and(|r| !r.verified_speculation) =>
+                {
+                    0
+                }
                 None if model_default > 0 => draft_n_max.unwrap_or(model_default),
                 None => 0,
             };
@@ -2081,7 +2120,14 @@ fn main() {
                 n_ctx,
                 depth,
                 None,
-                pressure,
+                // Preserve explicit drafts and require live memory qualification.
+                pressure.or_else(|| {
+                    tight_mini.filter(|_| {
+                        depth == 0
+                            && route
+                                .is_some_and(|r| r.residency == oxe_ir::router::Residency::DualBank)
+                    })
+                }),
                 cpm5_pack,
                 oxe_npu_prefill,
             )
@@ -2942,9 +2988,14 @@ fn serve<E: Engine>(
             on_term as extern "C" fn(libc::c_int) as libc::sighandler_t,
         );
     }
+    let packer =
+        server::bg_pack::BgOxfPacker::start(st.cfg.model_path.clone(), st.work.clone()).ok();
     let st_term = st.clone();
     std::thread::spawn(move || {
         wait_for_term(term_rd);
+        if let Some(p) = &packer {
+            p.cancel();
+        }
         // P2b M2: a guard trip allows 3 s (unload 10 s). Cancel the running generation (it stops
         // within one prefill chunk or one token, leaving a consistent prefix), acquire the worker
         // cleanly, flush state/session/warm files within deadline, and ALWAYS release accelerators
@@ -2983,6 +3034,9 @@ fn serve<E: Engine>(
             },
             |w| w.engine.release_accelerators(),
         );
+        if let Some(p) = packer {
+            p.shutdown();
+        }
         std::process::exit(0);
     });
     let rt = tokio::runtime::Builder::new_multi_thread()

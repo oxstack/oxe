@@ -114,6 +114,7 @@ impl Counters {
         };
         ThroughputTelemetry {
             phase,
+            silicon: None,
             active_requests,
             prompt_tokens: self.prompt_tokens.load(Relaxed).min(prompt_total),
             prompt_total,
@@ -127,7 +128,11 @@ impl Counters {
 }
 
 pub(crate) fn snapshot() -> ThroughputTelemetry {
-    LIVE.snapshot()
+    let mut live = LIVE.snapshot();
+    live.silicon = Some(crate::routing::status(
+        live.phase == ThroughputPhase::Decode,
+    ));
+    live
 }
 
 pub(crate) struct Turn<'a> {
@@ -214,7 +219,9 @@ impl<'a> Turn<'a> {
         if decode {
             let started = now_us();
             self.live.decode_started_us.fetch_add(started, Relaxed);
-            self.live.decode.fetch_add(1, Relaxed);
+            if self.live.decode.fetch_add(1, Relaxed) == 0 && std::ptr::eq(self.live, &LIVE) {
+                crate::routing::reset_samples();
+            }
             self.remove_prefill(&self.live.ongoing_prefill);
             let completed = &self.live.completed_prefill;
             completed.tokens.fetch_add(self.prompt_done, Relaxed);
