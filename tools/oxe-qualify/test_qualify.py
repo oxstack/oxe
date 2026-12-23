@@ -96,6 +96,17 @@ class Qualification(unittest.TestCase):
         row = c.cycle(cmd, .15, 2)
         self.assertEqual(row['code'], 0)
         self.assertTrue(row['active'])
+        # Zombie descendants in /proc must not be treated as live group members.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            z = root / '4242'
+            z.mkdir()
+            (z / 'stat').write_text('4242 (worker ) child) Z 1 777 777 0 -1\n')
+            self.assertFalse(a.live_group_member(777, root))
+            live = root / '4243'
+            live.mkdir()
+            (live / 'stat').write_text('4243 (worker) S 1 777 777 0 -1\n')
+            self.assertTrue(a.live_group_member(777, root))
 
     def test_leaks(self):
         row = dict(active=True, code=0, rss=50, swap=0, fds=3, dma=0, parent_fds=4)

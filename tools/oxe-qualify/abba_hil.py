@@ -47,12 +47,28 @@ def start(command):
                             start_new_session=True)
 
 
+def live_group_member(pgid, proc_root=Path('/proc')):
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / 'stat').read_text()
+            rest = stat[stat.rfind(')') + 2:].split()
+            state, pgrp = rest[0], int(rest[2])
+        except (OSError, ValueError, IndexError):
+            continue
+        if pgrp == pgid and state not in ('Z', 'X'):
+            return True
+    return False
+
+
 def group_alive(pgid):
     try:
         os.killpg(pgid, 0)
-        return True
     except ProcessLookupError:
         return False
+    proc_root = Path('/proc')
+    return live_group_member(pgid, proc_root) if proc_root.is_dir() else True
 
 
 def drain(proc, grace):
