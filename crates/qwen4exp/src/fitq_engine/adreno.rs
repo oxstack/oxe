@@ -94,8 +94,12 @@ pub(super) fn run_greedy(
     exec: &mut Executor<'_, '_>,
     during: impl FnOnce(&mut Executor<'_, '_>) -> Result<()>,
 ) -> Result<Vec<Option<u32>>> {
+    let rows = x.len() / m.plan.k;
+    if !(1..=128).contains(&rows) || !x.len().is_multiple_of(m.plan.k) {
+        return Err(invalid());
+    }
     let mut work = Some(during);
-    let mut winners = Vec::with_capacity(x.len() / m.plan.k);
+    let mut winners = Vec::with_capacity(rows);
     for src in x.chunks(64 * m.plan.k) {
         let s = &mut head.staging;
         s.prepare(exec, m, src)?;
@@ -107,6 +111,7 @@ pub(super) fn run_greedy(
                 &s.sums,
                 &s.scales,
                 m.plan.unit,
+                true,
             )
             .map_err(Error::other)?;
         if let Some(f) = work.take() {

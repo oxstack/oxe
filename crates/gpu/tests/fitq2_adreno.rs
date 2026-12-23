@@ -462,7 +462,7 @@ fn inverse_greedy_six_rows() {
         .with_inverse(&signs)
         .unwrap();
     let mut run = |b: &Batch| {
-        plan.submit_greedy(6, &b.a, &b.s, &b.alpha, 0.125)
+        plan.submit_greedy(6, &b.a, &b.s, &b.alpha, 0.125, false)
             .unwrap()
             .finish_greedy()
             .unwrap()
@@ -492,4 +492,30 @@ fn inverse_greedy_six_rows() {
     assert!(run(&batch).iter().all(|v| v.unwrap().1 == 0));
     batch.alpha.fill(f32::MAX);
     assert!(run(&batch).iter().all(Option::is_none));
+
+    // A finite pre-FWHT block whose DC lane overflows to -inf while AC lanes
+    // cancel to finite 0.0 must still propagate -inf through `wins()` to None.
+    let neg_inf_shape = Shape {
+        m: 1,
+        k: 128,
+        n: 128,
+        code: Fq6,
+    };
+    let zero_weights = vec![0u32; neg_inf_shape.stream_words().unwrap()];
+    let unit_scales = vec![1.0f32; neg_inf_shape.n];
+    let pos_signs = vec![0u8; neg_inf_shape.n / 8];
+    let mut neg_inf_plan = OwnedResidentPlan::new(
+        Plan::upload(neg_inf_shape, Mode::Scaled, &zero_weights).unwrap(),
+        &unit_scales,
+    )
+    .unwrap()
+    .with_inverse(&pos_signs)
+    .unwrap();
+    let ones = vec![1i8; neg_inf_shape.k];
+    let out = neg_inf_plan
+        .submit_greedy(1, &ones, &[128], &[1.0e34], 1.0, false)
+        .unwrap()
+        .finish_greedy()
+        .unwrap();
+    assert_eq!(out, vec![None]);
 }

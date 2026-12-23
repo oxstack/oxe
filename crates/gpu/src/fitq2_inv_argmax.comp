@@ -13,7 +13,9 @@ shared uint ids[64];
 
 // Propagate nonfinite lanes through the reduction for host rejection.
 bool wins(float a, uint i, float b, uint j) {
-    return isnan(a) || isinf(a) || a > b || (a == b && i < j);
+    if (isnan(a) || isinf(a)) return true;
+    if (isnan(b) || isinf(b)) return false;
+    return a > b || (a == b && i < j);
 }
 void main() {
     uint row = gl_WorkGroupID.y;

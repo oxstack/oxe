@@ -260,6 +260,7 @@ impl OwnedResidentPlan {
         sum_a: &[i32],
         alpha_b: &[f32],
         unit: f32,
+        prechecked: bool,
     ) -> R<PendingBatch<'_>> {
         if self.plan.panels[0].greedy.is_empty() {
             return Err("missing FITQ inverse".into());
@@ -272,7 +273,7 @@ impl OwnedResidentPlan {
             s_row: &self.scales,
         };
         let reuse = std::mem::take(&mut self.uploaded);
-        let pending = self.plan.submit(rows, &x, false, reuse, true)?;
+        let pending = self.plan.submit(rows, &x, prechecked, reuse, true)?;
         self.uploaded = true;
         Ok(pending)
     }
