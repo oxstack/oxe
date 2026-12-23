@@ -1,13 +1,16 @@
 use oxe_control::settings::write_calibration;
-use oxe_core::calibrate::{calibrate, CalibrationReport, PlanProfile};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use oxe_core::calibrate::{calibrate_apple, AppleMeasurements};
+use oxe_core::calibrate::{CalibrationReport, PlanProfile};
 use serde_json::{json, Value};
 use std::path::Path;
 
 const HELP: &str = "usage: oxe calibrate [--plan] [--write PATH] [--json] [--verbose]
-Measure memory speed on Linux and preview oxe.toml. Use --write oxe.toml to save it.
+Measure memory speed on Linux or Apple Silicon macOS and preview oxe.toml. Use --write oxe.toml to save it.
 --plan saves a whole-plan profile (default oxe/plan.json in the config directory).
 Set measured device policy with --ycol-3pd, --prfm-distance BYTES and --gpu-cpu-split PCT (0..50).";
 
+#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
 fn hardware(compatible: &[u8]) -> &'static str {
     for id in compatible.split(|&b| b == 0) {
         if id.starts_with(b"qcom,x1p") {
@@ -18,6 +21,60 @@ fn hardware(compatible: &[u8]) -> &'static str {
         }
     }
     std::env::consts::ARCH
+}
+
+const OS: &str = if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "Linux"
+};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn apple(plan: bool) -> std::io::Result<(CalibrationReport, Option<AppleMeasurements>)> {
+    use std::io::Error;
+    fn counter(name: &str) -> std::io::Result<usize> {
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", name])
+            .output()?;
+        if !out.status.success() {
+            return Err(Error::other(format!("unavailable counter {name}")));
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .map_err(Error::other)
+    }
+    let logical_cpus = counter("hw.logicalcpu")?;
+    let performance_cpus = counter("hw.perflevel0.logicalcpu")?;
+    let ram = sched::physical_memory().ok_or_else(|| Error::other("missing RAM size"))?;
+    let r = calibrate_apple(
+        logical_cpus,
+        performance_cpus,
+        ram,
+        sched::available_memory()?,
+    )?;
+    if !plan {
+        return Ok((r, None));
+    }
+    let sme2 = counter("hw.optional.arm.FEAT_SME2").unwrap_or(0) == 1;
+    let best = r
+        .samples
+        .iter()
+        .find(|s| s.workers == r.config.workers.get())
+        .ok_or_else(|| Error::other("missing selected CPU measurement"))?;
+    let cpu_read_mb_s = (best.read_gb_s * 1000.).round() as u64;
+    let rate =
+        oxe_metal::copy_bandwidth_gb_s().ok_or_else(|| Error::other("Metal copy probe failed"))?;
+    Ok((
+        r,
+        Some(AppleMeasurements {
+            logical_cpus,
+            performance_cpus,
+            sme2,
+            cpu_read_mb_s,
+            metal_copy_mb_s: (rate * 1000.).round() as u64,
+        }),
+    ))
 }
 
 fn report(r: &CalibrationReport, chip: &str) -> Value {
@@ -32,7 +89,7 @@ fn report(r: &CalibrationReport, chip: &str) -> Value {
         })
         .collect();
     json!({
-        "hardware": chip, "os":"Linux", "samples":samples,
+        "hardware": chip, "os":OS, "samples":samples,
         "online_cpus":r.online_cpus, "available_cpus":r.available_cpus,
         "ram_bytes":r.ram_bytes, "available_ram_bytes":r.available_ram_bytes,
         "cgroup_max":r.cgroup_max, "cgroup_free":r.cgroup_free,
@@ -81,13 +138,27 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !plan && (ycol || prfm.is_some() || split.is_some()) {
         return Err(HELP.into());
     }
-    if !cfg!(target_os = "linux") {
-        return Err("Calibration currently requires Linux.".into());
-    }
-    let chip = hardware(&std::fs::read("/proc/device-tree/compatible").unwrap_or_default());
-    let r = calibrate().map_err(|e| format!("Cannot measure this system: {e}"))?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let (chip, r, measurements) = {
+        let (r, m) = apple(plan).map_err(|e| format!("Cannot measure this system: {e}"))?;
+        ("Apple Silicon", r, m)
+    };
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let (chip, r, measurements) = {
+        if !cfg!(target_os = "linux") {
+            return Err("Calibration requires Linux or Apple Silicon macOS.".into());
+        }
+        let chip = hardware(&std::fs::read("/proc/device-tree/compatible").unwrap_or_default());
+        let r = oxe_core::calibrate::calibrate()
+            .map_err(|e| format!("Cannot measure this system: {e}"))?;
+        (chip, r, None)
+    };
     if plan {
         let mut profile = PlanProfile::measured(&r);
+        if measurements.is_some() {
+            profile.schema = 3;
+            profile.apple = measurements;
+        }
         profile.ycol_3pd = ycol;
         profile.prfm_distance_bytes = prfm.unwrap_or_default();
         profile.gpu_cpu_split_pct = split.unwrap_or_default();
@@ -119,7 +190,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         println!("{}", report(&r, chip));
         return Ok(());
     }
-    println!("{chip} · Linux\nSustained memory reads");
+    println!("{chip} · {OS}\nSustained memory reads");
     for s in &r.samples {
         println!(
             "  {:2} {:7}  {:6.2} GB/s",
@@ -182,4 +253,30 @@ fn atomic_plan_round_trip() {
     p.gpu_cpu_split_pct = 100;
     assert!(write_calibration(&file, &p).is_err());
     assert_eq!(read_calibration::<PlanProfile>(&file).unwrap(), original);
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires a Metal device and idle CPU"]
+fn apple_plan_replaces_legacy_profile_atomically() {
+    use oxe_control::settings::read_calibration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.json");
+    std::fs::write(&path, r#"{"workers":2}"#).unwrap();
+    run(&[
+        "--plan".into(),
+        "--write".into(),
+        path.to_str().unwrap().into(),
+    ])
+    .unwrap();
+    let p = read_calibration::<PlanProfile>(&path).unwrap();
+    assert_eq!(p.schema, 3);
+    let metrics = p.apple.unwrap();
+    assert!(metrics.cpu_read_mb_s > 0 && metrics.metal_copy_mb_s > 0);
+    assert!(p.core_team <= metrics.logical_cpus);
+    let mut invalid = p;
+    invalid.apple = None;
+    assert!(write_calibration(&path, &invalid).is_err());
+    assert_eq!(read_calibration::<PlanProfile>(&path).unwrap(), p);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
