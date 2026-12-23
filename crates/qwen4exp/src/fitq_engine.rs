@@ -59,6 +59,11 @@ impl Drop for Timer {
     }
 }
 const LIMIT: usize = 2048;
+// Keep the executor, mix and router on the same schedule. Ordered BF16 on
+// Hexagon v73 matched the CPU at M=9..16 but slowed verification at every
+// width on Snapdragon X Plus (docs/lab-notes/X-PLUS-W5-5.md).
+#[cfg(feature = "npu-prefill")]
+const HYBRID_DECODE_MAX_ROWS: usize = 8;
 #[derive(Clone, Copy)]
 struct Shape {
     layers: usize,
@@ -507,7 +512,7 @@ impl<'a> Mix<'a> {
             (self.down.decode_panel, &self.inject, &mut *exec)
         {
             let t = x.len() / self.down.k;
-            if (1..=8).contains(&t) {
+            if (1..=HYBRID_DECODE_MAX_ROWS).contains(&t) {
                 let _timer = Timer::start(2);
                 let mut lo = std::mem::take(_buffers.1);
                 lo.resize(t * self.down.n, 0.);
@@ -1372,7 +1377,7 @@ impl<'a> Layer<'a> {
                 (self.router.decode_panel, &mut *exec)
             {
                 let t = f.len() / self.s.d;
-                if t <= 8 {
+                if t <= HYBRID_DECODE_MAX_ROWS {
                     logits.resize(t * self.s.experts, 0.);
                     stage
                         .submit_bf16(index, t, &f, oxn::bf16::Mode::Exact)
@@ -2120,8 +2125,9 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         let save = self.checkpoint.is_some_and(|c| c.0 == self.pos);
         #[cfg(feature = "npu-prefill")]
-        let keep_hybrid =
-            cfg!(all(target_arch = "aarch64", target_os = "linux")) && tokens.len() <= 8 && {
+        let keep_hybrid = cfg!(all(target_arch = "aarch64", target_os = "linux"))
+            && tokens.len() <= HYBRID_DECODE_MAX_ROWS
+            && {
                 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
                 {
                     self.layers[0].router.decode_panel.is_some()
