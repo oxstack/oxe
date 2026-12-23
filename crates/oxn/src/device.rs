@@ -656,6 +656,9 @@ impl Device {
     /// Returns the firmware `HAP_power_set` return code in `rsp.v[0]` as data (non-zero on
     /// firmwares without a separate HMX clock rail is non-fatal).
     pub fn set_hmxclk(&mut self, session: usize, enable: bool) -> Result<u32, String> {
+        self.vote(session, crate::OP_HMXCLK, enable)
+    }
+    fn vote(&mut self, session: usize, op: u32, enable: bool) -> Result<u32, String> {
         if self.failed() {
             return Err("device failed or closed".into());
         }
@@ -678,7 +681,7 @@ impl Device {
             oxn_host_cmd(
                 self.h,
                 session as c_int,
-                crate::OP_HMXCLK,
+                op,
                 arg.as_ptr(),
                 arg.len() as c_int,
                 &mut rsp,
@@ -689,7 +692,7 @@ impl Device {
         };
         if rc != 0 {
             return Err(format!(
-                "oxn HMXCLK(s={session}, enable={enable}): {}",
+                "oxn vote op={op}(s={session}, enable={enable}): {}",
                 err_text(&err)
             ));
         }
@@ -1401,6 +1404,15 @@ impl crate::fitq::sealed::Engine for Device {
 }
 
 impl Backend for Device {
+    fn nano_power(&mut self, active: bool) {
+        const OP_POWER: u32 = 9;
+        for session in 0..self.sessions() {
+            let _ = self.vote(session, OP_POWER, active);
+            if active {
+                let _ = self.set_hmxclk(session, true);
+            }
+        }
+    }
     fn prefill_stream(&mut self, active: bool) {
         // SAFETY: exclusive access to the live host serializes entry and stream teardown.
         unsafe { oxn_host_prefill(self.h, active.into()) }

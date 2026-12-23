@@ -92,7 +92,7 @@ pub fn planned(s: Shape) -> Result<usize> {
 }
 
 pub fn hot_bytes(s: Shape) -> Result<usize> {
-    Ok(40 * 2 * Layout::new(s)?.matrix)
+    Ok(super::MOE_LAYERS * Layout::new(s)?.bank)
 }
 
 enum MatrixSource<'a> {
@@ -255,18 +255,17 @@ fn try_pack(
     Ok(!rejected.into_inner())
 }
 
-struct Bank(Buf, [usize; 2]);
+struct Bank(Buf, [usize; 2], usize);
 const TILE_ROWS: usize = 256;
 const GROUP_TILES: usize = 16;
 
 struct CachedPair {
-    id: usize,
-    blocks: [usize; 2],
-    bytes: memmap2::MmapMut,
+    id: Option<usize>,
+    bank: Bank,
 }
 
 struct Staging {
-    hot: Vec<Option<CachedPair>>,
+    hot: Vec<CachedPair>,
     commands: Vec<BatchCmd>,
     banks: [Bank; 2],
     scratch: memmap2::MmapMut,
@@ -281,29 +280,43 @@ impl Experts {
     pub fn new(ctx: &NpuCtx, config: Config, s: Shape) -> Result<Self> {
         let layout = Layout::new(s)?;
         let lut = oxn::w8a8_relu2t16_lut();
-        let bank = || -> Result<Bank> {
-            let buf = ctx.alloc_aux_buf(0, layout.bank)?;
-            if buf.len < layout.bank || buf.slot as usize >= oxn::MAX_SLOTS - 1 {
+        let bank = |buf: Buf, offset: usize| -> Result<Bank> {
+            if buf.len < offset + layout.bank || buf.slot as usize >= oxn::MAX_SLOTS - 1 {
                 return Err("Nano HMX expert staging exceeds session".into());
             }
             // SAFETY: fresh mapping covers both matrices and the immutable LUT.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     lut.as_ptr(),
-                    buf.ptr.add(2 * layout.matrix),
+                    buf.ptr.add(offset + 2 * layout.matrix),
                     lut.len(),
                 )
             };
-            Ok(Bank(buf, [BLOCK; 2]))
+            Ok(Bank(buf, [BLOCK; 2], offset))
         };
+        let mut hot = Vec::new();
+        if ctx.sessions() > 1 {
+            // Two mappings keep each allocation under 128 MiB and leave a command slot.
+            let half = super::MOE_LAYERS / 2;
+            for _ in 0..2 {
+                let buf = ctx.alloc_aux_buf(0, half * layout.bank)?;
+                for i in 0..half {
+                    hot.push(CachedPair {
+                        id: None,
+                        bank: bank(buf, i * layout.bank)?,
+                    });
+                }
+            }
+        }
+        let scratch_bank = || bank(ctx.alloc_aux_buf(0, layout.bank)?, 0);
         Ok(Self {
             config,
             layout,
             multi_ffn: ctx.supports_multi_ffn(),
             staging: Mutex::new(Staging {
-                hot: (0..40).map(|_| None).collect(),
+                hot,
                 commands: Vec::with_capacity(2 * GROUP_TILES),
-                banks: [bank()?, bank()?],
+                banks: [scratch_bank()?, scratch_bank()?],
                 scratch: memmap2::MmapMut::map_anon(layout.scratch).map_err(|e| e.to_string())?,
             }),
         })
@@ -332,7 +345,8 @@ impl Sweep<'_> {
         let blocks = k * h / 32;
         // SAFETY: both banks are private to the live Slot. The pipeline joins
         // the previous submission before reusing this bank. Exclude its LUT.
-        let dst = unsafe { std::slice::from_raw_parts_mut(bank.0.ptr, 2 * layout.matrix) };
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(bank.0.ptr.add(bank.2), 2 * layout.matrix) };
         let (up, down) = dst.split_at_mut(layout.matrix);
         let mut cached = |a: &[u8], b: &[u8]| {
             let (scales, codes) = b.split_at(blocks);
@@ -438,6 +452,7 @@ impl Sweep<'_> {
                 x_off: offset,
                 x_slot: act.slot,
                 w_slot: bank.0.slot,
+                w_off: bank.2 as u32,
                 y_slot: out.slot,
                 y_off: mid as u32,
                 t: (t_pad - start).min(TILE_ROWS) as u32,
@@ -449,7 +464,7 @@ impl Sweep<'_> {
             let down = GemmW8a8Args {
                 x_slot: out.slot,
                 x_off: mid as u32,
-                w_off: l.matrix as u32,
+                w_off: (bank.2 + l.matrix) as u32,
                 y_off: offset,
                 k: up.o,
                 o: up.k,
@@ -458,7 +473,7 @@ impl Sweep<'_> {
                 ..up
             };
             cmds.extend([
-                BatchCmd::gemm_w8a8_relu2(&up, (2 * l.matrix) as u32),
+                BatchCmd::gemm_w8a8_relu2(&up, (bank.2 + 2 * l.matrix) as u32),
                 BatchCmd::gemm_w8a8(&down),
             ]);
         }
@@ -511,35 +526,19 @@ impl Sweep<'_> {
             .mxfp4_experts
             .as_ref()
             .is_some_and(|mx| mx.mode.pools() > 0);
-        if hybrid {
-            check_cancel(self.cancel)?;
+        let pinned = if hybrid {
             let entry = hot
-                .get_mut(self.layer.1)
+                .get_mut(super::moe_index(self.layer.1)?)
                 .ok_or("invalid hot expert layer")?;
-            if let Some(pair) = entry.as_ref().filter(|p| p.id == id) {
-                // SAFETY: exclusive bank before the pipeline starts, checked
-                // layout covers both matrices. Leave the bank LUT untouched.
-                let dst = unsafe { std::slice::from_raw_parts_mut(current.0.ptr, 2 * l.matrix) };
-                dst.copy_from_slice(&pair.bytes);
-                current.1 = pair.blocks;
-            } else {
-                self.prepare(id, current, scratch, l)?;
-                if entry.is_none() {
-                    let mut bytes =
-                        memmap2::MmapMut::map_anon(2 * l.matrix).map_err(|e| e.to_string())?;
-                    // SAFETY: both matrices were initialized by prepare and
-                    // the bank is still exclusively held by this sweep.
-                    bytes.copy_from_slice(unsafe {
-                        std::slice::from_raw_parts(current.0.ptr, 2 * l.matrix)
-                    });
-                    *entry = Some(CachedPair {
-                        id,
-                        blocks: current.1,
-                        bytes,
-                    });
-                }
+            if entry.id.is_none() {
+                self.prepare(id, &mut entry.bank, scratch, l)?;
+                entry.id = Some(id);
             }
+            (entry.id == Some(id)).then_some(&entry.bank)
         } else {
+            None
+        };
+        if pinned.is_none() {
             self.prepare(id, current, scratch, l)?;
         }
         for (i, (_, routes)) in jobs.iter().enumerate() {
@@ -553,7 +552,17 @@ impl Sweep<'_> {
                             if FAILED.load(Ordering::Acquire) {
                                 return Err("Nano HMX disabled after failure".into());
                             }
-                            self.tile(current, l, commands, tile, output)
+                            self.tile(
+                                if i == 0 {
+                                    pinned.unwrap_or(current)
+                                } else {
+                                    current
+                                },
+                                l,
+                                commands,
+                                tile,
+                                output,
+                            )
                         })?;
                     }
                     Ok(())

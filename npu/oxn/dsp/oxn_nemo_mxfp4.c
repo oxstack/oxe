@@ -71,6 +71,10 @@ static inline int nemo_push_strip(dma_queue *dq, uint32_t *pushed, uint32_t *pop
         return nemo_push_1d(dq, pushed, popped, wait, dst, src + ot * 32u * stride,
                             width * stride, seq);
     }
+    const uint32_t cap = dma_queue_capacity(dq);
+    if (cap < 2u) return -1;
+    while (*pushed - *popped > cap - 2u)
+        *wait += nemo_wait_seq(dq, popped, *popped);
     const uint32_t pitch = out_tiles * 32u;
     if (!dma_queue_push(dq, dma_make_data(dst, src + ot * 32u),
                         width, pitch, width, reduction_tiles)) return -1;
@@ -1204,7 +1208,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         for (uint32_t row0 = 0u; row0 < d->m_rows; row0 += strip_rows) {
             const uint32_t chunk_rows = (d->m_rows - row0 < strip_rows) ? (d->m_rows - row0) : strip_rows;
             const uint32_t R = (chunk_rows + 31u) / 32u;
-            if (nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[0], w1,
+            if (e == 0u && row0 == 0u && nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[0], w1,
                                 0u, plan.c1, nff, nkt, 0, &strip_seq)) {
                 rc = -5;
                 goto out;
@@ -1295,6 +1299,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                         const uint32_t v = tile_emax_w[t * 128u + ot];
                         if (v > em) em = v;
                     }
+                    if (emax && em != emax[ot]) { rc = -10; goto out; }
                     const uint32_t ws = tile_w_shift[ot];
                     const uint32_t e_eff = (em > ws) ? (em - ws) : 0u;
                     const uint32_t ash = nemo_calc_a_shift(x_max_h, K, e_eff);
@@ -1315,6 +1320,13 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     tile_shift[ot] = (uint8_t)(tile_w_shift[ot] + x_a_shift);
                 }
                 const int has_next = (cb + 1u < n_cb1);
+                /* The final unpack is complete. Reuse its packed buffer
+                 * while HMX consumes the independent FP16 strip. */
+                if (!has_next && nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[0], w2,
+                                                0u, plan.c2, nkt, nff, is_w2_tr, &strip_seq)) {
+                    rc = -5;
+                    goto out;
+                }
                 struct nemo_unpack_job uj_next;
                 if (has_next) {
                     const uint32_t next_ot0 = (cb + 1u) * plan.c1;
@@ -1346,12 +1358,6 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     oxn_hvx_pool_wait(pool);
                     hvx_cycles += nemo_cycles() - hv0;
                 }
-            }
-
-            if (nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[0], w2,
-                                0u, plan.c2, nkt, nff, is_w2_tr, &strip_seq)) {
-                rc = -5;
-                goto out;
             }
 
             /* 4. In-place soft-clamped ReLU^2 on H_tiles (restores W1 tile_shift if > 0). */
@@ -1450,6 +1456,18 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     tile_shift[ot] = (uint8_t)(tile_w_shift[ot] + h_a_shift);
                 }
                 const int has_next = (cb + 1u < n_cb2);
+                if (!has_next) {
+                    const uint32_t next = row0 + chunk_rows < d->m_rows ? e : e + 1u;
+                    if (next < E) {
+                        const struct oxn_nemo_mxfp4_desc *nd = &descs[next];
+                        const uint8_t *src = slots[nd->w1_slot].va + nd->w1_off;
+                        if (nemo_push_strip(dq, &pushed, &popped, &wait_cycles, pbuf[0], src,
+                                            0u, plan.c1, nff, nkt, 0, &strip_seq)) {
+                            rc = -5;
+                            goto out;
+                        }
+                    }
+                }
                 struct nemo_unpack_job uj_next;
                 if (has_next) {
                     const uint32_t next_ot0 = (cb + 1u) * plan.c2;

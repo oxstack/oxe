@@ -2609,7 +2609,7 @@ fn stream_outputs_impl(
                             let routes = bin(id).to_vec();
                             cpu_ends[id + 1] = ends[id];
                             stats.routes += routes.len() as u64;
-                            if cache.resident(b, id) {
+                            if cache.resident(b, id) || mxfp4.pinned(b, id) {
                                 stats.hits += routes.len() as u64;
                             } else {
                                 stats.distinct_cold_experts += 1;
@@ -2763,6 +2763,10 @@ fn stream_outputs_impl(
                 // at least 64 rows and slab dispatch starts at 16.
                 let hot = layer.0.experts.as_ref().filter(|_| mxfp4.mode.pools() > 0);
                 let split = hot.map_or(0, |e| e.config.select(&ends[..=s.experts]).len());
+                debug_assert_eq!(
+                    hot.map_or_else(Vec::new, |e| e.config.select(&ends[..=s.experts])),
+                    jobs.iter().take(split).map(|j| j.0).collect::<Vec<_>>()
+                );
                 let (hot_jobs, cold_jobs) = jobs.split_at(split);
                 let hot_rows = hot_jobs.iter().map(|(_, r)| r.len()).sum();
                 let sweep = crate::hmx::mxfp4_hmx::Mxfp4Sweep {

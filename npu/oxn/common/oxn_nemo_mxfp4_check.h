@@ -118,16 +118,9 @@ static inline int oxn_nemo_mxfp4_plan_vtcm(uint32_t K, uint32_t FF, uint32_t vtc
     const uint32_t nff = FF / 32u;
     const uint64_t mat_bytes = oxn_nemo_mxfp4_matrix_bytes(K, FF);
     if (mat_bytes == 0 || mat_bytes > 0x00F00000ull) return -1;
-    /* Each slot holds one output strip in either layout. Retain the final
-     * unaligned vector load guard even for a partial strip. */
-    const uint32_t w1_cols = FF < 512u ? FF : 512u;
-    const uint32_t w2_cols = K < 128u ? K : 128u;
-    const uint32_t w1_bytes = w1_cols * nkt * 17u;
-    const uint32_t w2_bytes = w2_cols * nff * 17u;
-    const uint32_t pbuf_sz = oxn_nemo_au2048((w1_bytes > w2_bytes ? w1_bytes : w2_bytes) + 128u);
     const uint32_t raw_chunk_sz = oxn_nemo_au2048(32u * K * 4u);
     const uint32_t hdr_sz = 65536u; /* tables + atomic flag + 8 x 6 KiB worker scratch */
-    const uint64_t base = (uint64_t)hdr_sz + 2ull * pbuf_sz + 2ull * raw_chunk_sz;
+    const uint64_t base = (uint64_t)hdr_sz + 2ull * raw_chunk_sz;
     if (base >= vtcm_bytes) return -1;
     const uint32_t rem_after_base = vtcm_bytes - (uint32_t)base;
     const uint32_t per_r = (nkt + nff + nkt) * 2048u;
@@ -136,7 +129,10 @@ static inline int oxn_nemo_mxfp4_plan_vtcm(uint32_t K, uint32_t FF, uint32_t vtc
     static const uint8_t c1_tiers[4] = { 16, 8, 4, 1 };
     static const uint8_t c2_tiers[4] = {  4, 3, 2, 1 };
 
-    for (uint32_t r = OXN_NEMO_MOE_MAX_R_TILES; r >= 1u; --r) {
+    /* At 8 MiB, cap Nano at 384 rows to fit four W2 tiles per pass.
+     * Other shapes retain the full row budget. */
+    const uint32_t row_cap = K == 768u && FF == 4096u ? 12u : OXN_NEMO_MOE_MAX_R_TILES;
+    for (uint32_t r = row_cap; r >= 1u; --r) {
         const uint64_t act_need = (uint64_t)r * per_r;
         if (act_need >= rem_after_base) continue;
         const uint32_t rem_w = rem_after_base - (uint32_t)act_need;
@@ -146,7 +142,10 @@ static inline int oxn_nemo_mxfp4_plan_vtcm(uint32_t K, uint32_t FF, uint32_t vtc
             const uint32_t w1_s = c1 * nkt * 2048u;
             const uint32_t w2_s = c2 * nff * 2048u;
             const uint32_t wfp16_sz = oxn_nemo_au2048(w1_s > w2_s ? w1_s : w2_s);
-            if (2ull * wfp16_sz <= rem_w) {
+            /* Both formats use 17 bytes per 32 packed values. The larger
+             * FP16 strip also bounds any independent c1/c2 upgrade. */
+            const uint32_t pbuf_sz = oxn_nemo_au2048(wfp16_sz / 64u * 17u + 128u);
+            if (2ull * (wfp16_sz + pbuf_sz) <= rem_w) {
                 /* Upgrade c1/c2 independently within the chosen wfp16_sz! */
                 uint32_t c1_opt = wfp16_sz / (nkt * 2048u);
                 if (c1_opt > nff) c1_opt = nff;
@@ -164,7 +163,7 @@ static inline int oxn_nemo_mxfp4_plan_vtcm(uint32_t K, uint32_t FF, uint32_t vtc
                 out->h_tiles_sz   = r * nff * 2048u;
                 out->y_tiles_sz   = r * nkt * 2048u;
                 out->hdr_sz       = hdr_sz;
-                out->total_vtcm   = (uint32_t)base + (uint32_t)act_need + 2u * wfp16_sz;
+                out->total_vtcm   = (uint32_t)base + (uint32_t)act_need + 2u * (wfp16_sz + pbuf_sz);
                 return 0;
             }
         }
@@ -175,7 +174,7 @@ static inline int oxn_nemo_mxfp4_plan_vtcm(uint32_t K, uint32_t FF, uint32_t vtc
 static inline uint64_t oxn_nemo_mxfp4_vtcm_min(uint32_t K, uint32_t FF) {
     const uint32_t nkt = K / 32u;
     const uint32_t nff = FF / 32u;
-    const uint64_t pbuf_sz = oxn_nemo_au2048((uint32_t)oxn_nemo_mxfp4_matrix_bytes(K, FF) + 128u);
+    const uint64_t pbuf_sz = oxn_nemo_au2048((nkt > nff ? nkt : nff) * 32u * 17u + 128u);
     const uint64_t raw_chunk_sz = oxn_nemo_au2048(32u * K * 4u);
     const uint64_t w1_s = (uint64_t)nkt * 2048ull;
     const uint64_t w2_s = (uint64_t)nff * 2048ull;

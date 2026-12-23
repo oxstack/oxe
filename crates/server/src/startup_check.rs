@@ -291,7 +291,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_HYBRID_COHORT", Kind::Bool01),
     ("OXE_EXPERT_RENDEZVOUS", Kind::Bool01),
     ("OXE_COHORT_KV_HYBRID", Kind::Bool01),
-    ("OXN_NEMO_GDP_HVX", Kind::Word(&["off", "auto", "on"])),
+    (
+        "OXN_NEMO_GDP_HVX",
+        Kind::Word(&["off", "auto", "on", "prefill"]),
+    ),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_METAL", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_METAL_OXMX4Z", Kind::Bool01),
@@ -358,7 +361,21 @@ const KNOWN: &[(&str, Kind)] = &[
             "off", "auto", "on", "0", "1", "true", "false", "2pass", "3pass", "nofwht",
         ]),
     ),
-    ("OXN_NEMO_MXFP4_HMX", Kind::Word(&["off", "auto", "on"])),
+    (
+        "OXN_NEMO_MXFP4_HMX",
+        Kind::Check(|v| match v.to_ascii_lowercase().as_str() {
+            "off" | "auto" | "on" => Ok(()),
+            v if v
+                .strip_prefix("slabs:")
+                .or_else(|| v.strip_prefix("accum:"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| (1..=32).contains(&n)) =>
+            {
+                Ok(())
+            }
+            _ => Err("expected off|auto|on|slabs:1..32|accum:1..32".into()),
+        }),
+    ),
     ("OXE_NEMO_HMX_EXPERT_MIN_ROWS", Kind::Uint(64, u64::MAX)),
     ("OXE_NEMO_HMX_EXPERT_FRAC", Kind::Uint(1, 100)),
     ("OXE_NEMO_DRAFT_CONF", MTP_CONFIDENCE),
@@ -1211,6 +1228,20 @@ fn stq_path_is_syntax_checked_without_opening_weights() {
     }
 }
 
+#[test]
+fn nano_accelerator_modes() {
+    let valid = |k: &str, v: &str| check_env(&[(k.into(), v.into())]).errors.is_empty();
+    assert!(valid("OXN_NEMO_GDP_HVX", "prefill"));
+    assert!(!valid("OXN_NEMO_GDP_HVX", "slabs:1"));
+    for prefix in ["slabs", "accum", "SLABS"] {
+        for n in ["0", "1", "32", "33", "", "-1", "1:2"] {
+            assert_eq!(
+                valid("OXN_NEMO_MXFP4_HMX", &format!("{prefix}:{n}")),
+                matches!(n, "1" | "32")
+            );
+        }
+    }
+}
 #[test]
 fn nano_registered_io_mode() {
     let check = |v: &str| check_env(&[("OXE_NEMO_REGISTERED_IO".into(), v.into())]);
