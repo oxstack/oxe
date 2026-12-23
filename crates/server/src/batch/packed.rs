@@ -101,6 +101,90 @@ pub(super) fn run<E: Engine>(
     }
 }
 
+/// Scratch indices are local to one synchronous sweep. The linear backend
+/// evaluates the spine. Alternative history continuations stay proposal-only.
+pub(super) struct Forest {
+    dag: oxe_core::verify_forest::VerifyForest,
+    roots: Vec<usize>,
+    alternatives: Vec<(usize, Token)>,
+}
+impl Forest {
+    pub(super) fn build(slots: &[ActiveSlot], tokens: &[Token], ends: &[usize]) -> Option<Self> {
+        use oxe_core::verify_forest::*;
+        let generations: Vec<_> = slots.iter().map(|s| s.all_tokens.len() as u64).collect();
+        let mut dag = VerifyForest::new(&generations)?;
+        let mut roots = Vec::with_capacity(slots.len());
+        let mut alternatives = Vec::new();
+        for (slot_id, slot) in slots.iter().enumerate() {
+            let chain = &tokens[ends[slot_id]..ends[slot_id + 1]];
+            let mut parent_row = None;
+            roots.push(dag.rows().len());
+            for (depth, &token_id) in chain.iter().enumerate() {
+                parent_row = Some(dag.push(VerifyRow {
+                    slot_id,
+                    slot_generation: generations[slot_id],
+                    parent_row,
+                    token_id,
+                    depth,
+                    proposal_prob: 1.,
+                    source: DraftSource::Sam,
+                    state_destination: depth,
+                })?);
+            }
+            // One bounded, independent bigram alternative per proposed edge.
+            for depth in 1..chain.len() {
+                if let Some(w) = slot
+                    .all_tokens
+                    .windows(3)
+                    .rev()
+                    .take(128)
+                    .find(|w| w[0] == chain[depth - 1] && w[1] != chain[depth])
+                {
+                    let row = dag.push(VerifyRow {
+                        slot_id,
+                        slot_generation: generations[slot_id],
+                        parent_row: Some(roots[slot_id] + depth - 1),
+                        token_id: w[1],
+                        depth,
+                        proposal_prob: 1.,
+                        source: DraftSource::Series,
+                        state_destination: chain.len() + depth,
+                    })?;
+                    alternatives.push((row, w[2]));
+                }
+            }
+        }
+        Some(Self {
+            dag,
+            roots,
+            alternatives,
+        })
+    }
+
+    pub(super) fn walk(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        winners: &[Token],
+    ) -> Option<(usize, Option<Token>)> {
+        let root = *self.roots.get(slot)?;
+        for (j, &winner) in winners.iter().enumerate().take(winners.len() - 1) {
+            let child = root + j + 1;
+            let row = self.dag.resolve(child, slot, generation)?;
+            if row.parent_row != Some(child - 1) {
+                return None;
+            }
+            if row.token_id != winner {
+                let hint = self
+                    .dag
+                    .residual_sibling(child, slot, generation, winner)
+                    .and_then(|hit| self.alternatives.iter().find(|p| p.0 == hit).map(|p| p.1));
+                return Some((j + 1, hint));
+            }
+        }
+        Some((winners.len(), None))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

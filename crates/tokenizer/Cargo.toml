@@ -7,6 +7,7 @@ publish.workspace = true
 description = "GGUF byte-level BPE tokenizer (qwen2/qwen35 pre-tokenizers), port of llama.cpp llama-vocab"
 
 [dependencies]
+oxe-core = { path = "../oxe-core" }
 icu_properties = "2.4"
 
 serde_json.workspace = true

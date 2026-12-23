@@ -21,6 +21,7 @@ pub struct GenParams {
     /// Request a committed-token digest, optionally with an isolated plain replay.
     pub exactness: bool,
     pub verify: bool,
+    pub token_heal: bool,
     pub priority: crate::fair::PriorityClass,
     /// -1 = until EOG or context full
     pub n_predict: i64,
@@ -307,6 +308,7 @@ impl Default for GenParams {
             future_prefix: None,
             exactness: false,
             verify: false,
+            token_heal: false,
             priority: Default::default(),
             n_predict: -1,
             thinking_budget: None,
@@ -3840,7 +3842,7 @@ impl<E: Engine> Worker<E> {
         use std::sync::atomic::Ordering;
         quantum::admit(&self.engine, prompt.len(), p, n)?;
         let params = quantum::params(p, n);
-        if !enabled || p.fast_mode != FastMode::Strict || p.verify {
+        if !enabled || p.fast_mode != FastMode::Strict || p.verify || p.token_heal {
             return params
                 .iter()
                 .map(|p| self.generate(tok, prompt, p, &mut |_| true))
@@ -3956,7 +3958,7 @@ impl<E: Engine> Worker<E> {
         self.engine.set_cancel(p.cancel.clone());
         // Prompt controls stay strict. Optional fast experts taint their own KV.
         self.engine.set_fast_mode(FastMode::Strict);
-        if p.ephemeral || p.verify {
+        if p.ephemeral || p.verify || p.token_heal {
             self.engine.set_sam_scope(None);
             let local = self.enter_ephemeral();
             // nothing of the request may name or find a stored conversation
@@ -4493,7 +4495,30 @@ impl<E: Engine> Worker<E> {
         p: &GenParams,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<GenResult, GenError> {
+        let candidates = if p.token_heal && prompt.len() > 1 && p.n_predict != 0 {
+            if p.json_schema.is_some() || p.forced_tool.is_some() || p.thinking_budget.is_some() {
+                return Err(GenError::Engine(EngineError(
+                    "token healing conflicts with forced output".into(),
+                )));
+            }
+            tok.healing_candidates(prompt[prompt.len() - 1])
+        } else {
+            Vec::new()
+        };
+        let healing = tok.healing_plan(prompt, &candidates);
+        let prompt = healing
+            .as_ref()
+            .map_or(prompt, |h| &prompt[..h.prefill_tokens]);
         let mut run = self.gen_begin(prompt, p)?;
+        if let Some(h) = healing {
+            let mut masked = vec![0.; run.logits.len()];
+            h.constrain(&run.logits, &mut masked)
+                .ok_or_else(|| GenError::Engine(EngineError("no viable boundary token".into())))?;
+            run.logits = masked;
+            let bytes = candidates[0].bytes;
+            run.dec.push(&bytes[tokenizer::utf8_valid_prefix(bytes)..]);
+            run.heal_prefix = Some(bytes.to_vec());
+        }
         let done = self.gen_steps(tok, p, &mut run, on_partial, &mut || false)?;
         debug_assert!(done, "a loop that may not yield runs to its end");
         self.gen_end(prompt, p, run)
@@ -4700,6 +4725,7 @@ impl<E: Engine> Worker<E> {
             .then(|| Box::new(crate::series::Series::new(prompt))),
             triple,
             cur_depth: usize::MAX, // depth last set on the engine
+            heal_prefix: None,
             next_tok: None,
             logits,
             spec_q: Default::default(),
@@ -5148,7 +5174,23 @@ impl<E: Engine> Worker<E> {
             if diag {
                 run.dg.sample_ms += lap(&mut run.tk);
             }
-            let piece_for = |id| tok.piece(id, p.special || p.preserved_tokens.contains(&id));
+            let prefix = run.heal_prefix.take().unwrap_or_default();
+            let piece_for = |id| {
+                let bytes = tok.piece(id, p.special || p.preserved_tokens.contains(&id));
+                if prefix.is_empty() {
+                    bytes
+                } else {
+                    bytes
+                        .strip_prefix(prefix.as_slice())
+                        .unwrap_or_default()
+                        .to_vec()
+                }
+            };
+            if !prefix.is_empty() && !tok.piece(t, false).starts_with(&prefix) {
+                return Err(GenError::Engine(EngineError(
+                    "invalid boundary draw".into(),
+                )));
+            }
             let probs = (p.n_probs > 0).then(|| {
                 if json_forced_singleton {
                     let piece = piece_for(t);
@@ -5965,6 +6007,7 @@ pub struct GenRun {
     /// depth last set on the engine
     cur_depth: usize,
     ev: Option<Box<crate::ev_depth::Controller>>,
+    heal_prefix: Option<Vec<u8>>,
     next_tok: Option<u32>,
     logits: Vec<f32>,
     spec_q: std::collections::VecDeque<(u32, NextRow)>,
@@ -6134,6 +6177,68 @@ mod v055_ttft_tests {
     use crate::prefix_store::PrefixStore;
     use crate::sampling::SamplingParams;
     use crate::tests_echo::synth_tokenizer;
+
+    #[test]
+    fn healing_stream_preserves_boundary_and_isolates_cache() {
+        use tokenizer::gguf_meta::Meta;
+        for (prefix, full, suffix) in [
+            ("hel", "hello", "lo"),
+            ("\"na", "\"name\":", "me\":"),
+            ("Ã", "Ã©x", "x"),
+        ] {
+            let pieces = ["<s>", "</s>", "P", prefix, full];
+            let tok = Tokenizer::from_metadata(&std::collections::HashMap::from([
+                ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
+                ("tokenizer.ggml.pre".into(), Meta::Str("minicpm5".into())),
+                (
+                    "tokenizer.ggml.tokens".into(),
+                    Meta::Array(pieces.iter().map(|s| Meta::Str(s.to_string())).collect()),
+                ),
+                (
+                    "tokenizer.ggml.token_type".into(),
+                    Meta::Array([3, 3, 1, 1, 1].map(Meta::Int).to_vec()),
+                ),
+                ("tokenizer.ggml.merges".into(), Meta::Array(vec![])),
+                ("tokenizer.ggml.bos_token_id".into(), Meta::UInt(0)),
+                ("tokenizer.ggml.eos_token_id".into(), Meta::UInt(1)),
+            ]))
+            .unwrap();
+            let mut w = Worker::new(StubEngine::new(128, 5, 1, vec![4]), 2);
+            w.cache.park_budget = 1 << 20;
+            let mut gp = GenParams {
+                n_predict: 1,
+                ..Default::default()
+            };
+            gp.sampling.temperature = 0.;
+            let cold = w.generate(&tok, &[2, 3], &gp, &mut |_| true).unwrap();
+            let cached = w.cache.tokens.clone();
+            gp.token_heal = true;
+            let mut stream = String::new();
+            let healed = w
+                .generate(&tok, &[2, 3], &gp, &mut |p| {
+                    stream.push_str(&p.text);
+                    true
+                })
+                .unwrap();
+            assert_eq!(healed.tokens, [4]);
+            assert_eq!(stream, healed.text);
+            if prefix == "Ã" {
+                assert_eq!(stream, "éx");
+                assert_eq!(
+                    [tok.piece(3, false), tok.piece(4, false)[1..].to_vec()].concat(),
+                    "éx".as_bytes()
+                );
+            } else {
+                assert_eq!(stream, suffix);
+            }
+            assert_eq!(cached, w.cache.tokens);
+            gp.token_heal = false;
+            assert_eq!(
+                cold.text,
+                w.generate(&tok, &[2, 3], &gp, &mut |_| true).unwrap().text
+            );
+        }
+    }
 
     #[test]
     fn nano_full_prefix_restart_and_private_requests() {

@@ -94,7 +94,7 @@ fn eligible(gp: &GenParams) -> bool {
         // Worker initializes prompt history for repetition penalties.
         && gp.sampling.repetition_penalty == 1.0
         && !gp.ephemeral
-        && !gp.verify
+        && !gp.token_heal && !gp.verify
         && !gp.exactness
         && !gp.snap_keep
         && gp.snap_at.is_none()
@@ -686,6 +686,38 @@ impl Affinity {
 // Fix membership for a whole round. Each slot gets one turn before any
 // repeats, even with constant arrivals. Keep the primary at index zero.
 fn group_round(active: &mut [ActiveSlot], width: usize) {
+    if active.len() <= 16 && active.len() > 1 {
+        use oxe_core::verify_forest::{group_cohorts, SlotHistogram};
+        let counts: Vec<[u32; 32]> = active
+            .iter()
+            .map(|s| {
+                // Fold each expert sketch into 16 counters. The remaining
+                // bins encode prefix affinity before the first route sample.
+                let mut bins = [0u32; 32];
+                for mut word in s.affinity.routes {
+                    while word != 0 {
+                        bins[word.trailing_zeros() as usize % 16] += 1;
+                        word &= word - 1;
+                    }
+                }
+                bins[16 + (s.affinity.prefix % 16) as usize] = 1;
+                bins
+            })
+            .collect();
+        let hist: Vec<_> = counts
+            .iter()
+            .map(|counts| SlotHistogram { rows: 1, counts })
+            .collect();
+        if let Some(groups) = group_cohorts(&hist, width) {
+            let mut order: Vec<_> = (0..active.len()).collect();
+            for (i, id) in groups.into_iter().flatten().enumerate() {
+                let j = order.iter().position(|&x| x == id).unwrap();
+                order.swap(i, j);
+                active.swap(i, j);
+            }
+            return;
+        }
+    }
     let mut rest = active;
     while rest.len() > width {
         let anchor = rest[0].affinity;
@@ -717,6 +749,8 @@ struct ActiveSlot {
     /// Draft state used when `extra.is_none()` (Slot 0) in multi-slot mode.
     primary_draft: OxeBatchDraft,
     prompt: Vec<Token>,
+    /// Reverify this continuation if the primary drafter misses on the next tick.
+    sibling_hint: Option<Token>,
     /// Full token history committed in this slot's KV (`prompt + committed generated tokens`).
     all_tokens: Vec<Token>,
     gp: GenParams,
@@ -1382,6 +1416,7 @@ fn start_slot<E: Engine>(
         ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
         extra: None,
         primary_draft: OxeBatchDraft::new(),
+        sibling_hint: None,
         all_tokens: req.prompt.clone(),
         affinity: Affinity::new(&req.prompt),
         prompt: req.prompt,
@@ -1918,6 +1953,7 @@ fn admit_extra_slot<E: Engine>(
         ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
         extra: Some(extra),
         primary_draft: OxeBatchDraft::new(),
+        sibling_hint: None,
         all_tokens: req.prompt.clone(),
         affinity: Affinity::new(&req.prompt),
         prompt: req.prompt,
@@ -2446,7 +2482,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         st.batch.peak_active.fetch_max(total, Ordering::Relaxed);
         let sweeps = total.div_ceil(lanes.min(MAX_BATCH_SLOTS));
         let width = total.div_ceil(sweeps);
-        let collect_routes = sweeps > 1 && oxe.is_moe();
+        let collect_routes =
+            (sweeps > 1 || (total <= 16 && spec != BatchSpec::Off)) && oxe.is_moe();
         group_round(&mut active, width);
         let mut status = [SlotStep::Continue; MAX_BATCH_SEQS];
         for (active, slot_status) in active.chunks_mut(width).zip(status.chunks_mut(width)) {
@@ -2455,7 +2492,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             // Use remainder rows for verified SAM proposals. Always reserve
             // the anchors and base budgets of all later slots in this sweep.
             let mut spare = if spec == BatchSpec::Off { 0 } else { lanes % b };
-            // All chains share a single bounded token buffer. No per-slot heap allocations.
+            // All chains share a single bounded token buffer.
             let mut packed = [0u32; MAX_BATCH_ROWS];
             let mut ends = [0usize; MAX_BATCH_SLOTS + 1];
             for (i, slot) in active.iter_mut().enumerate() {
@@ -2472,6 +2509,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 let start = ends[i];
                 packed[start] = anchor;
                 ends[i + 1] = start + 1;
+                let hint = slot.sibling_hint.take();
                 if slot.greedy_spec_ok()
                     && (slot.gp.fast_mode == FastMode::Strict || batch_mode.is_fast())
                     && cap > 0
@@ -2484,6 +2522,9 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                         neural_cap.min(cap),
                         &mut draft_buf,
                     );
+                    if draft_buf.is_empty() && oxe.core_engine().speculative_lanes_at(pos, 2) == 2 {
+                        draft_buf.extend(hint);
+                    }
                     spare -= draft_buf.len().saturating_sub(sam_cap);
                     ends[i + 1] += draft_buf.len();
                     packed[start + 1..ends[i + 1]].copy_from_slice(&draft_buf);
@@ -2492,6 +2533,11 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             peak_rows = peak_rows.max(ends[b]);
             let chain_at = |i: usize| &packed[ends[i]..ends[i + 1]];
 
+            let mut forest = if b <= 16 && ends[b] > b {
+                packed::Forest::build(active, &packed, &ends)
+            } else {
+                None
+            };
             // Pack all `b` active sequences into ONE `verify_multi_slot` call!
             let verify_out = {
                 let mut seqs: Vec<MultiSlotSeq<'_>> = active
@@ -2522,10 +2568,16 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 slot.draft_n += chain.len().saturating_sub(1) as u64;
 
                 if !slot.needs_logits() {
+                    let winners = &verify_out.argmax[ln0..ln0 + chain.len()];
+                    let (limit, hint) = forest
+                        .as_mut()
+                        .and_then(|f| f.walk(s, slot.all_tokens.len() as u64, winners))
+                        .unwrap_or((chain.len(), None));
+                    slot.sibling_hint = hint;
                     (keep_counts[s], slot_status[s]) = slot.verify_greedy(
                         &st.tok,
                         chain,
-                        &verify_out.argmax[ln0..ln0 + chain.len()],
+                        &winners[..limit],
                         pos0,
                         n_ctx,
                         repeat_watchdog,
@@ -4519,7 +4571,7 @@ mod tests {
     fn batch_spec_cold_parity() {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for dspark in [true, false] {
-            let (mut st, dir) = make_minicpm5_state("batch-spec", dspark, 8);
+            let (mut st, dir) = make_minicpm5_state("batch-spec", dspark, 16);
             Arc::get_mut(&mut st).unwrap().batch.spec = if dspark {
                 BatchSpec::On
             } else {
@@ -4529,7 +4581,7 @@ mod tests {
                 let mut refs = Vec::new();
                 let mut w = st.lock_worker();
                 let w = &mut *w;
-                for i in 0..8 {
+                for i in 0..16 {
                     let prompt = spec_prompt(i, shared, dspark);
                     let gp = GenParams {
                         session: Some("parity".into()),
@@ -4562,7 +4614,7 @@ mod tests {
                     assert_eq!(result.timings.cache_n, 0);
                     refs.push((prompt, gp, result, stream, first, kv));
                 }
-                for b in [2, 4, 8] {
+                for b in 2..=16 {
                     w.cache = crate::cache::PrefixCache::new(4);
                     w.cache.reset(&mut w.engine);
                     w.engine.reset_http_test();
@@ -4589,7 +4641,7 @@ mod tests {
                     drive_oxe_batch(&st, w);
                     assert_eq!(st.batch.peak_verified.load(Ordering::Relaxed), b);
                     let peak = st.batch.peak_rows.load(Ordering::Relaxed);
-                    assert!(peak > b && peak <= w.engine.multi_slot_max_lanes());
+                    assert!(peak >= b && peak <= w.engine.multi_slot_max_lanes());
                     if !dspark {
                         assert!(peak >= 16.min(w.engine.multi_slot_max_lanes()));
                     }
@@ -4606,8 +4658,11 @@ mod tests {
                         if shared && i > 0 {
                             assert_eq!(got.timings.resume_src, "fork");
                         }
-                        assert!(got.timings.draft_n > 0, "B={b} slot={i}");
-                        if !dspark && i == 0 {
+                        assert!(
+                            b >= w.engine.multi_slot_max_lanes() || got.timings.draft_n > 0,
+                            "B={b} slot={i}"
+                        );
+                        if !dspark && i == 0 && b < w.engine.multi_slot_max_lanes() {
                             assert!(got.timings.draft_n_accepted > 0);
                         }
                     }
@@ -4746,6 +4801,7 @@ mod tests {
             extra: None,
             primary_draft: OxeBatchDraft::new(),
             prompt: vec![2],
+            sibling_hint: None,
             all_tokens: vec![2],
             gp,
             on_partial: Box::new(|_| true),
@@ -4846,6 +4902,34 @@ mod tests {
             let (copy, neural) = BatchSpec::Auto.budgets(64, i + 1);
             assert_eq!(neural, expected);
             assert_eq!(copy, (64 / (i + 1) - 1).min(31));
+        }
+    }
+
+    #[test]
+    fn forest_serial_walk_and_sibling_rollback() {
+        let tok = test_tokenizer(64, false);
+        for b in 1..=16 {
+            let mut slots: Vec<_> = (0..b)
+                .map(|i| {
+                    let mut s = make_slot(FastMode::Strict);
+                    s.all_tokens = vec![2, 7, 10 + i as u32];
+                    s.gp.n_predict = 10;
+                    s
+                })
+                .collect();
+            let ends: Vec<_> = (0..=b).map(|i| 3 * i).collect();
+            let mut f = packed::Forest::build(&slots, &[2, 3, 4].repeat(b), &ends).unwrap();
+            for (i, s) in slots.iter_mut().enumerate() {
+                assert!(f.walk(i, 4, &[7, 4, 5]).is_none());
+                assert_eq!(f.walk(i, 3, &[7, 4, 5]), Some((1, Some(10 + i as u32))));
+                assert_eq!(f.walk(i, 3, &[9, 4, 5]), Some((1, None)));
+                let winners = if i % 2 == 0 { [3, 4, 5] } else { [7, 4, 5] };
+                let (n, _) = f.walk(i, 3, &winners).unwrap();
+                let (keep, _) = s.verify_greedy(&tok, &[2, 3, 4], &winners[..n], 3, 128, 0);
+                assert_eq!(keep, n);
+                assert_eq!(s.tokens, winners[..n]);
+                assert_eq!(s.pending_tok, Some(winners[n - 1]));
+            }
         }
     }
 

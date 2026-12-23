@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+half = "2.7"
 blake3 = "1"
 futures-util = "0.3"
 oxe-core = { path = "../oxe-core" }

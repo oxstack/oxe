@@ -103,6 +103,14 @@ pub(crate) enum Op {
     StreamKv {
         codec: KvCodec,
     },
+    FetchGroup {
+        id: u64,
+        lanes: usize,
+    },
+    GroupDone {
+        id: u64,
+        checksum: u64,
+    },
     FetchKv {
         codec: KvCodec,
     },
