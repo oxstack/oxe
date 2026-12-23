@@ -6082,3 +6082,19 @@ fn ultra_wide_copy_replay() {
         assert_eq!(bits(&spec.decode(tokens[keep]).unwrap()), logits[keep]);
     }
 }
+
+#[test]
+fn curated_groups_survive_prompt_resets() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let e = model(dir.path(), 80, Q8);
+    let head = &e.graph.shared.plan.root.m["output"];
+    let mut list = AdaptiveDraftShortlist::new(head, 16);
+    list.curate(&[u32::MAX, 15, 15], head.rows);
+    for prompt in [&[9, 8][..], &[], &[11, 4, 7]] {
+        list.reset(prompt);
+        assert!(list.contains(15));
+        assert_eq!(list.rows(), 16);
+        assert!(list.argmax_subset(head, &[0.; S.d]).is_ok());
+    }
+}

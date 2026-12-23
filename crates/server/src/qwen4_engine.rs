@@ -3318,6 +3318,7 @@ pub struct Qwen4Engine {
     spec_drafted: u64,
     spec_accepted: u64,
     spec_cost: ModeSpecCost,
+    draft_round: Option<Box<crate::series::Round>>,
     horizon: bool,
     auto_horizon: bool,
     spec_tree: horizon::TreeMode,
@@ -4248,6 +4249,7 @@ impl Qwen4Engine {
             spec_drafted: 0,
             spec_accepted: 0,
             spec_cost,
+            draft_round: None,
             horizon: horizon::enabled(),
             auto_horizon: false,
             spec_tree: horizon::TreeMode::from_env(),
@@ -7155,6 +7157,11 @@ impl Qwen4Engine {
                 {
                     break;
                 }
+                if let Some(round) = &mut self.draft_round {
+                    if !round.offer(toks_i[0] as u32, f64::from(p0_step), k_chain) {
+                        break;
+                    }
+                }
                 // Record zero-draft-cost sibling candidates that clear the sibling probability floor.
                 for r in 1..MTP_TREE_TOPK {
                     let cp_alt = cur_cum_p * probs_i[r];
@@ -7684,6 +7691,9 @@ impl Qwen4Engine {
 }
 
 impl Engine for Qwen4Engine {
+    fn swap_draft_round(&mut self, round: &mut Option<Box<crate::series::Round>>) {
+        std::mem::swap(&mut self.draft_round, round);
+    }
     type Snapshot = Qwen4Snapshot;
     fn n_ctx(&self) -> usize {
         self.context

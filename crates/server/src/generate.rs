@@ -4683,6 +4683,14 @@ impl<E: Engine> Worker<E> {
                 None
             },
             tool_sam: None,
+            series: (fast
+                && p.fast_mode == FastMode::Strict
+                && max_d > 0
+                && p.thinking_budget.is_none()
+                && p.forced_tool.is_none()
+                && self.engine.linear_capable()
+                && std::env::var("OXE_SPEC_SERIES").as_deref() == Ok("1"))
+            .then(|| Box::new(crate::series::Series::new(prompt))),
             triple,
             cur_depth: usize::MAX, // depth last set on the engine
             next_tok: None,
@@ -5359,8 +5367,29 @@ impl<E: Engine> Worker<E> {
                         }
                     }
                     depth = depth.min(self.engine.spec_budget(p.n_predict, run.n_decoded));
-                    let adaptive = run.adaptive.report.mode != "off";
                     depth = run.adaptive.cap(depth);
+                    let mut series_trial = None;
+                    let mut block = None;
+                    if let Some(series) = run.series.as_mut().filter(|_| {
+                        depth > 0
+                            && popped.is_none()
+                            && run.oracle.is_none()
+                            && run.tool_sam.is_none()
+                    }) {
+                        let left = usize::try_from(p.n_predict)
+                            .unwrap_or(usize::MAX)
+                            .saturating_sub(run.n_decoded + 1);
+                        let window = depth
+                            .min(left)
+                            .min(n_ctx.saturating_sub(self.engine.n_past() + 1))
+                            .min(self.engine.linear_draft_limit());
+                        series_trial = Some(Instant::now());
+                        block = series.propose(tok, &self.cache.tokens, &run.tokens, window);
+                        if block.is_none() && !series.neural() {
+                            depth = 0
+                        }
+                    }
+                    let adaptive = run.adaptive.report.mode != "off";
                     let costs = adaptive.then(|| self.engine.spec_times());
                     if depth > 0 && depth != run.cur_depth {
                         self.engine
@@ -5377,7 +5406,11 @@ impl<E: Engine> Worker<E> {
                         && depth > 0
                         && run.thinking_budget.is_none()
                         && run.forced_tool.is_none();
-                    let mut linear = None;
+                    let mut linear = if let Some(ids) = &block {
+                        self.engine.decode_linear(ids, false)?
+                    } else {
+                        None
+                    };
                     if popped.is_none() && depth > 0 {
                         if let Some(o) = &mut run.oracle {
                             let cap = depth.min(n_ctx.saturating_sub(self.engine.n_past() + 1));
@@ -5505,7 +5538,17 @@ impl<E: Engine> Worker<E> {
                                 };
                                 Some((e, rows))
                             } else if run.fast {
-                                self.engine.decode_spec_argmax(t)?.map(|(e, g)| {
+                                let result = if let Some(series) =
+                                    run.series.as_mut().filter(|_| series_trial.is_some())
+                                {
+                                    self.engine.swap_draft_round(&mut series.round);
+                                    let result = self.engine.decode_spec_argmax(t);
+                                    self.engine.swap_draft_round(&mut series.round);
+                                    result
+                                } else {
+                                    self.engine.decode_spec_argmax(t)
+                                };
+                                result?.map(|(e, g)| {
                                     (e, g.into_iter().map(NextRow::Argmax).collect::<Vec<_>>())
                                 })
                             } else if run.compact_scores {
@@ -5630,6 +5673,16 @@ impl<E: Engine> Worker<E> {
                                 }
                             }
                         }
+                    }
+                    if let (Some(start), Some(series)) = (series_trial, &mut run.series) {
+                        let attempts =
+                            self.engine.spec_counters().0.saturating_sub(drafted0) as usize;
+                        series.observe(
+                            attempts,
+                            run.spec_q.iter().map(|(id, _)| *id),
+                            start.elapsed(),
+                            block.is_some(),
+                        );
                     }
                     if let Some((d, v)) = costs {
                         let (after_d, after_v) = self.engine.spec_times();
@@ -5865,6 +5918,7 @@ pub struct GenRun {
     telemetry: Turn<'static>,
     tool_sam: Option<Box<crate::tool_sam::ToolSam>>,
     oracle: Option<Box<crate::compiler_oracle::CompilerOracle>>,
+    series: Option<Box<crate::series::Series>>,
     triple: Option<model::triple::Lookahead>,
     receipt: Option<Box<crate::prefix_store::Sha256>>,
     next_score: Option<f32>,

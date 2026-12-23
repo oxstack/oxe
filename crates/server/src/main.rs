@@ -1749,12 +1749,15 @@ fn main() {
                 }
                 cpus.truncate(width);
             }
-            let eng =
+            let mut eng =
                 server::nemo::Nano::open_with_cpus(model.as_ref(), n_ctx, depth, kv_grow, &cpus)
                     .unwrap_or_else(|e| {
                         eprintln!("Nano: {e}");
                         std::process::exit(1)
                     });
+            if std::env::var("OXE_NEMO_CURATED").as_deref() == Ok("1") {
+                eng.curate_draft_vocab(&tok);
+            }
             serve(
                 cfg,
                 tok,
