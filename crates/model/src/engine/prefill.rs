@@ -1072,6 +1072,21 @@ fn max_act(k: usize) -> usize {
 }
 
 impl Pf {
+    #[cfg(feature = "npu-prefill")]
+    pub(super) fn prepare_copy_verify(&mut self, nth: usize, n: usize) -> bool {
+        if self.nth != nth || self.ub < n {
+            return false;
+        }
+        for c in &self.ctrs {
+            c.store(0, Relaxed);
+        }
+        for t in &mut self.th {
+            t.get_mut().step = 0;
+        }
+        *self.pf_trace.get_mut() = None;
+        true
+    }
+
     pub(super) fn written_ctx_bytes(&self, d: &ModelDesc, path: pfattn::PfPath) -> usize {
         if self.written_cap == 0 {
             return 0;
@@ -7937,7 +7952,8 @@ impl<'a> Engine<'a> {
                         ],
                         n,
                     );
-                if !shared_ov && n >= npu.min_rows() && n <= npu.max_rows() {
+                let burst = n >= 16 && self.verifying_on_npu.load(Relaxed);
+                if !shared_ov && (burst || n >= npu.min_rows()) && n <= npu.max_rows() {
                     if let Some(meta) = npu.moe_layer_meta(l) {
                         self.pf_moe_npu_single(ctx, pf, ts, l, n, meta);
                         return;
@@ -9561,9 +9577,8 @@ impl<'a> Engine<'a> {
     ///   100% 0-ULP bit-for-bit!
     /// - Multi-wave (`!is_last_wave` or `x_inited`): accumulates HMX experts (+ HMX `shexp`)
     ///   directly into L2-hot `pf.x[t]` (and on `is_last_wave` fuses the remaining CPU experts from
-    ///   `pf.dn` + CPU `sdn` + `x1` in the same pass). On `x_inited == true`, `view.y_ptr` is
-    ///   pre-verified finite across all threads before any thread mutates `pf.x`, keeping CPU
-    ///   fallback 100% uncorrupted on fault.
+    ///   `pf.dn` + CPU `sdn` + `x1` in the same pass). For later waves the caller saves
+    ///   the partial sums in dead gate scratch or prescans if that buffer is too small.
     #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
     fn pf_moe_unpack_fused_range(
@@ -9736,7 +9751,7 @@ impl<'a> Engine<'a> {
                         x.fill(0.0);
                     }
                 } else if !is_last_wave {
-                    // Middle wave (`x_inited == true`, `view.y_ptr` pre-verified finite):
+                    // Middle wave (`x_inited == true`):
                     // skip tokens untouched by this wave completely!
                     let x_ptr = x.as_mut_ptr();
                     if !tok_skipped {
@@ -9750,21 +9765,27 @@ impl<'a> Engine<'a> {
                             if yoff != u32::MAX {
                                 let src_y = view.y_ptr.add(yoff as usize) as *const u16;
                                 let m = order_pos[j] as usize;
-                                let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
+                                if !crate::npu_prefill::unpack_moe_y_row_weighted(
                                     src_y, de, m, rows, w[j], false, x_ptr,
-                                );
+                                ) {
+                                    pf.npu_moe_unpack_err[slot_idx].store(true, Release);
+                                    return;
+                                }
                             }
                         }
                     }
                     if let Some((sh_off, rows)) = shexp_y_off {
                         let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
                         let sw = if has_shexp_gate { sg } else { 1.0f32 };
-                        let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
+                        if !crate::npu_prefill::unpack_moe_y_row_weighted(
                             src_y, de, tl, rows, sw, false, x_ptr,
-                        );
+                        ) {
+                            pf.npu_moe_unpack_err[slot_idx].store(true, Release);
+                            return;
+                        }
                     }
                 } else {
-                    // Final wave of a multi-wave pass (`x_inited == true`, `view.y_ptr` pre-verified finite):
+                    // Final wave of a multi-wave pass (`x_inited == true`):
                     // fuse final HMX wave + CPU tail experts (`hmx_exp[e] == 0`) + CPU `sdn` + `x1`!
                     let x_ptr = x.as_mut_ptr();
                     if !tok_skipped {
@@ -9778,9 +9799,12 @@ impl<'a> Engine<'a> {
                             if yoff != u32::MAX {
                                 let src_y = view.y_ptr.add(yoff as usize) as *const u16;
                                 let m = order_pos[j] as usize;
-                                let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
+                                if !crate::npu_prefill::unpack_moe_y_row_weighted(
                                     src_y, de, m, rows, w[j], false, x_ptr,
-                                );
+                                ) {
+                                    pf.npu_moe_unpack_err[slot_idx].store(true, Release);
+                                    return;
+                                }
                             } else if hmx_exp[e] == 0 {
                                 let dn = pf.dn.s((t * ku + j) * ds..(t * ku + j) * ds + de);
                                 let wj = w[j];
@@ -9791,9 +9815,12 @@ impl<'a> Engine<'a> {
                     if let Some((sh_off, rows)) = shexp_y_off {
                         let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
                         let sw = if has_shexp_gate { sg } else { 1.0f32 };
-                        let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
+                        if !crate::npu_prefill::unpack_moe_y_row_weighted(
                             src_y, de, tl, rows, sw, false, x_ptr,
-                        );
+                        ) {
+                            pf.npu_moe_unpack_err[slot_idx].store(true, Release);
+                            return;
+                        }
                     } else if !shexp_acc {
                         let sdn = pf.sdn.s(t * de..(t + 1) * de);
                         if has_shexp_gate {
@@ -10058,6 +10085,8 @@ impl<'a> Engine<'a> {
         if tid == 0 {
             pf.npu_moe_unpack_err[slot_idx].store(false, Relaxed);
             let mut ok = launch.complete;
+            let wait_start = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+            let mut sum_cycles = 0u64;
             let mut sum_dsp_us = 0u64;
             let mut sum_wall_us = 0.0f64;
             let mut sum_deq = 0u64;
@@ -10066,6 +10095,7 @@ impl<'a> Engine<'a> {
             for _ in 0..launch.pending {
                 match npu.wait_moe_ffn() {
                     Ok(st) => {
+                        sum_cycles += st.pcycles;
                         sum_dsp_us += st.dsp_us as u64;
                         sum_wall_us += st.wall_s * 1e6;
                         sum_deq += st.deq_pcycles;
@@ -10077,6 +10107,9 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            let wait_us = wait_start
+                .and_then(|start| pf_tracer_mut(pf, tid).map(|tr| tr.now_us() - start))
+                .unwrap_or_default();
             if !ok {
                 if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
                     wb.invalidate();
@@ -10109,7 +10142,7 @@ impl<'a> Engine<'a> {
                         start_us,
                         dur,
                         Some(format!(
-                            "\"dsp_us\":{sum_dsp_us},\"rpc_gap_us\":{rpc_gap_us:.1},\"experts\":{},\"zc\":{},\"win_hits\":{},\"deq_pcycles\":{sum_deq},\"hmx_pcycles\":{sum_hmx},\"wait_pcycles\":{sum_wait}",
+                            "\"dsp_us\":{sum_dsp_us},\"rpc_gap_us\":{rpc_gap_us:.1},\"experts\":{},\"zc\":{},\"win_hits\":{},\"pcycles\":{sum_cycles},\"host_wait_us\":{wait_us:.1},\"deq_pcycles\":{sum_deq},\"hmx_pcycles\":{sum_hmx},\"wait_pcycles\":{sum_wait}",
                             wave.entries.len(),
                             wave.zc_experts,
                             wave.window_hits
@@ -10122,11 +10155,19 @@ impl<'a> Engine<'a> {
         ctx.barrier();
         let unp_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
         let x_inited = pf.npu_moe_x_inited[slot_idx].load(Acquire);
-        if pf.npu_moe_ok[slot_idx].load(Acquire) {
-            if x_inited {
-                // Pre-verify `view.y_ptr` finiteness across all worker threads BEFORE any thread
-                // mutates `pf.x[t]`, keeping CPU fallback 100% uncorrupted on fault (and warming
-                // `view.y_ptr` into Oryon L2 cache before token-centric gather!).
+        // Gate scratch is dead after CPU SwiGLU. Save this worker's previous
+        // partial sums there before the checked unpack. Only live lanes are
+        // consumed. A fault rolls the entire wave back before CPU fallback.
+        let rollback = x_inited && ku.saturating_mul(self.plan.desc.ff_exp) >= de;
+        let owned = split(n_sub, tid, pf.nth);
+        let range = (t_off + owned.start) * de..(t_off + owned.end) * de;
+        let launched = pf.npu_moe_ok[slot_idx].load(Acquire);
+        if launched {
+            if rollback {
+                // SAFETY: disjoint token ranges, same partition as unpack. No
+                // gate worker runs between the launch barrier and the join.
+                unsafe { pf.g.s(range.clone()).copy_from_slice(pf.x.s(range.clone())) };
+            } else if x_inited {
                 let r_tile_bytes = (de / 32) * 2048;
                 let y_end_u16 = wave.entries.last().map_or(0, |&(_, _, _, r_e, y_off_rel)| {
                     (y_off_rel as usize + r_e * r_tile_bytes) / 2
@@ -10150,24 +10191,8 @@ impl<'a> Engine<'a> {
                 }
                 ctx.barrier();
             }
-            if x_inited {
-                if let (Some(tr), Some(start)) = (pf_tracer_mut(pf, tid), unp_t0) {
-                    let elapsed = tr.now_us() - start;
-                    tr.record_span(
-                        "moe_finite_scan",
-                        "cpu",
-                        PF_TRACE_LANE_CPU,
-                        l,
-                        start,
-                        elapsed,
-                        None,
-                    );
-                }
-            }
-            // When `!x_inited`, no pre-scan ran so `npu_moe_unpack_err` starts false; every worker
-            // must enter unconditionally to process its own token range even if one
-            // worker hits a non-finite lane mid-unpack (when `x_inited`, the barrier above synced).
-            if !x_inited || !pf.npu_moe_unpack_err[slot_idx].load(Acquire) {
+            // Checked unpack already accumulates the half exponent masks.
+            if rollback || !x_inited || !pf.npu_moe_unpack_err[slot_idx].load(Acquire) {
                 self.pf_moe_unpack_fused_range(
                     pf,
                     ts,
@@ -10218,6 +10243,11 @@ impl<'a> Engine<'a> {
             }
             ctx.barrier();
         } else {
+            if launched && rollback {
+                // SAFETY: same ownership as the snapshot. Join before reusing g.
+                unsafe { pf.x.s(range.clone()).copy_from_slice(pf.g.s(range)) };
+                ctx.barrier();
+            }
             let off_sb = if slot_idx == 0 { &pf.off } else { &pf.off_b };
             let fb: Vec<(u32, u32)> = wave
                 .routed_experts
@@ -10564,6 +10594,36 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    pub(super) fn resident_copy_moe(&self, ctx: &mut Ctx, pf: &Pf, l: usize, n: usize) {
+        let de = self.plan.desc.n_embd;
+        let lanes = split(n, ctx.tid, pf.nth);
+        // SAFETY: the mixer barrier published x1. Each worker owns
+        // disjoint lanes and its PfThread under the prefill arena lock.
+        let ts = unsafe {
+            for ln in lanes.clone() {
+                pf.x1
+                    .s(ln * de..(ln + 1) * de)
+                    .copy_from_slice(self.scratch.x1.at(ln, 0..de));
+            }
+            &mut *pf.th[ctx.tid].get()
+        };
+        ctx.barrier();
+        self.pf_moe(ctx, pf, ts, l, Rows { r0: 0, n });
+        // SAFETY: the final prefill barrier published all residuals.
+        // Lane offset is zero and workers write disjoint x2 and tap rows.
+        for ln in lanes {
+            unsafe {
+                let x = pf.x.s(ln * de..(ln + 1) * de);
+                self.scratch.x2.at(ln, 0..de).copy_from_slice(x);
+                if let Some(slot) = self.hidden_tap.slot(l) {
+                    self.hidden_tap.write_lane_rows(ln, slot, 0, x);
+                }
+            }
+        }
+        ctx.barrier();
     }
 
     /// Stage 2: 2-batch pipelined concurrent CPU + HMX MoE (`OXN_OP_MOE_FFN`) with zero-copy
@@ -17241,6 +17301,103 @@ mod tests {
                     assert_eq!(engine.only_q8k(w), !active);
                 }
             }
+        }
+    }
+
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+    #[test]
+    fn moe_nonfinite_last_row_rolls_back_every_worker_before_cpu_retry() {
+        use crate::npu_prefill::{Config, MoeBatchPlan};
+        let path = std::env::temp_dir().join(format!("moe-retry-{}.gguf", std::process::id()));
+        crate::testkit::mixed_moe_fixture(&path, 256);
+        let (plan, ws, pool) = load_prefill_test_parts(&path, 2);
+        let mut eng = Engine::new(
+            &plan,
+            &ws,
+            EngineConfig {
+                n_ctx: 512,
+                logits: false,
+                trace: false,
+                profile: false,
+            },
+        )
+        .unwrap();
+        eng.enable_npu_prefill(
+            &Gguf::open(&path).unwrap(),
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let npu = eng.npu_prefill.as_ref().unwrap();
+        let view = npu.moe_staging().unwrap().full_view();
+        let mut pf = Pf::new(
+            &plan.desc,
+            16,
+            2,
+            512,
+            plan.head_chunk,
+            pf_tiles(),
+            KvType::F16,
+            false,
+            false,
+            false,
+        );
+        assert!(!pf.prepare_copy_verify(1, 16));
+        assert!(!pf.prepare_copy_verify(2, 17));
+        let wave = MoeBatchPlan {
+            routed_experts: vec![0],
+            entries: vec![(false, 0, 16, 1, 0)],
+            ..Default::default()
+        };
+        assert!(view.y_len >= 32 * 256 * 2);
+        for poison in [false, true] {
+            assert!(pf.prepare_copy_verify(2, 16));
+            // SAFETY: the pool is idle and one complete output tile row fits.
+            unsafe {
+                pf.x.s(0..16 * 256).fill(3.0);
+                pf.w.s(0..32).fill(1.0);
+                for ids in pf.ids.s(0..32).as_chunks_mut::<2>().0 {
+                    *ids = [0, 1];
+                }
+                let y = std::slice::from_raw_parts_mut(view.y_ptr.cast::<u16>(), 32 * 256);
+                y.fill(0x3c00);
+                if poison {
+                    // Row 15 is the odd half of pair 7.
+                    y[7 * 64 + 1] = 0xfc00;
+                }
+            }
+            eng.pf_moe_build_order(&pf, 1, 0, 16, 0, 2, 8);
+            pf.npu_moe_x_inited[0].store(true, Release);
+            pool.run(|ctx| {
+                // SAFETY: each worker exclusively owns its thread scratch.
+                let ts = unsafe { &mut *pf.th[ctx.tid].get() };
+                eng.pf_moe_finish_wave(
+                    ctx,
+                    &pf,
+                    ts,
+                    1,
+                    npu,
+                    view,
+                    &wave,
+                    0,
+                    0,
+                    16,
+                    256,
+                    8,
+                    WaveLaunch::new(0, 0),
+                    false,
+                );
+            });
+            assert_eq!(pf.npu_moe_unpack_err[0].load(Acquire), poison);
+            // SAFETY: team joined. The retry leaves prior sums for final reduction.
+            let x = unsafe { pf.x.s(0..16 * 256) };
+            assert!(x.iter().all(|&v| v == if poison { 3.0 } else { 4.0 }));
         }
     }
 

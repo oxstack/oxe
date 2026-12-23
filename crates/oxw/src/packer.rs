@@ -44,11 +44,15 @@ struct Geometry {
 impl Geometry {
     fn new(layout: Layout, rows: usize, cols: usize) -> Result<Self> {
         let (width, nibbles, meta) = match layout {
-            Layout::GpuVec4Aligned => (256, 128, 16),
+            Layout::GpuVec4Aligned | Layout::HmxV73Tile => (256, 128, 16),
             Layout::Mxfp4PlusEmax => (32, 16, 1),
             _ => return Err("unsupported OXF-3 packer".into()),
         };
         ensure(rows > 0 && cols > 0 && cols.is_multiple_of(width))?;
+        if layout == Layout::HmxV73Tile {
+            // A complete HMX tile contains four consecutive eight-row strips.
+            ensure(rows.is_multiple_of(32))?;
+        }
         let blocks = rows
             .checked_mul(cols / width)
             .ok_or("panel shape overflow")?;
@@ -106,10 +110,87 @@ impl Geometry {
     }
 }
 
+// Native v73 Q4_K strips consist of four consecutive 8-row groups.
+// Transpose the packed 6-bit scales and minima together. This is an
+// involution, including the high bits shared with the second quartet.
+fn transpose_scales(input: &[u8; 96]) -> [u8; 96] {
+    let mut out = [0; 96];
+    for row in 0..8 {
+        for group in 0..8 {
+            let a = row * 12;
+            let b = group * 12;
+            for plane in [0, 4] {
+                let v = if group < 4 {
+                    input[a + plane + group] & 63
+                } else {
+                    ((input[a + plane + group - 4] >> 6) << 4)
+                        | ((input[a + 8 + group - 4] >> plane) & 15)
+                };
+                if row < 4 {
+                    out[b + plane + row] |= v;
+                } else {
+                    out[b + plane + row - 4] |= (v >> 4) << 6;
+                    out[b + 8 + row - 4] |= (v & 15) << plane;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn hmx_q4k(src: &[u8], cols: usize, reverse: bool) -> Vec<u8> {
+    let mut dst = vec![0; src.len()];
+    let blocks = cols / 256;
+    for (source, target) in src
+        .chunks_exact(blocks * 1152)
+        .zip(dst.chunks_exact_mut(blocks * 1152))
+    {
+        for block in 0..blocks {
+            let base = block * 1152;
+            let mut scales = [0; 96];
+            for lane in 0..8 {
+                let row = (lane * blocks + block) * 144;
+                let mut transfer = |a: usize, b: usize, n: usize| {
+                    let (from, to) = if reverse { (b, a) } else { (a, b) };
+                    target[to..to + n].copy_from_slice(&source[from..from + n]);
+                };
+                transfer(row, base + 2 * lane, 2);
+                transfer(row + 2, base + 16 + 2 * lane, 2);
+                for j in 0..16 {
+                    transfer(row + 16 + 8 * j, base + 128 + 64 * j + 8 * lane, 8);
+                }
+                let start = if reverse {
+                    base + 32 + 12 * lane
+                } else {
+                    row + 4
+                };
+                scales[12 * lane..][..12].copy_from_slice(&source[start..][..12]);
+            }
+            for (lane, v) in transpose_scales(&scales)
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let start = if reverse {
+                    (lane * blocks + block) * 144 + 4
+                } else {
+                    base + 32 + 12 * lane
+                };
+                target[start..][..12].copy_from_slice(v);
+            }
+        }
+    }
+    dst
+}
+
 pub fn pack(layout: Layout, rows: usize, cols: usize, src: &[u8]) -> Result<Vec<u8>> {
     let g = Geometry::new(layout, rows, cols)?;
     let (q, m) = (g.nibbles, g.meta);
     ensure(src.len() == g.blocks * (q + m))?;
+    if layout == Layout::HmxV73Tile {
+        return Ok(hmx_q4k(src, cols, false));
+    }
     let mut out = vec![0; g.bytes];
     let (values, scales) = out.split_at_mut(g.scales);
     for (i, b) in src.chunks_exact(q + m).enumerate() {
@@ -126,6 +207,9 @@ pub fn pack(layout: Layout, rows: usize, cols: usize, src: &[u8]) -> Result<Vec<
 pub fn unpack(layout: Layout, rows: usize, cols: usize, packed: &[u8]) -> Result<Vec<u8>> {
     let g = Geometry::new(layout, rows, cols)?;
     g.validate_sidecar(packed)?;
+    if layout == Layout::HmxV73Tile {
+        return Ok(hmx_q4k(packed, cols, true));
+    }
     let (q, m) = (g.nibbles, g.meta);
     let mut src = Vec::with_capacity(g.blocks * (q + m));
     for i in 0..g.blocks {
@@ -149,7 +233,7 @@ impl Oxf3Root {
         let count = e.logical_shape[0];
         let layout = self.variant.layout;
         let (dtype, width, q, m) = match layout {
-            Layout::GpuVec4Aligned => (Dtype::Q4K, 256, 128, 16),
+            Layout::GpuVec4Aligned | Layout::HmxV73Tile => (Dtype::Q4K, 256, 128, 16),
             Layout::Mxfp4PlusEmax => (Dtype::Mxfp4, 32, 16, 1),
             _ => return Err("unimplemented kernel layout".into()),
         };
@@ -174,7 +258,12 @@ impl Oxf3Root {
             source_offset: t.offset + (e.expert * rows + e.first_row) * row_bytes,
             source_bytes: count * row_bytes,
             logical_shape: [count, cols],
-            strides: [[blocks * q, q], [blocks * m, m]],
+            strides: if layout == Layout::HmxV73Tile {
+                // Both components share the same 8-row record and block stride.
+                [[blocks * 1152, 1152]; 2]
+            } else {
+                [[blocks * q, q], [blocks * m, m]]
+            },
             storage: dtype,
             accumulation: Dtype::F32,
             permutation: [0, 1],

@@ -7,12 +7,17 @@ here=$(cd "$(dirname "$0")" && pwd)
 bin=$HOME/.local/opt/oxe-open-llvm-hexagon/bin
 out=
 lab=0
+moe_tile=2x2
+skew=0
 while (($#)); do
     case $1 in
         --llvm-bin) bin=${2:?missing LLVM bin directory}; shift 2 ;;
         --out) out=${2:?missing output directory}; shift 2 ;;
+        --moe-linear) moe_tile=; skew=0; shift ;;
+        --moe-2x2) moe_tile=2x2; skew=0; shift ;;
+        --moe-skew-2x2|--moe-skew-2x4|--moe-skew-4x2) moe_tile=${1##*-}; skew=1; shift ;;
         --jit-lab) lab=1; shift ;;
-        -h|--help) echo "Usage: $0 [--llvm-bin DIR] [--jit-lab] --out DIR"; exit ;;
+        -h|--help) echo "Usage: $0 [--llvm-bin DIR] [--jit-lab] [--moe-linear | --moe-2x2 | --moe-skew-{2x2,2x4,4x2}] --out DIR"; exit ;;
         *) echo "Unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -30,6 +35,10 @@ cc=("$bin/clang" -target hexagon-unknown-elf -mv73 -mhvx -mhvx-length=128B -mhmx
     -O2 -fno-strict-aliasing -fPIC -G0 -std=gnu11 -fvisibility=hidden -DNDEBUG -fno-stack-protector -ffreestanding -nostdinc
     -isystem "$("$bin/clang" -print-resource-dir)/include"
     -I"$work" -I"$abi" -I"$here" -I"$here/ggml" -I"$here/../common")
+if [[ -n $moe_tile ]]; then
+    cc+=("-DOXN_MOE_TILE_R=${moe_tile%x*}" "-DOXN_MOE_TILE_C=${moe_tile#*x}")
+    if [[ ${skew:-0} == 1 ]]; then cc+=(-DOXN_MOE_SKEW); fi
+fi
 if ((lab)); then cc+=(-DOXN_JIT_LAB); fi
 # Resolve existing include names only within this private build.
 redirect_headers() {

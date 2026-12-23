@@ -757,6 +757,22 @@ static __attribute__((noinline)) void moe_w4a8_dot_block_2pass_prebias(
     const uint32_t rem_act_rng  = rem * OXN_W8A8_ACT_BYTES - 1u;
     const uint32_t rem_wt_rng   = rem * OXN_W8A8_WT_BYTES - 1u;
 
+#ifdef OXN_MOE_TILE_R
+    /* Traverse an R x C macro tile in row order. Reuse the VTCM row
+     * address for adjacent columns. Each dot still issues its own mxmem.
+     * The combine workers use the same column pitch, including odd tails. */
+    for (uint32_t cc = 0; cc < C32; cc += OXN_MOE_TILE_C) {
+        for (uint32_t rr = 0; rr < R64; rr += OXN_MOE_TILE_R) {
+            for (uint32_t r = rr; r < R64 && r < rr + OXN_MOE_TILE_R; ++r) {
+                const uint8_t *row_base = act + (size_t)r * act_row_stride;
+                for (uint32_t c = cc; c < C32 && c < cc + OXN_MOE_TILE_C; ++c) {
+                    const uint32_t *b0 = bias_256_pairs + (size_t)c * 128u;
+                    const uint32_t *b1 = b0 + 64u;
+                    const int8_t *col_base = wt + (size_t)c * wt_col_stride;
+                    const size_t offset = ((size_t)c * moe_out_pitch(R64) + r) * OXN_W8A8_OUT_BYTES;
+                    uint8_t *o0 = out0 + offset;
+                    uint8_t *o1 = out1 + offset;
+#else
     for (uint32_t c = 0; c < C32; ++c) {
         const uint32_t *b0      = bias_256_pairs + (size_t)c * 128u;
         const uint32_t *b1      = b0 + 64u;
@@ -766,6 +782,7 @@ static __attribute__((noinline)) void moe_w4a8_dot_block_2pass_prebias(
         uint8_t *o1 = out1 + (size_t)c * R64 * OXN_W8A8_OUT_BYTES;
 
         for (uint32_t r = 0; r < R64; ++r) {
+#endif
             const uint8_t *ap = row_base;
             const int8_t  *wp = col_base;
             asm volatile("mxclracc\n" ::: "memory");
@@ -802,9 +819,14 @@ static __attribute__((noinline)) void moe_w4a8_dot_block_2pass_prebias(
                    "r"(o0), "r"(o1), "r"(0)
                 : "memory"
             );
+#ifdef OXN_MOE_TILE_R
+                }
+            }
+#else
             row_base += act_row_stride;
             o0 += OXN_W8A8_OUT_BYTES;
             o1 += OXN_W8A8_OUT_BYTES;
+#endif
         }
     }
 }
@@ -1088,7 +1110,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t
                 st->wait_pcycles += moe_wait(dq, popped, out_seq[po_slot]);
                 out_valid[po_slot] = 0;
             }
-            const size_t p_stride = (size_t)R64 * prev_Cb * OXN_W8A8_OUT_BYTES;
+            const size_t p_stride = (size_t)moe_out_pitch(R64) * prev_Cb * OXN_W8A8_OUT_BYTES;
             pjob.comb_out0       = out_slot[po_slot];
             pjob.comb_out1       = pjob.comb_out0 + p_stride;
             pjob.comb_act_pa     = act_pa;
@@ -1109,7 +1131,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t
             if (in_tail->ddr_out && in_tail->obuf_valid) {
                 st->wait_pcycles += moe_wait(dq, popped, in_tail->obuf_seq);
             }
-            const size_t p_stride = (size_t)in_tail->R64 * in_tail->Cb * OXN_W8A8_OUT_BYTES;
+            const size_t p_stride = (size_t)moe_out_pitch(in_tail->R64) * in_tail->Cb * OXN_W8A8_OUT_BYTES;
             pjob.comb_out0       = out_slot[in_tail->o_slot];
             pjob.comb_out1       = pjob.comb_out0 + p_stride;
             pjob.comb_act_pa     = in_tail->act_pa;
@@ -1263,7 +1285,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t
         /* 4. T0 runs HMX INT8xINT8 2-pass prebuilt-bias dot overlapped with 4xHVX pool! */
         {
             const uint64_t h0 = moe_cycles();
-            const size_t stride_p = (size_t)R64 * Cb * OXN_W8A8_OUT_BYTES;
+            const size_t stride_p = (size_t)moe_out_pitch(R64) * Cb * OXN_W8A8_OUT_BYTES;
             uint8_t *o0 = out_slot[o_slot];
             uint8_t *o1 = o0 + stride_p;
             moe_w4a8_dot_block_2pass_prebias(o0, o1, act_ub, wbuf[w_slot], wt_bias2[w_slot],
@@ -1398,7 +1420,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t
                 st->wait_pcycles += moe_wait(dq, popped, out_seq[lo_slot]);
                 out_valid[lo_slot] = 0;
             }
-            const size_t p_stride = (size_t)R64 * prev_Cb * OXN_W8A8_OUT_BYTES;
+            const size_t p_stride = (size_t)moe_out_pitch(R64) * prev_Cb * OXN_W8A8_OUT_BYTES;
             pjob.unp_cols        = 0u;
             pjob.quant           = NULL;
             pjob.comb_out0       = out_slot[lo_slot];
@@ -1514,7 +1536,7 @@ static inline uint64_t w4a8_vtcm_need_view(uint32_t K, uint32_t FF,
     const uint32_t w_blk_sz = au2048(w_gu > w_dn ? w_gu : w_dn);
     const uint32_t sc_sz    = au2048(c_max * 128u);
     const uint32_t bias2_sz = au2048(c_max * 512u);
-    const uint32_t out_s_sz = au2048(2u * r64_cap * c_max * OXN_W8A8_OUT_BYTES);
+    const uint32_t out_s_sz = au2048(2u * moe_out_pitch(r64_cap) * c_max * OXN_W8A8_OUT_BYTES);
     const uint32_t o_blk_sz = au2048(R_cap * c_max * OXN_TB);
     const uint64_t n_act    = dbl_abuf ? 2ull : 1ull;
     return 8192ull
@@ -1601,7 +1623,7 @@ static int w4a8_plan_view(uint8_t *vtcm, uint32_t vtcm_budget,
     const uint32_t w_blk_sz = au2048(w_gu > w_dn ? w_gu : w_dn);
     const uint32_t sc_sz    = au2048(c_max * 128u);
     const uint32_t bias2_sz = au2048(c_max * 512u);
-    const uint32_t out_s_sz = au2048(2u * r64_cap * c_max * OXN_W8A8_OUT_BYTES);
+    const uint32_t out_s_sz = au2048(2u * moe_out_pitch(r64_cap) * c_max * OXN_W8A8_OUT_BYTES);
     const uint32_t o_blk_sz = au2048(R_cap * c_max * OXN_TB);
 
     v->R_cap      = R_cap;
@@ -2212,7 +2234,8 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
 
         /* Trigger deferred pre-quant pass right as we enter the short suffix! */
         if (preq_ub && !preq_ready && e == preq_start_e) {
-            if (popped < pushed) st->wait_pcycles += moe_wait(dq, &popped, pushed - 1u);
+            /* next_need_preq_init forced cross_view_next on the preceding
+             * descriptor. Both Down exits already drained its writes. */
             rc = w4a8_run_prequant_pass(dq, &pushed, &popped, pool, use_pool, t0_hvx,
                                         vtcm + 8192u, (uint32_t)(preq_ub - (vtcm + 8192u)),
                                         preq_ub, g_w4a8_preq_sc, preq_stride_b,
@@ -2596,7 +2619,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     atomic_init(&uqj.next_unp, 0u);
                     fused_dn0 = 1;
                 }
-                const size_t t_stride = (size_t)up_tail.R64 * up_tail.Cb * OXN_W8A8_OUT_BYTES;
+                const size_t t_stride = (size_t)moe_out_pitch(up_tail.R64) * up_tail.Cb * OXN_W8A8_OUT_BYTES;
                 uqj.tail_out0     = out_slot[up_tail.o_slot];
                 uqj.tail_out1     = uqj.tail_out0 + t_stride;
                 uqj.tail_act_pa   = up_tail.act_pa;

@@ -104,3 +104,35 @@ DMA budget. W4A8 is opt-in and lossy. Compare IDs within each mode only.
 YCOL uses the existing opt-in switch on the candidate. Session placement,
 mapped capacity and machine load affect these samples. Avoid attributing
 a whole-request speed difference to the slab change alone.
+
+### MiniCPM5 seven-lane Q2_K
+
+Run `taskset -c 6 bash tools/oxe-superopt/q2k_pair.sh` on a quiet AArch64
+Linux host with I8MM. The script compares the working tree with cc4c0a9e.
+Pass another local git revision as the first argument to change the reference.
+The comparison requires the same kernel ABI and assembly macros.
+
+The fixture checks all one through seven lane outputs bitwise and checks that
+inactive rows remain untouched. It then times three ABBA blocks of seven-lane
+projection over 16,384 vocabulary rows of width 2,048. Each sample averages
+12 calls. This measures the isolated hot vocabulary kernel. Use server runs
+to measure total decode time, including target verification and draft acceptance.
+
+### Hexagon v73 MoE traversal experiment
+
+Build two skeletons in separate output directories. From the repository root
+run `bash npu/oxn/dsp/build-open-llvm.sh --moe-linear --out target/column` and
+`bash npu/oxn/dsp/build-open-llvm.sh --moe-2x2 --out target/paired`.
+Select one directory at a time in the DSP runtime search path. Restart the
+server between measurements. The second build visits adjacent columns of
+two 64-row tiles together in the W4A8 MoE dot loop. It keeps the same
+column-major output addresses and the two prebuilt bias tables per column.
+Each dot still loads its activation through mxmem. No reduction in DRAM
+traffic has been established.
+
+Use the MiniCPM5 setup above with three sessions and YCOL. Repeat the
+1,024-ID request twice per process, record the second request, and compare
+128 IDs in each run. Run ABBA followed by BAAB. For a separate instrumented
+run, set `OXE_PF_TRACE` to a writable file and pass that file to
+`python3 tools/oxe-qualify/minicpm_trace.py`. MoE dot cycles include stalls.
+Finite scans are included in the unpack time. Host waits overlap DSP work.

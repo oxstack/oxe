@@ -2914,6 +2914,7 @@ dependencies = [
  "blake3",
  "gguf",
  "half",
+ "kernels-sys",
  "memmap2",
  "serde",
  "serde_json",

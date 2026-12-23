@@ -211,6 +211,7 @@ enum {
 #define OXN_CAP2_POWER_PROFILE 1u
 #define OXN_CAP2_RING_DOORBELL 2u
 #define OXN_CAP2_CAP_INFO 4u
+#define OXN_CAP2_MOE_YCOL 8u
 #define OXN_POWER_PREFILL_BURST 1u
 #define OXN_POWER_DECODE_QUIET 0u
 struct oxn_cap_info {

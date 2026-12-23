@@ -1184,6 +1184,7 @@ const _: () = assert!(std::mem::size_of::<OxnCapInfo>() == 64);
 pub const CAP2_POWER_PROFILE: u32 = 1;
 pub const CAP2_RING_DOORBELL: u32 = 2;
 pub const CAP2_CAP_INFO: u32 = 4;
+pub const CAP2_MOE_YCOL: u32 = 8;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy)]
@@ -2006,6 +2007,10 @@ pub trait Backend: Send {
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_W8A8_SWIGLU` (Wave 11B:
     /// `OXN_W8A8_F_SWIGLU` fused gate+up HVX Q15 SwiGLU epilogue, bit 14).
     fn supports_w8a8_swiglu(&mut self) -> bool {
+        false
+    }
+    /// Column-major MoE Down tiles require explicit paged capability support.
+    fn supports_moe_ycol(&mut self) -> bool {
         false
     }
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_W4A8_MOE` (Wave 12:

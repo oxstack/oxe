@@ -470,6 +470,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NPU_MOE_UNSPLIT", Kind::Bool01),
     ("OXE_NPU_EARLY_STREAM", Kind::Bool01),
     ("OXE_NPU_MOE_YCOL", Kind::Bool01),
+    ("OXE_NPU_MOE_VERIFY", Kind::Bool01),
     ("OXE_NPU_FULL_HOT", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
     ("OXE_NPU_TRIPLE_MOE", Kind::Bool01),
@@ -665,6 +666,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DSPARK_PROF", Kind::Any),
     ("OXE_DSPARK_QUANT", Kind::Any),
     ("OXE_DSPARK_SAM", Kind::Any),
+    ("OXE_DSPARK_UNION_GATE", Kind::Bool01),
     ("OXE_DSPARK_TRACE", Kind::Any),
     ("OXE_DSPARK_TREE", Kind::Any),
     (

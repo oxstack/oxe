@@ -10861,25 +10861,26 @@ fn dspark_copy_len(matched: usize, tokens: &[u32], head: Option<(u32, f32)>) -> 
 }
 
 impl CopySurvivalEstimator {
-    /// An exact 32-token suffix can start wide while evidence is cold. Keep
-    /// the measured survival gate for shorter matches and after calibration.
+    /// Probe 24 lanes on a 12-token exact suffix and 32 on a 32-token
+    /// suffix. Empirical survival takes precedence after calibration.
     pub fn dspark_copy_limit(
         &self,
         source: LinearCopySource,
         matched: usize,
         available: usize,
     ) -> usize {
-        let wide = self.allow_burst31(source, matched, available)
-            || (matches!(
-                source,
-                LinearCopySource::LiveSam | LinearCopySource::WorkspaceSam
-            ) && matched >= 32
-                && self.is_high_confidence_exact(source, matched));
-        available.min(if wide {
-            MAX_LANES - 1
+        let exact = matches!(
+            source,
+            LinearCopySource::LiveSam | LinearCopySource::WorkspaceSam
+        ) && self.is_high_confidence_exact(source, matched);
+        let lanes = if self.allow_burst31(source, matched, available) || (exact && matched >= 32) {
+            MAX_LANES
+        } else if exact && matched >= 12 {
+            24
         } else {
-            SPEC_TREE_MAX_VERIFY - 1
-        })
+            SPEC_TREE_MAX_VERIFY
+        };
+        available.min(lanes - 1)
     }
 
     fn observe_dspark_copy(
@@ -10892,6 +10893,39 @@ impl CopySurvivalEstimator {
         if matched >= SAM_MIN_MATCH {
             self.observe(source, k, accepted);
         }
+    }
+}
+
+/// Recent neural work only. Copy bursts and plain steps have different costs.
+#[derive(Default)]
+struct DraftBudget {
+    rounds: u32,
+    skip: u8,
+    yield_per_round: f64,
+    weight_ratio: f64,
+    draft_ms: f64,
+}
+
+impl DraftBudget {
+    fn observe(&mut self, emitted: usize, weight_ratio: f64, draft_ms: f64) {
+        let alpha = 1.0 / f64::from(self.rounds.min(3) + 1);
+        self.rounds = self.rounds.saturating_add(1);
+        self.yield_per_round += alpha * (emitted as f64 - self.yield_per_round);
+        self.weight_ratio += alpha * (weight_ratio - self.weight_ratio);
+        self.draft_ms += alpha * (draft_ms - self.draft_ms);
+        self.skip = 0;
+    }
+
+    fn prefer_plain(&mut self, plain_ms: f64) -> bool {
+        // Charge half the plain step to routed reads and share the rest
+        // across lanes. Include measured neural draft latency in the price.
+        let price = (1.0 + self.weight_ratio) * 0.5 * plain_ms + self.draft_ms;
+        if self.rounds < 4 || price < self.yield_per_round * plain_ms {
+            return false;
+        }
+        // Probe every 32 eligible steps, even if a previous episode lost.
+        self.skip = (self.skip + 1) % 32;
+        self.skip != 0
     }
 }
 
@@ -10913,6 +10947,7 @@ pub struct DsparkDriver {
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
     pub guard: DsparkGuard,
+    draft_budget: Option<DraftBudget>,
     pub copy_survivals: CopySurvivalEstimator,
     pub indent_table: IndentReanchorTable,
     pub sam: SuffixAutomaton,
@@ -11000,6 +11035,10 @@ impl DsparkDriver {
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model,
+            draft_budget: (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && eng.plan.desc.arch == "minicpm5_moe"
+                && std::env::var("OXE_DSPARK_UNION_GATE").as_deref() == Ok("1"))
+            .then(DraftBudget::default),
             guard: DsparkGuard::for_load(eng.plan.desc.n_expert > 0, !eng.streams_experts()),
             copy_survivals: CopySurvivalEstimator::new(),
             indent_table: IndentReanchorTable::default(),
@@ -11077,6 +11116,9 @@ impl DsparkDriver {
         self.cost_model.reset_session(ctx_drop);
         self.tree_budget = Default::default();
         self.guard.reset();
+        if let Some(budget) = &mut self.draft_budget {
+            *budget = DraftBudget::default();
+        }
         self.copy_survivals.reset();
         self.last = None;
     }
@@ -11110,6 +11152,9 @@ impl DsparkDriver {
             self.cost_model.reset_session(ctx_drop);
             self.tree_budget = Default::default();
             self.guard.reset();
+            if let Some(budget) = &mut self.draft_budget {
+                *budget = DraftBudget::default();
+            }
         }
         self.last = None;
     }
@@ -11162,6 +11207,9 @@ impl DsparkDriver {
             self.cost_model.reset_session(ctx_drop);
             self.tree_budget = Default::default();
             self.guard.reset();
+            if let Some(budget) = &mut self.draft_budget {
+                *budget = DraftBudget::default();
+            }
             if let Some(dh) = &mut self.model.draft_head {
                 dh.reset_dynamic();
             }
@@ -11255,6 +11303,9 @@ impl DsparkDriver {
             self.cost_model.reset_session(ctx_drop);
             self.tree_budget = Default::default();
             self.guard.reset();
+            if let Some(budget) = &mut self.draft_budget {
+                *budget = DraftBudget::default();
+            }
             if let Some(dh) = &mut self.model.draft_head {
                 dh.reset_dynamic();
             }
@@ -11352,6 +11403,24 @@ impl DsparkDriver {
             self.guard.skip == 0
         } else {
             !self.guard.cal_plain_pending && self.guard.cooldown_remaining() == 0
+        }
+    }
+
+    fn skip_expensive_draft(&mut self) -> bool {
+        self.sam_enabled
+            && self
+                .draft_budget
+                .as_mut()
+                .is_some_and(|budget| budget.prefer_plain(self.cost_model.plain_verify_ms()))
+    }
+
+    fn price_draft(&mut self, lanes: usize, siblings: usize, emitted: usize, draft_ms: f64) {
+        if let Some(budget) = &mut self.draft_budget {
+            let base = self.cost_model.calibrated_expert_union(1, 0);
+            let union = self.cost_model.calibrated_expert_union(lanes, siblings);
+            if base > 0.0 {
+                budget.observe(emitted, union / base, draft_ms);
+            }
         }
     }
 
@@ -11825,6 +11894,10 @@ impl DsparkDriver {
             && eng.plan.desc.n_recurrent() == 0
             && self.spec_tree.enabled(self.horizon);
         let copy = self.prepare_copy(x, p, sam_k_max, workspace);
+        if copy.is_none_or(|(_, ml)| ml < 8) && self.skip_expensive_draft() {
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
         if let Some((src, match_len)) = copy.filter(|&(_, ml)| ml >= 8 || !self.neural_round()) {
             // During a plain cooldown, probe an unproven copy with at most
             // four lanes. Exact, high-confidence edit bursts stay uncapped.
@@ -12192,6 +12265,7 @@ impl DsparkDriver {
             self.model.conf_proj_w.is_some(),
             fast,
         );
+        self.price_draft(active, active_sibs, commit_m, draft_ms);
         let plain_tps = 1000.0 / self.cost_model.plain_verify_ms();
         self.guard.observe_neural_step_with_plain_obs(
             commit_m,
@@ -12358,6 +12432,10 @@ impl DsparkDriver {
             k_max
         };
         let copy = self.prepare_copy(x, p, sam_max, workspace);
+        if copy.is_none_or(|(_, ml)| ml < 8) && self.skip_expensive_draft() {
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
         if let Some((src, match_len)) = copy.filter(|&(_, ml)| ml >= 8 || !self.neural_round()) {
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
@@ -12552,6 +12630,7 @@ impl DsparkDriver {
         let t3 = Instant::now();
 
         self.last = Some((p, a + 1));
+        self.price_draft(k + 1, 0, a + 1, draft_ms);
         self.set_linear_last_path(a + 1);
         let s = &mut self.stats;
         s.steps += 1;
@@ -21954,6 +22033,21 @@ mod tests {
     }
 
     #[test]
+    fn dspark_union_gate_prices_draft_and_recovers_on_probe() {
+        let mut budget = DraftBudget::default();
+        for _ in 0..4 {
+            assert!(!budget.prefer_plain(16.0));
+            budget.observe(2, 2.5, 5.0);
+        }
+        for _ in 1..32 {
+            assert!(budget.prefer_plain(16.0));
+        }
+        assert!(!budget.prefer_plain(16.0));
+        budget.observe(7, 3.0, 4.0);
+        assert!(!budget.prefer_plain(16.0));
+    }
+
+    #[test]
     fn dspark_short_copy_requires_the_neural_winner() {
         let tokens = [17; 15];
         for matched in 3..8 {
@@ -21999,6 +22093,9 @@ mod tests {
             assert_eq!(est.observations(source), 0);
             assert_eq!(est.empirical_rate(source), prior);
             assert_eq!(est.dspark_copy_limit(source, 8, 31), 15);
+            assert_eq!(est.dspark_copy_limit(source, 11, 31), 15);
+            assert_eq!(est.dspark_copy_limit(source, 12, 31), 23);
+            assert_eq!(est.dspark_copy_limit(source, 12, 16), 16);
             for available in [15, 23, 31, 42] {
                 let k = est.dspark_copy_limit(source, 32, available);
                 assert_eq!(k, available.min(MAX_LANES - 1));
