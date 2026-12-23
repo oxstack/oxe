@@ -2822,9 +2822,11 @@ name = "oxe-mesh"
 version = "0.9.8"
 dependencies = [
  "blake3",
+ "futures-util",
  "iroh",
  "model",
  "netdev",
+ "oxe-core",
  "ring",
  "serde",
  "serde_json",

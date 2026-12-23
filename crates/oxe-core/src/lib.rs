@@ -9,6 +9,8 @@ pub mod receipt;
 pub mod state;
 pub mod tape;
 pub mod telemetry;
+pub mod token_heal;
+pub mod verify_forest;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
