@@ -11094,8 +11094,8 @@ impl<'a> Engine<'a> {
             crate::npu_prefill::NpuAttnMode::Only => false,
             crate::npu_prefill::NpuAttnMode::Hybrid => vk_dual,
             crate::npu_prefill::NpuAttnMode::Auto => {
-                if !vk_dual {
-                    // No Adreno GPU: 100% Hexagon HMX FlashAttention-2 crushes CPU-only by 2-3x!
+                let hmx_only = npu.minicpm5_w4a8 && only_fits && (1024..=4096).contains(&(p0 + n));
+                if !vk_dual || hmx_only {
                     false
                 } else if dual_attn_auto_prefers_legacy_gpu(
                     is_adreno_x1_85_host(nth),

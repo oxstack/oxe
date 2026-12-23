@@ -454,9 +454,10 @@ impl Drop for PrefillHmxLeaseGuard<'_> {
 
 // Keep the single-PD policy for measured mid-sized passes. Multi-PD passes
 // can also use the ring for the full 4K chunk.
-fn auto_prefill_stream(arch: &str, tokens: usize, sessions: usize) -> bool {
+fn auto_prefill_stream(arch: &str, tokens: usize, sessions: usize, w4a8: bool) -> bool {
     let max_rows = if sessions > 1 { MAX_PREFILL_ROWS } else { 3072 };
-    arch == "minicpm5_moe" && (2048..=max_rows).contains(&tokens)
+    let min_rows = if w4a8 { 256 } else { 2048 };
+    arch == "minicpm5_moe" && (min_rows..=max_rows).contains(&tokens)
 }
 
 struct PdUsage {
@@ -1312,12 +1313,24 @@ fn allocate_hot_pool<B>(
     let mut lengths = Vec::new();
     let mut left = budget;
     let mut remaining = need;
-    for mib in [512, 384, 256, 128, 64, 32, 16] {
+    // Start with the smallest system-heap mapping that can cover the
+    // target within the remaining slot table. Allow one partial expert
+    // per slab. A failed mapping costs neither slots nor budget.
+    let target = need.min(budget);
+    let cap = if sessions > 1 {
+        target
+            .div_ceil(slots.max(1))
+            .saturating_add(largest)
+            .max(MAX_HOT_SLAB_BYTES)
+            .max(min)
+    } else {
+        MAX_HOT_SLAB_BYTES.max(min)
+    };
+    let sizes = [512, 384, 256, 192, 160, 128, 64, 32, 16];
+    let start = sizes.iter().rposition(|&mib| mib << 20 >= cap).unwrap_or(0);
+    for &mib in &sizes[start..] {
         let size = mib << 20;
-        if size < min
-            || size > oxn::MAX_SLOT_BYTES
-            || (sessions == 1 && size > MAX_HOT_SLAB_BYTES.max(min))
-        {
+        if size < min || size > oxn::MAX_SLOT_BYTES {
             continue;
         }
         while size <= left && buffers.len() < slots {
@@ -4032,6 +4045,9 @@ struct Inner {
 pub(crate) struct Prefill {
     /// Stage both descriptor tables before ringing the doorbell on full-pass sessions.
     pub(crate) resident_moe: bool,
+    /// Schedule selection is immutable across workers. Native strict keeps
+    /// its original split because changing attention changes greedy IDs.
+    pub(crate) minicpm5_w4a8: bool,
     pub(crate) triple_moe: bool,
     cfg: Config,
     ctx: Arc<NpuCtx>,
@@ -4170,7 +4186,7 @@ fn npu_moe_env_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// The native loader may open three sessions even without W4A8 or triple
+/// The native loader may open up to four sessions even without W4A8 or triple
 /// scheduling. Use the same eligibility rule before mapping CPU weights.
 pub fn native_multi_pd_eligible(desc: &crate::desc::ModelDesc) -> bool {
     desc.arch == "minicpm5_moe"
@@ -4485,7 +4501,7 @@ impl Prefill {
         let outer = self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel) == 0;
         if outer
             && self.pd_usage.stream_capable.load(Ordering::Acquire)
-            && auto_prefill_stream(arch, tokens, self.ctx.sessions())
+            && auto_prefill_stream(arch, tokens, self.ctx.sessions(), self.minicpm5_w4a8)
         {
             self.pd_usage.stream_active.store(true, Ordering::Release);
             self.ctx.prefill_stream(true);
@@ -6238,6 +6254,7 @@ impl Prefill {
                         let near_full_resident =
                             full_hot_n.saturating_mul(100) >= max_slots.saturating_mul(95);
                         if full_hot_n < max_slots
+                            && !(plan.desc.arch == "minicpm5_moe" && full_hot_n >= 100)
                             && !near_full_resident
                             && max_layer_slot > 0
                             && n_exp > 0
@@ -6635,6 +6652,16 @@ impl Prefill {
                     .unwrap_or_else(|| "auto".into()),
             )
         };
+        // Different schedules and partial hot tiers can change the CPU/HMX
+        // split. Keep persisted prefixes distinct even when mode is "auto".
+        let attn_identity = if native_multi_pd_eligible(&plan.desc) {
+            let dual = std::env::var("OXE_DUAL_MICROBATCH")
+                .map(|v| if v.trim() == "0" { "off" } else { "on" })
+                .unwrap_or("auto");
+            format!("{attn_identity}-pd{ns}-hot{moe_hot_slots_per_layer}-dual{dual}")
+        } else {
+            attn_identity
+        };
         let ctx = Arc::new(ctx);
         let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(
             Arc::clone(&ctx),
@@ -6651,6 +6678,7 @@ impl Prefill {
             triple_moe: ns >= 3
                 && plan.desc.arch == "minicpm5_moe"
                 && std::env::var("OXE_NPU_TRIPLE_MOE").as_deref() == Ok("1"),
+            minicpm5_w4a8: native_multi_pd_eligible(&plan.desc) && moe_w4a8_layers == 27,
             resident_moe: std::env::var("OXE_NPU_RESIDENT_MOE").as_deref() == Ok("1"),
             attn_supported,
             attn_v2_supported,
@@ -9734,6 +9762,7 @@ mod tests {
             vtcm_bytes: 8 << 20,
             cmd_bufs,
             resident_moe: false,
+            minicpm5_w4a8: false,
             triple_moe: false,
             attn_supported: false,
             attn_v2_supported: false,
@@ -16928,16 +16957,21 @@ mod tests {
 
     #[test]
     fn auto_stream_only_for_measured_prefill_sizes() {
-        for tokens in [1, 16, 983, 1066, 2047, 3073, 4061] {
-            assert!(!auto_prefill_stream("minicpm5_moe", tokens, 1));
+        for sessions in [1, 3, 4] {
+            assert!(!auto_prefill_stream("minicpm5_moe", 1024, sessions, false));
+            assert!(auto_prefill_stream("minicpm5_moe", 2048, sessions, false));
+            assert!(auto_prefill_stream("minicpm5_moe", 256, sessions, true));
         }
-        for tokens in [2048, 2129, 3072] {
-            assert!(auto_prefill_stream("minicpm5_moe", tokens, 1));
+        for tokens in [1, 16, 255, 3073, 4061] {
+            assert!(!auto_prefill_stream("minicpm5_moe", tokens, 1, true));
         }
-        assert!(!auto_prefill_stream("nanbeige", 2414, 3));
-        assert!(!auto_prefill_stream("other", 2048, 3));
-        assert!(auto_prefill_stream("minicpm5_moe", 4096, 3));
-        assert!(!auto_prefill_stream("minicpm5_moe", 4097, 3));
+        for tokens in [256, 983, 1024, 1066, 2047, 2048, 2129, 3072] {
+            assert!(auto_prefill_stream("minicpm5_moe", tokens, 1, true));
+        }
+        assert!(!auto_prefill_stream("nanbeige", 2414, 3, true));
+        assert!(!auto_prefill_stream("other", 2048, 3, true));
+        assert!(auto_prefill_stream("minicpm5_moe", 4096, 3, true));
+        assert!(!auto_prefill_stream("minicpm5_moe", 4097, 3, true));
     }
 
     fn make_minimal_prefill_for_dual_test(act_bytes: usize, out_bytes: usize) -> Prefill {
@@ -16995,6 +17029,7 @@ mod tests {
             vtcm_bytes: 8 << 20,
             cmd_bufs,
             resident_moe: false,
+            minicpm5_w4a8: false,
             triple_moe: false,
             attn_supported: false,
             attn_v2_supported: false,

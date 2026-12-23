@@ -1153,7 +1153,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                 defer_ns_slot = ns_slot;
                 defer_nw_slot = nw_slot;
             }
-        } else if (use_pool && n_steps >= 2u && next_p && next_n_steps > 0u &&
+        } else if (use_pool && next_p && next_n_steps > 0u &&
                    out_pre && out_pre->count >= 1u) {
             if (moe_dma_ready(dq, popped, out_pre->seq[0])) {
                 const uint32_t next_w   = w_slot ^ 1u;
@@ -2612,13 +2612,6 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             /* Keep uqj and its buffers live while T0 prepares the next expert.
              * Only the next index slot and scalar descriptors are touched here.
              * Join before Down reads mid_ub/mid_pa or reuses the pool. */
-            /* In full pre-quant mode, copy already-landed next_idx_buf -> idx_l1_buf NOW so
-             * Down s==0 launches 4xHVX in-VTCM pack immediately with ZERO UDMA wait! */
-            if (e_preq_full && has_next_item && !same_next_x && has_next_idx) {
-                st->wait_pcycles += moe_wait(dq, &popped, next_idx_seq);
-                memcpy(idx_l1_buf[next_idx_slot], idx_buf[next_idx_slot], (size_t)next_nR * 64u);
-            }
-
             /* 4. Down: mid_ub -> Y_e in DDR, overlapping next-expert act_ub[next_a] pack/quant across
              *    Down steps, prefetching w_gate(e+1)[0..1], and deferring Down tail to Gate(e+1)! */
             uint8_t *y_ptr = y_base + d.y_off + (size_t)r0 * nkt_k * OXN_TB;
@@ -2654,7 +2647,11 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 next_qj.act_ub          = act_ub[next_a];
                 next_qj.act_pa          = act_pa[next_a];
                 next_qj.src             = raw_buf;
-                next_qj.tok_idx         = gather_rows ? idx_l1_buf[next_idx_slot] : NULL;
+                /* Full prequant uses the other VTCM index bank directly. Down
+                 * polls its DMA sequence before publishing any work to HVX.
+                 * The bank stays live through the final pool join. */
+                next_qj.tok_idx = !gather_rows ? NULL :
+                    (e_preq_full ? idx_buf[next_idx_slot] : idx_l1_buf[next_idx_slot]);
                 next_qj.preq_ub         = e_preq_on ? preq_ub : NULL;
                 next_qj.preq_sc         = e_preq_on ? g_w4a8_preq_sc : NULL;
                 next_qj.preq_tok_base   = preq_tok_base;
@@ -2667,8 +2664,8 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 next_qj.quant_limit     = next_qj.R64 * 16u;
                 atomic_init(&next_qj.next_quad, 0u);
                 qopt.job         = &next_qj;
-                qopt.raw_seq     = e_preq_full ? 0u : up_raw_seq;
-                qopt.has_raw_seq = e_preq_full ? 0 : up_has_raw;
+                qopt.raw_seq     = e_preq_full ? next_idx_seq : up_raw_seq;
+                qopt.has_raw_seq = e_preq_full ? has_next_idx : up_has_raw;
                 qopt.raw_pushed  = (e_preq_full || !overlay_rg) ? 1 : 0;
                 qopt.done_quads  = 0u;
                 qopt.extra_steps = 0u;
