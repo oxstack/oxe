@@ -63,7 +63,7 @@ def measure(name, ids, limit, cache, sampled, tools=None):
                 ttft_ms=round((first-start)*1000, 2), **{k: t.get(k) for k in keys})
 
 
-def run(args, arm, sampled, replay=None, *, flags=None, prepare=cases, measure_case=measure):
+def run(args, arm, sampled, replay=None, *, flags=None, prepare=cases, measure_case=measure, extra_args=()):
     label = arm + ("-sample" if sampled else "-greedy")
     if replay:
         label += "-cold-" + replay
@@ -73,7 +73,7 @@ def run(args, arm, sampled, replay=None, *, flags=None, prepare=cases, measure_c
     live.URL = f"http://127.0.0.1:{port}"
     command = [str(args.binary.resolve()), "--host", "127.0.0.1", "--port", str(port),
                "--alias", "lab", "--model", str(args.model.resolve()), "--ctx-size", "21504",
-               "--no-idle-reprefill", "--reasoning", "off", "--engine", "qwen4"]
+               "--no-idle-reprefill", "--reasoning", "off", "--engine", "qwen4", *extra_args]
     rows = []
     with tempfile.TemporaryDirectory(dir=args.out) as home, (args.out / (label+".log")).open("w") as log:
         env = dict(os.environ, HOME=home, XDG_CACHE_HOME=home,

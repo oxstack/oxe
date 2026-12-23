@@ -1215,6 +1215,9 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 for(auto b:{shared,scale,inject,reference})
                     for(unsigned i=0;i<b.length/sizeof(float);++i)
                         static_cast<float *>(b.contents)[i]=(int(rng()%2001)-1000)*.001f;
+                auto gamma=buffer(8192),residual=buffer(8192),normalized=buffer(8192),expected=buffer(8192);
+                memcpy(gamma.contents,reference.contents,reference.length);
+                memcpy(residual.contents,reference.contents,reference.length);
                 memcpy(fused.contents,reference.contents,reference.length);
                 auto cmd=[queue commandBuffer];
                 auto enc=[cmd computeCommandEncoder];
@@ -1228,6 +1231,10 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 };
                 bind(@"expert_post",{reference,one,picks,shared,scale,inject});
                 [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                bind(@"hc_norm",{reference,gamma,expected});
+                [enc dispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                bind(@"step_expert_norm",{residual,one,picks,shared,scale,inject,gamma,normalized});
+                [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
                 unsigned offsets[8]={};
                 bind(@"step_down_one",{arena,input,picks});
                 [enc setBytes:offsets length:sizeof(offsets) atIndex:3];
@@ -1240,6 +1247,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 [cmd waitUntilCompleted];
                 assert(cmd.status==MTLCommandBufferStatusCompleted);
                 assert(!memcmp(reference.contents,fused.contents,reference.length));
+                assert(!memcmp(reference.contents,residual.contents,reference.length));
+                assert(!memcmp(expected.contents,normalized.contents,expected.length));
             }
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
