@@ -121,26 +121,6 @@ pub struct Native {
 fn stopped() -> EngineError {
     EngineError("FITQ inference thread stopped".into())
 }
-// Hybrid prefill requires direct access to resident expert rows.
-fn hybrid_backend(
-    mode: FitqExpertResidency,
-    backend: Option<&'static str>,
-) -> io::Result<Option<&'static str>> {
-    match (mode, backend) {
-        (FitqExpertResidency::Streamed { .. }, Some("auto")) => Ok(None),
-        (FitqExpertResidency::Streamed { .. }, Some(_)) => Err(io::Error::other(
-            "FITQ hybrid prefill requires resident experts. Remove --streamed-experts or use --oxe-npu-prefill none",
-        )),
-        _ => Ok(backend),
-    }
-}
-#[test]
-fn streamed_prefill_resolves_before_loading() {
-    let mode = FitqExpertResidency::Streamed { hot_bytes: 1 << 30 };
-    assert_eq!(hybrid_backend(mode, Some("auto")).unwrap(), None);
-    assert!(hybrid_backend(mode, Some("device")).is_err());
-    assert!(hybrid_backend(mode, Some("emu")).is_err());
-}
 impl Native {
     pub fn open(
         path: &Path,
@@ -294,7 +274,7 @@ impl Native {
             }
             Architecture::Qwen => (),
         }
-        let backend = hybrid_backend(mode, backend)?;
+
         let mtp = depth > 0;
         let mut native = Self::launch(ctx, 248320, move |requests, replies| {
             let model = if preverified {
@@ -313,14 +293,30 @@ impl Native {
             // Keep existing depth defaults. Explicitly requested longer
             // bursts include the intermediate GDN slabs in admission.
             let checkpoints = if depth > 5 { depth * (80 << 20) } else { 0 };
-            let plan = FitqAdmissionEstimate::new(
-                model.active_weights()?,
-                mode,
-                ctx.next_multiple_of(2048) as u64,
-                (2 << 30) + checkpoints as u64 + extra + if mtp { 68 << 20 } else { 0 },
-                backend.is_some(),
-            )?;
             let budget = available()?;
+            let weights = model.active_weights()?;
+            let estimate = |npu| {
+                FitqAdmissionEstimate::new(
+                    weights,
+                    mode,
+                    ctx.next_multiple_of(2048) as u64,
+                    (2 << 30) + checkpoints as u64 + extra + if mtp { 68 << 20 } else { 0 },
+                    npu,
+                )
+            };
+            let requested = estimate(backend.is_some())?;
+            // Preserve CPU admission for memory-constrained auto requests.
+            // An explicit accelerator must fit before any weights are loaded.
+            let (plan, backend) = if backend == Some("auto")
+                && requested.total > budget
+                && matches!(mode, FitqExpertResidency::Streamed { .. })
+            {
+                (estimate(false)?, None)
+            } else {
+                (requested, backend)
+            };
+            #[cfg(not(feature = "npu-prefill"))]
+            let _ = backend;
             plan.admit(budget)?;
             let views = model.load()?;
             let prior = if mode == FitqExpertResidency::Resident {

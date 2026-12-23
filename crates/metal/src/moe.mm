@@ -6,6 +6,7 @@
 #include <chrono>
 #include <unistd.h>
 #include "profile.h"
+#include "layer_stream.h"
 
 using Buffer = id<MTLBuffer>;
 
@@ -177,7 +178,34 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
         auto &program=session ? *session->program : mini_program(source,!model);
         if (!program.ops) return false;
         auto device=program.device;
-        auto arena=session ? session->weights : mini_weights(device,mapping,bytes);
+        const bool streaming=model && !session && rows>=512 && MetalLayerStream::enabled();
+        MetalLayerStream stream;
+        Buffer arena=session ? session->weights : (streaming ? nil : mini_weights(device,mapping,bytes));
+        // Same checked Mini layout as the Rust loader. Keep the output
+        // projection in its own stage so it need not be resident either.
+        MetalLayerStream::Slice head[2]{};
+        auto layerParts=[&](unsigned l, MetalLayerStream::Slice *parts) {
+            const size_t width=l ? 512 : 8192;
+            const size_t downBytes=model->types[l][1]==4 ? 144 : 210;
+            const size_t sizes[]={8192,8*4096*144,8*256*144,
+                8*256*(model->types[l][0]==4 ? 144u : 210u),8*4096*144,
+                16*2048*144,8192,8*width*144,8*width*144,width/256*2048*downBytes,
+                2048*160*4,160*4,8*512*160*144,8*512*160*144,2*2048*160*downBytes};
+            unsigned count=l ? 15 : 10;
+            for (unsigned i=0;i<count;++i) parts[i]={model->offsets[l][i],sizes[i]};
+            return count;
+        };
+        if (streaming) {
+            head[0]={model->norm,8192};
+            head[1]={model->head,8*130560*210};
+            size_t largest=stream.packed(head,2);
+            for (unsigned l=0;l<28;++l) {
+                MetalLayerStream::Slice parts[15];
+                unsigned count=layerParts(l,parts);
+                largest=std::max(largest,stream.packed(parts,count));
+            }
+            if (!device.hasUnifiedMemory || !stream.setup(device,mapping,bytes,largest)) return false;
+        }
         auto queue=session ? session->queue : [device newCommandQueue];
         size_t mask=getpagesize()-1;
         auto names = program.names;
@@ -209,7 +237,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #endif
         auto experts = alloc(descriptors), tokens = alloc(descriptors * panelRows);
         auto hidden = alloc(slots * 512), projected = alloc(session ? 16*130560 : slots * 2048);
-        if (!arena || !queue || !x || !y || !prob || !routes || !counts || !starts ||
+        if ((!arena && !streaming) || !queue || !x || !y || !prob || !routes || !counts || !starts ||
             !experts || !tokens || !hidden || !projected)
             return false;
         bool borrowedTaps=false;
@@ -287,7 +315,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (!enc) enc=[cmd computeCommandEncoder];
             if (!enc) return false;
             StageTimer timer;
-            if (session) timer.enabled=false;
+            if (session || streaming) timer.enabled=false;
             id<MTLSharedEvent> ready = nil;
             if (model && model->ready && model->taps && !timer.enabled)
                 ready = [device newSharedEvent];
@@ -295,7 +323,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             Buffer gateWeights=nil;
             id<MTLSharedEvent> gateReady=nil, gateDone=nil;
             if (@available(macOS 12.0, *)) {
-                if (model && !timer.enabled && rows>=768) {
+                if (model && !streaming && !timer.enabled && rows>=768) {
                     gateWeights=alloc(2048*4096);
                     gateReady=[device newSharedEvent];
                     gateDone=[device newSharedEvent];
@@ -452,7 +480,14 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 };
                 unsigned tap = 0;
                 for (unsigned l=0; l<28; ++l) {
-                    const auto w = model->offsets[l];
+                    const auto *w = model->offsets[l];
+                    size_t staged[15];
+                    if (streaming) {
+                        MetalLayerStream::Slice parts[15];
+                        unsigned count=layerParts(l,parts);
+                        if (!stream.advance(queue,cmd,enc,arena,parts,count,staged)) return false;
+                        w=staged;
+                    }
                     if (!stage(MiniProfile::QkvGate)) return false;
 #ifdef MINI_GEMV
                     if (session && rows==1) {
@@ -605,7 +640,11 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     send(64,rows);
                     // The last draft feature is now final. The remaining
                     // layers never touch the feature buffer again.
-                    if (ready && l == 25) {
+                    if (streaming && ready && l==26) {
+                        model->ready(model->contextPtr,(const float *)taps.contents,taps.length/4);
+                        ready=nil;
+                    }
+                    if (!streaming && ready && l == 25) {
                         [enc endEncoding];
                         [cmd encodeSignalEvent:ready value:1];
                         enc = [cmd computeCommandEncoder];
@@ -613,9 +652,11 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     }
                 }
                 if (!stage(MiniProfile::Head)) return false;
-                rms(model->norm);
+                size_t outputOffsets[]={model->norm,model->head};
+                if (streaming && !stream.advance(queue,cmd,enc,arena,head,2,outputOffsets)) return false;
+                rms(outputOffsets[0]);
                 // Reuse projected scratch for all active vocabulary rows.
-                project(model->head,6,2048,130560,norm,projected,!session);
+                project(outputOffsets[1],6,2048,130560,norm,projected,!session);
 #ifdef MINI_GEMV
                 if (session && model->top) {
                     bind(program.gemvBase+MiniProgram::Argmax,{projected,prob});

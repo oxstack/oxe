@@ -15,6 +15,10 @@ fn main() {
                 "PROFILE_ENV",
                 Some(format!("\"{}\"", "OXE_METAL_RESIDENT_PROFILE").as_str()),
             )
+            .define(
+                "LAYER_STREAM_ENV",
+                Some(format!("\"{}\"", "OXE_METAL_LAYER_STREAM").as_str()),
+            )
             .cpp(true)
             .flag("-std=c++17")
             .flag("-fobjc-arc")
@@ -26,6 +30,7 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rerun-if-changed=src/graph.mm");
         println!("cargo:rerun-if-changed=src/profile.h");
+        println!("cargo:rerun-if-changed=src/layer_stream.h");
         println!("cargo:rerun-if-changed=src/moe.mm");
     }
 }

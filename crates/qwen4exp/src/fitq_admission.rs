@@ -47,7 +47,15 @@ impl FitqAdmissionEstimate {
         let kv = context * 8960;
         // Staging::new with the maximum shape includes crouton input and FP32 output.
         let staging = if npu {
-            128 * MIB + 17 * MIB + 40960 + 64 * MIB
+            128 * MIB
+                + 17 * MIB
+                + 40960
+                + 64 * MIB
+                + if matches!(mode, FitqExpertResidency::Streamed { .. }) {
+                    2 * 64 * MIB
+                } else {
+                    0
+                }
         } else {
             0
         };
@@ -104,6 +112,10 @@ fn budgets() {
         .unwrap()
     };
     let base = plan(Resident);
+    assert_eq!(
+        plan(Streamed { hot_bytes: 1 }).staging - base.staging,
+        128 * MIB
+    );
     let core = base.with_bf16(false, false).unwrap();
     let full = base.with_bf16(true, true).unwrap();
     assert_eq!(core.staging - base.staging, 823 * MIB + MIB / 2);

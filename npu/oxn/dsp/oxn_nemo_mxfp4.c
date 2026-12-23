@@ -344,6 +344,7 @@ static inline void nemo_hvx_emit_rm_half(uint16_t * restrict dst,
 }
 
 struct nemo_unpack_job {
+    const uint8_t *active;
     uint16_t       *dst_wt;       /* w_fp16[buf]: [cb_cnt, nkt] tiles */
     const uint8_t  *src_pbuf;     /* packed MXFP4 matrix in VTCM (+128 B tail pad) */
     const uint16_t *e2m1_lut64;   /* VTCM aligned 128 B */
@@ -514,6 +515,8 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
             v_dl[c] = nemo_hvx_ue8m0_delta(ve_c, sh, &v_ac[c]);
         }
 
+        /* Preserve the dense exponent scan, including skipped K tiles. */
+        if (j->active && !j->active[kt]) continue;
         const uint8_t *cp = codes_base + (size_t)(kt * 32u) * half_O;
         #pragma clang loop unroll(disable)
         for (uint32_t g = 0u; g < 4u; ++g) {
@@ -600,6 +603,7 @@ static __attribute__((noinline)) void nemo_mxfp4_scan_w2_tr_worker(void *arg, ui
  * Safe path (shift > 0): widen to Wqf32, restore 2^shift, Pade [7/6] tanh.
  * ========================================================================= */
 struct nemo_relu2_job {
+    uint8_t *active;
     uint16_t       *h_tiles;
     const uint8_t  *tile_shift;
     const uint16_t *r2h_c0;
@@ -784,6 +788,11 @@ static __attribute__((noinline)) void nemo_mxfp4_relu2_worker(void *arg, uint32_
                 const HVX_Vector mV = Q6_V_vand_VV(outV, abs_h);
                 vh_max = Q6_Vh_vmax_VhVh(vh_max, Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(exp_h, mV), mV, zero));
             }
+        }
+        if (j->active) {
+            HVX_Vector bits = zero;
+            for (uint32_t i = 0; i < 16; ++i) bits = Q6_V_vor_VV(bits, d[i]);
+            j->active[ot] = nemo_hvx_max_h16_abs(Q6_V_vand_VV(bits, abs_h)) != 0;
         }
     }
     const uint32_t hmax = nemo_hvx_max_h16_abs(vh_max);
@@ -1008,7 +1017,7 @@ static __attribute__((noinline)) void nemo_mxfp4_dot_block(
         uint16_t * restrict out, uint32_t out_stride_r,
         const uint16_t * restrict act, const uint16_t * restrict wt,
         const uint16_t * restrict scales,
-        uint32_t R, uint32_t C, uint32_t nkt) {
+        uint32_t R, uint32_t C, uint32_t nkt, const volatile uint8_t *active) {
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)scales));
     const size_t dot_stride = (size_t)nkt * OXN_TILE_ELMS;
     const uint32_t n_loops  = nkt / 32u;
@@ -1022,13 +1031,26 @@ static __attribute__((noinline)) void nemo_mxfp4_dot_block(
             const uint16_t *ct = col_base;
             uint16_t *out_tile = out + ((size_t)r * out_stride_r + c) * OXN_TILE_ELMS;
             asm volatile(HMX_CLRACC_F16());
-            for (uint32_t l = 0; l < n_loops; ++l) {
-                asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") :: "r"(65535), "r"(rt), "r"(ct));
-                rt += 32u * OXN_TILE_ELMS;
-                ct += 32u * OXN_TILE_ELMS;
-            }
-            if (rem) {
-                asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") :: "r"(rem_rng), "r"(rt), "r"(ct));
+            if (active) {
+                /* Scalar T0 only. Keep one accumulator and original K order.
+                 * Each deep packet spans at most 32 consecutive tiles. */
+                for (uint32_t k = 0; k < nkt;) {
+                    if (!active[k]) { ++k; continue; }
+                    const uint32_t first = k++;
+                    while (k < nkt && k - first < 32u && active[k]) ++k;
+                    const size_t off = (size_t)first * OXN_TILE_ELMS;
+                    asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") ::
+                        "r"(2048u * (k - first) - 1u), "r"(rt + off), "r"(ct + off));
+                }
+            } else {
+                for (uint32_t l = 0; l < n_loops; ++l) {
+                    asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") :: "r"(65535), "r"(rt), "r"(ct));
+                    rt += 32u * OXN_TILE_ELMS;
+                    ct += 32u * OXN_TILE_ELMS;
+                }
+                if (rem) {
+                    asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0") :: "r"(rem_rng), "r"(rt), "r"(ct));
+                }
             }
             asm volatile(HMX_STORE_AFTER_F16("%0", "%1") :: "r"(out_tile), "r"(0) : "memory");
         }
@@ -1357,7 +1379,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 }
                 const uint64_t h0 = nemo_cycles();
                 nemo_mxfp4_dot_block(h_tiles + (size_t)ot0 * OXN_TILE_ELMS, nff,
-                                     x_tiles, w_fp16[cb & 1u], scales, R, cb_cnt, nkt);
+                                     x_tiles, w_fp16[cb & 1u], scales, R, cb_cnt, nkt, NULL);
                 asm volatile("syncht" ::: "memory");
                 hmx_cycles += nemo_cycles() - h0;
                 if (has_next) {
@@ -1368,10 +1390,13 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             }
 
             /* 4. In-place soft-clamped ReLU^2 on H_tiles (restores W1 tile_shift if > 0). */
+            /* One row tile has one writer per K block. Reserve 128 B
+             * after decoded_max inside the 64 KiB VTCM header. */
+            uint8_t *active = is_w2_tr && R == 1u && nff <= 128u ? vtcm + 52608u : NULL;
             memset(h_max_w, 0, nw * sizeof(uint32_t));
             {
                 struct nemo_relu2_job rj = {
-                    .h_tiles = h_tiles, .tile_shift = tile_shift,
+                    .active = active, .h_tiles = h_tiles, .tile_shift = tile_shift,
                     .r2h_c0 = r2h_c0, .r2h_p0 = r2h_p0, .r2h_p1 = r2h_p1, .r2h_p2 = r2h_p2,
                     .h_max_w = h_max_w, .R = R, .nff = nff
                 };
@@ -1379,6 +1404,14 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 oxn_hvx_pool_submit(pool, nemo_mxfp4_relu2_worker, &rj);
                 oxn_hvx_pool_wait(pool);
                 hvx_cycles += nemo_cycles() - hv0;
+            }
+            /* A single live channel keeps its entire tile. Avoid rescanning
+             * a dense mask for every output tile on the usual dense path. */
+            if (active) {
+                const volatile uint8_t *mask = active;
+                uint32_t i = 0u;
+                while (i < nff && mask[i]) ++i;
+                if (i == nff) active = NULL;
             }
             uint32_t h_max_h = 0u;
             for (uint32_t t = 0u; t < nw; ++t) {
@@ -1414,7 +1447,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
                 .unpacks = unpacks, .has_max = emax != NULL, .e_cap = w2_e_cap,
                 .ot0 = 0u, .cb_cnt = (nkt < plan.c2) ? nkt : plan.c2,
-                .nkt = nff
+                .nkt = nff, .active = active
             };
             {
                 const uint64_t hv0 = nemo_cycles();
@@ -1488,7 +1521,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                         .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
                         .unpacks = unpacks, .has_max = emax != NULL, .e_cap = w2_e_cap,
                         .ot0 = next_ot0, .cb_cnt = (nkt - next_ot0 < plan.c2) ? (nkt - next_ot0) : plan.c2,
-                        .nkt = nff
+                        .nkt = nff, .active = active
                     };
                     if (is_w2_tr && !emax) {
                         oxn_hvx_pool_submit(pool, nemo_mxfp4_scan_w2_tr_worker, &uj_next);
@@ -1498,7 +1531,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 }
                 const uint64_t h0 = nemo_cycles();
                 nemo_mxfp4_dot_block(y_tiles + (size_t)ot0 * OXN_TILE_ELMS, nkt,
-                                     h_tiles, w_fp16[cb & 1u], scales, R, cb_cnt, nff);
+                                     h_tiles, w_fp16[cb & 1u], scales, R, cb_cnt, nff, active);
                 asm volatile("syncht" ::: "memory");
                 hmx_cycles += nemo_cycles() - h0;
                 if (has_next) {

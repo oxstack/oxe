@@ -2803,6 +2803,7 @@ dependencies = [
  "gguf",
  "half",
  "libc",
+ "oxe-core",
  "oxn",
 ]
 
@@ -3202,6 +3203,7 @@ dependencies = [
  "lz4_flex",
  "memmap2",
  "model",
+ "oxe-core",
  "oxe-gpu",
  "oxe2",
  "oxn",

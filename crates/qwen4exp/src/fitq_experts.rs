@@ -72,7 +72,13 @@ struct MoeBuffers {
 }
 #[cfg(feature = "npu-prefill")]
 thread_local! {
+    static UPLOAD:std::cell::Cell<oxe_core::receipt::CriticalPathLedger>=Default::default();
     static FUSED:std::cell::Cell<[usize;3]>=const{std::cell::Cell::new([0;3])};
+}
+/// Upload time since the previous read, local to the engine owner.
+#[cfg(feature = "npu-prefill")]
+pub fn take_upload_ledger() -> oxe_core::receipt::CriticalPathLedger {
+    UPLOAD.take()
 }
 /// Successful fused commands, expert instances and unpadded rows since last read.
 #[cfg(feature = "npu-prefill")]
@@ -978,9 +984,6 @@ impl<'a> Experts<'a> {
         let turbo = matches!(exec, Executor::HybridQFloat(..));
         #[cfg(feature = "npu-prefill")]
         if let Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) = exec {
-            if !resident {
-                return Err(invalid());
-            }
             // Overlap a bounded fused batch with the remaining CPU experts. Keep
             // partially occupied M64 stripes and small projections on CPU.
             let mut hot: Vec<_> = order
@@ -995,12 +998,12 @@ impl<'a> Experts<'a> {
             // Each command has independent row and weight budgets. A full
             // shared expert occupies its own command at LIMIT.
             let mut batches = Vec::new();
-            let mut start = 0;
-            while start < hot.len() {
+            let mut batch_start = 0;
+            while batch_start < hot.len() {
                 let mut space = 2048;
                 let mut w_space = 64 << 20;
-                let mut end = start;
-                for &e in &hot[start..] {
+                let mut end = batch_start;
+                for &e in &hot[batch_start..] {
                     if !reserve_expert(
                         &mut space,
                         &mut w_space,
@@ -1013,96 +1016,149 @@ impl<'a> Experts<'a> {
                     }
                     end += 1;
                 }
-                if start == end {
+                if batch_start == end {
                     return Err(invalid());
                 }
-                batches.push(&hot[start..end]);
-                start = end;
+                batches.push(&hot[batch_start..end]);
+                batch_start = end;
             }
             if !hot.is_empty() {
                 order.retain(|e| !hot.contains(e));
                 let output = std::sync::Mutex::new(&mut scatter);
                 let pending = std::sync::Mutex::new(order.iter());
-                overlap(
-                    team,
-                    || {
-                        // Reuse one command's worth of staging across the
-                        // ubatch. Per-expert slices stay token-major.
-                        thread_local! {static MOE:std::cell::RefCell<MoeBuffers>=Default::default();}
-                        MOE.with_borrow_mut(|MoeBuffers { act, alpha }| {
-                            for batch in batches {
-                                act.clear();
-                                alpha.clear();
-                                let mut spans = Vec::with_capacity(batch.len());
-                                for &e in batch {
-                                    let m = &rows[e][0];
-                                    if m.signs != rows[e][1].signs {
-                                        return Err(invalid());
-                                    }
-                                    let (_, group) = inputs
-                                        .groups
-                                        .iter()
-                                        .find(|(s, _)| *s == m.signs)
-                                        .ok_or_else(invalid)?;
-                                    let start = act.len();
-                                    for &(token, _) in &buckets[e] {
-                                        for block in group.chunks_exact(t) {
-                                            act.extend_from_slice(&block[token].q);
-                                            alpha.push(block[token].scale);
-                                        }
-                                    }
-                                    spans.push(start..act.len());
+                let mut command = |batch: &[usize], mut bank: Option<&[u8]>| -> Result<()> {
+                    // Reuse one command's worth of staging across the
+                    // ubatch. Per-expert slices stay token-major.
+                    thread_local! {static MOE:std::cell::RefCell<MoeBuffers>=Default::default();}
+                    MOE.with_borrow_mut(|MoeBuffers { act, alpha }| {
+                        act.clear();
+                        alpha.clear();
+                        let mut spans = Vec::with_capacity(batch.len());
+                        for &e in batch {
+                            let m = &rows[e][0];
+                            if m.signs != rows[e][1].signs {
+                                return Err(invalid());
+                            }
+                            let (_, group) = inputs
+                                .groups
+                                .iter()
+                                .find(|(s, _)| *s == m.signs)
+                                .ok_or_else(invalid)?;
+                            let start = act.len();
+                            for &(token, _) in &buckets[e] {
+                                for block in group.chunks_exact(t) {
+                                    act.extend_from_slice(&block[token].q);
+                                    alpha.push(block[token].scale);
                                 }
-                                let experts = batch
-                                    .iter()
-                                    .zip(spans)
-                                    .map(|(&e, span)| {
-                                        let scales = &alpha[span.start / 128..span.end / 128];
-                                        crate::fitq_npu_prefill::expert(
-                                            &rows[e], &act[span], scales,
-                                        )
-                                    })
-                                    .collect::<Result<Vec<_>>>()?;
-                                let ff = rows[0][0].plan.n;
-                                static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                                let staged = if *PACK.get_or_init(|| {
-                                    std::env::var("OXE_FITQ_PACK_MOE").as_deref() != Ok("0")
-                                }) {
-                                    stage.prepare_moe(k, ff, &experts, 0)
-                                } else {
-                                    stage.prepare_moe_native(k, ff, &experts, 0)
-                                };
-                                let mut resident = staged.map_err(std::io::Error::other)?;
-                                let result =
-                                    resident.run_view(turbo).map_err(std::io::Error::other)?;
-                                let [calls, experts, rows] = FUSED.get();
-                                FUSED.set([calls + 1, experts + batch.len(), rows + act.len() / k]);
-                                let mut off = 0;
-                                for &e in batch {
-                                    let len = buckets[e].len() * k;
-                                    output.lock().unwrap()(e, &result[off..off + len]);
-                                    off += len;
+                            }
+                            spans.push(start..act.len());
+                        }
+                        let experts = batch
+                            .iter()
+                            .zip(spans)
+                            .map(|(&e, span)| {
+                                let scales = &alpha[span.start / 128..span.end / 128];
+                                let mut expert =
+                                    crate::fitq_npu_prefill::expert(&rows[e], &act[span], scales)?;
+                                if let Some(mut bytes) = bank {
+                                    for p in [&mut expert.gate, &mut expert.up, &mut expert.down] {
+                                        (p.weights, bytes) = bytes
+                                            .split_at_checked(p.weights.len())
+                                            .ok_or_else(invalid)?;
+                                    }
+                                    bank = Some(bytes);
+                                }
+                                Ok(expert)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let ff = rows[0][0].plan.n;
+                        static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        let staged = if *PACK.get_or_init(|| {
+                            std::env::var("OXE_FITQ_PACK_MOE").as_deref() != Ok("0")
+                        }) {
+                            stage.prepare_moe(k, ff, &experts, 0)
+                        } else {
+                            stage.prepare_moe_native(k, ff, &experts, 0)
+                        };
+                        let mut resident = staged.map_err(std::io::Error::other)?;
+                        let result = resident.run_view(turbo).map_err(std::io::Error::other)?;
+                        let [calls, experts, rows] = FUSED.get();
+                        FUSED.set([calls + 1, experts + batch.len(), rows + act.len() / k]);
+                        let mut off = 0;
+                        for &e in batch {
+                            let len = buckets[e].len() * k;
+                            output.lock().unwrap()(e, &result[off..off + len]);
+                            off += len;
+                        }
+                        Ok(())
+                    })
+                };
+                // The shared expert stays mapped. Only routed matrices use
+                // direct I/O. CPU leftovers run through their own pagers below.
+                #[cfg(target_os = "linux")]
+                if let Some(pager) = self.pager.as_mut() {
+                    let bytes = batches
+                        .iter()
+                        .map(|batch| {
+                            batch
+                                .iter()
+                                .flat_map(|&e| &rows[e])
+                                .map(|m| m.weights.len())
+                                .sum()
+                        })
+                        .max()
+                        .ok_or_else(invalid)?;
+                    let mut stream =
+                        oxe_core::layer_stream::LayerStreamer::allocate(bytes, 128 << 20)?;
+                    let stride = self.stride;
+                    let mut ledger = UPLOAD.get();
+                    let result = stream.run(
+                        batches.len(),
+                        &Default::default(),
+                        &mut ledger,
+                        |i, dst| {
+                            let mut rest = &mut dst[..];
+                            for &e in batches[i] {
+                                for (j, m) in rows[e].iter().enumerate() {
+                                    let src = if e + 1 == stride {
+                                        m.weights
+                                    } else {
+                                        pager.read((start + e) * 3 + j, m)?
+                                    };
+                                    let (head, tail) =
+                                        rest.split_at_mut_checked(src.len()).ok_or_else(invalid)?;
+                                    head.copy_from_slice(src);
+                                    rest = tail;
                                 }
                             }
                             Ok(())
-                        })
-                    },
-                    || loop {
-                        let next = pending.lock().unwrap().next();
-                        let Some(&e) = next else {
-                            return Ok(());
-                        };
-                        inputs.run(
-                            &mut Executor::Cpu,
-                            e,
-                            &rows[e],
-                            |y| output.lock().unwrap()(e, y),
-                            #[cfg(target_os = "linux")]
-                            None,
-                        )?;
-                    },
-                )?;
-                order.clear();
+                        },
+                        |i, b| command(batches[i], Some(b)),
+                    );
+                    UPLOAD.set(ledger);
+                    result?;
+                }
+                if resident {
+                    overlap(
+                        team,
+                        || batches.iter().try_for_each(|batch| command(batch, None)),
+                        || loop {
+                            let next = pending.lock().unwrap().next();
+                            let Some(&e) = next else {
+                                return Ok(());
+                            };
+                            inputs.run(
+                                &mut Executor::Cpu,
+                                e,
+                                &rows[e],
+                                |y| output.lock().unwrap()(e, y),
+                                #[cfg(target_os = "linux")]
+                                None,
+                            )?;
+                        },
+                    )?;
+                    order.clear();
+                }
             }
         }
         if let Some(team) = exec.team() {
@@ -1727,4 +1783,77 @@ fn shared_does_not_spend_routed_stripes() {
         _ => 64,
     });
     assert_eq!(hot, [256, 7, 0]);
+}
+
+#[cfg(all(
+    test,
+    feature = "npu-prefill",
+    target_arch = "aarch64",
+    target_os = "linux"
+))]
+#[test]
+fn streamed_hybrid_reads_the_requested_layer() {
+    let fixture = MatrixFixture::new();
+    let matrix = |k, n| fixture.matrix(CodeId::Fq2p5, k, n);
+    let matrices: Vec<_> = (0..4)
+        .map(|_| [matrix(1024, 128), matrix(1024, 128), matrix(128, 1024)])
+        .collect();
+    let hot = matrices
+        .iter()
+        .enumerate()
+        .flat_map(|(index, row)| {
+            row.iter().map(move |m| {
+                if index == 2 {
+                    Some(Box::<[u8]>::from(m.weights))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    let mut experts = Experts {
+        buckets: vec![],
+        contributions: vec![],
+        order: vec![],
+        tasks: vec![],
+        groups: vec![],
+        stride: 2,
+        routed_stripes: None,
+        descriptors: vec![],
+        matrices,
+        pager: None,
+        workers: vec![],
+    };
+    let cpus = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(&cpus[..1], std::time::Duration::ZERO).unwrap();
+    let team = CpuTeam::for_test(&pool);
+    let mut emulator = oxn::emu::Emu::new(8 << 20, 1);
+    let mut stage =
+        oxn::fitq::Staging::new(&mut emulator, crate::fitq_npu_prefill::CAPACITY).unwrap();
+    let mut exec = Executor::Hybrid(&team, &mut stage);
+    let x: Vec<_> = (0..64 * 1024)
+        .map(|i| ((i * 71 % 137) as f32 - 68.) / 73.)
+        .collect();
+    let routes = [Route {
+        expert: 0,
+        weight: 1.,
+    }];
+    let mut run = |e: &mut Experts<'_>| {
+        let mut out = vec![f32::NAN; x.len()];
+        take_fused_counts();
+        e.forward(&mut exec, 1, &x, &[&routes[..]; 64], &mut out)
+            .unwrap();
+        assert_eq!(take_fused_counts(), [1, 1, 64]);
+        assert!(out.iter().all(|v| v.is_finite()));
+        out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let expected = run(&mut experts);
+    experts.pager = Some(Pager {
+        files: vec![None].into(),
+        hot: std::sync::Arc::new(hot),
+        reads: 0,
+        reader: Reader::new().unwrap(),
+    });
+    assert_eq!(run(&mut experts), expected);
+    assert!(take_upload_ledger().storage_only_ns > 0);
 }

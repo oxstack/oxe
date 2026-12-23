@@ -1197,7 +1197,16 @@ fn metal_state_id(
 ) -> String {
     if enabled && matches!(arch, "nanbeige" | "minicpm5_moe") {
         let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
-        format!("{id} prefill=metal-resident-v5:{arch}:{kv:?}:ubatch={ubatch}:profile={profile}")
+        // The streamed MoE graph keeps the gate projection on Metal.
+        // Never replay its KV under the resident CPU gate schedule.
+        let bank = if std::env::var("OXE_METAL_LAYER_STREAM").as_deref() == Ok("1") {
+            ":banks=2"
+        } else {
+            ""
+        };
+        format!(
+            "{id} prefill=metal-resident-v5:{arch}:{kv:?}:ubatch={ubatch}:profile={profile}{bank}"
+        )
     } else {
         id
     }
