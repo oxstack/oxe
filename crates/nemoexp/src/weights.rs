@@ -1384,7 +1384,11 @@ pub(crate) fn configured() -> Result<Option<Accelerator>> {
     accelerator(std::env::var("OXE_NEMO_HMX_PREFILL").ok().as_deref())
 }
 #[cfg(feature = "npu-prefill")]
-type HmxPlan = (Accelerator, Option<crate::hmx::experts::Config>);
+type HmxPlan = (
+    Accelerator,
+    Option<crate::hmx::experts::Config>,
+    crate::hmx::mxfp4_hmx::Mode,
+);
 #[cfg(not(feature = "npu-prefill"))]
 type HmxPlan = Accelerator;
 
@@ -1394,8 +1398,14 @@ fn hmx_plan(
 ) -> Result<Option<HmxPlan>> {
     #[cfg(feature = "npu-prefill")]
     {
-        mode.map(|m| Ok((m, crate::hmx::experts::Config::read(get)?)))
-            .transpose()
+        mode.map(|m| {
+            Ok((
+                m,
+                crate::hmx::experts::Config::read(&get)?,
+                crate::hmx::mxfp4_hmx::Mode::read(get)?,
+            ))
+        })
+        .transpose()
     }
     #[cfg(not(feature = "npu-prefill"))]
     {
@@ -1523,8 +1533,10 @@ impl Files {
         let policy = HmxPolicy::configured();
         let hmx_policy = policy.fingerprint(mixer_tile);
         #[cfg(feature = "npu-prefill")]
-        let (accelerator, expert_config) =
-            accelerator.map_or((None, None), |(mode, config)| (Some(mode), config));
+        let (accelerator, expert_config, mxfp4) = accelerator.map_or(
+            (None, None, crate::hmx::mxfp4_hmx::Mode::Off),
+            |(mode, config, mx)| (Some(mode), config, mx),
+        );
         if let Some(mode) = accelerator {
             hash.update(hmx_policy.as_bytes());
             if fleet {
@@ -1551,7 +1563,7 @@ impl Files {
         let mxfp4_mode = if fleet || self.thin || active.is_none() {
             crate::hmx::mxfp4_hmx::Mode::Off
         } else {
-            crate::hmx::mxfp4_hmx::Mode::from_env()?
+            mxfp4
         };
         #[cfg(feature = "npu-prefill")]
         if let Some(mode) = active {
@@ -1559,6 +1571,9 @@ impl Files {
             placements.retain(|(b, ..)| layers.contains(b));
             if let Some(c) = expert_config {
                 c.hash(&mut hash);
+                if mxfp4_mode.pools() > 0 {
+                    hash.update(b":hot-int8-cold-mxfp4-v1");
+                }
             }
             mxfp4_mode.hash(&mut hash);
             if load {
@@ -1567,6 +1582,13 @@ impl Files {
                     Accelerator::EmuCaps(caps) => {
                         crate::hmx::HmxRuntime::open_with_caps(true, policy, &placements, caps)?
                     }
+                    _ if mxfp4_mode.pools() > 0 => crate::hmx::HmxRuntime::open_sessions(
+                        matches!(mode, Accelerator::Emu),
+                        policy,
+                        &placements,
+                        0,
+                        1 + mxfp4_mode.pools(),
+                    )?,
                     _ => crate::hmx::HmxRuntime::open(
                         matches!(mode, Accelerator::Emu),
                         policy,
@@ -1574,9 +1596,17 @@ impl Files {
                     )?,
                 };
                 if expert_config.is_some() && !rt.fused {
+                    if mxfp4_mode.pools() > 0 {
+                        return Err("Nano hybrid experts require fused W8A8 support".into());
+                    }
+                    eprintln!("nemoexp: fused W8A8 unavailable, disabling INT8 expert offload");
                     hash.update(b":cpu-expert-fallback");
                 }
+                if mxfp4_mode.pools() > 0 && !rt.mxfp4_moe {
+                    return Err("Nano expert slabs require DSP MXFP4 support".into());
+                }
                 if mxfp4_mode.enabled() && !rt.mxfp4_moe {
+                    eprintln!("nemoexp: insufficient VTCM or missing MXFP4 support, disabling FP16 expert offload");
                     hash.update(b":cpu-mxfp4-fallback");
                 }
                 if rt.dsa {
@@ -1585,7 +1615,10 @@ impl Files {
                 match rt.gdp_hvx {
                     crate::hmx::gdp::Mode::Off => {}
                     crate::hmx::gdp::Mode::Auto => {
-                        hash.update(b":gdp28-hvx-qf32-auto16-v1");
+                        hash.update(b":gdp28-hvx-qf32-auto-all-v2");
+                    }
+                    crate::hmx::gdp::Mode::Prefill => {
+                        hash.update(b":gdp28-hvx-qf32-prefill-v1");
                     }
                     crate::hmx::gdp::Mode::On => {
                         hash.update(b":gdp28-hvx-qf32-v1");
@@ -2098,10 +2131,16 @@ impl Files {
                     .checked_add(crate::hmx::experts::planned(s)? as u64)
                     .ok_or("HMX expert budget overflow")?;
             }
+            if mxfp4_mode.pools() > 0 && expert_config.is_some() {
+                plan.bytes = plan
+                    .bytes
+                    .checked_add(crate::hmx::experts::hot_bytes(s)? as u64)
+                    .ok_or("hot expert budget overflow")?;
+            }
             if mxfp4_mode.enabled() {
                 plan.bytes = plan
                     .bytes
-                    .checked_add(crate::hmx::mxfp4_hmx::planned(s)? as u64)
+                    .checked_add(crate::hmx::mxfp4_hmx::planned(s, mxfp4_mode)? as u64)
                     .ok_or("MXFP4 HMX expert budget overflow")?;
             }
             plan.bytes = plan

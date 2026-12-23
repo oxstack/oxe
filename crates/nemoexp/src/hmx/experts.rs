@@ -91,6 +91,10 @@ pub fn planned(s: Shape) -> Result<usize> {
     Ok(2 * l.bank + l.scratch)
 }
 
+pub fn hot_bytes(s: Shape) -> Result<usize> {
+    Ok(40 * 2 * Layout::new(s)?.matrix)
+}
+
 enum MatrixSource<'a> {
     Gguf(&'a [u8]),
     Split(&'a [u8], &'a [u8]),
@@ -255,7 +259,14 @@ struct Bank(Buf, [usize; 2]);
 const TILE_ROWS: usize = 256;
 const GROUP_TILES: usize = 16;
 
+struct CachedPair {
+    id: usize,
+    blocks: [usize; 2],
+    bytes: memmap2::MmapMut,
+}
+
 struct Staging {
+    hot: Vec<Option<CachedPair>>,
     commands: Vec<BatchCmd>,
     banks: [Bank; 2],
     scratch: memmap2::MmapMut,
@@ -290,6 +301,7 @@ impl Experts {
             layout,
             multi_ffn: ctx.supports_multi_ffn(),
             staging: Mutex::new(Staging {
+                hot: (0..40).map(|_| None).collect(),
                 commands: Vec::with_capacity(2 * GROUP_TILES),
                 banks: [bank()?, bank()?],
                 scratch: memmap2::MmapMut::map_anon(layout.scratch).map_err(|e| e.to_string())?,
@@ -476,6 +488,7 @@ impl Sweep<'_> {
             .lock()
             .map_err(|_| "HMX expert staging poisoned")?;
         let Staging {
+            hot,
             commands,
             banks: [mut_a, mut_b],
             scratch,
@@ -488,7 +501,47 @@ impl Sweep<'_> {
         } else {
             TILE_ROWS
         };
-        self.prepare(jobs[0].0, current, scratch, l)?;
+        // Slab profiles reserve one packed pair per layer for the busiest
+        // expert. Its identity is the checkpoint layer and expert, independent
+        // of CPU LFU placement. No memoization on the legacy two-bank path.
+        let id = jobs[0].0;
+        let hybrid = self
+            .layer
+            .0
+            .mxfp4_experts
+            .as_ref()
+            .is_some_and(|mx| mx.mode.pools() > 0);
+        if hybrid {
+            check_cancel(self.cancel)?;
+            let entry = hot
+                .get_mut(self.layer.1)
+                .ok_or("invalid hot expert layer")?;
+            if let Some(pair) = entry.as_ref().filter(|p| p.id == id) {
+                // SAFETY: exclusive bank before the pipeline starts, checked
+                // layout covers both matrices. Leave the bank LUT untouched.
+                let dst = unsafe { std::slice::from_raw_parts_mut(current.0.ptr, 2 * l.matrix) };
+                dst.copy_from_slice(&pair.bytes);
+                current.1 = pair.blocks;
+            } else {
+                self.prepare(id, current, scratch, l)?;
+                if entry.is_none() {
+                    let mut bytes =
+                        memmap2::MmapMut::map_anon(2 * l.matrix).map_err(|e| e.to_string())?;
+                    // SAFETY: both matrices were initialized by prepare and
+                    // the bank is still exclusively held by this sweep.
+                    bytes.copy_from_slice(unsafe {
+                        std::slice::from_raw_parts(current.0.ptr, 2 * l.matrix)
+                    });
+                    *entry = Some(CachedPair {
+                        id,
+                        blocks: current.1,
+                        bytes,
+                    });
+                }
+            }
+        } else {
+            self.prepare(id, current, scratch, l)?;
+        }
         for (i, (_, routes)) in jobs.iter().enumerate() {
             let (rows, rest) = dst.split_at_mut(routes.len());
             dst = rest;
@@ -636,6 +689,7 @@ mod tests {
             banks,
             scratch,
             commands,
+            ..
         } = &mut *staging;
         let bank = &mut banks[0];
         for (expected, shift) in [(1024, 5), (512, 4), (256, 0)] {
