@@ -192,8 +192,6 @@ impl Folder {
         let sh = meta["shards"].get(index).ok_or_else(invalid)?;
         let path = self.dir.join(string(&sh["file"])?);
         let map = map(&path)?;
-        #[cfg(target_os = "linux")]
-        let _ = map.advise(memmap2::Advice::HugePage);
         check(map.len() == num(&sh["bytes"])?)?;
         if verify {
             check(sha(&map) == hash(&sh["sha256"])?)?;

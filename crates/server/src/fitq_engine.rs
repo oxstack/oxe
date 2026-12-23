@@ -340,8 +340,14 @@ impl Native {
             // 176 MiB. Keep the same headroom for subsequent BF16 staging.
             let room = budget - if gpu { 512 << 20 } else { 0 };
             let head = mtp
-                && room - plan.total >= 108 << 20
-                && discover_head(&path, |p| session.load_draft_head(p, true).is_ok());
+                && room - plan.total >= 176 << 20
+                && discover_head(&path, |p| match session.load_discovered_head(p) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("FITQ skipping draft head: {e}");
+                        false
+                    }
+                });
             eprintln!("FITQ validated draft head={head}");
             let data = sched::placement::read_cpu_tree(Path::new("/sys/devices/system/cpu"))?;
             let (decode, prefill) = sched::placement::fitq_pools(
@@ -380,7 +386,7 @@ impl Native {
                 };
                 match stage {
                     Ok(mut stage) => {
-                        let room = room - if head { 108 << 20 } else { 0 };
+                        let room = room - if head { 176 << 20 } else { 0 };
                         let banks = std::env::var("OXE_FITQ_TURBO_PREFILL").as_deref() == Ok("1")
                             || (mtp
                                 && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref()

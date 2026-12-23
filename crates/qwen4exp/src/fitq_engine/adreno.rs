@@ -1,7 +1,7 @@
 //! Greedy verification reduces inverse-rotated scores on the device.
 //! Full-logit callers use the native CPU inverse on complete output blocks.
 use super::*;
-use oxe_gpu::fitq2::{CodeId, Mode, Output, OwnedResidentPlan, Plan, Shape};
+use oxe_gpu::fitq2::{CodeId, Mode, Output, OwnedResidentPlan, PackedOutput, Plan, Shape};
 
 pub(super) struct Head {
     plan: OwnedResidentPlan,
@@ -10,6 +10,7 @@ pub(super) struct Head {
     single: [Vec<f32>; 2],
     burst: Vec<f32>,
     width: usize,
+    split: bool,
 }
 impl Head {
     pub(super) fn recycle(&mut self, out: Vec<f32>) {
@@ -17,13 +18,13 @@ impl Head {
             if let Some(slot) = self.single.iter_mut().find(|v| v.is_empty()) {
                 *slot = out;
             }
-        } else if out.len() <= 9 * self.width {
+        } else if !out.is_empty() && out.len() <= 9 * self.width {
             self.burst = out;
         }
     }
 }
 
-pub(super) fn load(m: &Matrix<'_>) -> Result<Head> {
+pub(super) fn load(m: &Matrix<'_>, split: bool) -> Result<Head> {
     if m.plan.code != fitq::code::CodeId::Fq6
         || m.plan.order != fitq::descriptor::TileOrder::InputMajor
         || m.desc.rot_out != 128
@@ -37,7 +38,7 @@ pub(super) fn load(m: &Matrix<'_>) -> Result<Head> {
         k: m.plan.k,
         n: m.plan.n,
     };
-    let plan = Plan::load(shape, Mode::Scaled, |offset, dst| {
+    let plan = Plan::load_partitioned(shape, Mode::Scaled, split, |offset, dst| {
         for (word, b) in dst.iter_mut().zip(&m.weights.as_chunks::<4>().0[offset..]) {
             *word = u32::from_le_bytes(*b);
         }
@@ -53,6 +54,7 @@ pub(super) fn load(m: &Matrix<'_>) -> Result<Head> {
         single: Default::default(),
         burst: Vec::new(),
         width: m.plan.n,
+        split,
     })
 }
 // Write each A8 block directly into its final coherent Vulkan record.
@@ -61,7 +63,7 @@ fn submit<'a>(
     exec: &Executor<'_, '_>,
     m: &Matrix<'_>,
     src: &[f32],
-    greedy: bool,
+    output: PackedOutput,
 ) -> Result<oxe_gpu::fitq2::PendingBatch<'a>> {
     let k = m.plan.k;
     if !matches!(m.desc.rot_in, 1 | 128)
@@ -72,7 +74,7 @@ fn submit<'a>(
     let rows = src.len() / k;
     let signs = m.signs.as_chunks::<16>().0;
     head.plan
-        .submit_packed(rows, m.plan.unit, greedy, |records| {
+        .submit_packed(rows, m.plan.unit, output, |records| {
             crate::fitq_experts::parallel(
                 exec.team().filter(|_| rows >= 8),
                 records,
@@ -97,6 +99,23 @@ fn submit<'a>(
         .map_err(Error::other)
 }
 
+pub(super) fn proposal(
+    head: &mut Head,
+    m: &Matrix<'_>,
+    x: &[f32],
+    exec: &mut Executor<'_, '_>,
+    margin: bool,
+) -> Result<(usize, f32)> {
+    if margin {
+        let (id, gap) = submit(head, exec, m, x, PackedOutput::GreedyMargin)?
+            .finish_margin()
+            .map_err(Error::other)?;
+        return Ok((id as usize, gap));
+    }
+    let id = run_greedy(head, m, x, exec, |_| Ok(()))?[0].ok_or_else(invalid)?;
+    Ok((id as usize, f32::INFINITY))
+}
+
 pub(super) fn run_greedy(
     head: &mut Head,
     m: &Matrix<'_>,
@@ -108,10 +127,15 @@ pub(super) fn run_greedy(
     if !(1..=128).contains(&rows) || !x.len().is_multiple_of(m.plan.k) {
         return Err(invalid());
     }
+    if head.split && (6..=9).contains(&rows) {
+        // Finish MTP before assigning the same worker pool to the CPU suffix.
+        during(exec)?;
+        return split_greedy(head, m, x, exec);
+    }
     let mut work = Some(during);
     let mut winners = Vec::with_capacity(rows);
     for src in x.chunks(64 * m.plan.k) {
-        let pending = submit(head, exec, m, src, true)?;
+        let pending = submit(head, exec, m, src, PackedOutput::Greedy)?;
         if let Some(f) = work.take() {
             f(exec)?;
         }
@@ -124,6 +148,46 @@ pub(super) fn run_greedy(
         );
     }
     Ok(winners)
+}
+fn split_greedy(
+    head: &mut Head,
+    m: &Matrix<'_>,
+    x: &[f32],
+    exec: &Executor<'_, '_>,
+) -> Result<Vec<Option<u32>>> {
+    let rows = x.len() / m.plan.k;
+    let half = m.plan.n / 2;
+    let pending = submit(head, exec, m, x, PackedOutput::GreedyHalf)?;
+    let mut a = Vec::new();
+    crate::fitq_experts::prepare_into(m, x, &mut a)?;
+    // Fixed stripes keep the temporary scores bounded and allow a single join.
+    const STRIPE: usize = 128 * 32;
+    let mut local = vec![None; half.div_ceil(STRIPE) * rows];
+    parallel(exec.team(), &mut local, rows, |off, dst| {
+        let mut scores = vec![0.; STRIPE * rows];
+        for (j, slots) in dst.chunks_exact_mut(rows).enumerate() {
+            let start = (off / rows + j) * STRIPE;
+            let width = STRIPE.min(half - start);
+            let scores = &mut scores[..rows * width];
+            m.tile(half + start, &a, rows, scores)?;
+            for (slot, row) in slots.iter_mut().zip(scores.chunks_exact(width)) {
+                *slot = greedy(row)
+                    .ok()
+                    .map(|i| (row[i], (half + start + i) as u32));
+            }
+        }
+        Ok(())
+    })?;
+    let mut best = pending.finish_greedy().map_err(Error::other)?;
+    for chunk in local.chunks_exact(rows) {
+        for (winner, candidate) in best.iter_mut().zip(chunk) {
+            // Invalid rows stay invalid. Ties prefer the lower global ID.
+            *winner = winner
+                .zip(*candidate)
+                .map(|(a, b)| if b.0 > a.0 { b } else { a });
+        }
+    }
+    Ok(best.into_iter().map(|v| v.map(|(_, id)| id)).collect())
 }
 pub(super) fn run(
     head: &mut Head,
@@ -156,7 +220,7 @@ pub(super) fn run(
     out.resize(len, 0.);
     let mut work = Some(during);
     for (src, y) in x.chunks(64 * m.plan.k).zip(out.chunks_mut(64 * m.plan.n)) {
-        let pending = submit(head, exec, m, src, false)?;
+        let pending = submit(head, exec, m, src, PackedOutput::Full)?;
         if let Some(f) = work.take() {
             f(exec)?
         }
@@ -221,6 +285,13 @@ fn native_rotated_head_parity() {
         let Weight::Packed(m) = &gpu.output.weight else {
             unreachable!()
         };
+        if rows == 1 {
+            let i = greedy(&target).unwrap();
+            assert_eq!(
+                proposal(gpu.gpu.as_mut().unwrap(), m, &x, &mut Executor::Cpu, true).unwrap(),
+                (i, svd::margin(&target, i))
+            );
+        }
         let winners = run_greedy(gpu.gpu.as_mut().unwrap(), m, &x, &mut Executor::Cpu, |_| {
             Ok(())
         })
@@ -246,6 +317,7 @@ fn native_rotated_head_parity() {
         let ptr = first.as_ptr();
         first.fill(f32::NAN);
         gpu.recycle_logits(first);
+        gpu.recycle_logits(Vec::new());
         let next = gpu.logits(&mut Executor::Cpu, &x).unwrap();
         assert_eq!(ptr, next.as_ptr());
         let reference = cpu.logits(&mut Executor::Cpu, &x).unwrap();
@@ -264,4 +336,54 @@ fn native_rotated_head_parity() {
             .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+}
+
+#[test]
+#[ignore = "requires Adreno Vulkan"]
+fn native_rotated_head_parity_split() {
+    let dir = tempfile::tempdir().unwrap();
+    testkit::write(dir.path());
+    let model = crate::fitq_model::FitqModel::open_preverified(dir.path(), true).unwrap();
+    let views = model.load().unwrap();
+    let mut m = views.matrix("lm_head.weight").unwrap();
+    // Duplicate a complete rotation on both sides of the split to force ties.
+    let weights: Vec<_> = m
+        .weights
+        .as_chunks::<1536>()
+        .0
+        .iter()
+        .flat_map(|v| v.iter().chain(v))
+        .copied()
+        .collect();
+    let signs = m.out_signs.unwrap().repeat(2);
+    m.plan.n *= 2;
+    m.weights = &weights;
+    m.out_signs = Some(&signs);
+    let scales = m.scales.repeat(2);
+    let mut boosted = scales.clone();
+    for scale in &mut boosted[128..] {
+        *scale *= 2.;
+    }
+    for (boost, values) in [(false, &scales), (true, &boosted)] {
+        m.scales = std::borrow::Cow::Borrowed(values);
+        m.checked = Default::default();
+        let mut head = load(&m, true).unwrap();
+        for rows in [1, 6, 7, 8, 9] {
+            let x: Vec<_> = (0..m.plan.k * rows)
+                .map(|i| (i % 31) as f32 - 15.)
+                .collect();
+            let mut exec = Executor::Cpu;
+            let reference = run(&mut head, &m, &x, &mut exec, |_| Ok(())).unwrap();
+            let ids = run_greedy(&mut head, &m, &x, &mut exec, |_| Ok(())).unwrap();
+            for (id, row) in ids.iter().zip(reference.chunks_exact(m.plan.n)) {
+                assert_eq!(*id, Some(greedy(row).unwrap() as u32));
+                assert_eq!(id.unwrap() >= 128, boost);
+            }
+            if rows == 1 {
+                let i = greedy(&reference).unwrap();
+                let result = proposal(&mut head, &m, &x, &mut exec, true).unwrap();
+                assert_eq!(result, (i, svd::margin(&reference, i)));
+            }
+        }
+    }
 }

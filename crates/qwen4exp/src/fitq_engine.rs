@@ -1656,6 +1656,9 @@ pub struct FitqQwen4Engine<'a> {
     output: Linear<'a>,
     head_digest: Option<String>,
     draft_head: Option<svd::Proposal>,
+    draft_blocks: Option<usize>,
+    draft_margin: Option<f32>,
+    last_proposals: usize,
     #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
     gpu: Option<adreno::Head>,
     mtp: Option<Mtp<'a>>,
@@ -1751,6 +1754,9 @@ impl<'a> FitqQwen4Engine<'a> {
                 .as_str()
                 .map(str::to_owned),
             draft_head: None,
+            draft_blocks: None,
+            draft_margin: None,
+            last_proposals: 0,
             mtp: if mtp { Some(Mtp::load(v, s)?) } else { None },
             copy: None,
             serial_head: false,
@@ -1912,12 +1918,16 @@ impl<'a> FitqQwen4Engine<'a> {
         Ok(())
     }
     pub fn enable_adreno(&mut self) -> Result<()> {
+        self.enable_adreno_split(false)
+    }
+    /// Split only greedy verification batches of six through nine rows.
+    pub fn enable_adreno_split(&mut self, _split: bool) -> Result<()> {
         #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
         {
             let Weight::Packed(m) = &self.output.weight else {
                 return Err(invalid());
             };
-            self.gpu = Some(adreno::load(m)?);
+            self.gpu = Some(adreno::load(m, _split)?);
             Ok(())
         }
         #[cfg(not(all(feature = "fitq-adreno", target_arch = "aarch64")))]
@@ -2253,11 +2263,55 @@ impl<'a> FitqQwen4Engine<'a> {
             let k = draft_k.min(limit - 1);
             let emitted = self.speculative_step_with(exec, token, k)?;
             let copy = self.copy.as_mut().unwrap();
-            copy.mtp_proposals += k;
+            copy.mtp_proposals += self.last_proposals;
             copy.mtp_accepted += emitted.len() - 1;
             return Ok(emitted);
         }
         Ok(vec![greedy(&self.prefill(exec, &[token])?)? as u32])
+    }
+    /// Optional proposal heuristics. The target always scores the full vocabulary.
+    pub fn configure_greedy_draft(
+        &mut self,
+        blocks: Option<usize>,
+        margin: Option<f32>,
+    ) -> Result<()> {
+        if blocks.is_some_and(|b| !matches!(b, 16 | 32) || self.draft_head.is_none())
+            || margin.is_some_and(|v| {
+                !v.is_finite() || v < 0. || (self.draft_head.is_some() && blocks.is_none())
+            })
+        {
+            return Err(invalid());
+        }
+        self.draft_blocks = blocks;
+        self.draft_margin = margin;
+        Ok(())
+    }
+    pub fn last_proposals(&self) -> usize {
+        self.last_proposals
+    }
+    fn greedy_proposal(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        h: &[f32],
+        check: bool,
+    ) -> Result<(usize, f32)> {
+        if let Some(head) = &self.draft_head {
+            return head.propose(exec, h, &self.output, self.draft_blocks);
+        }
+        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+        if let (Some(gpu), Weight::Packed(m)) = (&mut self.gpu, &self.output.weight) {
+            let _timer = Timer::start(6);
+            return adreno::proposal(gpu, m, h, exec, check);
+        }
+        let logits = self.logits(exec, h)?;
+        let id = greedy(&logits)?;
+        let margin = if check {
+            svd::margin(&logits, id)
+        } else {
+            f32::INFINITY
+        };
+        self.recycle_logits(logits);
+        Ok((id, margin))
     }
     /// Verify K recursive proposals plus a bonus in one causal target pass.
     /// Returned IDs include the correction or bonus. The last ID is unconsumed.
@@ -2292,21 +2346,17 @@ impl<'a> FitqQwen4Engine<'a> {
                 let (h, next) = mtp.run(exec, &mut e, &mut hidden)?;
                 hidden = next;
                 let start = std::time::Instant::now();
-                let id = match &self.draft_head {
-                    Some(head) => head.propose(exec, &h, &self.output)?,
-                    None => {
-                        let logits = self.output.run(exec, &h)?;
-                        let id = greedy(&logits)?;
-                        self.recycle_logits(logits);
-                        id
-                    }
-                };
+                let check = i + 1 >= 3 && i + 1 < k && self.draft_margin.is_some();
+                let (id, margin) = self.greedy_proposal(exec, &h, check)?;
                 DRAFT_TIME.set(
                     DRAFT_TIME
                         .get()
                         .saturating_add(start.elapsed().as_nanos() as u64),
                 );
                 ids.push(id as u32);
+                if check && self.draft_margin.is_some_and(|min| margin < min) {
+                    break;
+                }
             }
             // Prime from verified hidden states, never recursive draft states.
             let Attention::Qsa(q) = &mut mtp.layer.attention else {
@@ -2316,7 +2366,9 @@ impl<'a> FitqQwen4Engine<'a> {
             Ok(ids)
         })();
         self.mtp = Some(mtp);
-        self.verify_burst(exec, &draft?)
+        let draft = draft?;
+        self.last_proposals = draft.len() - 1;
+        self.verify_burst(exec, &draft)
     }
     /// Time the head and MTP catch-up on the same uncommitted prefix.
     /// Both schedules include preparation, fence waits and inverse rotation.

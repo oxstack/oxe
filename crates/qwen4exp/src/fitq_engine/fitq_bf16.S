@@ -227,7 +227,7 @@ fitq_bf16_decode:
     .if !\paired
         ldr q5,[\ptr],#16
     .elseif (\lane % 2) == 0
-        ldnp q5,q\next,[\ptr]
+        ldp q5,q\next,[\ptr]
         add \ptr,\ptr,#32
     .else
         mov v5.16b,v\next\().16b

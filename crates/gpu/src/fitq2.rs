@@ -143,7 +143,7 @@ impl Panel {
                 );
                 d.cmd_bind_pipeline(cmd, bind, pipeline);
                 let rows = projection_rows(batch, n);
-                d.cmd_dispatch(cmd, self.cols as u32 / 64, batch.div_ceil(rows) as u32, 1);
+                d.cmd_dispatch(cmd, self.cols as u32 / 128, batch.div_ceil(rows) as u32, 1);
                 let barrier = |stage, access| {
                     d.cmd_pipeline_barrier(
                         cmd,
@@ -224,6 +224,24 @@ pub struct OwnedResidentPlan {
     uploaded: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum PackedOutput {
+    Full,
+    Greedy,
+    /// Only the lower half of the vocabulary. Caller must merge the CPU suffix.
+    GreedyHalf,
+    /// One full-vocabulary proposal with the top-two score margin.
+    GreedyMargin,
+}
+impl From<bool> for PackedOutput {
+    fn from(greedy: bool) -> Self {
+        if greedy {
+            Self::Greedy
+        } else {
+            Self::Full
+        }
+    }
+}
 impl OwnedResidentPlan {
     pub fn new(plan: Plan, scales: &[f32]) -> R<Self> {
         if scales.len() != plan.shape.n {
@@ -277,16 +295,17 @@ impl OwnedResidentPlan {
         &mut self,
         rows: usize,
         unit: f32,
-        greedy: bool,
+        output: impl Into<PackedOutput>,
         mut fill: impl FnMut(&mut [[u32; 34]]) -> R<()>,
     ) -> R<PendingBatch<'_>> {
-        if greedy && self.plan.panels[0].greedy.is_empty() {
+        let output = output.into();
+        if output != PackedOutput::Full && self.plan.panels[0].greedy.is_empty() {
             return Err("missing FITQ inverse".into());
         }
         let reuse = std::mem::take(&mut self.uploaded);
         let pending = self
             .plan
-            .dispatch(rows, &self.scales, unit, reuse, greedy, &mut fill)?;
+            .dispatch(rows, &self.scales, unit, reuse, output, &mut fill)?;
         self.uploaded = true;
         Ok(pending)
     }
@@ -364,12 +383,17 @@ impl Plan {
     /// Zero staging: read each span directly into HOST_CACHED coherent memory.
     /// `start` is a word offset in the original input-major stream. Splitting N
     /// keeps even the full head within Turnip's 128 MiB per-descriptor limit.
-    pub fn load(
+    pub fn load(shape: Shape, mode: Mode, read: impl FnMut(usize, &mut [u32]) -> R<()>) -> R<Self> {
+        Self::load_partitioned(shape, mode, false, read)
+    }
+    /// Optionally align a panel boundary to the midpoint for CPU coexecution.
+    pub fn load_partitioned(
         shape: Shape,
         mode: Mode,
+        split: bool,
         mut read: impl FnMut(usize, &mut [u32]) -> R<()>,
     ) -> R<Self> {
-        let mut plan = Self::allocate(shape, mode, None)?;
+        let mut plan = Self::allocate(shape, mode, None, split)?;
         let stride = shape.n / 16 * shape.code.tile_words();
         let mut offset = 0;
         for panel in &mut plan.panels {
@@ -395,9 +419,9 @@ impl Plan {
         if shape.stream_words()? != streams.len() {
             return Err("FITQ stream length".into());
         }
-        Self::allocate(shape, mode, Some(streams))
+        Self::allocate(shape, mode, Some(streams), false)
     }
-    fn allocate(shape: Shape, mode: Mode, mut host: Option<Box<[u32]>>) -> R<Self> {
+    fn allocate(shape: Shape, mode: Mode, mut host: Option<Box<[u32]>>, split: bool) -> R<Self> {
         shape.stream_words()?;
         let Shape { code, m, k, n } = shape;
         let blocks = k / 128;
@@ -410,6 +434,22 @@ impl Plan {
         let mut panels: Vec<Panel> = Vec::new();
         let max_cols = if n.is_multiple_of(128) && mode == Mode::Scaled {
             max_cols / 128 * 128
+        } else {
+            max_cols
+        };
+        let max_cols = if split {
+            if !n.is_multiple_of(256) || mode != Mode::Scaled {
+                return Err("invalid FITQ split".into());
+            }
+            // Keep the number of descriptors bounded even for odd half widths.
+            let half = n / 2;
+            if half <= max_cols {
+                half
+            } else if half.is_multiple_of(256) && half / 2 <= max_cols {
+                half / 2
+            } else {
+                return Err("unsupported FITQ split width".into());
+            }
         } else {
             max_cols
         };
@@ -433,7 +473,7 @@ impl Plan {
                     ],
                     code: code.shader(rows),
                     groups: Some([
-                        cols.div_ceil(64) as u32,
+                        cols.div_ceil(128) as u32,
                         (batch.div_ceil(rows) * stripes) as u32,
                     ]),
                     cache_readback: true,
@@ -548,24 +588,35 @@ impl Plan {
         } else if !sums_valid() {
             return Err("FITQ activation sum mismatch".into());
         }
-        self.dispatch(rows, x.s_row, x.unit, reuse, greedy, &mut |records| {
-            for (i, a) in x.a_i8.as_chunks::<128>().0.iter().enumerate() {
-                let d = &mut records[i];
-                d[0] = x.sum_a[i] as u32;
-                d[1] = x.alpha_b[i].to_bits();
-                // SAFETY: on little-endian targets the 32 initialized words
-                // have exactly the byte layout consumed by dotPacked4x8EXT.
-                #[cfg(target_endian = "little")]
-                unsafe {
-                    std::ptr::copy_nonoverlapping(a.as_ptr(), d[2..34].as_mut_ptr().cast(), 128);
+        self.dispatch(
+            rows,
+            x.s_row,
+            x.unit,
+            reuse,
+            greedy.into(),
+            &mut |records| {
+                for (i, a) in x.a_i8.as_chunks::<128>().0.iter().enumerate() {
+                    let d = &mut records[i];
+                    d[0] = x.sum_a[i] as u32;
+                    d[1] = x.alpha_b[i].to_bits();
+                    // SAFETY: on little-endian targets the 32 initialized words
+                    // have exactly the byte layout consumed by dotPacked4x8EXT.
+                    #[cfg(target_endian = "little")]
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            a.as_ptr(),
+                            d[2..34].as_mut_ptr().cast(),
+                            128,
+                        );
+                    }
+                    #[cfg(target_endian = "big")]
+                    for (dst, w) in d[2..34].iter_mut().zip(a.as_chunks::<4>().0) {
+                        *dst = u32::from_le_bytes(w.map(|v| v as u8))
+                    }
                 }
-                #[cfg(target_endian = "big")]
-                for (dst, w) in d[2..34].iter_mut().zip(a.as_chunks::<4>().0) {
-                    *dst = u32::from_le_bytes(w.map(|v| v as u8))
-                }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 
     fn dispatch(
@@ -574,11 +625,12 @@ impl Plan {
         scales: &[f32],
         unit: f32,
         reuse: bool,
-        greedy: bool,
+        output: PackedOutput,
         fill: &mut dyn FnMut(&mut [[u32; 34]]) -> R<()>,
     ) -> R<PendingBatch<'_>> {
         let Shape { m, k, n, .. } = self.shape;
         if rows == 0
+            || (output == PackedOutput::GreedyMargin && rows != 1)
             || rows > m
             || scales.len() != n
             || !unit.is_finite()
@@ -606,7 +658,8 @@ impl Plan {
             rows as _,
             (self.mode == Mode::Raw) as _,
             unit.to_bits(),
-            self.width as _,
+            // The validated panel width uses fewer than 19 bits.
+            self.width as u32 | (u32::from(output == PackedOutput::GreedyMargin) << 31),
         ]);
         // Keep a CPU shadow to avoid slow reads from Vulkan memory. Compare
         // bits including signed zero, so fresh slices and in-place edits are equivalent.
@@ -622,10 +675,20 @@ impl Plan {
             self.scales.extend_from_slice(bits);
         }
         fill(data[6 + n..6 + n + mb * 34].as_chunks_mut::<34>().0)?;
-        // All panels use queue zero of the same family, share a read-only
-        // input and write disjoint outputs. One fence covers the entire batch.
+        // Ordered panels share activations. fitq2_inv_argmax.comp writes
+        // data[dst] and data[dst+1] for the next panel or host readback.
+        let greedy = output != PackedOutput::Full;
+        let panels = if output == PackedOutput::GreedyHalf {
+            let count = self.panels.len() / 2;
+            if self.width * count * 2 != n {
+                return Err("unaligned FITQ half".into());
+            }
+            &self.panels[..count]
+        } else {
+            &self.panels[..]
+        };
         self.commands.clear();
-        self.commands.extend(self.panels.iter().map(|p| {
+        self.commands.extend(panels.iter().map(|p| {
             let q = &p.queue;
             if greedy {
                 p.greedy[index]
@@ -648,7 +711,7 @@ impl Plan {
             plan: self,
             rows,
             submitted: true,
-            greedy,
+            output,
         })
     }
 }
@@ -671,7 +734,7 @@ pub struct PendingBatch<'a> {
     plan: &'a mut Plan,
     rows: usize,
     submitted: bool,
-    greedy: bool,
+    output: PackedOutput,
 }
 impl Drop for PendingBatch<'_> {
     fn drop(&mut self) {
@@ -689,8 +752,37 @@ impl PendingBatch<'_> {
     /// speculative verifier can stop before an unreachable nonfinite row.
     pub fn finish_greedy(mut self) -> R<Vec<Option<(f32, u32)>>> {
         self.drain()?;
-        if !self.greedy {
-            return Err("expected FITQ greedy submission".into());
+        let n = self.plan.shape.n;
+        Ok(self.greedy_pairs()?[..self.rows]
+            .iter()
+            .map(|&[bits, id]| {
+                let value = f32::from_bits(bits);
+                (value.is_finite() && (id as usize) < n).then_some((value, id))
+            })
+            .collect())
+    }
+    /// Return a single proposal and its top-one minus top-two score.
+    pub fn finish_margin(mut self) -> R<(u32, f32)> {
+        self.drain()?;
+        if self.output != PackedOutput::GreedyMargin {
+            return Err("expected FITQ margin".into());
+        }
+        let pairs = self.greedy_pairs()?;
+        let [bits, id] = pairs[0];
+        let best = f32::from_bits(bits);
+        let second = f32::from_bits(pairs[1][0]);
+        if !best.is_finite()
+            || !second.is_finite()
+            || second > best
+            || id as usize >= self.plan.shape.n
+        {
+            return Err("invalid FITQ margin".into());
+        }
+        Ok((id, best - second))
+    }
+    fn greedy_pairs(&self) -> R<&[[u32; 2]]> {
+        if self.output == PackedOutput::Full || self.submitted {
+            return Err("expected completed FITQ greedy submission".into());
         }
         let input = &self.plan.panels[0].queue.buffers[1];
         let n = self.plan.shape.n;
@@ -705,20 +797,14 @@ impl PendingBatch<'_> {
                     .cast::<u32>()
                     .add(input.len / 4 - n / 32 - 128)
                     .cast::<[u32; 2]>(),
-                self.rows,
+                64,
             )
         };
-        Ok(pairs
-            .iter()
-            .map(|&[bits, id]| {
-                let value = f32::from_bits(bits);
-                (value.is_finite() && (id as usize) < n).then_some((value, id))
-            })
-            .collect())
+        Ok(pairs)
     }
     pub fn finish(mut self, mut out: Output<'_>) -> R<()> {
         self.drain()?;
-        if self.greedy {
+        if self.output != PackedOutput::Full {
             return Err("expected full FITQ submission".into());
         }
         let m = self.rows;

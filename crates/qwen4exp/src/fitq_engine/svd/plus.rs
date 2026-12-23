@@ -58,6 +58,78 @@ impl Plus {
         })
     }
 
+    /// Rank rotations without computing certificate bounds. Quantize the query
+    /// once for the row-major signed dot products (rank <= 384 fits in i32).
+    pub(super) fn shortlist(
+        &self,
+        exec: &Executor<'_, '_>,
+        h: &[f32],
+        output: &Linear<'_>,
+        b: usize,
+    ) -> Result<(usize, f32)> {
+        let Weight::Packed(m) = &output.weight else {
+            return Err(invalid());
+        };
+        if h.len() != D || m.plan.n != N || m.plan.k != D || m.desc.rot_out != 128 {
+            return Err(invalid());
+        }
+        let mut input = Vec::new();
+        crate::fitq_experts::prepare_into(m, h, &mut input)?;
+        let x: Vec<_> = input
+            .iter()
+            .flat_map(|a| a.q.map(|q| f32::from(q) * a.scale))
+            .collect();
+        let mut z = vec![0.; self.basis.len() / D];
+        parallel(exec.team(), &mut z, 8, |off, out| {
+            for (v, axis) in out.iter_mut().zip(self.basis[off * D..].as_chunks::<D>().0) {
+                let mut sums = [0f32; 8];
+                for (a, x) in axis.as_chunks::<8>().0.iter().zip(x.as_chunks::<8>().0) {
+                    for j in 0..8 {
+                        sums[j] += a[j] * x[j];
+                    }
+                }
+                *v = sums.iter().sum::<f32>();
+            }
+            Ok(())
+        })?;
+        if !z.iter().all(|v| v.is_finite()) {
+            return Err(invalid());
+        }
+        let (bias, residual) = z.split_at(self.exact);
+        let scale = residual.iter().map(|v| v.abs()).fold(0., f32::max) / 127.;
+        let q: Vec<_> = residual
+            .iter()
+            .map(|v| {
+                if scale == 0. {
+                    0
+                } else {
+                    (v / scale).round() as i8
+                }
+            })
+            .collect();
+        let stride = self.exact + 4;
+        let mut peaks = vec![f32::NEG_INFINITY; N / 128];
+        parallel(exec.team(), &mut peaks, 1, |off, part| {
+            for (j, peak) in part.iter_mut().enumerate() {
+                let first = (off + j) * 128;
+                for i in first..first + 128 {
+                    let codes = &self.codes[i * q.len()..][..q.len()];
+                    let dot: i32 = codes
+                        .iter()
+                        .zip(&q)
+                        .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                        .sum();
+                    let w = &self.rows[i * stride..][..stride];
+                    let score = dot as f32 * scale * w[self.exact]
+                        + w.iter().zip(bias).map(|(w, v)| w * v).sum::<f32>();
+                    *peak = peak.max(score);
+                }
+            }
+            Ok(())
+        })?;
+        rerank_top(exec, m, &input, peaks.into_iter(), b)
+    }
+
     pub(super) fn winner(
         &self,
         exec: &Executor<'_, '_>,

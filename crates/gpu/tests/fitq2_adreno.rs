@@ -543,7 +543,7 @@ fn greedy_across_panels() {
         .unwrap()
         .with_inverse(&signs)
         .unwrap();
-    for m in [6, 7, 8, 9, 12, 16] {
+    for m in [1, 6, 7, 8, 9, 12, 16] {
         let b = Batch::new(Shape { m, ..shape });
         let mut reference = vec![0.; shape.n * m];
         plan.submit_async(m, &b.a, &b.s, &b.alpha, 0.125, false)
@@ -573,6 +573,34 @@ fn greedy_across_panels() {
             }
             let id = (1..row.len()).fold(0, |i, j| if row[j] > row[i] { j } else { i });
             assert_eq!(winner, Some((row[id], id as u32)));
+            if m == 1 {
+                let second = row[..id]
+                    .iter()
+                    .chain(&row[id + 1..])
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let result = plan
+                    .submit_packed(1, 0.125, PackedOutput::GreedyMargin, |records| {
+                        for (i, record) in records.iter_mut().enumerate() {
+                            record[0] = b.s[i] as u32;
+                            record[1] = b.alpha[i].to_bits();
+                            for (word, four) in record[2..]
+                                .iter_mut()
+                                .zip(b.a[i * 128..].as_chunks::<4>().0)
+                            {
+                                *word = u32::from_le_bytes(four.map(|v| v as u8));
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap()
+                    .finish_margin()
+                    .unwrap();
+                assert_eq!(result, (id as u32, row[id] - second));
+                assert!(plan
+                    .submit_packed(2, 0.125, PackedOutput::GreedyMargin, |_| unreachable!())
+                    .is_err());
+            }
         }
     }
 }

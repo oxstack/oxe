@@ -25,7 +25,7 @@ mod bench {
     }
 
     fn usage() -> Error {
-        Error::other("usage: fitq-qwen4 --model DIR [--diagnostics on|off --prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..8 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT --export-hidden FILE --export-logits FILE]")
+        Error::other("usage: fitq-qwen4 --model DIR [--diagnostics on|off --prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..8 --hash-rows on|off --verify-split on|off --draft-margin FLOAT --draft-blocks 16|32 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT --export-hidden FILE --export-logits FILE]")
     }
     fn rss() -> Result<f64> {
         let status = std::fs::read_to_string("/proc/self/status")?;
@@ -53,6 +53,10 @@ mod bench {
         mtp: bool,
         draft_head: Option<PathBuf>,
         rerank: bool,
+        hash_rows: bool,
+        split: bool,
+        blocks: Option<usize>,
+        margin: Option<f32>,
         k: usize,
         warmup: bool,
         all: bool,
@@ -107,6 +111,10 @@ mod bench {
                     "--adreno" => opts.adreno = toggle()?,
                     "--draft-rerank" => opts.rerank = toggle()?,
                     "--draft-head" => opts.draft_head = Some(v.into()),
+                    "--hash-rows" => opts.hash_rows = toggle()?,
+                    "--verify-split" => opts.split = toggle()?,
+                    "--draft-blocks" => opts.blocks = Some(num()?),
+                    "--draft-margin" => opts.margin = Some(v.parse().map_err(|_| usage())?),
                     "--draft-k" => opts.k = num()?,
                     "--context-copy" => opts.copy = toggle()?,
                     "--mtp" => opts.mtp = toggle()?,
@@ -129,6 +137,8 @@ mod bench {
                     .is_some_and(|n| !opts.npu || !(1..=256).contains(&n))
                 || opts.qfloat.is_some_and(|n| !opts.npu || n > 8192)
                 || (opts.draft_head.is_some() && !opts.mtp)
+                || (opts.split && !opts.adreno)
+                || (opts.margin.is_some() && (!opts.mtp || opts.k < 3))
                 || (opts.rerank && opts.draft_head.is_none())
                 || opts.prompt == 0
                 || opts.gen == 0
@@ -238,11 +248,12 @@ mod bench {
         if let Some(path) = &o.draft_head {
             engine.load_draft_head(path, o.rerank)?;
         }
+        engine.configure_greedy_draft(o.blocks, o.margin)?;
         if let Some(n) = o.stripes {
             engine.set_routed_stripes(n)?;
         }
         if o.adreno {
-            engine.enable_adreno()?;
+            engine.enable_adreno_split(o.split)?;
         }
         let spin = std::time::Duration::from_micros(o.spin_us as u64);
         let pool = if o.all {
@@ -418,7 +429,7 @@ mod bench {
                             head_ns += head;
                             rollbacks.extend(rollback);
                         }
-                        proposals += k;
+                        proposals += engine.last_proposals();
                         accepted += ids.len() - 1;
                         generated.extend(ids);
                     } else {
@@ -427,6 +438,12 @@ mod bench {
                         } else {
                             engine.prefill(&mut Executor::CpuTeam(&team), &[token])?
                         };
+                        if o.hash_rows {
+                            println!(
+                                "decode_row_hash={}",
+                                blake3::hash(bytemuck::cast_slice(&row))
+                            );
+                        }
                         generated.push(greedy(&row)? as u32);
                     }
                     let elapsed = round.elapsed().as_secs_f64();

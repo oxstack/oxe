@@ -121,12 +121,26 @@ fn miniature() {
         assert_eq!(mtp_len(&draft), draft.position());
     }
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
-    for k in [3, 4, 5, 6, 7, 8] {
+    assert!(draft.configure_greedy_draft(None, Some(f32::NAN)).is_err());
+    assert!(draft.configure_greedy_draft(Some(16), None).is_err());
+    for (k, margin) in [
+        (3, None),
+        (4, None),
+        (5, None),
+        (6, None),
+        (7, None),
+        (8, None),
+        (8, Some(f32::MAX)),
+        (8, Some(0.)),
+    ] {
+        draft.configure_greedy_draft(None, margin).unwrap();
         let mut token = greedy(&logits).unwrap() as u32;
         let burst = draft
             .speculative_step_with(&mut Executor::Cpu, token, k)
             .unwrap();
-        assert!(!burst.is_empty() && burst.len() <= k + 1);
+        let expected = if margin == Some(f32::MAX) { 3 } else { k };
+        assert_eq!(draft.last_proposals(), expected);
+        assert!(!burst.is_empty() && burst.len() <= expected + 1);
         for id in burst {
             logits = plain.step(token).unwrap();
             assert_eq!(id as usize, greedy(&logits).unwrap());
