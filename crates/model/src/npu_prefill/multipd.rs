@@ -1,31 +1,6 @@
+#[cfg(test)]
+use super::Placement;
 use super::HOT_TIER_PD_CAP;
-
-#[derive(Clone, Copy)]
-pub(super) enum Placement {
-    Even(usize),
-    MiniW4a8Three,
-}
-
-impl Placement {
-    pub(super) fn session(self, layer: usize, sessions: usize) -> usize {
-        match self {
-            Self::Even(blocks) => {
-                super::contiguous_session_for_block(layer % blocks, blocks, sessions)
-            }
-            // PD0 runs out of contiguous mappings before the other two.
-            // Keep the first dense block and 7 expert layers there, leaving
-            // 10 layers (about 2.4 GiB of W4A8 weights) on each later PD.
-            Self::MiniW4a8Three => {
-                debug_assert_eq!(sessions, 3);
-                match layer % 28 {
-                    0..=7 => 0,
-                    8..=17 => 1,
-                    _ => 2,
-                }
-            }
-        }
-    }
-}
 
 const HOST_RESERVE: usize = 4 << 30;
 const CMA_RESERVE: usize = 64 << 20;

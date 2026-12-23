@@ -31,6 +31,31 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+#[derive(Clone, Copy)]
+enum Placement {
+    Even(usize),
+    MiniW4a8Three,
+}
+
+impl Placement {
+    fn session(self, layer: usize, sessions: usize) -> usize {
+        match self {
+            Self::Even(blocks) => contiguous_session_for_block(layer % blocks, blocks, sessions),
+            // PD0 runs out of contiguous mappings before the other two.
+            // Keep the first dense block and 7 expert layers there, leaving
+            // 10 layers (about 2.4 GiB of W4A8 weights) on each later PD.
+            Self::MiniW4a8Three => {
+                assert_eq!(sessions, 3);
+                match layer % 28 {
+                    0..=7 => 0,
+                    8..=17 => 1,
+                    _ => 2,
+                }
+            }
+        }
+    }
+}
+
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
 pub const MAX_PD_BYTES: usize = 7usize << 29;
 
@@ -4131,10 +4156,10 @@ pub(crate) struct Prefill {
     lm_head_ptr: Option<usize>,
     cpu_f32: Option<crate::cpu_recurrent::Rows>,
     /// Per-session coalesced `MoeStaging` (`len == ns`; `moe[s]` serves MoE layers assigned to
-    /// contiguous CDSP session `s` so dense + attention + MoE never bounce across PDs!).
+    /// CDSP session `s` via `placement` so dense + attention + MoE never bounce across PDs!).
     moe: Vec<Option<MoeStaging>>,
     /// The same physical block placement used when allocating the slabs.
-    placement: multipd::Placement,
+    placement: Placement,
     moe_slab_supported: bool,
     /// True when backend supports W9-1 `OXN_MOE_F_GATHER_ROWS` DSP-side row gather.
     moe_gather_rows_supported: bool,
@@ -5079,9 +5104,9 @@ impl Prefill {
                 .iter()
                 .all(|m| m.is_some_and(|m| m.gate_kind == oxn::MOE_KIND_W4A8))
         {
-            multipd::Placement::MiniW4a8Three
+            Placement::MiniW4a8Three
         } else {
-            multipd::Placement::Even(n_phys_blocks)
+            Placement::Even(n_phys_blocks)
         };
         let sess_for_blk = |blk| placement.session(blk, ns);
         // Value is `(blk, optional_down_tid)`: `Some(down_tid)` marks a dense FFN `(gate, up)` pair
@@ -9864,7 +9889,7 @@ mod tests {
             lm_head_ptr: None,
             cpu_f32: None,
             moe: Vec::new(),
-            placement: multipd::Placement::Even(1),
+            placement: Placement::Even(1),
             moe_slab_supported: false,
             moe_gather_rows_supported: false,
             swiglu_supported: false,
@@ -17133,7 +17158,7 @@ mod tests {
             lm_head_ptr: None,
             cpu_f32: None,
             moe: Vec::new(),
-            placement: multipd::Placement::Even(1),
+            placement: Placement::Even(1),
             moe_slab_supported: false,
             moe_gather_rows_supported: false,
             swiglu_supported: false,
