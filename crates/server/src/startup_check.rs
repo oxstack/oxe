@@ -442,6 +442,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GDN_WIDE", Kind::Bool01),
     ("OXE_GDN_WY_CHUNK", Kind::Word(&["32", "64"])),
     ("OXE_GDN_PAIRED_GRAM", Kind::Bool01),
+    ("OXE_NPU_MOE_UNSPLIT", Kind::Bool01),
+    ("OXE_NPU_EARLY_STREAM", Kind::Bool01),
+    ("OXE_NPU_MOE_YCOL", Kind::Bool01),
+    ("OXE_NPU_FULL_HOT", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
     ("OXE_NPU_TRIPLE_MOE", Kind::Bool01),
     ("OXE_QWEN4_OXQ2H_SKIP_R4", Kind::Word(&["auto", "0", "1"])),
@@ -1267,8 +1271,9 @@ fn adaptive_and_rewind_settings() {
 }
 
 #[test]
-fn nano_cohort_flags() {
+fn boolean_switches() {
     for key in [
+        "OXE_NPU_FULL_HOT",
         "OXE_NEMO_EXPERT_RENDEZVOUS",
         "OXE_QWEN4_HYBRID_COHORT",
         "OXE_EXPERT_RENDEZVOUS",

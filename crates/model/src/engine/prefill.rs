@@ -690,7 +690,7 @@ pub(super) struct Pf {
     order_pos_b: Sb<u32>,
     /// Per-expert `y_off_rel` lookup for the currently finishing HMX MoE wave (`u32::MAX` = absent).
     #[cfg(feature = "npu-prefill")]
-    npu_moe_wave_yoff: [Sb<u32>; 2],
+    npu_moe_wave_yoff: [Sb<(u32, usize)>; 2],
     /// Marks routed experts (`1`) already accumulated directly into `pf.x` by an HMX wave (`0` = CPU/fallback in `pf.dn`).
     #[cfg(feature = "npu-prefill")]
     npu_moe_hmx_exp: [Sb<u8>; 2],
@@ -9572,7 +9572,7 @@ impl<'a> Engine<'a> {
         ts: &mut PfThread,
         l: usize,
         view: crate::npu_prefill::MoeStagingView,
-        shexp_y_off: Option<u32>,
+        shexp_y_off: Option<(u32, usize)>,
         slot_idx: usize,
         t_off: usize,
         n_sub: usize,
@@ -9614,11 +9614,11 @@ impl<'a> Engine<'a> {
                 if !x_inited && is_last_wave {
                     if tok_skipped {
                         // `:turbo` skipped token: routed contribution is 0, keep 100% exact shexp + x1.
-                        if let Some(sh_off) = shexp_y_off {
+                        if let Some((sh_off, rows)) = shexp_y_off {
                             let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
                             let sw = if has_shexp_gate { sg } else { 1.0f32 };
                             if !crate::npu_prefill::unpack_moe_y_row_weighted(
-                                src_y, de, tl, sw, true, acc_ptr,
+                                src_y, de, tl, rows, sw, true, acc_ptr,
                             ) {
                                 pf.npu_moe_unpack_err[slot_idx].store(true, Release);
                                 return;
@@ -9647,12 +9647,12 @@ impl<'a> Engine<'a> {
                             }
                             let e = e_raw as usize;
                             let wj = w[j];
-                            let yoff = wave_yoff[e];
+                            let (yoff, rows) = wave_yoff[e];
                             if yoff != u32::MAX {
                                 let src_y = view.y_ptr.add(yoff as usize) as *const u16;
                                 let m = order_pos[j] as usize;
                                 if !crate::npu_prefill::unpack_moe_y_row_weighted(
-                                    src_y, de, m, wj, first_j, acc_ptr,
+                                    src_y, de, m, rows, wj, first_j, acc_ptr,
                                 ) {
                                     ok = false;
                                     break;
@@ -9667,11 +9667,11 @@ impl<'a> Engine<'a> {
                             pf.npu_moe_unpack_err[slot_idx].store(true, Release);
                             return;
                         }
-                        if let Some(sh_off) = shexp_y_off {
+                        if let Some((sh_off, rows)) = shexp_y_off {
                             let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
                             let sw = if has_shexp_gate { sg } else { 1.0f32 };
                             if !crate::npu_prefill::unpack_moe_y_row_weighted(
-                                src_y, de, tl, sw, false, acc_ptr,
+                                src_y, de, tl, rows, sw, false, acc_ptr,
                             ) {
                                 pf.npu_moe_unpack_err[slot_idx].store(true, Release);
                                 return;
@@ -9701,12 +9701,12 @@ impl<'a> Engine<'a> {
                                 continue;
                             }
                             let e = e_raw as usize;
-                            let yoff = wave_yoff[e];
+                            let (yoff, rows) = wave_yoff[e];
                             if yoff != u32::MAX {
                                 let src_y = view.y_ptr.add(yoff as usize) as *const u16;
                                 let m = order_pos[j] as usize;
                                 if !crate::npu_prefill::unpack_moe_y_row_weighted(
-                                    src_y, de, m, w[j], !inited_t, acc_ptr,
+                                    src_y, de, m, rows, w[j], !inited_t, acc_ptr,
                                 ) {
                                     ok = false;
                                     break;
@@ -9719,11 +9719,11 @@ impl<'a> Engine<'a> {
                         pf.npu_moe_unpack_err[slot_idx].store(true, Release);
                         return;
                     }
-                    if let Some(sh_off) = shexp_y_off {
+                    if let Some((sh_off, rows)) = shexp_y_off {
                         let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
                         let sw = if has_shexp_gate { sg } else { 1.0f32 };
                         if !crate::npu_prefill::unpack_moe_y_row_weighted(
-                            src_y, de, tl, sw, !inited_t, acc_ptr,
+                            src_y, de, tl, rows, sw, !inited_t, acc_ptr,
                         ) {
                             pf.npu_moe_unpack_err[slot_idx].store(true, Release);
                             return;
@@ -9746,21 +9746,21 @@ impl<'a> Engine<'a> {
                                 continue;
                             }
                             let e = e_raw as usize;
-                            let yoff = wave_yoff[e];
+                            let (yoff, rows) = wave_yoff[e];
                             if yoff != u32::MAX {
                                 let src_y = view.y_ptr.add(yoff as usize) as *const u16;
                                 let m = order_pos[j] as usize;
                                 let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
-                                    src_y, de, m, w[j], false, x_ptr,
+                                    src_y, de, m, rows, w[j], false, x_ptr,
                                 );
                             }
                         }
                     }
-                    if let Some(sh_off) = shexp_y_off {
+                    if let Some((sh_off, rows)) = shexp_y_off {
                         let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
                         let sw = if has_shexp_gate { sg } else { 1.0f32 };
                         let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
-                            src_y, de, tl, sw, false, x_ptr,
+                            src_y, de, tl, rows, sw, false, x_ptr,
                         );
                     }
                 } else {
@@ -9774,12 +9774,12 @@ impl<'a> Engine<'a> {
                                 continue;
                             }
                             let e = e_raw as usize;
-                            let yoff = wave_yoff[e];
+                            let (yoff, rows) = wave_yoff[e];
                             if yoff != u32::MAX {
                                 let src_y = view.y_ptr.add(yoff as usize) as *const u16;
                                 let m = order_pos[j] as usize;
                                 let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
-                                    src_y, de, m, w[j], false, x_ptr,
+                                    src_y, de, m, rows, w[j], false, x_ptr,
                                 );
                             } else if hmx_exp[e] == 0 {
                                 let dn = pf.dn.s((t * ku + j) * ds..(t * ku + j) * ds + de);
@@ -9788,11 +9788,11 @@ impl<'a> Engine<'a> {
                             }
                         }
                     }
-                    if let Some(sh_off) = shexp_y_off {
+                    if let Some((sh_off, rows)) = shexp_y_off {
                         let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
                         let sw = if has_shexp_gate { sg } else { 1.0f32 };
                         let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
-                            src_y, de, tl, sw, false, x_ptr,
+                            src_y, de, tl, rows, sw, false, x_ptr,
                         );
                     } else if !shexp_acc {
                         let sdn = pf.sdn.s(t * de..(t + 1) * de);
@@ -10047,10 +10047,11 @@ impl<'a> Engine<'a> {
     ) {
         let tid = ctx.tid;
         let ku = self.plan.desc.n_expert_used;
+        let ycol = wave.args_a.flags & oxn::MOE_F_YCOL != 0;
         let shexp_y_off = if wave.has_shexp {
-            wave.entries
-                .first()
-                .and_then(|&(is_sh, _, _, _, yoff)| is_sh.then_some(yoff))
+            wave.entries.first().and_then(|&(is_sh, _, _, re, yoff)| {
+                is_sh.then_some((yoff, if ycol { re } else { 0 }))
+            })
         } else {
             None
         };
@@ -10084,10 +10085,10 @@ impl<'a> Engine<'a> {
                 // Populate per-expert `y_off_rel` lookup for token-centric fused unpack (`O(ne)`).
                 unsafe {
                     let wave_yoff = pf.npu_moe_wave_yoff[slot_idx].s(0..ne);
-                    wave_yoff.fill(u32::MAX);
-                    for &(is_sh, e, _np, _re, y_off_rel) in &wave.entries {
+                    wave_yoff.fill((u32::MAX, 0));
+                    for &(is_sh, e, _np, re, y_off_rel) in &wave.entries {
                         if !is_sh {
-                            wave_yoff[e as usize] = y_off_rel;
+                            wave_yoff[e as usize] = (y_off_rel, if ycol { re } else { 0 });
                         }
                     }
                 }
@@ -10148,6 +10149,20 @@ impl<'a> Engine<'a> {
                     }
                 }
                 ctx.barrier();
+            }
+            if x_inited {
+                if let (Some(tr), Some(start)) = (pf_tracer_mut(pf, tid), unp_t0) {
+                    let elapsed = tr.now_us() - start;
+                    tr.record_span(
+                        "moe_finite_scan",
+                        "cpu",
+                        PF_TRACE_LANE_CPU,
+                        l,
+                        start,
+                        elapsed,
+                        None,
+                    );
+                }
             }
             // When `!x_inited`, no pre-scan ran so `npu_moe_unpack_err` starts false; every worker
             // must enter unconditionally to process its own token range even if one
@@ -12422,6 +12437,13 @@ impl<'a> Engine<'a> {
                 }
             }
             Ffn::Moe(m) => {
+                // Keep the two attention banks, then give MoE the entire staging
+                // area once the second output projection has released its bank.
+                if npu.unsplit_moe && n == 1024 {
+                    finish_b_attn_out(ctx, ts, sub_b_attn_out);
+                    self.pf_moe(ctx, pf, ts, l, Rows { r0: 0, n });
+                    return;
+                }
                 let (ne, ku, ffe) = (d.n_expert, d.n_expert_used, d.ff_exp);
                 let wge = *self.ws.get(m.gate_exps);
                 let wue = *self.ws.get(m.up_exps);

@@ -3346,6 +3346,83 @@ mod attn_device_tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires an attended Hexagon device with YCOL support"]
+    fn live_moe_ycol_bits() {
+        use crate::{MoeDesc, MoeFfnArgs, MOE_KIND_Q4K_8X8, MOE_KIND_W4A8};
+        let mut dev = Device::open(1).unwrap();
+        let (k, ff) = (2048, 512);
+        let mut seed = 97u32;
+        let rows = [16usize, 3, 2];
+        let total = rows.iter().sum::<usize>() * 32 * k;
+        let xb = dev.alloc(0, total * 2).unwrap();
+        let yb = dev.alloc(0, total * 2).unwrap();
+        let db = dev.alloc(0, 4096).unwrap();
+        let x: Vec<_> = (0..total)
+            .map(|_| f32_to_f16(rand_f(&mut seed, 0.2)))
+            .collect();
+        write_u16_buf(&xb, 0, &x);
+        let mut off = 0;
+        for (i, &r) in rows.iter().enumerate() {
+            // SAFETY: three aligned descriptors fit within the allocated page.
+            unsafe {
+                db.ptr
+                    .cast::<MoeDesc>()
+                    .add(i)
+                    .write(MoeDesc::new(off, 0, off, r as u32));
+            }
+            off += (r * 32 * k * 2) as u32;
+        }
+        for kind in [MOE_KIND_Q4K_8X8, MOE_KIND_W4A8] {
+            let mut weights = Vec::new();
+            for (o, d) in [(ff, k), (ff, k), (k, ff)] {
+                let (raw, reference) = build_q4k_8x8_matrix(o, d, &mut seed);
+                if kind == MOE_KIND_W4A8 {
+                    let start = weights.len();
+                    weights.resize(start + crate::moe_matrix_bytes(kind, o as u32, d as u32), 0);
+                    crate::wfmt::pack_moe_w4a8_from_f32(&mut weights[start..], &reference, o, d);
+                } else {
+                    weights.extend_from_slice(&raw);
+                }
+            }
+            let wb = dev.alloc(0, weights.len().div_ceil(4096) * 4096).unwrap();
+            // SAFETY: wb has enough space for this complete packed expert.
+            unsafe {
+                std::ptr::copy_nonoverlapping(weights.as_ptr(), wb.ptr, weights.len());
+            }
+            let mut args = MoeFfnArgs {
+                x_slot: xb.slot,
+                y_slot: yb.slot,
+                d_slot: db.slot,
+                w_slot: wb.slot,
+                k: k as u32,
+                ff: ff as u32,
+                experts: rows.len() as u32,
+                gate_kind: kind,
+                down_kind: kind,
+                ..Default::default()
+            };
+            dev.moe_ffn(0, &args).unwrap();
+            let row = read_u16_buf(&yb, 0, total);
+            assert!(row.windows(2).any(|w| w[0] != w[1]));
+            args.flags = crate::MOE_F_YCOL;
+            dev.moe_ffn(0, &args).unwrap();
+            let col = read_u16_buf(&yb, 0, total);
+            let mut base = 0;
+            for count in rows {
+                for r in 0..count {
+                    for c in 0..k / 32 {
+                        let i = base + (r * (k / 32) + c) * 1024;
+                        let j = base + (c * count + r) * 1024;
+                        assert_eq!(row[i..i + 1024], col[j..j + 1024]);
+                    }
+                }
+                base += count * 32 * k;
+            }
+            dev.free_last(wb).unwrap();
+        }
+    }
+
     fn build_q4k_8x8_matrix(o: usize, k: usize, seed: &mut u32) -> (Vec<u8>, Vec<f32>) {
         let nb = k / 256;
         let nstrips = o / 32;

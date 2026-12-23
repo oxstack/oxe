@@ -2404,6 +2404,17 @@ pub(crate) fn plan_moe_waves_with_window(
     })
 }
 
+// Dense mappings compete with expert slabs for the same per-session slots.
+fn dense_blob_limit(sessions: usize, moe: bool) -> usize {
+    if sessions == 1 || (sessions <= 4 && moe) {
+        128 << 20
+    } else {
+        64 << 20
+    }
+}
+
+const MAX_R_PER_DESC: usize = 16;
+
 /// Build one wave of `OXN_OP_MOE_FFN` inside a single `MoeStagingView` bank.
 #[allow(clippy::too_many_arguments)]
 fn plan_moe_single_wave(
@@ -2423,7 +2434,6 @@ fn plan_moe_single_wave(
     allow_split_ab: bool,
 ) -> Option<(MoeBatchPlan, usize)> {
     const MAX_DESCS: usize = 256;
-    const MAX_R_PER_DESC: usize = 16;
 
     let gather_rows = gather_x.is_some();
     let r_tile_bytes = (k / 32) * 2048;
@@ -2596,6 +2606,11 @@ fn plan_moe_single_wave(
     };
     if gather_rows {
         flags |= oxn::MOE_F_GATHER_ROWS;
+    }
+
+    // Explicit experiment. Older skeletons reject unknown flags in oxn_moe_ffn_check.
+    if k == 2048 && ff == 512 && std::env::var("OXE_NPU_MOE_YCOL").as_deref() == Ok("1") {
+        flags |= oxn::MOE_F_YCOL;
     }
 
     // Split into pipelined Batch A (4..=12 hottest + shexp, launch immediately!) and Batch B
@@ -3071,29 +3086,23 @@ pub(crate) unsafe fn unpack_moe_y_tile(
 pub(crate) unsafe fn check_moe_y_u16_finite(src: *const u16, len: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        use core::arch::aarch64::{
-            vandq_u16, vceqq_u16, vdupq_n_u16, vld1q_u16, vmaxvq_u16, vorrq_u16,
-        };
-        let exp_m = vdupq_n_u16(0x7c00);
-        let mut bad = vdupq_n_u16(0);
+        use core::arch::aarch64::{vdupq_n_u16, vld1q_u16, vmaxq_u16, vmaxvq_u16, vshlq_n_u16};
+        // Discard the sign bit. Inf and all NaNs sort above every finite
+        // magnitude. Independent reductions avoid a serial OR dependency.
+        let mut peaks = [vdupq_n_u16(0); 4];
         let mut i = 0usize;
         while i + 32 <= len {
-            let v0 = vld1q_u16(src.add(i));
-            let v1 = vld1q_u16(src.add(i + 8));
-            let v2 = vld1q_u16(src.add(i + 16));
-            let v3 = vld1q_u16(src.add(i + 24));
-            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(v0, exp_m), exp_m));
-            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(v1, exp_m), exp_m));
-            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(v2, exp_m), exp_m));
-            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(v3, exp_m), exp_m));
+            for (j, peak) in peaks.iter_mut().enumerate() {
+                *peak = vmaxq_u16(*peak, vshlq_n_u16::<1>(vld1q_u16(src.add(i + 8 * j))));
+            }
             i += 32;
         }
+        let mut peak = vmaxq_u16(vmaxq_u16(peaks[0], peaks[1]), vmaxq_u16(peaks[2], peaks[3]));
         while i + 8 <= len {
-            let v0 = vld1q_u16(src.add(i));
-            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(v0, exp_m), exp_m));
+            peak = vmaxq_u16(peak, vshlq_n_u16::<1>(vld1q_u16(src.add(i))));
             i += 8;
         }
-        if vmaxvq_u16(bad) != 0 {
+        if vmaxvq_u16(peak) >= 0xf800 {
             return false;
         }
         while i < len {
@@ -3119,11 +3128,13 @@ pub(crate) unsafe fn check_moe_y_u16_finite(src: *const u16, len: usize) -> bool
 ///
 /// # Safety
 /// - `src_y` must be readable for `((m / 32) + 1) * (k / 32) * 1024` `u16` elements (`k % 32 == 0`).
+/// - For YCOL, `ycol_rows` is the total number of row tiles for this expert, all readable.
 /// - `dst` must be writable (and readable when `!init`) for `k` `f32` elements.
 pub(crate) unsafe fn unpack_moe_y_row_weighted(
     src_y: *const u16,
     k: usize,
     m: usize,
+    ycol_rows: usize,
     weight: f32,
     init: bool,
     dst: *mut f32,
@@ -3133,7 +3144,16 @@ pub(crate) unsafe fn unpack_moe_y_row_weighted(
     let rm = m & 31;
     let p = rm >> 1;
     let odd = rm & 1;
-    let tile_rt = src_y.add(rt * nkt * 1024);
+    let (base, stride) = if ycol_rows == 0 {
+        (rt * nkt, 1)
+    } else {
+        let start = rt / MAX_R_PER_DESC * MAX_R_PER_DESC;
+        (
+            start * nkt + rt - start,
+            (ycol_rows - start).min(MAX_R_PER_DESC),
+        )
+    };
+    let tile_rt = src_y.add(base * 1024);
 
     if kernels_sys::glue::ENABLED && nkt > 0 {
         return kernels_sys::glue::oxe_weighted(
@@ -3142,6 +3162,7 @@ pub(crate) unsafe fn unpack_moe_y_row_weighted(
             nkt,
             odd,
             init as usize,
+            stride * 2048,
             weight,
         ) != 0;
     }
@@ -3156,7 +3177,7 @@ pub(crate) unsafe fn unpack_moe_y_row_weighted(
         let wv = vdupq_n_f32(weight);
         let unit_w = weight.to_bits() == 1.0f32.to_bits();
         for kt in 0..nkt {
-            let tp = tile_rt.add(kt * 1024 + p * 64);
+            let tp = tile_rt.add(kt * stride * 1024 + p * 64);
             let k0 = kt * 32;
             for c in 0..4 {
                 let pair = vld2q_u16(tp.add(c * 16));
@@ -3193,7 +3214,7 @@ pub(crate) unsafe fn unpack_moe_y_row_weighted(
     #[cfg(not(target_arch = "aarch64"))]
     {
         for kt in 0..nkt {
-            let pair = tile_rt.add(kt * 1024 + p * 64 + odd);
+            let pair = tile_rt.add(kt * stride * 1024 + p * 64 + odd);
             for c in 0..32 {
                 let h = *pair.add(2 * c);
                 if h & 0x7c00 == 0x7c00 {
@@ -4052,6 +4073,8 @@ struct Inner {
 pub(crate) struct Prefill {
     /// Stage both descriptor tables before ringing the doorbell on full-pass sessions.
     pub(crate) resident_moe: bool,
+    pub(crate) unsplit_moe: bool,
+    early_stream: bool,
     /// Schedule selection is immutable across workers. Native strict keeps
     /// its original split because changing attention changes greedy IDs.
     pub(crate) minicpm5_w4a8: bool,
@@ -4508,7 +4531,12 @@ impl Prefill {
         let outer = self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel) == 0;
         if outer
             && self.pd_usage.stream_capable.load(Ordering::Acquire)
-            && auto_prefill_stream(arch, tokens, self.ctx.sessions(), self.minicpm5_w4a8)
+            && auto_prefill_stream(
+                arch,
+                tokens,
+                self.ctx.sessions(),
+                self.minicpm5_w4a8 || self.early_stream,
+            )
         {
             self.pd_usage.stream_active.store(true, Ordering::Release);
             self.ctx.prefill_stream(true);
@@ -4698,7 +4726,8 @@ impl Prefill {
         let full_hot = match std::env::var("OXE_NPU_FULL_HOT").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
-            _ => w4a8,
+            Err(std::env::VarError::NotPresent) => w4a8,
+            _ => return Err("OXE_NPU_FULL_HOT must be 0 or 1".into()),
         };
         let budget = multipd::live_dma_budget().map(|bytes| {
             if full_hot {
@@ -4846,11 +4875,7 @@ impl Prefill {
             && !w8a8_skip_moe_auto
             && backend.supports_w8a8();
         let kc_max = pick_dense_kc_max(plan, ws, w8a8_active);
-        let max_blob: usize = if ns == 1 || (ns <= 3 && plan.desc.has_moe_ffn()) {
-            128 << 20
-        } else {
-            64 << 20
-        };
+        let max_blob = dense_blob_limit(ns, plan.desc.has_moe_ffn());
         let mut ctx = NpuCtx::new(
             backend,
             NpuConfig {
@@ -6276,7 +6301,7 @@ impl Prefill {
                         let near_full_resident =
                             full_hot_n.saturating_mul(100) >= max_slots.saturating_mul(95);
                         if full_hot_n < max_slots
-                            && !(ns >= 4 && plan.desc.arch == "minicpm5_moe" && full_hot_n >= 100)
+                            && !(ns >= 4 && plan.desc.arch == "minicpm5_moe" && full_hot_n >= 140)
                             && !near_full_resident
                             && max_layer_slot > 0
                             && n_exp > 0
@@ -6676,10 +6701,17 @@ impl Prefill {
         };
         // Different schedules and partial hot tiers can change the CPU/HMX
         // split. Keep persisted prefixes distinct even when mode is "auto".
+        let unsplit_moe = native_multi_pd_eligible(&plan.desc)
+            && std::env::var("OXE_NPU_MOE_UNSPLIT").as_deref() == Ok("1");
         let attn_identity = if native_multi_pd_eligible(&plan.desc) {
             let dual = std::env::var("OXE_DUAL_MICROBATCH")
                 .map(|v| if v.trim() == "0" { "off" } else { "on" })
-                .unwrap_or("auto");
+                .unwrap_or("on");
+            let dual = if unsplit_moe && dual == "on" {
+                "attn-only"
+            } else {
+                dual
+            };
             format!("{attn_identity}-pd{ns}-hot{moe_hot_slots_per_layer}-dual{dual}")
         } else {
             attn_identity
@@ -6701,6 +6733,8 @@ impl Prefill {
                 && plan.desc.arch == "minicpm5_moe"
                 && std::env::var("OXE_NPU_TRIPLE_MOE").as_deref() == Ok("1"),
             minicpm5_w4a8: native_multi_pd_eligible(&plan.desc) && moe_w4a8_layers == 27,
+            unsplit_moe,
+            early_stream: std::env::var("OXE_NPU_EARLY_STREAM").as_deref() == Ok("1"),
             resident_moe: std::env::var("OXE_NPU_RESIDENT_MOE").as_deref() == Ok("1"),
             attn_supported,
             attn_v2_supported,
@@ -9784,6 +9818,8 @@ mod tests {
             vtcm_bytes: 8 << 20,
             cmd_bufs,
             resident_moe: false,
+            unsplit_moe: false,
+            early_stream: false,
             minicpm5_w4a8: false,
             triple_moe: false,
             attn_supported: false,
@@ -17051,6 +17087,8 @@ mod tests {
             vtcm_bytes: 8 << 20,
             cmd_bufs,
             resident_moe: false,
+            unsplit_moe: false,
+            early_stream: false,
             minicpm5_w4a8: false,
             triple_moe: false,
             attn_supported: false,
@@ -17118,6 +17156,68 @@ mod tests {
     }
 
     #[test]
+    fn finite_prescan_detects_both_signs_and_tails() {
+        let mut data = [0xfbffu16; 71];
+        // SAFETY: the scan always reads exactly this array.
+        unsafe {
+            assert!(check_moe_y_u16_finite(data.as_ptr(), data.len()));
+            for i in 0..data.len() {
+                for bad in [0x7c00, 0xfc00, 0x7c01, 0xffff] {
+                    data[i] = bad;
+                    assert!(!check_moe_y_u16_finite(data.as_ptr(), data.len()));
+                }
+                data[i] = 0x7bff;
+            }
+        }
+    }
+
+    #[test]
+    fn ycol_weighted_unpack_handles_short_final_descriptor() {
+        let k = 128;
+        let rows = MAX_R_PER_DESC + 3;
+        let row: Vec<u16> = (0..rows * k * 32)
+            .map(|i| ((i * 71) % 0x7400) as u16)
+            .collect();
+        let mut col = vec![0; row.len()];
+        for start in (0..rows).step_by(MAX_R_PER_DESC) {
+            let count = (rows - start).min(MAX_R_PER_DESC);
+            for r in 0..count {
+                for c in 0..k / 32 {
+                    let i = ((start + r) * (k / 32) + c) * 1024;
+                    let j = (start * (k / 32) + c * count + r) * 1024;
+                    col[j..j + 1024].copy_from_slice(&row[i..i + 1024]);
+                }
+            }
+        }
+        for m in 0..rows * 32 {
+            let mut a = vec![1.; k];
+            let mut b = a.clone();
+            // SAFETY: both layouts cover all rows and each accumulator spans k floats.
+            unsafe {
+                assert!(unpack_moe_y_row_weighted(
+                    row.as_ptr(),
+                    k,
+                    m,
+                    0,
+                    0.37,
+                    false,
+                    a.as_mut_ptr()
+                ));
+                assert!(unpack_moe_y_row_weighted(
+                    col.as_ptr(),
+                    k,
+                    m,
+                    rows,
+                    0.37,
+                    false,
+                    b.as_mut_ptr()
+                ));
+            }
+            assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+
+    #[test]
     fn glue_layout_bits() {
         let k = 2048;
         let x: Vec<_> = (0..31 * k)
@@ -17152,6 +17252,7 @@ mod tests {
                     y.as_ptr(),
                     k,
                     i,
+                    0,
                     w,
                     false,
                     acc.as_mut_ptr()
@@ -17317,6 +17418,7 @@ mod tests {
                                 y.as_ptr(),
                                 de,
                                 m,
+                                0,
                                 wj,
                                 j == 0,
                                 acc.as_mut_ptr(),
@@ -17338,7 +17440,15 @@ mod tests {
                 }
                 let sw = if has_shexp_gate { sg[t] } else { 1.0f32 };
                 let ok = unsafe {
-                    unpack_moe_y_row_weighted(shexp_y.as_ptr(), de, t, sw, false, acc.as_mut_ptr())
+                    unpack_moe_y_row_weighted(
+                        shexp_y.as_ptr(),
+                        de,
+                        t,
+                        0,
+                        sw,
+                        false,
+                        acc.as_mut_ptr(),
+                    )
                 };
                 assert!(ok);
                 for c in 0..de {
@@ -17365,14 +17475,14 @@ mod tests {
         assert!(!unsafe { check_moe_y_u16_finite(bad_y.as_ptr(), bad_y.len()) });
         let mut tmp_acc = vec![0.0f32; de];
         assert!(unsafe {
-            unpack_moe_y_row_weighted(bad_y.as_ptr(), de, 0, 1.0, true, tmp_acc.as_mut_ptr())
+            unpack_moe_y_row_weighted(bad_y.as_ptr(), de, 0, 0, 1.0, true, tmp_acc.as_mut_ptr())
         });
         assert!(!unsafe {
-            unpack_moe_y_row_weighted(bad_y.as_ptr(), de, 1, 1.0, true, tmp_acc.as_mut_ptr())
+            unpack_moe_y_row_weighted(bad_y.as_ptr(), de, 1, 0, 1.0, true, tmp_acc.as_mut_ptr())
         });
         bad_y[16] = 0x7c00; // FP16 +Inf in row m = 0
         assert!(!unsafe {
-            unpack_moe_y_row_weighted(bad_y.as_ptr(), de, 0, 1.0, true, tmp_acc.as_mut_ptr())
+            unpack_moe_y_row_weighted(bad_y.as_ptr(), de, 0, 0, 1.0, true, tmp_acc.as_mut_ptr())
         });
     }
 

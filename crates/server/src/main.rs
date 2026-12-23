@@ -1864,10 +1864,11 @@ fn main() {
                     }
                     (None, None) => server::cpu_pools::default_oxe_cpu_pools(),
                 };
-            // Reuse the quiet eight-core decode team on 12-core MiniCPM5
+            // Reuse the quiet eight-core decode team on 12-core W4A8 MiniCPM5
             // hosts. Explicit prefill placement below still takes priority.
             #[cfg(feature = "npu-device")]
             let default_pcpus = if mini_npu
+                && oxn::wfmt::w4a8_moe_env_mode() == oxn::wfmt::W4a8MoeMode::On
                 && oxe_npu_prefill.is_some_and(|m| matches!(m, "auto" | "device"))
                 && cpus.len() == 8
                 && sched::online_allowed_cpus().len() == 12
@@ -2143,7 +2144,7 @@ fn main() {
                             let size = if !ubatch_set
                                 && eff_mode == "device"
                                 && model::npu_prefill::native_multi_pd_eligible(&core.plan.desc)
-                                && sched::online_allowed_cpus().len() == 12
+                                && matches!(sched::online_allowed_cpus().len(), 8 | 12)
                                 && core.npu_prefill_stats().is_some_and(|s| {
                                     s.moe_hot_slots_per_layer == 161 && s.moe_w4a8_layers == 27
                                 }) {

@@ -90,6 +90,14 @@ mod tests {
     };
 
     #[test]
+    fn fourth_moe_session_preserves_dense_blob_size() {
+        use super::super::dense_blob_limit;
+        assert_eq!(dense_blob_limit(3, true), 128 << 20);
+        assert_eq!(dense_blob_limit(4, true), 128 << 20);
+        assert_eq!(dense_blob_limit(4, false), 64 << 20);
+    }
+
+    #[test]
     fn reserved_bytes_track_all_sessions_and_release() {
         use std::sync::atomic::Ordering;
         let usage = super::super::PdUsage::new(3);

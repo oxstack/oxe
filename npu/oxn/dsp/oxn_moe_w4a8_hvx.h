@@ -1092,6 +1092,7 @@ struct moe_w4a8_pipe_job {
     uint32_t        comb_R;
     uint32_t        comb_R64;
     uint32_t        comb_Cb;
+    uint32_t        comb_ycol;
     uint32_t        comb_dst_stride;
     uint32_t        comb_c0;
     atomic_uint     next_comb;
@@ -1162,9 +1163,9 @@ static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_jo
                 const uint64_t *pa = j->comb_act_pa + (size_t)r64 * 16u;
                 const uint16_t *ws = j->comb_wt_sc  + (size_t)c * 64u;
 
-                uint16_t *dst0 = dst_u16 + ((size_t)r32_0 * stride + c0 + c) * OXN_TILE_ELMS;
+                uint16_t *dst0 = dst_u16 + (j->comb_ycol ? (size_t)c * R + r32_0 : (size_t)r32_0 * stride + c0 + c) * OXN_TILE_ELMS;
                 uint16_t *dst1 = (r32_1 < R)
-                    ? (dst_u16 + ((size_t)r32_1 * stride + c0 + c) * OXN_TILE_ELMS)
+                    ? (dst_u16 + (j->comb_ycol ? (size_t)c * R + r32_1 : (size_t)r32_1 * stride + c0 + c) * OXN_TILE_ELMS)
                     : NULL;
                 moe_w4a8_combine_2pass_tiles_hvx(dst0, dst1, o0, o1, pa, ws);
             }

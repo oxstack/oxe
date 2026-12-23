@@ -30,7 +30,8 @@ enum oxn_moe_kind {
 #define OXN_MOE_F_GATE_ONLY        1u  /* probe/test: gate only -> Y[R_e*32, FF] */
 #define OXN_MOE_F_PER_EXPERT_WSLOT 2u  /* high 16 bits of desc.r_tiles carry per-expert w_slot */
 #define OXN_MOE_F_GATHER_ROWS      4u  /* W9-1: X is row-major fp16 [T, K]; desc.x_off -> u16 tok_idx[R_e*32] in d_slot */
-#define OXN_MOE_F_KNOWN            (OXN_MOE_F_GATE_ONLY | OXN_MOE_F_PER_EXPERT_WSLOT | OXN_MOE_F_GATHER_ROWS)
+#define OXN_MOE_F_YCOL             8u  /* Down Y tiles [K/32][R_e], per descriptor */
+#define OXN_MOE_F_KNOWN            (OXN_MOE_F_GATE_ONLY | OXN_MOE_F_PER_EXPERT_WSLOT | OXN_MOE_F_GATHER_ROWS | OXN_MOE_F_YCOL)
 
 /* Sentinel token index in u16 tok_idx[R_e*32] for OXN_MOE_F_GATHER_ROWS: emits exact 0.0 row without DDR read. */
 #define OXN_MOE_GATHER_PAD         0xffffu
@@ -209,6 +210,7 @@ static inline int oxn_moe_ffn_check(const uint32_t *a, const struct oxn_slot_vie
     if (!K || (K % dim_align) || K > 4096u || !FF || (FF % dim_align) || FF > 4096u ||
         !E || E > 256u || !oxn_moe_kind_valid(gk) || !oxn_moe_kind_valid(dk) ||
         (is_w4a8 && gk != dk) ||
+        ((flags & OXN_MOE_F_YCOL) && (flags & OXN_MOE_F_GATE_ONLY)) ||
         (flags & ~OXN_MOE_F_KNOWN) != 0u) {
         *detail = K;
         return OXN_E_GEMM_DIMS;
