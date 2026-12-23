@@ -1444,7 +1444,7 @@ fn tiled_attention(q: &[f32], k: &[f32], v: &[f32], l: usize, cx: &Ctx) -> Vec<f
     use int8_gemm::{gemm, Order, Packed, G};
     const C: usize = 512;
     const B: usize = 512;
-    const Q: usize = 64;
+    const Q: usize = 128;
     assert!(l.is_multiple_of(B) && l <= 16384);
     let panels: Vec<_> = (0..l / B).map(|_| std::sync::OnceLock::new()).collect();
     cx.par.run(panels.len(), &|b| {
@@ -1869,15 +1869,22 @@ const Q_SLAB: usize = 32;
 /// small f32 buffer (the f32 result is never stored as a whole map).
 fn quantize(x: &F, norm: Option<&Norm>, cx: &Ctx) -> QF {
     let t0 = Instant::now();
-    let (c, h, w) = (x.c, x.h, x.w);
+    let (c, w) = (x.c, x.w);
     let co = norm.map(|n| gn_coef(x, n, cx));
-    let mut q = QF::new(c, h, w, cx);
+    let mut q = QF::new(c, x.h, w, cx);
+    quantize_rows(x.data(), &mut q, 0, co.as_ref(), cx);
+    cx.add(Kind::Quant, t0);
+    q
+}
+
+fn quantize_rows(xd: &[f32], q: &mut QF, skip: usize, co: Option<&GnCoef>, cx: &Ctx) {
+    let (c, w, h) = (q.c, q.w, q.h - skip);
+    assert_eq!(xd.len(), w * c * h);
     let (rb, rs) = (q.row_code_bytes(), q.row_scales());
     let (cp, sp) = (
-        SendPtr(q.codes.as_mut_ptr()),
-        SendPtr(q.scales.as_mut_ptr()),
+        SendPtr(q.codes[skip * rb..q.h * rb].as_mut_ptr()),
+        SendPtr(q.scales[skip * rs..q.h * rs].as_mut_ptr()),
     );
-    let xd = x.data();
     cx.par.run(h, &|y: usize| {
         let (cp, sp) = (cp, sp);
         let src = xd[y * w * c..(y + 1) * w * c].as_ptr();
@@ -1898,8 +1905,6 @@ fn quantize(x: &F, norm: Option<&Norm>, cx: &Ctx) -> QF {
             }
         }
     });
-    cx.add(Kind::Quant, t0);
-    q
 }
 
 /// Shapes the int8 path takes: 3x3, input channels a multiple of 64, output channels a multiple
@@ -1923,13 +1928,33 @@ const I8_XB: usize = 4;
 /// output pixels and 8 output channels the SMMLA tile is called once per tap, accumulating in
 /// the output; then bias and the optional residual are added. `up` as in [`conv_f32`].
 fn conv_i8(conv: &Conv, q: &QF, up: bool, residual: Option<&F>, cx: &Ctx) -> F {
+    let s = if up { 2 } else { 1 };
+    let mut d = cx.pool.take(s * s * q.h * q.w * conv.cout);
+    conv_i8_rows(conv, q, up, residual.map(F::data), 0..q.h, &mut d, cx);
+    F {
+        c: conv.cout,
+        h: q.h * s,
+        w: q.w * s,
+        d,
+    }
+}
+
+fn conv_i8_rows(
+    conv: &Conv,
+    q: &QF,
+    up: bool,
+    residual: Option<&[f32]>,
+    rows: std::ops::Range<usize>,
+    out: &mut [f32],
+    cx: &Ctx,
+) {
     use int8_gemm::{raw, Packed, G};
     let t0 = Instant::now();
     assert_eq!(q.c, conv.cin);
     let (cin, cout) = (conv.cin, conv.cout);
     let (h, w) = (q.h, q.w);
     let s = if up { 2 } else { 1 };
-    let (oh, ow) = (s * h, s * w);
+    let ow = s * w;
     let ph = phases(conv.k, up);
     let ntaps = ph[0].taps.len();
     let wq: &[Packed] = if up {
@@ -1943,10 +1968,10 @@ fn conv_i8(conv: &Conv, q: &QF, up: bool, residual: Option<&F>, cx: &Ctx) -> F {
     let rblock = (I8_W_BLOCK_BYTES / gb).max(1);
     let (rb, rs) = (q.row_code_bytes(), q.row_scales());
     let (shift_bytes, shift_scales) = (w * cin, (w / 8) * nch * 8);
-    let mut out = cx.pool.take(oh * ow * cout);
+    assert!(rows.end <= h && rows.start <= rows.end && out.len() >= rows.len() * s * ow * cout);
     let optr = SendPtr(out.as_mut_ptr());
     let (ph_ref, bias) = (&ph, &conv.b);
-    cx.par.run(h, &|i: usize| {
+    cx.par.run(rows.len(), &|i: usize| {
         #[expect(
             clippy::redundant_locals,
             reason = "capture the Send wrapper, not its raw pointer field"
@@ -1965,7 +1990,7 @@ fn conv_i8(conv: &Conv, q: &QF, up: bool, residual: Option<&F>, cx: &Ctx) -> F {
                         for r in r0..r1 {
                             let mut acc = 0;
                             for (t, &(dy, dx)) in p.taps.iter().enumerate() {
-                                let sy = i as isize + dy;
+                                let sy = (rows.start + i) as isize + dy;
                                 if sy < 0 || sy as usize >= h {
                                     continue;
                                 }
@@ -2012,21 +2037,77 @@ fn conv_i8(conv: &Conv, q: &QF, up: bool, residual: Option<&F>, cx: &Ctx) -> F {
                 }
             }
             if let Some(r) = residual {
-                for (d, v) in o
-                    .iter_mut()
-                    .zip(&r.data()[oy * ow * cout..(oy + 1) * ow * cout])
-                {
+                for (d, v) in o.iter_mut().zip(&r[oy * ow * cout..(oy + 1) * ow * cout]) {
                     *d += *v;
                 }
             }
         }
     });
     cx.add(Kind::ConvI8, t0);
+}
+
+// Quantize one band with the adjacent source rows. Statistics still span the
+// frame. Only centre rows are convolved, directly into the destination.
+// Recycle the second convolution's input once its halo has been read.
+fn packed_bands(
+    x: &mut F,
+    owned: bool,
+    norm: &Norm,
+    conv: &Conv,
+    residual: Option<&F>,
+    cx: &Ctx,
+) -> F {
+    let (h, w, c) = (x.h, x.w, x.c);
+    let pitch = w * conv.cout;
+    let co = gn_coef(x, norm, cx);
+    let reuse = owned && c == conv.cout;
+    let mut d = if reuse {
+        std::mem::take(&mut x.d)
+    } else {
+        cx.pool.take(h * pitch)
+    };
+    let mut q = QF::new(c, h.min(66), w, cx);
+    let (rb, rs) = (q.row_code_bytes(), q.row_scales());
+    for y in (0..h).step_by(64) {
+        let end = (y + 64).min(h);
+        let lo = y.saturating_sub(1);
+        let hi = (end + 1).min(h);
+        let start = Instant::now();
+        // Carry both overlapping rows. The previous output may already
+        // have overwritten its source, so never read it again.
+        let skip = if y == 0 {
+            0
+        } else {
+            q.codes.copy_within((q.h - 2) * rb..q.h * rb, 0);
+            q.scales.copy_within((q.h - 2) * rs..q.h * rs, 0);
+            2
+        };
+        q.h = hi - lo;
+        let src = if reuse { &d[..] } else { x.data() };
+        quantize_rows(
+            &src[(lo + skip) * w * c..hi * w * c],
+            &mut q,
+            skip,
+            Some(&co),
+            cx,
+        );
+        cx.add(Kind::Quant, start);
+        conv_i8_rows(
+            conv,
+            &q,
+            false,
+            residual.map(|r| &r.data()[y * pitch..end * pitch]),
+            y - lo..end - lo,
+            &mut d[y * pitch..end * pitch],
+            cx,
+        );
+    }
+    q.release(cx);
     F {
-        c: cout,
-        h: oh,
-        w: ow,
-        d: out,
+        c: conv.cout,
+        h,
+        w,
+        d,
     }
 }
 
@@ -2044,6 +2125,9 @@ fn norm_conv(
     cx: &Ctx,
 ) -> F {
     if cx.int8 && i8_ok(conv, x.w) && cx.gpu.borrow().is_none() {
+        if x.h >= 128 && x.n() >= 1 << 22 {
+            return packed_bands(x, owned, norm, conv, residual, cx);
+        }
         let q = quantize(x, Some(norm), cx);
         let o = conv_i8(conv, &q, false, residual, cx);
         q.release(cx);
@@ -2423,8 +2507,21 @@ pub fn encode_mean(
         return Err("invalid reference grid".into());
     }
     let mut t = Tensors::new();
-    for name in st.names().filter(|s| s.starts_with("encoder.")) {
-        t.insert(name.to_owned(), st.tensor_f32(name)?);
+    for name in st
+        .names()
+        .filter(|s| s.starts_with("encoder.") || s.starts_with("quant_conv."))
+    {
+        let key = if name.starts_with("quant_conv.") {
+            format!("encoder.{name}")
+        } else {
+            super::flux_decoder_name(name)
+                .replace("encoder.down_blocks.", "encoder.down.")
+                .replace(".downsamplers.0.", ".downsample.")
+                .replace("encoder.conv_norm_out.", "encoder.norm_out.")
+        };
+        if t.insert(key, st.tensor_f32(name)?).is_some() {
+            return Err("vae: conflicting encoder names".into());
+        }
     }
     let base = load_conv(&mut t, "encoder.conv_in", 3)?;
     if base.cin != 3 || !matches!(base.cout, 32 | 64 | 128) {

@@ -3263,6 +3263,7 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_combine_batch_relu2(
 }
 
 struct w8a8_combine_job {
+    int block_rne;
     int w4;
     struct dense_unpack unpack;
     uint32_t       kb_cnt;
@@ -3850,6 +3851,38 @@ static __attribute__((noinline)) void w8a8_unpack_bias_worker(void *arg, uint32_
                                    j->two_pass, j->shift, tid, nw);
 }
 
+/* The two-byte HMX readout has already discarded the guard and sticky
+ * bits. For the opt-in rounded readout keep all three bytes until the
+ * owning HVX worker can resolve ties. Adding (half - 1 + retained_bit)
+ * before masking is symmetric even for negative two's-complement dots.
+ * Each vector lane is one dot, with the same lane order in all passes. */
+static __attribute__((noinline)) void oxn_hvx_w8a8_round_tile(
+        const struct w8a8_combine_job *j, uint32_t idx, uint32_t col) {
+    const uint32_t count = j->kb_cnt ? j->kb_cnt : 1u;
+    const HVX_Vector one = Q6_Vb_vsplat_R(1);
+    for (uint32_t k = 0; k < count; ++k) {
+        const float *ws = j->wt_scales + (size_t)col * j->scale_stride + k * j->wt_sc_stride;
+        unsigned s = *(const uint8_t *)ws & 15u;
+        if (!s) continue;
+        if (s > 8u) s = 8u;
+        const size_t off = (size_t)idx * OXN_W8A8_OUT_BYTES + k * j->out_kb_stride;
+        HVX_Vector *lo = (HVX_Vector *)(j->out0 + off);
+        HVX_Vector *mid = (HVX_Vector *)(j->out1 + off);
+        HVX_Vector *hi = (HVX_Vector *)(j->out2 + off);
+        const HVX_Vector base = Q6_Vb_vsplat_R((1u << (s-1u)) - 1u);
+        const HVX_Vector mask = Q6_Vb_vsplat_R(256u - (1u << s));
+        for (unsigned g = 0; g < 16u; ++g) {
+            const HVX_Vector l = lo[g], m = mid[g];
+            const HVX_Vector bit = Q6_V_vand_VV(one, s == 8u ? m : Q6_Vub_vlsr_VubR(l,s));
+            const HVX_Vector a = Q6_Vb_vadd_VbVb(l, Q6_Vb_vadd_VbVb(base,bit));
+            const HVX_Vector b = Q6_Vb_condacc_QVbVb(Q6_Q_vcmp_gt_VubVub(l,a),m,one);
+            hi[g] = Q6_Vb_condacc_QVbVb(Q6_Q_vcmp_gt_VubVub(m,b),hi[g],one);
+            mid[g] = b;
+            lo[g] = Q6_V_vand_VV(a,mask);
+        }
+    }
+}
+
 static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct w8a8_combine_job *j = (struct w8a8_combine_job *)arg;
     if (j->unpack.count) dense_unpack_worker(&j->unpack, tid, nw);
@@ -3878,6 +3911,10 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
             const uint32_t cu    = cg + 1u;
             const uint32_t idx_g = cg * R64 + r64;
             const uint32_t idx_u = cu * R64 + r64;
+            if (j->block_rne) {
+                oxn_hvx_w8a8_round_tile(j, idx_g, cg);
+                oxn_hvx_w8a8_round_tile(j, idx_u, cu);
+            }
 
             float *acc_g   = j->acc_f32 ? (j->acc_f32 + (size_t)idx_g * 2048u) : NULL;
             float *acc_u   = j->acc_f32 ? (j->acc_f32 + (size_t)idx_u * 2048u) : NULL;
@@ -3928,6 +3965,7 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
         s_idx += nw;
         const uint32_t c   = idx / R64;
         const uint32_t r64 = idx - c * R64;
+        if (j->block_rne) oxn_hvx_w8a8_round_tile(j, idx, c);
 
         float *acc = j->acc_f32 ? (j->acc_f32 + (size_t)idx * 2048u) : NULL;
         const uint8_t *o0 = j->out0 + (size_t)idx * OXN_W8A8_OUT_BYTES;
@@ -3995,6 +4033,10 @@ static __attribute__((noinline)) void w8a8_combine_batch_worker(void *arg, uint3
             const uint32_t cu    = cg + 1u;
             const uint32_t idx_g = cg * R64 + r64;
             const uint32_t idx_u = cu * R64 + r64;
+            if (j->block_rne) {
+                oxn_hvx_w8a8_round_tile(j, idx_g, cg);
+                oxn_hvx_w8a8_round_tile(j, idx_u, cu);
+            }
 
             float *acc_g   = j->acc_f32 ? (j->acc_f32 + (size_t)idx_g * 2048u) : NULL;
             float *acc_u   = j->acc_f32 ? (j->acc_f32 + (size_t)idx_u * 2048u) : NULL;
@@ -4046,6 +4088,7 @@ static __attribute__((noinline)) void w8a8_combine_batch_worker(void *arg, uint3
         s_idx += nw;
         const uint32_t c   = idx / R64;
         const uint32_t r64 = idx - c * R64;
+        if (j->block_rne) oxn_hvx_w8a8_round_tile(j, idx, c);
 
         float *acc = j->acc_f32 ? (j->acc_f32 + (size_t)idx * 2048u) : NULL;
         const uint8_t *o0 = j->out0 + (size_t)idx * OXN_W8A8_OUT_BYTES;
@@ -5012,6 +5055,8 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         }
     }
     if (swiglu && (O % 64u)) return OXN_GEMM_EDIM;
+    const int block_rne = use_fwht && !two_pass && shift_plus_1 == 1u &&
+                          (K_blk == 256u || K_blk == 512u);
     const uint32_t n_passes = two_pass ? 2u : 3u;
 
     const uint32_t nrt     = T / 32u;
@@ -5404,6 +5449,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     cj.R32        = R32;
                     cj.Cb         = Cb;
                     cj.shift      = shift;
+                    cj.block_rne = block_rne;
                     cj.two_pass   = two_pass;
                     cj.first_kblk = (kb == 0u);
                     cj.ycol         = ycol;
@@ -5923,6 +5969,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     cj.R32          = R32;
                     cj.Cb           = Cb;
                     cj.shift        = shift;
+                    cj.block_rne = block_rne;
                     cj.two_pass     = two_pass;
                     cj.first_kblk   = (mb == 0u);
                     cj.ycol         = ycol;
@@ -6210,6 +6257,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 cj.R32        = R32;
                 cj.Cb         = Cb;
                 cj.shift      = shift;
+                cj.block_rne = block_rne;
                 cj.two_pass   = two_pass;
                 cj.first_kblk = (kb == 0u);
                 cj.ycol         = ycol;

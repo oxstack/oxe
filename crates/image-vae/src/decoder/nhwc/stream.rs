@@ -251,3 +251,38 @@ fn packed_halo_matches_full_frame() {
         assert_eq!(band.data(), &expected.data()[lo * 48 * 64..hi * 48 * 64]);
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn in_memory_bands_match_full_plane() {
+    if !std::arch::is_aarch64_feature_detected!("i8mm") {
+        return;
+    }
+    let cx = Ctx::new(3, 32, true, false);
+    let conv = Conv::new(
+        (0..64 * 64 * 9).map(|i| (i as f32).sin() * 0.01).collect(),
+        vec![0.01; 64],
+        64,
+        64,
+        3,
+    );
+    let norm = Norm {
+        w: vec![1.; 64],
+        b: vec![0.; 64],
+    };
+    for h in [128, 129, 147] {
+        let make = || F {
+            h,
+            w: 24,
+            c: 64,
+            d: (0..h * 24 * 64).map(|i| (i as f32).cos()).collect(),
+        };
+        let residual = make();
+        let q = quantize(&make(), Some(&norm), &cx);
+        let expected = conv_i8(&conv, &q, false, Some(&residual), &cx);
+        for owned in [false, true] {
+            let actual = packed_bands(&mut make(), owned, &norm, &conv, Some(&residual), &cx);
+            assert!(expected.data() == actual.data());
+        }
+    }
+}

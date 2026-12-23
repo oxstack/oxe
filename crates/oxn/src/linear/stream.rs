@@ -145,26 +145,51 @@ impl Cache {
 
 type Stamp = (u64, u64, i64, i64, u64, [u8; 32]);
 pub fn ideogram_format() -> DenseWFmt {
-    let option = std::env::var("OXE_IDEOGRAM_W8").unwrap_or_default();
+    image_format(&std::env::var("OXE_IDEOGRAM_W8").unwrap_or_default())
+}
+
+fn image_format(option: &str) -> DenseWFmt {
+    let (k_blk, fwht64, two_pass) = match option {
+        "256" | "256-fwht" | "256-rne" => (256, true, false),
+        "512" | "512-fwht" | "512-rne" => (512, true, false),
+        "256-cert" => (256, true, true),
+        "certified" | "512-cert" => (512, true, true),
+        _ => (128, false, false),
+    };
     DenseWFmt::W8A8 {
-        k_blk: if option == "256-cert" {
-            256
-        } else if matches!(
-            option.as_str(),
-            "512" | "certified" | "512-cert" | "512-fwht"
-        ) {
-            512
-        } else {
-            128
-        },
-        fwht64: matches!(
-            option.as_str(),
-            "certified" | "512-cert" | "512-fwht" | "256-cert"
-        ),
-        two_pass: matches!(option.as_str(), "certified" | "512-cert" | "256-cert"),
+        k_blk,
+        fwht64,
+        two_pass,
     }
 }
-type Record = (String, usize, usize, usize, usize, usize, usize, bool);
+
+// A record contains one K block for 32 outputs. Bound each signed dot
+// independently of the other records, including the positive rounding carry.
+fn record_shift(weights: &[u8]) -> u8 {
+    let mut l1 = [0u32; 32];
+    for group in weights.as_chunks::<128>().0 {
+        for (sum, lane) in l1.iter_mut().zip(group.as_chunks::<4>().0) {
+            for &byte in lane {
+                *sum += u32::from((byte as i8).unsigned_abs());
+            }
+        }
+    }
+    let bound = 127 * l1.into_iter().max().unwrap();
+    (0..=8).find(|&s| bound <= 32767u32 << s).unwrap()
+}
+
+// Three-pass FWHT with explicit shift zero reserves the low nibble of
+// the first scale for the record shift. Older skeletons retain full dots.
+// Only the opt-in RNE window packs this layout, never the disk cache.
+fn tag_records(dst: &mut [u8], block: u32) {
+    let bytes = crate::w8a8_kblk_col_bytes(block);
+    for rec in dst.chunks_exact_mut(bytes) {
+        let (weights, tail) = rec.split_at_mut(bytes - 256);
+        tail[0] = (tail[0] & 0xf0) | record_shift(weights);
+    }
+}
+
+type Record = (String, usize, usize, usize, usize, usize, usize, bool, bool);
 
 #[derive(Default)]
 pub struct HostWeights {
@@ -359,6 +384,7 @@ pub struct Window {
     block: u32,
     rotate: bool,
     certify: bool,
+    rne: bool,
     outputs: Vec<Vec<f32>>,
     host: Option<HostWeights>,
     pool: Option<sched::DetachedPool>,
@@ -543,6 +569,7 @@ impl Window {
             block: 128,
             rotate: false,
             certify: false,
+            rne: false,
             outputs: Vec::new(),
             host: None,
             pool,
@@ -589,15 +616,17 @@ impl Window {
             return;
         }
         if self.cache.is_none() {
+            let option = std::env::var("OXE_IDEOGRAM_W8").unwrap_or_default();
             if let DenseWFmt::W8A8 {
                 k_blk,
                 fwht64,
                 two_pass,
-            } = ideogram_format()
+            } = image_format(&option)
             {
                 self.block = k_blk;
                 self.rotate = fwht64;
                 self.certify = two_pass;
+                self.rne = matches!(option.as_str(), "256-rne" | "512-rne");
             }
         }
         // Automatic doorbell use is confined to W8 image projections.
@@ -960,7 +989,17 @@ impl Window {
                 |dst, kc, c, ot, threads, cpus| {
                     let mut insert = None;
                     if let Some(host) = self.host.as_mut().filter(|_| key.len() <= 512) {
-                        let id = (key.to_owned(), o, k, kc, c, ot, dst.len(), self.rotate);
+                        let id = (
+                            key.to_owned(),
+                            o,
+                            k,
+                            kc,
+                            c,
+                            ot,
+                            dst.len(),
+                            self.rotate,
+                            self.rne,
+                        );
 
                         if let Some((data, l1)) = host.data.get(&id) {
                             peak.fetch_max(*l1, Ordering::Relaxed);
@@ -1008,6 +1047,9 @@ impl Window {
                         self.certify.then_some(&peak),
                         self.pool.as_ref(),
                     )?;
+                    if self.rne {
+                        tag_records(dst, self.block);
+                    }
                     if let (Some(id), Some(host)) = (insert, &mut self.host) {
                         let mut data = Vec::new();
                         if data.try_reserve_exact(dst.len()).is_ok() {
@@ -1028,6 +1070,9 @@ impl Window {
             )?
         }
         .ok_or_else(|| format!("HMX placement failed for {key}"))?;
+        if self.rne {
+            lin.certified_shift = Some(0);
+        }
         if self.certify {
             lin.certify_image(peak.into_inner());
             if let Some(p) = &mut self.profile {
@@ -1354,6 +1399,122 @@ impl Window {
 mod tests {
     use super::*;
     #[test]
+    fn image_rotation_independent_of_readout() {
+        for k_blk in [256, 512] {
+            for suffix in ["", "-fwht", "-rne", "-cert"] {
+                assert_eq!(
+                    image_format(&format!("{k_blk}{suffix}")),
+                    DenseWFmt::W8A8 {
+                        k_blk,
+                        fwht64: true,
+                        two_pass: suffix == "-cert"
+                    }
+                );
+            }
+        }
+        let bytes = crate::w8a8_kblk_col_bytes(512);
+        let mut records = vec![0; bytes * 2];
+        records[0] = 127;
+        records[bytes..bytes * 2 - 256].fill(127);
+        tag_records(&mut records, 512);
+        assert_eq!((records[bytes - 256], records[bytes * 2 - 256]), (0, 8));
+    }
+
+    #[cfg(feature = "device")]
+    #[test]
+    #[ignore = "requires isolated Hexagon v73"]
+    fn image_readout_differential() -> Result<(), String> {
+        const K: usize = 4608;
+        const O: usize = 4608;
+        const M: usize = 128;
+        fn sample(i: usize) -> f32 {
+            let x = (i as u32).wrapping_mul(0x9e3779b9);
+            let h = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+            (h as i16) as f32 / 32768. * if i % 512 == 7 { 32. } else { 1. }
+        }
+        struct Probe;
+        impl WeightRows for Probe {
+            fn shape(&self) -> (usize, usize) {
+                (O, K)
+            }
+            fn read_row(&self, r: usize, row: &mut [f32]) -> Result<(), String> {
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = sample(r * K + i);
+                }
+                Ok(())
+            }
+        }
+        let x: Vec<_> = (0..M * K).map(|i| sample(i + 12345678)).collect();
+        let mut device = Window::new(Box::new(crate::device::Device::open(1)?), false, None)?;
+        let mut emu = Window::new(
+            Box::new(crate::emu::Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            false,
+            None,
+        )?;
+        for option in [
+            "128", "old256", "256", "256-cert", "256-rne", "old512", "512", "512-cert", "512-rne",
+        ] {
+            let run = |w: &mut Window, reps: usize| -> Result<(Vec<f32>, f64), String> {
+                let DenseWFmt::W8A8 {
+                    k_blk,
+                    fwht64,
+                    two_pass,
+                } = image_format(option.trim_start_matches("old"))
+                else {
+                    unreachable!()
+                };
+                w.block = k_blk;
+                w.rotate = fwht64 && !option.starts_with("old");
+                w.certify = two_pass;
+                w.rne = option.ends_with("-rne");
+                let lin = w.projection(option, K, O, || Ok(Probe))?;
+                assert_eq!(lin.certified_shift().is_some(), two_pass || w.rne);
+                let mut y = Vec::new();
+                if reps > 1 {
+                    w.execute(&lin, &x, O, None, || Ok(()))?;
+                }
+                let start = w.ctx.stats().gemm_s;
+                for _ in 0..reps {
+                    y = w.execute(&lin, &x, O, None, || Ok(()))?;
+                }
+                Ok((y, (w.ctx.stats().gemm_s - start) * 1000. / reps as f64))
+            };
+            let (y, ms) = run(&mut device, 12)?;
+            let (reference, _) = run(&mut emu, 1)?;
+            let delta = (y
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                / reference.iter().map(|v| v * v).sum::<f32>())
+            .sqrt();
+            let mut err = 0.;
+            let mut norm = 0.;
+            let mut peak = 0f32;
+            for i in 0..2048 {
+                let m = i * 197 % M;
+                let n = i * 997 % O;
+                let expected = (0..K)
+                    .map(|j| sample(n * K + j) * x[m * K + j])
+                    .sum::<f32>();
+                peak = peak.max(expected.abs());
+                norm += expected * expected;
+                err += (expected - y[m * O + n]).powi(2);
+            }
+            eprintln!(
+                "{option} {ms:.4}ms {:.2} GOP/s SNR {:.2} PSNR {:.2} emu_rel={delta:.5}",
+                2. * (M * K * O) as f64 / (ms * 1e6),
+                10. * (norm / err).log10(),
+                10. * (peak * peak * 2048. / err).log10()
+            );
+            // Unrotated K128 and K256 use a half-precision device kernel.
+            if device.rotate || device.block == 512 {
+                assert!(delta < 0.05);
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn host_cache_respects_headroom_and_drops_under_pressure() {
         let mut host = HostWeights::default();
         assert!(host.admit(12 << 30, 128 << 20));
@@ -1362,7 +1523,7 @@ mod tests {
         assert!(!host.admit(20 << 30, 1));
         host.used = 2;
         for name in ["old", "new"] {
-            let id = (name.to_owned(), 32, 128, 128, 0, 0, 1, false);
+            let id = (name.to_owned(), 32, 128, 128, 0, 0, 1, false, false);
             host.order.push_back(id.clone());
             host.data.insert(id, (vec![1], 0));
         }

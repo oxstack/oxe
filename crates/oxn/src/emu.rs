@@ -3182,6 +3182,8 @@ impl Backend for Emu {
                     input.scales[scale_range].copy_from_slice(&sa);
                 }
             }
+            let block_rne =
+                use_fwht && !two_pass && matches!(k_blk, 256 | 512) && a.shift_plus_1 == 1;
             // Decode W[o][k_blk] croutons + scales for this K-block
             for ot in 0..not {
                 let rec = &wb[(kb * not + ot) * rec_bytes..(kb * not + ot + 1) * rec_bytes];
@@ -3216,6 +3218,10 @@ impl Backend for Emu {
                     let eff = if two_pass {
                         let shifted = (sum >> shift) as i16 as i32;
                         (shifted as f32) * ((1u32 << shift) as f32)
+                    } else if block_rne {
+                        let s = (sw[n / 32 * 32].to_bits() & 15).min(8);
+                        let step = (1u32 << s) as f32;
+                        (sum as f32 / step).round_ties_even() * step
                     } else {
                         // 3-pass exact 24-bit signed
                         ((sum << 8) >> 8) as f32

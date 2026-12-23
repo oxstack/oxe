@@ -1216,9 +1216,13 @@ impl Job {
                         w4: false,
                     };
                     let mut fallback = false;
-                    let te = stages.conditioning(key.clone(), || {
-                        let backend =
-                            if let Some(backend) = klein_device(*npu_encoder && packed_cpu)? {
+                    let mut used_npu = false;
+                    let te = stages.klein_conditioning(
+                        key.clone(),
+                        *npu_encoder && packed_cpu,
+                        |use_npu| {
+                            used_npu = use_npu;
+                            let backend = if let Some(backend) = klein_device(use_npu)? {
                                 qwen3_te::TeBackend::NpuGgml {
                                     backend,
                                     opts: qwen3_te::npu::NpuOpts {
@@ -1230,32 +1234,29 @@ impl Job {
                                     },
                                 }
                             } else if packed_cpu {
-                                fallback = *npu_encoder;
+                                fallback = use_npu;
                                 qwen3_te::TeBackend::CpuAuto
                             } else {
                                 qwen3_te::TeBackend::CpuF32
                             };
-                        let te = qwen3_te::encode_prompt(
-                            text_encoder,
-                            &self.prompt,
-                            backend,
-                            threads,
-                            512,
-                        )
-                        .map_err(|e| format!("klein encoder: {e:?}"))?;
-                        Ok(Conditioning {
-                            ctx: te.ctx,
-                            n: te.n,
-                            ctx_dim: te.ctx_dim,
-                        })
-                    })?;
+                            let te = qwen3_te::encode_prompt(
+                                text_encoder,
+                                &self.prompt,
+                                backend,
+                                threads,
+                                512,
+                            )
+                            .map_err(|e| format!("klein encoder: {e:?}"))?;
+                            Ok(Conditioning {
+                                ctx: te.ctx,
+                                n: te.n,
+                                ctx_dim: te.ctx_dim,
+                            })
+                        },
+                    )?;
                     let event = stages.events.last_mut().unwrap();
                     if event["hit"] == false {
-                        event["backend"] = json!(if packed_cpu && *npu_encoder && !fallback {
-                            "npu"
-                        } else {
-                            "cpu"
-                        });
+                        event["backend"] = json!(if used_npu && !fallback { "npu" } else { "cpu" });
                     }
                     // Never reuse CPU output under the accelerated encoder key.
                     if fallback {
