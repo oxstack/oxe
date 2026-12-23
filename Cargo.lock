@@ -2823,6 +2823,7 @@ version = "0.9.8"
 dependencies = [
  "blake3",
  "futures-util",
+ "half",
  "iroh",
  "model",
  "netdev",
@@ -4164,6 +4165,7 @@ version = "0.9.8"
 dependencies = [
  "base64 0.22.1",
  "icu_properties",
+ "oxe-core",
  "regex",
  "serde_json",
 ]

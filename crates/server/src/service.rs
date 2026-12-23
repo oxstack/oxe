@@ -2723,7 +2723,7 @@ async fn completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
-    let ephemeral = ephemeral || gp.verify;
+    let ephemeral = ephemeral || gp.verify || gp.token_heal;
     let (fast_mode, model) = st.resolve_request_mode(&b, header_mode);
     gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
@@ -2964,7 +2964,7 @@ async fn v1_completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
-    let ephemeral = ephemeral || gp.verify;
+    let ephemeral = ephemeral || gp.verify || gp.token_heal;
     let (fast_mode, model) = st.resolve_request_mode(&b, header_mode);
     gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;

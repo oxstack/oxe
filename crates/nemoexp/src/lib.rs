@@ -45,7 +45,8 @@ pub use engine::mini::{
     mini_vq_engine,
 };
 pub use engine::{
-    prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, Snapshot, MAX_VERIFY_ROWS,
+    prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, ReloadableNemo, Snapshot,
+    MAX_VERIFY_ROWS,
 };
 pub use weights::{
     inspect, inspect_with_env, is_directory, kv_budget, kv_budget_mode, kv_fp8, kv_mode, kv_tq4,
@@ -62,7 +63,7 @@ type Result<T> = std::result::Result<T, String>;
 type Row = Vec<f32>;
 type Batch = Vec<Row>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Shape {
     d: usize,
     vocab: usize,

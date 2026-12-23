@@ -577,14 +577,7 @@ async fn receive_kv(
     batch_request: Option<(Instant, usize)>,
 ) -> Result<(model::engine::KvSlicePayload, Transfer)> {
     let [start, end, positions, heads, dim] = shape;
-    let raw = [end - start, positions, heads, dim, 4]
-        .into_iter()
-        .try_fold(1usize, usize::checked_mul)
-        .filter(|&n| n > 0 && n <= 1 << 30)
-        .ok_or("invalid KV size")?;
-    if model::weights::mem_available_bytes().is_some_and(|n| n < 2 * raw as u64 + (1 << 30)) {
-        return Err("insufficient handoff memory".into());
-    }
+    let raw = kv_size(shape)?;
     // On a dedicated return stream the sequence is the first token position.
     // Batch replies reuse the control sequence and always start at zero.
     let (start_pos, mut started, framed) = match batch_request {
@@ -669,4 +662,217 @@ impl Transfer {
         self.encode_ms += other.encode_ms;
         self.decode_ms += other.decode_ms;
     }
+}
+
+/// Fresh authenticated USB4/Thunderbolt streams, paired in the same order at
+/// both ends. Each stripe gets an independent iroh stream for retries.
+pub struct GroupLinks {
+    pub direct: Vec<Option<crate::wire_group::Link>>,
+    pub probe_budget: Duration,
+}
+impl GroupLinks {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !(1..=8).contains(&self.direct.len()) {
+            return Err("expected 1..8 stripes".into());
+        }
+        Ok(())
+    }
+    pub(crate) async fn send(self, conn: &Connection, id: u64, bytes: &[u8]) -> Result<()> {
+        use crate::wire_group::{Lane, WireGroup};
+        self.validate()?;
+        let mut lanes = Vec::new();
+        for direct in self.direct {
+            let (tx, mut rx) = timeout(DEADLINE, conn.accept_bi()).await??;
+            let mut tag = [0; 8];
+            timeout(DEADLINE, rx.read_exact(&mut tag)).await??;
+            if tag != id.to_be_bytes() {
+                return Err("wrong stripe identity".into());
+            }
+            lanes.push(Lane {
+                direct,
+                fallback: Box::new(tokio::io::join(rx, tx)),
+            });
+        }
+        WireGroup::new(lanes)?
+            .send(id, bytes, self.probe_budget)
+            .await?;
+        Ok(())
+    }
+}
+
+impl Peer {
+    pub(crate) async fn fetch_group(
+        &mut self,
+        shape: [usize; 5],
+        links: GroupLinks,
+    ) -> Result<(model::engine::KvSlicePayload, Transfer)> {
+        use crate::wire_group::Receiver;
+        use futures_util::future::join_all;
+        use ring::rand::{SecureRandom, SystemRandom};
+        links.validate()?;
+        let [start, end, positions, heads, dim] = shape;
+        let raw = kv_size(shape)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(raw)?;
+        bytes.resize(raw, 0);
+        let mut nonce = [0; 8];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "transfer ID unavailable")?;
+        let id = u64::from_be_bytes(nonce);
+        let receiver = Receiver::new(id, &mut bytes)?;
+        let (h, sent) = self
+            .send_op(
+                Op::FetchGroup {
+                    id,
+                    lanes: links.direct.len(),
+                },
+                &[],
+            )
+            .await?;
+        let mut jobs = Vec::new();
+        for direct in links.direct {
+            let (mut tx, rx) = timeout(DEADLINE, self.conn.open_bi()).await??;
+            timeout(DEADLINE, tx.write_all(&nonce)).await??;
+            jobs.push(receiver.receive(Box::new(tokio::io::join(rx, tx))));
+            if let Some(d) = direct {
+                jobs.push(receiver.receive(d));
+            }
+        }
+        // A broken direct stream is recoverable. Require both complete staging
+        // and a positive sender receipt on the original authenticated RPC.
+        let receipt = async {
+            let (reply, _, n) = wire::read(&mut self.rx).await?;
+            if reply.key() != h.key() {
+                return Err("wrong transfer key".into());
+            }
+            match reply.op {
+                Op::GroupDone { id: got, checksum } if got == id => {
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((checksum, n))
+                }
+                _ => Err("missing transfer receipt".into()),
+            }
+        };
+        let result = timeout(DEADLINE, async {
+            tokio::try_join!(receipt, async {
+                join_all(jobs).await;
+                Ok(())
+            })
+        })
+        .await;
+        let (checksum, n) = match result {
+            Ok(Ok((receipt, ()))) => receipt,
+            other => {
+                receiver.abort();
+                return Err(format!("aborted KV transfer: {other:?}").into());
+            }
+        };
+        receiver.finish()?;
+        if model::weights::hash_bytes(&bytes) != checksum {
+            return Err("KV checksum mismatch".into());
+        }
+        Ok((
+            model::engine::KvSlicePayload {
+                start_pos: 0,
+                layers: start..end,
+                positions,
+                heads,
+                dim,
+                dtype: "F16".into(),
+                bytes,
+                checksum,
+            },
+            Transfer {
+                raw,
+                encoded: raw,
+                framed: sent + n + raw,
+                ..Default::default()
+            },
+        ))
+    }
+}
+
+fn kv_size([start, end, positions, heads, dim]: [usize; 5]) -> Result<usize> {
+    let raw = [
+        end.checked_sub(start).ok_or("invalid KV layers")?,
+        positions,
+        heads,
+        dim,
+        4,
+    ]
+    .into_iter()
+    .try_fold(1usize, usize::checked_mul)
+    .filter(|&n| n > 0 && n <= 1 << 30)
+    .ok_or("invalid KV size")?;
+    if model::weights::mem_available_bytes().is_some_and(|n| n < 2 * raw as u64 + (1 << 30)) {
+        return Err("insufficient handoff memory".into());
+    }
+    Ok(raw)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grouped_return_retries_over_iroh_and_requires_receipt() -> Result<()> {
+    use crate::wire_group::Link as Stream;
+    for abort in [false, true] {
+        let ep = wire::handoff_endpoint(&wire::Network::Local).await?;
+        let remote = wire::handoff_endpoint(&wire::Network::Local).await?;
+        let addr = remote.addr();
+        let (a, b) = tokio::io::duplex(4096);
+        let (broken, closed) = tokio::io::duplex(1);
+        drop(closed);
+        let links = |direct| GroupLinks {
+            direct,
+            probe_budget: Duration::from_secs(2),
+        };
+        let data: Vec<_> = (0..524288).map(|i| (i % 251) as u8).collect();
+        let sender = async {
+            let conn = remote.accept().await.unwrap().await?;
+            let (mut tx, mut rx) = conn.accept_bi().await?;
+            let (mut h, _, _) = wire::read(&mut rx).await?;
+            h.op = Op::Ready;
+            wire::write(&mut tx, &h, &[]).await?;
+            let (mut h, _, _) = wire::read(&mut rx).await?;
+            let Op::FetchGroup { id, lanes: 2 } = h.op else {
+                panic!()
+            };
+            links(vec![Some(Box::new(a) as Stream), Some(Box::new(broken))])
+                .send(&conn, id, &data)
+                .await?;
+            h.op = if abort {
+                Op::Reject
+            } else {
+                Op::GroupDone {
+                    id,
+                    checksum: model::weights::hash_bytes(&data),
+                }
+            };
+            wire::write(&mut tx, &h, &[]).await?;
+            tx.finish()?;
+            let _ = tx.stopped().await;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let receiver = async {
+            let mut peer = Peer::prepare(
+                &ep,
+                addr,
+                Plan::new(0..1, Codec::Fp32Raw),
+                Link::default(),
+                1,
+                1,
+                (7, 9),
+            )
+            .await?;
+            let result = peer
+                .fetch_group([0, 1, 1024, 1, 128], links(vec![Some(Box::new(b)), None]))
+                .await;
+            if abort {
+                assert!(result.is_err())
+            } else {
+                assert_eq!(result?.0.bytes, data)
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        timeout(DEADLINE, async { tokio::try_join!(sender, receiver) }).await??;
+    }
+    Ok(())
 }

@@ -262,6 +262,10 @@ pub fn gen_params(body: &Json, chat: bool) -> Result<GenParams, String> {
                 .ok_or_else(|| format!("{key} must be a boolean"))
         })
     };
+    p.token_heal = flag("token_heal")?;
+    if p.token_heal && chat {
+        return Err("token_heal requires a completion prompt".into());
+    }
     p.verify = flag("verify")?;
     p.exactness = flag("exactness")?;
     p.stop = match body.get("stop") {
