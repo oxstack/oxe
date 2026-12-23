@@ -383,8 +383,17 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                    const StepIn &in,StepOut &result,bool &submitted) {
     @autoreleasepool {
         bool profile=in.gather_ms>=0;
+        static const bool host=[] {
+            auto v=std::getenv("OXE_METAL_STEP_PROFILE");
+            return v && !strcmp(v,"host");
+        }();
+        const auto schedule=stepSchedule();
+        const bool serial=schedule==StepSchedule::Serial;
+        const bool fuse=schedule!=StepSchedule::Default;
+        const bool single=serial || schedule==StepSchedule::Single;
+        const bool timing=host || profile;
         using Clock=std::chrono::steady_clock;
-        auto before=profile ? Clock::now() : Clock::time_point{};
+        auto before=timing ? Clock::now() : Clock::time_point{};
         auto elapsed=[](Clock::time_point start) {
             return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
         };
@@ -492,7 +501,12 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             fprintf(stderr,"Metal step isolation unavailable\n");
             profile=false;
         }
-        auto enc=profile ? probe.begin(cmd,Norm) : [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        auto encoder=[&]() {
+            if(profile) return probe.begin(cmd,Norm);
+            if(serial) return [cmd computeCommandEncoder];
+            return [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        };
+        auto enc=encoder();
         auto stage=[&](Stage nextStage) {
             if(!profile || !ok) return;
             [enc endEncoding];
@@ -505,14 +519,15 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         };
         if(!enc) return false;
         bool dispatched=false;
-        unsigned barriers=0;
+        unsigned barriers=0,dispatches=0;
         auto start=[&](StepOp op,std::initializer_list<Arg> args,bool independent=false) {
             // Default to ordered dispatch. Only independent siblings may
             // share a barrier interval. Diagnostic encoders are serial.
             if(ok && dispatched && !independent) {
-                if(profile) ++barriers;
-                else [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                if(!serial && timing) ++barriers;
+                if(!serial && !profile) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
+            if(host) ++dispatches;
             dispatched=true;
             if(!ok) return;
             if(op==StepOp::Count) { ok=false; return; }
@@ -600,11 +615,15 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             // projection barrier joins the copy before convolution.
             start(StepOp::step_history,{old,dst},true); bytes(2,&s.accepted,4); flat(n*8192);
         };
+        bool normalized=false;
         auto mix=[&](ggml_tensor *gamma,ggml_tensor *down,ggml_tensor *raise,
                      ggml_tensor *inject,bool post) {
-            if(post) start(StepOp::step_post_norm,{res,out,inj,weight(gamma),norm});
-            else start(StepOp::hc_norm,{res,weight(gamma),norm});
-            send(rows*4);
+            if(!normalized) {
+                if(post) start(StepOp::step_post_norm,{res,out,inj,weight(gamma),norm});
+                else start(StepOp::hc_norm,{res,weight(gamma),norm});
+                send(rows*4);
+            }
+            normalized=false;
             if(down->type!=GGML_TYPE_Q8_0 || raise->type!=GGML_TYPE_Q8_0 || (inject && inject->type!=GGML_TYPE_Q8_0)) {
                 if(inject) {
                     start(injectKernel(inject),{weight(inject),norm,inj}); send(4,rows);
@@ -621,7 +640,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(HyperDown);
             // For wide batches, one row per SIMD group trades repeated
             // cached weights for more groups and fewer live accumulators.
-            unsigned downCols=stepTilesEnabled() && (rows==5 || rows>=9) ? 1 : cols;
+            unsigned downCols=stepTiles()==StepTiles::All && (rows==5 || rows>=9) ? 1 : cols;
             start(hc[downCols==6 ? 4 : downCols-1],{weight(down),weight(inject ? inject : down),norm,low,inj});
             bytes(5,&rows,4); send(inject ? 130 : 128,(rows+downCols-1)/downCols,64);
             static constexpr StepOp upMix[]={StepOp::step_raise_1,StepOp::step_raise_2,StepOp::step_raise_3,StepOp::step_raise_4,StepOp::step_raise_6};
@@ -655,22 +674,22 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         // Layer zero never binds emb. On the same tracked queue, submit
         // it before draining host I/O and dequantizing into shared memory.
         static const bool async=step_async_l0(std::getenv("OXE_METAL_PLE_ASYNC_L0"));
-        unsigned split=step_split_layer(async,in.table!=nullptr,s.warmed || s.resident);
+        unsigned split=single ? 40 : step_split_layer(async,in.table!=nullptr,s.warmed || s.resident);
         id<MTLCommandBuffer> prefix=nil;
         double wait=0,submit=0,commit_ms=0;
         auto submitStep=[&]() {
-            auto ready=profile ? Clock::now() : before;
+            auto ready=timing ? Clock::now() : before;
             if(!prefix) {
                 if(split!=1 && !in.table && !ple.gather(ple.context,fp(emb))) return false;
-                if(profile) {
+                if(timing) {
                     wait=elapsed(ready);
                     submit=NSProcessInfo.processInfo.systemUptime;
                 }
             }
-            auto start=profile ? Clock::now() : before;
+            auto start=timing ? Clock::now() : before;
             [cmd commit];
             submitted=true;
-            if(profile) commit_ms+=elapsed(start);
+            if(timing) commit_ms+=elapsed(start);
             return true;
         };
         for(unsigned i=0;i<40 && ok;++i) {
@@ -680,15 +699,15 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 prefix=cmd;
                 dispatched=false;
                 if(split==1) {
-                    auto t=profile ? Clock::now() : before;
+                    auto t=timing ? Clock::now() : before;
                     if(!ple.gather(ple.context,fp(emb))) {
                         [prefix waitUntilCompleted];
                         return false;
                     }
-                    if(profile) wait=elapsed(t);
+                    if(timing) wait=elapsed(t);
                 }
                 cmd=[s.queue commandBuffer];
-                enc=profile ? probe.begin(cmd,Norm) : [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                enc=encoder();
                 if(!enc) { ok=false; break; }
             }
             auto &l=s.layers[i];
@@ -841,7 +860,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     start(StepOp::step_indices,{out,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
                     bytes(6,indexing,8); send(rows,1,256);
                     stage(Attention);
-                    if(stepTilesEnabled()) {
+                    if(stepAttentionTiles(stepTiles(),rows)) {
                         // The head runs after all layers. Borrow its scratch for
                         // 2 KV heads x 260 fragments x 64 floats per token.
                         start(StepOp::step_qk,{v,kc,proj,logits});
@@ -893,7 +912,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             bytes(3,e.offsets,sizeof(e.offsets));
             bytes(4,&routes,4);
-            unsigned gridOffset=profile ? i*6*sizeof(unsigned) : 0;
+            unsigned gridOffset=timing ? i*6*sizeof(unsigned) : 0;
             if(ok) [enc setBuffer:grid offset:gridOffset atIndex:5];
             send(1,1,compact ? rows*32 : 256);
             stage(GateUp);
@@ -939,7 +958,15 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 send(512,1,256);
             } else {
                 stage(Post);
-                start(StepOp::expert_post,{res,proj,picks,out,scale,inj}); flat(rows*512);
+                // Layer one applies PLE to the residual before normalization.
+                if(fuse && i!=0) {
+                    auto gamma=i==39 ? in.norm : s.layers[i+1].layer.norm[0];
+                    start(StepOp::step_expert_norm,{res,proj,picks,out,scale,inj,weight(gamma),norm});
+                    send(rows,1,128);
+                    normalized=true;
+                } else {
+                    start(StepOp::expert_post,{res,proj,picks,out,scale,inj}); flat(rows*512);
+                }
             }
         }
         stage(Norm);
@@ -1018,7 +1045,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
 #endif
         if(!submitStep()) return false;
-        double encoded=profile ? elapsed(before)-commit_ms : 0;
+        double encoded=timing ? elapsed(before)-commit_ms : 0;
+        auto submittedAt=host ? Clock::now() : before;
         if(oxe_qwen4_after_commit) oxe_qwen4_after_commit();
         [cmd waitUntilCompleted];
         double wake=profile ? NSProcessInfo.processInfo.systemUptime : 0;
@@ -1031,9 +1059,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             s.live=false;
             return false;
         }
+        if(host) {
+            double gpu=(cmd.GPUEndTime-(prefix ? prefix.GPUStartTime : cmd.GPUStartTime))*1000;
+            double sync=elapsed(submittedAt),wall=elapsed(before);
+            // Effective weight footprint, excluding KV and activation traffic.
+            uint64_t bytes=0;
+            for(auto &entry:s.weights) bytes+=entry.first->nb[1]*entry.first->ne[1];
+            auto grids=static_cast<const unsigned *>(grid.contents);
+            for(unsigned i=0;i<40;++i) bytes+=uint64_t(grids[6*i+1])*layers[i].experts.slot;
+            fprintf(stderr,"metal_step_time rows=%u live=%u buffers=%u barriers=%u dispatches=%u serial=%u encode=%.6f ple=%.6f commit=%.6f gpu=%.6f sync=%.6f wall=%.6f weight_gbs=%.3f\n",
+                    rows,unsigned(s.live),prefix ? 2u : 1u,barriers,dispatches,unsigned(serial),encoded-wait,wait,
+                    commit_ms,gpu,sync,wall,gpu>0 ? bytes/(gpu*1.e6) : 0);
+        }
         if(profile) {
-            // Count the concurrent schedule. Counter collection itself
-            // uses serial passes and does not issue these barriers.
+            // Count explicit barriers in the selected production schedule.
+            // Counter collection itself always uses serial passes.
             fprintf(stderr,"metal_step_schedule rows=%u barriers=%u isolated=%u\n",rows,barriers,unsigned(in.isolate));
             double first=prefix ? prefix.GPUStartTime : cmd.GPUStartTime;
             double wall=elapsed(before),gpu=(cmd.GPUEndTime-first)*1000;
@@ -1110,7 +1150,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             evaluated=3u|tail;
             if(tail) {
                 cmd=[s.queue commandBuffer];
-                enc=[cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                enc=encoder();
                 if(!enc) return false;
                 // Preserve original row indices even for interleaved siblings.
                 for(unsigned i=2;i<rows;) {

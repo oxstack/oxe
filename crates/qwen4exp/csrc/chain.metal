@@ -250,6 +250,36 @@ kernel void expert_post(device float4 *res,device const float4 *out,device const
     v+=shared[i]*scales[t];
     for(uint j=0;j<4;++j) res[(t*4+j)*512+i%512]+=v*inject[t*4+j];
 }
+#ifdef QWEN_STEP
+// One group owns a token. Share the routed sum across all four streams,
+// then preserve hc_norm's lane ownership and reduction order exactly.
+kernel void step_expert_norm(device float4 *res,device const float4 *out,device const Pick *picks,
+                             device const float4 *shared,device const float *scales,device const float *inject,
+                             device const float4 *gamma,device float4 *norm,
+                             uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],uint stream [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float4 update[512];
+    for(uint j=tid;j<512;j+=128) {
+        float4 v=0;
+        for(uint k=0;k<8;++k) {
+            Pick p=picks[t*8+k];
+            v+=out[p.rank*512+j]*p.weight;
+        }
+        update[j]=v+shared[t*512+j]*scales[t];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint row=t*4+stream;
+    float ss=0;
+    float4 cached[16];
+    for(uint j=lane;j<512;j+=32) {
+        float4 v=res[row*512+j]+update[j]*inject[row];
+        res[row*512+j]=cached[j/32]=v;
+        ss+=dot(v,v);
+    }
+    float s=rsqrt(simd_sum(ss)/2048.f+1.e-6f);
+    for(uint j=lane;j<512;j+=32) norm[row*512+j]=cached[j/32]*s*gamma[stream*512+j];
+}
+#endif
 kernel void tap_rows(device const float4 *res,device float4 *taps,constant uint4 &dims,
                      uint i [[thread_position_in_grid]]) {
     uint t=i/512+dims.x;
