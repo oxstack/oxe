@@ -161,7 +161,7 @@ fn pack_quads(data: &mut [u8], act: &[i8], rows: usize, m: usize, k: usize) {
                     }
                 }
                 #[cfg(not(target_arch = "aarch64"))]
-                for (j, dst) in quad.chunks_exact_mut(4).enumerate() {
+                for (j, dst) in quad.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     for i in 0..4 {
                         sums[i] += i32::from(rows[i][j]);
                         dst[i] = rows[i][j] as u8 ^ 128;
@@ -240,7 +240,7 @@ pub fn pack_crouton_k_block(
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
-            for (j, dst) in quad.chunks_exact_mut(4).enumerate() {
+            for (j, dst) in quad.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 for i in 0..4 {
                     dst[i] = rows[i].q[lane * 16 + j] as u8 ^ 128;
                 }

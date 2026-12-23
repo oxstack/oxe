@@ -188,11 +188,25 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn bind(mut file: File) -> Result<Self> {
+    pub fn bind(file: File) -> Result<Self> {
+        Self::bind_idle(file, || Ok(()))
+    }
+    pub fn bind_idle(
+        mut file: File,
+        mut checkpoint: impl FnMut() -> std::io::Result<()>,
+    ) -> Result<Self> {
         use std::io::Seek;
         file.rewind()?;
         let mut hash = blake3::Hasher::new();
-        std::io::copy(&mut file, &mut hash)?;
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            checkpoint()?;
+            let n = std::io::Read::read(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
         Ok(Self {
             file,
             digest: *hash.finalize().as_bytes(),

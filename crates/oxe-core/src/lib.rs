@@ -10,6 +10,7 @@ pub mod plan;
 pub mod receipt;
 pub mod state;
 pub mod tape;
+pub mod telemetry;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -34,3 +35,8 @@ fn reserve_ids(count: u64) -> Option<u64> {
         }
     }
 }
+
+pub mod concurrency;
+pub mod hot_checkpoint;
+pub mod prefill_batch;
+pub mod prefix_hash;

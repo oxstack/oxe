@@ -885,6 +885,7 @@ impl Node {
             Q4HadK => layout.push(6),
             Q45HadV => layout.push(7),
             AllQ4HeadQ5 => layout.push(8),
+            KlArbitrage => layout.push(9),
         }
         if self.auto {
             layout.push(0x44534131); // DSA-first placement v1

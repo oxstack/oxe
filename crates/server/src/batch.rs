@@ -15,6 +15,8 @@
 //!   preserves isolated `B=1` target arithmetic in strict mode. Relaxed batches
 //!   require explicit opt-in and never share approximate KV with strict requests.
 
+mod adaptive;
+mod packed;
 use crate::cache::TaintReuse;
 use crate::engine::{Engine, EngineError, FastMode};
 use crate::generate::{
@@ -107,6 +109,7 @@ fn compatible(gp: &GenParams, sampled_spec: bool) -> bool {
 }
 
 struct PendingReq {
+    hashes: Option<oxe_core::prefix_hash::Ticket>,
     prompt: Vec<Token>,
     gp: GenParams,
     queued: Instant,
@@ -163,6 +166,9 @@ impl BatchSpec {
 
 /// Continuous multi-slot batch coordinator attached to [`State`].
 pub struct BatchCoordinator {
+    hasher: Option<oxe_core::prefix_hash::PrefixHasher>,
+    packed: bool,
+    adaptive: bool,
     #[cfg(feature = "flash")]
     qwen4: bool,
     nano: bool,
@@ -188,6 +194,9 @@ impl BatchCoordinator {
         Self {
             #[cfg(feature = "flash")]
             qwen4: false,
+            hasher: None,
+            packed: false,
+            adaptive: false,
             nano: false,
             spec: BatchSpec::Auto,
             max_seqs: AtomicUsize::new(max_seqs.clamp(1, MAX_BATCH_SEQS)),
@@ -218,6 +227,11 @@ impl BatchCoordinator {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
             .min(250);
+        batch.packed = std::env::var("OXE_PACKED_PREFILL").as_deref() == Ok("1");
+        batch.adaptive = std::env::var("OXE_ADAPTIVE_BATCH").as_deref() == Ok("1");
+        if batch.packed {
+            batch.hasher = oxe_core::prefix_hash::PrefixHasher::new().ok();
+        }
         batch.window = Duration::from_micros(micros);
         batch
     }
@@ -429,7 +443,19 @@ where
         batch: &st.batch,
         flag: Arc::clone(&cancel_flag),
     };
+    // Copy on ingress only. Bound the optional worker's queued input to 32 MiB.
+    let hashes = st
+        .batch
+        .hasher
+        .as_ref()
+        .filter(|_| {
+            gp.cache_prompt
+                && gp.fast_mode == FastMode::Strict
+                && (crate::cow_pool::MIN_TOKENS..=1_048_576).contains(&prompt.len())
+        })
+        .and_then(|h| h.submit(Arc::from(prompt.as_slice())));
     let req = PendingReq {
+        hashes,
         prompt,
         gp,
         queued,
@@ -668,6 +694,7 @@ struct ActiveSlot {
     cache_n: usize,
     prompt_n: usize,
     prompt_ms: f64,
+    sampled_n: usize,
     t_decode_start: Instant,
     draft_n: u64,
     draft_n_accepted: u64,
@@ -1088,6 +1115,7 @@ fn cow_request<'a>(
     }
     Some(crate::cow_pool::Request {
         scope: fork_scope(req, oxe.n_ctx())?,
+        hashes: req.hashes.as_deref(),
         tokens: &req.prompt,
         ubatch,
         strict_tail,
@@ -1197,7 +1225,13 @@ impl ForkGroup {
         }
         let oxe = downcast_oxe_mut(&mut w.engine);
         // Trim the FIFO group before creating any mappings. Leave the tail queued.
-        let free = crate::cow_pool::headroom();
+        let free = crate::cow_pool::headroom().map(|f| {
+            if st.batch.adaptive {
+                f.min(adaptive::free())
+            } else {
+                f
+            }
+        });
         let Some(count) = (1..=count).rev().find(|&n| {
             oxe.can_fork(w.ubatch) && fork_fits(oxe, free, n + 1, at, self.longest, self.max_probs)
         }) else {
@@ -1328,6 +1362,7 @@ fn start_slot<E: Engine>(
         cache_n,
         prompt_n,
         prompt_ms,
+        sampled_n: 0,
         t_decode_start: Instant::now(),
         draft_n: 0,
         draft_n_accepted: 0,
@@ -1658,13 +1693,14 @@ fn admit_extra_slot<E: Engine>(
     slot_pool: &mut Vec<OxeBatchSlot>,
     capture_dspark_kv: bool,
     reserved: usize,
-    fork: Option<(OxeBatchSlot, &[f32])>,
+    fork: Option<packed::Resume<'_>>,
 ) -> Option<ActiveSlot> {
     if req.gp.cancelled() {
         let _ = req.done_tx.send(Err(GenError::Cancelled));
         return None;
     }
-    let queue_ms = ms_since(req.queued);
+    let t0 = fork.as_ref().map_or_else(Instant::now, |f| f.start);
+    let queue_ms = t0.saturating_duration_since(req.queued).as_secs_f64() * 1000.;
     req.gp.queue_ms = queue_ms;
     let n_ctx = w.engine.n_ctx();
     let n = req.prompt.len();
@@ -1681,7 +1717,7 @@ fn admit_extra_slot<E: Engine>(
 
     let strict_t1_tail = w.strict_t1_tail;
     let oxe = downcast_oxe_mut(&mut w.engine);
-    let t0 = Instant::now();
+
     let mut telemetry = Turn::start(n, t0);
     let splits = cold_splits(w.msg_split, strict_t1_tail, &req);
     let key = cow_request(oxe, &req, w.ubatch, strict_t1_tail, &splits);
@@ -1692,8 +1728,9 @@ fn admit_extra_slot<E: Engine>(
     let resume_ms = ms_since(t0);
     let from_pool = pooled.is_some();
     let forked = fork.is_some() || from_pool;
+    let matched = fork.as_ref().map(|f| f.matched);
     let (mut extra, shared_logits) = if let Some(pair) = fork {
-        pair
+        (pair.slot, pair.logits)
     } else if let Some((kv, ref logits)) = pooled {
         (
             OxeBatchSlot {
@@ -1721,10 +1758,14 @@ fn admit_extra_slot<E: Engine>(
             &[] as &[f32],
         )
     };
-    let shared = extra.pos();
+    let shared = matched.unwrap_or_else(|| extra.pos());
     telemetry.set_cached(shared);
 
-    let result = if forked {
+    let result = if matched == Some(0) {
+        oxe.packed_cold_final(&mut extra, &req.prompt)
+            .map_err(GenError::Engine)
+            .inspect(|_| telemetry.note_prefill(n))
+    } else if forked {
         oxe.set_fast_mode(FastMode::Strict);
         oxe.finish_fork(
             &mut extra,
@@ -1753,7 +1794,7 @@ fn admit_extra_slot<E: Engine>(
             return None;
         }
     };
-    if let Some(key) = key.filter(|_| !forked && !req.gp.cancelled()) {
+    if let Some(key) = key.filter(|_| (!forked || shared == 0) && !req.gp.cancelled()) {
         let growth = crate::cow_pool::resident(oxe.core_engine(), request_limit(&req, n_ctx) - n);
         oxe.capture_extra_cow(
             &mut extra.kv,
@@ -1783,7 +1824,7 @@ fn admit_extra_slot<E: Engine>(
                 predicted_ms: 0.0,
                 resume_src: if from_pool {
                     "cow"
-                } else if forked {
+                } else if forked && shared > 0 {
                     "fork"
                 } else {
                     "cold"
@@ -1857,12 +1898,13 @@ fn admit_extra_slot<E: Engine>(
         cache_n: shared,
         prompt_n: n - shared,
         prompt_ms,
+        sampled_n: 0,
         t_decode_start: Instant::now(),
         draft_n: 0,
         draft_n_accepted: 0,
         resume_src: if from_pool {
             "cow"
-        } else if forked {
+        } else if forked && shared > 0 {
             "fork"
         } else {
             "cold"
@@ -1973,7 +2015,12 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     };
     let mut draft_buf: Vec<u32> = Vec::with_capacity(model::engine::MAX_LANES);
 
+    let mut feedback = st.batch.adaptive.then(|| adaptive::Driver::new(max_seqs));
     loop {
+        if let Some(driver) = feedback.as_mut() {
+            driver.tick_at(&mut active, st.batch.has_pending(), Instant::now());
+        }
+        let max_seqs = feedback.as_ref().map_or(max_seqs, adaptive::Driver::limit);
         // 1. If no active slot exists, pull the first pending request.
         if active.is_empty() {
             let Some(mut req) = st.batch.pop_pending() else {
@@ -1991,6 +2038,25 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 let growth =
                     crate::cow_pool::resident(oxe.core_engine(), request_limit(&req, n_ctx));
                 oxe.cow_pool.trim_for(growth);
+            }
+            if let Some(driver) = feedback.as_mut() {
+                let target = request_limit(&req, n_ctx);
+                let extra_pos = target.saturating_sub(oxe.core_engine().private_kv_positions());
+                let need = crate::cow_pool::resident(oxe.core_engine(), extra_pos)
+                    .saturating_add(history_bytes(target, req.gp.n_probs))
+                    .saturating_add(oxe.additional_scratch_bytes(1));
+                if !driver.fits(0, 0, need) {
+                    slot_pool.clear();
+                    if !oxe.cow_pool.is_empty() {
+                        oxe.cow_pool.clear();
+                    }
+                    if !driver.fits(0, 0, need) {
+                        let _ = req.done_tx.send(Err(GenError::Engine(EngineError(
+                            "adaptive batch memory ceiling".into(),
+                        ))));
+                        continue;
+                    }
+                }
             }
             // Serial-only policies apply just as much when peers are queued.
             if !compatible(&req.gp, sampled_spec) {
@@ -2028,6 +2094,18 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                         .budgets(engine_max_lanes, 1 + forks.ready.len(), oxe.is_moe())
                         .1
                         > 0;
+                if st.batch.packed && !fork_neural {
+                    let logits: Arc<[f32]> = std::mem::take(&mut forks.logits).into();
+                    let lanes = std::mem::take(&mut forks.ready)
+                        .into_iter()
+                        .map(|(req, slot)| packed::Lane {
+                            req,
+                            slot,
+                            logits: logits.clone(),
+                        })
+                        .collect();
+                    packed::run(st, w, lanes, &mut active, &mut slot_pool, reserved);
+                }
                 for (peer, mut slot) in forks.ready {
                     if fork_neural && slot.pos() == peer.prompt.len() {
                         if let Some(first) = active
@@ -2045,7 +2123,12 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                         &mut slot_pool,
                         false,
                         reserved,
-                        Some((slot, &forks.logits)),
+                        Some(packed::Resume {
+                            matched: slot.pos(),
+                            slot,
+                            logits: &forks.logits,
+                            start: Instant::now(),
+                        }),
                     ) {
                         active.push(s);
                     }
@@ -2065,7 +2148,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         //    gating each extra slot against physical/cgroup KV memory headroom minus aggregate
         //    remaining KV commitments of all already-active demand-paged slots so concurrent
         //    requests reserve future growth before their pages fault in under `MemorySwapMax=0`.
-        while !serial && active.len() < max_seqs && st.batch.has_pending() {
+        let mut staged = Vec::new();
+        let mut charge = 0usize;
+        let mut reservation = 0usize;
+        while !serial && active.len() + staged.len() < max_seqs && st.batch.has_pending() {
             let Some((next_target_toks, next_probs)) = st.batch.next_budget(n_ctx, sampled_spec)
             else {
                 break;
@@ -2094,9 +2180,20 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     .fold(0usize, usize::saturating_add);
                 (
                     needed,
-                    reserved.saturating_add(oxe.additional_scratch_bytes(active.len() + 1)),
+                    reserved.saturating_add(charge).saturating_add(
+                        oxe.additional_scratch_bytes(active.len() + staged.len() + 1),
+                    ),
                 )
             };
+            if feedback.as_mut().is_some_and(|driver| {
+                !driver.fits(
+                    active.len() + staged.len(),
+                    already_reserved_kv_bytes,
+                    needed_kv_bytes,
+                )
+            }) {
+                break;
+            }
             if !fits(
                 crate::cow_pool::headroom(),
                 n_ctx,
@@ -2126,6 +2223,52 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 oxe.has_dspark_drafter()
                     && spec.budgets(engine_max_lanes, target_b, oxe.is_moe()).1 > 0
             };
+            let oxe = downcast_oxe_mut(&mut w.engine);
+            if st.batch.packed
+                && !w.strict_t1_tail
+                && oxe.can_fork(w.ubatch)
+                && !oxe.has_dspark_drafter()
+                && req.gp.fast_mode == FastMode::Strict
+                && !req.prompt.is_empty()
+                && req.prompt.len() < n_ctx
+                && !req.gp.cancelled()
+            {
+                let splits = cold_splits(w.msg_split, false, &req);
+                let pooled = cow_request(oxe, &req, w.ubatch, false, &splits).and_then(|key| {
+                    oxe.join_cow(
+                        &key,
+                        already_reserved_kv_bytes.saturating_add(needed_kv_bytes),
+                    )
+                });
+                let (slot, logits) = if let Some((kv, lg)) = pooled {
+                    (
+                        OxeBatchSlot {
+                            kv,
+                            draft: OxeBatchDraft::new(),
+                        },
+                        lg,
+                    )
+                } else {
+                    let slot = match slot_pool.pop() {
+                        Some(mut s) => {
+                            s.reset();
+                            s
+                        }
+                        None => match oxe.alloc_batch_slot() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = req.done_tx.send(Err(GenError::Engine(e)));
+                                continue;
+                            }
+                        },
+                    };
+                    (slot, Arc::from([]))
+                };
+                charge = charge.saturating_add(needed_kv_bytes);
+                reservation = already_reserved_kv_bytes.saturating_add(needed_kv_bytes);
+                staged.push(packed::Lane { req, slot, logits });
+                continue;
+            }
             if let Some(slot_s) = admit_extra_slot(
                 st,
                 w,
@@ -2137,6 +2280,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             ) {
                 active.push(slot_s);
             }
+        }
+
+        if !staged.is_empty() {
+            packed::run(st, w, staged, &mut active, &mut slot_pool, reservation);
         }
 
         // 3. Reap any active slot whose client cancelled between steps.
@@ -3087,6 +3234,7 @@ mod tests {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 receivers.push(rx);
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    hashes: None,
                     prompt: prompt.clone(),
                     gp: GenParams {
                         session: Some("live".into()),
@@ -3250,6 +3398,7 @@ mod tests {
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     receivers.push(rx);
                     st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                        hashes: None,
                         prompt: p,
                         gp,
                         queued: Instant::now(),
@@ -3288,6 +3437,7 @@ mod tests {
         let scope =
             |tenant| WorkspaceSamScope::new(WorkspaceSamKey::new(tenant, "team"), store.clone());
         let mut r = PendingReq {
+            hashes: None,
             prompt: vec![3, 4],
             queued: Instant::now(),
             done_tx: std::sync::mpsc::sync_channel(1).0,
@@ -3394,6 +3544,7 @@ mod tests {
                 let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
                 receivers.push(rx);
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    hashes: None,
                     prompt,
                     gp,
                     done_tx,
@@ -3470,6 +3621,7 @@ mod tests {
                 ..Default::default()
             };
             st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                hashes: None,
                 prompt: prompt.to_vec(),
                 gp,
                 queued: Instant::now(),
@@ -3575,7 +3727,9 @@ mod tests {
         let p: Vec<u32> = (0..544).map(|i| 2 + i % 55).collect();
         let scope = st.sam_scope(7, Some("bits"), false).unwrap();
         let other = st.sam_scope(8, Some("bits"), false).unwrap();
+        let hashes = std::sync::OnceLock::from(oxe_core::prefix_hash::Digests::compute(&p));
         let key = Request {
+            hashes: Some(&hashes),
             scope: &scope,
             tokens: &p,
             ubatch: 64,
@@ -3610,6 +3764,7 @@ mod tests {
         let mut question = p.clone();
         question[520] += 1;
         let divergent = Request {
+            hashes: None,
             tokens: &question,
             ..key
         };
@@ -3715,6 +3870,7 @@ mod tests {
         ] {
             let (done_tx, _) = std::sync::mpsc::sync_channel(1);
             batch.q.lock().unwrap().pending.push_back(PendingReq {
+                hashes: None,
                 prompt: vec![1, 2],
                 gp: GenParams {
                     fast_mode: mode,
@@ -3823,6 +3979,7 @@ mod tests {
             for (prompt, gp, ..) in refs.iter().take(b) {
                 let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    hashes: None,
                     prompt: prompt.clone(),
                     gp: gp.clone(),
                     queued: Instant::now(),
@@ -3886,6 +4043,7 @@ mod tests {
                 let mut join = if i == 0 { late.take() } else { None };
                 let owner = Arc::downgrade(&st);
                 let pending = PendingReq {
+                    hashes: None,
                     prompt: prompt.clone(),
                     gp: gp.clone(),
                     queued: Instant::now(),
@@ -3939,6 +4097,12 @@ mod tests {
 
     #[test]
     fn batch_env_parser_and_startup_check() {
+        for key in ["OXE_PACKED_PREFILL", "OXE_ADAPTIVE_BATCH"] {
+            for value in ["0", "1", "2"] {
+                let env = crate::startup_check::check_env(&[(key.into(), value.into())]);
+                assert_eq!(env.errors.is_empty(), value != "2");
+            }
+        }
         assert_eq!(http_limit("off", Some("8")), 1);
         assert_eq!(http_limit("on", None), 32);
         assert_eq!(http_limit("auto", None), 4);
@@ -4023,12 +4187,13 @@ mod tests {
             drop(st_ref);
             std::fs::remove_dir_all(&dir_ref).ok();
 
-            for batch_n in [2usize, 4usize] {
-                let (st, dir) = make_minicpm5_state(
+            for (batch_n, packed) in [(2usize, false), (4, false), (4, true)] {
+                let (mut st, dir) = make_minicpm5_state(
                     &format!("b{batch_n}-ds{}", with_dspark as u8),
                     with_dspark,
                     batch_n,
                 );
+                Arc::get_mut(&mut st).unwrap().batch.packed = packed;
                 st.lock_worker().msg_split = true;
                 let bar = Arc::new(Barrier::new(batch_n));
                 let mut handles = Vec::new();
@@ -4354,6 +4519,7 @@ mod tests {
                         let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
                         let (tx, stream) = std::sync::mpsc::channel();
                         st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                            hashes: None,
                             prompt: prompt.clone(),
                             gp: gp.clone(),
                             queued: Instant::now(),
@@ -4549,6 +4715,7 @@ mod tests {
             cache_n: 0,
             prompt_n: 1,
             prompt_ms: 0.0,
+            sampled_n: 0,
             t_decode_start: Instant::now(),
             draft_n: 0,
             draft_n_accepted: 0,
@@ -4556,6 +4723,24 @@ mod tests {
             resume_ms: 0.0,
             cache_live_synced: false,
         }
+    }
+
+    #[test]
+    fn adaptive_batch_respects_tail_and_defaults() {
+        let batch = BatchCoordinator::new(8);
+        assert!(!batch.adaptive && !batch.packed && batch.hasher.is_none());
+        let mut driver = adaptive::Driver::new(8);
+        let mut slots = [make_slot(FastMode::Strict)];
+        let now = Instant::now();
+        slots[0].n_decoded = 1;
+        driver.tick_at(&mut slots, true, now);
+        slots[0].n_decoded = 2;
+        driver.tick_at(&mut slots, true, now + Duration::from_millis(1));
+        assert_eq!(driver.limit(), 2);
+        slots[0].sampled_n = 0;
+        slots[0].prompt_ms = 3000.;
+        driver.tick_at(&mut slots, true, now + Duration::from_millis(2));
+        assert_eq!(driver.limit(), 1);
     }
 
     #[test]

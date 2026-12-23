@@ -563,3 +563,47 @@ fn mxfp6_bandwidth() {
         );
     }
 }
+
+#[test]
+fn idle_recovery_and_atomic_commit() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let lost = d.join(".panel-lost.oxf3.tmp");
+    let other = d.join("user.tmp");
+    fs::write(&lost, b"damaged").unwrap();
+    fs::write(&other, b"keep").unwrap();
+    recover(d).unwrap();
+    assert!(!lost.exists());
+    assert!(other.exists());
+    let (mut source, root) = fixture();
+    let path = publish_idle(d, &mut source, root.clone(), COST, 16384, || Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(verify(&mut File::open(&path).unwrap(), source.digest())
+        .unwrap()
+        .0
+        .extent
+        .crc32
+        .is_some());
+    assert_eq!(
+        publish_idle(d, &mut source, root, COST, 16384, || Ok(())).unwrap(),
+        Some(path)
+    );
+    assert_eq!(fs::read_dir(d).unwrap().count(), 2);
+}
+#[test]
+fn cancelled_partial_panel_never_published() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let (mut source, root) = fixture();
+    let mut saw_temp = false;
+    let result = publish_idle(d, &mut source, root, COST, 16384, || {
+        if fs::read_dir(d)?.next().is_some() {
+            saw_temp = true;
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    });
+    assert!(saw_temp && result.is_err());
+    assert_eq!(fs::read_dir(d).unwrap().count(), 0);
+}

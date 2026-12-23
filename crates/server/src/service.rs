@@ -1339,12 +1339,17 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
         serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON body: {e}")))
     };
     match (method, path) {
-        ("GET", "/health") | ("GET", "/v1/health") => {
+        ("GET", "/health") | ("GET", "/v1/health") | ("GET", "/v1/status") => {
             let quantum = st.fair.quantum();
             let mut health = json!({"status":"ok",
                 "throughput": crate::telemetry::snapshot(),
                 "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
+            if path == "/v1/status" {
+                if let Some(fields) = health["throughput"]["silicon"].as_object().cloned() {
+                    health.as_object_mut().unwrap().extend(fields);
+                }
+            }
             if let Some(info) = &st.cfg.engine_status {
                 for field in [
                     "active_backend",
@@ -1353,6 +1358,9 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 ] {
                     if let Some(value) = info.get(field) {
                         health[field] = value.clone();
+                        if field == "active_backend" {
+                            health["throughput"]["silicon"][field] = value.clone();
+                        }
                     }
                 }
             }

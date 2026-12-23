@@ -238,6 +238,7 @@ pub(crate) fn try_batch<E: Engine>(
     let mut slots = Vec::with_capacity(params.len());
     for (i, p) in params.iter().enumerate() {
         let req = PendingReq {
+            hashes: None,
             prompt: prompt.to_vec(),
             gp: p.clone(),
             queued: Instant::now(),

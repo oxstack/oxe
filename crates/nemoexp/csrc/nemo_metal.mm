@@ -5,6 +5,7 @@
 #include <mutex>
 #include <memory>
 #include <algorithm>
+#include <chrono>
 
 static const char source[] =
 #include "nemo.inc"
@@ -13,7 +14,7 @@ static const char source[] =
 struct Backend {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[19];
+    id<MTLComputePipelineState> pipeline[20];
 };
 static Backend gpu;
 
@@ -48,8 +49,9 @@ extern "C" bool nemo_metal_init(bool verbose, bool trellis, bool sparseW2) {
                              @"nemo_stq_project2", @"nemo_stq_sparse2",
                              @"nemo_stq_project4", @"nemo_stq_sparse4",
                              @"nemo_stq_project8", @"nemo_stq_sparse8",
-                             @"nemo_w2_compact", @"nemo_w2_sparse"};
-        for (unsigned i = 0; i < (sparseW2 ? 19u : 17u); ++i) {
+                             @"nemo_w2_compact", @"nemo_w2_sparse", @"nemo_gdp_recurrent"};
+        for (unsigned i = 0; i < 20; ++i) {
+            if (!sparseW2 && (i == 17 || i == 18)) continue;
             if (!trellis && i >= 9 && i < 17) continue;
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
             if (fn)
@@ -140,6 +142,11 @@ static Buffer acquire(size_t bytes) {
         }
     }
     return [gpu.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+}
+
+static void recycle(Buffer buffer) {
+    std::lock_guard<std::mutex> lock(poolLock);
+    if (spare.length < buffer.length) spare = buffer;
 }
 
 struct Result {
@@ -269,11 +276,39 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Result &result, size
     return false;
 }
 
-// The caller owns exactly one ticket per sweep and joins before releasing
-// the Run array or any no-copy mapping. Metal retains encoded resources.
+// Retaining command buffers own their encoded resources. The completion
+// block owns only the signal, never a Rust pointer or the command buffer.
+// The scope must drain even on unwind before releasing no-copy mappings.
+struct Completion {
+    Completion() = default;
+    Completion(const Completion&) = delete;
+    Completion& operator=(const Completion&) = delete;
+
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    bool pending = false;
+
+    bool submit(id<MTLCommandBuffer> cb) {
+        if (!cb || !done) return false;
+        auto signal = done;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+            dispatch_semaphore_signal(signal);
+        }];
+        pending = true;
+        [cb commit];
+        return true;
+    }
+
+    void drain() {
+        if (pending) dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        pending = false;
+    }
+    ~Completion() { drain(); }
+};
+
 struct Submission {
     id<MTLCommandBuffer> cb;
     Result results[28];
+    Completion completion;
 
     bool submit(const Run *runs, size_t count) {
         if (!count || count > 28)
@@ -285,23 +320,20 @@ struct Submission {
         for (size_t i = 0; i < count; ++i)
             if (!encode(cb, runs[i], results[i], staging))
                 return false;
-        [cb commit];
-        return true;
+        return completion.submit(cb);
     }
 
     bool complete(const Run *runs, size_t count, double *interval) {
-        [cb waitUntilCompleted];
+        auto start = std::chrono::steady_clock::now();
+        completion.drain();
         if (cb.status != MTLCommandBufferStatusCompleted)
             return false;
         if (interval) {
+            interval[2] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             interval[0] = cb.GPUStartTime;
             interval[1] = cb.GPUEndTime;
         }
-        if (results[0].scratch) {
-            std::lock_guard<std::mutex> lock(poolLock);
-            if (spare.length < results[0].scratch.length)
-                spare = results[0].scratch;
-        }
+        if (results[0].scratch) recycle(results[0].scratch);
         for (size_t i = 0; i < count; ++i) {
             const auto &run = runs[i];
             if (run.op == 3) {
@@ -374,7 +406,7 @@ extern "C" bool nemo_metal_stq(uintptr_t handle, uintptr_t workspace,
     @autoreleasepool {
         Buffer weights = (__bridge Buffer)(void *)handle;
         if (!weights || weights.contents != arena || weights.length != length ||
-            !gpu.pipeline[16] || !count || count > 10 || (cols != 768 && cols != 4096) ||
+            !gpu.pipeline[16] || !count || count > 80 || (cols != 768 && cols != 4096) ||
             (sparse && cols != 768))
             return false;
         unsigned rows = sparse || cols == 4096 ? 768 : 4096;
@@ -386,6 +418,7 @@ extern "C" bool nemo_metal_stq(uintptr_t handle, uintptr_t workspace,
         }
         // At most 80 rows. W2 reduces stripes in threadgroup memory.
         size_t slots = count * m;
+        if (slots > 80) return false;
         size_t n = slots * cols;
         size_t h = slots * 4096 * 4;
         size_t y = slots * rows * 4;
@@ -398,48 +431,55 @@ extern "C" bool nemo_metal_stq(uintptr_t handle, uintptr_t workspace,
         auto enc = [cb computeCommandEncoder];
         if (!enc)
             return false;
-        Trellis desc[10] = {};
-        for (unsigned i = 0; i < count; ++i) {
-            const auto &job = jobs[i];
-            size_t len = 4096 * 12 * (2 + job.rate * 8);
-            if (job.offset > weights.length || len > weights.length - job.offset) {
-                [enc endEncoding];
-                return false;
-            }
-            desc[i] = {job.offset, job.rate, job.m, {}, {}};
-            memcpy(desc[i].levels, job.levels, 16);
-            // The low bit of the first symbol becomes the next predecessor.
-            for (unsigned k = 0; k < 128; ++k) {
-                desc[i].pairs[k][0] = job.levels[(k & 7) | ((k >> 2) & 8)];
-                desc[i].pairs[k][1] = job.levels[((k >> 1) & 1) | ((k >> 2) & 6) | ((k >> 3) & 8)];
-            }
-            memcpy(ptr + i * m * cols, job.input, job.m * cols);
-            memcpy(ptr + n + i * m * cols / 8, job.factors, job.m * cols / 8);
-        }
         size_t dst = n + n / 8;
-        unsigned op = m == 1 ? 9 : m == 2 ? 11 : m <= 4 ? 13 : 15;
-        [enc setBytes:desc length:count * sizeof(Trellis) atIndex:0];
-        [enc setBuffer:scratch offset:0 atIndex:1];
-        [enc setBuffer:scratch offset:n atIndex:2];
-        [enc setBuffer:scratch offset:dst atIndex:3];
-        [enc setBytes:&cols length:4 atIndex:4];
-        [enc setBuffer:weights offset:0 atIndex:5];
-        [enc setBytes:&m length:4 atIndex:6];
-        [enc setComputePipelineState:gpu.pipeline[op]];
-        [enc dispatchThreads:MTLSizeMake((cols == 768 ? 4096 : 768) * 8, 1, count)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        if (sparse) {
-            [enc setBuffer:scratch offset:dst atIndex:1];
-            [enc setBuffer:scratch offset:dst + h atIndex:2];
-            [enc setBuffer:weights offset:0 atIndex:3];
-            [enc setBytes:&m length:4 atIndex:4];
-            [enc setComputePipelineState:gpu.pipeline[op + 1]];
-            [enc dispatchThreadgroups:MTLSizeMake(6, 1, count)
-                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        // setBytes holds at most ten descriptors per dispatch here. All
+        // groups use disjoint padded slices of the existing scratch buffer.
+        for (unsigned base = 0; base < count; base += 10) {
+            unsigned batch = std::min(10u, count - base);
+            size_t output = dst + base * m * (sparse ? 4096 : rows) * 4;
+            Trellis desc[10] = {};
+            for (unsigned i = 0; i < batch; ++i) {
+                const auto &job = jobs[base + i];
+                size_t len = 4096 * 12 * (2 + job.rate * 8);
+                if (job.offset > weights.length || len > weights.length - job.offset) {
+                    [enc endEncoding];
+                    return false;
+                }
+                desc[i] = {job.offset, job.rate, job.m, {}, {}};
+                memcpy(desc[i].levels, job.levels, 16);
+                // The low bit of the first symbol becomes the next predecessor.
+                for (unsigned k = 0; k < 128; ++k) {
+                    desc[i].pairs[k][0] = job.levels[(k & 7) | ((k >> 2) & 8)];
+                    desc[i].pairs[k][1] = job.levels[((k >> 1) & 1) | ((k >> 2) & 6) | ((k >> 3) & 8)];
+                }
+                memcpy(ptr + (base + i) * m * cols, job.input, job.m * cols);
+                memcpy(ptr + n + (base + i) * m * cols / 8, job.factors, job.m * cols / 8);
+            }
+            unsigned op = m == 1 ? 9 : m == 2 ? 11 : m <= 4 ? 13 : 15;
+            [enc setBytes:desc length:batch * sizeof(Trellis) atIndex:0];
+            [enc setBuffer:scratch offset:base * m * cols atIndex:1];
+            [enc setBuffer:scratch offset:n + base * m * cols / 8 atIndex:2];
+            [enc setBuffer:scratch offset:output atIndex:3];
+            [enc setBytes:&cols length:4 atIndex:4];
+            [enc setBuffer:weights offset:0 atIndex:5];
+            [enc setBytes:&m length:4 atIndex:6];
+            [enc setComputePipelineState:gpu.pipeline[op]];
+            [enc dispatchThreads:MTLSizeMake((cols == 768 ? 4096 : 768) * 8, 1, batch)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (sparse) {
+                [enc setBuffer:scratch offset:output atIndex:1];
+                [enc setBuffer:scratch offset:dst + h + base * m * rows * 4 atIndex:2];
+                [enc setBuffer:weights offset:0 atIndex:3];
+                [enc setBytes:&m length:4 atIndex:4];
+                [enc setComputePipelineState:gpu.pipeline[op + 1]];
+                [enc dispatchThreadgroups:MTLSizeMake(6, 1, batch)
+                    threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            }
         }
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+        Completion completion;
+        if (!completion.submit(cb)) return false;
+        completion.drain();
         if (cb.status != MTLCommandBufferStatusCompleted)
             return false;
         for (unsigned i = 0; i < count; ++i) {
@@ -457,9 +497,12 @@ extern "C" bool nemo_metal_stq(uintptr_t handle, uintptr_t workspace,
 // Stage mutable buffers privately so a failed submission can fall back
 // without applying the recurrence twice to a partially updated state.
 extern "C" bool nemo_metal_gdp(const float *mixed, const float *ab, float *state,
-                               float *out, unsigned rows) {
+                               float *out, unsigned rows, bool recurrent, float *prefix, double *timing) {
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
     @autoreleasepool {
-        if (!rows || rows > 4096 || gpu.pipeline[8].maxTotalThreadsPerThreadgroup < 512)
+        if (!rows || rows > (recurrent ? 256 : 4096) ||
+            (!recurrent && gpu.pipeline[8].maxTotalThreadsPerThreadgroup < 512))
             return false;
         const size_t ns = 24 * 128 * 64 * sizeof(float), ny = rows * 24 * 64 * sizeof(float);
         auto copy = [](const float *p, size_t n) {
@@ -468,25 +511,50 @@ extern "C" bool nemo_metal_gdp(const float *mixed, const float *ab, float *state
         size_t nx = rows * 16896 * sizeof(float);
         Buffer x = shared(mixed, nx);
         if (!x) x = copy(mixed, nx);
-        Buffer gates = copy(ab, rows * 96 * sizeof(float)), s = copy(state, ns);
-        Buffer y = [gpu.device newBufferWithLength:ny options:MTLResourceStorageModeShared];
-        if (!x || !gates || !s || !y) return false;
+        unsigned snapshot = prefix != nullptr;
+        // Reuse the single bounded staging slot for short scans only.
+        // Keep all state private until the entire command succeeds.
+        size_t output = ns * (1 + snapshot);
+        size_t gates = output + ny;
+        size_t ng = rows * 96 * sizeof(float);
+        Buffer scratch = recurrent ? acquire(gates + ng) :
+            [gpu.device newBufferWithLength:gates + ng options:MTLResourceStorageModeShared];
+        if (!x || !scratch) return false;
+        auto bytes = static_cast<uint8_t *>(scratch.contents);
+        memcpy(bytes, state, ns);
+        memcpy(bytes + gates, ab, ng);
         auto cmd = [gpu.queue commandBuffer];
         auto enc = [cmd computeCommandEncoder];
         if (!enc) return false;
-        [enc setComputePipelineState:gpu.pipeline[8]];
+        [enc setComputePipelineState:gpu.pipeline[recurrent ? 19 : 8]];
         [enc setBuffer:x offset:0 atIndex:0];
-        [enc setBuffer:gates offset:0 atIndex:1];
-        [enc setBuffer:s offset:0 atIndex:2];
-        [enc setBuffer:y offset:0 atIndex:3];
+        [enc setBuffer:scratch offset:gates atIndex:1];
+        [enc setBuffer:scratch offset:0 atIndex:2];
+        [enc setBuffer:scratch offset:output atIndex:3];
         [enc setBytes:&rows length:4 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(24,1,1) threadsPerThreadgroup:MTLSizeMake(512,1,1)];
+        if (recurrent) [enc setBytes:&snapshot length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(recurrent ? 96 : 24, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(recurrent ? 128 : 512, 1, 1)];
         [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
+        Completion completion;
+        if (!completion.submit(cmd)) return false;
+        auto submitted = Clock::now();
+        completion.drain();
+        auto finished = Clock::now();
         if (cmd.status != MTLCommandBufferStatusCompleted) return false;
-        memcpy(state, s.contents, ns);
-        memcpy(out, y.contents, ny);
+        if (timing) {
+            timing[0] = std::chrono::duration<double>(submitted - start).count();
+            timing[1] = cmd.GPUEndTime - cmd.GPUStartTime;
+            timing[2] = std::chrono::duration<double>(finished - submitted).count();
+        }
+        if (prefix) memcpy(prefix, bytes + ns, ns);
+        memcpy(state, bytes, ns);
+        memcpy(out, bytes + output, ny);
+        if (recurrent) recycle(scratch);
         return true;
     }
+}
+
+extern "C" size_t nemo_metal_allocated() {
+    return gpu.device.currentAllocatedSize;
 }

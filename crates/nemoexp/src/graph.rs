@@ -773,9 +773,23 @@ impl Gdp {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        if matches!(rows, 1024 | 4096)
-            && (s.heads, s.dk, s.dv) == (24, 128, 64)
-            && crate::metal::gdp_wy(&mut self.state, &mut buf.heads, &buf.mixed, alpha, beta)
+        if (s.heads, s.dk, s.dv) == (24, 128, 64)
+            && match rows {
+                1..=256 if crate::metal::experimental() => crate::metal::gdp_scan(
+                    &mut self.state,
+                    &mut buf.heads,
+                    &buf.mixed,
+                    alpha,
+                    beta,
+                    true,
+                    None,
+                    None,
+                ),
+                1024 | 4096 => {
+                    crate::metal::gdp_wy(&mut self.state, &mut buf.heads, &buf.mixed, alpha, beta)
+                }
+                _ => false,
+            }
         {
             stats.gdp_scan_ns += start.elapsed().as_nanos();
             return Ok(());
@@ -947,6 +961,59 @@ impl Gdp {
             p.state.resize(s.heads * s.dk * s.dv, 0.);
             p.state.as_mut_slice()
         });
+        #[cfg(target_os = "macos")]
+        let mut seed = seed;
+        #[cfg(target_os = "macos")]
+        if (s.heads, s.dk, s.dv, n) == (24, 128, 64, 16896)
+            && deltas.len() <= 256
+            && crate::metal::experimental()
+        {
+            let rows = deltas.len();
+            if let Some(g) = base {
+                self.state.copy_from_slice(&g.state);
+                self.conv.copy_from_slice(&g.conv);
+            }
+            // Stage convolution without advancing the ring until GPU success.
+            let history = |i: usize| {
+                if i < 3 {
+                    &self.conv[(oldest + i) % 3 * n..][..n]
+                } else {
+                    &deltas[i - 3].raw[..]
+                }
+            };
+            let mut mixed = vec![0.; n * rows];
+            for (t, row) in mixed.chunks_exact_mut(n).enumerate() {
+                conv_row([t, t + 1, t + 2, t + 3].map(history), kernel, row);
+            }
+            heads.resize(rows * 24 * 64, 0.);
+            if crate::metal::gdp_rows(
+                &mut self.state,
+                heads,
+                &mixed,
+                deltas.iter().map(|d| (&d.decay, &d.beta)),
+                true,
+                seed.as_deref_mut(),
+                None,
+            ) {
+                self.oldest = (oldest + rows) % 3;
+                for (i, delta) in deltas.iter().rev().take(3).enumerate() {
+                    let slot = (self.oldest + 2 - i) % 3;
+                    self.conv[slot * n..][..n].copy_from_slice(&delta.raw);
+                }
+                if let Some(gate) = gate {
+                    let scales = &w.v["ssm_norm"];
+                    for (h, output) in heads.chunks_exact_mut(rows * s.dv).enumerate() {
+                        for (out, row) in output.chunks_exact_mut(s.dv).zip(gate) {
+                            for (x, &g) in out.iter_mut().zip(&row[h * s.dv..]) {
+                                *x *= g * sig(g);
+                            }
+                            norm(out, &scales[h * s.dv..], None);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         let mut history = self.conv.as_mut_slice();
         let stripes: [_; 21] = std::array::from_fn(|i| {
             let channels = if i % 7 < 4 { s.dk } else { s.dv };
@@ -3006,7 +3073,7 @@ fn moe(
     // records or evict hot slots. On misses, drain reads before borrowing
     // any image. submit pins at most eight rows at a time.
     #[cfg(target_os = "macos")]
-    if !compact
+    if (!compact || crate::metal::experimental())
         && !stq
         && remote.is_none()
         && r.len() <= 32
@@ -3028,7 +3095,12 @@ fn moe(
             } else {
                 None
             };
-            let latent = w.m["ffn_latent_down"].shared(&input);
+            let mut latent = w.m["ffn_latent_down"].shared(&input);
+            // Metal consumes floats. Expand the same Q8 codes and scales used
+            // by wide verify, CPU fallback and remote experts before dispatch.
+            if compact {
+                expand_compact_inputs(&mut latent);
+            }
             let start = Instant::now();
             let mut shared_result = None;
             let mut shared_time = std::time::Duration::ZERO;
@@ -3695,6 +3767,37 @@ fn evaluate_order(
     for (group, rows) in groups.into_iter().zip(results) {
         for (&i, row) in group.iter().zip(rows) {
             outputs[i] = row
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn expand_compact_inputs(latent: &mut [Row]) {
+    for row in latent {
+        for block in row.as_chunks_mut::<32>().0 {
+            let q = crate::q8::Block::quant(block);
+            *block = q.values.map(|v| f32::from(v) * q.scale);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn compact_metal_inputs_match_fallback() {
+    let mut latent: Batch = (0..33)
+        .map(|i| (0..768).map(|j| ((i * 768 + j) as f32).sin()).collect())
+        .collect();
+    let fallback: Vec<_> = expert_inputs(&latent, true, &mut Stats::default())
+        .iter()
+        .map(|x| x.to_wire().unwrap())
+        .collect();
+    expand_compact_inputs(&mut latent);
+    for (row, q) in latent.iter().zip(fallback) {
+        for (j, &x) in row.iter().enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                (f32::from(q.values[j]) * q.scales[j / 32]).to_bits()
+            );
         }
     }
 }
@@ -5848,3 +5951,57 @@ mod mxfp4_gate_tests {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "metal/dsa_tests.rs"]
 mod metal_dsa_tests;
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=experimental"]
+fn recurrent_prefix_replay() {
+    use mixer_tests::{data, gdp_inputs};
+    assert!(crate::metal::experimental());
+    let s = crate::NANO;
+    let mut w = Weights::default();
+    w.v.insert("ssm_conv1d".into(), data(16896 * 4, 13));
+    let (raw, a, b) = gdp_inputs(8, s);
+    let deltas: Vec<_> = raw
+        .as_chunks::<16896>()
+        .0
+        .iter()
+        .zip(a)
+        .zip(b)
+        .map(|((x, decay), beta)| Delta {
+            raw: x.to_vec(),
+            decay,
+            beta,
+        })
+        .collect();
+    let base = Gdp {
+        conv: data(3 * 16896, 31),
+        oldest: 2,
+        state: data(24 * 8192, 43),
+    };
+    let mut plain = base.clone();
+    let mut scratch = Gdp::default();
+    let mut prefix = Gdp::default();
+    let mut expected = vec![];
+    for (t, d) in deltas.iter().enumerate() {
+        expected.extend(plain.step_batch(&w, s, std::slice::from_ref(d), None));
+        let mut heads = vec![];
+        scratch.decode(
+            &w,
+            s,
+            &deltas[..=t],
+            Some((&base, Some(&mut prefix))),
+            None,
+            &mut heads,
+        );
+        let mut actual = vec![vec![0.; 24 * 64]; t + 1];
+        scatter_heads(&heads, s, &mut actual);
+        assert_eq!(actual, expected);
+        assert!(scratch == plain);
+        let mut replay = prefix.clone();
+        if t > 0 {
+            replay.step_batch(&w, s, &deltas[1..=t], None);
+        }
+        assert!(replay == plain);
+    }
+}

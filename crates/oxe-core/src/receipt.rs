@@ -354,3 +354,37 @@ mod accounting {
         );
     }
 }
+
+/// Mutually exclusive wall-clock spans. Device occupancy is a separate axis.
+#[derive(Clone, Copy, Default, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct StepPhases {
+    pub weight_read: u64,
+    pub attn: u64,
+    pub moe_route: u64,
+    pub moe_ffn: u64,
+    pub lm_head: u64,
+    pub draft: u64,
+    pub dispatch: u64,
+    pub sync: u64,
+}
+impl StepPhases {
+    pub fn ledger(self, wall_ns: u64) -> CriticalPathLedger {
+        let compute = [
+            self.attn,
+            self.moe_route,
+            self.moe_ffn,
+            self.lm_head,
+            self.draft,
+            self.dispatch,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+        CriticalPathLedger {
+            wall_ns,
+            cpu_only_ns: compute,
+            storage_only_ns: self.weight_read,
+            sync_bubble_ns: self.sync,
+            ..Default::default()
+        }
+    }
+}

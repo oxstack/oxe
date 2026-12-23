@@ -255,6 +255,11 @@ pub fn tick_hz() -> u64 {
     1_000_000_000
 }
 
+/// Optional server observer. Sample one lead worker periodically to avoid
+/// timing every barrier on every worker. The first argument is wall ticks.
+pub type DecodeObserver = fn(u64, Option<&Prof>);
+pub static DECODE_OBSERVER: std::sync::OnceLock<DecodeObserver> = std::sync::OnceLock::new();
+
 /// Per-thread accumulators (ticks), summed over profiled tokens (runs: a verify run of n lanes
 /// counts once). `phase_wait` includes the barriers inside a phase (attention's inner barriers);
 /// `phase_bytes` are the bytes this thread asked for (weight rows once per run whatever the lane
@@ -8129,6 +8134,21 @@ impl<'a> Engine<'a> {
         for ts in &mut all[..active] {
             ts.acts.packed_norm = None;
         }
+        let observer = if tid == 0
+            && !SHARD
+            && !run.mtp
+            && run.head_mask != 0
+            && active <= 16
+            && run.start_at_layer.is_none()
+            && run.stop_after_layer.is_none()
+        {
+            DECODE_OBSERVER.get()
+        } else {
+            None
+        };
+        let started = observer.map(|_| ticks()).unwrap_or_default();
+        let sample = observer.is_some() && all[0].prof.tokens.is_multiple_of(32);
+        let mut spans = sample.then(Prof::default);
         let prof = self.cfg.profile;
         if run.mtp {
             self.mtp_entry(&mut all[..active], tid, run.toks);
@@ -8200,7 +8220,7 @@ impl<'a> Engine<'a> {
                 }
             }
             let tss = &mut all[..active];
-            let t0 = if prof { ticks() } else { 0 };
+            let t0 = if prof || sample { ticks() } else { 0 };
             let w = &phase.work[tid];
             let l = phase.layer;
             if prof {
@@ -8538,6 +8558,10 @@ impl<'a> Engine<'a> {
                 let k = phase.kind.index();
                 let iw = prof_take(&PROF_IWAIT).min(t1 - t0);
                 let p = &mut all[0].prof;
+                if let Some(s) = &mut spans {
+                    s.phase_work[k] += t1 - t0 - iw;
+                    s.phase_wait[k] += t2 - t1 + iw;
+                }
                 p.phase_work[k] += t1 - t0 - iw;
                 p.phase_wait[k] += t2 - t1 + iw;
                 p.phase_bytes[k] += prof_take(&PROF_BYTES);
@@ -8546,9 +8570,20 @@ impl<'a> Engine<'a> {
                     p.sub_work[0] += g;
                     p.sub_work[1] += t1 - t0 - iw - g;
                 }
+            } else if let Some(s) = &mut spans {
+                let t1 = ticks();
+                if phase.barrier_after {
+                    ctx.barrier();
+                }
+                let k = phase.kind.index();
+                s.phase_work[k] += t1 - t0;
+                s.phase_wait[k] += ticks() - t1;
             } else if phase.barrier_after {
                 ctx.barrier();
             }
+        }
+        if let Some(record) = observer {
+            record(ticks() - started, spans.as_ref());
         }
         all[0].prof.tokens += 1;
     }

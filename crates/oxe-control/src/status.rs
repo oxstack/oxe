@@ -88,6 +88,8 @@ impl Eq for LastThroughput {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThroughputTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silicon: Option<serde_json::Value>,
     pub phase: ThroughputPhase,
     pub active_requests: usize,
     pub prompt_tokens: u64,
@@ -104,7 +106,8 @@ pub struct ThroughputTelemetry {
 
 impl PartialEq for ThroughputTelemetry {
     fn eq(&self, other: &Self) -> bool {
-        self.phase == other.phase
+        self.silicon == other.silicon
+            && self.phase == other.phase
             && self.active_requests == other.active_requests
             && self.prompt_tokens == other.prompt_tokens
             && self.prompt_total == other.prompt_total

@@ -1969,6 +1969,16 @@ pub(crate) fn metal_fixture<'a>(
     sparse: bool,
     x: &'a [crate::Row],
 ) -> impl FnMut(bool, bool) -> (crate::Batch, u64) + 'a {
+    metal_fixture_grouped(records, sparse, x, 80)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn metal_fixture_grouped<'a>(
+    records: &'a [(Rate, usize)],
+    sparse: bool,
+    x: &'a [crate::Row],
+    group: usize,
+) -> impl FnMut(bool, bool) -> (crate::Batch, u64) + 'a {
     // Fill all trellis symbols directly, with bounded normal half scales
     // and mirrored sparse columns. No external pack or model is required.
     let mut data =
@@ -2020,14 +2030,9 @@ pub(crate) fn metal_fixture<'a>(
                 .zip(&offsets)
                 .map(|(&(rate, m), &pos)| (rate, pos, &ranks[..m]))
                 .collect();
-            assert!(metal_dispatch(
-                buffers,
-                &mut workers,
-                &jobs,
-                data,
-                x,
-                sparse
-            ));
+            for (w, j) in workers.chunks_mut(group).zip(jobs.chunks(group)) {
+                assert!(metal_dispatch(buffers, w, j, data, x, sparse));
+            }
         } else {
             crate::dispatch::chunks(&mut workers, 1, 1, |i, w| {
                 let (rate, m) = records[i];

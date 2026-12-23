@@ -10,7 +10,7 @@ use serde_json::json;
 use std::{collections::BTreeMap, fs};
 
 #[cfg(test)]
-const DENSE_MODES: [DenseQuantMode; 9] = [
+const DENSE_MODES: [DenseQuantMode; 10] = [
     Bf16,
     Q8,
     Q4Had,
@@ -20,6 +20,7 @@ const DENSE_MODES: [DenseQuantMode; 9] = [
     Q45HadV,
     Q4HadHead,
     AllQ4HeadQ5,
+    KlArbitrage,
 ];
 
 const S: Shape = Shape {
@@ -459,6 +460,11 @@ pub fn mini_batch_engine() -> Engine {
 /// A real miniature trunk with a cyclic next-token head for server stop tests.
 #[cfg(any(feature = "testkit", all(test, target_os = "macos")))]
 pub fn mini_copy_engine() -> Engine {
+    copy_engine_with_mode(Bf16)
+}
+
+#[cfg(any(feature = "testkit", all(test, target_os = "macos")))]
+fn copy_engine_with_mode(mode: DenseQuantMode) -> Engine {
     let dir = tempfile::tempdir().unwrap();
     let mut st = fixtures().0;
     // Preserve the cyclic embedding across the residual stream while
@@ -481,7 +487,7 @@ pub fn mini_copy_engine() -> Engine {
     write_st(dir.path(), st);
     let (f, d) = weights::Files::open(dir.path()).unwrap();
     Engine::new(
-        (f.plan(&d, S, true, Bf16).unwrap(), 464),
+        (f.plan(&d, S, true, mode).unwrap(), 464),
         S,
         96,
         23,
@@ -1750,7 +1756,7 @@ fn dense_plan_bytes_and_fingerprints() {
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
     let mut fingerprints = std::collections::HashSet::new();
-    let [_, _, base, _, k, mixed, mixed_v, head, all_q4_q5] = DENSE_MODES.map(|mode| {
+    let [_, _, base, _, k, mixed, mixed_v, head, all_q4_q5, kl] = DENSE_MODES.map(|mode| {
         let estimate = files.plan(&desc, S, false, mode).unwrap();
         let loaded = files.plan(&desc, S, true, mode).unwrap();
         assert_eq!(estimate.bytes, loaded.bytes);
@@ -1777,6 +1783,7 @@ fn dense_plan_bytes_and_fingerprints() {
     assert_eq!(base - k, gdp * 48 * (34 - 18));
     assert_eq!(k - mixed, 16 * (34 - 22));
     assert!(all_q4_q5 < mixed_v);
+    assert!(kl > all_q4_q5);
     assert_eq!(mixed - mixed_v, gdp * 24 * (34 - 18));
     assert_eq!(base - head, 16 * (34 - 18));
 }
@@ -5821,6 +5828,47 @@ fn kv_tq4_checkpoint_identity() {
 }
 
 #[cfg(all(test, target_os = "macos"))]
+fn compact_verify_parity() {
+    use crate::metal::tests::OVERLAP_CALLS;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut plain = copy_engine_with_mode(KlArbitrage);
+    let prompt = [1, 2, 3, 4];
+    let mut tokens = vec![winner(&plain.prefill(&prompt).unwrap())];
+    let mut expected = Vec::new();
+    for i in 0..33 {
+        let row = plain.decode(tokens[i]).unwrap();
+        tokens.push(winner(&row));
+        expected.push(row);
+    }
+    let shared = plain.shared();
+    // Bypass adaptive copy depth so M=33 really enters wide CPU fallback.
+    for m in [1, 4, 33] {
+        let mut spec = shared.new_session().unwrap();
+        spec.prefill(&prompt).unwrap();
+        let mut arena = shared.lock().unwrap();
+        spec.ensure(&mut arena, m).unwrap();
+        let proposal = DraftProposal {
+            tokens: tokens[..m].to_vec(),
+            mtp: 0,
+            attempts: 0,
+            episodic: false,
+            confidence: [0.; 7],
+            verify_start: std::time::Instant::now(),
+        };
+        let before = OVERLAP_CALLS.load(Relaxed);
+        let (accepted, rows) = spec
+            .verify_burst(&mut arena.cache, &tokens[1..m], proposal)
+            .unwrap();
+        assert_eq!(OVERLAP_CALLS.load(Relaxed) > before, m <= 32);
+        assert_eq!(accepted, tokens[1..m]);
+        assert_eq!(
+            crate::metal::tests::metrics(&format!("compact M={m}"), &expected[..m], &rows).1,
+            0
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
 #[test]
 #[ignore = "invoked in isolated processes by metal_decode_parity"]
 fn metal_sequence() {
@@ -5829,7 +5877,11 @@ fn metal_sequence() {
     let mut elapsed = std::time::Duration::ZERO;
     let mut overlap = 0;
     for sampled in [false, true] {
-        let mut engine = mini_copy_engine();
+        let mut engine = if crate::metal::experimental() {
+            copy_engine_with_mode(KlArbitrage)
+        } else {
+            mini_copy_engine()
+        };
         assert_eq!(
             engine.state_id().starts_with("nano-metal-fp32-"),
             crate::metal::enabled()
@@ -5863,6 +5915,9 @@ fn metal_sequence() {
     }
     let calls = crate::metal::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed);
     let async_calls = OVERLAP_CALLS.load(Relaxed);
+    if crate::metal::experimental() && async_calls > 0 {
+        compact_verify_parity();
+    }
     assert_eq!(
         async_calls > 0,
         crate::metal::enabled() && std::env::var("OXE_NEMO_METAL_ASYNC").as_deref() == Ok("on")
@@ -5874,7 +5929,10 @@ fn metal_sequence() {
     );
     assert_eq!(
         calls > 0,
-        std::env::var("OXE_NEMO_METAL").as_deref() == Ok("on")
+        matches!(
+            std::env::var("OXE_NEMO_METAL").as_deref(),
+            Ok("on" | "experimental")
+        )
     );
 }
 
@@ -5901,7 +5959,7 @@ fn metal_decode_parity() {
                 data.push(
                     serde_json::from_str::<(Vec<usize>, Batch)>(&format!("[{sequence}")).unwrap(),
                 );
-            } else if line.contains("dispatches") {
+            } else if line.contains("dispatches") || line.contains("compact M=") {
                 println!("{mode} {line}")
             }
         }
@@ -5913,7 +5971,32 @@ fn metal_decode_parity() {
         assert_eq!(ids, &other);
         assert_eq!(crate::metal::tests::metrics("async", a, &b).1, 0);
     }
-    for ((ids, a), (other, b)) in run("off", "off").into_iter().zip(sync) {
+    let reference = run("off", "off");
+    for ((ids, a), (other, b)) in reference.iter().zip(run("experimental", "on")) {
+        assert_eq!(ids, &other);
+        let log_probs = |row: &Row| {
+            assert!(row.iter().all(|v| v.is_finite()));
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let z = row
+                .iter()
+                .map(|&x| (f64::from(x) - max).exp())
+                .sum::<f64>()
+                .ln();
+            row.iter()
+                .map(|&x| f64::from(x) - max - z)
+                .collect::<Vec<_>>()
+        };
+        for (p, q) in a.iter().zip(&b) {
+            let kl = log_probs(p)
+                .into_iter()
+                .zip(log_probs(q))
+                .map(|(p, q)| p.exp() * (p - q))
+                .sum::<f64>();
+            println!("compact mini KL={kl:e}");
+            assert!(kl.is_finite() && kl < 0.015);
+        }
+    }
+    for ((ids, a), (other, b)) in reference.into_iter().zip(sync) {
         println!("tokens={ids:?}");
         assert_eq!(ids, other);
         assert!(crate::metal::tests::metrics("mini", &a, &b).0 < 1e-5);
