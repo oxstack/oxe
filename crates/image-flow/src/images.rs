@@ -724,6 +724,10 @@ impl image_dit::ideogram46::Weights for Interruptible<'_> {
     }
 }
 impl Job {
+    /// Public resolution bucket for route metadata.
+    pub fn shape_bucket(&self) -> u64 {
+        (self.width as u64) << 32 | self.height as u64
+    }
     /// Reserve the maximum of non-overlapping stages, including retained edit inputs.
     pub fn required(&self, manifest: &Manifest, mode: &str) -> Result<u64> {
         self.required_with_base(manifest, mode, manifest.required()?)
@@ -1100,6 +1104,12 @@ impl Job {
                                 hmx.cancel = Some(cancel);
                                 hmx
                             });
+                            stages.events.last_mut().unwrap()["backend"] =
+                                json!(if accelerated.is_some() {
+                                    "npu"
+                                } else {
+                                    "unknown"
+                                });
                             let backend: &dyn image_dit::ideogram46::Weights = match &accelerated {
                                 Some(h) => h,
                                 None => &source,
@@ -1239,6 +1249,14 @@ impl Job {
                             ctx_dim: te.ctx_dim,
                         })
                     })?;
+                    let event = stages.events.last_mut().unwrap();
+                    if event["hit"] == false {
+                        event["backend"] = json!(if packed_cpu && *npu_encoder && !fallback {
+                            "npu"
+                        } else {
+                            "cpu"
+                        });
+                    }
                     // Never reuse CPU output under the accelerated encoder key.
                     if fallback {
                         stages.forget_conditioning(&key);
@@ -1391,7 +1409,7 @@ impl Job {
                         let packed = model.into_packed();
                         stages
                             .events
-                            .push(json!({"stage":"dit","hit":hit,"ms":load_ms}));
+                            .push(json!({"stage":"dit","hit":hit,"ms":load_ms,"backend":if accelerated{"npu"}else{"cpu"}}));
                         if retain {
                             let packed = Box::new(packed);
                             stages.transformer = Some(if accelerated {
@@ -1416,6 +1434,7 @@ impl Job {
                             return Err("klein shape mismatch".into());
                         }
                         stages.record("dit", hit, load);
+                        stages.events.last_mut().unwrap()["backend"] = json!("cpu");
                         let result = sample(&mut model)?;
                         if stages.can_keep_transformer() && bytes(transformer)? <= 5 << 30 {
                             model.clear_prompt();

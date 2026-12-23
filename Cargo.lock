@@ -1604,6 +1604,7 @@ dependencies = [
  "image-vae",
  "int8-gemm",
  "libm",
+ "oxe-core",
  "oxn",
  "qwen3-te",
  "sched",
@@ -2801,6 +2802,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxe-ir"
+version = "0.9.8"
+dependencies = [
+ "blake3",
+ "oxe-core",
+]
+
+[[package]]
 name = "oxe-mesh"
 version = "0.9.8"
 dependencies = [
@@ -3687,6 +3696,7 @@ dependencies = [
  "multer",
  "nemoexp",
  "oxe-control",
+ "oxe-core",
  "oxe-metal",
  "oxe-supervisor",
  "oxn",

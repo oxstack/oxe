@@ -1,4 +1,7 @@
 use super::*;
+use oxe_core::memory::{
+    BackingId, EvictionPriority, LeaseId, MemoryBroker, MemoryDomain, PoolKind, Request,
+};
 use std::{collections::VecDeque, os::unix::fs::MetadataExt, sync::Mutex, time::Instant};
 
 // Reserve independently of the cold peak (which assumes disjoint stages).
@@ -83,6 +86,118 @@ pub(super) struct WarmIdeogram {
 
 type DecoderKey = (Stamp, &'static str, bool);
 
+// Backing IDs are local to one serialized cache generation. The owning
+// view and the checkout view share a physical allocation until completion.
+struct Ledger {
+    broker: MemoryBroker,
+    views: Vec<LeaseId>,
+}
+impl Ledger {
+    fn new(ceiling: u64) -> Self {
+        Self {
+            broker: MemoryBroker::new(ceiling, 32),
+            views: Vec::new(),
+        }
+    }
+    fn admit(&mut self, id: u64, bytes: u64, domain: MemoryDomain) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let request = Request {
+            backing: BackingId(id),
+            bytes,
+            domain,
+            pool: PoolKind::Stages,
+            priority: Some(EvictionPriority::WarmStageCacheLru),
+        };
+        let Ok(ids) = self.broker.admit(&[request]) else {
+            return false;
+        };
+        self.views.extend(ids);
+        true
+    }
+    fn checkout(&mut self) -> bool {
+        let batch: Vec<_> = self
+            .views
+            .iter()
+            .filter(|&&id| self.broker.view(id).unwrap().priority.is_some())
+            .map(|&id| Request {
+                priority: None,
+                ..*self.broker.view(id).unwrap()
+            })
+            .collect();
+        if batch.is_empty() {
+            return true;
+        }
+        let Ok(ids) = self.broker.admit(&batch) else {
+            return false;
+        };
+        self.views.extend(ids);
+        true
+    }
+    fn retire(&mut self) {
+        for id in self.views.drain(..) {
+            self.broker.retire_fence(id).expect("owned stage lease");
+        }
+        debug_assert_eq!(self.broker.charged(), 0);
+    }
+}
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        self.retire()
+    }
+}
+
+// Reserve only the unoccupied part of each envelope. The request and
+// every retained owner must fit together, including larger W8 sessions.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+enum Tier {
+    #[default]
+    None,
+    Text,
+    Decoder,
+    Transformer,
+    Split,
+}
+
+impl Ledger {
+    fn reserve(&self, budget: u64) -> (Self, Tier) {
+        let mut active = Self::new(budget);
+        let mut admitted = Tier::None;
+        for (tier, reserve, range) in [
+            (Tier::Text, TEXT, 0..1),
+            (Tier::Decoder, VAE, 1..2),
+            (Tier::Transformer, DIT, 2..6),
+            (Tier::Split, SPLIT_RESERVE, 6..6),
+        ] {
+            let mut batch = Vec::new();
+            let mut remaining = reserve;
+            for &id in &self.views {
+                let r = *self.broker.view(id).unwrap();
+                if range.contains(&r.backing.0) {
+                    remaining = remaining.saturating_sub(r.bytes);
+                    batch.push(r);
+                }
+            }
+            if remaining > 0 {
+                batch.push(Request {
+                    backing: BackingId(10 + tier as u64),
+                    bytes: remaining,
+                    domain: MemoryDomain::HostRam,
+                    pool: PoolKind::Stages,
+                    priority: None,
+                });
+            }
+            let Ok(ids) = active.broker.admit(&batch) else {
+                break;
+            };
+            active.views.extend(ids);
+            admitted = tier;
+        }
+        (active, admitted)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Stages {
     text: VecDeque<(TextKey, Conditioning)>,
@@ -91,13 +206,16 @@ pub(super) struct Stages {
     pub ideogram_w8: Option<WarmIdeogram>,
     pub pool: Option<sched::DetachedPool>,
     pub transformer: Option<Transformer>,
-    pub budget: u64,
+    budget: u64,
+    admitted: Tier,
     require_prompt_hit: bool,
     pub events: Vec<Value>,
+    // Declared last so device owners drain before their leases retire.
+    ledger: Option<Ledger>,
 }
 
 impl Stages {
-    fn resident_bytes(&self) -> u64 {
+    fn snapshot(&self) -> Option<Ledger> {
         let text = self
             .text
             .iter()
@@ -113,23 +231,47 @@ impl Stages {
             Some(Transformer::NpuPacked(_, _, _, _, model)) => model.mapped_bytes(),
             _ => 0,
         };
-        text + mapped
-            + self
-                .decoder
-                .as_ref()
-                .map_or(0, |(_, v)| v.resident_bytes() as u64)
-            + self.ideogram_w8.as_ref().map_or(0, |w| {
-                w.host.resident_bytes()
-                    + w.session.as_ref().map_or(0, |s| s.mapped_bytes())
-                    + w.tensors
-                        .iter()
-                        .map(|(k, (s, v))| {
-                            (k.capacity()
-                                + s.capacity() * std::mem::size_of::<usize>()
-                                + v.capacity() * 4) as u64
-                        })
-                        .sum::<u64>()
-            })
+        let mut ledger = Ledger::new(u64::MAX);
+        let (mut host, mut device, mut tensors) = (0, 0, 0);
+        if let Some(w) = &self.ideogram_w8 {
+            host = w.host.resident_bytes();
+            device = w.session.as_ref().map_or(0, |s| s.mapped_bytes());
+            tensors = w
+                .tensors
+                .iter()
+                .map(|(k, (s, v))| {
+                    (k.capacity() + s.capacity() * std::mem::size_of::<usize>() + v.capacity() * 4)
+                        as u64
+                })
+                .sum();
+        }
+        use MemoryDomain::{DmaBuf, HostRam};
+        let decoder = self
+            .decoder
+            .as_ref()
+            .map_or(0, |(_, v)| v.resident_bytes() as u64);
+        // Credit only measurable storage. File sizes and reservations
+        // cannot establish physical residency of CPU packs.
+        for (id, (bytes, domain)) in [
+            (text, HostRam),
+            (decoder, HostRam),
+            (mapped, DmaBuf),
+            (host, HostRam),
+            (device, DmaBuf),
+            (tensors, HostRam),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !ledger.admit(id as u64, bytes, domain) {
+                return None;
+            }
+        }
+        Some(ledger)
+    }
+    #[cfg(test)]
+    fn resident_bytes(&self) -> u64 {
+        self.snapshot().unwrap().broker.charged()
     }
     /// Only the W8A8 Ideogram transformer uses this slot. A new cache
     /// needs room for its weights. An existing one is already charged.
@@ -214,8 +356,13 @@ impl Stages {
                 + k.file.as_ref().map_or(0, |f| f.0.as_os_str().len())
                 + 1024
         };
+        let backend = if key.arithmetic.starts_with("npu-") {
+            "npu"
+        } else {
+            "cpu"
+        };
         let bytes = size(&key, &value);
-        if self.budget >= TEXT && bytes <= TEXT as usize {
+        if self.admitted >= Tier::Text && bytes <= TEXT as usize {
             while self.text.len() >= 8
                 || self.text.iter().map(|(k, v)| size(k, v)).sum::<usize>() + bytes > TEXT as usize
             {
@@ -224,6 +371,7 @@ impl Stages {
             self.text.push_front((key, value.clone()));
         }
         self.record("encoder", false, start);
+        self.events.last_mut().unwrap()["backend"] = json!(backend);
         Ok(value)
     }
     pub fn decoder(
@@ -239,10 +387,15 @@ impl Stages {
             None => load()?,
         };
         self.record("vae", hit, start);
+        // Klein can opportunistically dispatch Vulkan. Its decoder
+        // API does not report the executed path.
+        if key.1 == "ideogram" && key.2 {
+            self.events.last_mut().unwrap()["backend"] = json!("cpu");
+        }
         Ok(value)
     }
     pub fn keep_decoder(&mut self, key: DecoderKey, value: image_vae::VaeDecoder) {
-        if self.budget >= TEXT + VAE {
+        if self.admitted >= Tier::Decoder {
             self.decoder = value
                 .into_resident(VAE as usize)
                 .map(|v| (key, Box::new(v)));
@@ -253,10 +406,10 @@ impl Stages {
         self.budget.saturating_sub(TEXT + VAE + (64 << 20))
     }
     pub fn can_keep_split(&self) -> bool {
-        self.budget >= TEXT + VAE + DIT + SPLIT_RESERVE
+        self.admitted >= Tier::Split
     }
     pub fn can_keep_transformer(&self) -> bool {
-        self.budget >= TEXT + VAE + DIT
+        self.admitted >= Tier::Transformer
     }
 }
 
@@ -302,13 +455,27 @@ impl ImageStageCache {
     }
 
     pub fn http_surplus(&self, available: u64, required: u64) -> u64 {
-        let resident = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resident_bytes();
+        let mut stages = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if stages.ledger.is_none() {
+            stages.ledger = stages.snapshot();
+        }
+        let Some(ledger) = &stages.ledger else {
+            return 0;
+        };
+        let resident = ledger.broker.charged();
+        // Headroom already excludes resident allocations. Reconstruct
+        // the ceiling once. All idle views are evictable, so the broker
+        // returns total retention room after reserving the working peak.
+        let ceiling = available.saturating_add(resident);
         let surplus = if available >= 4 << 30 {
-            available.saturating_add(resident).saturating_sub(required)
+            let mut admission = Ledger::new(ceiling);
+            for &id in &ledger.views {
+                let r = ledger.broker.view(id).unwrap();
+                if !admission.admit(r.backing.0, r.bytes, r.domain) {
+                    return 0;
+                }
+            }
+            u64::try_from(admission.broker.effective_surplus(required)).unwrap_or(0)
         } else {
             0
         };
@@ -346,25 +513,42 @@ impl ImageStageCache {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut stages = std::mem::take(&mut *guard);
         stages.require_prompt_hit = require_prompt_hit;
+        let idle = match stages.ledger.take() {
+            Some(ledger) => ledger,
+            None => stages.snapshot().ok_or("image lease capacity")?,
+        };
+        let (mut active, admitted) = idle.reserve(surplus);
         stages.budget = surplus;
-        if surplus < TEXT {
+        stages.admitted = admitted;
+        if admitted < Tier::Text {
             stages.pool = None;
             stages.text.clear();
         }
-        if surplus < TEXT + VAE {
+        if admitted < Tier::Decoder {
             stages.decoder = None;
         }
-        if !stages.can_keep_transformer()
+        if admitted < Tier::Transformer
             || (matches!(
                 stages.transformer,
                 Some(Transformer::NpuPacked(_, _, 1.., _, _))
-            ) && !stages.can_keep_split())
+            ) && admitted < Tier::Split)
         {
             stages.transformer = None;
         }
+        if admitted < Tier::Transformer {
+            stages.ideogram_w8 = None;
+        }
+        // Evicted owners are gone. Pin the surviving physical views
+        // until synchronous execution and device cleanup have finished.
+        if !active.checkout() {
+            return Err("image lease capacity".into());
+        }
+        stages.ledger = Some(active);
+        drop(idle);
         let result = job.run_stages(manifest, mode, cancel, &mut stages)?;
         if !cancel.load(Ordering::Relaxed) {
             stages.require_prompt_hit = false;
+            stages.ledger = stages.snapshot();
             *guard = stages;
         }
         Ok(result)
@@ -374,6 +558,24 @@ impl ImageStageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_modes_share_backings_and_retire_all_fences() {
+        let mut ledger = Ledger::new(4096);
+        assert!(ledger.admit(1, 3072, MemoryDomain::DmaBuf));
+        assert!(ledger.admit(2, 1024, MemoryDomain::HostRam));
+        assert!(ledger.checkout());
+        assert_eq!(ledger.broker.charged(), 4096);
+        let leases = ledger.views.clone();
+        ledger.retire();
+        assert!(leases
+            .into_iter()
+            .all(|id| ledger.broker.view(id).is_none()));
+        assert_eq!(ledger.broker.charged(), 0);
+        let (active, tier) = ledger.reserve(TEXT + VAE + DIT - 1);
+        assert!(tier == Tier::Decoder);
+        assert_eq!(active.broker.charged(), TEXT + VAE);
+    }
 
     #[test]
     fn warm_w8_shares_fast_turbo_but_requires_format_files_and_headroom() {
@@ -393,6 +595,7 @@ mod tests {
         let cache = ImageStageCache::default();
         let mut s = cache.0.lock().unwrap();
         s.budget = 18 << 30;
+        s.admitted = Tier::Split;
         let seed = |s: &mut Stages| {
             s.ideogram_w8 = Some(WarmIdeogram {
                 stamp: shard_key(&path).unwrap(),
@@ -403,6 +606,28 @@ mod tests {
             })
         };
         let m = manifest(Hmx::W8A8);
+        seed(&mut s);
+        s.ideogram_w8
+            .as_mut()
+            .unwrap()
+            .tensors
+            .insert("fixture".into(), (vec![8], vec![1.; 8]));
+        let bytes = s.resident_bytes();
+        assert!(bytes > 0);
+        for mode in ["turbo", "fast", "turbo"] {
+            let (_, warm) = s.take_ideogram(&m, mode, true, 4 << 30).unwrap();
+            assert!(warm.is_some());
+            s.ideogram_w8 = warm;
+            let idle = s.snapshot().unwrap();
+            assert_eq!(idle.broker.charged(), bytes);
+            let budget = TEXT + VAE + DIT;
+            let (mut active, tier) = idle.reserve(budget);
+            assert!(tier == Tier::Transformer);
+            assert!(active.checkout());
+            assert_eq!(active.broker.charged(), budget);
+            active.retire();
+            assert_eq!(active.broker.charged(), 0);
+        }
         for (mode, enabled, free, hit) in [
             ("fast", true, 12, true),
             ("fast", false, 20, false),
@@ -469,6 +694,7 @@ mod tests {
         stages.conditioning(key(0), value).unwrap();
         assert!(stages.text.is_empty());
         stages.budget = TEXT;
+        stages.admitted = Tier::Text;
         for i in 0..8 {
             stages.conditioning(key(i), value).unwrap();
         }
