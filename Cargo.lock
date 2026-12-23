@@ -2789,6 +2789,9 @@ name = "oxe-core"
 version = "0.9.8"
 dependencies = [
  "blake3",
+ "nix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2912,6 +2915,7 @@ name = "oxw"
 version = "0.9.8"
 dependencies = [
  "blake3",
+ "crc32fast",
  "gguf",
  "half",
  "kernels-sys",

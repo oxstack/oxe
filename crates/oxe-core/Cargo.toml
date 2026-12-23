@@ -7,3 +7,8 @@ publish.workspace = true
 
 [dependencies]
 blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["resource"] }

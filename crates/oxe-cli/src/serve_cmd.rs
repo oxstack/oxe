@@ -1025,7 +1025,7 @@ async fn chat(
                     return Some((Ok::<_, Infallible>(Frame::data(Bytes::from(out))), state));
                 }
                 if state.decoder.done() {
-                    state.finish_clean().await;
+                    state.finish_clean();
                     return None;
                 }
                 if state.finished {
@@ -1033,7 +1033,7 @@ async fn chat(
                 }
             }
             if state.decoder.done() {
-                state.finish_clean().await;
+                state.finish_clean();
                 return None;
             }
             let read = {
@@ -1050,7 +1050,7 @@ async fn chat(
             match read {
                 Ok(Ok(0)) => {
                     if state.decoder.complete() {
-                        state.finish_clean().await;
+                        state.finish_clean();
                     } else {
                         state.finish_error();
                     }
@@ -1062,9 +1062,8 @@ async fn chat(
                         state.finish_error();
                         return None;
                     }
-                    if state.decoder.done() {
-                        state.finish_clean().await;
-                    }
+                    // Return the final frame before collecting child telemetry.
+                    // The next poll observes decoder.done() above.
                     if !out.is_empty() {
                         return Some((Ok::<_, Infallible>(Frame::data(Bytes::from(out))), state));
                     }
@@ -1503,8 +1502,17 @@ struct UpstreamStream {
     finished: bool,
 }
 
+impl Drop for UpstreamStream {
+    fn drop(&mut self) {
+        // A downstream client can stop polling after the last data frame.
+        if !self.finished && self.decoder.done() {
+            self.finish_clean();
+        }
+    }
+}
+
 impl UpstreamStream {
-    async fn finish_clean(&mut self) {
+    fn finish_clean(&mut self) {
         self.finished = true;
         if self.keep_alive && self.decoder.clean_eof() {
             if let Some(stream) = self.stream.take() {
@@ -1523,41 +1531,19 @@ impl UpstreamStream {
         if let Some(active) = self.active.as_mut() {
             active.clean = true;
         }
-        // Pin the child until its completed decisions are collected. Concurrent
-        // streams share a cursor and coalesce snapshots taken after this finish.
-        if let Some((endpoint, log)) = self.decisions.take() {
+        // An image job owns its transient child until collection. Text
+        // telemetry must release the request slot and catalog immediately.
+        // The endpoint cursor coalesces concurrent snapshots.
+        if let (Some((endpoint, log)), Ok(runtime)) =
+            (self.decisions.take(), tokio::runtime::Handle::try_current())
+        {
+            let image = self.active.take().filter(|active| active.image.is_some());
+            let pid = self.pid;
             let finished_at = Instant::now();
-            let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                let mut cursor = endpoint.decision_cursor.lock().await;
-                if cursor.pid != self.pid {
-                    *cursor = DecisionCursor {
-                        pid: self.pid,
-                        ..Default::default()
-                    };
-                } else if cursor.collected_at.is_some_and(|at| at >= finished_at) {
-                    return Some(());
-                }
-                let after = (cursor.instance != 0 || cursor.seq != 0)
-                    .then_some((cursor.instance, cursor.seq));
-                let requested_at = Instant::now();
-                let body = Host::child_get(
-                    &endpoint,
-                    "/_control/v1/decisions?limit=256",
-                    2 << 20,
-                    after,
-                )
-                .await?;
-                let payload: Value = serde_json::from_slice(&body).ok()?;
-                let inst = payload["instance"].as_u64().unwrap_or(0);
-                if inst != 0 && inst != cursor.instance {
-                    cursor.instance = inst;
-                    cursor.seq = 0;
-                }
-                log.ingest(&payload, &mut cursor.seq);
-                cursor.collected_at = Some(requested_at);
-                Some(())
-            })
-            .await;
+            runtime.spawn(async move {
+                let _pin = image;
+                endpoint.collect_decisions(pid, finished_at, &log).await;
+            });
         }
         self.active.take();
     }
@@ -2063,7 +2049,7 @@ enum ServeError {
     Engine(String),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct DecisionCursor {
     pid: u32,
     instance: u64,
@@ -2077,6 +2063,50 @@ struct Endpoint {
     nemo: bool,
     port: u16,
     token: String,
+}
+
+impl Endpoint {
+    async fn collect_decisions(
+        &self,
+        pid: u32,
+        finished_at: Instant,
+        log: &server::decision::DecisionLog,
+    ) {
+        let mut cursor = self.decision_cursor.lock().await;
+        // A delayed task may run after a newer child was sampled.
+        if cursor.collected_at.is_some_and(|at| at >= finished_at) {
+            return;
+        }
+        let mut req_cursor = if cursor.pid == pid {
+            *cursor
+        } else {
+            DecisionCursor {
+                pid,
+                ..Default::default()
+            }
+        };
+        let after = (req_cursor.instance != 0 || req_cursor.seq != 0)
+            .then_some((req_cursor.instance, req_cursor.seq));
+        let requested_at = Instant::now();
+        let request = Host::child_get(self, "/_control/v1/decisions?limit=256", 2 << 20, after);
+        let Ok(Some(body)) = tokio::time::timeout(Duration::from_millis(250), request).await else {
+            return;
+        };
+        let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+            return;
+        };
+        if !payload["decisions"].is_array() {
+            return;
+        }
+        let inst = payload["instance"].as_u64().unwrap_or(0);
+        if inst != 0 && inst != req_cursor.instance {
+            req_cursor.instance = inst;
+            req_cursor.seq = 0;
+        }
+        log.ingest(&payload, &mut req_cursor.seq);
+        req_cursor.collected_at = Some(requested_at);
+        *cursor = req_cursor;
+    }
 }
 
 // Only live streams (and the FIFO head waiting for a slot) pin the supervisor
@@ -2156,7 +2186,9 @@ impl Drop for Active {
             let activity = self.activity.take().expect("active image");
             let lease = self.lease.take();
             // Even on disconnect, finish TERM and reap before admitting the next turn.
-            tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Handle::try_current().ok();
+            let park = park && runtime.is_some();
+            let cleanup = move || {
                 activity.0.pool.clear();
                 activity.0.clear_healthy();
                 let host = &activity.0;
@@ -2176,7 +2208,12 @@ impl Drop for Active {
                     .unwrap_or_else(|e| e.into_inner()) = None;
                 drop(activity);
                 drop(lease);
-            });
+            };
+            if let Some(runtime) = runtime {
+                runtime.spawn_blocking(cleanup);
+            } else {
+                cleanup();
+            }
         }
     }
 }
@@ -4343,6 +4380,122 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn failed_child_poll_preserves_previous_cursor() {
+        use super::*;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = Endpoint {
+            port: listener.local_addr().unwrap().port(),
+            token: String::new(),
+            nemo: false,
+            decision_cursor: Default::default(),
+        };
+        let mut cursor = endpoint.decision_cursor.lock().await;
+        *cursor = DecisionCursor {
+            pid: 2,
+            instance: 7,
+            seq: 11,
+            collected_at: None,
+        };
+        drop(cursor);
+        let log = server::decision::DecisionLog::default();
+        let reject = async {
+            drop(listener.accept().await.unwrap());
+        };
+        tokio::join!(endpoint.collect_decisions(3, Instant::now(), &log), reject);
+        let cursor = endpoint.decision_cursor.lock().await;
+        assert_eq!((cursor.pid, cursor.instance, cursor.seq), (2, 7, 11));
+        assert!(cursor.collected_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn drop_after_final_chunk_collects_and_parks_image() {
+        use super::*;
+        use oxe_supervisor::lifecycle::Policy;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let host = Arc::new(Host::new(long_context_config()).unwrap());
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let socket = connect_upstream(port).await.unwrap();
+        let _peer = listener.accept().await.unwrap();
+        let endpoint = Endpoint {
+            port,
+            token: String::new(),
+            nemo: false,
+            decision_cursor: Default::default(),
+        };
+        let log = Arc::new(server::decision::DecisionLog::default());
+        let active = Active {
+            activity: Some(Activity::new(&host, 1)),
+            _slot: None,
+            lease: None,
+            image: Some(ImageChild {
+                child: Lifecycle::new(1, Policy { idle_timeout: None }),
+                since: Instant::now(),
+                manifest: vec![1],
+            }),
+            cacheable: true,
+            clean: false,
+            pid: 42,
+        };
+        let mut state = UpstreamStream {
+            decisions: Some((endpoint.clone(), log.clone())),
+            prefix: None,
+            stream: Some(socket),
+            decoder: BodyDecoder::new(Framing::Chunked),
+            pending: vec![],
+            buf: vec![],
+            keep_alive: true,
+            port,
+            pid: 42,
+            pool: host.pool.clone(),
+            host: host.clone(),
+            active: Some(active),
+            finished: false,
+        };
+        let mut frame = Vec::new();
+        state
+            .decoder
+            .feed(b"2\r\nok\r\n0\r\n\r\n", &mut frame)
+            .unwrap();
+        assert_eq!(frame, b"ok");
+        drop(state); // no subsequent EOF poll
+        assert!(host.pool.take(port, 42).is_some());
+        assert_eq!(host.last_healthy.lock().unwrap().unwrap().0, 42);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut request = vec![];
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(client.read_u8().await.unwrap());
+            }
+            let body = r#"{"instance":7,"decisions":[{"seq":3,"kind":"text","mode":"strict"}]}"#;
+            client
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            while host.idle_image.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let cursor = endpoint.decision_cursor.lock().await;
+        assert_eq!((cursor.pid, cursor.instance, cursor.seq), (42, 7, 3));
+        assert_eq!(log.snapshot(1, 0)["decisions"][0]["kind"], "text");
+    }
 
     #[test]
     fn reports_only_dropped_names() {

@@ -2839,7 +2839,7 @@ impl DitBackend for FastModel<'_> {
             .filter(|s| s.n == n)
             .unwrap_or_else(|| AttnStore::new(self.heads, hd, n, self.cfg.attn_prec));
         let attn_mode = std::env::var("OXE_KLEIN_ATTN");
-        let fp16 = attn_mode.as_deref() == Ok("f16");
+        let fp16 = attn_mode.as_deref().is_ok_and(klein_f16);
         if store.hmx.is_none()
             && self.heads == 24
             && hd == 128
@@ -3004,8 +3004,17 @@ impl FastModel<'_> {
     }
 }
 
+fn klein_f16(mode: &str) -> bool {
+    mode.eq_ignore_ascii_case("f16")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn klein_attention_mode_is_case_insensitive() {
+        assert!(klein_f16("F16") && klein_f16("f16"));
+        assert!(!klein_f16("1") && !klein_f16("0"));
+    }
     use super::*;
 
     #[test]

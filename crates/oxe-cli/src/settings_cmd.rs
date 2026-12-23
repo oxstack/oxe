@@ -6,6 +6,7 @@ use oxe_control::settings::{index_help, TERMINALS, THEMES};
 fn help() -> String {
     format!(
         "usage: oxe settings [set endpoint|theme|terminal|{} VALUE]
+oxe settings plan [PATH] validates and displays a saved plan and fingerprint.
 oxe settings calibration [PATH] validates and displays a saved oxe.toml.
 endpoint uses a local HTTP origin. {} Switches accept true, false, on or off (online_distill accepts auto, on or off). Sharing is on by default.
 oxe settings unset latin_vocab_only restores the default (off).
@@ -26,6 +27,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if matches!(args,[cmd] if cmd=="reset-drafter") {
         let n = oxe_control::settings::reset_drafter().map_err(|e| e.to_string())?;
         println!("Removed {n} local learning files. Restart the engine to clear its memory.");
+        return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "plan") && args.len() <= 2 {
+        let default = oxe_control::settings::config().with_file_name("plan.json");
+        let path = args.get(1).map(std::path::Path::new).unwrap_or(&default);
+        let profile: oxe_core::calibrate::PlanProfile =
+            oxe_control::settings::read_calibration(path)
+                .map_err(|e| format!("Cannot read plan: {e}"))?;
+        println!("{profile}\nFingerprint {}", profile.fingerprint());
         return Ok(());
     }
     if args.first().is_some_and(|s| s == "calibration") && args.len() <= 2 {

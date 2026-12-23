@@ -605,6 +605,7 @@ where
     F: FnMut(crate::generate::Partial) -> bool + Send + 'static,
 {
     use std::sync::atomic::{AtomicBool, Ordering};
+    let clock = oxe_core::receipt::RequestClock::start();
     let queued = std::time::Instant::now();
     struct DropCancel(Arc<AtomicBool>, bool);
     impl Drop for DropCancel {
@@ -665,7 +666,7 @@ where
     });
     guard.1 = true;
     if let Ok(result) = &r {
-        crate::decision::record_text(&owner, &result.timings);
+        crate::decision::record_text(&owner, &result.timings, clock, false);
     }
     r
 }

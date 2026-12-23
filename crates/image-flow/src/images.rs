@@ -886,6 +886,7 @@ impl Job {
             _ => 0.,
         };
         let mut data = vec![];
+        let mut png_time = std::time::Duration::ZERO;
         #[cfg(target_arch = "aarch64")]
         let packed_cpu = threshold > 0. && std::arch::is_aarch64_feature_detected!("i8mm");
         #[cfg(not(target_arch = "aarch64"))]
@@ -1138,6 +1139,7 @@ impl Job {
                                 None => &source,
                             };
                             let weights = Interruptible { backend, cancel };
+                            let sampling = std::time::Instant::now();
                             let result = Sampling {
                                 graph: Graph::native(threads),
                                 weights: &weights,
@@ -1146,6 +1148,8 @@ impl Job {
                                 threshold,
                             }
                             .run(text, &packed, &grids, seed)?;
+                            stages.events.last_mut().unwrap()["sample_ms"] =
+                                json!(sampling.elapsed().as_secs_f64() * 1000.);
                             if let Some(mut hmx) = accelerated {
                                 if sample + 1 < self.n || (vae_hmx && !keep_host) {
                                     session = hmx.into_session().map(|s| (key.clone(), s));
@@ -1468,7 +1472,9 @@ impl Job {
                             model.enable_first_block_cache();
                         }
                         let load_ms = load.elapsed().as_secs_f64() * 1000.;
+                        let sampling = std::time::Instant::now();
                         let result = sample(&mut model)?;
+                        let sample_ms = sampling.elapsed().as_secs_f64() * 1000.;
                         if let Some(stats) = model.npu_stats() {
                             eprintln!(
                                 "klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.6} reserve_s={:.6} slots={} last_step_calls={} dsp_us={}",
@@ -1487,7 +1493,7 @@ impl Job {
                         let packed = model.into_packed();
                         stages
                             .events
-                            .push(json!({"stage":"dit","hit":hit,"ms":load_ms,"backend":if accelerated{"npu"}else{"cpu"}}));
+                            .push(json!({"stage":"dit","hit":hit,"ms":load_ms,"sample_ms":sample_ms,"backend":if accelerated{"npu"}else{"cpu"}}));
                         if retain {
                             let packed = Box::new(packed);
                             stages.transformer = Some(if accelerated {
@@ -1515,7 +1521,10 @@ impl Job {
                         }
                         stages.record("dit", hit, load);
                         stages.events.last_mut().unwrap()["backend"] = json!("cpu");
+                        let sampling = std::time::Instant::now();
                         let result = sample(&mut model)?;
+                        stages.events.last_mut().unwrap()["sample_ms"] =
+                            json!(sampling.elapsed().as_secs_f64() * 1000.);
                         if stages.can_keep_transformer() && bytes(transformer)? <= 5 << 30 {
                             model.clear_prompt();
                             stages.transformer =
@@ -1646,10 +1655,11 @@ impl Job {
             }
             let png = std::time::Instant::now();
             data.push(json!({"b64_json":STANDARD.encode(image_vae::png::encode_png(&rgb)?)}));
+            png_time += png.elapsed();
             profile_time("png", png);
         }
         Ok(
-            json!({"created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),"data":data,"oxe":{"stage_cache":std::mem::take(&mut stages.events),"mode":mode,"seed":self.seed,"steps":steps,"skips":skips,"rejected":rejected,"pruned_patches":pruned,"frozen_patches":frozen,"last_relative_l1":drift,"snapback":self.snapback}}),
+            json!({"created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),"data":data,"oxe":{"png_ms":png_time.as_secs_f64()*1000.,"stage_cache":std::mem::take(&mut stages.events),"mode":mode,"seed":self.seed,"steps":steps,"skips":skips,"rejected":rejected,"pruned_patches":pruned,"frozen_patches":frozen,"last_relative_l1":drift,"snapback":self.snapback}}),
         )
     }
 }

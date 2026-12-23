@@ -200,3 +200,157 @@ impl RouteReceipt<'_> {
             .unwrap_or_else(|e| panic!("route qualification failed: {e:?}"))
     }
 }
+
+/// Disjoint wall-clock buckets. Simultaneous work earns one overlap credit.
+/// Missing instrumentation stays unexplained.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CriticalPathLedger {
+    pub wall_ns: u64,
+    pub cpu_only_ns: u64,
+    pub dsp_only_ns: u64,
+    pub gpu_only_ns: u64,
+    pub storage_only_ns: u64,
+    pub concurrent_overlap_ns: u64,
+    pub sync_bubble_ns: u64,
+    pub page_faults_minor: u64,
+    pub page_faults_major: u64,
+}
+
+impl CriticalPathLedger {
+    pub const MAX_UNEXPLAINED_PCT: f64 = 0.5;
+    fn total(&self) -> u128 {
+        [
+            self.cpu_only_ns,
+            self.dsp_only_ns,
+            self.gpu_only_ns,
+            self.storage_only_ns,
+            self.concurrent_overlap_ns,
+            self.sync_bubble_ns,
+        ]
+        .into_iter()
+        .map(u128::from)
+        .sum()
+    }
+    pub fn accounted_ns(&self) -> u64 {
+        self.total().try_into().unwrap_or(u64::MAX)
+    }
+    pub fn unexplained_ns(&self) -> u64 {
+        self.wall_ns.saturating_sub(self.accounted_ns())
+    }
+    pub fn unexplained_pct(&self) -> f64 {
+        100. * self.unexplained_ns() as f64 / self.wall_ns.max(1) as f64
+    }
+    pub fn overcounted(&self) -> bool {
+        self.total() > u128::from(self.wall_ns)
+    }
+    pub fn meets_accounting_gate(&self, max_pct: f64) -> bool {
+        self.wall_ns > 0
+            && !self.overcounted()
+            && if max_pct == Self::MAX_UNEXPLAINED_PCT {
+                u128::from(self.unexplained_ns()) * 200 < u128::from(self.wall_ns)
+            } else {
+                max_pct.is_finite() && self.unexplained_pct() < max_pct
+            }
+    }
+}
+
+/// Aggregate and individual phase measurements use the same wire format.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RunReceipt {
+    pub ledger: CriticalPathLedger,
+    pub phases: Vec<PhaseCost>,
+}
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PhaseCost {
+    pub ledger: CriticalPathLedger,
+}
+
+#[derive(Clone, Copy)]
+pub struct RequestClock {
+    start: std::time::Instant,
+    faults: (u64, u64),
+}
+fn process_faults() -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use nix::sys::resource::{getrusage, UsageWho};
+        if let Ok(u) = getrusage(UsageWho::RUSAGE_SELF) {
+            return (
+                u.minor_page_faults().max(0) as u64,
+                u.major_page_faults().max(0) as u64,
+            );
+        }
+    }
+    (0, 0)
+}
+impl RequestClock {
+    pub fn start() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            faults: process_faults(),
+        }
+    }
+    /// Process counters include other requests executing concurrently.
+    pub fn finish(self) -> CriticalPathLedger {
+        let wall_ns = self
+            .start
+            .elapsed()
+            .as_nanos()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let (minor, major) = process_faults();
+        CriticalPathLedger {
+            wall_ns,
+            page_faults_minor: minor.saturating_sub(self.faults.0),
+            page_faults_major: major.saturating_sub(self.faults.1),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod accounting {
+    #[test]
+    fn exact_half_percent_near_u64_limit() {
+        let mut l = CriticalPathLedger {
+            wall_ns: 18_000_000_000_000_000_000,
+            ..Default::default()
+        };
+        l.cpu_only_ns = l.wall_ns - l.wall_ns / 200;
+        assert!(!l.meets_accounting_gate(0.5));
+        l.cpu_only_ns += 1;
+        assert!(l.meets_accounting_gate(0.5));
+    }
+    use super::*;
+    #[test]
+    fn exclusive_credit() {
+        let mut l = CriticalPathLedger {
+            wall_ns: 1000,
+            cpu_only_ns: 496,
+            concurrent_overlap_ns: 500,
+            ..Default::default()
+        };
+        assert_eq!(l.accounted_ns(), 996);
+        assert!(l.meets_accounting_gate(0.5));
+        l.cpu_only_ns -= 1;
+        assert_eq!(l.unexplained_pct(), 0.5);
+        assert!(!l.meets_accounting_gate(0.5));
+        l.gpu_only_ns = u64::MAX;
+        assert_eq!(l.accounted_ns(), u64::MAX);
+        assert_eq!(l.unexplained_ns(), 0);
+        l.wall_ns = u64::MAX;
+        assert!(!l.meets_accounting_gate(0.5));
+    }
+    #[test]
+    fn stable_wire() {
+        let r: RunReceipt = serde_json::from_str(r#"{"phases":[{}]}"#).unwrap();
+        assert_eq!(r.phases[0].ledger, r.ledger);
+        assert_eq!(
+            serde_json::to_string(&r.ledger).unwrap(),
+            r#"{"wall_ns":0,"cpu_only_ns":0,"dsp_only_ns":0,"gpu_only_ns":0,"storage_only_ns":0,"concurrent_overlap_ns":0,"sync_bubble_ns":0,"page_faults_minor":0,"page_faults_major":0}"#
+        );
+    }
+}

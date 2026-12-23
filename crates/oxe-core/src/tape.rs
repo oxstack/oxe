@@ -166,6 +166,41 @@ mod tests {
         assert_eq!(a[0], 12);
     }
     #[test]
+    #[ignore = "release timing, run alone"]
+    fn dispatch_ledger() {
+        use crate::receipt::{CriticalPathLedger, RequestClock};
+        use std::{hint::black_box, time::Instant};
+        const OPS: usize = 256;
+        const REPEATS: usize = 65536;
+        let mut builder = TapeBuilder::new(BOUNDS, OPS);
+        for i in 0..OPS {
+            let mut s = step(i as u32, i as u32 + 1);
+            s.run = |s, _| {
+                black_box(s.kernel);
+                Ok(())
+            };
+            builder.push(s).unwrap();
+        }
+        let tape = builder.build().unwrap();
+        let mut arena = [0; 2];
+        let clock = RequestClock::start();
+        let cpu = Instant::now();
+        for _ in 0..REPEATS {
+            black_box(&tape).execute(black_box(&mut arena)).unwrap();
+        }
+        let elapsed = cpu.elapsed();
+        let mut ledger = clock.finish();
+        ledger.cpu_only_ns = elapsed.as_nanos().try_into().unwrap();
+        let ns = ledger.cpu_only_ns as f64 / (OPS * REPEATS) as f64;
+        println!(
+            "ops={} dispatch={ns:.4} ns/op unexplained={:.6}% {ledger:?}",
+            OPS * REPEATS,
+            ledger.unexplained_pct()
+        );
+        assert!(ns < 1000.);
+        assert!(ledger.meets_accounting_gate(CriticalPathLedger::MAX_UNEXPLAINED_PCT));
+    }
+    #[test]
     fn malformed() {
         for (pair, error) in [
             ([step(2, 1), step(1, 2)], Error::Cycle),

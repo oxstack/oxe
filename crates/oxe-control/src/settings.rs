@@ -220,8 +220,11 @@ where
     T::Err: std::fmt::Display,
 {
     use std::io::{Error, ErrorKind, Write};
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     write!(tmp, "{config}")?;
     tmp.as_file().sync_all()?;
     if read_calibration::<T>(tmp.path())? != *config {
@@ -231,5 +234,17 @@ where
         ));
     }
     tmp.persist(path)?;
-    Ok(())
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[test]
+fn write_relative_calibration() {
+    // Reserve a unique bare name without changing the process working directory.
+    let file = tempfile::Builder::new()
+        .suffix("-plan.json")
+        .tempfile_in(".")
+        .unwrap();
+    let path = std::path::Path::new(file.path().file_name().unwrap());
+    write_calibration(path, &42u32).unwrap();
+    assert_eq!(read_calibration::<u32>(path).unwrap(), 42);
 }

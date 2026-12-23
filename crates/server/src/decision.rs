@@ -4,7 +4,7 @@
 use image_flow::images::Manifest;
 use oxe_core::{
     plan::*,
-    receipt::{Fallback, RouteReceipt, Stage},
+    receipt::{CriticalPathLedger, Fallback, RequestClock, RouteReceipt, Stage},
     Mode,
 };
 use serde_json::{json, Value};
@@ -81,8 +81,42 @@ impl Default for Ring {
     }
 }
 
-#[derive(Default)]
-pub struct DecisionLog(Mutex<Ring>);
+pub struct DecisionLog(Mutex<Ring>, Option<String>);
+impl Default for DecisionLog {
+    fn default() -> Self {
+        let path = oxe_control::settings::config().with_file_name("plan.json");
+        let fingerprint =
+            oxe_control::settings::read_calibration::<oxe_core::calibrate::PlanProfile>(&path)
+                .ok()
+                .map(|p| p.fingerprint());
+        Self(Mutex::default(), fingerprint)
+    }
+}
+
+fn complete(entry: &mut Value, l: CriticalPathLedger, profile: Option<&str>, rate: f64) {
+    let image = entry["kind"] == "image";
+    let r = &mut entry["receipt"];
+    r["ledger"] = json!(l);
+    if l.wall_ns == 0 || l.overcounted() {
+        r["status"] = "Incomplete".into();
+        return;
+    }
+    r["status"] = "Complete".into();
+    r["unexplained_pct"] = l.unexplained_pct().into();
+    if let Some(fp) = profile.filter(|x| x.len() == 64 && x.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        r["calibration_fingerprint"] = fp.into();
+    }
+    if image {
+        r["image_ms"] = (l.wall_ns as f64 / 1e6).into()
+    } else {
+        r["tok_per_s"] = rate.max(0.).into()
+    }
+}
+
+fn ns(ms: f64) -> u64 {
+    (ms * 1e6) as u64
+}
 
 impl DecisionLog {
     fn push(&self, mut entry: Value) {
@@ -146,16 +180,16 @@ impl DecisionLog {
             let Some(mode) = row["mode"].as_str().and_then(parse_mode) else {
                 continue;
             };
-            match row["kind"].as_str() {
+            let mut entry = match row["kind"].as_str() {
                 Some("text") => {
                     let r = &row["receipt"];
-                    self.push(text(
+                    text(
                         mode,
                         row["backend"].as_str(),
                         r["evaluated"].as_u64().unwrap_or(0),
                         r["generated"].as_u64().unwrap_or(0),
                         r["reused"].as_u64().unwrap_or(0),
-                    ));
+                    )
                 }
                 Some("image") => {
                     let Some(key) = row["plan_key"]
@@ -171,10 +205,24 @@ impl DecisionLog {
                     for (i, byte) in digest.iter_mut().enumerate() {
                         *byte = u8::from_str_radix(&key[2 * i..2 * i + 2], 16).unwrap();
                     }
-                    self.push(image_record(stages, mode, "warm", |_| PlanKey(digest)));
+                    image_record(stages, mode, "warm", |_| PlanKey(digest))
                 }
                 _ => continue,
+            };
+            let r = &row["receipt"];
+            if let Ok(l) = serde_json::from_value::<CriticalPathLedger>(r["ledger"].clone()) {
+                if r["status"] == "Complete"
+                    || (r["status"] == "Incomplete" && (l.wall_ns == 0 || l.overcounted()))
+                {
+                    complete(
+                        &mut entry,
+                        l,
+                        r["calibration_fingerprint"].as_str(),
+                        r["tok_per_s"].as_f64().unwrap_or_default(),
+                    );
+                }
             }
+            self.push(entry);
         }
         *cursor = max_seq;
     }
@@ -192,19 +240,53 @@ fn parse_mode(mode: &str) -> Option<Mode> {
 pub(crate) fn record_text<E: crate::engine::Engine>(
     state: &crate::service::State<E>,
     t: &crate::generate::Timings,
+    clock: RequestClock,
+    memo: bool,
 ) {
     let backend = state
         .cfg
         .engine_status
         .as_ref()
         .and_then(|s| s["active_backend"].as_str());
-    state.decisions.push(text(
+    let mut entry = text(
         parse_mode(t.mode).unwrap_or(Mode::Strict),
         backend,
         t.prompt_n as u64,
         t.predicted_n as u64,
         t.cache_n as u64,
-    ));
+    );
+    let mut l = clock.finish();
+    // Memo timing fields may describe the original computation.
+    if !memo {
+        l.sync_bubble_ns = ns(t.queue_ms + t.fair_wait_ms).min(l.wall_ns);
+        let prompt = ns(t.prompt_ms).min(l.unexplained_ns());
+        match entry["backend"].as_str() {
+            Some("cpu") => l.cpu_only_ns = prompt,
+            Some("npu") => l.dsp_only_ns = prompt,
+            Some("gpu") => l.gpu_only_ns = prompt,
+            _ => {}
+        }
+        if entry["backend"] == "cpu" {
+            l.cpu_only_ns += ns(t.predicted_ms).min(l.unexplained_ns());
+        }
+    }
+    let rate = text_rate(
+        t.predicted_n as f64,
+        if memo { 0. } else { t.predicted_ms },
+        l.wall_ns,
+    );
+    complete(&mut entry, l, state.decisions.1.as_deref(), rate);
+    state.decisions.push(entry);
+}
+
+fn text_rate(tokens: f64, predicted_ms: f64, wall_ns: u64) -> f64 {
+    if predicted_ms > 0. {
+        let rate = 1000. * tokens / predicted_ms;
+        if rate.is_finite() {
+            return rate;
+        }
+    }
+    tokens * 1e9 / wall_ns.max(1) as f64
 }
 
 fn text(mode: Mode, backend: Option<&str>, evaluated: u64, generated: u64, reused: u64) -> Value {
@@ -251,6 +333,7 @@ fn text(mode: Mode, backend: Option<&str>, evaluated: u64, generated: u64, reuse
     entry
 }
 pub(crate) fn attach(
+    clock: RequestClock,
     log: &DecisionLog,
     response: &mut Value,
     manifest: &Manifest,
@@ -280,7 +363,7 @@ pub(crate) fn attach(
         .unwrap_or_default();
     // A public route class, intentionally independent of private artifact
     // identity. Never use this telemetry digest as a weight or KV cache key.
-    let entry = image_record(events, mode, "hit", |mask| {
+    let mut entry = image_record(events, mode, "hit", |mask| {
         PlanSpec {
             artifact: ArtifactId([family; 32]),
             caps: DeviceCapsDigest([0; 32]),
@@ -298,6 +381,29 @@ pub(crate) fn attach(
         }
         .key()
     });
+    let mut l = clock.finish();
+    l.cpu_only_ns = ns(meta
+        .get("png_ms")
+        .and_then(Value::as_f64)
+        .unwrap_or_default())
+    .min(l.wall_ns);
+    for e in events.iter().take(32) {
+        // DiT cache lookup/load duration is independent of sampling.
+        let ms = match e["stage"].as_str() {
+            Some("encoder") if e["hit"] == false => &e["ms"],
+            Some("dit") => &e["sample_ms"],
+            Some("vae") => &e["decode_ms"],
+            _ => continue,
+        };
+        let elapsed = ns(ms.as_f64().unwrap_or_default()).min(l.unexplained_ns());
+        match e["backend"].as_str() {
+            Some("cpu") => l.cpu_only_ns += elapsed,
+            Some("gpu") => l.gpu_only_ns += elapsed,
+            Some("npu") => l.dsp_only_ns += elapsed,
+            _ => {}
+        }
+    }
+    complete(&mut entry, l, log.1.as_deref(), 0.);
     log.push(entry.clone());
     meta.insert("decision".into(), entry);
 }
@@ -401,6 +507,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completion_survives_allowlisted_ingestion() {
+        let mut entry = text(Mode::Strict, Some("cpu"), 5, 3, 0);
+        let ledger = CriticalPathLedger {
+            wall_ns: 10000,
+            cpu_only_ns: 9970,
+            page_faults_minor: 4,
+            ..Default::default()
+        };
+        let fingerprint = "a".repeat(64);
+        complete(&mut entry, ledger, Some(&fingerprint), 32.);
+        entry["seq"] = 1.into();
+        entry["receipt"]["ledger"]["private"] = "sensitive".into();
+        let log = DecisionLog::default();
+        let mut cursor = 0;
+        log.ingest(&json!({"decisions":[entry]}), &mut cursor);
+        let snapshot = log.snapshot(1, 0);
+        let r = &snapshot["decisions"][0]["receipt"];
+        assert_eq!(r["ledger"], json!(ledger));
+        assert_eq!(r["calibration_fingerprint"], fingerprint);
+        assert_eq!(r["tok_per_s"], 32.);
+        assert_eq!(r["unexplained_pct"], 0.3);
+        assert!(!snapshot.to_string().contains("sensitive"));
+    }
+
+    #[test]
+    fn subnormal_prediction_uses_wall_rate() {
+        assert_eq!(text_rate(3., f64::from_bits(1), 500_000_000), 6.);
+    }
+
+    #[test]
+    fn invalid_ledgers_cannot_claim_completion() {
+        for wall_ns in [0, 1] {
+            let mut row = text(Mode::Strict, Some("cpu"), 0, 1, 0);
+            row["seq"] = 1.into();
+            row["receipt"]["status"] = "Complete".into();
+            row["receipt"]["ledger"] = json!(CriticalPathLedger {
+                wall_ns,
+                cpu_only_ns: 2,
+                ..Default::default()
+            });
+            let log = DecisionLog::default();
+            log.ingest(&json!({"decisions":[row]}), &mut 0);
+            assert_eq!(
+                log.snapshot(1, 0)["decisions"][0]["receipt"]["status"],
+                "Incomplete"
+            );
+        }
+    }
+
+    #[test]
     fn concurrent_ring_keeps_newest_entries() {
         let log = DecisionLog::default();
         std::thread::scope(|scope| {
@@ -443,6 +599,7 @@ mod tests {
                 )
                 .unwrap();
             attach(
+                RequestClock::start(),
                 &DecisionLog::default(),
                 &mut response,
                 &Manifest::Test,
@@ -463,19 +620,42 @@ mod tests {
             vae: "secret".into(),
         };
         let mut value = json!({"oxe":{"prompt":"secret","stage_cache":[{"stage":"secret","hit":true},{"stage":"encoder","hit":true},{"stage":"dit","backend":"npu","hit":false},{"stage":"vae","backend":"secret","hit":false}]}});
-        attach(&DecisionLog::default(), &mut value, &manifest, 32, "fast");
+        attach(
+            RequestClock::start(),
+            &DecisionLog::default(),
+            &mut value,
+            &manifest,
+            32,
+            "fast",
+        );
         let record = value["oxe"]["decision"].clone();
         assert!(!record.to_string().contains("secret"));
         assert_eq!(record["version"], 1);
         assert_eq!(record["stages"][0]["backend"], "cache");
         assert_eq!(record["stages"][1]["backend"], "npu");
+        assert_eq!(record["receipt"]["status"], "Complete");
+        assert!(record["receipt"]["image_ms"].is_number());
         assert_eq!(record["receipt"]["fallback_reason"], "Incomplete");
         assert!(record["receipt"]["rpc_count"].is_null());
         assert_eq!(record["plan_key"].as_str().unwrap().len(), 64);
-        attach(&DecisionLog::default(), &mut value, &manifest, 32, "turbo");
+        attach(
+            RequestClock::start(),
+            &DecisionLog::default(),
+            &mut value,
+            &manifest,
+            32,
+            "turbo",
+        );
         assert_ne!(record["plan_key"], value["oxe"]["decision"]["plan_key"]);
         value["oxe"]["stage_cache"] = json!(vec![json!({"stage":"dit","hit":false}); 100]);
-        attach(&DecisionLog::default(), &mut value, &manifest, 32, "fast");
+        attach(
+            RequestClock::start(),
+            &DecisionLog::default(),
+            &mut value,
+            &manifest,
+            32,
+            "fast",
+        );
         assert_eq!(
             value["oxe"]["decision"]["stages"].as_array().unwrap().len(),
             32

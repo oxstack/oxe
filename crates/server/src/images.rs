@@ -99,6 +99,7 @@ impl Service {
             Ok(body) => body,
             Err((status, message)) => return error(status, message),
         };
+        let clock = oxe_core::receipt::RequestClock::start();
         let guard = Cancel(Arc::new(AtomicBool::new(false)));
         let cancel = guard.0.clone();
         let work = tokio::task::spawn_blocking(move || {
@@ -148,6 +149,7 @@ impl Service {
             match result {
                 Ok(mut v) => {
                     crate::decision::attach(
+                        clock,
                         &self.decisions,
                         &mut v,
                         &self.manifest,

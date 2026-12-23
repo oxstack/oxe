@@ -53,6 +53,28 @@ pub fn step(op: MacroOp, x: &mut [f32], workspace: &mut [f32]) -> Result<(), Err
                 }
                 numerator / denominator / (1. + (-v).exp())
             }
+            crate::family::GDN | crate::family::GDP => {
+                let decay = if op == crate::family::GDN { 0.5 } else { 0.25 };
+                src.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .take(row + 1)
+                    .fold(0., |carry, row| carry * decay + row[i])
+            }
+            crate::family::QSA => (v + src[idx.saturating_sub(8).max(i)]) / 2.,
+            crate::family::DSA => (v + src[i]) / 2.,
+            crate::family::QMOE | crate::family::NMOE => {
+                let swiglu = op == crate::family::QMOE;
+                (1..=if swiglu { 9 } else { 11 }).fold(v, |acc, e| {
+                    let z = v * (e as f32 * 0.03125);
+                    let activated = if swiglu {
+                        z / (1. + (-z).exp())
+                    } else {
+                        z.max(0.).powi(2)
+                    };
+                    acc + activated * v * 0.03125
+                })
+            }
             MacroOp::HyperConnChain => v + a[(i + 1) & 7] / 8.,
             MacroOp::MoEBlock {
                 routed: 16,

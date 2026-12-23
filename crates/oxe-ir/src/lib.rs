@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Bounded, synchronous macro-op pilot. Compilation owns all allocations.
+pub mod family;
 pub mod graph;
 pub mod lower;
 pub mod plan;

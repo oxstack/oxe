@@ -309,3 +309,95 @@ mod tests {
         assert!(sample.read_gb_s.is_finite() && sample.read_gb_s > 0. && sample.barrier_ns > 0.);
     }
 }
+
+/// Schema 1 recorded only the worker count. The CPU probe does not assume
+/// accelerator availability or an optimal software prefetch distance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlanProfile {
+    #[serde(default = "legacy_schema")]
+    pub schema: u8,
+    #[serde(alias = "workers")]
+    pub core_team: usize,
+    #[serde(default)]
+    pub ycol_3pd: bool,
+    #[serde(default)]
+    pub prfm_distance_bytes: u32,
+    #[serde(default)]
+    pub gpu_cpu_split_pct: u8,
+}
+fn legacy_schema() -> u8 {
+    1
+}
+impl PlanProfile {
+    pub fn measured(report: &CalibrationReport) -> Self {
+        Self {
+            schema: 2,
+            core_team: report.config.workers.get(),
+            ycol_3pd: false,
+            prfm_distance_bytes: 0,
+            gpu_cpu_split_pct: 0,
+        }
+    }
+    pub fn split_rows(&self, rows: u64) -> u64 {
+        ((u128::from(rows) * u128::from(self.gpu_cpu_split_pct.min(50)) / 100) as u64) / 128 * 128
+    }
+    pub fn fingerprint(&self) -> String {
+        blake3::hash(self.to_string().as_bytes())
+            .to_hex()
+            .to_string()
+    }
+}
+impl std::fmt::Display for PlanProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&serde_json::to_string(self).map_err(|_| std::fmt::Error)?)
+    }
+}
+impl std::str::FromStr for PlanProfile {
+    type Err = io::Error;
+    fn from_str(s: &str) -> io::Result<Self> {
+        let p: Self = serde_json::from_str(s)?;
+        let distance = p.prfm_distance_bytes;
+        if !(1..=2).contains(&p.schema)
+            || !(1..=1024).contains(&p.core_team)
+            || p.gpu_cpu_split_pct > 50
+            || distance > 65536
+            || !(distance.is_power_of_two() || distance.is_multiple_of(64))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "invalid plan: schema must be 1 or 2, core_team 1..=1024, gpu_cpu_split_pct 0..=50, prfm_distance_bytes 0..=65536 (power of two or multiple of 64)"));
+        }
+        Ok(p)
+    }
+}
+#[test]
+fn plan_schema() {
+    let mut p: PlanProfile = r#"{"workers":7}"#.parse().unwrap();
+    assert_eq!((p.schema, p.core_team, p.gpu_cpu_split_pct), (1, 7, 0));
+    p.schema = 2;
+    p.gpu_cpu_split_pct = 50;
+    p.ycol_3pd = true;
+    p.prfm_distance_bytes = 256;
+    assert_eq!(p.split_rows(511), 128);
+    assert_eq!(p.to_string().parse::<PlanProfile>().unwrap(), p);
+    for (team, distance, valid) in [
+        (0, 0, false),
+        (1025, 0, false),
+        (1024, 65536, true),
+        (1, 192, true),
+        (1, 32, true),
+        (1, 96, false),
+        (1, 131072, false),
+    ] {
+        let candidate = PlanProfile {
+            core_team: team,
+            prfm_distance_bytes: distance,
+            ..p
+        };
+        assert_eq!(candidate.to_string().parse::<PlanProfile>().is_ok(), valid);
+    }
+    p.gpu_cpu_split_pct = 51;
+    assert!(p.to_string().parse::<PlanProfile>().is_err());
+    p.schema = 3;
+    p.gpu_cpu_split_pct = 0;
+    assert!(p.to_string().parse::<PlanProfile>().is_err());
+}
