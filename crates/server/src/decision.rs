@@ -96,8 +96,12 @@ impl Default for DecisionLog {
 fn complete(entry: &mut Value, l: CriticalPathLedger, profile: Option<&str>, rate: f64) {
     let image = entry["kind"] == "image";
     let r = &mut entry["receipt"];
-    r["status"] = "Complete".into();
     r["ledger"] = json!(l);
+    if l.wall_ns == 0 || l.overcounted() {
+        r["status"] = "Incomplete".into();
+        return;
+    }
+    r["status"] = "Complete".into();
     r["unexplained_pct"] = l.unexplained_pct().into();
     if let Some(fp) = profile.filter(|x| x.len() == 64 && x.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -206,8 +210,10 @@ impl DecisionLog {
                 _ => continue,
             };
             let r = &row["receipt"];
-            if r["status"] == "Complete" {
-                if let Ok(l) = serde_json::from_value::<CriticalPathLedger>(r["ledger"].clone()) {
+            if let Ok(l) = serde_json::from_value::<CriticalPathLedger>(r["ledger"].clone()) {
+                if r["status"] == "Complete"
+                    || (r["status"] == "Incomplete" && (l.wall_ns == 0 || l.overcounted()))
+                {
                     complete(
                         &mut entry,
                         l,
@@ -264,13 +270,23 @@ pub(crate) fn record_text<E: crate::engine::Engine>(
             l.cpu_only_ns += ns(t.predicted_ms).min(l.unexplained_ns());
         }
     }
-    let rate = if !memo && t.predicted_ms > 0. {
-        1000. * t.predicted_n as f64 / t.predicted_ms
-    } else {
-        t.predicted_n as f64 * 1e9 / l.wall_ns.max(1) as f64
-    };
+    let rate = text_rate(
+        t.predicted_n as f64,
+        if memo { 0. } else { t.predicted_ms },
+        l.wall_ns,
+    );
     complete(&mut entry, l, state.decisions.1.as_deref(), rate);
     state.decisions.push(entry);
+}
+
+fn text_rate(tokens: f64, predicted_ms: f64, wall_ns: u64) -> f64 {
+    if predicted_ms > 0. {
+        let rate = 1000. * tokens / predicted_ms;
+        if rate.is_finite() {
+            return rate;
+        }
+    }
+    tokens * 1e9 / wall_ns.max(1) as f64
 }
 
 fn text(mode: Mode, backend: Option<&str>, evaluated: u64, generated: u64, reused: u64) -> Value {
@@ -513,6 +529,31 @@ mod tests {
         assert_eq!(r["tok_per_s"], 32.);
         assert_eq!(r["unexplained_pct"], 0.3);
         assert!(!snapshot.to_string().contains("sensitive"));
+    }
+
+    #[test]
+    fn subnormal_prediction_uses_wall_rate() {
+        assert_eq!(text_rate(3., f64::from_bits(1), 500_000_000), 6.);
+    }
+
+    #[test]
+    fn invalid_ledgers_cannot_claim_completion() {
+        for wall_ns in [0, 1] {
+            let mut row = text(Mode::Strict, Some("cpu"), 0, 1, 0);
+            row["seq"] = 1.into();
+            row["receipt"]["status"] = "Complete".into();
+            row["receipt"]["ledger"] = json!(CriticalPathLedger {
+                wall_ns,
+                cpu_only_ns: 2,
+                ..Default::default()
+            });
+            let log = DecisionLog::default();
+            log.ingest(&json!({"decisions":[row]}), &mut 0);
+            assert_eq!(
+                log.snapshot(1, 0)["decisions"][0]["receipt"]["status"],
+                "Incomplete"
+            );
+        }
     }
 
     #[test]

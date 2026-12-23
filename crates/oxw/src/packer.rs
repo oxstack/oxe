@@ -262,7 +262,6 @@ impl Oxf3Root {
             Layout::GpuVec4Aligned | Layout::HmxV73Tile => (Dtype::Q4K, 256, 128, 16),
             Layout::OryonSmmla => (Dtype::I8, 8, 8, 0),
             Layout::Mxfp4PlusEmax => (Dtype::Mxfp4, 32, 16, 1),
-            _ => return Err("unimplemented kernel layout".into()),
         };
         ensure(
             t.dtype == dtype
@@ -327,7 +326,12 @@ pub fn verify(file: &mut File, source: Digest) -> Result<(Oxf3Root, u64)> {
 pub fn verified_panel(mut mapping: &[u8], source: Digest) -> Result<(Oxf3Root, &[u8])> {
     let len = mapping.len() as u64;
     let (root, _) = header(&mut mapping, len, source)?;
-    ensure(mapping.as_ptr().align_offset(16) == 0)?;
+    ensure(
+        mapping
+            .as_ptr()
+            .align_offset(root.extent.alignment.max(16) as usize)
+            == 0,
+    )?;
     payload(&root, mapping)?;
     Ok((root, mapping))
 }

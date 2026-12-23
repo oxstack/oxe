@@ -375,7 +375,14 @@ pub fn decisions(args: &[String]) -> Result<(), String> {
             _ => "cold".to_owned(),
         };
         let r = &row["receipt"];
-        if r["status"] == "Complete" {
+        let ledger =
+            serde_json::from_value::<oxe_core::receipt::CriticalPathLedger>(r["ledger"].clone())
+                .ok();
+        if ledger.as_ref().is_some_and(|l| l.wall_ns == 0) {
+            state.push_str(" incomplete (missing wall time)");
+        } else if ledger.as_ref().is_some_and(|l| l.overcounted()) {
+            state.push_str(" incomplete (overcounted)");
+        } else if let Some(ledger) = ledger.filter(|_| r["status"] == "Complete") {
             let (value, unit) = if let Some(ms) = r["image_ms"].as_f64() {
                 (ms, "ms")
             } else {
@@ -383,7 +390,7 @@ pub fn decisions(args: &[String]) -> Result<(), String> {
             };
             state.push_str(&format!(
                 " Complete {value:.2} {unit} {:.3}% unexplained",
-                r["unexplained_pct"].as_f64().unwrap_or_default()
+                ledger.unexplained_pct()
             ));
             if let Some(fp) = r["calibration_fingerprint"].as_str() {
                 state.push_str(&format!(" profile {fp}"));

@@ -241,11 +241,17 @@ impl CriticalPathLedger {
     pub fn unexplained_pct(&self) -> f64 {
         100. * self.unexplained_ns() as f64 / self.wall_ns.max(1) as f64
     }
+    pub fn overcounted(&self) -> bool {
+        self.total() > u128::from(self.wall_ns)
+    }
     pub fn meets_accounting_gate(&self, max_pct: f64) -> bool {
         self.wall_ns > 0
-            && self.total() <= u128::from(self.wall_ns)
-            && max_pct.is_finite()
-            && self.unexplained_pct() < max_pct
+            && !self.overcounted()
+            && if max_pct == Self::MAX_UNEXPLAINED_PCT {
+                u128::from(self.unexplained_ns()) * 200 < u128::from(self.wall_ns)
+            } else {
+                max_pct.is_finite() && self.unexplained_pct() < max_pct
+            }
     }
 }
 
@@ -307,6 +313,17 @@ impl RequestClock {
 
 #[cfg(test)]
 mod accounting {
+    #[test]
+    fn exact_half_percent_near_u64_limit() {
+        let mut l = CriticalPathLedger {
+            wall_ns: 18_000_000_000_000_000_000,
+            ..Default::default()
+        };
+        l.cpu_only_ns = l.wall_ns - l.wall_ns / 200;
+        assert!(!l.meets_accounting_gate(0.5));
+        l.cpu_only_ns += 1;
+        assert!(l.meets_accounting_gate(0.5));
+    }
     use super::*;
     #[test]
     fn exclusive_credit() {
