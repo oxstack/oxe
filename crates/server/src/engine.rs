@@ -552,8 +552,9 @@ pub trait Engine: Send + 'static {
     fn linear_capable(&self) -> bool {
         self.triple_capable()
     }
+    /// Maximum external proposals, excluding the target-selected anchor.
     fn linear_draft_limit(&self) -> usize {
-        24
+        15
     }
     /// As for decode_triple, with a variable number of proposed tokens.
     fn decode_linear(

@@ -1352,6 +1352,8 @@ fn adaptive_and_rewind_settings() {
 #[test]
 fn boolean_switches() {
     for key in [
+        "OXE_SPEC_SERIES",
+        "OXE_NEMO_CURATED",
         "OXE_NPU_FULL_HOT",
         "OXE_NEMO_EXPERT_RENDEZVOUS",
         "OXE_QWEN4_HYBRID_COHORT",

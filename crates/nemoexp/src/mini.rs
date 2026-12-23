@@ -6001,17 +6001,127 @@ fn ultra_wide_copy_replay() {
 }
 
 #[test]
-fn curated_groups_survive_prompt_resets() {
+fn curated_groups_survive_churn_without_widening_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tensors = fixtures().0;
+    let shape = Shape { vocab: 256, ..S };
+    for key in ["tok_embeddings.weight", "output.weight"] {
+        let (dims, _, data) = tensors.get_mut(key).unwrap();
+        dims[0] = shape.vocab;
+        *data = data.repeat(shape.vocab / S.vocab);
+    }
+    write_st(dir.path(), tensors);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let plan = files.plan(&desc, shape, true, Q8).unwrap();
+    let head = &plan.root.m["output"];
+    let mut list = AdaptiveDraftShortlist::with_budget(head, 32)
+        .unwrap()
+        .unwrap();
+    // Warm the thread pool before measuring per-round shortlist work.
+    list.argmax_subset(head, &[0.; S.d]).unwrap();
+    let before = crate::test_alloc::local_count();
+    list.curate(&[u32::MAX, 256, 7, 252, 255, 31, 240]);
+    for prompt in [&[9, 8][..], &[], &[11, 4, 7]] {
+        list.reset(prompt);
+        for id in 32..224 {
+            list.observe(&[id, 256, u32::MAX]);
+            assert!(list.contains(id));
+            assert!(list.contains(31));
+            assert!(list.contains(255));
+            assert!(!list.contains(240));
+        }
+        assert_eq!((0..256).filter(|&id| list.contains(id)).count(), 32);
+        assert_eq!(list.argmax_subset(head, &[0.; S.d]).unwrap().0, 0);
+    }
+    list.curate(&[]);
+    list.reset(&[]);
+    assert!(!list.contains(255));
+    assert!((0..32).all(|id| list.contains(id)));
+    assert_eq!(crate::test_alloc::local_count(), before);
+}
+
+#[test]
+fn shortlist_empty_invalid_and_tiny_inputs() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let e = model(dir.path(), 80, Q8);
     let head = &e.graph.shared.plan.root.m["output"];
-    let mut list = AdaptiveDraftShortlist::new(head, 16);
-    list.curate(&[u32::MAX, 15, 15], head.rows);
-    for prompt in [&[9, 8][..], &[], &[11, 4, 7]] {
-        list.reset(prompt);
-        assert!(list.contains(15));
-        assert_eq!(list.rows(), 16);
-        assert!(list.argmax_subset(head, &[0.; S.d]).is_ok());
+    for rows in [0, 16, 20, 32768] {
+        assert!(AdaptiveDraftShortlist::with_budget(head, rows)
+            .unwrap()
+            .is_none());
+    }
+    for rows in [2, 4, 7, 9, usize::MAX] {
+        assert!(AdaptiveDraftShortlist::with_budget(head, rows).is_err());
+    }
+    let mut list = AdaptiveDraftShortlist::with_budget(head, 8)
+        .unwrap()
+        .unwrap();
+    list.curate(&[15; 300]);
+    list.reset(&[u32::MAX, 16, 255]);
+    list.learn(&[]);
+    list.learn(&[f32::NAN; 16]);
+    assert!(!list.contains(u32::MAX));
+    assert!(!list.contains(16));
+    assert!(!list.contains(15));
+    list.observe(&[15, 8]);
+    assert!(list.contains(0));
+    assert!(list.contains(8));
+    assert!(!list.contains(15));
+    assert_eq!(list.rows(), 8);
+    assert_eq!(list.argmax_subset(head, &[0.; S.d]).unwrap().0, 0);
+}
+
+#[test]
+fn sequential_veto_and_copy_bypass_preserve_target_and_mtp_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tensors = fixtures().0;
+    tensors.get_mut("output.weight").unwrap().2.fill(0);
+    write_st(dir.path(), tensors);
+    let mut spec = model(dir.path(), 256, Q8);
+    let mut plain = spec.shared().new_session().unwrap();
+    for allow in 0..=3 {
+        for e in [&mut spec, &mut plain] {
+            e.reset();
+            e.begin_request();
+            e.draft_vocab = 1;
+            e.draft_conf = Some(0.9);
+            e.prefill(&[3, 4, 5]).unwrap();
+        }
+        let mut offers = 0;
+        let (extra, rows) = spec
+            .burst_gated(
+                7,
+                (&[], false),
+                3,
+                |_, _| panic!("unexpected tail"),
+                |id, p, cap| {
+                    assert_eq!((id, p, cap), (0, 1., 3));
+                    offers += 1;
+                    offers <= allow
+                },
+            )
+            .unwrap();
+        assert_eq!(offers, (allow + 1).min(3));
+        assert_eq!(extra, vec![0; allow]);
+        for (&id, row) in [7, 0, 0, 0].iter().zip(&rows) {
+            assert_eq!(bits(row), bits(&plain.decode(id).unwrap()));
+        }
+        assert_serial_and_next_draft(&mut spec, &mut plain);
+
+        let (extra, rows) = spec
+            .burst_gated(
+                2,
+                (&[0, 0, 9], false),
+                3,
+                |_, _| panic!("copy launched tail"),
+                |_, _, _| panic!("copy launched MTP"),
+            )
+            .unwrap();
+        assert_eq!(extra, [0, 0]);
+        for (&id, row) in [2, 0, 0].iter().zip(&rows) {
+            assert_eq!(bits(row), bits(&plain.decode(id).unwrap()));
+        }
+        assert_serial_and_next_draft(&mut spec, &mut plain);
     }
 }

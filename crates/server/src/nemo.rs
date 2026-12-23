@@ -278,10 +278,11 @@ impl Nano {
     fn burst(&mut self, token: u32, proposal: Option<&[u32]>) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
         let base = self.n_past();
         let gate = self.inner.row_gate();
-        let mut draft = proposal.map_or_else(
-            || copy_proposal(&self.sam, token, self.depth),
-            <[u32]>::to_vec,
-        );
+        let mut draft = if proposal.is_none() {
+            copy_proposal(&self.sam, token, self.depth)
+        } else {
+            Vec::new()
+        };
         // Only propose IDs. The burst verifier still owns every committed row.
         if proposal.is_none() && draft.is_empty() && self.depth >= 3 {
             if let Some(scope) = &self.scope {
@@ -301,7 +302,7 @@ impl Nano {
                 }
             }
         }
-        let episodic = draft.is_empty() && self.episodes.memory.is_enabled();
+        let episodic = proposal.is_none() && draft.is_empty() && self.episodes.memory.is_enabled();
         if episodic {
             draft = self.episodes.chain(
                 self.inner.tokens(),
@@ -315,7 +316,7 @@ impl Nano {
             .inner
             .burst_gated(
                 token,
-                (&draft, episodic && !draft.is_empty()),
+                (proposal.unwrap_or(&draft), episodic && !draft.is_empty()),
                 self.depth,
                 |prefix, cap| {
                     let tail = fused_tail(&self.sam, prefix, cap);
@@ -688,7 +689,7 @@ impl Engine for Nano {
         self.burst(token, None).map(Some)
     }
     fn linear_draft_limit(&self) -> usize {
-        32.min(nemoexp::MAX_VERIFY_ROWS - 1)
+        oxe_core::spec_policy::MAX_DRAFT.min(nemoexp::MAX_VERIFY_ROWS - 1)
     }
     fn linear_capable(&self) -> bool {
         self.max_depth > 0
