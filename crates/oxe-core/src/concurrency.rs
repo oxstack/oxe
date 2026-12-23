@@ -40,7 +40,10 @@ impl ConcurrencyController {
         self.rate = ewma(self.rate, f.tokens as f64 / f.elapsed_us as f64);
         // L = aggregate tokens/us * allowed residence time per token.
         let target = (self.rate * self.itl as f64).ceil() as usize;
-        if f.itl_us > self.itl || f.ttft_us.is_some_and(|t| t > self.ttft) {
+        if self.latency > self.itl as f64
+            || f.itl_us >= self.itl.saturating_mul(2)
+            || f.ttft_us.is_some_and(|t| t > self.ttft)
+        {
             self.limit = (self.limit / 2).max(1);
         } else if f.queued && self.latency <= self.itl as f64 && self.limit < target {
             self.limit = self.limit.saturating_add(1).min(self.max);

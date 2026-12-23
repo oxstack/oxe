@@ -32,7 +32,7 @@ impl Driver {
         self.controller.limit()
     }
     pub fn fits(&mut self, active: usize, reserved: usize, needed: usize) -> bool {
-        active < self.limit() && self.controller.admits(active, rss(), reserved, needed)
+        self.controller.admits(active, rss(), reserved, needed)
     }
     pub fn tick_at(&mut self, slots: &mut [ActiveSlot], queued: bool, now: Instant) {
         if slots.is_empty() {
@@ -40,6 +40,7 @@ impl Driver {
             return;
         }
         let previous = self.previous.replace(now);
+        let Some(t) = previous else { return };
         let mut tokens = 0;
         let mut ttft = None;
         for slot in slots {
@@ -50,7 +51,6 @@ impl Driver {
             tokens += slot.n_decoded.saturating_sub(slot.sampled_n);
             slot.sampled_n = slot.n_decoded;
         }
-        let Some(t) = previous else { return };
         let elapsed_us = now
             .duration_since(t)
             .as_micros()

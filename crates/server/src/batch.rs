@@ -2041,14 +2041,21 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             }
             if let Some(driver) = feedback.as_mut() {
                 let target = request_limit(&req, n_ctx);
-                let need = crate::cow_pool::resident(oxe.core_engine(), target)
+                let extra_pos = target.saturating_sub(oxe.core_engine().private_kv_positions());
+                let need = crate::cow_pool::resident(oxe.core_engine(), extra_pos)
                     .saturating_add(history_bytes(target, req.gp.n_probs))
                     .saturating_add(oxe.additional_scratch_bytes(1));
                 if !driver.fits(0, 0, need) {
-                    let _ = req.done_tx.send(Err(GenError::Engine(EngineError(
-                        "adaptive batch memory ceiling".into(),
-                    ))));
-                    continue;
+                    slot_pool.clear();
+                    if !oxe.cow_pool.is_empty() {
+                        oxe.cow_pool.clear();
+                    }
+                    if !driver.fits(0, 0, need) {
+                        let _ = req.done_tx.send(Err(GenError::Engine(EngineError(
+                            "adaptive batch memory ceiling".into(),
+                        ))));
+                        continue;
+                    }
                 }
             }
             // Serial-only policies apply just as much when peers are queued.

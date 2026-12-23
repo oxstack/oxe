@@ -2541,6 +2541,11 @@ impl OxeEngine {
         self.set_fast_mode(FastMode::Strict);
         let growth = self.kv_growth.take();
         self.eng.swap_slot_kv(&mut slot.kv);
+        #[cfg(feature = "npu-device")]
+        let result = self
+            .enter_prompt()
+            .and_then(|()| self.prefill(&prompt[start..]).map(<[f32]>::to_vec));
+        #[cfg(not(feature = "npu-device"))]
         let result = self.prefill(&prompt[start..]).map(<[f32]>::to_vec);
         self.eng.swap_slot_kv(&mut slot.kv);
         self.kv_growth = growth;

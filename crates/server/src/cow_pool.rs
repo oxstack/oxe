@@ -126,7 +126,7 @@ impl Request<'_> {
 // outlive an image as a usable mapping. Always recheck scope, call
 // schedule and exact token equality before handing out a private view.
 #[derive(PartialEq, Eq)]
-struct Scope(crate::workspace_sam::WorkspaceSamKey, usize, bool);
+struct Scope(crate::workspace_sam::WorkspaceSamKey, usize, usize, bool);
 impl CheckpointIdentity for Scope {
     fn strict(&self) -> bool {
         true
@@ -134,7 +134,12 @@ impl CheckpointIdentity for Scope {
 }
 impl Request<'_> {
     fn identity(&self) -> Scope {
-        Scope(self.scope.key.clone(), self.ubatch, self.strict_tail)
+        Scope(
+            self.scope.key.clone(),
+            Arc::as_ptr(&self.scope.store) as usize,
+            self.ubatch,
+            self.strict_tail,
+        )
     }
 }
 struct ImageId;

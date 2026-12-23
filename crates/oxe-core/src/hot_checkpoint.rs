@@ -35,9 +35,13 @@ struct Entry<T, I> {
     bytes: usize,
     state: Arc<T>,
 }
-impl<T, I> Entry<T, I> {
+impl<T, I: CheckpointIdentity> Entry<T, I> {
     fn clean(&self) -> bool {
-        self.fast_taint_pos.is_none_or(|p| self.pos <= p)
+        if self.identity.strict() {
+            self.fast_taint_pos.is_none_or(|p| self.pos <= p)
+        } else {
+            self.fast_taint_pos.is_some_and(|p| self.pos <= p)
+        }
     }
 }
 pub struct HotCheckpointPool<T, I = IdentityKey> {
@@ -181,18 +185,31 @@ mod tests {
             assert!(pool.restore_to_prefix(id, &d, true).is_none());
         }
     }
+    const STRICT_ID: IdentityKey = IdentityKey {
+        mode: Mode::Strict,
+        ..ID
+    };
+    #[test]
+    fn untagged_fast_rejected_for_strict() {
+        let d = Digests::compute(&[1; 128]);
+        let mut p = HotCheckpointPool::new(64);
+        assert!(p.insert(ID, &d, 64, None, 8, Arc::new(1)));
+        assert!(p.restore_to_prefix(ID, &d, true).is_none());
+        assert_eq!(p.persistable(ID).count(), 0);
+        assert_eq!(p.restore_to_prefix(ID, &d, false).unwrap().0, 64);
+    }
     #[test]
     fn lru() {
         let d = Digests::compute(&[1; 192]);
         let mut p = HotCheckpointPool::new(16);
         let victim = Arc::new(2);
         let weak = Arc::downgrade(&victim);
-        p.insert(ID, &d, 64, None, 8, Arc::new(1));
-        p.insert(ID, &d, 128, None, 8, victim);
-        p.restore_to_prefix(ID, &Digests::compute(&[1; 64]), true)
+        p.insert(STRICT_ID, &d, 64, None, 8, Arc::new(1));
+        p.insert(STRICT_ID, &d, 128, None, 8, victim);
+        p.restore_to_prefix(STRICT_ID, &Digests::compute(&[1; 64]), true)
             .unwrap();
-        assert!(!p.insert(ID, &d, 192, None, 17, Arc::new(3)));
-        p.insert(ID, &d, 192, None, 8, Arc::new(3));
+        assert!(!p.insert(STRICT_ID, &d, 192, None, 17, Arc::new(3)));
+        p.insert(STRICT_ID, &d, 192, None, 8, Arc::new(3));
         assert_eq!(p.bytes(), 16);
         assert!(weak.upgrade().is_none());
     }
@@ -202,12 +219,12 @@ mod tests {
         let d = Digests::compute(&tokens);
         let mut pool = HotCheckpointPool::new(4096);
         for i in 1..=100 {
-            pool.insert(ID, &d, i * 64, None, 8, Arc::new(i));
+            pool.insert(STRICT_ID, &d, i * 64, None, 8, Arc::new(i));
         }
         assert_eq!(pool.bytes(), 64 * 8);
         tokens[6000] = 8;
         let hit = pool
-            .restore_to_prefix(ID, &Digests::compute(&tokens), true)
+            .restore_to_prefix(STRICT_ID, &Digests::compute(&tokens), true)
             .unwrap();
         assert_eq!(*hit.1, 93);
     }
