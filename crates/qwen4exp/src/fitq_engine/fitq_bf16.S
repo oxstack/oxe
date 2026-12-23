@@ -223,35 +223,26 @@ fitq_bf16_decode:
 .irp reg,16,17,18,19,20,21,22,23
     movi v\reg\().4s,#0
 .endr
-.macro decode_k lane
-    ldr q5,[x0],#16
+// Pair reads on each of the four independent weight streams. Carry
+// the odd K panel in caller-saved registers. Never read past a scalar tail.
+.macro panel_k ptr,next,lo,hi,lane,paired
+    .if !\paired
+        ldr q5,[\ptr],#16
+    .elseif (\lane % 2) == 0
+        ldp q5,q\next,[\ptr]
+        add \ptr,\ptr,#32
+    .else
+        mov v5.16b,v\next\().16b
+    .endif
     shll v0.4s,v5.4h,#16
     shll2 v1.4s,v5.8h,#16
-    fmul v3.4s,v0.4s,v2.s[\lane]
-    fmul v4.4s,v1.4s,v2.s[\lane]
-    fadd v16.4s,v16.4s,v3.4s
-    fadd v17.4s,v17.4s,v4.4s
-    ldr q5,[x4],#16
-    shll v0.4s,v5.4h,#16
-    shll2 v1.4s,v5.8h,#16
-    fmul v3.4s,v0.4s,v2.s[\lane]
-    fmul v4.4s,v1.4s,v2.s[\lane]
-    fadd v18.4s,v18.4s,v3.4s
-    fadd v19.4s,v19.4s,v4.4s
-    ldr q5,[x5],#16
-    shll v0.4s,v5.4h,#16
-    shll2 v1.4s,v5.8h,#16
-    fmul v3.4s,v0.4s,v2.s[\lane]
-    fmul v4.4s,v1.4s,v2.s[\lane]
-    fadd v20.4s,v20.4s,v3.4s
-    fadd v21.4s,v21.4s,v4.4s
-    ldr q5,[x6],#16
-    shll v0.4s,v5.4h,#16
-    shll2 v1.4s,v5.8h,#16
-    fmul v3.4s,v0.4s,v2.s[\lane]
-    fmul v4.4s,v1.4s,v2.s[\lane]
-    fadd v22.4s,v22.4s,v3.4s
-    fadd v23.4s,v23.4s,v4.4s
+    update_lane v2,\lane,\lo,\hi
+.endm
+.macro decode_k lane,paired
+    panel_k x0,24,v16,v17,\lane,\paired
+    panel_k x4,25,v18,v19,\lane,\paired
+    panel_k x5,26,v20,v21,\lane,\paired
+    panel_k x6,27,v22,v23,\lane,\paired
 .endm
     cmp x3,#4
     b.lo 2f
@@ -261,17 +252,17 @@ fitq_bf16_decode:
     prfm pldl1keep,[x4,#256]
     prfm pldl1keep,[x5,#256]
     prfm pldl1keep,[x6,#256]
-    decode_k 0
-    decode_k 1
-    decode_k 2
-    decode_k 3
+    decode_k 0,1
+    decode_k 1,1
+    decode_k 2,1
+    decode_k 3,1
     sub x3,x3,#4
     cmp x3,#4
     b.hs 1b
     cbz x3,3f
 2:
     ldr s2,[x1],#4
-    decode_k 0
+    decode_k 0,0
     subs x3,x3,#1
     b.ne 2b
 3:

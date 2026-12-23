@@ -386,7 +386,7 @@ fn wide_async() {
         })
         .unwrap();
         assert_eq!(plan.weight_bytes(), shape.stream_words().unwrap() * 4);
-        for m in [1, 4, 8, 9, 16, 32, 64] {
+        for m in [1, 4, 6, 7, 8, 9, 12, 15, 16, 32, 64] {
             let batch = Batch::new(Shape { m, ..shape });
             let input = batch.input();
             let mut out = vec![0.; m * n];
@@ -518,4 +518,89 @@ fn inverse_greedy_six_rows() {
         .finish_greedy()
         .unwrap();
     assert_eq!(out, vec![None]);
+}
+
+#[test]
+#[ignore = "requires full-width Adreno Vulkan FITQ panels"]
+fn greedy_across_panels() {
+    let shape = Shape {
+        m: 16,
+        k: 2048,
+        n: 248320,
+        code: Fq6,
+    };
+    let scales = vec![1.; shape.n];
+    let signs = vec![0; shape.n / 8];
+    let plan = Plan::load(shape, Mode::Scaled, |offset, dst| {
+        for (i, x) in dst.iter_mut().enumerate() {
+            *x = random(i + offset);
+        }
+        Ok(())
+    })
+    .unwrap();
+    eprintln!("subgroup={}", plan.subgroup_size());
+    let mut plan = OwnedResidentPlan::new(plan, &scales)
+        .unwrap()
+        .with_inverse(&signs)
+        .unwrap();
+    for m in [1, 6, 7, 8, 9, 12, 16] {
+        let b = Batch::new(Shape { m, ..shape });
+        let mut reference = vec![0.; shape.n * m];
+        plan.submit_async(m, &b.a, &b.s, &b.alpha, 0.125, false)
+            .unwrap()
+            .finish(Output::Scaled(&mut reference))
+            .unwrap();
+        let start = Instant::now();
+        let winners = plan
+            .submit_greedy(m, &b.a, &b.s, &b.alpha, 0.125, false)
+            .unwrap()
+            .finish_greedy()
+            .unwrap();
+        eprintln!("greedy m={m} time={:?}", start.elapsed());
+        for (row, winner) in reference.chunks_exact_mut(shape.n).zip(winners) {
+            for block in row.as_chunks_mut::<128>().0 {
+                for step in [1, 2, 4, 8, 16, 32, 64] {
+                    for pair in block.chunks_exact_mut(step * 2) {
+                        let (a, b) = pair.split_at_mut(step);
+                        for (x, y) in a.iter_mut().zip(b) {
+                            (*x, *y) = (*x + *y, *x - *y);
+                        }
+                    }
+                }
+                for x in block {
+                    *x *= 0.088388346;
+                }
+            }
+            let id = (1..row.len()).fold(0, |i, j| if row[j] > row[i] { j } else { i });
+            assert_eq!(winner, Some((row[id], id as u32)));
+            if m == 1 {
+                let second = row[..id]
+                    .iter()
+                    .chain(&row[id + 1..])
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let result = plan
+                    .submit_packed(1, 0.125, PackedOutput::GreedyMargin, |records| {
+                        for (i, record) in records.iter_mut().enumerate() {
+                            record[0] = b.s[i] as u32;
+                            record[1] = b.alpha[i].to_bits();
+                            for (word, four) in record[2..]
+                                .iter_mut()
+                                .zip(b.a[i * 128..].as_chunks::<4>().0)
+                            {
+                                *word = u32::from_le_bytes(four.map(|v| v as u8));
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap()
+                    .finish_margin()
+                    .unwrap();
+                assert_eq!(result, (id as u32, row[id] - second));
+                assert!(plan
+                    .submit_packed(2, 0.125, PackedOutput::GreedyMargin, |_| unreachable!())
+                    .is_err());
+            }
+        }
+    }
 }

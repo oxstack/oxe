@@ -151,10 +151,15 @@ impl Native {
         depth: usize,
         backend: Option<&'static str>,
     ) -> io::Result<Self> {
-        if depth > 5 {
-            return Err(io::Error::other("FITQ MTP depth exceeds five"));
-        }
         let arch = architecture(path)?;
+        if depth > 8 {
+            return Err(io::Error::other("FITQ MTP depth exceeds eight"));
+        }
+        let depth = if matches!(arch, Architecture::Qwen) {
+            depth
+        } else {
+            depth.min(5)
+        };
         let path = path.to_owned();
         match arch {
             Architecture::Mini => {
@@ -305,11 +310,14 @@ impl Native {
             } else {
                 0
             };
+            // Keep existing depth defaults. Explicitly requested longer
+            // bursts include the intermediate GDN slabs in admission.
+            let checkpoints = if depth > 5 { depth * (80 << 20) } else { 0 };
             let plan = FitqAdmissionEstimate::new(
                 model.active_weights()?,
                 mode,
                 ctx.next_multiple_of(2048) as u64,
-                (2 << 30) + extra + if mtp { 68 << 20 } else { 0 },
+                (2 << 30) + checkpoints as u64 + extra + if mtp { 68 << 20 } else { 0 },
                 backend.is_some(),
             )?;
             let budget = available()?;
@@ -322,12 +330,25 @@ impl Native {
             };
             let mut session = FitqQwen4Engine::new(&views, mode, prior.as_deref(), mtp)?;
             session.set_context(ctx, plan.kv + extra)?;
+            if checkpoints > 0 {
+                session.reserve_verify(depth, checkpoints)?;
+            }
             session.set_context_copy(mtp)?;
             let gpu = mtp && budget - plan.total >= 512 << 20 && session.enable_adreno().is_ok();
             eprintln!("FITQ Adreno head={gpu}");
-            if mtp && discover_head(&path, |p| session.load_draft_head(p, true).is_ok()) {
-                eprintln!("FITQ validated FQSV2561 reranking head");
-            }
+            // The largest supported sidecar and loader scratch fit in
+            // 176 MiB. Keep the same headroom for subsequent BF16 staging.
+            let room = budget - if gpu { 512 << 20 } else { 0 };
+            let head = mtp
+                && room - plan.total >= 176 << 20
+                && discover_head(&path, |p| match session.load_discovered_head(p) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("FITQ skipping draft head: {e}");
+                        false
+                    }
+                });
+            eprintln!("FITQ validated draft head={head}");
             let data = sched::placement::read_cpu_tree(Path::new("/sys/devices/system/cpu"))?;
             let (decode, prefill) = sched::placement::fitq_pools(
                 &data,
@@ -365,7 +386,7 @@ impl Native {
                 };
                 match stage {
                     Ok(mut stage) => {
-                        let room = budget - if gpu { 512 << 20 } else { 0 };
+                        let room = room - if head { 176 << 20 } else { 0 };
                         let banks = std::env::var("OXE_FITQ_TURBO_PREFILL").as_deref() == Ok("1")
                             || (mtp
                                 && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref()

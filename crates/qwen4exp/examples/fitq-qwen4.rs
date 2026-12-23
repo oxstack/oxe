@@ -25,7 +25,7 @@ mod bench {
     }
 
     fn usage() -> Error {
-        Error::other("usage: fitq-qwen4 --model DIR [--diagnostics on|off --prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT --export-hidden FILE]")
+        Error::other("usage: fitq-qwen4 --model DIR [--diagnostics on|off --prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..8 --hash-rows on|off --verify-split on|off --draft-margin FLOAT --draft-blocks 16|32 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT --export-hidden FILE --export-logits FILE]")
     }
     fn rss() -> Result<f64> {
         let status = std::fs::read_to_string("/proc/self/status")?;
@@ -53,11 +53,16 @@ mod bench {
         mtp: bool,
         draft_head: Option<PathBuf>,
         rerank: bool,
+        hash_rows: bool,
+        split: bool,
+        blocks: Option<usize>,
+        margin: Option<f32>,
         k: usize,
         warmup: bool,
         all: bool,
         text: Option<String>,
         export_hidden: Option<PathBuf>,
+        export_logits: Option<PathBuf>,
         preverified: bool,
     }
     impl Options {
@@ -82,6 +87,7 @@ mod bench {
                 match arg.as_str() {
                     "--diagnostics" => opts.diagnostics = toggle()?,
                     "--warmup" => opts.warmup = toggle()?,
+                    "--export-logits" => opts.export_logits = Some(v.into()),
                     "--export-hidden" => opts.export_hidden = Some(v.into()),
                     "--text" => opts.text = Some(v),
                     "--placement" => {
@@ -105,6 +111,10 @@ mod bench {
                     "--adreno" => opts.adreno = toggle()?,
                     "--draft-rerank" => opts.rerank = toggle()?,
                     "--draft-head" => opts.draft_head = Some(v.into()),
+                    "--hash-rows" => opts.hash_rows = toggle()?,
+                    "--verify-split" => opts.split = toggle()?,
+                    "--draft-blocks" => opts.blocks = Some(num()?),
+                    "--draft-margin" => opts.margin = Some(v.parse().map_err(|_| usage())?),
                     "--draft-k" => opts.k = num()?,
                     "--context-copy" => opts.copy = toggle()?,
                     "--mtp" => opts.mtp = toggle()?,
@@ -119,7 +129,7 @@ mod bench {
                         || !opts.adreno
                         || opts.gen < 128
                         || opts.prompt < 128))
-                || !(1..=5).contains(&opts.k)
+                || !(1..=8).contains(&opts.k)
                 || (opts.copy && opts.qfloat.is_some())
                 || (opts.npu && opts.hot > 0)
                 || opts
@@ -127,6 +137,8 @@ mod bench {
                     .is_some_and(|n| !opts.npu || !(1..=256).contains(&n))
                 || opts.qfloat.is_some_and(|n| !opts.npu || n > 8192)
                 || (opts.draft_head.is_some() && !opts.mtp)
+                || (opts.split && !opts.adreno)
+                || (opts.margin.is_some() && (!opts.mtp || opts.k < 3))
                 || (opts.rerank && opts.draft_head.is_none())
                 || opts.prompt == 0
                 || opts.gen == 0
@@ -191,11 +203,15 @@ mod bench {
             } else {
                 0
             };
+        let checkpoints = if o.mtp { o.k * (80 << 20) } else { 0 };
         let plan = FitqAdmissionEstimate::new(
             model.active_weights()?,
             mode,
             ctx.next_multiple_of(2048) as u64,
-            (2 << 30) + extra + if o.draft_head.is_some() { 176 << 20 } else { 0 },
+            (2 << 30)
+                + checkpoints as u64
+                + extra
+                + if o.draft_head.is_some() { 176 << 20 } else { 0 },
             o.npu,
         )?;
         // CPU catch-up needs no BF16 banks. Admit the diagnostic bank only
@@ -225,15 +241,19 @@ mod bench {
         };
         let mut engine = FitqQwen4Engine::new(&views, mode, prior.as_deref(), o.mtp)?;
         engine.set_context(ctx, plan.kv + extra)?;
+        if o.mtp {
+            engine.reserve_verify(o.k, checkpoints)?;
+        }
         engine.set_context_copy(o.copy)?;
         if let Some(path) = &o.draft_head {
             engine.load_draft_head(path, o.rerank)?;
         }
+        engine.configure_greedy_draft(o.blocks, o.margin)?;
         if let Some(n) = o.stripes {
             engine.set_routed_stripes(n)?;
         }
         if o.adreno {
-            engine.enable_adreno()?;
+            engine.enable_adreno_split(o.split)?;
         }
         let spin = std::time::Duration::from_micros(o.spin_us as u64);
         let pool = if o.all {
@@ -298,9 +318,25 @@ mod bench {
                     prompt.len() as f64 / t.elapsed().as_secs_f64()
                 );
                 profile(prompt.len());
+                if pass == usize::from(o.warmup) {
+                    if let Some(path) = &o.export_logits {
+                        use std::io::Write;
+                        std::fs::File::create_new(path)?
+                            .write_all(bytemuck::cast_slice(&logits))?;
+                    }
+                }
                 if let Some(path) = &o.export_hidden {
                     use std::io::Write;
                     let rows = engine.calibration_rows(exec)?;
+                    if engine.has_plus_head() {
+                        let (blocks, misses) =
+                            engine.audit_plus(&mut Executor::CpuTeam(&team), &rows)?;
+                        println!(
+                            "plus_blocks={blocks}/{} misses={misses}",
+                            rows.len() / 2048 * 1940
+                        );
+                        assert_eq!(misses, 0);
+                    }
                     std::fs::File::create_new(path)?.write_all(bytemuck::cast_slice(&rows))?;
                 }
                 // Include every FP32 bit, including signed zero, outside the timed interval.
@@ -360,6 +396,9 @@ mod bench {
                 }
                 let decode_faults = minor_faults()?;
                 let mut bursts = Vec::new();
+                let mut peak = 0f64;
+                let mut head_ns = 0u64;
+                let mut rollbacks = Vec::new();
                 let mut generated = vec![first as u32];
                 let mut accepted = 0;
                 qwen4exp::fitq_engine::take_profile();
@@ -370,6 +409,8 @@ mod bench {
                     if TERMINATE.load(Ordering::Relaxed) {
                         return Ok(());
                     }
+                    let round = Instant::now();
+                    let prior = generated.len();
                     let token = *generated.last().unwrap();
                     let k = o.k.min(o.gen - generated.len() - 1);
                     if o.copy {
@@ -384,8 +425,11 @@ mod bench {
                         let ids = engine.speculative_step_with(exec, token, k)?;
                         if k == o.k {
                             bursts.push(start.elapsed().as_micros());
+                            let (head, rollback) = engine.last_verify_times();
+                            head_ns += head;
+                            rollbacks.extend(rollback);
                         }
-                        proposals += k;
+                        proposals += engine.last_proposals();
                         accepted += ids.len() - 1;
                         generated.extend(ids);
                     } else {
@@ -394,7 +438,17 @@ mod bench {
                         } else {
                             engine.prefill(&mut Executor::CpuTeam(&team), &[token])?
                         };
+                        if o.hash_rows {
+                            println!(
+                                "decode_row_hash={}",
+                                blake3::hash(bytemuck::cast_slice(&row))
+                            );
+                        }
                         generated.push(greedy(&row)? as u32);
+                    }
+                    let elapsed = round.elapsed().as_secs_f64();
+                    if !o.mtp || k == o.k {
+                        peak = peak.max((generated.len() - prior) as f64 / elapsed);
                     }
                 }
                 let steps = o.gen - 1;
@@ -411,7 +465,20 @@ mod bench {
                     "decode_minor_faults={}",
                     minor_faults()?.saturating_sub(decode_faults)
                 );
+                println!("peak_round_tok_s={peak:.4}");
+                if !rollbacks.is_empty() {
+                    rollbacks.sort_unstable();
+                    println!(
+                        "inline_commits={} median_commit_ns={}",
+                        rollbacks.len(),
+                        rollbacks[rollbacks.len() / 2]
+                    );
+                }
                 if !bursts.is_empty() {
+                    println!(
+                        "verify_head_mean_ms={:.4}",
+                        head_ns as f64 / 1e6 / bursts.len() as f64
+                    );
                     bursts.sort_unstable();
                     println!("median_burst_us={}", bursts[bursts.len() / 2]);
                 }

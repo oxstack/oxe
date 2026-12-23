@@ -121,12 +121,26 @@ fn miniature() {
         assert_eq!(mtp_len(&draft), draft.position());
     }
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
-    for k in [3, 4, 3, 4] {
+    assert!(draft.configure_greedy_draft(None, Some(f32::NAN)).is_err());
+    assert!(draft.configure_greedy_draft(Some(16), None).is_err());
+    for (k, margin) in [
+        (3, None),
+        (4, None),
+        (5, None),
+        (6, None),
+        (7, None),
+        (8, None),
+        (8, Some(f32::MAX)),
+        (8, Some(0.)),
+    ] {
+        draft.configure_greedy_draft(None, margin).unwrap();
         let mut token = greedy(&logits).unwrap() as u32;
         let burst = draft
             .speculative_step_with(&mut Executor::Cpu, token, k)
             .unwrap();
-        assert!(!burst.is_empty() && burst.len() <= k + 1);
+        let expected = if margin == Some(f32::MAX) { 3 } else { k };
+        assert_eq!(draft.last_proposals(), expected);
+        assert!(!burst.is_empty() && burst.len() <= expected + 1);
         for id in burst {
             logits = plain.step(token).unwrap();
             assert_eq!(id as usize, greedy(&logits).unwrap());
@@ -398,6 +412,8 @@ fn burst_rejects_at_each_depth() {
     let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO).unwrap();
     let team = crate::fitq_experts::CpuTeam::for_test(&pool);
     let (mut plain, mut spec) = (session(), session());
+    assert!(spec.reserve_verify(8, 1).is_err());
+    spec.reserve_verify(8, 128 << 20).unwrap();
     spec.set_context_copy(true).unwrap();
     let mut committed = vec![3, 7, 1];
     let mut logits = plain.prefill(&mut Executor::Cpu, &[3, 7, 1]).unwrap();
@@ -405,7 +421,7 @@ fn burst_rejects_at_each_depth() {
         spec.prefill(&mut Executor::Cpu, &[3, 7, 1]).unwrap(),
         logits
     );
-    for accepted in [0, 1, 2, 3, 4, 15, 63, 126, 127] {
+    for accepted in [0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 63, 126, 127] {
         let mut ids = vec![greedy(&logits).unwrap() as u32];
         let mut expected = Vec::new();
         for i in 0..=accepted {
@@ -415,7 +431,10 @@ fn burst_rejects_at_each_depth() {
             if i < accepted {
                 ids.push(next);
             } else if i < 127 {
-                ids.resize(128, (next + 1) % MINI.vocab as u32);
+                ids.resize(
+                    if accepted < 8 { 9 } else { 128 },
+                    (next + 1) % MINI.vocab as u32,
+                );
             }
         }
         assert_eq!(
@@ -468,9 +487,9 @@ fn burst_rejects_at_each_depth() {
     assert_eq!(spec.position(), prompt.len());
     spec.identity = Some(PrefillIdentity::OryonA8_128);
     let mut accepted = 0;
-    for k in 3..=5 {
+    for k in [3, 4, 5, 8] {
         let ids = spec
-            .context_copy_step_with(&mut Executor::Cpu, pending, 6, k)
+            .context_copy_step_with(&mut Executor::Cpu, pending, k + 1, k)
             .unwrap();
         accepted += ids.len() - 1;
         for id in ids {
@@ -480,7 +499,7 @@ fn burst_rejects_at_each_depth() {
     }
     assert_eq!(spec.position(), plain.position());
     assert_eq!(spec.context_copy_stats(), Some(([0; 4], 0)));
-    assert_eq!(spec.context_copy_mtp_stats(), Some((accepted, 12)));
+    assert_eq!(spec.context_copy_mtp_stats(), Some((accepted, 20)));
 }
 
 #[test]
@@ -606,6 +625,8 @@ fn batched_convolution_preserves_history_and_order() {
     };
     for d in [1, 2, 4] {
         let make = || Conv {
+            checkpoints: Vec::new(),
+            recording: false,
             w: data(4 * 132),
             history: data(3 * 132 * d),
             dilation: d,

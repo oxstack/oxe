@@ -356,8 +356,10 @@ impl FitqModel {
                 // SAFETY: immutable checkpoint, read-only mapping. No populate or WILLNEED.
                 let map = unsafe { Mmap::map(&file)? };
                 #[cfg(target_os = "linux")]
-                if sh["group"] != "experts" {
-                    map.advise(memmap2::Advice::Random)?;
+                {
+                    if sh["group"] != "experts" {
+                        map.advise(memmap2::Advice::Random)?;
+                    }
                 }
                 views.maps.insert(i, map);
             }

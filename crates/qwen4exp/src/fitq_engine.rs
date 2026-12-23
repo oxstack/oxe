@@ -567,7 +567,8 @@ impl<'a> Mix<'a> {
         {
             let t = x.len() / self.down.k;
             if t >= 32 {
-                let mut lo = vec![0.; t * self.down.n];
+                let mut lo = std::mem::take(_buffers.1);
+                lo.resize(t * self.down.n, 0.);
                 submit_hmx(team, stage, *i, t, x)?;
                 let inject = self
                     .inject
@@ -578,9 +579,12 @@ impl<'a> Mix<'a> {
                 return Ok((lo, inject?.unwrap_or_default()));
             }
         }
-        let lo = self.down.run(exec, x)?;
+        let mut lo = std::mem::take(_buffers.1);
+        self.down.run_into(exec, x, &mut lo)?;
         let inject = if let Some(w) = &self.inject {
-            w.run(exec, x)?
+            let mut inject = std::mem::take(_buffers.0);
+            w.run_into(exec, x, &mut inject)?;
+            inject
         } else {
             vec![]
         };
@@ -634,7 +638,11 @@ fn combine(exec: &Executor<'_, '_>, x: &mut [f32], block: &[f32], inject: &[f32]
         Ok(())
     })
 }
+// The original pre-burst boundary remains available for a subsequent
+// stop-sequence rewind. Intermediate slots are live only during verification.
 struct Conv {
+    checkpoints: Vec<Vec<f32>>,
+    recording: bool,
     w: Vec<f32>,
     history: Vec<f32>,
     dilation: usize,
@@ -643,6 +651,8 @@ impl Conv {
     fn load(v: &Views<'_>, p: &str, n: usize, dilation: usize) -> Result<Self> {
         Ok(Self {
             w: vector(v, &format!("{p}.conv1d.weight"), &[n, 1, 4])?,
+            checkpoints: Vec::new(),
+            recording: false,
             history: vec![0.; 3 * n * dilation],
             dilation,
         })
@@ -654,6 +664,16 @@ impl Conv {
         scratch: &mut Vec<f32>,
     ) -> Result<()> {
         let n = self.w.len() / 4;
+        if std::mem::take(&mut self.recording) {
+            let rows = x.len() / n;
+            for (i, row) in x.chunks_exact_mut(n).enumerate() {
+                self.step(row);
+                if i + 1 < rows {
+                    self.checkpoints[i].copy_from_slice(&self.history);
+                }
+            }
+            return Ok(());
+        }
         // Decode and short recursive bursts use the single-row SIMD kernel.
         if !n.is_multiple_of(4) || x.len() < 8 * n {
             for row in x.chunks_exact_mut(n) {
@@ -761,6 +781,7 @@ impl Conv {
 core::arch::global_asm!(include_str!("fitq_engine/fitq_ordered.S"));
 
 struct Gdn<'a> {
+    checkpoints: Vec<Vec<f32>>,
     qkv: Linear<'a>,
     z: Linear<'a>,
     alpha: Linear<'a>,
@@ -788,6 +809,7 @@ impl<'a> Gdn<'a> {
             a: vector(v, &format!("{p}.A_log"), &[s.values])?,
             norm: vector(v, &format!("{p}.norm.weight"), &[128])?,
             state: vec![0.; 128 * 128 * s.values],
+            checkpoints: Vec::new(),
             s,
         })
     }
@@ -798,6 +820,7 @@ impl<'a> Gdn<'a> {
         [qkv, z, alpha, beta, delta, out]: &mut [Vec<f32>; 6],
         rollback: Option<&mut (Vec<f32>, Vec<f32>)>,
     ) -> Result<()> {
+        let recording = self.conv.recording;
         let saved = rollback.map(|(state, conv)| {
             conv.clone_from(&self.conv.history);
             state.resize(self.state.len(), 0.);
@@ -925,8 +948,25 @@ impl<'a> Gdn<'a> {
             // Take each disjoint state slice once, outside the recurrence.
             let mut heads = self.state.as_chunks_mut::<16384>().0.iter_mut();
             let mut copies = saved.into_iter().flat_map(|v| v.as_chunks_mut::<16384>().0);
+            // Split each intermediate slab by head once. The kernel writes
+            // its output straight into the next slot, without a state copy.
+            let mut slots = self
+                .checkpoints
+                .iter_mut()
+                .take(if recording { tokens - 1 } else { 0 })
+                .map(|v| v.as_chunks_mut::<16384>().0.iter_mut())
+                .collect::<Vec<_>>();
             let states: [_; 32] = std::array::from_fn(|_| {
-                std::sync::Mutex::new(heads.next().map(|head| (head, copies.next())))
+                std::sync::Mutex::new(heads.next().map(|head| {
+                    (
+                        head,
+                        copies.next(),
+                        slots
+                            .iter_mut()
+                            .filter_map(Iterator::next)
+                            .collect::<Vec<_>>(),
+                    )
+                }))
             });
             let dst = if pending {
                 delta.resize(tokens * nv, 0.);
@@ -938,7 +978,8 @@ impl<'a> Gdn<'a> {
                 let width = part.len() / tokens;
                 for local in 0..width / 128 {
                     let h = base / 128 + local;
-                    let (state, copy) = states[h].lock().unwrap().take().ok_or_else(invalid)?;
+                    let (state, copy, mut slots) =
+                        states[h].lock().unwrap().take().ok_or_else(invalid)?;
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     if let Some(src) = copy.as_ref() {
                         state.copy_from_slice(&src[..]);
@@ -986,9 +1027,15 @@ impl<'a> Gdn<'a> {
                                     b: f32,
                                 );
                             }
-                            let dst = state.as_mut_ptr();
+                            let dst = if recording && t + 1 < tokens {
+                                slots[t].as_mut_ptr()
+                            } else {
+                                state.as_mut_ptr()
+                            };
                             let prior = if t == 0 {
                                 copy.as_ref().map_or(dst.cast_const(), |v| v.as_ptr())
+                            } else if recording {
+                                slots[t - 1].as_ptr()
                             } else {
                                 dst.cast_const()
                             };
@@ -1029,6 +1076,10 @@ impl<'a> Gdn<'a> {
                                     y[j] += st[j] * query;
                                 }
                             }
+                        }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        if recording && t + 1 < tokens {
+                            slots[t].copy_from_slice(state);
                         }
                         for a in &mut y {
                             *a /= 128f32.sqrt();
@@ -1604,13 +1655,17 @@ pub struct FitqQwen4Engine<'a> {
     head: Mix<'a>,
     output: Linear<'a>,
     head_digest: Option<String>,
-    draft_head: Option<svd::DraftHead>,
+    draft_head: Option<svd::Proposal>,
+    draft_blocks: Option<usize>,
+    draft_margin: Option<f32>,
+    last_proposals: usize,
     #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
     gpu: Option<adreno::Head>,
     mtp: Option<Mtp<'a>>,
     copy: Option<context_copy::ContextCopy>,
     serial_head: bool,
     last_head_ns: u64,
+    short_commit_ns: Option<u64>,
     checkpoint: Option<(usize, [u32; 2])>,
     sampled_probs: [Vec<f64>; 2],
     trunk_input: Vec<f32>,
@@ -1699,10 +1754,14 @@ impl<'a> FitqQwen4Engine<'a> {
                 .as_str()
                 .map(str::to_owned),
             draft_head: None,
+            draft_blocks: None,
+            draft_margin: None,
+            last_proposals: 0,
             mtp: if mtp { Some(Mtp::load(v, s)?) } else { None },
             copy: None,
             serial_head: false,
             last_head_ns: 0,
+            short_commit_ns: None,
             checkpoint: None,
             sampled_probs: Default::default(),
             trunk_input: Vec::new(),
@@ -1741,6 +1800,7 @@ impl<'a> FitqQwen4Engine<'a> {
         self.broken = false;
         self.last.clear();
         self.ple.prev = [self.ple.eos; 2];
+        self.ple.conv.recording = false;
         self.ple.conv.history.fill(0.);
         for l in self
             .layers
@@ -1750,6 +1810,7 @@ impl<'a> FitqQwen4Engine<'a> {
             match &mut l.attention {
                 Attention::Qsa(q) => q.reset(),
                 Attention::Gdn(g) => {
+                    g.conv.recording = false;
                     g.state.fill(0.);
                     g.conv.history.fill(0.);
                 }
@@ -1857,12 +1918,16 @@ impl<'a> FitqQwen4Engine<'a> {
         Ok(())
     }
     pub fn enable_adreno(&mut self) -> Result<()> {
+        self.enable_adreno_split(false)
+    }
+    /// Split only greedy verification batches of six through nine rows.
+    pub fn enable_adreno_split(&mut self, _split: bool) -> Result<()> {
         #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
         {
             let Weight::Packed(m) = &self.output.weight else {
                 return Err(invalid());
             };
-            self.gpu = Some(adreno::load(m)?);
+            self.gpu = Some(adreno::load(m, _split)?);
             Ok(())
         }
         #[cfg(not(all(feature = "fitq-adreno", target_arch = "aarch64")))]
@@ -2170,7 +2235,7 @@ impl<'a> FitqQwen4Engine<'a> {
         if self.broken
             || self.last.is_empty()
             || limit == 0
-            || !(1..=5).contains(&draft_k)
+            || !(1..=8).contains(&draft_k)
             || token as usize >= self.s.vocab
         {
             return Err(invalid());
@@ -2198,11 +2263,52 @@ impl<'a> FitqQwen4Engine<'a> {
             let k = draft_k.min(limit - 1);
             let emitted = self.speculative_step_with(exec, token, k)?;
             let copy = self.copy.as_mut().unwrap();
-            copy.mtp_proposals += k;
+            copy.mtp_proposals += self.last_proposals;
             copy.mtp_accepted += emitted.len() - 1;
             return Ok(emitted);
         }
         Ok(vec![greedy(&self.prefill(exec, &[token])?)? as u32])
+    }
+    /// Optional proposal heuristics. The target always scores the full vocabulary.
+    pub fn configure_greedy_draft(
+        &mut self,
+        blocks: Option<usize>,
+        margin: Option<f32>,
+    ) -> Result<()> {
+        if blocks.is_some_and(|b| !matches!(b, 16 | 32) || self.draft_head.is_none())
+            || margin.is_some_and(|v| {
+                !v.is_finite() || v < 0. || (self.draft_head.is_some() && blocks.is_none())
+            })
+        {
+            return Err(invalid());
+        }
+        self.draft_blocks = blocks;
+        self.draft_margin = margin;
+        Ok(())
+    }
+    pub fn last_proposals(&self) -> usize {
+        self.last_proposals
+    }
+    fn greedy_proposal(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        h: &[f32],
+        check: bool,
+    ) -> Result<(usize, f32)> {
+        if let Some(head) = &self.draft_head {
+            return head.propose(exec, h, &self.output, self.draft_blocks);
+        }
+        // Single-row (M=1) greedy proposals are faster on Oryon CPU than Adreno
+        // round-trip sync (6.98 ms vs 7.66 ms, avoiding +37 ms round contention).
+        let logits = self.logits(exec, h)?;
+        let id = greedy(&logits)?;
+        let margin = if check {
+            svd::margin(&logits, id)
+        } else {
+            f32::INFINITY
+        };
+        self.recycle_logits(logits);
+        Ok((id, margin))
     }
     /// Verify K recursive proposals plus a bonus in one causal target pass.
     /// Returned IDs include the correction or bonus. The last ID is unconsumed.
@@ -2214,7 +2320,7 @@ impl<'a> FitqQwen4Engine<'a> {
     ) -> Result<Vec<u32>> {
         if self.broken
             || self.last.is_empty()
-            || !(1..=5).contains(&k)
+            || !(1..=8).contains(&k)
             || self.capacity - self.pos <= k
             || token as usize >= self.s.vocab
             || self.identity != Some(self.backend(exec))
@@ -2237,21 +2343,17 @@ impl<'a> FitqQwen4Engine<'a> {
                 let (h, next) = mtp.run(exec, &mut e, &mut hidden)?;
                 hidden = next;
                 let start = std::time::Instant::now();
-                let id = match &self.draft_head {
-                    Some(head) => head.propose(exec, &h, &self.output)?,
-                    None => {
-                        let logits = self.output.run(exec, &h)?;
-                        let id = greedy(&logits)?;
-                        self.recycle_logits(logits);
-                        id
-                    }
-                };
+                let check = i + 1 >= 3 && i + 1 < k && self.draft_margin.is_some();
+                let (id, margin) = self.greedy_proposal(exec, &h, check)?;
                 DRAFT_TIME.set(
                     DRAFT_TIME
                         .get()
                         .saturating_add(start.elapsed().as_nanos() as u64),
                 );
                 ids.push(id as u32);
+                if check && self.draft_margin.is_some_and(|min| margin < min) {
+                    break;
+                }
             }
             // Prime from verified hidden states, never recursive draft states.
             let Attention::Qsa(q) = &mut mtp.layer.attention else {
@@ -2261,7 +2363,9 @@ impl<'a> FitqQwen4Engine<'a> {
             Ok(ids)
         })();
         self.mtp = Some(mtp);
-        self.verify_burst(exec, &draft?)
+        let draft = draft?;
+        self.last_proposals = draft.len() - 1;
+        self.verify_burst(exec, &draft)
     }
     /// Time the head and MTP catch-up on the same uncommitted prefix.
     /// Both schedules include preparation, fence waits and inverse rotation.
@@ -2336,6 +2440,85 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         Ok(())
     }
+    /// Reserve K intermediate states for short greedy verification. Callers
+    /// include this separate allowance in admission before enabling the path.
+    pub fn reserve_verify(&mut self, k: usize, budget: usize) -> Result<()> {
+        if !(1..=8).contains(&k)
+            || self.pos != 0
+            || self.broken
+            || !self.ple.conv.checkpoints.is_empty()
+        {
+            return Err(invalid());
+        }
+        let mut elements = self.ple.conv.history.len();
+        for layer in &self.layers {
+            if let Attention::Gdn(g) = &layer.attention {
+                elements = elements
+                    .checked_add(g.state.len())
+                    .and_then(|v| v.checked_add(g.conv.history.len()))
+                    .ok_or_else(invalid)?;
+            }
+        }
+        if elements > budget / 4 / k {
+            return Err(Error::other("FITQ verify checkpoint budget exceeded"));
+        }
+        let allocate = |n| (0..k).map(|_| vec![0.; n]).collect::<Vec<_>>();
+        for layer in &mut self.layers {
+            if let Attention::Gdn(g) = &mut layer.attention {
+                g.checkpoints = allocate(g.state.len());
+                g.conv.checkpoints = allocate(g.conv.history.len());
+            }
+        }
+        self.ple.conv.checkpoints = allocate(self.ple.conv.history.len());
+        Ok(())
+    }
+
+    /// Head plus overlapped MTP catch-up, and inline rollback if used.
+    pub fn last_verify_times(&self) -> (u64, Option<u64>) {
+        (self.last_head_ns, self.short_commit_ns)
+    }
+
+    fn commit_short_prefix(&mut self, ids: &[u32]) {
+        let (start, prev) = self.checkpoint.unwrap();
+        let index = ids.len() - 1;
+        self.pos = start + ids.len();
+        for layer in self
+            .layers
+            .iter_mut()
+            .chain(self.mtp.iter_mut().map(|m| &mut m.layer))
+        {
+            match &mut layer.attention {
+                Attention::Qsa(q) => q.truncate_recent(self.pos),
+                Attention::Gdn(g) => {
+                    std::mem::swap(&mut g.state, &mut g.checkpoints[index]);
+                    std::mem::swap(&mut g.conv.history, &mut g.conv.checkpoints[index]);
+                }
+            }
+        }
+        std::mem::swap(
+            &mut self.ple.conv.history,
+            &mut self.ple.conv.checkpoints[index],
+        );
+        self.ple.prev = prev;
+        for &id in ids {
+            self.ple.prev = [
+                id,
+                if id == self.ple.eos {
+                    id
+                } else {
+                    self.ple.prev[0]
+                },
+            ];
+        }
+        let width = self.s.d * 4;
+        self.last
+            .copy_from_slice(&self.trunk_input[index * width..ids.len() * width]);
+        self.trunk_input.truncate(ids.len() * width);
+        if let Some(copy) = &mut self.copy {
+            copy.history.extend_from_slice(ids);
+        }
+    }
+
     /// Restore the last speculative boundary, replaying only kept inputs.
     pub fn rewind_to(
         &mut self,
@@ -2368,6 +2551,15 @@ impl<'a> FitqQwen4Engine<'a> {
             return Err(invalid());
         }
         self.mark_spec();
+        let inline = ids.len() > 1 && ids.len() <= self.ple.conv.checkpoints.len() + 1;
+        if inline {
+            self.ple.conv.recording = true;
+            for layer in &mut self.layers {
+                if let Attention::Gdn(g) = &mut layer.attention {
+                    g.conv.recording = true;
+                }
+            }
+        }
         self.broken = false;
         let mut winners = Vec::new();
         let logits = self.forward_with_draft(exec, ids, true, None, Some(&mut winners))?;
@@ -2389,7 +2581,12 @@ impl<'a> FitqQwen4Engine<'a> {
             emitted
         };
         self.recycle_logits(logits);
-        if emitted.len() < ids.len() {
+        self.short_commit_ns = None;
+        if inline && emitted.len() < ids.len() {
+            let start = std::time::Instant::now();
+            self.commit_short_prefix(&ids[..emitted.len()]);
+            self.short_commit_ns = Some(start.elapsed().as_nanos() as u64);
+        } else if emitted.len() < ids.len() {
             self.restore_spec()?;
             // A correction may itself contain a stop sequence.
             self.mark_spec();

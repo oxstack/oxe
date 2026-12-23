@@ -721,7 +721,7 @@ fn scatter_routes(
 fn bitmap_matches_naive_scatter() {
     let mut buckets = vec![vec![]; 257];
     let mut order = Vec::new();
-    for n in [128, 1, 17, 64] {
+    for n in [128, 1, 9, 17, 64] {
         let rows: Vec<[Route; 9]> = (0..n)
             .map(|t| {
                 std::array::from_fn(|i| Route {
@@ -1638,7 +1638,7 @@ fn sharded_experts_preserve_sparse_slots() {
         pool: &pool,
         domains: vec![],
     };
-    for t in [1, 2, 4, 5, 8] {
+    for t in [1, 2, 4, 5, 8, 9] {
         let x: Vec<_> = (0..t * 2048)
             .map(|i| ((i * 71 % 137) as f32 - 68.) / 73.)
             .collect();

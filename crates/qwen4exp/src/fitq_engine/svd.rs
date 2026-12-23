@@ -1,4 +1,5 @@
-//! Optional proposal-only truncated SVD, produced by examples/fitq-head-svd.py.
+//! Optional proposal-only heads from fitq-head-svd.py and fitq-head-plus.py.
+//! Sampled decoding bypasses this module and always uses full probabilities.
 use super::{invalid, Executor, FitqQwen4Engine, Result, Timer, QWEN};
 use crate::fitq_experts::parallel;
 use fitq::{
@@ -9,6 +10,31 @@ use fitq::{
 };
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, io::Read, path::Path};
+
+mod plus;
+pub(super) enum Proposal {
+    Legacy(DraftHead),
+    Plus(plus::Plus),
+}
+impl Proposal {
+    pub(super) fn propose(
+        &self,
+        exec: &Executor<'_, '_>,
+        h: &[f32],
+        output: &super::Linear<'_>,
+        blocks: Option<usize>,
+    ) -> Result<(usize, f32)> {
+        match self {
+            Self::Legacy(head) => head.propose(exec, h, output, blocks),
+            Self::Plus(head) => match blocks {
+                Some(b) => head.shortlist(exec, h, output, b),
+                None => head
+                    .winner(exec, h, output)
+                    .map(|(id, _)| (id, f32::INFINITY)),
+            },
+        }
+    }
+}
 
 const EXACT: usize = 8;
 const N: usize = QWEN.vocab;
@@ -39,8 +65,42 @@ pub(super) struct DraftHead {
 }
 
 impl FitqQwen4Engine<'_> {
+    /// Only the plus format carries both certificate norms.
+    pub fn has_plus_head(&self) -> bool {
+        matches!(self.draft_head, Some(Proposal::Plus(_)))
+    }
+
+    /// Compare every held-out A8 winner with an exhaustive packed CPU head.
+    pub fn audit_plus(
+        &self,
+        exec: &mut Executor<'_, '_>,
+        hidden: &[f32],
+    ) -> Result<(usize, usize)> {
+        let Some(Proposal::Plus(head)) = &self.draft_head else {
+            return Err(invalid());
+        };
+        if hidden.is_empty() || !hidden.len().is_multiple_of(D) {
+            return Err(invalid());
+        }
+        let mut touched = 0;
+        let mut misses = 0;
+        for h in hidden.as_chunks::<D>().0 {
+            let (id, count) = head.winner(exec, h, &self.output)?;
+            let logits = self.output.run(exec, h)?;
+            misses += usize::from(id != super::greedy(&logits)?);
+            touched += count;
+        }
+        Ok((touched, misses))
+    }
     /// Load a fixed-size 35B sidecar. Only recursive greedy proposals use it.
     pub fn load_draft_head(&mut self, path: &Path, rerank: bool) -> Result<()> {
+        self.install_head(path, rerank, true)
+    }
+    /// Directory discovery must never activate experimental sidecars.
+    pub fn load_discovered_head(&mut self, path: &Path) -> Result<()> {
+        self.install_head(path, true, false)
+    }
+    fn install_head(&mut self, path: &Path, rerank: bool, explicit: bool) -> Result<()> {
         let key = self.head_digest.as_deref().ok_or_else(invalid)?;
         if self.mtp.is_none()
             || self.s.d != D
@@ -51,9 +111,34 @@ impl FitqQwen4Engine<'_> {
             return Err(invalid());
         }
         let mut file = std::fs::File::open(path)?;
+        use std::io::Seek;
+        let mut magic = [0; 9];
+        file.read_exact(&mut magic)?;
+        file.rewind()?;
+        // A v2 key may also begin with '+'. Its fixed file lengths differ
+        // from every supported plus geometry.
+        let len = file.metadata()?.len();
+        if &magic == b"FQSV2562+"
+            && [256, 384].into_iter().any(|rank| {
+                (8..=16).any(|exact| {
+                    len == (81 + 4 * D * (rank + exact) + N * (rank + 4 * (exact + 4))) as u64
+                })
+            })
+        {
+            if !explicit {
+                return Err(std::io::Error::other(
+                    "experimental FQSV2562+ requires an explicit path",
+                ));
+            }
+            if !matches!(self.output.weight, super::Weight::Packed(_)) {
+                return Err(invalid());
+            }
+            self.draft_head = Some(Proposal::Plus(plus::Plus::read(file, key)?));
+            return Ok(());
+        }
         let mut head = DraftHead::read(&mut file, key)?;
         head.rerank = rerank;
-        self.draft_head = Some(head);
+        self.draft_head = Some(Proposal::Legacy(head));
         Ok(())
     }
 }
@@ -137,7 +222,8 @@ impl DraftHead {
         exec: &Executor<'_, '_>,
         h: &[f32],
         output: &super::Linear<'_>,
-    ) -> Result<usize> {
+        blocks: Option<usize>,
+    ) -> Result<(usize, f32)> {
         let _timer = Timer::start(6);
         if h.len() != D {
             return Err(invalid());
@@ -223,12 +309,27 @@ impl DraftHead {
                 }
                 Ok(())
             })?;
-            if !self.rerank {
-                return super::greedy(&scratch.out);
+            if !self.rerank && blocks.is_none() {
+                return super::greedy(&scratch.out).map(|id| (id, f32::INFINITY));
             }
             let super::Weight::Packed(m) = &output.weight else {
                 return Err(invalid());
             };
+            if let Some(b) = blocks {
+                crate::fitq_experts::prepare_into(m, h, &mut scratch.rows)?;
+                return rerank_top(
+                    exec,
+                    m,
+                    &scratch.rows,
+                    scratch
+                        .out
+                        .as_chunks::<128>()
+                        .0
+                        .iter()
+                        .map(|r| r.iter().copied().fold(f32::NEG_INFINITY, f32::max)),
+                    b,
+                );
+            }
             shortlist_into(
                 &scratch.out,
                 &self.tail,
@@ -266,7 +367,7 @@ impl DraftHead {
                         .enumerate()
                         .any(|(j, &v)| j != i && best - v < 1.5)
                 {
-                    return Ok(id);
+                    return Ok((id, f32::INFINITY));
                 }
                 let rest = &mut scratch.peaks[KEEP_DYN..];
                 for (block, peak) in rest.iter_mut() {
@@ -274,7 +375,7 @@ impl DraftHead {
                 }
                 select(rest, 64);
                 if rest[..64].iter().all(|p| p.1 <= best) {
-                    return Ok(id);
+                    return Ok((id, f32::INFINITY));
                 }
                 first = blocks.len();
                 scratch.blocks.extend(rest[..64].iter().map(|p| p.0));
@@ -375,4 +476,127 @@ fn discarded_norm_can_promote_a_rare_block() {
         &blocks[..KEEP_COMMON],
         &(0..KEEP_COMMON).collect::<Vec<_>>()
     );
+}
+
+pub(super) fn margin(scores: &[f32], winner: usize) -> f32 {
+    scores[winner]
+        - scores[..winner]
+            .iter()
+            .chain(&scores[winner + 1..])
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max)
+}
+fn top_blocks(peaks: impl Iterator<Item = f32>, b: usize) -> Result<Vec<usize>> {
+    let mut peaks: Vec<_> = peaks.enumerate().collect();
+    if !matches!(b, 16 | 32) || peaks.len() != N / 128 || peaks.iter().any(|p| !p.1.is_finite()) {
+        return Err(invalid());
+    }
+    select(&mut peaks, b);
+    let mut blocks: Vec<_> = peaks[..b].iter().map(|v| v.0).collect();
+    blocks.sort_unstable();
+    Ok(blocks)
+}
+// Uncertified and confined to recursive greedy proposals. Recompute exact
+// scores only in the chosen rotations, in ID order for deterministic ties.
+fn rerank_top(
+    exec: &Executor<'_, '_>,
+    m: &super::Matrix<'_>,
+    input: &[Activation128],
+    peaks: impl Iterator<Item = f32>,
+    b: usize,
+) -> Result<(usize, f32)> {
+    let blocks = top_blocks(peaks, b)?;
+    let mut scores = vec![0.; b * 128];
+    parallel(exec.team(), &mut scores, 128, |off, dst| {
+        for (&block, row) in blocks[off / 128..].iter().zip(dst.as_chunks_mut::<128>().0) {
+            m.tile(block * 128, input, 1, row)?;
+        }
+        Ok(())
+    })?;
+    let i = super::greedy(&scores)?;
+    Ok((blocks[i / 128] * 128 + i % 128, margin(&scores, i)))
+}
+
+#[test]
+fn proposal_blocks_and_margin() {
+    for b in [16, 32] {
+        let blocks = top_blocks(
+            (0..N / 128).map(|i| if i == N / 128 - 1 { 1. } else { 0. }),
+            b,
+        )
+        .unwrap();
+        assert_eq!(&blocks[..b - 1], &(0..b - 1).collect::<Vec<_>>());
+        assert_eq!(blocks[b - 1], N / 128 - 1);
+    }
+    assert_eq!(margin(&[1., 3., 2.], 1), 1.);
+    assert_eq!(margin(&[3., 3.], 0), 0.);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn discovery_rejects_plus_before_reading_the_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    super::testkit::write(dir.path());
+    let model = crate::fitq_model::FitqModel::open_preverified(dir.path(), false).unwrap();
+    let views = model.load().unwrap();
+    let mut session = super::testkit::mtp_session(&views).unwrap();
+    // Only the header probe runs. No full-size model allocation is needed.
+    session.s = QWEN;
+    let path = dir.path().join("lm_head.svd256.fqsv");
+    std::fs::write(&path, b"FQSV2562+").unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    for (rank, exact) in [(256, 8), (384, 16)] {
+        file.set_len((81 + 4 * D * (rank + exact) + N * (rank + 4 * (exact + 4))) as u64)
+            .unwrap();
+        let error = session.load_discovered_head(&path).unwrap_err();
+        assert!(error.to_string().contains("explicit path"));
+        assert!(session.draft_head.is_none());
+    }
+    // A legacy key can start with byte 0x2b. Let its regular parser handle it.
+    file.set_len(9).unwrap();
+    assert_eq!(
+        session.load_discovered_head(&path).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn legacy_shortlist_reranks_even_without_dynamic_reranking() {
+    let dir = tempfile::tempdir().unwrap();
+    super::testkit::write(dir.path());
+    let model = crate::fitq_model::FitqModel::open_preverified(dir.path(), true).unwrap();
+    let views = model.load().unwrap();
+    // Equal approximate scores nominate the lowest blocks. Limit the synthetic
+    // packed matrix to 32 rotations so any expansion beyond them fails.
+    let mut m = views.matrix("lm_head.weight").unwrap();
+    m.plan.k = D;
+    m.plan.n = 32 * 128;
+    let weights = m.weights.repeat(m.plan.n / 128 * (D / 128));
+    let signs = m.signs.repeat(D / 128);
+    let out_signs = m.out_signs.unwrap().repeat(32);
+    m.weights = &weights;
+    m.signs = &signs;
+    m.out_signs = Some(&out_signs);
+    let scales = m.scales.repeat(32);
+    m.scales = std::borrow::Cow::Borrowed(&scales);
+    let mut output = super::Linear::load(&views, "lm_head.weight", 128, 128).unwrap();
+    output.weight = super::Weight::Packed(Box::new(m));
+    let rank = 128;
+    let head = DraftHead {
+        rank,
+        exact: vec![0.; N * EXACT],
+        tail: vec![0.; N],
+        signs: vec![0; rank / 8],
+        basis: vec![0.; (rank + EXACT) * D],
+        scales: vec![1.; N],
+        weights: vec![0; N * rank],
+        rerank: false,
+    };
+    for b in [16, 32] {
+        let result = head
+            .propose(&Executor::Cpu, &[0.; D], &output, Some(b))
+            .unwrap();
+        assert_eq!(result, (0, 0.));
+    }
 }
