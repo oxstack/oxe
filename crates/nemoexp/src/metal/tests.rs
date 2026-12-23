@@ -135,6 +135,9 @@ fn wave_n1() {
                         }
                     }
                 }
+                // The first 32 hidden rows vanish exactly. Compare both
+                // W2 layouts with a real zero tile and a nonzero tail.
+                v[..32 * (d / 32) * 17].fill(0);
                 v
             })
             .collect();

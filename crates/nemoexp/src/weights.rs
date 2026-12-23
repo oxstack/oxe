@@ -1079,7 +1079,7 @@ impl Matrix {
     }
 
     #[cfg(nemo_block_asm)]
-    fn native_projection(&self, i: usize, x: &[Row], y: &mut [f32]) -> bool {
+    pub(crate) fn native_projection(&self, i: usize, k: usize, x: &[Row], y: &mut [f32]) -> bool {
         unsafe extern "C" {
             fn nemo_native_bf16(w: *const u8, x: *const f32, groups: usize) -> f32;
             fn nemo_native_f16(w: *const u8, x: *const f32, groups: usize) -> f32;
@@ -1091,12 +1091,17 @@ impl Matrix {
             );
             fn nemo_native_f16_four(w: *const u8, x: *const *const f32, groups: usize, y: *mut f32);
         }
-        let k = self.cols;
+        // A draft screen can consume only a prefix, but row and scale
+        // offsets always use the complete stored width.
+        if k > self.cols {
+            return false;
+        }
         if self.kind == Kind::Fp8
             && x.len() == 1
             && !y.is_empty()
             && k > 0
             && k.is_multiple_of(32)
+            && k == self.cols
             && x[0].len() == k
         {
             let start = i.checked_mul(k).expect("FP8 row offset");
@@ -1116,11 +1121,11 @@ impl Matrix {
             || y.len() < x.len()
             || k == 0
             || !k.is_multiple_of(16)
-            || x.iter().any(|v| v.len() != k)
+            || x.iter().any(|v| v.len() != self.cols)
         {
             return false;
         }
-        let stride = k.checked_mul(2).expect("16-bit row size");
+        let stride = self.cols.checked_mul(2).expect("16-bit row size");
         let row = &self.data[i.checked_mul(stride).expect("16-bit row offset")..][..stride];
         let out = &mut y[..x.len()];
         if x.len() == 1 {
@@ -1149,7 +1154,7 @@ impl Matrix {
     }
     pub(crate) fn native_row(&self, i: usize, w: &mut [f32], x: &[Row], y: &mut [f32]) {
         #[cfg(nemo_block_asm)]
-        if w.len() == self.cols && self.native_projection(i, x, y) {
+        if w.len() == self.cols && self.native_projection(i, self.cols, x, y) {
             return;
         }
         self.row(i, w);
@@ -1157,7 +1162,7 @@ impl Matrix {
             *dst = Self::native_dot(w, v);
         }
     }
-    fn native_dot(w: &[f32], v: &[f32]) -> f32 {
+    pub(crate) fn native_dot(w: &[f32], v: &[f32]) -> f32 {
         let mut a = [0.; 8];
         for (l, r) in w.as_chunks::<8>().0.iter().zip(v.as_chunks::<8>().0) {
             for j in 0..8 {

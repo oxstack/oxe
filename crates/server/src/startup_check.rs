@@ -332,6 +332,7 @@ const KNOWN: &[(&str, Kind)] = &[
     // Off unless requested. Auto defers to explicit draft settings and memory admission.
     ("OXE_NEMO_MTP_COARSE2", Kind::Word(&["auto", "on", "off"])),
     ("OXE_NEMO_MTP_2BIT_SCREEN", Kind::Bool01),
+    ("OXE_NEMO_MTP_STAGE1_K", Kind::Uint(32, 3040)),
     ("OXE_NEMO_MTP_2BIT_K", Kind::Uint(8, 256)),
     ("OXE_NEMO_MTP_Q4", Kind::Bool01),
     ("OXE_NEMO_ROUTE_TRACE", Kind::Any),
@@ -540,6 +541,7 @@ const KNOWN: &[(&str, Kind)] = &[
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_RESIDENT", Kind::Bool01),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ("OXE_METAL_LAYER_STREAM", Kind::Bool01),
     ("OXE_METAL_RESIDENT_PROFILE", Kind::Bool01),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_WY_AUDIT", Kind::Bool01),

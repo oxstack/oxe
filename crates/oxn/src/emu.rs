@@ -1736,6 +1736,9 @@ impl Backend for Emu {
                         let (scales, codes) = w2.split_at(nb2 * k);
                         for b in 0..nb2 {
                             let e = scales[b * k + o];
+                            if e <= 252 && h[b * 32..][..32].iter().all(|&v| v == 0.) {
+                                continue;
+                            }
                             for j in 0..32 {
                                 let byte = codes[(b * 32 + j) * (k / 2) + (o / 32) * 16 + (o % 16)];
                                 let nib = (byte >> (4 * ((o / 16) % 2))) & 15;
@@ -9356,6 +9359,8 @@ mod tests {
                 ((i * 7 + 3) & 0xff) as u8
             };
         }
+        // Force a whole zero activation tile before the live tail.
+        w1[..mat / 2].fill(0);
         for (i, b) in w2_rm.iter_mut().enumerate() {
             *b = if i % 17 == 0 {
                 124

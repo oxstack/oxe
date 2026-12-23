@@ -4,6 +4,7 @@
 #include <new>
 #include <unistd.h>
 #include "profile.h"
+#include "layer_stream.h"
 
 // The Rust loader checks every layout and extent before constructing a graph.
 // Tensor order: embedding, final norm, head, then 9 tensors per physical layer.
@@ -89,7 +90,9 @@ struct Graph {
     Buffer tokenIds, expanded;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline[Count];
-    Buffer arena;
+    Buffer resident;
+    MetalLayerStream stream;
+    MetalLayerStream::Slice parts[Tensors];
     size_t offsets[Tensors];
     uint32_t dims[Tensors][3];
     Buffer taps, rope, x, norm, packed, k, v, kv, gate, up, delta, logits, ids, invalid;
@@ -114,27 +117,30 @@ struct Graph {
         };
         if (!(external ? install(resident_program(source)) : install(GraphProgram(source))))
             return false;
-        // The mapped cache owns the final partial page. Bind it once for
-        // the graph lifetime and use per-tensor offsets for both loops.
+        // Short bursts can still use a single binding when the arena fits.
         const size_t mask = getpagesize() - 1;
-        if (length == 0 || length > (6ull << 30) || (uintptr_t(mapping) & mask))
-            return false;
-        size_t rounded = (length + mask) & ~mask;
-        if (rounded > device.maxBufferLength)
-            return false;
-        arena = [device newBufferWithBytesNoCopy:mapping
-                                          length:rounded
-                                         options:MTLResourceStorageModeShared
-                                     deallocator:nil];
-        if (!arena)
-            return false;
+        if (!length || length>SIZE_MAX-mask || (uintptr_t(mapping)&mask)) return false;
+        bool enabled=MetalLayerStream::enabled();
+        size_t rounded=(length+mask)&~mask;
+        if (length<=(6ull<<30) && rounded<=device.maxBufferLength) {
+            resident=[device newBufferWithBytesNoCopy:mapping length:rounded
+                        options:MTLResourceStorageModeShared deallocator:nil];
+        }
+        if (!resident && !enabled) return false;
         for (unsigned i = 0; i < Tensors; ++i) {
             if ((t[i].offset & 15) || t[i].offset > length || t[i].bytes > length - t[i].offset)
                 return false;
+            parts[i]={t[i].offset,t[i].bytes};
             offsets[i] = t[i].offset;
             dims[i][0] = t[i].q;
             dims[i][1] = t[i].k;
             dims[i][2] = t[i].n;
+        }
+        if (enabled) {
+            size_t largest=std::max(stream.packed(parts,1),stream.packed(parts+1,2));
+            for (unsigned i=3;i<Tensors;i+=9)
+                largest=std::max(largest,stream.packed(parts+i,9));
+            if (!stream.setup(device,mapping,length,largest)) return false;
         }
         auto alloc = [&](Buffer __strong &b, size_t width) {
             b = [device newBufferWithLength:capacity * width * 4 options:MTLResourceStorageModeShared];
@@ -180,6 +186,14 @@ struct Graph {
         auto failure = static_cast<uint32_t *>(invalid.contents);
         *failure = 0;
         StageTimer timer;
+        Buffer arena=resident;
+        bool streaming=stream.transfer && (rows>=512 || !resident);
+        if (!streaming) {
+            for (unsigned i=0;i<Tensors;++i) offsets[i]=parts[i].offset;
+        } else {
+            timer.enabled=false;
+            if (!stream.advance(queue,cmd,enc,arena,parts,1,offsets)) return false;
+        }
         static_assert(Count <= 32);
         auto bind = [&](Op op, std::initializer_list<Buffer> buffers) {
             timer.begin(op, queue, cmd, enc);
@@ -273,6 +287,7 @@ struct Graph {
         unsigned tapIndex = 0;
         for (unsigned l = 0; l < 44; ++l) {
             unsigned i = 3 + (l % 22) * 9;
+            if (streaming && !stream.advance(queue,cmd,enc,arena,parts+i,9,offsets+i)) return false;
             // Four groups cover the four PV channel blocks. Short verify
             // batches need enough KV tiles to amortize synchronization.
             unsigned groups = prefix + rows >= 1024 || (rows > 8 && prefix + rows > 256) ? 4 : 1;
@@ -330,6 +345,8 @@ struct Graph {
                 [enc setBytes:tap length:sizeof(tap) atIndex:2];
                 send(96, rows);
             }
+            if (streaming && (l==21 || l==43) &&
+                !stream.advance(queue,cmd,enc,arena,parts+1,l==21 ? 1 : 2,offsets+1)) return false;
             if (l == 21) {
                 rms(1, norm);
                 std::swap(x, norm);
