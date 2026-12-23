@@ -249,13 +249,15 @@ pub struct Snapshot {
     gdp: Vec<Gdp>,
     tokens: Vec<u32>,
     last: Row,
+    last_mtp: Row,
 }
 // Snapshot clones allocate exactly the initialized rows, without KV.
-fn point_bytes(bank: &[Gdp], tokens: &[u32], last: &[f32]) -> usize {
+fn point_bytes(bank: &[Gdp], tokens: &[u32], last: &[f32], last_mtp: &[f32]) -> usize {
     size_of::<Snapshot>()
         + size_of_val(bank)
         + size_of_val(tokens)
         + size_of_val(last)
+        + size_of_val(last_mtp)
         + bank
             .iter()
             .map(|g| size_of_val(g.conv.as_slice()) + size_of_val(g.state.as_slice()))
@@ -263,7 +265,7 @@ fn point_bytes(bank: &[Gdp], tokens: &[u32], last: &[f32]) -> usize {
 }
 impl Snapshot {
     pub fn bytes(&self) -> usize {
-        point_bytes(&self.gdp, &self.tokens, &self.last)
+        point_bytes(&self.gdp, &self.tokens, &self.last, &self.last_mtp)
     }
     pub fn cooldown(&self) -> bool {
         self.depth == 0
@@ -276,8 +278,9 @@ struct Window {
     rejection: Option<(u32, u32)>,
     base: usize,
     journal: Journal,
-    hidden: Batch,
+    hidden: crate::graph::TrunkRows,
     previous: Row,
+    previous_mtp: Row,
 }
 pub(crate) struct Pools {
     spin: Option<Arc<rayon::ThreadPool>>,
@@ -515,6 +518,7 @@ pub struct NemoSession {
     ctx: usize,
     tokens: Vec<u32>,
     last: Row,
+    last_mtp: Row,
     bank: Vec<Gdp>,
     scratch: Vec<Gdp>,
     #[cfg(feature = "npu-prefill")]
@@ -822,7 +826,7 @@ impl NemoSession {
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
         #[cfg(feature = "npu-prefill")]
-        let mut drafter = if max_depth > 0 && !plan.fleet {
+        let mut drafter = if max_depth > 0 && !plan.fleet && plan.eagle3.is_none() {
             std::env::var_os("OXE_NEMO_VTCM_DRAFTER").and_then(|path| {
                 vtcm::Drafter::open(plan.hmx.as_ref(), Path::new(&path), s.vocab).unwrap_or_else(
                     |err| {
@@ -923,6 +927,7 @@ impl NemoSession {
         peer.tokens.clone_from(&self.tokens);
         peer.bank.clone_from(&self.bank);
         peer.last.clone_from(&self.last);
+        peer.last_mtp.clone_from(&self.last_mtp);
         peer.depth = self.depth;
         peer.graph.cancel.clone_from(&self.graph.cancel);
         if let Some(list) = &mut peer.adaptive {
@@ -1024,6 +1029,7 @@ impl NemoSession {
             wide_charge: 0,
             tokens: vec![],
             last: vec![],
+            last_mtp: vec![],
             bank: vec![Gdp::default(); 40],
             scratch: vec![Gdp::default(); 40],
             logits: Default::default(),
@@ -1245,13 +1251,14 @@ impl NemoSession {
             list.reset(&self.tokens);
         }
         self.last.clear();
+        self.last_mtp.clear();
         self.window = None;
         self.bank = vec![Gdp::default(); 40];
         self.depth = self.graph.shared.mtp_max;
         self.control = Default::default();
     }
     pub fn snapshot_bytes(&self) -> usize {
-        point_bytes(&self.bank, &self.tokens, &self.last)
+        point_bytes(&self.bank, &self.tokens, &self.last, &self.last_mtp)
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -1261,6 +1268,7 @@ impl NemoSession {
             gdp: self.bank.clone(),
             tokens: self.tokens.clone(),
             last: self.last.clone(),
+            last_mtp: self.last_mtp.clone(),
         }
     }
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
@@ -1278,6 +1286,7 @@ impl NemoSession {
         }
         self.window = None;
         self.last.clone_from(&s.last);
+        self.last_mtp.clone_from(&s.last_mtp);
         self.bank.clone_from(&s.gdp);
         self.depth = s.depth.min(self.graph.shared.mtp_max);
         self.control = Default::default();
@@ -1554,14 +1563,20 @@ impl NemoSession {
         self.reserved = next;
         Ok(())
     }
-    fn catch_up(&mut self, cache: &mut Cache, tokens: &[u32], h: &[Row]) -> Result<()> {
-        self.commit_rows(cache, tokens, h, false, None)
+    fn draft_seed<'a>(last: &'a Row, last_mtp: &'a Row) -> &'a Row {
+        if last_mtp.is_empty() {
+            last
+        } else {
+            last_mtp
+        }
     }
+
     fn commit_rows(
         &mut self,
         cache: &mut Cache,
         tokens: &[u32],
         h: &[Row],
+        mtp: Option<&[Row]>,
         anchor: bool,
         inputs: Option<&[f32]>,
     ) -> Result<()> {
@@ -1571,9 +1586,9 @@ impl NemoSession {
             let teacher = &tokens[usize::from(first)..];
             if !teacher.is_empty() {
                 let prev = (!first)
-                    .then_some(&self.last)
+                    .then(|| Self::draft_seed(&self.last, &self.last_mtp))
                     .into_iter()
-                    .chain(&h[..tokens.len() - 1]);
+                    .chain(&mtp.unwrap_or(h)[..tokens.len() - 1]);
                 self.graph.mtp_with_inputs(
                     cache,
                     teacher,
@@ -1592,6 +1607,9 @@ impl NemoSession {
             }
         }
         self.last.clone_from(&h[tokens.len() - 1]);
+        if let Some(rows) = mtp {
+            self.last_mtp.clone_from(&rows[tokens.len() - 1]);
+        }
         self.tokens.extend_from_slice(tokens);
         Ok(())
     }
@@ -1630,7 +1648,7 @@ impl NemoSession {
                     if i == 0 {
                         &w.previous
                     } else {
-                        &w.hidden[i - 1]
+                        &w.hidden.hidden[i - 1]
                     },
                     edge,
                 );
@@ -1714,9 +1732,13 @@ impl NemoSession {
                 .collect();
             let result = Self::batch_inner(sessions, tokens, cache, shared.mtp_enabled);
             match result {
-                Ok((hidden, logits)) => {
-                    for (((e, h), t), row) in
-                        sessions.iter_mut().zip(hidden).zip(tokens).zip(&logits)
+                Ok((trunk, logits)) => {
+                    let mut mtp = trunk.mtp.into_iter().flatten();
+                    for (((e, h), t), row) in sessions
+                        .iter_mut()
+                        .zip(trunk.hidden)
+                        .zip(tokens)
+                        .zip(&logits)
                     {
                         #[cfg(feature = "npu-prefill")]
                         if let Some(o) = shared.online().filter(|_| e.pending_edges.is_some()) {
@@ -1728,6 +1750,9 @@ impl NemoSession {
                         e.window = None;
                         std::mem::swap(&mut e.bank, &mut e.scratch);
                         e.last = h;
+                        if let Some(seed) = mtp.next() {
+                            e.last_mtp = seed;
+                        }
                         e.tokens.push(*t);
                         if let Some(list) = &mut e.adaptive {
                             list.observe(std::slice::from_ref(t));
@@ -1778,7 +1803,7 @@ impl NemoSession {
         let cache = &mut arena.cache;
         let bases: Vec<_> = sessions
             .iter()
-            .map(|e| (e.tokens.len(), e.last.clone()))
+            .map(|e| (e.tokens.len(), e.last.clone(), e.last_mtp.clone()))
             .collect();
         let result = shared.verify_pool(tokens.len()).install(|| {
             let (first, rest) = sessions.split_first_mut().unwrap();
@@ -1801,7 +1826,7 @@ impl NemoSession {
                 &mut peers,
                 &mut journal,
             )?;
-            let mut logits = first.head(&hidden, false)?.into_iter();
+            let mut logits = first.head(&hidden.hidden, false)?.into_iter();
             let mut offset = 0;
             let mut out = Vec::with_capacity(chains.len());
             for (e, c) in sessions.iter_mut().zip(chains) {
@@ -1833,10 +1858,13 @@ impl NemoSession {
             }
             let mut offset = 0;
             for ((e, c), rows) in sessions.iter_mut().zip(chains).zip(&out) {
+                let range = offset..offset + rows.len();
+                let mtp = hidden.mtp.as_ref().map(|rows| &rows[range.clone()]);
                 e.commit_rows(
                     cache,
                     &c[..rows.len()],
-                    &hidden[offset..offset + rows.len()],
+                    &hidden.hidden[range],
+                    mtp,
                     false,
                     None,
                 )?;
@@ -1858,8 +1886,9 @@ impl NemoSession {
             Ok(out)
         });
         if result.is_err() {
-            for (e, (n, last)) in sessions.iter_mut().zip(bases) {
+            for (e, (n, last, last_mtp)) in sessions.iter_mut().zip(bases) {
                 e.last = last;
+                e.last_mtp = last_mtp;
                 e.truncate(n);
                 e.window = None;
             }
@@ -1872,7 +1901,7 @@ impl NemoSession {
         tokens: &[u32],
         cache: &mut Cache,
         teacher: bool,
-    ) -> Result<(Batch, Batch)> {
+    ) -> Result<(crate::graph::TrunkRows, Batch)> {
         let (first, rest) = sessions.split_first_mut().unwrap();
         if let Some(trace) = &mut first.graph.stats.trace {
             trace.clear();
@@ -1894,12 +1923,15 @@ impl NemoSession {
             &mut peers,
             &mut vec![],
         )?;
-        let logits = first.head(&hidden, false)?;
+        let logits = first.head(&hidden.hidden, false)?;
         if teacher && rest.is_empty() {
             if !first.last.is_empty() {
-                first
-                    .graph
-                    .mtp(cache, tokens, std::slice::from_ref(&first.last), false)?;
+                first.graph.mtp(
+                    cache,
+                    tokens,
+                    std::slice::from_ref(Self::draft_seed(&first.last, &first.last_mtp)),
+                    false,
+                )?;
             }
         } else if teacher {
             let mut ids = vec![];
@@ -1907,7 +1939,7 @@ impl NemoSession {
             for (e, &t) in sessions.iter().zip(tokens) {
                 if !e.last.is_empty() {
                     ids.push(t);
-                    prev.push(e.last.clone());
+                    prev.push(Self::draft_seed(&e.last, &e.last_mtp).clone());
                 }
             }
             if !ids.is_empty() {
@@ -2039,6 +2071,7 @@ impl NemoSession {
                 && self.last_layer_tail
                 && t.len() > 1
                 && !self.graph.shared.mtp_enabled
+                && self.graph.shared.plan.eagle3.is_none()
                 && self.graph.remote.is_none();
             #[cfg(feature = "npu-prefill")]
             let tail = tail && self.graph.shared.hmx.is_none();
@@ -2069,7 +2102,7 @@ impl NemoSession {
             };
             #[cfg(test)]
             if let Some(trace) = &mut self.trace {
-                trace.extend_from_slice(&h);
+                trace.extend_from_slice(&h.hidden);
             }
             if prefilling {
                 if let Err(e) = self.append_routes() {
@@ -2079,12 +2112,14 @@ impl NemoSession {
                 }
             }
             if tail {
-                self.last.clone_from(&h[0]);
+                self.last.clone_from(&h.hidden[0]);
                 self.tokens.extend_from_slice(t);
                 continue;
             }
-            for (chunk, hidden) in t.chunks(self.graph.tile).zip(h.chunks(self.graph.tile)) {
-                if let Err(e) = self.catch_up(cache, chunk, hidden) {
+            for (i, chunk) in t.chunks(self.graph.tile).enumerate() {
+                let range = i * self.graph.tile..i * self.graph.tile + chunk.len();
+                let mtp = h.mtp.as_ref().map(|rows| &rows[range.clone()]);
+                if let Err(e) = self.commit_rows(cache, chunk, &h.hidden[range], mtp, false, None) {
                     self.reset();
                     return Err(e);
                 }
@@ -2179,7 +2214,7 @@ impl NemoSession {
         let hidden = if kept == 1 {
             &w.previous
         } else {
-            &w.hidden[kept - 2]
+            &w.hidden.hidden[kept - 2]
         };
         Some((draft, target, hidden))
     }
@@ -2400,7 +2435,7 @@ impl NemoSession {
                     attempts += 1;
                     let start = self.detailed_stats().then(std::time::Instant::now);
                     let prev = if h.is_empty() {
-                        std::slice::from_ref(&self.last)
+                        std::slice::from_ref(Self::draft_seed(&self.last, &self.last_mtp))
                     } else {
                         &h[..]
                     };
@@ -2564,8 +2599,8 @@ impl NemoSession {
                 // The first MoE runs before the first DSA append. Only blocks
                 // 0..3 have advanced beyond the gated prefix. Replay those GDP
                 // journals from the immutable bank even on full acceptance.
-                if h.len() < t.len() {
-                    t.truncate(h.len());
+                if h.hidden.len() < t.len() {
+                    t.truncate(h.hidden.len());
                     self.truncate(base + t.len());
                     replay(
                         &self.graph.shared.plan,
@@ -2581,8 +2616,11 @@ impl NemoSession {
                         &mut self.graph.stats,
                     )?;
                 }
-                let rows =
-                    self.project_head(&h, false, if self.early_drop { &t[1..] } else { &[] })?;
+                let rows = self.project_head(
+                    &h.hidden,
+                    false,
+                    if self.early_drop { &t[1..] } else { &[] },
+                )?;
                 crate::graph::check_cancel(self.graph.cancel.as_deref())?;
                 Ok((rows, h))
             });
@@ -2598,7 +2636,7 @@ impl NemoSession {
         };
         #[cfg(test)]
         if let Some(trace) = &mut self.trace {
-            trace.extend_from_slice(&h);
+            trace.extend_from_slice(&h.hidden);
         }
         let stats = &mut self.graph.stats;
         let mtp = mtp.min(t.len() - 1);
@@ -2668,11 +2706,22 @@ impl NemoSession {
         // until the server has checked stop strings, EOS and its output limit.
         std::mem::swap(&mut self.bank, &mut self.scratch);
         let previous = self.last.clone();
+        let previous_mtp = self.last_mtp.clone();
         if let Err(e) = crate::graph::check_cancel(self.graph.cancel.as_deref())
-            .and_then(|_| self.commit_rows(cache, &t[..keep], &h, attempts > 0, None))
+            .and_then(|_| {
+                self.commit_rows(
+                    cache,
+                    &t[..keep],
+                    &h.hidden,
+                    h.mtp.as_deref(),
+                    attempts > 0,
+                    None,
+                )
+            })
             .and_then(|_| crate::graph::check_cancel(self.graph.cancel.as_deref()))
         {
             self.last = previous;
+            self.last_mtp = previous_mtp;
             std::mem::swap(&mut self.bank, &mut self.scratch);
             self.truncate(base);
             return Err(e);
@@ -2704,6 +2753,7 @@ impl NemoSession {
             journal,
             hidden: h,
             previous,
+            previous_mtp,
         });
         for row in rows.drain(keep..) {
             self.logits.recycle(row);
@@ -2767,6 +2817,7 @@ impl NemoSession {
         if keep == 0 {
             std::mem::swap(&mut self.bank, &mut self.scratch);
             self.last = w.previous;
+            self.last_mtp = w.previous_mtp;
             return Ok(());
         }
         // A shorter nonempty rewind implies the seed bank was never consumed.
@@ -2774,7 +2825,10 @@ impl NemoSession {
         // Leave committed S0 in bank if HVX replay returns an error.
         self.select_prefix(&w.journal, keep)?;
         std::mem::swap(&mut self.bank, &mut self.scratch);
-        self.last.clone_from(&w.hidden[keep - 1]);
+        self.last.clone_from(&w.hidden.hidden[keep - 1]);
+        if let Some(rows) = w.hidden.mtp {
+            self.last_mtp.clone_from(&rows[keep - 1]);
+        }
         Ok(())
     }
 }

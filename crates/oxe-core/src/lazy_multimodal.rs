@@ -132,6 +132,7 @@ impl<T: Send + Sync, E: Send + Sync> Inner<T, E> {
         s.idle = None;
         s.pressure = false;
         drop(s);
+        self.changed.notify_all();
         // Keep admission closed until the old allocation is actually gone,
         // and always release admission even if T::drop or E::drop panics.
         let _guard = EvictGuard(self);

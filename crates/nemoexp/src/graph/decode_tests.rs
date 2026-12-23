@@ -353,6 +353,7 @@ fn hvx_dispatch_cpu_projection_and_speculative_path_consistency() {
             w,
         )],
         root: Weights::default(),
+        eagle3: None,
         bytes: 0,
         dense: crate::weights::DenseQuantMode::Bf16,
     };
