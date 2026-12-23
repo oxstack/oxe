@@ -456,46 +456,6 @@ kernel void mini_merge(device float *x, device const float *projected, device co
     if (cfg.y<5) taps[(p.y*5+cfg.y)*2048+p.x]=x[i];
 }
 
-// The server also consumes the runner-up for confidence decisions. Return
-// two ids and the exact FP32 bit patterns. Break ties by vocabulary order.
-kernel void mini_argmax(device const float *logits, device uint4 *output,
-                        uint2 p [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float best[8], next[8];
-    threadgroup uint ids[8], seconds[8], invalid[8];
-    auto row=logits+p.y*130560;
-    float a=-INFINITY, b=-INFINITY;
-    uint i=~0u, j=~0u, bad=0;
-    for (uint k=tid;k<130560;k+=256) {
-        float x=row[k];
-        bad|=uint(!isfinite(x));
-        if (x>a) { b=a; j=i; a=x; i=k; }
-        else if (x>b) { b=x; j=k; }
-    }
-    for (uint pass=0;pass<2;++pass) {
-        float peak=simd_max(a);
-        uint first=simd_min(a==peak ? i : ~0u);
-        float runner=simd_max(i==first ? b : a);
-        uint second=simd_min((i==first ? b : a)==runner ? (i==first ? j : i) : ~0u);
-        bad=simd_max(bad);
-        if (pass) {
-            if (!tid) output[p.y]=bad ? uint4(~0u) :
-                uint4(first,second,as_type<uint>(row[first]),as_type<uint>(row[second]));
-            return;
-        }
-        if (tid%32==0) {
-            uint g=tid/32;
-            best[g]=peak; next[g]=runner; ids[g]=first; seconds[g]=second; invalid[g]=bad;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid>=32) return;
-        a=tid<8 ? best[tid] : -INFINITY;
-        b=tid<8 ? next[tid] : -INFINITY;
-        i=tid<8 ? ids[tid] : ~0u;
-        j=tid<8 ? seconds[tid] : ~0u;
-        bad=tid<8 ? invalid[tid] : 0;
-    }
-}
-
 // One stable (maximum, mass, weighted value) summary per logical 256-key
 // interval and query head. No sibling or physical slot affects the split.
 struct MiniPartial {

@@ -507,6 +507,17 @@ pub struct Views<'a> {
     tables: Vec<(usize, PathBuf, u64, u64)>,
 }
 impl Views<'_> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn head_mapping(&self) -> Option<&[u8]> {
+        let Source::V2(f) = &self.model.source else {
+            return None;
+        };
+        let i = f.shard_for("lm_head.weight")?;
+        if let Some(sh) = f.mapped(i) {
+            return Some(sh.mapped_bytes());
+        }
+        self.maps.get(&i).map(|m| &m[..])
+    }
     // Reclaim the file-backed source after interleaving BF16 panels.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn release_pages(&self, name: &str) -> Result<()> {
@@ -543,7 +554,7 @@ impl Views<'_> {
         }
         Ok(())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) fn shard_count(&self) -> Result<usize> {
         if self.model.frozen.is_some() {
             Ok(1)
@@ -573,7 +584,7 @@ impl Views<'_> {
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn ple(&self, budget: usize) -> Result<crate::fitq_ple::FitqPle> {
         crate::fitq_ple::FitqPle::open_rows(
             &self
@@ -675,7 +686,7 @@ impl Views<'_> {
             },
         })
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) fn path(&self, shard: u32) -> Result<PathBuf> {
         if let Some((p, _)) = &self.model.frozen {
             return Ok(p.clone());

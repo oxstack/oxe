@@ -42,7 +42,7 @@ struct MiniProgram {
             names = [names arrayByAddingObjectsFromArray:@[@"mini_linear4", @"mini_linear6",
                     @"narrow_router", @"narrow_routes",
                     @"narrow_pair", @"narrow_down4", @"narrow_down6", @"direct_routes",
-                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"mini_argmax", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention", @"draft_top64", @"draft_tile"]];
+                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"winner", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention", @"draft_top64", @"draft_tile"]];
             if (names.count!=gemvBase+GemvCount) return;
         }
 #endif
@@ -292,10 +292,17 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (model && model->ready && model->taps && !timer.enabled)
                 ready = [device newSharedEvent];
             if (names.count > StageTimer::capacity) return false;
+            // The attention gate uses the resident Q4 projection when opted in.
+            // Keep the existing prompt arithmetic as the strict default.
+#ifdef MINI_GPU_GATE
+            constexpr bool gpuGate=true;
+#else
+            constexpr bool gpuGate=false;
+#endif
             Buffer gateWeights=nil;
             id<MTLSharedEvent> gateReady=nil, gateDone=nil;
             if (@available(macOS 12.0, *)) {
-                if (model && !timer.enabled && rows>=768) {
+                if (model && !timer.enabled && rows>=768 && !gpuGate) {
                     gateWeights=alloc(2048*4096);
                     gateReady=[device newSharedEvent];
                     gateDone=[device newSharedEvent];
@@ -534,21 +541,32 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         [enc setBytes:args length:16 atIndex:6];
                         [enc setBuffer:hidden offset:0 atIndex:7];
                         send(64,(rows+31)&~31u);
+                        auto waitGate=[&]() -> bool {
+                            if (l<parallelLayers) {
+                                [enc endEncoding];
+                                [cmd encodeWaitForEvent:gateDone value:l+1];
+                                enc=[cmd computeCommandEncoder];
+                                if (!enc) return false;
+                            }
+                            return true;
+                        };
+#ifdef MINI_FUSED_GATE
+                        if (!waitGate()) return false;
+                        bind(10,{query,hidden,context,b});
+#else
                         bind(10,{query,hidden,context,a});
+#endif
                         [enc setBytes:args length:16 atIndex:4];
 #ifdef MINI_SHARED_GQA
                         send(2,(rows+7)/8,512);
 #else
                         send(32,(rows+7)/8);
 #endif
-                        if (l<parallelLayers) {
-                            [enc endEncoding];
-                            [cmd encodeWaitForEvent:gateDone value:l+1];
-                            enc=[cmd computeCommandEncoder];
-                            if (!enc) return false;
-                        }
+#ifndef MINI_FUSED_GATE
+                        if (!waitGate()) return false;
                         bind(19,{context,b,a});
                         send(rows*16,1,128);
+#endif
                     }
                     if (!stage(MiniProfile::Output)) return false;
 #ifdef MINI_GEMV
@@ -619,7 +637,9 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #ifdef MINI_GEMV
                 if (session && model->top) {
                     bind(program.gemvBase+MiniProgram::Argmax,{projected,prob});
-                    send(1,rows,256);
+                    const unsigned vocab=130560;
+                    [enc setBytes:&vocab length:4 atIndex:2];
+                    send(rows,1,256);
                 }
 #endif
                 rows = promptRows; // CPU gate overlap below still covers all rows.
@@ -631,7 +651,10 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (@available(macOS 12.0, *)) {
                 for(unsigned l=0;l<parallelLayers;++l) {
                     while (![gateReady waitUntilSignaledValue:l+1 timeoutMS:100]) {
-                        if (cmd.status>=MTLCommandBufferStatusCompleted) return false;
+                        if (cmd.status>=MTLCommandBufferStatusCompleted) {
+                            if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
+                            return false;
+                        }
                     }
                     cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasTrans,rows,4096,2048,1.f,
                                 (const float *)norm.contents,2048,(const float *)gateWeights.contents,2048,
@@ -650,13 +673,20 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 }
             }
             [cmd waitUntilCompleted];
+            if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
             if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted) return false;
             if (probe) probe->report(cmd,model->path.base,submit-start,submitted-submit,stamp()-submitted);
             timer.report(cmd, names, promptRows);
             if (seconds && run>=warmup) seconds[run-warmup] = cmd.GPUEndTime - cmd.GPUStartTime;
         }
         if (model) {
-            if (session && model->top) memcpy(model->top,prob.contents,rows*16);
+            if (session && model->top) {
+                for (unsigned i=0;i<rows;++i) {
+                    auto record=static_cast<const uint32_t *>(prob.contents)+12*i;
+                    if (record[5] || record[0]>=130560 || record[1]>=130560 || record[6]!=130560) return false;
+                    memcpy(model->top+4*i,record,16);
+                }
+            }
             else memcpy(output, projected.contents, (session ? rows : 1)*130560*4);
             if (session) memcpy(model->hidden,norm.contents,rows*2048*4);
             if (session) {
@@ -722,6 +752,7 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
+            if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
             if (cmd.status!=MTLCommandBufferStatusCompleted ||
                 memcmp(y.contents,ref.contents,rows*n*4)) return false;
             if (rows==1 && n==130560)
@@ -861,6 +892,7 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+        if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
         if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
         memcpy(hidden,norm.contents,rows*2048*4);
         memcpy(top,proj.contents,rows*64*8);
@@ -892,6 +924,7 @@ extern "C" bool oxe_mini_top_probe(const char *source, const float *input, uint3
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+        if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
         if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
         memcpy(pairs,y.contents,64*8);
         return true;

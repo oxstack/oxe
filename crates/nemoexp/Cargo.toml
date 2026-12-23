@@ -48,3 +48,6 @@ model = { path = "../model" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+oxw = { path = "../oxw" }

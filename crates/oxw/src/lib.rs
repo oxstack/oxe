@@ -361,3 +361,6 @@ pub unsafe fn inspect(path: &Path) -> Result<Inventory> {
     }
     Ok(out)
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod metal;

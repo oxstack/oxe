@@ -33,3 +33,184 @@ kernel void vae(device const float *x, device const float4 *w, device float4 *y,
     }
     y[p.y*(n/4)+p.x]=v;
 }
+
+#ifdef IMG_HALF
+typedef half Storage;
+#else
+typedef float Storage;
+#endif
+
+inline void publish(device Storage *y, uint i, float value, device atomic_uint *bad) {
+    Storage stored=Storage(value);
+    if (!isfinite(float(stored))) atomic_store_explicit(bad,1u,memory_order_relaxed);
+    y[i]=stored;
+}
+
+// Map each fragment directly to its two adjacent NHWC channels.
+inline void store_fragment(simdgroup_float8x8 v,device Storage *y,uint pos,
+                           float2 bias,device atomic_uint *bad) {
+    publish(y,pos,v.thread_elements()[0]+bias.x,bad);
+    publish(y,pos+1,v.thread_elements()[1]+bias.y,bad);
+}
+
+inline uint2 image_coords(uint lane) {
+    return uint2(lane/16*4+lane/2%4,lane/8%2*4+lane%2*2);
+}
+
+// Full 16-channel tiles need neither a shared result nor padding.
+kernel void image_small(device const Storage *x,device const float *w,device Storage *y,
+                        constant uint4 &d,device atomic_uint *bad,
+                        uint group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint2 f=image_coords(lane);
+    simdgroup_float8x8 acc[4];
+    for (uint i=0;i<4;++i) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint j=0;j<16;j+=8) {
+        simdgroup_half8x8 a[2],b[2];
+        for (uint i=0;i<2;++i) for (uint e=0;e<2;++e) {
+            a[i].thread_elements()[e]=half(x[(group*16+i*8+f.x)*16+j+f.y+e]);
+            b[i].thread_elements()[e]=half(w[(i*8+f.y+e)*16+j+f.x]);
+        }
+        for (uint i=0;i<4;++i)
+            simdgroup_multiply_accumulate(acc[i],a[i/2],b[i%2],acc[i]);
+    }
+    for (uint i=0;i<4;++i)
+        store_fragment(acc[i],y,(group*16+i/2*8+f.x)*16+i%2*8+f.y,0.f,bad);
+}
+
+// Four 32x32 quadrants. Alternate shared banks so the next K stripe
+// can be written while other SIMD groups finish the previous one.
+kernel void image_large(device const Storage *x,device const float *w,device Storage *y,
+                        constant uint4 &d,device atomic_uint *bad,
+                        uint2 tile [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half a[2][2048], b[2][2048];
+    uint r=tid/64*32,c=tid/32%2*32;
+    simdgroup_float8x8 acc[16];
+    for (uint i=0;i<16;++i) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint h=0;h<d.z;h+=32) {
+        uint bank=h/32%2;
+        for (uint i=tid;i<2048;i+=128) {
+            a[bank][i]=half(x[(tile.y*64+i/32)*d.z+h+i%32]);
+            b[bank][i]=half(w[(tile.x*64+i/32)*d.z+h+i%32]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j=0;j<32;j+=8) {
+            simdgroup_half8x8 lhs[4],rhs[4];
+            for (uint i=0;i<4;++i) {
+                simdgroup_load(lhs[i],a[bank]+(r+i*8)*32+j,32);
+                simdgroup_load(rhs[i],b[bank]+(c+i*8)*32+j,32,ulong2(0),true);
+            }
+            for (uint i=0;i<16;++i)
+                simdgroup_multiply_accumulate(acc[i],lhs[i/4],rhs[i%4],acc[i]);
+        }
+    }
+    uint2 f=image_coords(tid%32);
+    for (uint i=0;i<16;++i)
+        store_fragment(acc[i],y,(tile.y*64+r+i/4*8+f.x)*d.w+tile.x*64+c+i%4*8+f.y,0.f,bad);
+}
+
+// One 8x16 spatial tile plus its zero-padded border, shared by all nine taps.
+kernel void image_halo(device const Storage *x,device const float *w,device Storage *y,
+                       constant uint4 &d,device atomic_uint *bad,device const float *bias,
+                       uint3 tile [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half pixels[10*18*16], weights[9*16*16];
+    uint k=d.z,n=d.w,r=tile.y*8,c=tile.x*16,sg=tid/32;
+    simdgroup_float8x8 acc[8];
+    for (uint i=0;i<8;++i) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint h=0;h<k;h+=16) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i=tid;i<2880;i+=128) {
+            uint a=r+i/288-1,b=c+i/16%18-1;
+            pixels[i]=a<d.x && b<d.y ? half(x[(a*d.y+b)*k+h+i%16]) : half(0);
+        }
+        for (uint i=tid;i<2304;i+=128)
+            weights[i]=half(w[((tile.z*9+i/256)*k+h)*16+i%256]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t=0;t<9;++t) for (uint j=0;j<16;j+=8) {
+            simdgroup_half8x8 a[4],b[2];
+            for (uint u=0;u<4;++u)
+                simdgroup_load(a[u],pixels+((sg*2+u/2+t/3)*18+u%2*8+t%3)*16+j,16);
+            for (uint v=0;v<2;++v) simdgroup_load(b[v],weights+t*256+j*16+v*8,16);
+            for (uint i=0;i<8;++i)
+                simdgroup_multiply_accumulate(acc[i],a[i/2],b[i%2],acc[i]);
+        }
+    }
+    uint2 f=image_coords(tid%32);
+    for (uint i=0;i<8;++i) {
+        uint a=r+sg*2+i/4,b=c+i/2%2*8+f.x,ch=tile.z*16+i%2*8+f.y;
+        if (a<d.x && b<d.y)
+            store_fragment(acc[i],y,(a*d.y+b)*n+ch,float2(bias[ch],bias[ch+1]),bad);
+    }
+}
+
+// Four simdgroups own 16x32 quadrants. Stage one K stripe for all
+// quadrants, lowering the current NHWC tap without an im2col allocation.
+kernel void image_tile(device const Storage *x, device const float *w, device Storage *y,
+                       constant uint4 &d, device const float *bias,
+                       device atomic_uint *bad, uint2 tile [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half lhs[32*16], rhs[64*16];
+    threadgroup float result[32*64];
+    uint m=d.x*d.y,k=d.z,n=d.w;
+    uint r0=tile.y*32,c0=tile.x*64;
+    uint r=sg/2*16,c=sg%2*32;
+    simdgroup_float8x8 acc[8];
+    for (uint i=0;i<8;++i) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint h=0;h<k;h+=16) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i=tid;i<512;i+=128) {
+            uint p=r0+i/16;
+            uint a=p/d.y,b=p%d.y;
+
+            lhs[i]=p<m && a<d.x && b<d.y ? half(x[(a*d.y+b)*k+h+i%16]) : half(0);
+        }
+        for (uint i=tid;i<1024;i+=128) {
+            uint col=c0+i/16,j=h+i%16;
+            uint off=col*k+j;
+            rhs[i]=col<n ? half(w[off]) : half(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j=0;j<16;j+=8) {
+            simdgroup_half8x8 a[2],b[4];
+            for (uint u=0;u<2;++u) simdgroup_load(a[u],lhs+(r+u*8)*16+j,16);
+            for (uint v=0;v<4;++v) simdgroup_load(b[v],rhs+(c+v*8)*16+j,16,ulong2(0),true);
+            for (uint u=0;u<2;++u) for (uint v=0;v<4;++v)
+                simdgroup_multiply_accumulate(acc[u*4+v],a[u],b[v],acc[u*4+v]);
+        }
+    }
+    for (uint i=0;i<8;++i)
+        simdgroup_store(acc[i],result+(r+i/4*8)*64+c+i%4*8,64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=tid;i<2048;i+=128) {
+        uint row=r0+i/64,col=c0+i%64;
+        if (row<m && col<n) publish(y,row*n+col,result[i],bad);
+    }
+}
+
+// One workgroup per channel group. A second centered pass keeps small
+// variances accurate when a group has a large common offset.
+kernel void image_norm(device const Storage *x, device const float *gain, device Storage *y,
+                       constant uint4 &d, device const float *bias,
+                       device atomic_uint *bad, uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    uint k=d.z, width=k/d.w,count=d.x*d.y*width;
+    float mean=0,inv=0;
+    for (uint pass=0;pass<2;++pass) {
+        float sum=0;
+        for (uint i=tid;i<count;i+=256) {
+            float v=x[i/width*k+group*width+i%width]-mean;
+            sum+=pass ? v*v : v;
+        }
+        sum=simd_sum(sum);
+        if (tid%32==0) partial[tid/32]=sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float avg=simd_sum(tid%32<8 ? partial[tid%32] : 0.f)/float(count);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (pass) inv=rsqrt(avg+1e-6f);
+        else mean=avg;
+    }
+    for (uint i=tid;i<count;i+=256) {
+        uint c=group*width+i%width,j=i/width*k+c;
+        float v=(x[j]-mean)*inv*gain[c]+bias[c];
+        publish(y,j,v/(1.f+exp(-v)),bad);
+    }
+}

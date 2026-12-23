@@ -2,9 +2,17 @@
 use super::*;
 use model::{desc::ExpertGating, weights::WeightRef};
 
+/// Part of the persisted MiniCPM5 prompt arithmetic identity.
+pub const GPU_GATE: bool = cfg!(feature = "mini-gpu-gate");
+
 fn source(narrow: bool) -> String {
     format!(
-        "{}#define MINI_GRAPH 1\n{}{}{}{}\0",
+        "{}{}#define MINI_GRAPH 1\n{}{}{}{}\0",
+        if cfg!(feature = "mini-fused-gate") {
+            "#define MINI_FUSED_GATE 1\n"
+        } else {
+            ""
+        },
         if cfg!(feature = "mini-shared-gqa") {
             "#define MINI_SHARED_GQA 1\n"
         } else {
@@ -967,4 +975,22 @@ mod narrow_tests {
             }
         }
     }
+}
+
+/// Explicit projection using a verified, page-padded OXF-3 mapping.
+#[cfg(target_arch = "aarch64")]
+pub fn oxf3_q4k(
+    mapping: &[u8],
+    file_len: usize,
+    digest: [u8; 32],
+    x: &[f32],
+) -> Result<Vec<f32>, String> {
+    oxw::metal::project(
+        mapping,
+        file_len,
+        digest,
+        oxw::oxf3::Layout::GpuVec4Aligned,
+        x,
+    )
+    .map_err(|e| e.to_string())
 }

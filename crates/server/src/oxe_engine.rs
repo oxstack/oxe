@@ -1197,7 +1197,14 @@ fn metal_state_id(
 ) -> String {
     if enabled && matches!(arch, "nanbeige" | "minicpm5_moe") {
         let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
-        format!("{id} prefill=metal-resident-v5:{arch}:{kv:?}:ubatch={ubatch}:profile={profile}")
+        let key = format!(
+            "{id} prefill=metal-resident-v5:{arch}:{kv:?}:ubatch={ubatch}:profile={profile}"
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if arch == "minicpm5_moe" && oxe_metal::moe::GPU_GATE {
+            return format!("{key}:gpu-gate");
+        }
+        key
     } else {
         id
     }

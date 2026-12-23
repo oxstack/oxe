@@ -11,7 +11,7 @@ static constexpr int widths[] = {1, 2, 3, 4, 8, 16};
 static NSString *shader() {
     auto source = [NSMutableString stringWithString:@"#define MINI_GRAPH 1\n"];
     for (NSString *file in @[
-             @"metal/src/graph.metal", @"kernels-sys/csrc/apple_matrix.metal", @"metal/src/verify.metal",
+             @"metal/src/graph.metal", @"metal/src/winner.metal", @"kernels-sys/csrc/apple_matrix.metal", @"metal/src/verify.metal",
              @"kernels-sys/csrc/apple_exact.metal", @"metal/src/moe.metal", @"metal/src/mini_gemv.metal"
          ]) {
         auto path = [@"crates" stringByAppendingPathComponent:file];

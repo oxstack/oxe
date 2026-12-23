@@ -24,6 +24,7 @@ const TAPS: usize = 44 * 3072;
 const SOURCE: &str = concat!(
     "#ifndef MINI_GRAPH\n#define EXPAND_KV 1\n#endif\n",
     include_str!("graph.metal"),
+    include_str!("winner.metal"),
     "\n#define RESIDENT_PANEL 1\n",
     include_str!("../../kernels-sys/csrc/apple_matrix.metal"),
     include_str!("verify.metal"),

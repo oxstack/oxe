@@ -243,6 +243,186 @@ fn chunked(
     Some(out)
 }
 
+/// Explicit mixed-precision pipeline. GEMM weights are output-major and
+/// convolution weights use the existing 16-channel NHWC packing.
+#[derive(Clone, Copy)]
+pub enum Stage<'a> {
+    Dit {
+        weights: &'a [f32],
+        channels: usize,
+    },
+    Conv {
+        weights: &'a [f32],
+        bias: &'a [f32],
+    },
+    NormSilu {
+        gain: &'a [f32],
+        bias: &'a [f32],
+        groups: usize,
+    },
+}
+#[repr(C)]
+struct RawStage {
+    shape: [u32; 4],
+    taps: u32,
+    weights: *const f32,
+    bias: *const f32,
+}
+unsafe extern "C" {
+    fn oxe_image_plan(
+        source: *const u8,
+        stages: *const RawStage,
+        count: usize,
+        capacity: usize,
+        compact: bool,
+        replayable: bool,
+    ) -> usize;
+    fn oxe_image_free(plan: usize);
+    fn oxe_image_batch(plan: usize, input: *const f32) -> bool;
+    fn oxe_image_read(plan: usize, output: *mut f32);
+}
+
+pub fn batch(shape: [usize; 3], x: &[f32], stages: &[Stage<'_>]) -> Result<Vec<f32>, &'static str> {
+    if shape.into_iter().try_fold(1usize, usize::checked_mul) != Some(x.len()) {
+        return Err("invalid Metal input");
+    }
+    let mut plan = Batch::prepare(shape, stages, false, false)?;
+    plan.run(x)?;
+    plan.read()
+}
+
+/// Reusable input, weights and ping-pong scratch for a fixed stage sequence.
+/// Compact storage rounds activations to FP16 between FP32 accumulations.
+pub struct Batch {
+    handle: usize,
+    input: usize,
+    output: usize,
+    ready: bool,
+}
+impl Drop for Batch {
+    fn drop(&mut self) {
+        // SAFETY: this handle is owned uniquely and all submissions are synchronous.
+        unsafe { oxe_image_free(self.handle) }
+    }
+}
+impl Batch {
+    pub fn new(
+        shape: [usize; 3],
+        stages: &[Stage<'_>],
+        compact: bool,
+    ) -> Result<Self, &'static str> {
+        Self::prepare(shape, stages, compact, true)
+    }
+    fn prepare(
+        [h, w, mut k]: [usize; 3],
+        stages: &[Stage<'_>],
+        compact: bool,
+        replayable: bool,
+    ) -> Result<Self, &'static str> {
+        const INVALID: &str = "invalid Metal image batch";
+        if !(1..=8192).contains(&h)
+            || !(1..=131072).contains(&w)
+            || !(1..=16384).contains(&k)
+            || !(1..=128).contains(&stages.len())
+        {
+            return Err(INVALID);
+        }
+        let mut raw = Vec::with_capacity(stages.len());
+        let input = h * w * k;
+        let mut peak = input;
+        let stride = if compact { 2 } else { 4 };
+        let mut params = 0;
+        for stage in stages {
+            let (taps, n, groups, weights, bias) = match *stage {
+                Stage::Dit { weights, channels } => (1, channels, 0, weights, None),
+                Stage::Conv { weights, bias } => (9, bias.len(), 0, weights, Some(bias)),
+                Stage::NormSilu { gain, bias, groups }
+                    if groups > 0 && k.is_multiple_of(groups) && bias.len() == k =>
+                {
+                    (0, k, groups, gain, Some(bias))
+                }
+                _ => return Err(INVALID),
+            };
+            if !(1..=16384).contains(&n)
+                || (taps != 0 && !k.is_multiple_of(16))
+                || (taps == 9 && !n.is_multiple_of(16))
+                || weights.len() != if taps == 0 { k } else { taps * k * n }
+            {
+                return Err(INVALID);
+            }
+            peak = peak.max(h * w * n);
+            params += weights.len() + bias.map_or(0, <[f32]>::len);
+            let activations = if replayable {
+                input + stages.len().min(2) * peak
+            } else {
+                2 * peak
+            };
+            if activations * stride + params * 4 > 320 << 20 {
+                return Err("Metal image batch exceeds 320 MiB");
+            }
+            raw.push(RawStage {
+                shape: [h, w, k, if taps == 0 { groups } else { n }].map(|v| v as u32),
+                taps: taps as u32,
+                weights: weights.as_ptr(),
+                bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
+            });
+            k = n;
+        }
+        // SAFETY: all planes have checked lengths. The constructor copies parameters.
+        let handle = unsafe {
+            oxe_image_plan(
+                SOURCE.as_ptr(),
+                raw.as_ptr(),
+                raw.len(),
+                peak * stride,
+                compact,
+                replayable,
+            )
+        };
+        if handle == 0 {
+            return Err("Metal image plan failed");
+        }
+        Ok(Self {
+            handle,
+            input,
+            output: h * w * k,
+            ready: false,
+        })
+    }
+    pub fn run(&mut self, x: &[f32]) -> Result<(), &'static str> {
+        self.ready = false;
+        if x.len() != self.input {
+            return Err("invalid Metal input");
+        }
+        self.execute(x.as_ptr())
+    }
+    /// Reuse the last successful input without another host transfer.
+    pub fn replay(&mut self) -> Result<(), &'static str> {
+        if !self.ready {
+            return Err("missing Metal input");
+        }
+        self.execute(std::ptr::null())
+    }
+    fn execute(&mut self, input: *const f32) -> Result<(), &'static str> {
+        // SAFETY: run supplies a full slice, replay uses the retained input.
+        self.ready = unsafe { oxe_image_batch(self.handle, input) };
+        self.ready.then_some(()).ok_or("Metal image batch failed")
+    }
+    pub fn read(&self) -> Result<Vec<f32>, &'static str> {
+        if !self.ready {
+            return Err("missing Metal output");
+        }
+        let mut out = Vec::with_capacity(self.output);
+        // SAFETY: the successful final stage initialized this exact number of
+        // elements. The synchronous read copies every element into spare capacity.
+        unsafe {
+            oxe_image_read(self.handle, out.as_mut_ptr());
+            out.set_len(self.output);
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +485,226 @@ mod tests {
         }
         eprintln!("DiT max absolute difference {error}");
         assert!(error < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    fn psnr(want: &[f32], got: &[f32]) -> f64 {
+        assert_eq!(want.len(), got.len());
+        let peak = want.iter().copied().map(f32::abs).fold(0., f32::max);
+        let mse = want
+            .iter()
+            .zip(got)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / want.len() as f64;
+        let db = 10. * (f64::from(peak).powi(2) / mse).log10();
+        assert!(db >= 45., "PSNR {db}");
+        db
+    }
+    #[test]
+    #[ignore = "requires Apple GPU"]
+    fn batch_parity() {
+        let (h, w, k) = (11, 13, 32);
+        let data = |n: usize| {
+            (0..n)
+                .map(|i| ((i * 31 % 997) as f32 - 498.) / 1024.)
+                .collect::<Vec<_>>()
+        };
+        let x = data(h * w * k);
+        let weights = data(9 * k * 80);
+        let bias = data(80);
+        let gain = vec![1.; k];
+        let mut normalized = x.clone();
+        for g in 0..4 {
+            let group = || {
+                x.chunks_exact(k)
+                    .flat_map(|v| v[g * 8..][..8].iter().copied())
+            };
+            let mean = group().sum::<f32>() / (h * w * 8) as f32;
+            let var = group().map(|v| (v - mean).powi(2)).sum::<f32>() / (h * w * 8) as f32;
+            for p in normalized.chunks_exact_mut(k) {
+                for (i, v) in p[g * 8..][..8].iter_mut().enumerate() {
+                    let z = (*v - mean) / (var + 1e-6).sqrt() + bias[g * 8 + i];
+                    *v = z / (1. + (-z).exp());
+                }
+            }
+        }
+        let mut expected = vec![0.; w * h * 80];
+        assert!(conv(
+            [h, w, k, 80],
+            &normalized,
+            &weights,
+            &bias,
+            &mut expected
+        ));
+        let result = batch(
+            [h, w, k],
+            &x,
+            &[
+                Stage::NormSilu {
+                    gain: &gain,
+                    bias: &bias[..k],
+                    groups: 4,
+                },
+                Stage::Conv {
+                    weights: &weights,
+                    bias: &bias,
+                },
+            ],
+        )
+        .unwrap();
+        eprintln!("Norm SiLU Conv PSNR {}", psnr(&expected, &result));
+        let dit = batch(
+            [h, w, k],
+            &x,
+            &[Stage::Dit {
+                weights: &weights[..k * 80],
+                channels: 80,
+            }],
+        )
+        .unwrap();
+        for (src, dst) in x.chunks_exact(k).zip(expected.as_chunks_mut::<80>().0) {
+            for (out, row) in dst.iter_mut().zip(weights.chunks_exact(k)) {
+                *out = src.iter().zip(row).map(|(x, y)| x * y).sum();
+            }
+        }
+        eprintln!("DiT PSNR {}", psnr(&expected, &dit));
+    }
+    #[test]
+    #[ignore = "requires Apple GPU"]
+    fn large_tiles_and_failure_recovery() {
+        let data = |n: usize| {
+            (0..n)
+                .map(|i| ((i * 73 % 127) as f32 - 63.) / 128.)
+                .collect::<Vec<_>>()
+        };
+        let x = data(128 * 96);
+        let weights = data(96 * 128);
+        let expected = x
+            .as_chunks::<96>()
+            .0
+            .iter()
+            .flat_map(|row| {
+                weights
+                    .as_chunks::<96>()
+                    .0
+                    .iter()
+                    .map(move |w| w.iter().zip(row).map(|(a, b)| a * b).sum::<f32>())
+            })
+            .collect::<Vec<_>>();
+        for compact in [false, true] {
+            let mut plan = Batch::new(
+                [8, 16, 96],
+                &[Stage::Dit {
+                    weights: &weights,
+                    channels: 128,
+                }],
+                compact,
+            )
+            .unwrap();
+            assert!(plan.replay().is_err());
+            plan.run(&x).unwrap();
+            assert!(psnr(&expected, &plan.read().unwrap()) >= if compact { 45. } else { 70. });
+            let mut bad = x.clone();
+            bad[0] = f32::INFINITY;
+            assert!(plan.run(&bad).is_err());
+            assert!(plan.read().is_err());
+            plan.run(&x).unwrap();
+            plan.replay().unwrap();
+            assert!(psnr(&expected, &plan.read().unwrap()) >= if compact { 45. } else { 70. });
+        }
+    }
+    #[test]
+    #[ignore = "requires Apple GPU and 1024-square activation buffers"]
+    fn batch_roof() {
+        batch_parity();
+        let k = 16;
+        let x: Vec<_> = (0..1024 * 1024 * k)
+            .map(|i| ((i % 173) as f32 - 86.) / 100.)
+            .collect();
+        let weights: Vec<_> = (0..9 * k * k)
+            .map(|i| ((i % 79) as f32 - 39.) / 256.)
+            .collect();
+        let bias = vec![0.1; k];
+        for conv in [false, true] {
+            let (w, b, stage) = if conv {
+                (
+                    &weights[..],
+                    Some(&bias[..]),
+                    Stage::Conv {
+                        weights: &weights,
+                        bias: &bias,
+                    },
+                )
+            } else {
+                (
+                    &weights[..k * k],
+                    None,
+                    Stage::Dit {
+                        weights: &weights[..k * k],
+                        channels: k,
+                    },
+                )
+            };
+            let mut out = vec![0.; x.len()];
+            let run = |input: &[f32], out: &mut [f32]| {
+                // SAFETY: 1024² complete 16-channel rows fit the 320 MiB batch ceiling.
+                assert!(unsafe {
+                    oxe_image_run(
+                        SOURCE.as_ptr(),
+                        [1024, 1024, 16, 16].as_ptr(),
+                        input.as_ptr(),
+                        w.as_ptr(),
+                        b.map_or(std::ptr::null(), <[f32]>::as_ptr),
+                        out.as_mut_ptr(),
+                        0,
+                        0,
+                    )
+                });
+            };
+            let mut scratch = vec![0.; x.len()];
+            for depth in [1, 3] {
+                let stages = [stage; 3];
+                let tiled = || batch([1024, 1024, k], &x, &stages[..depth]).unwrap();
+                let mut baseline = |out: &mut [f32]| {
+                    run(&x, out);
+                    if depth == 3 {
+                        run(out, &mut scratch);
+                        run(&scratch, out);
+                    }
+                };
+                baseline(&mut out);
+                let db = psnr(&out, &tiled());
+                for compact in [false, true] {
+                    let mut plan = Batch::new([1024, 1024, k], &stages[..depth], compact).unwrap();
+                    plan.run(&x).unwrap();
+                    let start = std::time::Instant::now();
+                    for _ in 0..20 {
+                        plan.replay().unwrap();
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 50.;
+                    let parity = psnr(&out, &plan.read().unwrap());
+                    assert!(parity >= if compact { 45. } else { 70. });
+                    eprintln!("resident depth={depth} conv={conv} compact={compact} PSNR={parity:.2} ms={ms:.3}");
+                }
+                for fast in [false, true] {
+                    let start = std::time::Instant::now();
+                    for _ in 0..5 {
+                        if fast {
+                            std::hint::black_box(tiled());
+                        } else {
+                            baseline(&mut out);
+                        }
+                    }
+                    eprintln!(
+                        "1024x1024 depth={depth} conv={conv} tiled={fast} PSNR={db:.2} ms={:.3}",
+                        start.elapsed().as_secs_f64() * 200.
+                    );
+                }
+            }
+        }
     }
 }
