@@ -137,6 +137,24 @@
     step fcvtl2, 8h, v29
 .endm
 
+// x0..x3: independent rows, x4: input, x5: row bytes, x6: four sums.
+// Join the contiguous kernel after cursor setup, including its exact reduction.
+OXE_FUNC_BEGIN(mxfp4_up_rows_4ptr)
+OXE_SYM(mxfp4_up_rows_4ptr):
+    mov x7, x4
+    mov x4, x1
+    mov x1, x7
+    mov x7, x5
+    mov x5, x2
+    mov x2, x7
+    mov x7, x6
+    mov x8, x3
+    mov x3, x7
+    movi v31.16b, #15
+    adr x7, 7b
+    b 79f
+OXE_FUNC_END(mxfp4_up_rows_4ptr)
+
 // Four rows share a single token. Handles all exponents e=0..=255 inline (always returns 1).
 // A single trailing row aliases all four source cursors. Only lane zero
 // is consumed. The reduction order and block bounds are identical.

@@ -277,6 +277,26 @@ OXE_SYM(nemo_mx_i8_planar):
     ret
 OXE_FUNC_END(nemo_mx_i8_planar)
 
+// x0..x3: independent rows, x4: input, x5: row bytes, x6: four sums.
+// Join the contiguous kernel after cursor setup, including its exact reduction.
+OXE_FUNC_BEGIN(mxfp4_up_rows_4ptr_q8)
+OXE_SYM(mxfp4_up_rows_4ptr_q8):
+    mov x7, x4
+    mov x4, x1
+    mov x1, x7
+    mov x7, x5
+    mov x5, x2
+    mov x2, x7
+    mov x7, x6
+    mov x6, x3
+    mov x3, x7
+    movi v31.16b, #15
+    adr x12, 1b
+    ldr q30, [x12]
+    adr x14, 90b
+    b 79f
+OXE_FUNC_END(mxfp4_up_rows_4ptr_q8)
+
 // M=1: x0 w (4 rows), x1 blocks (*const q8::Block), x2 stride (>0, mult of 17), x3 dst (4 f32)
 // A single trailing row aliases all four source cursors. Only lane zero
 // is consumed. The reduction order and block bounds are identical.

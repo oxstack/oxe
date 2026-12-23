@@ -1422,6 +1422,12 @@ impl NemoSession {
         {
             experts.append_stats(&mut stats);
         }
+        if s.spectral_rows != 0 || s.route_prefetched != 0 || s.spectral {
+            stats.push_str(&format!(
+                " route_prefetched={} spectral_rows={} spectral_skipped={}",
+                s.route_prefetched, s.spectral_rows, s.spectral_skipped
+            ));
+        }
         if s.w1_sigma_rows_total > 0 {
             stats.push_str(&format!(
                 " w1_sigma_rows_total={} w1_sigma_rows_pruned={} w1_sigma_exact_cs_pruned={}",

@@ -171,10 +171,26 @@ impl Basis {
             *a = dot(x, v);
             add(&mut rem, v, -*a);
         }
-        Projection {
-            z,
-            perp: dot(&rem, &rem).sqrt(),
-        }
+        // Scale before squaring even when the entire residual is subnormal.
+        // Accumulate in f64 so one upward f32 step covers the reduction.
+        let max_abs = rem.iter().fold(0f32, |a, x| a.max(x.abs()));
+        let perp = if max_abs > 0. {
+            let m = f64::from(max_abs);
+            let inv = m.recip();
+            let mut sums = [0.; 8];
+            for chunk in rem.as_chunks::<8>().0 {
+                for i in 0..8 {
+                    let x = f64::from(chunk[i]) * inv;
+                    sums[i] += x * x;
+                }
+            }
+            ((m * sums.iter().sum::<f64>().sqrt()) as f32).next_up()
+        } else if rem.iter().all(|&v| v == 0.) {
+            0.
+        } else {
+            f32::NAN
+        };
+        Projection { z, perp }
     }
 }
 pub(crate) struct Projection {
@@ -208,7 +224,11 @@ impl<const B: usize> Row<B> {
         let dead = w.iter().all(|&a| a == 0.);
         let p = basis.project(&w);
         let peak = p.z[1..2 * B].iter().fold(0f32, |a, x| a.max(x.abs()));
-        let scale = f16_ceil((peak / 7.).max(f16::MIN_POSITIVE.to_f32()));
+        let scale = if p.z[..2 * B].iter().all(|v| v.is_finite()) {
+            f16_ceil((peak / 7.).next_up().max(f16::MIN_POSITIVE.to_f32()))
+        } else {
+            f16::INFINITY
+        };
         let mut codes = [0; B];
         for (i, &a) in p.z.iter().enumerate().take(2 * B).skip(1) {
             let q = (a / scale.to_f32()).round().clamp(-7., 7.) as i8;
@@ -227,12 +247,33 @@ impl<const B: usize> Row<B> {
     }
     #[inline]
     fn skip(&self, p: &Projection, c: f32, tau: f32) -> bool {
-        let a = self.alpha.to_f32();
-        if a < 0. {
-            return c.is_finite()
-                && p.perp.is_finite()
-                && p.z[..2 * B].iter().all(|v| v.is_finite());
+        if !Self::valid(p, c, tau) {
+            return false;
         }
+        if self.alpha == f16::NEG_ONE {
+            return true;
+        }
+        let valid_half = |v: f16| v.is_normal() && v.is_sign_positive();
+        (self.alpha.to_bits() == 0 || valid_half(self.alpha))
+            && valid_half(self.scale)
+            && self.upper(p, c) <= tau
+    }
+    fn valid(p: &Projection, c: f32, tau: f32) -> bool {
+        tau.is_finite()
+            && c.is_finite()
+            && !c.is_sign_negative()
+            && p.perp.is_finite()
+            && !p.perp.is_sign_negative()
+            // Leave headroom for 16 signed nibble products before scaling.
+            // A negative overflow here could otherwise pass the threshold.
+            && p.z[..2 * B].iter().all(|v| v.abs() <= f32::MAX / 256.)
+    }
+    fn radius(p: &Projection, c: f32) -> f32 {
+        // Round before multiplying by alpha, including underflow to zero.
+        (c * p.perp).next_up()
+    }
+    #[inline]
+    fn upper(&self, p: &Projection, c: f32) -> f32 {
         let mut sum = 0.;
         let mut abs_z = 0.;
         for (i, &code) in self.codes.iter().enumerate() {
@@ -244,7 +285,17 @@ impl<const B: usize> Row<B> {
             abs_z += p.z[i * 2 + 1].abs();
         }
         let scale = self.scale.to_f32();
-        self.p0 * p.z[0] + scale * sum + 0.5 * scale * abs_z + c * a * p.perp <= tau
+        let head = self.p0 * p.z[0];
+        let quant = 0.5 * scale * abs_z;
+        let residual = Self::radius(p, c) * self.alpha.to_f32();
+        // Bound roundoff before cancellation. The packed tail has |q| <= 7,
+        // so 16 * quant covers its absolute products plus quant itself.
+        // At most 15 additions in abs_z and 8 pairs in sum, with room for
+        // the products and final additions (16 EPSILON = 32 unit roundoffs).
+        // This protects the sketch arithmetic, not basis approximation.
+        let magnitude = head.abs() + 16. * quant + residual;
+        let margin = magnitude * (16. * f32::EPSILON) + f32::MIN_POSITIVE;
+        head + scale * sum + quant + residual + margin
     }
 }
 enum Sketch {
@@ -261,6 +312,92 @@ impl Sketch {
         }
     }
 }
+// One byte per index, relative to a worker tile, including row 255.
+const TILE: usize = 256;
+
+fn screen<const B: usize>(
+    rows: &[Row<B>],
+    p: &Projection,
+    c: f32,
+    tau: f32,
+    indices: &mut [u8; TILE],
+) -> usize {
+    const { assert!(B == 4 || B == 8) };
+    assert!(rows.len() <= TILE);
+    if !Row::<B>::valid(p, c, tau) {
+        for (i, index) in indices[..rows.len()].iter_mut().enumerate() {
+            *index = i as u8;
+        }
+        return rows.len();
+    }
+    #[cfg(nemo_block_asm)]
+    let (full, mut n) = {
+        const {
+            assert!(size_of::<Row<B>>() == 8 + B);
+            assert!(std::mem::offset_of!(Row<B>, alpha) == 4);
+            assert!(std::mem::offset_of!(Row<B>, scale) == 6);
+            assert!(std::mem::offset_of!(Row<B>, codes) == 8);
+        }
+        unsafe extern "C" {
+            fn nemo_spectral_screen8(
+                rows: *const u8,
+                groups: usize,
+                z: *const f32,
+                indices: *mut u8,
+                radius: f32,
+                tau: f32,
+                abs_z: f32,
+            ) -> usize;
+            fn nemo_spectral_screen16(
+                rows: *const u8,
+                groups: usize,
+                z: *const f32,
+                indices: *mut u8,
+                radius: f32,
+                tau: f32,
+                abs_z: f32,
+            ) -> usize;
+        }
+        let full = rows.len() / 4 * 4;
+        let n = if full == 0 {
+            0
+        } else {
+            let z = &p.z[..2 * B];
+            let abs_z = z[1..].iter().map(|v| v.abs()).sum();
+            let kernel = if B == 4 {
+                nemo_spectral_screen8
+            } else {
+                nemo_spectral_screen16
+            };
+            // SAFETY: only complete groups, repr(C) offsets checked above.
+            // The kernel reads 2*B floats and writes at most four bytes
+            // per group, including any padding after the last live index.
+            unsafe {
+                kernel(
+                    rows.as_ptr().cast(),
+                    full / 4,
+                    z.as_ptr(),
+                    indices.as_mut_ptr(),
+                    Row::<B>::radius(p, c),
+                    tau,
+                    abs_z,
+                )
+            }
+        };
+        assert!(n <= full);
+        (full, n)
+    };
+    #[cfg(not(nemo_block_asm))]
+    let (full, mut n) = (0, 0);
+    for (i, row) in rows.iter().enumerate().skip(full) {
+        if !row.skip(p, c, tau) {
+            indices[n] = i as u8;
+            n += 1;
+        }
+    }
+    n
+}
+
 fn apply<const B: usize>(
     rows: &[Row<B>],
     p: &Projection,
@@ -269,34 +406,25 @@ fn apply<const B: usize>(
     x: &mxfp4::Input<'_>,
     out: &mut [f32],
 ) -> usize {
-    // The single-row tail aliases four cursors on ARM. Compact only
-    // surviving rows into complete NEON groups to avoid repeated reads.
-    let mut indices = [0; 4];
-    let mut packed = [[0; STRIDE]; 4];
-    let mut sums = [0.; 4];
-    let mut n = 0;
+    let (weights, tail) = w.as_chunks::<STRIDE>();
+    assert!(tail.is_empty() && rows.len() == weights.len() && rows.len() == out.len());
+    let mut indices = [0; TILE];
     let mut skipped = 0;
-    for (i, row) in rows.iter().enumerate() {
-        if row.skip(p, c, 0.) {
-            out[i] = 0.;
-            skipped += 1;
-            continue;
-        }
-        indices[n] = i;
-        packed[n].copy_from_slice(&w[i * STRIDE..][..STRIDE]);
-        n += 1;
-        if n == 4 {
-            mxfp4::up_rows(packed.as_flattened(), STRIDE, &[x], &mut [&mut sums]);
-            for (idx, v) in indices.into_iter().zip(sums) {
-                out[idx] = v;
+    for ((tile, weights), dst) in rows
+        .chunks(TILE)
+        .zip(weights.chunks(TILE))
+        .zip(out.chunks_mut(TILE))
+    {
+        let n = screen(tile, p, c, 0., &mut indices);
+        skipped += tile.len() - n;
+        dst.fill(0.);
+        for group in indices[..n].chunks(4) {
+            let ptrs =
+                std::array::from_fn(|i| &weights[usize::from(group[i.min(group.len() - 1)])]);
+            let sums = mxfp4::up_rows_4ptr(ptrs, x);
+            for (&i, v) in group.iter().zip(sums) {
+                dst[usize::from(i)] = v;
             }
-            n = 0;
-        }
-    }
-    if n != 0 {
-        mxfp4::up_rows(packed.as_flattened(), STRIDE, &[x], &mut [&mut sums]);
-        for i in 0..n {
-            out[indices[i]] = sums[i];
         }
     }
     skipped
@@ -321,6 +449,24 @@ impl Spectral {
             _ => return state,
         };
         let Some(plan) = plan else { return state };
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "macos"),
+            not(nemo_block_asm)
+        ))]
+        assert_eq!(
+            option_env!("OXE_ASM_KERNELS"),
+            Some("off"),
+            "spectral W1 requires native assembly unless explicitly disabled"
+        );
+        #[cfg(nemo_block_asm)]
+        if plan.dense != crate::weights::DenseQuantMode::Bf16
+            && !std::arch::is_aarch64_feature_detected!("dotprod")
+        {
+            eprintln!("Nano spectral W1 disabled: Q8 requires ARM dotprod");
+            return state;
+        }
         state.hidden = s.hidden;
         state.experts = s.experts;
         state.row_bytes = if rank == 8 {
@@ -328,6 +474,7 @@ impl Spectral {
         } else {
             size_of::<Row<8>>()
         };
+        let mut peak = 0f32;
         for (b, (_, layer)) in plan.blocks.iter().enumerate().take(37).skip(4) {
             let Some(m) = layer.m.get("ffn_latent_down") else {
                 continue;
@@ -353,10 +500,18 @@ impl Spectral {
                 }
                 _ => continue,
             }
-            if let Some(basis) = Basis::build(&w, rank).filter(|v| v.captured >= 0.58) {
-                state.bases.insert(b, basis);
+            if let Some(basis) = Basis::build(&w, rank) {
+                peak = peak.max(basis.captured);
+                if basis.captured >= 0.58 {
+                    state.bases.insert(b, basis);
+                }
             }
         }
+        eprintln!(
+            "Nano spectral W1 rank={rank} peak_capture={peak:.5} eligible_layers={} native_asm={}",
+            state.bases.len(),
+            cfg!(nemo_block_asm)
+        );
         state
     }
     pub fn charge(&self) -> usize {
@@ -409,12 +564,12 @@ pub(crate) struct Prepared<'a> {
     p: &'a Projection,
 }
 impl Prepared<'_> {
-    pub fn run(&self, offset: usize, w: &[u8], x: &mxfp4::Input<'_>, out: &mut [f32]) {
+    pub fn run(&self, offset: usize, w: &[u8], x: &mxfp4::Input<'_>, out: &mut [f32]) -> usize {
         let range = offset..offset + out.len();
         match self.rows {
             Sketch::Eight(rows) => apply(&rows[range], self.p, 1., w, x, out),
             Sketch::Sixteen(rows) => apply(&rows[range], self.p, 1., w, x, out),
-        };
+        }
     }
 }
 
@@ -481,7 +636,7 @@ mod tests {
             let input = mxfp4::Input::new(&x, false);
             let p = basis.project(&x);
             mxfp4::up_rows(w, STRIDE, &[&input], &mut [&mut ref_y]);
-            apply(&rows, &p, f32::INFINITY, w, &input, &mut y);
+            assert_eq!(apply(&rows, &p, f32::INFINITY, w, &input, &mut y), 0);
             assert!(ref_y
                 .iter()
                 .zip(&y)
@@ -498,11 +653,11 @@ mod tests {
                 .sum::<f64>()
                 / z
                 + (mass(&y) / z).ln();
-            assert!(kl.is_finite() && kl.abs() < 1e-8);
+            assert_eq!(kl, 0.);
             max_kl = max_kl.max(kl);
             for (&a, &b) in ref_y.iter().zip(&y) {
                 max_error = max_error.max((a - b).abs());
-                assert!(a < 0.01 || b > 0.);
+                assert_eq!(a.to_bits(), b.to_bits());
             }
         }
         let rate = skipped as f32 / 65536.;
@@ -511,22 +666,40 @@ mod tests {
             2 * B,
             basis.captured
         );
-        assert!(rate >= 0.4 && max_error < 1e-4);
+        assert!(rate >= 0.4);
+        assert_eq!(max_error, 0.);
         let input = mxfp4::Input::new(&x, false);
-        let compact = mxfp4::Input::new(&x, true);
-        mxfp4::up_rows(w, STRIDE, &[&compact], &mut [&mut ref_y]);
-        apply(
-            &rows,
-            &basis.project(&x),
-            f32::INFINITY,
-            w,
-            &compact,
-            &mut y,
-        );
-        assert!(ref_y
-            .iter()
-            .zip(&y)
-            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        #[cfg(target_arch = "aarch64")]
+        let test_compact = std::arch::is_aarch64_feature_detected!("dotprod");
+        #[cfg(not(target_arch = "aarch64"))]
+        let test_compact = true;
+        if test_compact {
+            let compact = mxfp4::Input::new(&x, true);
+            mxfp4::up_rows(w, STRIDE, &[&compact], &mut [&mut ref_y]);
+            apply(
+                &rows,
+                &basis.project(&x),
+                f32::INFINITY,
+                w,
+                &compact,
+                &mut y,
+            );
+            assert!(ref_y
+                .iter()
+                .zip(&y)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            let quantized: Vec<_> = compact
+                .blocks
+                .iter()
+                .flat_map(|b| b.values.map(|q| f32::from(q) * b.scale))
+                .collect();
+            let p = basis.project(&quantized);
+            assert!(apply(&rows, &p, 1., w, &compact, &mut y) > 0);
+            assert!(ref_y
+                .iter()
+                .zip(&y)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
         let mut times = [Vec::new(), Vec::new()];
         for iter in 0..21 {
             for j in 0..2 {
@@ -553,6 +726,131 @@ mod tests {
             a as f64 / b as f64
         );
     }
+    fn compare_screen<const B: usize>() {
+        let mut seed = 917;
+        let mut rows: Vec<Row<B>> = (0..TILE)
+            .map(|i| Row {
+                p0: random(&mut seed) * 10.,
+                alpha: if i % 19 == 0 {
+                    f16::NEG_ONE
+                } else {
+                    f16_ceil(random(&mut seed).abs())
+                },
+                scale: f16_ceil(random(&mut seed).abs() * 0.125),
+                codes: std::array::from_fn(|_| (random(&mut seed) * 128.) as i8 as u8),
+            })
+            .collect();
+        rows[2].scale = f16::INFINITY;
+        rows[3].alpha = f16::INFINITY;
+        let check = |rows: &[Row<B>], p: &Projection, c: f32, tau: f32| {
+            let mut indices = [0; TILE];
+            let n = screen(rows, p, c, tau, &mut indices);
+            let want: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| (!r.skip(p, c, tau)).then_some(i as u8))
+                .collect();
+            assert_eq!(&indices[..n], want, "B={B} c={c} tau={tau}");
+            n
+        };
+        for n in 0..=TILE {
+            let p = Projection {
+                z: std::array::from_fn(|_| random(&mut seed)),
+                perp: random(&mut seed).abs(),
+            };
+            check(&rows[..n], &p, 1., 0.);
+            check(&rows, &p, 0.75, random(&mut seed));
+            // Compare both sides of a computed FP32 boundary. A contracted
+            // multiply or a different reduction tree can flip just one lane.
+            let tau = rows[n % TILE].upper(&p, 0.75);
+            if tau.is_finite() {
+                check(&rows, &p, 0.75, tau);
+                check(&rows, &p, 0.75, tau.next_down());
+            }
+        }
+        let mut p = Projection {
+            z: [1.; 16],
+            perp: 0.,
+        };
+        for v in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1., -0.] {
+            assert_eq!(check(&rows, &p, v, 0.), TILE);
+            if !v.is_finite() {
+                p.z[2 * B - 1] = v;
+                assert_eq!(check(&rows, &p, 1., 0.), TILE);
+                p.z[2 * B - 1] = 1.;
+            }
+            p.perp = v;
+            assert_eq!(check(&rows, &p, 1., 0.), TILE);
+            p.perp = 0.;
+        }
+        assert_eq!(check(&rows, &p, 1., f32::NAN), TILE);
+        p.z[1] = f32::MAX;
+        assert_eq!(check(&rows, &p, 1., 0.), TILE);
+        p.z[1..].fill(0.);
+        for bad in [f16::from_bits(1), f16::NAN, f16::NEG_ZERO] {
+            for (i, r) in rows.iter_mut().enumerate() {
+                r.p0 = -1.;
+                r.alpha = if i % 2 == 0 { bad } else { f16::ONE };
+                r.scale = if i % 2 == 0 { f16::ONE } else { bad };
+                r.codes.fill(0);
+            }
+            assert_eq!(check(&rows, &p, 1., 0.), TILE);
+        }
+        // The exact quantization allowance exceeds 1 by 2^-26, lost in
+        // the FP32 reduction. Without the margin the row skips at tau=0.
+        p.z[1] = 2.;
+        p.z[2] = 2f32.powi(-25);
+        let exact = -1. + 0.5 * (2. + f64::from(p.z[2]));
+        assert!(exact > 0.);
+        for r in &mut rows {
+            r.alpha = f16::ZERO;
+            r.scale = f16::ONE;
+            assert!(f64::from(r.upper(&p, 1.)) >= exact);
+        }
+        assert_eq!(check(&rows, &p, 1., 0.), TILE);
+        p.z[1..].fill(0.);
+        rows[0].p0 = 1.;
+        let boundary = rows[0].upper(&p, 1.);
+        // Every compaction mask, including equality on the threshold.
+        for mask in 0..16 {
+            for (i, r) in rows.iter_mut().enumerate() {
+                r.p0 = if mask & (1 << (i % 4)) == 0 {
+                    1.
+                } else {
+                    1f32.next_up()
+                };
+                r.alpha = f16::ZERO;
+                r.scale = f16::ONE;
+            }
+            assert_eq!(
+                check(&rows, &p, 1., boundary),
+                (mask as u32).count_ones() as usize * TILE / 4
+            );
+        }
+    }
+    #[test]
+    fn scalar_screen_parity() {
+        compare_screen::<4>();
+        compare_screen::<8>();
+    }
+
+    #[test]
+    fn projection_extremes() {
+        let mut basis = Basis {
+            v: vec![vec![0.; K]; 8],
+            captured: 0.,
+        };
+        let mut x = [0.; K];
+        x[0] = f32::from_bits(1);
+        assert!(basis.project(&x).perp > x[0]);
+        for i in [0, 7] {
+            basis.v[i][0] = f32::NAN;
+            let row = Row::<4>::pack(&basis, &[0x11; STRIDE]);
+            assert_eq!(row.scale, f16::INFINITY);
+            basis.v[i][0] = 0.;
+        }
+    }
+
     #[test]
     fn variance_gate_and_rank_deficiency() {
         let mut w = vec![0.; K * D];
