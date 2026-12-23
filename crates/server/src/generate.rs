@@ -3844,7 +3844,8 @@ impl<E: Engine> Worker<E> {
                 .collect();
         }
         let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
-        self.engine.prepare_request_mode(FastMode::Strict)?;
+        self.cache
+            .prepare_mode(&mut self.engine, FastMode::Strict)?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);
@@ -3945,7 +3946,7 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
-        self.engine.prepare_request_mode(p.fast_mode)?;
+        self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
@@ -4050,7 +4051,7 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
-        self.engine.prepare_request_mode(p.fast_mode)?;
+        self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
@@ -4362,10 +4363,11 @@ impl<E: Engine> Worker<E> {
             };
             let _ = self.park_to_states(&[], &local);
             self.cache.park_whole(&mut self.engine)?;
+            self.cache.reset(&mut self.engine);
         }
         // Restore the suspended request's prefill identity after parking
         // the intervening request and before replaying any of its state.
-        self.engine.prepare_request_mode(mode)?;
+        self.cache.prepare_mode(&mut self.engine, mode)?;
         // nothing a preload put into the engine survives the load below
         self.preloaded = None;
         let mut l = s.local;

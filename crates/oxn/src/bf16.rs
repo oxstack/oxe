@@ -82,6 +82,7 @@ struct Matrix {
     loaded: bool,
 }
 
+pub(crate) type Pack<'a> = &'a mut dyn FnMut(&mut [u16], usize) -> Result<(), String>;
 /// Shared input/output scratch and densely packed 64 MiB weight slots.
 /// Matrix indices follow the order of the shapes passed to new.
 pub struct Staging<'a> {
@@ -265,6 +266,16 @@ impl<'a> Staging<'a> {
         x: &[f32],
         mode: Mode,
     ) -> Result<(), String> {
+        self.submit_with(index, rows, x, mode, None)
+    }
+    pub(crate) fn submit_with(
+        &mut self,
+        index: usize,
+        rows: usize,
+        x: &[f32],
+        mode: Mode,
+        pack: Option<Pack<'_>>,
+    ) -> Result<(), String> {
         if self.pending.is_some() || self.backend.session_failed() {
             return Err("BF16: busy or failed".into());
         }
@@ -278,16 +289,28 @@ impl<'a> Staging<'a> {
         }
         let m = rows.next_multiple_of(32);
         let (a, b, y) = (self.buffers[0], self.buffers[entry.bank], self.buffers[1]);
-        // SAFETY: exclusive mapping of M*K floats, disjoint from caller slices.
-        unsafe {
-            a.ptr
-                .cast::<f32>()
-                .copy_from_nonoverlapping(x.as_ptr(), x.len());
-            a.ptr
-                .cast::<f32>()
-                .add(x.len())
-                .write_bytes(0, (m - rows) * k)
-        };
+        let packed = pack.is_some();
+        if let Some(fill) = pack {
+            if mode != Mode::Hmx || rows != m {
+                return Err("BF16: packed HMX requires complete tiles".into());
+            }
+            // SAFETY: the exclusive activation slot holds m*k FP32 values and is idle.
+            fill(
+                unsafe { std::slice::from_raw_parts_mut(a.ptr.cast::<u16>(), m * k) },
+                k,
+            )?;
+        } else {
+            // SAFETY: exclusive mapping of M*K floats, disjoint from caller slices.
+            unsafe {
+                a.ptr
+                    .cast::<f32>()
+                    .copy_from_nonoverlapping(x.as_ptr(), x.len());
+                a.ptr
+                    .cast::<f32>()
+                    .add(x.len())
+                    .write_bytes(0, (m - rows) * k)
+            };
+        }
         let cmd = self.backend.stream_submit_bf16([
             a.slot,
             b.slot,
@@ -296,7 +319,7 @@ impl<'a> Staging<'a> {
             k as _,
             n as _,
             entry.offset as u32,
-            mode as _,
+            if packed { 3 } else { mode as _ },
         ])?;
         self.pending = Some((cmd, index, rows, mode));
         Ok(())
@@ -321,8 +344,6 @@ impl<'a> Staging<'a> {
             return Err("BF16: output size".into());
         }
         let (a, b, y) = (self.buffers[0], self.buffers[entry.bank], self.buffers[1]);
-        // SAFETY: the submission copied m*k values and has completed.
-        let x = unsafe { std::slice::from_raw_parts(a.ptr.cast::<f32>(), m * k) };
         let mut replayed = 0;
         // SAFETY: all mappings remain live after synchronous completion. HMX
         // initializes only the first 2*M*N bytes, accessed as row-major halves.
@@ -336,6 +357,9 @@ impl<'a> Staging<'a> {
                     .copy_from_nonoverlapping(y.ptr.cast::<f32>(), out.len())
             };
             if mode == Mode::Exact {
+                // SAFETY: the submission copied m*k values and has completed.
+                let x = unsafe { std::slice::from_raw_parts(a.ptr.cast::<f32>(), m * k) };
+
                 // SAFETY: immutable packed weights remain resident until drop.
                 let w = unsafe {
                     std::slice::from_raw_parts(b.ptr.add(entry.offset).cast::<u16>(), n * k)

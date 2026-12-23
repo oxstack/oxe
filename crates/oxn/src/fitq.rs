@@ -289,6 +289,18 @@ impl<'a> Staging<'a> {
         self.idle()?;
         self.banks.submit_rows(index, rows, x, mode)
     }
+    /// Mode 3 uses host-interleaved FP16 HMX tiles. Requires the matching skeleton.
+    pub fn submit_packed_hmx(
+        &mut self,
+        index: usize,
+        rows: usize,
+        x: &[f32],
+        mut pack: impl FnMut(&mut [u16], usize) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.idle()?;
+        self.banks
+            .submit_with(index, rows, x, crate::bf16::Mode::Hmx, Some(&mut pack))
+    }
     pub fn wait_bf16(
         &mut self,
         out: &mut [f32],

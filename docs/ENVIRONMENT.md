@@ -589,3 +589,10 @@ Read only by tests, ignored tests and benches, never by a serving process.
 |---|---|---|---|---|
 | `OXE_CONSTRAINED_TREE` | server/src/json_ff.rs | `auto` (default), `on`, `off` | Auto and on enable legal-row projection and up to 16 provisional lanes for strict JSON Schema decoding with JSON fast-forward. Off retains full-head masking. Unsupported engines fall back. | experiment |
 | `OXE_CONSTRAINED_ROWS` | server/src/json_ff.rs | 0–2048 (default 2048) | Maximum legal set size per decision. Zero disables projection. Unrestricted string bodies use full logits. | experiment |
+### Qwen4 FITQ2 prefill
+
+| Variable | Source | Values | Purpose | Status |
+|---|---|---|---|---|
+| `OXE_FITQ_TURBO_PREFILL` | server/src/fitq_engine.rs | 0 (default), 1 | Opt accelerated `:turbo` requests into approximate QFloat and available HMX projections during prefill. Strict and fast always use exact prefill. The first chunk fixes the routing budget for the session because stripe count is part of PrefillIdentity and must match during replay. | experiment |
+| `OXE_FITQ_PACK_HMX` | qwen4exp/src/fitq_engine.rs | 0 (default), 1 | Pack complete 32-row HMX tiles on the CPU team. Requires a v73 skeleton supporting BF16 GEMM mode 3. Leave unset for older skeletons. Exact mode always sends FP32. | experiment |
+| `OXE_FITQ_MTP_KEY_EXACT_NPU` | qwen4exp/src/fitq_engine/qsa.rs, server/src/fitq_engine.rs | 0 (default), 1 | Select the ordered Hexagon BF16 projection for MTP catch-up at 6–512 rows when the key bank is resident. The default uses ordered CPU panels. Approximate QFloat prefill uses HMX for 32 or more rows independently of this diagnostic. | experiment |

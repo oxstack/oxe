@@ -104,13 +104,14 @@ pub struct Native {
     owner: Option<std::thread::JoinHandle<()>>,
     accelerated: bool,
     turbo: bool,
+    turbo_opt_in: bool,
     decode_turbo: bool,
     copy_limit: std::cell::Cell<usize>,
     max_depth: usize,
     depth: usize,
     spec_start: usize,
     counters: (u64, u64),
-    chunks: Vec<usize>,
+    chunks: Vec<std::ops::Range<usize>>,
     rx: Receiver<io::Result<Output>>,
     ctx: usize,
     vocab: usize,
@@ -190,6 +191,13 @@ impl Native {
                         }
                         _ => Prefill::Cpu,
                     };
+                    #[cfg(feature = "npu-device")]
+                    if backend == Some("auto") && matches!(prefill, Prefill::Device(_)) {
+                        if let Err(e) = Engine::probe_staging(&mut prefill) {
+                            eprintln!("FITQ Mini CPU fallback: {e}");
+                            prefill = Prefill::Cpu;
+                        }
+                    }
                     let reserved = if matches!(prefill, Prefill::Cpu) {
                         0
                     } else {
@@ -234,7 +242,7 @@ impl Native {
                             n: 8192,
                             code: Code::Plain8,
                         };
-                        match backend {
+                        let allocation = match backend {
                             Some("emu") => {
                                 emu = oxn::emu::Emu::new(8 << 20, 1);
                                 Some(Staging::new(&mut emu, shape))
@@ -249,8 +257,14 @@ impl Native {
                             }
                             _ => None,
                         }
-                        .transpose()
-                        .map_err(io::Error::other)?
+                        .transpose();
+                        match allocation {
+                            Err(e) if backend == Some("auto") => {
+                                eprintln!("FITQ Nano CPU fallback: {e}");
+                                None
+                            }
+                            other => other.map_err(io::Error::other)?,
+                        }
                     };
                     #[cfg(feature = "npu-prefill")]
                     let budget = if stage.is_some() {
@@ -352,7 +366,11 @@ impl Native {
                 match stage {
                     Ok(mut stage) => {
                         let room = budget - if gpu { 512 << 20 } else { 0 };
-                        if kind != "emu" {
+                        let banks = std::env::var("OXE_FITQ_TURBO_PREFILL").as_deref() == Ok("1")
+                            || (mtp
+                                && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref()
+                                    == Ok("1"));
+                        if kind != "emu" && banks {
                             if let Some(ple) = [true, false].into_iter().find(|&ple| {
                                 plan.with_bf16(ple, mtp).is_ok_and(|p| p.total <= room)
                             }) {
@@ -412,6 +430,7 @@ impl Native {
             owner: Some(owner),
             accelerated,
             turbo: false,
+            turbo_opt_in: std::env::var("OXE_FITQ_TURBO_PREFILL").as_deref() == Ok("1"),
             decode_turbo: false,
             copy_limit: std::cell::Cell::new(0),
             max_depth: 0,
@@ -452,10 +471,13 @@ impl Native {
         self.logits = row;
         Ok(&self.logits)
     }
-    fn replay(&mut self, tokens: &[u32], chunks: &[usize]) -> Result<()> {
+    fn replay(&mut self, tokens: &[u32], chunks: &[std::ops::Range<usize>]) -> Result<()> {
         self.reset();
-        for &end in chunks {
-            self.prefill(&tokens[self.tokens.len()..end])?;
+        for chunk in chunks {
+            for &token in &tokens[self.tokens.len()..chunk.start] {
+                self.decode(token)?;
+            }
+            self.prefill(&tokens[chunk.clone()])?;
         }
         for &t in &tokens[self.tokens.len()..] {
             self.decode(t)?;
@@ -623,14 +645,17 @@ pub struct Snapshot {
     turbo: bool,
     spec_start: usize,
     tokens: Vec<u32>,
-    chunks: Vec<usize>,
+    chunks: Vec<std::ops::Range<usize>>,
 }
 impl Engine for Native {
     type Snapshot = Snapshot;
+    fn approximate_prompt(&self, mode: crate::engine::FastMode) -> bool {
+        self.accelerated && self.turbo_opt_in && mode.is_turbo()
+    }
     fn prepare_request_mode(&mut self, mode: crate::engine::FastMode) -> Result<()> {
-        let turbo = self.accelerated && mode.is_turbo();
-        if self.turbo != turbo {
-            self.reset()
+        let turbo = self.approximate_prompt(mode);
+        if self.turbo != turbo && !self.tokens.is_empty() {
+            return Err(EngineError("FITQ mode change requires a reset".into()));
         }
         self.turbo = turbo;
         Ok(())
@@ -680,6 +705,7 @@ impl Engine for Native {
     }
     fn reset(&mut self) {
         self.copy_limit.set(0);
+        self.spec_start = 0;
         self.chunks.clear();
         self.tokens.clear();
         self.logits.clear();
@@ -689,7 +715,8 @@ impl Engine for Native {
             return Err(EngineError("invalid FITQ batch".into()));
         }
         self.row(Op::Prompt, tokens)?;
-        self.chunks.push(self.tokens.len());
+        self.chunks
+            .push(self.tokens.len() - tokens.len()..self.tokens.len());
         Ok(&self.logits)
     }
     fn decode(&mut self, token: u32) -> Result<&[f32]> {
@@ -730,7 +757,7 @@ impl Engine for Native {
         let end = self
             .spec_start
             .checked_add(keep)
-            .filter(|&n| n <= self.tokens.len() && n >= self.chunks.last().copied().unwrap_or(0))
+            .filter(|&n| n <= self.tokens.len() && n >= self.chunks.last().map_or(0, |r| r.end))
             .ok_or_else(|| EngineError("invalid FITQ rewind".into()))?;
         if end < self.tokens.len() {
             if keep > 128 {
@@ -770,6 +797,66 @@ impl Engine for Native {
         };
         Ok(Some((ids, vec![vec![]])))
     }
+    // Park the replay schedule in RAM. No persistent state_id is advertised.
+    fn state_size_hint(&self) -> usize {
+        17 + 4 * self.tokens.len() + 16 * self.chunks.len()
+    }
+    fn save_state(&mut self, w: &mut dyn io::Write) -> Result<()> {
+        let mut write = |b: &[u8]| w.write_all(b).map_err(|e| EngineError(e.to_string()));
+        write(&[u8::from(self.turbo)])?;
+        write(&self.spec_start.to_le_bytes())?;
+        write(&self.chunks.len().to_le_bytes())?;
+        for c in &self.chunks {
+            write(&c.start.to_le_bytes())?;
+            write(&c.end.to_le_bytes())?;
+        }
+        for token in &self.tokens {
+            write(&token.to_le_bytes())?;
+        }
+        Ok(())
+    }
+    fn load_state(&mut self, r: &mut dyn io::Read, n: usize) -> Result<()> {
+        let bad = || EngineError("invalid FITQ replay schedule".into());
+        let mut read = |b: &mut [u8]| r.read_exact(b).map_err(|_| bad());
+        let mut mode = [0];
+        read(&mut mode)?;
+        if mode[0] != u8::from(self.turbo) || n > self.ctx {
+            return Err(bad());
+        }
+        let mut word = || -> Result<usize> {
+            let mut b = [0; size_of::<usize>()];
+            read(&mut b)?;
+            Ok(usize::from_le_bytes(b))
+        };
+        let spec_start = word()?;
+        let count = word()?;
+        if count > n || spec_start > n {
+            return Err(bad());
+        }
+        let mut chunks = Vec::with_capacity(count);
+        let mut end = 0;
+        for _ in 0..count {
+            let c = word()?..word()?;
+            if c.start < end || c.end > n || c.is_empty() || c.len() > 2048 {
+                return Err(bad());
+            }
+            end = c.end;
+            chunks.push(c);
+        }
+        let mut tokens = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut b = [0; 4];
+            read(&mut b)?;
+            let token = u32::from_le_bytes(b);
+            if token as usize >= self.vocab {
+                return Err(bad());
+            }
+            tokens.push(token);
+        }
+        self.replay(&tokens, &chunks)?;
+        self.spec_start = spec_start;
+        Ok(())
+    }
     fn snapshot(&mut self) -> Result<Snapshot> {
         Ok(Snapshot {
             turbo: self.turbo,
@@ -779,14 +866,15 @@ impl Engine for Native {
         })
     }
     fn snapshot_bytes(s: &Snapshot) -> usize {
-        s.tokens.len() * 4 + s.chunks.len() * size_of::<usize>()
+        s.tokens.len() * 4 + s.chunks.len() * size_of::<std::ops::Range<usize>>()
     }
     fn restore(&mut self, s: &Snapshot) -> Result<()> {
         if s.turbo != self.turbo {
             return Err(EngineError("FITQ precision mismatch".into()));
         }
+        self.replay(&s.tokens, &s.chunks)?;
         self.spec_start = s.spec_start;
-        self.replay(&s.tokens, &s.chunks)
+        Ok(())
     }
 }
 
@@ -857,6 +945,46 @@ fn fitq_verified_bonus_and_rewind() {
 }
 
 #[test]
+fn parked_replay_preserves_interleaved_prompt_and_decode_boundaries() {
+    let mut native = Native::launch(4096, 8, |requests, replies| {
+        replies.send(Ok(Output::Ready(true))).unwrap();
+
+        for (step, batch) in requests.into_iter().enumerate() {
+            match step % 3 {
+                0 => {
+                    assert!(batch.reset);
+                    assert!(matches!(batch.op, Op::Prompt));
+                    assert_eq!(batch.tokens, [1, 2]);
+                }
+                1 => {
+                    assert!(!batch.reset);
+                    assert!(matches!(batch.op, Op::Decode));
+                    assert_eq!(batch.tokens, [3]);
+                }
+                _ => {
+                    assert!(!batch.reset);
+                    assert!(matches!(batch.op, Op::Prompt));
+                    assert_eq!(batch.tokens, [4, 5]);
+                }
+            }
+            replies.send(Ok(Output::Row(vec![0.; 8]))).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    native.prefill(&[1, 2]).unwrap();
+    native.decode(3).unwrap();
+    native.prefill(&[4, 5]).unwrap();
+    let mut saved = native.save_state_vec().unwrap();
+    assert_eq!(saved.len(), native.state_size_hint());
+    native.reset();
+    native.load_state(&mut &saved[..], 5).unwrap();
+    assert_eq!(native.tokens, [1, 2, 3, 4, 5]);
+    saved[0] ^= 1;
+    assert!(native.load_state(&mut &saved[..], 5).is_err());
+    assert!(native.load_state(&mut &[][..], usize::MAX).is_err());
+}
+#[test]
 fn turbo_snapshot_cannot_cross_into_either_exact_prompt_mode() {
     use crate::engine::{FastConfig, FastMode};
     let mut engine = Native::launch(16, 8, |requests, replies| {
@@ -869,20 +997,53 @@ fn turbo_snapshot_cannot_cross_into_either_exact_prompt_mode() {
     })
     .unwrap();
     let turbo = FastMode::Turbo(FastConfig::default_turbo());
+    engine.turbo_opt_in = false;
+    assert!(!engine.approximate_prompt(turbo));
+    engine.turbo_opt_in = true;
+    let mut cache = crate::cache::PrefixCache::new(4);
+    cache.park_budget = 1 << 20;
     for next in [
         FastMode::Strict,
         FastMode::NearLossless(FastConfig::default_near_lossless()),
     ] {
-        engine.prepare_request_mode(turbo).unwrap();
+        cache.prepare_mode(&mut engine, FastMode::Strict).unwrap();
+        if cache.tokens.is_empty() {
+            engine.prefill(&[1, 2]).unwrap();
+            cache.appended(&[1, 2]);
+        }
+        cache.record_last_prompt(&[1, 2], &[1.]);
+        cache.prepare_mode(&mut engine, turbo).unwrap();
+        assert!(cache.cached_prompt_logits(&[1, 2]).is_none());
+        cache.record_last_prompt_turbo(&[1, 2], &[2.]);
+        assert_eq!(
+            cache.cached_prompt_logits_for(&[1, 2], crate::cache::TaintReuse::Turbo),
+            Some([2.].as_slice())
+        );
+        assert!(cache.tokens.is_empty());
+        assert_eq!(engine.n_past(), 0);
         engine.set_fast_mode(FastMode::Strict);
         assert!(engine.prepare_fast_experts(turbo).unwrap());
         engine.prefill(&[1, 2]).unwrap();
         let snapshot = engine.snapshot().unwrap();
-        engine.prepare_request_mode(next).unwrap();
+        cache.appended(&[1, 2]);
+        cache.mark_prefill_taint(0);
+        cache.prepare_mode(&mut engine, next).unwrap();
+        assert!(cache.tokens.is_empty());
+        assert_eq!(cache.strict_taint_pos(), None);
+        assert_eq!(cache.cached_prompt_logits(&[1, 2]), Some([1.].as_slice()));
         assert_eq!(engine.n_past(), 0);
         assert!(engine.restore(&snapshot).is_err());
         assert!(!engine.prepare_fast_experts(next).unwrap());
-        engine.prefill(&[1, 2]).unwrap();
+        cache
+            .prepare_with_taint(
+                &mut engine,
+                &[1, 2, 3],
+                true,
+                crate::cache::TaintReuse::Strict,
+            )
+            .unwrap();
+        assert_eq!(cache.tokens, [1, 2]);
+        assert_eq!(engine.n_past(), 2);
     }
 }
 #[test]

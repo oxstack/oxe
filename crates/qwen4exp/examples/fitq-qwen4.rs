@@ -183,7 +183,11 @@ mod bench {
             (2 << 30) + extra + if o.draft_head.is_some() { 68 << 20 } else { 0 },
             o.npu,
         )?;
-        let plan = if o.qfloat.is_some() || o.diagnostics {
+        // CPU catch-up needs no BF16 banks. Admit the diagnostic bank only
+        // when the ordered device projection will actually run.
+        let banks = o.qfloat.is_some()
+            || (o.diagnostics && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref() == Ok("1"));
+        let plan = if banks {
             plan.with_bf16(true, o.mtp)?
         } else {
             plan
@@ -264,7 +268,7 @@ mod bench {
                 assert_eq!(fitq::counters::scalar_fallbacks(), 0);
                 let first = greedy(&logits)?;
                 if o.diagnostics {
-                    for n in [8, 16, 32, 64, 128] {
+                    for n in [6, 8, 16, 32, 64, 128] {
                         let input = &prompt[..n];
                         let (serial, reference) = engine.profile_verify(exec, input, true)?;
                         let (overlap, digest) = engine.profile_verify(exec, input, false)?;
@@ -386,7 +390,7 @@ mod bench {
                         )
                         .map_err(Error::other)?;
                         #[cfg(target_arch = "aarch64")]
-                        if o.qfloat.is_some() || o.diagnostics {
+                        if banks {
                             engine.stage_turbo(&mut stage, true)?;
                         }
                         if let Some(n) = o.qfloat {

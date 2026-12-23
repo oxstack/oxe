@@ -72,6 +72,17 @@ pub fn verify_sampled(
     }
     let ps = p.iter().sum::<f64>();
     let qs = q.iter().sum::<f64>();
+    verify_masses(p, q, [ps, qs], candidate, accept, resample)
+}
+/// Caller checks draws, lengths and masses before passing precomputed totals.
+pub(crate) fn verify_masses(
+    p: &[f64],
+    q: &[f64],
+    [ps, qs]: [f64; 2],
+    candidate: usize,
+    accept: f64,
+    resample: f64,
+) -> Result<usize> {
     if ps <= 0. || !ps.is_finite() || !qs.is_finite() {
         return Err(invalid());
     }

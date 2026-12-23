@@ -168,6 +168,39 @@ fn gamma(v: &Views<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
     Ok(w)
 }
 #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+fn submit_hmx(
+    team: &crate::fitq_experts::CpuTeam<'_>,
+    stage: &mut oxn::fitq::Staging<'_>,
+    i: usize,
+    t: usize,
+    x: &[f32],
+) -> Result<()> {
+    static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !t.is_multiple_of(32)
+        || !*PACK.get_or_init(|| std::env::var("OXE_FITQ_PACK_HMX").as_deref() == Ok("1"))
+    {
+        return stage
+            .submit_bf16(i, t, x, oxn::bf16::Mode::Hmx)
+            .map_err(Error::other);
+    }
+    stage
+        .submit_packed_hmx(i, t, x, |dst, k| {
+            let tile = 32 * k;
+            let layout = oxn::tiles::ActLayout::new(32, k, k);
+            parallel(Some(team), dst, tile, |off, part| {
+                for (out, src) in part.chunks_exact_mut(tile).zip(x[off..].chunks_exact(tile)) {
+                    // SAFETY: each worker owns complete disjoint 32-row tiles.
+                    unsafe {
+                        oxn::tiles::write_act_tile_rows(out.as_mut_ptr(), &layout, 0, 0, k, src)
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+        })
+        .map_err(Error::other)
+}
+#[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
 fn finish_bf16(
     team: &crate::fitq_experts::CpuTeam<'_>,
     stage: &mut oxn::fitq::Staging<'_>,
@@ -256,9 +289,7 @@ impl<'a> Linear<'a> {
             (&self.panel, &mut *exec)
         {
             if t >= 32 {
-                stage
-                    .submit_bf16(*i, t, x, oxn::bf16::Mode::Hmx)
-                    .map_err(Error::other)?;
+                submit_hmx(team, stage, *i, t, x)?;
                 return finish_bf16(team, stage, y);
             }
         }
@@ -487,9 +518,7 @@ impl<'a> Mix<'a> {
             let t = x.len() / self.down.k;
             if t >= 32 {
                 let mut lo = vec![0.; t * self.down.n];
-                stage
-                    .submit_bf16(*i, t, x, oxn::bf16::Mode::Hmx)
-                    .map_err(Error::other)?;
+                submit_hmx(team, stage, *i, t, x)?;
                 let inject = self
                     .inject
                     .as_ref()
@@ -722,9 +751,28 @@ impl<'a> Gdn<'a> {
                 && crate::fitq_experts::hmx_wide(&q.projection(), mode)
                 && crate::fitq_experts::hmx_wide(&gate.projection(), mode)
             {
-                self.alpha.run_into(exec, x, alpha)?;
-                self.beta.run_into(exec, x, beta)?;
-                self.qkv.run_into(exec, x, qkv)?;
+                // Submit the wide projection first. Drain it even when a CPU gate fails.
+                if let Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _) = exec
+                {
+                    let mut input = Vec::new();
+                    crate::fitq_experts::prepare_team(Some(team), q, x, &mut input)?;
+                    qkv.resize(tokens * self.qkv.n, 0.);
+                    crate::fitq_npu_prefill::submit(
+                        stage,
+                        Some(team),
+                        &q.projection(),
+                        tokens,
+                        Some(&input),
+                        mode.is_some(),
+                    )?;
+                    let mut cpu = Executor::CpuTeam(team);
+                    let gates = self
+                        .alpha
+                        .run_into(&mut cpu, x, alpha)
+                        .and_then(|_| self.beta.run_into(&mut cpu, x, beta));
+                    crate::fitq_npu_prefill::wait(stage, Some(team), tokens, qkv)?;
+                    gates?;
+                }
                 z.resize(tokens * self.z.n, 0.);
                 let mut other = vec![];
                 let input = if q.signs == gate.signs
@@ -1623,6 +1671,15 @@ impl<'a> FitqQwen4Engine<'a> {
         tokens: &[u32],
         all: bool,
     ) -> Result<Vec<f32>> {
+        self.forward_with_draft(exec, tokens, all, None)
+    }
+    fn forward_with_draft(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        tokens: &[u32],
+        all: bool,
+        draft: Option<(&[f32], &mut Vec<f32>)>,
+    ) -> Result<Vec<f32>> {
         if self.broken
             || tokens.is_empty()
             || tokens.len() > LIMIT
@@ -1645,33 +1702,57 @@ impl<'a> FitqQwen4Engine<'a> {
                 h.copy_within(..d, i * d)
             }
         }
-        // A verify burst must use the single-token target arithmetic even
-        // when a copy reaches the fused prefill threshold. The draft KV
-        // catch-up below can still run its ordered BF16 key on Hexagon.
-        #[cfg(feature = "npu-prefill")]
-        let mut cpu;
-        #[cfg(feature = "npu-prefill")]
-        let trunk = match &mut *exec {
-            Executor::Hybrid(team, _) if all => {
-                cpu = Executor::CpuTeam(team);
-                &mut cpu
+        let save = draft.is_some();
+        let mut run_layers = |exec: &mut Executor<'_, '_>| -> Result<()> {
+            if save {
+                Self::save_gdn(exec, &self.layers, None, &mut self.rollback)?;
             }
-            _ => &mut *exec,
+            // A verify burst must use the single-token target arithmetic even
+            // when a copy reaches the fused prefill threshold. The draft KV
+            // catch-up below can still run its ordered BF16 key on Hexagon.
+            #[cfg(feature = "npu-prefill")]
+            let mut cpu;
+            #[cfg(feature = "npu-prefill")]
+            let trunk = match &mut *exec {
+                Executor::Hybrid(team, _) if all => {
+                    cpu = Executor::CpuTeam(team);
+                    &mut cpu
+                }
+                _ => &mut *exec,
+            };
+            #[cfg(not(feature = "npu-prefill"))]
+            let trunk = &mut *exec;
+            // Layer zero does not read the n-gram table. Join before PLE
+            // injection, including on failure, so DMA never outlives the reader.
+            let indices = self.ple.indices(tokens);
+            self.ple.io.gather_during(
+                &indices,
+                self.ple.scale,
+                &mut self.ple.scratch[0],
+                || self.layers[0].run(trunk, &mut x, &mut self.experts, 0, None),
+            )?;
+            self.ple.run(trunk, &mut x)?;
+            for (i, layer) in self.layers.iter_mut().enumerate().skip(1) {
+                layer.run(trunk, &mut x, &mut self.experts, i, None)?;
+            }
+            Ok(())
         };
-        #[cfg(not(feature = "npu-prefill"))]
-        let trunk = &mut *exec;
-        // Layer zero does not read the n-gram table. Join before PLE
-        // injection, including on failure, so DMA never outlives the reader.
-        let indices = self.ple.indices(tokens);
-        self.ple
-            .io
-            .gather_during(&indices, self.ple.scale, &mut self.ple.scratch[0], || {
-                self.layers[0].run(trunk, &mut x, &mut self.experts, 0, None)
-            })?;
-        self.ple.run(trunk, &mut x)?;
-        for (i, layer) in self.layers.iter_mut().enumerate().skip(1) {
-            layer.run(trunk, &mut x, &mut self.experts, i, None)?;
+        if let Some((h, row)) = draft {
+            #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+            if let (Some(gpu), Weight::Packed(m)) = (&mut self.gpu, &self.output.weight) {
+                *row = adreno::run(gpu, m, h, exec, run_layers)?;
+            } else {
+                return Err(invalid());
+            }
+            #[cfg(not(all(feature = "fitq-adreno", target_arch = "aarch64")))]
+            {
+                let _ = (h, row);
+                return Err(invalid());
+            }
+        } else {
+            run_layers(exec)?;
         }
+        let trunk = &mut *exec;
         let last = &x[x.len() - 4 * d..];
         let y = self.head.mix(trunk, if all { &x } else { last })?.0;
         let head_start = std::time::Instant::now();
@@ -1680,7 +1761,7 @@ impl<'a> FitqQwen4Engine<'a> {
         #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
         let mut overlapped = None;
         #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
-        if all && !self.serial_head && tokens.len() >= 8 {
+        if all && !self.serial_head && tokens.len() >= 6 {
             if let (Some(gpu), Some(mtp), Weight::Packed(m)) =
                 (&mut self.gpu, &mut self.mtp, &self.output.weight)
             {
@@ -1838,7 +1919,7 @@ impl<'a> FitqQwen4Engine<'a> {
     ) -> Result<(u64, [u8; 32])> {
         if self.broken
             || self.mtp.is_none()
-            || !(8..=128).contains(&ids.len())
+            || !(6..=128).contains(&ids.len())
             || self.identity != Some(self.backend(exec))
         {
             return Err(invalid());
@@ -1856,6 +1937,15 @@ impl<'a> FitqQwen4Engine<'a> {
         Ok((self.last_head_ns, *digest.as_bytes()))
     }
     fn checkpoint_spec(&mut self, exec: &Executor<'_, '_>) -> Result<()> {
+        self.mark_spec();
+        Self::save_gdn(
+            exec,
+            &self.layers,
+            self.mtp.as_ref().map(|m| &m.layer),
+            &mut self.rollback,
+        )
+    }
+    fn mark_spec(&mut self) {
         let pos = self.pos;
         let prev = self.ple.prev;
         self.saved_history.clone_from(&self.ple.conv.history);
@@ -1870,8 +1960,16 @@ impl<'a> FitqQwen4Engine<'a> {
                 self.pending.push(q.mark());
             }
         }
+        self.checkpoint = Some((pos, prev));
+    }
+    fn save_gdn(
+        exec: &Executor<'_, '_>,
+        layers: &[Layer<'a>],
+        mtp: Option<&Layer<'a>>,
+        rollback: &mut [(Vec<f32>, Vec<f32>)],
+    ) -> Result<()> {
         // Index by layer so workers can snapshot disjoint states in one join.
-        parallel(exec.team(), &mut self.rollback, 1, |off, part| {
+        parallel(exec.team(), rollback, 1, |off, part| {
             for ((state, conv), layer) in part.iter_mut().zip(layers.iter().chain(mtp).skip(off)) {
                 if let Attention::Gdn(g) = &layer.attention {
                     state.clone_from(&g.state);
@@ -1879,9 +1977,7 @@ impl<'a> FitqQwen4Engine<'a> {
                 }
             }
             Ok(())
-        })?;
-        self.checkpoint = Some((pos, prev));
-        Ok(())
+        })
     }
     fn restore_spec(&mut self) -> Result<()> {
         let (pos, prev) = self.checkpoint.take().ok_or_else(invalid)?;
@@ -1968,7 +2064,7 @@ impl<'a> FitqQwen4Engine<'a> {
         exec: &mut Executor<'_, '_>,
         token: u32,
     ) -> Result<(usize, bool)> {
-        let (target, draft) = self.verify_logits(exec, token)?;
+        let (target, draft) = self.verify_logits(exec, token, false)?;
         let winner = greedy(&target)?;
         Ok((winner, winner == greedy(&draft)?))
     }
@@ -1989,20 +2085,46 @@ impl<'a> FitqQwen4Engine<'a> {
         {
             return Err(invalid());
         }
-        self.checkpoint_spec(exec)?;
-        let (target, draft) = self.verify_logits(exec, token)?;
-        for (z, masses) in [target, draft].iter().zip(&mut self.sampled_probs) {
-            let max = f64::from(z[greedy(z)?]);
-            masses.resize(z.len(), 0.);
-            parallel(exec.team(), masses, 4096, |off, part| {
-                for (dst, x) in part.iter_mut().zip(&z[off..]) {
-                    *dst = ((f64::from(*x) - max) / temperature).exp()
+        let (target, draft) = self.verify_logits(exec, token, true)?;
+        let mut totals = [0.; 2];
+        for ((z, masses), total) in [target, draft]
+            .iter()
+            .zip(&mut self.sampled_probs)
+            .zip(&mut totals)
+        {
+            // Fixed boundaries keep the reduction independent of worker count.
+            const CHUNK: usize = 4096;
+            let mut partial = vec![0.; z.len().div_ceil(CHUNK)];
+            parallel(exec.team(), &mut partial, 1, |off, part| {
+                for (dst, src) in part.iter_mut().zip(z[off * CHUNK..].chunks(CHUNK)) {
+                    let mut max = f32::NEG_INFINITY;
+                    for &v in src {
+                        if !v.is_finite() {
+                            return Err(invalid());
+                        }
+                        max = max.max(v);
+                    }
+                    *dst = f64::from(max);
                 }
                 Ok(())
             })?;
+            let max = partial.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            masses.resize(z.len(), 0.);
+            let mut jobs: Vec<_> = masses.chunks_mut(CHUNK).zip(&mut partial).collect();
+            parallel(exec.team(), &mut jobs, 1, |off, part| {
+                for ((dst, sum), src) in part.iter_mut().zip(z[off * CHUNK..].chunks(CHUNK)) {
+                    **sum = 0.;
+                    for (m, &v) in dst.iter_mut().zip(src) {
+                        *m = ((f64::from(v) - max) / temperature).exp();
+                        **sum += *m;
+                    }
+                }
+                Ok(())
+            })?;
+            *total = partial.iter().sum::<f64>();
         }
         let [p, q] = &self.sampled_probs;
-        let mut r = draws[0] * q.iter().sum::<f64>();
+        let mut r = draws[0] * totals[1];
         let mut candidate = None;
         for (i, &v) in q.iter().enumerate() {
             if v > 0. {
@@ -2013,12 +2135,20 @@ impl<'a> FitqQwen4Engine<'a> {
                 r -= v
             }
         }
-        crate::fitq_draft::verify_sampled(p, q, candidate.ok_or_else(invalid)?, draws[1], draws[2])
+        crate::fitq_draft::verify_masses(
+            p,
+            q,
+            totals,
+            candidate.ok_or_else(invalid)?,
+            draws[1],
+            draws[2],
+        )
     }
     fn verify_logits(
         &mut self,
         exec: &mut Executor<'_, '_>,
         token: u32,
+        sampled: bool,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         if self.broken
             || self.last.is_empty()
@@ -2027,14 +2157,37 @@ impl<'a> FitqQwen4Engine<'a> {
         {
             return Err(invalid());
         }
+        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+        let overlap = sampled
+            && self.gpu.is_some()
+            && self
+                .mtp
+                .as_ref()
+                .is_some_and(|m| matches!(m.layer.attention, Attention::Qsa(_)));
+        #[cfg(not(all(feature = "fitq-adreno", target_arch = "aarch64")))]
+        let overlap = false;
+        if overlap {
+            self.mark_spec()
+        } else if sampled {
+            self.checkpoint_spec(exec)?
+        }
         let mut mtp = self.mtp.take().ok_or_else(invalid)?;
         self.broken = true;
         let result = (|| {
             let mut e = vec![0.; self.s.d];
             self.embed.expand(token as usize * self.s.d, &mut e);
             let (h, _) = mtp.run(exec, &mut e, &mut self.last.clone())?;
+            if overlap {
+                self.broken = false;
+                let mut draft = Vec::new();
+                let target =
+                    self.forward_with_draft(exec, &[token], false, Some((&h, &mut draft)))?;
+                if let Some(copy) = &mut self.copy {
+                    copy.history.push(token);
+                }
+                return Ok((target, draft));
+            }
             let draft = self.logits(exec, &h)?;
-            greedy(&draft)?;
             self.broken = false;
             // The MTP row was already written by run; do not prime it a second time.
             Ok((self.prefill(exec, &[token])?, draft))

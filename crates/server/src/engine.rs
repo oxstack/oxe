@@ -267,6 +267,10 @@ pub trait Engine: Send + 'static {
         false
     }
     fn record_sampling(&mut self, _elapsed: std::time::Duration) {}
+    /// Whether prompt snapshots require a separate approximate namespace.
+    fn approximate_prompt(&self, _mode: FastMode) -> bool {
+        false
+    }
     /// Validate mode-specific resources before prefill or streaming any token.
     fn prepare_request_mode(&mut self, _mode: FastMode) -> Result<()> {
         Ok(())

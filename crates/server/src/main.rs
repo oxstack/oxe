@@ -1156,7 +1156,7 @@ fn main() {
                         )) =>
                 {
                     engine = "fitq2".into();
-                    prompt_cache = false;
+
                     if multimodal
                         || draft_model.as_deref().is_some_and(|s| s != "none")
                         || mtp_head.is_some()
