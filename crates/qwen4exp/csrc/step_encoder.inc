@@ -602,7 +602,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(HyperDown);
             // For wide batches, one row per SIMD group trades repeated
             // cached weights for more groups and fewer live accumulators.
-            unsigned downCols=stepTilesEnabled() && (rows==5 || rows>=9) ? 1 : cols;
+            unsigned downCols=stepTiles()==StepTiles::All && (rows==5 || rows>=9) ? 1 : cols;
             start(hc[downCols==6 ? 4 : downCols-1],{weight(down),weight(inject ? inject : down),norm,low,inj});
             bytes(5,&rows,4); send(inject ? 130 : 128,(rows+downCols-1)/downCols,64);
             static constexpr StepOp upMix[]={StepOp::step_raise_1,StepOp::step_raise_2,StepOp::step_raise_3,StepOp::step_raise_4,StepOp::step_raise_6};
@@ -792,7 +792,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start(StepOp::step_indices,{out,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
                 bytes(6,indexing,8); send(rows,1,256);
                 stage(Attention);
-                if(stepTilesEnabled()) {
+                if(stepAttentionTiles(stepTiles(),rows)) {
                     // The head runs after all layers. Borrow its scratch for
                     // 2 KV heads x 260 fragments x 64 floats per token.
                     start(StepOp::step_qk,{v,kc,proj,logits});
