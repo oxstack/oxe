@@ -8208,7 +8208,7 @@ impl<'a> Engine<'a> {
         placement: Option<&cluster::Placement>,
         #[cfg(feature = "npu-prefill")] copy_pf: Option<&prefill::Pf>,
     ) {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
         if self.plan.desc.arch == "minicpm5_moe"
             && (1..=16).contains(&run.toks.len())
             && !run.mtp

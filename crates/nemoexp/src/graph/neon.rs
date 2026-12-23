@@ -312,21 +312,35 @@ fn index_tile(q: &[f32], tile: &[f32; 2048], scale: &[f32; 4], dst: &mut [f32; 1
 // Decode reads the rounded FP16 cache directly. Each worker reuses
 // a single 8 KiB tile, independent of the context length.
 #[cfg(nemo_graph_asm)]
+#[cfg(test)]
 pub(super) fn rank(q: &[f32], proj: &[f32], keys: &[half::f16]) -> Vec<f32> {
+    let mut scores = vec![0.; keys.len() / 128];
+    rank_into(q, proj, keys, &mut scores, &mut Vec::new());
+    scores
+}
+
+#[cfg(nemo_graph_asm)]
+pub(super) fn rank_into(
+    q: &[f32],
+    proj: &[f32],
+    keys: &[half::f16],
+    ranked: &mut [f32],
+    tiles: &mut Vec<f32>,
+) {
     let proj: &[f32; 4] = proj.try_into().unwrap();
     let scale = proj.map(|p| p / 512f32.sqrt());
-    let mut ranked = vec![0.; keys.len() / 128];
+    assert_eq!(ranked.len(), keys.len() / 128);
     let per = ranked
         .len()
         .div_ceil(16 * crate::dispatch::workers())
         .max(1);
-    crate::dispatch::chunks(&mut ranked, per * 16, 1, |part, chunk| {
-        let mut tile = vec![0.; 2048];
+    tiles.resize(ranked.len().div_ceil(per * 16) * 2048, 0.);
+    crate::dispatch::chunks_pair(ranked, tiles, (per * 16, 2048), 1, |part, chunk, tile| {
         for (j, dst) in chunk.chunks_mut(16).enumerate() {
             let i = part * per + j;
             let block = &keys[i * 2048..][..dst.len() * 128];
             if dst.len() == 16 {
-                stage(block, &mut tile, 128, 128);
+                stage(block, tile, 128, 128);
             } else {
                 // The last group has no readable padding. Unused lanes
                 // are independent and never enter selection.
@@ -337,11 +351,10 @@ pub(super) fn rank(q: &[f32], proj: &[f32], keys: &[half::f16]) -> Vec<f32> {
                 }
             }
             let mut scores = [0.; 16];
-            index_tile(q, tile.as_slice().try_into().unwrap(), &scale, &mut scores);
+            index_tile(q, (&*tile).try_into().unwrap(), &scale, &mut scores);
             dst.copy_from_slice(&scores[..dst.len()]);
         }
     });
-    ranked
 }
 
 #[cfg(nemo_graph_asm)]

@@ -205,11 +205,11 @@ impl<'a> Shared<'a> {
         }
         let k = self.rows[0].len() / 32;
         let blocks = self.blocks();
+        #[cfg(target_arch = "aarch64")]
+        if self.rows.len() >= 4 && std::arch::is_aarch64_feature_detected!("i8mm") {
+            return blocked(blocks, k, w, rows);
+        }
         if self.rows.len() > 8 {
-            #[cfg(target_arch = "aarch64")]
-            if self.rows.len() >= 16 && std::arch::is_aarch64_feature_detected!("i8mm") {
-                return blocked(blocks, k, w, rows);
-            }
             return panels(blocks, k, rows, |x, row, dst| {
                 QuantizedBatch(x).tile(w, row, dst)
             });
@@ -249,21 +249,19 @@ pub(crate) fn panels(
 ) -> Batch {
     let width = blocks.len() / k;
     let mut flat = vec![0.; rows * width];
-    flat.par_chunks_mut(PANEL * width)
-        .enumerate()
-        .for_each(|(p, out)| {
-            for (t, x) in blocks.chunks(8 * k).enumerate() {
-                let n = x.len() / k;
-                let lanes = std::array::from_fn(|i| &x[i.min(n - 1) * k..][..k]);
-                for (j, chunk) in out.chunks_mut(4 * width).enumerate() {
-                    let mut dst = [[0.; 8]; 4];
-                    tile(lanes, p * PANEL + j * 4, &mut dst[..chunk.len() / width]);
-                    for (row, values) in chunk.chunks_mut(width).zip(dst) {
-                        row[8 * t..][..n].copy_from_slice(&values[..n]);
-                    }
+    crate::dispatch::chunks(&mut flat, PANEL * width, 1, |p, out| {
+        for (t, x) in blocks.chunks(8 * k).enumerate() {
+            let n = x.len() / k;
+            let lanes = std::array::from_fn(|i| &x[i.min(n - 1) * k..][..k]);
+            for (j, chunk) in out.chunks_mut(4 * width).enumerate() {
+                let mut dst = [[0.; 8]; 4];
+                tile(lanes, p * PANEL + j * 4, &mut dst[..chunk.len() / width]);
+                for (row, values) in chunk.chunks_mut(width).zip(dst) {
+                    row[8 * t..][..n].copy_from_slice(&values[..n]);
                 }
             }
-        });
+        }
+    });
     crate::weights::Buffers::default().finish(flat, width)
 }
 
@@ -281,54 +279,52 @@ fn blocked(blocks: &[Block], k: usize, w: &Packed, rows: usize) -> Batch {
         }
     }
     let mut flat = vec![0.; rows * width];
-    flat.par_chunks_mut(PANEL * width)
-        .enumerate()
-        .for_each(|(p, out)| {
-            let n = out.len() / width;
-            let mut panel = Operand::zeroed(n, k * 32, 32);
-            for i in 0..n {
-                for j in 0..k {
-                    let (codes, peak) = w.block(p * PANEL + i, k, j);
-                    panel.set_codes(i, j * 32, &codes, &[scale(peak)]);
+    crate::dispatch::chunks(&mut flat, PANEL * width, 1, |p, out| {
+        let n = out.len() / width;
+        let mut panel = Operand::zeroed(n, k * 32, 32);
+        for i in 0..n {
+            for j in 0..k {
+                let (codes, peak) = w.block(p * PANEL + i, k, j);
+                panel.set_codes(i, j * 32, &codes, &[scale(peak)]);
+            }
+        }
+        let stride = panel.groups() * 8;
+        let sink = |first: usize, _: usize, data: &[f32]| {
+            for (t, row) in data.chunks_exact(stride).take(width - first).enumerate() {
+                for (dst, v) in out.chunks_exact_mut(width).zip(row) {
+                    dst[first + t] = *v;
                 }
             }
-            let stride = panel.groups() * 8;
-            let sink = |first: usize, _: usize, data: &[f32]| {
-                for (t, row) in data.chunks_exact(stride).take(width - first).enumerate() {
-                    for (dst, v) in out.chunks_exact_mut(width).zip(row) {
-                        dst[first + t] = *v;
-                    }
-                }
-            };
-            #[cfg(target_arch = "aarch64")]
-            int8_gemm::gemm_blocked(
+        };
+        #[cfg(target_arch = "aarch64")]
+        int8_gemm::gemm_blocked(
+            &x,
+            &panel,
+            0..x.groups(),
+            0..panel.groups(),
+            1,
+            Order::MulAdd,
+            &mut Vec::new(),
+            sink,
+        );
+        // Hosted builds deliberately stub the native entry points.
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut data = vec![0.; x.groups() * 8 * stride];
+            int8_gemm::gemm_ref(
                 &x,
                 &panel,
                 0..x.groups(),
                 0..panel.groups(),
-                1,
+                &mut data,
+                stride,
                 Order::MulAdd,
-                &mut Vec::new(),
-                sink,
+                false,
             );
-            // Hosted builds deliberately stub the native entry points.
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let mut data = vec![0.; x.groups() * 8 * stride];
-                int8_gemm::gemm_ref(
-                    &x,
-                    &panel,
-                    0..x.groups(),
-                    0..panel.groups(),
-                    &mut data,
-                    stride,
-                    Order::MulAdd,
-                    false,
-                );
-                let mut sink = sink;
-                sink(0, width, &data);
-            }
-        });
+            let mut sink = sink;
+            sink(0, width, &data);
+        }
+    });
     crate::weights::Buffers::default().finish(flat, width)
 }
 pub(crate) struct QuantizedBatch<'a, const B: usize>(pub(crate) [&'a [Block]; B]);

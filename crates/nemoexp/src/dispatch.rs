@@ -12,7 +12,33 @@ struct Slot<T>(UnsafeCell<Option<T>>);
 unsafe impl<T: Send> Sync for Slot<T> {}
 
 thread_local! {
+    static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEAM: OnceCell<sched::Pool> = const { OnceCell::new() };
+}
+
+// Worker zero also owns TEAM. Nested work on every participant must run
+// inline, without republishing a job or entering Rayon's global pool.
+fn participant(f: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE.set(false);
+        }
+    }
+    ACTIVE.set(true);
+    let _reset = Reset;
+    f();
+}
+
+pub fn join<A: Send, B: Send>(
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    if ACTIVE.get() || TEAM.with(|t| t.get().is_some()) {
+        (a(), b())
+    } else {
+        rayon::join(a, b)
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -66,16 +92,18 @@ fn run<const N: usize, T: Send, U: Send>(
         ))
     });
     pool.run(|ctx| {
-        // SAFETY: `sched::Pool::run` invokes each unique `tid` in `0..n`
-        // (`n <= N`) once per run after the SeqCst epoch publish and joins
-        // all workers at the barrier before `parts` is dropped.
-        let taken = unsafe { (*parts[ctx.tid].0.get()).take() };
-        if let Some((x, y)) = taken {
-            let mut right = y.chunks_mut(wb.max(1));
-            for (i, dst) in x.chunks_mut(wa).enumerate() {
-                f(ctx.tid * per + i, dst, right.next().unwrap_or_default());
+        participant(|| {
+            // SAFETY: `sched::Pool::run` invokes each unique `tid` in `0..n`
+            // (`n <= N`) once per run after the SeqCst epoch publish and joins
+            // all workers at the barrier before `parts` is dropped.
+            let taken = unsafe { (*parts[ctx.tid].0.get()).take() };
+            if let Some((x, y)) = taken {
+                let mut right = y.chunks_mut(wb.max(1));
+                for (i, dst) in x.chunks_mut(wa).enumerate() {
+                    f(ctx.tid * per + i, dst, right.next().unwrap_or_default());
+                }
             }
-        }
+        })
     });
 }
 
@@ -85,6 +113,12 @@ pub fn chunks<T: Send>(
     grain: usize,
     f: impl Fn(usize, &mut [T]) + Send + Sync,
 ) {
+    if ACTIVE.get() {
+        for (i, dst) in data.chunks_mut(width).enumerate() {
+            f(i, dst);
+        }
+        return;
+    }
     TEAM.with(|slot| match slot.get() {
         Some(pool) => split(pool, data, &mut [] as &mut [()], (width, 0), |i, x, _| {
             f(i, x)
@@ -105,6 +139,12 @@ pub fn chunks_pair<T: Send, U: Send>(
     f: impl Fn(usize, &mut [T], &mut [U]) + Send + Sync,
 ) {
     let (wa, wb) = widths;
+    if ACTIVE.get() {
+        for (i, (x, y)) in a.chunks_mut(wa).zip(b.chunks_mut(wb)).enumerate() {
+            f(i, x, y);
+        }
+        return;
+    }
     TEAM.with(|slot| match slot.get() {
         Some(pool) => split(pool, a, b, widths, f),
         None => a
@@ -117,6 +157,9 @@ pub fn chunks_pair<T: Send, U: Send>(
 }
 
 pub fn workers() -> usize {
+    if ACTIVE.get() {
+        return 1;
+    }
     TEAM.with(|slot| {
         slot.get()
             .map_or_else(rayon::current_num_threads, sched::Pool::nthreads)
@@ -124,8 +167,11 @@ pub fn workers() -> usize {
 }
 
 pub fn broadcast(f: impl Fn(usize) + Sync) {
+    if ACTIVE.get() {
+        return f(0);
+    }
     TEAM.with(|slot| match slot.get() {
-        Some(pool) => pool.run(|ctx| f(ctx.tid)),
+        Some(pool) => pool.run(|ctx| participant(|| f(ctx.tid))),
         None => {
             rayon::broadcast(|ctx| f(ctx.index()));
         }
@@ -134,7 +180,7 @@ pub fn broadcast(f: impl Fn(usize) + Sync) {
 
 pub fn normalize(rows: &mut crate::Batch, f: impl Fn(&mut [f32]) + Sync) {
     TEAM.with(|slot| {
-        if let Some(pool) = slot.get().filter(|_| rows.len() > 1) {
+        if let Some(pool) = slot.get().filter(|_| !ACTIVE.get() && rows.len() > 1) {
             split(pool, rows, &mut [] as &mut [()], (1, 0), |_, row, _| {
                 f(&mut row[0])
             });
@@ -158,6 +204,13 @@ mod tests {
         cpus.truncate(8);
         std::thread::spawn(move || {
             start(&cpus).unwrap();
+            broadcast(|_| {
+                assert_eq!(workers(), 1);
+                let mut x = [0; 9];
+                chunks(&mut x, 1, 1, |i, v| v[0] = i);
+                assert_eq!(x, std::array::from_fn(|i| i));
+                broadcast(|id| assert_eq!(id, 0));
+            });
             for len in [0usize, 1, 2, 7, 8, 9, 17, 63, 64, 131] {
                 let mut a = vec![0usize; len];
                 chunks(&mut a, 3, 1, |i, dst| {

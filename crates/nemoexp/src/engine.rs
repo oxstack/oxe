@@ -81,19 +81,17 @@ impl NemoShared {
         self.drafter.as_ref()?.online()
     }
 
-    // Only plain single-row decode may enter the coordinator thread whose
-    // thread-local sched team intercepts short projections.
     fn decode_pool(&self, rows: usize) -> &rayon::ThreadPool {
-        if rows == 1 {
+        self.verify_pool(rows)
+    }
+
+    // Decode and verification share the coordinator for short batches.
+    fn verify_pool(&self, rows: usize) -> &rayon::ThreadPool {
+        if (1..=16).contains(&rows) {
             if let Some(spin) = &self.spin {
                 return spin;
             }
         }
-        self.verify_pool(rows)
-    }
-
-    // Verification never uses the single-row spin coordinator.
-    fn verify_pool(&self, rows: usize) -> &rayon::ThreadPool {
         if rows >= 4 {
             self.wide_pool()
         } else {
@@ -435,7 +433,7 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
     } else {
         None
     };
-    // Four or more verify rows use the wide pool too.
+    // Without a spin team, four or more verify rows use the wide pool.
     let (wide, decode) = pool_widths(wide, decode, explicit_decode, quiet.as_ref().map(Vec::len));
     let quiet = quiet.filter(|team| team.len() == wide);
     let cpus = quiet.as_deref().unwrap_or(cpus);

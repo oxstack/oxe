@@ -33,21 +33,37 @@ unsafe fn kernel<const Q5: bool, const P: usize>(
     start: usize,
 ) {
     #[cfg(nemo_q4_asm)]
-    if !a.is_empty() && P == 4 {
+    if !a.is_empty() && (1..=4).contains(&P) {
         unsafe extern "C" {
+            fn nemo_q5_i8mm_p1(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q5_i8mm_p2(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q5_i8mm_p3(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
             fn nemo_q5_i8mm_p4(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q4_i8mm_p1(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q4_i8mm_p2(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q4_i8mm_p3(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
             fn nemo_q4_i8mm_p4(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
         }
         let mut sums = [[0.0f32; 4]; 8];
         let k = a.len();
         assert_eq!(w.len(), k * if Q5 { 88 } else { 72 });
-        // SAFETY: caller verified i8mm, w spans k complete tiles, a spans k*4 repr(C) 80-byte
+        // SAFETY: caller verified i8mm, w spans k complete tiles, a spans k*P repr(C) 80-byte
         // pairs, and sums has room for 8*4 floats.
         unsafe {
-            let run = if Q5 { nemo_q5_i8mm_p4 } else { nemo_q4_i8mm_p4 };
+            let run = match (Q5, P) {
+                (false, 1) => nemo_q4_i8mm_p1,
+                (false, 2) => nemo_q4_i8mm_p2,
+                (false, 3) => nemo_q4_i8mm_p3,
+                (false, 4) => nemo_q4_i8mm_p4,
+                (true, 1) => nemo_q5_i8mm_p1,
+                (true, 2) => nemo_q5_i8mm_p2,
+                (true, 3) => nemo_q5_i8mm_p3,
+                (true, 4) => nemo_q5_i8mm_p4,
+                _ => unreachable!(),
+            };
             run(w.as_ptr(), a.as_ptr().cast(), k, sums.as_mut_ptr().cast());
         }
-        for (i, lanes) in sums.iter().enumerate() {
+        for (i, lanes) in sums[..2 * P].iter().enumerate() {
             for (row, &x) in out.chunks_mut(stride).zip(lanes) {
                 if let Some(y) = row.get_mut(start + i) {
                     *y = x;
@@ -292,7 +308,7 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            for b in [2, 4, 5, 6, 7, 8, 12, 16] {
+            for b in 1..=16 {
                 let shared = q8::Shared::new(&x[..b]);
                 let got = q4::project::<false>(&shared, &w, rows, &mut Default::default());
                 let blocks = shared.rotated();

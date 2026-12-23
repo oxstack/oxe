@@ -2762,9 +2762,8 @@ fn evaluate_grouped(
                 values: vec![vec![0.; s.hidden]; n],
                 masks: remaining.split_off_mut(..mask_len(n)).unwrap(),
                 lanes: vec![0u16; if n > DECODE_LANES { s.hidden } else { 0 }],
-                // At least one full 8-token tile. Keep short and float groups
-                // on the decode kernels, with SDOT where supported.
-                packed: (native && n >= 8 && !job.inputs[0].blocks.is_empty())
+                // Packed pads the final tile. dense_up writes only live lanes.
+                packed: (native && n >= 4 && !job.inputs[0].blocks.is_empty())
                     .then(|| pack_inputs(&job.inputs)),
             }
         })
@@ -2791,41 +2790,42 @@ fn evaluate_grouped(
     }
     // Capture decode masks while W1 rows are hot. Larger groups also
     // need the union and the set of live lanes for each neuron.
-    let zeros: usize = tasks
-        .into_par_iter()
-        .map(|(slot, i, mut rows, masks, lanes, packed)| {
-            let job = &jobs[slot];
-            let a = &mut rows[..job.inputs.len()];
-            let up = &job.up[i * ROWS * stride..][..a[0].len() * stride];
-            if let Some(x) = packed {
-                dense_up(up, stride, x, a);
-            } else {
-                for (inputs, dst) in job.inputs.chunks(8).zip(a.chunks_mut(8)) {
-                    up_rows(up, stride, inputs, dst);
-                }
+    let mut zero_counts = vec![0; tasks.len()];
+    crate::dispatch::chunks_pair(&mut tasks, &mut zero_counts, (1, 1), 1, |_, task, count| {
+        let (slot, i, rows, masks, lanes, packed) = &mut task[0];
+        let job = &jobs[*slot];
+        let i = *i;
+        let a = &mut rows[..job.inputs.len()];
+        let up = &job.up[i * ROWS * stride..][..a[0].len() * stride];
+        if let Some(x) = packed {
+            dense_up(up, stride, x, a);
+        } else {
+            for (inputs, dst) in job.inputs.chunks(8).zip(a.chunks_mut(8)) {
+                up_rows(up, stride, inputs, dst);
             }
-            let mut zeros = 0;
-            for (l, lane) in a.iter().enumerate() {
-                let dst = if lanes.is_empty() { l } else { 0 };
-                for (b, (active, values)) in masks[dst]
-                    .iter_mut()
-                    .zip(lane.as_chunks::<32>().0)
-                    .enumerate()
-                {
-                    let mut mask = activity(values);
-                    zeros += mask.count_zeros() as usize;
-                    *active |= mask;
-                    if !lanes.is_empty() {
-                        while mask != 0 {
-                            lanes[b * 32 + mask.trailing_zeros() as usize] |= 1 << l;
-                            mask &= mask - 1;
-                        }
+        }
+        let mut zeros = 0;
+        for (l, lane) in a.iter().enumerate() {
+            let dst = if lanes.is_empty() { l } else { 0 };
+            for (b, (active, values)) in masks[dst]
+                .iter_mut()
+                .zip(lane.as_chunks::<32>().0)
+                .enumerate()
+            {
+                let mut mask = activity(values);
+                zeros += mask.count_zeros() as usize;
+                *active |= mask;
+                if !lanes.is_empty() {
+                    while mask != 0 {
+                        lanes[b * 32 + mask.trailing_zeros() as usize] |= 1 << l;
+                        mask &= mask - 1;
                     }
                 }
             }
-            zeros
-        })
-        .sum();
+        }
+        count[0] = zeros;
+    });
+    let zeros = zero_counts.into_iter().sum();
 
     timing.expert_decode_ns += start.elapsed().as_nanos();
     let start = std::time::Instant::now();
@@ -2844,13 +2844,13 @@ fn evaluate_grouped(
             tasks.push((slot, i * width, rows));
         }
     }
-    tasks.into_par_iter().for_each(|(slot, offset, mut rows)| {
+    crate::dispatch::chunks(&mut tasks, 1, 1, |_, task| {
+        let (slot, offset, rows) = &mut task[0];
+        let (slot, offset) = (*slot, *offset);
         let h = &hidden[slot];
         let (scales, codes) = jobs[slot].down.split_at(s.hidden * s.latent / 32);
         if h.values.len() <= DECODE_LANES {
-            strip_rows(
-                s.latent, scales, codes, &h.values, h.masks, offset, &mut rows,
-            );
+            strip_rows(s.latent, scales, codes, &h.values, h.masks, offset, rows);
         } else {
             grouped_strip(
                 s.latent,
@@ -4010,7 +4010,7 @@ mod tests {
             }
             let mut y = vec![0.; s.latent];
             dense_w2(&down, &a, &mut y).unwrap();
-            for n in [1, 3, 8, 13, 16, 25] {
+            for n in (1..=16).chain([25]) {
                 let (out, _) = pool.install(|| expert(&up, &packed, &vec![&input; n], s));
                 for row in out {
                     assert!(row.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));

@@ -656,7 +656,7 @@ impl Gdp {
             .resize(rows * s.heads * (4 * s.dk + 3 * s.dv), 0.);
         scratch.gate.resize(rows * width, 0.);
         let [_, _, _, _, a_buf, b_buf] = &mut scratch.buffers;
-        let (result, (mut alpha, mut beta)) = rayon::join(
+        let (result, (mut alpha, mut beta)) = crate::dispatch::join(
             || layer.gdp(x, &mut scratch.raw, &mut scratch.gate, stats),
             || {
                 let input = crate::q8::Shared::new(x);
@@ -929,6 +929,99 @@ impl Gdp {
         rows
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn decode_head(
+        s: Shape,
+        deltas: &[Delta],
+        base: Option<&Gdp>,
+        oldest: usize,
+        kernel: &[f32],
+        gate: Option<&[Row]>,
+        scales: Option<&Row>,
+        h: usize,
+        state: &mut [f32],
+        output: &mut [f32],
+        history: [&mut [f32]; 21],
+        mut seed: Option<&mut [f32]>,
+    ) {
+        let size = s.dk * s.dv;
+        let n = deltas[0].raw.len();
+        // A single head's working set, independent of batch length.
+        let mut keys = [[0.; crate::NANO.dk]; 4];
+        let mut diff = [0.; crate::NANO.dv];
+        for (t, (delta, out)) in deltas.iter().zip(output.chunks_exact_mut(s.dv)).enumerate() {
+            let mix = |stripe: usize, offset: usize, dst: &mut [f32]| {
+                let input = [t, t + 1, t + 2, t + 3].map(|i| {
+                    if i < 3 {
+                        let slot = (oldest + i) % 3;
+                        match base {
+                            Some(g) => &g.conv[slot * n + offset..],
+                            None => &history[slot * 7 + stripe][..],
+                        }
+                    } else {
+                        &deltas[i - 3].raw[offset..]
+                    }
+                });
+                conv_row(input, &kernel[4 * offset..], dst);
+            };
+            for (key, index) in keys.iter_mut().zip([1, 2, 3, 0]) {
+                mix(index, (index * s.heads + h) * s.dk, &mut key[..s.dk]);
+            }
+            normalize_keys(&mut keys, s.dk);
+            if let Some(g) = base.filter(|_| t == 0) {
+                decay_from(
+                    &g.state[h * size..][..size],
+                    state,
+                    delta.decay[h],
+                    &keys[0],
+                    out,
+                );
+            } else {
+                decay_project(state, delta.decay[h], &keys[0], out);
+            }
+            for i in 0..3 {
+                let j = i * s.heads + h;
+                mix(4 + i, 4 * s.heads * s.dk + j * s.dv, &mut diff[..s.dv]);
+                for (d, &p) in diff.iter_mut().zip(out.iter()) {
+                    *d = (*d - p) * delta.beta[j];
+                }
+                reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
+            }
+            if let Some(dst) = seed.take() {
+                dst.copy_from_slice(state);
+            }
+            for x in &mut *out {
+                *x /= (s.dk as f32).sqrt();
+            }
+            if let (Some(gate), Some(scales)) = (gate, scales) {
+                for (x, &g) in out.iter_mut().zip(&gate[t][h * s.dv..]) {
+                    *x *= g * sig(g);
+                }
+                norm(out, &scales[h * s.dv..], None);
+            }
+        }
+        // Commit the last three inputs, including surviving snapshot
+        // slots when replaying a short prefix into a dirty scratch bank.
+        for (i, dst) in history.into_iter().enumerate() {
+            let slot = i / 7;
+            let stripe = i % 7;
+            let offset = if stripe < 4 {
+                (stripe * s.heads + h) * s.dk
+            } else {
+                4 * s.heads * s.dk + ((stripe - 4) * s.heads + h) * s.dv
+            };
+            let age = (oldest + deltas.len() + 2 - slot) % 3;
+            let src = if age < deltas.len() {
+                &deltas[deltas.len() - 1 - age].raw[offset..]
+            } else if let Some(g) = base {
+                &g.conv[slot * n + offset..]
+            } else {
+                continue;
+            };
+            dst.copy_from_slice(&src[..dst.len()]);
+        }
+    }
+
     pub(crate) fn decode(
         &mut self,
         w: &Weights,
@@ -1026,7 +1119,6 @@ impl Gdp {
             history.split_off_mut(..s.heads * channels).unwrap()
         });
         let scales = gate.map(|_| &w.v["ssm_norm"]);
-        let size = s.dk * s.dv;
         heads.resize(s.heads * s.dv * deltas.len(), 0.);
         static_heads(
             &mut self.state,
@@ -1034,83 +1126,10 @@ impl Gdp {
             s.heads,
             stripes,
             seed,
-            |h, state, output, history, mut seed| {
-                // A single head's working set, independent of batch length.
-                let mut keys = [[0.; crate::NANO.dk]; 4];
-                let mut diff = [0.; crate::NANO.dv];
-                for (t, (delta, out)) in
-                    deltas.iter().zip(output.chunks_exact_mut(s.dv)).enumerate()
-                {
-                    let mix = |stripe: usize, offset: usize, dst: &mut [f32]| {
-                        let input = [t, t + 1, t + 2, t + 3].map(|i| {
-                            if i < 3 {
-                                let slot = (oldest + i) % 3;
-                                match base {
-                                    Some(g) => &g.conv[slot * n + offset..],
-                                    None => &history[slot * 7 + stripe][..],
-                                }
-                            } else {
-                                &deltas[i - 3].raw[offset..]
-                            }
-                        });
-                        conv_row(input, &kernel[4 * offset..], dst);
-                    };
-                    for (key, index) in keys.iter_mut().zip([1, 2, 3, 0]) {
-                        mix(index, (index * s.heads + h) * s.dk, &mut key[..s.dk]);
-                    }
-                    normalize_keys(&mut keys, s.dk);
-                    if let Some(g) = base.filter(|_| t == 0) {
-                        decay_from(
-                            &g.state[h * size..][..size],
-                            state,
-                            delta.decay[h],
-                            &keys[0],
-                            out,
-                        );
-                    } else {
-                        decay_project(state, delta.decay[h], &keys[0], out);
-                    }
-                    for i in 0..3 {
-                        let j = i * s.heads + h;
-                        mix(4 + i, 4 * s.heads * s.dk + j * s.dv, &mut diff[..s.dv]);
-                        for (d, &p) in diff.iter_mut().zip(out.iter()) {
-                            *d = (*d - p) * delta.beta[j];
-                        }
-                        reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
-                    }
-                    if let Some(dst) = seed.take() {
-                        dst.copy_from_slice(state);
-                    }
-                    for x in &mut *out {
-                        *x /= (s.dk as f32).sqrt();
-                    }
-                    if let (Some(gate), Some(scales)) = (gate, scales) {
-                        for (x, &g) in out.iter_mut().zip(&gate[t][h * s.dv..]) {
-                            *x *= g * sig(g);
-                        }
-                        norm(out, &scales[h * s.dv..], None);
-                    }
-                }
-                // Commit the last three inputs, including surviving snapshot
-                // slots when replaying a short prefix into a dirty scratch bank.
-                for (i, dst) in history.into_iter().enumerate() {
-                    let slot = i / 7;
-                    let stripe = i % 7;
-                    let offset = if stripe < 4 {
-                        (stripe * s.heads + h) * s.dk
-                    } else {
-                        4 * s.heads * s.dk + ((stripe - 4) * s.heads + h) * s.dv
-                    };
-                    let age = (oldest + deltas.len() + 2 - slot) % 3;
-                    let src = if age < deltas.len() {
-                        &deltas[deltas.len() - 1 - age].raw[offset..]
-                    } else if let Some(g) = base {
-                        &g.conv[slot * n + offset..]
-                    } else {
-                        continue;
-                    };
-                    dst.copy_from_slice(&src[..dst.len()]);
-                }
+            |h, state, output, history, seed| {
+                Self::decode_head(
+                    s, deltas, base, oldest, kernel, gate, scales, h, state, output, history, seed,
+                );
             },
         );
         self.oldest = (oldest + deltas.len()) % 3;
@@ -1133,11 +1152,11 @@ impl Gdp {
             let m = &w.m[k];
             m.shared_buffered(&input, buf)
         };
-        let ((raw, k), ((v, gate), (alpha, beta))) = rayon::join(
-            || rayon::join(|| mm("attn_q", q_buf), || mm("attn_k", k_buf)),
+        let ((raw, k), ((v, gate), (alpha, beta))) = crate::dispatch::join(
+            || crate::dispatch::join(|| mm("attn_q", q_buf), || mm("attn_k", k_buf)),
             || {
-                rayon::join(
-                    || rayon::join(|| mm("attn_v", v_buf), || mm("attn_gate", g_buf)),
+                crate::dispatch::join(
+                    || crate::dispatch::join(|| mm("attn_v", v_buf), || mm("attn_gate", g_buf)),
                     || (mm("ssm_alpha", a_buf), mm("ssm_beta", b_buf)),
                 )
             },
@@ -1232,15 +1251,23 @@ impl Gdp {
         let mut y = gate;
         if let Some((first, b, peers)) = independent {
             let first_len = y.len() - peers.iter().map(|p| p.rows).sum::<usize>();
+            let sessions = peers.len() + 1;
             let states = std::iter::once((self, first, first_len)).chain(
                 peers
                     .iter_mut()
                     .map(|p| (&mut p.scratch[b], &p.bank[b], p.rows)),
             );
+            // Flatten independent (session, head) pairs into one launch. The
+            // recurrence still visits a session's deltas in causal order.
+            let width = s.heads * s.dv;
+            scratch.heads.resize(y.len() * width, 0.);
+            let mut outputs = scratch.heads.as_mut_slice();
+            let mut tasks = Vec::with_capacity(sessions * s.heads);
             let mut offset = 0;
             for (state, source, len) in states {
                 let delta = &journal[start + offset..start + offset + len];
-                let row = &mut y[offset..offset + len];
+                let row = &y[offset..offset + len];
+                let heads = outputs.split_off_mut(..len * width).unwrap();
                 offset += len;
                 #[cfg(feature = "npu-prefill")]
                 if let Some(layer) = gdp_hvx {
@@ -1250,22 +1277,83 @@ impl Gdp {
                         delta,
                         Some((source, None)),
                         Some(row),
-                        &mut scratch.heads,
+                        &mut scratch.mixed,
                         layer,
                         stats,
                     )?;
-                    scatter_heads(&scratch.heads, s, row);
+                    heads.copy_from_slice(&scratch.mixed);
                     continue;
                 }
-                state.decode(
-                    w,
+                #[cfg(target_os = "macos")]
+                if crate::metal::experimental() {
+                    state.decode(
+                        w,
+                        s,
+                        delta,
+                        Some((source, None)),
+                        Some(row),
+                        &mut scratch.mixed,
+                    );
+                    heads.copy_from_slice(&scratch.mixed);
+                    continue;
+                }
+                let base = (!source.state.is_empty()).then_some(source);
+                if base.is_none() {
+                    state.conv.clear();
+                    state.state.clear();
+                }
+                let oldest = base.map_or(0, |g| g.oldest);
+                state.oldest = (oldest + len) % 3;
+                state.conv.resize(3 * delta[0].raw.len(), 0.);
+                let size = s.dk * s.dv;
+                state.state.resize(s.heads * size, 0.);
+                let mut history = state.conv.as_mut_slice();
+                let mut stripes: [_; 21] = std::array::from_fn(|i| {
+                    let channels = if i % 7 < 4 { s.dk } else { s.dv };
+                    history
+                        .split_off_mut(..s.heads * channels)
+                        .unwrap()
+                        .chunks_exact_mut(channels)
+                });
+                for (h, (dst, out)) in state
+                    .state
+                    .chunks_exact_mut(size)
+                    .zip(heads.chunks_exact_mut(len * s.dv))
+                    .enumerate()
+                {
+                    let parts = stripes.each_mut().map(|p| p.next().unwrap());
+                    tasks.push((delta, base, oldest, row, h, dst, out, parts));
+                }
+            }
+            let kernel = &w.v["ssm_conv1d"];
+            let scales = &w.v["ssm_norm"];
+            crate::dispatch::chunks(&mut tasks, 1, 1, |_, task| {
+                let (delta, base, oldest, row, h, dst, out, parts) = &mut task[0];
+                Self::decode_head(
                     s,
                     delta,
-                    Some((source, None)),
+                    *base,
+                    *oldest,
+                    kernel,
                     Some(row),
-                    &mut scratch.heads,
+                    Some(scales),
+                    *h,
+                    dst,
+                    out,
+                    parts.each_mut().map(|p| &mut **p),
+                    None,
                 );
-                scatter_heads(&scratch.heads, s, row);
+            });
+            drop(tasks);
+            let mut offset = 0;
+            for len in std::iter::once(first_len).chain(peers.iter().map(|p| p.rows)) {
+                let end = offset + len;
+                scatter_heads(
+                    &scratch.heads[offset * width..end * width],
+                    s,
+                    &mut y[offset..end],
+                );
+                offset = end;
             }
         } else {
             #[cfg(feature = "npu-prefill")]
@@ -1912,6 +2000,7 @@ impl Kv {
             x,
             stats,
             stage,
+            &mut dsa::Scratch::default(),
             &mut [],
             #[cfg(feature = "npu-prefill")]
             None,
@@ -1964,6 +2053,7 @@ impl Kv {
         x: &Batch,
         stats: &mut Stats,
         stage: &mut DsaStage,
+        scratch: &mut dsa::Scratch,
         others: &mut [(&mut Kv, usize)],
         #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
     ) -> Result<Batch> {
@@ -2008,7 +2098,7 @@ impl Kv {
             .is_empty()
             .then(|| crate::metal::dsa::shadow(self, s, &q, &iq, &proj))
             .flatten();
-        self.decode_attention(s, &mut q, &iq, &proj, stats, others);
+        self.decode_with_scratch(s, &mut q, &iq, &proj, stats, others, scratch);
         #[cfg(target_os = "macos")]
         if let Some(output) = candidate {
             crate::metal::dsa::verify(output, &mut q);
@@ -2024,6 +2114,20 @@ impl Kv {
         stats: &mut Stats,
         others: &[(&mut Kv, usize)],
     ) {
+        self.decode_with_scratch(s, q, iq, proj, stats, others, &mut dsa::Scratch::default());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_with_scratch(
+        &self,
+        s: Shape,
+        q: &mut Batch,
+        iq: &Batch,
+        proj: &Batch,
+        stats: &mut Stats,
+        others: &[(&mut Kv, usize)],
+        scratch: &mut dsa::Scratch,
+    ) {
         let count = q.len();
         let stride = 2 * s.att;
         let stored = 2 * self.words(s.att);
@@ -2031,13 +2135,7 @@ impl Kv {
         let mut boundary = count - others.iter().map(|p| p.1).sum::<usize>();
         let mut src = self;
         let mut next = others.iter();
-        #[cfg(nemo_graph_asm)]
-        let packed_index = self.mode == crate::KvMode::F16
-            && s.idx == 128
-            && s.ih == 4
-            && iq.iter().all(|r| r.len() == 512)
-            && proj.iter().all(|r| r.len() == 4);
-        let mut pending = Vec::new().into_iter();
+        let mut pending = 0..0;
         for (t, row) in q.iter_mut().enumerate() {
             if t == boundary {
                 let (kv, len) = next.next().expect("validated session lengths");
@@ -2061,21 +2159,19 @@ impl Kv {
             let index_tail = &index_tail[..(n - src.shared) * index_words];
             let start = Instant::now();
             let ids = if n <= s.top {
-                (0..n).collect()
-            } else if let Some(ids) = pending.next() {
-                ids
-            } else if s.idx == 128
-                && s.ih == 4
-                && (src.mode == crate::KvMode::Fp8
-                    || (others.is_empty() && count - t > 1 && n >= 8192))
-            {
-                let stop = if others.is_empty() {
-                    count.min(t + 8)
-                } else {
-                    t + 1
-                };
-                pending = dsa::batch(src, &iq[t..stop], &proj[t..stop], n, s.top).into_iter();
-                pending.next().unwrap()
+                scratch.all.clear();
+                scratch.all.extend(0..n);
+                &scratch.all[..]
+            } else if let Some(lane) = pending.next() {
+                scratch.index.ids(lane)
+            } else if s.idx == 128 && s.ih == 4 {
+                // Never rank a peer's query against this session's KV.
+                let stop = boundary.min(t + 8);
+                scratch
+                    .index
+                    .batch(src, &iq[t..stop], &proj[t..stop], n, s.top);
+                pending = 1..stop - t;
+                scratch.index.ids(0)
             } else {
                 let reference = || {
                     let mut scores = vec![0.; n];
@@ -2105,27 +2201,15 @@ impl Kv {
                     });
                     scores
                 };
-                #[cfg(nemo_graph_asm)]
-                let scores = if packed_index {
-                    let mut scores = neon::rank(&iq[t], &proj[t], index_head);
-                    let tail = neon::rank(&iq[t], &proj[t], index_tail);
-                    if scores.is_empty() {
-                        tail
-                    } else {
-                        scores.extend(tail);
-                        scores
-                    }
-                } else {
-                    reference()
-                };
-                #[cfg(not(nemo_graph_asm))]
-                let scores: Row = reference();
-                dsa::select(&scores, s.top)
+                let scores = reference();
+                scratch.all = dsa::select(&scores, s.top);
+                &scratch.all[..]
             };
             stats.dsa_index_ns += start.elapsed().as_nanos();
             let start = Instant::now();
-            let mut selected = vec![0.; ids.len() * stride];
-            crate::dispatch::chunks(&mut selected, stride, 1, |j, dst| {
+            let selected = &mut scratch.selected;
+            selected.resize(ids.len() * stride, 0.);
+            crate::dispatch::chunks(selected, stride, 1, |j, dst| {
                 let i = ids[j];
                 if src.mode == crate::KvMode::Fp8 {
                     let row = kv(i);
@@ -2137,14 +2221,14 @@ impl Kv {
             });
             stats.dsa_convert_ns += start.elapsed().as_nanos();
             let start = Instant::now();
-            if s.att == 256 && row.len() == 16 * 256 && ids.len() >= 512 {
-                dsa::attention(row, &selected);
+            if s.att == 256 && row.len() == 16 * 256 {
+                scratch.attention.attention(row, selected);
                 stats.dsa_score_ns += start.elapsed().as_nanos();
                 continue;
             }
             crate::dispatch::chunks(row, s.att, 1, |_, head| {
                 let mut scores: Row = if count > 8 {
-                    ordered_scores(head, &selected, stride)
+                    ordered_scores(head, selected, stride)
                 } else {
                     selected
                         .chunks_exact(stride)
@@ -2155,7 +2239,7 @@ impl Kv {
                 head.fill(0.);
                 #[cfg(nemo_graph_asm)]
                 if head.len() == 256 && stride == 512 && scores.len() >= 8 {
-                    return neon::decode_pv(head, &selected, &scores);
+                    return neon::decode_pv(head, selected, &scores);
                 }
                 for (pair, p) in selected.chunks_exact(stride).zip(scores) {
                     add_value(head, p, &pair[s.att..]);
@@ -2908,7 +2992,7 @@ fn stream_outputs_impl(
                     scope.spawn(|_| {
                         let start = Instant::now();
                         let (a, b) = rows.split_at_mut(hot_rows);
-                        let (int8, fp16) = rayon::join(
+                        let (int8, fp16) = crate::dispatch::join(
                             || match hot {
                                 Some(experts) if !hot_jobs.is_empty() => {
                                     crate::hmx::experts::Sweep {
@@ -3272,7 +3356,7 @@ fn moe(
     #[cfg(target_os = "macos")]
     let mixer = mixer_slot.unwrap();
     if let Some(peer) = remote.as_mut().filter(|_| !streaming) {
-        let (routes, latent) = rayon::join(
+        let (routes, latent) = crate::dispatch::join(
             || route(w, &input, cache, b, false),
             || w.m["ffn_latent_down"].shared(&input),
         );
@@ -3653,18 +3737,18 @@ fn moe(
         // Keep consuming completions alongside the mixer. Only this branch
         // owns the cache, and the join still drains it on mixer errors.
         let shortcut = || {
-            let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
+            let (routes, (latent, ns)) = crate::dispatch::join(|| route(cache, stats), latent_down);
             let ready = Instant::now();
             (evaluate(cache, stats, routes, latent), ns, ready)
         };
-        rayon::join(shortcut, mix_shared)
+        crate::dispatch::join(shortcut, mix_shared)
     } else {
-        let mix = || rayon::join(latent_down, mix_shared);
+        let mix = || crate::dispatch::join(latent_down, mix_shared);
         // Launch hybrid misses before the mixer takes the pool.
         let (routes, ((latent, ns), shared)) = if streaming || early {
             (route(cache, stats), mix())
         } else {
-            rayon::join(|| route(cache, stats), mix)
+            crate::dispatch::join(|| route(cache, stats), mix)
         };
         let ready = Instant::now();
         ((evaluate(cache, stats, routes, latent), ns, ready), shared)
@@ -4132,6 +4216,7 @@ impl Graph {
         }
         // One wide shortcut per layers call, reused by every MoE block.
         let mut shortcut: Vec<Batch> = Vec::new();
+        let mut dsa_scratch = dsa::Scratch::default();
         for b in range {
             let (block, w) = &self.shared.plan.blocks[b];
             // A previous verification window is now expired. Reuse its rows
@@ -4272,6 +4357,7 @@ impl Graph {
                                 &x,
                                 stats,
                                 &mut stage,
+                                &mut dsa_scratch,
                                 &mut others,
                                 #[cfg(feature = "npu-prefill")]
                                 dense_hmx_layer(hmx, x.len()),
@@ -4337,7 +4423,7 @@ impl Graph {
                  -> Result<()> {
                     let input = crate::q8::Shared::new(r);
                     let prep = Instant::now();
-                    let ((rank, router_ns), (latent, down_ns)) = rayon::join(
+                    let ((rank, router_ns), (latent, down_ns)) = crate::dispatch::join(
                         || {
                             let start = Instant::now();
                             (
@@ -4418,7 +4504,7 @@ impl Graph {
                 // Prep still measures router + down per tile. Body starts at
                 // routes-ready, so overlapped mixer time isn't counted twice.
                 let mut body = Instant::now();
-                let (sum, shared) = rayon::join(
+                let (sum, shared) = crate::dispatch::join(
                     || {
                         let routes = if let Some(routes) = prepared {
                             routes
