@@ -22,7 +22,7 @@ pub fn dequant(e: u8, code: u8) -> f32 {
     }
 }
 #[inline]
-fn nibble(block: &[u8], j: usize) -> u8 {
+pub(crate) fn nibble(block: &[u8], j: usize) -> u8 {
     (block[1 + j % 16] >> (4 * (j / 16))) & 15
 }
 
@@ -879,8 +879,8 @@ mod neon {
 // Inputs are quantized once per token, shared by its ten routes.
 #[derive(Clone)]
 pub(crate) struct Input<'a> {
-    x: &'a [f32],
-    blocks: Vec<crate::q8::Block>,
+    pub(crate) x: &'a [f32],
+    pub(crate) blocks: Vec<crate::q8::Block>,
 }
 impl<'a> Input<'a> {
     pub(crate) fn batch(rows: &'a [Vec<f32>], compact: bool) -> Vec<Self> {
@@ -1803,6 +1803,11 @@ impl DecodeScratch {
         } else {
             [0.; 8]
         };
+        let projection = if stats.spectral && !stats.prefilling && latent.len() == 1 && !prune {
+            cache.spectral.project(b, &inputs[0])
+        } else {
+            None
+        };
         let mut offset = 0;
         while offset < len {
             let limit = if offset < singles { singles } else { len };
@@ -1937,6 +1942,12 @@ impl DecodeScratch {
                 } else {
                     32
                 };
+                let spectral = projection.as_ref().map(|p| {
+                    std::array::from_fn::<_, WAVE, _>(|i| {
+                        let r = *ranks.get(i)?;
+                        cache.spectral.prepare(b, ids[r], weights[i].0, p)
+                    })
+                });
                 crate::dispatch::chunks_pair(
                     hidden,
                     wave_masks,
@@ -1946,7 +1957,11 @@ impl DecodeScratch {
                         let lane = i * tile / s.hidden;
                         let offset = i * tile % s.hidden;
                         let up = &weights[lane].0[offset * stride..][..tile * stride];
-                        up_rows(up, stride, &[&inputs[ranks[lane] / 10]], &mut [dst]);
+                        if let Some(prepared) = spectral.as_ref().and_then(|v| v[lane].as_ref()) {
+                            prepared.run(offset, up, &inputs[0], dst);
+                        } else {
+                            up_rows(up, stride, &[&inputs[ranks[lane] / 10]], &mut [dst]);
+                        }
                         for (mask, values) in m_out.iter_mut().zip(dst.as_chunks::<32>().0) {
                             *mask = activity(values);
                         }

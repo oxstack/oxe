@@ -70,7 +70,7 @@ pub(crate) fn use_dotprod() -> bool {
 // Store four output rows together. Each SDOT lane consumes four consecutive
 // columns from its own row. Leave incomplete final groups in row order.
 impl Packed {
-    fn block(&self, row: usize, k: usize, j: usize) -> ([i8; 32], u16) {
+    pub(crate) fn block(&self, row: usize, k: usize, j: usize) -> ([i8; 32], u16) {
         let idx = row * k + j;
 
         let base = row / 4 * 4 * k;

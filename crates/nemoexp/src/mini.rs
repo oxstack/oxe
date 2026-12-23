@@ -923,8 +923,8 @@ fn decode_batch_late_failure_keeps_rewind() {
 #[test]
 fn kv_reservations_and_growth() {
     let ctx = 131072;
-    let fixed = weights::slots(0, weights::initial(ctx, false), 32 << 30);
-    let lazy = weights::slots(0, weights::initial(ctx, true), 32 << 30);
+    let fixed = weights::slots(0, weights::initial(ctx, false), 26 << 30);
+    let lazy = weights::slots(0, weights::initial(ctx, true), 26 << 30);
     // Lazy reservation defers 120 Ki positions with only FP16 index storage.
     assert_eq!(KV_BYTES, 12_032);
     assert_eq!(lazy - fixed, 442);

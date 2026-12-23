@@ -2549,6 +2549,7 @@ fn stream_routes(
     b: usize,
     cache: &mut Cache,
     routes: Routes,
+    ahead: crate::route_prefetch::Queue,
     compact: bool,
     stats: &mut Stats,
     cancel: Option<&AtomicBool>,
@@ -2577,6 +2578,7 @@ fn stream_routes(
         #[cfg(feature = "npu-prefill")]
         hmx,
         0..cache.shape().experts,
+        ahead,
         true,
     )
 }
@@ -2605,6 +2607,7 @@ pub(crate) fn stream_outputs(
         #[cfg(feature = "npu-prefill")]
         hmx,
         owned,
+        Default::default(),
         false,
     )
 }
@@ -2620,6 +2623,7 @@ fn stream_outputs_impl(
     cancel: Option<&AtomicBool>,
     #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
     owned: std::ops::Range<usize>,
+    ahead: crate::route_prefetch::Queue,
     reduce: bool,
 ) -> Result<Batch> {
     let Routes { ids, weights, .. } = routes;
@@ -2741,13 +2745,14 @@ fn stream_outputs_impl(
     ));
     stats.activations += (usize::from(cpu_ends[s.experts]) * s.hidden) as u64;
     let cache_ref = &*cache;
-    let mut cpu = || -> Result<()> {
+    let cpu = || -> Result<()> {
         cache_ref.stream(
             b,
             &w.experts,
             &cpu_ends[..=s.experts],
             stats,
             cancel,
+            ahead,
             |id, up, down| {
                 let jobs: Vec<_> = bin(id)
                     .chunks(mxfp4::GROUP)
@@ -3213,7 +3218,12 @@ fn moe(
     // grouped loader once and preserve the original FP32 reduction order.
     let wide = !stats.prefilling
         && ((r.len() == 8 && b < 40) || (9..=crate::MAX_VERIFY_ROWS).contains(&r.len()));
-    type PendingRoutes = (Vec<usize>, Vec<f32>, Option<crate::cache::Pending>);
+    type PendingRoutes = (
+        Vec<usize>,
+        Vec<f32>,
+        Option<crate::cache::Pending>,
+        Option<Box<crate::route_prefetch::Queue>>,
+    );
     let mut route = |cache: &mut Cache, stats: &mut Stats| -> Result<PendingRoutes> {
         let start = Instant::now();
         let (mut ids, mut weights) = if let Some(routes) = gated.take() {
@@ -3301,7 +3311,22 @@ fn moe(
         if b < 40 && !stats.prefilling && !streaming {
             cache.oracle_after_route(b, &ids, blocks, stats);
         }
-        Ok((ids, weights, pending))
+        // Short wide prompts fit one mixer tile. The <=8-token path
+        // already launches its demand reads in submit above.
+        let ahead = if cache.route_prefetch
+            && stats.prefilling
+            && r.len() > 8
+            && !streaming
+            && !stq
+            && !rendezvous
+        {
+            let mut q = Box::<crate::route_prefetch::Queue>::default();
+            cache.route_ahead(b, &w.experts, &ids, &mut q)?;
+            Some(q)
+        } else {
+            None
+        };
+        Ok((ids, weights, pending, ahead))
     };
     let latent_down = || {
         let start = Instant::now();
@@ -3393,7 +3418,7 @@ fn moe(
                     routes: Result<PendingRoutes>,
                     latent: Batch|
      -> Result<Option<Batch>> {
-        let (ids, weights, pending) = routes?;
+        let (ids, weights, pending, ahead) = routes?;
         // With no resident mass the shared expert alone supplies the draft.
         if ids.is_empty() {
             cache.decode.routes = (ids, weights);
@@ -3453,6 +3478,7 @@ fn moe(
                     weights,
                     latent,
                 },
+                ahead.map(|q| *q).unwrap_or_default(),
                 compact,
                 stats,
                 None,
@@ -4209,6 +4235,10 @@ impl Graph {
                     detail: self.stats.detail,
                     ..Default::default()
                 };
+                let ahead = std::sync::Mutex::new(Some(crate::route_prefetch::Queue::default()));
+                let early = self.remote.is_none() && cache.stq.is_none() && cache.route_prefetch;
+                #[cfg(feature = "npu-prefill")]
+                let early = early && hmx.is_none();
                 let prepare = |r: &Batch,
                                routes: &mut Routes,
                                stats: &mut Stats,
@@ -4220,7 +4250,17 @@ impl Graph {
                         || {
                             let start = Instant::now();
                             (
-                                route(w, &input, cache, b, false),
+                                route(w, &input, cache, b, false).and_then(|rank| {
+                                    if early {
+                                        cache.route_ahead(
+                                            b,
+                                            &w.experts,
+                                            &rank.0,
+                                            ahead.lock().unwrap().as_mut().unwrap(),
+                                        )?;
+                                    }
+                                    Ok(rank)
+                                }),
                                 start.elapsed().as_nanos(),
                             )
                         },
@@ -4325,6 +4365,7 @@ impl Graph {
                                 b,
                                 cache,
                                 routes,
+                                ahead.lock().unwrap().take().unwrap(),
                                 compact,
                                 &mut self.stats,
                                 cancel,

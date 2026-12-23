@@ -338,6 +338,22 @@ impl Nano {
     }
 }
 
+fn spectral_decode(mode: FastMode, stq_loaded: bool) -> bool {
+    mode.is_fast() && !mode.is_turbo() && !stq_loaded
+}
+
+#[test]
+fn spectral_w1_mode_gate() {
+    let fast = FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless());
+    assert!(spectral_decode(fast, false));
+    assert!(!spectral_decode(fast, true));
+    assert!(!spectral_decode(FastMode::Strict, false));
+    assert!(!spectral_decode(
+        FastMode::Turbo(crate::engine::FastConfig::default_turbo()),
+        false
+    ));
+}
+
 pub struct NanoPoint(Point);
 enum Point {
     Raw(nemoexp::Snapshot),
@@ -370,10 +386,13 @@ impl Engine for Nano {
         }
         self.inner.set_adaptive_verify(false);
         self.inner.set_fast_sigma_decode(false);
+        self.inner.set_spectral_decode(false);
         self.inner.set_fast_stq_decode(false);
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.inner.set_adaptive_verify(mode.is_fast());
+        self.inner
+            .set_spectral_decode(spectral_decode(mode, self.stq_loaded));
         self.inner
             .set_fast_sigma_decode(mode.is_fast() && !self.stq_loaded);
         self.inner
