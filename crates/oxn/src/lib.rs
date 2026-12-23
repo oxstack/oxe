@@ -2020,6 +2020,18 @@ pub trait Backend: Send {
     /// Best-effort phase vote for Nano CPU decode and accelerated prefill.
     fn nano_power(&mut self, _active: bool) {}
 
+    fn supports_vae_band(&self) -> bool {
+        false
+    }
+    fn vae_band(&mut self, _session: usize, _args: [u32; 5]) -> Result<u32, String> {
+        Err("VAE bands unavailable".into())
+    }
+
+    /// Fixed VTCM roof probe on an idle, held session. Requires a matching skeleton.
+    fn vae_roof(&mut self, _session: usize) -> Result<[u32; 4], String> {
+        Err("VAE roof unavailable".into())
+    }
+
     /// Vote explicit HMX clock corner on `session` (`OXN_OP_HMXCLK = 12`):
     /// `enable == true` requests `HAP_power_set_HMX_v2` at `HAP_DCVS_EXP_VCORNER_MAX` /
     /// `HAP_CLK_PERF_HIGH`; `enable == false` restores plain HMX power-on vote.

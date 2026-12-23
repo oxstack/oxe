@@ -25,6 +25,7 @@
 //! The channel-major path of `decoder.rs` is kept as `VaeDecoder::decode_timed_channel_major`
 //! (A/B reference).
 
+mod hmx;
 mod stream;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -98,6 +99,11 @@ impl<T: Clone + Default> Pool<T> {
 
 #[derive(Clone, Copy)]
 struct SendPtr<T>(*mut T);
+impl<T> SendPtr<T> {
+    fn pointer(&self) -> *mut T {
+        self.0
+    }
+}
 // SAFETY: used only for writes to disjoint regions from the tasks of one `par_for`.
 unsafe impl<T> Send for SendPtr<T> {}
 unsafe impl<T> Sync for SendPtr<T> {}
@@ -312,7 +318,11 @@ const KIND_NAMES: [&str; 6] = [
     "other",
 ];
 
-pub(super) struct Ctx {
+pub(super) struct Ctx<'a> {
+    hmx: RefCell<Option<&'a mut oxn::linear::NpuCtx>>,
+    hmx_error: RefCell<Option<String>>,
+    hmx_spare: RefCell<Option<Vec<f32>>>,
+    hmx_calls: std::cell::Cell<usize>,
     pub pool: Pool<f32>,
     pub pool8: Pool<u8>,
     pub par: Workers,
@@ -324,9 +334,13 @@ pub(super) struct Ctx {
     prof: RefCell<[f64; 6]>,
 }
 
-impl Ctx {
-    pub fn new(threads: usize, groups: usize, int8: bool, wino: bool) -> Ctx {
+impl<'a> Ctx<'a> {
+    pub fn new(threads: usize, groups: usize, int8: bool, wino: bool) -> Ctx<'a> {
         Ctx {
+            hmx: RefCell::default(),
+            hmx_error: RefCell::default(),
+            hmx_spare: RefCell::default(),
+            hmx_calls: Default::default(),
             wino: wino && !int8,
             pool: Pool::new(),
             pool8: Pool::new(),
@@ -1595,6 +1609,23 @@ fn gn_reduce(part: &[f64], h: usize, w: usize, c: usize, norm: &Norm, groups: us
 /// # Safety
 /// `src` and `dst` must be valid for `n` floats (`n` a multiple of `c`), and either equal or disjoint.
 unsafe fn gn_apply(src: *const f32, dst: *mut f32, n: usize, c: usize, co: &GnCoef, silu: bool) {
+    gn_apply_inner::<false>(src, dst, n, c, co, silu);
+}
+
+// Same safety contract as gn_apply. Optionally reduce absolute value bits
+// while the NEON outputs are still in registers, preserving NaNs for veto.
+unsafe fn gn_apply_inner<const RANGE: bool>(
+    src: *const f32,
+    dst: *mut f32,
+    n: usize,
+    c: usize,
+    co: &GnCoef,
+    silu: bool,
+) -> u32 {
+    let mut peak = 0u32;
+    #[cfg(target_arch = "aarch64")]
+    let mut lanes = core::arch::aarch64::vdupq_n_u32(0);
+
     let c4 = c & !3;
     let mut base = 0;
     while base < n {
@@ -1617,6 +1648,9 @@ unsafe fn gn_apply(src: *const f32, dst: *mut f32, n: usize, c: usize, co: &GnCo
                 } else {
                     y
                 };
+                if RANGE {
+                    lanes = vmaxq_u32(lanes, vreinterpretq_u32_f32(vabsq_f32(o)));
+                }
                 vst1q_f32(d.add(ci), o);
                 ci += 4;
             }
@@ -1625,9 +1659,17 @@ unsafe fn gn_apply(src: *const f32, dst: *mut f32, n: usize, c: usize, co: &GnCo
         for ci in tail0..c {
             let y = (*s.add(ci) - co.mean[ci]) * co.a[ci] + co.b[ci];
             *d.add(ci) = if silu { y / (1.0 + exp_fast(-y)) } else { y };
+            if RANGE {
+                peak = peak.max((*d.add(ci)).abs().to_bits());
+            }
         }
         base += c;
     }
+    #[cfg(target_arch = "aarch64")]
+    if RANGE {
+        peak = peak.max(core::arch::aarch64::vmaxvq_u32(lanes));
+    }
+    peak
 }
 
 /// Four lanes of `super::exp_fast` (same operations in the same order, nothing fused).
@@ -2125,6 +2167,18 @@ fn norm_conv(
     cx: &Ctx,
 ) -> F {
     if cx.int8 && i8_ok(conv, x.w) && cx.gpu.borrow().is_none() {
+        if hmx::eligible(x, conv) && cx.hmx.borrow().is_some() {
+            match hmx::run(x, owned, Some(norm), conv, residual, cx) {
+                Ok(y) => {
+                    cx.hmx_calls.set(cx.hmx_calls.get() + 1);
+                    return y;
+                }
+                Err(e) => {
+                    cx.hmx.take();
+                    cx.hmx_error.replace(Some(e));
+                }
+            }
+        }
         if x.h >= 128 && x.n() >= 1 << 22 {
             return packed_bands(x, owned, norm, conv, residual, cx);
         }
@@ -2267,21 +2321,58 @@ fn upsample_halos_match_full_residual() {
     assert_eq!(full.data(), striped.data());
 }
 fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> F {
+    let profile = b.shortcut.is_some()
+        && cx.hmx.borrow().is_some()
+        && std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1");
+    let start = profile.then(Instant::now);
+    let before = cx.hmx_calls.get();
     let mut h = norm_conv(&mut x, false, &b.norm1, &b.conv1, None, cx);
+    if let Some(start) = start.filter(|_| cx.hmx_calls.get() == before) {
+        eprintln!("vae_transition conv_us={}", start.elapsed().as_micros());
+    }
     if !cx.int8 && !cx.wino && x.n() >= (1 << 26) && b.shortcut.is_none() {
         return finish_stripes(b, h, x, cx);
     }
     let out = match &b.shortcut {
         Some(sc) => {
-            let scx = conv_f32(sc, &x, false, None, cx);
+            let start = profile.then(Instant::now);
+            let before = cx.hmx_calls.get();
+            let scx = if cx.hmx.borrow().is_some() && hmx::eligible(&x, sc) {
+                match hmx::run(&mut x, true, None, sc, None, cx) {
+                    Ok(o) => {
+                        cx.hmx_calls.set(before + 1);
+                        o
+                    }
+                    Err(e) => {
+                        cx.hmx.take();
+                        cx.hmx_error.replace(Some(e));
+                        conv_f32(sc, &x, false, None, cx)
+                    }
+                }
+            } else {
+                conv_f32(sc, &x, false, None, cx)
+            };
+            if let Some(start) = start.filter(|_| cx.hmx_calls.get() == before) {
+                eprintln!("vae_transition shortcut_us={}", start.elapsed().as_micros());
+            }
             let o = norm_conv(&mut h, true, &b.norm2, &b.conv2, Some(&scx), cx);
-            cx.pool.give(scx.d);
+            if cx.hmx.borrow().is_some() && scx.d.capacity() <= 1 << 27 {
+                cx.hmx_spare.replace(Some(scx.d));
+            } else {
+                cx.pool.give(scx.d);
+            }
             o
         }
         None => norm_conv(&mut h, true, &b.norm2, &b.conv2, Some(&x), cx),
     };
     cx.pool.give(h.d);
-    cx.pool.give(x.d);
+    // Alternate residual and output storage at one resolution. At most one
+    // 512 MiB plane survives, released before expanding to the next level.
+    if cx.hmx.borrow().is_some() && x.d.capacity() <= 1 << 27 && x.n() == out.n() {
+        cx.hmx_spare.replace(Some(x.d));
+    } else {
+        cx.pool.give(x.d);
+    }
     out
 }
 
@@ -2306,7 +2397,26 @@ fn attn_block(a: &Attn, x: F, cx: &Ctx) -> F {
 }
 
 /// Nearest x2 upsampling + 3x3 convolution, fused.
-fn upsample_conv(conv: &Conv, x: F, cx: &Ctx) -> F {
+fn upsample_conv(conv: &Conv, mut x: F, cx: &Ctx) -> F {
+    cx.hmx_spare.take();
+    if cx.int8
+        && hmx::eligible(&x, conv)
+        && cx.hmx.borrow().is_some()
+        && cx.gpu.borrow().is_none()
+        && std::env::var("OXE_VAE_HMX").as_deref() != Ok("resnet")
+    {
+        match hmx::run(&mut x, false, None, conv, None, cx) {
+            Ok(o) => {
+                cx.hmx_calls.set(cx.hmx_calls.get() + 1);
+                cx.pool.give(x.d);
+                return o;
+            }
+            Err(e) => {
+                cx.hmx.take();
+                cx.hmx_error.replace(Some(e));
+            }
+        }
+    }
     let o = if cx.int8 && i8_ok(conv, x.w) {
         let q = quantize(&x, None, cx);
         let o = conv_i8(conv, &q, true, None, cx);
@@ -2319,7 +2429,8 @@ fn upsample_conv(conv: &Conv, x: F, cx: &Ctx) -> F {
     o
 }
 
-pub(super) struct DecodeOptions {
+pub(super) struct DecodeOptions<'a> {
+    pub hmx: Option<&'a mut oxn::linear::NpuCtx>,
     pub winograd: bool,
     pub int8: bool,
     pub vulkan: bool,
@@ -2344,8 +2455,14 @@ impl VaeDecoder {
             options.int8,
             !options.int8 && options.winograd,
         );
+        cx.hmx.replace(options.hmx);
         cx.par.cancel = self.cancel.clone();
-        let check = || cx.par.check().map_err(|e| e.to_string());
+        let check = || {
+            if let Some(e) = cx.hmx_error.take() {
+                return Err(e);
+            }
+            cx.par.check().map_err(|e| e.to_string())
+        };
         check()?;
         if options.vulkan && !cx.wino {
             cx.gpu.replace(Some(if cx.int8 {
@@ -2428,7 +2545,10 @@ impl VaeDecoder {
                 }
             }
             let t0 = Instant::now();
+            cx.hmx_spare.take();
             group_norm_inplace(&mut x, &self.norm_out, true, &cx);
+            tm.push("norm_out", t0);
+            let t0 = Instant::now();
             let y = conv_f32(&self.conv_out, &x, false, None, &cx);
             // channel-last [H][W][3] -> the public [3][H][W]
             let (oc, oh, ow) = (y.c, y.h, y.w);
@@ -2438,13 +2558,14 @@ impl VaeDecoder {
                     out[ch * oh * ow + i] = *v;
                 }
             }
-            tm.push("norm_out+conv_out", t0);
+            tm.push("conv_out", t0);
             out
         };
         check()?;
         if let Some(gpu) = cx.gpu.take() {
             tm.vulkan_calls = gpu.calls;
         }
+        tm.hmx_calls = cx.hmx_calls.get();
         tm.total = t_all.elapsed().as_secs_f64();
         let prof = cx.prof.borrow();
         let known: f64 = prof.iter().sum();

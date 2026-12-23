@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+oxn = { path = "../oxn" }
 oxe-gpu = { path = "../gpu", features = ["image"] }
 serde_json.workspace = true
 int8-gemm = { path = "../int8-gemm" }

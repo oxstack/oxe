@@ -541,6 +541,26 @@ impl Drop for NpuCtx {
     }
 }
 
+/// Wire values are shared with oxn_vae_layout in oxn_proto.h.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum VaeBand {
+    Same = 0,
+    Reduce = 1,
+    Shortcut = 2,
+    Folded = 3,
+}
+
+impl VaeBand {
+    pub fn rows(self, pitch: usize) -> usize {
+        if pitch > 131072 || self == Self::Folded {
+            4
+        } else {
+            8
+        }
+    }
+}
+
 impl NpuCtx {
     /// Increase allocation granularity only for fully budgeted image models.
     pub fn with_image_slabs(mut self) -> Self {
@@ -2394,6 +2414,96 @@ impl NpuCtx {
             .map_err(|_| "npu: backend mutex poisoned")?;
         b.ensure_hold_session(session)?;
         b.be.batch(session, args)
+    }
+
+    pub fn supports_vae_band(&self) -> bool {
+        self.backend.lock().is_ok_and(|b| b.be.supports_vae_band())
+    }
+
+    /// Use only the existing two activation planes and output plane between
+    /// synchronous forwards. No extra mappings or changes to weight ownership.
+    pub fn vae_band(
+        &mut self,
+        width: usize,
+        k: usize,
+        kind: VaeBand,
+        weights: Option<&[u8]>,
+        prepare: impl FnOnce(&mut [u8]) -> Result<(), String>,
+        consume: impl FnOnce(&[u8]),
+    ) -> Result<u32, String> {
+        let folded = kind == VaeBand::Folded;
+        let reduce = matches!(kind, VaeBand::Reduce | VaeBand::Shortcut);
+        let n = if reduce { k / 2 } else { k };
+        let phases = if folded { 4 } else { 1 };
+        let taps = if folded {
+            4
+        } else if kind == VaeBand::Shortcut {
+            1
+        } else {
+            9
+        };
+        if !matches!(k, 128 | 256 | 512)
+            || width == 0
+            || !width.is_multiple_of(64)
+            || width > (if folded { 131072 } else { 262144 }) / k
+            || (reduce && k == 128)
+            || weights.is_some_and(|w| w.len() != phases * (taps * k + 24) * n)
+        {
+            return Err("invalid VAE band".into());
+        }
+        let mut b = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        let session = b.active_hold_session.unwrap_or(0);
+        let a = self.act_buf_info(session, 0)?;
+        let w = self.act_buf_info(session, 1)?;
+        let y = self.out_buf_info(session)?;
+        let rows = kind.rows(width * k);
+        let input = (rows + 2) * width * k;
+        let output = 3 * rows * width * n * phases;
+        if !b.be.supports_vae_band()
+            || a.len < input
+            || w.len < phases * (taps * k + 24) * n
+            || y.len < output
+        {
+            return Err("VAE staging unavailable".into());
+        }
+        b.ensure_hold_session(session)?;
+        // SAFETY: the owner is exclusively borrowed between completed forwards.
+        // Both owned mappings were checked above and are disjoint from caller storage.
+        unsafe {
+            prepare(std::slice::from_raw_parts_mut(a.ptr, input))?;
+            if let Some(weights) = weights {
+                std::ptr::copy_nonoverlapping(weights.as_ptr(), w.ptr, weights.len());
+            }
+        }
+        let us = b.be.vae_band(
+            session,
+            [
+                a.slot,
+                w.slot,
+                y.slot,
+                width as u32,
+                k as u32 | ((kind as u32) << 16),
+            ],
+        )?;
+        // SAFETY: the synchronous command drained output DMA into the checked plane.
+        unsafe {
+            consume(std::slice::from_raw_parts(y.ptr, output));
+        }
+        Ok(us)
+    }
+
+    /// Run between forwards without allocating or replacing any mapped buffers.
+    pub fn vae_roof(&mut self) -> Result<[u32; 4], String> {
+        let mut b = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        let session = b.active_hold_session.unwrap_or(0);
+        b.ensure_hold_session(session)?;
+        b.be.vae_roof(session)
     }
 
     /// Execute a 45 TOPS INT8xINT8 HMX GEMM (`OXN_OP_GEMM_W8A8 = 18`) on `session`.
@@ -4305,6 +4415,70 @@ impl Q8Job<'_> {
     }
 }
 
+// Fix the policy for the process lifetime so packed model and host caches
+// cannot silently switch projection arithmetic across warm requests.
+fn mixed_image() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OXE_IMAGE_MIXED").as_deref() == Ok("1"))
+}
+
+// Validated Klein 5+20 and Ideogram 34-block graphs only. Unknown names,
+// output projections and the first and last two blocks stay narrow.
+fn wide_image_projection(key: &str) -> bool {
+    let mut parts = key.splitn(3, '.');
+    let (Some(stack), Some(index), Some(op)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let Ok(i) = index.parse::<usize>() else {
+        return false;
+    };
+    match stack {
+        "double_blocks" => {
+            (2..5).contains(&i)
+                && matches!(
+                    op,
+                    "img_attn.qkv.weight"
+                        | "txt_attn.qkv.weight"
+                        | "img_mlp.0.weight"
+                        | "txt_mlp.0.weight"
+                )
+        }
+        "single_blocks" => i < 18 && op == "linear1.weight",
+        "layers" => {
+            (2..32).contains(&i)
+                && matches!(
+                    op,
+                    "attention.qkv.weight"
+                        | "feed_forward.w1.weight"
+                        | "feed_forward.w3.weight"
+                        | "feed_forward.gate_up.weight"
+                )
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn mixed_image_boundaries() {
+    for (key, wide) in [
+        ("double_blocks.1.img_attn.qkv.weight", false),
+        ("double_blocks.2.txt_mlp.0.weight", true),
+        ("double_blocks.4.img_attn.proj.weight", false),
+        ("single_blocks.17.linear1.weight", true),
+        ("single_blocks.18.linear1.weight", false),
+        ("single_blocks.7.linear2.weight", false),
+        ("layers.1.attention.qkv.weight", false),
+        ("layers.2.attention.qkv.weight", true),
+        ("layers.31.feed_forward.gate_up.weight", true),
+        ("layers.31.feed_forward.w2.weight", false),
+        ("layers.32.feed_forward.w1.weight", false),
+        ("proj_out.weight", false),
+        ("txt_in.weight", false),
+    ] {
+        assert_eq!(wide_image_projection(key), wide, "{key}");
+    }
+}
+
 impl<'a> Q8PackBatch<'_, 'a> {
     pub fn cpu_rows_pct(&self) -> u32 {
         self.ctx.cpu_rows_pct()
@@ -4319,7 +4493,12 @@ impl<'a> Q8PackBatch<'_, 'a> {
     ) -> Result<Option<NpuLinear>, String> {
         // One K-outer interleaved gate/up blob per down-projection K chunk.
         let previous = self.ctx.cfg.max_blob_bytes;
-        self.ctx.cfg.max_blob_bytes = crate::w8a8_weight_bytes(6144, 3072, 512);
+        let block = if mixed_image() && !wide_image_projection(name) {
+            128
+        } else {
+            512
+        };
+        self.ctx.cfg.max_blob_bytes = crate::w8a8_weight_bytes(6144, 3072, block);
         let result = self.offer(name, q8, 18432, 3072, Some(perm));
         self.ctx.cfg.max_blob_bytes = previous;
         result
@@ -4337,6 +4516,15 @@ impl<'a> Q8PackBatch<'_, 'a> {
     ) -> Result<Option<NpuLinear>, String> {
         if !self.prefer_int8 {
             return self.ctx.add_linear(name, q8, o, k, perm);
+        }
+        if mixed_image() && !wide_image_projection(name) {
+            let mut cfg = wfmt::w8a8_env_config_default_safe();
+            cfg.k_blk = 128;
+            cfg.fwht64 = false;
+            cfg.two_pass = false;
+            return self
+                .ctx
+                .add_linear_q8_inner(name, q8, o, k, perm, Some(0), Some(cfg), None);
         }
         if std::env::var("OXE_KLEIN_CERTIFIED").as_deref() == Ok("1")
             && k.is_multiple_of(512)

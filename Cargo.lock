@@ -1654,6 +1654,7 @@ dependencies = [
  "bytemuck",
  "int8-gemm",
  "oxe-gpu",
+ "oxn",
  "rustix",
  "serde_json",
  "tempfile",

@@ -1478,6 +1478,26 @@ impl FastModel<'_> {
 }
 
 impl PackedKlein {
+    pub fn vae_context(&mut self) -> Option<&mut NpuCtx> {
+        self.npu.as_mut()
+    }
+
+    /// Diagnostic for the attended, matching-skeleton residency test.
+    pub fn vae_roof(&mut self) -> Result<[u32; 4], String> {
+        let ctx = self.npu.as_mut().ok_or("missing Klein HMX context")?;
+        let before = ctx.stats();
+        if before.linears != 80 || before.cpu_linears != 0 {
+            return Err("expected full Klein placement".into());
+        }
+        let result = ctx.vae_roof()?;
+        let after = ctx.stats();
+        if before.mapped_slots != after.mapped_slots || before.weights_bytes != after.weights_bytes
+        {
+            return Err("Klein mappings changed".into());
+        }
+        Ok(result)
+    }
+
     /// Live mappings already charged to the worker. Excludes any CPU copies.
     pub fn mapped_bytes(&self) -> u64 {
         self.npu

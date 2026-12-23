@@ -18,6 +18,7 @@ fn main() {
             ("src/image_attn.comp", "image_attn.spv", "-DFULL"),
             ("src/image_attn.comp", "image_attn_half.spv", "-DHALF"),
             ("src/image_conv.comp", "conv.spv", "-DCONV"),
+            ("src/image_conv_tiled.comp", "conv_tiled.spv", "-DTILED"),
             ("src/image_gemm.comp", "tile.spv", "-DTILE"),
             ("src/image_gemm.comp", "coop.spv", "-DCOOP"),
             ("src/image_gemm.comp", "qcoop.spv", "-DQCOOP"),

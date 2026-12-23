@@ -200,6 +200,7 @@ impl Ledger {
 
 #[derive(Default)]
 pub(super) struct Stages {
+    pub reference_png: Option<Vec<u8>>,
     text: VecDeque<(TextKey, Conditioning)>,
     decoder: Option<(DecoderKey, Box<image_vae::VaeDecoder>)>,
     // W8A8 only. Complete sessions have all activation and output mappings cleared.
@@ -818,6 +819,19 @@ fn pressure_and_cancellation_discard_warm_entries() {
 #[test]
 #[ignore = "run the test binary from a Klein model directory with manifest.json and live HMX"]
 fn unique_klein_prompt_keeps_hmx() -> Result<()> {
+    check_klein_reuse(false)
+}
+
+#[cfg(all(test, feature = "npu-device", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires full Klein HMX placement, matching VAE roof skeleton and model directory"]
+fn klein_vae_roof_keeps_hmx() -> Result<()> {
+    check_klein_reuse(true)
+}
+
+#[cfg(all(test, feature = "npu-device", target_arch = "aarch64"))]
+fn check_klein_reuse(roof: bool) -> Result<()> {
+    let mut reference = None;
     let manifest: Manifest =
         serde_json::from_slice(&std::fs::read("manifest.json").map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -837,7 +851,7 @@ fn unique_klein_prompt_keeps_hmx() -> Result<()> {
     {
         let mut job = super::parse(
             "application/json",
-            json!({"model":"art","prompt":prompt,"size":"512x512"})
+            json!({"model":"art","prompt":prompt,"size":"512x512","seed":1729})
                 .to_string()
                 .as_bytes(),
             false,
@@ -851,7 +865,21 @@ fn unique_klein_prompt_keeps_hmx() -> Result<()> {
                 hit
             );
         }
-        let guard = cache.0.lock().unwrap();
+        let mut guard = cache.0.lock().unwrap();
+        if roof {
+            eprintln!("{events:?}");
+            if i == 0 {
+                reference = Some(result["data"].clone());
+                let Some(Transformer::NpuPacked(.., packed)) = guard.transformer.as_mut() else {
+                    return Err("Klein weights missing".into());
+                };
+                let [us, workers, shift, errors] = packed.vae_roof()?;
+                eprintln!("VAE roof {us} us, shift {shift} us, {workers} workers, {errors} errors");
+                assert!(workers > 0 && us > 0 && errors == 0);
+            } else if i == 3 {
+                assert!(result["data"].is_array() && reference.as_ref() == Some(&result["data"]));
+            }
+        }
         assert!(matches!(
             guard.transformer,
             Some(Transformer::NpuPacked(..))

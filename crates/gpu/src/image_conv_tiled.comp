@@ -1,0 +1,48 @@
+#version 460
+// Packed half NHWC and [output block][tap][channel][16] weights.
+// One workgroup covers 8x8 pixels x 32 outputs. Each lane keeps four
+// adjacent pixels x four channels in FP32 registers across all taps.
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer A { int h,w,k,channels; uvec2 a[]; };
+layout(binding=1,std430) readonly buffer B { uvec2 b[]; };
+layout(binding=2,std430) writeonly buffer C { vec4 c[]; };
+shared uvec2 patchData[100*8];
+vec4 expand4(uvec2 v) {
+    return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+}
+void main() {
+    int lane=int(gl_LocalInvocationIndex);
+    int x=int(gl_WorkGroupID.y)%(w/8)*8;
+    int y=int(gl_WorkGroupID.y)/(w/8)*8;
+    int n=-channels/4, j=int(gl_WorkGroupID.x)*8+lane%8;
+    if(y>=h || j>=n) return; // uniform for multiples of 32 channels
+    int row=lane/16, col=lane/8%2*4;
+    vec4 bias=expand4(b[j]);
+    vec4 acc[4]=vec4[4](bias,bias,bias,bias);
+    for(int block=0;block<k/4;block+=8) {
+        for(int p=lane;p<800;p+=128) {
+            int ax=x+p/8%10-1, ay=y+p/80-1;
+            patchData[p]=(ax<0 || ax>=w || ay<0 || ay>=h)
+                ? uvec2(0) : a[(ay*w+ax)*(k/4)+block+p%8];
+        }
+        barrier();
+        for(int t=0;t<9;t++) {
+            int origin=((row+t/3)*10+col+t%3)*8;
+            for(int z=0;z<8;z++) {
+                int base=n+((j/4*9+t)*k+(block+z)*4)*4+j%4;
+                vec4 v0=expand4(b[base]), v1=expand4(b[base+4]);
+                vec4 v2=expand4(b[base+8]), v3=expand4(b[base+12]);
+                for(int r=0;r<4;r++) {
+                    vec4 u=expand4(patchData[origin+r*8+z]);
+                    acc[r]=fma(u.xxxx,v0,acc[r]);
+                    acc[r]=fma(u.yyyy,v1,acc[r]);
+                    acc[r]=fma(u.zzzz,v2,acc[r]);
+                    acc[r]=fma(u.wwww,v3,acc[r]);
+                }
+            }
+        }
+        barrier();
+    }
+    if(y+row<h) for(int r=0;r<4;r++)
+        c[((y+row)*w+x+col+r)*n+j]=acc[r];
+}

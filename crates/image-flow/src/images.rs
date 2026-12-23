@@ -851,6 +851,22 @@ impl Job {
     ) -> Result<Value> {
         self.run_stages(manifest, mode, cancel, &mut Stages::default())
     }
+    /// Local quality harness. Decode the same generated latent with both
+    /// packed backends. A missing HMX dispatch cannot count as parity.
+    pub fn run_vae_pair(&self, manifest: &Manifest, mode: &str) -> Result<(Value, Vec<u8>)> {
+        if self.n != 1 || !self.refs.is_empty() || !matches!(mode, "fast" | "turbo") {
+            return Err("VAE pair requires one accelerated text-to-image job".into());
+        }
+        let mut stages = Stages::default();
+        stages.reference_png = Some(Vec::new());
+        let result = self.run_stages(manifest, mode, &Default::default(), &mut stages)?;
+        let reference = stages
+            .reference_png
+            .filter(|p| !p.is_empty())
+            .ok_or("no paired VAE dispatch")?;
+        Ok((result, reference))
+    }
+
     fn run_stages(
         &self,
         manifest: &Manifest,
@@ -888,6 +904,9 @@ impl Job {
         if !matches!(manifest, Manifest::Klein{npu_dit:true,..} if packed_cpu) {
             stages.release_npu();
         }
+        let paired = stages.reference_png.is_some();
+        let vae_hmx = packed_cpu
+            && (paired || matches!(std::env::var("OXE_VAE_HMX").as_deref(), Ok("1" | "resnet")));
         let mut session = None;
         let mut prompt = None;
         let enabled = matches!(
@@ -1124,7 +1143,7 @@ impl Job {
                             }
                             .run(text, &packed, &grids, seed)?;
                             if let Some(mut hmx) = accelerated {
-                                if sample + 1 < self.n {
+                                if sample + 1 < self.n || (vae_hmx && !keep_host) {
                                     session = hmx.into_session().map(|s| (key.clone(), s));
                                 } else if keep_host {
                                     let tensors = hmx.tensors.take();
@@ -1137,6 +1156,9 @@ impl Job {
                                         };
                                     if let Some(host) = if let Some(window) = &mut resident {
                                         Some(window.take_host().unwrap_or_default())
+                                    } else if vae_hmx {
+                                        session = hmx.into_session().map(|s| (key.clone(), s));
+                                        session.as_mut().and_then(|(_, s)| s.take_host())
                                     } else {
                                         hmx.into_host()
                                     } {
@@ -1185,7 +1207,47 @@ impl Job {
                         image_vae::VaeDecoder::decode
                     };
                     let vae_start = std::time::Instant::now();
-                    let planes = decode(&dec, &stats.unpack(&z), 128, grid.0, grid.1, threads)?;
+                    let planes = if vae_hmx {
+                        let ctx = session
+                            .as_mut()
+                            .map(|(_, s)| s)
+                            .or_else(|| stages.ideogram_w8.as_mut()?.session.as_mut())
+                            .map(|s| s.vae_context());
+                        let latent = stats.unpack(&z);
+                        let (planes, calls) = dec.decode_fast_hmx(
+                            &latent,
+                            128,
+                            grid.0,
+                            grid.1,
+                            threads,
+                            oxn::linear::stream::HostWeights::available(),
+                            ctx,
+                        )?;
+                        if calls > 0 {
+                            stages.events.last_mut().unwrap()["backend"] = json!("cpu+hmx");
+                            if session.is_none() {
+                                let budget = stages.ideogram_device_budget();
+                                if let Some(warm) = stages.ideogram_w8.as_mut() {
+                                    if warm.session.as_mut().is_some_and(|s| !s.finish_vae(budget))
+                                    {
+                                        warm.session = None;
+                                    }
+                                }
+                            }
+                        }
+                        if paired {
+                            if calls == 0 {
+                                return Err("no Ideogram VAE HMX dispatch".into());
+                            }
+                            let cpu = dec.decode_fast(&latent, 128, grid.0, grid.1, threads)?;
+                            stages.reference_png = Some(image_vae::png::encode_png(
+                                &image_vae::parallel_rgb(&cpu, height, width, threads, true),
+                            )?);
+                        }
+                        planes
+                    } else {
+                        decode(&dec, &stats.unpack(&z), 128, grid.0, grid.1, threads)?
+                    };
                     stages.keep_decoder(key, dec);
                     if !planes.iter().all(|v| v.is_finite()) {
                         return Err("non-finite Ideogram decode".into());
@@ -1288,6 +1350,7 @@ impl Job {
                             )
                         })
                     };
+                    let mut transient = None;
                     let z = if packed_cpu {
                         use image_dit::fast_model::{FastModel, GgufSource};
                         let mut cpus =
@@ -1418,6 +1481,8 @@ impl Job {
                             } else {
                                 Transformer::Packed(key, te.ctx_dim, packed)
                             });
+                        } else if vae_hmx && accelerated {
+                            transient = Some(packed);
                         }
                         result
                     } else {
@@ -1464,14 +1529,33 @@ impl Job {
                         return Err("VAE shape".into());
                     }
                     let rgb = if packed_cpu {
-                        let planes = dec.decode_fast_with_headroom(
+                        let ctx = match stages.transformer.as_mut() {
+                            Some(Transformer::NpuPacked(.., packed)) if vae_hmx => {
+                                packed.vae_context()
+                            }
+                            _ => transient.as_mut().and_then(|p| p.vae_context()),
+                        };
+                        let (planes, calls) = dec.decode_fast_hmx(
                             &latent,
                             128,
                             grid.0,
                             grid.1,
                             threads,
                             oxn::linear::stream::HostWeights::available(),
+                            ctx,
                         )?;
+                        if calls > 0 {
+                            stages.events.last_mut().unwrap()["backend"] = json!("cpu+hmx");
+                        }
+                        if paired {
+                            if calls == 0 {
+                                return Err("no Klein VAE HMX dispatch".into());
+                            }
+                            let cpu = dec.decode_fast(&latent, 128, grid.0, grid.1, threads)?;
+                            stages.reference_png = Some(image_vae::png::encode_png(
+                                &image_vae::parallel_rgb(&cpu, height, width, threads, false),
+                            )?);
+                        }
                         if !planes.iter().all(|v| v.is_finite()) {
                             return Err("non-finite Klein decode".into());
                         }

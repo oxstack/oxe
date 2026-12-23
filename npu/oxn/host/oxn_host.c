@@ -460,6 +460,24 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
     if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
     if (h->s[si].inflight) return fail(NULL, err, errlen, "stream command still in flight");
     if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(NULL, err, errlen, "cmd: bad argument count %d", na);
+    if (op == OXN_OP_ROOF && na && a[0] == 6) {
+        uint32_t bytes[3];
+        const struct oxn_sess *s = &h->s[si];
+        if (na!=6 || !oxn_vae_layout(a[4],a[5],bytes)) return fail(NULL,err,errlen,"invalid VAE shape");
+        for (unsigned i=0;i<3;++i) {
+            unsigned slot=a[i+1];
+            if (slot>=s->nbuf || !s->bufs[slot].dsp_mapped || s->bufs[slot].borrowed_readonly ||
+                s->bufs[slot].command_store || s->sv[slot].bytes<bytes[i]) return fail(NULL,err,errlen,"invalid VAE mapping");
+            for (unsigned j=0;j<i;++j) if (s->bufs[slot].fd==s->bufs[a[j+1]].fd) return fail(NULL,err,errlen,"duplicate VAE mapping");
+        }
+    }
+    if (op == OXN_OP_ROOF && na && a[0] == 5) {
+        const struct oxn_sess *s = &h->s[si];
+        if (na != 2 || a[1] >= s->nbuf || !s->bufs[a[1]].dsp_mapped ||
+            s->bufs[a[1]].command_store || s->bufs[a[1]].borrowed_readonly ||
+            s->sv[a[1]].bytes != (384u << 20))
+            return fail(NULL, err, errlen, "VAE roof requires an owned 384 MiB mapping");
+    }
     if (op == OXN_OP_POWER_PROFILE && (na != 1 || a[0] > OXN_POWER_PREFILL_BURST))
         return fail(NULL, err, errlen, "invalid power profile");
     if (op == OXN_OP_RING_DRAIN &&

@@ -89,6 +89,7 @@ struct Conv {
     wq_up: std::sync::OnceLock<Vec<int8_gemm::Packed>>,
     /// Winograd F(2x2, 3x3) transformed weights (channel-last path, see `nhwc.rs`).
     wwin: std::sync::OnceLock<Vec<f32>>,
+    hmx_filter: std::sync::OnceLock<(Vec<u8>, Vec<f32>)>,
 }
 
 struct Norm {
@@ -498,6 +499,7 @@ impl Conv {
             wup: std::sync::OnceLock::new(),
             wq_up: std::sync::OnceLock::new(),
             wwin: std::sync::OnceLock::new(),
+            hmx_filter: std::sync::OnceLock::new(),
         }
     }
 
@@ -1463,6 +1465,11 @@ impl VaeDecoder {
                 .chain(c.wq_up.get().into_iter().flatten())
                 .map(packed)
                 .fold(floats * 4, usize::saturating_add)
+                .saturating_add(
+                    c.hmx_filter
+                        .get()
+                        .map_or(0, |(w, s)| w.capacity() + 4 * s.capacity()),
+                )
         }
         fn norm(n: &Norm) -> usize {
             (n.w.capacity() + n.b.capacity()) * 4
@@ -1706,6 +1713,7 @@ impl VaeDecoder {
             w,
             threads,
             nhwc::DecodeOptions {
+                hmx: None,
                 winograd: winograd(),
                 int8: int8_conv(),
                 vulkan: oxe_gpu::image::enabled(),
@@ -1731,6 +1739,7 @@ impl VaeDecoder {
             w,
             threads,
             nhwc::DecodeOptions {
+                hmx: None,
                 winograd: false,
                 int8: false,
                 vulkan: false,
@@ -1763,9 +1772,25 @@ impl VaeDecoder {
         threads: usize,
         available: u64,
     ) -> Result<Vec<f32>, String> {
+        self.decode_fast_hmx(z, channels, h, w, threads, available, None)
+            .map(|(planes, _)| planes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_fast_hmx(
+        &self,
+        z: &[f32],
+        channels: usize,
+        h: usize,
+        w: usize,
+        threads: usize,
+        available: u64,
+        hmx: Option<&mut oxn::linear::NpuCtx>,
+    ) -> Result<(Vec<f32>, usize), String> {
+        let hmx = hmx.filter(|ctx| available >= 4 << 30 && ctx.supports_vae_band());
         self.check_latent(z, channels, h, w)?;
         if h * w > 8192 && !self.fits_flux2_budget() {
-            return self.decode(z, channels, h, w, threads);
+            return self.decode(z, channels, h, w, threads).map(|p| (p, 0));
         }
         self.decode_nhwc(
             z,
@@ -1774,6 +1799,7 @@ impl VaeDecoder {
             w,
             threads,
             nhwc::DecodeOptions {
+                hmx,
                 winograd: winograd(),
                 int8: true,
                 vulkan: available >= 8 << 30
@@ -1795,7 +1821,7 @@ impl VaeDecoder {
                 }
                 eprintln!("image vulkan_calls={}", times.vulkan_calls);
             }
-            out
+            (out, times.hmx_calls)
         })
     }
 
@@ -1889,6 +1915,7 @@ impl VaeDecoder {
 #[derive(Debug, Clone, Default)]
 pub struct DecodeTimes {
     pub vulkan_calls: usize,
+    pub hmx_calls: usize,
     pub stages: Vec<(String, f64)>,
     pub total: f64,
     /// Seconds per kind of work over the whole decode (channel-last path only; empty otherwise).
@@ -2024,6 +2051,7 @@ mod tests {
                     l,
                     8,
                     nhwc::DecodeOptions {
+                        hmx: None,
                         winograd: winograd(),
                         int8: int8_conv(),
                         vulkan: false,
@@ -2040,6 +2068,7 @@ mod tests {
                     l,
                     8,
                     nhwc::DecodeOptions {
+                        hmx: None,
                         winograd: winograd(),
                         int8: int8_conv(),
                         vulkan: true,
@@ -2112,6 +2141,7 @@ mod tests {
                 wup: std::sync::OnceLock::new(),
                 wq_up: std::sync::OnceLock::new(),
                 wwin: std::sync::OnceLock::new(),
+                hmx_filter: std::sync::OnceLock::new(),
             };
             let x = Feat {
                 c: cin,
@@ -2684,6 +2714,7 @@ mod tests {
                 wup: std::sync::OnceLock::new(),
                 wq_up: std::sync::OnceLock::new(),
                 wwin: std::sync::OnceLock::new(),
+                hmx_filter: std::sync::OnceLock::new(),
             };
             let x = Feat {
                 c: cin,

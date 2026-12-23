@@ -7,12 +7,31 @@ use serde_json::{json, Value};
 use std::process::Command;
 use std::{path::Path, time::Instant};
 
-const SUITE: [(&str, &str); 5] = [
-    ("Photograph of a storefront, large crisp sign reading exactly \"MARKET 247\", striped awning, daylight", "MARKET247"),
-    ("Macro photograph of a white price label printed exactly \"38.95\" in black digits, fine ruled border", "38.95"),
-    ("Studio portrait of an adult holding both hands near the face, natural skin texture, soft light", ""),
-    ("Intricate glass railway station, thin steel lattice beams and parallel railings against a bright sky", ""),
-    ("Misty mountain lake at sunrise, smooth pastel sky gradients reflected in still water", ""),
+const SUITE: [(&str, &str); 6] = [
+    (
+        "Photograph of a storefront, large crisp sign reading exactly \"MARKET 247\", striped awning, daylight",
+        "MARKET247",
+    ),
+    (
+        "Macro photograph of a white price label printed exactly \"38.95\" in black digits, fine ruled border",
+        "38.95",
+    ),
+    (
+        "Studio portrait of an adult holding both hands near the face, natural skin texture, soft light",
+        "",
+    ),
+    (
+        "Intricate glass railway station, thin steel lattice beams and parallel railings against a bright sky",
+        "",
+    ),
+    (
+        "Misty mountain lake at sunrise, smooth pastel sky gradients reflected in still water",
+        "",
+    ),
+    (
+        "Photograph of a shop door with a bright sign reading exactly \"OPEN 24\"",
+        "OPEN24",
+    ),
 ];
 fn render(
     root: &Path,
@@ -21,6 +40,7 @@ fn render(
     i: usize,
     mode: &str,
     out: &Path,
+    operation: &str,
 ) -> Result<(), String> {
     let start = Instant::now();
     let m = Manifest::open(&root.join(model).join("manifest.json"))?;
@@ -36,12 +56,55 @@ fn render(
     if available.saturating_mul(1024).saturating_sub(2 << 30) < need {
         return Err(format!("insufficient RAM for {need} bytes plus reserve"));
     }
+    if operation == "pair" {
+        let (result, reference) = job.run_vae_pair(&m, mode)?;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = dir.path().join("cpu.png");
+        std::fs::write(&path, reference).map_err(|e| e.to_string())?;
+        std::fs::write(
+            out,
+            images::first_png(&serde_json::to_vec(&result).unwrap())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut q = compare(&path, out, i)?;
+        q["veto"] = json!(veto(&q, mode)?);
+        println!("{q}");
+        return if q["veto"] == true {
+            Err("quality veto".into())
+        } else {
+            Ok(())
+        };
+    }
+    let warm = operation == "warm";
+    let cache = images::ImageStageCache::default();
+    let cancel = Default::default();
+    let surplus = cache.http_surplus(
+        (available * 1024).saturating_sub(2 << 30).min(24 << 30),
+        need,
+    );
     let parse = start.elapsed().as_micros();
-    let result = job.run(&m, mode, &Default::default())?;
+    let start = if warm {
+        let cold = cache.run(&job, &m, mode, &cancel, surplus)?;
+        eprintln!(
+            "cold_us={} stats={}",
+            start.elapsed().as_micros(),
+            cold["oxe"]
+        );
+        drop(cold);
+        Instant::now()
+    } else {
+        start
+    };
+    let result = if warm {
+        cache.run(&job, &m, mode, &cancel, surplus)?
+    } else {
+        job.run(&m, mode, &cancel)?
+    };
+    let parse = if warm { 0 } else { parse };
     let total = start.elapsed().as_micros();
     println!(
         "{}",
-        json!({"model":model,"n":n,"i":i,"mode":mode,"parse_us":parse,"total_us":total,"stats":result["oxe"]})
+        json!({"model":model,"n":n,"i":i,"mode":mode,"warm_requested":warm,"parse_us":parse,"total_us":total,"stats":result["oxe"]})
     );
     std::fs::write(
         out,
@@ -76,6 +139,25 @@ fn main() -> Result<(), String> {
             println!("{}", compare(Path::new(a), Path::new(b), index(i)?)?);
             Ok(())
         }
+        [cmd, a, b, i, mode] if cmd == "gate" => {
+            let mut q = compare(Path::new(a), Path::new(b), index(i)?)?;
+            q["veto"] = json!(veto(&q, mode)?);
+            println!("{q}");
+            if q["veto"] == true {
+                Err("quality veto".into())
+            } else {
+                Ok(())
+            }
+        }
+        [cmd, root, model, n, i, mode, out] if matches!(cmd.as_str(), "warm" | "pair") => render(
+            Path::new(root),
+            model,
+            n.parse().map_err(|_| "size")?,
+            index(i)?,
+            mode,
+            Path::new(out),
+            cmd,
+        ),
         [root, model, n, i, mode, out] => render(
             Path::new(root),
             model,
@@ -83,10 +165,11 @@ fn main() -> Result<(), String> {
             index(i)?,
             mode,
             Path::new(out),
+            "cold",
         ),
         _ => Err(concat!(
-            "[--scoped] ROOT | ROOT MODEL SIZE INDEX MODE OUT | ",
-            "profile META LOG | compare REF PNG INDEX"
+            "[--scoped] ROOT | [warm|pair] ROOT MODEL SIZE INDEX MODE OUT | ",
+            "profile META LOG | compare REF PNG INDEX | gate REF PNG INDEX MODE"
         )
         .into()),
     }
@@ -153,7 +236,7 @@ fn quality(a: &RgbImage, b: &RgbImage) -> Result<Value, String> {
         "ssim":sum*4096./pixels, "worst_ssim":low, "sobel":preserved/edge
     }))
 }
-fn ocr(path: &Path, expected: &str) -> Option<bool> {
+fn ocr(path: &Path, expected: &str) -> Option<String> {
     if expected.is_empty() {
         return None;
     }
@@ -162,14 +245,19 @@ fn ocr(path: &Path, expected: &str) -> Option<bool> {
         .args(["stdout", "--psm", "11"])
         .output()
         .ok()?;
-    out.status.success().then(|| {
-        String::from_utf8_lossy(&out.stdout)
-            .chars()
-            .filter(|c| !c.is_whitespace())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+fn exact(text: &str, expected: &str) -> bool {
+    text.lines().any(|line| {
+        line.split_whitespace()
             .collect::<String>()
-            .to_ascii_uppercase()
-            .contains(expected)
+            .eq_ignore_ascii_case(expected)
     })
+}
+fn parity(a: Option<&str>, b: Option<&str>) -> bool {
+    a.is_some() && a == b
 }
 fn compare(a: &Path, b: &Path, i: usize) -> Result<Value, String> {
     let read = |path| {
@@ -179,19 +267,36 @@ fn compare(a: &Path, b: &Path, i: usize) -> Result<Value, String> {
     };
     let mut q = quality(&read(a)?, &read(b)?)?;
     let expected = SUITE[i].1;
-    q["reference_ocr"] = json!(ocr(a, expected));
-    q["ocr"] = json!(ocr(b, expected));
-    // Proposed screening criteria. A failed reference OCR is also a failure
-    // to demonstrate fidelity, even if the candidate matches the reference.
+    let reference = ocr(a, expected);
+    let candidate = ocr(b, expected);
+    q["reference_ocr"] = json!(reference.as_deref().map(|s| exact(s, expected)));
+    q["ocr"] = json!(candidate.as_deref().map(|s| exact(s, expected)));
+    q["reference_text"] = json!(reference);
+    q["candidate_text"] = json!(candidate);
+    q["ocr_parity"] = json!(parity(reference.as_deref(), candidate.as_deref()));
+    // Empty results from successful OCR have zero delta but no recognition.
+    // Missing or failed OCR stays None and cannot pass the parity gate.
     q["veto"] = json!(
         q["worst_psnr"].as_f64().is_some_and(|v| v < 20.)
             || q["worst_ssim"].as_f64().is_some_and(|v| v < 0.80)
             || (matches!(i, 0 | 1 | 3) && q["sobel"].as_f64().is_none_or(|v| v < 0.80))
-            || q["reference_ocr"] == false
-            || q["ocr"] == false
+            || (!expected.is_empty()
+                && q["ocr_parity"] != true
+                && (q["reference_ocr"] != true || q["ocr"] != true))
     );
     Ok(q)
 }
+fn veto(q: &Value, mode: &str) -> Result<bool, String> {
+    let (mean, patch) = match mode {
+        "fast" => (45., 40.),
+        "turbo" => (35., 30.),
+        "strict" => return Ok(q["psnr"] != "inf"),
+        _ => return Err("unknown mode".into()),
+    };
+    let below = |v: &Value, min: f64| v != "inf" && v.as_f64().is_none_or(|x| x < min);
+    Ok(q["veto"] != false || below(&q["psnr"], mean) || below(&q["worst_psnr"], patch))
+}
+
 // Profile lines are timestamped at receipt. Stage-cache VAE time measures
 // loader construction and must be subtracted from the Ideogram interval.
 fn timing(meta: &Value, log: &str) -> Result<Value, String> {
@@ -383,10 +488,30 @@ fn suite(root: &Path, scoped: bool) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     #[test]
+    fn transcript_parity() {
+        assert!(parity(Some("OPEN4"), Some("OPEN4")));
+        assert!(!parity(Some("OPEN4"), Some("OPEN5")));
+        assert!(!parity(None, None));
+        assert!(parity(Some(""), Some("")));
+    }
+    #[test]
+    fn thresholds() {
+        let mut q = json!({"psnr":45.0,"worst_psnr":40.0,"veto":false});
+        assert!(!veto(&q, "fast").unwrap());
+        q["worst_psnr"] = json!(39.9);
+        assert!(veto(&q, "fast").unwrap());
+        assert!(!veto(&q, "turbo").unwrap());
+        q["veto"] = json!(true);
+        assert!(veto(&q, "turbo").unwrap());
+        assert!(veto(&q, "strict").unwrap());
+        q["psnr"] = json!("inf");
+        assert!(!veto(&q, "strict").unwrap());
+    }
+    #[test]
     fn overhead() {
         let meta = json!({"model":"ideogram-46","total_us":3000000,"parse_us":150,
           "stats":{"stage_cache":[{"stage":"encoder","ms":500},{"stage":"vae","ms":50}],"steps":4}});
-        let log="0.25 oxn_stream hmx_us=12000 pack_copy_us=45000 unpack_us=3000\n0.5 image stage_cache encoder_us=500000 hit=false\n0.6 image stage_cache dit_us=100000 hit=false\n2.65 image stage_cache vae_us=50000 hit=false\n2.9 image vae_us=250000\n3 image png_us=100000";
+        let log = "0.25 oxn_stream hmx_us=12000 pack_copy_us=45000 unpack_us=3000\n0.5 image stage_cache encoder_us=500000 hit=false\n0.6 image stage_cache dit_us=100000 hit=false\n2.65 image stage_cache vae_us=50000 hit=false\n2.9 image vae_us=250000\n3 image png_us=100000";
         let t = timing(&meta, log).unwrap();
         assert_eq!(t["non_denoiser"], 1000.);
         assert_eq!(t["mean_step"], 500.);

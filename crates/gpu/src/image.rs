@@ -13,6 +13,40 @@ const QTILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qtile.spv"));
 const TILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tile.spv"));
 const COOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coop.spv"));
 
+#[cfg(test)]
+const TILED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/conv_tiled.spv"));
+
+#[cfg(test)]
+pub(super) fn probe_kernel(code: &[u8]) -> bool {
+    code == TILED || code == CONV
+}
+
+#[cfg(test)]
+fn dispatch_ms(q: &Queue) -> f64 {
+    assert_ne!(
+        q.stamps,
+        vk::QueryPool::null(),
+        "device timestamps unavailable"
+    );
+    let mut ticks = [0u64; 2];
+    // SAFETY: the dispatch fence completed and both query indices belong to this queue.
+    unsafe {
+        q.device
+            .get_query_pool_results(q.stamps, 0, &mut ticks, vk::QueryResultFlags::TYPE_64)
+            .unwrap();
+        let i = &q.owner.context.instance;
+        let bits = i.get_physical_device_queue_family_properties(q.owner.pd)
+            [q.owner.family as usize]
+            .timestamp_valid_bits;
+        let delta = ticks[1].wrapping_sub(ticks[0]) & (u64::MAX >> (64 - bits));
+        delta as f64
+            * i.get_physical_device_properties(q.owner.pd)
+                .limits
+                .timestamp_period as f64
+            / 1e6
+    }
+}
+
 pub fn explicit() -> bool {
     std::env::var("OXE_IMAGE_VULKAN").as_deref() == Ok("on")
 }
@@ -277,6 +311,10 @@ fn acquire<'a>(
 #[derive(Default)]
 pub struct Convolver {
     half_inputs: bool,
+    #[cfg(test)]
+    tiled: bool,
+    #[cfg(test)]
+    device_ms: Option<f64>,
     unavailable: bool,
     pub calls: usize,
 }
@@ -330,13 +368,27 @@ impl Convolver {
             bytes * (weights.len() + n),
             4 * rows * w * n,
         ];
+        let kernel = (CONV, (w * rows).div_ceil(32));
+        #[cfg(test)]
+        let kernel = if self.tiled {
+            assert!(
+                self.half_inputs
+                    && w.is_multiple_of(8)
+                    && k.is_multiple_of(32)
+                    && n.is_multiple_of(32)
+            );
+
+            (TILED, w / 8 * rows.div_ceil(8))
+        } else {
+            kernel
+        };
         let mut slot = resident();
         let Some(q) = acquire(
             &mut slot,
-            CONV,
+            kernel.0,
             None,
             lengths,
-            [n.div_ceil(32) as u32, (w * rows).div_ceil(32) as u32],
+            [n.div_ceil(32) as u32, kernel.1 as u32],
         ) else {
             self.unavailable = true;
             return false;
@@ -377,6 +429,10 @@ impl Convolver {
                 *slot = None;
                 self.unavailable = true;
                 return false;
+            }
+            #[cfg(test)]
+            if let Some(ms) = &mut self.device_ms {
+                *ms += dispatch_ms(q);
             }
             q.read((start - lo) * w * n, &mut out[start * w * n..end * w * n]);
         }
@@ -524,6 +580,74 @@ pub fn attention128(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires hardware Vulkan and 2 GiB RAM"]
+    fn up3_probe() {
+        use std::time::Instant;
+        let (w, k) = (1024, 128);
+        let values = |len: usize, m: usize| {
+            (0..len)
+                .map(|i| ((i * 73 + i / 127) % m) as f32 / 128. - 0.5)
+                .collect::<Vec<_>>()
+        };
+        let mut x = values(w * w * k, 131);
+        let mut weights = values(9 * k * k, 137);
+        let mut bias = values(k, 139);
+        let mut out = vec![0.; x.len()];
+        let mut reference = vec![0.; x.len()];
+        for uniform in [false, true] {
+            if uniform {
+                x.fill(1.);
+                weights.fill(1.);
+                bias.fill(0.);
+            }
+            for tiled in [true, false] {
+                let mut conv = Convolver {
+                    tiled,
+                    ..Convolver::packed_half()
+                };
+                assert!(conv.run(
+                    &x[..w * k * 9],
+                    w,
+                    k,
+                    &weights,
+                    &bias,
+                    &mut out[..w * k * 9]
+                ));
+                {
+                    let slot = resident();
+                    let owner = &slot.as_ref().unwrap().queue.owner;
+                    // SAFETY: the resident queue owns this instance and physical device.
+                    let coop = unsafe { supports_coop(&owner.context, owner.pd, false) };
+                    eprintln!("8x8x8 FP16 cooperative matrix available={coop}");
+                }
+                conv.device_ms = Some(0.);
+                let start = Instant::now();
+                assert!(conv.run(&x, w, k, &weights, &bias, &mut out));
+                eprintln!(
+                    "tiled={tiled} elapsed={:?} device_ms={:?}",
+                    start.elapsed(),
+                    conv.device_ms
+                );
+                if tiled {
+                    reference.copy_from_slice(&out);
+                } else {
+                    assert!(out
+                        .iter()
+                        .zip(&reference)
+                        .all(|(a, b)| (a - b).abs() < 0.001));
+                }
+            }
+            if uniform {
+                for (i, px) in out.chunks_exact(k).enumerate() {
+                    let taps = |v| if v == 0 || v == w - 1 { 2 } else { 3 };
+                    let expected = (taps(i / w) * taps(i % w) * k) as f32;
+                    assert!(px.iter().all(|v| *v == expected));
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires a 128-lane Vulkan device"]
