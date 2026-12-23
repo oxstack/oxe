@@ -42,7 +42,16 @@ struct Tensor {
     n: u32,
 }
 
+/// Sustained GPU copy traffic (source plus destination) in decimal GB/s.
+pub fn copy_bandwidth_gb_s() -> Option<f64> {
+    // SAFETY: No caller-owned memory crosses the FFI boundary. The probe
+    // waits for completion and releases all resources before returning.
+    let rate = unsafe { oxe_metal_copy_gb_s() };
+    (rate.is_finite() && rate > 0.).then_some(rate)
+}
+
 unsafe extern "C" {
+    fn oxe_metal_copy_gb_s() -> f64;
     fn oxe_graph_prepare(source: *const u8);
     fn oxe_graph_open(
         source: *const u8,

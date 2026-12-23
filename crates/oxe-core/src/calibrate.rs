@@ -1,4 +1,4 @@
-//! Linux calibration for the current process. Stream disjoint slices of
+//! Memory calibration for the current process. Stream disjoint slices of
 //! a shared, pre-faulted buffer. Exclude thread creation and warmup.
 use crate::config::EngineConfig;
 use std::{
@@ -215,6 +215,50 @@ pub fn calibrate() -> io::Result<CalibrationReport> {
         Some(path) => cgroup(Path::new("/sys/fs/cgroup"), path, limit)?,
         None => return Err(io::Error::other("requires Linux cgroup v2")),
     };
+    probe(
+        online_cpus,
+        available_cpus,
+        ram_bytes,
+        available_ram_bytes,
+        limits,
+        &[1, 2, 4, 6, 7, 8, 10, 12],
+    )
+}
+
+/// Include the performance cluster and the full team even on asymmetric CPUs.
+/// Team sizes are requests, placement remains under the OS scheduler.
+pub fn calibrate_apple(
+    total: usize,
+    performance: usize,
+    ram: u64,
+    available: u64,
+) -> io::Result<CalibrationReport> {
+    if !(1..=128).contains(&total) || !(1..=total).contains(&performance) || available > ram {
+        return Err(invalid());
+    }
+    let mut teams = vec![
+        1,
+        2,
+        4,
+        6,
+        performance,
+        performance.div_ceil(2),
+        performance + (total - performance) / 2,
+        total,
+    ];
+    teams.sort_unstable();
+    teams.dedup();
+    probe(total, total, ram, available, Limits::default(), &teams)
+}
+
+fn probe(
+    online_cpus: usize,
+    available_cpus: usize,
+    ram_bytes: u64,
+    available_ram_bytes: u64,
+    limits: Limits,
+    teams: &[usize],
+) -> io::Result<CalibrationReport> {
     let free = available_ram_bytes.min(limits.free.unwrap_or(u64::MAX));
     let stream_bytes = (256 * MIB).min(free / 8) / 8 * 8;
     if stream_bytes < 64 * MIB {
@@ -225,7 +269,7 @@ pub fn calibrate() -> io::Result<CalibrationReport> {
     data.try_reserve_exact(words).map_err(io::Error::other)?;
     data.extend((0..words).map(|i| i as u64 + 1));
     let mut samples = vec![];
-    for n in [1, 2, 4, 6, 7, 8, 10, 12] {
+    for &n in teams {
         if n <= available_cpus {
             samples.push(measure(&data, n)?);
         }
@@ -310,6 +354,17 @@ mod tests {
     }
 }
 
+/// Observations only. Integer MB/s keeps serialization and fingerprints stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AppleMeasurements {
+    pub performance_cpus: usize,
+    pub logical_cpus: usize,
+    pub sme2: bool,
+    pub cpu_read_mb_s: u64,
+    /// Read plus write traffic, decimal MB/s.
+    pub metal_copy_mb_s: u64,
+}
+
 /// Schema 1 recorded only the worker count. The CPU probe does not assume
 /// accelerator availability or an optimal software prefetch distance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -324,6 +379,8 @@ pub struct PlanProfile {
     pub prfm_distance_bytes: u32,
     #[serde(default)]
     pub gpu_cpu_split_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple: Option<AppleMeasurements>,
 }
 fn legacy_schema() -> u8 {
     1
@@ -332,6 +389,7 @@ impl PlanProfile {
     pub fn measured(report: &CalibrationReport) -> Self {
         Self {
             schema: 2,
+            apple: None,
             core_team: report.config.workers.get(),
             ycol_3pd: false,
             prfm_distance_bytes: 0,
@@ -357,14 +415,25 @@ impl std::str::FromStr for PlanProfile {
     fn from_str(s: &str) -> io::Result<Self> {
         let p: Self = serde_json::from_str(s)?;
         let distance = p.prfm_distance_bytes;
-        if !(1..=2).contains(&p.schema)
+        let valid_schema = match (p.schema, p.apple) {
+            (1 | 2, None) => true,
+            (3, Some(a)) => {
+                (1..=128).contains(&a.logical_cpus)
+                    && (1..=a.logical_cpus).contains(&a.performance_cpus)
+                    && p.core_team <= a.logical_cpus
+                    && a.cpu_read_mb_s > 0
+                    && a.metal_copy_mb_s > 0
+            }
+            _ => false,
+        };
+        if !valid_schema
             || !(1..=1024).contains(&p.core_team)
             || p.gpu_cpu_split_pct > 50
             || distance > 65536
             || !(distance.is_power_of_two() || distance.is_multiple_of(64))
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
-                "invalid plan: schema must be 1 or 2, core_team 1..=1024, gpu_cpu_split_pct 0..=50, prfm_distance_bytes 0..=65536 (power of two or multiple of 64)"));
+                "invalid plan: expected schema 1 or 2 without hardware data or 3 with valid Apple measurements, core_team 1..=1024, gpu_cpu_split_pct 0..=50, prfm_distance_bytes 0..=65536 (power of two or multiple of 64)"));
         }
         Ok(p)
     }
@@ -400,4 +469,23 @@ fn plan_schema() {
     p.schema = 3;
     p.gpu_cpu_split_pct = 0;
     assert!(p.to_string().parse::<PlanProfile>().is_err());
+}
+
+#[test]
+fn apple_plan_roundtrip() {
+    let mut p: PlanProfile = r#"{"schema":2,"core_team":8}"#.parse().unwrap();
+    assert!(!p.to_string().contains("apple"));
+    p.apple = Some(AppleMeasurements {
+        performance_cpus: 8,
+        logical_cpus: 12,
+        sme2: true,
+        cpu_read_mb_s: 120000,
+        metal_copy_mb_s: 200000,
+    });
+    assert!(p.to_string().parse::<PlanProfile>().is_err());
+    p.schema = 3;
+    assert_eq!(p.to_string().parse::<PlanProfile>().unwrap(), p);
+    p.apple.as_mut().unwrap().metal_copy_mb_s = 0;
+    assert!(p.to_string().parse::<PlanProfile>().is_err());
+    assert!(calibrate_apple(8, 9, 0, 0).is_err());
 }
