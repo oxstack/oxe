@@ -37,26 +37,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if watch {
         return watch_status(addr, json);
     }
-    let agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(3)))
-        .build()
-        .new_agent();
-    let get = |route: &str| -> Result<Value, String> {
-        let mut response = agent
-            .get(format!("http://{addr}/_control/v1/{route}"))
-            .call()
-            .map_err(|e| format!("cannot read {route} from local oxe serve at {addr}: {e}"))?;
-        oxe_control::check_response(&mut response)?;
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(2 << 20)
-            .read_to_vec()
-            .map_err(|e| e.to_string())?;
-        serde_json::from_slice(&body).map_err(|e| format!("invalid {route} response: {e}"))
-    };
+    let get = |route: &str| control_get(addr, route);
     let mut status = get("status")?;
     let snapshot: ControlStatus =
         serde_json::from_value(status.clone()).map_err(|e| format!("invalid status: {e}"))?;
@@ -325,6 +306,82 @@ fn read_status_event(reader: &mut impl BufRead) -> Result<Option<Value>, String>
             data.push('\n');
         }
     }
+}
+
+fn control_get(addr: SocketAddr, route: &str) -> Result<Value, String> {
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+
+    let mut response = agent
+        .get(format!("http://{addr}/_control/v1/{route}"))
+        .call()
+        .map_err(|e| format!("cannot read {route} from local oxe serve at {addr}: {e}"))?;
+    oxe_control::check_response(&mut response)?;
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(2 << 20)
+        .read_to_vec()
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&body).map_err(|e| format!("invalid {route} response: {e}"))
+}
+
+pub fn decisions(args: &[String]) -> Result<(), String> {
+    const USAGE:&str="usage: oxe decisions [--limit N] [--json] [--endpoint URL]\nShow recent text and image routing decisions, newest first.";
+    let mut endpoint = None;
+    let mut route = "decisions".to_string();
+    let mut json = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--endpoint" => endpoint = Some(args.next().ok_or(USAGE)?),
+            "--limit" if route == "decisions" => {
+                let query = format!("limit={}", args.next().ok_or(USAGE)?);
+                let limit = oxe_control::decision_limit(Some(&query))?;
+                route = format!("decisions?limit={limit}");
+            }
+            "--json" => json = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let default = crate::preferences::load()
+        .unwrap_or_default()
+        .local_endpoint();
+    let addr = oxe_control::launch::endpoint(endpoint.unwrap_or(&default))?;
+    let payload = control_get(addr, &route)?;
+    if json {
+        println!("{payload:#}");
+        return Ok(());
+    }
+    let rows = payload["decisions"].as_array().ok_or("missing decisions")?;
+    if rows.is_empty() {
+        println!("No decisions recorded yet.");
+    }
+    for row in rows {
+        let field = |key: &str| row[key].as_str().unwrap_or("unknown");
+        let state = match row["receipt"]["fallback_reason"].as_str() {
+            Some(reason) if reason != "Incomplete" => format!("fallback ({reason})"),
+            _ if row["warm"] == true => "warm".to_owned(),
+            _ => "cold".to_owned(),
+        };
+        println!(
+            "#{} {} {} {} {state} — {}",
+            row["seq"],
+            field("kind"),
+            field("mode"),
+            field("backend"),
+            field("explanation")
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

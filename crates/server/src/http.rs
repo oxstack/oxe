@@ -403,6 +403,13 @@ async fn answer<E: Engine>(
     if let Err((code, msg)) = access.check(&method, &path, req.headers()) {
         return error(code, msg);
     }
+    if method == "GET" && path == "/_control/v1/decisions" {
+        if !loopback {
+            return error(403, "loopback only");
+        }
+        let (code, value) = st.decisions.query(req.uri(), req.headers());
+        return json_resp(code, &value);
+    }
     let _admission = if method == "POST" {
         let Some(guard) = Admission::enter() else {
             return error(503, "server updating");
@@ -615,6 +622,7 @@ where
     if let Some(f) = st.preload.lock().unwrap().take() {
         f.store(true, Ordering::SeqCst);
     }
+    let owner = st.clone();
     let r = tokio::task::spawn_blocking(move || {
         let _work = work;
         let mut gp = gp;
@@ -656,6 +664,9 @@ where
         ))
     });
     guard.1 = true;
+    if let Ok(result) = &r {
+        crate::decision::record_text(&owner, &result.timings);
+    }
     r
 }
 

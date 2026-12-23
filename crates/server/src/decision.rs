@@ -1,4 +1,4 @@
-//! Response-local image telemetry. Never retain a request, generated
+//! Bounded local inference telemetry. Never retain a request, generated
 //! content, paths, model identifiers, or arbitrary strings from events.
 #![forbid(unsafe_code)]
 use image_flow::images::Manifest;
@@ -8,7 +8,7 @@ use oxe_core::{
     Mode,
 };
 use serde_json::{json, Value};
-use std::fmt::Write;
+use std::{collections::VecDeque, fmt::Write, sync::Mutex};
 
 struct DecisionRecord<'a> {
     key: PlanKey,
@@ -53,7 +53,175 @@ impl DecisionRecord<'_> {
     }
 }
 
-pub(crate) fn attach(response: &mut Value, manifest: &Manifest, shape: u64, mode: &str) {
+#[derive(Default)]
+struct Ring {
+    total: u64,
+    entries: VecDeque<Value>,
+}
+
+#[derive(Default)]
+pub struct DecisionLog(Mutex<Ring>);
+
+impl DecisionLog {
+    fn push(&self, mut entry: Value) {
+        let mut ring = self.0.lock().unwrap();
+        if ring.entries.len() == oxe_control::DECISION_CAPACITY {
+            ring.entries.pop_front();
+        }
+        ring.total = ring.total.saturating_add(1);
+        entry["seq"] = ring.total.into();
+        ring.entries.push_back(entry);
+    }
+
+    pub fn snapshot(&self, limit: usize, after: u64) -> Value {
+        let ring = self.0.lock().unwrap();
+        let rows: Vec<_> = ring
+            .entries
+            .iter()
+            .rev()
+            .take_while(|v| v["seq"].as_u64().unwrap() > after)
+            .take(limit.clamp(1, oxe_control::DECISION_CAPACITY))
+            .collect();
+        json!({"version":1,"capacity":oxe_control::DECISION_CAPACITY,"count":rows.len(),
+            "total_recorded":ring.total,"decisions":rows})
+    }
+
+    pub(crate) fn query(&self, uri: &hyper::Uri, headers: &hyper::HeaderMap) -> (u16, Value) {
+        match oxe_control::decision_limit(uri.query()) {
+            Ok(limit) => {
+                let after = headers
+                    .get("x-oxe-after")
+                    .and_then(|v| v.to_str().ok()?.parse().ok())
+                    .unwrap_or(0);
+                (200, self.snapshot(limit, after))
+            }
+            Err(e) => (400, crate::api::error_json(400, e)),
+        }
+    }
+
+    // Rebuild from public fields even across the authenticated child boundary.
+    pub fn ingest(&self, payload: &Value, cursor: &mut u64) {
+        let Some(rows) = payload["decisions"].as_array() else {
+            return;
+        };
+        for row in rows.iter().take(oxe_control::DECISION_CAPACITY).rev() {
+            let Some(seq) = row["seq"].as_u64().filter(|s| s > cursor) else {
+                continue;
+            };
+            let Some(mode) = row["mode"].as_str().and_then(parse_mode) else {
+                continue;
+            };
+            match row["kind"].as_str() {
+                Some("text") => {
+                    let r = &row["receipt"];
+                    self.push(text(
+                        mode,
+                        row["backend"].as_str(),
+                        r["evaluated"].as_u64().unwrap_or(0),
+                        r["generated"].as_u64().unwrap_or(0),
+                        r["reused"].as_u64().unwrap_or(0),
+                    ));
+                }
+                Some("image") => {
+                    let Some(key) = row["plan_key"]
+                        .as_str()
+                        .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+                    else {
+                        continue;
+                    };
+                    let Some(stages) = row["stages"].as_array() else {
+                        continue;
+                    };
+                    let mut digest = [0; 32];
+                    for (i, byte) in digest.iter_mut().enumerate() {
+                        *byte = u8::from_str_radix(&key[2 * i..2 * i + 2], 16).unwrap();
+                    }
+                    self.push(image_record(stages, mode, "warm", |_| PlanKey(digest)));
+                }
+                _ => continue,
+            }
+            *cursor = seq;
+        }
+    }
+}
+
+fn parse_mode(mode: &str) -> Option<Mode> {
+    match mode {
+        "strict" => Some(Mode::Strict),
+        "fast" => Some(Mode::Fast),
+        "turbo" => Some(Mode::Turbo),
+        _ => None,
+    }
+}
+
+pub(crate) fn record_text<E: crate::engine::Engine>(
+    state: &crate::service::State<E>,
+    t: &crate::generate::Timings,
+) {
+    let backend = state
+        .cfg
+        .engine_status
+        .as_ref()
+        .and_then(|s| s["active_backend"].as_str());
+    state.decisions.push(text(
+        parse_mode(t.mode).unwrap_or(Mode::Strict),
+        backend,
+        t.prompt_n as u64,
+        t.predicted_n as u64,
+        t.cache_n as u64,
+    ));
+}
+
+fn text(mode: Mode, backend: Option<&str>, evaluated: u64, generated: u64, reused: u64) -> Value {
+    let (name, code, stages): (_, _, &[Stage]) = match backend {
+        Some("cpu" | "CPU") => ("cpu", 1, &[Stage::Cpu]),
+        Some("npu" | "Hexagon NPU prefill") => ("npu", 2, &[Stage::Npu]),
+        Some("gpu" | "Metal prefill") => ("gpu", 3, &[Stage::Gpu]),
+        Some("hybrid") => ("hybrid", 4, &[]),
+        _ => ("unknown", 0, &[]),
+    };
+    let key = PlanSpec {
+        artifact: ArtifactId([0; 32]),
+        caps: DeviceCapsDigest([0; 32]),
+        driver_ver: "text",
+        compiler_ver: "route-v1",
+        shape_bucket: 0,
+        policy_epoch: 1,
+        numerics: NumericsContract {
+            mode,
+            backend: code,
+            kv_layout: 0,
+            accumulation: 0,
+            prompt_schedule: 0,
+        },
+    }
+    .key();
+    let mut entry = DecisionRecord {
+        key,
+        stages: vec![],
+        receipt: incomplete(mode, stages),
+        explanation: if reused > 0 {
+            "Reused cached context before generating text."
+        } else {
+            "Generated text without reusing cached context."
+        },
+    }
+    .metadata();
+    entry["kind"] = "text".into();
+    entry["backend"] = name.into();
+    entry["warm"] = (reused > 0).into();
+    entry["receipt"]["evaluated"] = evaluated.into();
+    entry["receipt"]["generated"] = generated.into();
+    entry["receipt"]["reused"] = reused.into();
+    entry
+}
+pub(crate) fn attach(
+    log: &DecisionLog,
+    response: &mut Value,
+    manifest: &Manifest,
+    shape: u64,
+    mode: &str,
+) {
     let family = match manifest {
         Manifest::Klein { .. } => 1,
         Manifest::Ideogram { .. } => 2,
@@ -63,24 +231,54 @@ pub(crate) fn attach(response: &mut Value, manifest: &Manifest, shape: u64, mode
         #[cfg(debug_assertions)]
         Manifest::Test => 6,
     };
-    let mode = match mode {
-        "strict" => Mode::Strict,
-        "fast" => Mode::Fast,
-        "turbo" => Mode::Turbo,
-        _ => return,
-    };
+    let Some(mode) = parse_mode(mode) else { return };
     let Some(meta) = response.get_mut("oxe").and_then(Value::as_object_mut) else {
         return;
     };
     let Some(events) = meta.get("stage_cache").and_then(Value::as_array) else {
         return;
     };
+    let prompt_schedule = meta
+        .get("steps")
+        .and_then(Value::as_u64)
+        .and_then(|v| v.try_into().ok())
+        .unwrap_or_default();
+    // A public route class, intentionally independent of private artifact
+    // identity. Never use this telemetry digest as a weight or KV cache key.
+    let entry = image_record(events, mode, "hit", |mask| {
+        PlanSpec {
+            artifact: ArtifactId([family; 32]),
+            caps: DeviceCapsDigest([0; 32]),
+            driver_ver: "image",
+            compiler_ver: "stage-v1",
+            shape_bucket: shape,
+            policy_epoch: 1,
+            numerics: NumericsContract {
+                mode,
+                backend: mask,
+                kv_layout: 0,
+                accumulation: 0,
+                prompt_schedule,
+            },
+        }
+        .key()
+    });
+    log.push(entry.clone());
+    meta.insert("decision".into(), entry);
+}
+
+fn image_record(
+    events: &[Value],
+    mode: Mode,
+    hit_field: &str,
+    plan: impl FnOnce(u32) -> PlanKey,
+) -> Value {
     let mut stages = vec![];
     let mut backends = vec![];
     let mut mask = 0;
     let mut warm = false;
     for event in events.iter().take(32) {
-        let Some(hit) = event.get("hit").and_then(Value::as_bool) else {
+        let Some(hit) = event.get(hit_field).and_then(Value::as_bool) else {
             continue;
         };
         let (name, index) = match event.get("stage").and_then(Value::as_str) {
@@ -118,28 +316,7 @@ pub(crate) fn attach(response: &mut Value, manifest: &Manifest, shape: u64, mode
         warm |= hit;
         stages.push(json!({"stage":name,"backend":backend,"warm":hit}));
     }
-    // A public route class, intentionally independent of private artifact
-    // identity. Never use this telemetry digest as a weight or KV cache key.
-    let key = PlanSpec {
-        artifact: ArtifactId([family; 32]),
-        caps: DeviceCapsDigest([0; 32]),
-        driver_ver: "image",
-        compiler_ver: "stage-v1",
-        shape_bucket: shape,
-        policy_epoch: 1,
-        numerics: NumericsContract {
-            mode,
-            backend: mask,
-            kv_layout: 0,
-            accumulation: 0,
-            prompt_schedule: meta
-                .get("steps")
-                .and_then(Value::as_u64)
-                .and_then(|v| v.try_into().ok())
-                .unwrap_or_default(),
-        },
-    }
-    .key();
+    let key = plan(mask);
     // Legacy stage events cannot certify kernel-level coverage. Report an
     // incomplete receipt with null counters instead of asserting no fallback.
     let record = DecisionRecord {
@@ -150,28 +327,65 @@ pub(crate) fn attach(response: &mut Value, manifest: &Manifest, shape: u64, mode
         } else {
             "Loaded image stages because no matching stages were cached."
         },
-        receipt: RouteReceipt {
-            kernel_ids: &[],
-            useful_rows: 0,
-            padded_rows: 0,
-            tile_count: 0,
-            mapped_bytes: 0,
-            copied_bytes: 0,
-            rpc_count: 0,
-            scalar_fallbacks: 0,
-            mode,
-            backend_stages: &backends,
-            fallback_reason: Some(Fallback::Incomplete),
-            compact: false,
-            available_slots: 0,
-        },
+        receipt: incomplete(mode, &backends),
     };
-    meta.insert("decision".into(), record.metadata());
+    let mut entry = record.metadata();
+    entry["kind"] = "image".into();
+    entry["warm"] = warm.into();
+    entry["backend"] = match backends.first() {
+        Some(first) if backends.iter().any(|s| s != first) => "hybrid",
+        Some(Stage::Cpu) => "cpu",
+        Some(Stage::Gpu) => "gpu",
+        Some(Stage::Npu) => "npu",
+        _ => "unknown",
+    }
+    .into();
+    entry
+}
+
+fn incomplete(mode: Mode, backends: &[Stage]) -> RouteReceipt<'_> {
+    RouteReceipt {
+        kernel_ids: &[],
+        useful_rows: 0,
+        padded_rows: 0,
+        tile_count: 0,
+        mapped_bytes: 0,
+        copied_bytes: 0,
+        rpc_count: 0,
+        scalar_fallbacks: 0,
+        mode,
+        backend_stages: backends,
+        fallback_reason: Some(Fallback::Incomplete),
+        compact: false,
+        available_slots: 0,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_ring_keeps_newest_entries() {
+        let log = DecisionLog::default();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..64 {
+                        log.push(text(Mode::Fast, Some("private"), 1, 2, 3));
+                    }
+                });
+            }
+        });
+        let snapshot = log.snapshot(usize::MAX, 0);
+        assert_eq!(snapshot["total_recorded"], 512);
+        assert_eq!(snapshot["count"], 256);
+        for (index, row) in snapshot["decisions"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(row["seq"], 512 - index);
+            assert_eq!(row["backend"], "unknown");
+        }
+        assert_eq!(log.snapshot(256, 510)["count"], 2);
+    }
     #[cfg(debug_assertions)]
     #[test]
     fn decision_tracks_real_cache_hits() {
@@ -193,7 +407,13 @@ mod tests {
                     256 << 20,
                 )
                 .unwrap();
-            attach(&mut response, &Manifest::Test, job.shape_bucket(), "fast");
+            attach(
+                &DecisionLog::default(),
+                &mut response,
+                &Manifest::Test,
+                job.shape_bucket(),
+                "fast",
+            );
             let decision = &response["oxe"]["decision"];
             assert_eq!(decision["stages"][0]["warm"], expected);
             assert!(!decision.to_string().contains("sensitive-input"));
@@ -208,7 +428,7 @@ mod tests {
             vae: "secret".into(),
         };
         let mut value = json!({"oxe":{"prompt":"secret","stage_cache":[{"stage":"secret","hit":true},{"stage":"encoder","hit":true},{"stage":"dit","backend":"npu","hit":false},{"stage":"vae","backend":"secret","hit":false}]}});
-        attach(&mut value, &manifest, 32, "fast");
+        attach(&DecisionLog::default(), &mut value, &manifest, 32, "fast");
         let record = value["oxe"]["decision"].clone();
         assert!(!record.to_string().contains("secret"));
         assert_eq!(record["version"], 1);
@@ -217,10 +437,10 @@ mod tests {
         assert_eq!(record["receipt"]["fallback_reason"], "Incomplete");
         assert!(record["receipt"]["rpc_count"].is_null());
         assert_eq!(record["plan_key"].as_str().unwrap().len(), 64);
-        attach(&mut value, &manifest, 32, "turbo");
+        attach(&DecisionLog::default(), &mut value, &manifest, 32, "turbo");
         assert_ne!(record["plan_key"], value["oxe"]["decision"]["plan_key"]);
         value["oxe"]["stage_cache"] = json!(vec![json!({"stage":"dit","hit":false}); 100]);
-        attach(&mut value, &manifest, 32, "fast");
+        attach(&DecisionLog::default(), &mut value, &manifest, 32, "fast");
         assert_eq!(
             value["oxe"]["decision"]["stages"].as_array().unwrap().len(),
             32

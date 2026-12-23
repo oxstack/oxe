@@ -75,3 +75,38 @@ pub fn unload_message(result: &serde_json::Value) -> String {
         None => "No model loaded in RAM".into(),
     }
 }
+
+pub const DECISION_CAPACITY: usize = 256;
+
+pub fn decision_limit(query: Option<&str>) -> Result<usize, &'static str> {
+    let Some(q) = query else { return Ok(32) };
+    let digits = q
+        .strip_prefix("limit=")
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("expected limit=N")?;
+    Ok(digits
+        .parse::<usize>()
+        .unwrap_or(DECISION_CAPACITY)
+        .clamp(1, DECISION_CAPACITY))
+}
+
+#[test]
+fn decision_limits_are_bounded_and_unambiguous() {
+    assert_eq!(decision_limit(None), Ok(32));
+    assert_eq!(decision_limit(Some("limit=0")), Ok(1));
+    assert_eq!(decision_limit(Some("limit=256")), Ok(256));
+    assert_eq!(
+        decision_limit(Some("limit=999999999999999999999999999999")),
+        Ok(256)
+    );
+    for query in [
+        "",
+        "other=1",
+        "limit=-1",
+        "limit=",
+        "limit=1&limit=2",
+        "limit=+2",
+    ] {
+        assert!(decision_limit(Some(query)).is_err());
+    }
+}

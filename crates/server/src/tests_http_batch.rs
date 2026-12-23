@@ -473,3 +473,63 @@ fn hibernate_http_keeps_live_tokens_and_rejects_missing_key() {
     assert_eq!(w.engine.released_accelerators, 1);
     assert_eq!(w.engine.tokens, [1, 2, 3]);
 }
+
+#[test]
+fn decisions_http_is_bounded_and_private() {
+    let tok = synth_tokenizer_padded(6);
+    let eng = StubEngine::new(
+        2048,
+        tok.n_vocab(),
+        tok.eos.unwrap(),
+        tok.encode("abcdef", false, true),
+    );
+    let (st, port, _rt) = start(eng);
+    let get = |query: &str, status: u16| {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(socket,"GET /_control/v1/decisions{query} HTTP/1.0\r\nHost: localhost:{port}\r\nConnection: close\r\nAuthorization: Bearer test-key\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains(&format!(" {status} ")), "{reply}");
+        serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    get("?limit=no", 400);
+    get("?limit=1&extra=2", 400);
+    request(port, 0, false, false);
+    request(port, 1, true, false);
+    let secret = ["", "home", "private", "secret.gguf"].join("/");
+    let manifest = image_flow::images::Manifest::Schnell {
+        transformer: secret.clone().into(),
+        conditioning: secret.clone().into(),
+        vae: secret.clone().into(),
+    };
+    let mut result = json!({"data":"private-output","oxe":{"prompt":"private-input","stage_cache":[
+        {"stage":"dit","hit":false,"backend":secret},{"stage":"vae","hit":false,"backend":"/Users/private"},{"stage":"arbitrary","hit":true}]}});
+    crate::decision::attach(&st.decisions, &mut result, &manifest, 1, "turbo");
+    let all = get("", 200);
+    assert_eq!(all["count"], 3);
+    assert_eq!(all["decisions"][0]["kind"], "image");
+    assert_eq!(
+        all["decisions"][0]["plan_key"],
+        result["oxe"]["decision"]["plan_key"]
+    );
+    for row in &all["decisions"].as_array().unwrap()[1..] {
+        assert_eq!(row["kind"], "text");
+        assert_eq!(row["mode"], "strict");
+        assert_eq!(row["plan_key"].as_str().unwrap().len(), 64);
+    }
+    for forbidden in [
+        "Test 0",
+        "Test 1",
+        "abcdef",
+        "test.gguf",
+        "private",
+        "arbitrary",
+        "secret",
+        "/Users/",
+        &secret[..6],
+    ] {
+        assert!(!all.to_string().contains(forbidden), "{forbidden}");
+    }
+    assert_eq!(get("?limit=0", 200)["count"], 1);
+    assert_eq!(get("?limit=2", 200)["count"], 2);
+}
