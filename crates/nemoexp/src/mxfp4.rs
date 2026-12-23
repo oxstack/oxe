@@ -1788,17 +1788,35 @@ impl DecodeScratch {
             Input { x, blocks }
         });
         stats.activations += (len * s.hidden) as u64;
+        let prune = sigma::enabled(cache.sigma, b, latent.len(), stats);
+        let singles = if prune {
+            sigma::partition(&mut order[..len], ids)
+        } else {
+            0
+        };
         for (i, &rank) in order[..len].iter().enumerate() {
             self.slots[rank] = base + i;
         }
         let stride = s.latent / 32 * 17;
-        let prune = sigma::enabled(cache.sigma, b, latent.len(), stats);
-        let rem: [f64; 8] = if prune {
+        let rem: [f64; 8] = if singles != 0 {
             std::array::from_fn(|i| sigma::tail(&inputs[i]))
         } else {
             [0.; 8]
         };
-        for (wave, ranks) in order[..len].chunks(WAVE).enumerate() {
+        let mut offset = 0;
+        while offset < len {
+            let limit = if offset < singles { singles } else { len };
+            let mut end = (offset + WAVE).min(limit);
+            // Never split a repeated expert across sigma and the panel path.
+            if prune && end < limit {
+                while end > offset && ids[order[end - 1]] == ids[order[end]] {
+                    end -= 1;
+                }
+                if end == offset {
+                    end = offset + WAVE;
+                }
+            }
+            let ranks = &order[offset..end];
             let begin = std::time::Instant::now();
             let n = ranks.len();
             let weights: [_; WAVE] = std::array::from_fn(|i| {
@@ -1811,11 +1829,11 @@ impl DecodeScratch {
             // Lay repeated experts out tile-first so a worker loads the
             // weight tile once for up to eight inputs. The usual single
             // token uses contiguous rows with independent work per expert.
-            let shared = !prune && ranks.windows(2).any(|r| ids[r[0]] == ids[r[1]]);
+            let shared = ranks.windows(2).any(|r| ids[r[0]] == ids[r[1]]);
             let mut inline_masks = false;
             let blocks = s.hidden / 32;
             let wave_masks = &mut self.masks[..n * blocks];
-            if prune {
+            if offset < singles {
                 let mut counts = [sigma::Counts::default(); WAVE];
                 // The spin coordinator has a one-thread Rayon pool. Dispatch
                 // each expert and its counters together on the active team.
@@ -1974,7 +1992,7 @@ impl DecodeScratch {
                     .map(|m| u64::from(m.count_zeros()))
                     .sum::<u64>()
             };
-            let out = &mut self.output[(base + wave * WAVE) * s.latent..][..n * s.latent];
+            let out = &mut self.output[(base + offset) * s.latent..][..n * s.latent];
             let width = strip_width(n);
             let width = if s.latent.is_multiple_of(width) {
                 width
@@ -2003,6 +2021,7 @@ impl DecodeScratch {
                 );
             });
             stats.expert_act_ns += begin.elapsed().as_nanos();
+            offset = end;
         }
         for (slot, input) in self.blocks.iter_mut().zip(inputs) {
             *slot = input.blocks;

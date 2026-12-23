@@ -25,9 +25,9 @@ use oxn::Backend;
 pub const DEFAULT_MIN_TOKENS: usize = 32;
 
 /// Minimum speculative verify burst width when `OXE_QWEN4_VERIFY_HMX=auto|on`.
-pub const DEFAULT_VERIFY_MIN_TOKENS: usize = 4;
+pub const DEFAULT_VERIFY_MIN_TOKENS: usize = 16;
 
-/// Opt-in Qwen4 concurrent Hexagon+Oryon `M=4..31` speculative verify split (`OXE_QWEN4_VERIFY_HMX`).
+/// Opt-in Qwen4 concurrent Hexagon+Oryon `M=16..31` speculative verify split (`OXE_QWEN4_VERIFY_HMX`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyHmxMode {
     Off,
@@ -3207,7 +3207,7 @@ impl Qwen4NpuPrefill {
         self.moe_ready.store(0, Ordering::Release);
     }
 
-    /// True when `OXE_QWEN4_VERIFY_HMX` enables concurrent `M=4..31` HMX+CPU verify split.
+    /// True when `OXE_QWEN4_VERIFY_HMX` enables concurrent `M=16..31` HMX+CPU verify split.
     pub fn verify_hmx_enabled(&self) -> bool {
         match self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) {
             2 => true,

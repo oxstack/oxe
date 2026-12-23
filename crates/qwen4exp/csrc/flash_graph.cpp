@@ -11412,7 +11412,7 @@ struct G {
                t_pad * O * 2 <= c.npu_max_out_bytes;
     }
 
-    // Opt-in concurrent verify split (`OXE_QWEN4_VERIFY_HMX=auto|on`): allows `M=4..31`
+    // Opt-in concurrent verify split (`OXE_QWEN4_VERIFY_HMX=auto|on`): allows `M=16..31`
     // ONLY on async-overlapped dense ops (`hc_chain`, `qkv_gate`, `shexp_chain`, `shexp_gate_up`).
     bool npu_verify_fits(int64_t T, int64_t K, int64_t O) const {
         if (c.npu_verify_min_tokens <= 0 || T < c.npu_verify_min_tokens || T >= c.npu_min_tokens) {

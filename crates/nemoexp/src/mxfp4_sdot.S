@@ -32,7 +32,30 @@
     ins v17.s[3], v19.s[0]
 .endm
 
-.macro sdot_unpack_4rows a=x0, b=x4, c=x5, d=x6, paired=0
+.macro sdot_unpack_4rows a=x0, b=x4, c=x5, d=x6, paired=0, off=0
+.if \paired
+// Paired rows point at the first payload byte. The first load advances
+// two blocks, so the second block starts 18 bytes behind the pointer.
+.if \off
+    ldurb w8, [\a, #-18]
+    ldurb w9, [\b, #-18]
+    ldurb w10, [\c, #-18]
+    ldurb w11, [\d, #-18]
+    ldur q16, [\a, #-17]
+    ldur q17, [\b, #-17]
+    ldur q18, [\c, #-17]
+    ldur q19, [\d, #-17]
+.else
+    ldurb w8, [\a, #-1]
+    ldurb w9, [\b, #-1]
+    ldurb w10, [\c, #-1]
+    ldurb w11, [\d, #-1]
+    ldr q16, [\a], #34
+    ldr q17, [\b], #34
+    ldr q18, [\c], #34
+    ldr q19, [\d], #34
+.endif
+.else
     ldrb w8, [\a], #1
     ldr q16, [\a], #16
     ldrb w9, [\b], #1
@@ -41,6 +64,7 @@
     ldr q18, [\c], #16
     ldrb w11, [\d], #1
     ldr q19, [\d], #16
+.endif
 .if \paired
     zip1 v28.2d, v16.2d, v17.2d
     zip2 v17.2d, v16.2d, v17.2d
@@ -60,6 +84,12 @@
     ushr v23.16b, v17.16b, #4
     and v26.16b, v19.16b, v31.16b
     ushr v27.16b, v19.16b, #4
+.if \paired
+    ldr s17, [x14, x8, lsl #2]
+    ldr s16, [x14, x9, lsl #2]
+    ldr s18, [x14, x10, lsl #2]
+    ldr s19, [x14, x11, lsl #2]
+.endif
     tbl v20.16b, {v30.16b}, v20.16b
     tbl v21.16b, {v30.16b}, v21.16b
     tbl v22.16b, {v30.16b}, v22.16b
@@ -68,7 +98,14 @@
     tbl v25.16b, {v30.16b}, v25.16b
     tbl v26.16b, {v30.16b}, v26.16b
     tbl v27.16b, {v30.16b}, v27.16b
+.if \paired
+    ins v17.s[1], v16.s[0]
+    ins v18.s[1], v19.s[0]
+    dup v17.2d, v17.d[0]
+    dup v18.2d, v18.d[0]
+.else
     build_scales_v17
+.endif
 .endm
 
 // Accumulate one q8::Block (36 bytes: 32 i8 values + f32 scale at +32)
@@ -243,6 +280,20 @@ OXE_SYM(nemo_mx_up_i8_1_tail):
     b 79f
 OXE_FUNC_END(nemo_mx_up_i8_1_tail)
 
+// x0: four row pointers, x1: matching Q8 blocks, x2: bytes per half,
+// x3: four in/out accumulators. Tail calls resume the exact FP32 sum.
+OXE_FUNC_BEGIN(nemo_mx_up_sigma_half)
+OXE_SYM(nemo_mx_up_sigma_half):
+    adr x12, 1b
+    ldr q30, [x12]
+    movi v31.16b, #15
+    adr x14, 90b
+    ldp x5, x6, [x0, #16]
+    ldp x0, x4, [x0]
+    ldr q0, [x3]
+    b 78f
+OXE_FUNC_END(nemo_mx_up_sigma_half)
+
 OXE_FUNC_BEGIN(nemo_mx_up_i8_1)
 OXE_SYM(nemo_mx_up_i8_1):
     adr x12, 1b
@@ -254,6 +305,7 @@ OXE_SYM(nemo_mx_up_i8_1):
     add x6, x5, x2
 79:
     movi v0.4s, #0
+78:
 .p2align 4
 2:
     sdot_unpack_4rows
@@ -420,16 +472,29 @@ make_up_i8_wide nemo_mx_up_i8_8, 8
     smmla v13.4s, v10.16b, v25.16b
     smmla v12.4s, v11.16b, v23.16b
     smmla v13.4s, v11.16b, v27.16b
-    zip1 v18.2d, v12.2d, v13.2d
-    zip2 v19.2d, v12.2d, v13.2d
-    scvtf v18.4s, v18.4s
-    scvtf v19.4s, v19.4s
-    fmul v18.4s, v18.4s, v17.4s
-    fmul v19.4s, v19.4s, v17.4s
-    fmul v18.4s, v18.4s, v16.s[0]
-    fmul v19.4s, v19.4s, v16.s[1]
-    fadd \a\().4s, \a\().4s, v18.4s
-    fadd \b\().4s, \b\().4s, v19.4s
+    zip1 v16.4s, v16.4s, v16.4s
+    scvtf v12.4s, v12.4s
+    scvtf v13.4s, v13.4s
+    fmul v12.4s, v12.4s, v17.4s
+    fmul v13.4s, v13.4s, v18.4s
+    fmul v12.4s, v12.4s, v16.4s
+    fmul v13.4s, v13.4s, v16.4s
+    fadd \a\().4s, \a\().4s, v12.4s
+    fadd \b\().4s, \b\().4s, v13.4s
+.endm
+
+.macro mx_block pairs, off=0
+    sdot_unpack_4rows x0, x4, x5, x6, 1, \off
+    mx_pair v0, v1
+.if \pairs >= 2
+    mx_pair v2, v3
+.endif
+.if \pairs >= 3
+    mx_pair v4, v5
+.endif
+.if \pairs >= 4
+    mx_pair v6, v7
+.endif
 .endm
 
 .macro mx_verify name, pairs
@@ -443,6 +508,7 @@ OXE_SYM(\name):
     ldr q30, [x12]
     movi v31.16b, #15
     adr x14, 90b
+    add x0, x0, #1
     add x4, x0, x2
     add x5, x4, x2
     add x6, x5, x2
@@ -454,30 +520,41 @@ OXE_SYM(\name):
     movi v5.4s, #0
     movi v6.4s, #0
     movi v7.4s, #0
+    cmp x2, #34
+    b.lo 3f
 .p2align 4
 2:
-    sdot_unpack_4rows x0, x4, x5, x6, 1
-    mx_pair v0, v1
+    prfm pldl1keep, [x0, #136]
+    prfm pldl1keep, [x4, #136]
+    prfm pldl1keep, [x5, #136]
+    prfm pldl1keep, [x6, #136]
+    prfm pldl1keep, [x1, #576]
+    mx_block \pairs
+    mx_block \pairs, 17
+    sub x2, x2, #34
+    cmp x2, #34
+    b.hs 2b
+    cbz x2, 4f
+3:
+    mx_block \pairs
+4:
+    zip1 v8.2d, v0.2d, v1.2d
+    zip2 v9.2d, v0.2d, v1.2d
+    stp q8, q9, [x3]
 .if \pairs >= 2
-    mx_pair v2, v3
+    zip1 v8.2d, v2.2d, v3.2d
+    zip2 v9.2d, v2.2d, v3.2d
+    stp q8, q9, [x3, #32]
 .endif
 .if \pairs >= 3
-    mx_pair v4, v5
+    zip1 v8.2d, v4.2d, v5.2d
+    zip2 v9.2d, v4.2d, v5.2d
+    stp q8, q9, [x3, #64]
 .endif
 .if \pairs >= 4
-    mx_pair v6, v7
-.endif
-    subs x2, x2, #17
-    b.ne 2b
-    stp q0, q1, [x3]
-.if \pairs >= 2
-    stp q2, q3, [x3, #32]
-.endif
-.if \pairs >= 3
-    stp q4, q5, [x3, #64]
-.endif
-.if \pairs >= 4
-    stp q6, q7, [x3, #96]
+    zip1 v8.2d, v6.2d, v7.2d
+    zip2 v9.2d, v6.2d, v7.2d
+    stp q8, q9, [x3, #96]
 .endif
     ldp d12, d13, [sp, #32]
     ldp d10, d11, [sp, #16]
