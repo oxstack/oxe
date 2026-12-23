@@ -15,19 +15,14 @@ entry fitq_sdot
  sdot v1.4s,v19.16b,v0.4b[3]
  str q1,[x9],64
 .endm
- .irp count,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1
-Ldot_\count:
- single
- .endr
-Ldot_0:
- br x15
-Ldot_offsets:
- .irp count,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16
- .long Ldot_\count-Ldot_offsets
- .endr
-.macro dual_single
+.macro dual_single init=0
  ldr q0,[x8],136
+.if \init
+ movi v1.4s,#0
+ movi v2.4s,#0
+.else
  ldp q1,q2,[x9]
+.endif
  sdot v1.4s,v16.16b,v0.4b[0]
  sdot v2.4s,v20.16b,v0.4b[0]
  sdot v1.4s,v17.16b,v0.4b[1]
@@ -38,21 +33,21 @@ Ldot_offsets:
  sdot v2.4s,v23.16b,v0.4b[3]
  stp q1,q2,[x9],64
 .endm
- .irp count,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,dot
-Ldual_\count:
- dual_single
- .endr
-Ldual_0:
- br x15
- // For eight tokens interleave two independent dot chains per bank.
- // The base of each scratch pair advances only after both stores.
-.p2align 5
-Ldual_pairs:
- .rept 4
+.macro dual_pair init=0
  ldr q0,[x8],136
+.if \init
+ movi v1.4s,#0
+ movi v2.4s,#0
+.else
  ldp q1,q2,[x9]
+.endif
  ldr q3,[x8],136
+.if \init
+ movi v4.4s,#0
+ movi v5.4s,#0
+.else
  ldp q4,q5,[x9,#64]
+.endif
  sdot v1.4s,v16.16b,v0.4b[0]
  sdot v2.4s,v20.16b,v0.4b[0]
  sdot v4.4s,v16.16b,v3.4b[0]
@@ -71,12 +66,61 @@ Ldual_pairs:
  sdot v5.4s,v23.16b,v3.4b[3]
  stp q4,q5,[x9,#64]
  stp q1,q2,[x9],128
+.endm
+
+.macro dot_pair
+ ldr q0,[x8],136
+ ldr q1,[x9]
+ ldr q3,[x8],136
+ ldr q4,[x9,#64]
+ sdot v1.4s,v16.16b,v0.4b[0]
+ sdot v4.4s,v16.16b,v3.4b[0]
+ sdot v1.4s,v17.16b,v0.4b[1]
+ sdot v4.4s,v17.16b,v3.4b[1]
+ sdot v1.4s,v18.16b,v0.4b[2]
+ sdot v4.4s,v18.16b,v3.4b[2]
+ sdot v1.4s,v19.16b,v0.4b[3]
+ sdot v4.4s,v19.16b,v3.4b[3]
+ str q4,[x9,#64]
+ str q1,[x9],128
+.endm
+// Odd widths end with one independent token.
+.macro chains name,one,two
+.p2align 5
+ .irp count,16,14,12,10,8,6,4,2
+\name\()_\count:
+ \two
  .endr
+\name\()_0:
  br x15
-Ldual_offsets:
- .irp count,0,dot,2,3,4,5,6,7,pairs,9,10,11,12,13,14,15,16
- .long Ldual_\count-Ldual_offsets
+ .irp count,15,13,11,9,7,5,3
+\name\()_\count:
+ \two
  .endr
+\name\()_1:
+ \one
+ br x15
+.p2align 5
+\name\()_short3:
+ \one
+\name\()_short2:
+ \one
+ \one
+ br x15
+\name\()_offsets:
+ .irp count,0,1,short2,short3,4,5,6,7,8,9,10,11,12,13,14,15,16
+ .long \name\()_\count-\name\()_offsets
+ .endr
+.endm
+chains Ldot,single,dot_pair
+chains Ldual,dual_single,dual_pair
+.macro first_one
+ dual_single 1
+.endm
+.macro first_pair
+ dual_pair 1
+.endm
+chains Linit,first_one,first_pair
 #ifdef __APPLE__
 #define STRIP _fitq_strip_sdot
 #else

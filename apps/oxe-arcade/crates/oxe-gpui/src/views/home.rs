@@ -198,6 +198,7 @@ impl OxeArcadeView {
                     .child(meter(ratio, p.phosphor))
                     .child(label(ram, NIGHT.secondary))
                     .child(label(residency(local), NIGHT.secondary))
+                    .children(accelerator_status(local).map(|s| label(s, NIGHT.secondary)))
                     .children(hexagon_status(local).map(|s| label(s, NIGHT.secondary)))
                     .children(throughput_status(local).map(|text| {
                         let color = match throughput(local)["phase"].as_str() {

@@ -507,6 +507,7 @@ impl Host {
                     .zip(available_bytes)
                     .map(|(t, a)| t.saturating_sub(a)),
                 available_accelerators,
+                adreno_vulkan: profiles::adreno_vulkan(),
                 engine: Default::default(),
             },
             model: None,

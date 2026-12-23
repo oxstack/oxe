@@ -1645,7 +1645,7 @@ fn main() {
             let eng = server::fitq_engine::Native::open(
                 model.as_ref(),
                 n_ctx,
-                (qwen4_decode, qwen4_batch),
+                prepare.fitq_threads(qwen4_decode, qwen4_batch),
                 mode,
                 fitq_preverified,
                 depth,
@@ -2276,7 +2276,9 @@ fn main() {
             });
             let (qwen4_threads, qwen4_threads_batch) = qwen4_thread_settings(
                 (decode, prefill),
-                team.as_ref().filter(|_| prepare.placed).map(Vec::len),
+                team.as_ref()
+                    .filter(|_| prepare.placed.is_some())
+                    .map(Vec::len),
                 flash_threads_set.then_some(flash_threads).or(qwen4_decode),
                 flash_threads_batch_set
                     .then_some(flash_threads_batch)

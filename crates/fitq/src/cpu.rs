@@ -54,7 +54,9 @@ mod native {
         match code {
             CodeId::Fq2p5 | CodeId::Fq3p5 => t >= 8,
             CodeId::Fq2 | CodeId::Fq3 | CodeId::Fq4 | CodeId::T1p5 => t >= 4,
-            CodeId::Plain8 => t >= 3,
+            // On X Plus the unpaired fifth token still costs more than SDOT.
+            CodeId::Fq4p5 | CodeId::Fq5 | CodeId::Fq5p5 | CodeId::Fq6 => t == 4 || t >= 6,
+            CodeId::Plain8 => t >= 4,
             _ => false,
         }
     }

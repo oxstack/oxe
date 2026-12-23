@@ -8,6 +8,8 @@ pub struct HardwareSnapshot {
     pub used_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
     pub available_accelerators: Vec<String>,
+    #[serde(default)]
+    pub adreno_vulkan: Option<String>,
     #[serde(flatten)]
     pub engine: EngineTelemetry,
 }
@@ -44,6 +46,10 @@ pub struct ControlStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HexagonV73 {
     pub hmx_w4a8: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitq_hmx: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w8a8: Option<bool>,
     pub dsa: bool,
     pub vtcm_draft: bool,
 }

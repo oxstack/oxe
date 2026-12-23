@@ -2,6 +2,29 @@
 // x0 tile, x1 token-major Activation128 + phase offset, x2 token-major
 // [T,16] i32 partials, x3 T, w4 CodeId, x5 plain8 row stride.
 // Keep v8-v15 untouched. v16..19 hold four rows, one vector per phase.
+.macro wide_windows a,b,c,d
+ // T3: six words ABCDEF and the previous word G. Interleave
+ // GACD, ABDE and BCEF, then splice the alternating 48-bit banks.
+ ld3 {v0.2s,v1.2s,v2.2s},[x0],24
+ ext v3.8b,v31.8b,v2.8b,#4
+ mov v31.8b,v2.8b
+ zip1 v4.4s,v3.4s,v0.4s
+ zip1 v3.4s,v0.4s,v1.4s
+ zip1 v5.4s,v1.4s,v2.4s
+ ushl v\a\().4s,v4.4s,v28.4s
+ ushl v0.4s,v3.4s,v29.4s
+ ushl v6.4s,v4.4s,v25.4s
+ ushl v1.4s,v3.4s,v30.4s
+ ushl v\d\().4s,v3.4s,v25.4s
+ ushl v2.4s,v5.4s,v30.4s
+ orr v\a\().16b,v\a\().16b,v0.16b
+ orr v6.16b,v6.16b,v1.16b
+ orr v\d\().16b,v\d\().16b,v2.16b
+ ushr v\b\().4s,v\d\().4s,#24
+ sli v\b\().4s,v6.4s,#8
+ ushr v\c\().4s,v\d\().4s,#12
+ sli v\c\().4s,v6.4s,#20
+.endm
 .macro windows b,f
 .if \b == 8
  ldr q19,[x0],16
@@ -27,32 +50,16 @@
  orr v19.16b,v19.16b,v1.16b
  orr v20.16b,v20.16b,v0.16b
 .else
- // T3: six words ABCDEF and the previous word G. Interleave
- // GACD, ABDE and BCEF, then splice the alternating 48-bit banks.
- ld3 {v0.2s,v1.2s,v2.2s},[x0],24
- ext v3.8b,v31.8b,v2.8b,#4
- mov v31.8b,v2.8b
- zip1 v4.4s,v3.4s,v0.4s
- zip1 v3.4s,v0.4s,v1.4s
- zip1 v5.4s,v1.4s,v2.4s
- ushl v16.4s,v4.4s,v28.4s
- ushl v0.4s,v3.4s,v29.4s
- ushl v20.4s,v4.4s,v25.4s
- ushl v1.4s,v3.4s,v30.4s
- ushl v19.4s,v3.4s,v25.4s
- ushl v2.4s,v5.4s,v30.4s
- orr v16.16b,v16.16b,v0.16b
- orr v20.16b,v20.16b,v1.16b
- orr v19.16b,v19.16b,v2.16b
+ wide_windows 16,17,18,19
 .endif
 .if \b != 12
  ushr v16.4s,v19.4s,#(3*\b)
  sli v16.4s,v20.4s,#(32-3*\b)
-.endif
  ushr v17.4s,v19.4s,#(2*\b)
  sli v17.4s,v20.4s,#(32-2*\b)
  ushr v18.4s,v19.4s,#\b
  sli v18.4s,v20.4s,#(32-\b)
+.endif
 .endm
 
 // Deinterleave planar fine words into v20..v23, one byte per weight.
@@ -261,9 +268,9 @@ Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
 .macro select_dot
  adr x8,Ldot_offsets
  adr x9,Ldual_offsets
- // Dual decoders in Ldispatch: 0..4, 7..9, 13..14, 16..18.
- mov w10,#0x639f
- movk w10,#7,lsl #16
+ // Dual decoders in Ldispatch: 0..20.
+ mov w10,#0xffff
+ movk w10,#31,lsl #16
  lsr w10,w10,w4
  tst w10,#1
  csel x8,x9,x8,ne
@@ -358,13 +365,13 @@ Ldispatch:
  dual_kernel Lfq3,8,32,2,1
  dual_kernel Lfq35,6,24,2,2
  dual_kernel Lfq4,8,32,3,2
- kernel Lfq45,10,2,3,1,4,0
- kernel Lfq5,8,3,3,4,7,128
+ dual_kernel Lfq45,10,32,3,2
+ dual_kernel Lfq5,8,32,3,3
  dual_kernel Lfq55,6,24,3,4
  dual_kernel Lfq6,8,32,4,4
- kernel Lt2,8,0,0,1,0,128
- kernel Lt25,10,0,0,1,0,128
- kernel Lt3,12,0,0,1,0,128
+ dual_kernel Lt2,8,32,0,0
+ dual_kernel Lt25,10,32,0,0
+ dual_kernel Lt3,12,32,0,0
  dual_kernel Lt6,8,32,3,4
 Lplain_init:
  movi v27.16b,#128

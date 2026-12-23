@@ -49,6 +49,9 @@ ureq = { workspace = true, features = ["rustls"] }
 name = "oxe"
 path = "src/bin/oxe.rs"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+
 [dev-dependencies]
 image-spec = { path = "../image-spec" }
 tokio = { version = "1.54.1", features = ["test-util"] }

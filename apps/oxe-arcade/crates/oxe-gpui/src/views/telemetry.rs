@@ -35,6 +35,26 @@ pub(super) fn latin_status(local: &Json) -> Option<String> {
     ))
 }
 
+pub(super) fn accelerator_status(local: &Json) -> Option<String> {
+    let hw = &local["hardware"];
+    let mut parts = Vec::new();
+    for (key, label) in [
+        ("fitq_hmx", "FITQ2 prompts"),
+        ("w8a8", "8-bit compute (W8A8)"),
+    ] {
+        if let Some(yes) = hw["hexagon_v73"][key].as_bool() {
+            parts.push(format!(
+                "{label} {}",
+                if yes { "available" } else { "unavailable" }
+            ));
+        }
+    }
+    if let Some(name) = hw["adreno_vulkan"].as_str() {
+        parts.push(format!("GPU compute · {name} (Vulkan)"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 pub(super) fn hexagon_status(local: &Json) -> Option<String> {
     let caps = &local["hardware"]["hexagon_v73"];
     let support = |yes| if yes { "yes" } else { "no" };

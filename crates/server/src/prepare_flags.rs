@@ -7,7 +7,7 @@ pub(super) struct Flags {
     w8: Option<&'static str>,
     attention: Option<&'static str>,
     placement: CpuPlacement,
-    pub placed: bool,
+    pub placed: Option<usize>,
 }
 
 pub(super) fn invalid<T>(message: String) -> T {
@@ -40,6 +40,24 @@ impl Flags {
             _ => return Err(format!("unknown argument {flag}")),
         }
         Ok(())
+    }
+
+    // FITQ pools use the allowed performance cores with CPU 0 last.
+    // Quiet omits that final core. All overrides the default decode cap.
+    #[cfg(any(
+        test,
+        all(feature = "flash", target_os = "linux", target_arch = "aarch64")
+    ))]
+    pub fn fitq_threads(
+        &self,
+        decode: Option<usize>,
+        batch: Option<usize>,
+    ) -> (Option<usize>, Option<usize>) {
+        let Some(n) = self.placed else {
+            return (decode, batch);
+        };
+        let width = |limit: Option<usize>| Some(limit.unwrap_or(n).min(n));
+        (width(decode), width(batch))
     }
 
     pub fn apply(&mut self, npu: bool, cpus: &mut Option<String>) -> Result<(), String> {
@@ -75,11 +93,27 @@ impl Flags {
                         .collect::<Vec<_>>()
                         .join(","),
                 );
-                self.placed = true;
+                self.placed = Some(team.len());
             }
         }
         Ok(())
     }
+}
+
+#[test]
+fn fitq_profile_widths() {
+    let mut flags = Flags::default();
+    assert_eq!(flags.fitq_threads(None, None), (None, None));
+    flags.parse("--oxe-placement", "all").unwrap();
+    flags.apply(false, &mut None).unwrap();
+    let n = sched::online_allowed_cpus().len();
+    assert_eq!(flags.fitq_threads(None, Some(1)), (Some(n), Some(1)));
+    let mut quiet = Flags::default();
+    quiet.parse("--oxe-placement", "quiet").unwrap();
+    let mut cpus = None;
+    quiet.apply(false, &mut cpus).unwrap();
+    let width = cpus.map(|s| s.split(',').count());
+    assert_eq!(quiet.fitq_threads(None, None), (width, width));
 }
 
 #[cfg(test)]

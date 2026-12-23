@@ -7,6 +7,11 @@ Lshort: .long -8,-16,-24,-32
 Lprev:  .long 24,16,8,0
 
 .macro dual_windows b,width,f
+.if \b == 12
+ wide_windows 16,17,18,19
+ wide_windows 20,21,22,23
+ movi v7.4s,#17
+.else
 .if \b == 10
  // Five words per bank. For lane i, concatenate words i and i+1
  // shifted left by 8*(i+1); H uses the same shifts one word earlier.
@@ -80,7 +85,21 @@ Lprev:  .long 24,16,8,0
  bic v18.4s,#255,lsl #24
  bic v22.4s,#255,lsl #24
 .endif
-.if \f == 1
+.endif
+.if \f == 3
+ // Three interleaved fine words per pair of lanes. The high bits
+ // of each word together form the fourth six-bit field.
+ ld3 {v0.4s,v1.4s,v2.4s},[x6],48
+ zip1 v4.4s,v0.4s,v2.4s
+ zip2 v6.4s,v0.4s,v2.4s
+ ushr v0.16b,v0.16b,#6
+ ushr v3.16b,v1.16b,#6
+ sli v0.16b,v3.16b,#2
+ ushr v2.16b,v2.16b,#6
+ sli v0.16b,v2.16b,#4
+ zip1 v5.4s,v1.4s,v0.4s
+ zip2 v7.4s,v1.4s,v0.4s
+.elseif \f == 1
  ldr q0,[x6],16
  ushr v1.16b,v0.16b,#4
  zip1 v4.4s,v0.4s,v1.4s
@@ -99,8 +118,13 @@ Lprev:  .long 24,16,8,0
 .if \q == 0
  and v2.16b,v0.16b,v26.16b
  and v3.16b,v1.16b,v26.16b
+.if \b == 12
+ mla v0.4s,v2.4s,v7.4s
+ mla v1.4s,v3.4s,v7.4s
+.else
  mla v0.4s,v2.4s,v25.4s
  mla v1.4s,v3.4s,v25.4s
+.endif
  eor v\a\().16b,v0.16b,v27.16b
  eor v\c\().16b,v1.16b,v27.16b
 .else
@@ -122,7 +146,23 @@ Lprev:  .long 24,16,8,0
  add v\a\().16b,v\a\().16b,v0.16b
  add v\c\().16b,v\c\().16b,v1.16b
 .endif
-.if \f == 4
+.if \f == 3
+ shl v\a\().16b,v\a\().16b,#2
+ shl v\c\().16b,v\c\().16b,#2
+.if (\p & 1)
+ ushr v0.16b,v\fa\().16b,#3
+ ushr v1.16b,v\fc\().16b,#3
+ and v0.16b,v0.16b,v29.16b
+ and v1.16b,v1.16b,v29.16b
+.else
+ and v0.16b,v\fa\().16b,v29.16b
+ and v1.16b,v\fc\().16b,v29.16b
+.endif
+ mla v\a\().16b,v0.16b,v29.16b
+ mla v\c\().16b,v1.16b,v29.16b
+ sub v\a\().16b,v\a\().16b,v27.16b
+ sub v\c\().16b,v\c\().16b,v27.16b
+.elseif \f == 4
 .if \b == 6
  // Both Fq5p5 and T6 subtract 128. Fq5p5 needs the shift
  // registers for its 24-bit windows, so form 3*q directly.
@@ -146,6 +186,13 @@ Lprev:  .long 24,16,8,0
  sub v\a\().16b,v\a\().16b,v27.16b
  sub v\c\().16b,v\c\().16b,v27.16b
 .elseif \f == 2
+.if \p == 3
+ // Fold the last fine shift into the byte addition.
+ and v0.16b,v4.16b,v27.16b
+ and v1.16b,v6.16b,v27.16b
+ usra v\a\().16b,v0.16b,#4
+ usra v\c\().16b,v1.16b,#4
+.else
 .if \p == 1
  and v0.16b,v4.16b,v30.16b
  and v1.16b,v6.16b,v30.16b
@@ -162,11 +209,17 @@ Lprev:  .long 24,16,8,0
 .endif
  add v\a\().16b,v\a\().16b,v0.16b
  add v\c\().16b,v\c\().16b,v1.16b
+.endif
 .elseif \f == 1
+.if \p == 3
+ and v0.16b,v4.16b,v30.16b
+ and v1.16b,v6.16b,v30.16b
+.else
  shl v0.16b,v4.16b,#(3-\p)
  shl v1.16b,v6.16b,#(3-\p)
  and v0.16b,v0.16b,v30.16b
  and v1.16b,v1.16b,v30.16b
+.endif
  add v\a\().16b,v\a\().16b,v0.16b
  add v\c\().16b,v\c\().16b,v1.16b
 .endif
@@ -185,7 +238,15 @@ Lprev:  .long 24,16,8,0
  ldr q25,Lk1
  movi v26.16b,#15
 .endif
-.if \b == 10
+.if \b == 12
+ ldr q25,Lwide_left
+ ldr q28,Lfirst_left
+ ldr q29,Lfirst_right
+ ldr q30,Lwide_right
+.elseif \f == 3
+ movi v29.16b,#7
+ movi v27.16b,#128
+.elseif \b == 10
  ldr q28,Lleft
  ldr q29,Lright
 .elseif \b == 6
@@ -207,6 +268,7 @@ Lprev:  .long 24,16,8,0
 .endif
 .elseif \f == 2
  movi v30.16b,#12
+ movi v27.16b,#192
 .elseif \f == 1
  movi v30.16b,#8
 .endif
@@ -217,7 +279,11 @@ Lprev:  .long 24,16,8,0
  prfm pldl1keep,[x0,#112]
 .endif
  add x6,x0,#(8*\b)
+.if \b == 12
+ ldur d31,[x6,#-8]
+.else
  ldur q31,[x6,#-16]
+.endif
 .if \copies == 1
  mov w4,#2
 .endif

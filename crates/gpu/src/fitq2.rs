@@ -448,23 +448,79 @@ impl PendingBatch<'_> {
                     m * stripes * cols,
                 )
             };
-            for (i, row) in src.chunks_exact(cols).enumerate() {
+            let span = if !src.is_empty() && self.plan.panels.len() == 1 && cols == n {
+                src.len()
+            } else {
+                cols
+            };
+            for (i, row) in src.chunks_exact(span).enumerate() {
                 let pos = i * n + start;
                 match &mut out {
-                    Output::Raw(y) => {
-                        for (d, &v) in y[pos..pos + cols].iter_mut().zip(row) {
-                            *d = v as i32
-                        }
-                    }
-                    Output::Scaled(y) => {
-                        for (d, &v) in y[pos..pos + cols].iter_mut().zip(row) {
-                            *d = f32::from_bits(v)
-                        }
-                    }
+                    Output::Raw(y) => read_raw(&mut y[pos..pos + span], row),
+                    Output::Scaled(y) => read_scaled(&mut y[pos..pos + span], row),
                 }
             }
             start += cols;
         }
         Ok(())
+    }
+}
+
+// Generate concrete functions so the bit-copy contract cannot be instantiated
+// for a type with invalid bit patterns.
+macro_rules! readback {
+    ($name:ident, $ty:ty, $convert:expr) => {
+        fn $name(dst: &mut [$ty], src: &[u32]) {
+            assert_eq!(dst.len(), src.len());
+            #[cfg(target_endian = "little")]
+            // SAFETY: both slices have the same length and 32-bit alignment.
+            // Every bit pattern is valid and the exclusive borrow cannot alias src.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().cast::<$ty>(),
+                    dst.as_mut_ptr(),
+                    src.len(),
+                );
+            }
+            #[cfg(target_endian = "big")]
+            for (d, &v) in dst.iter_mut().zip(src) {
+                *d = ($convert)(v);
+            }
+        }
+    };
+}
+readback!(read_raw, i32, |v| v as i32);
+readback!(read_scaled, f32, f32::from_bits);
+
+#[test]
+#[ignore = "CPU readback timing, run in release mode"]
+fn readback_latency() {
+    use std::{hint::black_box, time::Instant};
+    let src: Vec<u32> = (0..64 * 8192).map(|i: u32| i.wrapping_mul(7919)).collect();
+    let mut dst = vec![0.; src.len()];
+    for contiguous in [false, true] {
+        let mut times = [std::time::Duration::ZERO; 101];
+        for t in &mut times {
+            let start = Instant::now();
+            if contiguous {
+                read_scaled(&mut dst, black_box(&src));
+            } else {
+                for (chunk, row) in dst
+                    .as_chunks_mut::<8192>()
+                    .0
+                    .iter_mut()
+                    .zip(black_box(&src).as_chunks::<8192>().0)
+                {
+                    for (d, &v) in chunk.iter_mut().zip(row) {
+                        *d = f32::from_bits(v)
+                    }
+                }
+            }
+            black_box(&dst);
+            *t = start.elapsed();
+        }
+        assert!(src.iter().zip(&dst).all(|(&a, b)| a == b.to_bits()));
+        times.sort();
+        eprintln!("64 x 8192 contiguous={contiguous} {:?}", times[50]);
     }
 }

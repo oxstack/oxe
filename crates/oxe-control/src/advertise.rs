@@ -217,6 +217,8 @@ pub struct HostCapabilities {
     pub npu_fitq_supported: bool,
     pub w4a8_moe_supported: bool,
     pub w8a8_supported: bool,
+    #[serde(default)]
+    pub adreno_vulkan: Option<String>,
     pub kv_quant_supported: bool,
     pub nvme_kv_supported: bool,
 }
