@@ -838,3 +838,132 @@ fn scoped_completion() {
         assert!(allocated() <= before);
     }
 }
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=experimental, run in isolation"]
+fn resident_abba() {
+    unsafe extern "C" {
+        fn nemo_metal_allocated() -> usize;
+        fn nemo_metal_commits() -> usize;
+        fn nemo_metal_growths() -> usize;
+    }
+    assert!(experimental());
+    // SAFETY: reads the initialized device's allocation counter only.
+    let allocated = || unsafe { nemo_metal_allocated() };
+    // SAFETY: read-only counters on the benchmark thread.
+    let commits = || unsafe { nemo_metal_commits() };
+    let growths = || unsafe { nemo_metal_growths() };
+    for (d, l, n, k) in [(2688, 1024, 128, 6), (3072, 768, 512, 10)] {
+        let h = 4096;
+        let mut seed = 99u32;
+        let mut matrix = |rows, cols| {
+            let mut w = crate::weights::bench_decay(rows, cols);
+            for b in w.data.as_chunks_mut::<2>().0 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = half::bf16::from_f32((seed as i32 as f32) * 1e-11).to_le_bytes();
+            }
+            w
+        };
+        let layers: Vec<_> = (0..40)
+            .map(|_| (matrix(l, d), matrix(h, d), matrix(d, h), matrix(d, l)))
+            .collect();
+        // Distinct mappings for every expert. Reuse the bank across layers.
+        let record = fixture(l, h);
+        let mut bank = memmap2::MmapMut::map_anon(record.len() * n).unwrap();
+        for (i, chunk) in bank.chunks_exact_mut(record.len()).enumerate() {
+            chunk.copy_from_slice(&record);
+            chunk[1] = i as u8;
+        }
+        let regs: Vec<Registration> = (0..n).map(|_| Default::default()).collect();
+        let experts: Vec<_> = bank
+            .chunks_exact(record.len())
+            .zip(&regs)
+            .map(|(b, r)| Expert::Resident(b, r))
+            .collect();
+        for m in [1, 4, 5, 6, 7, 8] {
+            let x = inputs(m, d);
+            let mut p = inputs(n, m).concat();
+            kernels_sys::router::sigmoid_in_place(&mut p);
+            let bias = vec![0.; n];
+            // Equal scores span several SIMD lanes and expert stripes.
+            let tied = vec![0.5; n * m];
+            let (_, ties) = stage::route_down(&layers[0].0, &x, &tied, &bias, k).unwrap();
+            assert!(ties
+                .chunks_exact(k)
+                .all(|row| row.iter().copied().eq(0..k as u32)));
+            let norm = vec![1.; l];
+            let mut ranks = vec![];
+            for t in 0..m {
+                let mut order: Vec<_> = (0..n).collect();
+                order.sort_by(|&i, &j| p[j * m + t].total_cmp(&p[i * m + t]));
+                ranks.extend(order[..k].iter().map(|&i| i as u32));
+            }
+            let images: Vec<_> = ranks.iter().map(|&id| experts[id as usize]).collect();
+            let weights = vec![1. / k as f32; m * k];
+            let run = |trial: bool| {
+                let mut times = [0.; 3];
+                let mut outputs = vec![];
+                let initial = commits();
+                for (down, shared, back, up) in &layers {
+                    let start = Instant::now();
+                    let latent = if trial && (5..=7).contains(&m) {
+                        let (y, ids) = stage::route_down(down, &x, &p, &bias, k).unwrap();
+                        assert_eq!(ids, ranks);
+                        y
+                    } else {
+                        down.apply(&x)
+                    };
+                    times[0] += start.elapsed().as_secs_f64();
+                    let start = Instant::now();
+                    let layer = Layer {
+                        experts: &images,
+                        weights: &weights,
+                        x: &latent,
+                        h,
+                    };
+                    let mut a = vec![];
+                    let sum = if trial {
+                        let projection = stage::Projection::new(shared, &x).unwrap();
+                        sweep(&[layer], None, Some((&projection, &mut a)))
+                            .unwrap()
+                            .pop()
+                            .unwrap()
+                    } else {
+                        let y = moe_sweep(&[layer]).unwrap().pop().unwrap();
+                        a = shared.apply(&x);
+                        y
+                    };
+                    for v in a.iter_mut().flatten() {
+                        *v = mxfp4::squared_relu(*v);
+                    }
+                    let r = crate::graph::normalized(sum, &norm);
+                    times[1] += start.elapsed().as_secs_f64();
+                    let start = Instant::now();
+                    let y = if trial && m >= 4 {
+                        stage::merge(back, &a, up, &r).unwrap()
+                    } else {
+                        let mut y = back.apply(&a);
+                        crate::graph::add(&mut y, up.apply(&r));
+                        y
+                    };
+                    times[2] += start.elapsed().as_secs_f64();
+                    outputs.extend(latent.into_iter().chain(y).flatten().map(f32::to_bits));
+                }
+                (outputs, times.map(|t| t * 25.), commits() - initial)
+            };
+            let expected = run(false).0;
+            assert!(run(true).0 == expected, "parity m={m}");
+            let before = allocated();
+            let warmed = growths();
+            for trial in [false, true, true, false].into_iter().cycle().take(12) {
+                let (got, ms, sync) = run(trial);
+                assert!(got == expected);
+                assert_eq!(growths(), warmed);
+                let total = ms.iter().sum::<f64>();
+                let gb = (4 * d * (h + l) + record.len() * m * k) as f64 / 1e6 / total;
+                println!("d={d} m={m} trial={trial} stages={ms:.4?} ms={total:.4} GB/s={gb:.2} CB={sync} delta={}",allocated() as i64-before as i64);
+            }
+            assert_eq!(allocated(), before);
+        }
+    }
+}

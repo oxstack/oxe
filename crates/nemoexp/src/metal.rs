@@ -1,5 +1,6 @@
 //! Scoped, borrowed Metal views with per-matrix no-copy registrations.
 pub(crate) mod dsa;
+pub(crate) mod stage;
 use crate::{
     oxmx4z::{Record, TABLE},
     q8, Batch, Row, NANO,
@@ -187,6 +188,14 @@ pub(crate) fn scoped_sweep(
     layers: &[Layer<'_>],
     overlap: Option<&mut dyn FnMut()>,
 ) -> Option<Vec<Batch>> {
+    sweep(layers, overlap, None)
+}
+
+pub(crate) fn sweep(
+    layers: &[Layer<'_>],
+    overlap: Option<&mut dyn FnMut()>,
+    shared: Option<(&stage::Projection<'_>, &mut Batch)>,
+) -> Option<Vec<Batch>> {
     backend()?;
     if !(1..=28).contains(&layers.len()) {
         return None;
@@ -203,7 +212,7 @@ pub(crate) fn scoped_sweep(
         let m = x.len();
         let d = x.first()?.len();
         if m > 32
-            || !matches!((d, h), (32, 32) | (768, 4096))
+            || !(matches!((d, h), (32, 32) | (768, 4096)) || cfg!(test) && (d, h) == (1024, 4096))
             || x.iter().any(|r| r.len() != d)
             || experts.len() != weights.len()
             || !experts.len().is_multiple_of(m)
@@ -239,6 +248,17 @@ pub(crate) fn scoped_sweep(
             ids: ptr::null_mut(),
         });
         storage.push((images, input, out, d));
+    }
+    // A serial command buffer can also carry the independent shared
+    // projection. Its row pointers and registration live through the join.
+    let destinations: Vec<*mut f32>;
+    if let Some((projection, out)) = shared {
+        if layers.len() != 1 || overlap.is_some() {
+            return None;
+        }
+        *out = projection.output();
+        destinations = out.iter_mut().map(Vec::as_mut_ptr).collect();
+        runs.push(projection.run(destinations.as_ptr().cast_mut().cast()));
     }
     // SAFETY: validated each shape and kept all backing allocations alive
     // through the synchronized submission, with distinct writable outputs.

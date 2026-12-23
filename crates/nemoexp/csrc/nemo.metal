@@ -650,3 +650,30 @@ kernel void nemo_gdp_recurrent(device const float4 *mixed, device const float *a
     }
     for (uint i = 0; i < 4; ++i) state[i * 16] = s[i];
 }
+
+// Keys are ordered FP32 bit patterns of the CPU sigmoid+bias scores.
+// One SIMD group per token. Equal keys select the lower expert ID.
+kernel void nemo_step_topk(device const uint *keys, device uint *ids, constant uint3 &shape,
+                           uint token [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    uint local[16];
+    for (uint j=0; j<shape.x/32; ++j)
+        local[j] = keys[(32*j+lane)*shape.y+token];
+    for (uint i=0; i<shape.z; ++i) {
+        uint best=0, index=0;
+        for (uint j=0; j<shape.x/32; ++j) {
+            if (local[j]>best) {
+                best=local[j];
+                index=32*j+lane;
+            }
+        }
+        uint winner=simd_min(best==simd_max(best) ? index : 0xffffffffu);
+        if (lane==0) ids[token*shape.z+i]=winner;
+        if (index==winner) local[index/32]=0;
+    }
+}
+
+kernel void nemo_residual(device float *shared, device const float *routed,
+                          uint i [[thread_position_in_grid]]) {
+    shared[i] += routed[i];
+}

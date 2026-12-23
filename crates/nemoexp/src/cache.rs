@@ -2256,11 +2256,11 @@ impl Cache {
     pub(crate) fn metal_experts(
         &mut self,
         b: usize,
-        ids: &[usize],
-        weights: &[f32],
+        (ids, weights): (&[usize], &[f32]),
         latent: &[crate::Row],
         mut resident_stats: Option<&mut crate::stats::Stats>,
         overlap: Option<&mut dyn FnMut(&mut crate::stats::Stats)>,
+        shared: Option<(&crate::metal::stage::Projection<'_>, &mut crate::Batch)>,
     ) -> Option<crate::Batch> {
         use crate::metal::Expert;
         let base = b * self.s.experts;
@@ -2279,20 +2279,17 @@ impl Cache {
                 }
             })
             .collect::<Option<Vec<_>>>()?;
+        let layer = crate::metal::Layer {
+            experts: &images,
+            weights,
+            x: latent,
+            h: self.s.hidden,
+        };
         let result = if let Some(work) = overlap {
             let stats = resident_stats.as_deref_mut()?;
-            crate::metal::scoped_sweep(
-                &[crate::metal::Layer {
-                    experts: &images,
-                    weights,
-                    x: latent,
-                    h: self.s.hidden,
-                }],
-                Some(&mut || work(stats)),
-            )?
-            .pop()?
+            crate::metal::scoped_sweep(&[layer], Some(&mut || work(stats)))?.pop()?
         } else {
-            crate::metal::moe(&images, weights, latent, self.s.hidden)?
+            crate::metal::sweep(&[layer], None, shared)?.pop()?
         };
         let Some(stats) = resident_stats else {
             return Some(result);

@@ -17,22 +17,39 @@ using Packed = uint4b_format;
 #else
 using Packed = uint8_t;
 #endif
+// Reduce each 64-element group once for the entire N grid. Four SIMD
+// groups per threadgroup publish four independent FP32 sums. The serial
+// encoder orders the matmul after this dispatch without tile barriers.
+kernel void nax_activation_sums(device const half *a [[buffer(0)]],
+                                device float *sums [[buffer(6)]],
+                                constant uint *shape [[buffer(5)]],
+                                uint2 tile [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    uint g = tile.x * 4 + sg, groups = shape[2] / 64;
+    if (g >= groups) return;
+    ulong i = ulong(tile.y) * groups + g;
+    ulong base = i * 64 + lane;
+    float sum = simd_sum(float(a[base]) + float(a[base+32]));
+    if (lane == 0) sums[ulong(g)*shape[0]+tile.y] = sum;
+}
+
 // Dispatch (N/64, ceil(M/32)) threadgroups of 128 threads.
-kernel void nax_direct(device const half *a [[buffer(0)]],
-                       device const uchar *w [[buffer(1)]],
+kernel void nax_direct(device half *a [[buffer(0)]],
+                       device uchar *w [[buffer(1)]],
                        device const float *s [[buffer(2)]],
                        device const float *b [[buffer(3)]],
                        device float *y [[buffer(4)]],
                        constant uint *shape [[buffer(5)]],
-                       uint2 tile [[threadgroup_position_in_grid]],
-                       uint tid [[thread_index_in_threadgroup]]) {
+                       device const float *sums [[buffer(6)]],
+                       uint2 tile [[threadgroup_position_in_grid]]) {
     uint n = shape[1], k = shape[2], groups = k / 64;
     uint row = tile.y * 32, col = tile.x * 64;
     if (row >= shape[0] || col >= n) return;
     uint rows = min(32u, shape[0] - row);
-    auto x = tensor<device const half, dextents<int,2>, tensor_inline>(
+    auto x = tensor<device half, dextents<int,2>, tensor_inline>(
         a + ulong(row)*k, dextents<int,2>{int(k),int(rows)}, array<int,2>{1,int(k)});
-    auto q = tensor<device const Packed, dextents<int,2>, tensor_inline>(
+    auto q = tensor<device Packed, dextents<int,2>, tensor_inline>(
         w + ulong(col)*(k/(8/OXE_BITS)), dextents<int,2>{int(k),64}, array<int,2>{1,int(k)});
     constexpr auto desc = matmul2d_descriptor(32,64,64,false,true,false,
                                              matmul2d_descriptor::mode::multiply);
@@ -41,14 +58,7 @@ kernel void nax_direct(device const half *a [[buffer(0)]],
     using Q = decltype(q.slice<64,64>(0,0));
     auto part = op.get_destination_cooperative_tensor<X,Q,float>();
     auto total = op.get_destination_cooperative_tensor<X,Q,float>();
-    threadgroup float sums[32];
     for (uint g=0; g<groups; ++g) {
-        if (tid < rows) {
-            float sum = 0;
-            for (uint j=0; j<64; ++j) sum += float(a[ulong(row+tid)*k + g*64+j]);
-            sums[tid] = sum;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         auto left = x.slice<64,dynamic_extent>(int(g*64),0);
         auto right = q.slice<64,64>(int(g*64),0);
         op.run(left,right,part);
@@ -60,13 +70,12 @@ kernel void nax_direct(device const half *a [[buffer(0)]],
             if (r >= rows || c >= 64) continue;
             ulong off = ulong(col+c)*groups + g;
             if (g == 0) {
-                total[i] = fma(s[off], part[i], b[off] * sums[r]);
+                total[i] = fma(s[off], part[i], b[off] * sums[ulong(g)*shape[0]+row+r]);
             } else {
-                total[i] = fma(s[off], part[i], fma(b[off], sums[r], total[i]));
+                total[i] = fma(s[off], part[i], fma(b[off], sums[ulong(g)*shape[0]+row+r], total[i]));
             }
             if (g+1 == groups) y[ulong(row+r)*n+col+c] = total[i];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 #else

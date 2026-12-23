@@ -15,10 +15,16 @@ struct Backend {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline[20];
+    id<MTLComputePipelineState> stepTopK, residual;
 };
 static Backend gpu;
 
-// Called exactly once through Rust OnceLock. All dispatch state is call-local.
+// Single-threaded benchmark counters, independent of overlapping callers.
+static thread_local size_t commits, growths;
+extern "C" size_t nemo_metal_commits() { return commits; }
+extern "C" size_t nemo_metal_growths() { return growths; }
+
+// Called exactly once through Rust OnceLock.
 extern "C" bool nemo_metal_init(bool verbose, bool trellis, bool sparseW2) {
     @autoreleasepool {
         gpu.device = MTLCreateSystemDefaultDevice();
@@ -66,6 +72,12 @@ extern "C" bool nemo_metal_init(bool verbose, bool trellis, bool sparseW2) {
                 return false;
             }
         }
+        auto optional = [&](NSString *name) -> id<MTLComputePipelineState> {
+            auto fn = [lib newFunctionWithName:name];
+            return fn ? [gpu.device newComputePipelineStateWithFunction:fn error:nullptr] : nil;
+        };
+        gpu.stepTopK = optional(@"nemo_step_topk");
+        gpu.residual = optional(@"nemo_residual");
         return true;
     }
 }
@@ -128,29 +140,55 @@ struct Run {
     unsigned *ids;
 };
 
-// Bound retained scratch to one slot. Concurrent submissions and sweeps
-// own distinct workspaces until the join, including on early return.
-static std::mutex poolLock;
-static Buffer spare;
-static Buffer acquire(size_t bytes) {
-    {
-        std::lock_guard<std::mutex> lock(poolLock);
-        if (spare && spare.length >= bytes) {
-            Buffer result = spare;
-            spare = nil;
-            return result;
-        }
-    }
-    return [gpu.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-}
-
-static void recycle(Buffer buffer) {
-    std::lock_guard<std::mutex> lock(poolLock);
-    if (spare.length < buffer.length) spare = buffer;
-}
-
+// A submission owns its workspace until completion AND host copy-out.
+// Separate slots keep async expert work independent of dense mixer calls.
+// Contended calls get private storage and never wait for the owner.
 struct Result {
-    Buffer out, winners, scratch;
+    Buffer out, winners, input, routes, extra;
+};
+
+struct Workspace {
+    Result results[28];
+    Buffer temporary;
+    size_t capacity = 0;
+
+    Buffer reserve(Buffer __strong &slot, size_t bytes, const void *src = nullptr) {
+        if (!bytes) return nil;
+        if (slot.length < bytes) {
+            if (bytes > gpu.device.maxBufferLength) return nil;
+            Buffer next = [gpu.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            if (!next) return nil;
+            ++growths;
+            capacity += next.allocatedSize;
+            capacity -= slot.allocatedSize;
+            slot = next;
+        }
+        if (src) memcpy(slot.contents, src, bytes);
+        return slot;
+    }
+};
+
+enum class Slot { Dense, Experts, GDP };
+static std::mutex poolLock;
+static std::unique_ptr<Workspace> pool[3];
+
+struct Lease {
+    const Slot slot;
+    std::unique_ptr<Workspace> work;
+    explicit Lease(Slot s) : slot(s) {
+        {
+            std::lock_guard<std::mutex> lock(poolLock);
+            work = std::move(pool[size_t(slot)]);
+        }
+        if (!work) work.reset(new (std::nothrow) Workspace{});
+    }
+    ~Lease() {
+        // Large offline sweeps may exceed the retained decode budget.
+        if (!work || work->capacity > 64 * 1024 * 1024) return;
+        std::lock_guard<std::mutex> lock(poolLock);
+        auto &idle = pool[size_t(slot)];
+        if (!idle || idle->capacity < work->capacity) idle.swap(work);
+    }
 };
 
 static Buffer registeredBuffer(uintptr_t handle, const void *p, size_t n) {
@@ -158,26 +196,28 @@ static Buffer registeredBuffer(uintptr_t handle, const void *p, size_t n) {
     return mapped && mapped.contents == p && mapped.length >= n ? mapped : shared(p, n);
 }
 
-static bool encode(id<MTLCommandBuffer> cb, const Run &run, Result &result, size_t &staging) {
+static bool encode(id<MTLCommandBuffer> cb, const Run &run, Workspace &ws, Result &result, size_t &staging) {
     if (@available(macOS 15.0, *)) {
         const auto &[op, shape, images, x, nx, y, ny, aux, na, ids] = run;
         const unsigned rows = shape[1], k = shape[2], m = shape[3];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (!enc)
             return false;
-        Buffer out = [gpu.device newBufferWithLength:ny options:MTLResourceStorageModeShared];
+        Buffer out = ws.reserve(result.out, ny);
         // Both supported widths are multiples of 32 floats. Place hidden
         // activations after the router partials in the same allocation.
         size_t partialBytes = ny * k;
-        size_t hiddenBytes = op == 0 ? 4 * rows * k * m : 0;
-        Buffer scratch = op < 2 ? acquire(partialBytes + hiddenBytes) : nil;
+        size_t hiddenBytes = op == 0 ? size_t(4) * rows * k * m : 0;
+        Buffer scratch = op < 2 ? ws.reserve(ws.temporary, partialBytes + hiddenBytes) : nil;
         bool vectorDown = m >= 4;
         Buffer winners =
-            ids ? [gpu.device newBufferWithLength:m * 4 options:MTLResourceStorageModeShared] : nil;
+            ids ? ws.reserve(result.winners, m * 4) : nil;
         // Activations are transient and bounded. Copy them even if the
         // allocator happens to return a page-aligned address.
-        Buffer input = nx ? [gpu.device newBufferWithBytes:x length:nx options:MTLResourceStorageModeShared] : nil;
-        Buffer extra = registeredBuffer(op == 3 ? images->auxiliary : 0, aux, na);
+        Buffer input = ws.reserve(result.input, nx, x);
+        Buffer extra = op == 3 && images->auxiliary
+            ? registeredBuffer(images->auxiliary, aux, na)
+            : (na <= 4 * 1024 * 1024 ? ws.reserve(result.extra, na, aux) : shared(aux, na));
         Buffer weights = nil;
         // Retain indirect resources until completion. Repeated routes
         // in a verify batch share the same mapping.
@@ -200,8 +240,7 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Result &result, size
         if (op == 3) {
             weights = registeredBuffer(images->mapping, images->data, images->bytes);
         } else {
-            weights = [gpu.device newBufferWithLength:sizeof(Route) * k * m
-                                              options:MTLResourceStorageModeShared];
+            weights = ws.reserve(result.routes, sizeof(Route) * k * m);
             auto *r = static_cast<Route *>(weights.contents);
             for (unsigned i = 0; r && i < k * m; ++i) {
                 auto &a = images[i];
@@ -227,8 +266,7 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Result &result, size
         [enc setBytes:shape length:16 atIndex:3];
         [enc setBuffer:extra offset:0 atIndex:4];
         if (op == 3 && (k == 4 || k == 5)) {
-            Buffer nz = [gpu.device newBufferWithLength:(shape[0] + 8) * sizeof(uint16_t)
-                                                options:MTLResourceStorageModePrivate];
+            Buffer nz = ws.reserve(ws.temporary, (shape[0] + 8) * sizeof(uint16_t));
             if (!nz || !gpu.pipeline[17] || !gpu.pipeline[18]) {
                 [enc endEncoding];
                 return false;
@@ -270,7 +308,6 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Result &result, size
                 threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
         }
         [enc endEncoding];
-        result = {out, winners, scratch};
         return true;
     }
     return false;
@@ -295,6 +332,7 @@ struct Completion {
         }];
         pending = true;
         [cb commit];
+        ++commits;
         return true;
     }
 
@@ -305,20 +343,72 @@ struct Completion {
     ~Completion() { drain(); }
 };
 
+// Two dependency boundaries: routing before the expert lookup, and
+// residual merge after the CPU's exact tanhf and normalization.
+extern "C" bool nemo_metal_stage(const Run *runs, const unsigned *keys,
+                                  unsigned experts, unsigned k, unsigned *ids) {
+    @autoreleasepool {
+        Lease lease(Slot::Dense);
+        if (!lease.work) return false;
+        auto &ws = *lease.work;
+        auto cb = [gpu.queue commandBuffer];
+        if (!cb) return false;
+        unsigned m = runs[0].shape[3];
+        size_t staging = 0;
+        for (unsigned i = 0; i < (keys ? 1u : 2u); ++i)
+            if (!encode(cb, runs[i], ws, ws.results[i], staging)) return false;
+        auto enc = [cb computeCommandEncoder];
+        if (!enc) return false;
+        auto &r = ws.results[0];
+        if (keys) {
+            Buffer scores = ws.reserve(r.routes, m * experts * 4, keys);
+            Buffer ranks = ws.reserve(r.winners, m * k * 4);
+            if (!scores || !ranks || gpu.stepTopK.threadExecutionWidth != 32) {
+                [enc endEncoding];
+                return false;
+            }
+            unsigned shape[] = {experts,m,k,0};
+            [enc setComputePipelineState:gpu.stepTopK];
+            [enc setBuffer:scores offset:0 atIndex:0];
+            [enc setBuffer:ranks offset:0 atIndex:1];
+            [enc setBytes:shape length:sizeof(shape) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(m,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        } else {
+            if (!gpu.residual) {
+                [enc endEncoding];
+                return false;
+            }
+            [enc setComputePipelineState:gpu.residual];
+            [enc setBuffer:r.out offset:0 atIndex:0];
+            [enc setBuffer:ws.results[1].out offset:0 atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(runs[0].ny/4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        }
+        [enc endEncoding];
+        Completion completion;
+        if (!completion.submit(cb)) return false;
+        completion.drain();
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        memcpy(runs[0].y, r.out.contents, runs[0].ny);
+        if (keys) memcpy(ids, r.winners.contents, m * k * 4);
+        return true;
+    }
+}
+
 struct Submission {
     id<MTLCommandBuffer> cb;
-    Result results[28];
+    Lease lease;
     Completion completion;
+    explicit Submission(const Run &run) : lease(run.op == 3 ? Slot::Dense : Slot::Experts) {}
 
     bool submit(const Run *runs, size_t count) {
-        if (!count || count > 28)
+        if (!lease.work || !count || count > 28)
             return false;
         cb = [gpu.queue commandBuffer];
         if (!cb)
             return false;
         size_t staging = 0;
         for (size_t i = 0; i < count; ++i)
-            if (!encode(cb, runs[i], results[i], staging))
+            if (!encode(cb, runs[i], *lease.work, lease.work->results[i], staging))
                 return false;
         return completion.submit(cb);
     }
@@ -333,7 +423,7 @@ struct Submission {
             interval[0] = cb.GPUStartTime;
             interval[1] = cb.GPUEndTime;
         }
-        if (results[0].scratch) recycle(results[0].scratch);
+        auto &results = lease.work->results;
         for (size_t i = 0; i < count; ++i) {
             const auto &run = runs[i];
             if (run.op == 3) {
@@ -354,14 +444,16 @@ struct Submission {
 // Synchronous dense and expert calls retain their stack allocation.
 extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
     @autoreleasepool {
-        Submission job{};
+        if (!count) return false;
+        Submission job(*runs);
         return job.submit(runs, count) && job.complete(runs, count, nullptr);
     }
 }
 
 extern "C" Submission *nemo_metal_submit(const Run *runs, size_t count) {
     @autoreleasepool {
-        std::unique_ptr<Submission> job(new (std::nothrow) Submission{});
+        if (!count) return nullptr;
+        std::unique_ptr<Submission> job(new (std::nothrow) Submission(*runs));
         return job && job->submit(runs, count) ? job.release() : nullptr;
     }
 }
@@ -505,20 +597,19 @@ extern "C" bool nemo_metal_gdp(const float *mixed, const float *ab, float *state
             (!recurrent && gpu.pipeline[8].maxTotalThreadsPerThreadgroup < 512))
             return false;
         const size_t ns = 24 * 128 * 64 * sizeof(float), ny = rows * 24 * 64 * sizeof(float);
-        auto copy = [](const float *p, size_t n) {
-            return [gpu.device newBufferWithBytes:p length:n options:MTLResourceStorageModeShared];
-        };
+        Lease lease(Slot::GDP);
+        if (!lease.work) return false;
+        auto &ws = *lease.work;
         size_t nx = rows * 16896 * sizeof(float);
-        Buffer x = shared(mixed, nx);
-        if (!x) x = copy(mixed, nx);
+        Buffer x = recurrent ? nil : shared(mixed, nx);
+        if (!x) x = ws.reserve(ws.results[0].input, nx, mixed);
         unsigned snapshot = prefix != nullptr;
-        // Reuse the single bounded staging slot for short scans only.
+        // Keep short scans in the GDP slot between calls.
         // Keep all state private until the entire command succeeds.
         size_t output = ns * (1 + snapshot);
         size_t gates = output + ny;
         size_t ng = rows * 96 * sizeof(float);
-        Buffer scratch = recurrent ? acquire(gates + ng) :
-            [gpu.device newBufferWithLength:gates + ng options:MTLResourceStorageModeShared];
+        Buffer scratch = ws.reserve(ws.temporary, gates + ng);
         if (!x || !scratch) return false;
         auto bytes = static_cast<uint8_t *>(scratch.contents);
         memcpy(bytes, state, ns);
@@ -550,7 +641,6 @@ extern "C" bool nemo_metal_gdp(const float *mixed, const float *ab, float *state
         if (prefix) memcpy(prefix, bytes + ns, ns);
         memcpy(state, bytes, ns);
         memcpy(out, bytes + output, ny);
-        if (recurrent) recycle(scratch);
         return true;
     }
 }

@@ -899,8 +899,8 @@ fn bench_oxstq2_verify() {
                 2..=4 => 4,
                 _ => 8,
             };
-            for r in 0..m {
-                sp.rows[r * NANO.latent..][..NANO.latent].copy_from_slice(&inputs[r]);
+            for (r, input) in inputs[..m].iter().enumerate() {
+                sp.rows[r * NANO.latent..][..NANO.latent].copy_from_slice(input);
             }
             sp.rows[m * NANO.latent..mp * NANO.latent].fill(0.);
             match mp {
