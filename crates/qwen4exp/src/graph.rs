@@ -519,6 +519,7 @@ kernel_decls! {
     fn fg_ctx_load_compact(c: *mut FgCtx, buf: *const c_void, pos: u32) -> c_int;
     fn fg_ctx_save_recurrent(c: *const FgCtx, buf: *mut c_void);
     fn fg_ctx_restore_recurrent(c: *mut FgCtx, buf: *const c_void, pos: u32) -> c_int;
+    fn fg_step_ragged(ctxs:*mut *mut FgCtx,tokens:*const i32,lengths:*const i32,count:c_int,nth:c_int,logits:*mut *mut f32,kept:*mut i32,hidden:*mut *mut f32)->c_int;
     fn fg_step_multi(ctxs: *mut *mut FgCtx, tokens: *const i32, count: c_int, nth: c_int, logits: *mut *mut f32) -> c_int;
     fn fg_decode_argmax(c: *mut FgCtx, token: i32, n_threads: c_int, fallback: *mut f32, winner: *mut i32) -> c_int;
     fn fg_decode(
@@ -2119,6 +2120,12 @@ impl GraphCtx {
         })
     }
 
+    pub fn peer_pager_config(&self) -> Option<crate::qsa_kv_pager::QsaKvPagerConfig> {
+        self.kv_pager
+            .as_ref()
+            .map(|p| p.with_pager(|kv| kv.config().clone()))
+    }
+
     /// True if this context pages QSA K/V to NVMe while keeping Indexer-K (`pk_l`) in RAM.
     pub fn is_kv_paged(&self) -> bool {
         // SAFETY: valid context.
@@ -2816,6 +2823,80 @@ impl GraphCtx {
             -6 => Err(DECODE_ABORTED.into()),
             _ => Err(format!("fg_step_multi: {rc}")),
         }
+    }
+
+    /// Independent linear chains. Native commit completes before the
+    /// temporary packed graph is released. Only retained logits escape.
+    pub fn step_ragged(
+        contexts: &mut [&mut GraphCtx],
+        chains: &[&[u32]],
+        threads: usize,
+        hidden: &mut [Vec<f32>],
+    ) -> Result<Vec<Vec<Vec<f32>>>, String> {
+        let count = contexts.len();
+        let vocab = crate::model::N_VOCAB;
+        if !(1..=8).contains(&count)
+            || count != chains.len()
+            || (!hidden.is_empty() && hidden.len() != count)
+            || !(1..=i32::MAX as usize).contains(&threads)
+            || chains
+                .iter()
+                .any(|c| !(1..=17).contains(&c.len()) || c.iter().any(|&t| t as usize >= vocab))
+            || chains.iter().map(|c| c.len()).sum::<usize>() > 25
+        {
+            return Err("invalid packed Qwen4 chains".into());
+        }
+        let ids: Vec<_> = chains
+            .iter()
+            .flat_map(|c| c.iter().map(|&id| id as i32))
+            .collect();
+        let lengths: Vec<_> = chains.iter().map(|c| c.len() as i32).collect();
+        let mut ctxs: Vec<_> = contexts
+            .iter_mut()
+            .map(|ctx| {
+                ctx.set_phase_width(ids.len());
+                ctx.c
+            })
+            .collect();
+        let mut logits: Vec<_> = chains.iter().map(|c| vec![0.; c.len() * vocab]).collect();
+        let mut ptrs: Vec<_> = logits.iter_mut().map(Vec::as_mut_ptr).collect();
+        let mut hidden_ptrs = [std::ptr::null_mut(); 8];
+        for (i, h) in hidden.iter_mut().enumerate() {
+            h.resize(contexts[i].h_dim() * chains[i].len(), 0.);
+            hidden_ptrs[i] = h.as_mut_ptr();
+        }
+        let mut keep = [0; 8];
+        // SAFETY: bounded descriptors above, disjoint full output planes,
+        // exclusive contexts, and no retained input or output addresses.
+        let rc = unsafe {
+            fg_step_ragged(
+                ctxs.as_mut_ptr(),
+                ids.as_ptr(),
+                lengths.as_ptr(),
+                count as i32,
+                threads as i32,
+                ptrs.as_mut_ptr(),
+                keep.as_mut_ptr(),
+                if hidden.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    hidden_ptrs.as_mut_ptr()
+                },
+            )
+        };
+        if rc != 0 || lengths.iter().zip(keep).any(|(&n, k)| k < 1 || k > n) {
+            return Err(format!("packed Qwen4 verification failed ({rc})"));
+        }
+        Ok(logits
+            .into_iter()
+            .zip(keep)
+            .map(|(l, k)| {
+                l.chunks_exact(vocab)
+                    .take(k as usize)
+                    .map(<[f32]>::to_vec)
+                    .collect()
+            })
+            .collect())
     }
 
     pub fn decode(

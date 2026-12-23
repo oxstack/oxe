@@ -1,5 +1,13 @@
-//! Linux direct I/O for immutable FITQ shards. No buffered fallback.
+//! Immutable FITQ shards use direct reads on Linux and positional reads on macOS.
+#[cfg(not(feature = "fitq-testkit"))]
 use crate::uring::Ring;
+// The synthetic fixture also runs under emulation without io_uring.
+#[cfg(feature = "fitq-testkit")]
+#[allow(dead_code, unused_imports)]
+#[path = "pread.rs"]
+mod fixture_io;
+#[cfg(feature = "fitq-testkit")]
+use fixture_io::Ring;
 use memmap2::MmapMut;
 use std::{
     collections::HashMap,
@@ -32,10 +40,11 @@ fn invalid() -> Error {
     Error::other("invalid FITQ direct range")
 }
 pub(crate) fn direct(path: &Path) -> Result<File> {
-    File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
-        .open(path)
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_DIRECT | libc::O_NOFOLLOW;
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_NOFOLLOW;
+    File::options().read(true).custom_flags(flags).open(path)
 }
 pub(crate) struct Reader {
     ring: Ring,
@@ -48,6 +57,7 @@ impl Reader {
             buf: Some(MmapMut::map_anon(PAGE)?),
         })
     }
+    #[cfg(target_os = "linux")]
     pub fn read(&mut self, file: &File, offset: u64, len: usize) -> Result<&[u8]> {
         let skip = (offset % 4096) as usize;
         let n = skip

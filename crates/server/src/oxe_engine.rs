@@ -484,7 +484,7 @@ impl OxeEngine {
         let verify_nthreads = verify_pool(&prefill_pool).map_or(0, |p| p.nthreads());
         let batch_max = crate::batch::batch_max_seqs_from_env();
         let batch_rows = if batch_max > 1 && plan.desc.n_recurrent() == 0 {
-            (batch_max * 8).min(model::engine::MAX_BATCH_ROWS)
+            (batch_max * 8).clamp(64, model::engine::MAX_BATCH_ROWS)
         } else {
             0
         };
@@ -2376,8 +2376,10 @@ impl OxeEngine {
         {
             return false;
         }
-        cfg!(target_os = "linux")
-            && self.ubatch == ubatch
+        cfg!(any(
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64")
+        )) && self.ubatch == ubatch
             && self.mtp.is_none()
             && self.nanbeige_spec.is_none()
     }

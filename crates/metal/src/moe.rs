@@ -303,6 +303,15 @@ struct MiniPath {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MiniSpan {
+    kv: *mut u8,
+    base: u32,
+    first: u32,
+    rows: u32,
+}
+
+#[repr(C)]
 struct Mini {
     offsets: [[usize; 15]; 28],
     norm: usize,
@@ -321,6 +330,7 @@ struct Mini {
     hidden: *mut f32,
     top: *mut [u32; 4],
     path: MiniPath,
+    spans: *const MiniSpan,
 }
 
 pub(super) type Inject<'a> = &'a mut dyn FnMut(&[f32]);
@@ -403,6 +413,7 @@ fn layout(plan: &model::plan::Plan, ws: &model::weights::WeightStore) -> Option<
         hidden: std::ptr::null_mut(),
         top: std::ptr::null_mut(),
         path: MiniPath::default(),
+        spans: std::ptr::null(),
     };
     let q4 = Some(QType::Q4K);
     for (l, layer) in plan.layers.iter().enumerate() {
@@ -724,12 +735,27 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
         let n = b.tokens.len();
         let m = &mut self.model;
         let ctx = m.context as usize;
+        let bytes = 28 * 256 * 2 * (ctx + b.stride);
+        let packed = !b.slots.is_empty();
+        let mut end = 0;
+        for slot in b.slots.iter() {
+            if !(1..=32).contains(&slot.rows)
+                || slot.rows > ctx.saturating_sub(slot.base)
+                || slot.kv.len() != bytes
+                || slot.rows > n - end
+                || (0..slot.rows).any(|j| {
+                    b.masks.get(end + j) != Some(&(u32::MAX >> (31 - j)))
+                        || b.pos_ids.get(end + j) != Some(&((slot.base + j) as u32))
+                })
+            {
+                return Err("invalid packed MiniCPM5 slot".into());
+            }
+            end += slot.rows;
+        }
         if n == 0
-            || n > 32
-            || b.base > ctx
-            || n > ctx - b.base
+            || (packed && end != n)
+            || (!packed && (n > 32 || n > ctx.saturating_sub(b.base) || b.kv.len() != bytes))
             || !(ctx..=65536).contains(&b.stride)
-            || b.kv.len() != 28 * 256 * 2 * (ctx + b.stride)
             || b.top.as_ref().is_some_and(|t| t.len() != n)
             || b.logits.len() != n * 130560
             || b.hidden.len() != n * 2048
@@ -738,20 +764,52 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             || b.pos_ids.len() != n
             || b.pos_ids.iter().any(|&p| p >= m.context)
             || b.masks.len() != n
-            || b.masks
-                .iter()
-                .enumerate()
-                .any(|(i, &mask)| mask.leading_zeros() != 31 - i as u32)
+            || !packed
+                && b.masks
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &mask)| mask.leading_zeros() != 31 - i as u32)
         {
             return Err("invalid MiniCPM5 Metal burst".into());
         }
         m.stride = b.stride as u32;
         m.kv = b.kv.as_mut_ptr();
-        let width = if self.batch { 16 } else { 1 };
+        let width = if self.batch || packed { 16 } else { 1 };
+        let mut slot = 0;
+        let mut offset = 0;
         for first in (0..n).step_by(width) {
             let rows = width.min(n - first);
             m.path.base = b.base as u32;
             m.path.first = first as u32;
+            let mut spans = [MiniSpan::default(); 16];
+            if packed {
+                let mut left = rows;
+                for span in &mut spans {
+                    let sl = &mut b.slots[slot];
+                    let take = left.min(sl.rows - offset);
+                    *span = MiniSpan {
+                        kv: sl.kv.as_mut_ptr(),
+                        base: sl.base as u32,
+                        first: offset as u32,
+                        rows: take as u32,
+                    };
+                    offset += take;
+                    if offset == sl.rows {
+                        slot += 1;
+                        offset = 0;
+                    }
+                    left -= take;
+                    if left == 0 {
+                        break;
+                    }
+                }
+                m.kv = spans[0].kv;
+                m.path.base = spans[0].base;
+                m.path.first = spans[0].first;
+                m.spans = spans.as_ptr();
+            } else {
+                m.spans = std::ptr::null();
+            }
             m.path.context = m.context;
             m.path.stride = m.stride;
             m.path.masks[..rows].copy_from_slice(&b.masks[first..first + rows]);

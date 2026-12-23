@@ -4,15 +4,15 @@
 
 pub mod fitq_admission;
 pub mod fitq_draft;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod fitq_engine;
 pub mod fitq_experts;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fitq_engine::FitqQwen4Engine;
 pub mod fitq_model;
 #[cfg(feature = "npu-prefill")]
 pub mod fitq_npu_prefill;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod fitq_ple;
 pub mod fitq_tokenizer;
 pub mod overlap;

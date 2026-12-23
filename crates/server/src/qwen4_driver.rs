@@ -12,6 +12,53 @@ pub(crate) trait ChatState {
     fn logits(&self) -> &[f32];
 }
 
+pub(crate) struct Chain {
+    pub tokens: Vec<u32>,
+    pub neural: usize,
+}
+
+pub(super) fn propose(
+    slot: &mut ActiveSlot,
+    pos: usize,
+    ctx: usize,
+    limits: (usize, usize),
+) -> Chain {
+    let anchor = slot.pending_tok.expect("active slot");
+    let cap = limits
+        .0
+        .min(16)
+        .min(slot.gp.spec_depth.unwrap_or(usize::MAX))
+        .min(ctx.saturating_sub(pos + 1))
+        .min(
+            usize::try_from(slot.gp.n_predict)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(slot.n_decoded + 1),
+        );
+    let mut tokens = vec![];
+    if cap > 0 && slot.greedy_spec_ok() {
+        let sam = &mut slot.primary_draft.sam;
+        // A primary may have stepped alone before a peer arrived.
+        if sam.len() < slot.prompt.len() {
+            sam.extend_slice(&slot.prompt);
+        }
+        sam.extend_slice(&slot.tokens[sam.len() - slot.prompt.len()..slot.tokens.len() - 1]);
+        sam.try_draft(anchor, 6, 1, cap, &mut tokens);
+        tokens.insert(0, anchor);
+        let neural = if tokens.len() == 1 {
+            limits.1.min(cap)
+        } else {
+            0
+        };
+        return Chain { tokens, neural };
+    }
+    Chain {
+        tokens: vec![anchor],
+        neural: 0,
+    }
+}
+
+type Scores = Vec<Vec<Vec<f32>>>;
+
 pub(crate) trait BatchEngine: Engine {
     type Chat: ChatState + 'static;
     fn continuous_cpu(&self) -> bool;
@@ -22,7 +69,29 @@ pub(crate) trait BatchEngine: Engine {
     fn fork_chats(&self, count: usize, _limit: usize) -> EngineResult<Vec<Self::Chat>>;
     fn new_chat(&self) -> EngineResult<Self::Chat>;
     fn chat_prefill(&self, chat: &mut Self::Chat, tokens: &[u32], last: bool) -> EngineResult<()>;
-    fn chat_step<'a>(
+    fn reset_after_batch(&self) -> bool {
+        false
+    }
+    fn neural_depth(&self) -> usize {
+        0
+    }
+    fn row_limit(&self) -> usize {
+        64
+    }
+    fn ragged(&self) -> bool {
+        false
+    }
+    /// Return one full target row per committed input. Include the first
+    /// correction, excluding every speculative row after it.
+    fn chat_step(
+        &mut self,
+        _primary: bool,
+        _peers: &mut [&mut Self::Chat],
+        _chains: &mut [Chain],
+    ) -> EngineResult<Scores> {
+        Err(EngineError("ragged verification unavailable".into()))
+    }
+    fn chat_decode<'a>(
         &mut self,
         primary: Option<u32>,
         peers: impl Iterator<Item = (&'a mut Self::Chat, u32)>,
@@ -59,6 +128,32 @@ pub(super) fn emit(
     let (t, probs, _, _) = slot.sample_from_logits(logits);
     slot.pending_tok = Some(t);
     slot.accept_token(tok, t, probs, pos, ctx, watchdog, false)
+}
+
+fn emit_verified(
+    slot: &mut ActiveSlot,
+    tok: &Tokenizer,
+    chain: &Chain,
+    rows: &[Vec<f32>],
+    ctx: usize,
+    watchdog: usize,
+) -> Result<bool, GenError> {
+    let pos = slot.prompt.len() + slot.tokens.len() - 1;
+    slot.draft_n += (chain.tokens.len() - 1) as u64;
+    for (i, row) in rows.iter().enumerate() {
+        if !emit(slot, tok, row, pos + i + 1, ctx, watchdog)? {
+            return Ok(false);
+        }
+        if i + 1 < rows.len() {
+            if slot.pending_tok != chain.tokens.get(i + 1).copied() {
+                return Err(GenError::Engine(EngineError(
+                    "inconsistent batch winner".into(),
+                )));
+            }
+            slot.draft_n_accepted += 1;
+        }
+    }
+    Ok(true)
 }
 
 fn finish(slot: ActiveSlot, result: Result<bool, GenError>) {
@@ -108,6 +203,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
             continue;
         };
         let mut primary = Some(slot);
+        let mut reset_primary = false;
         let mut peers: Vec<(ActiveSlot, E::Chat)> = Vec::new();
         let mut joining: Option<Joining<E::Chat>> = None;
         let mut blocked = false;
@@ -212,14 +308,18 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                 let slot = primary.take().unwrap();
                 w.engine.set_cancel(None);
                 w.engine.set_sam_scope(None);
-                cancel_primary(w, &slot);
+                if reset_primary {
+                    w.cache.reset(&mut w.engine);
+                } else {
+                    cancel_primary(w, &slot);
+                }
                 finish(slot, Err(GenError::Cancelled));
             }
             for (slot, _) in peers.extract_if(.., |(s, _)| s.gp.cancelled()) {
                 blocked = false;
                 finish(slot, Err(GenError::Cancelled));
             }
-            let result = if peers.is_empty() {
+            let result = if peers.is_empty() && (!reset_primary || primary.is_none()) {
                 let Some(slot) = primary.as_mut() else {
                     continue;
                 };
@@ -227,6 +327,9 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
             } else {
                 w.engine.set_cancel(None);
                 w.engine.set_decode_mode(FastMode::Strict);
+                // Packed verification skips single-stream DFlash taps. Keep
+                // the remaining tail on the target and retire the stale draft.
+                reset_primary |= primary.is_some() && w.engine.reset_after_batch();
                 let token = primary.as_ref().and_then(|s| s.pending_tok);
                 let pos = w.engine.n_past();
                 #[cfg(test)]
@@ -234,51 +337,123 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     peers.len() + usize::from(token.is_some()),
                     Ordering::Relaxed,
                 );
-                let rows = peers.iter_mut().map(|(s, c)| (c, s.pending_tok.unwrap()));
-                let logits = match w.engine.chat_step(token, rows) {
-                    Ok(row) => row,
-                    Err(e) => {
-                        for (s, _) in peers.drain(..) {
-                            finish(s, Err(GenError::Engine(EngineError(e.0.clone()))));
-                        }
-                        if let Some(s) = primary.take() {
-                            finish(s, Err(GenError::Engine(e)));
-                        }
-                        w.engine.set_sam_scope(None);
-                        w.cache.reset(&mut w.engine);
-                        continue;
-                    }
+                let b = peers.len() + usize::from(token.is_some());
+                let limit = w.engine.row_limit();
+                let mut limits = st.batch.spec.budgets(limit, b);
+                if w.engine.ragged() && limits.0 > 0 {
+                    let greedy = primary
+                        .iter()
+                        .chain(peers.iter().map(|(s, _)| s))
+                        .filter(|s| s.greedy_spec_ok())
+                        .count();
+                    limits.0 = limit.saturating_sub(b) / greedy.max(1);
+                }
+                limits.1 = limits.1.min(w.engine.neural_depth());
+                let mut chains: Vec<_> = if w.engine.ragged() && limits.0 > 0 {
+                    primary
+                        .iter_mut()
+                        .map(|s| propose(s, pos, ctx, limits))
+                        .chain(
+                            peers
+                                .iter_mut()
+                                .map(|(s, c)| propose(s, c.pos(), ctx, limits)),
+                        )
+                        .collect()
+                } else {
+                    vec![]
                 };
-                #[cfg(test)]
-                if let Some(trace) = &mut w.trace_logits {
-                    if primary.is_some() {
-                        trace.push(logits.to_vec());
+                if chains.iter().any(|c| c.tokens.len() > 1 || c.neural > 0) {
+                    let mut chats: Vec<_> = peers.iter_mut().map(|(_, c)| c).collect();
+                    let scores = match w.engine.chat_step(token.is_some(), &mut chats, &mut chains)
+                    {
+                        Ok(scores) => scores,
+                        Err(e) => {
+                            for (s, _) in peers.drain(..) {
+                                finish(s, Err(GenError::Engine(EngineError(e.0.clone()))));
+                            }
+                            if let Some(s) = primary.take() {
+                                finish(s, Err(GenError::Engine(e)));
+                            }
+                            w.engine.set_sam_scope(None);
+                            w.cache.reset(&mut w.engine);
+                            continue;
+                        }
+                    };
+                    #[cfg(test)]
+                    if let Some(trace) = &mut w.trace_logits {
+                        trace.extend(scores.iter().flatten().cloned());
                     }
-                    for (_, chat) in &peers {
-                        trace.push(chat.logits().to_vec());
-                    }
-                }
-                let primary_result = primary.as_mut().map_or(Ok(true), |s| {
-                    emit(s, &st.tok, logits, pos + 1, ctx, watchdog)
-                });
-                for i in (0..peers.len()).rev() {
-                    let (s, c) = &mut peers[i];
-                    match emit(s, &st.tok, c.logits(), c.pos(), ctx, watchdog) {
-                        Ok(true) => (),
-                        done => {
-                            finish(peers.remove(i).0, done);
-                            blocked = false;
+                    let primary_result = primary.as_mut().map_or(Ok(true), |s| {
+                        emit_verified(s, &st.tok, &chains[0], &scores[0], ctx, watchdog)
+                    });
+                    for i in (0..peers.len()).rev() {
+                        let j = i + usize::from(token.is_some());
+                        match emit_verified(
+                            &mut peers[i].0,
+                            &st.tok,
+                            &chains[j],
+                            &scores[j],
+                            ctx,
+                            watchdog,
+                        ) {
+                            Ok(true) => (),
+                            done => {
+                                finish(peers.remove(i).0, done);
+                                blocked = false;
+                            }
                         }
                     }
+                    primary_result
+                } else {
+                    let rows = peers.iter_mut().map(|(s, c)| (c, s.pending_tok.unwrap()));
+                    let logits = match w.engine.chat_decode(token, rows) {
+                        Ok(row) => row,
+                        Err(e) => {
+                            for (s, _) in peers.drain(..) {
+                                finish(s, Err(GenError::Engine(EngineError(e.0.clone()))));
+                            }
+                            if let Some(s) = primary.take() {
+                                finish(s, Err(GenError::Engine(e)));
+                            }
+                            w.engine.set_sam_scope(None);
+                            w.cache.reset(&mut w.engine);
+                            continue;
+                        }
+                    };
+                    #[cfg(test)]
+                    if let Some(trace) = &mut w.trace_logits {
+                        if primary.is_some() {
+                            trace.push(logits.to_vec());
+                        }
+                        for (_, chat) in &peers {
+                            trace.push(chat.logits().to_vec());
+                        }
+                    }
+                    let primary_result = primary.as_mut().map_or(Ok(true), |s| {
+                        emit(s, &st.tok, logits, pos + 1, ctx, watchdog)
+                    });
+                    for i in (0..peers.len()).rev() {
+                        let (s, c) = &mut peers[i];
+                        match emit(s, &st.tok, c.logits(), c.pos(), ctx, watchdog) {
+                            Ok(true) => (),
+                            done => {
+                                finish(peers.remove(i).0, done);
+                                blocked = false;
+                            }
+                        }
+                    }
+                    primary_result
                 }
-                primary_result
             };
             if !matches!(result, Ok(true)) {
                 let done = primary.take().unwrap();
                 w.engine.set_cancel(None);
                 w.engine.set_sam_scope(None);
                 let committed = w.engine.n_past().saturating_sub(done.prompt.len());
-                if done.cache_live_synced && result.is_ok() && committed <= done.tokens.len() {
+                if reset_primary {
+                    w.cache.reset(&mut w.engine);
+                } else if done.cache_live_synced && result.is_ok() && committed <= done.tokens.len()
+                {
                     w.cache.appended(&done.tokens[..committed]);
                 } else if matches!(result, Err(GenError::Cancelled)) {
                     cancel_primary(w, &done);
@@ -337,7 +512,7 @@ mod tests {
             c.1 = c.0.prefill(t)?.to_vec();
             Ok(())
         }
-        fn chat_step<'a>(
+        fn chat_decode<'a>(
             &mut self,
             primary: Option<u32>,
             peers: impl Iterator<Item = (&'a mut Peer, u32)>,

@@ -823,6 +823,39 @@ fn decode_batch_interleaved_exact_checkpoints() {
                 assert_eq!(checkpoint(e), checkpoint(&solo[i]));
             }
         }
+        for b in [2, 4] {
+            let mut chains = vec![];
+            let mut expected = vec![];
+            for (i, e) in solo.iter_mut().take(b).enumerate() {
+                let mut chain = vec![2 + i as u32];
+                let mut rows = vec![];
+                for j in 0..=i + 1 {
+                    let row = e.decode(chain[j]).unwrap();
+                    let next = crate::engine::winner_row(&row);
+                    rows.push(bits(&row));
+                    if j == i + 1 {
+                        break;
+                    }
+                    if i == 1 && j == 0 {
+                        chain.push((next + 1) % S.vocab as u32);
+                        break;
+                    }
+                    chain.push(next);
+                }
+                chains.push(chain);
+                expected.push(rows);
+            }
+            let mut lanes: Vec<_> = live[..b].iter_mut().collect();
+            let got = Engine::verify_batch(
+                &mut lanes,
+                &chains.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            for (i, rows) in got.iter().enumerate() {
+                assert_eq!(rows.iter().map(bits).collect::<Vec<_>>(), expected[i]);
+                assert_eq!(checkpoint(&live[i]), checkpoint(&solo[i]));
+            }
+        }
         let before: Vec<_> = live.iter().map(checkpoint).collect();
         let mut refs: Vec<_> = live.iter_mut().collect();
         assert!(Engine::decode_batch(&mut refs, &[2, 3, 4, S.vocab as u32]).is_err());

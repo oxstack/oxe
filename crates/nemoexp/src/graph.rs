@@ -618,8 +618,9 @@ pub(crate) fn scan(
         }
     });
 }
-/// One independent recurrence per batch row. KV is append-only until commit.
+/// One independent recurrence per contiguous chain. KV is append-only until commit.
 pub(crate) struct Peer<'a> {
+    pub rows: usize,
     pub bank: &'a [Gdp],
     pub scratch: &'a mut [Gdp],
     pub kv: &'a mut [Kv],
@@ -628,7 +629,12 @@ pub(crate) struct Peer<'a> {
 enum Scan<'a, 'p> {
     Commit,
     Verify(&'a Gdp, &'a mut Vec<Delta>, Option<&'a mut Gdp>),
-    Sessions(&'a Gdp, usize, &'a mut [Peer<'p>]),
+    Sessions(
+        &'a Gdp,
+        usize,
+        &'a mut [Peer<'p>],
+        Option<&'a mut Vec<Delta>>,
+    ),
 }
 
 impl Gdp {
@@ -1141,12 +1147,15 @@ impl Gdp {
             stats.gdp_proj_ns += start.elapsed().as_nanos();
             return Ok(result);
         }
+        let retain = matches!(scan_mode, Scan::Sessions(_, _, _, Some(_)));
         let (base, journal, independent) = match scan_mode {
             Scan::Verify(base, journal, prefix) => (Some((base, prefix)), journal, None),
             Scan::Commit => (None, &mut scratch.committed, None),
-            Scan::Sessions(base, b, peers) => {
-                (None, &mut scratch.committed, Some((base, b, peers)))
-            }
+            Scan::Sessions(base, b, peers, log) => (
+                None,
+                log.unwrap_or(&mut scratch.committed),
+                Some((base, b, peers)),
+            ),
         };
         let start = journal.len();
         append_deltas(w, journal, [raw, k, v, alpha, beta], k_buf, v_buf);
@@ -1155,33 +1164,41 @@ impl Gdp {
         let committed = base.is_none();
         let mut y = gate;
         if let Some((first, b, peers)) = independent {
-            let states = std::iter::once((self, first))
-                .chain(peers.iter_mut().map(|p| (&mut p.scratch[b], &p.bank[b])));
-            for ((state, source), (delta, row)) in states.zip(journal[start..].iter().zip(&mut y)) {
+            let first_len = y.len() - peers.iter().map(|p| p.rows).sum::<usize>();
+            let states = std::iter::once((self, first, first_len)).chain(
+                peers
+                    .iter_mut()
+                    .map(|p| (&mut p.scratch[b], &p.bank[b], p.rows)),
+            );
+            let mut offset = 0;
+            for (state, source, len) in states {
+                let delta = &journal[start + offset..start + offset + len];
+                let row = &mut y[offset..offset + len];
+                offset += len;
                 #[cfg(feature = "npu-prefill")]
                 if let Some(layer) = gdp_hvx {
                     state.decode_hvx(
                         w,
                         s,
-                        std::slice::from_ref(delta),
+                        delta,
                         Some((source, None)),
-                        Some(std::slice::from_ref(row)),
+                        Some(row),
                         &mut scratch.heads,
                         layer,
                         stats,
                     )?;
-                    scatter_heads(&scratch.heads, s, std::slice::from_mut(row));
+                    scatter_heads(&scratch.heads, s, row);
                     continue;
                 }
                 state.decode(
                     w,
                     s,
-                    std::slice::from_ref(delta),
+                    delta,
                     Some((source, None)),
-                    Some(std::slice::from_ref(row)),
+                    Some(row),
                     &mut scratch.heads,
                 );
-                scatter_heads(&scratch.heads, s, std::slice::from_mut(row));
+                scatter_heads(&scratch.heads, s, row);
             }
         } else {
             #[cfg(feature = "npu-prefill")]
@@ -1207,7 +1224,7 @@ impl Gdp {
         let glue = Instant::now();
         // Prefill commits immediately. Speculative rows stay owned by
         // the journal until replay and any server rewind have finished.
-        if committed {
+        if committed && !retain {
             for d in journal.drain(start..) {
                 q_buf.recycle(d.raw);
                 a_buf.recycle(d.decay);
@@ -1840,7 +1857,7 @@ impl Kv {
         w: &Weights,
         s: Shape,
         input: &crate::q8::Shared<'_>,
-        others: &mut [&mut Kv],
+        others: &mut [(&mut Kv, usize)],
     ) {
         if others.is_empty() {
             self.append(w, input);
@@ -1848,10 +1865,19 @@ impl Kv {
         }
         let mut packed = Kv::new(self.mode);
         packed.append(w, input);
-        packed.distribute(
-            s,
-            std::iter::once(self).chain(others.iter_mut().map(|v| &mut **v)),
-        );
+        let width = 2 * packed.words(s.att);
+        let index = packed.index_words(s.idx);
+        let first = packed.rows.len() / width - others.iter().map(|p| p.1).sum::<usize>();
+        let mut offset = 0;
+        for (dst, len) in
+            std::iter::once((self, first)).chain(others.iter_mut().map(|(kv, n)| (&mut **kv, *n)))
+        {
+            dst.rows
+                .extend_from_slice(&packed.rows[offset * width..(offset + len) * width]);
+            dst.index
+                .extend_from_slice(&packed.index[offset * index..(offset + len) * index]);
+            offset += len;
+        }
     }
     pub fn distribute<'a>(&self, s: Shape, dest: impl Iterator<Item = &'a mut Kv>) {
         for ((dst, row), idx) in dest
@@ -1871,7 +1897,7 @@ impl Kv {
         x: &Batch,
         stats: &mut Stats,
         stage: &mut DsaStage,
-        others: &mut [&mut Kv],
+        others: &mut [(&mut Kv, usize)],
         #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
     ) -> Result<Batch> {
         let input = crate::q8::Shared::new(x);
@@ -1882,7 +1908,7 @@ impl Kv {
         let mut iq = vec![];
         let mut proj = vec![];
         let start = Instant::now();
-        if end > s.top || others.iter().any(|kv| kv.len(s) > s.top) {
+        if end > s.top || others.iter().any(|(kv, _)| kv.len(s) > s.top) {
             let mut nq = x.clone();
             for a in &mut nq {
                 norm(a, &w.v["indexer.q_norm"], Some(&w.v["indexer.q_norm.bias"]))
@@ -1929,13 +1955,15 @@ impl Kv {
         iq: &Batch,
         proj: &Batch,
         stats: &mut Stats,
-        others: &[&mut Kv],
+        others: &[(&mut Kv, usize)],
     ) {
         let count = q.len();
         let stride = 2 * s.att;
         let stored = 2 * self.words(s.att);
         let index_words = self.index_words(s.idx);
-        let end = self.len(s);
+        let mut boundary = count - others.iter().map(|p| p.1).sum::<usize>();
+        let mut src = self;
+        let mut next = others.iter();
         #[cfg(nemo_graph_asm)]
         let packed_index = self.mode == crate::KvMode::F16
             && s.idx == 128
@@ -1944,16 +1972,12 @@ impl Kv {
             && proj.iter().all(|r| r.len() == 4);
         let mut pending = Vec::new().into_iter();
         for (t, row) in q.iter_mut().enumerate() {
-            let src: &Kv = if t == 0 || others.is_empty() {
-                self
-            } else {
-                others[t - 1]
-            };
-            let n = if others.is_empty() {
-                end - count + t + 1
-            } else {
-                src.len(s)
-            };
+            if t == boundary {
+                let (kv, len) = next.next().expect("validated session lengths");
+                src = kv;
+                boundary += len;
+            }
+            let n = src.len(s) - (boundary - t - 1);
             if src.mode == crate::KvMode::Tq4 {
                 src.decode_attention_tq4::<false>(s, row, iq.get(t), proj.get(t), n, stats);
                 continue;
@@ -3866,6 +3890,7 @@ impl Graph {
         scratch: &mut [Gdp],
         bank: &[Gdp],
         peers: &mut [Peer<'_>],
+        journal: &mut Journal,
     ) -> Result<Batch> {
         self.stats.prefilling = false;
         let mut streams = self.embed(tokens)?;
@@ -3879,7 +3904,7 @@ impl Graph {
             0..40,
             &mut streams,
             scratch,
-            &mut vec![],
+            journal,
             Some(bank),
             Some(peers),
             false,
@@ -4020,7 +4045,9 @@ impl Graph {
                             &x,
                             &mut self.gdp_buffers,
                             match (base, peers.as_deref_mut()) {
-                                (Some(v), Some(rest)) => Scan::Sessions(&v[b], b, rest),
+                                (Some(v), Some(rest)) => {
+                                    Scan::Sessions(&v[b], b, rest, journal.get_mut(b))
+                                }
                                 (Some(v), None) => Scan::Verify(
                                     &v[b],
                                     &mut journal[b],
@@ -4040,7 +4067,7 @@ impl Graph {
                                 .as_deref_mut()
                                 .unwrap_or_default()
                                 .iter_mut()
-                                .map(|p| &mut p.kv[b])
+                                .map(|p| (&mut p.kv[b], p.rows))
                                 .collect();
                             self.kv[b].run_rows(
                                 w,

@@ -350,6 +350,7 @@ int fg_selftest_compact_idx(int nth);
 int fg_selftest_router_6x8(int nth, double * out4);
 
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
+int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int count,int nth,float **logits,int *kept,float **hidden);
 int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, float ** logits);
 int fg_decode_argmax(fg_ctx * c, int32_t token, int n_threads, float * fallback, int32_t * winner);
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);

@@ -1,6 +1,7 @@
 //! Native Qwen4 causal text graph. Bounded ubatches with independent session KV.
 #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
 mod adreno;
+pub mod batch;
 mod context_copy;
 mod exact;
 mod qsa;
@@ -1335,6 +1336,15 @@ impl<'a> Layer<'a> {
         shared: Option<&[Linear<'_>; 3]>,
         rollback: Option<&mut (Vec<f32>, Vec<f32>)>,
     ) -> Result<()> {
+        self.mix_attention(exec, x, rollback)?;
+        self.feed_forward(exec, x, experts, l, shared)
+    }
+    fn mix_attention(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        x: &mut [f32],
+        rollback: Option<&mut (Vec<f32>, Vec<f32>)>,
+    ) -> Result<()> {
         let (a, inj) = self.attn_mix.mix(exec, x)?;
         ATTENTION.with_borrow_mut(|scratch| {
             match &mut self.attention {
@@ -1347,6 +1357,16 @@ impl<'a> Layer<'a> {
             w[2] = a;
             w[3] = inj;
         });
+        Ok(())
+    }
+    fn feed_forward(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        x: &mut [f32],
+        experts: &mut Experts<'_>,
+        l: usize,
+        shared: Option<&[Linear<'_>; 3]>,
+    ) -> Result<()> {
         let (f, inj) = self.ffn_mix.mix(exec, x)?;
         FFN.with_borrow_mut(|[logits, y, gates, shared_z, shared_out]| {
             shared_z.clear();
@@ -1676,6 +1696,7 @@ pub struct FitqQwen4Engine<'a> {
     last: Vec<f32>,
     pos: usize,
     capacity: usize,
+    owner: std::sync::Arc<()>,
     broken: bool,
     identity: Option<PrefillIdentity>,
     s: Shape,
@@ -1772,6 +1793,7 @@ impl<'a> FitqQwen4Engine<'a> {
             last: Vec::new(),
             pos: 0,
             capacity: LIMIT,
+            owner: std::sync::Arc::new(()),
             broken: false,
             identity: None,
             s,
@@ -2327,6 +2349,10 @@ impl<'a> FitqQwen4Engine<'a> {
         {
             return Err(invalid());
         }
+        let draft = self.draft_ids(exec, token, k)?;
+        self.verify_burst(exec, &draft)
+    }
+    fn draft_ids(&mut self, exec: &mut Executor<'_, '_>, token: u32, k: usize) -> Result<Vec<u32>> {
         let pos = self.pos;
         let mut mtp = self.mtp.take().ok_or_else(invalid)?;
         self.broken = true;
@@ -2365,7 +2391,7 @@ impl<'a> FitqQwen4Engine<'a> {
         self.mtp = Some(mtp);
         let draft = draft?;
         self.last_proposals = draft.len() - 1;
-        self.verify_burst(exec, &draft)
+        Ok(draft)
     }
     /// Time the head and MTP catch-up on the same uncommitted prefix.
     /// Both schedules include preparation, fence waits and inverse rotation.

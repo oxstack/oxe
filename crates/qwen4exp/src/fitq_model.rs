@@ -573,7 +573,7 @@ impl Views<'_> {
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn ple(&self, budget: usize) -> Result<crate::fitq_ple::FitqPle> {
         crate::fitq_ple::FitqPle::open_rows(
             &self

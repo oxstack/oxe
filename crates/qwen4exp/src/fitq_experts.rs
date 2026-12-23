@@ -148,6 +148,7 @@ fn check_threads(n: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, target_os = "linux", feature = "npu-prefill"))]
 fn reserve(space: &mut u64, bytes: u64) -> bool {
     if bytes > *space {
         return false;

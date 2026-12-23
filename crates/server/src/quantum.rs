@@ -180,7 +180,7 @@ impl Round<'_> {
         };
         self.drive(slots, peers, width, telemetry, |group, turn| {
             let primary = group[0].peer.is_none().then(|| group[0].token());
-            let row = engine.chat_step(
+            let row = engine.chat_decode(
                 primary,
                 group.iter_mut().filter_map(|lane| {
                     let t = lane.token();
