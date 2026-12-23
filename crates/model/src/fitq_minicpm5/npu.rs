@@ -125,7 +125,7 @@ impl Buffers {
                     .map_err(Error::other)?;
                 for ((dst, src), b) in y.chunks_exact_mut(n).zip(raw.chunks_exact(n)).zip(group) {
                     for (o, &v) in dst.iter_mut().zip(src) {
-                        *o += v as f32 * (0.5 * b.scale);
+                        *o += code.scale_raw_block(v, b.sum, b.scale);
                     }
                 }
             }
@@ -145,6 +145,7 @@ fn code(m: &Matrix<'_>) -> Result<Code> {
     ensure(m.plan.order == fitq::descriptor::TileOrder::InputMajor)?;
     Ok(match m.plan.code {
         CodeId::Fq2 => Code::Fq2,
+        CodeId::T1p5 => Code::T1p5,
         CodeId::Fq2p5 => Code::Fq2p5,
         CodeId::Fq3 => Code::Fq3,
         CodeId::Fq3p5 => Code::Fq3p5,

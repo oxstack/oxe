@@ -12,7 +12,7 @@ use std::sync::Arc;
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME | --no-fast-alias] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--fitq-preverified (immutable FITQ2 folders with externally verified payloads only)] [--streamed-experts [--hot-experts-bytes N]]
   [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
-  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
+  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|fitq2|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size N (oxe prefill defaults to 256 on CPU, 1024 with NPU)]
   [--oxe-w4a8-moe off|auto|on] [--oxe-w8a8 off|auto|on|2pass|3pass|nofwht]
   [--oxe-npu-attn auto|hybrid|only|off] [--oxe-placement auto|quiet|all]
@@ -1139,14 +1139,13 @@ fn main() {
         }
         i += used;
     }
-    if engine == "fitq2" {
-        eprintln!("FITQ inference backend is selected by directory discovery, not --engine");
-        std::process::exit(2);
-    }
     // Claim a FITQ directory before generic directory or GGUF discovery.
-    if matches!(engine.as_str(), "oxe" | "qwen4") {
+    if matches!(engine.as_str(), "oxe" | "qwen4" | "fitq2") {
         if let Some(path) = model.as_deref() {
             match oxe_control::checkpoint::locate(path.as_ref()) {
+                Ok(None) if engine == "fitq2" => {
+                    prepare_flags::invalid("FITQ2 directory required".into())
+                }
                 Ok(None) => (),
                 Ok(Some(folder))
                     if folder.is_dir()
@@ -1157,7 +1156,7 @@ fn main() {
                         )) =>
                 {
                     engine = "fitq2".into();
-                    prompt_cache = false;
+
                     if multimodal
                         || draft_model.as_deref().is_some_and(|s| s != "none")
                         || mtp_head.is_some()
@@ -1457,13 +1456,14 @@ fn main() {
     let mut tok = if engine == "fitq2" {
         #[cfg(all(feature = "flash", target_os = "linux", target_arch = "aarch64"))]
         {
-            engine_status = Some(
-                serde_json::json!({"format":"fitq2","precision":"a8_verified","streamed_experts":fitq_streamed,"kv":"q4_0"}),
-            );
-            qwen4exp::fitq_tokenizer::load(model.as_ref()).unwrap_or_else(|e| {
+            let (tok, kv) = server::fitq_engine::tokenizer(model.as_ref()).unwrap_or_else(|e| {
                 eprintln!("FITQ inference backend tokenizer: {e}");
                 std::process::exit(1)
-            })
+            });
+            engine_status = Some(
+                serde_json::json!({"format":"fitq2","precision":"a8_verified","streamed_experts":fitq_streamed,"kv":kv}),
+            );
+            tok
         }
         #[cfg(not(all(feature = "flash", target_os = "linux", target_arch = "aarch64")))]
         {
@@ -1614,7 +1614,7 @@ fn main() {
             } else {
                 Resident
             };
-            let npu = match oxe_npu_prefill {
+            let npu = match oxe_npu_prefill.or_else(|| prefill_flag.is_none().then_some("auto")) {
                 Some("auto") => {
                     if cfg!(feature = "npu-device")
                         && model::dflash::probe_npu_device().is_some_and(|info| {

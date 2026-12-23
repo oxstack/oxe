@@ -23,7 +23,7 @@ Call `set_context_copy(true)` before prefill. Pass the pending greedy winner, re
 
 The lookup uses a six-token suffix including the pending winner. It prefers a longer matching prefix and searches again after edits. A candidate needs at least three quarters of the requested window left before it reaches the end of committed history. Verification starts at 16 rows and doubles through 32, 64 and 128 on clean bursts. A miss or rejection resets the ladder. Each batch includes the pending input, so 128 rows verify 127 proposals and predict a bonus. A rejected burst restores recurrent and attention state, then replays the consumed inputs. Full vocabulary scores cost up to 121.25 MiB for 128 rows. The example reports attempts by ladder level, including clipped tails, and accepted proposals.
 
-On a lookup miss the default is one ordinary step. Add `--mtp on --draft-k 3` for native CPU fallback. For resident hybrid verification use `--npu on` without MTP or QFloat. Keep the same executor for prefill and verification. Eligible expert buckets with at least 64 rows can use HMX. Check `decode_fused_commands` separately from prefill. PLE gathers run concurrently with layer zero, so the PLE profile measures the projection and injection work after the join.
+On a lookup miss the default is one ordinary step. Add `--mtp on --draft-k 3` for native CPU fallback. For resident hybrid verification use `--npu on` with or without MTP. Copy verification requires the scaled A8 path. Keep the same executor for prefill and verification. Eligible expert buckets with at least 64 rows can use HMX. Check `decode_fused_commands` separately from prefill. PLE gathers run concurrently with layer zero, so the PLE profile measures the projection and injection work after the join.
 
 ## Dense prefill
 
@@ -34,9 +34,9 @@ With a v73 device and an F13 or newer skeleton, compare the same prompt with and
   --qfloat-min-n 512 --prompt-tokens 1024 --gen-tokens 32 --warmup on
 ```
 
-The threshold controls the output width of FQ6 dense projections for batches of at least 64 tokens. At 512 the 35B graph sends all 140 attention projections to Hexagon. At 1024 the narrow QSA projections can run on CPU while the wide query projection runs on Hexagon. GDN gates can also overlap. The shared expert stays in the MoE schedule. With the flag omitted, Hybrid keeps dense projections on CPU. The standalone Hexagon executor retains Scaled output.
+The threshold controls the output width of FQ6 dense projections for batches of at least 64 tokens. At 512 the 35B graph sends all 140 attention projections to Hexagon. At 1024 the narrow QSA projections can run on CPU while the wide query projection runs on Hexagon. GDN gates can also overlap. The shared expert stays in the MoE schedule. With the flag omitted, Hybrid uses scaled A8 on wide projections and keeps ordered BF16 panels on CPU. The standalone Hexagon executor retains Scaled output.
 
-QFloat rounds differently. The engine tags this prefill state with the selected threshold. Test greedy IDs on each workload before drawing conclusions about agreement with CPU.
+On Linux ARM64, selecting a QFloat width in this example enables the turbo graph, including BF16 HMX and no-history MoE. QFloat rounds differently. The engine tags this prefill state with the selected threshold. Test greedy IDs on each workload before drawing conclusions about agreement with CPU.
 
 ## SVD draft proposals
 
@@ -115,3 +115,68 @@ The F14A K=5 baseline used seven quiet threads and reached 21.73 tok/s at 2.598 
 On the seven-thread CPU path, full-head MTP and K=5 SVD reranking each matched plain greedy decoding on 32/32 IDs for each of the counting, English and Python prompts. The English prompt was `The capital of France is`. The Python prompt was `def square(x):` followed by an indented docstring asking for the square of x. All measured runs reported zero scalar fallbacks.
 
 On eight threads, the 32- and 128-ID K=5 counting runs also matched the corresponding plain CPU outputs in full.
+
+## C2 preview on Snapdragon X Plus
+
+Build the server with `cargo build --release -p server --features flash-npu-device,qwen4exp/fitq-adreno`. With the device runtime and v73 skeleton installed, `--engine fitq2` uses checkpoint discovery, tries device prefill and probes the GPU head when memory allows. Use `--oxe-npu-prefill none` to disable device prefill. MiniCPM5 and Nano use their native target engines and require compatible tokenizer sidecars. Recursive MTP, suffix lookup and the shared BF16 banks apply to Qwen4.
+
+Strict and fast use the same ordered BF16 and scaled A8 graph. Fast keeps exact target verification. Only turbo requests use HMX half rounding, QFloat scaling and no-history fused experts. Turbo snapshots cannot restore into either other mode. The server keeps the CPU panels resident. The additional BF16 allocation is 695.5 MiB in 11 banks plus 128 MiB of scratch, 2 MiB for the optional MTP key and a twelfth 40 MiB bank for PLE when admitted. This uses 17 or 18 slots including FITQ. MTP can use ordered exact BF16 for its key projection in all modes.
+
+### Server checks
+
+A local test-profile server with a 2048-token context and a sibling DSP directory loaded the real checkpoint with accelerator environment variables unset. It reported automatic Hexagon prefill, Adreno enabled and MTP depth five. Under memory pressure it skipped the BF16 banks. With more free RAM it admitted all banks including PLE. Both sessions served strict → turbo → fast → strict requests with a 102-token counting prompt and 12 greedy completion tokens per request. All returned the same text and reported zero cached prompt tokens. Separate fixture tests check that turbo snapshots cannot restore into either exact mode and that continuing or resetting after a rewind agrees with plain decoding.
+
+### Whole-prompt measurements
+
+Linux ARM64, 32 GiB, eight threads on all cores, 2000 µs spin, resident Qwen4-35B-A3B FITQ2 3 bpw. The open ABI v73 skeleton was built at `44d2f1ad`. Each run repeated the counting seed, reset KV and generated 32 IDs. The table shows the second pass with warm weights. These are engine runs with full-head K=5 MTP, unrestricted expert routing and a CPU vocabulary head. Fast is a separate run of the same exact graph as strict. Background compilation overlapped some runs, particularly fast. Differences between strict and fast show run variability.
+
+| Prompt tokens | Strict tok/s | Fast tok/s | Turbo tok/s at min N 512 |
+|---:|---:|---:|---:|
+| 256 | 36.70 | 34.00 | 107.75 |
+| 1024 | 37.71 | 35.08 | 98.23 |
+| 2048 | 36.01 | 34.29 | 98.32 |
+
+All 18 passes reported zero scalar fallbacks. Agreement on this repetitive prompt does not establish numerical equivalence of turbo and strict.
+
+Build the example with `cargo build --release -p qwen4exp --features npu-device,fitq-adreno --example fitq-qwen4`. The following run checks the serial and overlapped schedules on the same prefix, measures sampled decoding, restores the pre-sample state and then runs greedy MTP.
+
+```sh
+target/release/examples/fitq-qwen4 --model "$MODEL" --threads 8 --placement all \
+  --npu on --adreno on --mtp on --draft-k 5 --diagnostics on \
+  --prompt-tokens 256 --gen-tokens 128
+```
+
+### Matched M1 settings
+
+These runs use the same counting seed, sizes, routing limits and width thresholds as the M1 prefill table above. MTP and GPU were disabled for this comparison. C2 adds resident BF16 HMX and no-history MoE to the approximate graph. Each result is one warm pass. The server defaults to width 512 and chooses one routed stripe per 32 rows of the first prompt chunk, rounded up.
+
+| Tokens | Min N | Stripes | M1 tok/s | C2 turbo tok/s | Change |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 512 | 8 | 116.04 | 148.34 | +27.8% |
+| 1024 | 1024 | 32 | 122.28 | 150.22 | +22.9% |
+| 2048 | 512 | 64 | 114.80 | 157.67 | +37.3% |
+
+### Concurrency and rollback
+
+The diagnostic run compared the complete FP32 logit bytes for each pair of schedules after restoring the 256-token prefix. Adreno executes the vocabulary projection in tiles of up to 64 rows. During the first tile, Hexagon computes the ordered BF16 MTP key while CPU workers compute the value and index projections. Times cover the vocabulary head and draft catch-up, including the fence and inverse transform. They exclude the preceding target layers. Each row is one serial measurement followed by one overlapped measurement. The first run before tuning short bursts saved 22.51, 31.02, −6.04, 66.32 and 102.46 ms respectively. The table shows the final run.
+
+| Rows | Serial ms | Overlapped ms | Saved ms |
+|---:|---:|---:|---:|
+| 8 | 48.73 | 21.58 | 27.15 |
+| 16 | 61.95 | 36.22 | 25.73 |
+| 32 | 93.48 | 64.37 | 29.11 |
+| 64 | 175.29 | 122.12 | 53.17 |
+| 128 | 334.59 | 235.67 | 98.92 |
+
+At temperature 0.7 with identical draws, one full-softmax step took 363.47 ms with one CPU worker and 183.39 ms with the eight-worker team. Both selected token 13. Restoring the retained boundary took 10 µs. A synchronous five-input replay took 186.15 ms. The server restores the boundary on stop and defers those inputs until continuation. Reset discards them. The checkpoint copy during verification and replay on continuation still cost time. An earlier run measured 280.64 ms, 96.27 ms, 5 µs and 144.00 ms respectively.
+
+### Greedy K=5 decode
+
+Each run used a 256-token counting prompt and 127 decode steps. Both final configurations accepted 105 of 108 proposals, generated the same 128 IDs as plain greedy decoding after strict hybrid prefill and reported zero scalar fallbacks. The CPU reranking result is the second pass with warm weights. The full-head result follows the diagnostic sequence above.
+
+| Configuration | M1 tok/s | C2 before short-burst tuning | C2 final tok/s |
+|---|---:|---:|---:|
+| CPU prefill and SVD reranking | 29.16 | 24.49 | 30.61 |
+| Strict hybrid prefill, Adreno and full-head MTP | — | 21.77 | 18.39 |
+
+The warm SVD run improved by 5.0% relative to M1. Its first pass reached 21.62 tok/s. These single runs are sensitive to system load. The three-tier prefill and matched M1 prefill tables were collected before the final short-burst adjustment.

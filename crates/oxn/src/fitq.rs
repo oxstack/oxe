@@ -15,6 +15,17 @@ pub enum Code {
     Plain8 = 16,
 }
 impl Code {
+    /// Apply one K128 raw result in native activation scaling order.
+    /// Raw T1p5 is twice the signed dot. Its fractional centre correction
+    /// must be included before the integer-to-float conversion.
+    #[inline]
+    pub fn scale_raw_block(self, raw: i32, sum: i32, alpha: f32) -> f32 {
+        if self == Self::T1p5 {
+            (raw * 128 + sum * 421) as f32 * (alpha / 256.)
+        } else {
+            raw as f32 * (0.5 * alpha)
+        }
+    }
     pub fn centre_delta2(self) -> i32 {
         match self {
             Self::Fq2 | Self::Fq2p5 => -45,
@@ -248,11 +259,54 @@ pub enum PreparedOutput<'a> {
 
 impl<'a> Staging<'a> {
     fn idle(&self) -> Result<(), String> {
-        if self.pending.is_some() || self.backend.session_failed() {
+        if self.pending.is_some() || self.banks.busy() || self.banks.backend.session_failed() {
             Err("FITQ2: busy or failed".into())
         } else {
             Ok(())
         }
+    }
+    /// Install resident banks above the four FITQ slots. Only one command
+    /// may own the shared doorbell at a time, including across formats.
+    pub fn install_bf16(
+        &mut self,
+        shapes: &[crate::bf16::Shape],
+        mode: crate::bf16::Mode,
+    ) -> Result<(), String> {
+        self.idle()?;
+        self.banks.install(shapes, mode)
+    }
+    pub fn upload_bf16(&mut self, index: usize, bytes: &[u8]) -> Result<(), String> {
+        self.idle()?;
+        self.banks.upload_le_bytes(index, bytes)
+    }
+    pub fn submit_bf16(
+        &mut self,
+        index: usize,
+        rows: usize,
+        x: &[f32],
+        mode: crate::bf16::Mode,
+    ) -> Result<(), String> {
+        self.idle()?;
+        self.banks.submit_rows(index, rows, x, mode)
+    }
+    /// Mode 3 uses host-interleaved FP16 HMX tiles. Requires the matching skeleton.
+    pub fn submit_packed_hmx(
+        &mut self,
+        index: usize,
+        rows: usize,
+        x: &[f32],
+        mut pack: impl FnMut(&mut [u16], usize) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.idle()?;
+        self.banks
+            .submit_with(index, rows, x, crate::bf16::Mode::Hmx, Some(&mut pack))
+    }
+    pub fn wait_bf16(
+        &mut self,
+        out: &mut [f32],
+        convert: impl FnOnce(&[u16], &mut [f32]) -> Result<(), String>,
+    ) -> Result<crate::bf16::Stats, String> {
+        self.banks.wait_rows_with(out, convert)
     }
     /// Allocate BF16 banks above this staging area, preserving LIFO teardown.
     pub fn bf16(
@@ -261,7 +315,7 @@ impl<'a> Staging<'a> {
         mode: crate::bf16::Mode,
     ) -> Result<crate::bf16::Staging<'_>, String> {
         self.idle()?;
-        crate::bf16::Staging::new(self.backend, shapes, mode)
+        crate::bf16::Staging::new(self.banks.backend, shapes, mode)
     }
     /// Reuse requires a successfully completed projection with the same M, K
     /// and scaling format. The caller is responsible for input identity.
@@ -314,10 +368,13 @@ impl<'a> Staging<'a> {
     /// Submit the current direct buffers after all packing workers have joined.
     /// Call wait_prepared before modifying any slot.
     pub fn submit_prepared(&mut self) -> Result<(), String> {
+        self.submit_scaled(false)
+    }
+    pub fn submit_scaled(&mut self, qfloat: bool) -> Result<(), String> {
         self.idle()?;
         let (shape, scaled) = self.prepared.take().ok_or("FITQ2: no buffers")?;
         let Shape { m, k, n, code } = shape;
-        let cmd = self.backend.stream_submit_fitq([
+        let cmd = self.banks.backend.stream_submit_fitq([
             self.buf[0].slot,
             self.buf[1 + self.next].slot,
             self.buf[3].slot,
@@ -325,7 +382,7 @@ impl<'a> Staging<'a> {
             k as _,
             n as _,
             code as _,
-            scaled as _,
+            if scaled && qfloat { 3 } else { scaled as _ },
         ])?;
         self.pending = Some(Pending {
             command: cmd,
@@ -352,13 +409,23 @@ impl<'a> Staging<'a> {
     }
     /// Drain a dense or MoE submission and copy exactly its logical output.
     pub fn wait_prepared(&mut self, out: PreparedOutput<'_>) -> Result<Stats, String> {
+        self.wait_with(out, |src, dst| {
+            dst.copy_from_slice(src);
+            Ok(())
+        })
+    }
+    pub fn wait_with(
+        &mut self,
+        out: PreparedOutput<'_>,
+        copy: impl FnOnce(&[u8], &mut [u8]) -> Result<(), String>,
+    ) -> Result<Stats, String> {
         let Pending {
             command: cmd,
             elements: len,
             scaled,
             dense_input,
         } = self.pending.take().ok_or("FITQ2: no submission")?;
-        let v = self.backend.stream_wait_u32_rsp(cmd)?;
+        let v = self.banks.backend.stream_wait_u32_rsp(cmd)?;
         self.reusable = dense_input.map(|(m, k)| (m, k, scaled));
         let dst = match out {
             PreparedOutput::Raw(o) if !scaled && o.len() == len => o.as_mut_ptr().cast::<u8>(),
@@ -366,7 +433,12 @@ impl<'a> Staging<'a> {
             _ => return Err("FITQ2: output".into()),
         };
         // SAFETY: completed command and exact validated output byte count.
-        unsafe { dst.copy_from_nonoverlapping(self.buf[3].ptr, len * 4) };
+        unsafe {
+            copy(
+                std::slice::from_raw_parts(self.buf[3].ptr, len * 4),
+                std::slice::from_raw_parts_mut(dst, len * 4),
+            )?
+        };
         Ok(Stats::from_response(v))
     }
     pub fn dispatch(&mut self, out: PreparedOutput<'_>) -> Result<Stats, String> {
@@ -385,7 +457,7 @@ struct Pending {
 /// Four exclusive session-0 mappings, including two weight slots capped at 64 MiB each.
 /// The backend borrow prevents remapping or releasing a slot during execution.
 pub struct Staging<'a> {
-    backend: &'a mut dyn sealed::Engine,
+    banks: crate::bf16::Staging<'a>,
     buf: Vec<Buf>,
     next: usize,
     prepared: Option<(Shape, bool)>,
@@ -395,10 +467,11 @@ pub struct Staging<'a> {
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
-            let _ = self.backend.stream_wait_u32_rsp(pending.command);
+            let _ = self.banks.backend.stream_wait_u32_rsp(pending.command);
         }
+        self.banks.release();
         while let Some(b) = self.buf.pop() {
-            if self.backend.free_last(b).is_err() {
+            if self.banks.backend.free_last(b).is_err() {
                 break;
             }
         }
@@ -416,7 +489,7 @@ impl<'a> Staging<'a> {
             return Err("FITQ2: insufficient VTCM or mapping slots".into());
         }
         let mut s = Self {
-            backend,
+            banks: crate::bf16::Staging::empty(backend),
             buf: Vec::with_capacity(4),
             next: 0,
             prepared: None,
@@ -424,7 +497,7 @@ impl<'a> Staging<'a> {
             pending: None,
         };
         for size in [x, w, w, y] {
-            let b = s.backend.alloc(0, size.next_multiple_of(4096))?;
+            let b = s.banks.backend.alloc(0, size.next_multiple_of(4096))?;
             s.buf.push(b);
             if b.slot as usize >= MAX_SLOTS - 1 {
                 return Err("FITQ2: preserve batch slot".into());
@@ -486,7 +559,7 @@ impl<'a> Staging<'a> {
         }
         // SAFETY: exclusive weight mapping, validated size; synchronous command.
         unsafe { w.ptr.copy_from_nonoverlapping(weights.as_ptr(), wb) };
-        let v = self.backend.execute_fitq([
+        let v = self.banks.backend.execute_fitq([
             x.slot, w.slot, y.slot, m as _, k as _, n as _, code as _, mode,
         ])?;
         self.next ^= 1;
@@ -720,7 +793,7 @@ impl<'a> Staging<'a> {
             || offset > w.len
             || wb > w.len - offset
             || yb > y.len
-            || (self.backend.vtcm_bytes() as usize) < moe_qfloat_vtcm(k, ff)
+            || (self.banks.backend.vtcm_bytes() as usize) < moe_qfloat_vtcm(k, ff)
         {
             return Err("FITQ2_MOE: buffer or VTCM size".into());
         }
@@ -765,7 +838,7 @@ impl<'a> Staging<'a> {
         }
         self.next ^= 1;
         Ok(ResidentMoe {
-            backend: self.backend,
+            backend: self.banks.backend,
             cmd: [
                 x.slot,
                 w.slot,
@@ -1119,6 +1192,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_banks_serialize_and_drop_in_reverse_order() {
+        let mut emu = Emu::new(1 << 20, 1);
+        let shape = Shape {
+            m: 64,
+            k: 128,
+            n: 128,
+            code: Code::Fq6,
+        };
+        let mode = crate::bf16::Mode::Hmx;
+        let b = crate::bf16::Shape {
+            m: 32,
+            k: 32,
+            n: 32,
+        };
+        {
+            let mut s = Staging::new(&mut emu, shape).unwrap();
+            s.install_bf16(&[b], mode).unwrap();
+            s.upload_bf16(0, &[0; 2048]).unwrap();
+            s.submit_bf16(0, 9, &[1.; 288], mode).unwrap();
+            assert!(s.prepare_buffers(shape, false, false).is_err());
+            let mut out = [1.; 288];
+            s.wait_bf16(&mut out, |h, y| {
+                crate::tiles::halfs_to_f32s(h, y);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(out, [0.; 288]);
+            let buf = s.prepare_buffers(shape, false, false).unwrap();
+            buf.weights.fill(0);
+            buf.croutons.fill(128);
+            buf.sums.fill(0);
+            s.submit_prepared().unwrap();
+            assert!(s.submit_bf16(0, 1, &[0.; 32], mode).is_err());
+            let mut raw = vec![0; 64 * 128];
+            s.wait_prepared(PreparedOutput::Raw(&mut raw)).unwrap();
+            s.submit_bf16(0, 1, &[0.; 32], mode).unwrap();
+        }
+        assert_eq!(emu.fitq_slots().unwrap(), 0);
+    }
     #[test]
     fn staging_leaves_batch_headroom_and_releases_slots() {
         let mut emu = Emu::new(1 << 20, 1);

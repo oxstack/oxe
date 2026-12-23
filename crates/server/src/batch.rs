@@ -1364,8 +1364,8 @@ fn admit_primary_slot<E: Engine>(
     }
 
     if let Err(e) = w
-        .engine
-        .prepare_request_mode(req.gp.fast_mode)
+        .cache
+        .prepare_mode(&mut w.engine, req.gp.fast_mode)
         .and_then(|()| w.engine.admit_request(n, req.gp.n_predict))
     {
         let _ = req.done_tx.send(Err(GenError::Engine(e)));

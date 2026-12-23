@@ -135,7 +135,29 @@ fn miniature() {
         assert_eq!(plain.position(), draft.position());
         assert_eq!(mtp_len(&draft), draft.position());
     }
+    let start = draft.position();
     let sampled = draft.sampled_step(3, 0.7, [0.5, 0.25, 0.75]).unwrap();
+    draft.rewind_to(&mut Executor::Cpu, start, &[]).unwrap();
+    assert_eq!(draft.position(), start);
+    assert_eq!(mtp_len(&draft), start);
+    let pool = sched::Pool::new(&cpus[..cpus.len().min(2)], std::time::Duration::ZERO).unwrap();
+    let team = crate::fitq_experts::CpuTeam::new(&pool).unwrap();
+    let mut exec = Executor::CpuTeam(&team);
+    assert_eq!(
+        draft
+            .sampled_step_with(&mut exec, 3, 0.7, [0.5, 0.25, 0.75])
+            .unwrap(),
+        sampled
+    );
+    draft.rewind_to(&mut exec, start, &[]).unwrap();
+    let ids = draft.speculative_step_with(&mut exec, 3, 5).unwrap();
+    draft.rewind_to(&mut exec, start, &[3]).unwrap();
+    assert_eq!(draft.position(), start + 1);
+    assert_eq!(mtp_len(&draft), start + 1);
+    assert_eq!(draft.step(ids[0]).unwrap(), {
+        plain.step(3).unwrap();
+        plain.step(ids[0]).unwrap()
+    });
     assert!(sampled < MINI.vocab);
     // Fail after taking the MTP, specifically in draft vocabulary scoring.
     let width = draft.output.k;
@@ -543,4 +565,34 @@ fn delta_preserves_ordered_state_and_output() {
         assert_eq!(state, want);
     }
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+}
+
+#[test]
+fn batched_convolution_preserves_history_and_order() {
+    let data = |n| {
+        (0..n)
+            .map(|i| ((i * 13 + 7) % 97) as f32 / 31. - 1.)
+            .collect::<Vec<_>>()
+    };
+    for d in [1, 2, 4] {
+        let make = || Conv {
+            w: data(4 * 132),
+            history: data(3 * 132 * d),
+            dilation: d,
+        };
+        let (mut serial, mut batch) = (make(), make());
+        let mut scratch = vec![];
+        for rows in [1, 2, 4, 8, 9, 35, 129] {
+            let mut x = data(rows * 132);
+            let mut y = x.clone();
+            for row in x.as_chunks_mut::<132>().0 {
+                serial.step(row)
+            }
+            batch
+                .step_batch(&Executor::Cpu, &mut y, &mut scratch)
+                .unwrap();
+            assert_eq!(x, y);
+            assert_eq!(serial.history, batch.history);
+        }
+    }
 }

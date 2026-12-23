@@ -423,7 +423,7 @@ macro_rules! variable_rows {
         assert!(plan.submit_rows(0, 0, &[], Mode::Exact).is_err());
         assert!(plan.submit_rows(0, usize::MAX, &[], Mode::Exact).is_err());
         let x = activations(1024 * 256);
-        for rows in [1, 17, 32, 64, 128, 1024] {
+        for rows in [1, 6, 17, 32, 64, 128, 1024] {
             let x = &x[..rows * 256];
             let mut out = vec![0.; rows * 256];
             for mode in [Mode::Exact, Mode::Hmx] {
@@ -471,4 +471,70 @@ fn variable_rows_live() {
     variable_rows!(&mut d, 11);
     d.prefill_stream(false);
     d.close().unwrap();
+}
+
+macro_rules! packed_tiles {
+    ($backend:expr) => {{
+        use oxn::fitq;
+        let mut stage = fitq::Staging::new(
+            $backend,
+            fitq::Shape {
+                m: 64,
+                k: 128,
+                n: 128,
+                code: fitq::Code::Fq2,
+            },
+        )
+        .unwrap();
+        let shape = Shape {
+            m: 96,
+            k: 256,
+            n: 128,
+        };
+        stage.install_bf16(&[shape], Mode::Hmx).unwrap();
+        let w = data(shape.n * shape.k, 42);
+        stage
+            .upload_bf16(
+                0,
+                &w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let x: Vec<_> = (0..shape.m * shape.k)
+            .map(|i| ((i * 37 % 173) as f32 - 86.) / 128.)
+            .collect();
+        let mut reference = vec![0.; shape.m * shape.n];
+        let mut actual = reference.clone();
+        let convert = |h: &[u16], dst: &mut [f32]| {
+            oxn::tiles::halfs_to_f32s(h, dst);
+            Ok(())
+        };
+        stage.submit_bf16(0, shape.m, &x, Mode::Hmx).unwrap();
+        stage.wait_bf16(&mut reference, convert).unwrap();
+        stage
+            .submit_packed_hmx(0, shape.m, &x, |dst, k| {
+                let layout = oxn::tiles::ActLayout::new(shape.m, k, k);
+                for (tile, src) in x.chunks_exact(32 * k).enumerate() {
+                    // SAFETY: dst holds exactly the three complete tiles of this layout.
+                    unsafe {
+                        oxn::tiles::write_act_tile_rows(dst.as_mut_ptr(), &layout, tile, 0, k, src)
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        stage.wait_bf16(&mut actual, convert).unwrap();
+        assert_eq!(actual, reference);
+    }};
+}
+#[test]
+fn packed_tiles_emulator() {
+    let mut d = oxn::emu::Emu::new(8 << 20, 1);
+    packed_tiles!(&mut d);
+}
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "requires v73 BF16 mode 3"]
+fn packed_tiles_live() {
+    let mut d = oxn::device::Device::open(1).unwrap();
+    packed_tiles!(&mut d);
 }

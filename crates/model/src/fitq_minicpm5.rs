@@ -404,6 +404,11 @@ impl<'a> Engine<'a> {
     ) -> Result<Self> {
         Self::with_kv(checkpoint, context, available, pool, KvQuant::F32)
     }
+    /// Probe the same allocation envelope used during device prefill.
+    #[cfg(feature = "npu-device")]
+    pub fn probe_staging(backend: &mut Prefill<'_>) -> Result<()> {
+        npu::staging(backend, MODEL).map(drop)
+    }
     pub fn with_kv(
         checkpoint: &'a Checkpoint,
         context: usize,

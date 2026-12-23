@@ -6,8 +6,16 @@ use std::io::Result;
 pub enum PrefillIdentity {
     OryonA8_128,
     HexagonA8_128,
+    HexagonTurboHmx {
+        min_n: usize,
+        ple: bool,
+        routed_stripes: Option<usize>,
+    },
     HexagonQFloat(usize),
-    HexagonQFloatBudget { min_n: usize, routed_stripes: usize },
+    HexagonQFloatBudget {
+        min_n: usize,
+        routed_stripes: usize,
+    },
 }
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StrictBoundary {
@@ -64,6 +72,17 @@ pub fn verify_sampled(
     }
     let ps = p.iter().sum::<f64>();
     let qs = q.iter().sum::<f64>();
+    verify_masses(p, q, [ps, qs], candidate, accept, resample)
+}
+/// Caller checks draws, lengths and masses before passing precomputed totals.
+pub(crate) fn verify_masses(
+    p: &[f64],
+    q: &[f64],
+    [ps, qs]: [f64; 2],
+    candidate: usize,
+    accept: f64,
+    resample: f64,
+) -> Result<usize> {
     if ps <= 0. || !ps.is_finite() || !qs.is_finite() {
         return Err(invalid());
     }

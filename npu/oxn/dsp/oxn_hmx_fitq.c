@@ -275,10 +275,13 @@ bad:
 int oxn_bf16_run(uint8_t *v, unsigned bytes, dma_queue *dq, struct oxn_hvx_pool *pool,
                  const uint16_t *x, const uint16_t *w, uint8_t *y, const uint32_t *a, uint32_t *stats) {
     unsigned m = a[3], k = a[4], n = a[5], mode = a[7], pending = 0;
+    /* Mode 3 supplies complete paired-row HMX tiles from the host. */
+    unsigned packed = mode == 3;
+    if (packed) mode = 2;
     unsigned wb = k * 64, limit = m, count = mode == 2 ? 3 : 2;
     /* Prioritize resident rows, then group whole column panels. Each
      * HMX panel needs three weight banks and two half output banks. */
-    unsigned row_bytes = (mode == 2 ? 6 : 4) * k;
+    unsigned row_bytes = (packed ? 2 : mode == 2 ? 6 : 4) * k;
     if (bytes < 2048 + count * wb) return 1;
     unsigned capacity = ((bytes - 2048 - count * wb) / (row_bytes + 128)) & ~31u;
     if (capacity < 32) return 1;
@@ -299,11 +302,12 @@ int oxn_bf16_run(uint8_t *v, unsigned bytes, dma_queue *dq, struct oxn_hvx_pool 
     for (unsigned i = 0; i < 64; i++) sc[i] = i < 32 ? 0x3c00 : 0;
     uint16_t *banks = (void *)(v + 2048), *act = banks + count * (wb / 2);
     uint32_t *input = (void *)(act + (mode == 2 ? limit * k : 0));
-    uint32_t *out = input + limit * k;
+    uint32_t *out = packed ? input : input + limit * k;
     struct bf16_job job = {.k = k, .mode = mode, .panels = group, .act = act, .x = input};
     for (unsigned r = 0; r < m; r += limit) {
-        unsigned rows = job.rows = m - r < limit ? m - r : limit, xb = rows * k * 4;
-        if (!push(dq, &pending, input, x + 2 * r * k, xb, xb, xb, 1)) goto bad_bf;
+        unsigned rows = job.rows = m - r < limit ? m - r : limit, xb = rows * k * (packed ? 2 : 4);
+        if (!push(dq, &pending, packed ? (void *)act : (void *)input,
+                  x + (packed ? 1 : 2) * r * k, xb, xb, xb, 1)) goto bad_bf;
         drain(dq, &pending);
         if (!push(dq, &pending, banks, w, wb, wb, wb, 1)) goto bad_bf;
         if (mode != 2) {
@@ -318,8 +322,10 @@ int oxn_bf16_run(uint8_t *v, unsigned bytes, dma_queue *dq, struct oxn_hvx_pool 
                 if (!push(dq, &pending, y + (r * n + c) * 4, out, n * 4, 128, 128, rows)) goto bad_bf;
             }
         } else {
-            oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_bf16_act, &job);
-            oxn_hvx_pool_wait(pool);
+            if (!packed) {
+                oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_bf16_act, &job);
+                oxn_hvx_pool_wait(pool);
+            }
             /* Tick i converts panel i, computes i-1 and drains i-2. The
              * DMA engine fills bank i+1 while HVX and HMX are busy. */
             unsigned panels = n / (32 * group), span = wb / 2;

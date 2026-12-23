@@ -333,7 +333,7 @@ fn parallel_pack_matches_serial_at_nonzero_position() {
 }
 pub(super) struct Qsa<'a> {
     q: Linear<'a>,
-    k: Linear<'a>,
+    pub(super) k: Linear<'a>,
     v: Linear<'a>,
     out: Linear<'a>,
     qn: Vec<f32>,
@@ -394,11 +394,57 @@ impl<'a> Qsa<'a> {
             .map_err(|_| invalid())?;
         Ok(())
     }
+    fn prime_projections(
+        &self,
+        exec: &mut Executor<'_, '_>,
+        x: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+        let turbo = matches!(exec, Executor::HybridQFloat(..));
+        #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+        if let (
+            Some((_, Some(i))),
+            Executor::Hybrid(team, stage) | Executor::HybridQFloat(team, stage, _),
+        ) = (&self.k.panel, &mut *exec)
+        {
+            let rows = x.len() / self.k.k;
+            // Exact HVX pads short bursts to 32 rows. The ordered CPU panel won
+            // on v73 even at 512 rows. Keep device parity testing opt-in.
+            static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let hmx = turbo && rows >= 32;
+            if (6..=LIMIT / 4).contains(&rows)
+                && (hmx
+                    || *EXACT.get_or_init(|| {
+                        std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref() == Ok("1")
+                    }))
+            {
+                let mut k = vec![0.; rows * self.k.n];
+                if hmx {
+                    submit_hmx(team, stage, *i, rows, x)?;
+                } else {
+                    stage
+                        .submit_bf16(*i, rows, x, oxn::bf16::Mode::Exact)
+                        .map_err(Error::other)?;
+                }
+                let mut cpu = Executor::CpuTeam(team);
+                let other = self
+                    .v
+                    .run(&mut cpu, x)
+                    .and_then(|v| self.iqk.run(&mut cpu, x).map(|index| (v, index)));
+                finish_bf16(team, stage, &mut k)?;
+                let (v, index) = other?;
+                return Ok((k, v, index));
+            }
+        }
+        Ok((
+            self.k.run(exec, x)?,
+            self.v.run(exec, x)?,
+            self.iqk.run(exec, x)?,
+        ))
+    }
     /// Prompt catch-up for the draft layer needs only KV and pooled index keys.
     pub(super) fn prime(&mut self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<()> {
-        let mut k = self.k.run(exec, x)?;
-        let v = self.v.run(exec, x)?;
-        let index = self.iqk.run(exec, x)?;
+        let (mut k, v, index) = self.prime_projections(exec, x)?;
         let stride = self.s.kv * 256;
         self.reserve(x.len() / self.s.d)?;
         for ((keys, values), idx) in k

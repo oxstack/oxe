@@ -285,3 +285,8 @@ pub fn session<'a>(views: &'a Views<'_>) -> Result<FitqQwen4Engine<'a>> {
         4096,
     )
 }
+
+/// Exercise the same synthetic checkpoint with the independent draft KV.
+pub fn mtp_session<'a>(views: &'a Views<'_>) -> Result<FitqQwen4Engine<'a>> {
+    FitqQwen4Engine::load(views, FitqExpertResidency::Resident, None, true, MINI, 4096)
+}

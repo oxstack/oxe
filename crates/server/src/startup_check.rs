@@ -241,6 +241,9 @@ const KNOWN: &[(&str, Kind)] = &[
                 .ok_or_else(|| "expected a concrete IP:port".into())
         }),
     ),
+    ("OXE_FITQ_TURBO_PREFILL", Kind::Bool01),
+    ("OXE_FITQ_PACK_HMX", Kind::Bool01),
+    ("OXE_FITQ_MTP_KEY_EXACT_NPU", Kind::Bool01),
     ("OXE_NEMO_LAN_QUICKACK", Kind::Bool01),
     ("OXE_NEMO_LAN_BUSY_POLL_US", Kind::Uint(0, 100)),
     ("OXE_MESH_WAVEFRONT", Kind::Bool01),

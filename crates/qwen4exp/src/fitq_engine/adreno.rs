@@ -13,7 +13,7 @@ pub(super) fn load(m: &Matrix<'_>) -> Result<Plan> {
     }
     let shape = Shape {
         code: CodeId::Fq6,
-        m: 4,
+        m: 64,
         k: m.plan.k,
         n: m.plan.n,
     };
@@ -35,64 +35,73 @@ struct Staging {
 thread_local! {
     static STAGING: std::cell::RefCell<Staging> = Default::default();
 }
-pub(super) fn run(plan: &mut Plan, m: &Matrix<'_>, x: &[f32]) -> Result<Vec<f32>> {
-    // One resident weight allocation. The shader reads token-major
-    // activations, while CPU batched preparation is block-major.
+pub(super) fn run(
+    plan: &mut Plan,
+    m: &Matrix<'_>,
+    x: &[f32],
+    exec: &mut Executor<'_, '_>,
+    during: impl FnOnce(&mut Executor<'_, '_>) -> Result<()>,
+) -> Result<Vec<f32>> {
     let rows = x.len() / m.plan.k;
-    if !(1..=4).contains(&rows) || !x.len().is_multiple_of(m.plan.k) {
+    if !(1..=128).contains(&rows) || !x.len().is_multiple_of(m.plan.k) {
         return Err(invalid());
     }
     let signs = m.out_signs.ok_or_else(invalid)?;
     if !m.plan.n.is_multiple_of(128) || signs.len() != m.plan.n / 8 {
         return Err(invalid());
     }
-    let mut out = vec![0.; 4 * m.plan.n];
-    STAGING.with_borrow_mut(|stage| -> Result<()> {
-        let Staging {
-            row,
-            bytes,
-            sums,
-            scales,
-        } = stage;
-        bytes.clear();
-        sums.clear();
-        scales.clear();
-        for src in x.chunks_exact(m.plan.k) {
-            crate::fitq_experts::prepare_into(m, src, row)?;
-            for block in row.iter() {
-                bytes.extend_from_slice(&block.q);
-                sums.push(block.sum);
-                scales.push(block.scale);
-            }
+    let mut out = vec![0.; rows * m.plan.n];
+    let mut work = Some(during);
+    for (src, y) in x.chunks(64 * m.plan.k).zip(out.chunks_mut(64 * m.plan.n)) {
+        let t = src.len() / m.plan.k;
+        let pending = STAGING.with_borrow_mut(
+            |Staging {
+                 row,
+                 bytes,
+                 sums,
+                 scales,
+             }| {
+                crate::fitq_experts::prepare_team(exec.team(), m, src, row)?;
+                bytes.clear();
+                sums.clear();
+                scales.clear();
+                for r in 0..t {
+                    for block in row.iter().skip(r).step_by(t) {
+                        bytes.extend_from_slice(&block.q);
+                        sums.push(block.sum);
+                        scales.push(block.scale);
+                    }
+                }
+                plan.submit_async(
+                    t,
+                    &Input {
+                        a_i8: bytes,
+                        sum_a: sums,
+                        alpha_b: scales,
+                        s_row: &m.scales,
+                        unit: m.plan.unit,
+                    },
+                    true,
+                )
+                .map_err(Error::other)
+            },
+        )?;
+        if let Some(f) = work.take() {
+            f(exec)?
         }
-        while bytes.len() < 4 * m.plan.k {
-            bytes.extend_from_within(..128);
-            sums.push(sums[0]);
-            scales.push(scales[0]);
-        }
-        let input = Input {
-            a_i8: bytes,
-            sum_a: sums,
-            alpha_b: scales,
-            s_row: &m.scales,
-            unit: m.plan.unit,
-        };
-        plan.run(&input, Output::Scaled(&mut out))
-            .map_err(Error::other)
-    })?;
+        pending.finish(Output::Scaled(y)).map_err(Error::other)?;
+    }
     unsafe extern "C" {
         fn fitq_inverse(x: *mut f32, s: *const u8);
     }
-    out.truncate(rows * m.plan.n);
-    for (block, s) in out
-        .as_chunks_mut::<128>()
-        .0
-        .iter_mut()
-        .zip(signs.as_chunks::<16>().0.iter().cycle())
-    {
-        // SAFETY: the native ABI consumes one 128-lane block and 16 sign bytes.
-        unsafe { fitq_inverse(block.as_mut_ptr(), s.as_ptr()) };
-    }
+    parallel(exec.team(), &mut out, 2048, |base, part| {
+        for (j, block) in part.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+            let i = (base + j * 128) % m.plan.n / 8;
+            // SAFETY: one full block and 16 corresponding sign bytes.
+            unsafe { fitq_inverse(block.as_mut_ptr(), signs[i..i + 16].as_ptr()) }
+        }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -106,7 +115,7 @@ fn native_rotated_head_parity() {
     let mut cpu = testkit::session(&views).unwrap();
     let mut gpu = testkit::session(&views).unwrap();
     gpu.enable_adreno().unwrap();
-    for rows in [1, 2, 3, 4, 5, 6] {
+    for rows in [1, 2, 3, 4, 5, 6, 8, 16, 33, 64, 65, 128] {
         let x: Vec<_> = (0..rows * cpu.s.d)
             .map(|i| ((i * 19) % 257) as f32 / 128. - 1.)
             .collect();
@@ -115,8 +124,8 @@ fn native_rotated_head_parity() {
         assert_eq!(target.len(), actual.len());
         assert!(target
             .iter()
-            .zip(actual)
-            .all(|(&a, b)| (a - b).abs() <= 1e-5 * (1. + a.abs())));
+            .zip(&actual)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     for token in [1, 17, 93] {
         let target = cpu.step(token).unwrap();
@@ -124,8 +133,8 @@ fn native_rotated_head_parity() {
         assert_eq!(greedy(&actual).unwrap(), greedy(&target).unwrap());
         assert!(target
             .iter()
-            .zip(actual)
-            .all(|(&a, b)| (a - b).abs() <= 1e-5 * (1. + a.abs())));
+            .zip(&actual)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
 }

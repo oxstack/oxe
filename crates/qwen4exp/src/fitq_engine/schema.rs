@@ -51,7 +51,7 @@ pub(super) fn validate(tensors: &Value, mtp: bool) -> Result<()> {
                     && r["rot_in"] == 128
                     && r["rot_out"] == 128
                     && if spec[1] == "mixed" {
-                        matches!(r["code"].as_str(), Some("fq2p5" | "fq3p5"))
+                        matches!(r["code"].as_str(), Some("t1p5" | "fq2p5" | "fq3p5"))
                     } else {
                         r["code"] == "fq6"
                     }

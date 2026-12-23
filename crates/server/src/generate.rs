@@ -2649,11 +2649,11 @@ impl<E: Engine> Worker<E> {
                     return Err(e.into());
                 }
             }
-            if fast_experts {
+            if fast_experts && !p.fast_mode.is_turbo() {
                 self.cache.mark_fast_taint(cur);
                 self.cache.clean = false;
             }
-            if keep_pct_opt.is_some() || resident {
+            if keep_pct_opt.is_some() || resident || (fast_experts && p.fast_mode.is_turbo()) {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }
@@ -2791,11 +2791,11 @@ impl<E: Engine> Worker<E> {
                     return Err(e.into());
                 }
             }
-            if fast_experts {
+            if fast_experts && !p.fast_mode.is_turbo() {
                 self.cache.mark_fast_taint(cur);
                 self.cache.clean = false;
             }
-            if keep_pct_opt.is_some() || resident {
+            if keep_pct_opt.is_some() || resident || (fast_experts && p.fast_mode.is_turbo()) {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }
@@ -3738,6 +3738,7 @@ impl<E: Engine> Worker<E> {
         // A fast expert prompt is also unsuitable for native idle
         // replay. It would discard the live prefix and refill R4.
         if self.cache.prefill_taint_pos.is_some()
+            || self.cache.approximate_prompt()
             || self
                 .cache
                 .fast_taint_pos
@@ -3844,7 +3845,8 @@ impl<E: Engine> Worker<E> {
                 .collect();
         }
         let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
-        self.engine.prepare_request_mode(FastMode::Strict)?;
+        self.cache
+            .prepare_mode(&mut self.engine, FastMode::Strict)?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);
@@ -3945,7 +3947,7 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
-        self.engine.prepare_request_mode(p.fast_mode)?;
+        self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
@@ -4050,7 +4052,7 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
-        self.engine.prepare_request_mode(p.fast_mode)?;
+        self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
@@ -4362,10 +4364,11 @@ impl<E: Engine> Worker<E> {
             };
             let _ = self.park_to_states(&[], &local);
             self.cache.park_whole(&mut self.engine)?;
+            self.cache.reset(&mut self.engine);
         }
         // Restore the suspended request's prefill identity after parking
         // the intervening request and before replaying any of its state.
-        self.engine.prepare_request_mode(mode)?;
+        self.cache.prepare_mode(&mut self.engine, mode)?;
         // nothing a preload put into the engine survives the load below
         self.preloaded = None;
         let mut l = s.local;
@@ -4525,7 +4528,11 @@ impl<E: Engine> Worker<E> {
             let fast_experts = self.engine.prepare_fast_experts(p.fast_mode)?;
             let logits = self.engine.prefill(last)?.to_vec();
             if fast_experts {
-                self.cache.mark_fast_taint(n - 1);
+                if p.fast_mode.is_turbo() {
+                    self.cache.mark_prefill_taint(n - 1)
+                } else {
+                    self.cache.mark_fast_taint(n - 1)
+                }
             }
             self.cache.appended(last);
             if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {

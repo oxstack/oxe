@@ -249,6 +249,7 @@ enum ParkedKind {
 
 /// A parked session stored on a [`RadixNode`].
 struct ParkedSession<S> {
+    approximate_prompt: bool,
     id: u64,
     tokens: Vec<u32>,
     kind: ParkedKind,
@@ -399,6 +400,7 @@ impl RamPlan {
 /// Unified 256-token-block radix tree for parked sessions with zero-copy `Arc<Vec<u8>>` CoW KV
 /// sharing, pinned anchors, LRU leaf eviction, and RAM<->NVMe `disk_ref` tiering.
 pub struct RadixPrefixCache<S> {
+    approximate_prompt: bool,
     identity_hash: String,
     nodes: Vec<Option<RadixNode<S>>>,
     free_ids: Vec<RadixNodeId>,
@@ -417,6 +419,7 @@ impl<S> Default for RadixPrefixCache<S> {
 impl<S> RadixPrefixCache<S> {
     pub fn new(identity_hash: impl Into<String>) -> Self {
         RadixPrefixCache {
+            approximate_prompt: false,
             identity_hash: identity_hash.into(),
             nodes: vec![Some(RadixNode::root())],
             free_ids: Vec::new(),
@@ -760,6 +763,9 @@ impl<S> RadixPrefixCache<S> {
     ) {
         let n = self.node(node_id);
         for s in &n.sessions {
+            if s.approximate_prompt != self.approximate_prompt {
+                continue;
+            }
             let eff_lim = lim.min(taint_cap_for(s.fast_taint_pos, s.prefill_taint_pos, reuse));
             let l = common_prefix(&s.tokens, prompt).min(eff_lim);
             let pos = if l == s.tokens.len() {
@@ -956,12 +962,19 @@ impl<S> RadixPrefixCache<S> {
     /// Remove any parked session along `tokens`'s ancestor path (including root) that is a prefix
     /// of `tokens` (superseded by the longer session). Returns whether any removed session was
     /// pinned so the caller can preserve that pin.
-    fn supersede_prefixes(&mut self, path: &[RadixNodeId], tokens: &[u32]) -> bool {
+    fn supersede_prefixes(
+        &mut self,
+        path: &[RadixNodeId],
+        tokens: &[u32],
+        approximate: bool,
+    ) -> bool {
         let mut any_pinned = false;
         for &nid in std::iter::once(&0usize).chain(path.iter()) {
             let n = self.node_mut(nid);
             n.sessions.retain(|q| {
-                let superseded = q.tokens.len() <= tokens.len() && tokens.starts_with(&q.tokens);
+                let superseded = approximate == q.approximate_prompt
+                    && q.tokens.len() <= tokens.len()
+                    && tokens.starts_with(&q.tokens);
                 if superseded && q.pinned {
                     any_pinned = true;
                 }
@@ -1242,6 +1255,7 @@ impl<S> RadixPrefixCache<S> {
 /// A live session taken out for the length of one ephemeral (LAN share) or suspended (fair
 /// slicing) request.
 pub struct Held<S> {
+    approximate_prompt: bool,
     tokens: Vec<u32>,
     state: Vec<u8>,
     snaps: Vec<Snap<S>>,
@@ -1462,10 +1476,20 @@ impl<S> PrefixCache<S> {
         }
     }
 
+    // Share the bounded LRU across precisions, but never reuse the other
+    // graph's logits when a parked session is brought back.
+    fn logit_key(&self, prompt: &[u32]) -> String {
+        let mut key = prompt_hash(prompt);
+        if self.radix.approximate_prompt {
+            key.push_str("-approximate");
+        }
+        key
+    }
+
     /// Record the strict-prefilled Token #1 logits of the prompt just evaluated so an exact prompt
     /// repeat can reuse them directly without an extra `T=1` decode pass.
     pub fn record_last_prompt(&mut self, prompt: &[u32], logits: &[f32]) {
-        let h = prompt_hash(prompt);
+        let h = self.logit_key(prompt);
         let len = prompt.len();
         self.recent_prompts
             .retain(|(eh, el, _, _)| !(*el == len && *eh == h));
@@ -1478,7 +1502,7 @@ impl<S> PrefixCache<S> {
     /// Record `:turbo`-prefill-tainted Token #1 logits so `:turbo -> :turbo` exact prompt repeats
     /// remain instant while `:strict` and `:fast` never observe approximate logits.
     pub fn record_last_prompt_turbo(&mut self, prompt: &[u32], logits: &[f32]) {
-        let h = prompt_hash(prompt);
+        let h = self.logit_key(prompt);
         let len = prompt.len();
         // Keep any clean strict entry intact; only replace an existing turbo-tainted entry.
         self.recent_prompts
@@ -1516,7 +1540,7 @@ impl<S> PrefixCache<S> {
         {
             return None;
         }
-        let h = prompt_hash(prompt);
+        let h = self.logit_key(prompt);
         // Prefer a strict-clean entry if both exist, else allow turbo-tainted under Turbo.
         if let Some((_, _, l, _)) = self
             .recent_prompts
@@ -2159,6 +2183,7 @@ impl<S> PrefixCache<S> {
             used: self.clock,
             low_water: self.low_water,
             fast_taint_pos: self.fast_taint_pos,
+            approximate_prompt: self.radix.approximate_prompt,
             prefill_taint_pos: self.prefill_taint_pos,
         })
     }
@@ -2183,6 +2208,7 @@ impl<S> PrefixCache<S> {
                 used: h.used,
                 pinned: false,
                 fast_taint_pos: h.fast_taint_pos,
+                approximate_prompt: h.approximate_prompt,
                 prefill_taint_pos: h.prefill_taint_pos,
             },
             blocks: Vec::new(),
@@ -2286,9 +2312,12 @@ impl<S> PrefixCache<S> {
             used: self.clock,
             pinned: false,
             fast_taint_pos: h.fast_taint_pos,
+            approximate_prompt: h.approximate_prompt,
             prefill_taint_pos: h.prefill_taint_pos,
         };
-        let pinned = self.radix.supersede_prefixes(&[], &sess.tokens);
+        let pinned = self
+            .radix
+            .supersede_prefixes(&[], &sess.tokens, sess.approximate_prompt);
         let mut sess = sess;
         sess.pinned = pinned;
         self.radix.node_mut(0).sessions.push(sess);
@@ -2726,7 +2755,9 @@ impl<S> PrefixCache<S> {
         let stripped = raw_go_len.saturating_sub(go.len());
         self.stats.park_snaps_stripped += stripped as u64;
 
-        let superseded_pin = self.radix.supersede_prefixes(&path, &self.tokens);
+        let superseded_pin =
+            self.radix
+                .supersede_prefixes(&path, &self.tokens, self.radix.approximate_prompt);
         let id = self.radix.alloc_session_id();
         if let Head::Packed(f) = &head_snap {
             self.stats.record_frame(f.sizes());
@@ -2747,6 +2778,7 @@ impl<S> PrefixCache<S> {
             used: clock,
             pinned: superseded_pin,
             fast_taint_pos: self.fast_taint_pos,
+            approximate_prompt: self.radix.approximate_prompt,
             prefill_taint_pos: self.prefill_taint_pos,
         };
         let sess_len = sess.tokens.len();
@@ -2838,12 +2870,15 @@ impl<S> PrefixCache<S> {
             used: self.clock,
             pinned: false,
             fast_taint_pos: self.fast_taint_pos,
+            approximate_prompt: self.radix.approximate_prompt,
             prefill_taint_pos: self.prefill_taint_pos,
         };
         if p.own_bytes().saturating_add(self.reserved) > self.park_budget {
             return Ok(());
         }
-        let superseded_pin = self.radix.supersede_prefixes(&[], &p.tokens);
+        let superseded_pin = self
+            .radix
+            .supersede_prefixes(&[], &p.tokens, p.approximate_prompt);
         let mut p = p;
         p.pinned = superseded_pin;
         let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -3035,6 +3070,24 @@ impl<S> PrefixCache<S> {
     pub fn take_live_points(&mut self) -> Vec<(usize, S)> {
         let n = self.tokens.len();
         persist_points(std::mem::take(&mut self.snaps), n)
+    }
+
+    pub fn approximate_prompt(&self) -> bool {
+        self.radix.approximate_prompt
+    }
+
+    pub fn prepare_mode<E: Engine<Snapshot = S>>(
+        &mut self,
+        eng: &mut E,
+        mode: crate::engine::FastMode,
+    ) -> Result<()> {
+        let approximate = eng.approximate_prompt(mode);
+        if approximate != self.radix.approximate_prompt {
+            self.park_whole(eng)?;
+            self.reset(eng);
+            self.radix.approximate_prompt = approximate;
+        }
+        eng.prepare_request_mode(mode)
     }
 
     pub fn reset<E: Engine<Snapshot = S>>(&mut self, eng: &mut E) {

@@ -15,7 +15,7 @@ mod bench {
         time::Instant,
     };
     fn usage() -> Error {
-        Error::other("usage: fitq-qwen4 --model DIR [--prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
+        Error::other("usage: fitq-qwen4 --model DIR [--diagnostics on|off --prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
     }
     fn rss() -> Result<f64> {
         let status = std::fs::read_to_string("/proc/self/status")?;
@@ -28,6 +28,7 @@ mod bench {
     }
     #[derive(Default)]
     struct Options {
+        diagnostics: bool,
         model: PathBuf,
         prompt: usize,
         gen: usize,
@@ -68,6 +69,7 @@ mod bench {
                 };
                 let num = || v.parse::<usize>().map_err(|_| usage());
                 match arg.as_str() {
+                    "--diagnostics" => opts.diagnostics = toggle()?,
                     "--warmup" => opts.warmup = toggle()?,
                     "--text" => opts.text = Some(v),
                     "--placement" => {
@@ -99,9 +101,15 @@ mod bench {
                 }
             }
             if !opts.model.is_dir()
+                || (opts.diagnostics
+                    && (!opts.mtp
+                        || !opts.npu
+                        || !opts.adreno
+                        || opts.gen < 128
+                        || opts.prompt < 128))
                 || !(1..=5).contains(&opts.k)
                 || (opts.copy && opts.qfloat.is_some())
-                || (opts.npu && (opts.mtp || opts.hot > 0))
+                || (opts.npu && opts.hot > 0)
                 || opts
                     .stripes
                     .is_some_and(|n| !opts.npu || !(1..=256).contains(&n))
@@ -156,7 +164,7 @@ mod bench {
         } else {
             FitqExpertResidency::Streamed { hot_bytes: o.hot }
         };
-        let ctx = o.prompt + o.gen;
+        let ctx = o.prompt + o.gen + if o.diagnostics { 6 } else { 0 };
         let model = if o.preverified {
             FitqModel::open_preverified(&o.model, !o.mtp)?
         } else {
@@ -175,6 +183,15 @@ mod bench {
             (2 << 30) + extra + if o.draft_head.is_some() { 68 << 20 } else { 0 },
             o.npu,
         )?;
+        // CPU catch-up needs no BF16 banks. Admit the diagnostic bank only
+        // when the ordered device projection will actually run.
+        let banks = o.qfloat.is_some()
+            || (o.diagnostics && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref() == Ok("1"));
+        let plan = if banks {
+            plan.with_bf16(true, o.mtp)?
+        } else {
+            plan
+        };
         plan.admit(
             qwen4exp::pf_plan::mem_available_bytes()
                 .ok_or_else(|| Error::other("missing memory budget"))?,
@@ -221,7 +238,9 @@ mod bench {
                 pass > 0
             );
             engine.reset();
-            let mut generate = |exec: &mut Executor<'_, '_>| -> Result<()> {
+            let generate = |engine: &mut FitqQwen4Engine<'_>,
+                            exec: &mut Executor<'_, '_>|
+             -> Result<()> {
                 qwen4exp::fitq_engine::take_profile();
                 #[cfg(feature = "npu-prefill")]
                 qwen4exp::fitq_experts::take_fused_counts();
@@ -248,6 +267,38 @@ mod bench {
                 }
                 assert_eq!(fitq::counters::scalar_fallbacks(), 0);
                 let first = greedy(&logits)?;
+                if o.diagnostics {
+                    for n in [6, 8, 16, 32, 64, 128] {
+                        let input = &prompt[..n];
+                        let (serial, reference) = engine.profile_verify(exec, input, true)?;
+                        let (overlap, digest) = engine.profile_verify(exec, input, false)?;
+                        assert_eq!(reference, digest);
+                        println!(
+                            "verify_rows={n} serial_ns={serial} overlap_ns={overlap} saved_ns={}",
+                            serial as i64 - overlap as i64
+                        );
+                    }
+                    let start = engine.position();
+                    let timer = Instant::now();
+                    let reference = engine.sampled_step(first as u32, 0.7, [0.5, 0.25, 0.75])?;
+                    let single = timer.elapsed().as_micros();
+                    engine.rewind_to(exec, start, &[])?;
+                    let timer = Instant::now();
+                    let token = engine.sampled_step_with(
+                        &mut Executor::CpuTeam(&team),
+                        first as u32,
+                        0.7,
+                        [0.5, 0.25, 0.75],
+                    )?;
+                    let sample = timer.elapsed().as_micros();
+                    assert_eq!(reference, token);
+                    let timer = Instant::now();
+                    engine.rewind_to(exec, start, &[])?;
+                    println!(
+                        "single_sample_us={single} sample_us={sample} rewind_us={} sampled_id={token}",
+                        timer.elapsed().as_micros()
+                    );
+                }
                 let mut generated = vec![first as u32];
                 let mut accepted = 0;
                 qwen4exp::fitq_engine::take_draft_ns();
@@ -305,6 +356,21 @@ mod bench {
                 }
                 profile(steps);
                 println!("ids={generated:?}");
+                if o.diagnostics {
+                    let start = engine.position();
+                    let token = *generated.last().unwrap();
+                    let ids = engine.speculative_step_with(exec, token, 5)?;
+                    let mut inputs = vec![token];
+                    inputs.extend_from_slice(&ids[..ids.len().saturating_sub(2)]);
+                    let timer = Instant::now();
+                    engine.rewind_to(exec, start, &inputs)?;
+                    println!(
+                        "rewind_keep={} replay_us={}",
+                        inputs.len(),
+                        timer.elapsed().as_micros()
+                    );
+                    assert_eq!(engine.position(), start + inputs.len());
+                }
                 let count = fitq::counters::scalar_fallbacks();
                 println!(
                     "scalar_fallbacks={count} preview={:?}",
@@ -323,10 +389,17 @@ mod bench {
                             qwen4exp::fitq_npu_prefill::CAPACITY,
                         )
                         .map_err(Error::other)?;
+                        #[cfg(target_arch = "aarch64")]
+                        if banks {
+                            engine.stage_turbo(&mut stage, true)?;
+                        }
                         if let Some(n) = o.qfloat {
-                            generate(&mut Executor::HybridQFloat(&team, &mut stage, n))
+                            generate(
+                                &mut engine,
+                                &mut Executor::HybridQFloat(&team, &mut stage, n),
+                            )
                         } else {
-                            generate(&mut Executor::Hybrid(&team, &mut stage))
+                            generate(&mut engine, &mut Executor::Hybrid(&team, &mut stage))
                         }
                     })();
                     device.close().map_err(Error::other)?;
@@ -335,7 +408,7 @@ mod bench {
                 #[cfg(not(feature = "npu-device"))]
                 return Err(usage());
             } else {
-                generate(&mut Executor::CpuTeam(&team))?
+                generate(&mut engine, &mut Executor::CpuTeam(&team))?
             };
         }
         Ok(())

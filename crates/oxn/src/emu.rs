@@ -776,8 +776,8 @@ impl crate::fitq::sealed::Engine for Emu {
             || w == y
             || offset & 127 != 0
             || sizes[1] > 64 << 20
-            || (self.vtcm as usize) < crate::bf16::minimum(k, mode == 2)
-            || mode > 2
+            || (self.vtcm as usize) < crate::bf16::minimum(k, mode >= 2)
+            || mode > 3
             || [x, w, y]
                 .into_iter()
                 .zip(sizes)
@@ -793,7 +793,7 @@ impl crate::fitq::sealed::Engine for Emu {
             )
         };
         let convert = |v| {
-            if mode == 2 {
+            if mode >= 2 {
                 half_to_f32(f32_to_half(v))
             } else {
                 v
@@ -802,12 +802,21 @@ impl crate::fitq::sealed::Engine for Emu {
         for c in 0..n {
             for r in 0..m {
                 let sum = (0..k).fold(0., |s, i| {
-                    s + convert(a[r * k + i]) * convert(float(b[weight(c, i, k)]))
+                    let value = if mode == 3 {
+                        let at = (r / 32) * 32 * k
+                            + (i / 32) * 1024
+                            + crate::tiles::act_elem_idx(r % 32, i % 32);
+                        // SAFETY: whole 32x32 tiles within the checked input slot.
+                        half_to_f32(unsafe { t[x].ptr.cast::<u16>().add(at).read() })
+                    } else {
+                        convert(a[r * k + i])
+                    };
+                    s + value * convert(float(b[weight(c, i, k)]))
                 });
 
                 // SAFETY: the output slot holds M*N halves or floats.
                 unsafe {
-                    if mode == 2 {
+                    if mode >= 2 {
                         t[y].ptr
                             .cast::<u16>()
                             .add(r * n + c)
