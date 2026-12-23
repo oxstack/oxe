@@ -282,3 +282,22 @@ pub(super) fn format_name(row: &Json) -> Option<&'static str> {
         _ => None,
     }
 }
+
+pub(super) fn roof_gauge(local: &Json) -> Option<(String, f32)> {
+    let live = throughput(local);
+    if live["phase"] != "decode" {
+        return None;
+    }
+    let s = &live["silicon"];
+    let rate = s["achieved_gbps"].as_f64()?;
+    let roof = s["roof_gbps"].as_f64()?;
+    if roof <= 0. || rate < 0. {
+        return None;
+    }
+    let pct = rate / roof * 100.;
+    let backend = s["active_backend"].as_str().unwrap_or("Decode");
+    Some((
+        format!("{backend}  ·  {rate:.1} / {roof:.1} GB/s  ·  {pct:.0}% of roof (est.)"),
+        (pct / 100.).min(1.) as f32,
+    ))
+}

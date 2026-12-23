@@ -2812,6 +2812,7 @@ version = "0.9.8"
 dependencies = [
  "blake3",
  "oxe-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -3707,9 +3708,11 @@ dependencies = [
  "nemoexp",
  "oxe-control",
  "oxe-core",
+ "oxe-ir",
  "oxe-metal",
  "oxe-supervisor",
  "oxn",
+ "oxw",
  "qwen4exp",
  "rustix",
  "sched",

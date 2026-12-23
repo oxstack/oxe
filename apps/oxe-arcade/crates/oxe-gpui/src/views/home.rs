@@ -208,6 +208,9 @@ impl OxeArcadeView {
                         };
                         label(text, color)
                     }))
+                    .children(roof_gauge(local).map(|(text, ratio)| {
+                        col().child(label(text, CYAN)).child(meter(ratio, CYAN))
+                    }))
                     .children(prefill_progress(local).map(|progress| meter(progress, CYAN))),
             ),
         )

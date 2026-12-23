@@ -8,3 +8,4 @@ publish.workspace = true
 [dependencies]
 oxe-core = { path = "../oxe-core" }
 blake3 = "1"
+serde_json.workspace = true
