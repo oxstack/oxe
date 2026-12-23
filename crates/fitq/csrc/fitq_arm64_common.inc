@@ -2,28 +2,9 @@
 // x0 tile, x1 token-major Activation128 + phase offset, x2 token-major
 // [T,16] i32 partials, x3 T, w4 CodeId, x5 plain8 row stride.
 // Keep v8-v15 untouched. v16..19 hold four rows, one vector per phase.
-.macro join dst,hi,lo,shift
- extr w15, w\hi, w\lo, #\shift
- mov \dst, w15
-.endm
 .macro windows b,f
 .if \b == 8
  ldr q19,[x0],16
- ext v20.16b,v31.16b,v19.16b,#12
- mov v31.16b,v19.16b
-.elseif \b == 6
- // Exactly twelve bytes even at the end of a T1p5 tile.
- ldr d0,[x0],8
- ld1 {v0.s}[2],[x0],4
- ext v1.16b,v0.16b,v0.16b,#12
-.if \f == 0
- ushl v19.4s,v0.4s,v28.4s
- ushl v1.4s,v1.4s,v29.4s
-.else
- ushl v19.4s,v0.4s,v22.4s
- ushl v1.4s,v1.4s,v23.4s
-.endif
- orr v19.16b,v19.16b,v1.16b
  ext v20.16b,v31.16b,v19.16b,#12
  mov v31.16b,v19.16b
 .elseif \b == 10
@@ -32,43 +13,38 @@
  ldr q0,[x0]
  ldur q1,[x0,#4]
  add x0,x0,#20
- ldr q22,Lleft
- ldr q23,Lright
  ext v2.16b,v31.16b,v0.16b,#12
  mov v31.16b,v1.16b
- ushl v19.4s,v0.4s,v22.4s
- ushl v20.4s,v2.4s,v22.4s
- ushl v1.4s,v1.4s,v23.4s
- ushl v0.4s,v0.4s,v23.4s
+ ushl v19.4s,v0.4s,v28.4s
+ ushl v20.4s,v2.4s,v28.4s
+.if \f == 0
+ ushl v1.4s,v1.4s,v25.4s
+ ushl v0.4s,v0.4s,v25.4s
+.else
+ ushl v1.4s,v1.4s,v27.4s
+ ushl v0.4s,v0.4s,v27.4s
+.endif
  orr v19.16b,v19.16b,v1.16b
  orr v20.16b,v20.16b,v0.16b
 .else
- ldp w8,w9,[x0],8
- ldp w10,w11,[x0],8
- ldr w12,[x0],4
- ldr w13,[x0],4
- join v20.s[0],7,8,16
- mov v20.s[1],w9
- join v20.s[2],10,11,16
- mov v20.s[3],w12
- join v19.s[0],8,9,16
- mov v19.s[1],w10
- join v19.s[2],11,12,16
- mov v19.s[3],w13
- join v16.s[0],7,8,20
- join v16.s[1],8,9,4
- join v16.s[2],10,11,20
- join v16.s[3],11,12,4
- mov w7,w13
+ // T3: six words ABCDEF and the previous word G. Interleave
+ // GACD, ABDE and BCEF, then splice the alternating 48-bit banks.
+ ld3 {v0.2s,v1.2s,v2.2s},[x0],24
+ ext v3.8b,v31.8b,v2.8b,#4
+ mov v31.8b,v2.8b
+ zip1 v4.4s,v3.4s,v0.4s
+ zip1 v3.4s,v0.4s,v1.4s
+ zip1 v5.4s,v1.4s,v2.4s
+ ushl v16.4s,v4.4s,v28.4s
+ ushl v0.4s,v3.4s,v29.4s
+ ushl v20.4s,v4.4s,v25.4s
+ ushl v1.4s,v3.4s,v30.4s
+ ushl v19.4s,v3.4s,v25.4s
+ ushl v2.4s,v5.4s,v30.4s
+ orr v16.16b,v16.16b,v0.16b
+ orr v20.16b,v20.16b,v1.16b
+ orr v19.16b,v19.16b,v2.16b
 .endif
-.if \b == 6
- ushr v16.4s,v19.4s,#18
- sli v16.4s,v20.4s,#6
- ushr v17.4s,v19.4s,#12
- sli v17.4s,v20.4s,#12
- ushr v18.4s,v19.4s,#6
- sli v18.4s,v20.4s,#18
-.else
 .if \b != 12
  ushr v16.4s,v19.4s,#(3*\b)
  sli v16.4s,v20.4s,#(32-3*\b)
@@ -77,26 +53,11 @@
  sli v17.4s,v20.4s,#(32-2*\b)
  ushr v18.4s,v19.4s,#\b
  sli v18.4s,v20.4s,#(32-\b)
-.endif
-.if \b == 6
- bic v16.4s,#255,lsl #24
- bic v17.4s,#255,lsl #24
- bic v18.4s,#255,lsl #24
- bic v19.4s,#255,lsl #24
-
-.endif
 .endm
 
 // Deinterleave planar fine words into v20..v23, one byte per weight.
 .macro fine f
-.if \f == 1
- ldr d0,[x6],8
- ushr v1.8b,v0.8b,#4
- zip1 v20.4s,v0.4s,v1.4s
- ushr v21.16b,v20.16b,#1
- ushr v22.16b,v20.16b,#2
- ushr v23.16b,v20.16b,#3
-.elseif \f == 2
+.if \f == 2
  ldr q20,[x6],16
  ushr v21.16b,v20.16b,#2
  ushr v22.16b,v20.16b,#4
@@ -121,13 +82,19 @@
  ushr v23.16b,v22.16b,#4
 .endif
 .endm
-.macro phase r,p,fr,q,f,sc,delta,d
+.macro phase r,p,fr,q,f,sc,delta,d,b
  mul v0.4s,v\r\().4s,v24.s[\p]
 .if \q == 0
  and v1.16b,v0.16b,v26.16b
+.if \b == 12
+ // T3 uses v30 for the alternating window shifts.
  shl v2.4s,v1.4s,#4
  add v0.4s,v0.4s,v1.4s
- add v\r\().4s,v0.4s,v2.4s
+ add v0.4s,v0.4s,v2.4s
+.else
+ mla v0.4s,v1.4s,v30.4s
+.endif
+ eor v\r\().16b,v0.16b,v27.16b
 .else
 .if \q >= 3
  mul v1.4s,v\r\().4s,v25.s[\p]
@@ -149,13 +116,13 @@
  and v0.16b,v\fr\().16b,v29.16b
  mla v\r\().16b,v0.16b,v30.16b
 .endif
-.endif
 .if \d != 0
  sub v\r\().16b,v\r\().16b,v27.16b
 .endif
+.endif
 .endm
 .macro kernel label,b,f,q,sc,delta,d
-\label:
+\label\()_init:
 .if \q == 0
  ldr q24,Lsyav
  movi v26.16b,#135
@@ -165,31 +132,47 @@
  movi v26.16b,#15
 .endif
  movi v27.16b,#\d
+.if \b == 12
+ ldr q25,Lwide_left
+ ldr q28,Lfirst_left
+ ldr q29,Lfirst_right
+ ldr q30,Lwide_right
+.else
+.if \b == 10
+ ldr q28,Lleft
+ // T2p5 has no second hash. Fq4p5 has no byte offset.
+.if \f == 0
+ ldr q25,Lright
+.else
+ ldr q27,Lright
+.endif
+.else
  movi v28.16b,#\sc
+.endif
  movi v29.16b,#((1<<\f)-1)
+.if \q == 0
+ movi v30.4s,#17
+.else
  movi v30.16b,#\delta
+.endif
+.endif
+ adr x7,\label
+ ret
+\label:
  add x6,x0,#(8*\b)
 .if \b <= 10
  ldur q31,[x6,#-16]
 .else
- ldur w7,[x6,#-4]
-.endif
-.if \b == 6 && \f == 0
- ldr q28,Lshort
- ldr q29,Lprev
+ ldur d31,[x6,#-8]
 .endif
  mov w4,#4
 1:
-.if \b == 6 && \f != 0
- ldr q22,Lshort
- ldr q23,Lprev
-.endif
  windows \b,\f
  fine \f
- phase 16,0,20,\q,\f,\sc,\delta,\d
- phase 17,1,21,\q,\f,\sc,\delta,\d
- phase 18,2,22,\q,\f,\sc,\delta,\d
- phase 19,3,23,\q,\f,\sc,\delta,\d
+ phase 16,0,20,\q,\f,\sc,\delta,\d,\b
+ phase 17,1,21,\q,\f,\sc,\delta,\d,\b
+ phase 18,2,22,\q,\f,\sc,\delta,\d,\b
+ phase 19,3,23,\q,\f,\sc,\delta,\d,\b
  adr x15,2f
  mov x8,x1
  mov x9,x2
@@ -208,6 +191,10 @@
 .endm
 .text
 .p2align 4
+Lwide_left:   .long 16,32,16,32
+Lwide_right:  .long -16,0,-16,0
+Lfirst_left:  .long 12,28,12,28
+Lfirst_right: .long -20,-4,-20,-4
 Lk0: .long 0xA4B0A0D3,0x56A38BFB,0x67BC822D,0xED744423
 Lk1: .long 0xCA260199,0xE0A3BAE7,0x30541CA5,0x6764AA37
 Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
@@ -216,6 +203,11 @@ Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
 // min(512, remaining K) columns. Gather only this tile, including a
 // short final group, before entering the canonical SyAv decoder.
 .macro grouped label,size,target
+\label\()_init:
+ mov x11,x30
+ bl \target\()_init
+ adr x7,\label
+ ret x11
 \label:
  sub x8,x5,x24,lsl #7
  add x8,x8,x25
@@ -269,8 +261,9 @@ Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
 .macro select_dot
  adr x8,Ldot_offsets
  adr x9,Ldual_offsets
- // Dual decoder dispatch indices in Ldispatch: 1, 3, 8 and 13.
- mov w10,#0x210a
+ // Dual decoders in Ldispatch: 0..4, 7..9, 13..14, 16..18.
+ mov w10,#0x639f
+ movk w10,#7,lsl #16
  lsr w10,w10,w4
  tst w10,#1
  csel x8,x9,x8,ne
@@ -281,6 +274,34 @@ Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
 #endif
  ldrsw x14,[x8,x9,lsl #2]
  add x14,x8,x14
+.endm
+
+.macro plain_bank a,b,c,d
+ ldr q0,[x0]
+ ldr q1,[x0,x5]
+ add x0,x0,x5,lsl #1
+ ldr q2,[x0]
+ ldr q3,[x0,x5]
+ add x0,x0,x5,lsl #1
+ eor v0.16b,v0.16b,v27.16b
+ eor v1.16b,v1.16b,v27.16b
+ eor v2.16b,v2.16b,v27.16b
+ eor v3.16b,v3.16b,v27.16b
+#ifdef PACKED_MM
+ trn1 v\a\().2d,v0.2d,v1.2d
+ trn1 v\b\().2d,v2.2d,v3.2d
+ trn2 v\c\().2d,v0.2d,v1.2d
+ trn2 v\d\().2d,v2.2d,v3.2d
+#else
+ trn1 v4.4s,v0.4s,v1.4s
+ trn2 v5.4s,v0.4s,v1.4s
+ trn1 v6.4s,v2.4s,v3.4s
+ trn2 v7.4s,v2.4s,v3.4s
+ trn1 v\a\().2d,v4.2d,v6.2d
+ trn1 v\b\().2d,v5.2d,v7.2d
+ trn2 v\c\().2d,v4.2d,v6.2d
+ trn2 v\d\().2d,v5.2d,v7.2d
+#endif
 .endm
 
 .macro entry name
@@ -302,81 +323,69 @@ Lsyav: .long 0x229C08B7,0x1721C301,0x1CBE79B1,0xEF93FDED
  adr x7,Ldispatch
  ldrsw x8,[x7,w4,uxtw #2]
  add x7,x7,x8
+ mov x12,x30
+ blr x7
+ mov x30,x12
  br x7
 Ldispatch:
- .long Lfq2-Ldispatch
- .long Lfq25-Ldispatch
- .long Lfq3-Ldispatch
- .long Lfq35-Ldispatch
- .long Lfq4-Ldispatch
- .long Lfq45-Ldispatch
- .long Lfq5-Ldispatch
- .long Lfq55-Ldispatch
- .long Lfq6-Ldispatch
- .long Lplain-Ldispatch
- .long Lt2-Ldispatch
- .long Lt25-Ldispatch
- .long Lt3-Ldispatch
- .long Lfq35-Ldispatch
- .long Lfq4-Ldispatch
- .long Lfq5-Ldispatch
- .long Lt6-Ldispatch
- .long Lt15-Ldispatch
- .long Lgroup15-Ldispatch
- .long Lgroup2-Ldispatch
- .long Lgroup25-Ldispatch
+ .long Lfq2_init-Ldispatch
+ .long Lfq25_init-Ldispatch
+ .long Lfq3_init-Ldispatch
+ .long Lfq35_init-Ldispatch
+ .long Lfq4_init-Ldispatch
+ .long Lfq45_init-Ldispatch
+ .long Lfq5_init-Ldispatch
+ .long Lfq55_init-Ldispatch
+ .long Lfq6_init-Ldispatch
+ .long Lplain_init-Ldispatch
+ .long Lt2_init-Ldispatch
+ .long Lt25_init-Ldispatch
+ .long Lt3_init-Ldispatch
+ .long Lfq35_init-Ldispatch
+ .long Lfq4_init-Ldispatch
+ .long Lfq5_init-Ldispatch
+ .long Lt6_init-Ldispatch
+ .long Lt15_init-Ldispatch
+ .long Lgroup15_init-Ldispatch
+ .long Lgroup2_init-Ldispatch
+ .long Lgroup25_init-Ldispatch
  grouped Lgroup15,48,Lt15
  grouped Lgroup2,64,Lt2
  grouped Lgroup25,80,Lt25
- kernel Lt15,6,0,0,1,0,128
- kernel Lfq2,8,0,3,1,0,0
- dual_kernel Lfq25,10,32
- kernel Lfq3,8,1,2,1,8,0
- dual_kernel Lfq35,6,24
- kernel Lfq4,8,2,3,1,4,0
+ dual_kernel Lt15,6,24,0,0
+ dual_kernel Lfq2,8,32,3,0
+ dual_kernel Lfq25,10,32,3,0,2
+ dual_kernel Lfq3,8,32,2,1
+ dual_kernel Lfq35,6,24,2,2
+ dual_kernel Lfq4,8,32,3,2
  kernel Lfq45,10,2,3,1,4,0
  kernel Lfq5,8,3,3,4,7,128
- kernel Lfq55,6,4,3,3,4,128
- dual_kernel Lfq6,8,32
+ dual_kernel Lfq55,6,24,3,4
+ dual_kernel Lfq6,8,32,4,4
  kernel Lt2,8,0,0,1,0,128
  kernel Lt25,10,0,0,1,0,128
  kernel Lt3,12,0,0,1,0,128
- kernel Lt6,8,4,3,4,3,128
-Lplain:
+ dual_kernel Lt6,8,32,3,4
+Lplain_init:
  movi v27.16b,#128
- .rept 4
- ldr q0,[x0]
- ldr q1,[x0,x5]
- add x0,x0,x5,lsl #1
- ldr q2,[x0]
- ldr q3,[x0,x5]
- add x0,x0,x5,lsl #1
- eor v0.16b,v0.16b,v27.16b
- eor v1.16b,v1.16b,v27.16b
- eor v2.16b,v2.16b,v27.16b
- eor v3.16b,v3.16b,v27.16b
+ adr x7,Lplain
+ ret
+Lplain:
+ .rept 2
 #ifdef PACKED_MM
- // SMMLA wants adjacent column pairs, already contiguous in each D lane.
- trn1 v20.2d,v0.2d,v1.2d
- trn1 v21.2d,v2.2d,v3.2d
- trn2 v22.2d,v0.2d,v1.2d
- trn2 v23.2d,v2.2d,v3.2d
+ // Match the dual SMMLA column pairs without an intermediate transpose.
+ plain_bank 7,17,16,19
+ plain_bank 18,21,20,23
 #else
- trn1 v4.4s,v0.4s,v1.4s
- trn2 v5.4s,v0.4s,v1.4s
- trn1 v6.4s,v2.4s,v3.4s
- trn2 v7.4s,v2.4s,v3.4s
- trn1 v16.2d,v4.2d,v6.2d
- trn1 v17.2d,v5.2d,v7.2d
- trn2 v18.2d,v4.2d,v6.2d
- trn2 v19.2d,v5.2d,v7.2d
+ plain_bank 16,17,18,19
+ plain_bank 20,21,22,23
 #endif
  adr x15,2f
  mov x8,x1
  mov x9,x2
  br x14
 2:
- add x2,x2,#16
+ add x2,x2,#32
  .endr
  ret
 .endm

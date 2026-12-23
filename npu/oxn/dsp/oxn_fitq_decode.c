@@ -592,7 +592,7 @@ static inline float exp_small(float x) {
 static inline V fraction(V x) { return (x & Q6_V_vsplat_R(0x7fffff)) | Q6_V_vsplat_R(0x800000); }
 static inline V exponent(V x) { return Q6_Vuw_vlsr_VuwR(x & Q6_V_vsplat_R(0x7fffffff), 23); }
 static inline V nonzero(V x) {
-    return Q6_V_vand_QR(Q6_Q_vcmp_eq_VwVw(x, Q6_V_vzero()), -1) ^ Q6_V_vsplat_R(-1);
+    return Q6_V_vand_QnR(Q6_Q_vcmp_eq_VwVw(x, Q6_V_vzero()), -1);
 }
 static inline V checked_input(V x, V *bad) {
     V mag = x & Q6_V_vsplat_R(0x7fffffff);
@@ -600,17 +600,19 @@ static inline V checked_input(V x, V *bad) {
             Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(mag - Q6_V_vsplat_R(0x800000), Q6_V_vsplat_R(0x7effffff)), -1);
     return x;
 }
-/* Bit 31 is the leading one. The low byte contains guard and sticky
- * bits. Keep the hidden one in the sum to carry rounding into exp. */
+/* Bit 31 is the leading one. The low byte contains guard and sticky bits. */
 static inline V rounded(V sig, V exp, V sign, V *bad) {
+    /* Drop the leading bit before adding the RNE bias so the addition
+     * cannot wrap. A carry into bit 23 increments the exponent. */
     V one = Q6_V_vsplat_R(1);
-    V top = Q6_Vuw_vlsr_VuwR(sig, 8);
-    V carry = Q6_Vuw_vlsr_VuwR((sig & Q6_V_vsplat_R(255)) + Q6_V_vsplat_R(127) + (top & one), 8);
-    V e = exp - one;
-    *bad |= nonzero(sig) & Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(e, Q6_V_vsplat_R(253)), -1);
-    V mag = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(e, 23), top + carry);
-    *bad |= nonzero(sig) & Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(mag, Q6_V_vsplat_R(0x7f7fffff)), -1);
-    return (mag & nonzero(sig)) | (sign & Q6_V_vsplat_R(0x80000000));
+    V mant = sig & Q6_V_vsplat_R(0x7fffffff);
+    V bias = Q6_V_vsplat_R(127) + (Q6_Vuw_vlsr_VuwR(sig, 8) & one);
+    V mag = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(exp, 23), Q6_Vuw_vlsr_VuwR(mant + bias, 8));
+    HVX_VectorPred zero = Q6_Q_vcmp_eq_VwVw(sig, Q6_V_vzero());
+    HVX_VectorPred range = Q6_Q_vcmp_gt_VuwVuw(exp - one, Q6_V_vsplat_R(253));
+    HVX_VectorPred overflow = Q6_Q_vcmp_gt_VuwVuw(mag, Q6_V_vsplat_R(0x7f7fffff));
+    *bad |= Q6_V_vand_QR(Q6_Q_and_QQn(Q6_Q_or_QQ(range, overflow), zero), -1);
+    return Q6_V_vmux_QVV(zero, Q6_V_vzero(), mag) | (sign & Q6_V_vsplat_R(0x80000000));
 }
 static inline V replay_mul(V a, V b, V *bad) {
     /* 24 by 24 product via 16-bit partial products. Keep the
@@ -1057,24 +1059,38 @@ void oxn_hvx_w8a8_bf16(void *ctx, uint32_t tid, uint32_t nw) {
         }
         return;
     }
-    for (unsigned m = tid; m < j->rows; m += nw) {
-        V sum = Q6_V_vzero(), bad = Q6_V_vzero();
+    /* Exact panels are multiples of 32 rows. Preserve the increasing K
+     * replay sequence and a separate exceptional-lane mask for each row. */
+    for (unsigned m = tid * 4; m < j->rows; m += nw * 4) {
+        V sum[4] = {0}, bad[4] = {0};
         for (unsigned k = 0; k < j->k; k += 32) {
-            V row = *(const V *)(j->x + m * j->k + k);
+            V rows[4];
+#pragma unroll
+            for (unsigned r = 0; r < 4; r++)
+                rows[r] = *(const V *)(j->x + (m + r) * j->k + k);
             for (unsigned i = 0; i < 32; i += 2) {
                 V pair = ((V *)j->w)[(k + i) / 2];
 #pragma unroll
                 for (unsigned p = 0; p < 2; p++) {
-                    V a = Q6_V_vdelta_VV(row, ctl ^ Q6_Vb_vsplat_R((i + p) * 4));
+                    V perm = ctl ^ Q6_Vb_vsplat_R((i + p) * 4);
                     V b = p ? pair & mask : Q6_Vw_vasl_VwR(pair, 16);
-                    checked_input(a, &bad);
-                    checked_input(b, &bad);
-                    V prod = bf16_product(a, b, &bad);
-                    sum = replay_add(sum, prod, &bad);
+                    V invalid = Q6_V_vzero();
+                    checked_input(b, &invalid);
+                    /* Two rows at a time keep the integer replay temporaries
+                     * live for a shorter interval on v73. */
+#pragma unroll 2
+                    for (unsigned r = 0; r < 4; r++) {
+                        V a = Q6_V_vdelta_VV(rows[r], perm);
+                        bad[r] |= invalid;
+                        checked_input(a, &bad[r]);
+                        V prod = bf16_product(a, b, &bad[r]);
+                        sum[r] = replay_add(sum[r], prod, &bad[r]);
+                    }
                 }
             }
         }
-        /* NaN sentinel asks the host to replay exceptional lanes. */
-        ((V *)j->out)[m] = sum | bad;
+#pragma unroll
+        for (unsigned r = 0; r < 4; r++)
+            ((V *)j->out)[m + r] = sum[r] | bad[r];
     }
 }

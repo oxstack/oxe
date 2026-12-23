@@ -1,7 +1,7 @@
 #![cfg(feature = "hyperdrive")]
 use oxe_gpu::fitq2::{CodeId::*, *};
 use std::time::Instant;
-const CODES: [CodeId; 6] = [Fq2, Fq2p5, Fq3, Fq3p5, Fq4, Fq6];
+const CODES: [CodeId; 7] = [T1p5, Fq2, Fq2p5, Fq3, Fq3p5, Fq4, Fq6];
 
 // Independent scalar oracle: read the circular history one bit at a time,
 // then evaluate each lane separately (including the centre correction).
@@ -66,7 +66,7 @@ fn random(i: usize) -> u32 {
 }
 #[test]
 fn descriptors() {
-    for (code, bytes) in CODES.into_iter().zip([64, 80, 96, 112, 128, 192]) {
+    for (code, bytes) in CODES.into_iter().zip([48, 64, 80, 96, 112, 128, 192]) {
         let shape = Shape {
             code,
             m: 1,
@@ -128,7 +128,7 @@ fn whole_ring_vectors() {
         .collect();
     for (code, expected) in CODES
         .into_iter()
-        .zip([-5912, -7070, 20236, 47622, 16640, 75098])
+        .zip([41968512, -5912, -7070, 20236, 47622, 16640, 75098])
     {
         let q = decode(code, &words[..code.tile_words()]);
         let sum: i32 = q.into_iter().zip(1..).map(|(v, i)| v * i).sum();
@@ -174,7 +174,7 @@ impl Batch {
 #[test]
 #[ignore = "requires live Adreno Vulkan 1.3; run in release mode"]
 fn parity() {
-    for code in CODES.into_iter().chain([T1p5]) {
+    for code in CODES {
         let tw = code.tile_words();
         // A prime-size set of distinct random tiles keeps the full reference
         // independent of GPU panel boundaries without a dense head allocation.
@@ -272,12 +272,62 @@ fn tails_and_reuse() {
 }
 
 #[test]
+#[ignore = "requires live Adreno Vulkan 1.3"]
+fn scale_reuse() {
+    let shape = Shape {
+        code: Fq2,
+        m: 1,
+        k: 128,
+        n: 16,
+    };
+    let mut plan =
+        Plan::upload(shape, Mode::Scaled, &vec![0; shape.stream_words().unwrap()]).unwrap();
+    let mut batch = Batch::new(shape);
+    batch.a.fill(1);
+    batch.s.fill(128);
+    let mut out = [0.; 16];
+    plan.run(&batch.input(), Output::Scaled(&mut out)).unwrap();
+    let base = out[15];
+    assert_ne!(base, 0.);
+    batch.scale[15] *= 2.;
+    plan.run(&batch.input(), Output::Scaled(&mut out)).unwrap();
+    assert_eq!(out[15], 2. * base);
+    let other = Batch::new(shape);
+    let mut resident = plan.resident(&batch.scale);
+    for (input, expected) in [
+        (batch.input(), 2. * base),
+        (batch.input(), 2. * base),
+        (
+            Input {
+                s_row: &other.scale,
+                ..batch.input()
+            },
+            base,
+        ),
+        (batch.input(), 2. * base),
+    ] {
+        resident
+            .submit_async(1, &input, false)
+            .unwrap()
+            .finish(Output::Scaled(&mut out))
+            .unwrap();
+        assert_eq!(out[15], expected);
+    }
+    batch.scale[15] = f32::NAN;
+    assert!(plan.submit_async(1, &batch.input(), false).is_err());
+}
+
+#[test]
 #[ignore = "requires live Adreno Vulkan 1.3; run in release mode"]
 fn benchmark() {
     for (code, n, ms) in [
         (Fq2p5, 512, [8, 16, 32, 64]),
         (Fq3p5, 512, [8, 16, 32, 64]),
         (Fq6, 248320, [1, 4, 8, 16]),
+        (Fq6, 4096, [8, 16, 32, 64]),
+        (Fq6, 8192, [8, 16, 32, 64]),
+        (Fq6, 16384, [8, 16, 32, 64]),
+        (Fq6, 32768, [8, 16, 32, 64]),
     ] {
         for m in ms {
             let shape = Shape {
@@ -342,9 +392,10 @@ fn wide_async() {
             let mut out = vec![0.; m * n];
             let mut times = vec![];
             let mut submits = vec![];
+            let mut resident = plan.resident(input.s_row);
             for i in 0..6 {
                 let t = Instant::now();
-                let pending = plan.submit_async(m, &input, true).unwrap();
+                let pending = resident.submit_async(m, &input, true).unwrap();
                 let submitted = t.elapsed();
                 pending.finish(Output::Scaled(&mut out)).unwrap();
                 if i > 0 {

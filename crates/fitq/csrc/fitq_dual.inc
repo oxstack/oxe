@@ -6,7 +6,7 @@ Lright: .long -24,-16,-8,0
 Lshort: .long -8,-16,-24,-32
 Lprev:  .long 24,16,8,0
 
-.macro dual_windows b,width
+.macro dual_windows b,width,f
 .if \b == 10
  // Five words per bank. For lane i, concatenate words i and i+1
  // shifted left by 8*(i+1); H uses the same shifts one word earlier.
@@ -33,10 +33,15 @@ Lprev:  .long 24,16,8,0
  orr v5.16b,v5.16b,v2.16b
 .else
 .if \b == 6
- // Three words per bank. The unused high word of the second load
- // overlaps the fine plane on the last iteration, never the next tile.
+ // Two overlapping loads confined to these 24 bytes, including T1p5.
  ldr q0,[x0]
+.if \f == 0
+ ldur q1,[x0,#8]
+ ext v1.16b,v1.16b,v1.16b,#4
+.else
+ // Fq3p5 has a fine plane after the last bank.
  ldur q1,[x0,#12]
+.endif
  add x0,x0,#24
  ext v2.16b,v0.16b,v0.16b,#12
  ext v3.16b,v1.16b,v1.16b,#12
@@ -74,17 +79,32 @@ Lprev:  .long 24,16,8,0
  bic v21.4s,#255,lsl #24
  bic v18.4s,#255,lsl #24
  bic v22.4s,#255,lsl #24
+.endif
+.if \f == 1
+ ldr q0,[x6],16
+ ushr v1.16b,v0.16b,#4
+ zip1 v4.4s,v0.4s,v1.4s
+ zip2 v6.4s,v0.4s,v1.4s
+.elseif \f == 2
  ldp q4,q6,[x6],32
-.elseif \b == 8
+.elseif \f == 4
  ld2 {v4.4s,v5.4s},[x6],32
  ld2 {v6.4s,v7.4s},[x6],32
 .endif
 .endm
 
-.macro dual_phase b,a,c,p,fa,fc
+.macro dual_phase b,q,f,a,c,p,fa,fc
  mul v0.4s,v\a\().4s,v24.s[\p]
  mul v1.4s,v\c\().4s,v24.s[\p]
-.if \b != 6
+.if \q == 0
+ and v2.16b,v0.16b,v26.16b
+ and v3.16b,v1.16b,v26.16b
+ mla v0.4s,v2.4s,v25.4s
+ mla v1.4s,v3.4s,v25.4s
+ eor v\a\().16b,v0.16b,v27.16b
+ eor v\c\().16b,v1.16b,v27.16b
+.else
+.if \q >= 3
  mul v2.4s,v\a\().4s,v25.s[\p]
  mul v3.4s,v\c\().4s,v25.s[\p]
 .endif
@@ -92,19 +112,28 @@ Lprev:  .long 24,16,8,0
  and v\c\().16b,v1.16b,v26.16b
  usra v\a\().16b,v0.16b,#4
  usra v\c\().16b,v1.16b,#4
-.if \b != 6
+.if \q >= 3
  and v0.16b,v2.16b,v26.16b
  and v1.16b,v3.16b,v26.16b
-.if \b == 8
+.if \q == 4
  usra v0.16b,v2.16b,#4
  usra v1.16b,v3.16b,#4
 .endif
  add v\a\().16b,v\a\().16b,v0.16b
  add v\c\().16b,v\c\().16b,v1.16b
 .endif
-.if \b == 8
+.if \f == 4
+.if \b == 6
+ // Both Fq5p5 and T6 subtract 128. Fq5p5 needs the shift
+ // registers for its 24-bit windows, so form 3*q directly.
+ shl v0.16b,v\a\().16b,#1
+ shl v1.16b,v\c\().16b,#1
+ add v\a\().16b,v\a\().16b,v0.16b
+ add v\c\().16b,v\c\().16b,v1.16b
+.else
  mul v\a\().16b,v\a\().16b,v28.16b
  mul v\c\().16b,v\c\().16b,v28.16b
+.endif
 .if (\p & 1) == 0
  and v0.16b,v\fa\().16b,v26.16b
  and v1.16b,v\fc\().16b,v26.16b
@@ -116,54 +145,89 @@ Lprev:  .long 24,16,8,0
  mla v\c\().16b,v1.16b,v30.16b
  sub v\a\().16b,v\a\().16b,v27.16b
  sub v\c\().16b,v\c\().16b,v27.16b
-.elseif \b == 6
+.elseif \f == 2
+.if \p == 1
+ and v0.16b,v4.16b,v30.16b
+ and v1.16b,v6.16b,v30.16b
+.else
 .if \p == 0
  shl v0.16b,v4.16b,#2
  shl v1.16b,v6.16b,#2
-.elseif \p == 1
- mov v0.16b,v4.16b
- mov v1.16b,v6.16b
 .else
  ushr v0.16b,v4.16b,#(2*\p-2)
  ushr v1.16b,v6.16b,#(2*\p-2)
 .endif
  and v0.16b,v0.16b,v30.16b
  and v1.16b,v1.16b,v30.16b
+.endif
+ add v\a\().16b,v\a\().16b,v0.16b
+ add v\c\().16b,v\c\().16b,v1.16b
+.elseif \f == 1
+ shl v0.16b,v4.16b,#(3-\p)
+ shl v1.16b,v6.16b,#(3-\p)
+ and v0.16b,v0.16b,v30.16b
+ and v1.16b,v1.16b,v30.16b
  add v\a\().16b,v\a\().16b,v0.16b
  add v\c\().16b,v\c\().16b,v1.16b
 .endif
+.endif
 .endm
 
-.macro dual_kernel label,b,width
-\label:
+.macro dual_kernel label,b,width,q,f,copies=1
+\label\()_init:
+.if \q == 0
+ ldr q24,Lsyav
+ movi v25.4s,#17
+ movi v26.16b,#135
+ movi v27.16b,#128
+.else
  ldr q24,Lk0
- movi v26.16b,#15
- add x6,x0,#(8*\b)
- ldur q31,[x6,#-16]
-.if \b != 6
  ldr q25,Lk1
+ movi v26.16b,#15
 .endif
 .if \b == 10
  ldr q28,Lleft
  ldr q29,Lright
 .elseif \b == 6
- prfm pldl1keep,[x0,#112]
  ldr q28,Lshort
  ldr q29,Lprev
- movi v30.16b,#12
-.else
- prfm pldl1keep,[x0,#192]
+.endif
+.if \f == 4
+.if \q == 4
  movi v28.16b,#3
  movi v30.16b,#4
  movi v27.16b,#120
+.elseif \b == 6
+ movi v30.16b,#4
+ movi v27.16b,#128
+.else
+ movi v28.16b,#4
+ movi v30.16b,#3
+ movi v27.16b,#128
 .endif
+.elseif \f == 2
+ movi v30.16b,#12
+.elseif \f == 1
+ movi v30.16b,#8
+.endif
+ adr x7,\label
+ ret
+\label:
+.if \b == 6 && \f == 2
+ prfm pldl1keep,[x0,#112]
+.endif
+ add x6,x0,#(8*\b)
+ ldur q31,[x6,#-16]
+.if \copies == 1
  mov w4,#2
+.endif
 1:
- dual_windows \b,\width
- dual_phase \b,16,20,0,4,6
- dual_phase \b,17,21,1,4,6
- dual_phase \b,18,22,2,5,7
- dual_phase \b,19,23,3,5,7
+ .rept \copies
+ dual_windows \b,\width,\f
+ dual_phase \b,\q,\f,16,20,0,4,6
+ dual_phase \b,\q,\f,17,21,1,4,6
+ dual_phase \b,\q,\f,18,22,2,5,7
+ dual_phase \b,\q,\f,19,23,3,5,7
  adr x15,2f
  mov x8,x1
  mov x9,x2
@@ -181,7 +245,10 @@ Lprev:  .long 24,16,8,0
  br x14
 2:
  add x2,x2,#32
+ .endr
+.if \copies == 1
  subs w4,w4,#1
  b.ne 1b
+.endif
  ret
 .endm

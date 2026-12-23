@@ -103,7 +103,17 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     struct fitq_prefix *p = (void *)v;
     struct fitq_bank *banks = p->banks;
     struct fitq_meta *meta = p->meta;
-    uint8_t *act = v + fixed, *out = act + 2 * limit * 128;
+    /* Populate a block-major activation panel during the first strip.
+     * Keep the original M blocking and ping/pong fallback on smaller VTCM. */
+    unsigned blocks = k / 128;
+    unsigned panel = limit * blocks;
+    unsigned packed_bytes = (panel * 136 + 2047) & ~2047u; /* HMX output alignment */
+    unsigned pin = !resident_scale && n > 256 &&
+                   fixed + limit * (ROW_BYTES - 256) + packed_bytes <= bytes;
+    unsigned act_bytes = pin ? packed_bytes : limit * 256;
+    uint8_t *act = v + fixed, *out = act + act_bytes;
+    int32_t *cached_sums = (void *)(act + (pin ? panel * 128 : 0));
+    float *cached_alpha = (void *)(act + (pin ? panel * 132 : 0));
     int32_t *acc = (void *)(out + 6 * limit * 256);
     struct fitq_job job = {.code = code,
                            .mode = mode,
@@ -125,26 +135,25 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     unsigned dma = 0, hmx = 0, store = 0;
     uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
     stats[5] = workers;
-    stats[6] = fixed + limit * ROW_BYTES;
+    stats[6] = fixed + limit * (ROW_BYTES - 256) + act_bytes;
     if (!job.packed && (code == 3 || code == 5 || code == 7 || code == 16)) addresses(job.indices, code);
     const uint8_t *sums = x + m * k, *alpha = sums + m * k / 32, *unit = (mode & 1) ? alpha + m * k / 32 : 0;
 #define COPY(dst, src, len) push(dq, &pending, dst, src, len, len, len, 1)
     /* For a fused M64 panel, x already lives in VTCM. Gate/up use the
      * destination panel as their accumulator. Only down has a DDR write. */
     if (resident_scale) unit = resident_scale;
-    for (unsigned col = 0; col < n; col += 256) {
-        unsigned cols = job.cols = n - col < 256 ? n - col : 256;
-        if (resident_scale && !write_rows) job.acc = (int32_t *)y + col * m;
-        if (mode & 1) {
-            if (!COPY(&p->unit, unit, 4) || !COPY(job.scale, unit + 4 + col * 4, cols * 4) ||
-                (job.fused != 1 && !COPY(job.sign, unit + 4 + n * 4 + col / 8, cols / 8)))
-                goto bad;
-            drain(dq, &pending);
-            job.unit = p->unit;
-        }
-        for (unsigned row = 0; row < m; row += limit) {
-            unsigned rows = job.rows = m - row < limit ? m - row : limit;
-            unsigned blocks = k / 128;
+    for (unsigned row = 0; row < m; row += limit) {
+        unsigned rows = job.rows = m - row < limit ? m - row : limit;
+        for (unsigned col = 0; col < n; col += 256) {
+            unsigned cols = job.cols = n - col < 256 ? n - col : 256;
+            if (resident_scale && !write_rows) job.acc = (int32_t *)y + col * m;
+            if (mode & 1) {
+                if (!COPY(&p->unit, unit, 4) || !COPY(job.scale, unit + 4 + col * 4, cols * 4) ||
+                    (job.fused != 1 && !COPY(job.sign, unit + 4 + n * 4 + col / 8, cols / 8)))
+                    goto bad;
+                drain(dq, &pending);
+                job.unit = p->unit;
+            }
             if ((!next || !next->ready) && !fetch_weights(dq, &pending, banks, w, code, 0, col, cols, k, n))
                 goto bad;
             for (unsigned i = 0; i < blocks + 2; i++) {
@@ -159,6 +168,10 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                     resident_scale && job.combine ? (const int32_t *)sums + (i - 2) * 64 : readout->sums;
                 job.alpha =
                     resident_scale && job.combine ? (const float *)alpha + (i - 2) * 64 : readout->alpha;
+                if (pin && job.combine) {
+                    job.sums = cached_sums + (i - 2) * limit;
+                    if (mode & 1) job.alpha = cached_alpha + (i - 2) * limit;
+                }
                 job.out = out + (i & 1) * 3 * rows * cols;
                 /* Gate/up retain HMX's three byte planes directly. At
                  * iteration i the workers consume i-2 while HMX writes i-1. */
@@ -184,11 +197,16 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                 if (i < blocks) {
                     unsigned offset = i * m + row;
                     struct fitq_bank *b = banks + (i & 1);
-                    if (!resident_scale &&
-                        (!COPY(act + (i & 1) * limit * 128, x + offset * 128, rows * 128) ||
-                         !COPY(meta[i % 3].sums, sums + offset * 4, rows * 4) ||
-                         ((mode & 1) && !COPY(meta[i % 3].alpha, alpha + offset * 4, rows * 4))))
-                        goto bad;
+                    if (!resident_scale && (!pin || !col)) {
+                        unsigned base = i * limit;
+                        uint8_t *dst = act + (pin ? base : (i & 1) * limit) * 128;
+                        int32_t *sd = pin ? cached_sums + base : meta[i % 3].sums;
+                        float *ad = pin ? cached_alpha + base : meta[i % 3].alpha;
+                        if (!COPY(dst, x + offset * 128, rows * 128) ||
+                            !COPY(sd, sums + offset * 4, rows * 4) ||
+                            ((mode & 1) && !COPY(ad, alpha + offset * 4, rows * 4)))
+                            goto bad;
+                    }
                     job.bank = b;
                     if (job.packed && code == 3) {
                         atomic_init(&job.completed[0], 0);
@@ -220,7 +238,7 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                     uint8_t *o = out + prev * 3 * rows * cols;
                     if (history) o = history + ((i - 1) * n + col) * 64 * 3;
                     stamp = HAP_perf_get_pcycles();
-                    const uint8_t *a0 = resident_scale ? x + (i - 1) * 8192 : act + prev * limit * 128;
+                    const uint8_t *a0 = resident_scale ? x + (i - 1) * 8192 : act + (pin ? i - 1 : prev) * limit * 128;
                     oxn_hmx_fitq_dot(b, a0, o, rows, cols);
                     hmx += (unsigned)HAP_perf_get_pcycles() - stamp;
                 }
