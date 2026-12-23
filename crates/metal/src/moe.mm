@@ -541,21 +541,32 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         [enc setBytes:args length:16 atIndex:6];
                         [enc setBuffer:hidden offset:0 atIndex:7];
                         send(64,(rows+31)&~31u);
+                        auto waitGate=[&]() -> bool {
+                            if (l<parallelLayers) {
+                                [enc endEncoding];
+                                [cmd encodeWaitForEvent:gateDone value:l+1];
+                                enc=[cmd computeCommandEncoder];
+                                if (!enc) return false;
+                            }
+                            return true;
+                        };
+#ifdef MINI_FUSED_GATE
+                        if (!waitGate()) return false;
+                        bind(10,{query,hidden,context,b});
+#else
                         bind(10,{query,hidden,context,a});
+#endif
                         [enc setBytes:args length:16 atIndex:4];
 #ifdef MINI_SHARED_GQA
                         send(2,(rows+7)/8,512);
 #else
                         send(32,(rows+7)/8);
 #endif
-                        if (l<parallelLayers) {
-                            [enc endEncoding];
-                            [cmd encodeWaitForEvent:gateDone value:l+1];
-                            enc=[cmd computeCommandEncoder];
-                            if (!enc) return false;
-                        }
+#ifndef MINI_FUSED_GATE
+                        if (!waitGate()) return false;
                         bind(19,{context,b,a});
                         send(rows*16,1,128);
+#endif
                     }
                     if (!stage(MiniProfile::Output)) return false;
 #ifdef MINI_GEMV
@@ -640,7 +651,10 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (@available(macOS 12.0, *)) {
                 for(unsigned l=0;l<parallelLayers;++l) {
                     while (![gateReady waitUntilSignaledValue:l+1 timeoutMS:100]) {
-                        if (cmd.status>=MTLCommandBufferStatusCompleted) return false;
+                        if (cmd.status>=MTLCommandBufferStatusCompleted) {
+                            if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
+                            return false;
+                        }
                     }
                     cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasTrans,rows,4096,2048,1.f,
                                 (const float *)norm.contents,2048,(const float *)gateWeights.contents,2048,
@@ -659,6 +673,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 }
             }
             [cmd waitUntilCompleted];
+            if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
             if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted) return false;
             if (probe) probe->report(cmd,model->path.base,submit-start,submitted-submit,stamp()-submitted);
             timer.report(cmd, names, promptRows);
@@ -668,7 +683,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (session && model->top) {
                 for (unsigned i=0;i<rows;++i) {
                     auto record=static_cast<const uint32_t *>(prob.contents)+12*i;
-                    if (record[5]) return false;
+                    if (record[5] || record[0]>=130560 || record[1]>=130560 || record[6]!=130560) return false;
                     memcpy(model->top+4*i,record,16);
                 }
             }
@@ -737,6 +752,7 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
+            if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
             if (cmd.status!=MTLCommandBufferStatusCompleted ||
                 memcmp(y.contents,ref.contents,rows*n*4)) return false;
             if (rows==1 && n==130560)
@@ -876,6 +892,7 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+        if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
         if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
         memcpy(hidden,norm.contents,rows*2048*4);
         memcpy(top,proj.contents,rows*64*8);
@@ -907,6 +924,7 @@ extern "C" bool oxe_mini_top_probe(const char *source, const float *input, uint3
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+        if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
         if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
         memcpy(pairs,y.contents,64*8);
         return true;

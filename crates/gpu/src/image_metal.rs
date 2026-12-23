@@ -269,81 +269,158 @@ struct RawStage {
     bias: *const f32,
 }
 unsafe extern "C" {
-    fn oxe_image_batch(
+    fn oxe_image_plan(
         source: *const u8,
         stages: *const RawStage,
         count: usize,
-        input: *const f32,
         capacity: usize,
-        output: *mut f32,
-    ) -> bool;
+        compact: bool,
+        replayable: bool,
+    ) -> usize;
+    fn oxe_image_free(plan: usize);
+    fn oxe_image_batch(plan: usize, input: *const f32) -> bool;
+    fn oxe_image_read(plan: usize, output: *mut f32);
 }
 
-pub fn batch(
-    [h, w, mut k]: [usize; 3],
-    x: &[f32],
-    stages: &[Stage<'_>],
-) -> Result<Vec<f32>, &'static str> {
-    const INVALID: &str = "invalid Metal image batch";
-    if !(1..=8192).contains(&h)
-        || !(1..=131072).contains(&w)
-        || !(1..=16384).contains(&k)
-        || x.len() != h * w * k
-        || !(1..=128).contains(&stages.len())
-    {
-        return Err(INVALID);
+pub fn batch(shape: [usize; 3], x: &[f32], stages: &[Stage<'_>]) -> Result<Vec<f32>, &'static str> {
+    if shape.into_iter().try_fold(1usize, usize::checked_mul) != Some(x.len()) {
+        return Err("invalid Metal input");
     }
-    let mut raw = Vec::with_capacity(stages.len());
-    let mut peak = x.len();
-    let mut params = 0;
-    for stage in stages {
-        let (taps, n, groups, weights, bias) = match *stage {
-            Stage::Dit { weights, channels } => (1, channels, 0, weights, None),
-            Stage::Conv { weights, bias } => (9, bias.len(), 0, weights, Some(bias)),
-            Stage::NormSilu { gain, bias, groups }
-                if groups > 0 && k.is_multiple_of(groups) && bias.len() == k =>
-            {
-                (0, k, groups, gain, Some(bias))
-            }
-            _ => return Err(INVALID),
-        };
-        if !(1..=16384).contains(&n)
-            || (taps != 0 && !k.is_multiple_of(16))
-            || (taps == 9 && !n.is_multiple_of(16))
-            || weights.len() != if taps == 0 { k } else { taps * k * n }
+    let mut plan = Batch::prepare(shape, stages, false, false)?;
+    plan.run(x)?;
+    plan.read()
+}
+
+/// Reusable input, weights and ping-pong scratch for a fixed stage sequence.
+/// Compact storage rounds activations to FP16 between FP32 accumulations.
+pub struct Batch {
+    handle: usize,
+    input: usize,
+    output: usize,
+    ready: bool,
+}
+impl Drop for Batch {
+    fn drop(&mut self) {
+        // SAFETY: this handle is owned uniquely and all submissions are synchronous.
+        unsafe { oxe_image_free(self.handle) }
+    }
+}
+impl Batch {
+    pub fn new(
+        shape: [usize; 3],
+        stages: &[Stage<'_>],
+        compact: bool,
+    ) -> Result<Self, &'static str> {
+        Self::prepare(shape, stages, compact, true)
+    }
+    fn prepare(
+        [h, w, mut k]: [usize; 3],
+        stages: &[Stage<'_>],
+        compact: bool,
+        replayable: bool,
+    ) -> Result<Self, &'static str> {
+        const INVALID: &str = "invalid Metal image batch";
+        if !(1..=8192).contains(&h)
+            || !(1..=131072).contains(&w)
+            || !(1..=16384).contains(&k)
+            || !(1..=128).contains(&stages.len())
         {
             return Err(INVALID);
         }
-        peak = peak.max(h * w * n);
-        params += weights.len() + bias.map_or(0, <[f32]>::len);
-        if (2 * peak + params) * 4 > 320 << 20 {
-            return Err("Metal image batch exceeds 320 MiB");
+        let mut raw = Vec::with_capacity(stages.len());
+        let input = h * w * k;
+        let mut peak = input;
+        let stride = if compact { 2 } else { 4 };
+        let mut params = 0;
+        for stage in stages {
+            let (taps, n, groups, weights, bias) = match *stage {
+                Stage::Dit { weights, channels } => (1, channels, 0, weights, None),
+                Stage::Conv { weights, bias } => (9, bias.len(), 0, weights, Some(bias)),
+                Stage::NormSilu { gain, bias, groups }
+                    if groups > 0 && k.is_multiple_of(groups) && bias.len() == k =>
+                {
+                    (0, k, groups, gain, Some(bias))
+                }
+                _ => return Err(INVALID),
+            };
+            if !(1..=16384).contains(&n)
+                || (taps != 0 && !k.is_multiple_of(16))
+                || (taps == 9 && !n.is_multiple_of(16))
+                || weights.len() != if taps == 0 { k } else { taps * k * n }
+            {
+                return Err(INVALID);
+            }
+            peak = peak.max(h * w * n);
+            params += weights.len() + bias.map_or(0, <[f32]>::len);
+            let activations = if replayable {
+                input + stages.len().min(2) * peak
+            } else {
+                2 * peak
+            };
+            if activations * stride + params * 4 > 320 << 20 {
+                return Err("Metal image batch exceeds 320 MiB");
+            }
+            raw.push(RawStage {
+                shape: [h, w, k, if taps == 0 { groups } else { n }].map(|v| v as u32),
+                taps: taps as u32,
+                weights: weights.as_ptr(),
+                bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
+            });
+            k = n;
         }
-        raw.push(RawStage {
-            shape: [h, w, k, if taps == 0 { groups } else { n }].map(|v| v as u32),
-            taps: taps as u32,
-            weights: weights.as_ptr(),
-            bias: bias.map_or(std::ptr::null(), <[f32]>::as_ptr),
-        });
-        k = n;
+        // SAFETY: all planes have checked lengths. The constructor copies parameters.
+        let handle = unsafe {
+            oxe_image_plan(
+                SOURCE.as_ptr(),
+                raw.as_ptr(),
+                raw.len(),
+                peak * stride,
+                compact,
+                replayable,
+            )
+        };
+        if handle == 0 {
+            return Err("Metal image plan failed");
+        }
+        Ok(Self {
+            handle,
+            input,
+            output: h * w * k,
+            ready: false,
+        })
     }
-    let mut out = vec![0.; h * w * k];
-    // SAFETY: complete checked stages, two peak-sized buffers and borrowed
-    // parameters remain live until the synchronous batch completion.
-    if !unsafe {
-        oxe_image_batch(
-            SOURCE.as_ptr(),
-            raw.as_ptr(),
-            raw.len(),
-            x.as_ptr(),
-            peak * 4,
-            out.as_mut_ptr(),
-        )
-    } || out.iter().any(|v| !v.is_finite())
-    {
-        return Err("Metal image batch failed");
+    pub fn run(&mut self, x: &[f32]) -> Result<(), &'static str> {
+        self.ready = false;
+        if x.len() != self.input {
+            return Err("invalid Metal input");
+        }
+        self.execute(x.as_ptr())
     }
-    Ok(out)
+    /// Reuse the last successful input without another host transfer.
+    pub fn replay(&mut self) -> Result<(), &'static str> {
+        if !self.ready {
+            return Err("missing Metal input");
+        }
+        self.execute(std::ptr::null())
+    }
+    fn execute(&mut self, input: *const f32) -> Result<(), &'static str> {
+        // SAFETY: run supplies a full slice, replay uses the retained input.
+        self.ready = unsafe { oxe_image_batch(self.handle, input) };
+        self.ready.then_some(()).ok_or("Metal image batch failed")
+    }
+    pub fn read(&self) -> Result<Vec<f32>, &'static str> {
+        if !self.ready {
+            return Err("missing Metal output");
+        }
+        let mut out = Vec::with_capacity(self.output);
+        // SAFETY: the successful final stage initialized this exact number of
+        // elements. The synchronous read copies every element into spare capacity.
+        unsafe {
+            oxe_image_read(self.handle, out.as_mut_ptr());
+            out.set_len(self.output);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +574,50 @@ mod batch_tests {
         eprintln!("DiT PSNR {}", psnr(&expected, &dit));
     }
     #[test]
+    #[ignore = "requires Apple GPU"]
+    fn large_tiles_and_failure_recovery() {
+        let data = |n: usize| {
+            (0..n)
+                .map(|i| ((i * 73 % 127) as f32 - 63.) / 128.)
+                .collect::<Vec<_>>()
+        };
+        let x = data(128 * 96);
+        let weights = data(96 * 128);
+        let expected = x
+            .as_chunks::<96>()
+            .0
+            .iter()
+            .flat_map(|row| {
+                weights
+                    .as_chunks::<96>()
+                    .0
+                    .iter()
+                    .map(move |w| w.iter().zip(row).map(|(a, b)| a * b).sum::<f32>())
+            })
+            .collect::<Vec<_>>();
+        for compact in [false, true] {
+            let mut plan = Batch::new(
+                [8, 16, 96],
+                &[Stage::Dit {
+                    weights: &weights,
+                    channels: 128,
+                }],
+                compact,
+            )
+            .unwrap();
+            assert!(plan.replay().is_err());
+            plan.run(&x).unwrap();
+            assert!(psnr(&expected, &plan.read().unwrap()) >= if compact { 45. } else { 70. });
+            let mut bad = x.clone();
+            bad[0] = f32::INFINITY;
+            assert!(plan.run(&bad).is_err());
+            assert!(plan.read().is_err());
+            plan.run(&x).unwrap();
+            plan.replay().unwrap();
+            assert!(psnr(&expected, &plan.read().unwrap()) >= if compact { 45. } else { 70. });
+        }
+    }
+    #[test]
     #[ignore = "requires Apple GPU and 1024-square activation buffers"]
     fn batch_roof() {
         batch_parity();
@@ -557,6 +678,18 @@ mod batch_tests {
                 };
                 baseline(&mut out);
                 let db = psnr(&out, &tiled());
+                for compact in [false, true] {
+                    let mut plan = Batch::new([1024, 1024, k], &stages[..depth], compact).unwrap();
+                    plan.run(&x).unwrap();
+                    let start = std::time::Instant::now();
+                    for _ in 0..20 {
+                        plan.replay().unwrap();
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 50.;
+                    let parity = psnr(&out, &plan.read().unwrap());
+                    assert!(parity >= if compact { 45. } else { 70. });
+                    eprintln!("resident depth={depth} conv={conv} compact={compact} PSNR={parity:.2} ms={ms:.3}");
+                }
                 for fast in [false, true] {
                     let start = std::time::Instant::now();
                     for _ in 0..5 {

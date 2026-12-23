@@ -7,7 +7,12 @@ pub const GPU_GATE: bool = cfg!(feature = "mini-gpu-gate");
 
 fn source(narrow: bool) -> String {
     format!(
-        "{}#define MINI_GRAPH 1\n{}{}{}{}\0",
+        "{}{}#define MINI_GRAPH 1\n{}{}{}{}\0",
+        if cfg!(feature = "mini-fused-gate") {
+            "#define MINI_FUSED_GATE 1\n"
+        } else {
+            ""
+        },
         if cfg!(feature = "mini-shared-gqa") {
             "#define MINI_SHARED_GQA 1\n"
         } else {

@@ -357,7 +357,11 @@ kernel void expand_kv(device const Block *cache, device half *scratch, constant 
 kernel void flash_prefill(device const Block *q, device const half *kv, device float *out,
 #elif defined(MINI_GRAPH)
 kernel void flash_prefill(device const half *q, device const half *kv, device float *out,
+#ifdef MINI_FUSED_GATE
+                          device const float2 *gate,
+#else
                           device float *masses,
+#endif
 #ifdef MINI_SHARED_GQA
                           uint tid [[thread_index_in_threadgroup]],
 #endif
@@ -488,11 +492,17 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
         for (uint k=0; k<16; ++k) {
             uint pos = (row*heads+tile.x)*128+k*8+c;
 #ifdef MINI_GRAPH
+#ifdef MINI_FUSED_GATE
+            float2 gated=result[k]*(1.f/(1.f+exp(-gate[pos/2])));
+            out[pos]=gated.x/mass;
+            out[pos+1]=gated.y/mass;
+#else
             // Leave the numerator and mass separate so gate application
             // retains its original FP32 multiply-then-divide order.
             if (k==0 && c==0) masses[row*heads+tile.x]=mass;
             out[pos] = result[k].x;
             out[pos+1] = result[k].y;
+#endif
 #else
             out[pos] = result[k].x/mass;
             out[pos+1] = result[k].y/mass;

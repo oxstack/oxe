@@ -20,6 +20,7 @@ tokenizer = { path = "../tokenizer" }
 default = ["mini-gemv"]
 mini-gemv = []
 mini-gpu-gate = []
+mini-fused-gate = []
 mini-experimental = ["mini-gemv"]
 mini-shared-gqa = ["mini-experimental"]
 f32-reference = ["model/f32-reference", "dep:gguf"]

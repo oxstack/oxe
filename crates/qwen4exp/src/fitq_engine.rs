@@ -3,7 +3,7 @@
 mod adreno;
 mod context_copy;
 mod exact;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod metal;
 mod qsa;
 mod schema;
@@ -1665,9 +1665,9 @@ pub struct FitqQwen4Engine<'a> {
     gpu: Option<adreno::Head>,
     mtp: Option<Mtp<'a>>,
     copy: Option<context_copy::ContextCopy>,
-    #[cfg(target_os = "macos")]
-    metal_head: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal_head: Option<metal::Head<'a>>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     head_mapping: Option<&'a [u8]>,
     serial_head: bool,
     last_head_ns: u64,
@@ -1755,9 +1755,9 @@ impl<'a> FitqQwen4Engine<'a> {
             head: Mix::load(v, &format!("{ROOT}.hyper_connection_mixer"), s, false)?,
             #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
             gpu: None,
-            #[cfg(target_os = "macos")]
-            metal_head: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_head: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             head_mapping: v.head_mapping(),
             output: Linear::load(v, "lm_head.weight", s.d, s.vocab)?,
             head_digest: v.model.manifest()["meta"]["tensor_sha256"]["lm_head.weight"]
@@ -1927,20 +1927,22 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         Ok(())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn enable_metal(&mut self) -> Result<()> {
         let Weight::Packed(m) = &self.output.weight else {
             return Err(invalid());
         };
-        #[cfg(feature = "fitq-adreno")]
+        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
         if self.gpu.is_some() {
             return Err(invalid());
         }
         if m.checked()?.is_none() {
             return Err(invalid());
         }
-        metal::region(self.head_mapping.ok_or_else(invalid)?, &m.projection())?;
-        self.metal_head = true;
+        self.metal_head = Some(metal::Head::new(
+            self.head_mapping.ok_or_else(invalid)?,
+            &m.projection(),
+        )?);
         Ok(())
     }
     pub fn enable_adreno(&mut self) -> Result<()> {
@@ -1953,8 +1955,8 @@ impl<'a> FitqQwen4Engine<'a> {
             let Weight::Packed(m) = &self.output.weight else {
                 return Err(invalid());
             };
-            #[cfg(target_os = "macos")]
-            if self.metal_head {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if self.metal_head.is_some() {
                 return Err(invalid());
             }
             self.gpu = Some(adreno::load(m, _split)?);
@@ -1981,14 +1983,9 @@ impl<'a> FitqQwen4Engine<'a> {
             let _timer = Timer::start(6);
             return adreno::run(gpu, m, x, exec, |_| Ok(()));
         }
-        #[cfg(target_os = "macos")]
-        if self.metal_head {
-            return metal::run(
-                self.head_mapping.ok_or_else(invalid)?,
-                &self.output.weight,
-                x,
-                None,
-            );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(head) = &mut self.metal_head {
+            return metal::run(head, &self.output.weight, x, None);
         }
         self.output.run(exec, x)
     }
@@ -2230,18 +2227,13 @@ impl<'a> FitqQwen4Engine<'a> {
             if let Some(mtp) = self.mtp.as_mut() {
                 mtp.prime(exec, &self.embed, tokens, &self.last, &x)?;
             }
-            #[cfg(target_os = "macos")]
-            if self.metal_head {
-                metal::run(
-                    self.head_mapping.ok_or_else(invalid)?,
-                    &self.output.weight,
-                    &y,
-                    _winners,
-                )?
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(head) = &mut self.metal_head {
+                metal::run(head, &self.output.weight, &y, _winners)?
             } else {
                 self.logits(exec, &y)?
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             self.logits(exec, &y)?
         };
         self.last.clear();
@@ -2351,14 +2343,9 @@ impl<'a> FitqQwen4Engine<'a> {
         if let Some(head) = &self.draft_head {
             return head.propose(exec, h, &self.output, self.draft_blocks);
         }
-        #[cfg(target_os = "macos")]
-        if self.metal_head {
-            return metal::proposal(
-                self.head_mapping.ok_or_else(invalid)?,
-                &self.output.weight,
-                h,
-                check,
-            );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(head) = &mut self.metal_head {
+            return metal::proposal(head, &self.output.weight, h, check);
         }
         // Single-row (M=1) greedy proposals are faster on Oryon CPU than Adreno
         // round-trip sync (6.98 ms vs 7.66 ms, avoiding +37 ms round contention).

@@ -39,10 +39,11 @@ extern "C" bool oxw_panel(const char *src, const void *base, size_t len, size_t 
         [enc setBuffer:a offset:0 atIndex:1];
         [enc setBuffer:b offset:0 atIndex:2];
         [enc setBytes:dims length:12 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((dims[0]+31)/32,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc dispatchThreadgroups:MTLSizeMake(dims[0],1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+        if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
         if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
         memcpy(y,b.contents,b.length);
         return true;

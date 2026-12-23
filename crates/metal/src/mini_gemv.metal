@@ -456,8 +456,6 @@ kernel void mini_merge(device float *x, device const float *projected, device co
     if (cfg.y<5) taps[(p.y*5+cfg.y)*2048+p.x]=x[i];
 }
 
-// The server also consumes the runner-up for confidence decisions. Return
-// two ids and the exact FP32 bit patterns. Break ties by vocabulary order.
 // One stable (maximum, mass, weighted value) summary per logical 256-key
 // interval and query head. No sibling or physical slot affects the split.
 struct MiniPartial {

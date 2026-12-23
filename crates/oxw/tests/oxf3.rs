@@ -335,12 +335,26 @@ fn smmla_pair_order_and_panel_header() {
 #[test]
 #[ignore = "requires Apple GPU"]
 fn metal_verified_planes() {
-    let (rows, k) = (35usize, 512usize);
+    check_metal_planes(35, 512);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Apple GPU"]
+fn metal_mxfp4_unaligned_nibble_plane() {
+    check_metal_planes(33, 64);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn check_metal_planes(rows: usize, k: usize) {
     let x: Vec<_> = (0..k).map(|j| ((j * 47 % 83) as f32 - 41.) / 37.).collect();
     for (layout, dtype, width, bytes) in [
         (Layout::GpuVec4Aligned, Dtype::Q4K, 256, 144),
         (Layout::Mxfp4PlusEmax, Dtype::Mxfp4, 32, 17),
     ] {
+        if k < width {
+            continue;
+        }
         let mut w: Vec<u8> = (0..rows * k / width * bytes)
             .map(|i| (i * 73 + i / 3) as u8)
             .collect();

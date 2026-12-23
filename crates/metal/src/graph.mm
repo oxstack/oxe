@@ -350,12 +350,13 @@ struct Graph {
         if (prepare)
             prepare(ctx);
         [cmd waitUntilCompleted];
+        if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
         if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted || *failure)
             return false;
         timer.report(cmd, names, promptRows);
         for (unsigned i = 0; i < rows; ++i) {
             auto record = static_cast<const uint32_t *>(ids.contents) + 12*i;
-            if (record[5]) return false;
+            if (record[5] || record[0]>=vocab || record[6]!=vocab) return false;
             next[i] = record[0];
         }
         if (audit) {

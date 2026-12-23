@@ -6,20 +6,24 @@ use std::io::{Error, Result};
 const SOURCE: &str = concat!(
     "#include <metal_stdlib>\nusing namespace metal;\n#pragma clang fp contract(off)\n",
     include_str!("../../../metal/src/fitq2.metal"),
-    include_str!("../../../metal/src/winner.metal"),
     "\0"
 );
 
 unsafe extern "C" {
-    fn oxe_fitq_head(
+    fn oxe_fitq_create(
         source: *const u8,
         dims: *const u32,
         w: *const u8,
         bytes: usize,
         offset: usize,
-        acts: *const Activation128,
         scales: *const f32,
         signs: *const u8,
+    ) -> usize;
+    fn oxe_fitq_destroy(handle: usize);
+    fn oxe_fitq_head(
+        handle: usize,
+        acts: *const Activation128,
+        rows: u32,
         greedy: bool,
         out: *mut u32,
     ) -> bool;
@@ -29,8 +33,8 @@ fn validate(m: &Projection<'_>) -> Result<()> {
     let p = m.plan;
     if p.code != CodeId::Fq6
         || p.order != TileOrder::InputMajor
-        || p.n > 262144
-        || p.k > 8192
+        || !(128..=262144).contains(&p.n)
+        || !(128..=8192).contains(&p.k)
         || !(p.n | p.k).is_multiple_of(128)
         || p.bytes()? != m.weights.len()
         || m.scales.len() != p.n
@@ -65,45 +69,71 @@ pub(super) fn region<'a>(mapping: &'a [u8], m: &Projection<'_>) -> Result<(&'a [
     Ok((mapping.get(start..end).ok_or_else(invalid)?, off - start))
 }
 
-fn submit(
-    mapping: &[u8],
-    m: &Projection<'_>,
-    acts: &[Activation128],
-    greedy: bool,
-) -> Result<Vec<u32>> {
-    let (pages, offset) = region(mapping, m)?;
-    let p = m.plan;
-    let blocks = p.k / 128;
-    let rows = acts.len() / blocks;
-    if !(1..=16).contains(&rows) || acts.len() != rows * blocks {
-        return Err(invalid());
+// The page binding cannot outlive the immutable mapping. Each dispatch
+// exclusively borrows this session's activation and reduction scratch.
+pub(super) struct Head<'a> {
+    handle: usize,
+    _pages: &'a [u8],
+    n: usize,
+    blocks: usize,
+}
+impl Drop for Head<'_> {
+    fn drop(&mut self) {
+        // SAFETY: unique owner, all commands are synchronous.
+        unsafe { oxe_fitq_destroy(self.handle) }
     }
-    let dims = [p.n as u32, blocks as u32, rows as u32, p.unit.to_bits()];
-    let mut out = vec![0; rows * if greedy { 12 } else { p.n }];
-    // SAFETY: validated FQ6 tile count, A8 block stride, signs and row widths.
-    // The synchronous command borrows weights only until completion.
-    if !unsafe {
-        oxe_fitq_head(
-            SOURCE.as_ptr(),
-            dims.as_ptr(),
-            pages.as_ptr(),
-            pages.len(),
-            offset,
-            acts.as_ptr(),
-            m.scales.as_ptr(),
-            m.out_signs.unwrap().as_ptr(),
-            greedy,
-            out.as_mut_ptr(),
-        )
-    } {
-        return Err(Error::other(
-            "Metal FITQ dispatch or page-aligned binding failed",
-        ));
+}
+impl<'a> Head<'a> {
+    pub(super) fn new(mapping: &'a [u8], m: &Projection<'_>) -> Result<Self> {
+        let (pages, offset) = region(mapping, m)?;
+        let p = m.plan;
+        let blocks = p.k / 128;
+        let dims = [p.n as u32, blocks as u32, 0, p.unit.to_bits()];
+        // SAFETY: region checked every plane. Only pages are borrowed after creation.
+        let handle = unsafe {
+            oxe_fitq_create(
+                SOURCE.as_ptr(),
+                dims.as_ptr(),
+                pages.as_ptr(),
+                pages.len(),
+                offset,
+                m.scales.as_ptr(),
+                m.out_signs.unwrap().as_ptr(),
+            )
+        };
+        if handle == 0 {
+            return Err(Error::other("Metal FITQ binding failed"));
+        }
+        Ok(Self {
+            handle,
+            _pages: pages,
+            n: p.n,
+            blocks,
+        })
     }
-    Ok(out)
+    fn submit(&mut self, acts: &[Activation128], greedy: bool) -> Result<Vec<u32>> {
+        let rows = acts.len() / self.blocks;
+        if !(1..=16).contains(&rows) || acts.len() != rows * self.blocks {
+            return Err(invalid());
+        }
+        let mut out = vec![0; rows * if greedy { 12 } else { self.n }];
+        // SAFETY: checked full A8 rows and matching output record count.
+        if !unsafe {
+            oxe_fitq_head(
+                self.handle,
+                acts.as_ptr(),
+                rows as u32,
+                greedy,
+                out.as_mut_ptr(),
+            )
+        } {
+            return Err(Error::other("Metal FITQ dispatch failed"));
+        }
+        Ok(out)
+    }
 }
 
-fn project(mapping: &[u8], weight: &Weight<'_>, x: &[f32], greedy: bool) -> Result<Vec<u32>> {
+fn project(head: &mut Head<'_>, weight: &Weight<'_>, x: &[f32], greedy: bool) -> Result<Vec<u32>> {
     let Weight::Packed(m) = weight else {
         return Err(invalid());
     };
@@ -114,17 +144,17 @@ fn project(mapping: &[u8], weight: &Weight<'_>, x: &[f32], greedy: bool) -> Resu
     }
     let mut acts = Vec::new();
     crate::fitq_experts::prepare_into(m, x, &mut acts)?;
-    submit(mapping, &p, &acts, greedy)
+    head.submit(&acts, greedy)
 }
 
 pub(super) fn proposal(
-    mapping: &[u8],
+    head: &mut Head<'_>,
     weight: &Weight<'_>,
     x: &[f32],
     check: bool,
 ) -> Result<(usize, f32)> {
-    let r = project(mapping, weight, x, true)?;
-    if r.len() != 12 || r[5] != 0 || r[0] >= r[6] {
+    let r = project(head, weight, x, true)?;
+    if r.len() != 12 || r[5] != 0 || r[0] >= r[6] || r[1] >= r[6] || r[6] as usize != head.n {
         return Err(invalid());
     }
     Ok((
@@ -138,18 +168,20 @@ pub(super) fn proposal(
 }
 
 pub(super) fn run(
-    mapping: &[u8],
+    head: &mut Head<'_>,
     weight: &Weight<'_>,
     x: &[f32],
     winners: Option<&mut Vec<Option<u32>>>,
 ) -> Result<Vec<f32>> {
-    let out = project(mapping, weight, x, winners.is_some())?;
+    let out = project(head, weight, x, winners.is_some())?;
     if let Some(ids) = winners {
         *ids = out
             .as_chunks::<12>()
             .0
             .iter()
-            .map(|r| (r[5] == 0 && r[0] < r[6]).then_some(r[0]))
+            .map(|r| {
+                (r[5] == 0 && r[0] < r[6] && r[1] < r[6] && r[6] as usize == head.n).then_some(r[0])
+            })
             .collect();
         Ok(Vec::new())
     } else {
@@ -192,6 +224,7 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
         scales: &scales,
         out_signs: Some(&weights[..n / 8]),
     };
+    let mut head = Head::new(&weights, &p).unwrap();
     for &rows in widths {
         let x: Vec<_> = (0..k * rows)
             .map(|i| ((i * 31 % 997) as f32 - 498.) / 511.)
@@ -207,7 +240,7 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
         Activation128::prepare_rows(&x, k, None, &mut acts).unwrap();
         let mut cpu = vec![0.; rows * n];
         p.project(&acts, &mut cpu, Backend::Auto).unwrap();
-        let gpu = submit(&weights, &p, &acts, false).unwrap();
+        let gpu = head.submit(&acts, false).unwrap();
         for (i, (&a, &b)) in cpu.iter().zip(&gpu).enumerate() {
             assert_eq!(
                 a.to_bits(),
@@ -216,7 +249,7 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
                 f32::from_bits(b)
             );
         }
-        let top = submit(&weights, &p, &acts, true).unwrap();
+        let top = head.submit(&acts, true).unwrap();
         for (row, r) in cpu.chunks_exact(n).zip(top.as_chunks::<12>().0.iter()) {
             let mut ids: Vec<_> = (0..n).collect();
             ids.sort_by(|&i, &j| row[j].partial_cmp(&row[i]).unwrap());
@@ -235,18 +268,18 @@ fn check_head(k: usize, n: usize, widths: &[usize], reps: usize) {
             );
         }
         for mode in 0..3 {
+            let reps = if mode == 2 { reps.max(50) } else { reps };
             let start = std::time::Instant::now();
             for _ in 0..reps {
                 if mode == 0 {
                     p.project(&acts, &mut cpu, Backend::Auto).unwrap();
                 } else {
-                    std::hint::black_box(submit(&weights, &p, &acts, mode == 2).unwrap());
+                    std::hint::black_box(head.submit(&acts, mode == 2).unwrap());
                 }
             }
-            eprintln!(
-                "N={n} M={rows} mode={mode} us={:.2}",
-                start.elapsed().as_secs_f64() * 1e6 / reps as f64
-            );
+            let us = start.elapsed().as_secs_f64() * 1e6 / reps as f64;
+            let gbps = weights.len() as f64 / (us * 1000.);
+            eprintln!("N={n} M={rows} mode={mode} us={us:.2} head_GBps={gbps:.2}");
         }
     }
 }
@@ -282,5 +315,63 @@ fn metal_fitq_session() {
         }
         cpu.reset();
         gpu.reset();
+    }
+}
+
+#[test]
+fn rejects_empty_projection() {
+    for (k, n) in [(0, 128), (128, 0), (0, 0)] {
+        let p = Projection {
+            plan: fitq::descriptor::MatrixPlan {
+                code: CodeId::Fq6,
+                order: TileOrder::InputMajor,
+                k,
+                n,
+                unit: 1.,
+            },
+            weights: &[],
+            scales: &vec![1.; n],
+            out_signs: Some(&vec![0; n / 8]),
+        };
+        assert!(validate(&p).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple GPU"]
+fn metal_fitq_tail_ties_and_invalid() {
+    use fitq::descriptor::MatrixPlan;
+    let plan = MatrixPlan {
+        code: CodeId::Fq6,
+        order: TileOrder::InputMajor,
+        k: 512,
+        n: 640,
+        unit: 1.,
+    };
+    let weights = memmap2::MmapMut::map_anon(plan.bytes().unwrap()).unwrap();
+    let mut signs = [0; 80];
+    signs[0] = 1;
+    let p = Projection {
+        plan,
+        weights: &weights,
+        scales: &[1.; 640],
+        out_signs: Some(&signs),
+    };
+    let mut acts = [Activation128 {
+        q: [0; 128],
+        scale: 1.,
+        sum: 0,
+    }; 4];
+    for _ in 0..3 {
+        let mut head = Head::new(&weights, &p).unwrap();
+        assert!(head.submit(&[], true).is_err());
+        let result = head.submit(&acts, true).unwrap();
+        assert_eq!(
+            result[..7],
+            [0, 1, (-0.0f32).to_bits(), 0, (-0.0f32).to_bits(), 0, 640]
+        );
+        acts[0].scale = f32::NAN;
+        assert_ne!(head.submit(&acts, true).unwrap()[5], 0);
+        acts[0].scale = 1.;
     }
 }

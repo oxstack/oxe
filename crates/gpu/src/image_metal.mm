@@ -1,10 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <memory>
+#include <string>
 
 struct ImageQueue {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> conv, gemm, tile, norm;
+    id<MTLComputePipelineState> conv, gemm, tile, norm, small, large, halo;
     explicit ImageQueue(const char *src) {
         device = MTLCreateSystemDefaultDevice();
         if (!device.hasUnifiedMemory)
@@ -20,6 +22,9 @@ struct ImageQueue {
         gemm = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"dit"] error:&err];
         tile = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_tile"] error:&err];
         norm = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_norm"] error:&err];
+        small = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_small"] error:&err];
+        large = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_large"] error:&err];
+        halo = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"image_halo"] error:&err];
         if (conv && gemm.threadExecutionWidth == 32)
             queue = [device newCommandQueue];
     }
@@ -86,6 +91,7 @@ extern "C" bool oxe_image_run(const char *source, const uint32_t *shape, const f
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+        if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
         if (cmd.status != MTLCommandBufferStatusCompleted)
             return false;
         memcpy(out, c.contents, c.length);
@@ -98,54 +104,135 @@ struct ImageStage {
     const float *weights, *bias;
 };
 
-// All intermediate tensors stay in a pair of private/shared buffers until
-// the last dispatch completes. The caller bounds the entire batch footprint.
-extern "C" bool oxe_image_batch(const char *source, const ImageStage *stages, size_t count,
-                                const float *input, size_t capacity, float *output) {
+namespace {
+struct Dispatch {
+    uint32_t shape[4];
+    id<MTLBuffer> weights, bias;
+    id<MTLComputePipelineState> op;
+    MTLSize grid, threads;
+    bool flagFirst;
+};
+struct Batch {
+    ImageQueue *gpu;
+    id<MTLBuffer> input, scratch[2], bad;
+    size_t count, inputCount, outputCount;
+    bool halfStorage;
+    Dispatch stages[128];
+};
+}
+
+static ImageQueue &compactQueue(const char *source) {
+    static ImageQueue gpu((std::string("#define IMG_HALF 1\n")+source).c_str());
+    return gpu;
+}
+
+extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, size_t count,
+                                 size_t capacity, bool halfStorage, bool replayable) {
     @autoreleasepool {
-        auto &gpu=imageQueue(source);
-        if (!gpu.queue || gpu.tile.threadExecutionWidth!=32 || gpu.norm.threadExecutionWidth!=32 ||
-            gpu.tile.maxTotalThreadsPerThreadgroup<128 || gpu.norm.maxTotalThreadsPerThreadgroup<256)
-            return false;
-        auto a=[gpu.device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
-        auto b=[gpu.device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
-        auto cmd=[gpu.queue commandBuffer];
-        auto enc=[cmd computeCommandEncoder];
-        if (!a || !b || !enc) return false;
-        const auto *first=stages->shape;
-        memcpy(a.contents,input,size_t(first[0])*first[1]*first[2]*4);
-        size_t length=0;
+        if (!count || count>128 || !capacity || capacity>(160u<<20)) return nullptr;
+        auto &gpu=halfStorage ? compactQueue(source) : imageQueue(source);
+        if (!gpu.queue) return nullptr;
+        auto plan=std::unique_ptr<Batch>(new(std::nothrow) Batch{});
+        if (!plan) return nullptr;
+        plan->gpu=&gpu;
+        plan->count=count;
+        plan->halfStorage=halfStorage;
+        auto alloc=[&](size_t len) {
+            return [gpu.device newBufferWithLength:len options:MTLResourceStorageModeShared];
+        };
+        size_t stride=halfStorage ? 2 : 4;
+        plan->inputCount=size_t(stages->shape[0])*stages->shape[1]*stages->shape[2];
+        // One-shot calls can overwrite the input on the second stage.
+        plan->input=alloc(replayable ? plan->inputCount*stride : capacity);
+        plan->bad=alloc(4);
+        plan->scratch[0]=alloc(capacity);
+        if (count>1) plan->scratch[1]=replayable ? alloc(capacity) : plan->input;
+        if (!plan->input || !plan->bad || !plan->scratch[0] || (count>1 && !plan->scratch[1]))
+            return nullptr;
         for (size_t i=0;i<count;++i) {
             const auto &op=stages[i];
+            auto &stage=plan->stages[i];
+            memcpy(stage.shape,op.shape,16);
             const auto *d=op.shape;
-            const size_t m=d[0]*d[1], k=d[2], n=op.taps ? d[3] : k;
+            const size_t m=size_t(d[0])*d[1], k=d[2], n=op.taps ? d[3] : k;
+            if (m*k>capacity/stride || m*n>capacity/stride) return nullptr;
             auto copy=[&](const float *src,size_t len) {
                 return [gpu.device newBufferWithBytes:src length:len*4 options:MTLResourceStorageModeShared];
             };
-            auto w=copy(op.weights,op.taps ? op.taps*k*n : k);
-            auto bias=op.bias ? copy(op.bias,n) : w;
-            if (!w || !bias) return false;
-            [enc setComputePipelineState:op.taps ? gpu.tile : gpu.norm];
-            [enc setBuffer:a offset:0 atIndex:0];
-            [enc setBuffer:w offset:0 atIndex:1];
-            [enc setBuffer:b offset:0 atIndex:2];
-            [enc setBytes:d length:16 atIndex:3];
-            [enc setBuffer:bias offset:0 atIndex:4];
-            if (op.taps) {
-                [enc setBytes:&op.taps length:4 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((n+63)/64,(m+31)/32,1)
-                    threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            stage.weights=copy(op.weights,op.taps ? op.taps*k*n : k);
+            stage.bias=op.bias ? copy(op.bias,n) : stage.weights;
+            if (!stage.weights || !stage.bias) return nullptr;
+            stage.threads=MTLSizeMake(128,1,1);
+            stage.flagFirst=true;
+            if (op.taps==9) {
+                stage.op=gpu.halo;
+                stage.grid=MTLSizeMake((d[1]+15)/16,(d[0]+7)/8,n/16);
+            } else if (!op.taps) {
+                stage.op=gpu.norm;
+                stage.flagFirst=false;
+                stage.threads=MTLSizeMake(256,1,1);
+                stage.grid=MTLSizeMake(d[3],1,1);
+            } else if (k==16 && n==16 && m%16==0) {
+                stage.op=gpu.small;
+                stage.threads=MTLSizeMake(32,1,1);
+                stage.grid=MTLSizeMake(m/16,1,1);
+            } else if (k%32==0 && n%64==0 && m%64==0) {
+                stage.op=gpu.large;
+                stage.grid=MTLSizeMake(n/64,m/64,1);
             } else {
-                [enc dispatchThreadgroups:MTLSizeMake(d[3],1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                stage.op=gpu.tile;
+                stage.flagFirst=false;
+                stage.grid=MTLSizeMake((n+63)/64,(m+31)/32,1);
             }
-            auto tmp=a; a=b; b=tmp;
-            length=m*n*4;
+            if (stage.op.threadExecutionWidth!=32 ||
+                stage.op.maxTotalThreadsPerThreadgroup<stage.threads.width) return nullptr;
+            plan->outputCount=m*n;
+        }
+        return plan.release();
+    }
+}
+
+extern "C" void oxe_image_free(Batch *plan) { delete plan; }
+
+extern "C" bool oxe_image_batch(Batch *plan, const float *input) {
+    @autoreleasepool {
+        if (input) {
+            if (plan->halfStorage) {
+                auto dst=static_cast<__fp16 *>(plan->input.contents);
+                for (size_t i=0;i<plan->inputCount;++i) dst[i]=input[i];
+            } else memcpy(plan->input.contents,input,plan->inputCount*4);
+        }
+        auto bad=static_cast<uint32_t *>(plan->bad.contents);
+        *bad=0;
+        auto cmd=[plan->gpu->queue commandBuffer];
+        auto enc=[cmd computeCommandEncoder];
+        if (!enc) return false;
+        auto a=plan->input;
+        for (size_t i=0;i<plan->count;++i) {
+            const auto &stage=plan->stages[i];
+            auto b=plan->scratch[i%2];
+            [enc setComputePipelineState:stage.op];
+            [enc setBuffer:a offset:0 atIndex:0];
+            [enc setBuffer:stage.weights offset:0 atIndex:1];
+            [enc setBuffer:b offset:0 atIndex:2];
+            [enc setBytes:stage.shape length:16 atIndex:3];
+            [enc setBuffer:stage.bias offset:0 atIndex:stage.flagFirst ? 5 : 4];
+            [enc setBuffer:plan->bad offset:0 atIndex:stage.flagFirst ? 4 : 5];
+            [enc dispatchThreadgroups:stage.grid threadsPerThreadgroup:stage.threads];
+            a=b;
         }
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
-        if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
-        memcpy(output,a.contents,length);
-        return true;
+        if (cmd.error) NSLog(@"Image Metal: %@",cmd.error.localizedDescription);
+        return cmd.status==MTLCommandBufferStatusCompleted && !*bad;
     }
+}
+
+extern "C" void oxe_image_read(Batch *plan, float *output) {
+    auto src=plan->scratch[(plan->count-1)%2].contents;
+    if (plan->halfStorage) {
+        auto data=static_cast<const __fp16 *>(src);
+        for (size_t i=0;i<plan->outputCount;++i) output[i]=data[i];
+    } else memcpy(output,src,plan->outputCount*4);
 }

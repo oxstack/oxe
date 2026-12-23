@@ -173,13 +173,28 @@ fn main() -> Result<(), String> {
         }
         let mut e = make()?;
         oxe_metal::moe::attach(&mut e)?;
+        let begin = Instant::now();
         let mut t = oxe_metal::resident_prompt(&mut e, &long).ok_or("resident 4096")?;
+        println!(
+            "prefill_ms={} first={t}",
+            begin.elapsed().as_secs_f64() * 1000.
+        );
+        use sha2::{Digest, Sha256};
+        println!(
+            "logits={:x}",
+            Sha256::digest(
+                e.logits()
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>()
+            )
+        );
         let _head = e.argmax_head_scope();
         for step in 0..32 {
             let start = Instant::now();
             t = e.step(&pool, t);
             println!(
-                "step={} wall_ms={:.5}",
+                "step={} token={t} wall_ms={:.5}",
                 step,
                 start.elapsed().as_secs_f64() * 1000.
             );
