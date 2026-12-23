@@ -561,26 +561,32 @@ impl Matrix {
             .extend(x.as_chunks::<32>().0.iter().map(q8::Block::quant));
         let input = [scratch.blocks.as_slice()];
         let out = scratch.scores.as_chunks_mut::<1>().0;
-        out.par_chunks_mut(4)
-            .with_min_len(4)
-            .zip(groups)
-            .for_each(|(dst, &group)| {
-                assert!(group < self.rows / 4);
-                let offset = 4 * group;
-                match self.policy {
-                    MatrixPolicy::Q5Had => {
-                        if let Some(planes) = &self.q5_planes {
-                            planes.tile_exact(input, offset, dst)
-                        } else {
-                            crate::q4::Inputs(input).tile::<true>(&self.data, offset, dst, &[])
-                        }
+        let project = |i: usize, dst: &mut [[f32; 1]]| {
+            let group = groups[i];
+            assert!(group < self.rows / 4);
+            let offset = 4 * group;
+            match self.policy {
+                MatrixPolicy::Q5Had => {
+                    if let Some(planes) = &self.q5_planes {
+                        planes.tile_exact(input, offset, dst)
+                    } else {
+                        crate::q4::Inputs(input).tile::<true>(&self.data, offset, dst, &[])
                     }
-                    MatrixPolicy::Rotated => {
-                        crate::q4::Inputs(input).tile::<false>(&self.data, offset, dst, &[])
-                    }
-                    _ => q8::QuantizedBatch(input).tile(&self.packed, offset, dst),
                 }
-            });
+                MatrixPolicy::Rotated => {
+                    crate::q4::Inputs(input).tile::<false>(&self.data, offset, dst, &[])
+                }
+                _ => q8::QuantizedBatch(input).tile(&self.packed, offset, dst),
+            }
+        };
+        // Tiny shortlists fit on one worker and need no scheduler allocation.
+        if groups.len() <= 8 {
+            for (i, dst) in out.chunks_mut(4).enumerate() {
+                project(i, dst);
+            }
+        } else {
+            crate::dispatch::chunks(out, 4, 4, project);
+        }
     }
 }
 // A single lane writes directly into its returned row. Wider kernels
@@ -642,6 +648,13 @@ impl Buffers {
             6 => unpack::<6>(&flat, &mut rows),
             7 => unpack::<7>(&flat, &mut rows),
             8 => unpack::<8>(&flat, &mut rows),
+            9 if keep > 1 => unpack::<9>(&flat, &mut rows),
+            10 if keep > 1 => unpack::<10>(&flat, &mut rows),
+            11 if keep > 1 => unpack::<11>(&flat, &mut rows),
+            12 if keep > 1 => unpack::<12>(&flat, &mut rows),
+            13 if keep > 1 => unpack::<13>(&flat, &mut rows),
+            14 if keep > 1 => unpack::<14>(&flat, &mut rows),
+            15 if keep > 1 => unpack::<15>(&flat, &mut rows),
             16 if keep > 1 => unpack::<16>(&flat, &mut rows),
             24 if keep > 1 => unpack::<24>(&flat, &mut rows),
             32 if keep > 1 => unpack::<32>(&flat, &mut rows),
@@ -1064,10 +1077,11 @@ impl Matrix {
         let mut flat = buffers.output(width, self.rows);
         // A stale bound only computes extra lanes. The parallel join publishes
         // every score in the surviving prefix before deinterleaving.
-        flat.par_chunks_mut(4 * width)
-            .with_min_len(4)
-            .enumerate()
-            .for_each_init(Row::new, |scratch, (group, chunk)| {
+        let per = self.rows.div_ceil(4 * crate::dispatch::workers()).max(1);
+        crate::dispatch::chunks(&mut flat, 4 * width * per, 1, |part, panel| {
+            let scratch = &mut Row::new();
+            for (i, chunk) in panel.chunks_mut(4 * width).enumerate() {
+                let group = part * per + i;
                 let row = 4 * group;
                 let mut start = 0;
                 while start < width {
@@ -1091,7 +1105,8 @@ impl Matrix {
                     }
                     start += n;
                 }
-            });
+            }
+        });
         buffers.finish_prefix(flat, width, live.into_inner())
     }
 
@@ -1332,17 +1347,17 @@ impl Matrix {
         if self.half_rows(x, &mut out) {
             return buffers.finish(out, 1);
         }
-        // GDP alpha and beta already run inside the Q/K/V projection
-        // scope. Keep these small projections on their current worker.
-        out.par_chunks_mut(x.len())
-            .with_min_len(if rows <= 72 { rows.max(1) } else { 16 })
-            .enumerate()
-            .for_each_init(
-                || vec![0.; self.cols],
-                |w, (i, y)| {
-                    self.batch_row(i, w, x, y);
-                },
-            );
+        let per = if rows <= 72 {
+            rows.max(1)
+        } else {
+            rows.div_ceil(crate::dispatch::workers()).max(16)
+        };
+        crate::dispatch::chunks(&mut out, per * x.len(), 1, |p, chunk| {
+            let mut w = vec![0.; self.cols];
+            for (i, y) in chunk.chunks_mut(x.len()).enumerate() {
+                self.batch_row(p * per + i, &mut w, x, y);
+            }
+        });
         buffers.finish(out, x.len())
     }
 }

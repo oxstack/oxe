@@ -3601,6 +3601,58 @@ fn spin_decode_matches_rayon_and_burst_bits() {
         }
     }
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn session_verify_uses_rayon_with_spin_decode() {
+    let cpus = sched::online_allowed_cpus();
+    if cpus.len() < 2 {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let make = |spin| {
+        let mut a = overlap_model(dir.path(), Q45Had, 464, 2, false);
+        if spin {
+            let coordinator = compute_pool(&[], 1).unwrap();
+            coordinator.install(|| crate::dispatch::start(&cpus[..2]).unwrap());
+            Arc::get_mut(&mut a.graph.shared).unwrap().spin = Some(coordinator);
+        }
+        let mut b = a.shared().new_session().unwrap();
+        b.trace = Some(vec![]);
+        a.prefill(&[1, 3, 5]).unwrap();
+        b.prefill(&[2, 4]).unwrap();
+        [a, b]
+    };
+    let mut spin = make(true);
+    assert!(spin[0]
+        .graph
+        .shared
+        .decode_pool(1)
+        .install(crate::dispatch::has_team));
+    let mut rayon = make(false);
+    for width in 2..=16 {
+        assert!(!spin[0]
+            .graph
+            .shared
+            .verify_pool(width)
+            .install(crate::dispatch::has_team));
+        let tokens: Vec<_> = (0..width).map(|i| ((i + width) % S.vocab) as u32).collect();
+        let (a, b) = tokens.split_at(width / 2);
+        let run = |pair: &mut [Engine; 2]| {
+            let [first, second] = pair;
+            Engine::verify_batch(&mut [first, second], &[a, b])
+                .unwrap()
+                .iter()
+                .map(|rows| rows.iter().map(bits).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&mut spin), run(&mut rayon), "width {width}");
+        for (a, b) in spin.iter().zip(&rayon) {
+            assert_overlap_state(a, b);
+        }
+    }
+}
+
 #[test]
 fn subset_head_matches_full_bits_and_ties() {
     let dir = tempfile::tempdir().unwrap();
@@ -4222,7 +4274,14 @@ fn wave_a_greedy_and_sampled_rewind() {
         2
     );
     assert_eq!(spec.graph.shared.decode_pool(1).current_num_threads(), 1);
-    for rows in [2, 3, 8, 64, 512] {
+    for rows in 1..=16 {
+        assert!(!spec
+            .graph
+            .shared
+            .verify_pool(rows)
+            .install(crate::dispatch::has_team));
+    }
+    for rows in [17, 64, 512] {
         let rayon = spec.graph.shared.decode_pool(rows);
         assert_eq!(rayon.current_num_threads(), 2);
         assert!(!rayon.install(crate::dispatch::has_team));

@@ -101,16 +101,11 @@ pub fn project<const Q5: bool>(
     };
     let k = first.len() / 32;
     #[cfg(target_arch = "aarch64")]
-    // At width two, packing costs outweigh the gain for Q5 and small Q4
-    // projections. Keep SDOT for narrow odd batches to avoid padding.
     if std::arch::is_aarch64_feature_detected!("i8mm") {
         match input.rows.len() {
-            2 if !Q5 && rows > 4096 && !split_sdot(rows, k) => {
-                return i8mm::run::<Q5, 1>(input.rotated(), k, w, rows, buffers)
-            }
-            4 => return i8mm::run::<Q5, 2>(input.rotated(), k, w, rows, buffers),
-            5 if !Q5 => return i8mm::run::<Q5, 3>(input.rotated(), k, w, rows, buffers),
-            6 => return i8mm::run::<Q5, 3>(input.rotated(), k, w, rows, buffers),
+            2 => return i8mm::run::<Q5, 1>(input.rotated(), k, w, rows, buffers),
+            3 | 4 => return i8mm::run::<Q5, 2>(input.rotated(), k, w, rows, buffers),
+            5 | 6 => return i8mm::run::<Q5, 3>(input.rotated(), k, w, rows, buffers),
             7..=16 => return i8mm::run::<Q5, 4>(input.rotated(), k, w, rows, buffers),
             _ => {}
         }

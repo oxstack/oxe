@@ -1815,7 +1815,14 @@ impl NemoSession {
             .iter()
             .map(|e| (e.tokens.len(), e.last.clone(), e.last_mtp.clone()))
             .collect();
-        let result = shared.verify_pool(tokens.len()).install(|| {
+        // Use the largest dense projection as a work estimate. For tiny
+        // matrices the per-layer forks cost more than the products.
+        let shape = shared.shape;
+        let work = tokens
+            .len()
+            .saturating_mul(shape.d)
+            .saturating_mul(shape.d.max(shape.dense).max(shape.latent));
+        let mut verify = || {
             let (first, rest) = sessions.split_first_mut().unwrap();
             let mut peers: Vec<_> = rest
                 .iter_mut()
@@ -1894,6 +1901,13 @@ impl NemoSession {
                 e.graph.stats.committed += rows.len() as u64;
             }
             Ok(out)
+        };
+        let result = shared.verify_pool(tokens.len()).install(|| {
+            if work <= 16 * 1024 {
+                crate::dispatch::inline(verify)
+            } else {
+                verify()
+            }
         });
         if result.is_err() {
             for (e, (n, last, last_mtp)) in sessions.iter_mut().zip(bases) {

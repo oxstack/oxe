@@ -33,21 +33,53 @@ unsafe fn kernel<const Q5: bool, const P: usize>(
     start: usize,
 ) {
     #[cfg(nemo_q4_asm)]
-    if !a.is_empty() && P == 4 {
+    if !a.is_empty() && (1..=4).contains(&P) {
         unsafe extern "C" {
+            fn nemo_q5_i8mm_p1(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q5_i8mm_p2(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q5_i8mm_p3(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
             fn nemo_q5_i8mm_p4(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q4_i8mm_p1(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q4_i8mm_p2(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+            fn nemo_q4_i8mm_p3(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
             fn nemo_q4_i8mm_p4(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
         }
-        let mut sums = [[0.0f32; 4]; 8];
+        let mut sums = [[[0.0f32; 4]; 2]; P];
         let k = a.len();
         assert_eq!(w.len(), k * if Q5 { 88 } else { 72 });
-        // SAFETY: caller verified i8mm, w spans k complete tiles, a spans k*4 repr(C) 80-byte
-        // pairs, and sums has room for 8*4 floats.
+        // SAFETY: caller verified i8mm, w spans k complete tiles, a spans k*P repr(C) 80-byte
+        // pairs, and sums has room for P*2*4 floats.
         unsafe {
-            let run = if Q5 { nemo_q5_i8mm_p4 } else { nemo_q4_i8mm_p4 };
+            let run = match (Q5, P) {
+                (false, 1) => nemo_q4_i8mm_p1,
+                (false, 2) => nemo_q4_i8mm_p2,
+                (false, 3) => nemo_q4_i8mm_p3,
+                (false, 4) => nemo_q4_i8mm_p4,
+                (true, 1) => nemo_q5_i8mm_p1,
+                (true, 2) => nemo_q5_i8mm_p2,
+                (true, 3) => nemo_q5_i8mm_p3,
+                (true, 4) => nemo_q5_i8mm_p4,
+                _ => unreachable!(),
+            };
+            // The single-pair entry interleaves both lanes at the store.
+            if P == 1 && stride == 2 && start == 0 && out.len() >= 8 {
+                run(w.as_ptr(), a.as_ptr().cast(), k, out.as_mut_ptr());
+                return;
+            }
             run(w.as_ptr(), a.as_ptr().cast(), k, sums.as_mut_ptr().cast());
         }
-        for (i, lanes) in sums.iter().enumerate() {
+        if P == 1 {
+            for (row, pair) in out
+                .chunks_mut(stride)
+                .zip(sums[0].as_flattened().as_chunks::<2>().0)
+            {
+                for (dst, &value) in row.iter_mut().skip(start).zip(pair) {
+                    *dst = value;
+                }
+            }
+            return;
+        }
+        for (i, lanes) in sums.as_flattened().iter().enumerate() {
             for (row, &x) in out.chunks_mut(stride).zip(lanes) {
                 if let Some(y) = row.get_mut(start + i) {
                     *y = x;
@@ -241,7 +273,9 @@ pub(super) fn run<const Q5: bool, const P: usize>(
     let size = k * if Q5 { crate::q5::BYTES } else { super::BYTES };
     let mut flat = buffers.output(b, rows);
     let packed = pack::<Q5, P>(x, k);
-    crate::dispatch::chunks(&mut flat, 4 * b, 4, |i, dst| {
+    // Amortize the launch across at least 64 four-row K tiles.
+    let grain = (64 / k).max(4);
+    crate::dispatch::chunks(&mut flat, 4 * b, grain, |i, dst| {
         let row = i * 4;
         if dst.len() == 4 * b {
             for (t, panel) in packed.chunks(k).enumerate() {
@@ -292,7 +326,7 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            for b in [2, 4, 5, 6, 7, 8, 12, 16] {
+            for b in 1..=16 {
                 let shared = q8::Shared::new(&x[..b]);
                 let got = q4::project::<false>(&shared, &w, rows, &mut Default::default());
                 let blocks = shared.rotated();
@@ -311,11 +345,11 @@ mod tests {
     }
 
     #[cfg(nemo_q4_asm)]
-    fn check_q5(k: usize, rows: usize, reps: usize) {
+    fn check_q5<const P: usize>(k: usize, rows: usize, reps: usize) {
         if !std::arch::is_aarch64_feature_detected!("i8mm") {
             return;
         }
-        let a: Vec<[Pair; 4]> = (0..k)
+        let a: Vec<[Pair; P]> = (0..k)
             .map(|j| {
                 std::array::from_fn(|p| Pair {
                     x: std::array::from_fn(|l| {
@@ -333,22 +367,19 @@ mod tests {
                 *b = (j * 31 + i * 97) as u8;
             }
         }
-        let mut out = [vec![0.; 8 * rows], vec![0.; 8 * rows]];
+        let mut out = [vec![0.; 2 * P * rows], vec![0.; 2 * P * rows]];
         let mut times = [Vec::new(), Vec::new()];
         for i in 0..reps {
             for j in [i % 2, 1 - i % 2] {
                 let run = if j == 0 {
-                    kernel_rust::<true, 4>
+                    kernel_rust::<true, P>
                 } else {
-                    kernel::<true, 4>
+                    kernel::<true, P>
                 };
                 let t = std::time::Instant::now();
-                for (tile, dst) in w
-                    .chunks_exact(k * 88)
-                    .zip(out[j].as_chunks_mut::<32>().0.iter_mut())
-                {
+                for (tile, dst) in w.chunks_exact(k * 88).zip(out[j].chunks_exact_mut(8 * P)) {
                     // SAFETY: feature checked, four rows per complete Q5 tile.
-                    unsafe { run(&a, tile, dst, 8, 0) }
+                    unsafe { run(&a, tile, dst, 2 * P, 0) }
                 }
                 times[j].push(t.elapsed().as_secs_f64() * 1e6);
                 std::hint::black_box(&out[j]);
@@ -371,7 +402,10 @@ mod tests {
     #[test]
     fn q5_matches_rust() {
         for k in [1, 3, 24, 96] {
-            check_q5(k, 12, 1);
+            check_q5::<1>(k, 12, 1);
+            check_q5::<2>(k, 12, 1);
+            check_q5::<3>(k, 12, 1);
+            check_q5::<4>(k, 12, 1);
         }
     }
 
@@ -380,7 +414,7 @@ mod tests {
     #[ignore = "single-worker Q5 head"]
     fn bench_q5_pairs() {
         for rows in [3072, 262144] {
-            check_q5(96, rows, 15);
+            check_q5::<4>(96, rows, 15);
         }
     }
 

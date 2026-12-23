@@ -263,7 +263,7 @@ struct fg_tok_cache {
 #if defined(__APPLE__) && defined(__aarch64__)
 extern "C" void *oxe_router_pack(const float *);
 extern "C" void oxe_router_free(void *);
-extern "C" bool oxe_router_run(const void *, const float *, float *, size_t);
+extern "C" bool oxe_router_run(const void *, const float *, float *, size_t, size_t, size_t);
 #endif
 
 extern "C" void *fg_pack_router(const float *);

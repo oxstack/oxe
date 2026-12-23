@@ -280,8 +280,14 @@ unsafe extern "C" fn oxe_router_run(
     x: *const f32,
     y: *mut f32,
     m: usize,
+    lo: usize,
+    hi: usize,
 ) -> bool {
-    if handle.is_null()
+    if lo >= hi
+        || hi > 256
+        || !lo.is_multiple_of(16)
+        || !hi.is_multiple_of(16)
+        || handle.is_null()
         || !(1..=25).contains(&m)
         || x.is_null()
         || y.is_null()
@@ -290,33 +296,29 @@ unsafe extern "C" fn oxe_router_run(
     {
         return false;
     }
-    // SAFETY: the graph supplies m complete input rows and disjoint output
-    // rows exclusively owned by worker zero until the router barrier.
-    let (panel, x, y) = unsafe {
-        (
-            &*handle,
-            std::slice::from_raw_parts(x, m * 2048),
-            std::slice::from_raw_parts_mut(y, m * 256),
+    // SAFETY: the model retains the panel and m complete input rows until
+    // the barrier. Never form a mutable slice spanning another worker's logits.
+    let panel = unsafe { &*handle };
+    let x = unsafe { std::slice::from_raw_parts(x, m * 2048) };
+    x.chunks(16 * 2048).enumerate().all(|(batch, inputs)| {
+        panel.with_output(
+            lo,
+            hi - lo,
+            inputs
+                .as_chunks::<2048>()
+                .0
+                .iter()
+                .map(<[f32; 2048]>::as_slice),
+            |lane, row| {
+                let offset = (batch * 16 + lane) * 256 + lo;
+                // SAFETY: fuse_split assigns disjoint [lo, hi) intervals, each
+                // within one of the m writable rows. Scratch is thread-local.
+                unsafe {
+                    y.add(offset)
+                        .copy_from_nonoverlapping(row.as_ptr(), row.len())
+                };
+            },
         )
-    };
-    // One streaming worker owns the entire 256-row panel. Write directly
-    // into the fused graph's contiguous logits, including the Burst-24 tail.
-    // On failure the caller recomputes every row before releasing the barrier.
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    SCRATCH.with_borrow_mut(|scratch| {
-        scratch.resize(16 * 2048 + 256, 0.);
-        x.chunks(16 * 2048)
-            .zip(y.chunks_mut(16 * 256))
-            .all(|(x, y)| {
-                let inputs = x.as_chunks::<2048>().0;
-                let mut lanes = [&[][..]; 16];
-                for (dst, src) in lanes.iter_mut().zip(inputs) {
-                    *dst = src;
-                }
-                panel.project(0, 256, &lanes[..inputs.len()], y, scratch)
-            })
     })
 }
 #[cfg(test)]
@@ -376,8 +378,16 @@ mod tests {
         let x = data(25 * 2048);
         let mut y = vec![f32::INFINITY; 25 * 256 + 1];
         for m in 1..=25 {
-            // SAFETY: the panel and both buffers span every active row.
-            assert!(unsafe { oxe_router_run(&panel, x.as_ptr(), y.as_mut_ptr(), m) });
+            y.fill(f32::INFINITY);
+            for i in 0..5 {
+                let lo = i * 16 / 5 * 16;
+                let hi = (i + 1) * 16 / 5 * 16;
+                // SAFETY: both buffers span all m rows and the panels are disjoint.
+                assert!(unsafe { oxe_router_run(&panel, x.as_ptr(), y.as_mut_ptr(), m, lo, hi) });
+                if hi < 256 {
+                    assert_eq!(y[hi], f32::INFINITY);
+                }
+            }
             assert_eq!(y[m * 256], f32::INFINITY);
             for (lane, input) in x.as_chunks::<2048>().0.iter().take(m).enumerate() {
                 for (r, weight) in w.as_chunks::<2048>().0.iter().enumerate() {

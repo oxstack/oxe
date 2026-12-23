@@ -793,23 +793,31 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 #endif
 
 #if defined(__APPLE__) && defined(__aarch64__)
-    // One streaming worker owns all logits, avoiding a queue of streaming
-    // transitions and redundant activation transposes. Preserve the S1 barrier.
+    // The graph owner selects one backend for the whole projection.
+    // Each worker owns complete 16-expert panels across all tokens.
     const fg_ctx *ctx = bar ? static_cast<const fg_ctx *>(bar->tap_ctx) : nullptr;
     if (ctx && ctx->m && bar->layer_idx >= 0 && bar->layer_idx < N_LAYER &&
         ctx->m->layers[bar->layer_idx].ffn_gate_inp == w && ctx->m->ordered[bar->layer_idx] &&
         nt >= 1 && nt <= 25 && embd == 2048 && n_exp == 256 &&
         cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur)) {
         if (ith == 0) {
-            const auto route = oxe_silicon_begin(static_cast<uint32_t>(nt));
-            const bool neon = route == 2;
-            const bool projected = !neon && oxe_router_run(ctx->m->ordered[bar->layer_idx].get(),
-                                                          static_cast<const float *>(cur->data), logit, nt);
-            if (!projected)
-                fuse_matvec_rows(w, (const char *)cur->data, cur->nb[1], nt, logit, n_exp, 0, n_exp);
-            if (route) oxe_silicon_end(neon || projected);
+            bar->router_route = oxe_silicon_begin(static_cast<uint32_t>(nt));
+            bar->router_failed.store(false, std::memory_order_relaxed);
         }
         bar->wait(ith, nth);
+        const auto route = bar->router_route;
+        int64_t lo, hi;
+        fuse_split(n_exp, ith, nth, 16, lo, hi);
+        if (lo < hi) {
+            const bool projected = route != 2 && oxe_router_run(ctx->m->ordered[bar->layer_idx].get(),
+                static_cast<const float *>(cur->data), logit, nt, lo, hi);
+            if (!projected) {
+                if (route == 1) bar->router_failed.store(true, std::memory_order_relaxed);
+                fuse_matvec_rows(w, (const char *)cur->data, cur->nb[1], nt, logit, n_exp, lo, hi);
+            }
+        }
+        bar->wait(ith, nth);
+        if (ith == 0 && route) oxe_silicon_end(!bar->router_failed.load(std::memory_order_relaxed));
         for (int64_t t = ith; t < nt; t += nth)
             fuse_router_token_fast(logit + t*n_exp, prob + t*n_exp, ids + t*n_used, wout + t*n_used,
                                    n_exp, n_used, prune_tau, prune_min_k);

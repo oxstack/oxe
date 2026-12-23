@@ -48,6 +48,10 @@ struct FuseBarrier {
     alignas(128) std::atomic<int> count{0};
     alignas(128) std::atomic<uint32_t> gen{0};
     alignas(128) std::atomic<int64_t> work_next{0}; // dynamic work-stealing counter (reset after barrier)
+#if defined(__APPLE__) && defined(__aarch64__)
+    uint32_t router_route = 0;
+    std::atomic<bool> router_failed{false};
+#endif
     const void * packed_router = nullptr; // borrowed from the model for T=1
     int64_t param = 0; // optional per-node geometry parameter (e.g. active experts for P5 router)
     const bool * tree_active = nullptr;           // non-null on P3 GDN verify nodes; true iff tree verify is running

@@ -64,7 +64,12 @@ const PARKED: u32 = 2;
 // A monitor notification covers publication, but an idle worker also needs
 // periodic events to reach the futex timeout check without any publisher.
 const ACTIVE_SPINS: u32 = 32;
-const SHORT_PHASE_SPINS: u32 = 16_384;
+// Bound active polling on heterogeneous Apple cores before address waits.
+const SHORT_PHASE_SPINS: u32 = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    2048
+} else {
+    16_384
+};
 
 #[inline]
 fn has_events() -> bool {
@@ -142,7 +147,10 @@ impl Barrier {
             let events = has_events();
             let attempts = if events {
                 spins + 2
-            } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            } else if cfg!(all(
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "macos")
+            )) {
                 polling
             } else {
                 1024
