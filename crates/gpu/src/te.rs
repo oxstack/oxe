@@ -85,6 +85,7 @@ impl Klein {
             self.peak_ms = self.peak_ms.max(ms);
             self.submits += 1;
             if ms >= 90. {
+                self.queue.failed = true;
                 return Err(format!("Klein submit exceeded budget ({ms:.2} ms)"));
             }
             limit = ((count as f64 * 12. / ms.max(0.01)) as usize).clamp(1, GROUPS.min(count * 2));
