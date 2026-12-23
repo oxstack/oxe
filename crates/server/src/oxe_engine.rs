@@ -2363,6 +2363,10 @@ impl OxeEngine {
     }
 
     pub(crate) fn can_batch(&self, ubatch: usize) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.eng.mini_metal_active() {
+            return false;
+        }
         // Prefill joins its workers before returning. pf_npu_attn_stage_prefix_kv
         // reads the host K/V (including Q8); staging is scratch, not a resident
         // sequence. swap_slot_kv moves GDN/conv state and invalidates KV tracking.

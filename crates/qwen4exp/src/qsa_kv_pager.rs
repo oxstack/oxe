@@ -697,6 +697,18 @@ impl PageClockCache {
 
     #[inline]
     fn lookup(&mut self, key: u64) -> Option<usize> {
+        let slot = self.find_slot(key)?;
+        self.ref_bit[slot] = 1;
+        Some(slot)
+    }
+
+    #[inline]
+    fn contains(&self, key: u64) -> bool {
+        self.find_slot(key).is_some()
+    }
+
+    #[inline]
+    fn find_slot(&self, key: u64) -> Option<usize> {
         let mut pos = hash_key(key, self.mask);
         loop {
             let slot = self.buckets[pos];
@@ -705,7 +717,6 @@ impl PageClockCache {
             }
             let s = slot as usize;
             if self.owner[s] == key {
-                self.ref_bit[s] = 1;
                 return Some(s);
             }
             pos = (pos + 1) & self.mask;
@@ -1440,7 +1451,12 @@ impl QsaKvPager {
         {
             return;
         }
-        if self.ahead.is_none() {
+        // A disconnected result channel can also lose the owned buffer.
+        if self
+            .ahead
+            .as_ref()
+            .is_none_or(|a| a.idle.is_none() && a.pending.is_none())
+        {
             self.ahead = Lookahead::new(self.file.fd, self.cfg.n_layers).ok();
         }
         let Some(a) = &mut self.ahead else { return };
@@ -1461,8 +1477,7 @@ impl QsaKvPager {
         let mut run = 0;
         let mut prev = None;
         for &pid in &a.history[next] {
-            if !self.on_disk.contains(next, pid) || self.cache.lookup(pack_key(next, pid)).is_some()
-            {
+            if !self.on_disk.contains(next, pid) || self.cache.contains(pack_key(next, pid)) {
                 run = 0;
                 continue;
             }
@@ -1484,6 +1499,8 @@ impl QsaKvPager {
                 self.stats.prefetch_ops += 1;
                 self.stats.nvme_pages_read += count as u64;
                 self.stats.nvme_bytes_read += (count * self.page_bytes) as u64;
+            } else {
+                self.ahead = None;
             }
         }
     }
@@ -2630,6 +2647,32 @@ mod tests {
                 "expected adjacent 4 KiB sectors to coalesce during selftest gathers"
             );
         }
+    }
+
+    #[test]
+    fn prediction_does_not_refresh_clock_and_restarts_disconnected_reader() {
+        let mut p = QsaKvPager::open(QsaKvPagerConfig {
+            page_dir: Some(preferred_nvme_test_dir()),
+            n_layers: 2,
+            max_cached_pages: Some(4),
+            ..QsaKvPagerConfig::qwen4_35b(128, true)
+        })
+        .unwrap();
+        p.write_rows(1, &[0, 4], &[1; 1088], &[2; 576]).unwrap();
+        p.flush_all_dirty().unwrap();
+        p.predict(1, &[0, 4]);
+        p.cache.ref_bit.fill(0);
+        p.predict(0, &[0]);
+        assert!(p.cache.ref_bit.iter().all(|&b| b == 0));
+        let slot = p.cache.lookup(pack_key(1, 0)).unwrap();
+        assert_eq!(p.cache.ref_bit[slot], 1);
+        p.flush_and_drop_cache().unwrap();
+        p.ahead.as_mut().unwrap().submit = std::sync::mpsc::sync_channel(1).0;
+        p.predict(0, &[0]);
+        assert!(p.ahead.is_none());
+        p.predict(1, &[0, 4]);
+        p.predict(0, &[0]);
+        assert_eq!(p.ahead.as_mut().unwrap().finish(), Some((1, 0, 2)));
     }
 
     #[test]

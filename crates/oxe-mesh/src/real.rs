@@ -694,6 +694,20 @@ impl EdgeDraft {
 use model::engine::GgufStage;
 use wire::KvCodec;
 
+const LEGACY_MAX: usize = 8192;
+const PREFIX_VERSION: u8 = 4;
+
+fn diagonal_identity(n: usize) -> (u8, String) {
+    if n <= LEGACY_MAX {
+        (3, "gguf-cpu-diagonal".into())
+    } else {
+        (
+            5,
+            format!("gguf-cpu-diagonal-v2-{}", std::env::consts::ARCH),
+        )
+    }
+}
+
 fn handoff_plan(stage: &GgufStage<'_>, mid: usize, n: usize) -> Result<Plan> {
     let d = stage.desc();
     if !(1..=model::engine::MAX_N_CTX).contains(&n)
@@ -707,11 +721,10 @@ fn handoff_plan(stage: &GgufStage<'_>, mid: usize, n: usize) -> Result<Plan> {
         );
     }
     let mut p = Plan::new(mid..stage.total(), Codec::Fp32Raw);
-    p.version = 3;
+    (p.version, p.backend) = diagonal_identity(n);
     p.context = n;
     p.model = stage.weights().info.model_sha256.clone();
     p.tokenizer = p.model.clone();
-    p.backend = format!("gguf-cpu-diagonal-v2-{}", std::env::consts::ARCH);
     p.kv_layout = "gguf-f16-vt".into();
     p.memory_budget = GGUF_BUDGET;
     Ok(p)
@@ -772,7 +785,7 @@ impl Epoch {
         self.schedule = h.finalize();
     }
     fn bind(&self, p: &mut Plan) {
-        p.version = 4;
+        p.version = PREFIX_VERSION;
         p.strict = self.mode == PrefixMode::Strict;
         p.backend = Self::backend(self.mode);
         p.kv_layout = format!(
@@ -914,7 +927,7 @@ impl<'a> RemotePrefixes<'a> {
     /// Match PREPARE before disturbing the LRU. A failed or cancelled
     /// exchange leaves its slot invalid until a new cold request resets it.
     pub async fn serve_next(&mut self, ep: &Endpoint) -> Result<usize> {
-        let mut request = IncomingHandoff::accept(ep, self.peer).await?;
+        let request = IncomingHandoff::accept(ep, self.peer).await?;
         let Op::Prepare(ref p) = request.header.op else {
             return Err("expected prefix plan".into());
         };
@@ -925,7 +938,9 @@ impl<'a> RemotePrefixes<'a> {
             slot.epoch.mode,
             slot.epoch.codec,
         );
-        let mut expected = handoff_plan(&slot.stage, 0, n)?;
+        let Ok(mut expected) = handoff_plan(&slot.stage, 0, n) else {
+            return request.reject_prefix().await;
+        };
         cold.bind(&mut expected);
         let fresh = *p == expected;
         let index = if fresh {
@@ -935,15 +950,15 @@ impl<'a> RemotePrefixes<'a> {
                 s.epoch.bind(&mut expected);
                 s.valid && s.epoch.len < n && s.epoch.len == s.stage.pos() && *p == expected
             }) else {
-                request.header.op = Op::Reject;
-                timeout(DEADLINE, wire::write(&mut request.tx, &request.header, &[])).await??;
-                request.tx.finish()?;
-                let _ = timeout(DEADLINE, request.tx.stopped()).await;
-                return Err("unknown or incompatible prefix".into());
+                return request.reject_prefix().await;
             };
             hit
         };
-        let slot = &mut self.slots[index];
+        // Keep the in-flight slot first so a failure or cancellation
+        // reclaims it before evicting a healthy committed prefix.
+        let selected = self.slots.remove(index).unwrap();
+        self.slots.push_front(selected);
+        let slot = &mut self.slots[0];
         slot.valid = false;
         if fresh {
             slot.stage.rewind(0)?;
@@ -957,7 +972,7 @@ impl<'a> RemotePrefixes<'a> {
         }
         slot.epoch.commit();
         slot.valid = true;
-        let committed = self.slots.remove(index).unwrap();
+        let committed = self.slots.pop_front().unwrap();
         self.slots.push_back(committed);
         Ok(reused)
     }
@@ -970,6 +985,14 @@ struct IncomingHandoff {
     header: wire::Header,
 }
 impl IncomingHandoff {
+    async fn reject_prefix(mut self) -> Result<usize> {
+        self.header.op = Op::Reject;
+        timeout(DEADLINE, wire::write(&mut self.tx, &self.header, &[])).await??;
+        self.tx.finish()?;
+        let _ = timeout(DEADLINE, self.tx.stopped()).await;
+        Err("unknown or incompatible prefix".into())
+    }
+
     async fn accept(ep: &Endpoint, id: EndpointId) -> Result<Self> {
         let incoming = timeout(DEADLINE, ep.accept()).await?.ok_or("closed")?;
         let conn = timeout(DEADLINE, incoming).await??;
@@ -1080,7 +1103,7 @@ async fn serve_epoch(
                 && (1..=256).contains(&rows)
                 && rows <= n - base
                 && width == w
-                && (stream.is_some() || (epoch.is_none() && n <= 8192)) =>
+                && (stream.is_some() || (epoch.is_none() && n <= LEGACY_MAX)) =>
             {
                 if disconnect_after == Some(chunks) {
                     eprintln!(
@@ -1135,7 +1158,7 @@ async fn serve_epoch(
             }
             Op::FetchKv { codec }
                 if epoch.is_none()
-                    && n <= 8192
+                    && n <= LEGACY_MAX
                     && stream.is_none()
                     && !fetched
                     && stage.pos() == n
@@ -1247,7 +1270,7 @@ impl Handoff {
             .await;
         if let Err(ref error) = result {
             stage.rewind(0)?;
-            if self.streaming_kv || ids.len() > 8192 {
+            if self.streaming_kv || ids.len() > LEGACY_MAX {
                 let mut logits = Vec::new();
                 for tile in ids.chunks(16) {
                     let last = stage.pos() + tile.len() == ids.len();
@@ -1279,10 +1302,10 @@ impl Handoff {
         returned_chunks: &mut usize,
     ) -> Result<(Vec<f32>, HandoffStats)> {
         let d = stage.desc();
-        let persistent = plan.version == 4;
+        let persistent = plan.version == PREFIX_VERSION;
         let reused_tokens = stage.pos();
         let total = plan.context;
-        let streaming = self.streaming_kv || total > 8192;
+        let streaming = self.streaming_kv || total > LEGACY_MAX;
         let shape = [self.mid, stage.total(), total, d.n_head_kv, d.head_dim];
         let mut peer = Peer::prepare(
             ep,
@@ -1426,4 +1449,91 @@ fn prefix_fingerprint_separates_arithmetic_codec_model_and_content() {
     assert_ne!(baseline, key("a", Fast, Raw, &[1, 2]));
     assert_ne!(baseline, key("a", Strict, ByteShuffleZstd, &[1, 2]));
     assert_ne!(baseline, key("a", Strict, Raw, &[2, 1]));
+}
+
+#[test]
+fn diagonal_versions_keep_short_legacy_plans() {
+    assert_eq!(
+        diagonal_identity(8192),
+        (3, "gguf-cpu-diagonal".to_string())
+    );
+    for n in [8193, 1 << 20] {
+        let (version, backend) = diagonal_identity(n);
+        assert_eq!(version, 5);
+        assert_ne!(version, PREFIX_VERSION);
+        assert_eq!(
+            backend,
+            format!("gguf-cpu-diagonal-v2-{}", std::env::consts::ARCH)
+        );
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefix_rejects_invalid_context_and_reclaims_failed_warm_slot() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("oxe-prefix-retry-{}.gguf", std::process::id()));
+    model::testkit::mini_minicpm5_model(&path);
+    let weights = GgufWeights::open(&path, LayerRange::new(0, 3, 3), 256)?;
+    std::fs::remove_file(path)?;
+    let a = wire::handoff_endpoint(&wire::Network::Local).await?;
+    let b = wire::handoff_endpoint(&wire::Network::Local).await?;
+    let mut helper = RemotePrefixes::new(
+        vec![weights.stage()?, weights.stage()?],
+        a.id(),
+        PrefixMode::Strict,
+        KvCodec::Raw,
+    )?;
+    let mut owner =
+        PersistentPrefix::new(weights.stage()?, b.id(), PrefixMode::Strict, KvCodec::Raw)?;
+    let h = Handoff {
+        streaming_kv: true,
+        serial: false,
+        mid: 0,
+        chunk: 64,
+        link: Link::default(),
+        codec: KvCodec::Raw,
+    };
+    let (sent, received) = tokio::join!(
+        owner.append(&a, b.addr(), &h, &[1, 2]),
+        helper.serve_next(&b)
+    );
+    sent?;
+    assert_eq!(received?, 0);
+    let prepare = |p| Peer::prepare(&a, b.addr(), p, Link::default(), 1, 64, (1, 1));
+    let mut plan = handoff_plan(&owner.stage, 0, 3)?;
+    owner.epoch.bind(&mut plan);
+    let mut invalid = plan;
+    invalid.context = 257;
+    let (client, server) = tokio::join!(prepare(invalid), helper.serve_next(&b));
+    assert_eq!(client.err().unwrap().to_string(), "prepare rejected");
+    assert!(server.is_err());
+    assert_eq!(helper.slots[1].stage.pos(), 2);
+    let mut second =
+        PersistentPrefix::new(weights.stage()?, b.id(), PrefixMode::Strict, KvCodec::Raw)?;
+    let (sent, received) =
+        tokio::join!(second.append(&a, b.addr(), &h, &[3]), helper.serve_next(&b));
+    sent?;
+    received?;
+    // Fail the MRU entry after PREPARE and before streaming KV.
+    let mut warm = handoff_plan(&second.stage, 0, 2)?;
+    second.epoch.bind(&mut warm);
+    let cancel = async {
+        let mut peer = prepare(warm).await?;
+        peer.control(Op::Cancel, 0).await
+    };
+    let (client, server) = tokio::join!(cancel, helper.serve_next(&b));
+    assert!(client.is_err() && server.is_err());
+    assert!(!helper.slots[0].valid);
+    assert_eq!(helper.slots[0].stage.pos(), 0);
+    let mut third =
+        PersistentPrefix::new(weights.stage()?, b.id(), PrefixMode::Strict, KvCodec::Raw)?;
+    let (sent, received) =
+        tokio::join!(third.append(&a, b.addr(), &h, &[4]), helper.serve_next(&b));
+    sent?;
+    received?;
+    let (sent, received) =
+        tokio::join!(owner.append(&a, b.addr(), &h, &[5]), helper.serve_next(&b));
+    sent?;
+    assert_eq!(received?, 2);
+    Ok(())
 }

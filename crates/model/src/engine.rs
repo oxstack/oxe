@@ -4878,13 +4878,27 @@ impl<'a> Engine<'a> {
         self.cohort_hits.swap(0, Relaxed)
     }
 
-    /// Freeze just the initialized rows of a completed strict prefill. One sparse,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn fork_prefill(&mut self, _followers: usize) -> std::io::Result<(Vec<SlotKv>, usize)> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "private KV snapshots unavailable",
+        ))
+    }
+
+    /// Freeze just the initialized rows of a completed strict prefill. One sparse
     /// snapshot backs all B private mappings. Attention sees the ordinary
     /// contiguous layout (including V padding), so the reduction order is unchanged.
     /// No live mapping is replaced until every allocation and copy has succeeded.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn fork_prefill(&mut self, followers: usize) -> std::io::Result<(Vec<SlotKv>, usize)> {
         use std::io::Error;
         let invalid = || Error::other("invalid prefill fork layout");
+        // Resident decode retains bindings to the original KV arena.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            return Err(invalid());
+        }
         let pos = self.pos();
         let cur = self.cur_slot.load(Relaxed);
         if !(1..MAX_FORK_SLOTS).contains(&followers)
@@ -5606,7 +5620,7 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn mini_metal_active(&self) -> bool {
+    pub fn mini_metal_active(&self) -> bool {
         self.mini.is_some()
     }
 

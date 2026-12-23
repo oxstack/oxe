@@ -50,6 +50,10 @@ fn budget(mib: Option<&str>, total: usize) -> usize {
 
 // Account for every finite ancestor, including the service's enclosing slice.
 // Failure to read a required counter disables allocation.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn headroom() -> Option<usize> {
+    None
+}
 #[cfg(target_os = "macos")]
 pub(crate) fn headroom() -> Option<usize> {
     sched::available_memory().ok()?.try_into().ok()
@@ -184,7 +188,7 @@ pub(crate) struct Pool {
 
 impl Pool {
     pub(crate) fn new() -> Self {
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         let total = headroom().unwrap_or(0);
         #[cfg(target_os = "linux")]
         let total = std::fs::read_to_string("/proc/meminfo")
