@@ -531,7 +531,7 @@ impl Mxfp4Sweep<'_> {
                 .map(|(batch, pack)| batch.finish(pack))
                 .unwrap_or_default();
             #[cfg(not(target_os = "linux"))]
-            let images = HashMap::new();
+            let images: HashMap<usize, _> = HashMap::new();
             let mut staged = Vec::with_capacity(end - idx);
             for &(id, _) in &flat[idx..end] {
                 staged.push(staging.weight(

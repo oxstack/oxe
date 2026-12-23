@@ -18,7 +18,10 @@ impl Reads {
             Some(slot) => slot,
             None => Slot::Plain(super::slot_map(span.len).ok()?),
         };
-        if data.len() != span.len || !span.len.is_multiple_of(PAGE) {
+        if data.len() != span.len
+            || !span.len.is_multiple_of(PAGE)
+            || !span.off.is_multiple_of(PAGE as u64)
+        {
             return None;
         }
         Some(Self(vec![Region {
