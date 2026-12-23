@@ -106,6 +106,14 @@ static inline void fg_gdn_delta_replay(
 #include "flash_dense.h"
 #include "pf_attn.h"
 #include "flash_fuse_common.h"
+
+#if defined(__linux__) && defined(__aarch64__)
+extern "C" int fg_set_fuse_three_way(int enabled) {
+    const bool previous = fuse_three_way;
+    fuse_three_way = enabled != 0;
+    return previous;
+}
+#endif
 #include <map>
 #include <memory>
 #include <unordered_set>
@@ -20539,10 +20547,16 @@ int fg_selftest_fuse_barrier(void) {
     const int nths[] = {1, 4, 5, 6, 8, 12};
     FuseBarrier shared_bar;
 
-    auto run_case = [](FuseBarrier & bar, int nth, int iters) -> int {
+    auto run_case = [](FuseBarrier & bar, int nth, int iters, bool three_way = false) -> int {
         std::vector<uint64_t> slots((size_t) nth, 0);
         std::atomic<int> errs{0};
         auto worker = [&](int ith) {
+#if defined(__linux__) && defined(__aarch64__)
+            // Three-way cases always launch fresh threads, never the caller.
+            if (three_way) fg_set_fuse_three_way(1);
+#else
+            (void) three_way;
+#endif
             for (int it = 0; it < iters; ++it) {
                 slots[(size_t) ith] = (uint64_t) it * 131u + (uint64_t) ith + 1u;
                 bar.wait(ith, nth);
@@ -20576,6 +20590,15 @@ int fg_selftest_fuse_barrier(void) {
             return 1;
         }
     }
+#if defined(__linux__) && defined(__aarch64__)
+    for (int nth = 8; nth <= 12; ++nth) {
+        const int e = run_case(shared_bar, nth, kIters, true);
+        if (e != 0) {
+            std::fprintf(stderr, "fg_selftest_fuse_barrier THREE-WAY FAIL nth=%d errs=%d\n", nth, e);
+            return 3;
+        }
+    }
+#endif
     // Reuse a single FuseBarrier across varying nth (switching between flat <=4 and hierarchical >4).
     const int reuse_seq[] = {12, 4, 8, 5, 6, 1, 12};
     for (int nth : reuse_seq) {

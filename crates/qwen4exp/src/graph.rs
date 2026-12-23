@@ -1760,9 +1760,12 @@ fn three_way_l2(cpus: &[usize], topology: &[sched::placement::CpuData]) -> bool 
     }
     let mut groups = [None; 3];
     for (i, &cpu) in cpus.iter().enumerate() {
+        if cpus[..i].contains(&cpu) {
+            return false;
+        }
         let Some(id) = topology
             .iter()
-            .find(|c| c.id == cpu)
+            .find(|c| c.id == cpu && c.online)
             .and_then(|c| c.l2_cluster)
         else {
             return false;
@@ -1794,6 +1797,10 @@ fn fuse_groups_follow_executor_order() {
         assert!(three_way_l2(&cpus[..n], &topology));
     }
     assert!(!three_way_l2(&cpus, &topology[..11]));
+    assert!(!three_way_l2(&[4, 8, 1, 5, 9, 2, 4, 10], &topology));
+    let mut topology = topology;
+    topology[0].online = false;
+    assert!(!three_way_l2(&cpus, &topology));
     assert!(!three_way_l2(&[0, 1, 2, 3, 4, 5, 6, 7], &topology));
     assert!(!three_way_l2(&[4, 8, 1, 5, 9, 2, 10, 6], &topology));
 }
@@ -1899,12 +1906,16 @@ impl ExPoolCache {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if _strided && nth >= 8 {
             pool.run_active(nth, |ctx| {
-                // SAFETY: the setter only exchanges a thread-local flag. Restore
-                // the caller's state before any subsequent unpinned graph.
-                let previous = unsafe { fg_set_fuse_three_way(1) };
+                struct RestoreFuse(c_int);
+                impl Drop for RestoreFuse {
+                    fn drop(&mut self) {
+                        // SAFETY: this local guard stays on the same worker even on unwind.
+                        unsafe { fg_set_fuse_three_way(self.0) };
+                    }
+                }
+                // SAFETY: the setter only exchanges this worker's thread-local flag.
+                let _restore = RestoreFuse(unsafe { fg_set_fuse_three_way(1) });
                 job(ctx);
-                // SAFETY: same worker, no borrowed state crosses the ABI.
-                unsafe { fg_set_fuse_three_way(previous) };
             });
             return Ok(());
         }
@@ -1966,7 +1977,7 @@ pub struct Dump {
 impl GraphCtx {
     // The graph calls the executor synchronously. Choose once per graph,
     // outside the barrier loop. Include the anchor in a full Burst-24 graph.
-    // Wide prefill retains the normal wait policy.
+    // Multi-token prefill and catchup use the normal wait policy.
     pub(crate) fn set_phase_width(&self, rows: usize) {
         if let Some(cache) = &self._ex_pool {
             cache.short_phases.store(
@@ -2835,7 +2846,7 @@ impl GraphCtx {
             std::ptr::null()
         };
         assert!(logits.len() >= crate::model::N_VOCAB);
-        self.set_phase_width(tokens.len());
+        self.set_phase_width(if tokens.len() == 1 { 1 } else { usize::MAX });
         // SAFETY: valid context, buffers sized above.
         let r = unsafe {
             fg_decode(
@@ -2887,7 +2898,7 @@ impl GraphCtx {
 
     /// Quiet prefill ubatch: skips `head_mix` + `output.weight` when caller discards logits.
     pub fn decode_quiet(&mut self, tokens: &[i32], n_threads: usize) -> Result<(), String> {
-        self.set_phase_width(tokens.len());
+        self.set_phase_width(usize::MAX);
         // SAFETY: valid context; null logits instructs fg_decode_impl to skip lm_head.
         let r = unsafe {
             fg_decode(

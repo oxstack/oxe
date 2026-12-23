@@ -27,12 +27,7 @@ inline std::atomic<uint64_t> & fuse_waits() { static std::atomic<uint64_t> v{0};
 #if defined(__linux__) && defined(__aarch64__)
 // The executor establishes the same policy on every worker for one pool job.
 // No CPU sampling in wait(): migration must never change a group's quorum.
-static thread_local bool fuse_three_way = false;
-extern "C" int fg_set_fuse_three_way(int enabled) {
-    const bool previous = fuse_three_way;
-    fuse_three_way = enabled != 0;
-    return previous;
-}
+inline thread_local bool fuse_three_way = false;
 #endif
 
 struct FuseBarrier {
