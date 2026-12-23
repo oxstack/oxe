@@ -139,12 +139,19 @@ fn project(head: &mut Head<'_>, weight: &Weight<'_>, x: &[f32], greedy: bool) ->
     };
     let p = m.projection();
     validate(&p)?;
-    if x.len() > 16 * p.plan.k {
+    let (n, k) = (p.plan.n, p.plan.k);
+    if n != head.n || k != head.blocks * 128 || x.is_empty() || !x.len().is_multiple_of(k) {
         return Err(invalid());
     }
+    let rows = x.len() / k;
+    let row_words = if greedy { 12 } else { head.n };
     let mut acts = Vec::new();
-    crate::fitq_experts::prepare_into(m, x, &mut acts)?;
-    head.submit(&acts, greedy)
+    let mut out = Vec::with_capacity(rows.checked_mul(row_words).ok_or_else(invalid)?);
+    for chunk in x.chunks(16 * k) {
+        crate::fitq_experts::prepare_into(m, chunk, &mut acts)?;
+        out.extend_from_slice(&head.submit(&acts, greedy)?);
+    }
+    Ok(out)
 }
 
 pub(super) fn proposal(
@@ -192,7 +199,7 @@ pub(super) fn run(
 #[test]
 #[ignore = "requires Apple GPU"]
 fn metal_fitq() {
-    check_head(512, 4096, &[1, 4, 8, 9, 16], 20);
+    check_head(512, 4096, &[1, 4, 8, 9, 16, 32], 20);
 }
 
 #[test]
