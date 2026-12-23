@@ -28,6 +28,7 @@
 #include "oxn_dsa_check.h"
 #include "oxn_vtcm_draft_v2_check.h"
 #include "oxn_nemo_gdp_check.h"
+#include "oxn_nemo_mxfp4_check.h"
 #include "oxn_host.h"
 
 #define RPCMEM_HEAP_ID_SYSTEM_ 25
@@ -613,7 +614,27 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
             uint32_t sd = 0;
             int sc = 0;
             uint32_t y_slot = OXN_MAX_SLOTS;
+            const int nano = sub->op == OXN_OP_NEMO_GDP || sub->op == OXN_OP_NEMO_MXFP4_MOE;
+            if (nano != (cmds[0].op == OXN_OP_NEMO_GDP || cmds[0].op == OXN_OP_NEMO_MXFP4_MOE) ||
+                (nano && (a[OXN_BATCH_FLAGS] & ~OXN_BATCH_F_FULL_PASS)))
+                return fail(NULL, err, errlen, "BATCH: incompatible Nano list");
             switch (sub->op) {
+                case OXN_OP_NEMO_GDP: {
+                    if (!(h->s[si].caps & OXN_CAP_NEMO_GDP))
+                        return fail(NULL, err, errlen, "BATCH: missing GDP capability");
+                    sc = oxn_nemo_gdp_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[OXN_GDP_OUT_SLOT];
+                    const uint32_t state = sub->a[OXN_GDP_STATE_OUT_SLOT];
+                    if (!sc && (h->s[si].bufs[state].borrowed_readonly || h->s[si].bufs[state].fd == cbuf->fd))
+                        return fail(NULL, err, errlen, "BATCH: invalid GDP state output");
+                    break;
+                }
+                case OXN_OP_NEMO_MXFP4_MOE:
+                    if (!(h->s[si].caps & OXN_CAP_NEMO_MXFP4_MOE))
+                        return fail(NULL, err, errlen, "BATCH: missing MXFP4 capability");
+                    sc = oxn_nemo_mxfp4_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[OXN_NEMO_MOE_Y_SLOT];
+                    break;
                 case OXN_OP_ECHO:
                     if (a[OXN_BATCH_FLAGS]) sc = OXN_E_BATCH_ARGS;
                     break;
@@ -663,7 +684,7 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
                 return fail(NULL, err, errlen, "BATCH[%u] op %u local check 0x%08x detail %u: %s",
                             (unsigned) i, (unsigned) sub->op, (unsigned) sc, (unsigned) sd, oxn_strerror(sc));
             }
-            if (a[OXN_BATCH_FLAGS] &&
+            if ((nano || a[OXN_BATCH_FLAGS]) &&
                 (y_slot >= OXN_MAX_SLOTS || h->s[si].bufs[y_slot].fd == cbuf->fd))
                 return fail(NULL, err, errlen, "BATCH[%u]: output aliases command store", (unsigned)i);
             if (y_slot < OXN_MAX_SLOTS && h->s[si].bufs[y_slot].borrowed_readonly) {
