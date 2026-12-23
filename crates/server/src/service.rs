@@ -59,6 +59,7 @@ pub struct State<E: Engine> {
     pub user_delim: Option<Vec<Token>>,
     /// SX-2: cancel flag of the pending/running idle re-prefill
     pub idle: Mutex<Option<Arc<AtomicBool>>>,
+    pub(crate) decisions: crate::decision::DecisionLog,
     /// requests started so far (an idle job that sees a newer request does not start)
     pub reqs: std::sync::atomic::AtomicU64,
     /// idle jobs finished (tests)
@@ -240,6 +241,7 @@ impl<E: Engine> State<E> {
             n_vocab,
             user_delim,
             idle: Mutex::new(None),
+            decisions: Default::default(),
             reqs: Default::default(),
             idle_done: Default::default(),
             stream_stall: std::time::Duration::from_secs_f64(
@@ -1969,6 +1971,7 @@ pub(crate) async fn run_choices<E: Engine>(
 ) -> Reply {
     let queued = std::time::Instant::now();
     let work = st.begin_work();
+    let owner = st;
     let st = st.clone();
     let flag = gp.cancel.get_or_insert_with(Default::default).clone();
     let mut guard = DropCancel(flag.clone(), false);
@@ -2031,6 +2034,7 @@ pub(crate) async fn run_choices<E: Engine>(
     }
     totals.draft_n = results.iter().map(|r| r.timings.draft_n).sum();
     totals.draft_n_accepted = results.iter().map(|r| r.timings.draft_n_accepted).sum();
+    crate::decision::record_text(owner, &totals);
     response["timings"] = api::timings_json(&totals);
     response["timings"]["evaluated_prompt_tokens"] = evaluated.into();
     Reply::Json(200, response)
@@ -2050,6 +2054,7 @@ async fn run_final<E: Engine>(
     ) {
         let (epoch, hit) = memo.lock().unwrap().lookup(&key, &gp);
         if let Some(result) = hit {
+            crate::decision::record_text(st, &result.timings);
             return Ok(result);
         }
         miss = Some((memo, epoch, key));
@@ -2085,6 +2090,7 @@ where
     if let Some(f) = st.preload.lock().unwrap().take() {
         f.store(true, Ordering::SeqCst);
     }
+    let owner = st.clone();
     let r = tokio::task::spawn_blocking(move || {
         let _work = work;
         let mut gp = gp;
@@ -2125,6 +2131,9 @@ where
         ))))
     });
     guard.1 = true;
+    if let Ok(result) = &r {
+        crate::decision::record_text(&owner, &result.timings);
+    }
     r
 }
 

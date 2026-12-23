@@ -147,6 +147,41 @@ impl StateStore {
             .map(|i| self.drafts[i])
             .map_err(|_| Error::Stale)
     }
+    /// Publish an entire decode turn, including the RNG cursor, or discard
+    /// every staged step on an abort, invalid snapshot or capacity error.
+    pub fn commit_decode_turn(
+        &mut self,
+        steps: impl IntoIterator<Item = Result<Snapshot, Error>>,
+    ) -> Result<StateVersion, Error> {
+        struct Turn<'a> {
+            store: &'a mut StateStore,
+            root: Option<StateTransaction>,
+        }
+        impl Drop for Turn<'_> {
+            fn drop(&mut self) {
+                if let Some(root) = self.root {
+                    // Exclusive ownership keeps this branch live until commit.
+                    let _ = self.store.rollback(root);
+                }
+            }
+        }
+
+        let mut steps = steps.into_iter();
+        let initial = steps.next().ok_or(Error::Boundary)??;
+        let first = self.stage_decode(None, initial)?;
+        let mut turn = Turn {
+            store: self,
+            root: Some(first),
+        };
+        let mut last = first;
+        for step in steps {
+            last = turn.store.stage_decode(Some(last), step?)?;
+        }
+        let published = turn.store.commit(last)?;
+        turn.root = None;
+        Ok(published)
+    }
+
     /// Conservative decode path. Relaxed execution taints the full step.
     pub fn stage_decode(
         &mut self,

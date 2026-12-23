@@ -74,6 +74,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self.reply(200, b'{"status":"ok","active_backend":"fixture-backend","hexagon_v73":{"hmx_w4a8":true,"dsa":false,"vtcm_draft":true}}')
+        elif self.path.startswith("/_control/v1/decisions?") and alias == "routes":
+            key = open(os.environ["OXE_API_KEY_FILE"]).read().strip()
+            if self.headers.get("Authorization") != "Bearer " + key:
+                return self.reply(401, b'{}')
+            self.reply(200, json.dumps({"decisions":[
+                {"seq":2,"kind":"text","mode":"fast","backend":"cpu","receipt":{"reused":5,"extra":"private"},"explanation":"private"},
+                {"seq":1,"kind":"image","mode":"strict","plan_key":"a"*64,"stages":[{"stage":"dit","backend":"gpu","warm":False,"prompt":"private"}]}
+            ]}).encode())
         elif self.path == "/props":
             self.reply(200, json.dumps({"build_info": "oxe-test"}).encode())
         else:
@@ -2113,4 +2121,46 @@ fn fitq_advertise_round_trip_preserves_legacy_fields() {
     let after = read_local(f.listen, editor);
     assert_eq!(after["models"][0]["format"], "fitq2");
     assert_eq!(after["models"][0]["advertised"], false);
+}
+
+#[test]
+fn decisions_command_reads_the_live_control_log() {
+    let fixture = Fixture::new(&[("routes", "")]);
+    let _serve = fixture.start();
+    let base = format!("http://127.0.0.1:{}", fixture.listen);
+    let run = |args: &[&str]| {
+        let out = Command::new(OXE)
+            .env_clear()
+            .env("HOME", &fixture.root)
+            .args(["decisions", "--endpoint", &base])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(run(&[]).contains("No decisions"));
+    for _ in 0..2 {
+        assert_eq!(chat(fixture.listen, "routes").0, 200);
+    }
+    let lines = run(&[]);
+    assert!(lines.starts_with("#2 text fast cpu warm"), "{lines}");
+    assert!(lines.contains("#1 image strict gpu cold"));
+    assert!(lines.contains("Reused cached context"));
+    assert!(!lines.contains("private"));
+    let raw = run(&["--json", "--limit", "1"]);
+    assert!(!raw.contains("private"));
+    let data: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(data["total_recorded"], 2);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["decisions"][0]["seq"], 2);
+    let response = agent()
+        .get(format!("{base}/_control/v1/decisions?limit=x"))
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 400);
 }

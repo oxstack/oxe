@@ -16,6 +16,8 @@ impl Drop for Cancel {
     }
 }
 struct Service {
+    decisions: crate::decision::DecisionLog,
+    loopback: bool,
     stopping: tokio::sync::watch::Sender<bool>,
     access: Access,
     models: Vec<(String, &'static str)>,
@@ -56,6 +58,13 @@ impl Service {
             return error(status, msg);
         }
         let edit = match (req.method().as_str(), path) {
+            ("GET", "/_control/v1/decisions") if !self.loopback => {
+                return error(403, "loopback only");
+            }
+            ("GET", "/_control/v1/decisions") => {
+                let (code, value) = self.decisions.query(req.uri(), req.headers());
+                return response(code, value);
+            }
             ("GET", "/health" | "/v1/health") => return response(200, json!({"status":"ok"})),
             ("GET", "/v1/models" | "/models") => {
                 return response(
@@ -138,7 +147,13 @@ impl Service {
             *self.last_use.lock().unwrap() = Some(std::time::Instant::now());
             match result {
                 Ok(mut v) => {
-                    crate::decision::attach(&mut v, &self.manifest, job.shape_bucket(), mode);
+                    crate::decision::attach(
+                        &self.decisions,
+                        &mut v,
+                        &self.manifest,
+                        job.shape_bucket(),
+                        mode,
+                    );
                     response(200, v)
                 }
                 Err(e) => {
@@ -177,6 +192,12 @@ pub fn serve(
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                     .map_err(|e| e.to_string())?;
             let state = Arc::new(Service {
+                decisions: Default::default(),
+                loopback: listener
+                    .local_addr()
+                    .map_err(|e| e.to_string())?
+                    .ip()
+                    .is_loopback(),
                 stopping: tokio::sync::watch::channel(false).0,
                 access,
                 models,

@@ -55,6 +55,10 @@ pub(super) async fn route(
     }
     let host = live.current.read().await;
     let value = match (req.method(), path) {
+        (&Method::GET, "decisions") => match oxe_control::decision_limit(req.uri().query()) {
+            Ok(limit) => live.decisions.snapshot(limit, 0),
+            Err(msg) => return error_body(StatusCode::BAD_REQUEST, msg),
+        },
         (&Method::GET, "capabilities") => json!(ControlCapabilities::default()),
         (&Method::GET, "status") => {
             host.refresh_child_throughput().await;

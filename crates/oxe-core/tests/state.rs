@@ -179,3 +179,25 @@ fn selective_rollback_and_winner() {
         assert_eq!(s.resolve(ID, limits(i)).unwrap().snapshot(), snap(i));
     }
 }
+
+#[test]
+fn aborted_turn_frees_all_drafts_before_retry() {
+    let mut state = StateStore::new(ID, snap(0), 4).unwrap();
+    let initial = state.head();
+    for failure in [Err(Error::Torn), Ok(snap(1))] {
+        state.caches().draft_kv = Some(99);
+        assert!(state
+            .commit_decode_turn([Ok(snap(1)), Ok(snap(2)), failure])
+            .is_err());
+        assert_eq!(state.head(), initial);
+        assert_eq!(*state.caches(), Caches::default());
+        assert_eq!(state.resolve(ID, limits(3)), Some(initial));
+    }
+    let committed = state
+        .commit_decode_turn([Ok(snap(4)), Ok(snap(5)), Ok(snap(6))])
+        .unwrap();
+    assert_eq!(committed.snapshot(), snap(6));
+    assert_eq!(state.head(), committed);
+    assert_eq!(state.resolve(ID, limits(3)), Some(initial));
+    assert_eq!(state.resolve(ID, limits(5)).unwrap().snapshot(), snap(5));
+}

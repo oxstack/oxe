@@ -522,6 +522,7 @@ impl ClientAccess {
 }
 
 struct LiveHost {
+    decisions: Arc<server::decision::DecisionLog>,
     pending_reload: AtomicBool,
     current: tokio::sync::RwLock<Arc<Host>>,
     reload: Arc<Semaphore>,
@@ -532,6 +533,7 @@ struct LiveHost {
 impl LiveHost {
     fn new(host: Arc<Host>) -> Arc<Self> {
         Arc::new(Self {
+            decisions: Default::default(),
             current: tokio::sync::RwLock::new(host),
             pending_reload: AtomicBool::new(false),
             reload: Arc::new(Semaphore::new(1)),
@@ -612,7 +614,7 @@ async fn handle(
                 return busy_response(messages);
             };
             let path = request.uri().path().to_string();
-            chat(request, host, path).await
+            chat(request, host, path, live.decisions.clone()).await
         }
         (&Method::GET, "/") => json_response(
             StatusCode::OK,
@@ -769,7 +771,12 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
     }
 }
 
-async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Response<ServeBody> {
+async fn chat(
+    request: Request<Incoming>,
+    host: Arc<Host>,
+    path: String,
+    decisions: Arc<server::decision::DecisionLog>,
+) -> Response<ServeBody> {
     let messages = server::anthropic::is_messages(&path);
     let mut forwarded_headers: Vec<(&'static str, String)> = Vec::new();
     let mut has_oxe_mode = false;
@@ -987,6 +994,8 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
         })
         .flatten();
     let state = UpstreamStream {
+        decisions: ((200..300).contains(&status) && !path.ends_with("/count_tokens"))
+            .then(|| (endpoint.clone(), decisions)),
         prefix,
         stream: Some(opened.stream),
         decoder: opened.decoder,
@@ -1012,18 +1021,19 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
                     state.finish_error();
                     return None;
                 }
-                if state.decoder.done() {
-                    state.finish_clean();
-                }
                 if !out.is_empty() {
                     return Some((Ok::<_, Infallible>(Frame::data(Bytes::from(out))), state));
+                }
+                if state.decoder.done() {
+                    state.finish_clean().await;
+                    return None;
                 }
                 if state.finished {
                     return None;
                 }
             }
             if state.decoder.done() {
-                state.finish_clean();
+                state.finish_clean().await;
                 return None;
             }
             let read = {
@@ -1040,7 +1050,7 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             match read {
                 Ok(Ok(0)) => {
                     if state.decoder.complete() {
-                        state.finish_clean();
+                        state.finish_clean().await;
                     } else {
                         state.finish_error();
                     }
@@ -1053,7 +1063,7 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
                         return None;
                     }
                     if state.decoder.done() {
-                        state.finish_clean();
+                        state.finish_clean().await;
                     }
                     if !out.is_empty() {
                         return Some((Ok::<_, Infallible>(Frame::data(Bytes::from(out))), state));
@@ -1478,6 +1488,7 @@ struct UpstreamOpen {
 }
 
 struct UpstreamStream {
+    decisions: Option<(Endpoint, Arc<server::decision::DecisionLog>)>,
     prefix: Option<crate::fleet::Prefix>,
     stream: Option<tokio::net::TcpStream>,
     decoder: BodyDecoder,
@@ -1493,7 +1504,7 @@ struct UpstreamStream {
 }
 
 impl UpstreamStream {
-    fn finish_clean(&mut self) {
+    async fn finish_clean(&mut self) {
         self.finished = true;
         if self.keep_alive && self.decoder.clean_eof() {
             if let Some(stream) = self.stream.take() {
@@ -1511,6 +1522,42 @@ impl UpstreamStream {
         self.host.record_healthy(self.pid, Instant::now());
         if let Some(active) = self.active.as_mut() {
             active.clean = true;
+        }
+        // Pin the child until its completed decisions are collected. Concurrent
+        // streams share a cursor and coalesce snapshots taken after this finish.
+        if let Some((endpoint, log)) = self.decisions.take() {
+            let finished_at = Instant::now();
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                let mut cursor = endpoint.decision_cursor.lock().await;
+                if cursor.pid != self.pid {
+                    *cursor = DecisionCursor {
+                        pid: self.pid,
+                        ..Default::default()
+                    };
+                } else if cursor.collected_at.is_some_and(|at| at >= finished_at) {
+                    return Some(());
+                }
+                let after = (cursor.instance != 0 || cursor.seq != 0)
+                    .then_some((cursor.instance, cursor.seq));
+                let requested_at = Instant::now();
+                let body = Host::child_get(
+                    &endpoint,
+                    "/_control/v1/decisions?limit=256",
+                    2 << 20,
+                    after,
+                )
+                .await?;
+                let payload: Value = serde_json::from_slice(&body).ok()?;
+                let inst = payload["instance"].as_u64().unwrap_or(0);
+                if inst != 0 && inst != cursor.instance {
+                    cursor.instance = inst;
+                    cursor.seq = 0;
+                }
+                log.ingest(&payload, &mut cursor.seq);
+                cursor.collected_at = Some(requested_at);
+                Some(())
+            })
+            .await;
         }
         self.active.take();
     }
@@ -2016,8 +2063,17 @@ enum ServeError {
     Engine(String),
 }
 
+#[derive(Default)]
+struct DecisionCursor {
+    pid: u32,
+    instance: u64,
+    seq: u64,
+    collected_at: Option<Instant>,
+}
+
 #[derive(Clone)]
 struct Endpoint {
+    decision_cursor: Arc<tokio::sync::Mutex<DecisionCursor>>,
     nemo: bool,
     port: u16,
     token: String,
@@ -3504,13 +3560,33 @@ impl Host {
     }
 
     async fn read_child_throughput(endpoint: &Endpoint) -> Option<Option<ThroughputTelemetry>> {
+        let body = Self::child_get(endpoint, "/health", HEALTH_BODY_LIMIT, None).await?;
+        #[derive(serde::Deserialize)]
+        struct Sample {
+            throughput: Option<ThroughputTelemetry>,
+        }
+        Some(serde_json::from_slice::<Sample>(&body).ok()?.throughput)
+    }
+
+    async fn child_get(
+        endpoint: &Endpoint,
+        path: &str,
+        limit: usize,
+        after: Option<(u64, u64)>,
+    ) -> Option<Bytes> {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
         let socket = tokio::net::TcpStream::connect(addr).await.ok()?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
             .await
             .ok()?;
-        let request = Request::builder()
-            .uri("/health")
+        let mut builder = Request::builder().uri(path);
+        if let Some((instance, seq)) = after {
+            if instance != 0 {
+                builder = builder.header("X-Oxe-Instance", instance);
+            }
+            builder = builder.header("X-Oxe-After", seq);
+        }
+        let request = builder
             .header("Host", addr.to_string())
             .header("Authorization", format!("Bearer {}", endpoint.token))
             .header("Connection", "close")
@@ -3521,7 +3597,7 @@ impl Host {
             if !response.status().is_success() {
                 return None;
             }
-            Limited::new(response.into_body(), HEALTH_BODY_LIMIT)
+            Limited::new(response.into_body(), limit)
                 .collect()
                 .await
                 .ok()
@@ -3533,13 +3609,8 @@ impl Host {
             body = &mut response => body?,
             _ = &mut connection => response.await?,
         };
-        #[derive(serde::Deserialize)]
-        struct Sample {
-            throughput: Option<ThroughputTelemetry>,
-        }
-        Some(serde_json::from_slice::<Sample>(&body).ok()?.throughput)
+        Some(body)
     }
-
     fn publish_child_throughput(
         &self,
         pid: u32,
@@ -4091,6 +4162,7 @@ fn prepare_model(
             config,
         },
         Endpoint {
+            decision_cursor: Default::default(),
             nemo,
             port,
             token: auth.token().to_string(),
