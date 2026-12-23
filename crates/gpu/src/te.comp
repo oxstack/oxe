@@ -1,0 +1,95 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+// Fixed Klein graph. All offsets and strides count floats.
+layout(local_size_x=128) in;
+layout(std430,binding=0) readonly buffer Params {
+    uint op, first, count, src, dst, width, outputs, realTokens;
+    float norm[2560], cosine[32768], sine[32768];
+};
+layout(std430,binding=1) readonly buffer Weights { f16vec4 weights[]; };
+layout(std430,binding=2) buffer State { vec4 data[]; };
+shared float tmp[512];
+float load1(uint i) { return data[i/4][i%4]; }
+void reduceSum(uint lane, float v) {
+    tmp[lane]=v;
+    barrier();
+    for(uint d=64;d>0;d/=2) {
+        if(lane<d) tmp[lane]+=tmp[lane+d];
+        barrier();
+    }
+}
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    if(gl_WorkGroupID.x>=count) return;
+    uint block=first+gl_WorkGroupID.x;
+    if(op<=2) {
+        // 32 tokens by 64 channels, four of each per invocation.
+        uint row=block/(outputs/64)*32+lane/16*4;
+        uint col=block%(outputs/64)*64+lane%16*4;
+        vec4 y[4];
+        for(uint i=0;i<4;i++) y[i]=vec4(0);
+        for(uint k=0;k<width/4;k++) {
+            vec4 w[4];
+            for(uint j=0;j<4;j++) w[j]=vec4(weights[(col+j)*(width/4)+k]);
+            for(uint i=0;i<4;i++) {
+                vec4 x=data[(src+(row+i)*width)/4+k];
+                for(uint j=0;j<4;j++) y[i][j]+=dot(x,w[j]);
+            }
+        }
+        for(uint i=0;i<4;i++) {
+            uint p=(dst+(row+i)*outputs+col)/4;
+            if(op==1) y[i]+=data[p];
+            if(op==2) {
+                vec4 g=data[p];
+                y[i]*=g/(1+exp(-g));
+            }
+            data[p]=y[i];
+        }
+    } else if(op==3) {
+        uint at=src+block*width;
+        float sum=0;
+        for(uint j=lane;j<width;j+=128) {
+            float v=load1(at+j);
+            sum+=v*v;
+        }
+        reduceSum(lane,sum);
+        float scale=inversesqrt(tmp[0]/float(width)+1e-6);
+        if(width==128) {
+            if(lane<64) {
+                uint p=block/outputs*64+lane;
+                float a=load1(at+lane)*scale*norm[lane];
+                float b=load1(at+lane+64)*scale*norm[lane+64];
+                data[at/4+lane/4][lane%4]=a*cosine[p]-b*sine[p];
+                data[at/4+16+lane/4][lane%4]=a*sine[p]+b*cosine[p];
+            }
+        } else {
+            for(uint j=lane;j<640;j+=128) {
+                uint p=j*4;
+                data[dst/4+block*640+j]=data[at/4+j]*scale*
+                    vec4(norm[p],norm[p+1],norm[p+2],norm[p+3]);
+            }
+        }
+    } else if(op==4) {
+        uint h=block%32, n=min(block/32+1,realTokens);
+        for(uint t=lane;t<n;t+=128) {
+            float a=0;
+            for(uint j=0;j<32;j++)
+                a+=dot(data[src/4+block*32+j],data[width/4+(t*8+h/4)*32+j]);
+            tmp[t]=a*inversesqrt(128.0);
+        }
+        barrier();
+        if(lane==0) {
+            float peak=tmp[0], total=0;
+            for(uint i=1;i<n;i++) peak=max(peak,tmp[i]);
+            for(uint i=0;i<n;i++) {tmp[i]=exp(tmp[i]-peak);total+=tmp[i];}
+            for(uint i=0;i<n;i++) tmp[i]/=total;
+        }
+        barrier();
+        float v=0;
+        for(uint i=0;i<n;i++) v+=tmp[i]*load1(outputs+(i*8+h/4)*128+lane);
+        data[dst/4+block*32+lane/4][lane%4]=v;
+    } else {
+        uint p=block*128+lane;
+        data[dst/4+p]=data[src/4+p];
+    }
+}

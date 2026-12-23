@@ -104,8 +104,9 @@ int main(int argc, char **argv) {
   if (argc == 1)
     return verify();
   int block = atoi(argv[1]);
-  int tile = argc == 4 ? atoi(argv[3]) : 8;
-  if ((argc != 3 && argc != 4) || tile < 1 || tile > 8 || block <= 0 || block > N || block % 8 || N % block)
+  int rows = argc == 4 ? atoi(argv[3]) : T;
+  if ((argc != 3 && argc != 4) || rows < 1 || rows > T || block <= 0 ||
+      block > N || block % 8 || N % block)
     return 2;
   for (int i = 0; i < N * K; i++)
     w[i] = 0x3c00 + (i % 720);
@@ -115,10 +116,11 @@ int main(int argc, char **argv) {
   size_t calls = 0;
   do {
     for (int b = 0; b < N; b += block)
-      for (int i = 0; i + tile <= T; i += tile)
+      for (int i = 0; i < rows; i += 8)
         for (int j = b; j < b + block; j += 8)
-          fitq_bf16_ordered(w + j * K, x + i * K, y + i * N + j, K, N * 4, tile);
-    calls += (T / tile) * (N / 8);
+          fitq_bf16_ordered(w + j * K, x + i * K, y + i * N + j, K, N * 4,
+                            rows - i < 8 ? rows - i : 8);
+    calls += rows * N / 8;
     elapsed = ns() - start;
   } while (elapsed < duration);
   printf("%.3f\n", elapsed / calls);

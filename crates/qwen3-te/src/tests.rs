@@ -991,3 +991,12 @@ fn ideogram46_bf16_rows() {
     m.read_row(1, &mut out).unwrap();
     assert_eq!(out, [1., -2.]);
 }
+
+#[test]
+fn adreno_backend_is_explicit_and_platform_scoped() {
+    let backend = crate::backend_from_opts(&|key| (key == "te-backend").then(|| "adreno".into()));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    assert_eq!(backend.unwrap().arith(), "adreno-fp16");
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    assert!(backend.is_err());
+}

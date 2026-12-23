@@ -421,3 +421,145 @@ fn check_metal_planes(rows: usize, k: usize) {
         assert!(oxw::metal::project(&map, len, src.digest(), layout, &x).is_err());
     }
 }
+
+#[test]
+fn mxfp6_planes_and_integrity() {
+    let bytes: Vec<_> = (0..75).map(|i| i as u8).collect();
+    let layout = Layout::Mxfp6Vec4;
+    let mut data = pack(layout, 1, 96, &bytes).unwrap();
+    assert_eq!(&data[80..], &[0, 25, 50]);
+    assert_eq!(unpack(layout, 1, 96, &data).unwrap(), bytes);
+    data[72] = 1;
+    assert!(unpack(layout, 1, 96, &data).is_err());
+    let dir = tempdir().unwrap();
+    let (_, mut root) = fixture();
+    let mut f = tempfile().unwrap();
+    f.write_all(&bytes).unwrap();
+    let mut src = Source::bind(f).unwrap();
+    root.source_bytes = 75;
+    root.source_digest = src.digest();
+    root.variant.layout = layout;
+    root.extent = Oxf3Extent::rows(0, 0, 0, 1, 128);
+    root.tensors[0].dtype = Dtype::Mxfp6;
+    root.tensors[0].shape = [1, 1, 96];
+    root.tensors[0].bytes = 75;
+    let path = publish(dir.path(), &mut src, root, COST, 8192)
+        .unwrap()
+        .unwrap();
+    let (manifest, start) = verify(&mut File::open(&path).unwrap(), src.digest()).unwrap();
+    assert!(manifest.extent.crc32.is_some());
+    let mut file = fs::read(path).unwrap();
+    file[start as usize] ^= 1;
+    let mut bad = tempfile().unwrap();
+    bad.write_all(&file).unwrap();
+    assert!(verify(&mut bad, src.digest()).is_err());
+}
+
+#[test]
+fn mxfp6_codes() {
+    use mxfp6::*;
+    let x = std::array::from_fn(|i| {
+        if i < 16 {
+            i as f32 / 8.
+        } else if i < 24 {
+            (i - 8) as f32 / 4.
+        } else {
+            (i - 16) as f32 / 2.
+        }
+    });
+    for v in [x, x.map(|a| -a)] {
+        let q = quantize(&v).unwrap();
+        assert_eq!(q[0], 127);
+        assert_eq!(dequantize(&q).unwrap(), v);
+        assert_eq!(
+            dot_scalar(&q, &x).unwrap(),
+            v.iter().zip(x).map(|(a, b)| a * b).sum::<f32>()
+        );
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(dot_neon(&q, &x).unwrap(), dot_scalar(&q, &x).unwrap());
+    }
+    assert!(quantize(&[f32::NAN; 32]).is_err());
+    assert!(dequantize(&[255; 25]).is_err());
+}
+
+#[test]
+#[ignore = "physical decode shadow quality gate"]
+fn mxfp6_quality() {
+    let mut seed = 42u32;
+    let mut uniform = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as f64 + 0.5) / 4294967296.
+    };
+    let mut passed = true;
+    for heavy in [false, true] {
+        let (mut xx, mut yy, mut xy, mut err, mut kl) = (0., 0., 0., 0., 0.);
+        for _ in 0..4096 {
+            let x = std::array::from_fn(|_| {
+                let z = (-2. * uniform().ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos();
+                (z * if heavy && uniform() < 0.03 { 5. } else { 1. }) as f32
+            });
+            let y = mxfp6::dequantize(&mxfp6::quantize(&x).unwrap()).unwrap();
+            let sum = |v: [f32; 32]| v.iter().map(|&a| f64::from(a).exp()).sum::<f64>();
+            let (p, q) = (sum(x), sum(y));
+            for (a, b) in x.into_iter().zip(y) {
+                let (a, b) = (a as f64, b as f64);
+                xx += a * a;
+                yy += b * b;
+                xy += a * b;
+                err += (a - b).powi(2);
+                kl += a.exp() / p * (a - b + (q / p).ln());
+            }
+        }
+        let cosine = xy / (xx * yy).sqrt();
+        let snr = 10. * (xx / err).log10();
+        eprintln!(
+            "heavy={heavy} cosine={cosine} SNR={snr} block softmax KL={}",
+            kl / 4096.
+        );
+        passed &= cosine >= 0.9995 && snr >= 34.;
+    }
+    assert!(passed);
+}
+
+#[test]
+#[ignore = "live single-core sequential panel reads"]
+fn mxfp6_bandwidth() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let blocks = 1 << 20;
+    let panels = [
+        vec![7u8; 34 * blocks],
+        pack(
+            Layout::Mxfp6Vec4,
+            blocks / 128,
+            4096,
+            &vec![7u8; 25 * blocks],
+        )
+        .unwrap(),
+    ];
+    let mut times = [vec![], vec![]];
+    for round in 0..12 {
+        for i in [round % 2, 1 - round % 2] {
+            let start = Instant::now();
+            let sum = black_box(&panels[i])
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .fold(0u64, |acc, &v| acc.wrapping_add(u64::from_ne_bytes(v)));
+            black_box(sum);
+            if round >= 2 {
+                times[i].push(start.elapsed().as_secs_f64());
+            }
+        }
+    }
+    for (mut t, p) in times.into_iter().zip(panels) {
+        t.sort_by(f64::total_cmp);
+        let mid = (t[4] + t[5]) / 2.;
+        eprintln!(
+            "bytes={} ms={} logical GB/s={}",
+            p.len(),
+            mid * 1e3,
+            p.len() as f64 / mid / 1e9
+        );
+    }
+}

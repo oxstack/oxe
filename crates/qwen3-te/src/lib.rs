@@ -12,6 +12,8 @@
 //!   [`ggml::GgmlLinears`] (`cpu-ggml`, sd.cpp's ggml Q8_0 kernels: the production CPU path).
 //! - [`metrics`]: hidden-state agreement and the gate.
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod adreno;
 pub mod attn_gqa;
 pub mod config;
 pub mod cpu;
@@ -58,6 +60,8 @@ impl From<String> for TeError {
 
 /// Which arithmetic runs the linears.
 pub enum TeBackend {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    AdrenoFp16,
     CpuF32,
     CpuQ8,
     /// sd.cpp's ggml Q8_0 kernels (repacked weights): the production CPU path
@@ -83,6 +87,8 @@ impl TeBackend {
     /// Arithmetic class, part of the encoder identity (cache namespace).
     pub fn arith(&self) -> String {
         match self {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            TeBackend::AdrenoFp16 => "adreno-fp16".into(),
             TeBackend::CpuF32 => "cpu-f32".into(),
             TeBackend::CpuQ8 => "cpu-q8".into(),
             TeBackend::CpuGgml => "cpu-ggml".into(),
@@ -118,7 +124,17 @@ pub fn encoder_identity(te: &Path, arith: &str) -> Result<String, String> {
             .strip_prefix(prefix)
             .is_some_and(|n| n.parse::<usize>().is_ok())
     });
-    if !hybrid && !["cpu-f32", "cpu-q8", "cpu-ggml", "npu-fp16", "npu-w8"].contains(&arith) {
+    if !hybrid
+        && ![
+            "adreno-fp16",
+            "cpu-f32",
+            "cpu-q8",
+            "cpu-ggml",
+            "npu-fp16",
+            "npu-w8",
+        ]
+        .contains(&arith)
+    {
         return Err(format!("unknown encoder arithmetic '{arith}'"));
     }
     Ok(format!("{ENCODER_VERSION};{arith};{name};{}", meta.len()))
@@ -204,9 +220,18 @@ pub fn encode_prompt(
     let open_s = t.elapsed().as_secs_f64();
     let encd = Encoder::new(&w, spec.clone(), threads)?;
     let dma = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (ctx, tm, name, lsum, prep_s) = {
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "aarch64")),
+        allow(unused_labels)
+    )]
+    let (ctx, tm, name, lsum, prep_s) = 'encode: {
         let t = Instant::now();
         let lin: Box<dyn Linears + '_> = match backend {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            TeBackend::AdrenoFp16 => {
+                let (ctx, tm, stats) = adreno::encode(&encd, &enc)?;
+                break 'encode (ctx, tm, arith.clone(), stats, 0.);
+            }
             TeBackend::CpuF32 | TeBackend::CpuAuto => Box::new(CpuLinears {
                 w: &w,
                 threads,
@@ -264,7 +289,7 @@ pub fn encode_prompt(
 }
 
 /// Backend from command-line style options (shared by the `qwen3-te` binary and `oxi`):
-/// `te-backend` cpu-f32 (default) | cpu-q8 | cpu-ggml | npu; for npu: `te-npu` emu|device (default emu),
+/// `te-backend` cpu-f32 (default) | cpu-q8 | cpu-ggml | adreno (Linux aarch64) | npu; for npu: `te-npu` emu|device (default emu),
 /// `te-npu-weights` fp16|w8 (default fp16), `te-npu-sessions` 1..4 (default 3),
 /// `te-npu-budget-mib` (default 6144), `te-npu-kc` (default 0 = whole K),
 /// `te-io-threads` (default 8).
@@ -277,7 +302,13 @@ pub fn backend_from_opts(get: &dyn Fn(&str) -> Option<String>) -> Result<TeBacke
                 .map_err(|_| format!("--{k} must be an integer, got '{v}'")),
         }
     };
-    match get("te-backend").as_deref().unwrap_or("cpu-f32") {
+    match get("te-backend")
+        .or_else(|| std::env::var("OXE_TE_BACKEND").ok())
+        .as_deref()
+        .unwrap_or("cpu-f32")
+    {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        "adreno" => Ok(TeBackend::AdrenoFp16),
         "cpu-f32" => Ok(TeBackend::CpuF32),
         "cpu-q8" => Ok(TeBackend::CpuQ8),
         "cpu-ggml" => Ok(TeBackend::CpuGgml),
@@ -313,7 +344,7 @@ pub fn backend_from_opts(get: &dyn Fn(&str) -> Option<String>) -> Result<TeBacke
             Ok(TeBackend::Npu { backend, opts })
         }
         o => Err(format!(
-            "--te-backend must be cpu-f32, cpu-q8, cpu-ggml or npu, got '{o}'"
+            "--te-backend must be cpu-f32, cpu-q8, cpu-ggml, adreno (Linux aarch64) or npu, got '{o}'"
         )),
     }
 }
