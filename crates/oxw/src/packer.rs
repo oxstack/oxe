@@ -382,11 +382,36 @@ fn payload(root: &Oxf3Root, data: &[u8]) -> Result<()> {
     Geometry::new(root.variant.layout, rows.try_into()?, cols.try_into()?)?.validate_sidecar(data)
 }
 
+fn open_real_dir(dir: &Path) -> Result<File> {
+    let lmeta = fs::symlink_metadata(dir)?;
+    if !lmeta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "oxf3 directory must be a real directory, not a symlink",
+        )
+        .into());
+    }
+    let file = File::open(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fmeta = file.metadata()?;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "oxf3 directory changed during open",
+            )
+            .into());
+        }
+    }
+    Ok(file)
+}
+
 /// Pack from an immutable source. Quota covers all regular files in this
 /// dedicated directory, including other variants and interrupted writes.
 /// Only the directory lock owner can have live temporary files.
 pub fn recover(dir: &Path) -> Result<()> {
-    let directory = File::open(dir)?;
+    let directory = open_real_dir(dir)?;
     directory.try_lock()?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -448,7 +473,7 @@ fn publish_inner(
     if !worth(e.byte_length) {
         return Ok(None);
     }
-    let directory = File::open(dir)?;
+    let directory = open_real_dir(dir)?;
     checkpoint()?;
     if idle {
         loop {
@@ -504,6 +529,13 @@ fn publish_inner(
     let path = dir.join(format!("{}.oxf3", hash.to_hex()));
     checkpoint()?;
     if idle && path.try_exists()? {
+        if !fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "oxf3 panel must be a regular file, not a symlink",
+            )
+            .into());
+        }
         ensure(verify(&mut File::open(&path)?, root.source_digest)?.0 == root)?;
         return Ok(Some(path));
     }

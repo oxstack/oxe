@@ -6,10 +6,12 @@ use std::sync::atomic::{
 };
 
 const N: usize = 64;
+#[repr(align(64))]
 struct Slot {
     stamp: AtomicU64,
     words: [AtomicU64; 10],
 }
+#[repr(align(64))]
 pub struct TelemetryRing {
     next: AtomicU64,
     slots: [Slot; N],

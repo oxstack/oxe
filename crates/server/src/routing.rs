@@ -51,7 +51,10 @@ pub fn configure(g: &gguf::Gguf, d: &ModelDesc, context_len: usize) {
         }
     }
     let path = oxe_control::settings::config().with_file_name("plan.json");
-    let body = oxe_control::settings::read_calibration::<String>(&path).ok();
+    let body = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_file() && m.len() <= 64 * 1024)
+        .and_then(|_| std::fs::read_to_string(&path).ok());
     let plan = body.as_deref().and_then(|s| s.parse::<PlanRouter>().ok());
     let forecast = body.as_deref().and_then(|s| {
         let v: serde_json::Value = serde_json::from_str(s).ok()?;
@@ -73,10 +76,12 @@ pub fn configure(g: &gguf::Gguf, d: &ModelDesc, context_len: usize) {
         },
         quality_profile: oxe_core::Mode::Strict,
     };
+    let online = sched::online_allowed_cpus().len();
+    let allowed = std::thread::available_parallelism().map_or(online, |n| online.min(n.get()));
     let policy = plan.as_ref().map(|p| {
         p.route(
             geometry,
-            sched::online_allowed_cpus().len(),
+            allowed,
             std::env::var("OXE_THREADS")
                 .ok()
                 .and_then(|v| v.parse().ok()),
@@ -109,13 +114,14 @@ fn record(wall: u64, detail: Option<&model::engine::Prof>) {
     use model::plan::PhaseKind::*;
     let Some(r) = current() else { return };
     let hz = model::engine::tick_hz().max(1);
-    let ns = |ticks: u64| ticks.saturating_mul(1_000_000_000) / hz;
+    let ns = |ticks: u64| ((u128::from(ticks) * 1_000_000_000) / u128::from(hz)) as u64;
     let mut phases = StepPhases::default();
     if let Some(s) = detail {
         let work = |kind: model::plan::PhaseKind| s.phase_work[kind.index()];
-        phases.attn = ns(work(AttnQkv) + work(AttnCore) + work(AttnOut));
+        phases.attn =
+            ns(work(AttnQkv) + work(AttnCore) + work(AttnOut) + work(RecMix) + work(RecOut));
         phases.moe_route = ns(work(MoeRouter));
-        phases.moe_ffn = ns(work(MoeGateUp) + work(MoeDown));
+        phases.moe_ffn = ns(work(MoeGateUp) + work(MoeDown) + work(DenseGateUp) + work(DenseDown));
         phases.lm_head = ns(work(Head));
         phases.sync = ns(s.phase_wait.iter().sum());
         DETAIL.record_step(ns(wall), r.bytes, phases);

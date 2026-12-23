@@ -1850,30 +1850,46 @@ fn main() {
                 kept
             };
             let env_cpus = std::env::var("OXE_DECODE_CPUS").ok();
-            let qwen4_decode = qwen4_decode.or_else(|| route.map(|r| r.workers));
-            let (cpus, default_pcpus) =
-                match (oxe_cpus.as_deref().or(env_cpus.as_deref()), qwen4_decode) {
-                    (Some(spec), _) => {
-                        let flag = if oxe_cpus.is_some() {
-                            "--oxe-cpus"
-                        } else {
-                            "OXE_DECODE_CPUS"
-                        };
-                        let parsed = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
-                            eprintln!("{flag}: {e}");
-                            std::process::exit(2)
-                        });
-                        (clamp(flag, parsed), None)
+            let (cpus, default_pcpus) = match (
+                oxe_cpus.as_deref().or(env_cpus.as_deref()),
+                qwen4_decode,
+                route.map(|r| r.workers),
+            ) {
+                (Some(spec), _, _) => {
+                    let flag = if oxe_cpus.is_some() {
+                        "--oxe-cpus"
+                    } else {
+                        "OXE_DECODE_CPUS"
+                    };
+                    let parsed = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
+                        eprintln!("{flag}: {e}");
+                        std::process::exit(2)
+                    });
+                    (clamp(flag, parsed), None)
+                }
+                (None, Some(threads), _) => {
+                    let all = sched::online_allowed_cpus();
+                    let mut cpus = sched::placement::quiet_decode_team(threads)
+                        .unwrap_or_else(|| sched::placement::cluster_strided_cpus(&all));
+                    cpus.truncate(threads);
+                    (cpus, None)
+                }
+                (None, None, Some(threads)) => {
+                    let (mut cpus, pcpus) = server::cpu_pools::default_oxe_cpu_pools();
+                    let all = sched::online_allowed_cpus();
+                    let limit = std::thread::available_parallelism()
+                        .map_or(all.len(), |n| all.len().min(n.get()));
+                    let want = threads.clamp(1, limit.max(1));
+                    if let Some(mut team) = sched::placement::quiet_decode_team(want) {
+                        team.truncate(want);
+                        cpus = team;
+                    } else {
+                        cpus.truncate(want);
                     }
-                    (None, Some(threads)) => {
-                        let all = sched::online_allowed_cpus();
-                        let mut cpus = sched::placement::quiet_decode_team(threads)
-                            .unwrap_or_else(|| sched::placement::cluster_strided_cpus(&all));
-                        cpus.truncate(threads);
-                        (cpus, None)
-                    }
-                    (None, None) => server::cpu_pools::default_oxe_cpu_pools(),
-                };
+                    (cpus, pcpus)
+                }
+                (None, None, None) => server::cpu_pools::default_oxe_cpu_pools(),
+            };
             // Reuse the quiet eight-core decode team on 12-core W4A8 MiniCPM5
             // hosts. Explicit prefill placement below still takes priority.
             #[cfg(feature = "npu-device")]
@@ -1993,6 +2009,9 @@ fn main() {
                 }
                 None if draft_n_max.is_none()
                     && explicit_head_path.is_none()
+                    && std::env::var_os("OXE_DSPARK_MODEL").is_none()
+                    && std::env::var_os("OXE_DFLASH2_MODEL").is_none()
+                    && std::env::var_os("OXE_MTP_FROM").is_none()
                     && pressure.is_none()
                     && std::env::var_os("OXE_NANBEIGE_SPEC").is_none()
                     && table.is_none()
