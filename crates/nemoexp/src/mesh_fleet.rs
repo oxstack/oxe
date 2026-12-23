@@ -606,7 +606,9 @@ impl Node {
             return Err("invalid context".into());
         }
         let (files, desc) = Files::open(path)?;
-        let available = available.min(live_budget()?);
+        let available = available
+            .min(live_budget()?)
+            .min(crate::slru_pool::ENGINE_BYTES);
         let stride = (s.latent as u64)
             .checked_mul(s.hidden as u64)
             .and_then(|n| (n / 32).checked_mul(34))
@@ -716,6 +718,7 @@ impl Node {
             .and_then(|n| n.checked_add(ahead_bytes))
             .and_then(|n| n.checked_add(reserve))
             .ok_or("fleet memory overflow")?;
+        let available = available.min(fixed.saturating_add(crate::slru_pool::SLAB_BYTES));
         let hybrid = !worker && !mixed && (auto || banks > 0);
         let mut sidecar = Sidecar {
             checkpoint: path.to_owned(),

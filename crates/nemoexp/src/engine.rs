@@ -605,6 +605,7 @@ fn load_local_plan(
     };
     // Reserve remap/scatter and oracle speculative buffers before sizing LFU slots.
     let available = available
+        .min(crate::slru_pool::ENGINE_BYTES)
         .saturating_sub(if mask.is_some() { 4 << 20 } else { 0 })
         .saturating_sub(oracle_reserve);
     let (plan, slots) = weights::load(path, ctx, available, grow, mask, stq)?;
@@ -1286,6 +1287,9 @@ impl NemoSession {
     pub fn release_fast_stq_ring(&mut self) -> Result<()> {
         self.graph.shared.lock()?.cache.release_ring();
         Ok(())
+    }
+    pub fn set_spectral_decode(&mut self, active: bool) {
+        self.graph.stats.spectral = active;
     }
     pub fn set_fast_sigma_decode(&mut self, active: bool) {
         self.graph.stats.fast_sigma = active;

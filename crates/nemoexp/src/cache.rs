@@ -1,4 +1,4 @@
-//! Single-owner LFU. Reserve a whole batch before parallel reads, publish
+//! Single-owner LFU or segmented LRU. Reserve a whole batch before parallel reads, publish
 //! each slot only after both matrices have arrived. No reader can observe a recycled slot.
 use super::{mxfp4, Result, Shape};
 use crate::pack_cache::PackCache;
@@ -611,6 +611,9 @@ pub struct Cache {
     pub(crate) completion_order: Option<bool>,
     zip: crate::oxmx4z::Tier,
     pub(crate) sigma: f32,
+    pub(crate) route_prefetch: bool,
+    pub(crate) spectral: crate::spectral_w1::Spectral,
+    slru: Option<crate::slru_pool::SlruExpertPool>,
     norms: HashMap<usize, Vec<f32>>,
     pub(crate) attn_prefetch: crate::engine::overlap::Mode,
     pub(crate) oracle: Option<Box<crate::oracle::OracleRuntime>>,
@@ -754,6 +757,9 @@ impl Cache {
                 ..Default::default()
             },
             sigma,
+            route_prefetch: std::env::var("OXE_NEMO_ROUTE_PREFETCH").as_deref() == Ok("1"),
+            spectral: crate::spectral_w1::Spectral::load(plan),
+            slru: crate::slru_pool::SlruExpertPool::configured()?,
             norms: Default::default(),
             io,
             prefill_io,
@@ -1202,11 +1208,12 @@ impl Cache {
         let [trunk, mtp] = self.policy.limits(total);
         // Reserve norm storage even if every raw trunk slot fills. Leave
         // enough staging space for a complete submit wave.
-        let reserve = if self.sigma > 0. {
-            (trunk * self.s.hidden * 4).div_ceil(self.stride)
-        } else {
-            0
-        };
+        let reserve = (trunk * self.spectral.charge()).div_ceil(self.stride)
+            + if self.sigma > 0. {
+                (trunk * self.s.hidden * 4).div_ceil(self.stride)
+            } else {
+                0
+            };
         let raw = trunk
             .saturating_sub(reserve)
             .min(self.zip.hot.unwrap_or(usize::MAX).max(80));
@@ -1217,11 +1224,12 @@ impl Cache {
             return 0;
         }
         let [raw, mtp] = self.raw_limits(total);
-        let norms = if self.sigma > 0. {
-            raw * self.s.hidden * 4
-        } else {
-            0
-        };
+        let norms = raw * self.spectral.charge()
+            + if self.sigma > 0. {
+                raw * self.s.hidden * 4
+            } else {
+                0
+            };
         // Two slots cover the encoder scratch and one outgoing record.
         ((total - raw - mtp).saturating_sub(2) * self.stride).saturating_sub(norms)
     }
@@ -1415,12 +1423,23 @@ impl Cache {
         self.zip
             .trim(self.cold_budget(target), &self.count, &self.age);
         let limits = self.raw_limits(target);
-        for (slots, limit) in self.slots.iter_mut().zip(limits) {
+        if let Some(pool) = &mut self.slru {
+            pool.resize(limits[0]);
+        }
+        for (part, (slots, limit)) in self.slots.iter_mut().zip(limits).enumerate() {
             if slots.len() > limit {
                 let mut cold: Vec<_> = slots.keys().copied().collect();
-                cold.sort_unstable_by_key(|&k| (self.count[k], self.age[k], k));
+                if let Some(pool) = self.slru.as_ref().filter(|_| part == 0) {
+                    cold.sort_unstable_by_key(|&k| pool.rank(k, self.age[k]));
+                } else {
+                    cold.sort_unstable_by_key(|&k| (self.count[k], self.age[k], k));
+                }
                 for k in cold.into_iter().take(slots.len() - limit) {
                     let slot = slots.remove(&k).unwrap();
+                    if let Some(pool) = &mut self.slru {
+                        pool.remove(k);
+                    }
+                    self.spectral.remove(k);
                     self.norms.remove(&k);
                     self.images[slot] = ResidentSlot::default();
                     self.free.push(slot);
@@ -1488,6 +1507,57 @@ impl Cache {
     }
     // Each nonempty bin owns exactly one job or references one resident.
     // Slots travel with jobs, never enter LFU, and return in completion order.
+    fn stream_budget(&self) -> usize {
+        let budget = STREAM_SLOTS;
+        #[cfg(target_os = "linux")]
+        let budget = budget
+            - std::iter::once(&self.io)
+                .chain(&self.prefill_io)
+                .filter_map(|r| r.registered.as_ref())
+                .map(|r| r.slots)
+                .sum::<usize>();
+        budget
+    }
+    fn stage_route(
+        &self,
+        b: usize,
+        id: usize,
+        experts: &[Expert],
+        mut slot: MmapMut,
+        tx: std::sync::mpsc::SyncSender<crate::route_prefetch::Lease>,
+    ) {
+        let cache = self.sidecar.clone();
+        let s = self.s;
+        let job = Job::new(b * s.experts + id, &experts[id], cache.as_deref());
+        self.io.readers.spawn_fifo(move || {
+            let result = job.stage(s, cache.as_deref(), &mut slot);
+            drop(cache);
+            let _ = tx.send(crate::route_prefetch::Lease { id, slot, result });
+        });
+    }
+    pub fn route_ahead(
+        &self,
+        b: usize,
+        experts: &[Expert],
+        ids: &[usize],
+        queue: &mut crate::route_prefetch::Queue,
+    ) -> Result<()> {
+        let mut staging = self.staging.lock().map_err(|_| "Nano staging poisoned")?;
+        queue.plan(
+            ids,
+            self.stream_budget(),
+            |id| self.resident(b, id) || self.zip.records.contains_key(&(b * self.s.experts + id)),
+            |id, tx| {
+                let slot = match staging.pop() {
+                    Some(slot) => slot,
+                    None => MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?,
+                };
+                self.stage_route(b, id, experts, slot, tx);
+                Ok(())
+            },
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
     pub fn stream(
         &self,
         b: usize,
@@ -1495,9 +1565,10 @@ impl Cache {
         ends: &[u16],
         stats: &mut crate::stats::Stats,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        mut queue: crate::route_prefetch::Queue,
         evaluate: impl Fn(usize, &[u8], &[u8]) -> usize + Sync,
     ) -> Result<()> {
-        let (resident, cold): (Vec<_>, Vec<_>) = (0..ends.len() - 1)
+        let (resident, mut cold): (Vec<_>, Vec<_>) = (0..ends.len() - 1)
             .filter(|&id| ends[id] != ends[id + 1])
             .partition(|&id| {
                 self.resident(b, id) || self.zip.records.contains_key(&(b * self.s.experts + id))
@@ -1507,32 +1578,12 @@ impl Cache {
             .iter()
             .map(|&i| u64::from(ends[i + 1] - ends[i]))
             .sum::<u64>();
-        let s = self.s;
+
         use std::sync::Mutex;
         crate::graph::check_cancel(cancel)?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(STREAM_SLOTS);
-        let readers = &self.io.readers;
-        let sidecar = &self.sidecar;
-        let submit = |id: usize, mut slot: MmapMut| {
-            let tx = tx.clone();
-            let cache = sidecar.clone();
-            let job = Job::new(b * s.experts + id, &experts[id], cache.as_deref());
-            readers.spawn_fifo(move || {
-                let result = job.stage(s, cache.as_deref(), &mut slot);
-                drop(cache);
-                let _ = tx.send((id, slot, result));
-            });
-        };
-        // Charge pinned mappings against the existing stream scratch allowance
-        // across both phases. LFU quotas and KV shrink accounting stay unchanged.
-        let budget = STREAM_SLOTS;
-        #[cfg(target_os = "linux")]
-        let budget = budget
-            - std::iter::once(&self.io)
-                .chain(&self.prefill_io)
-                .filter_map(|r| r.registered.as_ref())
-                .map(|r| r.slots)
-                .sum::<usize>();
+        let budget = self.stream_budget();
+        let tx = queue.tx.clone();
+        let submit = |id, slot| self.stage_route(b, id, experts, slot, tx.clone());
         let zipped = resident.iter().any(|&id| !self.resident(b, id));
         let active = cold.len().min(budget - usize::from(zipped));
         let parallel = active > 1
@@ -1541,12 +1592,17 @@ impl Cache {
                 .iter()
                 .all(|&id| usize::from(ends[id + 1] - ends[id]) <= mxfp4::GROUP);
         let mut staging = self.staging.lock().map_err(|_| "Nano staging poisoned")?;
-        while staging.len() < active + usize::from(zipped) {
+        let total = cold.len();
+        let issued = queue.pending();
+        if issued > active || !queue.matches(&cold) {
+            return Err("prefetch route mismatch".into());
+        }
+        while staging.len() + issued < active + usize::from(zipped) {
             staging.push(MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?);
         }
-        let total = cold.len();
+        queue.start(&mut cold);
         let mut cold = cold.into_iter();
-        for id in cold.by_ref().take(active) {
+        for id in cold.by_ref().take(active - issued) {
             submit(id, staging.pop().unwrap());
         }
         let start = Instant::now();
@@ -1556,7 +1612,7 @@ impl Cache {
             if status.is_err() {
                 break;
             }
-            let (up, down) = if let Some(rec) = self.zip.records.get(&(b * s.experts + id)) {
+            let (up, down) = if let Some(rec) = self.zip.records.get(&(b * self.s.experts + id)) {
                 let dst = &mut staging.last_mut().unwrap()[..self.stride];
                 rec.decode(dst);
                 self.zip
@@ -1570,7 +1626,7 @@ impl Cache {
         }
         stats.expert += start.elapsed();
         let stride = self.stride;
-        let rx = Mutex::new(rx);
+        let rx = Mutex::new(&mut queue.rx);
         let pending = Mutex::new((cold, status));
         // Each consumer retires exactly its share of the initial slots.
         // A refill keeps its credit live. Even inline Rayon execution can
@@ -1581,7 +1637,8 @@ impl Cache {
             let start = Instant::now();
             while credits != 0 {
                 let wait = Instant::now();
-                let (id, slot, result) = rx.lock().unwrap().recv().unwrap();
+                let crate::route_prefetch::Lease { id, slot, result } =
+                    rx.lock().unwrap().recv().unwrap();
                 let now = Instant::now();
                 timing.wait += now - wait;
                 let run = {
@@ -1666,12 +1723,16 @@ impl Cache {
         let start = b * self.s.experts;
         let part = self.partition(start);
         let tick = self.next_tick(part);
+        let limit = self.limits()[part];
         let mut order = Vec::with_capacity(ids.len());
         for (rank, &id) in ids.iter().enumerate() {
             let k = start + id;
             if self.slots[part].contains_key(&k) {
                 self.count[k] = self.count[k].saturating_add(1);
                 self.age[k] = tick;
+                if let Some(pool) = self.slru.as_mut().filter(|_| part == 0) {
+                    pool.hit(k, tick, limit);
+                }
                 order.push(rank);
             }
         }
@@ -1734,6 +1795,9 @@ impl Cache {
             self.count[k] = self.count[k].saturating_add(1);
             self.age[k] = tick;
             if slots.contains_key(&k) {
+                if let Some(pool) = self.slru.as_mut().filter(|_| part == 0) {
+                    pool.hit(k, tick, limit);
+                }
                 stats.hits += 1
             } else {
                 cold |= 1 << rank;
@@ -1778,15 +1842,25 @@ impl Cache {
                 })
                 .collect();
             let need = needed - available;
-            select_victims(
-                &mut victims,
-                need,
-                &self.count,
-                &self.age,
-                self.quarter && part == 0 && !stats.prefilling,
-            );
+            if let Some(pool) = self.slru.as_ref().filter(|_| part == 0) {
+                if need < victims.len() {
+                    victims.select_nth_unstable_by_key(need, |&k| pool.rank(k, self.age[k]));
+                }
+            } else {
+                select_victims(
+                    &mut victims,
+                    need,
+                    &self.count,
+                    &self.age,
+                    self.quarter && part == 0 && !stats.prefilling,
+                );
+            }
             for k in victims.into_iter().take(need) {
                 let slot = slots.remove(&k).unwrap();
+                if let Some(pool) = &mut self.slru {
+                    pool.remove(k);
+                }
+                self.spectral.remove(k);
                 self.norms.remove(&k);
                 self.free.push(slot);
                 if budget > 0 {
@@ -2079,6 +2153,7 @@ impl Cache {
         self.zip.remove(k);
         self.free.pop();
         self.slots[part].insert(k, slot);
+        self.spectral.admit(k);
         if self.sigma > 0. && part == 0 && k < 40 * self.s.experts {
             let up = self.weights(k / self.s.experts, k % self.s.experts).0;
             self.norms.insert(k, mxfp4::tail_norms(up, self.s.latent));
@@ -2175,6 +2250,57 @@ impl Cache {
             .mapping
             .as_deref()
             .unwrap_or_else(|| &self.arena.as_ref().unwrap()[off..][..self.stride])
+    }
+}
+
+#[test]
+fn slru_pool_scan_and_pinned_victim() {
+    let shape = Shape {
+        latent: 32,
+        hidden: 32,
+        ..crate::NANO
+    };
+    let mut cache = Cache::new(shape, 80).unwrap();
+    cache.slru = Some(crate::slru_pool::SlruExpertPool::new(80));
+    let image = vec![1; cache.stride];
+    for k in 0..80 {
+        cache.admit_hint(k, &image);
+    }
+    let mut stats = crate::stats::Stats::default();
+    let hot: Vec<_> = (0..64).collect();
+    assert!(cache.submit(0, &[], &hot, &mut stats).unwrap().is_none());
+    stats.prefilling = true;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().write_all_at(&image, 0).unwrap();
+    let src = Source::open(file.path()).unwrap();
+    let experts: Vec<_> = (0..shape.experts)
+        .map(|_| {
+            Expert(std::array::from_fn(|j| {
+                (
+                    Span::new(&src, (j * cache.stride / 2) as u64, cache.stride / 2).unwrap(),
+                    None,
+                )
+            }))
+        })
+        .collect();
+    // Pin the oldest probationary slot as if a consumer still owned it.
+    for first in (80..230).step_by(15) {
+        let scan: Vec<_> = (first..first + 15).collect();
+        let reads = cache
+            .submit_protected(0, &experts, &scan, &[64], &mut stats)
+            .unwrap()
+            .unwrap();
+        assert!((0..65).all(|k| cache.resident(0, k)));
+        cache.finish(reads, &mut stats).unwrap();
+        assert_eq!(cache.slots[0].len(), 80);
+        assert!(cache.free.is_empty());
+        assert_eq!(
+            cache.slots[0]
+                .values()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            80
+        );
     }
 }
 
@@ -2350,12 +2476,24 @@ fn stream_recycles_slots_without_lfu_admission() {
     let compare = |cache: &mut Cache| {
         let mut stats = crate::stats::Stats::default();
         let seen = std::sync::Mutex::new(vec![0; shape.experts]);
+        let mut queue = Default::default();
         cache
-            .stream(0, &experts, &bins, &mut stats, None, |id, up, down| {
-                assert_eq!(bits(up, down), expected[id], "expert {id}");
-                seen.lock().unwrap()[id] += 1;
-                0
-            })
+            .route_ahead(0, &experts, &[0, 0, 1, 2, 3, 4, 5, 6, 7, 8], &mut queue)
+            .unwrap();
+        cache
+            .stream(
+                0,
+                &experts,
+                &bins,
+                &mut stats,
+                None,
+                queue,
+                |id, up, down| {
+                    assert_eq!(bits(up, down), expected[id], "expert {id}");
+                    seen.lock().unwrap()[id] += 1;
+                    0
+                },
+            )
             .unwrap();
         assert_eq!(seen.into_inner().unwrap(), vec![1; shape.experts]);
         stats
@@ -2379,6 +2517,7 @@ fn stream_recycles_slots_without_lfu_admission() {
                     &bins,
                     &mut Default::default(),
                     None,
+                    Default::default(),
                     |id, _, _| {
                         if first.swap(false, Ordering::Relaxed) {
                             rx.lock()
@@ -2412,6 +2551,7 @@ fn stream_recycles_slots_without_lfu_admission() {
         &bins,
         &mut stats,
         Some(&cancelled),
+        Default::default(),
         |id, _, _| {
             if id > STREAM_SLOTS {
                 cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2424,7 +2564,15 @@ fn stream_recycles_slots_without_lfu_admission() {
     assert_eq!(cache.profile(), before);
     file.as_file().set_len((stride * 24) as u64).unwrap();
     assert!(cache
-        .stream(0, &experts, &bins, &mut stats, None, |_, _, _| 0)
+        .stream(
+            0,
+            &experts,
+            &bins,
+            &mut stats,
+            None,
+            Default::default(),
+            |_, _, _| 0
+        )
         .is_err());
     assert_eq!(cache.staging.get_mut().unwrap().len(), STREAM_SLOTS);
     assert_eq!(cache.profile(), before);
