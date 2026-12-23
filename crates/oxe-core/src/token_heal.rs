@@ -1,5 +1,7 @@
 //! One-token boundary repair using decoded bytes, including partial UTF-8.
 //! Index ordinary pieces only (exclude control and special tokens).
+use std::collections::HashSet;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Piece<'a> {
     pub id: u32,
@@ -10,14 +12,17 @@ pub struct TokenHealer<'a>(&'a [Piece<'a>]);
 
 #[derive(Debug)]
 pub struct Healing<'a> {
-    /// Prefill only these tokens, then constrain one target draw to candidates.
+    /// Prefill this many prompt tokens, then constrain one target draw to
+    /// candidates. Zero means the caller needs an initial target distribution
+    /// for empty prompt context.
     pub prefill_tokens: usize,
     pub candidates: &'a [Piece<'a>],
     prefix_len: usize,
 }
 impl<'a> Healing<'a> {
     /// Mask the first target distribution before sampling. Return None
-    /// for a mismatched vocabulary or if no allowed score is finite.
+    /// for a mismatched vocabulary, NaN or +infinity in an allowed score,
+    /// or if no allowed score is finite.
     pub fn constrain<'b>(&self, logits: &[f32], scratch: &'b mut [f32]) -> Option<&'b [f32]> {
         if scratch.len() != logits.len() {
             return None;
@@ -46,16 +51,23 @@ impl<'a> Healing<'a> {
     }
 }
 impl<'a> TokenHealer<'a> {
-    /// Validate a borrowed vocabulary sorted by decoded bytes once at load.
+    /// Validate a borrowed vocabulary sorted by decoded bytes with unique IDs.
     pub fn new(sorted: &'a [Piece<'a>]) -> Option<Self> {
+        if sorted.windows(2).any(|p| p[0].bytes > p[1].bytes) {
+            return None;
+        }
+        let mut ids = HashSet::new();
+        ids.try_reserve(sorted.len()).ok()?;
         sorted
-            .windows(2)
-            .all(|p| p[0].bytes <= p[1].bytes)
+            .iter()
+            .all(|p| ids.insert(p.id))
             .then_some(Self(sorted))
     }
     /// Opt in only at a tokenizer-confirmed open boundary. Even in strict
     /// mode the original bytes must survive, including the exact-piece option.
     /// Supply the actual decoded final piece, in its prompt context.
+    /// Enable healing on a one-token prompt only if the backend can produce
+    /// the initial target distribution with zero prompt tokens prefilled.
     pub fn plan(
         &self,
         enabled: bool,
@@ -64,12 +76,13 @@ impl<'a> TokenHealer<'a> {
         tokens: &[u32],
         last: Piece<'_>,
     ) -> Option<Healing<'a>> {
+        let (&last_id, prefill) = tokens.split_last()?;
         let prefix = last.bytes;
         if !enabled
             || !open_boundary
             || prefix.is_empty()
             || !prompt.ends_with(prefix)
-            || *tokens.last()? != last.id
+            || last_id != last.id
         {
             return None;
         }
@@ -84,7 +97,7 @@ impl<'a> TokenHealer<'a> {
             return None;
         }
         Some(Healing {
-            prefill_tokens: tokens.len() - 1,
+            prefill_tokens: prefill.len(),
             candidates,
             prefix_len: prefix.len(),
         })
@@ -142,5 +155,43 @@ mod tests {
         let h = TokenHealer::new(&vocab).unwrap();
         assert!(h.plan(true, true, b"end", &[1], piece).is_none());
         assert!(h.plan(true, true, b"", &[], piece).is_none());
+    }
+
+    #[test]
+    fn vocabulary_order_and_unique_ids() {
+        let a = Piece { id: 7, bytes: b"a" };
+        let b = Piece {
+            id: 2,
+            bytes: b"ab",
+        };
+        assert!(TokenHealer::new(&[b, a]).is_none());
+        assert!(TokenHealer::new(&[a, b, Piece { bytes: b"ac", ..a }]).is_none());
+    }
+
+    #[test]
+    fn one_token_with_duplicate_decoded_bytes() {
+        let vocab = [
+            Piece { id: 1, bytes: b"a" },
+            Piece { id: 0, bytes: b"a" },
+            Piece {
+                id: 2,
+                bytes: b"ab",
+            },
+        ];
+        let h = TokenHealer::new(&vocab).unwrap();
+        let p = h.plan(true, true, b"a", &[1], vocab[0]).unwrap();
+        assert_eq!(p.prefill_tokens, 0);
+        assert_eq!(p.candidates.len(), 3);
+        assert_eq!(p.suffix(0), Some(&b""[..]));
+        assert_eq!(p.suffix(1), Some(&b""[..]));
+        assert_eq!(p.suffix(2), Some(&b"b"[..]));
+        let mut scratch = [0.; 4];
+        for invalid in [f32::NAN, f32::INFINITY] {
+            assert!(p.constrain(&[1., invalid, 2., 0.], &mut scratch).is_none());
+            assert_eq!(
+                p.constrain(&[1., 0., 2., invalid], &mut scratch),
+                Some(&[1., 0., 2., f32::NEG_INFINITY][..])
+            );
+        }
     }
 }

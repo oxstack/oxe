@@ -68,7 +68,7 @@ impl VerifyForest {
         if i == MAX_ROWS
             || row.slot_id >= self.slots
             || self.generations[row.slot_id] != row.slot_generation
-            || !(0.0..=1.0).contains(&row.proposal_prob)
+            || !(row.proposal_prob > 0.0 && row.proposal_prob <= 1.0)
             || self
                 .rows
                 .iter()
@@ -104,19 +104,15 @@ impl VerifyForest {
         generation: u64,
         verified_token: u32,
     ) -> Option<usize> {
-        let parent = self.resolve(rejected, slot, generation)?.parent_row;
+        let row = self.resolve(rejected, slot, generation)?;
+        if verified_token == row.token_id {
+            return None;
+        }
+        let parent = row.parent_row;
         self.reuse.residuals = self.reuse.residuals.saturating_add(1);
-        let hit = self
-            .rows
-            .iter()
-            .enumerate()
-            .find(|(i, r)| {
-                *i != rejected
-                    && r.slot_id == slot
-                    && r.parent_row == parent
-                    && r.token_id == verified_token
-            })?
-            .0;
+        let hit = self.rows.iter().position(|r| {
+            r.slot_id == slot && r.parent_row == parent && r.token_id == verified_token
+        })?;
         self.reuse.sibling_hits = self.reuse.sibling_hits.saturating_add(1);
         Some(hit)
     }
@@ -240,6 +236,74 @@ mod tests {
         assert!(f.push(row(MAX_ROWS, 0, None, 0)).is_none());
     }
     #[test]
+    fn slot_destination_and_probability_bounds() {
+        assert!(VerifyForest::new(&[]).is_none());
+        assert!(VerifyForest::new(&[7; SLOTS + 1]).is_none());
+        let mut f = VerifyForest::new(&[7; SLOTS]).unwrap();
+        assert!(f.push(row(0, SLOTS, None, 0)).is_none());
+        for proposal_prob in [
+            -1.0,
+            -0.0,
+            0.0,
+            1.1,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert!(f
+                .push(VerifyRow {
+                    proposal_prob,
+                    ..row(0, 0, None, 0)
+                })
+                .is_none());
+        }
+        assert_eq!(
+            f.push(VerifyRow {
+                proposal_prob: 1.0,
+                ..row(0, 0, None, 0)
+            }),
+            Some(0)
+        );
+        assert!(f
+            .push(VerifyRow {
+                state_destination: 0,
+                ..row(1, 0, Some(0), 1)
+            })
+            .is_none());
+        assert_eq!(
+            f.push(VerifyRow {
+                state_destination: 0,
+                ..row(1, SLOTS - 1, None, 0)
+            }),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn residual_cannot_use_rejected_token_or_cross_slots() {
+        let mut f = VerifyForest::new(&[7, 7]).unwrap();
+        assert_eq!(f.push(row(0, 0, None, 0)), Some(0));
+        assert_eq!(f.push(row(1, 1, None, 0)), Some(1));
+        assert_eq!(
+            f.push(VerifyRow {
+                token_id: 0,
+                ..row(2, 0, None, 0)
+            }),
+            Some(2)
+        );
+        assert_eq!(f.residual_sibling(0, 0, 7, 0), None);
+        assert_eq!(f.residual_sibling(0, 1, 7, 1), None);
+        assert_eq!(f.reuse(), &Reuse::default());
+        assert_eq!(f.residual_sibling(0, 0, 7, 1), None);
+        assert_eq!(
+            f.reuse(),
+            &Reuse {
+                residuals: 1,
+                sibling_hits: 0
+            }
+        );
+    }
+    #[test]
     fn masks_match_inherited_visibility_for_every_batch_size() {
         let mut seed = 12345usize;
         for slots in 1..=SLOTS {
@@ -279,5 +343,44 @@ mod tests {
         assert_eq!(shared(&[vec![0, 1], vec![2, 3]]), 0);
         assert_eq!(shared(&grouped), 15);
         assert!(group_cohorts(&slots, 1).is_none());
+    }
+
+    #[test]
+    fn cohort_bounds() {
+        let one = SlotHistogram {
+            rows: 1,
+            counts: &[0],
+        };
+        assert!(group_cohorts(&[], 1).is_none());
+        assert!(group_cohorts(&[one; SLOTS + 1], 1).is_none());
+        assert!(group_cohorts(&[one], 0).is_none());
+        assert!(group_cohorts(&[SlotHistogram { rows: 0, ..one }], 1).is_none());
+        assert!(group_cohorts(
+            &[
+                one,
+                SlotHistogram {
+                    counts: &[0, 1],
+                    ..one
+                }
+            ],
+            2
+        )
+        .is_none());
+        let full = SlotHistogram {
+            rows: MAX_ROWS,
+            ..one
+        };
+        assert_eq!(
+            group_cohorts(&[full, one], usize::MAX),
+            Some(vec![vec![0], vec![1]])
+        );
+        assert!(group_cohorts(
+            &[SlotHistogram {
+                rows: MAX_ROWS + 1,
+                ..one
+            }],
+            usize::MAX
+        )
+        .is_none());
     }
 }

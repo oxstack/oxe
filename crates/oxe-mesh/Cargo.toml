@@ -16,10 +16,11 @@ iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "sync"] }
 zstd = { version = "0.13", default-features = false }
 model = { path = "../model" }
 tokenizer = { path = "../tokenizer" }
 
 [dev-dependencies]
 model = { path = "../model", features = ["testkit"] }
+tokio = { version = "1", features = ["net", "test-util"] }
