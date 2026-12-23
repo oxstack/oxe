@@ -613,6 +613,12 @@ fn load_local_plan(
         .min(crate::slru_pool::ENGINE_BYTES)
         .saturating_sub(if mask.is_some() { 4 << 20 } else { 0 })
         .saturating_sub(oracle_reserve);
+    #[cfg(target_os = "macos")]
+    let available = if stq || !crate::metal::enabled() {
+        available
+    } else {
+        available.saturating_sub(crate::metal::spectral::reserve())
+    };
     let (plan, slots) = weights::load(path, ctx, available, grow, mask, stq)?;
     Ok((plan, slots, oracle_reserve))
 }
@@ -1351,6 +1357,10 @@ impl NemoSession {
     }
     pub fn set_spectral_decode(&mut self, active: bool) {
         self.graph.stats.spectral = active;
+    }
+    #[cfg(target_os = "macos")]
+    pub fn set_metal_spectral_decode(&mut self, active: bool) {
+        self.graph.stats.metal_spectral = active;
     }
     pub fn set_fast_sigma_decode(&mut self, active: bool) {
         self.graph.stats.fast_sigma = active;

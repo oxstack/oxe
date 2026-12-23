@@ -644,6 +644,8 @@ fn oracle_gate_recovers_after_a_bad_window() {
 }
 
 pub struct Cache {
+    #[cfg(target_os = "macos")]
+    metal_spectral: crate::metal::spectral::Spectral,
     oracle_gate: Option<OracleGate>,
     quarter: bool,
     #[cfg(test)]
@@ -790,6 +792,8 @@ impl Cache {
         Ok(Self {
             #[cfg(test)]
             completion_order: None,
+            #[cfg(target_os = "macos")]
+            metal_spectral: crate::metal::spectral::Spectral::load(plan, s),
             oracle_gate: (std::env::var("OXE_NEMO_ORACLE_GATE").as_deref() == Ok("1"))
                 .then(OracleGate::default),
             quarter: std::env::var("OXE_NEMO_PROTECT_QUARTER").as_deref() == Ok("1"),
@@ -2253,8 +2257,10 @@ impl Cache {
         })
     }
     #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn metal_experts(
         &mut self,
+        spectral: bool,
         b: usize,
         (ids, weights): (&[usize], &[f32]),
         latent: &[crate::Row],
@@ -2279,6 +2285,11 @@ impl Cache {
                 }
             })
             .collect::<Option<Vec<_>>>()?;
+        let screen = if spectral && latent.len() == 1 {
+            self.metal_spectral.prepare(b, ids, &images, &latent[0])
+        } else {
+            None
+        };
         let layer = crate::metal::Layer {
             experts: &images,
             weights,
@@ -2287,9 +2298,9 @@ impl Cache {
         };
         let result = if let Some(work) = overlap {
             let stats = resident_stats.as_deref_mut()?;
-            crate::metal::scoped_sweep(&[layer], Some(&mut || work(stats)))?.pop()?
+            crate::metal::single(layer, Some(&mut || work(stats)), None, screen.as_ref())?
         } else {
-            crate::metal::sweep(&[layer], None, shared)?.pop()?
+            crate::metal::single(layer, None, shared, screen.as_ref())?
         };
         let Some(stats) = resident_stats else {
             return Some(result);
