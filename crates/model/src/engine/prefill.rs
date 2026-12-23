@@ -16301,7 +16301,7 @@ impl<'a> Engine<'a> {
                 }
             }
             // Run once after both banks launch, including paired RPCs.
-            if w == 1 && n_cpu != 0 {
+            if (!pair || w != first) && (w == 1 || (pair && first == 1)) && n_cpu != 0 {
                 run_tail(ctx, ts);
             }
             if w >= 1 && w + 1 == n_waves {

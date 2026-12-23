@@ -114,6 +114,8 @@ void main() {
     // Constant initializers avoid a dynamic array clear in each K block.
 #if ROWS == 16
     precise float z[16] = float[16](0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+#elif ROWS == 12
+    precise float z[12] = float[12](0,0,0,0,0,0,0,0,0,0,0,0);
 #elif ROWS == 9
     precise float z[9] = float[9](0,0,0,0,0,0,0,0,0);
 #elif ROWS >= 6
@@ -129,6 +131,8 @@ void main() {
         barrier();
 #if ROWS == 16
         int acc[16] = int[16](0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+#elif ROWS == 12
+        int acc[12] = int[12](0,0,0,0,0,0,0,0,0,0,0,0);
 #elif ROWS == 9
         int acc[9] = int[9](0,0,0,0,0,0,0,0,0);
 #else
@@ -161,15 +165,17 @@ void main() {
             acc[6] = dot16(acc[6],a+6*stride,q);
             acc[7] = dot16(acc[7],a+7*stride,q);
 #endif
-#if ROWS == 16
+#if ROWS >= 12
             acc[8] = dot16(acc[8],a+8*stride,q);
             acc[9] = dot16(acc[9],a+9*stride,q);
             acc[10] = dot16(acc[10],a+10*stride,q);
             acc[11] = dot16(acc[11],a+11*stride,q);
+#if ROWS == 16
             acc[12] = dot16(acc[12],a+12*stride,q);
             acc[13] = dot16(acc[13],a+13*stride,q);
             acc[14] = dot16(acc[14],a+14*stride,q);
             acc[15] = dot16(acc[15],a+15*stride,q);
+#endif
 #elif ROWS == 9
             acc[8] = dot16(acc[8],a+8*stride,q);
 #endif

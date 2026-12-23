@@ -397,7 +397,6 @@ fn native_rotated_head_parity_split() {
 
 // Explicit --verify-split keeps its original 50% override.
 fn calibrated_columns(n: usize) -> Result<usize> {
-    use std::io::Read;
     let Some(root) = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -405,15 +404,37 @@ fn calibrated_columns(n: usize) -> Result<usize> {
     else {
         return Ok(0);
     };
-    let file = match std::fs::File::open(root.join("oxe/plan.json")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        v => v?,
+    Ok(plan_columns(
+        std::fs::File::open(root.join("oxe/plan.json")),
+        n,
+    ))
+}
+fn plan_columns(reader: std::io::Result<impl std::io::Read>, n: usize) -> usize {
+    use std::io::Read;
+    let read = || -> Result<usize> {
+        let file = match reader {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            v => v?,
+        };
+        let mut json = String::new();
+        file.take(65537).read_to_string(&mut json)?;
+        if json.len() > 65536 {
+            return Err(invalid());
+        }
+        let plan: oxe_core::calibrate::PlanProfile = json.parse()?;
+        Ok(plan.split_rows(n as u64) as usize)
     };
-    let mut json = String::new();
-    file.take(65537).read_to_string(&mut json)?;
-    if json.len() > 65536 {
-        return Err(invalid());
-    }
-    let plan: oxe_core::calibrate::PlanProfile = json.parse()?;
-    Ok(plan.split_rows(n as u64) as usize)
+    read().unwrap_or_else(|e| {
+        eprintln!("warning: ignoring plan.json ({e}), using GPU-only head");
+        0
+    })
+}
+#[test]
+fn calibrated_split_is_optional_and_bounded() {
+    let json = br#"{"schema":2,"core_team":6,"gpu_cpu_split_pct":25}"#;
+    assert_eq!(plan_columns(Ok(&json[..]), 2048), 512);
+    assert_eq!(plan_columns(Ok(&b"{"[..]), 2048), 0);
+    let mut oversized = json.to_vec();
+    oversized.resize(65537, b' ');
+    assert_eq!(plan_columns(Ok(&oversized[..]), 2048), 0);
 }

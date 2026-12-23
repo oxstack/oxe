@@ -3,11 +3,16 @@
 use super::*;
 use crate::fitq_engine::{Linear, Weight};
 
+const FIRST_RANK: usize = 192;
+
 pub(in crate::fitq_engine) struct Plus {
     exact: usize,
     basis: Vec<f32>,
     rows: Vec<f32>,
-    codes: Vec<i8>,
+    prefix: Vec<i8>,
+    suffix: Vec<i8>,
+    draft_bias: Vec<[u16; 4]>,
+    scales: Vec<[f32; 4]>,
     scratch: Box<std::sync::Mutex<PlusScratch>>,
 }
 
@@ -18,6 +23,54 @@ struct PlusScratch {
     q: Vec<i8>,
     peaks: Vec<(usize, f32)>,
     scores: Vec<f32>,
+}
+
+// Hash in file order and split one rotation at a time, avoiding a second
+// vocabulary-sized copy at load. The certificate path reads both halves.
+fn split_codes(
+    file: &mut impl Read,
+    hash: &mut Sha256,
+    rank: usize,
+    blocks: usize,
+) -> Result<(Vec<i8>, Vec<i8>)> {
+    let mut prefix = Vec::with_capacity(blocks * 128 * FIRST_RANK);
+    let mut suffix = Vec::with_capacity(blocks * 128 * (rank - FIRST_RANK));
+    let mut rotation = vec![0i8; 128 * rank];
+    for _ in 0..blocks {
+        let buf = bytemuck::cast_slice_mut(&mut rotation);
+        file.read_exact(buf)?;
+        hash.update(buf);
+        for row in rotation.chunks_exact(rank) {
+            prefix.extend_from_slice(&row[..FIRST_RANK]);
+            suffix.extend_from_slice(&row[FIRST_RANK..]);
+        }
+    }
+    Ok((prefix, suffix))
+}
+
+#[test]
+fn ordered_code_split_preserves_hash_and_full_dots() {
+    for rank in [256, 384] {
+        let bytes: Vec<u8> = (0..256 * rank).map(|i| (i * 13 + i / rank) as u8).collect();
+        let mut hash = Sha256::new();
+        let (prefix, suffix) = split_codes(&mut bytes.as_slice(), &mut hash, rank, 2).unwrap();
+        assert_eq!(hash.finalize(), Sha256::digest(&bytes));
+        let q: Vec<i8> = (0..rank).map(|i| (i * 31) as i8).collect();
+        for i in (0..256).step_by(4) {
+            let a = four_dots(
+                &prefix[i * FIRST_RANK..][..4 * FIRST_RANK],
+                &q[..FIRST_RANK],
+            );
+            let b = four_dots(
+                &suffix[i * (rank - FIRST_RANK)..][..4 * (rank - FIRST_RANK)],
+                &q[FIRST_RANK..],
+            );
+            for j in 0..4 {
+                let row = bytemuck::cast_slice(&bytes[(i + j) * rank..][..rank]);
+                assert_eq!(a[j] + b[j], scalar_dot(row, &q));
+            }
+        }
+    }
 }
 
 impl Plus {
@@ -42,15 +95,14 @@ impl Plus {
         hash.update(&header[73..]);
         let mut basis = vec![0f32; D * (rank + exact)];
         let mut rows = vec![0f32; N * (exact + 4)];
-        let mut codes = vec![0i8; N * rank];
         for buf in [
             bytemuck::cast_slice_mut(&mut basis),
             bytemuck::cast_slice_mut(&mut rows),
-            bytemuck::cast_slice_mut(&mut codes),
         ] {
             file.read_exact(buf)?;
             hash.update(buf);
         }
+        let (prefix, suffix) = split_codes(&mut file, &mut hash, rank, N / 128)?;
         if file.read(&mut [0])? != 0
             || hash.finalize()[..] != header[41..73]
             || basis.iter().chain(&rows).any(|v| !v.is_finite())
@@ -60,11 +112,31 @@ impl Plus {
         {
             return Err(invalid());
         }
+        #[cfg(target_arch = "aarch64")]
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            eprintln!("warning: FQSV2562+ using scalar draft dots because dotprod is unavailable");
+        }
+        // Truncated BF16 is confined to proposal ranking. Certification
+        // retains the original FP32 bias, scale and three error terms.
+        let mut draft_bias = Vec::with_capacity(N / 4 * exact);
+        let mut scales = Vec::with_capacity(N / 4);
+        let stride = exact + 4;
+        for group in rows.chunks_exact(4 * stride) {
+            for k in 0..exact {
+                draft_bias.push(std::array::from_fn(|j| {
+                    (group[j * stride + k].to_bits() >> 16) as u16
+                }));
+            }
+            scales.push(std::array::from_fn(|j| group[j * stride + exact]));
+        }
         Ok(Self {
             exact,
             basis,
             rows,
-            codes,
+            prefix,
+            suffix,
+            draft_bias,
+            scales,
             scratch: Box::new(std::sync::Mutex::new(PlusScratch {
                 input: Vec::with_capacity(D / 128),
                 x: vec![0.; D],
@@ -124,43 +196,62 @@ impl Plus {
                 (v / scale).round() as i8
             };
         }
-        let stride = self.exact + 4;
-        #[cfg(target_arch = "aarch64")]
-        if !std::arch::is_aarch64_feature_detected!("dotprod") {
-            return Err(std::io::Error::other(
-                "FQSV2562+ shortlist requires dotprod",
-            ));
-        }
-        parallel(exec.team(), peaks, 1, |off, part| {
+        // The first pass is a draft heuristic only. Recompute full-rank
+        // scores for the leading rotations before exact packed block reranking.
+        let rank_tail = q.len() - FIRST_RANK;
+        let scan = |part: &mut [(usize, f32)], base: Option<usize>| {
             for (j, (block, peak)) in part.iter_mut().enumerate() {
-                *block = off + j;
+                if let Some(off) = base {
+                    *block = off + j;
+                }
                 *peak = f32::NEG_INFINITY;
                 let first = *block * 128;
                 for i in (first..first + 128).step_by(4) {
-                    let codes = &self.codes[i * q.len()..][..4 * q.len()];
-                    #[cfg(target_arch = "aarch64")]
-                    // SAFETY: dotprod checked before launching the team.
-                    let dots = unsafe { signed_dots(codes, q) };
-                    #[cfg(not(target_arch = "aarch64"))]
-                    let dots = std::array::from_fn::<_, 4, _>(|j| {
-                        scalar_dot(&codes[j * q.len()..][..q.len()], q)
-                    });
-                    let rows = &self.rows[i * stride..][..4 * stride];
-                    let scores = match bias.len() {
-                        8 => score_four(rows, &bias[..8], dots, scale),
-                        16 => score_four(rows, &bias[..16], dots, scale),
-                        _ => score_four(rows, bias, dots, scale),
-                    };
-                    for score in scores {
-                        *peak = peak.max(score);
+                    let mut dots = four_dots(
+                        &self.prefix[i * FIRST_RANK..][..4 * FIRST_RANK],
+                        &q[..FIRST_RANK],
+                    );
+                    if base.is_none() {
+                        let tail = four_dots(
+                            &self.suffix[i * rank_tail..][..4 * rank_tail],
+                            &q[FIRST_RANK..],
+                        );
+                        for j in 0..4 {
+                            dots[j] += tail[j];
+                        }
                     }
+                    let mut sums = [0.; 4];
+                    if base.is_some() {
+                        let weights = &self.draft_bias[i / 4 * self.exact..][..self.exact];
+                        for (w, &v) in weights.iter().zip(bias) {
+                            for j in 0..4 {
+                                sums[j] += f32::from_bits(u32::from(w[j]) << 16) * v;
+                            }
+                        }
+                    } else {
+                        let stride = self.exact + 4;
+                        let weights = &self.rows[i * stride..][..4 * stride];
+                        for (k, &v) in bias.iter().enumerate() {
+                            for j in 0..4 {
+                                sums[j] += weights[j * stride + k] * v;
+                            }
+                        }
+                    }
+                    for j in 0..4 {
+                        *peak = peak.max(dots[j] as f32 * scale * self.scales[i / 4][j] + sums[j]);
+                    }
+                }
+                if !peak.is_finite() {
+                    return Err(invalid());
                 }
             }
             Ok(())
-        })?;
-        if peaks.iter().any(|p| !p.1.is_finite()) {
-            return Err(invalid());
-        }
+        };
+        parallel(exec.team(), peaks, 16, |off, part| scan(part, Some(off)))?;
+        let keep = 128;
+        select(peaks, keep);
+        let peaks = &mut peaks[..keep];
+        parallel(exec.team(), peaks, 4, |_, part| scan(part, None))?;
         select(peaks, b);
         let blocks = &mut peaks[..b];
         blocks.sort_unstable_by_key(|p| p.0);
@@ -217,10 +308,15 @@ impl Plus {
                     let row = &self.rows[i * stride..][..stride];
                     let (weights, meta) = row.split_at(self.exact);
                     let mut sum = [0f64; 8];
-                    for (q, v) in self.codes[i * rank..][..rank]
+                    for (q, v) in self.prefix[i * FIRST_RANK..][..FIRST_RANK]
                         .as_chunks::<8>()
                         .0
                         .iter()
+                        .chain(
+                            self.suffix[i * (rank - FIRST_RANK)..][..rank - FIRST_RANK]
+                                .as_chunks::<8>()
+                                .0,
+                        )
                         .zip(residual.as_chunks::<8>().0)
                     {
                         for l in 0..8 {
@@ -317,25 +413,21 @@ fn basis_dot(axis: &[f32; D], x: &[f32]) -> f32 {
     sums.iter().sum()
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+fn four_dots(codes: &[i8], q: &[i8]) -> [i32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: checked the required instruction set above.
+        return unsafe { signed_dots(codes, q) };
+    }
+    std::array::from_fn(|j| scalar_dot(&codes[j * q.len()..][..q.len()], q))
+}
+
 fn scalar_dot(a: &[i8], b: &[i8]) -> i32 {
     a.iter()
         .zip(b)
         .map(|(&x, &y)| i32::from(x) * i32::from(y))
         .sum()
-}
-
-// Vectorize across rows so each bias sum keeps its original FP32 order.
-#[inline(always)]
-fn score_four(rows: &[f32], bias: &[f32], dots: [i32; 4], scale: f32) -> [f32; 4] {
-    let stride = bias.len() + 4;
-    let mut sums = [-0f32; 4];
-    for (k, &v) in bias.iter().enumerate() {
-        for j in 0..4 {
-            sums[j] += rows[j * stride + k] * v;
-        }
-    }
-    std::array::from_fn(|j| dots[j] as f32 * scale * rows[j * stride + bias.len()] + sums[j])
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -345,7 +437,7 @@ unsafe fn signed_dots(codes: &[i8], q: &[i8]) -> [i32; 4] {
     // Each query vector feeds four independent rows. Two accumulators
     // per row break the dependency between successive SDOT instructions.
     let rank = q.len();
-    assert!(matches!(rank, 256 | 384) && codes.len() == 4 * rank);
+    assert!(matches!(rank, 64 | 128 | 192 | 256 | 384) && codes.len() == 4 * rank);
     let mut acc = [[vdupq_n_s32(0); 2]; 4];
     for (i, chunk) in q.as_chunks::<32>().0.iter().enumerate() {
         // SAFETY: the checked input contains four complete rows and each
@@ -382,22 +474,11 @@ fn shortlist_dots_are_ordered() {
         basis_dot(&a, &x).to_bits(),
         sums.iter().sum::<f32>().to_bits()
     );
-    for n in [256, 384] {
+    for n in [128, 256, 384] {
         let a: Vec<_> = (0..4 * n).map(|i| (i * 3 + i / n) as i8).collect();
         let b: Vec<_> = (0..n).map(|i| (i * 73) as i8).collect();
         let expected = std::array::from_fn(|i| scalar_dot(&a[i * n..][..n], &b));
-        for exact in 8..=16 {
-            let stride = exact + 4;
-            let bias = &x[..exact];
-            let rows = &x[..stride * 4];
-            let scores = score_four(rows, bias, expected, 0.007);
-            for j in 0..4 {
-                let w = &rows[j * stride..];
-                let reference = expected[j] as f32 * 0.007 * w[exact]
-                    + w.iter().zip(bias).map(|(w, v)| w * v).sum::<f32>();
-                assert_eq!(scores[j].to_bits(), reference.to_bits());
-            }
-        }
+        assert_eq!(four_dots(&a, &b), expected);
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             // SAFETY: checked feature and valid ranks.

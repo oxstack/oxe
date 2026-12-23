@@ -104,6 +104,7 @@ fn fitq_shaders() {
             ("_six", 6),
             ("_eight", 8),
             ("_nine", 9),
+            ("_twelve", 12),
             ("_sixteen", 16),
         ] {
             let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())

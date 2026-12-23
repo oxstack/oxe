@@ -40,6 +40,8 @@ impl CodeId {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_gemv.spv"))
                 } else if m == 6 {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_six.spv"))
+                } else if m == 12 {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_twelve.spv"))
                 } else if m == 16 {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_sixteen.spv"))
                 } else if m == 9 {
@@ -112,7 +114,7 @@ struct Panel {
     cols: usize,
 }
 impl Panel {
-    fn record_greedy(&mut self, n: usize) -> Result<(), vk::Result> {
+    fn record_greedy(&mut self, n: usize, max_rows: usize) -> Result<(), vk::Result> {
         let q = &mut self.queue;
         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
         let bind = vk::PipelineBindPoint::COMPUTE;
@@ -128,7 +130,9 @@ impl Panel {
                 ffn: false,
             })?;
             let d = &q.device;
-            for (&batch, &(pipeline, _)) in BUCKETS.iter().zip(&q.variants) {
+            for active in 1..=max_rows {
+                let batch = bucket(active);
+                let pipeline = q.variants[BUCKETS.iter().position(|&b| b == batch).unwrap()].0;
                 let cmd = d.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(q.pool)
@@ -161,7 +165,7 @@ impl Panel {
                 };
                 barrier(compute, vk::AccessFlags::SHADER_READ);
                 d.cmd_bind_pipeline(cmd, bind, q.pipeline);
-                d.cmd_dispatch(cmd, self.cols as u32 / 128, batch as u32, 1);
+                d.cmd_dispatch(cmd, self.cols.div_ceil(256) as u32, active as u32, 1);
                 // One workgroup per row reduces block winners and the
                 // preceding panel's pair. Shape limits reserve bit 31.
                 barrier(
@@ -175,7 +179,7 @@ impl Panel {
                     0,
                     &(q.panel_start | (1 << 31)).to_ne_bytes(),
                 );
-                d.cmd_dispatch(cmd, 1, batch as u32, 1);
+                d.cmd_dispatch(cmd, 1, active as u32, 1);
                 barrier(vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
                 d.end_command_buffer(cmd)?;
                 self.greedy.push(cmd);
@@ -263,6 +267,7 @@ impl OwnedResidentPlan {
         let p = &mut self.plan;
         let sg = p.subgroup_properties();
         if !matches!(sg.subgroup_size, 32 | 64 | 128)
+            || !sg.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
             || !sg
                 .supported_operations
                 .contains(vk::SubgroupFeatureFlags::SHUFFLE)
@@ -294,7 +299,7 @@ impl OwnedResidentPlan {
         }
         for panel in &mut p.panels {
             panel
-                .record_greedy(p.shape.n)
+                .record_greedy(p.shape.n, p.shape.m)
                 .map_err(|e| format!("FITQ inverse: {e:?}"))?;
         }
         Ok(self)
@@ -508,6 +513,7 @@ impl Plan {
             // retains any imported allocation until vkFreeMemory completes.
             let mut queue = unsafe {
                 if let Some(first) = panels.first() {
+                    debug_assert!(start / 16 < 65536 && cols / 16 < 32768);
                     Queue::on_device(
                         first.queue.owner.clone(),
                         Some(External::Fitq(None)),
@@ -729,7 +735,7 @@ impl Plan {
         self.commands.extend(panels.iter().map(|p| {
             let q = &p.queue;
             if greedy {
-                p.greedy[index]
+                p.greedy[rows - 1]
             } else {
                 q.variants.get(index).map_or(q.cmd, |slot| slot.1)
             }
@@ -753,11 +759,11 @@ impl Plan {
         })
     }
 }
-const BUCKETS: [usize; 8] = [1, 4, 6, 8, 9, 16, 32, 64];
+const BUCKETS: [usize; 9] = [1, 4, 6, 8, 9, 12, 16, 32, 64];
 fn projection_rows(batch: usize, n: usize) -> usize {
     if batch == 1 {
         1
-    } else if matches!(batch, 6 | 9 | 16) {
+    } else if matches!(batch, 6 | 9 | 12 | 16) {
         batch
     } else if (batch >= 8 && n >= 65536) || (batch >= 16 && n >= 4096) {
         8

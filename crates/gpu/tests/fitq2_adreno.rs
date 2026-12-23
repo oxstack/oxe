@@ -190,7 +190,7 @@ fn parity() {
         ] {
             let batch = Batch::new(Shape { code, m: 64, k, n });
             let mut raw = vec![0; 64 * k / 128 * n];
-            for m in [1, 4, 6, 8, 9, 16, 64] {
+            for m in [1, 4, 6, 8, 9, 12, 16, 64] {
                 let shape = Shape { code, m, k, n };
                 let read = |start: usize, dst: &mut [u32]| {
                     for (i, v) in dst.iter_mut().enumerate() {
@@ -238,7 +238,7 @@ fn parity() {
                     }
                 }
             }
-            eprintln!("{code:?} K={k} N={n} M=1,4,8,9,16,64: zero integer mismatches");
+            eprintln!("{code:?} K={k} N={n} M=1,4,6,8,9,12,16,64: zero integer mismatches");
         }
     }
 }
