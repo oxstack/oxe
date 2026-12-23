@@ -84,7 +84,7 @@ fn q8_prompt(
         .gated_q8_prompt(tokens, |queries, kv| {
             // [Q, gate] x KV head x token x eight query heads.
             parallel(Some(team), queries, 2048, |off, part| {
-                for (i, dst) in part.chunks_exact_mut(256).enumerate() {
+                for (i, dst) in part.as_chunks_mut::<256>().0.iter_mut().enumerate() {
                     let r = off / 256 + i;
                     let gate = r / (tokens * 16);
                     let head = r / (tokens * 8) % 2;
@@ -103,7 +103,7 @@ fn q8_prompt(
             // Retain the ordinary Q8/Q4 cache for decode. Fresh FP32 V goes
             // directly to temporary Q8 rows without an intermediate Q4 decode.
             parallel(Some(team), kv, 272, |off, part| {
-                for (i, dst) in part.chunks_exact_mut(272).enumerate() {
+                for (i, dst) in part.as_chunks_mut::<272>().0.iter_mut().enumerate() {
                     let r = off / 272 + i;
                     let index = 2 * (r % tokens) + (r / tokens) % 2;
                     if r < tokens * 2 {

@@ -23,16 +23,16 @@ fn product(a: &[Row], b: &[Row], dst: &mut [Row]) {
             unsafe {
                 let mut acc = [[vdupq_n_f32(0.); 4]; 4];
                 for (k, row) in b.iter().enumerate() {
-                    for j in 0..4 {
+                    for (j, lane) in acc.iter_mut().enumerate() {
                         let w = vld1q_f32(row.as_ptr().add(col + 4 * j));
-                        for i in 0..4 {
-                            acc[i][j] = vfmaq_n_f32(acc[i][j], w, src[i][k]);
+                        for (value, input) in lane.iter_mut().zip(src) {
+                            *value = vfmaq_n_f32(*value, w, input[k]);
                         }
                     }
                 }
                 for i in 0..4 {
-                    for j in 0..4 {
-                        vst1q_f32(out[i].as_mut_ptr().add(col + 4 * j), acc[i][j]);
+                    for (j, lane) in acc.iter().enumerate() {
+                        vst1q_f32(out[i].as_mut_ptr().add(col + 4 * j), lane[i]);
                     }
                 }
             }

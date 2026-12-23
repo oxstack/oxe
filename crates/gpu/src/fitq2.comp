@@ -64,8 +64,8 @@ uvec4 decode(uint base, uint r) {
 #endif
 }
 
-#if ROWS == 8
-shared int cache[256];
+#if ROWS >= 6
+shared int cache[32*ROWS];
 #define ACT cache
 #else
 #define ACT data
@@ -81,7 +81,7 @@ int dot16(int sum, uint a, uvec4 q) {
 void main() {
     uint cols = min(width,total-start);
     uint n = gl_GlobalInvocationID.x;
-#if ROWS == 8
+#if ROWS >= 6
     // Tail lanes must reach every barrier. Clamp their weight read
     // to a valid column and suppress their stores.
     bool activeLane = n<cols;
@@ -92,16 +92,14 @@ void main() {
     uint stripes = raw!=0 ? blocks : 1;
     uint first = gl_GlobalInvocationID.y/stripes*ROWS;
     // Constant initializers avoid a dynamic array clear in each K block.
-#if ROWS == 8
+#if ROWS >= 6
     precise float z[8] = float[8](0,0,0,0,0,0,0,0);
 #else
     precise float z[4] = float[4](0,0,0,0);
 #endif
     for (uint b=gl_GlobalInvocationID.y%stripes; b<blocks; b+=stripes) {
-#if ROWS == 8
-        // Finish reading the previous block before replacing it.
-        barrier();
-        for (uint i=gl_LocalInvocationIndex; i<256; i+=64)
+#if ROWS >= 6
+        for (uint i=gl_LocalInvocationIndex; i<32*ROWS; i+=64)
             cache[i] = data[total+((first+i/32)*blocks+b)*34+2+i%32];
         barrier();
         int acc[8] = int[8](0,0,0,0,0,0,0,0);
@@ -111,7 +109,7 @@ void main() {
         for (uint j=0; j<8; ++j) {
             uint tile = (8*b+j)*(cols/16)+n/16;
             uvec4 q = decode(tile*(2*B+8*F),n%16);
-#if ROWS == 8
+#if ROWS >= 6
             uint stride = 32, a = j*4;
 #else
             uint stride = blocks*34;
@@ -124,9 +122,11 @@ void main() {
             acc[2] = dot16(acc[2],a+2*stride,q);
             acc[3] = dot16(acc[3],a+3*stride,q);
 #endif
-#if ROWS == 8
+#if ROWS >= 6
             acc[4] = dot16(acc[4],a+4*stride,q);
             acc[5] = dot16(acc[5],a+5*stride,q);
+#endif
+#if ROWS == 8
             acc[6] = dot16(acc[6],a+6*stride,q);
             acc[7] = dot16(acc[7],a+7*stride,q);
 #endif
@@ -141,7 +141,7 @@ void main() {
             int R = 2*acc[i]-CENTER2*data[total+mb*34];
             const float inv = 0.5;
 #endif
-#if ROWS == 8
+#if ROWS >= 6
             if (!activeLane) continue;
 #endif
             if (raw!=0) y[mb*cols+n] = R;
@@ -155,8 +155,11 @@ void main() {
                 z[i] += (intBitsToFloat(data[total+mb*34+1])*inv)*dotValue;
             }
         }
+#if ROWS >= 6
+        if (b+stripes<blocks) barrier();
+#endif
     }
-#if ROWS == 8
+#if ROWS >= 6
     if (!activeLane) return;
 #endif
     if (raw==0) for (uint i=0; i<ROWS && first+i<rows; ++i)

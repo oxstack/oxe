@@ -9,6 +9,7 @@
 //! `Mode::Scaled` each lane reduces blocks in order and stores one FP32 value
 //! per (row, column). Neither mode materializes a decoded weight tensor.
 use super::{External, Kernel, Queue, R};
+use ash::vk;
 
 #[derive(Clone, Copy, Debug)]
 pub enum CodeId {
@@ -37,6 +38,8 @@ impl CodeId {
             ($id:literal) => {
                 if m == 1 {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_gemv.spv"))
+                } else if m == 6 {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_six.spv"))
                 } else if m >= 8 {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_eight.spv"))
                 } else {
@@ -101,7 +104,67 @@ pub enum Output<'a> {
 }
 struct Panel {
     queue: Queue,
+    greedy: Vec<vk::CommandBuffer>,
     cols: usize,
+}
+impl Panel {
+    fn record_greedy(&mut self, n: usize) -> Result<(), vk::Result> {
+        let q = &mut self.queue;
+        let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let bind = vk::PipelineBindPoint::COMPUTE;
+        // SAFETY: record moves the last projection into variants and keeps
+        // the inverse pipeline alive on the same queue. All command buffers
+        // belong to its pool. Both passes share descriptors and panel offset.
+        unsafe {
+            q.record(Kernel {
+                lengths: std::array::from_fn(|i| q.buffers[i].len),
+                code: include_bytes!(concat!(env!("OUT_DIR"), "/fitq2_inv_argmax.spv")),
+                groups: Some([1, 1]),
+                cache_readback: true,
+                ffn: false,
+            })?;
+            let d = &q.device;
+            for (&batch, &(pipeline, _)) in BUCKETS.iter().zip(&q.variants) {
+                let cmd = d.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(q.pool)
+                        .command_buffer_count(1),
+                )?[0];
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+                d.cmd_bind_descriptor_sets(cmd, bind, q.layout, 0, &[q.set], &[]);
+                d.cmd_push_constants(
+                    cmd,
+                    q.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    &q.panel_start.to_ne_bytes(),
+                );
+                d.cmd_bind_pipeline(cmd, bind, pipeline);
+                let rows = projection_rows(batch, n);
+                d.cmd_dispatch(cmd, self.cols as u32 / 64, batch.div_ceil(rows) as u32, 1);
+                let barrier = |stage, access| {
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        compute,
+                        stage,
+                        Default::default(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(access)],
+                        &[],
+                        &[],
+                    );
+                };
+                barrier(compute, vk::AccessFlags::SHADER_READ);
+                d.cmd_bind_pipeline(cmd, bind, q.pipeline);
+                d.cmd_dispatch(cmd, self.cols as u32 / 128, batch as u32, 1);
+                barrier(vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
+                d.end_command_buffer(cmd)?;
+                self.greedy.push(cmd);
+            }
+        }
+        Ok(())
+    }
 }
 pub struct Plan {
     scales: Vec<u32>,
@@ -131,7 +194,7 @@ impl ResidentPlan<'_> {
         let same = std::ptr::eq(self.scales, x.s_row);
         let reuse = self.uploaded && same;
         self.uploaded = false;
-        let pending = self.plan.submit(rows, x, prechecked, reuse)?;
+        let pending = self.plan.submit(rows, x, prechecked, reuse, false)?;
         self.uploaded = same;
         Ok(pending)
     }
@@ -157,6 +220,63 @@ impl OwnedResidentPlan {
         })
     }
 
+    /// Install the output rotation once and record a second pass per bucket.
+    pub fn with_inverse(mut self, signs: &[u8]) -> R<Self> {
+        let p = &mut self.plan;
+        if p.mode != Mode::Scaled
+            || !p.shape.n.is_multiple_of(128)
+            || signs.len() != p.shape.n / 8
+            || !p.panels[0].greedy.is_empty()
+            || p.panels[0].queue.failed
+        {
+            return Err("invalid FITQ inverse".into());
+        }
+        let input = &p.panels[0].queue.buffers[1];
+        // SAFETY: the last N/32 words are reserved beyond the padded activations.
+        // The plan is idle and owns the coherent mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                signs.as_ptr(),
+                input
+                    .mapped
+                    .unwrap()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(input.len - signs.len()),
+                signs.len(),
+            );
+        }
+        for panel in &mut p.panels {
+            panel
+                .record_greedy(p.shape.n)
+                .map_err(|e| format!("FITQ inverse: {e:?}"))?;
+        }
+        Ok(self)
+    }
+    pub fn submit_greedy(
+        &mut self,
+        rows: usize,
+        a_i8: &[i8],
+        sum_a: &[i32],
+        alpha_b: &[f32],
+        unit: f32,
+        prechecked: bool,
+    ) -> R<PendingBatch<'_>> {
+        if self.plan.panels[0].greedy.is_empty() {
+            return Err("missing FITQ inverse".into());
+        }
+        let x = Input {
+            a_i8,
+            sum_a,
+            alpha_b,
+            unit,
+            s_row: &self.scales,
+        };
+        let reuse = std::mem::take(&mut self.uploaded);
+        let pending = self.plan.submit(rows, &x, prechecked, reuse, true)?;
+        self.uploaded = true;
+        Ok(pending)
+    }
     pub fn submit_async(
         &mut self,
         rows: usize,
@@ -174,7 +294,7 @@ impl OwnedResidentPlan {
             unit,
         };
         let reuse = std::mem::take(&mut self.uploaded);
-        let pending = self.plan.submit(rows, &input, prechecked, reuse)?;
+        let pending = self.plan.submit(rows, &input, prechecked, reuse, false)?;
         self.uploaded = true;
         Ok(pending)
     }
@@ -238,24 +358,28 @@ impl Plan {
             return Err("FITQ host import exceeds single descriptor limit".into());
         }
         let mut panels: Vec<Panel> = Vec::new();
+        let max_cols = if n.is_multiple_of(128) && mode == Mode::Scaled {
+            max_cols / 128 * 128
+        } else {
+            max_cols
+        };
         let width = n.min(max_cols);
         let capacity = bucket(m);
-        let input_words = 6 + n + capacity * blocks * 34;
+        let input_words = 6 + n + capacity * blocks * 34 + n / 32;
         for start in (0..n).step_by(max_cols) {
             let cols = (n - start).min(max_cols);
             let kernel_for = |batch: usize| {
-                let rows = if batch == 1 {
-                    1
-                } else if (batch >= 8 && n >= 65536) || (batch >= 16 && n >= 4096) {
-                    8
-                } else {
-                    4
-                };
+                let rows = projection_rows(batch, n);
                 Kernel {
                     lengths: [
                         k / 16 * (cols / 16) * code.tile_words() * 4,
                         input_words * 4,
-                        m * stripes * cols * 4,
+                        m * stripes * cols * 4
+                            + if mode == Mode::Scaled {
+                                m * cols / 16
+                            } else {
+                                0
+                            },
                     ],
                     code: code.shader(rows),
                     groups: Some([
@@ -293,7 +417,11 @@ impl Plan {
                 unsafe { queue.record(kernel_for(batch)) }
                     .map_err(|e| format!("FITQ pipeline: {e:?}"))?;
             }
-            panels.push(Panel { queue, cols });
+            panels.push(Panel {
+                queue,
+                cols,
+                greedy: Vec::new(),
+            });
         }
         // SAFETY: only the first panel owns binding 1. Initialize its entire
         // capacity before creating typed slices for any batch size.
@@ -322,7 +450,7 @@ impl Plan {
             uploaded: false,
         }
     }
-    /// Use a plan with shape.m=64 for all six dispatch sizes. Prechecked
+    /// Use a plan with shape.m=64 for all seven dispatch sizes. Prechecked
     /// callers guarantee exact per-block sums (verified in debug builds).
     pub fn submit_async(
         &mut self,
@@ -330,7 +458,7 @@ impl Plan {
         x: &Input<'_>,
         prechecked: bool,
     ) -> R<PendingBatch<'_>> {
-        self.submit(rows, x, prechecked, false)
+        self.submit(rows, x, prechecked, false, false)
     }
 
     fn submit(
@@ -339,6 +467,7 @@ impl Plan {
         x: &Input<'_>,
         prechecked: bool,
         reuse: bool,
+        greedy: bool,
     ) -> R<PendingBatch<'_>> {
         let Shape { m, k, n, .. } = self.shape;
         if rows == 0 || rows > m {
@@ -422,7 +551,11 @@ impl Plan {
         self.commands.clear();
         self.commands.extend(self.panels.iter().map(|p| {
             let q = &p.queue;
-            q.variants.get(index).map_or(q.cmd, |slot| slot.1)
+            if greedy {
+                p.greedy[index]
+            } else {
+                q.variants.get(index).map_or(q.cmd, |slot| slot.1)
+            }
         }));
         let q = &mut self.panels[0].queue;
         q.failed = true;
@@ -439,10 +572,22 @@ impl Plan {
             plan: self,
             rows,
             submitted: true,
+            greedy,
         })
     }
 }
-const BUCKETS: [usize; 6] = [1, 4, 8, 16, 32, 64];
+const BUCKETS: [usize; 7] = [1, 4, 6, 8, 16, 32, 64];
+fn projection_rows(batch: usize, n: usize) -> usize {
+    if batch == 1 {
+        1
+    } else if batch == 6 {
+        6
+    } else if (batch >= 8 && n >= 65536) || (batch >= 16 && n >= 4096) {
+        8
+    } else {
+        4
+    }
+}
 fn bucket(m: usize) -> usize {
     BUCKETS.into_iter().find(|&b| b >= m).unwrap()
 }
@@ -450,6 +595,7 @@ pub struct PendingBatch<'a> {
     plan: &'a mut Plan,
     rows: usize,
     submitted: bool,
+    greedy: bool,
 }
 impl Drop for PendingBatch<'_> {
     fn drop(&mut self) {
@@ -463,8 +609,50 @@ impl PendingBatch<'_> {
         }
         Ok(())
     }
+    /// Read one pair per rotation block. Invalid rows remain explicit so a
+    /// speculative verifier can stop before an unreachable nonfinite row.
+    pub fn finish_greedy(mut self) -> R<Vec<Option<(f32, u32)>>> {
+        self.drain()?;
+        if !self.greedy {
+            return Err("expected FITQ greedy submission".into());
+        }
+        let mut best = vec![Some((f32::NEG_INFINITY, u32::MAX)); self.rows];
+        for panel in &self.plan.panels {
+            let b = &panel.queue.buffers[2];
+            let words = self.rows * panel.cols;
+            // SAFETY: the completed dispatch wrote one aligned pair per
+            // 128 columns immediately after the actual scaled rows.
+            let pairs = unsafe {
+                std::slice::from_raw_parts(
+                    b.mapped
+                        .unwrap()
+                        .as_ptr()
+                        .cast::<u32>()
+                        .add(words)
+                        .cast::<[u32; 2]>(),
+                    words / 128,
+                )
+            };
+            for (winner, row) in best.iter_mut().zip(pairs.chunks_exact(panel.cols / 128)) {
+                for &[bits, id] in row {
+                    let value = f32::from_bits(bits);
+                    if !value.is_finite() || id as usize >= self.plan.shape.n {
+                        *winner = None;
+                        break;
+                    }
+                    if winner.is_some_and(|(v, i)| value > v || (value == v && id < i)) {
+                        *winner = Some((value, id));
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
     pub fn finish(mut self, mut out: Output<'_>) -> R<()> {
         self.drain()?;
+        if self.greedy {
+            return Err("expected full FITQ submission".into());
+        }
         let m = self.rows;
         let Shape { k, n, .. } = self.plan.shape;
         let stripes = if self.plan.mode == Mode::Raw {
@@ -480,7 +668,7 @@ impl PendingBatch<'_> {
             return Err("FITQ output".into());
         }
         let mut start = 0;
-        for Panel { queue, cols } in &self.plan.panels {
+        for Panel { queue, cols, .. } in &self.plan.panels {
             let cols = *cols;
             let b = &queue.buffers[2];
             // SAFETY: host barrier + completed fence, coherent aligned mapping;

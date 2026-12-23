@@ -190,7 +190,7 @@ fn parity() {
         ] {
             let batch = Batch::new(Shape { code, m: 64, k, n });
             let mut raw = vec![0; 64 * k / 128 * n];
-            for m in [1, 4, 8, 9, 16, 64] {
+            for m in [1, 4, 6, 8, 9, 16, 64] {
                 let shape = Shape { code, m, k, n };
                 let read = |start: usize, dst: &mut [u32]| {
                     for (i, v) in dst.iter_mut().enumerate() {
@@ -439,4 +439,83 @@ fn wide_async() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires live Adreno Vulkan 1.3"]
+fn inverse_greedy_six_rows() {
+    let shape = Shape {
+        m: 6,
+        k: 256,
+        n: 512,
+        code: Fq6,
+    };
+    let weights: Vec<_> = (0..shape.stream_words().unwrap()).map(random).collect();
+    let mut batch = Batch::new(shape);
+    let signs: Vec<_> = (0..shape.n / 8).map(|i| random(i) as u8).collect();
+    let mut plan = Plan::upload(shape, Mode::Scaled, &weights).unwrap();
+    let mut reference = vec![0f32; shape.n * 6];
+    plan.run(&batch.input(), Output::Scaled(&mut reference))
+        .unwrap();
+    let mut plan = OwnedResidentPlan::new(plan, &batch.scale)
+        .unwrap()
+        .with_inverse(&signs)
+        .unwrap();
+    let mut run = |b: &Batch| {
+        plan.submit_greedy(6, &b.a, &b.s, &b.alpha, 0.125, false)
+            .unwrap()
+            .finish_greedy()
+            .unwrap()
+    };
+    let winners = run(&batch);
+    for (row, actual) in reference.chunks_exact_mut(shape.n).zip(winners) {
+        for step in [1, 2, 4, 8, 16, 32, 64] {
+            for pair in row.chunks_exact_mut(step * 2) {
+                let (a, b) = pair.split_at_mut(step);
+                for (x, y) in a.iter_mut().zip(b) {
+                    (*x, *y) = (*x + *y, *x - *y);
+                }
+            }
+        }
+        for (i, v) in row.iter_mut().enumerate() {
+            *v *= if signs[i / 8] >> (i % 8) & 1 != 0 {
+                -0.088388346
+            } else {
+                0.088388346
+            };
+        }
+        let id = (1..row.len()).fold(0, |i, j| if row[j] > row[i] { j } else { i });
+        let (value, token) = actual.unwrap();
+        assert_eq!((value.to_bits(), token), (row[id].to_bits(), id as u32));
+    }
+    batch.alpha.fill(0.);
+    assert!(run(&batch).iter().all(|v| v.unwrap().1 == 0));
+    batch.alpha.fill(f32::MAX);
+    assert!(run(&batch).iter().all(Option::is_none));
+
+    // A finite pre-FWHT block whose DC lane overflows to -inf while AC lanes
+    // cancel to finite 0.0 must still propagate -inf through `wins()` to None.
+    let neg_inf_shape = Shape {
+        m: 1,
+        k: 128,
+        n: 128,
+        code: Fq6,
+    };
+    let zero_weights = vec![0u32; neg_inf_shape.stream_words().unwrap()];
+    let unit_scales = vec![1.0f32; neg_inf_shape.n];
+    let pos_signs = vec![0u8; neg_inf_shape.n / 8];
+    let mut neg_inf_plan = OwnedResidentPlan::new(
+        Plan::upload(neg_inf_shape, Mode::Scaled, &zero_weights).unwrap(),
+        &unit_scales,
+    )
+    .unwrap()
+    .with_inverse(&pos_signs)
+    .unwrap();
+    let ones = vec![1i8; neg_inf_shape.k];
+    let out = neg_inf_plan
+        .submit_greedy(1, &ones, &[128], &[1.0e34], 1.0, false)
+        .unwrap()
+        .finish_greedy()
+        .unwrap();
+    assert_eq!(out, vec![None]);
 }
