@@ -352,6 +352,7 @@ pub(crate) enum DenseQuantMode {
     Q45HadV,
     Q4HadK,
     AllQ4HeadQ5,
+    KlArbitrage,
 }
 
 impl DenseQuantMode {
@@ -366,6 +367,7 @@ impl DenseQuantMode {
             Self::Q45HadV => "q45_had_v",
             Self::Q4HadK => "q4_had_k",
             Self::AllQ4HeadQ5 => "all_q4_head_q5",
+            Self::KlArbitrage => "kl_arbitrage",
         }
     }
 }
@@ -377,6 +379,19 @@ pub(crate) enum MatrixPolicy {
     Q5Had,
 }
 impl DenseQuantMode {
+    // Shortcut MoE shares its mixer's checkpoint stage. Dense FFNs
+    // instead occupy the next stage. Use the same mapping for both formats.
+    fn preserve(self, key: &str, mixer: Mixer, stage: usize) -> bool {
+        self == Self::KlArbitrage
+            && match key {
+                "attn_output" => mixer == Mixer::Gdp,
+                "ffn_down_shexp" => true,
+                "ffn_up_shexp" => matches!(stage, 9 | 45 | 64 | 66),
+                "ffn_up" | "ffn_down" => stage == 70,
+                _ => false,
+            }
+    }
+
     fn policy(self, key: &str, mixer: Mixer, kind: Kind, cols: usize) -> MatrixPolicy {
         use MatrixPolicy::*;
         if !cols.is_multiple_of(32)
@@ -391,7 +406,7 @@ impl DenseQuantMode {
         match self {
             Self::Bf16 => Native,
             Self::Q8 => protected,
-            Self::AllQ4HeadQ5 => {
+            Self::AllQ4HeadQ5 | Self::KlArbitrage => {
                 if key == "output" {
                     Q5Had
                 } else {
@@ -1524,6 +1539,9 @@ impl Files {
         #[cfg(target_os = "macos")]
         if crate::metal::enabled() {
             hash.update(b"nano-metal-fp32-wy8-v2");
+            if crate::metal::experimental() {
+                hash.update(b":recurrent-compact-v1");
+            }
             hash.update(&[crate::metal::compressed() as u8]);
         }
         hash.update(dense.name().as_bytes());
@@ -1736,26 +1754,27 @@ impl Files {
                 // Keep scaled FP8 native. Its row kernel expands to the same
                 // FP32 values and uses the original eight-lane reduction.
                 let expand_router = key == "ffn_gate_inp" && t.kind == Kind::Half;
-                let policy = if vector {
-                    MatrixPolicy::Native
-                } else if draft
-                    && self.mtp_q4
-                    && c.is_multiple_of(32)
-                    && matches!(
-                        key,
-                        "nextn.eh_proj"
-                            | "attn_q"
-                            | "attn_k"
-                            | "attn_v"
-                            | "attn_output"
-                            | "ffn_latent_down"
-                            | "ffn_latent_up"
-                    )
-                {
-                    MatrixPolicy::Rotated
-                } else {
-                    dense.policy(key, block.mixer, t.kind, c)
-                };
+                let policy =
+                    if vector || (!draft && !root && dense.preserve(key, block.mixer, stage)) {
+                        MatrixPolicy::Native
+                    } else if draft
+                        && self.mtp_q4
+                        && c.is_multiple_of(32)
+                        && matches!(
+                            key,
+                            "nextn.eh_proj"
+                                | "attn_q"
+                                | "attn_k"
+                                | "attn_v"
+                                | "attn_output"
+                                | "ffn_latent_down"
+                                | "ffn_latent_up"
+                        )
+                    {
+                        MatrixPolicy::Rotated
+                    } else {
+                        dense.policy(key, block.mixer, t.kind, c)
+                    };
                 let disk = !fleet && key == "token_embd" && t.kind == Kind::Bfloat;
                 let blocks = r.checked_mul(c / 32).ok_or("block count overflow")?;
                 let bytes = match policy {
@@ -2175,8 +2194,9 @@ fn dense_mode(value: Option<&str>) -> Result<DenseQuantMode> {
         Some("q45_had") => Ok(DenseQuantMode::Q45Had),
         Some("q45_had_v") => Ok(DenseQuantMode::Q45HadV),
         Some("q4_had_k") => Ok(DenseQuantMode::Q4HadK),
+        Some("kl_arbitrage") => Ok(DenseQuantMode::KlArbitrage),
         Some("all_q4_head_q5") => Ok(DenseQuantMode::AllQ4HeadQ5),
-        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0|q4_had|q4_had_agg|q4_had_k|q45_had|q45_had_v|q4_had_head|all_q4_head_q5".into()),
+        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0|q4_had|q4_had_agg|q4_had_k|q45_had|q45_had_v|q4_had_head|all_q4_head_q5|kl_arbitrage".into()),
     }
 }
 
@@ -2397,6 +2417,37 @@ fn bf16_router_matches_expanded_fp32_bits() {
             .collect::<Vec<_>>()
     };
     assert_eq!(bits(got), bits(m.apply(&x)));
+}
+
+#[test]
+fn kl_arbitrage_trunk() {
+    let mode = dense_mode(Some("kl_arbitrage")).unwrap();
+    assert_eq!(mode.name(), "kl_arbitrage");
+    let mut stage = 0;
+    let (mut wo, mut w2) = (0, 0);
+    let mut w1 = vec![];
+    for (b, block) in Descriptor::nano().trunk.iter().enumerate() {
+        let keep = |key| mode.preserve(key, block.mixer, stage);
+        wo += usize::from(keep("attn_output"));
+        if block.ffn == Ffn::Moe {
+            w2 += usize::from(keep("ffn_down_shexp"));
+            if keep("ffn_up_shexp") {
+                w1.push(b);
+            } else {
+                assert_eq!(
+                    mode.policy("ffn_up_shexp", block.mixer, Kind::Bfloat, 3072),
+                    MatrixPolicy::Rotated
+                );
+            }
+        } else if block.ffn == Ffn::Dense {
+            for key in ["ffn_up", "ffn_down"] {
+                assert_eq!(keep(key), stage + 1 == 71);
+            }
+        }
+        stage += 1 + usize::from(block.ffn != Ffn::None);
+    }
+    assert_eq!((wo, w2), (32, 28));
+    assert_eq!(w1, [5, 25, 36, 37]);
 }
 
 #[test]

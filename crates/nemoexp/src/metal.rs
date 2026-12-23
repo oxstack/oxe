@@ -73,6 +73,7 @@ unsafe extern "C" {
 
 struct MetalBackend {
     zip: bool,
+    experimental: bool,
     trellis: bool,
 }
 fn backend() -> Option<&'static MetalBackend> {
@@ -83,7 +84,7 @@ fn backend() -> Option<&'static MetalBackend> {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            if !matches!(mode.as_str(), "auto" | "on") {
+            if !matches!(mode.as_str(), "auto" | "on" | "experimental") {
                 return None;
             }
             let trellis = std::env::var("OXE_NEMO_METAL_STQ").as_deref() == Ok("1");
@@ -92,6 +93,7 @@ fn backend() -> Option<&'static MetalBackend> {
             unsafe { nemo_metal_init(mode == "on", trellis || cfg!(test), sparse_w2 || cfg!(test)) }
                 .then(|| MetalBackend {
                     trellis,
+                    experimental: mode == "experimental",
                     zip: std::env::var("OXE_NEMO_METAL_OXMX4Z").as_deref() == Ok("1"),
                 })
         })
@@ -99,6 +101,9 @@ fn backend() -> Option<&'static MetalBackend> {
 }
 pub(crate) fn enabled() -> bool {
     backend().is_some()
+}
+pub(crate) fn experimental() -> bool {
+    backend().is_some_and(|b| b.experimental)
 }
 pub(crate) fn compressed() -> bool {
     backend().is_some_and(|b| b.zip)
@@ -244,22 +249,24 @@ pub(crate) fn scoped_sweep(
             ptr::NonNull<c_void>,
             &'a [Run],
             &'a mut bool,
-            Option<&'a mut [f64; 2]>,
+            Option<&'a mut [f64; 3]>,
         );
         impl Drop for Join<'_> {
             fn drop(&mut self) {
                 let times = self.3.as_mut().map_or(ptr::null_mut(), |p| p.as_mut_ptr());
-                // SAFETY: unique ticket, still-live runs and optional pair of timestamps.
+                // SAFETY: unique ticket, still-live runs and optional three timing values.
                 *self.2 = unsafe {
                     nemo_metal_complete(self.0.as_ptr(), self.1.as_ptr(), self.1.len(), times)
                 };
             }
         }
+        #[cfg(test)]
+        let before = tests::uptime();
         // SAFETY: all validated buffers remain borrowed until guard drop.
         let ticket = ptr::NonNull::new(unsafe { nemo_metal_submit(runs.as_ptr(), runs.len()) })?;
         let mut completed = false;
         #[cfg(test)]
-        let mut gpu = [0.; 2];
+        let mut gpu = [0.; 3];
         #[cfg(test)]
         let times = Some(&mut gpu);
         #[cfg(not(test))]
@@ -272,7 +279,7 @@ pub(crate) fn scoped_sweep(
         let end = tests::uptime();
         drop(guard);
         #[cfg(test)]
-        tests::record_overlap(start, end, gpu);
+        tests::record_overlap(before, start, end, gpu);
         completed
     } else {
         // SAFETY: same lifetimes, with the join inside the native call.
@@ -477,7 +484,7 @@ pub(crate) fn stq<'a>(
     sparse: bool,
 ) -> bool {
     if !enabled()
-        || !(1..=10).contains(&panels.len())
+        || !(1..=80).contains(&panels.len())
         || !matches!(cols, 768 | 4096)
         || sparse && cols != 768
     {
@@ -485,7 +492,7 @@ pub(crate) fn stq<'a>(
     }
     let rows = if sparse || cols == 4096 { 768 } else { 4096 };
     let count = panels.len();
-    let mut jobs = [StqJob::default(); 10];
+    let mut jobs = vec![StqJob::default(); count];
     for (job, p) in jobs.iter_mut().zip(panels) {
         if !(1..=8).contains(&p.m)
             || !p.offset.is_multiple_of(8)
@@ -548,9 +555,49 @@ pub(crate) fn gdp_wy(
     alpha: &Batch,
     beta: &Batch,
 ) -> bool {
-    let t = alpha.len();
+    gdp_scan(state, out, mixed, alpha, beta, false, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdp_scan(
+    state: &mut [f32],
+    out: &mut [f32],
+    mixed: &[f32],
+    alpha: &Batch,
+    beta: &Batch,
+    recurrent: bool,
+    prefix: Option<&mut [f32]>,
+    timing: Option<&mut [f64; 3]>,
+) -> bool {
+    if alpha.len() != beta.len() {
+        return false;
+    }
+    gdp_rows(
+        state,
+        out,
+        mixed,
+        alpha.iter().zip(beta),
+        recurrent,
+        prefix,
+        timing,
+    )
+}
+
+pub(crate) fn gdp_rows<'a>(
+    state: &mut [f32],
+    out: &mut [f32],
+    mixed: &[f32],
+    gates: impl ExactSizeIterator<Item = (&'a Row, &'a Row)>,
+    recurrent: bool,
+    prefix: Option<&mut [f32]>,
+    timing: Option<&mut [f64; 3]>,
+) -> bool {
+    let t = gates.len();
     if !(1..=4096).contains(&t)
-        || beta.len() != t
+        || recurrent && t > 256
+        || prefix
+            .as_ref()
+            .is_some_and(|p| !recurrent || p.len() != state.len())
         || mixed.len() != t * 16896
         || state.len() != 24 * 128 * 64
         || out.len() != t * 24 * 64
@@ -559,12 +606,16 @@ pub(crate) fn gdp_wy(
         return false;
     }
     let mut ab = Vec::with_capacity(t * 96);
-    for (a, b) in alpha.iter().zip(beta) {
+    for (a, b) in gates.take(t) {
         if a.len() != 24 || b.len() != 72 {
             return false;
         }
         ab.extend_from_slice(a);
         ab.extend_from_slice(b);
+    }
+    // The iterator's size hint alone cannot justify an FFI read.
+    if ab.len() != t * 96 {
+        return false;
     }
     unsafe extern "C" {
         fn nemo_metal_gdp(
@@ -573,6 +624,9 @@ pub(crate) fn gdp_wy(
             state: *mut f32,
             out: *mut f32,
             t: u32,
+            recurrent: bool,
+            prefix: *mut f32,
+            timing: *mut f64,
         ) -> bool;
     }
     // SAFETY: fixed Nano spans checked above, t <= 4096, exclusive outputs,
@@ -584,6 +638,9 @@ pub(crate) fn gdp_wy(
             state.as_mut_ptr(),
             out.as_mut_ptr(),
             t as u32,
+            recurrent,
+            prefix.map_or(ptr::null_mut(), |p| p.as_mut_ptr()),
+            timing.map_or(ptr::null_mut(), |v| v.as_mut_ptr()),
         )
     }
 }

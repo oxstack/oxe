@@ -64,15 +64,35 @@ masks select eligible cores for the three readers and kernel workers.
   (4+1 planes for exact 0-ULP argmax screening) and all other eligible
   dense projections (GDP Q/K/V/O/G, DSA/indexer, latent, dense/shared FFNs,
   MTP `eh_proj`) in Q4 Hadamard.
+- `kl_arbitrage` starts from `all_q4_head_q5` and retains checkpoint
+  precision for all 32 trunk GDP output projections, all 28 shared W2
+  matrices, shared W1 at checkpoint stages 9, 45, 64 and 66 (blocks 5,
+  25, 36 and 37), and both dense projections at stage 71.
 
-All Hadamard modes use Q8 for eligible BF16 DSA attention and indexer
-matrices and for routed W1 inputs. The selected mode determines resident
+Compact CPU modes use Q8 for routed W1 inputs. The selected mode determines resident
 memory admission and snapshot compatibility.
 
 Quantization changes logits. Use the same token IDs and prompt schedule
 when comparing backends. Test speculative parity separately within each
 backend. For throughput comparisons, use a separate hotset path per run
 or disable profile replay and report the cache conditions.
+
+## Experimental Metal recurrence and compact MoE
+
+On Apple Silicon, `OXE_NEMO_METAL=experimental` enables a single FP32 GDP
+dispatch for 1–256 rows, including an optional first-token snapshot. It
+also allows compact dense modes to send the original FP32 latent to local
+Metal experts. The CPU fallback quantizes compact expert inputs, so changing
+the execution path can change logits. The experimental mode has a separate
+state identity. Existing `on` and `auto` settings keep their previous gates.
+
+Use `OXE_NEMO_METAL_ASYNC=on` to overlap resident expert work with the
+mixer and shared FFN. STQ groups share a command buffer up to 80 padded
+rows. CPU consumers still join before reading results or reusing weights.
+Run the ignored `gdp_recurrent`, `recurrent_prefix_replay`, `metal_decode_parity`
+and `scoped_completion` tests separately on the GPU with optimized builds.
+The compact KL test uses a miniature model. Full checkpoint validation
+is still required before changing defaults.
 
 ## Experimental Hexagon prefill
 
