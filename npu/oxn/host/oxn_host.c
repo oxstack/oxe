@@ -422,7 +422,7 @@ static int valid_tile(const struct oxn_sess *s, uint32_t op, const uint32_t *a, 
     int bf = op == OXN_OP_BF16_GEMM;
     if (bf) {
         if (!m || m > 2048 || !k || k > 8192 || !n || n > 8192 || ((m | k | n) & 31) ||
-            k * n > (32u << 20) || (code & 127) || code > (64u << 20) - n * k * 2 || mode > 2)
+            k * n > (32u << 20) || (code & 127) || code > (64u << 20) - n * k * 2 || mode > 3)
             return 0;
         need[0] = m * k * 4;
         need[1] = code + n * k * 2;

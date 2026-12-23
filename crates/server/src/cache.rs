@@ -3072,6 +3072,10 @@ impl<S> PrefixCache<S> {
         persist_points(std::mem::take(&mut self.snaps), n)
     }
 
+    pub fn approximate_prompt(&self) -> bool {
+        self.radix.approximate_prompt
+    }
+
     pub fn prepare_mode<E: Engine<Snapshot = S>>(
         &mut self,
         eng: &mut E,

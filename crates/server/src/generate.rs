@@ -3738,6 +3738,7 @@ impl<E: Engine> Worker<E> {
         // A fast expert prompt is also unsuitable for native idle
         // replay. It would discard the live prefix and refill R4.
         if self.cache.prefill_taint_pos.is_some()
+            || self.cache.approximate_prompt()
             || self
                 .cache
                 .fast_taint_pos
