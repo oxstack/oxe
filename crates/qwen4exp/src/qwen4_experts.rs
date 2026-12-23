@@ -880,12 +880,18 @@ unsafe fn pack_expert_mat_to_w4a8(g: &LayerGeom, src_rec: *const u8, dst: *mut u
 fn resolve_layer_moe_dispatch(
     g: &LayerGeom,
     npu: &crate::npu_prefill::Qwen4NpuPrefill,
+    allow_routed_w4a8: bool,
 ) -> Option<(u32, u32, usize, bool)> {
     if npu.moe_w4a8_active()
         && g.gate_layout.can_pack_w4a8(g.gate_w)
         && g.down_layout.can_pack_w4a8(g.down_w)
     {
-        return Some((oxn::MOE_KIND_W4A8, oxn::MOE_KIND_W4A8, W4A8_EXP_BYTES, true));
+        return allow_routed_w4a8.then_some((
+            oxn::MOE_KIND_W4A8,
+            oxn::MOE_KIND_W4A8,
+            W4A8_EXP_BYTES,
+            true,
+        ));
     }
     let gk = g.gate_layout.npu_moe_kind()?;
     let dk = g.down_layout.npu_moe_kind()?;
@@ -2833,6 +2839,8 @@ pub struct Qwen4Experts {
     prewarm: Arc<PrewarmCtl>,
     prewarm_thread: Option<std::thread::JoinHandle<()>>,
     sh: UnsafeCell<Shared>,
+    #[cfg(feature = "npu-prefill")]
+    allow_routed_w4a8: AtomicBool,
     /// Fixed cacheline-stable Q8_K input activation buffer for small verify batches (`nt <= 16`),
     /// allowing all worker threads to quantize input tokens in parallel with Thread 0's bucket
     /// planning before the existing single barrier (zero extra barriers, zero aliasing with `sh`).
@@ -3419,6 +3427,12 @@ fn place_expert_io(t: &mut io::IoTuning, spare: Vec<usize>, resident: bool) {
 }
 
 impl Qwen4Experts {
+    /// Set between graph executions. Dense NPU scheduling is independent of routed weights.
+    #[cfg(feature = "npu-prefill")]
+    pub fn set_allow_routed_w4a8(&self, allow: bool) {
+        self.allow_routed_w4a8.store(allow, Release);
+    }
+
     /// Build or open the R4 expert sidecar for `weights` and initialize the bounded LFU cache
     /// + `io_uring` `O_DIRECT` worker (CPU `Arena` only).
     pub fn open(
@@ -4145,6 +4159,8 @@ impl Qwen4Experts {
                 #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank,
             }),
+            #[cfg(feature = "npu-prefill")]
+            allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch,
             barrier: SpinBarrier::default(),
@@ -6780,16 +6796,20 @@ impl Qwen4Experts {
     // from the previous group and before publishing the next claimed bitmap.
     #[cfg(feature = "npu-prefill")]
     fn plan_hmx_group(
+        &self,
         sh: &mut Shared,
-        npu: &crate::npu_prefill::Qwen4NpuPrefill,
         g: &LayerGeom,
         l: usize,
         nt: usize,
         nth: usize,
         group: usize,
     ) -> usize {
+        // SAFETY: the graph owns the NPU for the entire callback.
+        let npu = unsafe { &*self.npu.expect("HMX planning requires NPU staging") };
         sh.moe_waves.clear();
-        let Some((gk, dk, exp_bytes, is_w4a8)) = resolve_layer_moe_dispatch(g, npu) else {
+        let Some((gk, dk, exp_bytes, is_w4a8)) =
+            resolve_layer_moe_dispatch(g, npu, self.allow_routed_w4a8.load(Acquire))
+        else {
             return 0;
         };
         let Some(staging) = npu.moe_staging_for_layer(l) else {
@@ -7871,122 +7891,18 @@ impl Qwen4Experts {
                     return;
                 }
 
-                // Ultra-fast single-barrier L1-fused verify path for `nt in 2..=16` when the layer
-                // is 100% resident (`all_warm`): skips `pool.lookup`, wave planning, `ent.ready()`,
-                // DRAM `t1_aq`, and the second barrier completely. LPT ordering runs multi-token
-                // experts first so 1-token experts balance the tail across all cores.
-                if !is_prep_steal
-                    && !is_launch_only
-                    && !is_wait_only
-                    && (2..=MAX_DECODE_TOKENS).contains(&nt)
-                    && (&*self.pools.get())[l].all_warm
-                {
-                    debug_assert!(xq_rb <= 8 * 292);
-                    // Parallel input Q8_K quantization overlapped with Thread 0's expert bucket
-                    // planning before the existing single barrier (0 extra barriers). When
-                    // `nth > nt` (e.g. 12-core Yoga with `nt <= 11`), threads `1..=nt` quantize
-                    // every row so Thread 0 finishes bucket planning with zero quant delay.
-                    let dec_xq_base = (*self.dec_verify_xq.get()).as_mut_ptr() as *mut u8;
-                    if nth > nt {
-                        if ith >= 1 && ith <= nt {
-                            let t = ith - 1;
-                            let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
-                            kernels_sys::quantize_row_raw(
-                                g.gate_w.act().unwrap(),
-                                x,
-                                dec_xq_base.add(t * xq_rb),
-                                N_EMBD,
-                            );
+                let fused_verify = |planned: bool| {
+                    // Full layers have an immutable map. Planned waves instead use the
+                    // exact entries pinned by lookup_into, including window slots.
+                    let expert_ptr = |idx: usize| {
+                        if planned {
+                            (&(*self.sh.get()).b_wave_entries)[0][idx].ptr
+                        } else {
+                            let pool = &(&*self.pools.get())[l];
+                            let e = (&(*self.sh.get()).b_experts)[idx] as usize;
+                            pool.slot_ptr(pool.map[e] as usize)
                         }
-                    } else if ith != 0 {
-                        let mut t = ith;
-                        while t < nt {
-                            let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
-                            kernels_sys::quantize_row_raw(
-                                g.gate_w.act().unwrap(),
-                                x,
-                                dec_xq_base.add(t * xq_rb),
-                                N_EMBD,
-                            );
-                            t += nth;
-                        }
-                    }
-                    if ith == 0 {
-                        let pool_ref = &(&*self.pools.get())[l];
-                        // Plan shrink BEFORE barrier without mutating `verify_active_lanes` so
-                        // worker threads entering `expert_trampoline` all see the same `nt`.
-                        let nt_eff = self.plan_shrink_verify_lanes(c, nt, pool_ref);
-                        let sh = &mut *self.sh.get();
-                        sh.b_prep_nt = nt_eff;
-                        sh.fetched_layer = usize::MAX;
-                        sh.b_experts.clear();
-                        for t in 0..nt_eff {
-                            let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
-                            for s in 0..TOP_K {
-                                let e_raw = *row.add(s);
-                                if e_raw < 0 {
-                                    continue;
-                                }
-                                let e = e_raw as usize;
-                                if sh.b_buckets[e].is_empty() {
-                                    sh.b_experts.push(e as u32);
-                                }
-                                sh.b_buckets[e].push((t as u32, s as u32));
-                            }
-                        }
-                        {
-                            let buckets = &sh.b_buckets;
-                            sh.b_experts.sort_unstable_by(|&a, &b| {
-                                buckets[b as usize]
-                                    .len()
-                                    .cmp(&buckets[a as usize].len())
-                                    .then_with(|| a.cmp(&b))
-                            });
-                        }
-                        self.routes.rendezvous(
-                            &mut sh.b_experts,
-                            nt_eff,
-                            2 * g.gate_bytes + g.down_bytes,
-                            true,
-                        );
-                        self.routes.observe(
-                            l,
-                            sh.b_experts.iter().flat_map(|&id| {
-                                sh.b_buckets[id as usize]
-                                    .iter()
-                                    .map(move |&(t, s)| (t as usize, s as usize, id as usize))
-                            }),
-                        );
-                        let nd = sh.b_experts.len();
-                        self.verify_unique_experts_sum.fetch_add(nd as u64, Relaxed);
-                        self.verify_unique_experts_layers.fetch_add(1, Relaxed);
-                        for idx in 0..nd {
-                            let e = sh.b_experts[idx] as usize;
-                            sh.b_pairs[idx].clear();
-                            sh.b_pairs[idx].extend_from_slice(&sh.b_buckets[e]);
-                            sh.b_buckets[e].clear();
-                        }
-                        sh.b_next_idx.store(0, Relaxed);
-                        if nth <= nt {
-                            let mut t = 0usize;
-                            while t < nt_eff {
-                                let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
-                                kernels_sys::quantize_row_raw(
-                                    g.gate_w.act().unwrap(),
-                                    x,
-                                    dec_xq_base.add(t * xq_rb),
-                                    N_EMBD,
-                                );
-                                t += nth;
-                            }
-                        }
-                    }
-                    self.barrier.wait(nth);
-                    if ith == 0 {
-                        self.publish_verify_lanes(l, (*self.sh.get()).b_prep_nt, nt);
-                    }
-
-                    let pool = &(&*self.pools.get())[l];
+                    };
                     let xq_base = (*self.dec_verify_xq.get()).as_ptr() as *const u8;
                     static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     let direct = *DIRECT
@@ -8013,9 +7929,7 @@ impl Qwen4Experts {
                     debug_assert!(aq_rb <= 2 * 292);
                     let mut e_idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                     while e_idx < nd {
-                        let e = (&(*self.sh.get()).b_experts)[e_idx] as usize;
-                        let s = pool.map[e] as usize;
-                        let ent_ptr = pool.slot_ptr(s);
+                        let ent_ptr = expert_ptr(e_idx);
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
                         let n_chunks = pairs.len().div_ceil(MAX_DECODE_TOKENS);
                         let mut next_e_idx = usize::MAX;
@@ -8131,9 +8045,7 @@ impl Qwen4Experts {
                                 if ci + 1 == n_chunks {
                                     next_e_idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                                     if next_e_idx < nd {
-                                        let ne = (&(*self.sh.get()).b_experts)[next_e_idx] as usize;
-                                        let ns = pool.map[ne] as usize;
-                                        prefetch_expert_head(pool.slot_ptr(ns), g.gate_bytes);
+                                        prefetch_expert_head(expert_ptr(next_e_idx), g.gate_bytes);
                                     }
                                 }
                                 if np == 1 {
@@ -8279,9 +8191,7 @@ impl Qwen4Experts {
                                 if ci + 1 == n_chunks {
                                     next_e_idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                                     if next_e_idx < nd {
-                                        let ne = (&(*self.sh.get()).b_experts)[next_e_idx] as usize;
-                                        let ns = pool.map[ne] as usize;
-                                        prefetch_expert_head(pool.slot_ptr(ns), g.gate_bytes);
+                                        prefetch_expert_head(expert_ptr(next_e_idx), g.gate_bytes);
                                     }
                                 }
                                 let mut d_souts = [std::ptr::null_mut::<f32>(); MAX_DECODE_TOKENS];
@@ -8334,6 +8244,124 @@ impl Qwen4Experts {
                             (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed)
                         };
                     }
+                };
+
+                // Ultra-fast single-barrier L1-fused verify path for `nt in 2..=16` when the layer
+                // is 100% resident (`all_warm`): skips `pool.lookup`, wave planning, `ent.ready()`,
+                // DRAM `t1_aq`, and the second barrier completely. LPT ordering runs multi-token
+                // experts first so 1-token experts balance the tail across all cores.
+                if !is_prep_steal
+                    && !is_launch_only
+                    && !is_wait_only
+                    && (2..=MAX_DECODE_TOKENS).contains(&nt)
+                    && (&*self.pools.get())[l].all_warm
+                {
+                    debug_assert!(xq_rb <= 8 * 292);
+                    // Parallel input Q8_K quantization overlapped with Thread 0's expert bucket
+                    // planning before the existing single barrier (0 extra barriers). When
+                    // `nth > nt` (e.g. 12-core Yoga with `nt <= 11`), threads `1..=nt` quantize
+                    // every row so Thread 0 finishes bucket planning with zero quant delay.
+                    let dec_xq_base = (*self.dec_verify_xq.get()).as_mut_ptr() as *mut u8;
+                    if nth > nt {
+                        if ith >= 1 && ith <= nt {
+                            let t = ith - 1;
+                            let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                            kernels_sys::quantize_row_raw(
+                                g.gate_w.act().unwrap(),
+                                x,
+                                dec_xq_base.add(t * xq_rb),
+                                N_EMBD,
+                            );
+                        }
+                    } else if ith != 0 {
+                        let mut t = ith;
+                        while t < nt {
+                            let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                            kernels_sys::quantize_row_raw(
+                                g.gate_w.act().unwrap(),
+                                x,
+                                dec_xq_base.add(t * xq_rb),
+                                N_EMBD,
+                            );
+                            t += nth;
+                        }
+                    }
+                    if ith == 0 {
+                        let pool_ref = &(&*self.pools.get())[l];
+                        // Plan shrink BEFORE barrier without mutating `verify_active_lanes` so
+                        // worker threads entering `expert_trampoline` all see the same `nt`.
+                        let nt_eff = self.plan_shrink_verify_lanes(c, nt, pool_ref);
+                        let sh = &mut *self.sh.get();
+                        sh.b_prep_nt = nt_eff;
+                        sh.fetched_layer = usize::MAX;
+                        sh.b_experts.clear();
+                        for t in 0..nt_eff {
+                            let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
+                            for s in 0..TOP_K {
+                                let e_raw = *row.add(s);
+                                if e_raw < 0 {
+                                    continue;
+                                }
+                                let e = e_raw as usize;
+                                if sh.b_buckets[e].is_empty() {
+                                    sh.b_experts.push(e as u32);
+                                }
+                                sh.b_buckets[e].push((t as u32, s as u32));
+                            }
+                        }
+                        {
+                            let buckets = &sh.b_buckets;
+                            sh.b_experts.sort_unstable_by(|&a, &b| {
+                                buckets[b as usize]
+                                    .len()
+                                    .cmp(&buckets[a as usize].len())
+                                    .then_with(|| a.cmp(&b))
+                            });
+                        }
+                        self.routes.rendezvous(
+                            &mut sh.b_experts,
+                            nt_eff,
+                            2 * g.gate_bytes + g.down_bytes,
+                            true,
+                        );
+                        self.routes.observe(
+                            l,
+                            sh.b_experts.iter().flat_map(|&id| {
+                                sh.b_buckets[id as usize]
+                                    .iter()
+                                    .map(move |&(t, s)| (t as usize, s as usize, id as usize))
+                            }),
+                        );
+                        let nd = sh.b_experts.len();
+                        self.verify_unique_experts_sum.fetch_add(nd as u64, Relaxed);
+                        self.verify_unique_experts_layers.fetch_add(1, Relaxed);
+                        for idx in 0..nd {
+                            let e = sh.b_experts[idx] as usize;
+                            sh.b_pairs[idx].clear();
+                            sh.b_pairs[idx].extend_from_slice(&sh.b_buckets[e]);
+                            sh.b_buckets[e].clear();
+                        }
+                        sh.b_next_idx.store(0, Relaxed);
+                        if nth <= nt {
+                            let mut t = 0usize;
+                            while t < nt_eff {
+                                let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                                kernels_sys::quantize_row_raw(
+                                    g.gate_w.act().unwrap(),
+                                    x,
+                                    dec_xq_base.add(t * xq_rb),
+                                    N_EMBD,
+                                );
+                                t += nth;
+                            }
+                        }
+                    }
+                    self.barrier.wait(nth);
+                    if ith == 0 {
+                        self.publish_verify_lanes(l, (*self.sh.get()).b_prep_nt, nt);
+                    }
+
+                    fused_verify(false);
                     return;
                 }
 
@@ -8540,7 +8568,12 @@ impl Qwen4Experts {
                         #[cfg(feature = "npu-prefill")]
                         let can_hmx = nt >= 64
                             && self.npu.is_some_and(|p| {
-                                resolve_layer_moe_dispatch(&g, &*p).is_some()
+                                resolve_layer_moe_dispatch(
+                                    &g,
+                                    &*p,
+                                    self.allow_routed_w4a8.load(Acquire),
+                                )
+                                .is_some()
                                     && (*p).moe_staging_for_layer(l).is_some()
                             });
                         #[cfg(not(feature = "npu-prefill"))]
@@ -8750,7 +8783,7 @@ impl Qwen4Experts {
                             sh.moe_gather_rows = false;
                             sh.moe_waves.clear();
                             if can_hmx && nd > 0 && (grouped || single_io_wave || hmx_prefix > 0) {
-                                Self::plan_hmx_group(sh, &*self.npu.unwrap(), &g, l, nt, nth, 0)
+                                self.plan_hmx_group(sh, &g, l, nt, nth, 0)
                             } else {
                                 0
                             }
@@ -8937,6 +8970,18 @@ impl Qwen4Experts {
 
                     if c.kind == FG_EXP_BATCH {
                         self.run_substitutes(c);
+                        // The planning barrier publishes a single READY snapshot and
+                        // quantized inputs to all workers. Never re-poll asynchronous
+                        // entries here. No further lookup can evict this single wave
+                        // until the graph joins the batch callback.
+                        if (2..=MAX_DECODE_TOKENS).contains(&nt)
+                            && (*self.sh.get()).b_n_waves == 1
+                            && (*self.sh.get()).b_w0_all_ready
+                            && !(*self.sh.get()).b_skip_active
+                        {
+                            fused_verify(true);
+                            return;
+                        }
                     }
                     // Parallel activation quantization of input tokens for larger batches (nt > MAX_DECODE_TOKENS).
                     // - In `PREP_STEAL`: quantize `b_xq` (and pack `[nt, N_EMBD]` row-major fp16 into `st.x`
@@ -9486,7 +9531,7 @@ impl Qwen4Experts {
                             let next_len = sh.b_wave_entries[(w + 1) % 2].len();
                             #[cfg(feature = "npu-prefill")]
                             let assigned = if drain_groups {
-                                Self::plan_hmx_group(sh, &*self.npu.unwrap(), &g, l, nt, nth, w + 1)
+                                self.plan_hmx_group(sh, &g, l, nt, nth, w + 1)
                             } else {
                                 0
                             };
@@ -11443,6 +11488,8 @@ mod mid_verify_tests {
                 #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
+            #[cfg(feature = "npu-prefill")]
+            allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
             barrier: SpinBarrier::default(),
@@ -13487,6 +13534,8 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
+            #[cfg(feature = "npu-prefill")]
+            allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
             barrier: SpinBarrier::default(),
@@ -13907,6 +13956,8 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
+            #[cfg(feature = "npu-prefill")]
+            allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: (0..16)
                 .map(|_| Line(UnsafeCell::new(ThreadScratch::default())))
@@ -14067,6 +14118,26 @@ mod tests {
             dst_nb1: N_EMBD * 4,
             dst_nb2: TOP_K * N_EMBD * 4,
         };
+        // Force one pending entry on the planning thread. A completion
+        // immediately afterwards must still use the shared two-stage path.
+        let mut pending = vec![f32::NAN; verify.len()];
+        let pairs = ids.repeat(2);
+        PENDING_ONCE.set(true);
+        // SAFETY: one synchronous worker owns both rows and their output.
+        unsafe {
+            exp.run(&FgExpertCall {
+                n_tokens: 2,
+                ids: pairs.as_ptr(),
+                dst: pending.as_mut_ptr(),
+                ..call
+            });
+            assert!((*exp.sh.get()).b_next_dn.load(Relaxed) > 0);
+        }
+        assert!(!PENDING_ONCE.get());
+        assert!(pending
+            .iter()
+            .zip(&verify)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
         PENDING_ONCE.set(true);
         // SAFETY: one synchronous worker owns the output and all rows above.
         unsafe { exp.run(&call) };
@@ -14572,6 +14643,13 @@ mod tests {
                                 got_n_waves, 1,
                                 "T={nt} partial-residency single-wave verify must run 1 wave"
                             );
+                            let sh = unsafe { &*exp.sh.get() };
+                            assert!(sh.b_w0_all_ready);
+                            assert_eq!(
+                                sh.b_next_dn.load(Relaxed),
+                                0,
+                                "fused verify bypasses the shared down queue"
+                            );
                         }
                         assert_eq!(
                             got_prep_nt, expect_nt,
@@ -15017,6 +15095,8 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
+            #[cfg(feature = "npu-prefill")]
+            allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
             barrier: SpinBarrier::default(),
@@ -15964,6 +16044,8 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
+            #[cfg(feature = "npu-prefill")]
+            allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: (0..8)
                 .map(|_| Line(UnsafeCell::new(ThreadScratch::default())))
@@ -16545,7 +16627,7 @@ mod tests {
             let npu_off = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
             assert!(!npu_off.moe_w4a8_active());
             assert_eq!(
-                resolve_layer_moe_dispatch(&g_q4k, &npu_off),
+                resolve_layer_moe_dispatch(&g_q4k, &npu_off, true),
                 Some((
                     oxn::MOE_KIND_Q4K_8X8,
                     oxn::MOE_KIND_Q4K_8X8,
@@ -16554,7 +16636,7 @@ mod tests {
                 ))
             );
             assert_eq!(
-                resolve_layer_moe_dispatch(&g_q5k, &npu_off),
+                resolve_layer_moe_dispatch(&g_q5k, &npu_off, true),
                 Some((
                     oxn::MOE_KIND_Q5K_8X8,
                     oxn::MOE_KIND_Q5K_8X8,
@@ -16563,7 +16645,7 @@ mod tests {
                 ))
             );
             assert_eq!(
-                resolve_layer_moe_dispatch(&g_lut4, &npu_off),
+                resolve_layer_moe_dispatch(&g_lut4, &npu_off, true),
                 Some((
                     oxn::MOE_KIND_LUT4_IQ4_XS,
                     oxn::MOE_KIND_LUT4_IQ4_XS,
@@ -16572,7 +16654,7 @@ mod tests {
                 ))
             );
             // Q6_K is not natively supported by Qwen4's legacy MoE path when W4A8 is off.
-            assert_eq!(resolve_layer_moe_dispatch(&g_q6k, &npu_off), None);
+            assert_eq!(resolve_layer_moe_dispatch(&g_q6k, &npu_off, true), None);
         }
 
         // 2. Wave 11 skeleton backward compat (`CAP_W4A8_MOE` absent) with `OXN_W4A8_MOE=auto|1`
@@ -16584,7 +16666,7 @@ mod tests {
             assert!(!npu_w11.supports_moe_ffn_w4a8());
             assert!(!npu_w11.moe_w4a8_active());
             assert_eq!(
-                resolve_layer_moe_dispatch(&g_q4k, &npu_w11),
+                resolve_layer_moe_dispatch(&g_q4k, &npu_w11, true),
                 Some((
                     oxn::MOE_KIND_Q4K_8X8,
                     oxn::MOE_KIND_Q4K_8X8,
@@ -16621,8 +16703,9 @@ mod tests {
             ("q6k", &g_q6k),
             ("lut4_iq4_xs", &g_lut4),
         ] {
+            assert_eq!(resolve_layer_moe_dispatch(g, &npu_w4a8, false), None);
             assert_eq!(
-                resolve_layer_moe_dispatch(g, &npu_w4a8),
+                resolve_layer_moe_dispatch(g, &npu_w4a8, true),
                 Some((oxn::MOE_KIND_W4A8, oxn::MOE_KIND_W4A8, W4A8_EXP_BYTES, true)),
                 "{name} must dispatch to OXN_MOE_W_W4A8 when OXN_W4A8_MOE=auto + CAP_W4A8_MOE"
             );
