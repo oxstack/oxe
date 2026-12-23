@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn failed_mapping_preserves_previous_slabs_and_retries_smaller() {
         let mut attempts = Vec::new();
-        let pool = allocate_hot_pool(3, &[2 << 20], 161, 5, 384 << 20, |bytes| {
+        let pool = allocate_hot_pool(4, &[2 << 20], 161, 5, 384 << 20, |bytes| {
             attempts.push(bytes >> 20);
             if attempts.len() == 2 {
                 Err("fragmented".to_string())
@@ -261,7 +261,7 @@ mod tests {
                 )
             };
             let budget = HOT_TIER_PD_CAP - (512 << 20);
-            let sizes = [128, 64, 32];
+            let sizes = [512, 384, 256, 128, 64, 32];
             for (index, limit) in sizes.into_iter().enumerate() {
                 attempts.clear();
                 let pool = allocate(limit, budget, &mut attempts);
@@ -270,13 +270,16 @@ mod tests {
                 assert!(pool.len() + 8 < oxn::MAX_SLOTS);
                 let hot = pack_hot_slabs_multi_slice(&vec![expert_bytes; n], 161, &pool).0;
                 assert_eq!(hot == 161, limit >= 128);
+                if limit >= 256 {
+                    assert!(pool.len() + 8 <= 24);
+                }
             }
             let small = allocate(512, 1024 << 20, &mut attempts);
             assert!(small.iter().sum::<usize>() <= 1024 << 20);
             assert!((1..161)
                 .contains(&pack_hot_slabs_multi_slice(&vec![expert_bytes; n], 161, &small).0));
             let slabs = allocate(512, budget, &mut attempts);
-            assert!(slabs.len() + 8 < oxn::MAX_SLOTS);
+            assert!(slabs.len() + 8 <= 16);
             let (resident, slices) =
                 pack_hot_slabs_multi_slice(&vec![expert_bytes; n], 161, &slabs);
             assert_eq!(resident, 161);

@@ -1317,16 +1317,23 @@ fn allocate_hot_pool<B>(
     // target within the remaining slot table. Allow one partial expert
     // per slab. A failed mapping costs neither slots nor budget.
     let target = need.min(budget);
-    let cap = if sessions > 1 {
+    let cap = if sessions >= 4 {
         target
             .div_ceil(slots.max(1))
             .saturating_add(largest)
             .max(MAX_HOT_SLAB_BYTES)
             .max(min)
+    } else if sessions > 1 {
+        // Preserve the measured native three-session schedule and its fallbacks.
+        oxn::MAX_SLOT_BYTES
     } else {
         MAX_HOT_SLAB_BYTES.max(min)
     };
-    let sizes = [512, 384, 256, 192, 160, 128, 64, 32, 16];
+    let sizes: &[usize] = if sessions >= 4 {
+        &[512, 384, 256, 192, 160, 128, 64, 32, 16]
+    } else {
+        &[512, 384, 256, 128, 64, 32, 16]
+    };
     let start = sizes.iter().rposition(|&mib| mib << 20 >= cap).unwrap_or(0);
     for &mib in &sizes[start..] {
         let size = mib << 20;
@@ -4685,8 +4692,23 @@ impl Prefill {
         if !backend.supports_moe_ffn_slab() {
             return Self::prepare_on_backend(plan, ws, g, model_sha, backend, cfg, pack_cpus);
         }
+        // Four sessions eliminated the W4A8 host bank, but slowed native
+        // 1K serial prefill. Keep the native layout available for experiments.
+        let w4a8 = w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
+        let full_hot = match std::env::var("OXE_NPU_FULL_HOT").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => w4a8,
+        };
+        let budget = multipd::live_dma_budget().map(|bytes| {
+            if full_hot {
+                bytes
+            } else {
+                bytes.min(3 * HOT_TIER_PD_CAP)
+            }
+        });
         multipd::prepare(
-            multipd::live_dma_budget(),
+            budget,
             backend,
             |backend| backend.sessions(),
             |sessions| {
@@ -6254,7 +6276,7 @@ impl Prefill {
                         let near_full_resident =
                             full_hot_n.saturating_mul(100) >= max_slots.saturating_mul(95);
                         if full_hot_n < max_slots
-                            && !(plan.desc.arch == "minicpm5_moe" && full_hot_n >= 100)
+                            && !(ns >= 4 && plan.desc.arch == "minicpm5_moe" && full_hot_n >= 100)
                             && !near_full_resident
                             && max_layer_slot > 0
                             && n_exp > 0
