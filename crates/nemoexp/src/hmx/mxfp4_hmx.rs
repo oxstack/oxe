@@ -11,6 +11,8 @@ use oxn::{Buf, NemoMxfp4Args, NemoMxfp4Desc, NemoMxfp4Route};
 use std::time::{Duration, Instant};
 
 const BATCH_E: usize = 16;
+#[cfg(target_os = "linux")]
+const _: () = assert!(BATCH_E == crate::cache::STREAM_SLOTS);
 const MAX_X_ROWS: usize = crate::graph::MAX_PREFILL_BATCH;
 const MAX_R_PER_BATCH: usize = 4096;
 
@@ -223,6 +225,18 @@ fn image_bytes(image: &Image) -> &[u8] {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Legacy,
+    Packed(&'a [u8]),
+    #[cfg(target_os = "linux")]
+    Short,
+    #[cfg(target_os = "linux")]
+    Invalid,
+    #[cfg(target_os = "linux")]
+    Missing,
+}
+
 struct Staging {
     w_buf: Buf,
     io_buf: Buf,
@@ -234,6 +248,7 @@ struct Staging {
     used: [usize; 40],
     compact: u64,
     ring_pairs: u64,
+    fallback: [u64; 3],
     in_place: u64,
     hits: u64,
     pools: usize,
@@ -269,6 +284,7 @@ impl Staging {
             used: [0; 40],
             compact: 0,
             ring_pairs: 0,
+            fallback: [0; 3],
             in_place: 0,
             hits: 0,
             pools,
@@ -286,7 +302,7 @@ impl Staging {
         scratch: usize,
         sweep: &Mxfp4Sweep<'_>,
         bytes: usize,
-        image: Option<&[u8]>,
+        image: Input<'_>,
     ) -> Result<(u32, usize, [u32; 2])> {
         let pair = 2 * bytes;
         let locate = |index: usize| {
@@ -328,7 +344,7 @@ impl Staging {
             }
             dst[..bytes].copy_from_slice(w1);
             dst[bytes..pair].copy_from_slice(w2);
-        } else if image.is_some()
+        } else if !matches!(image, Input::Legacy)
             || !cache.sidecar.as_deref().is_some_and(|pack| {
                 pack.span(key).is_some_and(|span| {
                     span.len == pair
@@ -340,16 +356,25 @@ impl Staging {
             })
         {
             let loaded;
-            let data = if let Some(v) = image {
+            let data = if let Input::Packed(v) = image {
                 self.ring_pairs += 1;
                 v
             } else {
-                loaded = crate::cache::load_hint(
-                    key,
-                    &sweep.weights[id],
-                    shape,
-                    cache.sidecar.as_deref(),
-                )?;
+                let pack = match image {
+                    #[cfg(target_os = "linux")]
+                    Input::Short | Input::Invalid => {
+                        self.fallback[usize::from(matches!(image, Input::Invalid))] += 1;
+                        // Bypass the failed sidecar, including inside Job::load.
+                        None
+                    }
+                    #[cfg(target_os = "linux")]
+                    Input::Missing => {
+                        self.fallback[2] += 1;
+                        cache.sidecar.as_deref()
+                    }
+                    _ => cache.sidecar.as_deref(),
+                };
+                loaded = crate::cache::load_hint(key, &sweep.weights[id], shape, pack)?;
                 image_bytes(&loaded)
             };
             if data.len() != pair {
@@ -383,6 +408,32 @@ pub(crate) struct Mxfp4Experts {
     aux: Option<oxn::linear::NanoAux>,
 }
 
+#[cfg(target_os = "linux")]
+fn open_stream(
+    request: &str,
+    mode: Mode,
+    layout: Layout,
+    open: impl FnOnce() -> std::io::Result<crate::cache::SlabStream>,
+) -> Result<Option<Mutex<crate::cache::SlabStream>>> {
+    if !matches!(request, "1" | "auto") {
+        return Ok(None);
+    }
+    if mode.pools() != 2 || layout.mat_bytes * 2 != crate::cache::SLAB_PAIR_BYTES {
+        if request == "1" {
+            eprintln!("OXE_NEMO_EARLY_SLAB_IO=1 requires two pools and 816-page pairs (got {} pools, {} bytes)",mode.pools(),layout.mat_bytes*2);
+        }
+        return Ok(None);
+    }
+    match open() {
+        Ok(stream) => Ok(Some(Mutex::new(stream))),
+        Err(e) if request == "auto" => {
+            eprintln!("Nano slab io_uring unavailable ({e}), using legacy I/O");
+            Ok(None)
+        }
+        Err(e) => Err(format!("OXE_NEMO_EARLY_SLAB_IO=1: {e}")),
+    }
+}
+
 impl Mxfp4Experts {
     pub fn new(ctx: &NpuCtx, mode: Mode, s: Shape) -> Result<Self> {
         let layout = Layout::new(s)?;
@@ -401,18 +452,17 @@ impl Mxfp4Experts {
             staging,
             #[cfg(target_os = "linux")]
             // Two sessions already budget a full pending batch each.
-            stream: if mode.pools() == 2
-                && layout.mat_bytes * 2 == 816 * 4096
-                && std::env::var("OXE_NEMO_EARLY_SLAB_IO").as_deref() == Ok("1")
-            {
-                let stream = crate::cache::SlabStream::new()
-                    .map_err(|e| format!("Nano slab io_uring: {e}"))?;
-                Some(Mutex::new(stream))
-            } else {
-                None
-            },
+            stream: open_stream(
+                &std::env::var("OXE_NEMO_EARLY_SLAB_IO").unwrap_or_default(),
+                mode, layout, crate::cache::SlabStream::new,
+            )?,
             aux: ctx.nano_aux(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fixed_slots(&self) -> usize {
+        self.stream.as_ref().map_or(0, |r| r.lock().unwrap().fixed)
     }
 
     pub fn append_stats(&self, stats: &mut String) {
@@ -428,12 +478,16 @@ impl Mxfp4Experts {
             }
         }
         let mut counts = [0u64; 4];
+        let mut fallback = [0u64; 3];
         let mut copy = Duration::ZERO;
         let mut wait = Duration::ZERO;
         let mut rpc = Duration::ZERO;
         let mut dsp = 0;
         for slot in &self.staging {
             let Ok(s) = slot.try_lock() else { return };
+            for (sum, n) in fallback.iter_mut().zip(s.fallback) {
+                *sum += n;
+            }
             copy += s.copy_pack;
             wait += s.sync_wait;
             rpc += s.rpc;
@@ -445,6 +499,8 @@ impl Mxfp4Experts {
                 *total += n;
             }
         }
+        let [short, invalid, missing] = fallback;
+        let _=write!(stats," slab_fallback_pairs={} slab_short_pairs={short} slab_invalid_pairs={invalid} slab_missing_pairs={missing}",short+invalid+missing);
         let [hits, in_place, ring, compact] = counts;
         let _ = write!(
             stats,
@@ -595,16 +651,25 @@ impl Mxfp4Sweep<'_> {
                     .zip(cache.sidecar.as_deref())
                     .map(|(batch, pack)| batch.finish(pack));
                 if let Some((r, pack)) = &mut stream {
+                    let pack = *pack;
+                    let staging = &*staging;
+                    let flat = &flat;
                     let jobs = |a: usize, b: usize| {
-                        flat[a..b].iter().filter_map(|&(id, _)| {
-                            if staging.pinned.contains_key(&(layer, id))
-                                || cache.resident(layer, id)
-                            {
-                                return None;
-                            }
-                            let key = layer * cache.shape().experts + id;
-                            Some((key, pack.span(key)?))
-                        })
+                        flat[a..b]
+                            .iter()
+                            .enumerate()
+                            .filter_map(move |(i, &(id, _))| {
+                                if i != 0 && flat[a + i - 1].0 == id {
+                                    return None;
+                                }
+                                if staging.pinned.contains_key(&(layer, id))
+                                    || cache.resident(layer, id)
+                                {
+                                    return None;
+                                }
+                                let key = layer * cache.shape().experts + id;
+                                Some((key, pack.span(key)?))
+                            })
                     };
                     if idx == 0 {
                         r.start(bank, jobs(idx, end)).map_err(|e| e.to_string())?;
@@ -624,12 +689,20 @@ impl Mxfp4Sweep<'_> {
                 #[cfg(target_os = "linux")]
                 let image = if let Some((r, pack)) = &stream {
                     let key = layer * cache.shape().experts + id;
-                    r.get(bank, key).filter(|data| pack.valid(key, data))
+                    match r.get(bank, key) {
+                        Some(data) if pack.valid(key, data) => Input::Packed(data),
+                        Some(_) => Input::Invalid,
+                        None if r.short(bank, key) => Input::Short,
+                        None => Input::Missing,
+                    }
                 } else {
-                    images.as_ref().and_then(|m| m.get(&id)).map(image_bytes)
+                    images
+                        .as_ref()
+                        .and_then(|m| m.get(&id))
+                        .map_or(Input::Legacy, |v| Input::Packed(image_bytes(v)))
                 };
                 #[cfg(not(target_os = "linux"))]
-                let image = None;
+                let image = Input::Legacy;
                 staged[i] = staging.weight(layer, id, i, self, l.mat_bytes, image)?;
             }
             staging.copy_pack += start.elapsed();
@@ -855,6 +928,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn early_stream_policy_and_budget() {
+        let l = Layout::new(crate::NANO).unwrap();
+        assert_eq!(
+            2 * crate::cache::STREAM_SLOTS * crate::cache::SLAB_PAIR_BYTES,
+            2 * 2 * BATCH_E * l.mat_bytes
+        );
+        let denied = || Err(std::io::ErrorKind::PermissionDenied.into());
+        let mode = Mode::Slabs(28);
+        assert!(open_stream("1", mode, l, denied).is_err());
+        assert!(open_stream("auto", mode, l, denied).unwrap().is_none());
+        assert!(open_stream("", mode, l, || panic!()).unwrap().is_none());
+        assert!(open_stream("1", Mode::Slabs(16), l, || panic!())
+            .unwrap()
+            .is_none());
+        assert!(open_stream(
+            "1",
+            mode,
+            Layout {
+                mat_bytes: 128,
+                ..l
+            },
+            || panic!()
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]

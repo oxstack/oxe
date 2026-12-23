@@ -322,16 +322,19 @@ impl Drop for Lease {
 fn buffer_count(budget: usize, bytes: u64) -> usize {
     budget.min((bytes / SIZE as u64) as usize)
 }
-fn buffers(ring: &IoUring, budget: usize) -> Option<Vec<Home>> {
+pub(super) fn memlock_slots() -> usize {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: writable rlimit for the duration of the syscall.
     if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
-        return None;
+        return 0;
     }
-    let n = buffer_count(budget, limit.rlim_cur);
+    buffer_count(usize::MAX, limit.rlim_cur)
+}
+fn buffers(ring: &IoUring, budget: usize) -> Option<Vec<Home>> {
+    let n = budget.min(memlock_slots());
     if n == 0 {
         return None;
     }
@@ -899,7 +902,7 @@ pub(crate) mod slab {
     pub(crate) struct Stream {
         ring: Option<IoUring>,
         banks: [Bank; 2],
-        fixed: usize,
+        pub(crate) fixed: usize,
         pending: usize,
         active: usize,
         pub fixed_pairs: u64,
@@ -909,6 +912,7 @@ pub(crate) mod slab {
     struct Bank {
         data: Option<MmapMut>,
         keys: [Option<usize>; N],
+        short: [bool; N],
         files: [Option<Span>; N],
     }
 
@@ -917,8 +921,20 @@ pub(crate) mod slab {
             Ok(Self {
                 data: Some(MmapMut::map_anon(N * SIZE)?),
                 keys: [None; N],
+                short: [false; N],
                 files: std::array::from_fn(|_| None),
             })
+        }
+    }
+
+    const _: () = assert!(2 * N * SIZE == 102 << 20);
+
+    fn retry(mut enter: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+        loop {
+            match enter() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
         }
     }
 
@@ -937,13 +953,10 @@ pub(crate) mod slab {
                     .cast(),
                 iov_len: SIZE,
             });
-            let mut fixed = iov.len();
-            while fixed > 0 {
-                // SAFETY: the mappings are disjoint, never resized, and outlive the ring.
-                if unsafe { ring.submitter().register_buffers(&iov[..fixed]) }.is_ok() {
-                    break;
-                }
-                fixed /= 2;
+            let mut fixed = iov.len().min(super::memlock_slots());
+            // SAFETY: the mappings are disjoint, never resized, and outlive the ring.
+            if fixed != 0 && unsafe { ring.submitter().register_buffers(&iov[..fixed]) }.is_err() {
+                fixed = 0;
             }
             Ok(Self {
                 ring: Some(ring),
@@ -968,6 +981,8 @@ pub(crate) mod slab {
                 .ok_or_else(|| io::Error::other("retired Nano slab ring"))?;
             let dst = &mut self.banks[bank];
             dst.keys.fill(None);
+            dst.files.fill(None);
+            dst.short.fill(false);
             self.active = bank;
             let mut sq = ring.submission();
             for (i, (key, span)) in jobs.take(N).enumerate() {
@@ -1009,7 +1024,10 @@ pub(crate) mod slab {
             }
             drop(sq);
             if self.pending != 0 {
-                ring.submit()?;
+                if let Err(e) = retry(|| ring.submit()) {
+                    self.retire();
+                    return Err(e);
+                }
             }
             Ok(())
         }
@@ -1024,15 +1042,33 @@ pub(crate) mod slab {
                 if let Some(c) = next {
                     self.pending -= 1;
                     if c.result() != CHUNK as i32 {
-                        self.banks[self.active].keys[c.user_data() as usize] = None;
+                        self.banks[self.active].short[c.user_data() as usize] = true;
                     }
-                } else if let Err(e) = ring.submit_and_wait(1) {
-                    if e.kind() != io::ErrorKind::Interrupted {
-                        return Err(e);
-                    }
+                } else if let Err(e) = retry(|| ring.submit_and_wait(1)) {
+                    self.retire();
+                    return Err(e);
                 }
             }
+            self.banks[self.active].files.fill(None);
             Ok(())
+        }
+
+        fn retire(&mut self) {
+            drop(self.ring.take());
+            // A failed enter leaves the kernel's write progress unknown.
+            let bank = &mut self.banks[self.active];
+            std::mem::forget(bank.data.take());
+            bank.keys.fill(None);
+            bank.files.fill(None);
+            self.pending = 0;
+        }
+
+        pub fn short(&self, bank: usize, key: usize) -> bool {
+            let src = &self.banks[bank];
+            src.keys
+                .iter()
+                .position(|&k| k == Some(key))
+                .is_some_and(|i| src.short[i])
         }
 
         pub fn get(&self, bank: usize, key: usize) -> Option<&[u8]> {
@@ -1041,21 +1077,41 @@ pub(crate) mod slab {
             }
             let src = &self.banks[bank];
             let i = src.keys.iter().position(|&k| k == Some(key))?;
+            if src.short[i] {
+                return None;
+            }
             Some(&src.data.as_ref()?[i * SIZE..(i + 1) * SIZE])
         }
     }
 
     impl Drop for Stream {
         fn drop(&mut self) {
-            if self.finish().is_err() {
-                // As with Flight, quarantine only the still-active mapping on
-                // a fatal enter error. Never recycle a possible kernel destination.
-                drop(self.ring.take());
-                if let Some(map) = self.banks[self.active].data.take() {
-                    std::mem::forget(map);
+            let _ = self.finish();
+            if let Some(ring) = &self.ring {
+                if self.fixed > 0 {
+                    let _ = ring.submitter().unregister_buffers();
                 }
             }
         }
+    }
+
+    #[test]
+    fn retry_interrupted_enter_only() {
+        let mut calls = 0;
+        assert_eq!(
+            retry(|| {
+                calls += 1;
+                if calls <= 16 {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(4)
+                }
+            })
+            .unwrap(),
+            4
+        );
+        assert_eq!(calls, 17);
+        assert!(retry(|| Err(io::ErrorKind::PermissionDenied.into())).is_err());
     }
 
     #[test]
@@ -1094,6 +1150,7 @@ pub(crate) mod slab {
         stream.start(0, [(9, span(0))].into_iter()).unwrap();
         stream.finish().unwrap();
         assert!(stream.get(0, 9).is_none());
+        assert!(stream.short(0, 9));
         assert!(stream.get(0, 5).is_none());
         assert_eq!(stream.fixed_pairs + stream.ordinary_pairs, N as u64 + 2);
         // A cancelled sweep may leave its last lookahead in flight.
@@ -1101,6 +1158,14 @@ pub(crate) mod slab {
         stream.start(1, [(3, span(1))].into_iter()).unwrap();
         stream.start(1, std::iter::empty()).unwrap();
         assert!(stream.get(1, 3).is_none());
+        for i in 0..32 {
+            stream.start(i % 2, [(1, span(0))].into_iter()).unwrap();
+            stream.start(1 - i % 2, std::iter::empty()).unwrap();
+            assert!(stream
+                .banks
+                .iter()
+                .all(|b| b.files.iter().all(Option::is_none)));
+        }
         stream.start(0, [(1, span(0))].into_iter()).unwrap();
         drop(stream);
     }

@@ -64,7 +64,12 @@ continues during the synchronous HMX call. A batch holds at most 16 pairs.
 Each pair has four 816 KiB requests at Nano dimensions.
 The fixed buffer count depends on the locked-memory limit. The counters
 `slab_fixed_pairs` and `slab_ordinary_pairs` count submitted pairs.
-Unregistered requests use ordinary aligned host buffers.
+The slab ring reserves its fixed slots before the phase readers. Unregistered
+requests use ordinary aligned host buffers. Set the option to `auto` for
+legacy I/O on ring setup failure. The default remains off.
+`slab_fallback_pairs` sums short or failed reads (`slab_short_pairs`),
+hash failures (`slab_invalid_pairs`) and absent slots (`slab_missing_pairs`).
+Short and invalid pairs bypass the sidecar for the recovery read.
 On the tested Snapdragon X Elite,
 both fixed-buffer registration and direct reads into a system FastRPC
 allocation failed with EFAULT. The host still copies into RPC memory.

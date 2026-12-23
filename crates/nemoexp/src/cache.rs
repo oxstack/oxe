@@ -9,6 +9,8 @@ use std::time::Instant;
 mod ring;
 #[cfg(all(feature = "npu-prefill", target_os = "linux"))]
 pub(crate) use ring::slab::Stream as SlabStream;
+#[cfg(all(target_os = "linux", feature = "npu-prefill"))]
+pub(crate) const SLAB_PAIR_BYTES: usize = ring::SIZE;
 
 use std::{collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path, sync::Arc};
 // Cache hints are best effort. Only issue whole-file hints at bulk load
@@ -664,6 +666,18 @@ impl Cache {
             Some(plan) => PackCache::configured(plan, s, &io.readers)?,
             None => None,
         };
+        #[cfg(feature = "npu-prefill")]
+        let slab = plan
+            .and_then(|p| p.hmx.as_ref())
+            .and_then(|h| h.mxfp4_experts.as_ref());
+        #[cfg(feature = "npu-prefill")]
+        if std::env::var("OXE_NEMO_EARLY_SLAB_IO").as_deref() == Ok("1") {
+            if slab.is_none() {
+                eprintln!("OXE_NEMO_EARLY_SLAB_IO=1 unavailable: missing MXFP4 HMX pools");
+            } else if sidecar.is_none() {
+                eprintln!("OXE_NEMO_EARLY_SLAB_IO=1 unavailable: missing pack sidecar");
+            }
+        }
         let stride = s.latent * s.hidden / 32 * 34;
         #[cfg(target_os = "linux")]
         let (io, prefill_io) = {
@@ -680,6 +694,12 @@ impl Cache {
                 } else {
                     0
                 };
+                // The plan owns the slab ring before phase readers are created.
+                // Share only the remaining quota across both phase issuers.
+                #[cfg(feature = "npu-prefill")]
+                if let Some(slab) = slab {
+                    budget = budget.min(ring::memlock_slots().saturating_sub(slab.fixed_slots()));
+                }
                 let mut enable = |r: &mut Readers| {
                     // Inherit the phase reader's affinity, including explicit CPU masks.
                     if let Some(reader) = r.readers.install(|| ring::RegisteredReader::new(budget))
