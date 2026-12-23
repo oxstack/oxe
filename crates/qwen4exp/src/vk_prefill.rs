@@ -14,6 +14,7 @@ mod imp {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
 
     use gguf::{GgmlType, TensorInfo};
     use kernels_sys::QType;
@@ -652,6 +653,7 @@ mod imp {
         ok: bool,
         lin: Option<VkLinear>,
         in_flight: bool,
+        pending: Option<(usize, std::thread::JoinHandle<Result<(), String>>)>,
     }
 
     /// Eligible large dense Qwen4-35B trunk projections for Vulkan FP16 compute offload.
@@ -671,11 +673,154 @@ mod imp {
         }
         let k = t.shape[0] as usize;
         let o = t.shape[1] as usize;
-        k >= 2048
+        k <= MAX_ACT_K
+            && o <= MAX_OUT_O
+            && k >= 2048
             && o >= 2048
             && k.is_multiple_of(32)
             && o.is_multiple_of(32)
             && k * o >= 2048 * 4096
+    }
+
+    // Views of host-coherent memory owned by Qwen4VkPrefill. Only the
+    // submission thread starts an upload. Drop joins it before unmapping.
+    struct Upload {
+        file: std::fs::File,
+        offset: u64,
+        tensor: TensorInfo,
+        b: usize,
+        scales: usize,
+    }
+    impl Upload {
+        fn stage(&self, raw: &mut Vec<u8>) -> Result<(), String> {
+            use std::os::unix::fs::FileExt;
+            use std::os::unix::io::AsRawFd;
+            let t = &self.tensor;
+            let n_threads = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4);
+            let (b_base_addr, bs_base_addr) = (self.b, self.scales);
+            let ty = match t.ty {
+                GgmlType::Q8_0 => QType::Q8_0,
+                GgmlType::Q4_K => QType::Q4K,
+                GgmlType::Q5_K => QType::Q5K,
+                GgmlType::Q6_K => QType::Q6K,
+                _ => return Err("unsupported GPU projection".into()),
+            };
+            let k = t.shape[0] as usize;
+            let o = t.shape[1] as usize;
+            let nb = k / 32;
+            let nbytes = ty.row_bytes(k) * o;
+            if !k.is_multiple_of(ty.qk()) || Some(nbytes as u64) != t.checked_bytes() {
+                return Err("invalid GPU weight extent".into());
+            }
+            if raw.len() < nbytes {
+                raw.resize(nbytes, 0);
+            }
+            let f = &self.file;
+            let file_off = self.offset;
+            if file_off
+                .checked_add(nbytes as u64)
+                .is_none_or(|end| end > i64::MAX as u64)
+            {
+                return Err("invalid file range".into());
+            }
+            f.read_exact_at(&mut raw[..nbytes], file_off)
+                .map_err(|e| format!("qwen4-gpu: read {}: {e}", t.name))?;
+            unsafe {
+                libc::posix_fadvise(
+                    f.as_raw_fd(),
+                    file_off as i64,
+                    nbytes as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+            let rb = nbytes / o;
+            let raw_slice = &raw[..nbytes];
+            // Cache-blocked parallel transpose [O, K] -> K-major [K, O] int8 + [K/32, O] f16 scales.
+            // Q8_0 tensors copy their exact int8 codes & f16 scales directly (zero dequant/requant!).
+            std::thread::scope(|s| {
+                for tid in 0..n_threads {
+                    s.spawn(move || {
+                        let r_start = (o * tid / n_threads) & !63usize;
+                        let r_end = if tid + 1 == n_threads {
+                            o
+                        } else {
+                            (o * (tid + 1) / n_threads) & !63usize
+                        };
+                        let dst_b = b_base_addr as *mut i8;
+                        let dst_bs = bs_base_addr as *mut u16;
+                        let mut tile_q = vec![0i8; 64 * k];
+                        let mut tile_s = vec![0u16; 64 * nb];
+                        let mut row_f32 = if ty == QType::Q8_0 {
+                            Vec::new()
+                        } else {
+                            vec![0.0f32; k]
+                        };
+                        let mut r0 = r_start;
+                        while r0 < r_end {
+                            let nr = (r_end - r0).min(64);
+                            for dr in 0..nr {
+                                let r = r0 + dr;
+                                let row_raw = &raw_slice[r * rb..(r + 1) * rb];
+                                let dq = &mut tile_q[dr * k..(dr + 1) * k];
+                                let ds = &mut tile_s[dr * nb..(dr + 1) * nb];
+                                if ty == QType::Q8_0 {
+                                    for blk in 0..nb {
+                                        let bo = blk * 34;
+                                        ds[blk] =
+                                            u16::from_le_bytes([row_raw[bo], row_raw[bo + 1]]);
+                                        for j in 0..32 {
+                                            dq[blk * 32 + j] = row_raw[bo + 2 + j] as i8;
+                                        }
+                                    }
+                                } else {
+                                    kernels_sys::dequantize_row(ty, row_raw, &mut row_f32);
+                                    for blk in 0..nb {
+                                        let sl = &row_f32[blk * 32..(blk + 1) * 32];
+                                        let mut amax = 0.0f32;
+                                        for &v in sl {
+                                            let av = v.abs();
+                                            if av > amax {
+                                                amax = av;
+                                            }
+                                        }
+                                        let d = amax / 127.0;
+                                        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                                        ds[blk] = f32_to_f16(d);
+                                        for j in 0..32 {
+                                            dq[blk * 32 + j] =
+                                                (sl[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                                        }
+                                    }
+                                }
+                            }
+                            // SAFETY: each worker owns disjoint output columns.
+                            // open charged k*o bytes and (k/32)*o scales in
+                            // this slot. No shader or other producer can use
+                            // this bank until the upload has joined.
+                            for kk in 0..k {
+                                for dr in 0..nr {
+                                    unsafe {
+                                        *dst_b.add(kk * o + r0 + dr) = tile_q[dr * k + kk];
+                                    }
+                                }
+                            }
+                            for blk in 0..nb {
+                                for dr in 0..nr {
+                                    unsafe {
+                                        *dst_bs.add(blk * o + r0 + dr) = tile_s[dr * nb + blk];
+                                    }
+                                }
+                            }
+                            r0 += nr;
+                        }
+                    });
+                }
+            });
+
+            Ok(())
+        }
     }
 
     pub struct Qwen4VkPrefill {
@@ -698,6 +843,8 @@ mod imp {
         cb: VkCommandBuffer,
         fence: VkFence,
         linears: HashMap<String, VkLinear>,
+        uploads: Vec<Arc<Upload>>,
+        indices: HashMap<String, usize>,
         bar: SpinBarrier,
         mt: UnsafeCell<MtState>,
         failed: AtomicBool,
@@ -714,7 +861,14 @@ mod imp {
 
     impl Drop for Qwen4VkPrefill {
         fn drop(&mut self) {
+            let state = self.mt.get_mut();
+            if let Some((_, task)) = state.pending.take() {
+                let _ = task.join();
+            }
             unsafe {
+                if state.in_flight {
+                    (self.f.vkWaitForFences)(self.dev, 1, &self.fence, 1, u64::MAX);
+                }
                 (self.f.vkDestroyFence)(self.dev, self.fence, null());
                 (self.f.vkDestroyCommandPool)(self.dev, self.cpool, null());
                 (self.f.vkDestroyDescriptorPool)(self.dev, self.dpool, null());
@@ -1143,6 +1297,8 @@ mod imp {
                 cb,
                 fence,
                 linears: HashMap::new(),
+                uploads: Vec::new(),
+                indices: HashMap::new(),
                 bar: SpinBarrier::default(),
                 mt: UnsafeCell::new(MtState::default()),
                 failed: AtomicBool::new(false),
@@ -1163,9 +1319,6 @@ mod imp {
             min_tokens: usize,
             tri_mode: bool,
         ) -> Result<Box<Self>, String> {
-            use std::os::unix::fs::FileExt;
-            use std::os::unix::io::AsRawFd;
-
             let mut candidates: Vec<(usize, &TensorInfo)> = weights
                 .tensors
                 .iter()
@@ -1198,18 +1351,43 @@ mod imp {
             let mut total_bs = 0usize;
             let mut max_b = 0usize;
             let mut max_bs = 0usize;
-            for (shard, t) in candidates {
+            let count = candidates.len();
+            for &(shard, t) in &candidates {
                 let k = t.shape[0] as usize;
                 let o = t.shape[1] as usize;
                 let b_bytes = (k * o).next_multiple_of(256);
                 let bs_bytes = ((k / 32) * o * 2).next_multiple_of(256);
-                if total_b + b_bytes + total_bs + bs_bytes <= budget_bytes {
+                max_b = max_b.max(b_bytes);
+                max_bs = max_bs.max(bs_bytes);
+                if total_b + b_bytes + total_bs + bs_bytes <= budget_bytes.min(u32::MAX as usize) {
                     selected.push((shard, t, total_b, total_bs));
                     total_b += b_bytes;
                     total_bs += bs_bytes;
-                    max_b = max_b.max(b_bytes);
-                    max_bs = max_bs.max(bs_bytes);
                 }
+            }
+            let streamed = selected.len() < count && 2 * (max_b + max_bs) <= budget_bytes;
+            if streamed {
+                // Predict the following block in graph order. A different
+                // callback order forces a synchronous refill after the join.
+                candidates.sort_by_key(|(_, t)| {
+                    let layer = t
+                        .name
+                        .split('.')
+                        .nth(1)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(usize::MAX);
+                    (
+                        layer,
+                        t.name.ends_with("_out.weight") || t.name.ends_with("_output.weight"),
+                    )
+                });
+                selected = candidates
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (shard, t))| (shard, t, i % 2 * max_b, i % 2 * max_bs))
+                    .collect();
+                total_b = 2 * max_b;
+                total_bs = 2 * max_bs;
             }
             if selected.is_empty() {
                 return Err("qwen4-gpu: budget too small for any dense tensor".into());
@@ -1217,128 +1395,39 @@ mod imp {
 
             let mut eng = Box::new(unsafe {
                 Self::init_device(
-                    total_b as VkDeviceSize,
+                    (if streamed { max_b } else { total_b }) as VkDeviceSize,
                     max_b as VkDeviceSize,
-                    total_bs as VkDeviceSize,
+                    (if streamed { max_bs } else { total_bs }) as VkDeviceSize,
                     max_bs as VkDeviceSize,
                     min_tokens,
                 )?
             });
             let b_base_addr = eng.buf_b.ptr as usize;
             let bs_base_addr = eng.buf_bs.ptr as usize;
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(1, 16);
+
             let mut raw = Vec::<u8>::new();
 
             for (shard, t, b_off, bs_off) in selected {
-                let ty = match t.ty {
-                    GgmlType::Q8_0 => QType::Q8_0,
-                    GgmlType::Q4_K => QType::Q4K,
-                    GgmlType::Q5_K => QType::Q5K,
-                    GgmlType::Q6_K => QType::Q6K,
-                    _ => continue,
-                };
                 let k = t.shape[0] as usize;
                 let o = t.shape[1] as usize;
-                let nb = k / 32;
-                let nbytes = t.bytes() as usize;
-                if raw.len() < nbytes {
-                    raw.resize(nbytes, 0);
+                let src = &weights.files[shard];
+                let upload = Upload {
+                    file: src.file().try_clone().map_err(|e| e.to_string())?,
+                    offset: src
+                        .header
+                        .data_offset
+                        .checked_add(t.offset)
+                        .ok_or("weight offset overflow")?,
+                    tensor: t.clone(),
+                    b: b_base_addr + b_off,
+                    scales: bs_base_addr + bs_off,
+                };
+                if streamed {
+                    eng.indices.insert(t.name.clone(), eng.uploads.len());
+                    eng.uploads.push(Arc::new(upload));
+                } else {
+                    upload.stage(&mut raw)?;
                 }
-                let f = weights.files[shard].file();
-                let file_off = weights.files[shard].header.data_offset + t.offset;
-                f.read_exact_at(&mut raw[..nbytes], file_off)
-                    .map_err(|e| format!("qwen4-gpu: read {}: {e}", t.name))?;
-                unsafe {
-                    libc::posix_fadvise(
-                        f.as_raw_fd(),
-                        file_off as i64,
-                        nbytes as i64,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
-                }
-                let rb = nbytes / o;
-                let raw_slice = &raw[..nbytes];
-                // Cache-blocked parallel transpose [O, K] -> K-major [K, O] int8 + [K/32, O] f16 scales.
-                // Q8_0 tensors copy their exact int8 codes & f16 scales directly (zero dequant/requant!).
-                std::thread::scope(|s| {
-                    for tid in 0..n_threads {
-                        s.spawn(move || {
-                            let r_start = (o * tid / n_threads) & !63usize;
-                            let r_end = if tid + 1 == n_threads {
-                                o
-                            } else {
-                                (o * (tid + 1) / n_threads) & !63usize
-                            };
-                            let dst_b = (b_base_addr + b_off) as *mut i8;
-                            let dst_bs = (bs_base_addr + bs_off) as *mut u16;
-                            let mut tile_q = vec![0i8; 64 * k];
-                            let mut tile_s = vec![0u16; 64 * nb];
-                            let mut row_f32 = if ty == QType::Q8_0 {
-                                Vec::new()
-                            } else {
-                                vec![0.0f32; k]
-                            };
-                            let mut r0 = r_start;
-                            while r0 < r_end {
-                                let nr = (r_end - r0).min(64);
-                                for dr in 0..nr {
-                                    let r = r0 + dr;
-                                    let row_raw = &raw_slice[r * rb..(r + 1) * rb];
-                                    let dq = &mut tile_q[dr * k..(dr + 1) * k];
-                                    let ds = &mut tile_s[dr * nb..(dr + 1) * nb];
-                                    if ty == QType::Q8_0 {
-                                        for blk in 0..nb {
-                                            let bo = blk * 34;
-                                            ds[blk] =
-                                                u16::from_le_bytes([row_raw[bo], row_raw[bo + 1]]);
-                                            for j in 0..32 {
-                                                dq[blk * 32 + j] = row_raw[bo + 2 + j] as i8;
-                                            }
-                                        }
-                                    } else {
-                                        kernels_sys::dequantize_row(ty, row_raw, &mut row_f32);
-                                        for blk in 0..nb {
-                                            let sl = &row_f32[blk * 32..(blk + 1) * 32];
-                                            let mut amax = 0.0f32;
-                                            for &v in sl {
-                                                let av = v.abs();
-                                                if av > amax {
-                                                    amax = av;
-                                                }
-                                            }
-                                            let d = amax / 127.0;
-                                            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
-                                            ds[blk] = f32_to_f16(d);
-                                            for j in 0..32 {
-                                                dq[blk * 32 + j] =
-                                                    (sl[j] * inv).round().clamp(-127.0, 127.0)
-                                                        as i8;
-                                            }
-                                        }
-                                    }
-                                }
-                                for kk in 0..k {
-                                    for dr in 0..nr {
-                                        unsafe {
-                                            *dst_b.add(kk * o + r0 + dr) = tile_q[dr * k + kk];
-                                        }
-                                    }
-                                }
-                                for blk in 0..nb {
-                                    for dr in 0..nr {
-                                        unsafe {
-                                            *dst_bs.add(blk * o + r0 + dr) = tile_s[dr * nb + blk];
-                                        }
-                                    }
-                                }
-                                r0 += nr;
-                            }
-                        });
-                    }
-                });
                 eng.linears.insert(
                     t.name.clone(),
                     VkLinear {
@@ -1464,7 +1553,8 @@ mod imp {
         ) -> Result<(), String> {
             if ith == 0 {
                 let st = unsafe { &mut *self.mt.get() };
-                if self.failed.load(Ordering::Acquire)
+                if st.in_flight
+                    || self.failed.load(Ordering::Acquire)
                     || t > MAX_ACT_ROWS
                     || k > MAX_ACT_K
                     || o > MAX_OUT_O
@@ -1473,6 +1563,18 @@ mod imp {
                     st.lin = None;
                 } else if let Some(&lin) = self.linears.get(name) {
                     st.ok = lin.k == k && lin.o == o;
+                    if st.ok {
+                        if let Some(&index) = self.indices.get(name) {
+                            let hit = st.pending.take().is_some_and(|(i, task)| {
+                                matches!(task.join(), Ok(Ok(()))) && i == index
+                            });
+                            // Previous wait_mt retired the old reader. Never
+                            // consume a partial or mispredicted weight slab.
+                            if !hit {
+                                st.ok = self.uploads[index].stage(&mut Vec::new()).is_ok();
+                            }
+                        }
+                    }
                     st.lin = if st.ok { Some(lin) } else { None };
                 } else {
                     st.ok = false;
@@ -1491,7 +1593,18 @@ mod imp {
                 let st = unsafe { &mut *self.mt.get() };
                 let lin = st.lin.unwrap();
                 match unsafe { self.submit_linear(lin, t) } {
-                    Ok(()) => st.in_flight = true,
+                    Ok(()) => {
+                        st.in_flight = true;
+                        if let Some(&i) = self.indices.get(name) {
+                            if let Some(next) = self.uploads.get(i + 1) {
+                                let next = Arc::clone(next);
+                                st.pending = std::thread::Builder::new()
+                                    .spawn(move || next.stage(&mut Vec::new()))
+                                    .ok()
+                                    .map(|task| (i + 1, task));
+                            }
+                        }
+                    }
                     Err(_) => {
                         st.ok = false;
                         st.in_flight = false;
@@ -1606,6 +1719,45 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn alternating_uploads_preserve_q8_and_reject_short_reads() {
+            use std::io::Write;
+            let mut codes = [[0i8; 64 * 32]; 2];
+            let mut scales = [[0u16; 64]; 2];
+            for i in 0..5 {
+                let bank = i % 2;
+                let mut file = tempfile::tempfile().unwrap();
+                for row in 0..64 {
+                    file.write_all(&(row as u16).to_le_bytes()).unwrap();
+                    file.write_all(&[i as u8 + row; 32]).unwrap();
+                }
+                let upload = Upload {
+                    file,
+                    offset: 0,
+                    tensor: TensorInfo {
+                        name: "blk.1.attn_q.weight".into(),
+                        ty: GgmlType::Q8_0,
+                        shape: vec![32, 64],
+                        offset: 0,
+                    },
+                    b: codes[bank].as_mut_ptr() as usize,
+                    scales: scales[bank].as_mut_ptr() as usize,
+                };
+                upload.stage(&mut Vec::new()).unwrap();
+                for col in codes[bank].as_chunks::<64>().0 {
+                    for (j, &x) in col.iter().enumerate() {
+                        assert_eq!(x, (i + j) as i8);
+                        assert_eq!(scales[bank][j], j as u16);
+                        if i > 0 {
+                            assert_eq!(codes[1 - bank][j], (i - 1 + j) as i8);
+                        }
+                    }
+                }
+                upload.file.set_len(1).unwrap();
+                assert!(upload.stage(&mut Vec::new()).is_err());
+            }
+        }
 
         #[test]
         fn vk_fp16_gemm_matches_f32_with_outliers() {

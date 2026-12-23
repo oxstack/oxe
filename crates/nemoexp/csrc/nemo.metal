@@ -159,6 +159,9 @@ kernel void nemo_down(device const Route *routes [[buffer(0)]], constant uint4 &
             device const uchar4 *p=(device const uchar4*)(sc+blocks+b*16*d);
             #pragma unroll 8
             for (uint j=0;j<32;++j) {
+                // Extreme exponents can overflow before multiplication
+                // by zero. Preserve the dense IEEE result in that case.
+                if (h[b*32+j]==0.f && all(e<=uchar4(252))) continue;
                 uchar4 c=(p[j*(d/8)+off]>>(i%8>=4 ? 4 : 0))&15;
                 float4 w=float4(lut[c.x],lut[c.y],lut[c.z],lut[c.w]);
                 sums+=((2*w)*scale)*h[b*32+j];
@@ -172,8 +175,10 @@ kernel void nemo_down(device const Route *routes [[buffer(0)]], constant uint4 &
         for (uint b=0;b<n;++b) {
             device const uchar *v=sc+(i*n+b)*17;
             #pragma unroll
-            for (uint j=0;j<32;++j)
+            for (uint j=0;j<32;++j) {
+                if (h[b*32+j]==0.f && v[0]<=252) continue;
                 sum+=mx(v[0],(v[1+j%16]>>(4*(j/16)))&15)*h[b*32+j];
+            }
         }
     } else {
         uint off=i/32*16+i%16;
@@ -181,8 +186,10 @@ kernel void nemo_down(device const Route *routes [[buffer(0)]], constant uint4 &
             uchar e=sc[b*d+i];
             device const uchar *p=sc+blocks+b*16*d+off;
             #pragma unroll
-            for (uint j=0;j<32;++j)
+            for (uint j=0;j<32;++j) {
+                if (h[b*32+j]==0.f && e<=252) continue;
                 sum+=mx(e,(p[j*(d/2)]>>(i%32>=16 ? 4 : 0))&15)*h[b*32+j];
+            }
         }
     }
     partials[id.y*d+i]=sum*r.weight;

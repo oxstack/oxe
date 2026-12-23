@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod calibrate;
 pub mod config;
+pub mod layer_stream;
 pub mod memory;
 pub mod plan;
 pub mod receipt;

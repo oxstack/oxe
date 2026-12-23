@@ -268,9 +268,10 @@ fn scan(rows: &[[Block; N]], q: &[Query; N], dst: &mut [f32]) {
 
 // Read complete four-row tiles in their stored basis. The query receives
 // Nemo's matching rotation for Q4/Q5 before the signed FWHT.
-fn unpack(m: &Matrix, row: usize, w: &mut [f32; D]) {
+fn unpack(m: &Matrix, row: usize, w: &mut [f32]) {
     if !m.supports_subset() {
-        m.row(row, &mut w[..m.cols]);
+        let n = w.len().min(m.cols);
+        m.row(row, &mut w[..n]);
         return;
     }
     let r = row % 4;
@@ -290,7 +291,7 @@ fn unpack(m: &Matrix, row: usize, w: &mut [f32; D]) {
                 *v = scale * f32::from(a);
             }
         } else if let Some(planes) = &m.q5_planes {
-            planes.unpack_row(row, &mut w[..m.cols]);
+            planes.unpack_row(row, w);
             return;
         } else {
             let five = m.policy == MatrixPolicy::Q5Had;
@@ -406,6 +407,7 @@ const COARSE_K: usize = 128;
 const COARSE_BYTES: usize = crate::NANO.vocab * (size_of::<signs::Bits>() + 2 + 4) + 32768;
 
 enum Rows {
+    Partial(usize),
     Lloyd(Vec<[Block; N]>),
     Coarse {
         bits: Vec<signs::Bits>,
@@ -468,6 +470,30 @@ impl Screen {
             && std::env::var("OXE_NEMO_MTP_ADAPTIVE_VOCAB").is_ok_and(|v| v != "0" && v != "32768");
         if adaptive {
             return Ok(None);
+        }
+        if let Ok(raw) = std::env::var("OXE_NEMO_MTP_STAGE1_K") {
+            let trimmed = raw.trim();
+            if !trimmed.eq_ignore_ascii_case("off") {
+                let width = trimmed
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&k| k > 0 && k < D && k.is_multiple_of(32))
+                    .ok_or("invalid partial MTP width")?;
+                let n = std::env::var("OXE_NEMO_DRAFT_VOCAB")
+                    .map_or(Ok(32768), |s| s.parse::<usize>())
+                    .map_err(|_| "invalid draft vocab")?;
+                let n = if n == 0 {
+                    crate::NANO.vocab
+                } else {
+                    n.min(crate::NANO.vocab)
+                };
+                let n = plan.latin.as_ref().map_or(n, |v| v.prefix(n).len());
+                if n <= 32 {
+                    return Ok(None);
+                }
+                charge((n * 4 + 32768) as u64)?;
+                return Ok(Some(Self::with_rows(Rows::Partial(width), n, 32)));
+            }
         }
         if let Some(auto) = auto {
             let overridden = std::env::var_os("OXE_NEMO_MTP_2BIT_SCREEN").is_some()
@@ -561,6 +587,27 @@ impl Screen {
             crate::rotation::rotate(&mut v);
         }
         match &self.rows {
+            Rows::Partial(width) => {
+                let width = *width;
+                crate::dispatch::chunks(&mut self.scores, 256, 1, |i, out| {
+                    let mut w = [0.; D];
+                    for (j, score) in out.iter_mut().enumerate() {
+                        #[cfg(nemo_block_asm)]
+                        if !m.supports_subset()
+                            && m.native_projection(
+                                i * 256 + j,
+                                width,
+                                std::slice::from_ref(x),
+                                std::slice::from_mut(score),
+                            )
+                        {
+                            continue;
+                        }
+                        unpack(m, i * 256 + j, &mut w[..width]);
+                        *score = Matrix::native_dot(&w[..width], &v[..width]);
+                    }
+                });
+            }
             Rows::Lloyd(rows) => {
                 let q = std::array::from_fn(|j| prepare(&v.as_chunks::<64>().0[j]));
                 crate::dispatch::chunks(&mut self.scores, 256, 1, |i, out| {
@@ -675,6 +722,70 @@ mod tests {
             });
         m
     }
+    #[test]
+    fn partial_recall_and_work() {
+        let n = 512;
+        let m = bf16(n, 75);
+        let mut x = vec![0.; D];
+        Rng(35).gaussian(&mut x[..D / 2]);
+        let full = m.apply(&vec![x.clone()]).pop().unwrap();
+        let mut ranked: Vec<_> = (0..n).collect();
+        ranked.sort_by(|&a, &b| full[b].total_cmp(&full[a]));
+        let mut screen = Screen::with_rows(Rows::Partial(D / 2), n, 32);
+        let (id, _) = screen.winner(&m, &x).unwrap();
+        assert_eq!(id as usize, ranked[0]);
+        assert_eq!(&screen.ids[..32], &ranked[..32]);
+        // Native heads rescore individual rows. Compare weight elements, not wall time.
+        assert!(n * (D / 2) + 32 * D < n * D);
+    }
+
+    #[test]
+    #[ignore = "timed synthetic draft benchmark, run alone"]
+    fn partial_benchmark() {
+        let n = 8192;
+        let m = bf16(n, 33);
+        let mut x = vec![0.; D];
+        let mut rng = Rng(37);
+        let mut screen = Screen::with_rows(Rows::Partial(D / 2), n, 32);
+        let mut elapsed = [Vec::new(), Vec::new()];
+        let mut hits = [0usize; 2];
+        for i in 0..33 {
+            rng.gaussian(&mut x);
+            let start = Instant::now();
+            let full = m.project(
+                &q8::Shared::new(std::slice::from_ref(&x)),
+                n,
+                &mut Default::default(),
+            );
+            let baseline = start.elapsed();
+            let start = Instant::now();
+            let (id, _) = screen.winner(&m, &x).unwrap();
+            let partial = start.elapsed();
+            if i == 0 {
+                continue;
+            }
+            elapsed[0].push(baseline);
+            elapsed[1].push(partial);
+            hits[0] += usize::from(check(&screen, &full[0], id));
+            let mut ranked: Vec<_> = (0..n).collect();
+            ranked.select_nth_unstable_by(32, |&a, &b| full[0][b].total_cmp(&full[0][a]));
+            hits[1] += screen.ids[..32]
+                .iter()
+                .filter(|id| ranked[..32].contains(id))
+                .count();
+        }
+        let [dense, partial] = elapsed.map(|mut v| {
+            v.sort();
+            v[16].as_secs_f64()
+        });
+        eprintln!(
+            "synthetic BF16, n={n}, top1={}/32 top32={}/1024, median speedup={:.3}x",
+            hits[0],
+            hits[1],
+            dense / partial
+        );
+    }
+
     #[test]
     fn simd_parity() {
         let mut state = 37u32;
@@ -826,6 +937,9 @@ mod tests {
                 n,
                 &mut Default::default(),
             );
+            let mut partial = Screen::with_rows(Rows::Partial(D / 2), n, 32);
+            let (id, _) = partial.winner(&m, &x).unwrap();
+            check(&partial, &full[0], id);
             for (k, coarse) in [(8, false), (128, false), (256, false), (128, true)] {
                 let mut screen = if coarse {
                     Screen::new_coarse(&m, k)

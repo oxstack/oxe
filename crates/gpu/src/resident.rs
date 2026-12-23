@@ -20,7 +20,7 @@ impl Drop for Context {
         unsafe { self.instance.destroy_instance(None) }
     }
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Buffer {
     handle: vk::Buffer,
     mem: vk::DeviceMemory,
@@ -555,11 +555,22 @@ fn triple_block(src: &[u8], dst: &mut [u8]) {
     dst[210..].fill(0);
 }
 
-// The final six MiniCPM5 MoE layers share one set of staging buffers.
+// MiniCPM5 starts with a dense layer. Routed layers 1 through 27 alternate banks.
 // Preserve expert numbers so that the router and combine need no remapping.
+fn bank_key(name: &str, key: &str) -> Result<(u32, String)> {
+    Ok((
+        name.split('.')
+            .nth(1)
+            .ok_or("missing layer")?
+            .parse::<u32>()?
+            % 2,
+        key.to_owned(),
+    ))
+}
+const STREAM_ROWS: u32 = 64;
 fn streamed_projection(name: &str) -> Option<&str> {
     let (layer, suffix) = name.strip_prefix("blk.")?.split_once('.')?;
-    ((22..28).contains(&layer.parse::<u32>().ok()?)
+    ((1..28).contains(&layer.parse::<u32>().ok()?)
         && matches!(
             suffix,
             "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight"
@@ -568,7 +579,9 @@ fn streamed_projection(name: &str) -> Option<&str> {
 }
 #[derive(Default)]
 struct Streaming {
-    slots: HashMap<String, usize>,
+    #[cfg(target_os = "linux")]
+    direct: Option<std::fs::File>,
+    slots: HashMap<(u32, String), usize>,
     layers: HashMap<u32, Vec<(usize, String)>>,
 }
 struct Chunk<'a> {
@@ -579,7 +592,7 @@ struct Chunk<'a> {
     save: bool,
 }
 
-// A prompt has at most five chunks and six staged layers. At a cut
+// A prompt has at most five chunks per staged layer. At a cut
 // immediately before router projection only X and Y are live. Every
 // chunk finishes the same layer before the staging slot is overwritten.
 // Preserve causal order within each stage, including ragged final rows.
@@ -589,7 +602,7 @@ fn schedule<'a>(
     stream: Option<&Streaming>,
 ) -> Result<Vec<Chunk<'a>>> {
     let mut cuts = Vec::new();
-    if let Some(stream) = stream.filter(|_| rows > BATCH) {
+    if let Some(stream) = stream.filter(|_| rows >= STREAM_ROWS) {
         for (i, pass) in passes.iter().enumerate() {
             if matches!(pass.op, Op::Mat { dst: SCORES, .. })
                 && stream.layers.contains_key(&pass.kv)
@@ -612,8 +625,8 @@ fn schedule<'a>(
                 start,
                 passes: &passes[lo..hi],
                 upload: layer.filter(|_| start == 0),
-                restore: lo != 0,
-                save: hi != passes.len(),
+                restore: rows > BATCH && lo != 0,
+                save: rows > BATCH && hi != passes.len(),
             });
         }
     }
@@ -621,11 +634,17 @@ fn schedule<'a>(
 }
 
 impl Streaming {
-    fn stage(&self, g: &Gpu, file: &gguf::Gguf, kv: u32, count: u32) -> Result<()> {
-        let mut used = [count > BATCH; 160];
-        let scratch = &g.buffers[0];
-        let d = &g.device;
-        if count <= BATCH {
+    fn stage(
+        &self,
+        d: &Device,
+        buffers: &[Buffer],
+        file: &gguf::Gguf,
+        kv: u32,
+        count: u32,
+    ) -> Result<()> {
+        let mut used = [count >= STREAM_ROWS; 160];
+        let scratch = &buffers[0];
+        if count < STREAM_ROWS {
             // SAFETY: the preceding router submission has completed with a host
             // read barrier. PICKS has 32 floats per row for at most BATCH rows.
             unsafe {
@@ -650,13 +669,33 @@ impl Streaming {
         for (slot, name) in &self.layers[&kv] {
             let t = file.header.tensor(name).ok_or("missing expert")?;
             let data = file.tensor_data(t);
-            let b = &g.buffers[*slot];
+            let b = &buffers[*slot];
             let stride = data.len() / 160;
             // SAFETY: tensor() validates the 160-expert geometry and byte
             // length against the slot. The fence also retires prior readers.
             unsafe {
                 let ptr = d.map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?;
                 let dst = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), data.len());
+                #[cfg(target_os = "linux")]
+                if let Some(direct) = self.direct.as_ref().filter(|_| count >= STREAM_ROWS) {
+                    use std::os::unix::fs::FileExt;
+                    // GGUF validation bounds the entire tensor. Unmap even
+                    // on a failed or short read before propagating errors.
+                    let read = file
+                        .header
+                        .data_offset
+                        .checked_add(t.offset)
+                        .ok_or_else(|| std::io::Error::other("tensor offset overflow"))
+                        .and_then(|off| {
+                            oxe_core::layer_stream::read_exact_at(dst, off, |first, part, pos| {
+                                let src = if first { direct } else { file.file() };
+                                src.read_at(part, pos)
+                            })
+                        });
+                    d.unmap_memory(b.mem);
+                    read?;
+                    continue;
+                }
                 for ((from, to), selected) in data
                     .chunks_exact(stride)
                     .zip(dst.chunks_exact_mut(stride))
@@ -727,7 +766,10 @@ impl Builder<'_> {
             if dims.last() != Some(&160) || dims.len() != 3 || !matches!(format, 12 | 14) {
                 return Err("invalid streamed tensor".into());
             }
-            let slot = *stream.slots.get(key).ok_or("missing expert slot")?;
+            let slot = *stream
+                .slots
+                .get(&bank_key(name, key)?)
+                .ok_or("missing expert slot")?;
             if self.g.buffers[slot].size < u64::from(length) {
                 return Err("short expert slot".into());
             }
@@ -906,6 +948,7 @@ fn profile(mini: bool) -> (u32, u32, u32, u32, u32) {
 /// Isolated approximate context. A failed recording or submission poisons it.
 pub struct Resident {
     gpu: Gpu,
+    stream_ledger: oxe_core::receipt::CriticalPathLedger,
     stream: Option<(gguf::Gguf, Streaming)>,
     passes: Vec<Pass>,
     vocab: u32,
@@ -940,12 +983,16 @@ impl Resident {
         let mut stream = Streaming::default();
         let mut target = Self::build(
             &file,
-            budget.min(7680 << 20),
+            budget,
             false,
             false,
             Some(&mut stream),
             Default::default(),
         )?;
+        #[cfg(target_os = "linux")]
+        {
+            stream.direct = oxe_core::layer_stream::direct_reader(file.file()).ok();
+        }
         target.stream = Some((file, stream));
         Ok(target)
     }
@@ -1044,7 +1091,7 @@ impl Resident {
             .iter()
             .try_fold(scratch + cache, |sum, t| {
                 if let Some(key) = streamed_projection(&t.name).filter(|_| stream.is_some()) {
-                    let size = staged.entry(key).or_insert(0u64);
+                    let size = staged.entry(bank_key(&t.name, key).ok()?).or_insert(0u64);
                     let extra = t.bytes().saturating_sub(*size);
                     *size = (*size).max(t.bytes());
                     return sum.checked_add(extra);
@@ -1074,7 +1121,7 @@ impl Resident {
             // Down projections mix Q4_K and Q6_K across layers. Allocate
             // the maximum size charged by the preflight for each projection.
             for (key, size) in staged {
-                stream.slots.insert(key.to_owned(), gpu.alloc(size, None)?);
+                stream.slots.insert(key, gpu.alloc(size, None)?);
             }
         }
         let passes = Builder {
@@ -1096,6 +1143,7 @@ impl Resident {
             len: 0,
             failed: false,
             submits: 0,
+            stream_ledger: Default::default(),
             profile: false,
             fused: false,
             tap_stride: 0,
@@ -1113,9 +1161,13 @@ impl Resident {
             self.gpu.buffers.iter().map(|b| b.size).sum(),
         )
     }
+    /// Staging and overlap for the most recent streamed prefill.
+    pub fn stream_ledger(&self) -> oxe_core::receipt::CriticalPathLedger {
+        self.stream_ledger
+    }
     pub fn submissions_for(&self, rows: usize) -> usize {
         self.stream.as_ref().map_or(1, |(_, stream)| {
-            stream.layers.len() + usize::from(rows <= BATCH as usize)
+            stream.layers.len() + usize::from(rows < STREAM_ROWS as usize)
         })
     }
     pub fn truncate(&mut self, len: u32) {
@@ -1344,236 +1396,278 @@ impl Resident {
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, g.queries, 0);
             }
             let stream = self.stream.as_ref().map(|(_, stream)| stream);
-            for chunk in schedule(&self.passes, rows, stream)? {
-                let start = chunk.start;
-                if let (Some(kv), Some((file, stream))) = (chunk.upload, &self.stream) {
-                    if chunk.restore {
-                        submit(&mut self.submits)?;
-                        begin()?;
-                    }
-                    stream.stage(g, file, kv, rows)?;
-                }
-                let checkpoint = |restore| Pass {
-                    op: Op::Checkpoint { restore },
-                    ..chunk.passes[0]
-                };
-                let restore = chunk.restore.then(|| checkpoint(true));
-                let save = chunk.save.then(|| checkpoint(false));
-                let count = (rows - start).min(BATCH);
-                let grouped = can_group && count >= 16;
-                let height = match count {
-                    0..=127 => 8,
-                    128..=255 => 16,
-                    _ => 32,
-                };
-                for pass in restore.iter().chain(chunk.passes).chain(save.iter()) {
-                    if let Some((file, stream)) = self.stream.as_ref().filter(|(_, stream)| {
-                        rows <= BATCH
-                            && matches!(pass.op, Op::Mat { dst: PANEL, .. })
-                            && stream.layers.contains_key(&pass.kv)
-                    }) {
-                        submit(&mut self.submits)?;
-                        stream.stage(g, file, pass.kv, count)?;
-                        begin()?;
-                    }
-                    let mut op = pass.op;
-                    let mut skip = 0;
-                    let (nx, ny, nz) = match &mut op {
-                        Op::Checkpoint { .. } => (2048 / g.width, count, 1),
-                        Op::Pack8(_) => (16, count, 1),
-                        Op::Pack16(..) => {
-                            skip = count;
-                            (4, count.div_ceil(2), 1)
-                        }
-                        Op::Capture(d, ..) => (*d / 32, count, 1),
-                        Op::Clear if grouped => (5, 1, 1),
-                        Op::Bucket(tile) if grouped => {
-                            *tile = height;
-                            (1, 1, 1)
-                        }
-                        Op::Gather if grouped => (64, count, 16),
-                        Op::Clear | Op::Gather | Op::Bucket(_) => continue,
-                        Op::Mat {
-                            n,
-                            src,
-                            dst,
-                            tile,
-                            cooperative,
-                            ..
-                        } if grouped && matches!(*dst, PANEL | MIX) => {
-                            *cooperative = true;
-                            *tile = height;
-                            if *dst == PANEL {
-                                *src = GATHER;
-                            }
-                            (*n / 16, (count * 16).div_ceil(height) + 160, 1)
-                        }
-                        Op::Quant { d, block, .. } => (*d / *block, count, 1),
-                        Op::Tap(..) => (3072 / g.width, count, 1),
-                        Op::Embed(d, _) => (*d / g.width, count, 1),
-                        Op::Mat {
-                            n,
-                            dst,
-                            pair,
-                            tile,
-                            fmt,
-                            cooperative,
-                            ..
-                        } => {
-                            let routed = matches!(*dst, MIX | PANEL);
-                            let head = *dst == LOGITS;
-                            if head && start + count < rows {
-                                continue;
-                            }
-                            if head && !all {
-                                skip = count - 1;
-                            }
-                            let batch = count - skip;
-                            let packed = matches!(*fmt, VECTOR | TRIPLES | EIGHT);
-                            *cooperative = !greedy
-                                && g.cooperative
-                                && !routed
-                                && batch.is_multiple_of(8)
-                                && (packed || matches!(*fmt, 12 | 14));
-                            // Paired gate/up has twice the live accumulators. A 64-row
-                            // pair spills on G14G and exceeds the shared epilogue.
-                            *tile = if greedy {
-                                1
-                            } else if *cooperative && batch.is_multiple_of(64) && !*pair {
-                                64
-                            } else if *cooperative && batch.is_multiple_of(32) {
-                                32
-                            } else if !routed
-                                && (packed || *cooperative)
-                                && batch.is_multiple_of(16)
+            let chunks = schedule(&self.passes, rows, stream)?;
+            let per_layer = rows.div_ceil(BATCH) as usize;
+            let groups = chunks.len() / per_layer;
+            // Only copy handles. Pipeline construction may mutate the cache
+            // while the uploader maps the other bank's coherent allocations.
+            let buffers = if stream.is_some() {
+                g.buffers.clone()
+            } else {
+                Vec::new()
+            };
+            let mut streamer = oxe_core::layer_stream::LayerStreamer::from_banks([1u32, 0]);
+            let mut ledger = Default::default();
+            streamer.run(
+                groups,
+                &Default::default(),
+                &mut ledger,
+                |i, bank| {
+                    if let (Some(kv), Some((file, stream))) =
+                        (chunks[i * per_layer].upload, &self.stream)
+                    {
+                        for (_, name) in &stream.layers[&kv] {
+                            if bank_key(name, "")
+                                .map_err(|e| std::io::Error::other(e.to_string()))?
+                                .0
+                                != *bank
                             {
-                                16
-                            } else if !routed && batch.is_multiple_of(8) {
-                                8
-                            } else {
-                                1
-                            };
-                            let split = if *n > 65535 { 4 } else { 1 };
-                            let columns = if *cooperative {
-                                16
-                            } else if !packed || routed {
-                                1
-                            } else if *tile > 1 {
-                                g.width
-                            } else if *pair {
-                                2
-                            } else {
-                                4
-                            };
-                            (
-                                *n / split / columns,
-                                batch / *tile,
-                                if routed { 16 } else { split },
-                            )
-                        }
-                        Op::Norm { grouped: g, .. } => {
-                            *g = grouped;
-                            (1, count, 1)
-                        }
-                        Op::Route(_, bucket) => {
-                            *bucket = grouped;
-                            (1, count, 1)
-                        }
-                        Op::Rope { heads, .. } => (*heads * 64 / g.width, count, 1),
-                        Op::Attend { heads, kv, gated }
-                            if !greedy && g.width == 32 && count.is_multiple_of(4) =>
-                        {
-                            let grid = (*heads, count / 4, 1);
-                            op = Op::Flash {
-                                heads: *heads,
-                                kv: *kv,
-                                gated: *gated,
-                            };
-                            grid
-                        }
-                        Op::Flash { .. } => unreachable!(),
-                        Op::Attend { heads, .. } => (*heads, count, 1),
-                    };
-                    // Group independent row folds only for the packed decode shader.
-                    // A ragged width can always use the one-row oracle.
-                    let group = if greedy
-                        && matches!(
-                            op,
-                            Op::Mat {
-                                fmt: VECTOR | TRIPLES | EIGHT,
-                                ..
+                                return Err(std::io::Error::other("out of order router"));
                             }
-                        ) {
-                        if self.fused && ny <= 8 {
-                            ny
-                        } else {
-                            1 << ny.trailing_zeros().min(2)
                         }
-                    } else {
-                        1
-                    };
-                    let ny = ny / group;
-                    let pipe = g.pipeline(op, group)?;
-                    let args = [self.len + start, skip, pass.kv];
-                    let bytes = std::slice::from_raw_parts(args.as_ptr().cast(), 12);
-                    // Q, K, V and the optional attention gate consume the
-                    // same norm and write disjoint regions. The barrier at
-                    // Q covers their inputs, and RoPE waits for all four.
-                    if !matches!(op, Op::Mat { dst: K | V | G, .. }) {
-                        d.cmd_pipeline_barrier(
-                            cmd,
-                            COMPUTE,
-                            COMPUTE,
-                            vk::DependencyFlags::empty(),
-                            &[vk::MemoryBarrier::default()
-                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                                .dst_access_mask(
-                                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                                )],
-                            &[],
-                            &[],
-                        );
+                        stream
+                            .stage(&d, &buffers, file, kv, rows)
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
                     }
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
-                    d.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        g.layout,
-                        0,
-                        &[pass.set],
-                        &[],
-                    );
-                    d.cmd_push_constants(cmd, g.layout, STAGE, 0, bytes);
-                    d.cmd_dispatch(cmd, nx, ny, nz);
-                    if self.profile {
-                        stages.push(match op {
-                            Op::Mat { dst, src, .. } => match dst {
-                                Q | K | V | G => "qkv",
-                                H => "gate_up",
-                                R if src == H => "down",
-                                R => "attention_output",
-                                LOGITS => "head",
-                                _ => "experts",
-                            },
-                            Op::Pack8(_) | Op::Pack16(..) => "kv",
-                            Op::Checkpoint { .. } | Op::Tap(..) | Op::Capture(..) => "tap",
-                            Op::Quant { .. } => "quant",
-                            Op::Norm { .. } => "norm",
-                            Op::Rope { .. } => "rope",
-                            Op::Flash { .. } | Op::Attend { .. } => "attention",
-                            Op::Embed(..) => "embed",
-                            Op::Clear | Op::Gather | Op::Bucket(_) | Op::Route(..) => "router",
-                        });
-                        d.cmd_write_timestamp(
-                            cmd,
-                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                            g.queries,
-                            stages.len() as u32,
-                        );
+                    Ok(())
+                },
+                |i, _| -> Result<()> {
+                    if i > 0 {
+                        begin()?;
                     }
-                }
+                    for chunk in &chunks[i * per_layer..][..per_layer] {
+                        let start = chunk.start;
+                        let checkpoint = |restore| Pass {
+                            op: Op::Checkpoint { restore },
+                            ..chunk.passes[0]
+                        };
+                        let restore = chunk.restore.then(|| checkpoint(true));
+                        let save = chunk.save.then(|| checkpoint(false));
+                        let count = (rows - start).min(BATCH);
+                        let grouped = can_group && count >= 16;
+                        let height = match count {
+                            0..=127 => 8,
+                            128..=255 => 16,
+                            _ => 32,
+                        };
+                        for pass in restore.iter().chain(chunk.passes).chain(save.iter()) {
+                            if let Some((file, stream)) =
+                                self.stream.as_ref().filter(|(_, stream)| {
+                                    rows < STREAM_ROWS
+                                        && matches!(pass.op, Op::Mat { dst: PANEL, .. })
+                                        && stream.layers.contains_key(&pass.kv)
+                                })
+                            {
+                                submit(&mut self.submits)?;
+                                stream.stage(&d, &buffers, file, pass.kv, count)?;
+                                begin()?;
+                            }
+                            let mut op = pass.op;
+                            let mut skip = 0;
+                            let (nx, ny, nz) = match &mut op {
+                                Op::Checkpoint { .. } => (2048 / g.width, count, 1),
+                                Op::Pack8(_) => (16, count, 1),
+                                Op::Pack16(..) => {
+                                    skip = count;
+                                    (4, count.div_ceil(2), 1)
+                                }
+                                Op::Capture(d, ..) => (*d / 32, count, 1),
+                                Op::Clear if grouped => (5, 1, 1),
+                                Op::Bucket(tile) if grouped => {
+                                    *tile = height;
+                                    (1, 1, 1)
+                                }
+                                Op::Gather if grouped => (64, count, 16),
+                                Op::Clear | Op::Gather | Op::Bucket(_) => continue,
+                                Op::Mat {
+                                    n,
+                                    src,
+                                    dst,
+                                    tile,
+                                    cooperative,
+                                    ..
+                                } if grouped && matches!(*dst, PANEL | MIX) => {
+                                    *cooperative = true;
+                                    *tile = height;
+                                    if *dst == PANEL {
+                                        *src = GATHER;
+                                    }
+                                    (*n / 16, (count * 16).div_ceil(height) + 160, 1)
+                                }
+                                Op::Quant { d, block, .. } => (*d / *block, count, 1),
+                                Op::Tap(..) => (3072 / g.width, count, 1),
+                                Op::Embed(d, _) => (*d / g.width, count, 1),
+                                Op::Mat {
+                                    n,
+                                    dst,
+                                    pair,
+                                    tile,
+                                    fmt,
+                                    cooperative,
+                                    ..
+                                } => {
+                                    let routed = matches!(*dst, MIX | PANEL);
+                                    let head = *dst == LOGITS;
+                                    if head && start + count < rows {
+                                        continue;
+                                    }
+                                    if head && !all {
+                                        skip = count - 1;
+                                    }
+                                    let batch = count - skip;
+                                    let packed = matches!(*fmt, VECTOR | TRIPLES | EIGHT);
+                                    *cooperative = !greedy
+                                        && g.cooperative
+                                        && !routed
+                                        && batch.is_multiple_of(8)
+                                        && (packed || matches!(*fmt, 12 | 14));
+                                    // Paired gate/up has twice the live accumulators. A 64-row
+                                    // pair spills on G14G and exceeds the shared epilogue.
+                                    *tile = if greedy {
+                                        1
+                                    } else if *cooperative && batch.is_multiple_of(64) && !*pair {
+                                        64
+                                    } else if *cooperative && batch.is_multiple_of(32) {
+                                        32
+                                    } else if !routed
+                                        && (packed || *cooperative)
+                                        && batch.is_multiple_of(16)
+                                    {
+                                        16
+                                    } else if !routed && batch.is_multiple_of(8) {
+                                        8
+                                    } else {
+                                        1
+                                    };
+                                    let split = if *n > 65535 { 4 } else { 1 };
+                                    let columns = if *cooperative {
+                                        16
+                                    } else if !packed || routed {
+                                        1
+                                    } else if *tile > 1 {
+                                        g.width
+                                    } else if *pair {
+                                        2
+                                    } else {
+                                        4
+                                    };
+                                    (
+                                        *n / split / columns,
+                                        batch / *tile,
+                                        if routed { 16 } else { split },
+                                    )
+                                }
+                                Op::Norm { grouped: g, .. } => {
+                                    *g = grouped;
+                                    (1, count, 1)
+                                }
+                                Op::Route(_, bucket) => {
+                                    *bucket = grouped;
+                                    (1, count, 1)
+                                }
+                                Op::Rope { heads, .. } => (*heads * 64 / g.width, count, 1),
+                                Op::Attend { heads, kv, gated }
+                                    if !greedy && g.width == 32 && count.is_multiple_of(4) =>
+                                {
+                                    let grid = (*heads, count / 4, 1);
+                                    op = Op::Flash {
+                                        heads: *heads,
+                                        kv: *kv,
+                                        gated: *gated,
+                                    };
+                                    grid
+                                }
+                                Op::Flash { .. } => unreachable!(),
+                                Op::Attend { heads, .. } => (*heads, count, 1),
+                            };
+                            // Group independent row folds only for the packed decode shader.
+                            // A ragged width can always use the one-row oracle.
+                            let group = if greedy
+                                && matches!(
+                                    op,
+                                    Op::Mat {
+                                        fmt: VECTOR | TRIPLES | EIGHT,
+                                        ..
+                                    }
+                                ) {
+                                if self.fused && ny <= 8 {
+                                    ny
+                                } else {
+                                    1 << ny.trailing_zeros().min(2)
+                                }
+                            } else {
+                                1
+                            };
+                            let ny = ny / group;
+                            let pipe = g.pipeline(op, group)?;
+                            let args = [self.len + start, skip, pass.kv];
+                            let bytes = std::slice::from_raw_parts(args.as_ptr().cast(), 12);
+                            // Q, K, V and the optional attention gate consume the
+                            // same norm and write disjoint regions. The barrier at
+                            // Q covers their inputs, and RoPE waits for all four.
+                            if !matches!(op, Op::Mat { dst: K | V | G, .. }) {
+                                d.cmd_pipeline_barrier(
+                                    cmd,
+                                    COMPUTE,
+                                    COMPUTE,
+                                    vk::DependencyFlags::empty(),
+                                    &[vk::MemoryBarrier::default()
+                                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                        .dst_access_mask(
+                                            vk::AccessFlags::SHADER_READ
+                                                | vk::AccessFlags::SHADER_WRITE,
+                                        )],
+                                    &[],
+                                    &[],
+                                );
+                            }
+                            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+                            d.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                g.layout,
+                                0,
+                                &[pass.set],
+                                &[],
+                            );
+                            d.cmd_push_constants(cmd, g.layout, STAGE, 0, bytes);
+                            d.cmd_dispatch(cmd, nx, ny, nz);
+                            if self.profile {
+                                stages.push(match op {
+                                    Op::Mat { dst, src, .. } => match dst {
+                                        Q | K | V | G => "qkv",
+                                        H => "gate_up",
+                                        R if src == H => "down",
+                                        R => "attention_output",
+                                        LOGITS => "head",
+                                        _ => "experts",
+                                    },
+                                    Op::Pack8(_) | Op::Pack16(..) => "kv",
+                                    Op::Checkpoint { .. } | Op::Tap(..) | Op::Capture(..) => "tap",
+                                    Op::Quant { .. } => "quant",
+                                    Op::Norm { .. } => "norm",
+                                    Op::Rope { .. } => "rope",
+                                    Op::Flash { .. } | Op::Attend { .. } => "attention",
+                                    Op::Embed(..) => "embed",
+                                    Op::Clear | Op::Gather | Op::Bucket(_) | Op::Route(..) => {
+                                        "router"
+                                    }
+                                });
+                                d.cmd_write_timestamp(
+                                    cmd,
+                                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                    g.queries,
+                                    stages.len() as u32,
+                                );
+                            }
+                        }
+                    }
+                    submit(&mut self.submits)
+                },
+            )?;
+            if stream.is_some() && rows >= STREAM_ROWS {
+                self.stream_ledger = ledger;
             }
-            submit(&mut self.submits)?;
             if self.profile {
                 let mut times = vec![0u64; stages.len() + 1];
                 d.get_query_pool_results(
@@ -2067,6 +2161,7 @@ mod tests {
             len: 0,
             failed: false,
             submits: 0,
+            stream_ledger: Default::default(),
             profile: false,
             fused: false,
             tap_stride: 0,
@@ -2205,7 +2300,7 @@ mod tests {
             kv: 0,
         };
         let mut passes = vec![prefix];
-        for kv in 22..28 {
+        for kv in 1..28 {
             stream.layers.insert(kv, vec![]);
             passes.push(Pass {
                 op: Op::Mat {
@@ -2222,21 +2317,21 @@ mod tests {
                 ..prefix
             });
         }
-        for rows in [1, 512, 513, 2048, 2559, 2560] {
+        for rows in [1, 63, 64, 512, 513, 2048, 2559, 2560] {
             let chunks = schedule(&passes, rows, Some(&stream)).unwrap();
             let uploads: Vec<_> = chunks.iter().filter_map(|c| c.upload).collect();
-            if rows <= super::BATCH {
+            if rows < STREAM_ROWS {
                 assert!(uploads.is_empty());
             } else {
-                assert_eq!(uploads, (22..28).collect::<Vec<_>>());
+                assert_eq!(uploads, (1..28).collect::<Vec<_>>());
             }
             for start in (0..rows).step_by(super::BATCH as usize) {
                 let mut cursor = 0;
                 for chunk in chunks.iter().filter(|c| c.start == start) {
-                    assert_eq!(chunk.restore, cursor != 0);
+                    assert_eq!(chunk.restore, rows > super::BATCH && cursor != 0);
                     assert!(std::ptr::eq(&chunk.passes[0], &passes[cursor]));
                     cursor += chunk.passes.len();
-                    assert_eq!(chunk.save, cursor != passes.len());
+                    assert_eq!(chunk.save, rows > super::BATCH && cursor != passes.len());
                 }
                 assert_eq!(cursor, passes.len());
             }
@@ -2244,8 +2339,8 @@ mod tests {
         assert_eq!(schedule(&passes, CTX, None).unwrap().len(), 5);
     }
     #[test]
-    fn only_tail_experts_reuse_staging() {
-        for layer in 0..28 {
+    fn all_experts_reuse_alternating_banks() {
+        for layer in 1..28 {
             for key in [
                 "ffn_gate_exps.weight",
                 "ffn_up_exps.weight",
@@ -2253,7 +2348,7 @@ mod tests {
             ] {
                 assert_eq!(
                     streamed_projection(&format!("blk.{layer}.{key}")),
-                    (layer >= 22).then_some(key)
+                    Some(key)
                 );
             }
             assert_eq!(
