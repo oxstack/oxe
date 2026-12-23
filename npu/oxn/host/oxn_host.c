@@ -346,6 +346,10 @@ void oxn_host_prefill(struct oxn_host *h, int active) {
 #endif
 }
 
+static int tile_op(uint32_t op) {
+    return op == OXN_OP_BF16_GEMM || op == OXN_OP_FITQ2_GEMM || op == OXN_OP_FITQ2_MOE;
+}
+
 static int check_rsp(int si, uint32_t op, int rc, const struct oxn_rsp *rsp, char *err, size_t errlen) {
     if (rc || rsp->status || rsp->magic != OXN_MAGIC || rsp->op != op) {
         const int code = rsp->status ? rsp->status : rc;
@@ -359,6 +363,7 @@ static int check_rsp(int si, uint32_t op, int rc, const struct oxn_rsp *rsp, cha
             ((e == OXN_E_BAD_OP && op != OXN_OP_MMAP && op != OXN_OP_MUNMAP && op != OXN_OP_RESMODE) ||
              (op == OXN_OP_VTCM_DRAFT && e == OXN_E_VDRAFT_ARGS) ||
              (op == OXN_OP_NEMO_GDP && e == OXN_E_NEMO_GDP_ARGS) ||
+             (tile_op(op) && e == OXN_E_MODE_ARGS) ||
              (op == OXN_OP_K1 && e == OXN_E_K1_ARGS) ||
              (op == OXN_OP_DMATEST && e == OXN_E_DMATEST_ARGS) ||
              (op == OXN_OP_BATCH && e == OXN_E_BATCH_ARGS) ||
@@ -406,6 +411,46 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
     return check_rsp(si, op, rc, rsp, err, errlen);
 }
 
+/* Mirror op_fitq2's wire bounds. MoE descriptor contents are checked
+ * on the DSP before execution. */
+static int valid_tile(const struct oxn_sess *s, uint32_t op, const uint32_t *a, int na) {
+    if (na != 8) return 0;
+    unsigned m = a[3], k = a[4], n = a[5], code = a[6], mode = a[7];
+    int moe = op == OXN_OP_FITQ2_MOE;
+    if (!(s->caps & (moe ? OXN_CAP_FITQ2_MOE : OXN_CAP_FITQ2_GEMM))) return 0;
+    unsigned need[3];
+    int bf = op == OXN_OP_BF16_GEMM;
+    if (bf) {
+        if (!m || m > 2048 || !k || k > 8192 || !n || n > 8192 || ((m | k | n) & 31) ||
+            k * n > (32u << 20) || (code & 127) || code > (64u << 20) - n * k * 2 || mode > 2)
+            return 0;
+        need[0] = m * k * 4;
+        need[1] = code + n * k * 2;
+        need[2] = m * n * 4;
+    } else if (moe) {
+        if (!m || m > 32 || !k || k > 2048 || (k & 127) || !n || n > 512 || (n & 127) ||
+            (code & 3) || code >= (64u << 20) || mode > 15)
+            return 0;
+        need[0] = 256;
+        need[1] = code + 1;
+        need[2] = 1;
+    } else {
+        /* Bounds also keep twice the centred raw result within signed 32 bits. */
+        if (!m || (m & 63) || m > 2048 || !k || (k & 127) || k > 8192 || !n || (n & 31) || n > 8192 ||
+            !((code >= 3 && code <= 8) || code == 12 || code == 16) || mode > 3 || ((mode & 1) && (n & 127)))
+            return 0;
+        need[0] = m * k + m * k / 32 + ((mode & 1) ? m * k / 32 + 4 + 4 * n + n / 8 : 0);
+        need[1] = k * n * code / 16;
+        need[2] = m * n * 4;
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        if (a[i] >= s->nbuf || s->sv[a[i]].bytes < need[i]) return 0;
+        for (unsigned j = 0; j < i; ++j)
+            if (s->bufs[a[i]].fd == s->bufs[a[j]].fd) return 0;
+    }
+    return !s->bufs[a[2]].borrowed_readonly;
+}
+
 /* Local argument validation shared by checked_cmd and oxn_host_stream_submit. */
 static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na,
                         char * err, size_t errlen) {
@@ -413,6 +458,8 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
     if (h->s[si].inflight) return fail(NULL, err, errlen, "stream command still in flight");
     if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(NULL, err, errlen, "cmd: bad argument count %d", na);
     if (op == OXN_OP_STREAM) return fail(NULL, err, errlen, "stream setup is internal");
+    if (tile_op(op) && !valid_tile(&h->s[si], op, a, na))
+        return fail(NULL, err, errlen, "invalid tile command or read-only output");
     if (op == OXN_OP_CERT_INT) {
         if (na != 3 || !(h->s[si].caps & OXN_CAP_CERT_INT) || !a[2] || a[2] > 64 ||
             a[0] >= h->s[si].nbuf || a[1] >= h->s[si].nbuf || a[0] == a[1] ||
@@ -670,7 +717,7 @@ int oxn_host_stream_submit(struct oxn_host *h, int session, uint32_t op, const u
     if (!s->stream_enabled || !s->ring) { set_err(err, errlen, "stream_submit: stream not active"); return -2; }
     if (s->inflight) { set_err(err, errlen, "stream_submit: command already in flight"); return -2; }
     if (!stream_eligible(op)) { set_err(err, errlen, "stream_submit: op %u not stream-eligible", (unsigned)op); return -2; }
-    if (validate_cmd(h, session, op, a, na, err, errlen)) return -1;
+    if (validate_cmd(h, session, op, a, na, err, errlen)) return tile_op(op) ? -2 : -1;
     struct oxn_cmd c;
     memset(&c, 0, sizeof c);
     c.op = op;

@@ -104,10 +104,37 @@ struct Panel {
     cols: usize,
 }
 pub struct Plan {
+    scales: Vec<u32>,
+    commands: Vec<ash::vk::CommandBuffer>,
     shape: Shape,
     mode: Mode,
     panels: Vec<Panel>,
     width: usize,
+}
+
+/// Reuse a scale upload without comparing N words on each submission.
+/// The immutable borrow prevents edits or allocator reuse until this
+/// handle is dropped. Other slices still go through the usual bit check.
+pub struct ResidentPlan<'a> {
+    plan: &'a mut Plan,
+    scales: &'a [f32],
+    uploaded: bool,
+}
+
+impl ResidentPlan<'_> {
+    pub fn submit_async(
+        &mut self,
+        rows: usize,
+        x: &Input<'_>,
+        prechecked: bool,
+    ) -> R<PendingBatch<'_>> {
+        let same = std::ptr::eq(self.scales, x.s_row);
+        let reuse = self.uploaded && same;
+        self.uploaded = false;
+        let pending = self.plan.submit(rows, x, prechecked, reuse)?;
+        self.uploaded = same;
+        Ok(pending)
+    }
 }
 
 impl Plan {
@@ -176,7 +203,7 @@ impl Plan {
             let kernel_for = |batch: usize| {
                 let rows = if batch == 1 {
                     1
-                } else if batch >= 8 && n >= 65536 {
+                } else if (batch >= 8 && n >= 65536) || (batch >= 16 && n >= 4096) {
                     8
                 } else {
                     4
@@ -230,6 +257,8 @@ impl Plan {
         let input = &panels[0].queue.buffers[1];
         unsafe { input.mapped.unwrap().as_ptr().write_bytes(0, input.len) };
         Ok(Self {
+            scales: Vec::new(),
+            commands: Vec::with_capacity(panels.len()),
             shape,
             mode,
             panels,
@@ -242,6 +271,14 @@ impl Plan {
     pub fn weight_bytes(&self) -> usize {
         self.panels.iter().map(|p| p.queue.buffers[0].len).sum()
     }
+    /// Bind immutable scales for repeated calls. Upload is lazy.
+    pub fn resident<'a>(&'a mut self, scales: &'a [f32]) -> ResidentPlan<'a> {
+        ResidentPlan {
+            plan: self,
+            scales,
+            uploaded: false,
+        }
+    }
     /// Use a plan with shape.m=64 for all six dispatch sizes. Prechecked
     /// callers guarantee exact per-block sums (verified in debug builds).
     pub fn submit_async(
@@ -249,6 +286,16 @@ impl Plan {
         rows: usize,
         x: &Input<'_>,
         prechecked: bool,
+    ) -> R<PendingBatch<'_>> {
+        self.submit(rows, x, prechecked, false)
+    }
+
+    fn submit(
+        &mut self,
+        rows: usize,
+        x: &Input<'_>,
+        prechecked: bool,
+        reuse: bool,
     ) -> R<PendingBatch<'_>> {
         let Shape { m, k, n, .. } = self.shape;
         if rows == 0 || rows > m {
@@ -261,7 +308,7 @@ impl Plan {
             || x.alpha_b.len() != mb
             || x.s_row.len() != n
             || !x.unit.is_finite()
-            || !x.alpha_b.iter().chain(x.s_row).all(|v| v.is_finite())
+            || !x.alpha_b.iter().all(|v| v.is_finite())
             || self.panels.iter().any(|p| p.queue.failed)
         {
             return Err("invalid FITQ input or failed queue".into());
@@ -299,29 +346,57 @@ impl Plan {
             x.unit.to_bits(),
             self.width as _,
         ]);
-        for (dst, s) in data[6..6 + n].iter_mut().zip(x.s_row) {
-            *dst = s.to_bits()
+        // Keep a CPU shadow to avoid slow reads from Vulkan memory. Compare
+        // bits including signed zero, so fresh slices and in-place edits are equivalent.
+        // SAFETY: f32 and u32 have identical alignment and size, and all
+        // bit patterns are valid u32. The immutable borrow ends here.
+        let scales = unsafe { std::slice::from_raw_parts(x.s_row.as_ptr().cast::<u32>(), n) };
+        if !reuse && self.scales != scales {
+            if !x.s_row.iter().all(|v| v.is_finite()) {
+                return Err("invalid FITQ scale".into());
+            }
+            data[6..6 + n].copy_from_slice(scales);
+            self.scales.clear();
+            self.scales.extend_from_slice(scales);
         }
         for (i, a) in x.a_i8.as_chunks::<128>().0.iter().enumerate() {
             let d = &mut data[6 + n + 34 * i..];
             d[0] = x.sum_a[i] as u32;
             d[1] = x.alpha_b[i].to_bits();
-            for (dst, w) in d[2..].iter_mut().zip(a.as_chunks::<4>().0) {
+            // SAFETY: on little-endian targets the 32 initialized words
+            // have exactly the byte layout consumed by dotPacked4x8EXT.
+            #[cfg(target_endian = "little")]
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.as_ptr(), d[2..34].as_mut_ptr().cast(), 128);
+            }
+            #[cfg(target_endian = "big")]
+            for (dst, w) in d[2..34].iter_mut().zip(a.as_chunks::<4>().0) {
                 *dst = u32::from_le_bytes(w.map(|v| v as u8))
             }
         }
-        let mut pending = PendingBatch {
+        // All panels use queue zero of the same family, share a read-only
+        // input and write disjoint outputs. One fence covers the entire batch.
+        self.commands.clear();
+        self.commands.extend(self.panels.iter().map(|p| {
+            let q = &p.queue;
+            q.variants.get(index).map_or(q.cmd, |slot| slot.1)
+        }));
+        let q = &mut self.panels[0].queue;
+        q.failed = true;
+        let submits = [ash::vk::SubmitInfo::default().command_buffers(&self.commands)];
+        // SAFETY: Plan exclusively owns every command, buffer and queue.
+        // Only a completed fence clears failed and allows input reuse.
+        unsafe {
+            q.device
+                .reset_fences(&[q.done])
+                .and_then(|_| q.device.queue_submit(q.queue, &submits, q.done))
+                .map_err(|e| format!("FITQ submit: {e:?}"))?;
+        }
+        Ok(PendingBatch {
             plan: self,
             rows,
-            submitted: 0,
-        };
-        for panel in &mut pending.plan.panels {
-            let q = &mut panel.queue;
-            let cmd = q.variants.get(index).map_or(q.cmd, |slot| slot.1);
-            q.submit_cmd(cmd)?;
-            pending.submitted += 1;
-        }
-        Ok(pending)
+            submitted: true,
+        })
     }
 }
 const BUCKETS: [usize; 6] = [1, 4, 8, 16, 32, 64];
@@ -331,7 +406,7 @@ fn bucket(m: usize) -> usize {
 pub struct PendingBatch<'a> {
     plan: &'a mut Plan,
     rows: usize,
-    submitted: usize,
+    submitted: bool,
 }
 impl Drop for PendingBatch<'_> {
     fn drop(&mut self) {
@@ -340,14 +415,10 @@ impl Drop for PendingBatch<'_> {
 }
 impl PendingBatch<'_> {
     fn drain(&mut self) -> R<()> {
-        let mut status = Ok(());
-        for p in &mut self.plan.panels[..self.submitted] {
-            if let Err(e) = p.queue.wait() {
-                status = Err(e)
-            }
+        if std::mem::take(&mut self.submitted) {
+            self.plan.panels[0].queue.wait()?;
         }
-        self.submitted = 0;
-        status
+        Ok(())
     }
     pub fn finish(mut self, mut out: Output<'_>) -> R<()> {
         self.drain()?;

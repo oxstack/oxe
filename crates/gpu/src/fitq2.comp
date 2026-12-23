@@ -23,7 +23,7 @@ uint windowAt(uint base, uint t) {
     uint i = (end-1)/32;
     uint shift = (-end)&31;
     uint x = w[base+i] >> shift;
-    if (shift!=0) x |= w[base+(i+2*B-1)%(2*B)] << (32-shift);
+    if (shift!=0) x |= w[base+(i == 0u ? 2u*B-1u : i-1u)] << (32-shift);
     return B==6 ? x & 0xffffffu : x;
 }
 #endif

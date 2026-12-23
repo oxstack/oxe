@@ -24,6 +24,10 @@ STRIP:
  adr x27,Ldispatch
  ldrsw x8,[x27,w4,uxtw #2]
  add x27,x27,x8
+ // Initialize v24..v30 once. The decoder, dot and correction loops
+ // preserve these registers across all phases and K blocks.
+ blr x27
+ mov x27,x7
  // Denominators 2 and 256 have exact binary reciprocals.
  ldr w8,[x22,#32]
  scvtf s7,w8
@@ -35,11 +39,24 @@ Lblock:
  mul x26,x26,x3
  mov x16,x23
  movi v0.16b,#0
+ // Each scratch row is 64 bytes. Clear pairs without stepping
+ // outside the final odd-sized strip.
+ tbz x26,#0,1f
+ stp q0,q0,[x16]
+ stp q0,q0,[x16,#32]
+ add x16,x16,#64
 1:
- stp q0,q0,[x16],32
- stp q0,q0,[x16],32
+ lsr x26,x26,#1
+ cbz x26,3f
+2:
+ stp q0,q0,[x16]
+ stp q0,q0,[x16,#32]
+ stp q0,q0,[x16,#64]
+ stp q0,q0,[x16,#96]
+ add x16,x16,#128
  subs x26,x26,#1
- b.ne 1b
+ b.ne 2b
+3:
 #ifdef PACKED_MM
  // Phase-major scratch, 16 tokens maximum. Walk each pair once.
  mov x8,x20
@@ -47,12 +64,16 @@ Lblock:
  lsr x10,x3,#1
  cbz x10,3f
 2:
- .irp phase,0,1,2,3,4,5,6,7
- ldr q0,[x8,#(16*\phase)]
- ldur q1,[x8,#(136+16*\phase)]
+ add x11,x8,#136
+ .irp phase,0,2,4,6
+ ldp q0,q2,[x8,#(16*\phase)]
+ ldp q1,q3,[x11,#(16*\phase)]
  zip1 v4.2d,v0.2d,v1.2d
  zip2 v5.2d,v0.2d,v1.2d
+ zip1 v6.2d,v2.2d,v3.2d
+ zip2 v7.2d,v2.2d,v3.2d
  stp q4,q5,[x9,#(256*\phase-1024)]
+ stp q6,q7,[x9,#(256*\phase-768)]
  .endr
  add x8,x8,#272
  add x9,x9,#32
@@ -67,6 +88,11 @@ Lblock:
  .endr
 4:
 #endif
+ // Plain8 is row-major. Consume all 128 bytes of each row before
+ // moving across columns to avoid revisiting strided cache lines.
+ adr x8,Lplain
+ cmp x27,x8
+ b.eq Lplain_block
  mov x25,#0
 Lphase:
  mov x16,x23
@@ -90,6 +116,31 @@ Ltile:
  add x25,x25,#16
  cmp x25,#128
  b.ne Lphase
+ b Lcorrect
+Lplain_block:
+ mov x16,x23
+ mov x28,x19
+ ldp x26,x17,[x22]
+Lplain_tile:
+ mov x25,#0
+Lplain_phase:
+ add x0,x28,x25
+ mov x2,x16
+#ifdef PACKED_MM
+ add x1,sp,x25,lsl #4
+#else
+ add x1,x20,x25
+#endif
+ bl Lplain
+ add x25,x25,#16
+ cmp x25,#128
+ b.ne Lplain_phase
+ add x28,x28,x17
+ add x16,x16,x3,lsl #6
+ subs x26,x26,#1
+ b.ne Lplain_tile
+ add x19,x19,#128
+Lcorrect:
 
  // Apply the exact integer centre correction before FP32 conversion.
  ldr x17,[x22,#24]
@@ -121,25 +172,37 @@ Ltwo:
  ldr x26,[x22]
  mov x16,x15
 Lpair_column:
- .irp off,0,16,32,48
- ldr q3,[x16,#\off]
- ldr q4,[x16,#(64+\off)]
- ldr q18,[x9,#\off]
- ldr q19,[x13,#\off]
+ .irp off,0,32
+ ldp q3,q20,[x16,#\off]
+ ldp q4,q21,[x16,#(64+\off)]
+ ldp q18,q22,[x9,#\off]
+ ldp q19,q23,[x13,#\off]
  uzp1 v5.4s,v3.4s,v4.4s
  uzp2 v6.4s,v3.4s,v4.4s
+ uzp1 v3.4s,v20.4s,v21.4s
+ uzp2 v4.4s,v20.4s,v21.4s
  mul v5.4s,v5.4s,v1.4s
  mul v6.4s,v6.4s,v1.4s
+ mul v3.4s,v3.4s,v1.4s
+ mul v4.4s,v4.4s,v1.4s
  add v5.4s,v5.4s,v2.4s
  add v6.4s,v6.4s,v17.4s
+ add v3.4s,v3.4s,v2.4s
+ add v4.4s,v4.4s,v17.4s
  scvtf v5.4s,v5.4s
  scvtf v6.4s,v6.4s
+ scvtf v3.4s,v3.4s
+ scvtf v4.4s,v4.4s
  fmul v5.4s,v5.4s,v0.s[0]
  fmul v6.4s,v6.4s,v16.s[0]
+ fmul v3.4s,v3.4s,v0.s[0]
+ fmul v4.4s,v4.4s,v16.s[0]
  fadd v18.4s,v18.4s,v5.4s
  fadd v19.4s,v19.4s,v6.4s
- str q18,[x9,#\off]
- str q19,[x13,#\off]
+ fadd v22.4s,v22.4s,v3.4s
+ fadd v23.4s,v23.4s,v4.4s
+ stp q18,q22,[x9,#\off]
+ stp q19,q23,[x13,#\off]
  .endr
  add x16,x16,x3,lsl #6
  add x9,x9,#64
@@ -164,15 +227,20 @@ Lsingle_row:
  mul w11,w11,w7
  dup v2.4s,w11
 Lcolumn:
- .irp off,0,16,32,48
- ldr q3,[x16,#\off]
- ldr q4,[x9,#\off]
+ .irp off,0,32
+ ldp q3,q5,[x16,#\off]
+ ldp q4,q6,[x9,#\off]
  mul v3.4s,v3.4s,v1.4s
+ mul v5.4s,v5.4s,v1.4s
  add v3.4s,v3.4s,v2.4s
+ add v5.4s,v5.4s,v2.4s
  scvtf v3.4s,v3.4s
+ scvtf v5.4s,v5.4s
  fmul v3.4s,v3.4s,v0.s[0]
+ fmul v5.4s,v5.4s,v0.s[0]
  fadd v4.4s,v4.4s,v3.4s
- str q4,[x9,#\off]
+ fadd v6.4s,v6.4s,v5.4s
+ stp q4,q6,[x9,#\off]
  .endr
  add x16,x16,x3,lsl #6
  add x9,x9,#64
