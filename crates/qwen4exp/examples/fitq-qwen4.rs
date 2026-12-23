@@ -25,7 +25,7 @@ mod bench {
     }
 
     fn usage() -> Error {
-        Error::other("usage: fitq-qwen4 --model DIR [--diagnostics on|off --prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT]")
+        Error::other("usage: fitq-qwen4 --model DIR [--diagnostics on|off --prompt-tokens N --gen-tokens M --threads K --spin-us N --npu on|off --qfloat-min-n N --routed-stripes N --adreno on|off --context-copy on|off --mtp on|off --draft-k 1..5 --draft-head PATH --draft-rerank on|off --streamed-hot-mib B --preverified on|off --warmup on|off --placement quiet|all --text TEXT --export-hidden FILE]")
     }
     fn rss() -> Result<f64> {
         let status = std::fs::read_to_string("/proc/self/status")?;
@@ -57,6 +57,7 @@ mod bench {
         warmup: bool,
         all: bool,
         text: Option<String>,
+        export_hidden: Option<PathBuf>,
         preverified: bool,
     }
     impl Options {
@@ -81,6 +82,7 @@ mod bench {
                 match arg.as_str() {
                     "--diagnostics" => opts.diagnostics = toggle()?,
                     "--warmup" => opts.warmup = toggle()?,
+                    "--export-hidden" => opts.export_hidden = Some(v.into()),
                     "--text" => opts.text = Some(v),
                     "--placement" => {
                         opts.all = match v.as_str() {
@@ -160,6 +162,9 @@ mod bench {
         if o.text.is_some() {
             o.prompt = seed.len();
         }
+        if o.export_hidden.is_some() && (o.warmup || o.prompt > 2048) {
+            return Err(usage());
+        }
         if seed.is_empty() || o.prompt + o.gen > 1 << 20 {
             return Err(usage());
         }
@@ -190,14 +195,20 @@ mod bench {
             model.active_weights()?,
             mode,
             ctx.next_multiple_of(2048) as u64,
-            (2 << 30) + extra + if o.draft_head.is_some() { 68 << 20 } else { 0 },
+            (2 << 30) + extra + if o.draft_head.is_some() { 176 << 20 } else { 0 },
             o.npu,
         )?;
         // CPU catch-up needs no BF16 banks. Admit the diagnostic bank only
         // when the ordered device projection will actually run.
         let banks = o.qfloat.is_some()
             || (o.diagnostics && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref() == Ok("1"));
-        let plan = if banks {
+        let three_way = std::env::var("OXE_FITQ_DECODE_3WAY").as_deref() == Ok("1");
+        if three_way && (!o.npu || banks) {
+            return Err(Error::other(
+                "exact decode requires strict NPU mode without turbo banks",
+            ));
+        }
+        let plan = if banks || three_way {
             plan.with_bf16(true, o.mtp)?
         } else {
             plan
@@ -287,6 +298,11 @@ mod bench {
                     prompt.len() as f64 / t.elapsed().as_secs_f64()
                 );
                 profile(prompt.len());
+                if let Some(path) = &o.export_hidden {
+                    use std::io::Write;
+                    let rows = engine.calibration_rows(exec)?;
+                    std::fs::File::create_new(path)?.write_all(bytemuck::cast_slice(&rows))?;
+                }
                 // Include every FP32 bit, including signed zero, outside the timed interval.
                 println!(
                     "prefill_logits_blake3={}",
@@ -335,8 +351,18 @@ mod bench {
                         timer.elapsed().as_micros()
                     );
                 }
+                #[cfg(feature = "npu-prefill")]
+                if three_way {
+                    let Executor::Hybrid(_, stage) = exec else {
+                        return Err(usage());
+                    };
+                    stage.prefill_stream(true);
+                }
+                let decode_faults = minor_faults()?;
+                let mut bursts = Vec::new();
                 let mut generated = vec![first as u32];
                 let mut accepted = 0;
+                qwen4exp::fitq_engine::take_profile();
                 qwen4exp::fitq_engine::take_draft_ns();
                 let t = Instant::now();
                 let mut proposals = 0;
@@ -354,14 +380,21 @@ mod bench {
                             o.k,
                         )?);
                     } else if o.mtp && k > 0 {
+                        let start = Instant::now();
                         let ids = engine.speculative_step_with(exec, token, k)?;
+                        if k == o.k {
+                            bursts.push(start.elapsed().as_micros());
+                        }
                         proposals += k;
                         accepted += ids.len() - 1;
                         generated.extend(ids);
                     } else {
-                        generated.push(greedy(
-                            &engine.prefill(&mut Executor::CpuTeam(&team), &[token])?,
-                        )? as u32);
+                        let row = if three_way {
+                            engine.prefill(exec, &[token])?
+                        } else {
+                            engine.prefill(&mut Executor::CpuTeam(&team), &[token])?
+                        };
+                        generated.push(greedy(&row)? as u32);
                     }
                 }
                 let steps = o.gen - 1;
@@ -374,6 +407,14 @@ mod bench {
                     },
                     rss()?
                 );
+                println!(
+                    "decode_minor_faults={}",
+                    minor_faults()?.saturating_sub(decode_faults)
+                );
+                if !bursts.is_empty() {
+                    bursts.sort_unstable();
+                    println!("median_burst_us={}", bursts[bursts.len() / 2]);
+                }
                 if let Some((bursts, copied)) = engine.context_copy_stats() {
                     println!("copy_bursts={bursts:?} copy_accepted={copied}");
                 }
@@ -433,7 +474,9 @@ mod bench {
                         )
                         .map_err(Error::other)?;
                         #[cfg(target_arch = "aarch64")]
-                        if banks {
+                        if three_way {
+                            engine.stage_decode(&mut stage)?;
+                        } else if banks {
                             engine.stage_turbo(&mut stage, true)?;
                         }
                         if let Some(n) = o.qfloat {
@@ -442,7 +485,12 @@ mod bench {
                                 &mut Executor::HybridQFloat(&team, &mut stage, n),
                             )
                         } else {
-                            generate(&mut engine, &mut Executor::Hybrid(&team, &mut stage))
+                            let result =
+                                generate(&mut engine, &mut Executor::Hybrid(&team, &mut stage));
+                            if three_way {
+                                stage.prefill_stream(false);
+                            }
+                            result
                         }
                     })();
                     device.close().map_err(Error::other)?;

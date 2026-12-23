@@ -898,6 +898,17 @@ impl<'a> Experts<'a> {
         routes: &[&[Route]],
         out: &mut [f32],
     ) -> Result<()> {
+        self.forward_with_shared(exec, layer, x, routes, out, None)
+    }
+    pub(super) fn forward_with_shared(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        layer: usize,
+        x: &[f32],
+        routes: &[&[Route]],
+        out: &mut [f32],
+        shared: Option<SharedWork<'_>>,
+    ) -> Result<()> {
         if layer >= 40 || !(1..=2048).contains(&routes.len()) || out.len() != x.len() {
             return Err(invalid());
         }
@@ -1116,7 +1127,7 @@ impl<'a> Experts<'a> {
                 order.sort_unstable_by_key(|&e| {
                     std::cmp::Reverse(cost(&rows[e][0]) * buckets[e].len() as u64)
                 });
-                inputs.sharded(team, order, rows, contributions)?;
+                inputs.sharded(team, order, rows, contributions, shared)?;
             } else if !order.is_empty() {
                 team.shard(order, rows, buckets, tasks);
                 let output = std::sync::Mutex::new(scatter);
@@ -1299,6 +1310,18 @@ impl Matrix<'_> {
     }
 }
 
+/// Optional exact MTP work sharing the routed experts' two pool joins.
+/// Each job owns 64 intermediate columns or 256 output columns.
+pub(super) trait SharedProjection: Sync {
+    fn gate_up(&self, start: usize, out: &mut [f32]);
+    fn down(&self, x: &[f32], start: usize, out: &mut [f32]);
+}
+pub(super) struct SharedWork<'a> {
+    pub projection: &'a dyn SharedProjection,
+    pub hidden: &'a mut Vec<f32>,
+    pub output: &'a mut Vec<f32>,
+}
+
 impl Inputs<'_> {
     /// Gate and up feed independent 128-lane rotations. Produce down's
     /// block-major input directly, then shard down over output columns.
@@ -1308,84 +1331,143 @@ impl Inputs<'_> {
         order: &[usize],
         rows: &[[Matrix<'_>; 3]],
         contributions: &mut [f32],
+        mut shared: Option<SharedWork<'_>>,
     ) -> Result<()> {
         let (k, n) = (rows[0][0].plan.k, rows[0][0].plan.n);
         let t = self.t;
-        let mut packed = Vec::with_capacity(order.len() * k / 128 * t);
-        let mut offsets = Vec::with_capacity(order.len());
-        for &e in order {
-            let ids = &self.buckets[e];
-            let m = &rows[e][0];
-            let down = &rows[e][2];
-            if !matches!(down.desc.rot_in, 1 | 128)
-                || down.signs.len() != if down.desc.rot_in == 128 { n / 8 } else { 0 }
-            {
-                return Err(invalid());
-            }
-            offsets.push(packed.len());
-            let (_, group) = self
-                .groups
-                .iter()
-                .find(|(s, _)| *s == m.signs)
-                .ok_or_else(invalid)?;
-            for block in group.chunks_exact(t) {
-                packed.extend(ids.iter().map(|&(token, _)| block[token]));
-            }
+        #[derive(Default)]
+        struct Scratch {
+            packed: Vec<Activation128>,
+            offsets: Vec<usize>,
+            hidden: Vec<Activation128>,
+            y: Vec<f32>,
         }
-        let mut hidden = vec![packed[0]; order.len() * n / 128 * t];
-        steal(team, &mut hidden, t * 2, |job, dst| {
-            let i = job / 2;
-            let b = job % 2;
-            let e = order[i];
-            let count = self.buckets[e].len();
-            let a = &packed[offsets[i]..][..count * k / 128];
-            let [gate, up, down] = &rows[e];
-            WORK.with_borrow_mut(|scratch| {
-                scratch.gate.resize(count * 256, 0.);
-                scratch.up.resize(count * 256, 0.);
-                gate.tile(b * 256, a, count, &mut scratch.gate)?;
-                up.tile(b * 256, a, count, &mut scratch.up)?;
-                for (g, u) in scratch.gate.iter_mut().zip(&scratch.up) {
-                    *g = *g / (1. + (-*g).exp()) * u;
-                }
-                for part in 0..2 {
-                    let signs = down.signs.as_chunks::<16>().0.get(2 * b + part);
-                    for (d, g) in dst[part * count..]
-                        .iter_mut()
-                        .zip(scratch.gate.as_chunks::<256>().0)
+        thread_local! {static SHARDS: std::cell::RefCell<Scratch>=Default::default();}
+        SHARDS.with_borrow_mut(
+            |Scratch {
+                 packed,
+                 offsets,
+                 hidden,
+                 y,
+             }| {
+                packed.clear();
+                offsets.clear();
+                for &e in order {
+                    let ids = &self.buckets[e];
+                    let m = &rows[e][0];
+                    let down = &rows[e][2];
+                    if !matches!(down.desc.rot_in, 1 | 128)
+                        || down.signs.len() != if down.desc.rot_in == 128 { n / 8 } else { 0 }
                     {
-                        *d = Activation128::prepare(
-                            g.as_chunks::<128>().0.get(part).unwrap(),
-                            signs,
-                        )?;
+                        return Err(invalid());
+                    }
+                    offsets.push(packed.len());
+                    let (_, group) = self
+                        .groups
+                        .iter()
+                        .find(|(s, _)| *s == m.signs)
+                        .ok_or_else(invalid)?;
+                    for block in group.chunks_exact(t) {
+                        packed.extend(ids.iter().map(|&(token, _)| block[token]));
+                    }
+                }
+                let extra = if let Some(w) = shared.as_mut() {
+                    if (t, k, n) != (1, 2048, 512) {
+                        return Err(invalid());
+                    }
+                    if w.hidden.is_empty() {
+                        w.hidden.resize(512, 0.);
+                        8
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let gate = shared.as_ref().map(|w| w.projection);
+                let z = std::sync::Mutex::new(shared.as_mut().map(|w| &mut *w.hidden));
+                hidden.resize(order.len() * n / 128 * t + extra * 2, packed[0]);
+                steal(team, hidden, t * 2, |job, dst| {
+                    if job >= order.len() * 2 {
+                        let start = (job - order.len() * 2) * 64;
+                        let mut tile = [0.; 64];
+                        gate.unwrap().gate_up(start, &mut tile);
+                        z.lock().unwrap().as_mut().unwrap()[start..start + 64]
+                            .copy_from_slice(&tile);
+                        return Ok(());
+                    }
+                    let i = job / 2;
+                    let b = job % 2;
+                    let e = order[i];
+                    let count = self.buckets[e].len();
+                    let a = &packed[offsets[i]..][..count * k / 128];
+                    let [gate, up, down] = &rows[e];
+                    WORK.with_borrow_mut(|scratch| {
+                        scratch.gate.resize(count * 256, 0.);
+                        scratch.up.resize(count * 256, 0.);
+                        gate.tile(b * 256, a, count, &mut scratch.gate)?;
+                        up.tile(b * 256, a, count, &mut scratch.up)?;
+                        for (g, u) in scratch.gate.iter_mut().zip(&scratch.up) {
+                            *g = *g / (1. + (-*g).exp()) * u;
+                        }
+                        for part in 0..2 {
+                            let signs = down.signs.as_chunks::<16>().0.get(2 * b + part);
+                            for (d, g) in dst[part * count..]
+                                .iter_mut()
+                                .zip(scratch.gate.as_chunks::<256>().0)
+                            {
+                                *d = Activation128::prepare(
+                                    g.as_chunks::<128>().0.get(part).unwrap(),
+                                    signs,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })
+                })?;
+                for (i, &e) in order.iter().enumerate() {
+                    let count = self.buckets[e].len();
+                    let base = i * 4 * t;
+                    if count < t {
+                        hidden
+                            .copy_within(base + 2 * t..base + 2 * t + 2 * count, base + 2 * count);
+                    }
+                }
+                let base = order.len() * k * t;
+                y.resize(base + if shared.is_some() { 8 * 1024 } else { 0 }, 0.);
+                steal(team, y, 1024 * t, |job, dst| {
+                    if job >= order.len() * (k / 1024) {
+                        let w = shared.as_ref().unwrap();
+                        w.projection.down(
+                            w.hidden,
+                            (job - order.len() * (k / 1024)) * 256,
+                            &mut dst[..256],
+                        );
+                        return Ok(());
+                    }
+                    let i = job / (k / 1024);
+                    let e = order[i];
+                    let count = self.buckets[e].len();
+                    let a = &hidden[i * n / 128 * t..][..n / 128 * count];
+                    rows[e][2].tile(job % (k / 1024) * 1024, a, count, &mut dst[..1024 * count])
+                })?;
+                if let Some(work) = shared {
+                    for tile in y[base..].as_chunks::<1024>().0 {
+                        work.output.extend_from_slice(&tile[..256]);
+                    }
+                }
+                for (i, &e) in order.iter().enumerate() {
+                    for (b, block) in y[i * k * t..][..k * t].chunks_exact(1024 * t).enumerate() {
+                        for (&(_, slot), src) in
+                            self.buckets[e].iter().zip(block.as_chunks::<1024>().0)
+                        {
+                            contributions[slot * k + b * 1024..][..1024].copy_from_slice(src);
+                        }
                     }
                 }
                 Ok(())
-            })
-        })?;
-        for (i, &e) in order.iter().enumerate() {
-            let count = self.buckets[e].len();
-            let base = i * 4 * t;
-            if count < t {
-                hidden.copy_within(base + 2 * t..base + 2 * t + 2 * count, base + 2 * count);
-            }
-        }
-        let mut y = vec![0.; order.len() * k * t];
-        steal(team, &mut y, 1024 * t, |job, dst| {
-            let i = job / (k / 1024);
-            let e = order[i];
-            let count = self.buckets[e].len();
-            let a = &hidden[i * n / 128 * t..][..n / 128 * count];
-            rows[e][2].tile(job % (k / 1024) * 1024, a, count, &mut dst[..1024 * count])
-        })?;
-        for (i, &e) in order.iter().enumerate() {
-            for (b, block) in y[i * k * t..][..k * t].chunks_exact(1024 * t).enumerate() {
-                for (&(_, slot), src) in self.buckets[e].iter().zip(block.as_chunks::<1024>().0) {
-                    contributions[slot * k + b * 1024..][..1024].copy_from_slice(src);
-                }
-            }
-        }
-        Ok(())
+            },
+        )
     }
 }
 
@@ -1572,11 +1654,11 @@ fn sharded_experts_preserve_sparse_slots() {
         let signs = rows[2][2].signs;
         rows[2][2].signs = &signs[..48];
         assert!(inputs
-            .sharded(&team, &[2, 0, 1], &rows, &mut actual)
+            .sharded(&team, &[2, 0, 1], &rows, &mut actual, None)
             .is_err());
         rows[2][2].signs = signs;
         inputs
-            .sharded(&team, &[2, 0, 1], &rows, &mut actual)
+            .sharded(&team, &[2, 0, 1], &rows, &mut actual, None)
             .unwrap();
         for (e, row) in rows.iter().enumerate() {
             inputs

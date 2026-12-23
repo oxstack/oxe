@@ -486,30 +486,32 @@ fn burst_rejects_at_each_depth() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn ordered_bf16_panels_match_across_token_tails() {
-    let (n, k) = (72, 256);
-    let bytes: Vec<_> = (0..n * k)
-        .flat_map(|i| half::bf16::from_f32(((i * 71 % 137) as f32 - 68.) / 73.).to_le_bytes())
-        .collect();
-    let w = Exact {
-        dtype: "BF16",
-        width: 2,
-        bytes: &bytes,
-    };
-    let panels = exact::Panels::new(&w, k).unwrap();
-    for t in (1..=9).chain([15, 16, 57]) {
-        let x: Vec<_> = (0..t * k)
-            .map(|i| ((i * 13 % 79) as f32 - 39.) / 41.)
+    let n = 72;
+    for k in [128, 256, 2048, 8192] {
+        let bytes: Vec<_> = (0..n * k)
+            .flat_map(|i| half::bf16::from_f32(((i * 71 % 137) as f32 - 68.) / 73.).to_le_bytes())
             .collect();
-        let mut reference = vec![0.; n * t];
-        let mut actual = reference.clone();
-        w.project(&Executor::Cpu, &x, k, n, &mut reference).unwrap();
-        panels
-            .project(&Executor::Cpu, &x, k, n, &mut actual)
-            .unwrap();
-        assert_eq!(
-            bytemuck::cast_slice::<_, u32>(&actual),
-            bytemuck::cast_slice::<_, u32>(&reference)
-        );
+        let w = Exact {
+            dtype: "BF16",
+            width: 2,
+            bytes: &bytes,
+        };
+        let panels = exact::Panels::new(&w, k).unwrap();
+        for t in (1..=9).chain([15, 16, 57]) {
+            let x: Vec<_> = (0..t * k)
+                .map(|i| ((i * 13 % 79) as f32 - 39.) / 41.)
+                .collect();
+            let mut reference = vec![0.; n * t];
+            let mut actual = reference.clone();
+            w.project(&Executor::Cpu, &x, k, n, &mut reference).unwrap();
+            panels
+                .project(&Executor::Cpu, &x, k, n, &mut actual)
+                .unwrap();
+            assert_eq!(
+                bytemuck::cast_slice::<_, u32>(&actual),
+                bytemuck::cast_slice::<_, u32>(&reference)
+            );
+        }
     }
 }
 
@@ -526,6 +528,16 @@ fn delta_preserves_ordered_state_and_output() {
             decay: f32,
             b: f32,
         );
+        fn fitq_delta_from(
+            state: *mut f32,
+            k: *const f32,
+            q: *const f32,
+            v: *const f32,
+            y: *mut f32,
+            prior: *const f32,
+            decay: f32,
+            b: f32,
+        );
     }
     let sample = |i: usize| ((i * 73) % 257) as f32 / 181. - 0.8;
     let mut state: Vec<_> = (0..16384).map(sample).collect();
@@ -536,6 +548,22 @@ fn delta_preserves_ordered_state_and_output() {
         let q: [f32; 128] = std::array::from_fn(|i| sample(23 * i + t));
         let v: [f32; 128] = std::array::from_fn(|i| sample(5 * i + t));
         let (decay, b) = (0.97, 0.22);
+        let mut alternate = vec![f32::NAN; 16384];
+        let mut result = [0.; 128];
+        // SAFETY: disjoint complete input and output states, fixed-size rows.
+        unsafe {
+            fitq_delta_from(
+                alternate.as_mut_ptr(),
+                k.as_ptr(),
+                q.as_ptr(),
+                v.as_ptr(),
+                result.as_mut_ptr(),
+                state.as_ptr(),
+                decay,
+                b,
+            );
+        }
+        assert_eq!(state, want);
         // SAFETY: disjoint full state and fixed-width input/output rows.
         unsafe {
             fitq_delta(
@@ -548,6 +576,8 @@ fn delta_preserves_ordered_state_and_output() {
                 b,
             );
         }
+        assert_eq!(alternate, state);
+        assert_eq!(result.map(f32::to_bits), y.map(f32::to_bits));
         for j in 0..128 {
             let mut delta = 0.;
             for i in 0..128 {

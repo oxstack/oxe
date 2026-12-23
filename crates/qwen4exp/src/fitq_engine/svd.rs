@@ -10,10 +10,9 @@ use fitq::{
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, io::Read, path::Path};
 
-const R: usize = 256;
+const EXACT: usize = 8;
 const N: usize = QWEN.vocab;
 const D: usize = QWEN.d;
-const FLOATS: usize = R * D + N;
 
 #[derive(Default)]
 struct Scratch {
@@ -29,6 +28,10 @@ thread_local! {
 }
 
 pub(super) struct DraftHead {
+    rank: usize,
+    exact: Vec<f32>,
+    tail: Vec<f32>,
+    signs: Vec<u8>,
     basis: Vec<f32>,
     scales: Vec<f32>,
     weights: Vec<u8>,
@@ -48,9 +51,6 @@ impl FitqQwen4Engine<'_> {
             return Err(invalid());
         }
         let mut file = std::fs::File::open(path)?;
-        if file.metadata()?.len() != (72 + FLOATS * 4 + N * R) as u64 {
-            return Err(invalid());
-        }
         let mut head = DraftHead::read(&mut file, key)?;
         head.rerank = rerank;
         self.draft_head = Some(head);
@@ -61,7 +61,8 @@ impl DraftHead {
     fn read(mut file: impl Read, key: &str) -> Result<Self> {
         let mut header = [0; 72];
         file.read_exact(&mut header)?;
-        if &header[..8] != b"FQSV2561"
+        let legacy = &header[..8] == b"FQSV2561";
+        if (!legacy && &header[..8] != b"FQSV2562")
             || key.len() != 64
             || !key.bytes().all(|b| b.is_ascii_hexdigit())
             || header[8..40].iter().enumerate().any(|(i, b)| {
@@ -72,23 +73,58 @@ impl DraftHead {
         {
             return Err(invalid());
         }
-        let mut floats = vec![0f32; FLOATS];
-        let mut weights = vec![0u8; N * R];
-        file.read_exact(bytemuck::cast_slice_mut(&mut floats))?;
-        file.read_exact(&mut weights)?;
-        let hash = Sha256::new()
-            .chain_update(bytemuck::cast_slice::<_, u8>(&floats))
-            .chain_update(&weights)
-            .finalize();
+        let mut hash = Sha256::new();
+        let (rank, extra) = if legacy {
+            (256, 0)
+        } else {
+            let mut bytes = [0; 4];
+            file.read_exact(&mut bytes)?;
+            hash.update(bytes);
+            match u32::from_le_bytes(bytes) {
+                r @ (128 | 256 | 384 | 512) => (r as usize, EXACT),
+                _ => return Err(invalid()),
+            }
+        };
+        let split = (rank + extra) * D;
+        let mut floats = vec![0f32; split + N];
+        let mut halves = vec![0u16; if legacy { 0 } else { N * (EXACT + 1) }];
+        let mut signs = vec![0u8; if legacy { 0 } else { rank / 8 }];
+        let mut weights = vec![0u8; N * rank];
+        for bytes in [
+            bytemuck::cast_slice_mut(&mut floats),
+            bytemuck::cast_slice_mut(&mut halves),
+            &mut signs[..],
+            &mut weights[..],
+        ] {
+            file.read_exact(bytes)?;
+            hash.update(bytes);
+        }
+        let mut exact: Vec<_> = halves
+            .into_iter()
+            .map(|v| half::f16::from_bits(v).to_f32())
+            .collect();
         if file.read(&mut [0])? != 0
-            || hash[..] != header[40..]
-            || !floats.iter().all(|v| v.is_finite())
-            || !floats[R * D..].iter().all(|&v| v.is_normal() && v > 0.)
+            || hash.finalize()[..] != header[40..]
+            || !floats.iter().chain(&exact).all(|v| v.is_finite())
+            || !floats[split..].iter().all(|&v| v.is_normal() && v > 0.)
         {
             return Err(invalid());
         }
-        let scales = floats.split_off(R * D);
+        let tail = if legacy {
+            eprintln!("deprecated FQSV2561 proposal head, rebuild with fitq-head-svd.py");
+            vec![0.; N]
+        } else {
+            exact.split_off(N * EXACT)
+        };
+        if tail.iter().any(|v| *v < 0.) {
+            return Err(invalid());
+        }
+        let scales = floats.split_off(split);
         Ok(Self {
+            rank,
+            exact,
+            tail,
+            signs,
             basis: floats,
             scales,
             weights,
@@ -106,8 +142,9 @@ impl DraftHead {
         if h.len() != D {
             return Err(invalid());
         }
-        let mut hidden = [0.; R];
-        parallel(exec.team(), &mut hidden, 8, |off, part| {
+        let mut storage = [0.; 512 + EXACT];
+        let hidden = &mut storage[..self.basis.len() / D];
+        parallel(exec.team(), hidden, 8, |off, part| {
             for (v, row) in part
                 .iter_mut()
                 .zip(self.basis[off * D..].as_chunks::<D>().0)
@@ -141,20 +178,29 @@ impl DraftHead {
             }
             Ok(())
         })?;
+        let norm = (h.iter().map(|v| v * v).sum::<f32>()
+            - hidden.iter().map(|v| v * v).sum::<f32>())
+        .max(0.)
+        .sqrt();
+        let (bias, residual) = hidden.split_at(hidden.len() - self.rank);
         let mut a = [Activation128 {
             q: [0; 128],
             scale: 0.,
             sum: 0,
-        }; R / 128];
-        for (dst, x) in a.iter_mut().zip(hidden.as_chunks::<128>().0) {
-            *dst = Activation128::prepare(x, None)?;
-        }
+        }; 4];
+        let a = &mut a[..self.rank / 128];
+        Activation128::prepare_rows(
+            residual,
+            self.rank,
+            (!bias.is_empty()).then_some(&self.signs),
+            a,
+        )?;
         let p = Projection {
             plan: MatrixPlan {
                 code: CodeId::Plain8,
                 order: TileOrder::InputMajor,
                 n: N,
-                k: R,
+                k: self.rank,
                 unit: 1.,
             },
             weights: &self.weights,
@@ -164,7 +210,18 @@ impl DraftHead {
         SCRATCH.with_borrow_mut(|scratch| {
             scratch.out.resize(N, 0.);
             parallel(exec.team(), &mut scratch.out, 128, |off, dst| {
-                p.project_range(off, dst.len(), &a, dst, Backend::Sdot)
+                p.project_range(off, dst.len(), a, dst, Backend::Sdot)?;
+                if !bias.is_empty() {
+                    for (score, row) in dst
+                        .iter_mut()
+                        .zip(self.exact[off * EXACT..].as_chunks::<EXACT>().0)
+                    {
+                        for (w, x) in row.iter().zip(bias) {
+                            *score += w * x;
+                        }
+                    }
+                }
+                Ok(())
             })?;
             if !self.rerank {
                 return super::greedy(&scratch.out);
@@ -172,19 +229,56 @@ impl DraftHead {
             let super::Weight::Packed(m) = &output.weight else {
                 return Err(invalid());
             };
-            shortlist_into(&scratch.out, &mut scratch.peaks, &mut scratch.blocks)?;
+            shortlist_into(
+                &scratch.out,
+                &self.tail,
+                norm,
+                &mut scratch.peaks,
+                &mut scratch.blocks,
+            )?;
             crate::fitq_experts::prepare_into(m, h, &mut scratch.rows)?;
-            let blocks = &scratch.blocks;
             let rows = &scratch.rows;
-            scratch.scores.resize(blocks.len() * 128, 0.);
-            parallel(exec.team(), &mut scratch.scores, 128, |off, dst| {
-                for (&block, y) in blocks[off / 128..].iter().zip(dst.as_chunks_mut::<128>().0) {
-                    m.tile(block * 128, rows, 1, y)?;
+            let mut first = 0;
+            loop {
+                let blocks = &scratch.blocks;
+                scratch.scores.resize(blocks.len() * 128, 0.);
+                parallel(
+                    exec.team(),
+                    &mut scratch.scores[first * 128..],
+                    128,
+                    |off, dst| {
+                        for (&block, y) in blocks[first + off / 128..]
+                            .iter()
+                            .zip(dst.as_chunks_mut::<128>().0)
+                        {
+                            m.tile(block * 128, rows, 1, y)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                let i = super::greedy(&scratch.scores)?;
+                let best = scratch.scores[i];
+                let id = blocks[i / 128] * 128 + i % 128;
+                if first != 0
+                    || !scratch
+                        .scores
+                        .iter()
+                        .enumerate()
+                        .any(|(j, &v)| j != i && best - v < 1.5)
+                {
+                    return Ok(id);
                 }
-                Ok(())
-            })?;
-            let i = super::greedy(&scratch.scores)?;
-            Ok(blocks[i / 128] * 128 + i % 128)
+                let rest = &mut scratch.peaks[KEEP_DYN..];
+                for (block, peak) in rest.iter_mut() {
+                    *peak = bound(&scratch.out, &self.tail, *block, 0.5 * norm);
+                }
+                select(rest, 64);
+                if rest[..64].iter().all(|p| p.1 <= best) {
+                    return Ok(id);
+                }
+                first = blocks.len();
+                scratch.blocks.extend(rest[..64].iter().map(|p| p.0));
+            }
         })
     }
 }
@@ -196,7 +290,7 @@ fn sidecar_rejects_wrong_model_and_corruption() {
     assert!(DraftHead::read(&header[..], &"01".repeat(32)).is_err());
     let key = "00".repeat(32);
     assert!(DraftHead::read(&header[..], &key).is_err());
-    let zeros = std::io::repeat(0).take((FLOATS * 4 + N * R) as u64);
+    let zeros = std::io::repeat(0).take(((256 * D + N) * 4 + N * 256) as u64);
     assert!(DraftHead::read(header.as_slice().chain(zeros), &key).is_err());
 }
 
@@ -204,30 +298,39 @@ fn sidecar_rejects_wrong_model_and_corruption() {
 // proposal score. Only the draft can miss a winner outside this shortlist.
 fn shortlist_into(
     scores: &[f32],
+    tail: &[f32],
+    norm: f32,
     peaks: &mut Vec<(usize, f32)>,
     blocks: &mut Vec<usize>,
 ) -> Result<()> {
-    const KEEP: usize = 64;
-    const _: () = assert!(N.is_multiple_of(128) && N / 128 > 2 * KEEP);
-    if scores.len() != N || scores.iter().any(|v| !v.is_finite()) {
+    if scores.len() != N
+        || tail.len() != N
+        || !norm.is_finite()
+        || scores.iter().any(|v| !v.is_finite())
+    {
         return Err(invalid());
     }
     peaks.clear();
-    peaks.extend(
-        scores
-            .as_chunks::<128>()
-            .0
-            .iter()
-            .enumerate()
-            .skip(KEEP)
-            .map(|(i, row)| (i, row.iter().copied().fold(f32::NEG_INFINITY, f32::max))),
-    );
-    peaks.select_nth_unstable_by(KEEP, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    peaks.extend((KEEP_COMMON..N / 128).map(|i| (i, bound(scores, tail, i, 0.35 * norm))));
+    select(peaks, KEEP_DYN);
     blocks.clear();
-    blocks.extend(0..KEEP);
-    blocks.extend(peaks[..KEEP].iter().map(|p| p.0));
-    blocks[KEEP..].sort_unstable();
+    blocks.extend(0..KEEP_COMMON);
+    blocks.extend(peaks[..KEEP_DYN].iter().map(|p| p.0));
+    blocks[KEEP_COMMON..].sort_unstable();
     Ok(())
+}
+const KEEP_COMMON: usize = 16;
+const KEEP_DYN: usize = 112;
+fn select(peaks: &mut [(usize, f32)], k: usize) {
+    peaks.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+}
+// A discounted Cauchy-Schwarz estimate is only a proposal heuristic.
+fn bound(scores: &[f32], tail: &[f32], i: usize, factor: f32) -> f32 {
+    let mut peak = f32::NEG_INFINITY;
+    for j in i * 128..(i + 1) * 128 {
+        peak = peak.max(scores[j] + factor * tail[j]);
+    }
+    peak
 }
 
 #[test]
@@ -235,10 +338,41 @@ fn shortlist_covers_tail_and_breaks_ties_by_id() {
     let mut scores = vec![0.; N];
     scores[N - 1] = 1.;
     let (mut peaks, mut blocks) = (Vec::new(), Vec::new());
-    shortlist_into(&scores, &mut peaks, &mut blocks).unwrap();
+    shortlist_into(&scores, &scores, 0., &mut peaks, &mut blocks).unwrap();
     assert_eq!(blocks.len(), 128);
     assert!(blocks[..127].iter().copied().eq(0..127));
     assert_eq!(blocks[127], N / 128 - 1);
     scores[1] = f32::NAN;
-    assert!(shortlist_into(&scores, &mut peaks, &mut blocks).is_err());
+    assert!(shortlist_into(&scores, &scores, 0., &mut peaks, &mut blocks).is_err());
+}
+
+#[test]
+fn v2_rejects_invalid_rank_truncation_and_digest() {
+    let key = "00".repeat(32);
+    let mut header = [0u8; 76];
+    header[..8].copy_from_slice(b"FQSV2562");
+    header[72..].copy_from_slice(&257u32.to_le_bytes());
+    assert!(DraftHead::read(header.as_slice(), &key).is_err());
+    header[72..].copy_from_slice(&128u32.to_le_bytes());
+    assert!(DraftHead::read(header.as_slice(), &"ab".repeat(32)).is_err());
+    let body = 4 * ((128 + EXACT) * D + N) + 2 * N * (EXACT + 1) + 16 + N * 128;
+    for missing in [2 * N, 0] {
+        let zeros = std::io::repeat(0).take((body - missing) as u64);
+        assert!(DraftHead::read(header.as_slice().chain(zeros), &key).is_err());
+    }
+}
+
+#[test]
+fn discarded_norm_can_promote_a_rare_block() {
+    let mut scores = vec![0.; N];
+    scores[N - 1] = -1.;
+    let mut tail = vec![0.; N];
+    tail[N - 1] = 2.;
+    let (mut peaks, mut blocks) = (Vec::new(), Vec::new());
+    shortlist_into(&scores, &tail, 2., &mut peaks, &mut blocks).unwrap();
+    assert!(blocks.contains(&(N / 128 - 1)));
+    assert_eq!(
+        &blocks[..KEEP_COMMON],
+        &(0..KEEP_COMMON).collect::<Vec<_>>()
+    );
 }

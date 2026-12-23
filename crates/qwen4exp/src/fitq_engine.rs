@@ -22,9 +22,9 @@ use qsa::Qsa;
 // LIMIT and the validated model shape. No recurrent or KV state lives here.
 type Slabs<const N: usize> = std::cell::RefCell<[Vec<f32>; N]>;
 thread_local! {
-    static MIX: Slabs<3> = Default::default();
+    static MIX: Slabs<5> = Default::default();
     static ATTENTION: Slabs<6> = Default::default();
-    static FFN: Slabs<2> = Default::default();
+    static FFN: Slabs<5> = Default::default();
 }
 
 use std::io::{Error, Result};
@@ -228,6 +228,8 @@ enum Weight<'a> {
 struct Linear<'a> {
     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
     panel: Option<(String, Option<usize>)>,
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+    decode_panel: Option<usize>,
     weight: Weight<'a>,
     k: usize,
     n: usize,
@@ -253,6 +255,12 @@ impl<'a> Linear<'a> {
                         target_os = "linux"
                     ))]
                     panel: Some((name.into(), None)),
+                    #[cfg(all(
+                        feature = "npu-prefill",
+                        target_arch = "aarch64",
+                        target_os = "linux"
+                    ))]
+                    decode_panel: None,
                     weight: Weight::Panels(panels),
                     k,
                     n,
@@ -263,6 +271,8 @@ impl<'a> Linear<'a> {
         Ok(Self {
             #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
             panel: None,
+            #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+            decode_panel: None,
             weight,
             k,
             n,
@@ -408,42 +418,50 @@ fn project_group(
             // A narrow strip walks K with a multi-KiB stride. Keep
             // enough adjacent tiles in each job to stream complete lines.
             let tile = if t <= 8 { 640 } else { 256 };
-            let mut jobs = Vec::new();
-            for (i, l) in layers.iter().enumerate() {
-                dst[i].resize(l.n * t, 0.);
-                for start in (0..l.n).step_by(tile) {
-                    jobs.push((i, start));
-                }
+            #[derive(Default)]
+            struct GroupScratch {
+                jobs: Vec<(usize, usize)>,
+                a: Vec<fitq::activation::Activation128>,
+                tmp: Vec<f32>,
             }
-            let mut a = Vec::new();
-            let mut tmp = Vec::new();
-            for (batch, src) in x.chunks(16 * k).enumerate() {
-                let count = src.len() / k;
-                crate::fitq_experts::prepare_into(first, src, &mut a)?;
-                tmp.resize(jobs.len() * count * tile, 0.);
-                crate::fitq_experts::steal(team, &mut tmp, count * tile, |idx, out| {
-                    let (i, start) = jobs[idx];
-                    let l = layers[i];
-                    match &l.weight {
-                        Weight::Packed(m) => {
-                            m.tile(start, &a, count, &mut out[..count * tile.min(l.n - start)])
-                        }
-                        Weight::Panels(p) => {
-                            p.columns(src, k, 0, l.n, &mut out[..count * l.n]);
-                            Ok(())
-                        }
-                        _ => Err(invalid()),
-                    }
-                })?;
-                for (&(i, start), block) in jobs.iter().zip(tmp.chunks_exact(count * tile)) {
-                    let n = layers[i].n;
-                    let width = tile.min(n - start);
-                    for (r, chunk) in block[..count * width].chunks_exact(width).enumerate() {
-                        dst[i][(batch * 16 + r) * n + start..][..width].copy_from_slice(chunk);
+            thread_local! {static GROUP_JOBS: std::cell::RefCell<GroupScratch> = Default::default();}
+            return GROUP_JOBS.with_borrow_mut(|GroupScratch { jobs, a, tmp }| {
+                jobs.clear();
+                for (i, l) in layers.iter().enumerate() {
+                    dst[i].resize(l.n * t, 0.);
+                    for start in (0..l.n).step_by(tile) {
+                        jobs.push((i, start));
                     }
                 }
-            }
-            return Ok(());
+
+                for (batch, src) in x.chunks(16 * k).enumerate() {
+                    let count = src.len() / k;
+                    crate::fitq_experts::prepare_into(first, src, a)?;
+                    tmp.resize(jobs.len() * count * tile, 0.);
+                    crate::fitq_experts::steal(team, tmp, count * tile, |idx, out| {
+                        let (i, start) = jobs[idx];
+                        let l = layers[i];
+                        match &l.weight {
+                            Weight::Packed(m) => {
+                                m.tile(start, a, count, &mut out[..count * tile.min(l.n - start)])
+                            }
+                            Weight::Panels(p) => {
+                                p.columns(src, k, 0, l.n, &mut out[..count * l.n]);
+                                Ok(())
+                            }
+                            _ => Err(invalid()),
+                        }
+                    })?;
+                    for (&(i, start), block) in jobs.iter().zip(tmp.chunks_exact(count * tile)) {
+                        let n = layers[i].n;
+                        let width = tile.min(n - start);
+                        for (r, chunk) in block[..count * width].chunks_exact(width).enumerate() {
+                            dst[i][(batch * 16 + r) * n + start..][..width].copy_from_slice(chunk);
+                        }
+                    }
+                }
+                Ok(())
+            });
         }
     }
     for (l, y) in layers.iter().zip(dst.iter_mut()) {
@@ -476,7 +494,31 @@ impl<'a> Mix<'a> {
             },
         })
     }
-    fn projections(&self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+    fn projections(
+        &self,
+        exec: &mut Executor<'_, '_>,
+        x: &[f32],
+        _buffers: (&mut Vec<f32>, &mut Vec<f32>),
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+        if let (Some(index), Some(inject), Executor::Hybrid(team, stage)) =
+            (self.down.decode_panel, &self.inject, &mut *exec)
+        {
+            let t = x.len() / self.down.k;
+            if (1..=8).contains(&t) {
+                let _timer = Timer::start(2);
+                let mut lo = std::mem::take(_buffers.1);
+                lo.resize(t * self.down.n, 0.);
+                let mut tmp = std::mem::take(_buffers.0);
+                stage
+                    .submit_bf16(index, t, x, oxn::bf16::Mode::Exact)
+                    .map_err(Error::other)?;
+                let host = inject.run_into(&mut Executor::CpuTeam(team), x, &mut tmp);
+                finish_bf16(team, stage, &mut lo)?;
+                host?;
+                return Ok((lo, tmp));
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let (
             Some(team),
@@ -493,7 +535,8 @@ impl<'a> Mix<'a> {
             if (1..=8).contains(&t) && *k == self.down.k && self.down.n == 256 && x.len() == t * k {
                 let _timer = Timer::start(2);
                 // Schedule the four inject outputs alongside the down panels.
-                let mut tmp = vec![0.; 9 * 32 * t];
+                let mut tmp = std::mem::take(_buffers.0);
+                tmp.resize(9 * 32 * t, 0.);
                 crate::fitq_experts::steal(team, &mut tmp, 32 * t, |job, y| {
                     if job == 0 {
                         inject.columns(x, *k, 0, 4, &mut y[..4 * t]);
@@ -502,7 +545,8 @@ impl<'a> Mix<'a> {
                     }
                     Ok(())
                 })?;
-                let mut lo = vec![0.; 256 * t];
+                let mut lo = std::mem::take(_buffers.1);
+                lo.resize(256 * t, 0.);
                 for (j, part) in tmp[32 * t..].chunks_exact(32 * t).enumerate() {
                     for (dst, src) in lo
                         .as_chunks_mut::<256>()
@@ -544,14 +588,14 @@ impl<'a> Mix<'a> {
     }
     fn mix(&self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
         let d = self.norm.len() / 4;
-        MIX.with_borrow_mut(|[xn, gate, out]| {
+        MIX.with_borrow_mut(|[xn, gate, out, tmp, low]| {
             xn.resize(x.len(), 0.);
             parallel(exec.team(), xn, 4 * d, |off, part| {
                 part.copy_from_slice(&x[off..off + part.len()]);
                 grouped(part, &self.norm, d);
                 Ok(())
             })?;
-            let (mut lo, inject) = self.projections(exec, xn)?;
+            let (mut lo, inject) = self.projections(exec, xn, (tmp, low))?;
             parallel(exec.team(), &mut lo, 4096, |_, part| {
                 for z in part {
                     *z = silu(*z * 0.25);
@@ -559,6 +603,7 @@ impl<'a> Mix<'a> {
                 Ok(())
             })?;
             self.up.run_into(exec, &lo, gate)?;
+            *low = lo;
             out.resize(x.len() / 4, 0.);
             parallel(exec.team(), out, d, |off, part| {
                 part.fill(0.);
@@ -751,7 +796,16 @@ impl<'a> Gdn<'a> {
         exec: &mut Executor<'_, '_>,
         x: &[f32],
         [qkv, z, alpha, beta, delta, out]: &mut [Vec<f32>; 6],
+        rollback: Option<&mut (Vec<f32>, Vec<f32>)>,
     ) -> Result<()> {
+        let saved = rollback.map(|(state, conv)| {
+            conv.clone_from(&self.conv.history);
+            state.resize(self.state.len(), 0.);
+            // Preserve the old state by ownership. Each head reads its
+            // checkpoint directly for row zero and writes the alternate slab.
+            std::mem::swap(state, &mut self.state);
+            state
+        });
         let _timer = Timer::start(0);
         let tokens = x.len() / self.s.d;
         #[cfg(feature = "npu-prefill")]
@@ -870,8 +924,10 @@ impl<'a> Gdn<'a> {
             // The column scheduler gives each head one owner for the full batch.
             // Take each disjoint state slice once, outside the recurrence.
             let mut heads = self.state.as_chunks_mut::<16384>().0.iter_mut();
-            let states: [std::sync::Mutex<Option<&mut [f32; 16384]>>; 32] =
-                std::array::from_fn(|_| std::sync::Mutex::new(heads.next()));
+            let mut copies = saved.into_iter().flat_map(|v| v.as_chunks_mut::<16384>().0);
+            let states: [_; 32] = std::array::from_fn(|_| {
+                std::sync::Mutex::new(heads.next().map(|head| (head, copies.next())))
+            });
             let dst = if pending {
                 delta.resize(tokens * nv, 0.);
                 &mut *delta
@@ -882,9 +938,17 @@ impl<'a> Gdn<'a> {
                 let width = part.len() / tokens;
                 for local in 0..width / 128 {
                     let h = base / 128 + local;
-                    let state = states[h].lock().unwrap().take().ok_or_else(invalid)?;
+                    let (state, copy) = states[h].lock().unwrap().take().ok_or_else(invalid)?;
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    if let Some(src) = copy.as_ref() {
+                        state.copy_from_slice(&src[..]);
+                    }
                     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
                     if chunked {
+                        #[cfg(target_os = "linux")]
+                        if let Some(src) = copy.as_ref() {
+                            state.copy_from_slice(&src[..]);
+                        }
                         wy::head(
                             self.s,
                             h,
@@ -911,25 +975,34 @@ impl<'a> Gdn<'a> {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
                             unsafe extern "C" {
-                                fn fitq_delta(
+                                fn fitq_delta_from(
                                     state: *mut f32,
                                     k: *const f32,
                                     q: *const f32,
                                     v: *const f32,
                                     y: *mut f32,
+                                    prior: *const f32,
                                     decay: f32,
                                     b: f32,
                                 );
                             }
-                            // SAFETY: one exclusive 128x128 state, three complete
-                            // input rows and one disjoint 128-float output.
+                            let dst = state.as_mut_ptr();
+                            let prior = if t == 0 {
+                                copy.as_ref().map_or(dst.cast_const(), |v| v.as_ptr())
+                            } else {
+                                dst.cast_const()
+                            };
+                            // SAFETY: one exclusive 128x128 destination, a full
+                            // disjoint checkpoint or the same in-place state,
+                            // three complete inputs and a separate output row.
                             unsafe {
-                                fitq_delta(
-                                    state.as_mut_ptr(),
+                                fitq_delta_from(
+                                    dst,
                                     k.as_ptr(),
                                     q.as_ptr(),
                                     v[..128].as_ptr(),
                                     y.as_mut_ptr(),
+                                    prior,
                                     decay,
                                     b,
                                 );
@@ -1165,6 +1238,27 @@ struct Layer<'a> {
     shared_gate: Linear<'a>,
     s: Shape,
 }
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+struct SharedPanels<'a> {
+    x: &'a [f32],
+    gate: &'a exact::Panels,
+    up: &'a exact::Panels,
+    down: &'a exact::Panels,
+}
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+impl crate::fitq_experts::SharedProjection for SharedPanels<'_> {
+    fn gate_up(&self, start: usize, out: &mut [f32]) {
+        let mut up = [0.; 64];
+        self.gate.columns(self.x, 2048, start, 64, out);
+        self.up.columns(self.x, 2048, start, 64, &mut up);
+        for (g, u) in out.iter_mut().zip(up) {
+            *g = silu(*g) * u;
+        }
+    }
+    fn down(&self, x: &[f32], start: usize, out: &mut [f32]) {
+        self.down.columns(x, 512, start, out.len(), out);
+    }
+}
 impl<'a> Layer<'a> {
     fn load(v: &'a Views<'_>, p: &str, s: Shape, full: bool) -> Result<Self> {
         Ok(Self {
@@ -1188,23 +1282,86 @@ impl<'a> Layer<'a> {
         experts: &mut Experts<'_>,
         l: usize,
         shared: Option<&[Linear<'_>; 3]>,
+        rollback: Option<&mut (Vec<f32>, Vec<f32>)>,
     ) -> Result<()> {
         let (a, inj) = self.attn_mix.mix(exec, x)?;
         ATTENTION.with_borrow_mut(|scratch| {
             match &mut self.attention {
                 Attention::Qsa(m) => m.run(exec, &a, scratch)?,
-                Attention::Gdn(m) => m.run(exec, &a, scratch)?,
+                Attention::Gdn(m) => m.run(exec, &a, scratch, rollback)?,
             }
             combine(exec, x, &scratch[5], &inj)
         })?;
-        MIX.with_borrow_mut(|w| w[2] = a);
+        MIX.with_borrow_mut(|w| {
+            w[2] = a;
+            w[3] = inj;
+        });
         let (f, inj) = self.ffn_mix.mix(exec, x)?;
-        FFN.with_borrow_mut(|[logits, y]| {
-            self.router.run_into(exec, &f, logits)?;
-            let gates = self.shared_gate.run(exec, &f)?;
+        FFN.with_borrow_mut(|[logits, y, gates, shared_z, shared_out]| {
+            shared_z.clear();
+            shared_out.clear();
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            let panels = shared.and_then(|[g, u, d]| match (&g.weight, &u.weight, &d.weight) {
+                (Weight::Panels(gate), Weight::Panels(up), Weight::Panels(down))
+                    if self.s.d == 2048 && self.s.ff == 512 && f.len() == 2048 =>
+                {
+                    Some(SharedPanels {
+                        x: &f,
+                        gate,
+                        up,
+                        down,
+                    })
+                }
+                _ => None,
+            });
+            #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+            let overlapped = if let (Some(index), Executor::Hybrid(team, stage)) =
+                (self.router.decode_panel, &mut *exec)
+            {
+                let t = f.len() / self.s.d;
+                if t <= 8 {
+                    logits.resize(t * self.s.experts, 0.);
+                    stage
+                        .submit_bf16(index, t, &f, oxn::bf16::Mode::Exact)
+                        .map_err(Error::other)?;
+                    let host = self
+                        .shared_gate
+                        .run_into(&mut Executor::CpuTeam(team), &f, gates);
+                    let prep = if let Some(panels) = &panels {
+                        use crate::fitq_experts::SharedProjection;
+                        shared_z.resize(512, 0.);
+                        parallel(Some(team), shared_z, 64, |start, dst| {
+                            for (i, tile) in dst.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+                                panels.gate_up(start + 64 * i, tile);
+                            }
+                            Ok(())
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    finish_bf16(team, stage, logits)?;
+                    prep?;
+                    host?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(not(all(
+                feature = "npu-prefill",
+                target_arch = "aarch64",
+                target_os = "linux"
+            )))]
+            let overlapped = false;
+            if !overlapped {
+                self.router.run_into(exec, &f, logits)?;
+                self.shared_gate.run_into(exec, &f, gates)?;
+            }
             let routes = &mut self.routes;
             routes.clear();
-            for (row, &g) in logits.chunks_exact(self.s.experts).zip(&gates) {
+            for (row, &g) in logits.chunks_exact(self.s.experts).zip(gates.iter()) {
                 if !row.iter().all(|a| a.is_finite()) || !g.is_finite() {
                     return Err(invalid());
                 }
@@ -1235,8 +1392,23 @@ impl<'a> Layer<'a> {
             }
             y.resize(f.len(), 0.);
             let timer = Timer::start(4);
-            if gates.len() == 1 {
-                experts.forward(exec, l, &f, &[routes], y)?;
+            if gates.len() <= 16 {
+                let len = self.s.active + usize::from(shared.is_none());
+                let mut slices: [&[Route]; 16] = [&[]; 16];
+                for (slot, row) in slices.iter_mut().zip(routes.chunks_exact(len)) {
+                    *slot = row;
+                }
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                let work = panels
+                    .as_ref()
+                    .map(|projection| crate::fitq_experts::SharedWork {
+                        projection,
+                        hidden: shared_z,
+                        output: shared_out,
+                    });
+                #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+                let work = None;
+                experts.forward_with_shared(exec, l, &f, &slices[..gates.len()], y, work)?;
             } else {
                 let len = self.s.active + usize::from(shared.is_none());
                 experts.forward(
@@ -1248,7 +1420,12 @@ impl<'a> Layer<'a> {
                 )?;
             }
             drop(timer);
-            if let Some([gate, up, down]) = shared {
+            if !shared_out.is_empty() {
+                let scale = sigmoid(gates[0]);
+                for (a, b) in y.iter_mut().zip(shared_out.iter()) {
+                    *a += scale * b;
+                }
+            } else if let Some([gate, up, down]) = shared {
                 let mut z = gate.run(exec, &f)?;
                 for (a, b) in z.iter_mut().zip(up.run(exec, &f)?) {
                     *a = silu(*a) * b
@@ -1258,7 +1435,10 @@ impl<'a> Layer<'a> {
                 }
             }
             combine(exec, x, y, &inj)?;
-            MIX.with_borrow_mut(|w| w[2] = f);
+            MIX.with_borrow_mut(|w| {
+                w[2] = f;
+                w[3] = inj;
+            });
             Ok(())
         })
     }
@@ -1379,7 +1559,7 @@ impl<'a> Mtp<'a> {
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let mut h = self.project(exec, embed, hidden)?;
         self.layer
-            .run(exec, &mut h, &mut self.experts, 0, Some(&self.shared))?;
+            .run(exec, &mut h, &mut self.experts, 0, Some(&self.shared), None)?;
         Ok((self.head.mix(exec, &h)?.0, h))
     }
 }
@@ -1433,6 +1613,7 @@ pub struct FitqQwen4Engine<'a> {
     last_head_ns: u64,
     checkpoint: Option<(usize, [u32; 2])>,
     sampled_probs: [Vec<f64>; 2],
+    trunk_input: Vec<f32>,
     rollback: Vec<(Vec<f32>, Vec<f32>)>,
     saved_history: Vec<f32>,
     saved_last: Vec<f32>,
@@ -1524,6 +1705,7 @@ impl<'a> FitqQwen4Engine<'a> {
             last_head_ns: 0,
             checkpoint: None,
             sampled_probs: Default::default(),
+            trunk_input: Vec::new(),
             rollback: Vec::new(),
             saved_history: Vec::new(),
             saved_last: Vec::new(),
@@ -1573,6 +1755,46 @@ impl<'a> FitqQwen4Engine<'a> {
                 }
             }
         }
+    }
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
+    pub fn stage_decode(&mut self, stage: &mut oxn::fitq::Staging<'_>) -> Result<()> {
+        if self.pos != 0 {
+            return Err(invalid());
+        }
+        // Only stage projections with independent host work. The largest
+        // decode tile is eight rows, rounded to 32 by the device ABI.
+        let mut layers = Vec::new();
+        for layer in self
+            .layers
+            .iter_mut()
+            .chain(self.mtp.iter_mut().map(|m| &mut m.layer))
+        {
+            layers.extend([
+                &mut layer.attn_mix.down,
+                &mut layer.ffn_mix.down,
+                &mut layer.router,
+            ]);
+        }
+        let shapes: Vec<_> = layers
+            .iter()
+            .map(|p| oxn::bf16::Shape {
+                m: 32,
+                k: p.k,
+                n: p.n,
+            })
+            .collect();
+        stage
+            .install_bf16(&shapes, oxn::bf16::Mode::Exact)
+            .map_err(Error::other)?;
+        for (index, p) in layers.into_iter().enumerate() {
+            let (name, _) = p.panel.as_ref().ok_or_else(invalid)?;
+            stage
+                .upload_bf16(index, self.views.part(name, "data")?)
+                .map_err(Error::other)?;
+            self.views.release_pages(name)?;
+            p.decode_panel = Some(index);
+        }
+        Ok(())
     }
     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
     pub fn stage_turbo(&mut self, stage: &mut oxn::fitq::Staging<'_>, ple: bool) -> Result<()> {
@@ -1693,6 +1915,14 @@ impl<'a> FitqQwen4Engine<'a> {
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
         self.prefill(&mut Executor::Cpu, &[token])
     }
+    /// Project the most recent prefill chunk into head inputs for offline
+    /// covariance estimation. No KV or recurrent state is modified.
+    pub fn calibration_rows(&self, exec: &mut Executor<'_, '_>) -> Result<Vec<f32>> {
+        if self.broken || self.pos == 0 || self.trunk_input.is_empty() {
+            return Err(invalid());
+        }
+        Ok(self.head.mix(exec, &self.trunk_input)?.0)
+    }
     /// Return full logits for the final position. Decode always uses ARM64 A8.
     pub fn prefill(&mut self, exec: &mut Executor<'_, '_>, tokens: &[u32]) -> Result<Vec<f32>> {
         #[cfg(feature = "npu-prefill")]
@@ -1754,7 +1984,7 @@ impl<'a> FitqQwen4Engine<'a> {
         tokens: &[u32],
         all: bool,
     ) -> Result<Vec<f32>> {
-        self.forward_with_draft(exec, tokens, all, None)
+        self.forward_with_draft(exec, tokens, all, None, None)
     }
     fn forward_with_draft(
         &mut self,
@@ -1762,6 +1992,7 @@ impl<'a> FitqQwen4Engine<'a> {
         tokens: &[u32],
         all: bool,
         draft: Option<(&[f32], &mut Vec<f32>)>,
+        _winners: Option<&mut Vec<Option<u32>>>,
     ) -> Result<Vec<f32>> {
         if self.broken
             || tokens.is_empty()
@@ -1778,18 +2009,28 @@ impl<'a> FitqQwen4Engine<'a> {
         self.identity.get_or_insert(backend);
         self.broken = true;
         let d = self.s.d;
-        let mut x = vec![0.; tokens.len() * 4 * d];
+        let mut x = std::mem::take(&mut self.trunk_input);
+        x.resize(tokens.len() * 4 * d, 0.);
         for (&tok, h) in tokens.iter().zip(x.chunks_exact_mut(4 * d)) {
             self.embed.expand(tok as usize * d, &mut h[..d]);
             for i in 1..4 {
                 h.copy_within(..d, i * d)
             }
         }
-        let save = draft.is_some();
+        let save = self.checkpoint.is_some_and(|c| c.0 == self.pos);
+        #[cfg(feature = "npu-prefill")]
+        let keep_hybrid =
+            cfg!(all(target_arch = "aarch64", target_os = "linux")) && tokens.len() <= 8 && {
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                {
+                    self.layers[0].router.decode_panel.is_some()
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+                {
+                    false
+                }
+            };
         let mut run_layers = |exec: &mut Executor<'_, '_>| -> Result<()> {
-            if save {
-                Self::save_gdn(exec, &self.layers, None, &mut self.rollback)?;
-            }
             // A verify burst must use the single-token target arithmetic even
             // when a copy reaches the fused prefill threshold. The draft KV
             // catch-up below can still run its ordered BF16 key on Hexagon.
@@ -1797,7 +2038,7 @@ impl<'a> FitqQwen4Engine<'a> {
             let mut cpu;
             #[cfg(feature = "npu-prefill")]
             let trunk = match &mut *exec {
-                Executor::Hybrid(team, _) if all => {
+                Executor::Hybrid(team, _) if all && !keep_hybrid => {
                     cpu = Executor::CpuTeam(team);
                     &mut cpu
                 }
@@ -1812,11 +2053,27 @@ impl<'a> FitqQwen4Engine<'a> {
                 &indices,
                 self.ple.scale,
                 &mut self.ple.scratch[0],
-                || self.layers[0].run(trunk, &mut x, &mut self.experts, 0, None),
+                || {
+                    self.layers[0].run(
+                        trunk,
+                        &mut x,
+                        &mut self.experts,
+                        0,
+                        None,
+                        save.then(|| &mut self.rollback[0]),
+                    )
+                },
             )?;
             self.ple.run(trunk, &mut x)?;
             for (i, layer) in self.layers.iter_mut().enumerate().skip(1) {
-                layer.run(trunk, &mut x, &mut self.experts, i, None)?;
+                layer.run(
+                    trunk,
+                    &mut x,
+                    &mut self.experts,
+                    i,
+                    None,
+                    save.then(|| &mut self.rollback[i]),
+                )?;
             }
             Ok(())
         };
@@ -1844,13 +2101,21 @@ impl<'a> FitqQwen4Engine<'a> {
         #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
         let mut overlapped = None;
         #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
-        if all && !self.serial_head && tokens.len() >= 6 {
-            if let (Some(gpu), Some(mtp), Weight::Packed(m)) =
-                (&mut self.gpu, &mut self.mtp, &self.output.weight)
-            {
-                overlapped = Some(adreno::run(gpu, m, &y, exec, |exec| {
-                    mtp.prime(exec, &self.embed, tokens, &self.last, &x)
-                })?);
+        if !self.serial_head && (tokens.len() >= 2 || !all) {
+            if let (Some(gpu), Weight::Packed(m)) = (&mut self.gpu, &self.output.weight) {
+                let _timer = Timer::start(6);
+                let prime = |exec: &mut Executor<'_, '_>| {
+                    if let Some(mtp) = self.mtp.as_mut() {
+                        mtp.prime(exec, &self.embed, tokens, &self.last, &x)?;
+                    }
+                    Ok(())
+                };
+                overlapped = Some(if let Some(winners) = _winners {
+                    *winners = adreno::run_greedy(gpu, m, &y, exec, prime)?;
+                    Vec::new()
+                } else {
+                    adreno::run(gpu, m, &y, exec, prime)?
+                });
             }
         }
         let logits = if let Some(row) = overlapped {
@@ -1863,6 +2128,7 @@ impl<'a> FitqQwen4Engine<'a> {
         };
         self.last.clear();
         self.last.extend_from_slice(last);
+        self.trunk_input = x;
         self.last_head_ns = head_start.elapsed().as_nanos() as u64;
         validate_forward(&logits, all)?;
         self.pos += tokens.len();
@@ -1974,7 +2240,7 @@ impl<'a> FitqQwen4Engine<'a> {
                 let id = match &self.draft_head {
                     Some(head) => head.propose(exec, &h, &self.output)?,
                     None => {
-                        let logits = self.logits(exec, &h)?;
+                        let logits = self.output.run(exec, &h)?;
                         let id = greedy(&logits)?;
                         self.recycle_logits(logits);
                         id
@@ -2012,7 +2278,7 @@ impl<'a> FitqQwen4Engine<'a> {
         {
             return Err(invalid());
         }
-        self.checkpoint_spec(exec)?;
+        self.mark_spec();
         self.serial_head = serial;
         let result = self.forward(exec, ids, true);
         self.serial_head = false;
@@ -2024,15 +2290,6 @@ impl<'a> FitqQwen4Engine<'a> {
         let digest = blake3::hash(bytemuck::cast_slice(&logits));
         self.recycle_logits(logits);
         Ok((self.last_head_ns, *digest.as_bytes()))
-    }
-    fn checkpoint_spec(&mut self, exec: &Executor<'_, '_>) -> Result<()> {
-        self.mark_spec();
-        Self::save_gdn(
-            exec,
-            &self.layers,
-            self.mtp.as_ref().map(|m| &m.layer),
-            &mut self.rollback,
-        )
     }
     fn mark_spec(&mut self) {
         let pos = self.pos;
@@ -2050,23 +2307,6 @@ impl<'a> FitqQwen4Engine<'a> {
             }
         }
         self.checkpoint = Some((pos, prev));
-    }
-    fn save_gdn(
-        exec: &Executor<'_, '_>,
-        layers: &[Layer<'a>],
-        mtp: Option<&Layer<'a>>,
-        rollback: &mut [(Vec<f32>, Vec<f32>)],
-    ) -> Result<()> {
-        // Index by layer so workers can snapshot disjoint states in one join.
-        parallel(exec.team(), rollback, 1, |off, part| {
-            for ((state, conv), layer) in part.iter_mut().zip(layers.iter().chain(mtp).skip(off)) {
-                if let Attention::Gdn(g) = &layer.attention {
-                    state.clone_from(&g.state);
-                    conv.clone_from(&g.conv.history);
-                }
-            }
-            Ok(())
-        })
     }
     fn restore_spec(&mut self) -> Result<()> {
         let (pos, prev) = self.checkpoint.take().ok_or_else(invalid)?;
@@ -2127,16 +2367,32 @@ impl<'a> FitqQwen4Engine<'a> {
         if !(1..=128).contains(&ids.len()) {
             return Err(invalid());
         }
-        self.checkpoint_spec(exec)?;
+        self.mark_spec();
         self.broken = false;
-        let logits = self.forward(exec, ids, true)?;
+        let mut winners = Vec::new();
+        let logits = self.forward_with_draft(exec, ids, true, None, Some(&mut winners))?;
         self.broken = true;
-        let emitted = burst_winners(&logits, self.s.vocab, ids)?;
+        let emitted = if winners.is_empty() {
+            burst_winners(&logits, self.s.vocab, ids)?
+        } else {
+            if winners.len() != ids.len() {
+                return Err(invalid());
+            }
+            let mut emitted = Vec::with_capacity(ids.len());
+            for (i, winner) in winners.into_iter().enumerate() {
+                let id = winner.ok_or_else(invalid)?;
+                emitted.push(id);
+                if ids.get(i + 1) != Some(&id) {
+                    break;
+                }
+            }
+            emitted
+        };
         self.recycle_logits(logits);
         if emitted.len() < ids.len() {
             self.restore_spec()?;
             // A correction may itself contain a stop sequence.
-            self.checkpoint_spec(exec)?;
+            self.mark_spec();
             self.replay_verified(exec, &ids[..emitted.len()])?;
         } else if let Some(copy) = &mut self.copy {
             copy.history.extend_from_slice(ids);
@@ -2261,10 +2517,8 @@ impl<'a> FitqQwen4Engine<'a> {
                 .is_some_and(|m| matches!(m.layer.attention, Attention::Qsa(_)));
         #[cfg(not(all(feature = "fitq-adreno", target_arch = "aarch64")))]
         let overlap = false;
-        if overlap {
+        if sampled {
             self.mark_spec()
-        } else if sampled {
-            self.checkpoint_spec(exec)?
         }
         let mut mtp = self.mtp.take().ok_or_else(invalid)?;
         self.broken = true;
@@ -2276,7 +2530,7 @@ impl<'a> FitqQwen4Engine<'a> {
                 self.broken = false;
                 let mut draft = Vec::new();
                 let target =
-                    self.forward_with_draft(exec, &[token], false, Some((&h, &mut draft)))?;
+                    self.forward_with_draft(exec, &[token], false, Some((&h, &mut draft)), None)?;
                 if let Some(copy) = &mut self.copy {
                     copy.history.push(token);
                 }

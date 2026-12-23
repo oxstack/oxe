@@ -46,7 +46,10 @@ pub(super) fn load(m: &Matrix<'_>) -> Result<Head> {
     })
     .map_err(Error::other)?;
     Ok(Head {
-        plan: OwnedResidentPlan::new(plan, &m.scales).map_err(Error::other)?,
+        plan: OwnedResidentPlan::new(plan, &m.scales)
+            .map_err(Error::other)?
+            .with_inverse(m.out_signs.ok_or_else(invalid)?)
+            .map_err(Error::other)?,
         staging: Default::default(),
         single: Default::default(),
         burst: Vec::new(),
@@ -59,6 +62,65 @@ struct Staging {
     bytes: Vec<i8>,
     sums: Vec<i32>,
     scales: Vec<f32>,
+}
+impl Staging {
+    fn prepare(&mut self, exec: &Executor<'_, '_>, m: &Matrix<'_>, src: &[f32]) -> Result<()> {
+        let t = src.len() / m.plan.k;
+        let Staging {
+            row,
+            bytes,
+            sums,
+            scales,
+        } = self;
+        crate::fitq_experts::prepare_team(exec.team(), m, src, row)?;
+        bytes.clear();
+        sums.clear();
+        scales.clear();
+        for r in 0..t {
+            for block in row.iter().skip(r).step_by(t) {
+                bytes.extend_from_slice(&block.q);
+                sums.push(block.sum);
+                scales.push(block.scale);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn run_greedy(
+    head: &mut Head,
+    m: &Matrix<'_>,
+    x: &[f32],
+    exec: &mut Executor<'_, '_>,
+    during: impl FnOnce(&mut Executor<'_, '_>) -> Result<()>,
+) -> Result<Vec<Option<u32>>> {
+    let mut work = Some(during);
+    let mut winners = Vec::with_capacity(x.len() / m.plan.k);
+    for src in x.chunks(64 * m.plan.k) {
+        let s = &mut head.staging;
+        s.prepare(exec, m, src)?;
+        let pending = head
+            .plan
+            .submit_greedy(
+                src.len() / m.plan.k,
+                &s.bytes,
+                &s.sums,
+                &s.scales,
+                m.plan.unit,
+            )
+            .map_err(Error::other)?;
+        if let Some(f) = work.take() {
+            f(exec)?;
+        }
+        winners.extend(
+            pending
+                .finish_greedy()
+                .map_err(Error::other)?
+                .into_iter()
+                .map(|v| v.map(|(_, id)| id)),
+        );
+    }
+    Ok(winners)
 }
 pub(super) fn run(
     head: &mut Head,
@@ -89,29 +151,14 @@ pub(super) fn run(
     let len = rows * m.plan.n;
     out.reserve_exact(len.saturating_sub(out.len()));
     out.resize(len, 0.);
-    let Staging {
-        row,
-        bytes,
-        sums,
-        scales,
-    } = &mut head.staging;
     let mut work = Some(during);
     for (src, y) in x.chunks(64 * m.plan.k).zip(out.chunks_mut(64 * m.plan.n)) {
         let t = src.len() / m.plan.k;
-        crate::fitq_experts::prepare_team(exec.team(), m, src, row)?;
-        bytes.clear();
-        sums.clear();
-        scales.clear();
-        for r in 0..t {
-            for block in row.iter().skip(r).step_by(t) {
-                bytes.extend_from_slice(&block.q);
-                sums.push(block.sum);
-                scales.push(block.scale);
-            }
-        }
+        let s = &mut head.staging;
+        s.prepare(exec, m, src)?;
         let pending = head
             .plan
-            .submit_async(t, bytes, sums, scales, m.plan.unit, true)
+            .submit_async(t, &s.bytes, &s.sums, &s.scales, m.plan.unit, true)
             .map_err(Error::other)?;
         if let Some(f) = work.take() {
             f(exec)?
@@ -174,6 +221,20 @@ fn native_rotated_head_parity() {
             .collect();
         let target = cpu.logits(&mut Executor::Cpu, &x).unwrap();
         let actual = gpu.logits(&mut Executor::Cpu, &x).unwrap();
+        let Weight::Packed(m) = &gpu.output.weight else {
+            unreachable!()
+        };
+        let winners = run_greedy(gpu.gpu.as_mut().unwrap(), m, &x, &mut Executor::Cpu, |_| {
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            winners,
+            target
+                .chunks_exact(m.plan.n)
+                .map(|row| Some(greedy(row).unwrap() as u32))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(target.len(), actual.len());
         assert!(target
             .iter()

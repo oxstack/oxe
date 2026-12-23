@@ -58,14 +58,27 @@ _fitq_delta:
 .hidden fitq_delta
 fitq_delta:
 .endif
+    mov x5,x0
+// x5 is a distinct read-only checkpoint on the first speculative row,
+// or aliases the output state for all subsequent rows.
+.ifdef FITQ_DARWIN
+.globl _fitq_delta_from
+_fitq_delta_from:
+.else
+.global fitq_delta_from
+.hidden fitq_delta_from
+fitq_delta_from:
+.endif
+    mov x8,x5
     mov x5, #0
 2:
-    add x6, x0, x5
+    add x6, x8, x5
     mov x7, #0
 .irp i,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     movi v\i\().4s, #0
 .endr
 3:
+    prfm pldl1keep,[x6,#512]
     ldr s2, [x1,x7]
 .macro dot4 off, a,b,c,d
     ldp q4,q5,[x6,#\off]
@@ -92,9 +105,11 @@ fitq_delta:
     fsub v\i\().4s,v4.4s,v\i\().4s
     fmul v\i\().4s,v\i\().4s,v1.s[0]
 .endr
-    add x6,x0,x5
+    add x6,x8,x5
+    add x9,x0,x5
     mov x7,#0
 4:
+    prfm pldl1keep,[x6,#512]
     ldr s2,[x1,x7]
     ldr s3,[x2,x7]
 .macro update off,a,b,c,d
@@ -105,7 +120,7 @@ fitq_delta:
     fmul v5.4s,v5.4s,v0.s[0]
     fadd v4.4s,v4.4s,v6.4s
     fadd v5.4s,v5.4s,v7.4s
-    stp q4,q5,[x6,#\off]
+    stp q4,q5,[x9,#\off]
     fmul v4.4s,v4.4s,v3.s[0]
     fmul v5.4s,v5.4s,v3.s[0]
     fadd v\c\().4s,v\c\().4s,v4.4s
@@ -116,6 +131,7 @@ fitq_delta:
     update 64,20,21,28,29
     update 96,22,23,30,31
     add x6,x6,#512
+    add x9,x9,#512
     add x7,x7,#4
     cmp x7,#512
     b.ne 4b

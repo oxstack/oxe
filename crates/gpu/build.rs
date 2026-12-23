@@ -69,6 +69,25 @@ fn compile(src: &str, name: &str) {
 fn fitq_shaders() {
     use std::process::Command;
     println!("cargo:rerun-if-changed=src/fitq2.comp");
+    println!("cargo:rerun-if-changed=src/fitq2_inv_argmax.comp");
+    let output =
+        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("fitq2_inv_argmax.spv");
+    assert!(Command::new("glslangValidator")
+        .args([
+            "-V",
+            "--target-env",
+            "vulkan1.3",
+            "--target-env",
+            "spirv1.5",
+            "-Os",
+            "--spirv-val",
+            "src/fitq2_inv_argmax.comp",
+            "-o"
+        ])
+        .arg(output)
+        .status()
+        .expect("install glslang")
+        .success());
     for (id, b, f, q, c) in [
         ("t1p5", 6, 0, 0, 32347),
         ("fq2", 8, 0, 3, 45),
@@ -78,7 +97,7 @@ fn fitq_shaders() {
         ("fq4", 8, 2, 3, 57),
         ("fq6", 8, 4, 4, 240),
     ] {
-        for (suffix, rows) in [("", 4), ("_gemv", 1), ("_eight", 8)] {
+        for (suffix, rows) in [("", 4), ("_gemv", 1), ("_six", 6), ("_eight", 8)] {
             let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
                 .join(format!("{id}{suffix}.spv"));
             // Use glslang's integrated SPIRV-Tools on headless builders too.
