@@ -386,7 +386,7 @@ fn wide_async() {
         })
         .unwrap();
         assert_eq!(plan.weight_bytes(), shape.stream_words().unwrap() * 4);
-        for m in [1, 4, 6, 7, 8, 9, 12, 15, 16, 32, 64] {
+        for m in [1, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 32, 64] {
             let batch = Batch::new(Shape { m, ..shape });
             let input = batch.input();
             let mut out = vec![0.; m * n];
@@ -431,8 +431,8 @@ fn wide_async() {
                 }
                 for (c, &v) in values.iter().enumerate() {
                     assert_eq!(
-                        v,
-                        batch.scale[c] * input.unit * expected[c % 256],
+                        v.to_bits(),
+                        (batch.scale[c] * input.unit * expected[c % 256]).to_bits(),
                         "{code:?} {m} {row} {c}"
                     );
                 }
@@ -545,20 +545,29 @@ fn greedy_across_panels() {
         .unwrap()
         .with_inverse(&signs)
         .unwrap();
-    for m in [1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+    for m in [1, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
         let b = Batch::new(Shape { m, ..shape });
         let mut reference = vec![0.; shape.n * m];
         plan.submit_async(m, &b.a, &b.s, &b.alpha, 0.125, false)
             .unwrap()
             .finish(Output::Scaled(&mut reference))
             .unwrap();
-        let start = Instant::now();
-        let winners = plan
-            .submit_greedy(m, &b.a, &b.s, &b.alpha, 0.125, false)
-            .unwrap()
-            .finish_greedy()
-            .unwrap();
-        eprintln!("greedy m={m} time={:?}", start.elapsed());
+        let mut project = || {
+            plan.submit_greedy(m, &b.a, &b.s, &b.alpha, 0.125, false)
+                .unwrap()
+                .finish_greedy()
+                .unwrap()
+        };
+        let winners = project();
+        let mut times = std::array::from_fn::<_, 7, _>(|_| {
+            let start = Instant::now();
+            let repeat = project();
+            let elapsed = start.elapsed();
+            assert_eq!(repeat, winners);
+            elapsed
+        });
+        times.sort_unstable();
+        eprintln!("greedy m={m} median_ms={:.4}", times[3].as_secs_f64() * 1e3);
         let partial = plan
             .submit_packed(m, 0.125, PackedOutput::GreedyPrefix(prefix), |records| {
                 for (i, record) in records.iter_mut().enumerate() {
@@ -595,9 +604,15 @@ fn greedy_across_panels() {
                 }
             }
             let id = (1..row.len()).fold(0, |i, j| if row[j] > row[i] { j } else { i });
-            assert_eq!(winner, Some((row[id], id as u32)));
+            assert_eq!(
+                winner.map(|(v, i)| (v.to_bits(), i)),
+                Some((row[id].to_bits(), id as u32))
+            );
             let id_prefix = (1..prefix).fold(0, |i, j| if row[j] > row[i] { j } else { i });
-            assert_eq!(part, Some((row[id_prefix], id_prefix as u32)));
+            assert_eq!(
+                part.map(|(v, i)| (v.to_bits(), i)),
+                Some((row[id_prefix].to_bits(), id_prefix as u32))
+            );
             if m == 1 {
                 let second = row[..id]
                     .iter()

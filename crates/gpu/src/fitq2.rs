@@ -73,6 +73,45 @@ pub struct Shape {
     pub n: usize,
 }
 impl Shape {
+    // Only the full scaled FQ6 head pays for the extra pipelines. The same
+    // table indexes both full-logit and inverse/greedy command buffers.
+    fn full_head(self, mode: Mode) -> bool {
+        matches!(self.code, CodeId::Fq6)
+            && mode == Mode::Scaled
+            && self.k == 2048
+            && self.n == 248320
+    }
+
+    fn buckets(self, mode: Mode) -> &'static [usize] {
+        if self.full_head(mode) {
+            &[1, 4, 6, 8, 9, 12, 13, 14, 15, 16, 32, 64]
+        } else {
+            &[1, 4, 6, 8, 9, 12, 16, 32, 64]
+        }
+    }
+
+    fn bucket(self, rows: usize, mode: Mode) -> (usize, usize) {
+        self.buckets(mode)
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|&(_, b)| b >= rows)
+            .unwrap()
+    }
+
+    fn shader(self, rows: usize, mode: Mode) -> &'static [u8] {
+        if self.full_head(mode) {
+            match rows {
+                13 => return include_bytes!(concat!(env!("OUT_DIR"), "/fq6_head13.spv")),
+                14 => return include_bytes!(concat!(env!("OUT_DIR"), "/fq6_head14.spv")),
+                15 => return include_bytes!(concat!(env!("OUT_DIR"), "/fq6_head15.spv")),
+                16 => return include_bytes!(concat!(env!("OUT_DIR"), "/fq6_head16.spv")),
+                _ => {}
+            }
+        }
+        self.code.shader(rows)
+    }
+
     pub fn stream_words(self) -> R<usize> {
         if !(1..=64).contains(&self.m)
             || !(128..=2048).contains(&self.k)
@@ -114,7 +153,7 @@ struct Panel {
     cols: usize,
 }
 impl Panel {
-    fn record_greedy(&mut self, n: usize, max_rows: usize) -> Result<(), vk::Result> {
+    fn record_greedy(&mut self, shape: Shape) -> Result<(), vk::Result> {
         let q = &mut self.queue;
         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
         let bind = vk::PipelineBindPoint::COMPUTE;
@@ -130,9 +169,9 @@ impl Panel {
                 ffn: false,
             })?;
             let d = &q.device;
-            for active in 1..=max_rows {
-                let batch = bucket(active);
-                let pipeline = q.variants[BUCKETS.iter().position(|&b| b == batch).unwrap()].0;
+            for active in 1..=shape.m {
+                let (index, batch) = shape.bucket(active, Mode::Scaled);
+                let pipeline = q.variants[index].0;
                 let cmd = d.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(q.pool)
@@ -148,7 +187,7 @@ impl Panel {
                     &q.panel_start.to_ne_bytes(),
                 );
                 d.cmd_bind_pipeline(cmd, bind, pipeline);
-                let rows = projection_rows(batch, n);
+                let rows = projection_rows(batch, shape.n);
                 d.cmd_dispatch(cmd, self.cols as u32 / 128, batch.div_ceil(rows) as u32, 1);
                 let barrier = |stage, access| {
                     d.cmd_pipeline_barrier(
@@ -299,7 +338,7 @@ impl OwnedResidentPlan {
         }
         for panel in &mut p.panels {
             panel
-                .record_greedy(p.shape.n, p.shape.m)
+                .record_greedy(p.shape)
                 .map_err(|e| format!("FITQ inverse: {e:?}"))?;
         }
         Ok(self)
@@ -479,7 +518,7 @@ impl Plan {
             return Err("invalid FITQ split".into());
         }
         let width = prefix.min(max_cols);
-        let capacity = bucket(m);
+        let (_, capacity) = shape.bucket(m, mode);
         let input_words = 6 + n + capacity * blocks * 34 + 128 + n / 32;
         for start in (0..prefix)
             .step_by(max_cols)
@@ -500,7 +539,7 @@ impl Plan {
                                 0
                             },
                     ],
-                    code: code.shader(rows),
+                    code: shape.shader(rows, mode),
                     groups: Some([
                         cols.div_ceil(128) as u32,
                         (batch.div_ceil(rows) * stripes) as u32,
@@ -534,7 +573,12 @@ impl Plan {
                     (import requires VK_EXT_external_memory_host): {e:?}"
                 )
             })?;
-            for batch in BUCKETS.into_iter().skip(1).take_while(|&b| b <= capacity) {
+            for &batch in shape
+                .buckets(mode)
+                .iter()
+                .skip(1)
+                .take_while(|&&b| b <= capacity)
+            {
                 // SAFETY: stable bindings and shader guards every store by actual row count.
                 unsafe { queue.record(kernel_for(batch)) }
                     .map_err(|e| format!("FITQ pipeline: {e:?}"))?;
@@ -672,8 +716,7 @@ impl Plan {
         }
         let blocks = k / 128;
         let mb = rows * blocks;
-        let batch = bucket(rows);
-        let index = BUCKETS.iter().position(|&b| b == batch).unwrap();
+        let (index, batch) = self.shape.bucket(rows, self.mode);
         let input = &self.panels[0].queue.buffers[1];
         // SAFETY: exclusive initialized coherent mapping. All prior fences completed.
         let data = unsafe {
@@ -759,11 +802,11 @@ impl Plan {
         })
     }
 }
-const BUCKETS: [usize; 9] = [1, 4, 6, 8, 9, 12, 16, 32, 64];
+
 fn projection_rows(batch: usize, n: usize) -> usize {
     if batch == 1 {
         1
-    } else if matches!(batch, 6 | 9 | 12 | 16) {
+    } else if matches!(batch, 6 | 9 | 12..=16) {
         batch
     } else if (batch >= 8 && n >= 65536) || (batch >= 16 && n >= 4096) {
         8
@@ -771,9 +814,7 @@ fn projection_rows(batch: usize, n: usize) -> usize {
         4
     }
 }
-fn bucket(m: usize) -> usize {
-    BUCKETS.into_iter().find(|&b| b >= m).unwrap()
-}
+
 pub struct PendingBatch<'a> {
     plan: &'a mut Plan,
     rows: usize,
@@ -951,5 +992,36 @@ fn readback_latency() {
         assert!(src.iter().zip(&dst).all(|(&a, b)| a == b.to_bits()));
         times.sort();
         eprintln!("64 x 8192 contiguous={contiguous} {:?}", times[50]);
+    }
+}
+
+#[test]
+fn exact_head_buckets_are_restricted_to_scaled_full_width() {
+    let shape = Shape {
+        code: CodeId::Fq6,
+        m: 64,
+        k: 2048,
+        n: 248320,
+    };
+    for m in 1..=64 {
+        let (_, batch) = shape.bucket(m, Mode::Scaled);
+        let width = projection_rows(batch, shape.n);
+        assert!(batch >= m && batch.is_multiple_of(width));
+        if (13..=16).contains(&m) {
+            assert_eq!((batch, width), (m, m));
+            for other in [
+                Shape { n: 2048, ..shape },
+                Shape { k: 128, ..shape },
+                Shape {
+                    code: CodeId::Fq4,
+                    ..shape
+                },
+            ] {
+                assert_eq!(other.bucket(m, Mode::Scaled).1, 16);
+            }
+            assert_eq!(shape.bucket(m, Mode::Raw).1, 16);
+        } else {
+            assert_eq!(batch, shape.bucket(m, Mode::Raw).1);
+        }
     }
 }
