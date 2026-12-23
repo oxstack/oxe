@@ -4514,7 +4514,22 @@ impl<E: Engine> Worker<E> {
                 .ok_or_else(|| GenError::Engine(EngineError("no viable boundary token".into())))?;
             run.logits = masked;
             let bytes = candidates[0].bytes;
-            run.dec.push(&bytes[tokenizer::utf8_valid_prefix(bytes)..]);
+            // A partial scalar can span several prompt pieces. At most
+            // three bytes precede the missing final continuation byte.
+            let mut tail: Vec<_> = bytes
+                .iter()
+                .rev()
+                .copied()
+                .chain(
+                    prompt
+                        .iter()
+                        .rev()
+                        .flat_map(|&id| tok.piece(id, false).into_iter().rev()),
+                )
+                .take(3)
+                .collect();
+            tail.reverse();
+            run.dec.push(&tail[tokenizer::utf8_valid_prefix(&tail)..]);
             run.heal_prefix = Some(bytes.to_vec());
         }
         let done = self.gen_steps(tok, p, &mut run, on_partial, &mut || false)?;
@@ -6110,12 +6125,14 @@ mod v055_ttft_tests {
     #[test]
     fn healing_stream_preserves_boundary_and_isolates_cache() {
         use tokenizer::gguf_meta::Meta;
-        for (prefix, full, suffix) in [
-            ("hel", "hello", "lo"),
-            ("\"na", "\"name\":", "me\":"),
-            ("Ã", "Ã©x", "x"),
+        for (prior, prefix, full, suffix) in [
+            ("P", "hel", "hello", "lo"),
+            ("P", "\"na", "\"name\":", "me\":"),
+            ("P", "Ã", "Ã©x", "éx"),
+            // E9 | 9B | AA is a single scalar split across three pieces.
+            ("é", "Ľ", "Ľªx", "雪x"),
         ] {
-            let pieces = ["<s>", "</s>", "P", prefix, full];
+            let pieces = ["<s>", "</s>", prior, prefix, full];
             let tok = Tokenizer::from_metadata(&std::collections::HashMap::from([
                 ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
                 ("tokenizer.ggml.pre".into(), Meta::Str("minicpm5".into())),
@@ -6151,15 +6168,10 @@ mod v055_ttft_tests {
                 .unwrap();
             assert_eq!(healed.tokens, [4]);
             assert_eq!(stream, healed.text);
-            if prefix == "Ã" {
-                assert_eq!(stream, "éx");
-                assert_eq!(
-                    [tok.piece(3, false), tok.piece(4, false)[1..].to_vec()].concat(),
-                    "éx".as_bytes()
-                );
-            } else {
-                assert_eq!(stream, suffix);
-            }
+            assert_eq!(stream, suffix);
+            let mut reconstructed = tok.decode_bytes(&[2, 3], false);
+            reconstructed.extend_from_slice(&tok.piece(4, false)[tok.piece(3, false).len()..]);
+            assert_eq!(reconstructed, tok.decode_bytes(&[2, 4], false));
             assert_eq!(cached, w.cache.tokens);
             gp.token_heal = false;
             assert_eq!(
