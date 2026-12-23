@@ -426,6 +426,11 @@ impl Q5Planes {
         let width = blocks.len() / k;
         let mut flat = buffers.output(width, rows);
         let full = rows / 4 * 4;
+        #[cfg(all(target_arch = "aarch64", nemo_q4_asm))]
+        if width == 8 && rows.is_multiple_of(4) && std::arch::is_aarch64_feature_detected!("i8mm") {
+            crate::q4::i8mm::planes8(blocks, k, &self.hi, &self.b0, &mut flat);
+            return buffers.finish(flat, width);
+        }
         if width == 1 {
             flat[..full]
                 .par_chunks_exact_mut(4)
@@ -953,6 +958,15 @@ mod tests {
                         "proj w={w} lane={lane} r={r}"
                     );
                 }
+            }
+        }
+        let eight = planes.project_exact(&bl_many[..8 * k], rows, &mut Default::default());
+        for (lane, values) in eight.iter().enumerate() {
+            for (r, &value) in values.iter().enumerate() {
+                assert_eq!(
+                    value.to_bits(),
+                    planes.row_dot_exact(r, &bl_many[lane * k..][..k]).to_bits()
+                );
             }
         }
         let mut t4 = [[0.0f32; 4]; 4];

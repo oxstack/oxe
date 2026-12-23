@@ -32,7 +32,7 @@
     ins v17.s[3], v19.s[0]
 .endm
 
-.macro sdot_unpack_4rows a=x0, b=x4, c=x5, d=x6
+.macro sdot_unpack_4rows a=x0, b=x4, c=x5, d=x6, paired=0
     ldrb w8, [\a], #1
     ldr q16, [\a], #16
     ldrb w9, [\b], #1
@@ -41,6 +41,14 @@
     ldr q18, [\c], #16
     ldrb w11, [\d], #1
     ldr q19, [\d], #16
+.if \paired
+    zip1 v28.2d, v16.2d, v17.2d
+    zip2 v17.2d, v16.2d, v17.2d
+    zip1 v29.2d, v18.2d, v19.2d
+    zip2 v19.2d, v18.2d, v19.2d
+    mov v16.16b, v28.16b
+    mov v18.16b, v29.16b
+.endif
     and v20.16b, v16.16b, v31.16b
     ushr v21.16b, v16.16b, #4
     and v22.16b, v17.16b, v31.16b
@@ -389,4 +397,94 @@ make_up_i8_wide nemo_mx_up_i8_5, 5
 make_up_i8_wide nemo_mx_up_i8_6, 6
 make_up_i8_wide nemo_mx_up_i8_7, 7
 make_up_i8_wide nemo_mx_up_i8_8, 8
+
+// x1 points to K consecutive panels of P token pairs. Each pair holds
+// four 2x8 activation tiles followed by two f32 scales. Row-pair dots
+// stay independent until the 64-bit zip restores token-major order.
+.arch armv8.2-a+i8mm
+.macro mx_pair a, b
+    ldp q8, q9, [x1]
+    ldp q10, q11, [x1, #32]
+    ldr d16, [x1, #64]
+    add x1, x1, #72
+    movi v12.4s, #0
+    movi v13.4s, #0
+    smmla v12.4s, v8.16b, v20.16b
+    smmla v13.4s, v8.16b, v24.16b
+    smmla v12.4s, v9.16b, v22.16b
+    smmla v13.4s, v9.16b, v26.16b
+    smmla v12.4s, v10.16b, v21.16b
+    smmla v13.4s, v10.16b, v25.16b
+    smmla v12.4s, v11.16b, v23.16b
+    smmla v13.4s, v11.16b, v27.16b
+    zip1 v18.2d, v12.2d, v13.2d
+    zip2 v19.2d, v12.2d, v13.2d
+    scvtf v18.4s, v18.4s
+    scvtf v19.4s, v19.4s
+    fmul v18.4s, v18.4s, v17.4s
+    fmul v19.4s, v19.4s, v17.4s
+    fmul v18.4s, v18.4s, v16.s[0]
+    fmul v19.4s, v19.4s, v16.s[1]
+    fadd \a\().4s, \a\().4s, v18.4s
+    fadd \b\().4s, \b\().4s, v19.4s
+.endm
+
+.macro mx_verify name, pairs
+.p2align 5
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
+    stp d8, d9, [sp, #-48]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    adr x12, 1b
+    ldr q30, [x12]
+    movi v31.16b, #15
+    adr x14, 90b
+    add x4, x0, x2
+    add x5, x4, x2
+    add x6, x5, x2
+    movi v0.4s, #0
+    movi v1.4s, #0
+    movi v2.4s, #0
+    movi v3.4s, #0
+    movi v4.4s, #0
+    movi v5.4s, #0
+    movi v6.4s, #0
+    movi v7.4s, #0
+.p2align 4
+2:
+    sdot_unpack_4rows x0, x4, x5, x6, 1
+    mx_pair v0, v1
+.if \pairs >= 2
+    mx_pair v2, v3
+.endif
+.if \pairs >= 3
+    mx_pair v4, v5
+.endif
+.if \pairs >= 4
+    mx_pair v6, v7
+.endif
+    subs x2, x2, #17
+    b.ne 2b
+    stp q0, q1, [x3]
+.if \pairs >= 2
+    stp q2, q3, [x3, #32]
+.endif
+.if \pairs >= 3
+    stp q4, q5, [x3, #64]
+.endif
+.if \pairs >= 4
+    stp q6, q7, [x3, #96]
+.endif
+    ldp d12, d13, [sp, #32]
+    ldp d10, d11, [sp, #16]
+    ldp d8, d9, [sp], #48
+    ret
+OXE_FUNC_END(\name)
+.endm
+
+mx_verify nemo_mx_up_i8mm_p1, 1
+mx_verify nemo_mx_up_i8mm_p2, 2
+mx_verify nemo_mx_up_i8mm_p3, 3
+mx_verify nemo_mx_up_i8mm_p4, 4
 OXE_STACK_NOTE
