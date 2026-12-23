@@ -289,7 +289,9 @@ struct UnitLinear {
     units: Vec<Unit>,
     /// outputs per MLP unit (0 when the linear has no MLP part)
     mlp_unit: usize,
-    /// the accelerator copy of the same rows (same order), when it fits the budget
+    /// Gate and partner rows alternate in 32-row groups for DSP SwiGLU.
+    fused_gate: bool,
+    /// Accelerator copy, in unit order unless fused_gate is set.
     npu: Option<NpuLinear>,
 }
 
@@ -781,6 +783,7 @@ struct HeadStore {
 
 /// q, k, v of all heads for `n` tokens: int8, or (F-IMG-ATTN) f16/f32 in `float` with `heads` empty.
 struct AttnStore {
+    hmx: Option<AlignedBytes>,
     // Optional post-RoPE rows for the explicit Vulkan experiment. Retain
     // the regular store so a failed dispatch can fall back immediately.
     gpu: Option<(AlignedBytes, bool)>,
@@ -820,6 +823,7 @@ impl AttnStore {
             None
         };
         AttnStore {
+            hmx: None,
             gpu,
             heads,
             float,
@@ -857,6 +861,11 @@ impl AttnStore {
         }
         // per pair: a = row*r*scale, b likewise; vals = [[p0, p1], [p2, p3]] . [a, b] (NEON, bitwise the scalar rule)
         sinks::rope_scale(row, r, scale, pe_t, &mut vals[..hd]);
+        if let Some(buf) = &self.hmx {
+            // SAFETY: the sink owns this head, token and Q/K plane until the pool joins.
+            unsafe { self.put_hmx(buf, usize::from(!is_q), head, t, &vals[..128]) };
+            return;
+        }
         if let Some(fs) = &self.float {
             if is_q {
                 fs.put_q(head, t, &vals[..hd]);
@@ -885,12 +894,52 @@ impl AttnStore {
         dst.quantize_unsync(t, 0, &vals[..hd]);
     }
 
+    // SAFETY: each (plane,head,token) must have one exclusive producer.
+    unsafe fn put_hmx(&self, buf: &AlignedBytes, plane: usize, head: usize, t: usize, row: &[f32]) {
+        assert!(plane < 3 && head < 24 && t < self.n && row.len() == 128);
+        let stride = if self.n == 4608 && plane != 0 {
+            136
+        } else {
+            256
+        };
+        let offset = plane.min(1) * 24 * self.n * 256
+            + (plane.saturating_sub(1) * 24 * self.n + head * self.n + t) * stride;
+        assert!(offset + stride <= buf.len());
+        // SAFETY: storage is aligned and every offset is a multiple of eight.
+        let dst = unsafe { buf.as_ptr().cast_mut().add(offset) };
+        if stride == 256 {
+            oxn::tiles::f32s_to_halfs(row, unsafe {
+                std::slice::from_raw_parts_mut(dst.cast(), 128)
+            });
+        } else {
+            let bytes = unsafe { std::slice::from_raw_parts_mut(dst, 136) };
+            for (b, x) in bytes
+                .as_chunks_mut::<34>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<32>().0)
+            {
+                let mut codes = [0i8; 32];
+                let scale = sinks::quant_chunk(x, &mut codes, 8);
+                b[..2].copy_from_slice(&oxn::tiles::f32_to_half(scale).to_le_bytes());
+                for (dst, q) in b[2..].iter_mut().zip(codes) {
+                    *dst = q as u8;
+                }
+            }
+        }
+    }
+
     /// int8 for one (head, token) of v, stored transposed.
     ///
     /// # Safety
     /// (head, token) must be written by one thread only, with no concurrent reader.
     #[expect(clippy::needless_range_loop)]
     unsafe fn put_v(&self, head: usize, t: usize, row: &[f32]) {
+        if let Some(buf) = &self.hmx {
+            // SAFETY: the V sink owns this head and token until the pool joins.
+            unsafe { self.put_hmx(buf, 2, head, t, row) };
+            return;
+        }
         if let Some(fs) = &self.float {
             fs.put_v(head, t, row);
             return;
@@ -1483,7 +1532,7 @@ impl<'p> FastModel<'p> {
             None => None,
         };
         if let Some(ctx) = &npu {
-            if std::env::var("OXE_IMAGE_STREAM").as_deref() != Ok("0") && ctx.supports_stream() {
+            if std::env::var("OXE_IMAGE_STREAM").as_deref() == Ok("1") && ctx.supports_stream() {
                 ctx.prefill_stream(true);
             }
         }
@@ -1493,7 +1542,9 @@ impl<'p> FastModel<'p> {
             let (_, rows1, hidden) = src.q8("single_blocks.0.linear1.weight")?;
             let (_, _, k2) = src.q8("single_blocks.0.linear2.weight")?;
             if k2 <= hidden || rows1 != 3 * hidden + 2 * (k2 - hidden) {
-                return Err(format!("unexpected single block shapes: hidden {hidden}, linear1 rows {rows1}, linear2 in {k2}"));
+                return Err(format!(
+                    "unexpected single block shapes: hidden {hidden}, linear1 rows {rows1}, linear2 in {k2}"
+                ));
             }
             (hidden, hd, k2 - hidden)
         } else {
@@ -1536,7 +1587,20 @@ impl<'p> FastModel<'p> {
                 return Err(format!("{name}: in features {k}, expected {hidden}"));
             }
             let lay = unit_layout(rows, cfg.chunk2, heads, hd, &layout);
-            let npu_lin = offer_npu(npu, &name, b, rows, k, Some(&lay.perm))?;
+            let paired = prefer_int8
+                && layout.qkv.is_none()
+                && k == 3072
+                && rows == 18432
+                && npu.as_ref().is_some_and(|c| c.cpu_rows_pct() == 0)
+                && std::env::var("OXE_KLEIN_SWIGLU").as_deref() == Ok("1");
+            let npu_lin = if paired {
+                let paired = unit_layout(rows, 32, heads, 32, &layout);
+                npu.as_mut()
+                    .unwrap()
+                    .offer_klein_gate(&name, b, &paired.perm)?
+            } else {
+                offer_npu(npu, &name, b, rows, k, Some(&lay.perm))?
+            };
             // the CPU copy is built for a linear that stays on the CPU, and for an accelerator linear when rows are split
             let keep_cpu = matches!(npu, Some(c) if c.cpu_rows_pct() > 0);
             let w = if npu_lin.is_some() && !keep_cpu {
@@ -1548,6 +1612,7 @@ impl<'p> FastModel<'p> {
                 w,
                 units: lay.units,
                 mlp_unit: lay.mlp_unit,
+                fused_gate: paired && npu_lin.is_some(),
                 npu: npu_lin,
             })
         };
@@ -1629,6 +1694,29 @@ impl<'p> FastModel<'p> {
             }
             Ok((doubles, singles))
         })?;
+        for st in doubles.iter().flat_map(|d| [&d.img, &d.txt]) {
+            if st.mlp0.fused_gate {
+                let valid =
+                    st.mlp0
+                        .npu
+                        .as_ref()
+                        .zip(st.mlp2.npu.as_ref())
+                        .is_some_and(|(gate, down)| {
+                            gate.session == down.session
+                                && gate.dense_fmt().is_w8a8()
+                                && gate.blobs.len() == 3
+                                && down.kc == 3072
+                                && gate.blobs.iter().all(|b| b.nt == 192)
+                        });
+                if !valid
+                    || !npu.as_ref().is_some_and(|c| {
+                        c.supports_w8a8_swiglu() && c.supports_batch() && !c.audit_on()
+                    })
+                {
+                    return Err("Klein fused gate requires colocated W8A8 projections".into());
+                }
+            }
+        }
         let m = FastModel {
             pool,
             cfg,
@@ -2228,6 +2316,104 @@ impl<'p> FastModel<'p> {
         });
     }
 
+    fn image_attention(
+        &self,
+        store: &mut AttnStore,
+        out: &mut [f32],
+        double: Option<&Double>,
+    ) -> bool {
+        let Some(src) = &store.hmx else {
+            attention(self.pool, store, self.cfg.key_chunk, out);
+            return false;
+        };
+        // SAFETY: Q/K/V producers have joined and no writer runs during dispatch.
+        let src = unsafe { std::slice::from_raw_parts(src.as_ptr(), src.len()) };
+        let ctx = self.npu.as_ref().unwrap();
+        let pair = double
+            .and_then(|d| Some((d.txt.proj.npu.as_ref()?, d.img.proj.npu.as_ref()?)))
+            .filter(|(t, i)| ctx.supports_batch() && t.kc == 3072 && i.kc == 3072);
+        let n = store.n;
+        let q8 = n == 4608;
+        let stride = n * if q8 { 136 } else { 128 };
+        let kv_bytes = 24 * stride * if q8 { 1 } else { 2 };
+        let mut cached = None;
+        let mut start = 0;
+        while start < n {
+            let proj = pair.map(|(t, i)| if start == 0 { t } else { i });
+            let session = proj.map_or(0, |l| l.session);
+            let count = if proj.is_some() && start == 0 {
+                512
+            } else {
+                (n - start).min(1536)
+            };
+            let buf = ctx.act_buf_info(session, 0).unwrap();
+            const Q_BYTES: usize = 1536 * 3072 * 2;
+            let len = Q_BYTES + 2 * kv_bytes;
+            assert!(len <= buf.len);
+            // SAFETY: activation zero is free after the last QKV projection.
+            // Single-block MLP data lives in activation one or CPU scratch.
+            let dst = unsafe { std::slice::from_raw_parts_mut(buf.ptr, len) };
+            if cached != Some(session) {
+                dst[Q_BYTES..].copy_from_slice(&src[n * 3072 * 2..]);
+                cached = Some(session);
+            }
+            for head in 0..24 {
+                let from = (head * n + start) * 256;
+                let at = head * count * 256;
+                dst[at..at + count * 256].copy_from_slice(&src[from..from + count * 256]);
+            }
+            let mut flags = oxn::AttnFlags::FAST_EXP;
+            if q8 {
+                flags |= oxn::AttnFlags::KV_Q8;
+            }
+            let target = ctx.out_buf_info(session).unwrap();
+            let mut args = oxn::AttnParams {
+                q_slot: buf.slot,
+                kv_slot: buf.slot,
+                k_off: Q_BYTES as u32,
+                v_off: (Q_BYTES + kv_bytes) as u32,
+                o_slot: target.slot,
+                nq: count as u32,
+                nkv: n as u32,
+                hq: 24,
+                hkv: 24,
+                head_dim: 128,
+                flags,
+                kv_head_stride_elems: stride as u32,
+                ..Default::default()
+            }
+            .with_scale(1.);
+            let panel = &mut out[start * 3072..(start + count) * 3072];
+            if let Some(lin) = proj {
+                let mid = ctx.act(session, 1, count, 3072, 3072).unwrap();
+                args.o_slot = mid.slot;
+                args.flags |= oxn::AttnFlags::OUT_HMX_TILES;
+                let result = ctx
+                    .run_attn_and_linear(&args, lin, &mid)
+                    .expect("Klein attention projection");
+                let ptr = SyncPtr(panel.as_mut_ptr());
+                self.deliver_plain(result, lin, count, None, |t, c, z| {
+                    // SAFETY: each delivered row segment is exclusive in this panel.
+                    unsafe {
+                        ptr.get()
+                            .add(t * 3072 + c)
+                            .copy_from_nonoverlapping(z.as_ptr(), z.len())
+                    };
+                });
+            } else {
+                ctx.run_attn(session, &args).expect("Klein HMX attention");
+                assert!(panel.len() * 2 <= target.len && target.ptr.cast::<u16>().is_aligned());
+                // SAFETY: the completed non-tiled output is contiguous FP16.
+                oxn::tiles::halfs_to_f32s(
+                    unsafe { std::slice::from_raw_parts(target.ptr.cast(), panel.len()) },
+                    panel,
+                );
+            }
+            start += count;
+        }
+        pair.is_some()
+    }
+
     /// Second half of a double-block stream: proj of the attention rows, then the gated MLP.
     #[allow(clippy::too_many_arguments)]
     fn stream_post(
@@ -2238,6 +2424,7 @@ impl<'p> FastModel<'p> {
         off: usize,
         attn: &[f32],
         m: &[f32],
+        projected: bool,
     ) {
         let (h, mlp) = (self.hidden, self.mlp);
         if self.npu.is_some() && n_s > self.panel_rows() {
@@ -2252,6 +2439,7 @@ impl<'p> FastModel<'p> {
                     off + i * balanced_panel(n_s, self.panel_rows()),
                     attn,
                     m,
+                    projected,
                 );
             }
             return;
@@ -2263,13 +2451,43 @@ impl<'p> FastModel<'p> {
             &m[5 * h..6 * h],
         );
         // buffer 0 holds proj's input, then mlp.0's (proj has finished); buffer 1 holds mlp.2's input
-        let xa = self.act_for(st.proj.npu.as_ref(), 0, n_s, h, self.cfg.chunk2);
-        quant_rows(self.pool, &self.clk, attn, off, h, n_s, &xa, 0);
-        self.plain_residual(&st.proj, &xa, n_s, gate1, x);
+        if projected {
+            for (row, z) in x.chunks_exact_mut(h).zip(attn[off * h..].chunks_exact(h)) {
+                for i in 0..h {
+                    row[i] += gate1[i] * z[i];
+                }
+            }
+        } else {
+            let xa = self.act_for(st.proj.npu.as_ref(), 0, n_s, h, self.cfg.chunk2);
+            quant_rows(self.pool, &self.clk, attn, off, h, n_s, &xa, 0);
+            self.plain_residual(&st.proj, &xa, n_s, gate1, x);
+        }
         let xm = self.act_for(st.mlp0.npu.as_ref(), 0, n_s, h, self.cfg.chunk1);
         norm_mod_quant(self.pool, &self.clk, x, n_s, h, shift2, scale2, &xm);
         let xh = self.act_for(st.mlp2.npu.as_ref(), 1, n_s, mlp, self.cfg.chunk2);
         let u_len = st.mlp0.mlp_unit;
+        if st.mlp0.fused_gate {
+            let ctx = self.npu.as_ref().unwrap();
+            let down = st.mlp2.npu.as_ref().unwrap();
+            let out = ctx
+                .run_swiglu_and_down(
+                    st.mlp0.npu.as_ref().unwrap(),
+                    down,
+                    xm.npu.as_ref().unwrap(),
+                    xh.npu.as_ref().unwrap(),
+                )
+                .expect("Klein SwiGLU");
+            let ptr = SyncPtr(x.as_mut_ptr());
+            self.deliver_plain(out, down, n_s, None, |t, c, z| {
+                // SAFETY: deliver_plain assigns disjoint residual row segments.
+                let dst =
+                    unsafe { std::slice::from_raw_parts_mut(ptr.get().add(t * h + c), z.len()) };
+                for i in 0..z.len() {
+                    dst[i] += gate2[c + i] * z[i];
+                }
+            });
+            return;
+        }
         self.run_units_any(&st.mlp0, &xm, n_s, u_len, |kind, t, row, vals| {
             if let UnitKind::Mlp(u) = kind {
                 sinks::silu_gate(&row[..2 * u_len], &mut vals[..u_len]);
@@ -2359,7 +2577,7 @@ impl<'p> FastModel<'p> {
             });
         }
         let t0 = Instant::now();
-        attention(self.pool, store, self.cfg.key_chunk, attn);
+        self.image_attention(store, attn, None);
         *attn_secs += t0.elapsed().as_secs_f64();
         for (i, rows) in x.chunks_mut(panel * h).enumerate() {
             let count = rows.len() / h;
@@ -2437,6 +2655,23 @@ impl DitBackend for FastModel<'_> {
             .take()
             .filter(|s| s.n == n)
             .unwrap_or_else(|| AttnStore::new(self.heads, hd, n, self.cfg.attn_prec));
+        if store.hmx.is_none()
+            && self.heads == 24
+            && hd == 128
+            && n_txt == 512
+            && matches!(n, 1536 | 4608)
+            && std::env::var("OXE_KLEIN_ATTN").as_deref() == Ok("1")
+            && self.npu.as_ref().is_some_and(|c| {
+                c.supports_attn_v2()
+                    && c.act_bytes() >= 48 << 20
+                    && c.out_bytes() >= 9 << 20
+                    && c.cpu_rows_pct() == 0
+                    && !c.audit_on()
+            })
+        {
+            let kv = if n == 4608 { 136 } else { 256 };
+            store.hmx = Some(AlignedBytes::zeroed(24 * n * (256 + 2 * kv)));
+        }
         let mut attn = vec![0.; n * h];
         let mut gated = Vec::new();
         // double blocks
@@ -2468,11 +2703,11 @@ impl DitBackend for FastModel<'_> {
             );
 
             let ta = Instant::now();
-            attention(self.pool, &mut store, self.cfg.key_chunk, &mut attn);
+            let projected = self.image_attention(&mut store, &mut attn, Some(db));
             times.attention += ta.elapsed().as_secs_f64();
 
-            self.stream_post(&db.img, &mut img, n_img, n_txt, &attn, &m_img);
-            self.stream_post(&db.txt, &mut txt, n_txt, 0, &attn, &m_txt);
+            self.stream_post(&db.img, &mut img, n_img, n_txt, &attn, &m_img, projected);
+            self.stream_post(&db.txt, &mut txt, n_txt, 0, &attn, &m_txt, projected);
         }
         times.double_blocks = t0.elapsed().as_secs_f64();
 
@@ -2541,7 +2776,14 @@ impl DitBackend for FastModel<'_> {
             times.split_cpu_s = s.split_cpu_s;
         }
         if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
-            eprintln!("image hmx_us={:.0} unpack_us={:.0} attention_us={:.0} norm_quant_us={:.0} forward_us={:.0}",times.npu_gemm*1e6,times.npu_unpack*1e6,times.attention*1e6,times.quant*1e6,times.total*1e6);
+            eprintln!(
+                "image hmx_us={:.0} unpack_us={:.0} attention_us={:.0} norm_quant_us={:.0} forward_us={:.0}",
+                times.npu_gemm * 1e6,
+                times.npu_unpack * 1e6,
+                times.attention * 1e6,
+                times.quant * 1e6,
+                times.total * 1e6
+            );
         }
         self.last_times = times;
         out
@@ -2916,6 +3158,26 @@ mod tests {
             .unwrap();
         assert_eq!(both.samples, 2 * first.samples);
         assert_eq!(both.max_abs_err.to_bits(), first.max_abs_err.to_bits());
+    }
+
+    #[test]
+    fn klein_gate_pairs_whole_hmx_tiles() {
+        let layout = unit_layout(
+            18432,
+            32,
+            24,
+            32,
+            &Layout {
+                qkv: None,
+                mlp: Some((0, 9216, 9216)),
+            },
+        );
+        for (i, pair) in layout.perm.as_chunks::<64>().0.iter().enumerate() {
+            for j in 0..32 {
+                assert_eq!(pair[j] as usize, i * 32 + j);
+                assert_eq!(pair[j + 32] as usize, 9216 + i * 32 + j);
+            }
+        }
     }
 
     #[test]

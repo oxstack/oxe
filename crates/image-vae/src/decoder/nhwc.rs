@@ -1314,6 +1314,13 @@ const ATT_SCORE_BYTES: usize = 2 << 20;
 /// matrix). One task = one query block with its own score buffer; the block size does not depend
 /// on the thread count, so neither does the result.
 fn attention_gemm(q: &[f32], k: Vec<f32>, v: Vec<f32>, l: usize, c: usize, cx: &Ctx) -> Vec<f32> {
+    if cx.int8
+        && matches!(l, 4096 | 16384)
+        && c == 512
+        && std::env::var("OXE_VAE_I8_ATTN").as_deref() == Ok("1")
+    {
+        return tiled_attention(q, &k, &v, l, cx);
+    }
     let scale = 1.0 / (c as f32).sqrt();
     let one = [Phase {
         a: 0,
@@ -1394,7 +1401,7 @@ fn attention_gemm(q: &[f32], k: Vec<f32>, v: Vec<f32>, l: usize, c: usize, cx: &
 
 /// `row = softmax(row * scale)`: scale, subtract the maximum, `exp_fast`, divide by the sum
 /// (the sum is taken in four lanes, then lane 0 + 1 + 2 + 3, then the tail in order).
-fn softmax_row(row: &mut [f32], scale: f32) {
+fn softmax_row(row: &mut [f32], scale: f32) -> (f32, f32) {
     let mut m = f32::NEG_INFINITY;
     for x in row.iter_mut() {
         *x *= scale;
@@ -1428,6 +1435,79 @@ fn softmax_row(row: &mut [f32], scale: f32) {
     for x in row.iter_mut() {
         *x *= inv;
     }
+    (m, sum)
+}
+
+// Per-key-panel normalization lets the second SMMLA product use the
+// full code range. Merge partial outputs with their actual softmax masses.
+fn tiled_attention(q: &[f32], k: &[f32], v: &[f32], l: usize, cx: &Ctx) -> Vec<f32> {
+    use int8_gemm::{gemm, Order, Packed, G};
+    const C: usize = 512;
+    const B: usize = 512;
+    const Q: usize = 64;
+    assert!(l.is_multiple_of(B) && l <= 16384);
+    let panels: Vec<_> = (0..l / B).map(|_| std::sync::OnceLock::new()).collect();
+    cx.par.run(panels.len(), &|b| {
+        let start = b * B * C;
+        let mut vt = vec![0.; B * C];
+        for (t, row) in v[start..start + B * C]
+            .as_chunks::<C>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            for (j, &x) in row.iter().enumerate() {
+                vt[j * B + t] = x;
+            }
+        }
+        let kp = Packed::from_f32(&k[start..start + B * C], B, C, 128);
+        let vp = Packed::from_f32(&vt, C, B, 128);
+        panels[b].get_or_init(|| (kp, vp));
+    });
+    let mut out = vec![0.; l * C];
+    if panels.iter().any(|p| p.get().is_none()) {
+        return out;
+    }
+    let bands = std::sync::Mutex::new(out.as_chunks_mut::<{ Q * C }>().0.iter_mut().enumerate());
+    cx.par.run(l / Q, &|_| {
+        let (i, dst) = bands.lock().unwrap().next().unwrap();
+        let q = Packed::from_f32(&q[i * Q * C..][..Q * C], Q, C, 128);
+        let mut peak = [f32::NEG_INFINITY; Q];
+        let mut mass = [0.; Q];
+        let mut factor = [0.; Q];
+        let mut scores = vec![0.; Q * B];
+        let mut partial = vec![0.; Q * C];
+        for p in &panels {
+            let (k, v) = p.get().unwrap();
+            gemm(&q, k, 0..Q / G, 0..B / G, &mut scores, B, Order::Fma, false);
+            for (r, row) in scores.as_chunks_mut::<B>().0.iter_mut().enumerate() {
+                let (m, sum) = softmax_row(row, (C as f32).sqrt().recip());
+                let next = peak[r].max(m);
+                let old = mass[r] * (peak[r] - next).exp();
+                let add = sum * (m - next).exp();
+                mass[r] = old + add;
+                peak[r] = next;
+                factor[r] = add / mass[r];
+            }
+            let weights = Packed::from_f32(&scores, Q, B, 128);
+            gemm(
+                &weights,
+                v,
+                0..Q / G,
+                0..C / G,
+                &mut partial,
+                C,
+                Order::Fma,
+                false,
+            );
+            for (r, row) in dst.as_chunks_mut::<C>().0.iter_mut().enumerate() {
+                for j in 0..C {
+                    row[j] += factor[r] * (partial[r * C + j] - row[j]);
+                }
+            }
+        }
+    });
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1956,7 +2036,7 @@ fn norm_conv(
     residual: Option<&F>,
     cx: &Ctx,
 ) -> F {
-    if cx.int8 && i8_ok(conv, x.w) {
+    if cx.int8 && i8_ok(conv, x.w) && cx.gpu.borrow().is_none() {
         let q = quantize(x, Some(norm), cx);
         let o = conv_i8(conv, &q, false, residual, cx);
         q.release(cx);
@@ -2176,8 +2256,12 @@ impl VaeDecoder {
         cx.par.cancel = self.cancel.clone();
         let check = || cx.par.check().map_err(|e| e.to_string());
         check()?;
-        if options.vulkan && !cx.int8 && !cx.wino {
-            cx.gpu.replace(Some(Default::default()));
+        if options.vulkan && !cx.wino {
+            cx.gpu.replace(Some(if cx.int8 {
+                oxe_gpu::image::Convolver::packed_half()
+            } else {
+                Default::default()
+            }));
         }
         let base_c = channels / (PATCH * PATCH);
         let (hh, ww) = (PATCH * h, PATCH * w);
@@ -2436,6 +2520,20 @@ pub(super) mod testing {
     //! Layout converters and entry points for the unit tests and the kernel bench of `decoder.rs`.
     use super::*;
     use crate::decoder::Feat;
+
+    #[test]
+    fn tiled_attention_combines_key_panels_by_mass() {
+        let cx = Ctx::new(3, 32, true, false);
+        let q = vec![1.; 1024 * 512];
+        let mut k = vec![0.; 1024 * 512];
+        k[512 * 512..].fill(1. / 32.);
+        let mut v = vec![1.; 1024 * 512];
+        v[512 * 512..].fill(-1.);
+        let y = tiled_attention(&q, &k, &v, 1024, &cx);
+        let ratio = (512f32.sqrt() / 32.).exp();
+        let reference = (1. - ratio) / (1. + ratio);
+        assert!(y.iter().all(|x| (*x - reference).abs() < 1e-4));
+    }
 
     #[test]
     fn cancellation_stops_submission_at_task_boundaries() {

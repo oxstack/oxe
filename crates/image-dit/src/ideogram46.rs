@@ -31,6 +31,9 @@ pub trait Weights {
     fn cancellation(&self) -> Option<&std::sync::atomic::AtomicBool> {
         None
     }
+    fn attention_projection(&self, _key: &str, _qkv: &[f32]) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
     fn fused_ffn(&self, _layer: usize, _x: &[f32]) -> Result<Option<Vec<f32>>> {
         Ok(None)
     }
@@ -924,6 +927,22 @@ impl Graph {
         }
         let norm = start.elapsed();
         let start = std::time::Instant::now();
+        if self.margin.is_some() && d == 4608 && hd == 256 {
+            if let Some(projected) = w.attention_projection(&format!("{key}.o.weight"), &qkv)? {
+                if projected.len() != h.len() {
+                    return Err("invalid attention projection".into());
+                }
+                if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+                    eprintln!(
+                        "image norm_rope_us={} attention_proj_us={}",
+                        norm.as_micros(),
+                        start.elapsed().as_micros()
+                    );
+                }
+                w.recycle(qkv);
+                return Ok(projected);
+            }
+        }
         let att = online_rows(
             &qkv,
             qkv.len() / (3 * d),

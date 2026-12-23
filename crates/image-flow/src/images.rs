@@ -691,6 +691,12 @@ impl image_dit::ideogram46::Weights for Interruptible<'_> {
     fn cancellation(&self) -> Option<&AtomicBool> {
         Some(self.cancel)
     }
+    fn attention_projection(&self, key: &str, qkv: &[f32]) -> Result<Option<Vec<f32>>> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("image job cancelled".into());
+        }
+        self.backend.attention_projection(key, qkv)
+    }
     fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("image job cancelled".into());
@@ -992,7 +998,30 @@ impl Job {
                         prompt = Some((text.clone(), use_hmx));
                     }
                     let spare = std::cell::RefCell::new(spare);
-                    let open = || spare.borrow_mut().take().map_or_else(open_hmx, Ok);
+                    let open = || {
+                        #[cfg(feature = "npu-device")]
+                        if enabled {
+                            let available = oxn::linear::stream::HostWeights::available();
+                            let limit = if available >= 16 << 30 {
+                                3
+                            } else if available >= 12 << 30 {
+                                2
+                            } else {
+                                1
+                            };
+                            let requested = std::env::var("OXE_IDEOGRAM_PDS")
+                                .ok()
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(3);
+                            for count in (2..=limit.min(requested)).rev() {
+                                drop(spare.borrow_mut().take());
+                                if let Ok(dev) = oxn::device::Device::open(count) {
+                                    return Ok(Box::new(dev) as Box<dyn oxn::Backend>);
+                                }
+                            }
+                        }
+                        spare.borrow_mut().take().map_or_else(open_hmx, Ok)
+                    };
                     let mut packed = vec![];
                     let mut grids = vec![];
                     let vae_stamp = Stamp::read(vae)?;
@@ -1031,9 +1060,10 @@ impl Job {
                                         .take()
                                         .filter(|(stamp, _)| stamp == &key)
                                         .map(|(_, s)| s),
-                                    warm.take()
-                                        .filter(|(stamp, _)| stamp == &key)
-                                        .map(|(_, host)| host),
+                                    warm.take().filter(|w| w.stamp == key).map(|w| {
+                                        hmx.tensors.replace(w.tensors);
+                                        w.host
+                                    }),
                                 );
                                 hmx.cancel = Some(cancel);
                                 hmx
@@ -1055,11 +1085,16 @@ impl Job {
                                 if sample + 1 < self.n {
                                     session = hmx.into_session().map(|s| (key.clone(), s));
                                 } else if keep_host {
+                                    let tensors = hmx.tensors.take();
                                     if let Some(host) = hmx.into_host() {
                                         if oxn::linear::stream::HostWeights::available() >= 4 << 30
                                         {
-                                            stages.ideogram_w8 =
-                                                Some((key.clone(), cache::W8_FORMAT, host));
+                                            stages.ideogram_w8 = Some(cache::WarmIdeogram {
+                                                stamp: key.clone(),
+                                                format: oxn::linear::stream::ideogram_format(),
+                                                host,
+                                                tensors,
+                                            });
                                         }
                                     }
                                 }
@@ -1245,7 +1280,25 @@ impl Job {
                             let src = GgufSource(&g);
                             crate::full_ref::check_klein(&src, te.ctx_dim)?;
                             // FastModel panels the linears while preserving global attention.
-                            let device = klein_device(*npu_dit)?.map(|backend| {
+                            // Two contiguous groups preserve the total weight budget
+                            // without exceeding a single PD's mapping limit.
+                            #[cfg(feature = "npu-device")]
+                            let dual = if *npu_dit
+                                && oxn::linear::stream::HostWeights::available() >= 12 << 30
+                            {
+                                oxn::device::Device::open(2)
+                                    .ok()
+                                    .map(|d| Box::new(d) as Box<dyn oxn::Backend>)
+                            } else {
+                                None
+                            };
+                            #[cfg(not(feature = "npu-device"))]
+                            let dual: Option<Box<dyn oxn::Backend>> = None;
+                            let device = match dual {
+                                Some(d) => Some(d),
+                                None => klein_device(*npu_dit)?,
+                            }
+                            .map(|backend| {
                                 let mut budget_bytes = klein_hmx_budget(
                                     std::fs::read_to_string("/proc/meminfo")
                                         .as_deref()
@@ -1352,6 +1405,9 @@ impl Job {
                             threads,
                             oxn::linear::stream::HostWeights::available(),
                         )?;
+                        if !planes.iter().all(|v| v.is_finite()) {
+                            return Err("non-finite Klein decode".into());
+                        }
                         image_vae::parallel_rgb(&planes, height, width, threads, false)
                     } else {
                         image_vae::decode_with(&dec, &latent, 128, grid.0, grid.1, threads)?

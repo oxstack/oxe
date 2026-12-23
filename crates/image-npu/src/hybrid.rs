@@ -812,8 +812,9 @@ fn attention_f64_rows(
 /// One lazily opened PD for all synchronous projections in a generation.
 pub struct IdeogramSession(crate::backend::HmxWindow);
 
+pub type IdeogramTensors = std::collections::HashMap<String, (Vec<usize>, Vec<f32>)>;
 pub struct IdeogramHmx<'a> {
-    tensors: std::cell::RefCell<std::collections::HashMap<String, (Vec<usize>, Vec<f32>)>>,
+    pub tensors: std::cell::RefCell<IdeogramTensors>,
     host: std::cell::Cell<Option<oxn::linear::stream::HostWeights>>,
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     source: &'a dyn image_dit::ideogram46::Weights,
@@ -901,6 +902,30 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
         if let Some(w) = self.current.borrow_mut().as_mut() {
             w.window.recycle(output);
         }
+    }
+    fn attention_projection(&self, key: &str, qkv: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        if self.format != crate::plan::ImageFormat::W8A8
+            || std::env::var("OXE_IDEOGRAM_ATTN").as_deref() != Ok("1")
+        {
+            return Ok(None);
+        }
+        let mut current = self.current.borrow_mut();
+        let Some(w) = current.as_mut() else {
+            return Ok(None);
+        };
+        w.window.attention_projection(key, qkv, || {
+            if let Some(bytes) = self.source.bf16_rows(key, &[4608, 4608])? {
+                if bytes.len() != 2 * 4608 * 4608 {
+                    return Err("invalid attention weights".into());
+                }
+                Ok(ImageRows::Bf16(bytes, 4608))
+            } else {
+                Ok(ImageRows::Float(
+                    self.source.tensor(key, &[4608, 4608])?,
+                    4608,
+                ))
+            }
+        })
     }
     fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>, String> {
         if self.format == crate::plan::ImageFormat::W8A8 && !self.disk_cache {

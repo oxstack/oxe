@@ -1,4 +1,4 @@
-//! Synchronous single-session image projections. Linear handles never escape the
+//! Synchronous image projections. Linear handles never escape the
 //! window. Streaming placements reuse only space above the pinned records.
 use super::{pack_w8a8_rows_blob, DenseWFmt, NpuConfig, NpuCtx, WeightRows};
 use sha2::{Digest, Sha256};
@@ -144,12 +144,24 @@ impl Cache {
 }
 
 type Stamp = (u64, u64, i64, i64, u64, [u8; 32]);
-type Record = (String, usize, usize, usize, usize, usize, usize);
+pub fn ideogram_format() -> DenseWFmt {
+    let option = std::env::var("OXE_IDEOGRAM_W8").unwrap_or_default();
+    DenseWFmt::W8A8 {
+        k_blk: if matches!(option.as_str(), "512" | "certified") {
+            512
+        } else {
+            128
+        },
+        fwht64: option == "certified",
+        two_pass: false,
+    }
+}
+type Record = (String, usize, usize, usize, usize, usize, usize, bool);
 
 #[derive(Default)]
 pub struct HostWeights {
     order: std::collections::VecDeque<Record>,
-    data: HashMap<Record, Vec<u8>>,
+    data: HashMap<Record, (Vec<u8>, usize)>,
     used: u64,
 }
 impl HostWeights {
@@ -201,7 +213,7 @@ impl HostWeights {
                 let Some(id) = self.order.pop_front() else {
                     break;
                 };
-                if let Some(old) = self.data.remove(&id) {
+                if let Some((old, _)) = self.data.remove(&id) {
                     self.used -= old.len() as u64;
                     deficit = deficit.saturating_sub(old.len() as u64);
                 }
@@ -262,7 +274,8 @@ struct Residency {
 
 impl Residency {
     fn prepare(&mut self, ctx: &mut NpuCtx, blobs: &[usize], available: u64) -> bool {
-        let s = &mut ctx.sess[0];
+        let pd = ctx.image_session.unwrap_or(0);
+        let s = &mut ctx.sess[pd];
         for (i, b) in s.weights.iter_mut().enumerate() {
             b.used = self.used.get(i).copied().unwrap_or_default();
         }
@@ -289,15 +302,15 @@ impl Residency {
                 return false;
             }
             if let Some(cap) = ctx.image_slab_cap {
-                ctx.sess[0].weight_slab_bytes = cap;
+                ctx.sess[pd].weight_slab_bytes = cap;
             }
         }
-        for scratch in ctx.sess[0].weights.iter_mut().take(scratch_count) {
+        for scratch in ctx.sess[pd].weights.iter_mut().take(scratch_count) {
             scratch.used = scratch.buf.len;
         }
         // The allocator enforces the hard slot limit even for paired
         // reservations. Failed reservations seal this ring for the job.
-        if ctx.sess[0].weights.len()
+        if ctx.sess[pd].weights.len()
             <= if ctx.image_slab_cap.is_some() {
                 ctx.weight_slot_limit
             } else {
@@ -308,7 +321,7 @@ impl Residency {
             return true;
         }
         self.sealed = true;
-        for scratch in ctx.sess[0].weights.iter_mut().take(scratch_count) {
+        for scratch in ctx.sess[pd].weights.iter_mut().take(scratch_count) {
             scratch.used = 0;
         }
         false
@@ -333,6 +346,9 @@ struct Profile {
 pub struct Window {
     profile: Option<Profile>,
     resident: Option<Residency>,
+    inactive: Vec<Option<Residency>>,
+    block: u32,
+    rotate: bool,
     outputs: Vec<Vec<f32>>,
     host: Option<HostWeights>,
     pool: Option<sched::DetachedPool>,
@@ -352,10 +368,16 @@ impl Drop for Window {
         if let Some(p) = &self.profile {
             let pinned = self
                 .resident
-                .as_ref()
-                .map_or(0, |r| r.used.iter().sum::<usize>());
-            let slots = self.ctx.sess[0].weights.len();
-            eprintln!("image pack_copy_us={} activation_us={} hmx_us={} unpack_us={} calls={} fused={} pinned_bytes={pinned} weight_slots={slots}",p.pack_copy_us,p.activation_us,p.hmx_us,p.unpack_us,p.calls,p.fused);
+                .iter()
+                .chain(self.inactive.iter().flatten())
+                .flat_map(|r| &r.used)
+                .sum::<usize>();
+            let slots = self.ctx.sess.iter().map(|s| s.weights.len()).sum::<usize>();
+            let sessions = self.ctx.sessions();
+            eprintln!(
+                "image pack_copy_us={} activation_us={} hmx_us={} unpack_us={} calls={} fused={} pinned_bytes={pinned} weight_slots={slots} sessions={sessions}",
+                p.pack_copy_us, p.activation_us, p.hmx_us, p.unpack_us, p.calls, p.fused
+            );
         }
         if let Some(job) = self.pending.take() {
             let _ = job.worker.join();
@@ -395,12 +417,13 @@ impl Window {
         fp16: bool,
         cache: Option<Cache>,
     ) -> Result<Self, String> {
-        if dev.sessions() != 1 {
-            return Err("one image session required".into());
+        let sessions = dev.sessions();
+        if !(1..=3).contains(&sessions) || (sessions > 1 && fp16) {
+            return Err("invalid image session count".into());
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
         let cfg = NpuConfig {
-            budget_bytes: 256 << 20,
+            budget_bytes: sessions * (256 << 20),
             kc_max: 0,
             ycol: true,
             pack_threads: threads,
@@ -437,6 +460,9 @@ impl Window {
             profile: (std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1"))
                 .then(Profile::default),
             resident: None,
+            inactive: (0..ctx.sessions()).map(|_| None).collect(),
+            block: 128,
+            rotate: false,
             outputs: Vec::new(),
             host: None,
             pool,
@@ -482,6 +508,12 @@ impl Window {
         if self.fp16 || self.w4.is_some() {
             return;
         }
+        if self.cache.is_none() {
+            if let DenseWFmt::W8A8 { k_blk, fwht64, .. } = ideogram_format() {
+                self.block = k_blk;
+                self.rotate = fwht64;
+            }
+        }
         // Automatic doorbell use is confined to W8 image projections.
         // Other consumers of Window retain their existing transport.
         if !self.stream
@@ -500,17 +532,42 @@ impl Window {
                 ..Default::default()
             });
         }
+        if self.ctx.sessions() > 1 {
+            self.ctx.image_session = Some(0);
+            self.ctx.image_slab_cap = Some(256 << 20);
+            if let Some(r) = &self.resident {
+                for slot in self.inactive.iter_mut().skip(1) {
+                    *slot = Some(Residency {
+                        paired: r.paired,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         let available = HostWeights::available();
         if self.cache.is_none() && self.resident.is_some() && available >= 12 << 30 {
             self.host = Some(HostWeights::default());
         }
-        if available >= 12 << 30 {
+        if self.ctx.sessions() == 1 && available >= 12 << 30 {
             self.ctx.image_slab_cap = match std::env::var("OXE_IDEOGRAM_LARGE_SLABS").as_deref() {
                 Ok("256") => Some(256 << 20),
                 Ok("1" | "512") => Some(512 << 20),
                 _ => None,
             };
         }
+    }
+
+    fn select_layer(&mut self, layer: usize) -> usize {
+        let Some(old) = self.ctx.image_session else {
+            return 0;
+        };
+        let pd = (layer / 12).min(self.ctx.sessions() - 1);
+        if old != pd {
+            self.inactive[old] = self.resident.take();
+            self.resident = self.inactive[pd].take();
+            self.ctx.image_session = Some(pd);
+        }
+        pd
     }
 
     pub fn take_host(&mut self) -> Option<HostWeights> {
@@ -608,16 +665,106 @@ impl Window {
             }
         };
         check()?;
-        self.ctx.sess[0].weight_bytes = 0;
+        let lin = self.projection(key, k, o, read)?;
+        self.execute(&lin, x, o, None, check)
+    }
+
+    /// Noncausal FP16 head-major Q/K/V in activation 0, tiled attention in
+    /// activation 1, then project into the session output in the same batch.
+    pub fn attention_projection<R: WeightRows>(
+        &mut self,
+        key: &str,
+        qkv: &[f32],
+        read: impl FnOnce() -> Result<R, String>,
+    ) -> Result<Option<Vec<f32>>, String> {
+        const D: usize = 4608;
+        let n = qkv.len() / (3 * D);
+        if self.fp16
+            || self.w4.is_some()
+            || n == 0
+            || n > 1152
+            || qkv.len() != n * 3 * D
+            || !self.ctx.supports_attn_v2()
+            || !self.ctx.supports_batch()
+        {
+            return Ok(None);
+        }
+        let lin = self.projection(key, D, D, read)?;
+        let pd = lin.session;
+        let buf = self.ctx.act_buf_info(pd, 0)?;
+        let mid = self.ctx.act(pd, 1, n, D, D)?;
+        if buf.len < 2 * qkv.len() || !buf.ptr.cast::<u16>().is_aligned() {
+            return Err("short QKV mapping".into());
+        }
+        // SAFETY: exclusive synchronous window, checked FP16 alignment and
+        // length. All workers join before the DSP reads this mapping.
+        let data = unsafe { std::slice::from_raw_parts_mut(buf.ptr.cast::<u16>(), qkv.len()) };
+        image_bands(self.pool.as_ref(), data, n * 256, |i, head| {
+            for (t, dst) in head.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+                super::tiles::f32s_to_halfs(&qkv[t * 3 * D + i * 256..][..256], dst);
+            }
+            true
+        });
+        let plane = (2 * n * D) as u32;
+        let params = crate::AttnParams {
+            q_slot: buf.slot,
+            kv_slot: buf.slot,
+            k_off: plane,
+            v_off: 2 * plane,
+            o_slot: mid.slot,
+            nq: n as u32,
+            nkv: n as u32,
+            hq: 18,
+            hkv: 18,
+            head_dim: 256,
+            kv_head_stride_elems: (n * 256) as u32,
+            flags: crate::AttnFlags::OUT_HMX_TILES | crate::AttnFlags::FAST_EXP,
+            ..Default::default()
+        }
+        .with_scale(1. / 16.);
+        let out = self.ctx.run_attn_and_linear(&params, &lin, &mid)?;
+        let mut y = vec![0.; n * D];
+        if !image_bands(self.pool.as_ref(), &mut y, 32 * D, |i, rows| {
+            // SAFETY: completed projection, each group owns distinct rows.
+            unsafe {
+                if rows.len() == 32 * D {
+                    out.tile_rows_checked(i, 0, D, rows)
+                } else {
+                    rows.as_chunks_mut::<D>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                        .all(|(j, r)| out.row_checked(i * 32 + j, 0, r))
+                }
+            }
+        }) {
+            return Err("invalid attention output".into());
+        }
+        Ok(Some(y))
+    }
+
+    fn projection<R: WeightRows>(
+        &mut self,
+        key: &str,
+        k: usize,
+        o: usize,
+        read: impl FnOnce() -> Result<R, String>,
+    ) -> Result<super::NpuLinear, String> {
+        let layer = key
+            .strip_prefix("layers.")
+            .and_then(|v| v.split('.').next()?.parse::<usize>().ok())
+            .unwrap_or(0);
+        let pd = self.select_layer(layer);
+        self.ctx.sess[pd].weight_bytes = 0;
         let pack = std::time::Instant::now();
         let mut pin = None;
         if let Some(ring) = &mut self.resident {
             let id = (key.len() <= 512).then(|| (key.to_owned(), k, o));
             if let Some(lin) = id.as_ref().and_then(|key| ring.linears.get(key)).cloned() {
-                return self.execute(&lin, x, o, None, check);
+                return Ok(lin);
             }
             let bytes = DenseWFmt::W8A8 {
-                k_blk: 128,
+                k_blk: self.block,
                 fwht64: false,
                 two_pass: false,
             }
@@ -632,13 +779,13 @@ impl Window {
                 pin = id;
             }
         } else {
-            for b in &mut self.ctx.sess[0].weights {
+            for b in &mut self.ctx.sess[pd].weights {
                 b.used = 0;
             }
         }
         let lin = self.place(key, k, o, read)?;
         if let (Some(id), Some(ring)) = (pin, &mut self.resident) {
-            ring.used = self.ctx.sess[0].weights.iter().map(|b| b.used).collect();
+            ring.used = self.ctx.sess[pd].weights.iter().map(|b| b.used).collect();
             ring.used[0] = 0;
             if ring.paired && ring.used.len() > 1 {
                 ring.used[1] = 0;
@@ -649,7 +796,7 @@ impl Window {
             p.pack_copy_us += pack.elapsed().as_micros();
         }
         self.prefetch();
-        self.execute(&lin, x, o, None, check)
+        Ok(lin)
     }
 
     fn place<R: WeightRows>(
@@ -666,7 +813,8 @@ impl Window {
             }
             Ok(rows)
         };
-        let lin = if self.fp16 {
+        let peak = std::sync::atomic::AtomicUsize::new(0);
+        let mut lin = if self.fp16 {
             self.ctx
                 .add_linear_rows_w8_on_session(key, &read()?, None)?
         } else {
@@ -676,8 +824,8 @@ impl Window {
                 DenseWFmt::W4A8 { k_blk }
             } else {
                 DenseWFmt::W8A8 {
-                    k_blk: 128,
-                    fwht64: false,
+                    k_blk: self.block,
+                    fwht64: self.rotate,
                     two_pass: false,
                 }
             };
@@ -691,13 +839,14 @@ impl Window {
                 |dst, kc, c, ot, threads, cpus| {
                     let mut insert = None;
                     if let Some(host) = self.host.as_mut().filter(|_| key.len() <= 512) {
-                        let id = (key.to_owned(), o, k, kc, c, ot, dst.len());
-                        let room = host.admit(HostWeights::available(), dst.len());
-                        if let Some(data) = host.data.get(&id) {
+                        let id = (key.to_owned(), o, k, kc, c, ot, dst.len(), self.rotate);
+
+                        if let Some((data, l1)) = host.data.get(&id) {
+                            peak.fetch_max(*l1, Ordering::Relaxed);
                             copy_record(self.pool.as_ref(), dst, data);
                             return Ok(0);
                         }
-                        if room {
+                        if host.admit(HostWeights::available(), dst.len()) {
                             insert = Some(id);
                         }
                     }
@@ -728,14 +877,14 @@ impl Window {
                         rows.as_ref().unwrap(),
                         k,
                         kc,
-                        self.w4.unwrap_or(128) as usize,
+                        self.w4.unwrap_or(self.block) as usize,
                         self.w4.is_some(),
-                        false,
+                        self.rotate,
                         c,
                         ot,
                         threads,
                         cpus,
-                        None,
+                        self.rotate.then_some(&peak),
                         self.pool.as_ref(),
                     )?;
                     if let (Some(id), Some(host)) = (insert, &mut self.host) {
@@ -744,7 +893,7 @@ impl Window {
                             data.extend_from_slice(dst);
                             host.used += dst.len() as u64;
                             host.order.push_back(id.clone());
-                            host.data.insert(id, data);
+                            host.data.insert(id, (data, peak.load(Ordering::Relaxed)));
                         }
                     }
                     if let Some(file) = file {
@@ -758,6 +907,9 @@ impl Window {
             )?
         }
         .ok_or_else(|| format!("HMX placement failed for {key}"))?;
+        if self.rotate {
+            lin.certify_image(peak.into_inner());
+        }
         Ok(lin)
     }
 
@@ -800,14 +952,15 @@ impl Window {
         let id = |w: &str| format!("layers.{layer}.feed_forward.{w}.weight");
         let a = (id("gate_up"), k, 2 * o);
         let b = (id("w2"), o, k);
+        let pd = self.select_layer(layer);
         let ring = self.resident.as_mut().unwrap();
         let (pair, down) = if let (Some(g), Some(d)) = (ring.linears.get(&a), ring.linears.get(&b))
         {
             (g.clone(), d.clone())
         } else {
             let start = std::time::Instant::now();
-            let len = crate::w8a8_weight_bytes(o as u32, k as u32, 128);
-            self.ctx.sess[0].weight_bytes = 0;
+            let len = crate::w8a8_weight_bytes(o as u32, k as u32, self.block);
+            self.ctx.sess[pd].weight_bytes = 0;
             let pin = ring.prepare(&mut self.ctx, &[2 * len, len], HostWeights::available());
             let pair = self.place(&a.0, k, 2 * o, || {
                 let gate = read(&id("w1"), k, o)?;
@@ -822,7 +975,7 @@ impl Window {
             let down = self.place(&b.0, o, k, || read(&b.0, o, k))?;
             if pin {
                 let ring = self.resident.as_mut().unwrap();
-                ring.used = self.ctx.sess[0].weights.iter().map(|w| w.used).collect();
+                ring.used = self.ctx.sess[pd].weights.iter().map(|w| w.used).collect();
                 ring.used[..2].fill(0);
                 ring.linears.insert(a, pair.clone());
                 ring.linears.insert(b, down.clone());
@@ -956,8 +1109,10 @@ impl Window {
         let k = lin.k;
         let mut y = self.outputs.pop().unwrap_or_default();
         let len = x.len() / k * o;
-        y.try_reserve_exact(len.saturating_sub(y.len()))
-            .map_err(|_| "image output allocation")?;
+        if y.capacity() < len {
+            y.try_reserve_exact(len - y.len())
+                .map_err(|_| "image output allocation")?;
+        }
         y.truncate(len);
         // Balance the final panel to avoid re-streaming a matrix for a few rows.
         let n = x.len() / k;
@@ -972,7 +1127,7 @@ impl Window {
             // Each full tile and each remaining row below writes all k
             // columns. Failed validation returns before dispatch.
             let activation = std::time::Instant::now();
-            let act = self.ctx.act_zero_pad(0, 0, count, k, lin.kc)?;
+            let act = self.ctx.act_zero_pad(lin.session, 0, count, k, lin.kc)?;
             let group = count.div_ceil(self.threads).next_multiple_of(32).max(128);
             let convert = |j: usize| {
                 let start = j * group * k;
@@ -1019,13 +1174,14 @@ impl Window {
                 p.activation_us += activation.elapsed().as_micros();
             }
             let gemm = std::time::Instant::now();
+            let mut init = || y.resize(len, 0.);
+            let prepare = (self.stream && i == 0).then_some(&mut init as &mut dyn FnMut());
             let out = if let Some(down) = down {
-                let mid = self.ctx.act(0, 1, count, down.k, down.kc)?;
-                self.ctx.run_swiglu_and_down(lin, down, &act, &mid)?
-            } else {
-                let mut init = || y.resize(len, 0.);
+                let mid = self.ctx.act(lin.session, 1, count, down.k, down.kc)?;
                 self.ctx
-                    .run_inner(lin, &act, if self.stream { Some(&mut init) } else { None })?
+                    .swiglu_down_inner(lin, down, &act, &mid, None, prepare)?
+            } else {
+                self.ctx.run_inner(lin, &act, prepare)?
             };
             if let Some(p) = &mut self.profile {
                 p.calls += 1;
@@ -1077,9 +1233,9 @@ mod tests {
         assert!(!host.admit(20 << 30, 1));
         host.used = 2;
         for name in ["old", "new"] {
-            let id = (name.to_owned(), 32, 128, 128, 0, 0, 1);
+            let id = (name.to_owned(), 32, 128, 128, 0, 0, 1, false);
             host.order.push_back(id.clone());
-            host.data.insert(id, vec![1]);
+            host.data.insert(id, (vec![1], 0));
         }
         assert!(!host.admit((6 << 30) - 1, 1));
         assert_eq!(host.used, 1);
@@ -1110,6 +1266,33 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn separate_image_sessions_keep_independent_pinned_rows() {
+        let mut w = Window::new(
+            Box::new(crate::emu::Emu::with_moe_caps(
+                8 << 20,
+                3,
+                crate::CAP_GEMM_W8A8,
+            )),
+            false,
+            None,
+        )
+        .unwrap();
+        w.ctx.image_session = Some(0);
+        w.resident = Some(Residency::default());
+        for r in w.inactive.iter_mut().skip(1) {
+            *r = Some(Residency::default())
+        }
+        for (layer, pd) in [(0, 0), (12, 1), (24, 2), (33, 2), (11, 0), (23, 1)] {
+            assert_eq!(w.select_layer(layer), pd);
+            let r = w.resident.as_mut().unwrap();
+            if r.used.is_empty() {
+                r.used.push(layer);
+            }
+            assert_eq!(r.used[0], pd * 12);
+        }
     }
 
     #[test]

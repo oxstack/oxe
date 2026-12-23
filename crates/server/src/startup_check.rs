@@ -87,7 +87,9 @@ pub fn run(usage: &str) {
         for e in &rep.errors {
             eprintln!("oxe-server: {e}");
         }
-        eprintln!("oxe-server: refusing to start with malformed OXE_* values (unset them or fix the value; `--check-args` shows the effective configuration)");
+        eprintln!(
+            "oxe-server: refusing to start with malformed OXE_* values (unset them or fix the value; `--check-args` shows the effective configuration)"
+        );
         std::process::exit(2);
     }
 }
@@ -466,6 +468,24 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_SPIRV_RESIDENT", Kind::Bool01),
     ("OXE_EV_DEPTH", Kind::Bool01),
     ("OXE_IDLE_SPIN_US", Kind::Uint(0, 10_000_000)),
+    ("OXE_IDEOGRAM_W8", Kind::Word(&["128", "512", "certified"])),
+    ("OXE_KLEIN_CERTIFIED", Kind::Bool01),
+    ("OXE_IDEOGRAM_PDS", Kind::Uint(1, 3)),
+    ("OXE_IDEOGRAM_ATTN", Kind::Bool01),
+    ("OXE_KLEIN_ATTN", Kind::Bool01),
+    ("OXE_KLEIN_SWIGLU", Kind::Bool01),
+    ("OXE_VAE_I8_ATTN", Kind::Bool01),
+    ("OXE_VAE_VULKAN", Kind::Bool01),
+    ("OXE_IMAGE_THREADS", Kind::Uint(1, 16)),
+    ("OXE_IMAGE_STREAM", Kind::Bool01),
+    ("OXE_IMAGE_PROFILE", Kind::Bool01),
+    ("OXE_VAE_STREAM", Kind::Bool01),
+    ("OXE_IDEOGRAM_FAST_EXP", Kind::Bool01),
+    ("OXE_KLEIN_REQUIRE_HMX", Kind::Bool01),
+    (
+        "OXE_IDEOGRAM_LARGE_SLABS",
+        Kind::Word(&["0", "1", "256", "512"]),
+    ),
     ("OXE_IMAGE_VULKAN", Kind::Word(&["auto", "on", "off"])),
     ("OXE_MTP_DRAFT_K", Kind::Uint(1, u64::MAX)),
     ("OXE_OXE2_SIDECAR", Kind::Word(&["auto", "on", "off"])),
@@ -847,14 +867,17 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
                 Ok(n) => n,
                 Err(_) if parse_u64(t).is_some() => {
                     return Err(format!(
-                    "{name}={v:?}: write the mask in decimal (the engine reads decimal; {} here)",
-                    parse_u64(t).unwrap()
-                ))
+                        "{name}={v:?}: write the mask in decimal (the engine reads decimal; {} here)",
+                        parse_u64(t).unwrap()
+                    ));
                 }
                 Err(_) => return Err(format!("{name}={v:?}: not a decimal bit mask")),
             };
             if n > u32::MAX as u64 || (n as u32) & !known != 0 {
-                return Err(format!("{name}={v:?}: unknown bits 0x{:x} (known mask 0x{known:x}); they would be ignored", n & !(known as u64)));
+                return Err(format!(
+                    "{name}={v:?}: unknown bits 0x{:x} (known mask 0x{known:x}); they would be ignored",
+                    n & !(known as u64)
+                ));
             }
             Ok(J::from(n))
         }

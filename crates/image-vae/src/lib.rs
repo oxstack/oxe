@@ -228,7 +228,7 @@ pub fn parallel_rgb(
 
 fn convert_band(planes: &[f32], dst: &mut [u8], start: usize, ideogram: bool) {
     let n = planes.len() / 3;
-    for (i, pixel) in dst.chunks_exact_mut(3).enumerate() {
+    for (i, pixel) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         for (c, d) in pixel.iter_mut().enumerate() {
             let x = planes[c * n + start + i];
             *d = if ideogram {

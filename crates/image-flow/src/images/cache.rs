@@ -73,12 +73,12 @@ pub(super) fn shard_key(path: &Path) -> Result<Vec<Stamp>> {
     Ok(stamps)
 }
 
-pub(super) const W8_FORMAT: oxn::wfmt::DenseWFmt = oxn::wfmt::DenseWFmt::W8A8 {
-    k_blk: 128,
-    fwht64: false,
-    two_pass: false,
-};
-type WarmIdeogram = (Vec<Stamp>, oxn::linear::stream::HostWeights);
+pub(super) struct WarmIdeogram {
+    pub stamp: Vec<Stamp>,
+    pub format: oxn::wfmt::DenseWFmt,
+    pub host: oxn::linear::stream::HostWeights,
+    pub tensors: image_npu::hybrid::IdeogramTensors,
+}
 
 type DecoderKey = (Stamp, &'static str, bool);
 
@@ -87,11 +87,7 @@ pub(super) struct Stages {
     text: VecDeque<(TextKey, Conditioning)>,
     decoder: Option<(DecoderKey, Box<image_vae::VaeDecoder>)>,
     // W8A8 only. Never retain a device, activation or output between jobs.
-    pub ideogram_w8: Option<(
-        Vec<Stamp>,
-        oxn::wfmt::DenseWFmt,
-        oxn::linear::stream::HostWeights,
-    )>,
+    pub ideogram_w8: Option<WarmIdeogram>,
     pub pool: Option<sched::DetachedPool>,
     pub transformer: Option<Transformer>,
     pub budget: u64,
@@ -121,10 +117,17 @@ impl Stages {
                 .decoder
                 .as_ref()
                 .map_or(0, |(_, v)| v.resident_bytes() as u64)
-            + self
-                .ideogram_w8
-                .as_ref()
-                .map_or(0, |(_, _, host)| host.resident_bytes())
+            + self.ideogram_w8.as_ref().map_or(0, |w| {
+                w.host.resident_bytes()
+                    + w.tensors
+                        .iter()
+                        .map(|(k, (s, v))| {
+                            (k.capacity()
+                                + s.capacity() * std::mem::size_of::<usize>()
+                                + v.capacity() * 4) as u64
+                        })
+                        .sum::<u64>()
+            })
     }
     /// Only the W8A8 Ideogram transformer uses this slot. A new cache
     /// needs room for its weights. An existing one is already charged.
@@ -151,9 +154,11 @@ impl Stages {
         {
             return Ok((false, None));
         }
-        if let Some((stamp, previous, host)) = cached {
-            if previous == W8_FORMAT && stamp == shard_key(transformer)? {
-                return Ok((true, Some((stamp, host))));
+        if let Some(warm) = cached {
+            if warm.format == oxn::linear::stream::ideogram_format()
+                && warm.stamp == shard_key(transformer)?
+            {
+                return Ok((true, Some(warm)));
             }
         }
         Ok((available >= 12 << 30, None))
@@ -274,6 +279,7 @@ impl ImageStageCache {
             .iter()
             .any(|(k, _)| {
                 k.mode == "w8"
+                    && k.arithmetic == "npu-W8-ggml-335544320"
                     && !k.klein
                     && !k.w4
                     && k.threads == threads
@@ -376,7 +382,12 @@ mod tests {
         let mut s = cache.0.lock().unwrap();
         s.budget = 18 << 30;
         let seed = |s: &mut Stages| {
-            s.ideogram_w8 = Some((shard_key(&path).unwrap(), W8_FORMAT, Default::default()))
+            s.ideogram_w8 = Some(WarmIdeogram {
+                stamp: shard_key(&path).unwrap(),
+                format: oxn::linear::stream::ideogram_format(),
+                host: Default::default(),
+                tensors: Default::default(),
+            })
         };
         let m = manifest(Hmx::W8A8);
         for (mode, enabled, free, hit) in [
