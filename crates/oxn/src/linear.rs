@@ -119,6 +119,22 @@ pub struct NpuLinear {
 }
 
 impl NpuLinear {
+    // All K blocks and output slabs contribute to the same maximum.
+    // Leave the three-pass descriptor intact unless every dot fits.
+    fn certify_image(&mut self, max_l1: usize) {
+        if let DenseWFmt::W8A8 {
+            k_blk: k_blk @ (256 | 512),
+            fwht64: true,
+            ref mut two_pass,
+        } = self.fmt
+        {
+            let bound = 127usize.saturating_mul(max_l1);
+            self.certified_shift =
+                (crate::w8a8_auto_shift(k_blk)..=8).find(|s| bound < (1usize << (15 + s)));
+            *two_pass = self.certified_shift.is_some();
+        }
+    }
+
     /// Explicit signed readout shift selected from the packed weights.
     pub fn certified_shift(&self) -> Option<u32> {
         self.certified_shift
@@ -268,6 +284,23 @@ struct Session {
     alloc_full: bool,
 }
 
+impl Session {
+    fn weight_headroom(&self) -> usize {
+        // Reserve the host stream ring (OXN_RING_BYTES) and the largest
+        // lazy command mapping even before the first batch is submitted.
+        const RING_BYTES: usize = 16 << 10;
+        let commands = align_up_page(crate::FULL_PASS_MAX * std::mem::size_of::<BatchCmd>());
+        self.weights
+            .iter()
+            .map(|w| w.buf.len)
+            .chain(self.act.iter().map(|b| b.len))
+            .chain([self.out.len])
+            .fold((3328usize << 20) - RING_BYTES - commands, |left, bytes| {
+                left.saturating_sub(bytes.div_ceil(PAGE).saturating_mul(PAGE))
+            })
+    }
+}
+
 struct BackendState {
     be: Box<dyn Backend>,
     /// One shared command mapping per session, including full passes.
@@ -325,6 +358,16 @@ impl BackendState {
         cmds: &[BatchCmd],
         flags: u32,
     ) -> Result<GemmStats, String> {
+        self.submit_with_prepare(session, cmds, flags, None)
+    }
+
+    fn submit_with_prepare(
+        &mut self,
+        session: usize,
+        cmds: &[BatchCmd],
+        flags: u32,
+        mut prepare: Option<&mut dyn FnMut()>,
+    ) -> Result<GemmStats, String> {
         if cmds.is_empty() {
             return Err("npu: empty batch command list".into());
         }
@@ -351,15 +394,19 @@ impl BackendState {
             unsafe {
                 ptr::copy_nonoverlapping(chunk.as_ptr() as *const u8, cmd_buf.ptr, bytes);
             }
-            let s = self.be.batch(
-                session,
-                &BatchArgs {
-                    cmd_slot: cmd_buf.slot,
-                    cmd_off: 0,
-                    count: chunk.len() as u32,
-                    flags,
-                },
-            )?;
+            let args = BatchArgs {
+                cmd_slot: cmd_buf.slot,
+                cmd_off: 0,
+                count: chunk.len() as u32,
+                flags,
+            };
+            let s = if let Some(init) = prepare.take().filter(|_| self.be.stream_ready(session)) {
+                self.be.stream_submit_batch(session, &args)?;
+                init();
+                self.be.stream_wait_stats(session)?
+            } else {
+                self.be.batch(session, &args)?
+            };
             tot.wall_s += s.wall_s;
             tot.dsp_us = tot.dsp_us.saturating_add(s.dsp_us);
             tot.pcycles = tot.pcycles.saturating_add(s.pcycles);
@@ -449,6 +496,8 @@ impl MoeDispatch {
 
 pub struct NpuCtx {
     weight_slot_limit: usize,
+    image_session: Option<usize>,
+    image_slab_cap: Option<usize>,
     full_pass: bool,
     vtcm_ffn: bool,
     backend: Mutex<BackendState>,
@@ -563,6 +612,8 @@ impl NpuCtx {
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
             && backend.supports_full_pass();
         Ok(NpuCtx {
+            image_session: None,
+            image_slab_cap: None,
             // Keep one slot spare after two inputs, one output and a batch command.
             weight_slot_limit: crate::MAX_SLOTS - 1 - 3 - 1,
             full_pass,
@@ -1313,7 +1364,7 @@ impl NpuCtx {
             return Err("npu: HC mix must have dedicated storage".into());
         }
         let (args, output) = self.prepare_hc_to_act(hc_down, hc_up, x, scale, true, mixed)?;
-        let y = self.swiglu_down_inner(gate_up, down, mixed, mid, Some(args))?;
+        let y = self.swiglu_down_inner(gate_up, down, mixed, mid, Some(args), None)?;
         Ok((output, y))
     }
 
@@ -1614,7 +1665,7 @@ impl NpuCtx {
         x: &NpuAct,
         mid_act: &NpuAct,
     ) -> Result<NpuOut, String> {
-        self.swiglu_down_inner(gate_up, down, x, mid_act, None)
+        self.swiglu_down_inner(gate_up, down, x, mid_act, None, None)
     }
 
     fn swiglu_down_inner(
@@ -1624,6 +1675,7 @@ impl NpuCtx {
         x: &NpuAct,
         mid_act: &NpuAct,
         hc: Option<HcChainArgs>,
+        prepare: Option<&mut dyn FnMut()>,
     ) -> Result<NpuOut, String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
@@ -1798,7 +1850,15 @@ impl NpuCtx {
             // Only this builder owns the intermediate. Generic command lists
             // promise observable writes, even for an identical pair.
             if self.vtcm_ffn && crate::ffn_edge_bytes(&cmds, st.be.vtcm_bytes()).is_some() {
-                (st.submit(session, &cmds, crate::BATCH_F_VTCM_FFN)?, 1)
+                (
+                    st.submit_with_prepare(session, &cmds, crate::BATCH_F_VTCM_FFN, prepare)?,
+                    1,
+                )
+            } else if prepare.is_some() && !self.full_pass {
+                (
+                    st.submit_with_prepare(session, &cmds, 0, prepare)?,
+                    cmds.len().div_ceil(BATCH_MAX as usize) as u64,
+                )
             } else {
                 self.submit_prepared(&mut st, session, &cmds)?
             }
@@ -1940,7 +2000,12 @@ impl NpuCtx {
         {
             return Err(format!(
                 "npu: batched hc_chain -> linear incompatible shapes (out_o={out_o}, mid={}x{}/{}, consumer={}x{}/{})",
-                mid_act.lay.t_pad, mid_act.lay.k, mid_act.lay.kc, consumer.o, consumer.k, consumer.kc
+                mid_act.lay.t_pad,
+                mid_act.lay.k,
+                mid_act.lay.kc,
+                consumer.o,
+                consumer.k,
+                consumer.kc
             ));
         }
         let flags = crate::HC_F_OUT_ACT | if pre_gated { crate::HC_F_PRE_GATED } else { 0 };
@@ -2472,48 +2537,9 @@ impl NpuCtx {
                         |_, _, _, _, threads, _| Ok(threads - 1),
                     )?;
                     if let Some(lin) = &placed {
-                        let perm = perm.map(std::sync::Arc::<[u32]>::from);
-                        for &blob in &lin.blobs {
-                            let count = blob.nt as usize * (lin.kc / 512);
-                            for start in (0..count).step_by(16) {
-                                sender
-                                    .send(Q8Job {
-                                        q8,
-                                        k,
-                                        kc: lin.kc,
-                                        perm: perm.clone(),
-                                        blob,
-                                        records: start..(start + 16).min(count),
-                                    })
-                                    .map_err(|_| "npu: pack workers stopped")?;
-                            }
-                        }
+                        queue_records(sender, lin, q8, k, perm, None)?;
                     }
                     return Ok(placed);
-                }
-                struct Q8LinearRows<'a> {
-                    q8: &'a [u8],
-                    o: usize,
-                    k: usize,
-                    perm: Option<&'a [u32]>,
-                }
-                impl WeightRows for Q8LinearRows<'_> {
-                    fn shape(&self) -> (usize, usize) {
-                        (self.o, self.k)
-                    }
-                    #[expect(clippy::chunks_exact_to_as_chunks)]
-                    fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
-                        let src = self.perm.map_or(row, |p| p[row] as usize);
-                        let nb = self.k / 32;
-                        for (i, out) in dst.chunks_exact_mut(32).enumerate() {
-                            let b = &self.q8[(src * nb + i) * 34..][..34];
-                            let d = tiles::half_to_f32(u16::from_le_bytes([b[0], b[1]]));
-                            for (v, &q) in out.iter_mut().zip(&b[2..]) {
-                                *v = d * (q as i8) as f32;
-                            }
-                        }
-                        Ok(())
-                    }
                 }
                 let rows = Q8LinearRows { q8, o, k, perm };
                 return self.add_linear_w8a8_rows_on_session(
@@ -3125,6 +3151,8 @@ impl NpuCtx {
             .sess
             .iter()
             .enumerate()
+            // A streaming window owns a separate scratch prefix on each PD.
+            .filter(|(i, _)| self.image_session.is_none_or(|s| s == *i))
             .filter(|(_, s)| total_bytes <= cap.saturating_sub(s.weight_bytes))
             .map(|(i, _)| i)
             .collect();
@@ -3184,6 +3212,15 @@ impl NpuCtx {
                     .next_power_of_two()
                     .min(WEIGHT_BYTES);
                 let mut slab = s.weight_slab_bytes.max(min_slab);
+                let headroom = s.weight_headroom();
+                while self.image_slab_cap.is_some() && slab > headroom && slab > min_slab {
+                    slab = (slab / 2).max(min_slab);
+                }
+                if slab > headroom {
+                    failed = Some(("session weight window exhausted".into(), min_slab));
+                    break;
+                }
+                let mut retried = false;
                 let mut got = None;
                 let mut err_msg = String::new();
                 loop {
@@ -3201,6 +3238,10 @@ impl NpuCtx {
                         }
                         Err(e) => {
                             err_msg = e;
+                            if self.image_slab_cap.is_some() && (retried || slab <= WEIGHT_BYTES) {
+                                break;
+                            }
+                            retried = true;
                             if slab <= min_slab {
                                 break;
                             }
@@ -3276,7 +3317,9 @@ impl NpuCtx {
             .ok_or_else(|| format!("npu: {name}: packed shape overflow"))?;
         let max_blob = self.max_blob_bytes();
         if strip > max_blob {
-            return Err(format!("npu: {name}: one {fmt:?} strip of {strip} bytes (kc {kc}) does not fit max_blob_bytes {max_blob}"));
+            return Err(format!(
+                "npu: {name}: one {fmt:?} strip of {strip} bytes (kc {kc}) does not fit max_blob_bytes {max_blob}"
+            ));
         }
         // output parts: (first output tile, tiles), in order
         let parts = Self::compute_output_parts(ntile_o, strip, max_blob, part_align_nt);
@@ -3471,6 +3514,17 @@ impl NpuCtx {
     /// Y = X W^T for `lin`: one backend GEMM per blob on `lin.session` (each writes its output tiles of its K chunk),
     /// partial sums left for `NpuOut::row`. `x` must have been made for the same session.
     pub fn run(&self, lin: &NpuLinear, x: &NpuAct) -> Result<NpuOut, String> {
+        self.run_inner(lin, x, None)
+    }
+
+    // Only a prepared, infallible host operation may run between submit
+    // and wait. No session access or cancellation point in that interval.
+    fn run_inner(
+        &self,
+        lin: &NpuLinear,
+        x: &NpuAct,
+        mut prepare: Option<&mut dyn FnMut()>,
+    ) -> Result<NpuOut, String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
         }
@@ -3546,7 +3600,16 @@ impl NpuCtx {
                                 shift_plus_1,
                                 vtcm_cap: 0,
                             };
-                            let s = st.be.gemm_w8a8(lin.session, &a)?;
+                            let s = if let Some(init) = prepare
+                                .take()
+                                .filter(|_| lin.blobs.len() == 1 && st.be.stream_ready(lin.session))
+                            {
+                                st.be.stream_submit_gemm_w8a8(lin.session, &a)?;
+                                init();
+                                st.be.stream_wait_stats(lin.session)?
+                            } else {
+                                st.be.gemm_w8a8(lin.session, &a)?
+                            };
                             calls += 1;
                             wall += s.wall_s;
                             dsp += s.dsp_us as u64;
@@ -4071,7 +4134,71 @@ pub struct Q8PackBatch<'ctx, 'a> {
     sender: Option<&'ctx std::sync::mpsc::SyncSender<Q8Job<'a>>>,
     prefer_int8: bool,
 }
+struct Q8LinearRows<'a> {
+    q8: &'a [u8],
+    o: usize,
+    k: usize,
+    perm: Option<&'a [u32]>,
+}
+impl WeightRows for Q8LinearRows<'_> {
+    fn shape(&self) -> (usize, usize) {
+        (self.o, self.k)
+    }
+    #[expect(clippy::chunks_exact_to_as_chunks)]
+    fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+        let src = self.perm.map_or(row, |p| p[row] as usize);
+        let nb = self.k / 32;
+        for (i, out) in dst.chunks_exact_mut(32).enumerate() {
+            let b = &self.q8[(src * nb + i) * 34..][..34];
+            let d = tiles::half_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            for (v, &q) in out.iter_mut().zip(&b[2..]) {
+                *v = d * (q as i8) as f32;
+            }
+        }
+        Ok(())
+    }
+}
+// A single maximum per matrix. Dropping the last worker reference
+// wakes the loader even if a pack worker fails.
+struct PackPeak {
+    peak: AtomicUsize,
+    done: std::sync::mpsc::SyncSender<usize>,
+}
+impl Drop for PackPeak {
+    fn drop(&mut self) {
+        let _ = self.done.send(*self.peak.get_mut());
+    }
+}
+
+fn queue_records<'a>(
+    sender: &std::sync::mpsc::SyncSender<Q8Job<'a>>,
+    lin: &NpuLinear,
+    q8: &'a [u8],
+    k: usize,
+    perm: Option<&[u32]>,
+    report: Option<std::sync::Arc<PackPeak>>,
+) -> Result<(), String> {
+    let perm = perm.map(std::sync::Arc::<[u32]>::from);
+    for &blob in &lin.blobs {
+        let count = blob.nt as usize * (lin.kc / 512);
+        for start in (0..count).step_by(16) {
+            sender
+                .send(Q8Job {
+                    q8,
+                    report: report.clone(),
+                    k,
+                    kc: lin.kc,
+                    perm: perm.clone(),
+                    blob,
+                    records: start..(start + 16).min(count),
+                })
+                .map_err(|_| "npu: pack workers stopped")?;
+        }
+    }
+    Ok(())
+}
 struct Q8Job<'a> {
+    report: Option<std::sync::Arc<PackPeak>>,
     q8: &'a [u8],
     k: usize,
     kc: usize,
@@ -4088,7 +4215,9 @@ impl Q8Job<'_> {
             perm,
             blob,
             records,
+            report,
         } = self;
+        let mut peak = 0;
         let perm = perm.as_deref();
         let nt = blob.nt as usize;
         let bytes = crate::w8a8_kblk_col_bytes(512);
@@ -4125,8 +4254,19 @@ impl Q8Job<'_> {
                     }
                 }
 
-                wfmt::pack_w8a8_worker_row(rec, nl, &src, &mut scratch);
+                if report.is_some() {
+                    peak =
+                        peak.max(
+                            wfmt::pack_w8a8_record_row(rec, nl, &src, 512, true, &mut scratch)
+                                as usize,
+                        );
+                } else {
+                    wfmt::pack_w8a8_worker_row(rec, nl, &src, &mut scratch);
+                }
             }
+        }
+        if let Some(report) = report {
+            report.peak.fetch_max(peak, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -4137,8 +4277,23 @@ impl<'a> Q8PackBatch<'_, 'a> {
         self.ctx.cpu_rows_pct()
     }
 
-    /// Preserve placement order and CPU fallback. Only default rotated W8A8
-    /// uses the queue. Workers never retain the caller's temporary permutation.
+    /// Split the interleaved double-block gate/up projection at down's chunk boundaries.
+    pub fn offer_klein_gate(
+        &mut self,
+        name: &str,
+        q8: &'a [u8],
+        perm: &[u32],
+    ) -> Result<Option<NpuLinear>, String> {
+        // One K-outer interleaved gate/up blob per down-projection K chunk.
+        let previous = self.ctx.cfg.max_blob_bytes;
+        self.ctx.cfg.max_blob_bytes = crate::w8a8_weight_bytes(6144, 3072, 512);
+        let result = self.offer(name, q8, 18432, 3072, Some(perm));
+        self.ctx.cfg.max_blob_bytes = previous;
+        result
+    }
+
+    /// Preserve placement order and CPU fallback. Prefer filling the first
+    /// session to keep adjacent projections together on dual-session Klein.
     pub fn offer(
         &mut self,
         name: &str,
@@ -4150,16 +4305,78 @@ impl<'a> Q8PackBatch<'_, 'a> {
         if !self.prefer_int8 {
             return self.ctx.add_linear(name, q8, o, k, perm);
         }
-        self.ctx.add_linear_q8_inner(
-            name,
-            q8,
-            o,
-            k,
-            perm,
-            None,
-            Some(wfmt::w8a8_env_config_default_safe()),
-            self.sender,
-        )
+        if std::env::var("OXE_KLEIN_CERTIFIED").as_deref() == Ok("1")
+            && k.is_multiple_of(512)
+            && k != 0
+            && o.is_multiple_of(32)
+            && o != 0
+            && self.ctx.kc_for(k).is_multiple_of(512)
+            && self.ctx.supports_w8a8()
+            && self.ctx.cfg.weights == WFmt::W8
+        {
+            if o.checked_mul(k / 32).and_then(|v| v.checked_mul(34)) != Some(q8.len())
+                || perm.is_some_and(|p| p.len() != o || p.iter().any(|&i| i as usize >= o))
+            {
+                return Err("invalid image Q8 matrix".into());
+            }
+            let rows = Q8LinearRows { q8, o, k, perm };
+            let peak = AtomicUsize::new(0);
+            let mut placed = self.ctx.place_linear_fmt(
+                name,
+                o,
+                k,
+                DenseWFmt::W8A8 {
+                    k_blk: 512,
+                    fwht64: true,
+                    two_pass: false,
+                },
+                Some(0),
+                1,
+                |dst, kc, chunk, ot, threads, cpus| {
+                    if self.sender.is_some() {
+                        return Ok(threads - 1);
+                    }
+                    pack_w8a8_rows_blob(
+                        dst,
+                        &rows,
+                        k,
+                        kc,
+                        512,
+                        false,
+                        true,
+                        chunk,
+                        ot,
+                        threads,
+                        cpus,
+                        Some(&peak),
+                        None,
+                    )
+                },
+            )?;
+            if let Some(lin) = &mut placed {
+                if let Some(sender) = self.sender {
+                    // Closing the last job sender joins this matrix before certification.
+                    let (done, rx) = std::sync::mpsc::sync_channel(1);
+                    queue_records(
+                        sender,
+                        lin,
+                        q8,
+                        k,
+                        perm,
+                        Some(std::sync::Arc::new(PackPeak { peak, done })),
+                    )?;
+                    lin.certify_image(rx.recv().map_err(|_| "pack workers stopped")?);
+                } else {
+                    lin.certify_image(peak.into_inner());
+                }
+            }
+            return Ok(placed);
+        }
+        let mut cfg = wfmt::w8a8_env_config_default_safe();
+        // A process-wide setting cannot bypass image certification.
+        cfg.two_pass = false;
+        self.ctx
+            .add_linear_q8_inner(name, q8, o, k, perm, Some(0), Some(cfg), self.sender)
     }
 
     /// Reserve on the caller and pack on the other image CPUs. Returning
@@ -5607,6 +5824,55 @@ mod tests {
             dst.copy_from_slice(&self.data[row * self.k..(row + 1) * self.k]);
             Ok(())
         }
+    }
+
+    #[test]
+    fn session_window_reserves_ring_and_command_pages() {
+        let mut ctx = emu_ctx(1 << 26, 1);
+        let s = &mut ctx.sess[0];
+        let io = s.act.iter().map(|b| align_up_page(b.len)).sum::<usize>();
+        let commands = align_up_page(crate::FULL_PASS_MAX * std::mem::size_of::<BatchCmd>());
+        let old = s.out.len;
+        s.out.len = (3328usize << 20) - (16 << 10) - commands - io - PAGE;
+        assert_eq!(s.weight_headroom(), PAGE);
+        s.out.len += 1;
+        assert_eq!(s.weight_headroom(), 0);
+        s.out.len = old;
+    }
+
+    #[test]
+    fn image_readout_requires_strict_signed_bound() {
+        let mut ctx = emu_ctx(1 << 26, 1);
+        ctx.cfg.kc_max = 512;
+        let mut lin = ctx
+            .place_linear_fmt(
+                "image",
+                32,
+                512,
+                DenseWFmt::W8A8 {
+                    k_blk: 512,
+                    fwht64: true,
+                    two_pass: false,
+                },
+                None,
+                1,
+                |_, _, _, _, _, _| Ok(1),
+            )
+            .unwrap()
+            .unwrap();
+        lin.certify_image(512 * 127);
+        assert_eq!(lin.certified_shift(), Some(8));
+        lin.certify_image((1usize << 23).div_ceil(127));
+        assert_eq!(lin.certified_shift(), None);
+        assert!(matches!(
+            lin.dense_fmt(),
+            DenseWFmt::W8A8 {
+                two_pass: false,
+                ..
+            }
+        ));
+        lin.certify_image(usize::MAX);
+        assert_eq!(lin.certified_shift(), None);
     }
 
     #[test]

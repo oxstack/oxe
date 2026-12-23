@@ -3030,8 +3030,10 @@ impl Host {
 
     // Drive the normal supervisor pressure guard while an image child is parked.
     fn reusable_image(&self, image: &mut ImageChild, required: u64) -> Option<u32> {
-        if image.since.elapsed() >= Duration::from_secs(self.cfg.idle_unload_seconds.min(30))
-            || oxe_supervisor::memory::image_headroom().ok()? < required.max(2 << 30)
+        let free = oxe_supervisor::memory::image_headroom().ok()?;
+        let cap = if free >= 6 << 30 { 300 } else { 30 };
+        if image.since.elapsed() >= Duration::from_secs(self.cfg.idle_unload_seconds.min(cap))
+            || free < required.max(2 << 30)
         {
             return None;
         }
@@ -3065,7 +3067,24 @@ impl Host {
             job.validate(&manifest, mode)
                 .map_err(ServeError::InvalidImage)?;
             let needed = job.required(&manifest, mode).map_err(ServeError::Engine)?;
+            // The worker validates the exact prompt key before using its
+            // smaller working peak. Keep the configured floor on reuse.
             model.required_available_bytes = model.required_available_bytes.max(needed);
+            let working = job
+                .after_encoder(&manifest, mode)
+                .map_err(ServeError::Engine)?;
+            let reuse_floor = if working < needed {
+                let config = &host.cfg.models[&id];
+                admission::required(
+                    &config.allocation_budget.to_json(),
+                    config.context_window,
+                    working,
+                )
+                .map_err(|e| ServeError::Engine(e.to_string()))?
+                .max(working)
+            } else {
+                model.required_available_bytes
+            };
             let previous = host
                 .idle_image
                 .lock()
@@ -3075,7 +3094,7 @@ impl Host {
                 let same =
                     image.child.status().model == Some(&id) && image.manifest == manifest_bytes;
                 if let Some(pid) = host
-                    .reusable_image(&mut image, model.required_available_bytes)
+                    .reusable_image(&mut image, reuse_floor)
                     .filter(|pid| same && host.health(Some(&id), Some(*pid)).unwrap_or(false))
                 {
                     let mut active = Active::new(lease, pid, activity);

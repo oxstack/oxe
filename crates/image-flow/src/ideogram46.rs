@@ -241,7 +241,7 @@ impl Sampling<'_> {
             .prepare(self.weights, text, refs, grids, self.grid)?;
         let mut z = crate::noise::gaussian(seed, h * w * 128);
         let early_ras = self.threshold > 0.05
-            && (3..=5).contains(&self.steps)
+            && (3..=6).contains(&self.steps)
             && self.grid == (32, 32)
             && refs.is_empty()
             && std::env::var("OXE_IDEOGRAM_EARLY_RAS").as_deref() == Ok("1");

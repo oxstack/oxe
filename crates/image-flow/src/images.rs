@@ -331,6 +331,7 @@ pub enum Hmx {
 
 // Row sharing keeps CPU copies of up to 3.5 GiB of device weights,
 // plus quantization scales and alignment.
+const ENCODER_BUDGET: usize = 320 << 20;
 const SPLIT_RESERVE: u64 = 4 << 30;
 fn klein_cpu_rows() -> u32 {
     std::env::var("OXE_KLEIN_CPU_ROWS_PCT")
@@ -691,6 +692,12 @@ impl image_dit::ideogram46::Weights for Interruptible<'_> {
     fn cancellation(&self) -> Option<&AtomicBool> {
         Some(self.cancel)
     }
+    fn attention_projection(&self, key: &str, qkv: &[f32]) -> Result<Option<Vec<f32>>> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("image job cancelled".into());
+        }
+        self.backend.attention_projection(key, qkv)
+    }
     fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("image job cancelled".into());
@@ -719,7 +726,26 @@ impl image_dit::ideogram46::Weights for Interruptible<'_> {
 impl Job {
     /// Reserve the maximum of non-overlapping stages, including retained edit inputs.
     pub fn required(&self, manifest: &Manifest, mode: &str) -> Result<u64> {
-        let base = manifest.required()?;
+        self.required_with_base(manifest, mode, manifest.required()?)
+    }
+
+    /// Working peak after a reusable W8 prompt. Cold admission still includes
+    /// the full text encoder, which has been released before transformer pack.
+    pub fn after_encoder(&self, manifest: &Manifest, mode: &str) -> Result<u64> {
+        if matches!(
+            manifest,
+            Manifest::Ideogram {
+                hmx: Some(Hmx::W8A8),
+                ..
+            }
+        ) && matches!(mode, "turbo" | "fast")
+        {
+            self.required_with_base(manifest, mode, 6 << 30)
+        } else {
+            self.required(manifest, mode)
+        }
+    }
+    fn required_with_base(&self, manifest: &Manifest, mode: &str, base: u64) -> Result<u64> {
         let pixels = self
             .width
             .checked_mul(self.height)
@@ -874,7 +900,27 @@ impl Job {
         } else {
             0
         };
+        let lookup = std::time::Instant::now();
         let (keep_host, mut warm) = stages.take_ideogram(manifest, mode, enabled, available)?;
+        if enabled {
+            stages.record("ideogram_w8", warm.is_some(), lookup);
+        }
+        // A live transformer owns the FastRPC sessions. Release it before
+        // a cold encoder allocation, including on a changed encoder stamp.
+        if let (Some(w), Manifest::Ideogram { text_encoder, .. }) = (&mut warm, manifest) {
+            if let Some(device) = w.session.take() {
+                let key = TextKey::ideogram_w8(self, Stamp::read(text_encoder)?, threads);
+                if stages.has_text(&key) {
+                    prompt = Some((
+                        stages
+                            .conditioning(key, || Err("missing cached encoder".into()))?
+                            .ctx,
+                        true,
+                    ));
+                    session = Some((w.stamp.clone(), device));
+                }
+            }
+        }
         for sample in 0..self.n {
             if cancel.load(Ordering::Relaxed) {
                 return Err("image job cancelled".into());
@@ -921,7 +967,7 @@ impl Job {
                                     } else {
                                         oxn::wfmt::WFmt::W8
                                     },
-                                    budget_bytes: 320 << 20,
+                                    budget_bytes: ENCODER_BUDGET,
                                     kc_max: 0,
                                     pack_threads: threads,
                                     io_threads: threads,
@@ -935,7 +981,7 @@ impl Job {
                         let key = TextKey {
                             file: Some(Stamp::read(text_encoder)?),
                             prompt: self.prompt.clone(),
-                            mode: mode.into(),
+                            mode: if enabled { "w8".into() } else { mode.into() },
                             arithmetic: backend.arith(),
                             threads,
                             klein: false,
@@ -969,7 +1015,41 @@ impl Job {
                         prompt = Some((text.clone(), use_hmx));
                     }
                     let spare = std::cell::RefCell::new(spare);
-                    let open = || spare.borrow_mut().take().map_or_else(open_hmx, Ok);
+                    let open = || {
+                        #[cfg(feature = "npu-device")]
+                        if enabled {
+                            let available = oxn::linear::stream::HostWeights::available();
+                            let limit = if available >= 18 << 30 {
+                                4
+                            } else if available >= 16 << 30 {
+                                3
+                            } else if available >= 12 << 30 {
+                                2
+                            } else {
+                                1
+                            };
+                            let requested = std::env::var("OXE_IDEOGRAM_PDS")
+                                .ok()
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(
+                                    if matches!(
+                                        oxn::linear::stream::ideogram_format(),
+                                        oxn::wfmt::DenseWFmt::W8A8 { k_blk: 512, .. }
+                                    ) {
+                                        3
+                                    } else {
+                                        4
+                                    },
+                                );
+                            for count in (2..=limit.min(requested)).rev() {
+                                drop(spare.borrow_mut().take());
+                                if let Ok(dev) = oxn::device::Device::open(count) {
+                                    return Ok(Box::new(dev) as Box<dyn oxn::Backend>);
+                                }
+                            }
+                        }
+                        spare.borrow_mut().take().map_or_else(open_hmx, Ok)
+                    };
                     let mut packed = vec![];
                     let mut grids = vec![];
                     let vae_stamp = Stamp::read(vae)?;
@@ -1003,14 +1083,19 @@ impl Job {
                                 let mut hmx =
                                     image_npu::hybrid::IdeogramHmx::new(&source, &open, format)
                                         .with_cache(transformer);
+                                hmx.default_attention = enabled
+                                    && grid == (32, 32)
+                                    && refs.is_empty()
+                                    && matches!((mode, steps), ("turbo", 6) | ("fast", 8));
                                 hmx.resume(
                                     session
                                         .take()
                                         .filter(|(stamp, _)| stamp == &key)
                                         .map(|(_, s)| s),
-                                    warm.take()
-                                        .filter(|(stamp, _)| stamp == &key)
-                                        .map(|(_, host)| host),
+                                    warm.take().filter(|w| w.stamp == key).map(|w| {
+                                        hmx.tensors.replace(w.tensors);
+                                        w.host
+                                    }),
                                 );
                                 hmx.cancel = Some(cancel);
                                 hmx
@@ -1028,22 +1113,39 @@ impl Job {
                                 threshold,
                             }
                             .run(text, &packed, &grids, seed)?;
-                            if let Some(hmx) = accelerated {
+                            if let Some(mut hmx) = accelerated {
                                 if sample + 1 < self.n {
                                     session = hmx.into_session().map(|s| (key.clone(), s));
                                 } else if keep_host {
-                                    if let Some(host) = hmx.into_host() {
-                                        if oxn::linear::stream::HostWeights::available() >= 10 << 30
+                                    let tensors = hmx.tensors.take();
+                                    let mut resident =
+                                        if oxn::linear::stream::HostWeights::available() >= 6 << 30
                                         {
-                                            stages.ideogram_w8 =
-                                                Some((key.clone(), mode.into(), host));
+                                            hmx.take_resident(stages.ideogram_device_budget())
+                                        } else {
+                                            None
+                                        };
+                                    if let Some(host) = if let Some(window) = &mut resident {
+                                        Some(window.take_host().unwrap_or_default())
+                                    } else {
+                                        hmx.into_host()
+                                    } {
+                                        if oxn::linear::stream::HostWeights::available() >= 4 << 30
+                                        {
+                                            stages.ideogram_w8 = Some(cache::WarmIdeogram {
+                                                stamp: key.clone(),
+                                                format: oxn::linear::stream::ideogram_format(),
+                                                session: resident,
+                                                host,
+                                                tensors,
+                                            });
                                         }
                                     }
                                 }
                             }
                             result
                         };
-                        // Keep GGUF mappings and device sessions request-local.
+                        // Keep GGUF mappings request-local.
                         if stages.can_keep_transformer()
                             && transformer.extension().is_none_or(|e| e != "gguf")
                             && !cfg!(all(target_os = "macos", target_arch = "aarch64"))
@@ -1072,23 +1174,14 @@ impl Job {
                     } else {
                         image_vae::VaeDecoder::decode
                     };
+                    let vae_start = std::time::Instant::now();
                     let planes = decode(&dec, &stats.unpack(&z), 128, grid.0, grid.1, threads)?;
                     stages.keep_decoder(key, dec);
                     if !planes.iter().all(|v| v.is_finite()) {
                         return Err("non-finite Ideogram decode".into());
                     }
-                    let pixels = width * height;
-                    let data = (0..pixels * 3)
-                        .map(|i| {
-                            ((planes[(i % 3) * pixels + i / 3].clamp(-1., 1.) + 1.) * 127.5)
-                                .round_ties_even() as u8
-                        })
-                        .collect();
-                    Rgb {
-                        width,
-                        height,
-                        data,
-                    }
+                    profile_time("vae", vae_start);
+                    image_vae::parallel_rgb(&planes, height, width, threads, true)
                 }
                 Manifest::Klein {
                     text_encoder,
@@ -1120,7 +1213,7 @@ impl Job {
                                     backend,
                                     opts: qwen3_te::npu::NpuOpts {
                                         weights: oxn::wfmt::WFmt::W8,
-                                        budget_bytes: 320 << 20,
+                                        budget_bytes: ENCODER_BUDGET,
                                         kc_max: 0,
                                         pack_threads: threads,
                                         io_threads: threads,
@@ -1231,7 +1324,25 @@ impl Job {
                             let src = GgufSource(&g);
                             crate::full_ref::check_klein(&src, te.ctx_dim)?;
                             // FastModel panels the linears while preserving global attention.
-                            let device = klein_device(*npu_dit)?.map(|backend| {
+                            // Two contiguous groups preserve the total weight budget
+                            // without exceeding a single PD's mapping limit.
+                            #[cfg(feature = "npu-device")]
+                            let dual = if *npu_dit
+                                && oxn::linear::stream::HostWeights::available() >= 12 << 30
+                            {
+                                oxn::device::Device::open(2)
+                                    .ok()
+                                    .map(|d| Box::new(d) as Box<dyn oxn::Backend>)
+                            } else {
+                                None
+                            };
+                            #[cfg(not(feature = "npu-device"))]
+                            let dual: Option<Box<dyn oxn::Backend>> = None;
+                            let device = match dual {
+                                Some(d) => Some(d),
+                                None => klein_device(*npu_dit)?,
+                            }
+                            .map(|backend| {
                                 let mut budget_bytes = klein_hmx_budget(
                                     std::fs::read_to_string("/proc/meminfo")
                                         .as_deref()
@@ -1267,6 +1378,9 @@ impl Job {
                             )?
                         }
                         .with_cancel(cancel.clone());
+                        if mode == "turbo" && steps == 3 {
+                            model.enable_first_block_cache();
+                        }
                         let load_ms = load.elapsed().as_secs_f64() * 1000.;
                         let result = sample(&mut model)?;
                         if let Some(stats) = model.npu_stats() {
@@ -1330,13 +1444,23 @@ impl Job {
                         return Err("VAE shape".into());
                     }
                     let rgb = if packed_cpu {
-                        let planes = dec.decode_fast(&latent, 128, grid.0, grid.1, threads)?;
-                        image_vae::to_rgb(&planes, height, width)
+                        let planes = dec.decode_fast_with_headroom(
+                            &latent,
+                            128,
+                            grid.0,
+                            grid.1,
+                            threads,
+                            oxn::linear::stream::HostWeights::available(),
+                        )?;
+                        if !planes.iter().all(|v| v.is_finite()) {
+                            return Err("non-finite Klein decode".into());
+                        }
+                        image_vae::parallel_rgb(&planes, height, width, threads, false)
                     } else {
                         image_vae::decode_with(&dec, &latent, 128, grid.0, grid.1, threads)?
                     };
                     stages.keep_decoder(key, dec);
-                    eprintln!("vae {:?}", t.elapsed());
+                    profile_time("vae", t);
                     rgb
                 }
                 #[cfg(debug_assertions)]
@@ -1402,7 +1526,9 @@ impl Job {
             if self.snapback || mask.is_some() {
                 restore(&mut rgb, &refs[0], mask.as_ref(), self.snapback)
             }
+            let png = std::time::Instant::now();
             data.push(json!({"b64_json":STANDARD.encode(image_vae::png::encode_png(&rgb)?)}));
+            profile_time("png", png);
         }
         Ok(
             json!({"created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),"data":data,"oxe":{"stage_cache":std::mem::take(&mut stages.events),"mode":mode,"seed":self.seed,"steps":steps,"skips":skips,"rejected":rejected,"pruned_patches":pruned,"frozen_patches":frozen,"last_relative_l1":drift,"snapback":self.snapback}}),
@@ -1590,4 +1716,10 @@ fn klein_manifest_defaults_and_opt_out() {
     assert_eq!(job.sample_steps(&m, "turbo"), 3);
     assert_eq!(job.sample_steps(&m, "fast"), 4);
     assert_eq!(job.sample_steps(&m, "strict"), 4);
+}
+
+fn profile_time(stage: &str, start: std::time::Instant) {
+    if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+        eprintln!("image {stage}_us={}", start.elapsed().as_micros());
+    }
 }

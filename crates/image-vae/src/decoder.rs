@@ -33,6 +33,8 @@
 
 use std::collections::HashMap;
 use std::time::Instant;
+const STREAM_ENV: &str = "OXE_VAE_STREAM";
+const VULKAN_ENV: &str = "OXE_VAE_VULKAN";
 
 use crate::safetensors::SafeTensors;
 
@@ -660,7 +662,6 @@ impl Conv {
     /// chunk scales are simply those pixels' scales: no per-patch quantisation is needed.
     /// Per conv the error is of the order of 1% of the output RMS; it must be judged on the final
     /// image against the f32 decode (see VAE-SPEED.md).
-    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn forward_int8(&self, x: &Feat, threads: usize) -> Feat {
         use int8_gemm::{gemm, Order, Packed, G};
         assert_eq!(x.c, self.cin, "conv input channels");
@@ -721,8 +722,10 @@ impl Conv {
             let row = &xin_ref[yy * pw * cin..(yy + 1) * pw * cin];
             let srow = &qs_ref[yy * pw * nch..(yy + 1) * pw * nch];
             for (c, (qc, xc)) in qrow
-                .chunks_exact_mut(I8_CHUNK)
-                .zip(row.chunks_exact(I8_CHUNK))
+                .as_chunks_mut::<I8_CHUNK>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<I8_CHUNK>().0)
                 .enumerate()
             {
                 let s = srow[c];
@@ -1413,6 +1416,11 @@ impl VaeDecoder {
     /// Detach the previous request and count retained weight buffers,
     /// including all convolution packs initialized by the last decode.
     pub fn into_resident(mut self, limit: usize) -> Option<Self> {
+        self.cancel = None;
+        (self.resident_bytes() <= limit).then_some(self)
+    }
+
+    pub fn resident_bytes(&self) -> usize {
         fn packed(p: &int8_gemm::Packed) -> usize {
             if p.sub.is_some() {
                 return usize::MAX;
@@ -1470,8 +1478,7 @@ impl VaeDecoder {
                 .chain(level.upsample.iter().map(conv))
                 .fold(used, usize::saturating_add);
         }
-        self.cancel = None;
-        (used <= limit).then_some(self)
+        used
     }
 
     /// Builds the decoder from `decoder.*` tensors of a safetensors file.
@@ -1720,6 +1727,18 @@ impl VaeDecoder {
         w: usize,
         threads: usize,
     ) -> Result<Vec<f32>, String> {
+        self.decode_fast_with_headroom(z, channels, h, w, threads, 0)
+    }
+
+    pub fn decode_fast_with_headroom(
+        &self,
+        z: &[f32],
+        channels: usize,
+        h: usize,
+        w: usize,
+        threads: usize,
+        available: u64,
+    ) -> Result<Vec<f32>, String> {
         self.check_latent(z, channels, h, w)?;
         if h * w > 8192 && !self.fits_flux2_budget() {
             return self.decode(z, channels, h, w, threads);
@@ -1733,11 +1752,28 @@ impl VaeDecoder {
             nhwc::DecodeOptions {
                 winograd: winograd(),
                 int8: true,
-                vulkan: false,
-                stream: h * w > 8192,
+                vulkan: available >= 8 << 30
+                    && h * w <= 4096
+                    && oxe_gpu::image::enabled()
+                    && std::env::var(VULKAN_ENV).as_deref() == Ok("1"),
+                // 1024² uses 4096 latent positions. Keep the legacy disk bound
+                // above 8192. Large frames can have multiple 2 GiB planes.
+                stream: h * w > 8192
+                    || (h * w >= 4096
+                        && self.fits_flux2_budget()
+                        && ((available != 0 && available < 4 << 30)
+                            || std::env::var(STREAM_ENV).as_deref() == Ok("1"))),
             },
         )
-        .map(|(out, _)| out)
+        .map(|(out, times)| {
+            if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+                for (key, secs) in times.stages {
+                    eprintln!("image vae_{key}_us={:.0}", secs * 1e6);
+                }
+                eprintln!("image vulkan_calls={}", times.vulkan_calls);
+            }
+            out
+        })
     }
 
     fn check_latent(&self, z: &[f32], channels: usize, h: usize, w: usize) -> Result<(), String> {

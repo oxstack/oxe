@@ -2,23 +2,37 @@
 // Four adjacent NHWC pixels by four outputs. Weights use the CPU's
 // [output block][tap][input channel][16] packing, following the bias.
 layout(local_size_x=8,local_size_y=8) in;
-layout(binding=0,std430) readonly buffer A { int h,w,k,n; vec4 a[]; };
-layout(binding=1,std430) readonly buffer B { vec4 b[]; };
+layout(binding=0,std430) readonly buffer A { int h,w,k,channels; uvec4 a[]; };
+layout(binding=1,std430) readonly buffer B { uvec4 b[]; };
 layout(binding=2,std430) writeonly buffer C { vec4 c[]; };
+// Negative channel count selects packed FP16 operands. Output and FMA
+// accumulation remain FP32. Each packed word holds two adjacent channels.
+vec4 unpack4(uvec4 block, int i) {
+    uvec2 v = (i & 1) == 0 ? block.xy : block.zw;
+    return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+}
+vec4 weight(int i) {
+    return channels < 0 ? unpack4(b[i/2], i) : uintBitsToFloat(b[i]);
+}
+vec4 activation(int i) {
+    return channels < 0 ? unpack4(a[i/2], i) : uintBitsToFloat(a[i]);
+}
 void main(){
+    int n=abs(channels);
     int i=int(gl_GlobalInvocationID.y)*4, j=int(gl_GlobalInvocationID.x);
     if(i>=h*w || j>=n/4) return;
-    vec4 acc[4]=vec4[4](b[j],b[j],b[j],b[j]);
+    vec4 bias=weight(j);
+    vec4 acc[4]=vec4[4](bias,bias,bias,bias);
     for(int t=0;t<9;t++){
         int y=i/w+t/3-1;
         if(y<0||y>=h)continue;
         for(int z=0;z<k;z+=4){
             int base=n/4+((j/4*9+t)*k+z)*4+j%4;
-            vec4 w0=b[base],w1=b[base+4],w2=b[base+8],w3=b[base+12];
+            vec4 w0=weight(base),w1=weight(base+4),w2=weight(base+8),w3=weight(base+12);
             for(int r=0;r<4;r++){
                 int x=i%w+r+t%3-1;
                 if(x<0||x>=w)continue;
-                vec4 u=a[(y*w+x)*(k/4)+z/4];
+                vec4 u=activation((y*w+x)*(k/4)+z/4);
                 acc[r]=fma(u.xxxx,w0,acc[r]);
                 acc[r]=fma(u.yyyy,w1,acc[r]);
                 acc[r]=fma(u.zzzz,w2,acc[r]);

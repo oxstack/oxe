@@ -276,10 +276,17 @@ fn acquire<'a>(
 /// A failed dispatch disables the remainder of this decode.
 #[derive(Default)]
 pub struct Convolver {
+    half_inputs: bool,
     unavailable: bool,
     pub calls: usize,
 }
 impl Convolver {
+    pub fn packed_half() -> Self {
+        Self {
+            half_inputs: true,
+            ..Default::default()
+        }
+    }
     /// CPU-packed 3x3 weights, 16 output channels per block.
     pub fn run(
         &mut self,
@@ -317,9 +324,10 @@ impl Convolver {
         if rows < 3 {
             return false;
         }
+        let bytes = if self.half_inputs { 2 } else { 4 };
         let lengths = [
-            16 + 4 * rows * w * k,
-            4 * (weights.len() + n),
+            16 + bytes * rows * w * k,
+            bytes * (weights.len() + n),
             4 * rows * w * n,
         ];
         let mut slot = resident();
@@ -335,19 +343,35 @@ impl Convolver {
         };
         // SAFETY: exact lengths checked above. No dispatch is pending.
         unsafe {
-            let b = q.mapped::<f32>(1);
-            b[..n].copy_from_slice(bias);
-            b[n..n + weights.len()].copy_from_slice(weights);
+            if self.half_inputs {
+                let b = q.mapped::<f16>(1);
+                b[..n].convert_from_f32_slice(bias);
+                b[n..n + weights.len()].convert_from_f32_slice(weights);
+            } else {
+                let b = q.mapped::<f32>(1);
+                b[..n].copy_from_slice(bias);
+                b[n..n + weights.len()].copy_from_slice(weights);
+            }
         }
         for start in (0..h).step_by(rows - 2) {
             let end = (start + rows - 2).min(h);
             let lo = start.saturating_sub(1);
             let hi = (end + 1).min(h);
-            q.shape([hi - lo, w, k, n]);
+            // The shader decodes the last header word as a signed int.
+            let channels = if self.half_inputs {
+                (-(n as i32)) as u32 as usize
+            } else {
+                n
+            };
+            q.shape([hi - lo, w, k, channels]);
             // SAFETY: hi-lo <= rows, after the four-word header.
             unsafe {
-                q.mapped::<f32>(0)[4..4 + (hi - lo) * w * k]
-                    .copy_from_slice(&x[lo * w * k..hi * w * k]);
+                let band = &x[lo * w * k..hi * w * k];
+                if self.half_inputs {
+                    q.mapped::<f16>(0)[8..8 + band.len()].convert_from_f32_slice(band);
+                } else {
+                    q.mapped::<f32>(0)[4..4 + band.len()].copy_from_slice(band);
+                }
             }
             if q.dispatch().is_err() {
                 *slot = None;
@@ -569,21 +593,26 @@ mod tests {
     #[test]
     #[ignore = "requires hardware Vulkan"]
     fn convolution_transitions() {
-        let mut conv = Convolver::default();
-        for (w, k, n) in [(64, 64, 64), (32, 32, 32), (128, 32, 16)] {
-            let mut out = vec![0.; w * 67 * n];
-            assert!(conv.run(
-                &vec![0.5; w * 67 * k],
-                w,
-                k,
-                &vec![0.25; 9 * k * n],
-                &vec![1.; n],
-                &mut out
-            ));
-            for (i, px) in out.chunks_exact(n).enumerate() {
-                let taps = (if i % w == 0 || i % w == w - 1 { 2 } else { 3 })
-                    * (if i / w == 0 || i / w == 66 { 2 } else { 3 });
-                assert!(px.iter().all(|&v| v == 1. + (k * taps) as f32 / 8.));
+        for mut conv in [
+            Convolver::default(),
+            Convolver::packed_half(),
+            Convolver::default(),
+        ] {
+            for (w, k, n) in [(64, 64, 64), (32, 32, 32), (128, 32, 16)] {
+                let mut out = vec![0.; w * 67 * n];
+                assert!(conv.run(
+                    &vec![0.5; w * 67 * k],
+                    w,
+                    k,
+                    &vec![0.25; 9 * k * n],
+                    &vec![1.; n],
+                    &mut out
+                ));
+                for (i, px) in out.chunks_exact(n).enumerate() {
+                    let taps = (if i % w == 0 || i % w == w - 1 { 2 } else { 3 })
+                        * (if i / w == 0 || i / w == 66 { 2 } else { 3 });
+                    assert!(px.iter().all(|&v| v == 1. + (k * taps) as f32 / 8.));
+                }
             }
         }
     }

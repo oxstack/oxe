@@ -31,6 +31,9 @@ pub trait Weights {
     fn cancellation(&self) -> Option<&std::sync::atomic::AtomicBool> {
         None
     }
+    fn attention_projection(&self, _key: &str, _qkv: &[f32]) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
     fn fused_ffn(&self, _layer: usize, _x: &[f32]) -> Result<Option<Vec<f32>>> {
         Ok(None)
     }
@@ -162,9 +165,9 @@ fn cancelled(flag: Option<&std::sync::atomic::AtomicBool>) -> bool {
 }
 fn parallel(y: &mut [f32], width: usize, threads: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
     use sched::Team;
-    use std::sync::Mutex;
+
     thread_local! {
-        static TEAM: std::cell::RefCell<Option<sched::DetachedPool>> = const {std::cell::RefCell::new(None)};
+        static TEAM: std::cell::RefCell<Option<(usize,sched::DetachedPool)>> = const {std::cell::RefCell::new(None)};
     }
     let n = y.len().div_ceil(width);
     if n <= 1 || threads == 1 {
@@ -174,27 +177,32 @@ fn parallel(y: &mut [f32], width: usize, threads: usize, f: impl Fn(usize, &mut 
         return;
     }
     TEAM.with_borrow_mut(|slot| {
-        if slot.as_ref().is_none_or(|pool| pool.nthreads() != threads) {
-            let (mut cpus, _) = sched::clamp_to_allowed(&(0..1024).collect::<Vec<_>>());
+        if slot
+            .as_ref()
+            .is_none_or(|(requested, _)| *requested != threads)
+        {
+            let mut cpus = sched::placement::cluster_strided_cpus(&sched::online_allowed_cpus());
+            if cpus.len() > 1 {
+                cpus.retain(|&c| c != 0);
+            }
             cpus.truncate(threads);
             *slot = (!cpus.is_empty())
                 .then(|| sched::DetachedPool::new(&cpus, std::time::Duration::ZERO).ok())
-                .flatten();
+                .flatten()
+                .map(|pool| (threads, pool));
         }
-        let Some(pool) = slot else {
+        let Some((_, pool)) = slot else {
             for (i, r) in y.chunks_mut(width).enumerate() {
                 f(i, r)
             }
             return;
         };
         let chunk = n.div_ceil(pool.nthreads());
-        let parts: Vec<_> = y.chunks_mut(chunk * width).map(Mutex::new).collect();
-        pool.run_job(&|c| {
-            if let Some(part) = parts.get(c.tid) {
-                for (j, r) in part.lock().unwrap().chunks_mut(width).enumerate() {
-                    f(c.tid * chunk + j, r)
-                }
+        oxn::linear::stream::image_bands(Some(pool), y, chunk * width, |i, part| {
+            for (j, r) in part.chunks_mut(width).enumerate() {
+                f(i * chunk + j, r)
             }
+            true
         });
     })
 }
@@ -207,6 +215,19 @@ type ScoreRow = [f32; TILE];
 #[cfg(test)]
 fn online(qkv: &[f32], d: usize, hd: usize, threads: usize, margin: Option<f32>) -> Vec<f32> {
     online_rows(qkv, qkv.len() / (3 * d), d, hd, threads, margin, None)
+}
+
+fn softmax_exp(scores: &mut [f32], top: f32, fast: bool) {
+    if !fast {
+        for x in scores {
+            *x = (*x - top).exp();
+        }
+        return;
+    }
+    // Independent lanes allow NEON vectorization without reassociating the sum.
+    for x in scores {
+        *x = crate::fast::exp_fast(*x - top);
+    }
 }
 
 fn online_rows(
@@ -222,6 +243,7 @@ fn online_rows(
     let mut att = vec![0.; queries * d];
     let scale = (hd as f32).sqrt().recip();
     let heads = d / hd;
+    let fast_exp = margin.is_some() && std::env::var("OXE_IDEOGRAM_FAST_EXP").as_deref() == Ok("1");
     let bounds = margin.map(|_| {
         let mut bounds = vec![0f32; n.div_ceil(TILE) * heads];
         for (i, row) in qkv.chunks_exact(3 * d).enumerate() {
@@ -317,8 +339,8 @@ fn online_rows(
                                 }
                                 maxima[i] = top;
                             }
-                            for s in &mut p[r][..len] {
-                                *s = (*s - top).exp();
+                            softmax_exp(&mut p[r][..len], top, fast_exp);
+                            for s in &p[r][..len] {
                                 sums[i] += *s as f64;
                             }
                         }
@@ -361,8 +383,8 @@ fn online_rows(
                         }
                         maxima[i] = top;
                     }
-                    for (s, r) in scores[..len].iter().zip(values.chunks_exact(stride)) {
-                        let p = (*s - top).exp();
+                    softmax_exp(&mut scores[..len], top, fast_exp);
+                    for (&p, r) in scores[..len].iter().zip(values.chunks_exact(stride)) {
                         sums[i] += p as f64;
                         add_value(out, &r[value_offset..][..hd], p, margin.is_some());
                     }
@@ -887,6 +909,7 @@ impl Graph {
         let half = hd / 2;
 
         let mut qkv = self.linear(w, &format!("{key}.qkv"), h, d, 3 * d, false)?;
+        let start = std::time::Instant::now();
         for (a, s) in ["q", "k"].iter().enumerate() {
             let gain = w.tensor(&format!("{key}.norm_{s}.weight"), &[hd])?;
             parallel(&mut qkv, 3 * d, self.threads, |i, row| {
@@ -902,6 +925,24 @@ impl Graph {
                 }
             });
         }
+        let norm = start.elapsed();
+        let start = std::time::Instant::now();
+        if self.margin.is_some() && d == 4608 && hd == 256 {
+            if let Some(projected) = w.attention_projection(&format!("{key}.o.weight"), &qkv)? {
+                if projected.len() != h.len() {
+                    return Err("invalid attention projection".into());
+                }
+                if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+                    eprintln!(
+                        "image norm_rope_us={} attention_proj_us={}",
+                        norm.as_micros(),
+                        start.elapsed().as_micros()
+                    );
+                }
+                w.recycle(qkv);
+                return Ok(projected);
+            }
+        }
         let att = online_rows(
             &qkv,
             qkv.len() / (3 * d),
@@ -911,6 +952,13 @@ impl Graph {
             self.margin,
             w.cancellation(),
         );
+        if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+            eprintln!(
+                "image norm_rope_us={} attention_us={}",
+                norm.as_micros(),
+                start.elapsed().as_micros()
+            );
+        }
         w.recycle(qkv);
         self.linear(w, &format!("{key}.o"), &att, d, d, false)
     }
