@@ -61,6 +61,16 @@ fn main() {
     let mut pf = cc::Build::new();
     println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
     let darwin = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    // The ordered FITQ CPU graph has no optional native fallback on ARM64.
+    if darwin || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rerun-if-changed=src/fitq_engine/fitq_ordered.S");
+        println!("cargo:rerun-if-changed=src/fitq_engine/fitq_bf16.S");
+        println!("cargo:rerun-if-changed=../kernels-sys/csrc/oxe_asm_macros.h");
+        cc::Build::new()
+            .file("src/fitq_engine/fitq_ordered.S")
+            .file("csrc/fitq_panels.S")
+            .compile("oxe_fitq_cpu");
+    }
     let use_asm = (darwin || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux"))
         && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
         && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
