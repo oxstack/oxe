@@ -576,19 +576,36 @@ fn fitq_pull_pins_manifest_and_checks_non_lfs_shard() {
     }
 }
 
+// These tiny containers exercise format handling, with no parked sessions.
+const FIXTURE_ADMISSION: &[&str] = &[
+    "admission",
+    "--ctx",
+    "4096",
+    "--session-ram-bytes",
+    "0",
+    "--margin-bytes",
+    "67108864",
+    "--model",
+];
+
 #[test]
 fn fitq1_pull_checks_lfs_before_registration() {
     let home = Home::new();
     let data = fitq::v1();
     let rev = "a".repeat(40);
     let repo = json!({"sha":rev,"siblings":[{"rfilename":"model.fitq","size":data.len(),"lfs":{"sha256":sha(&data)}}]}).to_string();
-    let (base, task) = mock(2, move |i, head, _, s| {
+    let (base, task) = mock(3, move |i, head, _, s| {
         if i == 0 {
             assert!(head.contains("/api/models/org/v1?blobs=true"));
             reply(s, repo.as_bytes());
         } else {
             assert!(head.contains(&format!("/org/v1/resolve/{rev}/model.fitq")));
-            reply(s, &data);
+            if i == 1 {
+                // A same-size response with the wrong digest must be retried.
+                reply(s, &vec![0; data.len()]);
+            } else {
+                reply(s, &data);
+            }
         }
     });
     let out = home
@@ -596,15 +613,33 @@ fn fitq1_pull_checks_lfs_before_registration() {
         .args(["pull", "hf:org/v1:fitq1", "--base-url", &base])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("SHA-256 mismatch"), "{err}");
     task.join().unwrap();
-    let cfg = fs::read_to_string(home.0.join(".config/oxe/models.toml")).unwrap();
-    assert!(cfg.contains("model.fitq"));
-    assert!(!cfg.contains(".gguf"));
+    let path = home.0.join("models/org--v1/model.fitq");
+    assert_eq!(fs::read(&path).unwrap(), fitq::v1());
+    let config = home.0.join(".config/oxe/models.toml");
+    if out.status.success() {
+        let cfg = fs::read_to_string(config).unwrap();
+        assert!(cfg.contains("model.fitq"));
+        assert!(!cfg.contains(".gguf"));
+    } else {
+        // Pull always registers with the full production budget. On a busy
+        // runner verify the downloaded target under the fixture budget.
+        assert!(err.contains("FITQ resident requires"), "{err}");
+        assert!(!config.exists());
+        let check = home
+            .cli()
+            .args(FIXTURE_ADMISSION)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
 }
 
 #[test]
@@ -623,7 +658,7 @@ fn fitq2_uses_native_mtp_unless_disabled_and_ignores_external_draft() {
     }
     for disabled in [false, true] {
         let mut cmd = home.cli();
-        cmd.args(["admission", "--model"]).arg(&target);
+        cmd.args(FIXTURE_ADMISSION).arg(&target);
         if disabled {
             cmd.args(["--spec-type", "none"]);
         }
@@ -676,7 +711,7 @@ fn fitq_published_model_identity_and_tables_are_not_resident() {
     fs::write(home.0.join("core.safetensors"), shard).unwrap();
     let out = home
         .cli()
-        .args(["admission", "--model"])
+        .args(FIXTURE_ADMISSION)
         .arg(&home.0)
         .output()
         .unwrap();

@@ -84,6 +84,17 @@ impl Choice {
     }
 }
 
+fn set_image_default(model: &mut AdvertisedModel, fast_default: bool) {
+    let fast = model.variants.get_mut("fast").unwrap();
+    fast.enabled = fast_default;
+    // Preview includes enabled variants automatically. Keep the Fast alias
+    // visible exactly once when switching the bare ID to Exact.
+    model.other_routes.retain(|id| id != &fast.alias);
+    if !fast_default {
+        model.other_routes.push(fast.alias.clone());
+    }
+}
+
 fn weight_sizes(details: &oxe_control::advertise::FitqDetails) -> String {
     let gib = |n: u64| n as f64 / 1_073_741_824.;
     format!(
@@ -455,10 +466,7 @@ impl OxeArcadeView {
                 card = card.child(
                     row()
                         .flex_wrap()
-                        .child(badge(
-                            p,
-                            format!("{} · Compact model folder", f.format.to_ascii_uppercase()),
-                        ))
+                        .child(badge(p, opt_ins::COMPACT_FOLDER))
                         .child(label(weight_sizes(f), p.secondary)),
                 );
                 if f.residency_mode == "streamed-experts" {
@@ -516,9 +524,7 @@ impl OxeArcadeView {
                             cx,
                             move |view, _, _| {
                                 if let Some(d) = &mut view.advertise {
-                                    d.update(i, |m| {
-                                        m.variants.get_mut("fast").unwrap().enabled = on
-                                    })
+                                    d.update(i, |m| set_image_default(m, on))
                                 }
                             },
                         ));
@@ -714,6 +720,32 @@ mod tests {
         assert!(m.variants["fast"].reload_on_switch);
         assert_eq!(m.variants["fast"].profile.context_window, Some(16384));
         assert_eq!(Choice::Kv(KvMode::Q8).label(), "Compact (8-bit)");
+    }
+
+    #[test]
+    fn image_default_keeps_custom_fast_route_in_preview() {
+        let mut image = fixture();
+        image.kind = "image".into();
+        image.long_ctx_1m.enabled = false;
+        image.other_routes.push(image.id.clone());
+        image
+            .variants
+            .insert("fast".into(), image.variants["strict"].clone());
+        image.variants.get_mut("strict").unwrap().alias = "demo:strict".into();
+        let mut draft = AdvertiseDraft::new(oxe_control::advertise::AdvertiseConfigResponse {
+            needs_reload: false,
+            revision: "one".into(),
+            host_capabilities: Default::default(),
+            models: vec![image],
+            recommended_client_model: None,
+        });
+        for fast in [false, false, true] {
+            draft.update(0, |m| set_image_default(m, fast));
+            assert_eq!(draft.dirty(), !fast);
+            let mut routes = draft.preview();
+            routes.sort();
+            assert_eq!(routes, ["custom", "demo", "demo:strict"]);
+        }
     }
 
     #[test]

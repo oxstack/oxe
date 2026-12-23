@@ -115,6 +115,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
             return
+        if self.path == "/v1/images/generations":
+            return self.reply(200, json.dumps({"model": json.loads(body)["model"]}).encode())
         if self.path == "/v1/responses":
             req = json.loads(body)
             return self.reply(200, json.dumps({
@@ -1717,6 +1719,59 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
         let body: Value =
             serde_json::from_str(&status.body_mut().read_to_string().unwrap()).unwrap();
         assert_eq!(body["max_concurrent"], limit);
+    }
+}
+
+#[test]
+fn image_quality_changes_only_the_base_route() {
+    for fast in [true, false] {
+        let f = Fixture::new(&[]);
+        let weights = f.root.join("synthetic.gguf");
+        let manifest = f.root.join("art.json");
+        std::fs::write(&manifest, json!({
+            "architecture":"flux2-klein", "transformer":weights, "text_encoder":weights, "vae":weights
+        }).to_string()).unwrap();
+        let mut cfg = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&f.config)
+            .unwrap();
+        writeln!(
+            cfg,
+            "[models.art]\nkind='image'\nmodel='{}'\nfast_mode={fast}\nturbo_mode=false",
+            manifest.display()
+        )
+        .unwrap();
+        let _serve = f.start();
+        let catalog = read_local(f.listen, "/v1/models");
+        for (id, mode) in [
+            ("art", if fast { "fast" } else { "strict" }),
+            ("art:strict", "strict"),
+            ("art:fast", "fast"),
+        ] {
+            assert!(
+                catalog["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["id"] == id && r["mode"] == mode),
+                "{catalog}"
+            );
+            let mut response = agent()
+                .post(format!(
+                    "http://127.0.0.1:{}/v1/images/generations",
+                    f.listen
+                ))
+                .header("Content-Type", "application/json")
+                .send(json!({"model":id, "prompt":"a lake"}).to_string())
+                .unwrap();
+            let body: Value =
+                serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(body["model"], id, "{body}");
+        }
+        let (args, _, _, _): (Vec<String>, Option<String>, Option<String>, Option<String>) =
+            serde_json::from_slice(&std::fs::read(f.marker("art", ".args")).unwrap()).unwrap();
+        assert_eq!(args.iter().any(|a| a == "--image-strict-default"), !fast);
+        assert!(args.windows(2).any(|a| a == ["--fast-alias", "art:fast"]));
     }
 }
 

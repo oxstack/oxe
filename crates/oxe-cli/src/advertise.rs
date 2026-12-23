@@ -163,7 +163,13 @@ fn describe(
         }
         .into(),
         other_routes: if image {
-            vec![id.to_owned()]
+            // The editor uses the Fast toggle for default quality. Keep the
+            // independent alias in its route preview when Exact is selected.
+            let mut routes = vec![id.to_owned()];
+            if !m.fast_mode {
+                routes.extend(m.resolved_fast_alias(id));
+            }
+            routes
         } else if chat {
             Vec::new()
         } else {
@@ -276,6 +282,13 @@ fn image_defaults_round_trip_without_text_profiles() {
         assert_eq!(
             model.routes("art")[0].1,
             if enabled { "fast" } else { "strict" }
+        );
+        assert!(model.routes("art").contains(&("art:fast".into(), "fast")));
+        let state = describe("art", model, &profiles::capabilities(&cfg), &Value::Null).unwrap();
+        assert_eq!(state.variants["fast"].enabled, enabled);
+        assert_eq!(
+            state.other_routes.iter().any(|id| id == "art:fast"),
+            !enabled
         );
         assert_eq!(model.fast_profile, VariantProfile::default());
     }

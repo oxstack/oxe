@@ -32,7 +32,7 @@ impl fmt::Display for Descriptor {
 macro_rules! option {
     (@warning) => { None };
     (@warning $w:literal) => { Some($w) };
-    ($id:literal, $title:literal, $summary:literal, $plus:literal, $minus:literal, $detail:literal $(, $warning:literal)?) => {
+    ($id:literal, $title:expr, $summary:literal, $plus:literal, $minus:literal, $detail:literal $(, $warning:literal)?) => {
         Descriptor {
             id: $id,
             title: $title,
@@ -44,6 +44,10 @@ macro_rules! option {
         }
     };
 }
+
+pub const COMPACT_PROMPTS: &str = "Compact prompt acceleration";
+pub const EIGHT_BIT_COMPUTE: &str = "8-bit compute";
+pub const COMPACT_FOLDER: &str = "Compact model folder";
 
 pub const IMAGE_MODES: &[Descriptor] = &[
     option!(
@@ -82,7 +86,7 @@ pub const FORMAT_EXPLANATIONS: &[Descriptor] = &[
     ),
     option!(
         "fitq2",
-        "Compact model folder",
+        COMPACT_FOLDER,
         "Stores the model in smaller parts.",
         "Can load parts as needed.",
         "Keep the folder together.",

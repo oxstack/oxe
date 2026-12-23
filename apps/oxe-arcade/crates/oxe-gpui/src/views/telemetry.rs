@@ -39,14 +39,26 @@ pub(super) fn accelerator_status(local: &Json) -> Option<String> {
     let hw = &local["hardware"];
     let mut parts = Vec::new();
     for (key, label) in [
-        ("fitq_hmx", "FITQ2 prompts"),
-        ("w8a8", "8-bit compute (W8A8)"),
+        ("fitq_hmx", oxe_control::opt_ins::COMPACT_PROMPTS),
+        ("w8a8", oxe_control::opt_ins::EIGHT_BIT_COMPUTE),
     ] {
         if let Some(yes) = hw["hexagon_v73"][key].as_bool() {
             parts.push(format!(
                 "{label} {}",
                 if yes { "available" } else { "unavailable" }
             ));
+        }
+    }
+    if hw["hexagon_v73"].is_null()
+        && let Some(names) = hw["available_accelerators"].as_array()
+    {
+        let names: Vec<_> = names
+            .iter()
+            .filter_map(Json::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !names.is_empty() {
+            parts.push(format!("Available accelerators · {}", names.join(", ")));
         }
     }
     if let Some(name) = hw["adreno_vulkan"].as_str() {
