@@ -997,6 +997,17 @@ static __attribute__((noinline)) void moe_w4a8_combine_gate_quad_hvx(
     }
 }
 
+/* Keep HMX outputs 2 KiB aligned. An odd pitch alternates the two
+ * halves of a 4 KiB bank period even for an even number of row tiles.
+ * Use this same monotone function for the capacity and the live pitch. */
+static inline uint32_t moe_out_pitch(uint32_t rows) {
+#ifdef OXN_MOE_SKEW
+    return rows | 1u;
+#else
+    return rows;
+#endif
+}
+
 /* Wave 13A: Fused Quad-Native Up combine + bit-exact SwiGLU + inline amax tracking!
  * Uses precomputed wt_sc_hf[c], pre-packed act_pa[q], zero-permute Wqf32, 0 HVX spills. */
 static __attribute__((noinline)) void moe_w4a8_up_swiglu_quad_hvx(
@@ -1022,7 +1033,7 @@ static __attribute__((noinline)) void moe_w4a8_up_swiglu_quad_hvx(
 
     HVX_Vector *gd = (HVX_Vector *)gbuf_quad_c0;
     const HVX_Vector *wsc = (const HVX_Vector *)wt_sc_hf_base;
-    const size_t col_stride = (size_t)R64 * OXN_W8A8_OUT_BYTES;
+    const size_t col_stride = (size_t)moe_out_pitch(R64) * OXN_W8A8_OUT_BYTES;
     const uint8_t *p0 = out0 + (size_t)r64 * OXN_W8A8_OUT_BYTES + (size_t)g * 128u;
     const uint8_t *p1 = out1 + (size_t)r64 * OXN_W8A8_OUT_BYTES + (size_t)g * 128u;
 
@@ -1140,8 +1151,8 @@ static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_jo
                 const uint32_t c      = idx / R64;
                 const uint32_t r64    = idx - c * R64;
                 const uint32_t n_quad = (2u * r64 + 1u < R) ? 16u : 8u;
-                const uint8_t  *o0    = j->comb_out0 + (size_t)idx * OXN_W8A8_OUT_BYTES;
-                const uint8_t  *o1    = j->comb_out1 + (size_t)idx * OXN_W8A8_OUT_BYTES;
+                const uint8_t  *o0    = j->comb_out0 + ((size_t)c * moe_out_pitch(R64) + r64) * OXN_W8A8_OUT_BYTES;
+                const uint8_t  *o1    = j->comb_out1 + ((size_t)c * moe_out_pitch(R64) + r64) * OXN_W8A8_OUT_BYTES;
                 const uint64_t *pa    = j->comb_act_pa + (size_t)r64 * 16u;
                 const uint16_t *ws    = j->comb_wt_sc  + (size_t)c * 64u;
                 uint8_t *dst_rc       = j->comb_dst + (size_t)r64 * 16u * g_stride_bytes + (size_t)(c0 + c) * 256u;
@@ -1158,8 +1169,8 @@ static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_jo
                 const uint32_t r32_0 = 2u * r64;
                 const uint32_t r32_1 = r32_0 + 1u;
 
-                const uint8_t  *o0 = j->comb_out0 + (size_t)idx * OXN_W8A8_OUT_BYTES;
-                const uint8_t  *o1 = j->comb_out1 + (size_t)idx * OXN_W8A8_OUT_BYTES;
+                const uint8_t  *o0 = j->comb_out0 + ((size_t)c * moe_out_pitch(R64) + r64) * OXN_W8A8_OUT_BYTES;
+                const uint8_t  *o1 = j->comb_out1 + ((size_t)c * moe_out_pitch(R64) + r64) * OXN_W8A8_OUT_BYTES;
                 const uint64_t *pa = j->comb_act_pa + (size_t)r64 * 16u;
                 const uint16_t *ws = j->comb_wt_sc  + (size_t)c * 64u;
 

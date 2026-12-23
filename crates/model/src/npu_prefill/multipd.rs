@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::Placement;
+#[cfg(any(feature = "npu-device", test))]
 use super::HOT_TIER_PD_CAP;
 
 #[cfg(any(feature = "npu-device", test))]
@@ -120,54 +121,12 @@ pub(super) fn use_ycol(
         })
 }
 
-// Maximize the minimum number of complete resident experts per layer,
-// retaining contiguous blocks. Use measured dense/staging allowances for
-// placement only. The allocator checks actual mapped bytes and free slots.
-pub(super) fn balanced_cuts(bytes: [usize; 27]) -> [usize; 2] {
-    let mut sums = [0u128; 28];
-    for (i, b) in bytes.into_iter().enumerate() {
-        sums[i + 1] = sums[i] + (b as u128).next_multiple_of(4096);
-    }
-    let budgets = [
-        FIRST_PD_CAP - (448 << 20),
-        HOT_TIER_PD_CAP - (448 << 20),
-        HOT_TIER_PD_CAP - (448 << 20),
-    ];
-    let mut best = (0, [8, 18]);
-    for a in 1..26 {
-        for b in a + 1..27 {
-            let loads = [sums[a], sums[b] - sums[a], sums[27] - sums[b]];
-            let score = loads
-                .into_iter()
-                .zip(budgets)
-                .map(|(load, budget)| ((budget as u128) << 20) / load.max(1))
-                .min()
-                .unwrap();
-            if score > best.0 {
-                best = (score, [a + 1, b + 1]);
-            }
-        }
-    }
-    best.1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::npu_prefill::{
         allocate_hot_pool, contiguous_session_for_block, pack_hot_slabs_multi_slice,
     };
-
-    #[test]
-    fn primary_pd_load_tracks_aligned_expert_bytes() {
-        let mut sizes = [2 << 20; 27];
-        let uniform = balanced_cuts(sizes);
-        assert_eq!(uniform, [6, 17]);
-        sizes[..6].fill(4 << 20);
-        let heavy = balanced_cuts(sizes);
-        assert!(heavy[0] < uniform[0]);
-        assert!(heavy[0] > 1 && heavy[1] > heavy[0] && heavy[1] < 28);
-    }
 
     #[test]
     fn auto_ycol_requires_calibrated_bank() {

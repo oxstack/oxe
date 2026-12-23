@@ -2038,6 +2038,12 @@ impl Backend for Device {
         (caps & crate::CAP_GEMM_W8A8) != 0 && (caps & crate::CAP_W8A8_SWIGLU) != 0
     }
 
+    fn supports_moe_ycol(&mut self) -> bool {
+        self.cap_info().is_ok_and(|info| {
+            info.abi_version == 1 && info.cap_words[1] & crate::CAP2_MOE_YCOL != 0
+        })
+    }
+
     fn supports_moe_ffn_w4a8(&mut self) -> bool {
         let caps = self.query_info_caps();
         (caps & crate::MOE_CAP_FFN) != 0 && (caps & crate::CAP_W4A8_MOE) != 0

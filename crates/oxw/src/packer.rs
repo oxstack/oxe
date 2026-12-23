@@ -50,6 +50,7 @@ impl Geometry {
         };
         ensure(rows > 0 && cols > 0 && cols.is_multiple_of(width))?;
         if layout == Layout::HmxV73Tile {
+            // A complete HMX tile contains four consecutive eight-row strips.
             ensure(rows.is_multiple_of(32))?;
         }
         let blocks = rows
@@ -165,7 +166,12 @@ fn hmx_q4k(src: &[u8], cols: usize, reverse: bool) -> Vec<u8> {
                 };
                 scales[12 * lane..][..12].copy_from_slice(&source[start..][..12]);
             }
-            for (lane, v) in transpose_scales(&scales).chunks_exact(12).enumerate() {
+            for (lane, v) in transpose_scales(&scales)
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 let start = if reverse {
                     (lane * blocks + block) * 144 + 4
                 } else {

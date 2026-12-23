@@ -7172,7 +7172,16 @@ impl<'a> Engine<'a> {
             #[cfg(feature = "npu-prefill")]
             self.verifying_on_npu
                 .store(self.verify_on_npu(&run), Relaxed);
-            pool.run_job(&|ctx| self.thread_run::<true>(ctx, &run, input, None));
+            pool.run_job(&|ctx| {
+                self.thread_run::<true>(
+                    ctx,
+                    &run,
+                    input,
+                    None,
+                    #[cfg(feature = "npu-prefill")]
+                    None,
+                )
+            });
             #[cfg(feature = "npu-prefill")]
             self.verifying_on_npu.store(false, Relaxed);
             return [u32::MAX; MAX_LANES];
@@ -7940,10 +7949,39 @@ impl<'a> Engine<'a> {
         if self.tiles.rows != 0 {
             self.tiles.head.store(0, Relaxed);
         }
+        // Borrow existing prompt scratch for the entire team job. Never
+        // allocate a second arena or wait for another prefill to finish.
+        #[cfg(feature = "npu-prefill")]
+        let mut arena = self
+            .resident_copy_ready(run)
+            .then(|| {
+                self.pf[usize::from(pool.nthreads() != self.plan.nthreads)]
+                    .try_lock()
+                    .ok()
+            })
+            .flatten();
+        #[cfg(feature = "npu-prefill")]
+        let copy_pf = arena
+            .as_mut()
+            .and_then(|a| a.as_deref_mut())
+            .and_then(|pf| {
+                pf.prepare_copy_verify(pool.nthreads(), run.toks.len())
+                    .then_some(pf)
+            })
+            .map(|pf| &*pf);
         #[cfg(feature = "npu-prefill")]
         self.verifying_on_npu
-            .store(self.verify_on_npu(run), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run::<false>(ctx, run, &[], placement));
+            .store(copy_pf.is_some() || self.verify_on_npu(run), Relaxed);
+        pool.run_job(&|ctx: &mut Ctx| {
+            self.thread_run::<false>(
+                ctx,
+                run,
+                &[],
+                placement,
+                #[cfg(feature = "npu-prefill")]
+                copy_pf,
+            )
+        });
         #[cfg(feature = "npu-prefill")]
         self.verifying_on_npu.store(false, Relaxed);
     }
@@ -7976,12 +8014,33 @@ impl<'a> Engine<'a> {
             })
     }
 
+    #[cfg(feature = "npu-prefill")]
+    fn resident_copy_ready(&self, run: &Run<'_>) -> bool {
+        run.exact_copy
+            && run.tree.is_none()
+            && run.multi_slot.is_none()
+            && run.lane_offset == 0
+            && run.toks.len() >= 16
+            && self.npu_verify_req
+            && self.moe_fused
+            && !self.cfg.profile
+            && self.trace.is_none()
+            && self.plan.desc.arch == "minicpm5_moe"
+            && self.plan.desc.ff_shexp > 0
+            && self.plan.desc.n_recurrent() == 0
+            && self
+                .npu_prefill
+                .as_ref()
+                .is_some_and(|p| p.resident_copy_ready(self.plan.desc.n_expert))
+    }
+
     fn thread_run<const SHARD: bool>(
         &self,
         ctx: &mut Ctx,
         run: &Run,
         input: &[f32],
         placement: Option<&cluster::Placement>,
+        #[cfg(feature = "npu-prefill")] copy_pf: Option<&prefill::Pf>,
     ) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.plan.desc.arch == "minicpm5_moe"
@@ -8056,6 +8115,18 @@ impl<'a> Engine<'a> {
             if phase.kind == PhaseKind::DenseDown && skip_next_dense_down {
                 skip_next_dense_down = false;
                 continue;
+            }
+            #[cfg(feature = "npu-prefill")]
+            if let Some(pf) = copy_pf {
+                // The prefill MoE pass includes routing through residual
+                // addition and publishes x2 before the next attention phase.
+                if phase.kind == PhaseKind::MoeGateUp {
+                    continue;
+                }
+                if phase.kind == PhaseKind::MoeRouter {
+                    self.resident_copy_moe(ctx, pf, phase.layer, active);
+                    continue;
+                }
             }
             let tss = &mut all[..active];
             let t0 = if prof { ticks() } else { 0 };
@@ -8548,6 +8619,10 @@ impl<'a> Engine<'a> {
     // The mixer publishes its projection without the residual only when
     // every worker will consume it into private xin before the dense down.
     fn defer_dense_add(&self, l: usize, lanes: usize) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        if self.plan.desc.arch == "minicpm5_moe" && self.verifying_on_npu.load(Relaxed) {
+            return false;
+        }
         #[cfg(feature = "llm-vulkan")]
         if self.vk_layer(l).is_some() {
             return false;
@@ -8657,6 +8732,10 @@ impl<'a> Engine<'a> {
     }
 
     fn cpm5_post(&self, l: usize, lanes: usize) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        if self.plan.desc.arch == "minicpm5_moe" && self.verifying_on_npu.load(Relaxed) {
+            return false;
+        }
         if !self.cpm5_norm || !self.moe_fused || lanes > 16 || self.plan.desc.ff_shexp == 0 {
             return false;
         }

@@ -34,3 +34,12 @@ fn live_queue_foundation() {
     }
     dev.close().unwrap();
 }
+
+#[test]
+#[ignore = "requires a v73 device and a skeleton advertising column-major MoE output"]
+fn live_moe_ycol_capability() {
+    let mut dev = oxn::device::Device::open(1).unwrap();
+    let info = dev.cap_info().unwrap();
+    assert_ne!(info.cap_words[1] & oxn::CAP2_MOE_YCOL, 0);
+    assert!(dev.supports_moe_ycol());
+}

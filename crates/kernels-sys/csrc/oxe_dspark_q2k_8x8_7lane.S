@@ -159,11 +159,17 @@ entry oxe_dspark_q2k_8x8_7lane
     smmla v23.4s,v2.16b,v7.16b
     smmla v23.4s,v3.16b,v6.16b
 .endm
-.macro ds_fold a,b,d,sum
+.macro ds_fold a,b,d,sum,last=0
     // bsums are signed halfwords. Multiply the signed high byte
     // and unsigned low byte separately to obtain the exact bias.
     ldp q0,q1,[\a],#32
+.if \last
+    // Duplicate lane six in registers, with only one Q8_K cursor.
+    mov v2.16b,v0.16b
+    mov v3.16b,v1.16b
+.else
     ldp q2,q3,[\b],#32
+.endif
     uzp2 v4.16b,v0.16b,v2.16b
     uzp2 v5.16b,v1.16b,v3.16b
     uzp1 v0.16b,v0.16b,v2.16b
@@ -177,12 +183,14 @@ entry oxe_dspark_q2k_8x8_7lane
     tbl v6.16b,{v6.16b},v30.16b
     // The activation scale precedes the codes by four bytes.
     sub \a,\a,#292
-    sub \b,\b,#292
     ld1r {v0.4s},[\a]
-    ld1r {v1.4s},[\b]
     add \a,\a,#296
+.if !\last
+    sub \b,\b,#292
+    ld1r {v1.4s},[\b]
     add \b,\b,#296
     zip1 v0.4s,v0.4s,v1.4s
+.endif
     scvtf v6.4s,v6.4s
     scvtf v\d\().4s,v\d\().4s
     fmul v6.4s,v6.4s,v19.4s
@@ -220,7 +228,6 @@ entry oxe_dspark_q2k_8x8_7lane
     add x14,x13,x7
     add x15,x14,x7
     add x16,x15,x7
-    add x17,x16,#256  // Both bias pointers start at lane six bsums.
     mov x6,x4
     movi v24.4s,#0
     movi v25.4s,#0
@@ -257,7 +264,7 @@ entry oxe_dspark_q2k_8x8_7lane
     ds_fold x10,x11,20,24
     ds_fold x12,x13,21,25
     ds_fold x14,x15,22,26
-    ds_fold x16,x17,23,27
+    ds_fold x16,x16,23,27,1
     add x0,x0,#672
     subs x6,x6,#1
     b.ne 3b

@@ -33,20 +33,25 @@ int main(void) {
     // Keep scales finite. Random signed sums stress both bias bytes.
     for (size_t i = 0; i < sizeof(weights); i += 168)
         for (int j = 1; j < 8; j += 2)
-            weights[i + j] = 0x30;
+            weights[i + j] = (i / 168 + j / 2) % 2 ? 0xb0 : 0x30;
     for (size_t i = 3; i < sizeof(inputs); i += 292)
-        inputs[i] = 0x38;
-    for (size_t lanes = 1; lanes <= 7; ++lanes) {
-        for (int v = 0; v < 2; ++v) {
-            memset(results[v], 0, sizeof(results[v]));
-            versions[v](weights, inputs, results[v], rows, blocks, panels, lanes);
-        }
-        for (size_t i = 0; i < 7 * rows; ++i) {
-            if (!isfinite(results[0][i]) ||
-                memcmp(&results[0][i], &results[1][i], sizeof(float)) ||
-                (i >= lanes * rows && results[1][i] != 0)) {
-                fprintf(stderr, "Mismatch with %zu lanes at %zu\n", lanes, i);
-                return 1;
+        inputs[i] = (i / 292) % 2 ? 0x38 : 0xb8;
+    for (int shape = 0; shape < 4; ++shape) {
+        const size_t nb = shape & 1 ? blocks : 1;
+        const size_t np = shape & 2 ? panels : 1;
+        const size_t nr = np * 8;
+        for (size_t lanes = 1; lanes <= 7; ++lanes) {
+            for (int v = 0; v < 2; ++v) {
+                memset(results[v], 0, sizeof(results[v]));
+                versions[v](weights, inputs, results[v], nr, nb, np, lanes);
+            }
+            for (size_t i = 0; i < 7 * rows; ++i) {
+                if (!isfinite(results[0][i]) ||
+                    memcmp(&results[0][i], &results[1][i], sizeof(float)) ||
+                    (i >= lanes * nr && (results[0][i] != 0 || results[1][i] != 0))) {
+                    fprintf(stderr, "Mismatch with %zu lanes at %zu\n", lanes, i);
+                    return 1;
+                }
             }
         }
     }

@@ -4805,7 +4805,7 @@ impl Prefill {
         ws: &WeightStore,
         g: &gguf::Gguf,
         model_sha: &str,
-        backend: Box<dyn Backend>,
+        mut backend: Box<dyn Backend>,
         cfg: Config,
         pack_cpus: &[usize],
     ) -> Result<Self, String> {
@@ -4860,6 +4860,8 @@ impl Prefill {
         if ns == 0 || ns > 8 {
             return Err("npu prefill: backend session count must be 1..=8".into());
         }
+        let moe_ycol_cap =
+            ns == 3 && plan.desc.arch == "minicpm5_moe" && backend.supports_moe_ycol();
         let pd_usage = Arc::new(PdUsage::new(ns));
         #[cfg(feature = "npu-device")]
         let guarded_dma = backend.name() == "device" && plan.desc.arch == "minicpm5_moe";
@@ -5112,7 +5114,7 @@ impl Prefill {
                 .is_ok_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1p42100"));
         let ycol = multipd::use_ycol(
             std::env::var("OXE_NPU_MOE_YCOL").ok().as_deref(),
-            calibrated,
+            calibrated && moe_ycol_cap,
             &moe_layers,
         );
         for meta in moe_layers.iter_mut().flatten() {
@@ -5124,9 +5126,6 @@ impl Prefill {
                 .all(|m| m.is_some_and(|m| m.gate_kind == oxn::MOE_KIND_W4A8))
         {
             Placement::MiniThree([8, 18])
-        } else if calibrated {
-            let sizes = std::array::from_fn(|i| moe_layers[i + 1].unwrap().exp_w_bytes);
-            Placement::MiniThree(multipd::balanced_cuts(sizes))
         } else {
             Placement::Even(n_phys_blocks)
         };
@@ -7149,6 +7148,17 @@ impl Prefill {
     #[inline]
     pub(crate) fn latch_fault(&self, err: String) {
         self.latch_error(err);
+    }
+
+    pub(crate) fn resident_copy_ready(&self, experts: usize) -> bool {
+        self.moe.len() == 3
+            && self.moe_w4a8_active()
+            && self.moe.iter().all(Option::is_some)
+            && self
+                .inner
+                .lock()
+                .is_ok_and(|g| g.stats.moe_hot_slots_per_layer > experts)
+            && std::env::var("OXE_NPU_MOE_VERIFY").as_deref() == Ok("1")
     }
 
     #[inline]
