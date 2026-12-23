@@ -11,6 +11,14 @@ pub enum PrefillIdentity {
         ple: bool,
         routed_stripes: Option<usize>,
     },
+    HexagonExperimental {
+        q8_attention: bool,
+        wy: bool,
+        min_n: usize,
+        packed: bool,
+        ple: bool,
+        routed_stripes: Option<usize>,
+    },
     HexagonQFloat(usize),
     HexagonQFloatBudget {
         min_n: usize,

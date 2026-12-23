@@ -1476,6 +1476,18 @@ fn direct_live() {
 #[test]
 #[ignore = "requires Hexagon v73"]
 fn live_qfloat_panels() {
+    check_panels(true);
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "requires Hexagon v73"]
+fn live_strict_panels() {
+    check_panels(false);
+}
+
+#[cfg(feature = "device")]
+fn check_panels(qfloat: bool) {
     let mut d = oxn::device::Device::open(1).unwrap();
     let (k, ff) = (2048, 512);
     for codes in [[T1p5; 3], [Fq2p5, Fq3p5, Fq2p5], [Fq6; 3]] {
@@ -1486,11 +1498,13 @@ fn live_qfloat_panels() {
             let mut e = f.expert(dst.len() / k);
             e.act = &f.a[i * 64 * k..][..dst.len()];
             e.alpha = &f.alpha[i * 64 * k / 128..][..dst.len() / 128];
-            stage
-                .prepare_moe_native(k, ff, &[e], 0)
-                .unwrap()
-                .run_qfloat(dst)
-                .unwrap();
+            let mut single = stage.prepare_moe_native(k, ff, &[e], 0).unwrap();
+            if qfloat {
+                single.run_qfloat(dst)
+            } else {
+                single.run(dst)
+            }
+            .unwrap();
         }
         for m in [65, 192, 511, 512, 1025] {
             let mut got = vec![0.0f32; m * k];
@@ -1502,11 +1516,9 @@ fn live_qfloat_panels() {
                     stage.prepare_moe_native(k, ff, &experts, 0)
                 }
                 .unwrap();
-                let stats = batch.run_qfloat(&mut got).unwrap();
-                eprintln!(
-                    "codes={codes:?} m={m} packed={packed} us={} vtcm={}",
-                    stats.us, stats.vtcm
-                );
+                let view = batch.run_view(qfloat).unwrap();
+                assert_eq!(view.len(), got.len());
+                got.copy_from_slice(view);
                 assert!(got
                     .iter()
                     .zip(&want)

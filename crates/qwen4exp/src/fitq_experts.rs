@@ -69,7 +69,6 @@ pub(super) fn prepare_team(
 struct MoeBuffers {
     act: Vec<i8>,
     alpha: Vec<f32>,
-    result: Vec<f32>,
 }
 #[cfg(feature = "npu-prefill")]
 thread_local! {
@@ -311,6 +310,53 @@ pub(super) fn columns(
     column_window(team, y, unit, t, 0..y.len() / t, in_place, f)
 }
 
+fn project_wide(
+    team: Option<&CpuTeam<'_>>,
+    a: &[Activation128],
+    tokens: usize,
+    end: usize,
+    unit: usize,
+    out: &mut [f32],
+    project: impl Fn(usize, &[Activation128], &mut [f32], usize) -> Result<()> + Sync,
+) -> Result<()> {
+    let n = out.len() / tokens;
+    // Pack each 16-row input once. A worker finishes all batches in
+    // its column range before moving to the next weight slab.
+    BATCHES.with_borrow_mut(|packed| {
+        packed.clear();
+        for start in (0..tokens).step_by(16) {
+            for block in a.chunks_exact(tokens) {
+                packed.extend_from_slice(&block[start..tokens.min(start + 16)]);
+            }
+        }
+        let blocks = a.len() / tokens;
+        for base in (0..end).step_by(8192) {
+            // Cap compact output scratch at 4 MiB even for long prompts.
+            for (group, y) in out.chunks_mut(128 * n).enumerate() {
+                let rows = y.len() / n;
+                column_window(
+                    team,
+                    y,
+                    unit,
+                    rows,
+                    base..end.min(base + 8192),
+                    false,
+                    |off, dst| {
+                        let width = dst.len() / rows;
+                        for (i, chunk) in dst.chunks_mut(16 * width).enumerate() {
+                            let t = chunk.len() / width;
+                            let start = (group * 128 + i * 16) * blocks;
+                            project(base + off, &packed[start..start + t * blocks], chunk, t)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn column_window(
     team: Option<&CpuTeam<'_>>,
     y: &mut [f32],
@@ -449,60 +495,65 @@ impl Executor<'_, '_> {
         #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
         let ordered =
             tokens >= 64 && matches!(self, Self::Hybrid(..)) && host_fq6() && wide_fq6(&p, None);
+        let n = p.plan.n;
         let project = |start, rows: &[Activation128], dst: &mut [f32], t| {
             let be = backend(p.plan.code, t);
-            #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
-            if ordered {
-                return p.project_hexagon_order(start, dst.len() / t, rows, dst, be);
-            }
             if let Some(v) = checked {
                 v.project_range(&p, start, rows, dst, be)
             } else {
                 p.project_range(start, dst.len() / t, rows, dst, be)
             }
         };
-        let n = p.plan.n;
         if tokens > 16 && n >= 4096 {
-            // Pack each 16-row input once. A worker finishes all batches in
-            // its column range before moving to the next weight slab.
-            return BATCHES.with_borrow_mut(|packed| {
-                packed.clear();
-                for start in (0..tokens).step_by(16) {
-                    for block in a.chunks_exact(tokens) {
-                        packed.extend_from_slice(&block[start..tokens.min(start + 16)]);
-                    }
+            #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+            if ordered {
+                let Self::Hybrid(team, stage) = self else {
+                    unreachable!()
+                };
+                let team = Some(*team);
+                static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let split = *SPLIT
+                    .get_or_init(|| std::env::var("OXE_FITQ_SPLIT_FQ6").as_deref() == Ok("1"));
+                let end = if split { n - (n / 4 / 128) * 128 } else { n };
+                if split {
+                    crate::fitq_npu_prefill::submit_columns(
+                        stage,
+                        team,
+                        &p,
+                        tokens,
+                        Some(a),
+                        false,
+                        end,
+                    )?;
                 }
-                let blocks = a.len() / tokens;
-                for base in (0..n).step_by(8192) {
-                    // Cap compact output scratch at 4 MiB even for long prompts.
-                    for (group, y) in out.chunks_mut(128 * n).enumerate() {
-                        let rows = y.len() / n;
-                        column_window(
-                            self.team(),
-                            y,
-                            unit,
-                            rows,
-                            base..n.min(base + 8192),
-                            false,
-                            |off, dst| {
-                                let width = dst.len() / rows;
-                                for (i, chunk) in dst.chunks_mut(16 * width).enumerate() {
-                                    let t = chunk.len() / width;
-                                    let start = (group * 128 + i * 16) * blocks;
-                                    project(
-                                        base + off,
-                                        &packed[start..start + t * blocks],
-                                        chunk,
-                                        t,
-                                    )?;
-                                }
-                                Ok(())
-                            },
-                        )?;
-                    }
+                let host = project_wide(team, a, tokens, end, unit, out, |start, rows, dst, t| {
+                    p.project_hexagon_order(
+                        start,
+                        dst.len() / t,
+                        rows,
+                        dst,
+                        backend(p.plan.code, t),
+                    )
+                });
+                if !split {
+                    return host;
                 }
-                Ok(())
-            });
+                // Drain on CPU errors too, before releasing the staging borrow.
+                let device = stage.wait_scaled_view().map_err(std::io::Error::other)?;
+                host?;
+                let width = n - end;
+                if device.len() < tokens * width {
+                    return Err(invalid());
+                }
+                return parallel(team, out, n, |off, dst| {
+                    let src = &device[off / n * width..];
+                    for (row, part) in dst.chunks_exact_mut(n).zip(src.chunks_exact(width)) {
+                        row[end..].copy_from_slice(part);
+                    }
+                    Ok(())
+                });
+            }
+            return project_wide(self.team(), a, tokens, n, unit, out, project);
         }
         let mut batch = Vec::new();
         for (i, y) in out.chunks_mut(p.plan.n * 16).enumerate() {
@@ -967,7 +1018,7 @@ impl<'a> Experts<'a> {
                         // Reuse one command's worth of staging across the
                         // ubatch. Per-expert slices stay token-major.
                         thread_local! {static MOE:std::cell::RefCell<MoeBuffers>=Default::default();}
-                        MOE.with_borrow_mut(|MoeBuffers { act, alpha, result }| {
+                        MOE.with_borrow_mut(|MoeBuffers { act, alpha }| {
                             for batch in batches {
                                 act.clear();
                                 alpha.clear();
@@ -1001,26 +1052,18 @@ impl<'a> Experts<'a> {
                                         )
                                     })
                                     .collect::<Result<Vec<_>>>()?;
-                                result.resize(act.len(), 0.);
                                 let ff = rows[0][0].plan.n;
                                 static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                                let staged = if turbo
-                                    && *PACK.get_or_init(|| {
-                                        std::env::var("OXE_FITQ_PACK_MOE").as_deref() != Ok("0")
-                                    }) {
+                                let staged = if *PACK.get_or_init(|| {
+                                    std::env::var("OXE_FITQ_PACK_MOE").as_deref() != Ok("0")
+                                }) {
                                     stage.prepare_moe(k, ff, &experts, 0)
                                 } else {
                                     stage.prepare_moe_native(k, ff, &experts, 0)
                                 };
-                                staged
-                                    .and_then(|mut batch| {
-                                        if turbo {
-                                            batch.run_qfloat(result)
-                                        } else {
-                                            batch.run(result)
-                                        }
-                                    })
-                                    .map_err(std::io::Error::other)?;
+                                let mut resident = staged.map_err(std::io::Error::other)?;
+                                let result =
+                                    resident.run_view(turbo).map_err(std::io::Error::other)?;
                                 let [calls, experts, rows] = FUSED.get();
                                 FUSED.set([calls + 1, experts + batch.len(), rows + act.len() / k]);
                                 let mut off = 0;

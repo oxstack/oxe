@@ -203,34 +203,23 @@ impl Panels {
         out: &mut [f32],
     ) -> Result<()> {
         let t = x.len() / k;
-        if t >= 32 {
-            crate::fitq_experts::parallel(
-                exec.team(),
-                out,
-                if t < 96 { 2 * n } else { 8 * n },
-                |off, dst| {
-                    self.columns(&x[off / n * k..][..dst.len() / n * k], k, 0, n, dst);
-                    Ok(())
-                },
-            )
-        } else {
-            crate::fitq_experts::columns(
-                exec.team(),
-                out,
-                if n == 256 && exec.team().is_some_and(|team| team.pool.nthreads() > 8) {
-                    16
-                } else if t == 1 && n > 256 {
-                    32
-                } else {
-                    8
-                },
-                t,
-                false,
-                |off, dst| {
-                    self.columns(x, k, off, dst.len() / t, dst);
-                    Ok(())
-                },
-            )
-        }
+        // Keep each worker on a contiguous weight slab across token tiles.
+        crate::fitq_experts::columns(
+            exec.team(),
+            out,
+            if n == 256 && exec.team().is_some_and(|team| team.pool.nthreads() > 8) {
+                16
+            } else if t == 1 && n > 256 {
+                32
+            } else {
+                8
+            },
+            t,
+            false,
+            |off, dst| {
+                self.columns(x, k, off, dst.len() / t, dst);
+                Ok(())
+            },
+        )
     }
 }

@@ -537,13 +537,14 @@ void oxn_hvx_w8a8_fitq_panels(void *ctx, uint32_t tid, uint32_t nw) {
     if (j->decode) oxn_hvx_w8a8_fitq_decode(j, tid, nw);
     unsigned mid = HAP_perf_get_pcycles();
     if (j->combine) {
-        struct fitq_job local = {.rows = 64, .cols = j->cols, .mode = 3, .code = j->code,
+        struct fitq_job local = {.rows = 64, .cols = j->cols, .mode = j->mode, .code = j->code,
                                  .centre_delta2 = j->centre_delta2, .first = j->first, .last = j->last,
                                  .unit = j->unit, .scale = j->scale, .sign = j->sign, .fused = j->fused};
+        unsigned out_stride = group->history_bytes ? group->history_bytes : 3 * 64 * j->cols;
         for (unsigned t = 0; t < group->count; ++t) {
             local.sums = j->sums + t * (group->input_bytes / 4);
             local.alpha = j->alpha + t * (group->input_bytes / 4);
-            local.out = j->out + t * 3 * 64 * j->cols;
+            local.out = j->out + t * out_stride;
             local.acc = j->acc + t * (j->fused == 1 ? group->output_words : 64 * j->cols);
             oxn_hvx_w8a8_fitq_combine(&local, tid, nw);
         }
@@ -750,19 +751,20 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_fitq_scaled(struct fitq_job *
         /* A power-of-two rescale is exact for an ordinary A8 exponent.
          * Guard the four broadcasts and all previous accumulators together,
          * before overwriting any lane. In this range nonzero products have
-         * biased exponent 63..191 (|dot| <= 2^31). Even cancellation at
-         * adjacent exponents leaves at least 38. A product this small cannot
-         * overflow a finite accumulator. Keep both binary32 roundings and
-         * signed zero, eliding only range checks on the interior blocks. */
-        if (!j->last && j->code == 12) {
+         * biased exponent [64, 181] for FQ6. For corrected dots the
+         * conservative range is [56, 191] including the T1p5 shift.
+         * Keep both binary32 roundings and signed zero, eliding only
+         * range checks on the interior blocks. */
+        if (!j->last && (j->code == 12 || j->code == 3 || j->code == 5 || j->code == 7)) {
             V bad = Q6_V_vzero();
-            V factor[4];
+            V factor[4], bias[4];
             for (unsigned r = 0; r < 4; ++r) {
                 V perm = ctl ^ Q6_Vb_vsplat_R(((m + r) % 32) * 4);
                 V a = Q6_V_vdelta_VV(alpha, perm);
                 V e = exponent(a);
                 bad |= Q6_V_vand_QR(Q6_Q_vcmp_gt_VuwVuw(e - Q6_V_vsplat_R(64), Q6_V_vsplat_R(96)), -1);
-                factor[r] = a - Q6_V_vsplat_R(1 << 23);
+                factor[r] = a - Q6_V_vsplat_R((j->code == 3 ? 8 : 1) << 23);
+                bias[r] = Q6_V_vdelta_VV(correction, perm);
             }
             if (!j->first)
                 for (unsigned t = m * step; t < (m + 4) * step; ++t) checked_input(acc[t], &bad);
@@ -774,7 +776,8 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_fitq_scaled(struct fitq_job *
                     for (unsigned r = 0; r < 4; ++r) {
                         V *y = acc + (m + r) * step + n;
                         V prev = j->first ? Q6_V_vzero() : *y;
-                        V val = replay_mul(Q6_Vsf_equals_Vw(dots[r] + dots[r]), factor[r], &bad);
+                        V dot = (j->code == 3 ? Q6_Vw_vasl_VwR(dots[r], 8) : dots[r] + dots[r]) + bias[r];
+                        V val = replay_mul(Q6_Vsf_equals_Vw(dot), factor[r], &bad);
                         *y = replay_add(prev, val, &bad);
                     }
                 }

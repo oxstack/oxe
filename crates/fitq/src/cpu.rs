@@ -45,6 +45,7 @@ mod native {
         );
         #[cfg(test)]
         fn fitq_i8mm(w: *const u8, a: *const i8, y: *mut i32, t: usize, c: CodeId, stride: usize);
+        fn fitq_scale_ordered(x: *mut f32, scales: *const f32, n: usize, unit: f32);
         fn fitq_scale(x: *mut f32, scales: *const f32, n: usize, unit: f32);
         fn fitq_inverse(x: *mut f32, s: *const u8);
     }
@@ -253,11 +254,10 @@ mod native {
         }
         for row in out.chunks_exact_mut(len) {
             if HMX_ORDER {
-                // Match the two separate binary32 roundings in scaled FITQ2_GEMM.
-                // Ordinary CPU execution instead combines unit and row scale first.
-                for (y, &scale) in row.iter_mut().zip(&m.scales[start..]) {
-                    *y = (*y * p.unit) * scale;
-                }
+                // SAFETY: both slices span len lanes, a positive multiple of 16.
+                unsafe {
+                    fitq_scale_ordered(row.as_mut_ptr(), m.scales[start..].as_ptr(), len, p.unit)
+                };
             } else {
                 // SAFETY: both slices have N lanes, a positive multiple of 16.
                 unsafe { fitq_scale(row.as_mut_ptr(), m.scales[start..].as_ptr(), len, p.unit) };

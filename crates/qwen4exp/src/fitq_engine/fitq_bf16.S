@@ -33,6 +33,13 @@ fitq_bf16_ordered:
     fadd \hi\().4s,\hi\().4s,v4.4s
 .endm
 
+.macro update_lane src,lane,lo,hi
+    fmul v3.4s,v0.4s,\src\().s[\lane]
+    fmul v4.4s,v1.4s,\src\().s[\lane]
+    fadd \lo\().4s,\lo\().4s,v3.4s
+    fadd \hi\().4s,\hi\().4s,v4.4s
+.endm
+
 .macro tile t
 .p2align 5
 .Lt\t:
@@ -68,7 +75,45 @@ fitq_bf16_ordered:
         movi v30.4s,#0
         movi v31.4s,#0
     .endif
+    // Only full prefill tiles amortize the callee saves. Leave short
+    // verification bursts on the compact scalar-load loop.
+    .if \t == 8
+    cmp x3,#4
+    b.lo 2f
+    stp d8,d9,[sp,#-48]!
+    stp d10,d11,[sp,#16]
+    stp d12,d13,[sp,#32]
 1:
+    ldr q6,[x1],#16
+    ldr q7,[x7],#16
+    ldr q8,[x8],#16
+    ldr q9,[x9],#16
+    ldr q10,[x10],#16
+    ldr q11,[x11],#16
+    ldr q12,[x12],#16
+    ldr q13,[x13],#16
+    .irp lane,0,1,2,3
+    ldr q5,[x0],#16
+    shll v0.4s,v5.4h,#16
+    shll2 v1.4s,v5.8h,#16
+    update_lane v6,\lane,v16,v17
+    update_lane v7,\lane,v18,v19
+    update_lane v8,\lane,v20,v21
+    update_lane v9,\lane,v22,v23
+    update_lane v10,\lane,v24,v25
+    update_lane v11,\lane,v26,v27
+    update_lane v12,\lane,v28,v29
+    update_lane v13,\lane,v30,v31
+    .endr
+    sub x3,x3,#4
+    cmp x3,#4
+    b.hs 1b
+    ldp d12,d13,[sp,#32]
+    ldp d10,d11,[sp,#16]
+    ldp d8,d9,[sp],#48
+    cbz x3,3f
+    .endif
+2:
     ldr q5,[x0],#16
     shll v0.4s,v5.4h,#16
     shll2 v1.4s,v5.8h,#16
@@ -95,7 +140,8 @@ fitq_bf16_ordered:
         update x13,v30,v31
     .endif
     subs x3,x3,#1
-    b.ne 1b
+    b.ne 2b
+3:
     .if \t >= 1
         stp q16,q17,[x2]
         add x2,x2,x4

@@ -276,6 +276,63 @@ impl<'a> Staging<'a> {
             Ok(())
         }
     }
+    /// Prompt-only gated attention for 16 query heads and two Q8 KV heads.
+    /// Reuse the dense slots. No activation or weight layout survives this call.
+    pub fn gated_q8_prompt(
+        &mut self,
+        tokens: usize,
+        pack: impl FnOnce(&mut [u16], &mut [u8]) -> Result<(), String>,
+    ) -> Result<&[u16], String> {
+        use crate::{AttnFlags, AttnParams};
+        self.idle()?;
+        if !(64..=2048).contains(&tokens)
+            || !tokens.is_multiple_of(64)
+            || !self.banks.backend.supports_attn_v2()
+        {
+            return Err("FITQ2: unsupported Q8 attention".into());
+        }
+        let [kv, q, y] = [self.buf[0], self.buf[1], self.buf[3]];
+        let elements = tokens * 16 * 256;
+        let stride = tokens * 272;
+        if q.len < 4 * elements
+            || kv.len < 4 * stride
+            || y.len < 2 * elements
+            || ![q, kv, y].iter().all(|b| b.ptr.cast::<u16>().is_aligned())
+        {
+            return Err("FITQ2: attention storage".into());
+        }
+        self.prepared = None;
+        self.reusable = None;
+        // SAFETY: idle, exclusive, distinct mappings with lengths and alignment
+        // checked above. The packing callback cannot retain either borrow.
+        unsafe {
+            pack(
+                std::slice::from_raw_parts_mut(q.ptr.cast(), 2 * elements),
+                std::slice::from_raw_parts_mut(kv.ptr, 4 * stride),
+            )?;
+        }
+        let params = AttnParams {
+            q_slot: q.slot,
+            kv_slot: kv.slot,
+            v_off: (2 * stride) as u32,
+            o_slot: y.slot,
+            gate_off: (2 * elements) as u32,
+            nq: tokens as u32,
+            nkv: tokens as u32,
+            hq: 16,
+            hkv: 2,
+            kv_head_stride_elems: stride as u32,
+            flags: AttnFlags::CAUSAL | AttnFlags::GATED | AttnFlags::KV_Q8,
+            head_dim: 256,
+            ..Default::default()
+        }
+        .with_scale(1. / 16.);
+        self.banks.backend.attn(0, &params)?;
+        // SAFETY: synchronous FP16 row-major writeback, exclusively borrowed
+        // until the caller releases the view. No padded rows are exposed.
+        Ok(unsafe { std::slice::from_raw_parts(y.ptr.cast(), elements) })
+    }
+
     /// Install resident banks above the four FITQ slots. Only one command
     /// may own the shared doorbell at a time, including across formats.
     pub fn install_bf16(
@@ -424,6 +481,19 @@ impl<'a> Staging<'a> {
             dst.copy_from_slice(src);
             Ok(())
         })
+    }
+    /// Drain a scaled command and borrow the padded rows in place.
+    pub fn wait_scaled_view(&mut self) -> Result<&[f32], String> {
+        let pending = self.pending.take().ok_or("FITQ2: no submission")?;
+        self.banks.backend.stream_wait_u32_rsp(pending.command)?;
+        self.reusable = pending.dense_input.map(|(m, k)| (m, k, pending.scaled));
+        if !pending.scaled {
+            return Err("FITQ2: expected scaled output".into());
+        }
+        // SAFETY: the completed command initialized exactly this validated
+        // extent. The mutable borrow prevents resubmission while it is read.
+        let bytes = unsafe { std::slice::from_raw_parts(self.buf[3].ptr, pending.elements * 4) };
+        output_view(bytes)
     }
     pub fn wait_with(
         &mut self,
@@ -693,6 +763,60 @@ fn layout(k: usize, ff: usize, experts: &[Expert]) -> Result<[usize; 3], String>
     }
     Ok(sizes)
 }
+// Gather sixteen coarse words per tile, undoing the LE byte permutation
+// during the gather. Interleave their high bytes across the four tiles.
+#[cfg(target_arch = "aarch64")]
+fn transpose_group<const C: usize>(src: &[u8], dst: &mut [u8]) {
+    use std::arch::aarch64::*;
+    assert!(matches!(C, 3 | 5 | 7) && src.len() == C * 128 && dst.len() == C * 128);
+    let bytes = if C == 5 { 5 } else { 3 };
+    // SAFETY: each half-tile has C * 16 bytes. Table reads cover 48 or 80
+    // bytes. Each 64-byte store owns one half of a 128-byte plane. C=7
+    // has four additional planes of unpermuted fine bytes.
+    unsafe {
+        for half in 0..2 {
+            let mut high = [vdupq_n_u8(0); 4];
+            let mut low = [vdupq_n_u8(0); 4];
+            for tile in 0..4 {
+                let base = (2 * tile + half) * C * 16;
+                let ptr = src[base..].as_ptr();
+                let gather = |field| {
+                    let idx: [u8; 16] =
+                        std::array::from_fn(|i| ((i * bytes + field) ^ 3usize) as u8);
+                    let index = vld1q_u8(idx.as_ptr());
+                    if C == 5 {
+                        let first = vqtbl4q_u8(vld1q_u8_x4(ptr), index);
+                        vqtbx1q_u8(
+                            first,
+                            vld1q_u8(ptr.add(64)),
+                            vsubq_u8(index, vdupq_n_u8(64)),
+                        )
+                    } else {
+                        vqtbl3q_u8(vld1q_u8_x3(ptr), index)
+                    }
+                };
+                high[tile] = gather(0);
+                if C == 5 {
+                    let lanes = uint8x16x4_t(gather(4), gather(3), gather(2), gather(1));
+                    vst4q_u8(dst[128 * (1 + tile) + half * 64..].as_mut_ptr(), lanes);
+                } else {
+                    low[2 * (tile % 2)] = gather(2);
+                    low[2 * (tile % 2) + 1] = gather(1);
+                    if tile % 2 == 1 {
+                        let lanes = uint8x16x4_t(low[0], low[1], low[2], low[3]);
+                        vst4q_u8(dst[128 * (1 + tile / 2) + half * 64..].as_mut_ptr(), lanes);
+                    }
+                    if C == 7 {
+                        let start = 128 * (3 + tile) + half * 64;
+                        dst[start..start + 64].copy_from_slice(&src[base + 48..base + 112]);
+                    }
+                }
+            }
+            let lanes = uint8x16x4_t(high[0], high[1], high[2], high[3]);
+            vst4q_u8(dst[half * 64..].as_mut_ptr(), lanes);
+        }
+    }
+}
 // Transpose the coarse ring into four columns of 32 lanes per group.
 // The MSB-first coarse stream uses little-endian words; fine bytes do not.
 pub(crate) fn transpose<const INVERSE: bool>(src: &[u8], dst: &mut [u8], code: Code) {
@@ -703,6 +827,16 @@ pub(crate) fn transpose<const INVERSE: bool>(src: &[u8], dst: &mut [u8], code: C
     }
     let bytes = if c == 5 { 5 } else { 3 };
     for (s, d) in src.chunks_exact(128 * c).zip(dst.chunks_exact_mut(128 * c)) {
+        #[cfg(target_arch = "aarch64")]
+        if !INVERSE {
+            match c {
+                3 => transpose_group::<3>(s, d),
+                5 => transpose_group::<5>(s, d),
+                7 => transpose_group::<7>(s, d),
+                _ => unreachable!(),
+            }
+            continue;
+        }
         for tile in 0..4 {
             for lane in 0..32 {
                 let base = (tile * 2 + lane / 16) * 16 * c;
@@ -911,6 +1045,15 @@ pub struct ResidentMoe<'a> {
     /// One-time stream transpose and metadata upload, excluding activation packing.
     pub upload: std::time::Duration,
 }
+fn output_view(bytes: &[u8]) -> Result<&[f32], String> {
+    // SAFETY: f32 accepts any bit pattern. Check alignment even for emulation.
+    let (prefix, output, suffix) = unsafe { bytes.align_to::<f32>() };
+    if !prefix.is_empty() || !suffix.is_empty() {
+        return Err("FITQ2: output alignment".into());
+    }
+    Ok(output)
+}
+
 impl ResidentMoe<'_> {
     pub fn update(&mut self, inputs: &[(&[i8], &[f32])]) -> Result<(), String> {
         let k = self.cmd[4] as usize;
@@ -962,6 +1105,18 @@ impl ResidentMoe<'_> {
             decode: [v[8], v[9], v[10]],
             mid: v[11],
         })
+    }
+    /// Borrow the synchronous FP32 output until the next staging operation.
+    pub fn run_view(&mut self, qfloat: bool) -> Result<&[f32], String> {
+        let flags = if qfloat { 8 } else { 0 };
+        self.check_vtcm(flags)?;
+        let mut cmd = self.cmd;
+        cmd[7] |= flags;
+        self.backend.execute_moe(cmd)?;
+        // SAFETY: layout bounds yb by the exclusive mapping. The call filled
+        // all unpadded rows and this borrow prevents another command or free.
+        let bytes = unsafe { std::slice::from_raw_parts(self.y.ptr, self.yb) };
+        output_view(bytes)
     }
     pub fn run(&mut self, dst: &mut [f32]) -> Result<Stats, String> {
         if dst.len() != self.yb / 4 {
@@ -1094,12 +1249,26 @@ mod tests {
     use crate::emu::Emu;
 
     #[test]
+    fn packed_stream_round_trip() {
+        for code in [Code::T1p5, Code::Fq2p5, Code::Fq3p5, Code::Fq6] {
+            let src: Vec<_> = (0..384 * code as usize)
+                .map(|i| (i * 97 + i / 13) as u8)
+                .collect();
+            let mut packed = vec![0; src.len()];
+            let mut native = vec![0; src.len()];
+            transpose::<false>(&src, &mut packed, code);
+            transpose::<true>(&packed, &mut native, code);
+            assert_eq!(native, src);
+        }
+    }
+
+    #[test]
     fn moe_interleaving_and_padding() {
         for k in [128, 512, 2048] {
-            for m in [1, 3, 4, 63, 64, 65, 127, 132] {
+            for m in [1usize, 3, 4, 63, 64, 65, 127, 132] {
                 let act: Vec<_> = (0..m * k).map(|i| (i * 17 + i / k) as i8).collect();
                 let alpha: Vec<_> = (0..m * k / 128).map(|i| i as f32 + 0.5).collect();
-                let mut buf = vec![99; (m + 63) / 64 * 68 * k];
+                let mut buf = vec![99; m.div_ceil(64) * 68 * k];
                 let mut pos = 0;
                 pack_panels(&mut buf, &mut pos, k, &act, &alpha);
                 assert_eq!(pos, buf.len());

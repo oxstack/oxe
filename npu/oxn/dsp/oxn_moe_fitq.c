@@ -49,16 +49,17 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
         return 3;
     }
     uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
-    /* Keep history and FP16 writeback on their M64 layouts. In the
-     * no-history path compact down inputs into consumed activation panels.
-     * Each extra panel needs at most 64 * ROW_BYTES in the GEMM workspace. */
+    /* Share decoded weights across M64 panels. Strict keeps the original
+     * QFloat combine and half-step replay, including a private pair of dot
+     * histories per panel. Keep FP16 writeback on the single-panel path. */
+    unsigned history_bytes = 3 * k * ff;
+    unsigned per_panel = cap + 512 * ff + ((a[7] & 8) ? 0 : history_bytes);
     unsigned depth = 1;
-    if ((a[7] & 10) == 8 && !down_off && !(panel & 2047) && !((68 * ff) & 2047)) {
+    if (!(a[7] & 2) && !down_off && !(panel & 2047) && !((68 * ff) & 2047)) {
         while (depth < 16 && fitq_scratch(2 * depth) +
-               2 * depth * (cap + 512 * ff) <= bytes) depth *= 2;
+               2 * depth * per_panel <= bytes) depth *= 2;
     }
     uint8_t *idle = v + sizeof(struct fitq_bank);
-    unsigned replay = !(a[7] & 8);
     struct fitq_mid mid = {.relaxed = a[7] & 8, .blocks = k / 128,
                            .scales = (float *)(idle + 16384), .width = ff};
     unsigned vectors = 0, refined = 0, refine_cycles = 0;
@@ -80,15 +81,16 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
         const uint8_t *in_sign = w;
         w += ff / 8;
         for (unsigned r = 0; r < m;) {
-            unsigned panels;
+            /* Only retry the current panel with full history. */
+            unsigned retry = 0, panels;
         reload:
-            panels = replay ? 1 : depth;
+            panels = retry ? 1 : depth;
             while ((panels - 1) * 64 >= m - r) panels /= 2;
             unsigned rows = m - r < 64 * panels ? m - r : 64 * panels;
             unsigned scratch = fitq_scratch(panels);
             uint8_t *act = v + scratch, *gate = act + panels * cap, *up = gate + panels * 256 * ff;
-            uint8_t *history = replay ? up + 256 * ff : 0;
-            unsigned used = replay ? full : scratch + panels * (cap + 512 * ff);
+            uint8_t *history = (retry || !mid.relaxed) ? up + panels * 256 * ff : 0;
+            unsigned used = retry ? full : scratch + panels * per_panel;
             if (used > need) need = used;
             if (!load(dq, act, x, panel * panels)) goto done;
             for (unsigned p = 0; p < 3; p++) {
@@ -121,7 +123,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                     mid.panel = act + down_off + t * 68 * ff;
                     mid.sums = (const int32_t *)(act + t * panel + 64 * k);
                     mid.alpha = (const float *)(act + t * panel + 66 * k);
-                    mid.history = history;
+                    mid.history = history ? history + t * history_bytes : 0;
                     atomic_init(&mid.next, 0);
                     unsigned stamp = HAP_perf_get_pcycles();
                     oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_fitq_mid, &mid);
@@ -131,7 +133,7 @@ int oxn_moe_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_p
                     for (unsigned t = 0; t < workers; t++) {
                         if (mid.refined[t] == ~0u) {
                             if (history || bytes < full) goto done;
-                            replay = 1;
+                            retry = 1;
                             next.ready = 0;
                             goto reload;
                         }

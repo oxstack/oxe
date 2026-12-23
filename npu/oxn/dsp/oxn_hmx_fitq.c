@@ -99,7 +99,7 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
     while (limit && (fixed + limit * FITQ_ROW_BYTES > bytes || limit / 2 >= m)) limit /= 2;
     if (limit < 64) return 1;
     unsigned panels = resident_scale ? m / 64 : 1;
-    if (panels > 1 && (history || mode != 3 || elem != 4 || limit != m)) {
+    if (panels > 1 && ((mode != 1 && mode != 3) || elem != 4 || limit != m)) {
         return 1;
     }
     unsigned workers = oxn_hvx_pool_enter(pool);
@@ -142,7 +142,9 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                            .centre_delta2 = code == 3 && !(mode & 1) ? 0 : fitq_delta(code)};
     /* The caller reserves full-width scratch for the entire resident group.
      * Each HMX readout stays in its original M64 layout. */
-    struct fitq_panels group = {&job, panels, 68 * k, 64 * n};
+    /* With replay enabled each M64 owns both complete projection histories.
+     * Match replay_dot's existing (projection, block, column) indexing. */
+    struct fitq_panels group = {&job, panels, 68 * k, 64 * n, history ? 3 * k * n : 0};
     stats[4] = 0;
     unsigned dma = 0, hmx = 0, store = 0;
     uint64_t start = HAP_perf_get_qtimer_count(), cycles = HAP_perf_get_pcycles();
@@ -256,8 +258,9 @@ int oxn_fitq_run(uint8_t *v, uint32_t bytes, dma_queue *dq, struct oxn_hvx_pool 
                     if (history) o = history + ((i - 1) * n + col) * 64 * 3;
                     stamp = HAP_perf_get_pcycles();
                     const uint8_t *a0 = resident_scale ? x + (i - 1) * 8192 : act + (pin ? i - 1 : prev) * limit * 128;
+                    unsigned out_stride = history ? group.history_bytes : 3 * job.rows * cols;
                     for (unsigned t = 0; t < panels; ++t)
-                        oxn_hmx_fitq_dot(b, a0 + t * group.input_bytes, o + t * 3 * job.rows * cols,
+                        oxn_hmx_fitq_dot(b, a0 + t * group.input_bytes, o + t * out_stride,
                                          job.rows, cols);
                     hmx += (unsigned)HAP_perf_get_pcycles() - stamp;
                 }

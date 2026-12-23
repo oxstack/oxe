@@ -9,6 +9,6 @@ static inline unsigned fitq_scratch(unsigned panels) {
  * activation metadata and gate/up layout across the shared K loop. */
 struct fitq_panels {
     struct fitq_job *job;
-    unsigned count, input_bytes, output_words;
+    unsigned count, input_bytes, output_words, history_bytes;
 };
 void oxn_hvx_w8a8_fitq_panels(void *, uint32_t, uint32_t);
