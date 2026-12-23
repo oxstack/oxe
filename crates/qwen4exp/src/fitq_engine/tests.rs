@@ -486,7 +486,7 @@ fn burst_rejects_at_each_depth() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn ordered_bf16_panels_match_across_token_tails() {
-    let n = 72;
+    let n = 136;
     for k in [128, 256, 2048, 8192] {
         let bytes: Vec<_> = (0..n * k)
             .flat_map(|i| half::bf16::from_f32(((i * 71 % 137) as f32 - 68.) / 73.).to_le_bytes())

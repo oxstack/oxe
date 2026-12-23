@@ -174,21 +174,28 @@ impl Panels {
         );
         assert_eq!(y.len(), x.len() / k * width);
         let w = &self.0[start * k..][..width * k];
-        for (src, dst) in x.chunks(8 * k).zip(y.chunks_mut(8 * width)) {
-            let t = src.len() / k;
-            let mut j = 0;
-            while j < width {
-                let ptr = w[j * k..].as_ptr();
-                let out = dst[j..].as_mut_ptr();
-                // SAFETY: each tile has 8 or 32 complete K-wide rows. The
-                // output spans T rows of width columns and src has T*K values.
-                unsafe {
-                    if t == 1 && width - j >= 32 {
-                        fitq_bf16_decode(ptr, src.as_ptr(), out, k);
-                        j += 32;
-                    } else {
-                        fitq_bf16_ordered(ptr, src.as_ptr(), out, k, width * 4, t);
-                        j += 8;
+        // Reuse a weight stripe across token tiles before advancing N. Each
+        // stripe is 512 KiB at K=2048 and 2 MiB at K=8192. The output stride
+        // remains the entire worker width, including for the final stripe.
+        const STRIPE: usize = 128;
+        for base in (0..width).step_by(STRIPE) {
+            let end = width.min(base + STRIPE);
+            for (src, dst) in x.chunks(8 * k).zip(y.chunks_mut(8 * width)) {
+                let t = src.len() / k;
+                let mut j = base;
+                while j < end {
+                    let ptr = w[j * k..].as_ptr();
+                    let out = dst[j..].as_mut_ptr();
+                    // SAFETY: each tile has 8 or 32 complete K-wide rows. The
+                    // output spans T rows of width columns and src has T*K values.
+                    unsafe {
+                        if t == 1 && end - j >= 32 {
+                            fitq_bf16_decode(ptr, src.as_ptr(), out, k);
+                            j += 32;
+                        } else {
+                            fitq_bf16_ordered(ptr, src.as_ptr(), out, k, width * 4, t);
+                            j += 8;
+                        }
                     }
                 }
             }

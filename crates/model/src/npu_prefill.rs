@@ -31,6 +31,31 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+#[derive(Clone, Copy)]
+enum Placement {
+    Even(usize),
+    MiniW4a8Three,
+}
+
+impl Placement {
+    fn session(self, layer: usize, sessions: usize) -> usize {
+        match self {
+            Self::Even(blocks) => contiguous_session_for_block(layer % blocks, blocks, sessions),
+            // PD0 runs out of contiguous mappings before the other two.
+            // Keep the first dense block and 7 expert layers there, leaving
+            // 10 layers (about 2.4 GiB of W4A8 weights) on each later PD.
+            Self::MiniW4a8Three => {
+                assert_eq!(sessions, 3);
+                match layer % 28 {
+                    0..=7 => 0,
+                    8..=17 => 1,
+                    _ => 2,
+                }
+            }
+        }
+    }
+}
+
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
 pub const MAX_PD_BYTES: usize = 7usize << 29;
 
@@ -1347,18 +1372,34 @@ fn allocate_hot_pool<B>(
     } else {
         &[512, 384, 256, 128, 64, 32, 16]
     };
+    // Uniform MiniCPM5 experts can span mappings without any alignment
+    // gaps. Trim every mapping to whole experts and the last to exact need.
+    // Mixed layers still use the conservative best-fit estimate below.
+    let uniform = sessions > 1
+        && largest.is_multiple_of(4096)
+        && layers.iter().all(|&bytes| bytes == largest);
+    let mut failed = usize::MAX;
     let start = sizes.iter().rposition(|&mib| mib << 20 >= cap).unwrap_or(0);
     for &mib in &sizes[start..] {
         let size = mib << 20;
         if size < min || size > oxn::MAX_SLOT_BYTES {
             continue;
         }
-        while size <= left && buffers.len() < slots {
+        while buffers.len() < slots {
+            let size = if uniform {
+                size.min(left).min(remaining) / largest * largest
+            } else {
+                size
+            };
+            if size == 0 || size > left || size >= failed {
+                break;
+            }
             if pack_hot_slabs_multi_slice(layers, experts, &lengths).0 == experts {
                 return buffers;
             }
             // Leave at most one expert's rounding slack per mapping.
-            if size > min
+            if !uniform
+                && size > min
                 && size / 2 >= remaining.saturating_add(largest)
                 && (!buffers.is_empty() || size > MAX_HOT_SLAB_BYTES)
             {
@@ -1372,8 +1413,9 @@ fn allocate_hot_pool<B>(
                     remaining = remaining.saturating_sub(size / largest * largest);
                 }
                 Err(error) => {
+                    failed = size;
                     eprintln!(
-                        "oxe: hot slab {mib} MiB failed ({error}), keeping {} mappings",
+                        "oxe: hot slab {size} bytes failed ({error}), keeping {} mappings",
                         buffers.len()
                     );
                     break;
@@ -4127,11 +4169,10 @@ pub(crate) struct Prefill {
     lm_head_ptr: Option<usize>,
     cpu_f32: Option<crate::cpu_recurrent::Rows>,
     /// Per-session coalesced `MoeStaging` (`len == ns`; `moe[s]` serves MoE layers assigned to
-    /// contiguous CDSP session `s` so dense + attention + MoE never bounce across PDs!).
+    /// CDSP session `s` via `placement` so dense + attention + MoE never bounce across PDs!).
     moe: Vec<Option<MoeStaging>>,
-    /// Number of unique physical transformer blocks (`plan.desc.n_blocks.max(1)`), matching dense
-    /// contiguous session placement (`contiguous_session_for_block(l % n_phys_blocks, n_phys_blocks, ns)`).
-    n_phys_blocks: usize,
+    /// The same physical block placement used when allocating the slabs.
+    placement: Placement,
     moe_slab_supported: bool,
     /// True when backend supports W9-1 `OXN_MOE_F_GATHER_ROWS` DSP-side row gather.
     moe_gather_rows_supported: bool,
@@ -5062,13 +5103,25 @@ impl Prefill {
             }
         }
 
-        // Collect deduplicated fused pairs and single dense tensors (`BTreeMap` prevents
-        // duplicate-insert collisions on 2-loop `Arch::Nanbeige` where 44 logical layers share
-        // 22 physical blocks, while preserving physical block index `blk` for contiguous-range
-        // multi-session placement `contiguous_session_for_block(blk, n_phys_blocks, ns)`!).
+        // Keep repeated physical blocks on the same session for both dense
+        // packing and MoE staging. Only the uniform W4A8 bank can fit ten
+        // complete layers alongside dense allocations on each later PD.
         let n_phys_blocks = plan.desc.n_blocks.max(1);
-        let sess_for_blk =
-            |blk: usize| -> usize { contiguous_session_for_block(blk, n_phys_blocks, ns) };
+        let placement = if ns == 3
+            && n_phys_blocks == 28
+            && native_multi_pd_eligible(&plan.desc)
+            && moe_slab_supported
+            && moe_layers.len() == 28
+            && moe_layers[0].is_none()
+            && moe_layers[1..]
+                .iter()
+                .all(|m| m.is_some_and(|m| m.gate_kind == oxn::MOE_KIND_W4A8))
+        {
+            Placement::MiniW4a8Three
+        } else {
+            Placement::Even(n_phys_blocks)
+        };
+        let sess_for_blk = |blk| placement.session(blk, ns);
         // Value is `(blk, optional_down_tid)`: `Some(down_tid)` marks a dense FFN `(gate, up)` pair
         // eligible for W9-3 interleaved `[g_j, u_j]` packing (`OXN_GF_SWIGLU` -> `run_swiglu_and_down`).
         let mut fused_pairs: BTreeMap<(Tid, Tid), (usize, Option<Tid>)> = BTreeMap::new();
@@ -6763,7 +6816,7 @@ impl Prefill {
             lm_head_ptr,
             cpu_f32,
             moe,
-            n_phys_blocks,
+            placement,
             moe_slab_supported,
             moe_gather_rows_supported,
             swiglu_supported,
@@ -7100,7 +7153,7 @@ impl Prefill {
     #[inline]
     pub(crate) fn moe_session_for_layer(&self, l: usize) -> usize {
         let ns = self.moe.len().max(1);
-        contiguous_session_for_block(l % self.n_phys_blocks.max(1), self.n_phys_blocks.max(1), ns)
+        self.placement.session(l, ns)
     }
 
     #[inline]
@@ -9849,7 +9902,7 @@ mod tests {
             lm_head_ptr: None,
             cpu_f32: None,
             moe: Vec::new(),
-            n_phys_blocks: 1,
+            placement: Placement::Even(1),
             moe_slab_supported: false,
             moe_gather_rows_supported: false,
             swiglu_supported: false,
@@ -17118,7 +17171,7 @@ mod tests {
             lm_head_ptr: None,
             cpu_f32: None,
             moe: Vec::new(),
-            n_phys_blocks: 1,
+            placement: Placement::Even(1),
             moe_slab_supported: false,
             moe_gather_rows_supported: false,
             swiglu_supported: false,
