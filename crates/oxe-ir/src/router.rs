@@ -127,7 +127,17 @@ mod tests {
         }
     }
     fn machine(team: usize, roof: u32, device: &str, ram: u64) -> PlanRouter {
-        json!({"schema":3,"core_team":team,"roof_gbps":roof,"accelerator":device,"available_ram_bytes":ram,"nvme_gbps":3.5,"gpu_cpu_split_pct":35}).to_string().parse().unwrap()
+        let mut value = json!({"schema":3,"core_team":team,"roof_gbps":roof,"accelerator":device,"available_ram_bytes":ram,"nvme_gbps":3.5,"gpu_cpu_split_pct":35});
+        if device == "metal" {
+            value["apple"] = json!({
+                "performance_cpus": 8,
+                "logical_cpus": team.max(12),
+                "sme2": true,
+                "cpu_read_mb_s": 120000,
+                "metal_copy_mb_s": 200000
+            });
+        }
+        value.to_string().parse().unwrap()
     }
     #[test]
     fn unified() {

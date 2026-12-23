@@ -2743,7 +2743,11 @@ fn serve<E: Engine>(
     mtp_sampled: bool,
     mut access: server::http::Access,
 ) {
-    server::routing::opened(server::routing::backend(&engine, &eng.arith_id()));
+    let backend_id = match eng.state_id() {
+        Some(state) => format!("{} {state}", eng.arith_id()),
+        None => eng.arith_id(),
+    };
+    server::routing::opened(server::routing::backend(&engine, &backend_id));
     let mut w = Worker::new(eng, sess.checkpoints);
     w.ubatch = ubatch;
     w.spec_table = spec_table;
