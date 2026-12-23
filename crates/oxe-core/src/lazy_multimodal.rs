@@ -62,12 +62,15 @@ impl<T: Send + Sync, E: Send + Sync> LazyCompanionPool<T, E> {
         }))
     }
     pub fn state(&self) -> State {
-        let s = self.0.slot.lock().unwrap();
+        let s = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
         match &s.flight {
             None if s.evicting => State::Evicting,
             None => State::Unloaded,
-            Some(f) if matches!(f.get(), Some(Ok(_))) => State::Resident,
-            Some(_) => State::Loading,
+            Some(f) => match f.get() {
+                Some(Ok(_)) => State::Resident,
+                Some(Err(_)) => State::Unloaded,
+                None => State::Loading,
+            },
         }
     }
     /// The loader runs outside the pool lock. All participants reserve a
@@ -79,8 +82,10 @@ impl<T: Send + Sync, E: Send + Sync> LazyCompanionPool<T, E> {
         let mut s = self
             .0
             .changed
-            .wait_while(self.0.slot.lock().unwrap(), |s| s.evicting)
-            .unwrap();
+            .wait_while(self.0.slot.lock().unwrap_or_else(|e| e.into_inner()), |s| {
+                s.evicting
+            })
+            .unwrap_or_else(|e| e.into_inner());
         s.users += 1;
         s.idle = None;
         let lease = Lease {
@@ -95,7 +100,7 @@ impl<T: Send + Sync, E: Send + Sync> LazyCompanionPool<T, E> {
     }
     /// Immediate for idle weights, sticky through the final active lease otherwise.
     pub fn pressure(&self) {
-        let mut s = self.0.slot.lock().unwrap();
+        let mut s = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
         if s.flight.is_some() {
             s.pressure = true;
             if s.users == 0 {
@@ -109,6 +114,17 @@ impl<T: Send + Sync, E: Send + Sync> Drop for LazyCompanionPool<T, E> {
         self.pressure()
     }
 }
+struct EvictGuard<'a, T: Send + Sync, E: Send + Sync>(&'a Inner<T, E>);
+impl<T: Send + Sync, E: Send + Sync> Drop for EvictGuard<'_, T, E> {
+    fn drop(&mut self) {
+        self.0
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evicting = false;
+        self.0.changed.notify_all();
+    }
+}
 impl<T: Send + Sync, E: Send + Sync> Inner<T, E> {
     fn unload(&self, mut s: std::sync::MutexGuard<'_, Slot<T, E>>) {
         let flight = s.flight.take();
@@ -116,13 +132,13 @@ impl<T: Send + Sync, E: Send + Sync> Inner<T, E> {
         s.idle = None;
         s.pressure = false;
         drop(s);
-        // Keep admission closed until the old allocation is actually gone.
+        // Keep admission closed until the old allocation is actually gone,
+        // and always release admission even if T::drop or E::drop panics.
+        let _guard = EvictGuard(self);
         drop(flight);
-        self.slot.lock().unwrap().evicting = false;
-        self.changed.notify_all();
     }
     fn expire(&self) {
-        let mut s = self.slot.lock().unwrap();
+        let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(start) = s.idle {
             let remaining = self.ttl.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -130,7 +146,11 @@ impl<T: Send + Sync, E: Send + Sync> Inner<T, E> {
                 self.unload(s);
                 return;
             }
-            s = self.changed.wait_timeout(s, remaining).unwrap().0;
+            s = self
+                .changed
+                .wait_timeout(s, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         s.timer = false;
     }
@@ -139,7 +159,7 @@ impl<T: Send + Sync, E: Send + Sync> Drop for Lease<T, E> {
     fn drop(&mut self) {
         let pool = &self.pool;
         drop(self.flight.take());
-        let mut s = pool.slot.lock().unwrap();
+        let mut s = pool.slot.lock().unwrap_or_else(|e| e.into_inner());
         s.users -= 1;
         if s.users != 0 {
             return;
@@ -265,5 +285,24 @@ mod tests {
             }
             assert_eq!(p.state(), State::Unloaded);
         }
+    }
+    #[test]
+    fn drop_panic_does_not_deadlock() {
+        struct PanicDrop(bool);
+        impl Drop for PanicDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    panic!("simulated destructor panic");
+                }
+            }
+        }
+        let pool = LazyCompanionPool::<PanicDrop, ()>::new(Duration::ZERO);
+        let first = pool.acquire(|| Ok(PanicDrop(true))).unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(first))).is_err());
+        assert_eq!(pool.state(), State::Unloaded);
+        let second = pool.acquire(|| Ok(PanicDrop(false))).unwrap();
+        assert_eq!(pool.state(), State::Resident);
+        drop(second);
+        assert_eq!(pool.state(), State::Unloaded);
     }
 }

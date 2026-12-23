@@ -46,6 +46,9 @@ impl Distribution {
             .iter()
             .enumerate()
             .filter_map(|(i, &x)| {
+                if min_p == 1. && x < max {
+                    return None;
+                }
                 let log_w = (x as f64 - max as f64) / temperature;
                 if log_w < threshold {
                     return None;
@@ -94,8 +97,10 @@ fn draw(v: &[Mass], rng: &mut impl FnMut() -> u64) -> usize {
 fn prob(v: &[Mass], id: usize) -> f64 {
     v.binary_search_by_key(&id, |x| x.0).map_or(0., |i| v[i].1)
 }
-/// No allocations on acceptance. Reuse scratch across positions. Returns
-/// None for an impossible proposal or a numerically empty correction.
+/// No allocations on acceptance. Reuse scratch across positions. For a
+/// degenerate single-support target, returns Some with accepted_edge
+/// matched by token ID. Otherwise returns None for an impossible
+/// proposal or a numerically empty correction.
 pub fn verify(
     target: &Distribution,
     siblings: &[Proposal<'_>],
@@ -244,6 +249,10 @@ mod tests {
                 }
             }
         }
+        let extreme = Distribution::new(&[0., f32::MIN_POSITIVE], f64::MAX, 1., 1.).unwrap();
+        assert_eq!(extreme.0, vec![(1, 1.)]);
+        let extreme_tiny = Distribution::new(&[0., 1e-16], f64::MAX, 1., 1.).unwrap();
+        assert_eq!(extreme_tiny.0, vec![(1, 1.)]);
     }
     #[test]
     fn parity() {
@@ -285,5 +294,32 @@ mod tests {
                 }
             }
         }
+        // Truncated top_p/min_p and disjoint/conditional sibling distributions.
+        let p_trunc = Distribution::new(&[0.5, 0.2, -0.4, -10.], 0.8, 0.9, 0.05).unwrap();
+        let q0 = Distribution::new(&[-0.3, 0.6, 0.1, 0.2], 0.9, 1., 0.).unwrap();
+        let q1 = Distribution::new(&[0.9, -0.5, 0.4, -1.0], 1.1, 0.95, 0.).unwrap();
+        let mut a = [0f64; 4];
+        let mut b = a;
+        const M: usize = 80_000;
+        for _ in 0..M {
+            a[p_trunc.sample(&mut rng)] += 1.;
+            let proposals = [
+                Proposal {
+                    token: q0.sample(&mut rng),
+                    draft: &q0,
+                },
+                Proposal {
+                    token: q1.sample(&mut rng),
+                    draft: &q1,
+                },
+            ];
+            b[verify(&p_trunc, &proposals, &mut scratch, &mut rng)
+                .unwrap()
+                .token] += 1.;
+        }
+        let tvd = (0..4).map(|i| (a[i] - b[i]).abs()).sum::<f64>() / (2 * M) as f64;
+        assert!(tvd < 0.01, "truncated/conditional tvd={tvd}");
+        assert_eq!(a[3], 0.);
+        assert_eq!(b[3], 0.);
     }
 }

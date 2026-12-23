@@ -5,7 +5,11 @@ using namespace metal;
 #ifndef OXE_BITS
 #define OXE_BITS 4
 #endif
+#if OXE_BITS != 4 && OXE_BITS != 8
+#error "OXE_BITS must be 4 or 8"
+#endif
 #if __METAL_VERSION__ >= 400
+#include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 #if OXE_BITS == 4
@@ -14,8 +18,8 @@ using Packed = uint4b_format;
 using Packed = uint8_t;
 #endif
 // Dispatch (N/64, ceil(M/32)) threadgroups of 128 threads.
-kernel void nax_direct(device half *a [[buffer(0)]],
-                       device uchar *w [[buffer(1)]],
+kernel void nax_direct(device const half *a [[buffer(0)]],
+                       device const uchar *w [[buffer(1)]],
                        device const float *s [[buffer(2)]],
                        device const float *b [[buffer(3)]],
                        device float *y [[buffer(4)]],
@@ -24,10 +28,11 @@ kernel void nax_direct(device half *a [[buffer(0)]],
                        uint tid [[thread_index_in_threadgroup]]) {
     uint n = shape[1], k = shape[2], groups = k / 64;
     uint row = tile.y * 32, col = tile.x * 64;
+    if (row >= shape[0] || col >= n) return;
     uint rows = min(32u, shape[0] - row);
-    auto x = tensor<device half, dextents<int,2>, tensor_inline>(
+    auto x = tensor<device const half, dextents<int,2>, tensor_inline>(
         a + ulong(row)*k, dextents<int,2>{int(k),int(rows)}, array<int,2>{1,int(k)});
-    auto q = tensor<device Packed, dextents<int,2>, tensor_inline>(
+    auto q = tensor<device const Packed, dextents<int,2>, tensor_inline>(
         w + ulong(col)*(k/(8/OXE_BITS)), dextents<int,2>{int(k),64}, array<int,2>{1,int(k)});
     constexpr auto desc = matmul2d_descriptor(32,64,64,false,true,false,
                                              matmul2d_descriptor::mode::multiply);
@@ -54,7 +59,11 @@ kernel void nax_direct(device half *a [[buffer(0)]],
             uint r = uint(ij[1]), c = uint(ij[0]);
             if (r >= rows || c >= 64) continue;
             ulong off = ulong(col+c)*groups + g;
-            total[i] = fma(s[off],part[i],fma(b[off],sums[r],g ? total[i] : 0.0f));
+            if (g == 0) {
+                total[i] = fma(s[off], part[i], b[off] * sums[r]);
+            } else {
+                total[i] = fma(s[off], part[i], fma(b[off], sums[r], total[i]));
+            }
             if (g+1 == groups) y[ulong(row+r)*n+col+c] = total[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -75,7 +84,7 @@ kernel void packed_scalar(device const half *a [[buffer(0)]],
     for (uint j=0; j<k; ++j) {
         ulong i = ulong(pos.x)*k+j;
 #if OXE_BITS == 4
-        uint q = (w[i/2] >> (4*(j&1))) & 15;
+        uint q = (w[i/2] >> (4*(i&1))) & 15;
 #else
         uint q = w[i];
 #endif

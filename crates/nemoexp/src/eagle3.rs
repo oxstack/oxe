@@ -95,10 +95,10 @@ impl<'a> Visitor<'a> for Parse {
         let mut metadata = false;
         while let Some(name) = map.next_key::<&str>()? {
             if name == "__metadata__" {
-                map.next_value::<Metadata>()?;
                 if metadata {
                     return Err(A::Error::custom("metadata mismatch"));
                 }
+                map.next_value::<Metadata>()?;
                 metadata = true;
             } else if header.0.insert(name, map.next_value()?).is_some() {
                 return Err(A::Error::custom("duplicate tensor"));
