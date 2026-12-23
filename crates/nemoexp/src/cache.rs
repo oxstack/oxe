@@ -320,6 +320,60 @@ impl Job {
         self.converted(cache, end, data)
     }
 }
+/// One batch of packed experts owned by the existing registered issuer.
+/// The receiver never lends DMA memory to the kernel. Dropping it on cancel
+/// leaves outstanding buffers with the issuer until their CQEs arrive.
+#[cfg(all(feature = "npu-prefill", target_os = "linux"))]
+pub(crate) struct PackedBatch {
+    keys: Vec<(usize, usize)>,
+    replies: std::sync::mpsc::Receiver<ring::Reply>,
+}
+
+#[cfg(all(feature = "npu-prefill", target_os = "linux"))]
+impl Cache {
+    pub(crate) fn start_packed(
+        &self,
+        layer: usize,
+        ids: impl Iterator<Item = usize>,
+    ) -> Option<PackedBatch> {
+        let reader = self.io.registered.as_ref()?;
+        let cache = self.sidecar.as_deref()?;
+        let mut keys = Vec::new();
+        let mut reads = Vec::new();
+        for id in ids.take(STREAM_SLOTS) {
+            let key = layer * self.s.experts + id;
+            if let Some(span) = cache.span(key).filter(|s| s.direct().is_some()) {
+                keys.push((id, key));
+                reads.push(ring::Reads::packed(span, None)?);
+            }
+        }
+        if reads.is_empty() {
+            return None;
+        }
+        Some(PackedBatch {
+            keys,
+            replies: reader.stream(reads)?,
+        })
+    }
+}
+
+#[cfg(all(feature = "npu-prefill", target_os = "linux"))]
+impl PackedBatch {
+    pub(crate) fn finish(self, cache: &PackCache) -> std::collections::HashMap<usize, Image> {
+        let mut images = std::collections::HashMap::new();
+        for (i, data) in self.replies.iter().take(self.keys.len()) {
+            if let Some(data) = data {
+                let (id, key) = self.keys[i];
+                let slot = data.into_slot();
+                if cache.valid(key, &slot) {
+                    images.insert(id, Image::Slot(slot));
+                }
+            }
+        }
+        images
+    }
+}
+
 pub fn load_hint(k: usize, expert: &Expert, s: Shape, cache: Option<&PackCache>) -> Result<Image> {
     Job::new(k, expert, cache).load(s, cache).result
 }

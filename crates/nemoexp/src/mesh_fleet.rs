@@ -1260,15 +1260,12 @@ fn prefill_layers(
 ) -> Result<()> {
     let shared = e.shared();
     #[cfg(feature = "npu-prefill")]
-    let _stream = if tokens.len() >= crate::hmx::MIN_ROWS {
-        shared
-            .hmx
-            .as_ref()
-            .map(crate::hmx::Stream::start)
-            .transpose()?
-    } else {
-        None
-    };
+    let _stream = shared
+        .hmx
+        .as_ref()
+        .filter(|rt| rt.uses_prefill_device(tokens.len()))
+        .map(crate::hmx::Stream::start)
+        .transpose()?;
     let mut arena = shared.lock()?;
     let pool = shared.wide_pool();
     e.graph.stats.prefilling = true;

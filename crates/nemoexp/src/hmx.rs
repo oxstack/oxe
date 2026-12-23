@@ -471,7 +471,14 @@ impl HmxRuntime {
             }
             ctx.prefill_stream(active);
             if !active {
+                // Drain the stream first. A final dense projection may still
+                // hold VTCM in a multi-session plan. Release that hold before
+                // lowering votes on all PDs, retaining every mapped slab.
+                let released = ctx.release_resmode();
                 ctx.nano_power(false);
+                if released.is_err() {
+                    FAILED.store(true, Ordering::Release);
+                }
             }
         });
     }
@@ -783,11 +790,14 @@ impl Slot {
             self.submit.install(move || run(ctx, epoch))
         })
     }
-    pub fn new(rt: HmxRuntime, config: Option<experts::Config>, s: Shape) -> Result<Self> {
+    pub fn new(mut rt: HmxRuntime, config: Option<experts::Config>, s: Shape) -> Result<Self> {
         let experts = config
             .filter(|_| rt.fused)
             .map(|c| experts::Experts::new(&rt.ctx, c, s))
             .transpose()?;
+        // Device open votes high even when a short first prompt will
+        // bypass Stream::start. Enter the same idle state as a drained pass.
+        rt.stream(false);
         Ok(Self {
             experts,
             mxfp4_experts: None,
@@ -797,6 +807,15 @@ impl Slot {
             gdp_hvx: rt.gdp_hvx,
             runtime: Mutex::new(rt),
         })
+    }
+
+    pub(crate) fn uses_prefill_device(&self, rows: usize) -> bool {
+        rows >= MIN_ROWS
+            || self.gdp_hvx.use_hvx(rows, true)
+            || self
+                .mxfp4_experts
+                .as_ref()
+                .is_some_and(|e| rows >= e.mode.min_rows())
     }
 
     pub fn with_mxfp4(mut self, mode: mxfp4_hmx::Mode, s: Shape) -> Result<Self> {

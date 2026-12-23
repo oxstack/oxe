@@ -262,11 +262,9 @@ fn hvx_dispatch_cpu_projection_and_speculative_path_consistency() {
     let mut stats = Stats::default();
     for rows in (1..=crate::hmx::MIN_ROWS).chain([512]) {
         let dispatch = |stats: &Stats| cpu_projection_gdp(&slot, 0, s, rows, stats);
-        assert_eq!(
-            dispatch(&prefill).is_some(),
-            rows <= 16,
-            "prefill rows={rows}"
-        );
+        // Auto covers all widths, including CPU-projected prompt tails.
+        assert!(dispatch(&prefill).is_some(), "prefill rows={rows}");
+        assert!(slot.uses_prefill_device(rows));
         assert!(dispatch(&stats).is_some(), "decode/verify rows={rows}");
     }
     let layer = cpu_projection_gdp(&slot, 0, s, 8, &stats).unwrap();

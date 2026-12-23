@@ -61,10 +61,13 @@ enum {
 };
 
 /* Per-expert descriptor (32 B, little-endian). */
-/* Optional immutable slab trailer immediately after W2. Each 128-byte
- * plane stores one non-reserved UE8M0 maximum per output tile. */
+/* Optional trailer immediately after W2. EMAX has two 128-byte planes.
+ * EMAX6 packs four W1 maxima minus 96 into three little-endian bytes
+ * and places up to 32 raw W2 maxima at offset 96. */
 #define OXN_NEMO_EMAX_TAG 0x454d4158u
 #define OXN_NEMO_EMAX_BYTES 256u
+#define OXN_NEMO_EMAX6_TAG 0x364d4158u
+#define OXN_NEMO_EMAX6_BYTES 128u
 struct oxn_nemo_mxfp4_desc {
     uint32_t w1_slot;       /* mapped slot containing W1 */
     uint32_t w1_off;        /* byte offset (128-B aligned) */
@@ -72,7 +75,7 @@ struct oxn_nemo_mxfp4_desc {
     uint32_t w2_off;        /* byte offset (128-B aligned) */
     uint32_t route_off;     /* byte offset relative to R_OFF (multiple of 16 B) */
     uint32_t m_rows;        /* routes assigned to this expert (>= 1) */
-    uint32_t reserved[2];   /* {0,0} or {OXN_NEMO_EMAX_TAG,0} */
+    uint32_t reserved[2];   /* {0,0} or {OXN_NEMO_EMAX_TAG / OXN_NEMO_EMAX6_TAG,0} */
 };
 
 /* Per-route entry (16 B, little-endian). */
@@ -106,7 +109,7 @@ struct oxn_nemo_mxfp4_plan {
     uint32_t x_tiles_sz;    /* bytes for X_tiles[r_max, nkt] */
     uint32_t h_tiles_sz;    /* bytes for H_tiles[r_max, nff] */
     uint32_t y_tiles_sz;    /* bytes for Y_tiles[r_max, nkt] */
-    uint32_t hdr_sz;        /* 4096 B: HMX scales + LUT + shifts + per-worker scratch */
+    uint32_t hdr_sz;        /* 65536 B: HMX scales + LUT + shifts + per-worker scratch */
     uint32_t total_vtcm;    /* total bytes consumed */
 };
 
@@ -119,7 +122,7 @@ static inline int oxn_nemo_mxfp4_plan_vtcm(uint32_t K, uint32_t FF, uint32_t vtc
     const uint64_t mat_bytes = oxn_nemo_mxfp4_matrix_bytes(K, FF);
     if (mat_bytes == 0 || mat_bytes > 0x00F00000ull) return -1;
     const uint32_t raw_chunk_sz = oxn_nemo_au2048(32u * K * 4u);
-    const uint32_t hdr_sz = 65536u; /* tables + atomic flag + 8 x 6 KiB worker scratch */
+    const uint32_t hdr_sz = 65536u; /* tables + unpack count + 8 x 6 KiB worker scratch */
     const uint64_t base = (uint64_t)hdr_sz + 2ull * raw_chunk_sz;
     if (base >= vtcm_bytes) return -1;
     const uint32_t rem_after_base = vtcm_bytes - (uint32_t)base;

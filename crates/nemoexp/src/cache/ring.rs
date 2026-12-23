@@ -464,7 +464,7 @@ impl Issuer {
     }
 }
 
-type Reply = (usize, Option<Reads>);
+pub(super) type Reply = (usize, Option<Reads>);
 type Request = (Vec<Reads>, mpsc::Sender<Reply>);
 pub(super) enum Batch {
     Ordinary(Box<Flight>),

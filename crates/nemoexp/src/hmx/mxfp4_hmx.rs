@@ -124,7 +124,7 @@ impl Layout {
         if mat_bytes == 0 || !mat_bytes.is_multiple_of(128) {
             return Err("invalid Nano MXFP4 matrix alignment".into());
         }
-        let w_buf_bytes = (BATCH_E * 2 * mat_bytes).next_multiple_of(4096);
+        let w_buf_bytes = BATCH_E * stride(2 * mat_bytes);
         let x_bytes = (MAX_X_ROWS * s.latent * 4).next_multiple_of(128);
         let y_bytes = (MAX_R_PER_BATCH * s.latent * 4).next_multiple_of(128);
         let d_bytes = (BATCH_E * size_of::<NemoMxfp4Desc>()).next_multiple_of(128);
@@ -149,27 +149,43 @@ pub fn planned(s: Shape, mode: Mode) -> Result<usize> {
     let per_pool = l.w_buf_bytes + l.io_buf_bytes;
     Ok(per_pool * mode.pools().max(1)
         + mode.slabs() * SLAB
-        + mode.pools() * (ACT + OUT + COMMANDS + 8 * l.mat_bytes))
+        + mode.pools() * (ACT + OUT + COMMANDS + (8 + 2 * BATCH_E) * l.mat_bytes))
 }
 
-// One byte per output tile. Nano needs 128 for W1 and 24 for W2.
-// Keep both planes 128-byte aligned for the device.
-const EMAX_BYTES: usize = 256;
-const EMAX_TAG: u32 = 0x454d4158;
+// 128 W1 maxima in 96 bytes plus up to 32 W2 maxima. Fall back to the
+// original full-width trailer if any W1 exponent is outside 96..=159.
+const EMAX_BYTES: usize = 128;
+const EMAX_TAG: u32 = 0x364d4158;
+const FULL_TAG: u32 = 0x454d4158;
 
-fn tile_maxima(w1: &[u8], w2: &[u8], k: usize, ff: usize, dst: &mut [u8]) {
+// Keep every packed sidecar destination page aligned for O_DIRECT.
+fn stride(pair: usize) -> usize {
+    (pair + 2 * EMAX_BYTES).next_multiple_of(4096)
+}
+
+fn tile_maxima(w1: &[u8], k: usize, dst: &mut [u8]) {
     dst.fill(0);
     for (out, strip) in dst.iter_mut().zip(w1.chunks_exact(k * 17)) {
-        *out = strip
-            .iter()
-            .step_by(17)
-            .copied()
-            .filter(|&v| v != 255)
-            .max()
-            .unwrap_or(0);
+        let mut lanes = [0u8; 16];
+        for block in strip.as_chunks::<{ 16 * 17 }>().0 {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                let e = block[i * 17];
+                if e != 255 {
+                    *lane = (*lane).max(e);
+                }
+            }
+        }
+        *out = lanes.into_iter().max().unwrap();
     }
+}
+
+fn trailer(data: &[u8], k: usize, ff: usize, dst: &mut [u8]) -> u32 {
+    let (w1, w2) = data.split_at(data.len() / 2);
+    let (up, down) = dst.split_at_mut(EMAX_BYTES);
+    tile_maxima(w1, k, up);
+    down.fill(0);
     for row in w2[..ff / 32 * k].chunks_exact(k) {
-        for (out, col) in dst[128..].iter_mut().zip(row.as_chunks::<32>().0) {
+        for (out, col) in down.iter_mut().zip(row.as_chunks::<32>().0) {
             for &v in col {
                 if v != 255 {
                     *out = (*out).max(v);
@@ -177,6 +193,20 @@ fn tile_maxima(w1: &[u8], w2: &[u8], k: usize, ff: usize, dst: &mut [u8]) {
             }
         }
     }
+    if !up[..ff / 32].iter().all(|v| (96..160).contains(v)) {
+        return FULL_TAG;
+    }
+    up[ff / 32..].fill(96);
+    // Pack in place from the front. Four 6-bit indices occupy three bytes.
+    for i in 0..32 {
+        let mut bits = 0u32;
+        for j in 0..4 {
+            bits |= u32::from(up[4 * i + j] - 96) << (6 * j);
+        }
+        up[3 * i..3 * i + 3].copy_from_slice(&bits.to_le_bytes()[..3]);
+    }
+    up[96..].copy_from_slice(&down[..32]);
+    EMAX_TAG
 }
 
 fn slab_range(layer: usize, pools: usize, capacity: usize) -> std::ops::Range<usize> {
@@ -191,9 +221,13 @@ struct Staging {
     slabs: Vec<Buf>,
     // Immutable once populated. Each layer gets an equal share, filled in
     // descending route count. A later miss cannot evict an in-flight weight.
-    pinned: HashMap<(usize, usize), usize>,
+    pinned: HashMap<(usize, usize), (usize, u32)>,
     per_slab: usize,
     used: [usize; 40],
+    compact: u64,
+    ring_pairs: u64,
+    in_place: u64,
+    hits: u64,
     pools: usize,
 }
 
@@ -212,7 +246,7 @@ impl Staging {
             .map(|_| alloc(SLAB))
             .collect::<Result<Vec<_>>>()?;
         let pools = (ctx.sessions() - 1).max(1);
-        let per_slab = SLAB / (2 * l.mat_bytes + EMAX_BYTES);
+        let per_slab = SLAB / stride(2 * l.mat_bytes);
 
         Ok(Self {
             w_buf,
@@ -221,6 +255,10 @@ impl Staging {
             pinned: HashMap::new(),
             per_slab,
             used: [0; 40],
+            compact: 0,
+            ring_pairs: 0,
+            in_place: 0,
+            hits: 0,
             pools,
         })
     }
@@ -238,61 +276,89 @@ impl Staging {
         let locate = |index: usize| {
             (
                 self.slabs[index / self.per_slab],
-                (index % self.per_slab) * (pair + EMAX_BYTES),
+                (index % self.per_slab) * stride(pair),
             )
         };
-        if let Some(&index) = self.pinned.get(&(layer, id)) {
+        if let Some(&(index, tag)) = self.pinned.get(&(layer, id)) {
+            self.hits += 1;
             let (buf, off) = locate(index);
-            return Ok((buf.slot, off, [EMAX_TAG, 0]));
+            return Ok((buf.slot, off, [tag, 0]));
         }
         let cache = sweep.cache;
 
-        let (w1, w2) = if cache.resident(layer, id) {
-            cache.weights(layer, id)
-        } else {
-            let data: &[u8] = match image.ok_or("missing cold expert")? {
-                Image::Slot(v) => v,
-                Image::Converted(v) => v,
-            };
-            if data.len() != pair {
-                return Err("unexpected cold MXFP4 expert size".into());
-            }
-            data.split_at(bytes)
-        };
-        if w1.len() != bytes || w2.len() != bytes {
-            return Err("unexpected cached MXFP4 expert size".into());
-        }
         let mut range = slab_range(
             moe_index(layer)?,
             self.pools,
             self.slabs.len() * self.per_slab,
         );
         let index = range.nth(self.used[layer]);
-        let (buf, off) = index.map(locate).unwrap_or((self.w_buf, scratch * pair));
-        let len = pair + if index.is_some() { EMAX_BYTES } else { 0 };
+        let (buf, off) = index
+            .map(locate)
+            .unwrap_or((self.w_buf, scratch * stride(pair)));
+        let tagged = !self.slabs.is_empty();
+        let len = pair + if tagged { 2 * EMAX_BYTES } else { 0 };
         if off + len > buf.len {
             return Err("short Nano expert slab".into());
         }
         // SAFETY: exclusive staging lock, fresh disjoint slab entry or unique
-        // scratch row. The source belongs to the separate CPU expert cache.
+        // scratch row. All earlier uses completed synchronously.
         let dst = unsafe { std::slice::from_raw_parts_mut(buf.ptr.add(off), len) };
-        dst[..bytes].copy_from_slice(w1);
-        dst[bytes..pair].copy_from_slice(w2);
-        if let Some(index) = index {
-            let shape = cache.shape();
-            tile_maxima(w1, w2, shape.latent, shape.hidden, &mut dst[pair..]);
-            self.used[layer] += 1;
-            self.pinned.insert((layer, id), index);
-        }
-        Ok((
-            buf.slot,
-            off,
-            if index.is_some() {
-                [EMAX_TAG, 0]
+        let shape = cache.shape();
+        let key = layer * shape.experts + id;
+        if cache.resident(layer, id) {
+            let (w1, w2) = cache.weights(layer, id);
+            if w1.len() != bytes || w2.len() != bytes {
+                return Err("unexpected cached MXFP4 expert size".into());
+            }
+            dst[..bytes].copy_from_slice(w1);
+            dst[bytes..pair].copy_from_slice(w2);
+        } else if image.is_some()
+            || !cache.sidecar.as_deref().is_some_and(|pack| {
+                pack.span(key).is_some_and(|span| {
+                    span.len == pair
+                        && span
+                            .read_into(&mut dst[..pair])
+                            .is_ok_and(|r| r == (0..pair))
+                        && pack.valid(key, &dst[..pair])
+                })
+            })
+        {
+            let loaded;
+            let image = if let Some(v) = image {
+                self.ring_pairs += 1;
+                v
             } else {
-                [0, 0]
-            },
-        ))
+                loaded = crate::cache::load_hint(
+                    key,
+                    &sweep.weights[id],
+                    shape,
+                    cache.sidecar.as_deref(),
+                )?;
+                &loaded
+            };
+            let data: &[u8] = match image {
+                Image::Slot(v) => v,
+                Image::Converted(v) => v,
+            };
+            if data.len() != pair {
+                return Err("unexpected cold MXFP4 expert size".into());
+            }
+            dst[..pair].copy_from_slice(data);
+        } else {
+            self.in_place += 1;
+        }
+        let tag = if tagged {
+            let (data, meta) = dst.split_at_mut(pair);
+            trailer(data, shape.latent, shape.hidden, meta)
+        } else {
+            0
+        };
+        self.compact += u64::from(tag == EMAX_TAG);
+        if let Some(index) = index {
+            self.used[layer] += 1;
+            self.pinned.insert((layer, id), (index, tag));
+        }
+        Ok((buf.slot, off, [tag, 0]))
     }
 }
 
@@ -321,6 +387,25 @@ impl Mxfp4Experts {
             staging,
             aux: ctx.nano_aux(),
         })
+    }
+
+    pub fn append_stats(&self, stats: &mut String) {
+        use std::fmt::Write;
+        let mut counts = [0u64; 4];
+        for slot in &self.staging {
+            let Ok(s) = slot.try_lock() else { return };
+            for (total, n) in counts
+                .iter_mut()
+                .zip([s.hits, s.in_place, s.ring_pairs, s.compact])
+            {
+                *total += n;
+            }
+        }
+        let [hits, in_place, ring, compact] = counts;
+        let _ = write!(
+            stats,
+            " slab_hits={hits} slab_in_place={in_place} slab_ring_pairs={ring} emax_128={compact}"
+        );
     }
 
     pub fn pinned(&self, layer: usize, id: usize) -> bool {
@@ -420,62 +505,64 @@ impl Mxfp4Sweep<'_> {
         }
         let mut dst_cursor = 0usize;
         let mut idx = 0usize;
+        let cache = self.cache;
+        let layer = self.layer.1;
+        let batch_end = |start: usize| {
+            let mut rows = 0;
+            start
+                + flat[start..]
+                    .iter()
+                    .take(BATCH_E)
+                    .take_while(|(_, routes)| {
+                        rows += routes.len();
+                        rows <= MAX_R_PER_BATCH
+                    })
+                    .count()
+        };
+        #[cfg(target_os = "linux")]
+        let mut pending: Option<crate::cache::PackedBatch> = None;
         while idx < flat.len() {
             check_cancel(self.cancel)?;
-            // Bound outstanding images to four pairs, matching the planned
-            // transient budget. Use the dedicated I/O pool, not compute workers.
-            let cache = self.cache;
-            let layer = self.layer.1;
-            let mut end = idx;
-            let mut rows = 0;
-            for &(_, routes) in flat[idx..].iter().take(BATCH_E) {
-                if rows + routes.len() > MAX_R_PER_BATCH {
-                    break;
-                }
-                rows += routes.len();
-                end += 1;
-            }
-            let shape = cache.shape();
-            let sidecar = cache.sidecar.as_deref();
-            let weights = self.weights;
+            let end = batch_end(idx);
+            #[cfg(target_os = "linux")]
+            let images = pending
+                .take()
+                .zip(cache.sidecar.as_deref())
+                .map(|(batch, pack)| batch.finish(pack))
+                .unwrap_or_default();
+            #[cfg(not(target_os = "linux"))]
+            let images = HashMap::new();
             let mut staged = Vec::with_capacity(end - idx);
-            for group in flat[idx..end].chunks(4) {
-                check_cancel(self.cancel)?;
-                let missing: Vec<_> = group
-                    .iter()
-                    .map(|j| j.0)
-                    .filter(|&id| {
+            for &(id, _) in &flat[idx..end] {
+                staged.push(staging.weight(
+                    layer,
+                    id,
+                    staged.len(),
+                    self,
+                    l.mat_bytes,
+                    images.get(&id),
+                )?);
+            }
+            drop(images);
+            // Once immutable entries are full, overlap the next scratch
+            // batch (16 pairs x four direct reads) with this synchronous RPC.
+            #[cfg(target_os = "linux")]
+            if end < flat.len()
+                && !staging.slabs.is_empty()
+                && staging.used[layer]
+                    == slab_range(
+                        moe_index(layer)?,
+                        staging.pools,
+                        staging.slabs.len() * staging.per_slab,
+                    )
+                    .len()
+            {
+                pending = cache.start_packed(
+                    layer,
+                    flat[end..batch_end(end)].iter().map(|j| j.0).filter(|&id| {
                         !staging.pinned.contains_key(&(layer, id)) && !cache.resident(layer, id)
-                    })
-                    .collect();
-                let images = if missing.is_empty() {
-                    HashMap::new()
-                } else {
-                    cache.io.readers.install(|| {
-                        missing
-                            .par_iter()
-                            .map(|&id| {
-                                crate::cache::load_hint(
-                                    layer * shape.experts + id,
-                                    &weights[id],
-                                    shape,
-                                    sidecar,
-                                )
-                                .map(|v| (id, v))
-                            })
-                            .collect::<Result<HashMap<_, _>>>()
-                    })?
-                };
-                for &(id, _) in group {
-                    staged.push(staging.weight(
-                        layer,
-                        id,
-                        staged.len(),
-                        self,
-                        l.mat_bytes,
-                        images.get(&id),
-                    )?);
-                }
+                    }),
+                );
             }
             let mut batch_e = 0usize;
             let mut total_r = 0usize;
@@ -630,15 +717,35 @@ mod tests {
         w1[1] = 254;
         w1[34] = 132;
         w1[64 * 17] = 146;
-        let mut w2 = vec![0; w1.len()];
-        w2[31] = 125;
-        w2[32] = 255;
-        w2[96] = 144;
-        w2[128] = 250;
         let mut out = [0xff; EMAX_BYTES];
-        tile_maxima(&w1, &w2, 64, 64, &mut out);
+        tile_maxima(&w1, 64, &mut out);
         assert_eq!(&out[..3], &[132, 146, 0]);
-        assert_eq!(&out[128..131], &[125, 144, 0]);
+        assert_eq!(stride(816 * 4096), 817 * 4096);
+    }
+
+    #[test]
+    fn compact_exponents_roundtrip_and_escape_without_clipping() {
+        let k = 32;
+        let ff = 4096;
+        let mut data = vec![0; 2 * ff * 17];
+        for i in 0..128 {
+            data[i * k * 17] = 96 + (i % 64) as u8;
+        }
+        data[ff * 17] = 255;
+        data[ff * 17 + 1] = 201;
+        let mut dst = [0; 256];
+        assert_eq!(trailer(&data, k, ff, &mut dst), EMAX_TAG);
+        for i in 0..128 {
+            let bit = i * 6;
+            let x = u16::from_le_bytes([dst[bit / 8], dst[bit / 8 + 1]]);
+            assert_eq!((x >> (bit % 8)) & 63, (i % 64) as u16);
+        }
+        assert_eq!(dst[96], 201);
+        for e in [0, 95, 160, 254] {
+            data[0] = e;
+            assert_eq!(trailer(&data, k, ff, &mut dst), FULL_TAG);
+            assert_eq!((dst[0], dst[128]), (e, 201));
+        }
     }
 
     #[test]
@@ -659,7 +766,7 @@ mod tests {
     #[test]
     fn planned_budget_for_nano() {
         let b = planned(crate::NANO, Mode::On).unwrap();
-        assert_eq!(b, 78_712_832);
+        assert_eq!(b, 78_778_368);
         for n in [1, 16, 17, 32] {
             let mode = Mode::read(|_| Some(format!("slabs:{n}"))).unwrap();
             assert_eq!(
@@ -670,7 +777,7 @@ mod tests {
                             + OUT
                             + COMMANDS
                             + b
-                            + 8 * Layout::new(crate::NANO).unwrap().mat_bytes)
+                            + (8 + 2 * BATCH_E) * Layout::new(crate::NANO).unwrap().mat_bytes)
             );
         }
         for bad in ["slabs:0", "slabs:33", "slabs:"] {
