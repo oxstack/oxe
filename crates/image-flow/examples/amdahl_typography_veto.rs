@@ -257,7 +257,7 @@ fn exact(text: &str, expected: &str) -> bool {
     })
 }
 fn parity(a: Option<&str>, b: Option<&str>) -> bool {
-    a.is_some() && a == b
+    a.is_some_and(|s| !s.trim().is_empty()) && a == b
 }
 fn compare(a: &Path, b: &Path, i: usize) -> Result<Value, String> {
     let read = |path| {
@@ -274,7 +274,7 @@ fn compare(a: &Path, b: &Path, i: usize) -> Result<Value, String> {
     q["reference_text"] = json!(reference);
     q["candidate_text"] = json!(candidate);
     q["ocr_parity"] = json!(parity(reference.as_deref(), candidate.as_deref()));
-    // Empty results from successful OCR have zero delta but no recognition.
+    // Empty transcripts cannot establish recognition or parity.
     // Missing or failed OCR stays None and cannot pass the parity gate.
     q["veto"] = json!(
         q["worst_psnr"].as_f64().is_some_and(|v| v < 20.)
@@ -492,7 +492,8 @@ mod tests {
         assert!(parity(Some("OPEN4"), Some("OPEN4")));
         assert!(!parity(Some("OPEN4"), Some("OPEN5")));
         assert!(!parity(None, None));
-        assert!(parity(Some(""), Some("")));
+        assert!(!parity(Some(""), Some("")));
+        assert!(!parity(Some(" "), Some(" ")));
     }
     #[test]
     fn thresholds() {

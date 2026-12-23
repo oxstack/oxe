@@ -734,24 +734,7 @@ static inline void hvx_w8a8_unpack_2pass_4rows(HVX_Vector v0, HVX_Vector v1,
     *i3 = Q6_V_hi_W(w23);
 }
 
-static inline void hvx_w8a8_unpack_3pass_4rows(HVX_Vector v0, HVX_Vector v1, HVX_Vector v2,
-                                               HVX_Vector *i0, HVX_Vector *i1,
-                                               HVX_Vector *i2, HVX_Vector *i3) {
-    const HVX_VectorPair p01 = Q6_W_vshuff_VVR(v1, v0, -1);
-    const HVX_VectorPair d1  = Q6_W_vdeal_VVR(Q6_V_hi_W(p01), Q6_V_lo_W(p01), -2);
-    const HVX_VectorPair d2  = Q6_W_vdeal_VVR(Q6_V_hi_W(d1),  Q6_V_lo_W(d1),  -2);
-    /* d2 holds unsigned low halfwords in row order. Sign-extend only the
-     * top byte, then interleave the two halves of each signed 24-bit dot.
-     * No per-row word widening, shift or OR is needed. */
-    const HVX_Vector v2d = Q6_Vb_vdeal_Vb(Q6_Vb_vdeal_Vb(v2));
-    const HVX_VectorPair h2 = Q6_Wh_vunpack_Vb(v2d);
-    const HVX_VectorPair rows01 = Q6_W_vshuff_VVR(Q6_V_lo_W(h2), Q6_V_lo_W(d2), -2);
-    const HVX_VectorPair rows23 = Q6_W_vshuff_VVR(Q6_V_hi_W(h2), Q6_V_hi_W(d2), -2);
-    *i0 = Q6_V_lo_W(rows01);
-    *i1 = Q6_V_hi_W(rows01);
-    *i2 = Q6_V_lo_W(rows23);
-    *i3 = Q6_V_hi_W(rows23);
-}
+#include "oxn_unpack24.h"
 
 static const uint32_t w8a8_word_offsets[32] __attribute__((aligned(128))) = {
     0x00000000, 0x04040404, 0x08080808, 0x0c0c0c0c, 0x10101010, 0x14141414, 0x18181818, 0x1c1c1c1c,
@@ -5220,7 +5203,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         }
         use_cb_outer = 1;
     } else if (best_R64_b > 0u && best_passes_a > 1u) {
-        if (best_ncb_b == 1u ||
+        if ((flags & OXN_W8A8_F_WEIGHT_OUTER) || best_ncb_b == 1u ||
             (uint64_t)(best_passes_a - 1u) * O > (uint64_t)(best_ncb_b - 1u) * 4ull * T) {
             use_cb_outer = 1;
         }

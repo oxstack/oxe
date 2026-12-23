@@ -320,7 +320,9 @@ const KIND_NAMES: [&str; 6] = [
 
 pub(super) struct Ctx<'a> {
     hmx: RefCell<Option<&'a mut oxn::linear::NpuCtx>>,
-    hmx_error: RefCell<Option<String>>,
+    hmx_resnet: bool,
+    hmx_half: bool,
+    profile: bool,
     hmx_spare: RefCell<Option<Vec<f32>>>,
     hmx_calls: std::cell::Cell<usize>,
     pub pool: Pool<f32>,
@@ -336,9 +338,12 @@ pub(super) struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     pub fn new(threads: usize, groups: usize, int8: bool, wino: bool) -> Ctx<'a> {
+        let mode = std::env::var("OXE_VAE_HMX");
         Ctx {
             hmx: RefCell::default(),
-            hmx_error: RefCell::default(),
+            hmx_resnet: mode.as_deref() == Ok("resnet"),
+            hmx_half: mode.as_deref() == Ok("hvx"),
+            profile: std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1"),
             hmx_spare: RefCell::default(),
             hmx_calls: Default::default(),
             wino: wino && !int8,
@@ -2165,32 +2170,25 @@ fn norm_conv(
     conv: &Conv,
     residual: Option<&F>,
     cx: &Ctx,
-) -> F {
+) -> Result<F, String> {
     if cx.int8 && i8_ok(conv, x.w) && cx.gpu.borrow().is_none() {
-        if hmx::eligible(x, conv) && cx.hmx.borrow().is_some() {
-            match hmx::run(x, owned, Some(norm), conv, residual, cx) {
-                Ok(y) => {
-                    cx.hmx_calls.set(cx.hmx_calls.get() + 1);
-                    return y;
-                }
-                Err(e) => {
-                    cx.hmx.take();
-                    cx.hmx_error.replace(Some(e));
-                }
-            }
+        if hmx::eligible(x, conv, cx) && cx.hmx.borrow().is_some() {
+            let y = hmx::run(x, owned, Some(norm), conv, residual, cx)?;
+            cx.hmx_calls.set(cx.hmx_calls.get() + 1);
+            return Ok(y);
         }
         if x.h >= 128 && x.n() >= 1 << 22 {
-            return packed_bands(x, owned, norm, conv, residual, cx);
+            return Ok(packed_bands(x, owned, norm, conv, residual, cx));
         }
         let q = quantize(x, Some(norm), cx);
         let o = conv_i8(conv, &q, false, residual, cx);
         q.release(cx);
-        return o;
+        return Ok(o);
     }
     if !owned && !cx.wino && x.h > 64 && residual.is_none() {
-        return striped(x, norm, conv, cx, 32);
+        return Ok(striped(x, norm, conv, cx, 32));
     }
-    if owned {
+    Ok(if owned {
         group_norm_inplace(x, norm, true, cx);
         conv_f32(conv, x, false, residual, cx)
     } else {
@@ -2198,7 +2196,7 @@ fn norm_conv(
         let o = conv_f32(conv, &hn, false, residual, cx);
         cx.pool.give(hn.d);
         o
-    }
+    })
 }
 
 // Reuse the residual plane as the output. Only h needs halos because
@@ -2316,46 +2314,36 @@ fn upsample_halos_match_full_residual() {
         conv2: conv(4, 4, 3),
         shortcut: Some(conv(8, 4, 1)),
     };
-    let full = resblock(&b, upsample_conv(&up, input(), &cx), &cx);
+    let full = resblock(&b, upsample_conv(&up, input(), &cx).unwrap(), &cx).unwrap();
     let striped = upsample_block(&up, input(), &b, &cx);
     assert_eq!(full.data(), striped.data());
 }
-fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> F {
-    let profile = b.shortcut.is_some()
-        && cx.hmx.borrow().is_some()
-        && std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1");
+fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> Result<F, String> {
+    let profile = b.shortcut.is_some() && cx.hmx.borrow().is_some() && cx.profile;
     let start = profile.then(Instant::now);
     let before = cx.hmx_calls.get();
-    let mut h = norm_conv(&mut x, false, &b.norm1, &b.conv1, None, cx);
+    let mut h = norm_conv(&mut x, false, &b.norm1, &b.conv1, None, cx)?;
     if let Some(start) = start.filter(|_| cx.hmx_calls.get() == before) {
         eprintln!("vae_transition conv_us={}", start.elapsed().as_micros());
     }
     if !cx.int8 && !cx.wino && x.n() >= (1 << 26) && b.shortcut.is_none() {
-        return finish_stripes(b, h, x, cx);
+        return Ok(finish_stripes(b, h, x, cx));
     }
     let out = match &b.shortcut {
         Some(sc) => {
             let start = profile.then(Instant::now);
             let before = cx.hmx_calls.get();
-            let scx = if cx.hmx.borrow().is_some() && hmx::eligible(&x, sc) {
-                match hmx::run(&mut x, true, None, sc, None, cx) {
-                    Ok(o) => {
-                        cx.hmx_calls.set(before + 1);
-                        o
-                    }
-                    Err(e) => {
-                        cx.hmx.take();
-                        cx.hmx_error.replace(Some(e));
-                        conv_f32(sc, &x, false, None, cx)
-                    }
-                }
+            let scx = if cx.hmx.borrow().is_some() && hmx::eligible(&x, sc, cx) {
+                let o = hmx::run(&mut x, true, None, sc, None, cx)?;
+                cx.hmx_calls.set(before + 1);
+                o
             } else {
                 conv_f32(sc, &x, false, None, cx)
             };
             if let Some(start) = start.filter(|_| cx.hmx_calls.get() == before) {
                 eprintln!("vae_transition shortcut_us={}", start.elapsed().as_micros());
             }
-            let o = norm_conv(&mut h, true, &b.norm2, &b.conv2, Some(&scx), cx);
+            let o = norm_conv(&mut h, true, &b.norm2, &b.conv2, Some(&scx), cx)?;
             if cx.hmx.borrow().is_some() && scx.d.capacity() <= 1 << 27 {
                 cx.hmx_spare.replace(Some(scx.d));
             } else {
@@ -2363,7 +2351,7 @@ fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> F {
             }
             o
         }
-        None => norm_conv(&mut h, true, &b.norm2, &b.conv2, Some(&x), cx),
+        None => norm_conv(&mut h, true, &b.norm2, &b.conv2, Some(&x), cx)?,
     };
     cx.pool.give(h.d);
     // Alternate residual and output storage at one resolution. At most one
@@ -2373,7 +2361,7 @@ fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> F {
     } else {
         cx.pool.give(x.d);
     }
-    out
+    Ok(out)
 }
 
 fn attn_block(a: &Attn, x: F, cx: &Ctx) -> F {
@@ -2397,25 +2385,18 @@ fn attn_block(a: &Attn, x: F, cx: &Ctx) -> F {
 }
 
 /// Nearest x2 upsampling + 3x3 convolution, fused.
-fn upsample_conv(conv: &Conv, mut x: F, cx: &Ctx) -> F {
+fn upsample_conv(conv: &Conv, mut x: F, cx: &Ctx) -> Result<F, String> {
     cx.hmx_spare.take();
     if cx.int8
-        && hmx::eligible(&x, conv)
+        && hmx::eligible(&x, conv, cx)
         && cx.hmx.borrow().is_some()
         && cx.gpu.borrow().is_none()
-        && std::env::var("OXE_VAE_HMX").as_deref() != Ok("resnet")
+        && !cx.hmx_resnet
     {
-        match hmx::run(&mut x, false, None, conv, None, cx) {
-            Ok(o) => {
-                cx.hmx_calls.set(cx.hmx_calls.get() + 1);
-                cx.pool.give(x.d);
-                return o;
-            }
-            Err(e) => {
-                cx.hmx.take();
-                cx.hmx_error.replace(Some(e));
-            }
-        }
+        let o = hmx::run(&mut x, false, None, conv, None, cx)?;
+        cx.hmx_calls.set(cx.hmx_calls.get() + 1);
+        cx.pool.give(x.d);
+        return Ok(o);
     }
     let o = if cx.int8 && i8_ok(conv, x.w) {
         let q = quantize(&x, None, cx);
@@ -2426,7 +2407,7 @@ fn upsample_conv(conv: &Conv, mut x: F, cx: &Ctx) -> F {
         conv_f32(conv, &x, true, None, cx)
     };
     cx.pool.give(x.d);
-    o
+    Ok(o)
 }
 
 pub(super) struct DecodeOptions<'a> {
@@ -2457,12 +2438,7 @@ impl VaeDecoder {
         );
         cx.hmx.replace(options.hmx);
         cx.par.cancel = self.cancel.clone();
-        let check = || {
-            if let Some(e) = cx.hmx_error.take() {
-                return Err(e);
-            }
-            cx.par.check().map_err(|e| e.to_string())
-        };
+        let check = || cx.par.check().map_err(|e| e.to_string());
         check()?;
         if options.vulkan && !cx.wino {
             cx.gpu.replace(Some(if cx.int8 {
@@ -2507,14 +2483,14 @@ impl VaeDecoder {
         };
         tm.push("conv_in", t0);
         let t0 = Instant::now();
-        x = resblock(&self.mid1, x, &cx);
+        x = resblock(&self.mid1, x, &cx)?;
         tm.push("mid_resnet_1", t0);
         let t0 = Instant::now();
         check()?;
         x = attn_block(&self.mid_attn, x, &cx);
         tm.push("mid_attn", t0);
         let t0 = Instant::now();
-        x = resblock(&self.mid2, x, &cx);
+        x = resblock(&self.mid2, x, &cx)?;
         tm.push("mid_resnet_2", t0);
         let out = 'decode: {
             let mut fused = false;
@@ -2522,7 +2498,7 @@ impl VaeDecoder {
                 let t0 = Instant::now();
                 for b in level.blocks.iter().skip(usize::from(fused)) {
                     check()?;
-                    x = resblock(b, x, &cx);
+                    x = resblock(b, x, &cx)?;
                 }
                 tm.push(&format!("up_level{li}_resnets ({}x{})", x.h, x.w), t0);
                 if li == 0 && options.stream && !cx.wino {
@@ -2539,7 +2515,7 @@ impl VaeDecoder {
                     x = if let Some(b) = next.filter(|_| fused) {
                         upsample_block(up, x, b, &cx)
                     } else {
-                        upsample_conv(up, x, &cx)
+                        upsample_conv(up, x, &cx)?
                     };
                     tm.push(&format!("up_level{li}_upsample_conv"), t0);
                 }
@@ -2669,7 +2645,7 @@ pub fn encode_mean(
         if (b.conv1.cin, b.conv2.cout) != (x.c, out) {
             return Err(format!("invalid {key}"));
         }
-        Ok(resblock(&b, x, &cx))
+        resblock(&b, x, &cx)
     };
     let mut x = conv_f32(&base, &input, false, None, &cx);
     for (l, c) in [ch, 2 * ch, mid, mid].into_iter().enumerate() {

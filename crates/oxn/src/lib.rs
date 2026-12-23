@@ -1059,7 +1059,8 @@ pub const W8A8_F_W4: u32 = 0x20;
 pub const W8A8_F_RELU2T16: u32 = 0x40;
 /// Unsigned zero-point-zero tiled activations (3-pass `K_blk <= 256`; 2-pass `K_blk <= 1024` with safe shift).
 pub const W8A8_F_X_NONNEG: u32 = 0x80;
-pub const W8A8_F_KNOWN: u32 = 0xff;
+pub const W8A8_F_WEIGHT_OUTER: u32 = 0x100;
+pub const W8A8_F_KNOWN: u32 = 0x1ff;
 #[allow(dead_code)]
 const W8A8_LUT_PAD: usize = 63488;
 pub const W8A8_AUX_OFF: usize = 13;

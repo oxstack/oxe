@@ -897,7 +897,7 @@ impl AttnStore {
     // SAFETY: each (plane,head,token) must have one exclusive producer.
     unsafe fn put_hmx(&self, buf: &AlignedBytes, plane: usize, head: usize, t: usize, row: &[f32]) {
         assert!(plane < 3 && head < 24 && t < self.n && row.len() == 128);
-        let stride = if self.n == 4608 && plane != 0 {
+        let stride = if buf.len() == 24 * self.n * (256 + 2 * 136) && plane != 0 {
             136
         } else {
             256
@@ -1969,6 +1969,21 @@ impl<'p> FastModel<'p> {
             .unwrap_or_else(|e| panic!("npu linear failed: {e}"))
     }
 
+    fn full_image_rows(&self, ul: &UnitLinear, n: usize) -> bool {
+        let (Some(nl), Some(ctx)) = (&ul.npu, &self.npu) else {
+            return false;
+        };
+        matches!(n, 4096 | 4608)
+            && nl.image_columns(0).is_some()
+            && ctx.act_bytes() >= 2 * n * nl.k
+            && ctx.out_bytes() >= 2 * n * 9216
+            && nl.blobs.iter().all(|b| b.nt == 288)
+            && ul
+                .units
+                .iter()
+                .all(|u| u.rg.start * G / 9216 == (u.rg.end * G - 1) / 9216)
+    }
+
     /// `run_units` for either path. On the accelerator: one run, then the outputs are delivered to
     /// the same sinks in the same (unit, token) contract, on the CPU pool.
     fn run_units_any<F>(&self, ul: &UnitLinear, act: &ActBuf, n: usize, scratch_len: usize, sink: F)
@@ -1989,6 +2004,44 @@ impl<'p> FastModel<'p> {
             );
         };
         let t_all = Instant::now();
+        if self.full_image_rows(ul, n) {
+            // Pack X once. Each slab spans complete attention heads or MLP pairs.
+            // Consume it before the next synchronous command reuses Y.
+            for (i, blob) in nl.blobs.iter().enumerate() {
+                let part = nl.image_columns(i).unwrap();
+                let start = blob.ot0 as usize * 32 / G;
+                let end = start + part.o / G;
+                let units = ul
+                    .units
+                    .iter()
+                    .filter(|u| u.rg.start >= start && u.rg.end <= end)
+                    .map(|u| Unit {
+                        kind: u.kind,
+                        rg: u.rg.start - start..u.rg.end - start,
+                    })
+                    .collect();
+                let local = UnitLinear {
+                    units,
+                    mlp_unit: ul.mlp_unit,
+                    w: None,
+                    npu: None,
+                    fused_gate: false,
+                };
+                let out = self.npu_run(&part, act);
+                self.deliver_units(
+                    &local,
+                    &part,
+                    out,
+                    n,
+                    scratch_len,
+                    act.audit.as_ref(),
+                    &sink,
+                );
+            }
+            clk_add(&self.clk.units, t_all);
+            self.note_rows(n, 0, 0.);
+            return;
+        }
         match self.split_of(ul.npu.as_ref(), n) {
             None => {
                 let out = self.npu_run(nl, act);
@@ -2340,7 +2393,7 @@ impl<'p> FastModel<'p> {
         store: &AttnStore,
     ) {
         let (h, hd) = (self.hidden, self.hd);
-        if self.npu.is_some() && n_s > self.panel_rows() {
+        if self.npu.is_some() && n_s > self.panel_rows() && !self.full_image_rows(&st.qkv, n_s) {
             for (i, rows) in x
                 .chunks(balanced_panel(n_s, self.panel_rows()) * h)
                 .enumerate()
@@ -2424,11 +2477,13 @@ impl<'p> FastModel<'p> {
         // SAFETY: Q/K/V producers have joined and no writer runs during dispatch.
         let src = unsafe { std::slice::from_raw_parts(src.as_ptr(), src.len()) };
         let ctx = self.npu.as_ref().unwrap();
+        let q8 = src.len() == 24 * store.n * (256 + 2 * 136);
         let pair = double
+            .filter(|_| q8)
             .and_then(|d| Some((d.txt.proj.npu.as_ref()?, d.img.proj.npu.as_ref()?)))
             .filter(|(t, i)| ctx.supports_batch() && t.kc == 3072 && i.kc == 3072);
         let n = store.n;
-        let q8 = n == 4608;
+
         let stride = n * if q8 { 136 } else { 128 };
         let kv_bytes = 24 * stride * if q8 { 1 } else { 2 };
         let mut cached = None;
@@ -2441,7 +2496,15 @@ impl<'p> FastModel<'p> {
             } else {
                 (n - start).min(1536)
             };
-            let buf = ctx.act_buf_info(session, 0).unwrap();
+            // FP16 KV occupies 54 MiB. Use the free 108 MiB projection
+            // mapping for Q and KV, returning the panel into activation zero.
+            let activation = ctx.act_buf_info(session, 0).unwrap();
+            let output = ctx.out_buf_info(session).unwrap();
+            let (buf, target) = if q8 {
+                (activation, output)
+            } else {
+                (output, activation)
+            };
             const Q_BYTES: usize = 1536 * 3072 * 2;
             let len = Q_BYTES + 2 * kv_bytes;
             assert!(len <= buf.len);
@@ -2471,7 +2534,6 @@ impl<'p> FastModel<'p> {
             if q8 {
                 flags |= oxn::AttnFlags::KV_Q8;
             }
-            let target = ctx.out_buf_info(session).unwrap();
             let mut args = oxn::AttnParams {
                 q_slot: buf.slot,
                 kv_slot: buf.slot,
@@ -2634,14 +2696,19 @@ impl<'p> FastModel<'p> {
         let mut x2 = (panel == n)
             .then(|| self.act_for(sb.lin2.npu.as_ref(), 1, panel, h + mlp, self.cfg.chunk2));
         clk_add(&self.clk.alloc, t_al);
-        for (i, rows) in x.chunks(panel * h).enumerate() {
+        let first_panel = if self.full_image_rows(&sb.lin1, n) {
+            n
+        } else {
+            panel
+        };
+        for (i, rows) in x.chunks(first_panel * h).enumerate() {
             let count = rows.len() / h;
             let x1 = self.act_for(sb.lin1.npu.as_ref(), 0, count, h, self.cfg.chunk1);
             norm_mod_quant(self.pool, &self.clk, rows, count, h, shift, scale, &x1);
             let u_len = sb.lin1.mlp_unit;
             let pe_w = (hd / 2) * 4;
             self.run_units_any(&sb.lin1, &x1, count, hd.max(u_len), |kind, t, row, vals| {
-                let t = i * panel + t;
+                let t = i * first_panel + t;
                 // SAFETY: every (unit, token) is delivered exactly once (`Share`); MLP unit u
                 // covers whole chunks of columns h + u*U.. of token t.
                 unsafe {
@@ -2771,21 +2838,23 @@ impl DitBackend for FastModel<'_> {
             .take()
             .filter(|s| s.n == n)
             .unwrap_or_else(|| AttnStore::new(self.heads, hd, n, self.cfg.attn_prec));
+        let attn_mode = std::env::var("OXE_KLEIN_ATTN");
+        let fp16 = attn_mode.as_deref() == Ok("f16");
         if store.hmx.is_none()
             && self.heads == 24
             && hd == 128
             && n_txt == 512
             && n == 4608
-            && std::env::var("OXE_KLEIN_ATTN").as_deref() == Ok("1")
+            && (fp16 || attn_mode.as_deref() == Ok("1"))
             && self.npu.as_ref().is_some_and(|c| {
                 c.supports_attn_v2()
                     && c.act_bytes() >= 48 << 20
-                    && c.out_bytes() >= 9 << 20
+                    && c.out_bytes() >= (if fp16 { 63 } else { 9 }) << 20
                     && c.cpu_rows_pct() == 0
                     && !c.audit_on()
             })
         {
-            let kv = if n == 4608 { 136 } else { 256 };
+            let kv = if fp16 { 256 } else { 136 };
             store.hmx = Some(AlignedBytes::zeroed(24 * n * (256 + 2 * kv)));
         }
         let mut attn = vec![0.; n * h];

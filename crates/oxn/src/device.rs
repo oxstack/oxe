@@ -842,7 +842,7 @@ impl Device {
             return 0;
         };
         self.caps = Some(rsp.v[4]);
-        self.vae_band_v1 = rsp.v[5] == 0x56414502;
+        self.vae_band_v1 = rsp.v[5] == 0x56414504;
         *LIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner()) = self.caps;
         rsp.v[4]
     }

@@ -4,7 +4,103 @@ Preview measurements on Snapdragon X Elite with Hexagon v73 and Adreno X1-85.
 These results do not qualify a new default. Strict mode keeps the existing
 decoder. Both experimental switches default to off.
 
-## Folded HMX routing
+## Round 2 preview
+
+Snapdragon X Elite, Hexagon v73, Klein Q8, 1024², seed 1729.
+All device trials ran attended with `MemorySwapMax=0`. The speed and
+text gates remain open. Strict and default routing are unchanged.
+
+The new band command checks both mapped spans and admits at most 32 bands.
+It retains one filter and its correction tables in VTCM per batch. When a
+second center plane fits, UDMA fetches the next band during the first
+output row. The shifted views remain shared. Small frames can complete in
+one RPC. Larger frames use several batches without new CMA allocations.
+A shortcut omits both halos from the range, pack and DMA. Even an already
+completed shortcut descriptor gets a hardware fence before HMX reads.
+
+`OXE_VAE_HMX=hvx` adds the per-band scale products and bias after the input
+plane. Pool workers reconstruct signed 24-bit results in VTCM, apply the
+affine transform and write FP16 NHWC rows. Only the two-byte results cross
+DDR. The second center plane needs 2048-byte alignment even when the
+metadata occupies only 1024 bytes. The attended identity-filter probe
+checks signed dots, per-channel bias, pixel order and alternating bands.
+The host still handles residuals, global FP64 statistics, normalization,
+SiLU, packing and phase interleave. Feature maps return to the host between
+convolutions. Mid attention remains on CPU.
+
+The DiT path uses FP16 activation and output mappings. The 4608 × 3072
+input takes 27 MiB. The 4608 × 27648 output takes 243 MiB. A two-pass
+accumulator readout still returns FP16. With `OXE_KLEIN_CERTIFIED=1` and
+`OXE_KLEIN_WEIGHT_OUTER=1`, the image QKV and single-block first projections
+pack their inputs once. Each 9216-column slab uses at most 81 MiB and
+preserves complete heads and MLP pairs. The weight-stationary DSP loop
+holds the column block across row blocks when feasible. It repeats
+activation preparation for each column block. The single-block second
+projection and double-block MLP still use row panels. No measured DDR
+counter supports a threefold traffic reduction.
+
+`OXE_KLEIN_ATTN=f16` stages FP16 K and V plus one 1536-query panel in
+63 MiB of the free projection mapping and returns attention into activation
+zero. The separate projection follows after attention. This avoids
+overwriting KV between panels.
+
+### Klein 1024² paired fast quality
+
+Each row compares the candidate with CPU decode of the same latent.
+The columns give RGB PSNR and worst patch PSNR in dB. The initial batch
+trial preceded DMA overlap. The HVX trial includes overlap and FP16 readout.
+
+| Case | Round 1 | Round 2 batched | Round 2 HVX | Round 2 OCR |
+|---|---:|---:|---:|---|
+| MARKET 247 | 48.60 / 42.11 | 48.61 / 42.13 | 48.62 / 41.90 | Exact target |
+| 38.95 | 52.49 / 48.74 | 52.50 / 48.74 | 52.50 / 48.84 | Both empty, veto |
+| Portrait | 49.22 / 42.96 | 49.25 / 42.99 | 49.24 / 42.80 | — |
+| Lattice | 45.87 / 40.67 | 45.88 / 40.78 | 45.86 / 40.92 | — |
+| Gradient | 50.56 / 45.55 | 50.57 / 45.64 | 50.56 / 45.30 | — |
+| OPEN 24 | 48.85 / 46.49 | 48.85 / 46.60 | 48.86 / 46.34 | Different, veto |
+
+Mean image PSNR was 49.27 dB in Round 1, 49.28 dB with batching and
+49.27 dB with HVX. Empty transcripts now fail parity.
+
+### Warm storefront timing
+
+Single samples, second request with a prompt hit. Fast uses four steps
+and turbo uses three. DiT time sums the step durations. Some builds ran
+during the first batch trials. These results do not establish a repeatable
+speedup. Each warm route kept all 80 W8A8 linears resident in 23 slots.
+
+| Mode and VAE | DiT s | VAE s | Total s | DiT bind ms |
+|---|---:|---:|---:|---:|
+| Fast Round 1 | 24.881 | 3.659 | 28.574 | 0.271 |
+| Fast batched | 25.574 | 3.207 | 28.815 | 0.281 |
+| Fast HVX | 24.942 | 3.318 | 28.295 | 0.272 |
+| Turbo Round 1 | 18.829 | 3.551 | 22.414 | — |
+| Turbo batched | 18.707 | 3.539 | 22.281 | 0.288 |
+| Turbo HVX | 18.691 | 3.296 | 22.021 | 0.288 |
+
+Warm fast RPC wait fell from 188.7 ms to 10.7 ms with batching.
+The 33 convolutions used 566.5 ms of device time in that run.
+
+### DiT trials
+
+These fast storefront comparisons use the Round 2 batched image as
+reference. They test changes to the generated latent as well as decode.
+The paired VAE check alone cannot detect DiT drift.
+
+| Trial | DiT s | RGB / worst patch dB | Target line |
+|---|---:|---:|---|
+| Certified only | 22.384 | 21.29 / 9.60 | Exact |
+| Certified with weight-outer scheduling | 38.292 | 21.29 / 9.60 | Exact |
+| FP16 HMX attention | 26.355 | 18.21 / 5.76 | Exact |
+
+Certified packing alone and certified packing with weight-outer scheduling
+produced byte-identical PNGs. Scheduling increased step time. The large
+image difference was already present with certified packing alone.
+All three DiT trials failed the numerical gate. The fast HVX warm image
+matched its paired candidate byte for byte. The HVX path spent 826.0 ms
+on device, 545.3 ms on host unpack and 20.2 ms on RPC wait.
+
+## Round 1 folded HMX routing
 
 The full decoder sends 26 equal-channel convolutions, two channel
 reductions, two pointwise shortcuts and three folded upsampling convolutions
@@ -22,7 +118,7 @@ range reduction revisions. The PSNR thresholds remained unchanged.
 | OPEN 24 | 48.85 / 46.49 | Different |
 
 Mean per-image PSNR was 49.27 dB. The lattice fell below the additional
-47 dB goal. The price pair passed zero delta with no text recognized.
+47 dB goal. The price pair produced two empty transcripts. Round 2 vetoes this case.
 For OPEN 24 the two OCR failures differed. The exact trimmed transcripts
 are in reference and candidate order.
 
@@ -163,7 +259,7 @@ single latent twice and rejects zero dispatches. Its total includes both
 decoders. Use indices 0 through 5 for the five strata plus the second sign.
 The gate command takes two PNG paths, the index and the mode. It emits the
 two OCR transcripts and separates exact target-line recognition from
-transcript equality. Two empty results from successful OCR count as zero delta only. A missing OCR engine cannot pass a text case.
+transcript equality. Two empty results or a missing OCR engine fail a text case.
 
 ## Earlier quality trials
 
@@ -185,8 +281,7 @@ HMX paths, measured during development across buffer-reuse revisions.
 
 Both routes cleared 45 / 40 on each image. The storefront had an exact
 `MARKET 247` line on both sides. The expanded price-label pair returned
-two empty strings, which pass the zero-delta rule but demonstrate no
-recognition. The expanded OPEN 24 pair produced different transcripts.
+two empty strings, which fail the current recognition gate. The expanded OPEN 24 pair produced different transcripts.
 Here are the exact trimmed sparse-text outputs for that pair, encoded as
 JSON strings in reference and candidate order.
 

@@ -2,12 +2,9 @@
 use super::*;
 use oxn::linear::VaeBand;
 
-pub(super) fn eligible(x: &F, c: &Conv) -> bool {
+pub(super) fn eligible(x: &F, c: &Conv, cx: &Ctx) -> bool {
     let same = c.k == 3 && c.cout == x.c;
-    let reduce = matches!(c.k, 1 | 3)
-        && x.c >= 256
-        && c.cout == x.c / 2
-        && std::env::var("OXE_VAE_HMX").as_deref() != Ok("resnet");
+    let reduce = matches!(c.k, 1 | 3) && x.c >= 256 && c.cout == x.c / 2 && !cx.hmx_resnet;
     (same || reduce)
         && c.cin == x.c
         && matches!(x.c, 128 | 256 | 512)
@@ -23,16 +20,15 @@ fn filter(conv: &Conv, folded: bool) -> Result<(Vec<u8>, Vec<f32>), String> {
     let taps = if folded { 4 } else { conv.k * conv.k };
     let mut bytes = vec![0; (taps * k + 24) * n];
     let mut scales = Vec::with_capacity(n);
-    let packed = if folded {
-        conv.packed_up()
-    } else {
-        conv.packed()
-    };
+    let up = folded.then(|| conv.folded_up());
     for oc in 0..n {
-        let src = &packed[(oc / GC) * taps * k * GC..][..taps * k * GC];
+        let weight = |i: usize| match &up {
+            Some(f) => f[oc * taps * k + i],
+            None => conv.w[(oc * k + i % k) * taps + i / k],
+        };
         let mut peak = 0f32;
-        for row in src.as_chunks::<GC>().0 {
-            let v = row[oc % GC];
+        for i in 0..taps * k {
+            let v = weight(i);
             if !v.is_finite() {
                 return Err("nonfinite convolution weight".into());
             }
@@ -41,8 +37,8 @@ fn filter(conv: &Conv, folded: bool) -> Result<(Vec<u8>, Vec<f32>), String> {
         let scale = peak.max(1e-20) / 127.;
         let mut sum = 0i32;
         let mut l1 = 0i32;
-        for (i, row) in src.as_chunks::<GC>().0.iter().enumerate() {
-            let q = (row[oc % GC] / scale).round_ties_even() as i8;
+        for i in 0..taps * k {
+            let q = (weight(i) / scale).round_ties_even() as i8;
             let j = (oc / 32 * taps * k + i) / 4 * 128 + oc % 32 * 4 + i % 4;
             bytes[j] = q as u8;
             sum += i32::from(q);
@@ -206,10 +202,11 @@ pub(super) fn run(
     let folded = kind == VaeBand::Folded;
     let factor = if folded { 2 } else { 1 };
     let (k, w, h, n) = (x.c, x.w, x.h, conv.cout);
-    assert!(eligible(x, conv) && (!owned || matches!(kind, VaeBand::Same | VaeBand::Shortcut)));
+    assert!(eligible(x, conv, cx) && (!owned || matches!(kind, VaeBand::Same | VaeBand::Shortcut)));
     let pitch = w * k;
     let out_pitch = w * n;
     let rows = kind.rows(pitch);
+    let skip = usize::from(kind == VaeBand::Shortcut);
     if conv.hmx_filter.get().is_none() {
         let _ = conv.hmx_filter.set(filter(conv, folded)?);
     }
@@ -238,131 +235,215 @@ pub(super) fn run(
     let mut device_us = 0u64;
     let mut ctx = cx.hmx.borrow_mut();
     let dev = ctx.as_deref_mut().ok_or("missing VAE session")?;
-    for y in (0..h).step_by(rows) {
-        let norm_start = Instant::now();
-        // The previous output may already have overwritten row y-1.
-        // Retain both normalized halo rows and recompute their contribution
-        // to the new band scale before quantization.
-        if y != 0 && co.is_some() {
-            normed.copy_within(rows * pitch..(rows + 2) * pitch, 0);
-        }
-        let max = AtomicUsize::new(0);
-        let ptr = SendPtr(normed.as_mut_ptr());
-        cx.par.run(rows + 2, &|r| {
-            let src = || &x.data()[(y + r - 1) * pitch..][..pitch];
-            let padding = y + r == 0 || y + r > h;
-            let values = if let Some(co) = &co {
-                // SAFETY: one complete normalized row belongs to each task.
-                let dst =
-                    unsafe { std::slice::from_raw_parts_mut(ptr.pointer().add(r * pitch), pitch) };
-                if padding {
-                    dst.fill(0.);
-                    return;
-                }
-                if y == 0 || r >= 2 {
-                    // SAFETY: equal-sized, disjoint rows with k channels and whole-frame coefficients.
-                    let peak = unsafe {
-                        gn_apply_inner::<true>(src().as_ptr(), dst.as_mut_ptr(), pitch, k, co, true)
-                    };
-                    max.fetch_max(peak as usize, Ordering::Relaxed);
-                    return;
-                }
-                &*dst
-            } else {
-                // Nearest-neighbor repetition leaves the peak unchanged.
-                if padding {
-                    return;
-                }
-                src()
-            };
-            // Positive IEEE bit patterns sort as integers, including NaN
-            // above infinity. Every row is checked before quantizing.
-            let peak = values.iter().map(|x| x.abs().to_bits()).max().unwrap();
-            max.fetch_max(peak as usize, Ordering::Relaxed);
-        });
-        cx.par.check().map_err(|e| e.to_string())?;
-        let peak = f32::from_bits(max.into_inner() as u32);
-        if !peak.is_finite() {
-            return Err("invalid VAE activation range".into());
-        }
-        let scale = peak.max(1e-20) / 127.;
-        norm_time += norm_start.elapsed();
+    let half = cx.hmx_half;
+    let meta = usize::from(half) * 8 * scales.len();
+    let wire = (3 - usize::from(half)) * out_pitch;
+    let mut first = 0;
+    while first < h {
+        let band_scales = RefCell::new(Vec::with_capacity(32));
         let mut prepared = None;
         let mut consumed = None;
-        let issued = Instant::now();
+
         // The callbacks are sequential. Release the shared source borrow
         // after packing and obtain the output pointer only after the RPC.
         // For a halving shortcut the write ends at (y+rows)/2 input rows,
         // strictly before the next band's first halo at y+rows-1.
         let source = RefCell::new(&mut *x);
-        device_us += u64::from(dev.vae_band(
-            w,
+        let (us, count) = dev.vae_band(
+            (w, (h - first) / rows, half),
             k,
             kind,
-            (y == 0).then_some(weights.as_slice()),
+            (first == 0).then_some(weights.as_slice()),
             |input| {
                 let input_plane = source.borrow();
-                let raw = co.is_none().then(|| input_plane.data());
-                let ptr = SendPtr(input.as_mut_ptr());
-                cx.par.run(rows + 2, &|r| {
-                    let row_ptr = ptr.pointer();
-                    // SAFETY: each task packs its disjoint row before DMA.
-                    let dst =
-                        unsafe { std::slice::from_raw_parts_mut(row_ptr.add(r * pitch), pitch) };
-                    if let Some(src) = raw {
-                        if y + r == 0 || y + r > h {
-                            dst.fill(128);
-                        } else {
-                            let off = (y + r - 1) * pitch;
-                            pack_row(&src[off..][..pitch], dst, k, scale.recip());
-                        }
-                    } else {
-                        pack_row(&normed[r * pitch..][..pitch], dst, k, scale.recip());
+                let x = &**input_plane;
+                for (index, input) in input
+                    .chunks_exact_mut((rows + 2) * pitch + meta)
+                    .enumerate()
+                {
+                    let y = first + index * rows;
+                    let norm_start = Instant::now();
+                    // The previous output may already have overwritten row y-1.
+                    // Retain both normalized halo rows and recompute their contribution
+                    // to the new band scale before quantization.
+                    if y != 0 && co.is_some() {
+                        normed.copy_within(rows * pitch..(rows + 2) * pitch, 0);
                     }
-                });
+                    let max = AtomicUsize::new(0);
+                    let ptr = SendPtr(normed.as_mut_ptr());
+                    cx.par.run(rows + 2 - 2 * skip, &|r| {
+                        let r = r + skip;
+                        let src = || &x.data()[(y + r - 1) * pitch..][..pitch];
+                        let padding = y + r == 0 || y + r > h;
+                        let values = if let Some(co) = &co {
+                            // SAFETY: one complete normalized row belongs to each task.
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(ptr.pointer().add(r * pitch), pitch)
+                            };
+                            if padding {
+                                dst.fill(0.);
+                                return;
+                            }
+                            if y == 0 || r >= 2 {
+                                // SAFETY: equal-sized, disjoint rows with k channels and whole-frame coefficients.
+                                let peak = unsafe {
+                                    gn_apply_inner::<true>(
+                                        src().as_ptr(),
+                                        dst.as_mut_ptr(),
+                                        pitch,
+                                        k,
+                                        co,
+                                        true,
+                                    )
+                                };
+                                max.fetch_max(peak as usize, Ordering::Relaxed);
+                                return;
+                            }
+                            &*dst
+                        } else {
+                            // Nearest-neighbor repetition leaves the peak unchanged.
+                            if padding {
+                                return;
+                            }
+                            src()
+                        };
+                        // Positive IEEE bit patterns sort as integers, including NaN
+                        // above infinity. Every row is checked before quantizing.
+                        let peak = values.iter().map(|x| x.abs().to_bits()).max().unwrap();
+                        max.fetch_max(peak as usize, Ordering::Relaxed);
+                    });
+                    cx.par.check().map_err(|e| e.to_string())?;
+                    let peak = f32::from_bits(max.into_inner() as u32);
+                    if !peak.is_finite() {
+                        return Err("invalid VAE activation range".into());
+                    }
+                    let scale = peak.max(1e-20) / 127.;
+                    norm_time += norm_start.elapsed();
+                    band_scales.borrow_mut().push(scale);
+                    let pack_start = Instant::now();
+                    if half {
+                        // Two aligned FP32 arrays follow the activation plane.
+                        let values = scales
+                            .iter()
+                            .map(|v| v * scale)
+                            .chain(conv.b.iter().copied().cycle());
+                        for (dst, v) in input[(rows + 2) * pitch..]
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(values)
+                        {
+                            dst.copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    let raw = co.is_none().then(|| input_plane.data());
+                    let ptr = SendPtr(input.as_mut_ptr());
+                    cx.par.run(rows + 2 - 2 * skip, &|r| {
+                        let r = r + skip;
+                        let row_ptr = ptr.pointer();
+                        // SAFETY: each task packs its disjoint row before DMA.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(row_ptr.add(r * pitch), pitch)
+                        };
+                        if let Some(src) = raw {
+                            if y + r == 0 || y + r > h {
+                                dst.fill(128);
+                            } else {
+                                let off = (y + r - 1) * pitch;
+                                pack_row(&src[off..][..pitch], dst, k, scale.recip());
+                            }
+                        } else {
+                            pack_row(&normed[r * pitch..][..pitch], dst, k, scale.recip());
+                        }
+                    });
+                    cx.par.check().map_err(|e| e.to_string())?;
+                    pack_time += pack_start.elapsed();
+                }
                 prepared = Some(Instant::now());
-                cx.par.check().map_err(|e| e.to_string())?;
                 Ok(())
             },
             |output| {
                 consumed = Some(Instant::now());
                 let mut plane = source.borrow_mut();
-                let ptr = SendPtr(if owned {
-                    plane.d.as_mut_ptr()
-                } else {
-                    d.as_mut_ptr()
-                });
-                cx.par.run(rows * factor, &|r| {
-                    let off = (y * factor + r) * out_pitch * factor;
-                    // SAFETY: each task owns one complete destination row.
-                    // Both horizontal phases are processed by that same task.
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(ptr.pointer().add(off), out_pitch * factor)
-                    };
-                    for dx in 0..factor {
-                        let phase = (r % factor) * factor + dx;
-                        let pos = (r * factor + dx) * 3 * out_pitch;
-                        unpack_row(
-                            &output[pos..][..3 * out_pitch],
-                            dst,
-                            &conv.b,
-                            &scales[phase * n..][..n],
-                            scale,
-                            residual.map(|s| &s.data()[off..][..out_pitch]),
-                            folded.then_some(dx),
-                        );
-                    }
-                });
+                for (index, output) in output
+                    .chunks_exact(wire * rows * factor * factor)
+                    .enumerate()
+                {
+                    let y = first + index * rows;
+                    let scale = band_scales.borrow()[index];
+                    let ptr = SendPtr(if owned {
+                        plane.d.as_mut_ptr()
+                    } else {
+                        d.as_mut_ptr()
+                    });
+                    cx.par.run(rows * factor, &|r| {
+                        let off = (y * factor + r) * out_pitch * factor;
+                        // SAFETY: each task owns one complete destination row.
+                        // Both horizontal phases are processed by that same task.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                ptr.pointer().add(off),
+                                out_pitch * factor,
+                            )
+                        };
+                        for dx in 0..factor {
+                            let phase = (r % factor) * factor + dx;
+                            let pos = (r * factor + dx) * wire;
+                            if half {
+                                // SAFETY: rpcmem starts aligned and every phase stride is
+                                // a multiple of 128 bytes. All u16 bit patterns are valid.
+                                assert!(output.as_ptr().cast::<u16>().is_aligned());
+                                let src = unsafe {
+                                    std::slice::from_raw_parts(
+                                        output[pos..][..wire].as_ptr().cast::<u16>(),
+                                        out_pitch,
+                                    )
+                                };
+                                if folded {
+                                    for (pixel, values) in
+                                        dst.chunks_exact_mut(2 * n).zip(src.chunks_exact(n))
+                                    {
+                                        oxn::tiles::halfs_to_f32s(
+                                            values,
+                                            &mut pixel[dx * n..][..n],
+                                        );
+                                    }
+                                } else {
+                                    oxn::tiles::halfs_to_f32s(src, dst);
+                                    if let Some(res) = residual {
+                                        for (v, r) in
+                                            dst.iter_mut().zip(&res.data()[off..][..out_pitch])
+                                        {
+                                            *v += r;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            unpack_row(
+                                &output[pos..][..3 * out_pitch],
+                                dst,
+                                &conv.b,
+                                &scales[phase * n..][..n],
+                                scale,
+                                residual.map(|s| &s.data()[off..][..out_pitch]),
+                                folded.then_some(dx),
+                            );
+                        }
+                    });
+                }
             },
-        )?);
+        )?;
+        first += count * rows;
+        device_us += u64::from(us);
         let ready = prepared.unwrap();
         let returned = consumed.unwrap();
-        pack_time += ready - issued;
+
         rpc_time += returned - ready;
         unpack_time += returned.elapsed();
         cx.par.check().map_err(|e| e.to_string())?;
     }
-    if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
+    if cx.profile {
         eprintln!(
             "vae_hmx width={w} channels={k} device_us={device_us} total_us={} weight_pack_us={} groupnorm_silu_us={} host_pack_us={} rpc_wait_us={} host_unpack_us={} factor={factor} kind={kind:?}",
             start.elapsed().as_micros(),
@@ -375,6 +456,7 @@ pub(super) fn run(
     }
     if owned {
         d = std::mem::take(&mut x.d);
+        d.truncate(h * out_pitch);
     }
     Ok(F {
         d,
@@ -443,6 +525,7 @@ mod tests {
             w[((n - 1) * k + 3) * kernel * kernel + kernel * kernel / 2] = 1.;
             let conv = Conv::new(w, vec![0.; n], n, k, kernel);
             let (buf, scales) = filter(&conv, folded).unwrap();
+            assert!(conv.wp.get().is_none() && conv.wup.get().is_none());
             let phases = if folded { 4 } else { 1 };
             let taps = if folded { 4 } else { kernel * kernel };
             assert_eq!(buf.len(), phases * n * (taps * k + 24));

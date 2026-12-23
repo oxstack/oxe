@@ -2929,7 +2929,12 @@ impl Backend for Emu {
                 a.k_blk, a.k
             ));
         }
-        if (a.flags & !W8A8_F_KNOWN) != 0 {
+        if (a.flags & !W8A8_F_KNOWN) != 0
+            || (a.flags & crate::W8A8_F_WEIGHT_OUTER != 0
+                && (a.k_blk != 512
+                    || a.flags & W8A8_F_FWHT64 == 0
+                    || a.flags & crate::W8A8_F_RELU2T16 != 0))
+        {
             return Err(format!("W8A8_FLAGS: unknown flags 0x{:x}", a.flags));
         }
         if a.shift_plus_1 > 9 {

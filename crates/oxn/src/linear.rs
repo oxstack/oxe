@@ -116,6 +116,7 @@ pub struct NpuLinear {
     pub blobs: Vec<NpuBlob>,
     pub(crate) fmt: DenseWFmt,
     certified_shift: Option<u32>,
+    weight_outer: bool,
 }
 
 impl NpuLinear {
@@ -140,8 +141,26 @@ impl NpuLinear {
         self.certified_shift
     }
 
+    /// One independently packed K-major slab, rebased to output column zero.
+    pub fn image_columns(&self, index: usize) -> Option<Self> {
+        if !self.weight_outer || self.k != self.kc {
+            return None;
+        }
+        let mut part = self.clone();
+        let mut blob = *self.blobs.get(index)?;
+        part.o = blob.nt as usize * 32;
+        blob.ot0 = 0;
+        part.blobs = vec![blob];
+        Some(part)
+    }
+
     fn readout(&self) -> Option<(u32, u32, u32)> {
         let (blk, flags, shift) = dense_readout(self.fmt)?;
+        let flags = if self.weight_outer {
+            flags | crate::W8A8_F_WEIGHT_OUTER
+        } else {
+            flags
+        };
         Some((blk, flags, self.certified_shift.map_or(shift, |s| s + 1)))
     }
 
@@ -2424,13 +2443,14 @@ impl NpuCtx {
     /// synchronous forwards. No extra mappings or changes to weight ownership.
     pub fn vae_band(
         &mut self,
-        width: usize,
+        dimensions: (usize, usize, bool),
         k: usize,
         kind: VaeBand,
         weights: Option<&[u8]>,
         prepare: impl FnOnce(&mut [u8]) -> Result<(), String>,
         consume: impl FnOnce(&[u8]),
-    ) -> Result<u32, String> {
+    ) -> Result<(u32, usize), String> {
+        let (width, remaining, half) = dimensions;
         let folded = kind == VaeBand::Folded;
         let reduce = matches!(kind, VaeBand::Reduce | VaeBand::Shortcut);
         let n = if reduce { k / 2 } else { k };
@@ -2460,9 +2480,11 @@ impl NpuCtx {
         let w = self.act_buf_info(session, 1)?;
         let y = self.out_buf_info(session)?;
         let rows = kind.rows(width * k);
-        let input = (rows + 2) * width * k;
-        let output = 3 * rows * width * n * phases;
-        if !b.be.supports_vae_band()
+        let input = (rows + 2) * width * k + usize::from(half) * 8 * phases * n;
+        let output = (3 - usize::from(half)) * rows * width * n * phases;
+        let count = remaining.min(32).min(a.len / input).min(y.len / output);
+        if count == 0
+            || !b.be.supports_vae_band()
             || a.len < input
             || w.len < phases * (taps * k + 24) * n
             || y.len < output
@@ -2473,7 +2495,7 @@ impl NpuCtx {
         // SAFETY: the owner is exclusively borrowed between completed forwards.
         // Both owned mappings were checked above and are disjoint from caller storage.
         unsafe {
-            prepare(std::slice::from_raw_parts_mut(a.ptr, input))?;
+            prepare(std::slice::from_raw_parts_mut(a.ptr, input * count))?;
             if let Some(weights) = weights {
                 std::ptr::copy_nonoverlapping(weights.as_ptr(), w.ptr, weights.len());
             }
@@ -2485,14 +2507,17 @@ impl NpuCtx {
                 w.slot,
                 y.slot,
                 width as u32,
-                k as u32 | ((kind as u32) << 16),
+                k as u32
+                    | ((kind as u32) << 16)
+                    | ((half as u32) << 23)
+                    | (((count - 1) as u32) << 24),
             ],
         )?;
         // SAFETY: the synchronous command drained output DMA into the checked plane.
         unsafe {
-            consume(std::slice::from_raw_parts(y.ptr, output));
+            consume(std::slice::from_raw_parts(y.ptr, output * count));
         }
-        Ok(us)
+        Ok((us, count))
     }
 
     /// Run between forwards without allocating or replacing any mapped buffers.
@@ -3539,6 +3564,7 @@ impl NpuCtx {
             blobs,
             fmt,
             certified_shift: None,
+            weight_outer: false,
         }))
     }
 
@@ -4542,7 +4568,18 @@ impl<'a> Q8PackBatch<'_, 'a> {
             }
             let rows = Q8LinearRows { q8, o, k, perm };
             let peak = AtomicUsize::new(0);
-            let mut placed = self.ctx.place_linear_fmt(
+            let outer = std::env::var("OXE_KLEIN_WEIGHT_OUTER").as_deref() == Ok("1")
+                && self.ctx.cpu_rows_pct() == 0
+                && k == 3072
+                && matches!(o, 9216 | 27648);
+            let previous = self.ctx.cfg.max_blob_bytes;
+            if outer {
+                self.ctx.cfg.max_blob_bytes = self
+                    .ctx
+                    .max_blob_bytes()
+                    .min(crate::w8a8_weight_bytes(9216, 3072, 512));
+            }
+            let placed = self.ctx.place_linear_fmt(
                 name,
                 o,
                 k,
@@ -4573,8 +4610,11 @@ impl<'a> Q8PackBatch<'_, 'a> {
                         None,
                     )
                 },
-            )?;
+            );
+            self.ctx.cfg.max_blob_bytes = previous;
+            let mut placed = placed?;
             if let Some(lin) = &mut placed {
+                lin.weight_outer = outer;
                 if let Some(sender) = self.sender {
                     // Closing the last job sender joins this matrix before certification.
                     let (done, rx) = std::sync::mpsc::sync_channel(1);
@@ -6223,6 +6263,87 @@ mod tests {
             }
         );
         assert!(lin.certified_shift().is_some());
+    }
+
+    #[test]
+    fn image_column_slabs_preserve_certified_output() {
+        let k = 512;
+        let o = 96;
+        let mut ctx = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            NpuConfig {
+                kc_max: 0,
+                ..emu_cfg(1 << 26, 2, WFmt::W8, crate::w8a8_weight_bytes(32, 512, 512))
+            },
+        )
+        .unwrap();
+        let rows = MatRows {
+            o,
+            k,
+            data: (0..k * o)
+                .map(|i| (i % 127) as f32 * 0.001 - 0.062)
+                .collect(),
+        };
+        let peak = AtomicUsize::new(0);
+        let mut lin = ctx
+            .place_linear_fmt(
+                "image",
+                o,
+                k,
+                DenseWFmt::W8A8 {
+                    k_blk: 512,
+                    fwht64: true,
+                    two_pass: false,
+                },
+                Some(0),
+                1,
+                |dst, kc, chunk, ot, threads, cpus| {
+                    pack_w8a8_rows_blob(
+                        dst,
+                        &rows,
+                        k,
+                        kc,
+                        512,
+                        false,
+                        true,
+                        chunk,
+                        ot,
+                        threads,
+                        cpus,
+                        Some(&peak),
+                        None,
+                    )
+                },
+            )
+            .unwrap()
+            .unwrap();
+        lin.certify_image(peak.into_inner());
+        assert_eq!(lin.blobs.len(), 3);
+        assert!(lin.image_columns(0).is_none());
+        let act = ctx.act(0, 0, 32, k, k).unwrap();
+        for r in 0..32 {
+            // SAFETY: each row is initialized once before any device read.
+            assert!(unsafe { act.put_checked(r, 0, &rows.data[r * k..][..k]) });
+        }
+        let read = |l: &NpuLinear| {
+            let out = ctx.run(l, &act).unwrap();
+            let mut result = vec![0.; l.o * 32];
+            for (i, row) in result.chunks_exact_mut(l.o).enumerate() {
+                // SAFETY: the whole output is copied before the next submission.
+                assert!(unsafe { out.row_checked(i, 0, row) });
+            }
+            result
+        };
+        let expected = read(&lin);
+        lin.weight_outer = true;
+        for i in 0..3 {
+            let slab = lin.image_columns(i).unwrap();
+            assert_eq!(slab.certified_shift(), lin.certified_shift());
+            let actual = read(&slab);
+            for (row, reference) in actual.chunks_exact(slab.o).zip(expected.chunks_exact(o)) {
+                assert_eq!(row, &reference[i * slab.o..][..slab.o]);
+            }
+        }
     }
 
     #[test]

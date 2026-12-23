@@ -59,7 +59,8 @@ enum {
 #define OXN_W8A8_F_W4      0x20u
 #define OXN_W8A8_F_RELU2T16 0x40u
 #define OXN_W8A8_F_X_NONNEG 0x80u /* unsigned tiled X with zero point 0 */
-#define OXN_W8A8_F_KNOWN    0xffu
+#define OXN_W8A8_F_WEIGHT_OUTER 0x100u
+#define OXN_W8A8_F_KNOWN    0x1ffu
 #define OXN_W8A8_LUT_PAD    63488u /* worst 64 KiB alignment gap in 2 KiB tiles */
 #define OXN_W8A8_LUT_BYTES  65536u
 
@@ -139,7 +140,8 @@ static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view 
         return OXN_E_GEMM_DIMS;
     }
     if ((flags & OXN_W8A8_F_W4) && (K_blk != 64u && K_blk != 128u)) { *detail = K_blk; return OXN_E_GEMM_DIMS; }
-    if (flags & ~OXN_W8A8_F_KNOWN) { *detail = flags; return OXN_E_GEMM_FLAGS; }
+    if ((flags & ~OXN_W8A8_F_KNOWN) || ((flags & OXN_W8A8_F_WEIGHT_OUTER) &&
+        (K_blk != 512 || !(flags & OXN_W8A8_F_FWHT64) || (flags & OXN_W8A8_F_RELU2T16)))) { *detail = flags; return OXN_E_GEMM_FLAGS; }
     if (sh1 > 9u) { *detail = sh1; return OXN_E_GEMM_FLAGS; }
     /* X_NONNEG (q_a in [0, 255], zero point 0):
      *   - 3-pass: K_blk <= 256 fits worst-case signed 24-bit readout (255*127*256 = 8,290,560 < 2^23).

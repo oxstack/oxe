@@ -455,11 +455,12 @@ struct oxn_cmd {
     uint32_t a[OXN_NARGS];
 };
 
-/* Live VAE band. The high half of the shape word selects equal 3x3,
+/* Bits 24..31 store batch size minus one. Bit 23 selects HVX FP16. Bits 16..22 select equal 3x3,
  * halving 3x3, halving 1x1, or four folded 2x2 upsample phases. */
-#define OXN_VAE_BAND_V1 0x56414502u
+#define OXN_VAE_BAND_V1 0x56414504u
 static inline int oxn_vae_layout(uint32_t width, uint32_t shape, uint32_t bytes[3]) {
-    uint32_t k = shape & 65535u, kind = shape >> 16;
+    uint32_t k = shape & 65535u, half = (shape >> 23) & 1, kind = (shape >> 16) & 127, count = 1 + (shape >> 24);
+    if (count > 32) return 0;
     if ((k != 128 && k != 256 && k != 512) || kind > 3 || !width || width % 64 ||
         width > (kind == 3 ? 131072u : 262144u) / k ||
         ((kind == 1 || kind == 2) && k == 128)) return 0;
@@ -467,9 +468,9 @@ static inline int oxn_vae_layout(uint32_t width, uint32_t shape, uint32_t bytes[
     uint32_t out = kind == 1 || kind == 2 ? k/2 : k;
     uint32_t phases = kind == 3 ? 4 : 1;
     uint32_t taps = kind == 3 ? 4 : kind == 2 ? 1 : 9;
-    bytes[0] = (rows+2)*width*k;
+    bytes[0] = count*((rows+2)*width*k + half*8*phases*out);
     bytes[1] = phases*(taps*k+24)*out;
-    bytes[2] = phases*3*rows*width*out;
+    bytes[2] = count*phases*(3-half)*rows*width*out;
     return 1;
 }
 

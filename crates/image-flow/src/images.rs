@@ -506,7 +506,7 @@ impl Manifest {
     pub fn required(&self) -> Result<u64> {
         let (text, dit, vae) = match self {
             Self::ZImageTurbo { .. } | Self::Schnell { .. } | Self::Dev { .. } => {
-                return self.pipeline().unwrap().required()
+                return self.pipeline().unwrap().required();
             }
             Self::Ideogram {
                 text_encoder, vae, ..
@@ -906,7 +906,11 @@ impl Job {
         }
         let paired = stages.reference_png.is_some();
         let vae_hmx = packed_cpu
-            && (paired || matches!(std::env::var("OXE_VAE_HMX").as_deref(), Ok("1" | "resnet")));
+            && (paired
+                || matches!(
+                    std::env::var("OXE_VAE_HMX").as_deref(),
+                    Ok("1" | "resnet" | "hvx")
+                ));
         let mut session = None;
         let mut prompt = None;
         let enabled = matches!(
@@ -1214,7 +1218,7 @@ impl Job {
                             .or_else(|| stages.ideogram_w8.as_mut()?.session.as_mut())
                             .map(|s| s.vae_context());
                         let latent = stats.unpack(&z);
-                        let (planes, calls) = dec.decode_fast_hmx(
+                        let result = dec.decode_fast_hmx(
                             &latent,
                             128,
                             grid.0,
@@ -1222,18 +1226,18 @@ impl Job {
                             threads,
                             oxn::linear::stream::HostWeights::available(),
                             ctx,
-                        )?;
-                        if calls > 0 {
-                            stages.events.last_mut().unwrap()["backend"] = json!("cpu+hmx");
-                            if session.is_none() {
-                                let budget = stages.ideogram_device_budget();
-                                if let Some(warm) = stages.ideogram_w8.as_mut() {
-                                    if warm.session.as_mut().is_some_and(|s| !s.finish_vae(budget))
-                                    {
-                                        warm.session = None;
-                                    }
+                        );
+                        if session.is_none() {
+                            let budget = stages.ideogram_device_budget();
+                            if let Some(warm) = stages.ideogram_w8.as_mut() {
+                                if warm.session.as_mut().is_some_and(|s| !s.finish_vae(budget)) {
+                                    warm.session = None;
                                 }
                             }
+                        }
+                        let (planes, calls) = result?;
+                        if calls > 0 {
+                            stages.record_vae_hmx(vae_start);
                         }
                         if paired {
                             if calls == 0 {
@@ -1466,8 +1470,18 @@ impl Job {
                         let load_ms = load.elapsed().as_secs_f64() * 1000.;
                         let result = sample(&mut model)?;
                         if let Some(stats) = model.npu_stats() {
-                            eprintln!("klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.6} reserve_s={:.6} slots={} last_step_calls={} dsp_us={}",
-                                stats.linears,stats.w8a8_linears,stats.cpu_linears,stats.weights_bytes,stats.pack_s,stats.reserve_s,stats.mapped_slots,stats.calls,stats.dsp_us);
+                            eprintln!(
+                                "klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.6} reserve_s={:.6} slots={} last_step_calls={} dsp_us={}",
+                                stats.linears,
+                                stats.w8a8_linears,
+                                stats.cpu_linears,
+                                stats.weights_bytes,
+                                stats.pack_s,
+                                stats.reserve_s,
+                                stats.mapped_slots,
+                                stats.calls,
+                                stats.dsp_us
+                            );
                         }
                         let accelerated = model.npu_stats().is_some();
                         let packed = model.into_packed();
@@ -1545,7 +1559,7 @@ impl Job {
                             ctx,
                         )?;
                         if calls > 0 {
-                            stages.events.last_mut().unwrap()["backend"] = json!("cpu+hmx");
+                            stages.record_vae_hmx(t);
                         }
                         if paired {
                             if calls == 0 {

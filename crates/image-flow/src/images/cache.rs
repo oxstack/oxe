@@ -422,6 +422,16 @@ impl Stages {
         }
         Ok(value)
     }
+    pub fn record_vae_hmx(&mut self, start: Instant) {
+        // Preserve the cache hit and load timing from decoder().
+        if let Some(event) = self.events.iter_mut().rev().find(|e| e["stage"] == "vae") {
+            event["backend"] = json!("cpu+hmx");
+            event["decode_ms"] = json!(start.elapsed().as_secs_f64() * 1000.);
+        } else {
+            self.events.push(json!({"stage":"vae","backend":"cpu+hmx","decode_ms":start.elapsed().as_secs_f64()*1000.}));
+        }
+    }
+
     pub fn keep_decoder(&mut self, key: DecoderKey, value: image_vae::VaeDecoder) {
         if self.admitted >= Tier::Decoder {
             self.decoder = value
@@ -586,6 +596,18 @@ impl ImageStageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hmx_decode_preserves_dit_backend_and_vae_hit() {
+        let mut stages = Stages::default();
+        stages.record("vae", true, Instant::now());
+        stages.events.push(json!({"stage":"dit","backend":"npu"}));
+        stages.record_vae_hmx(Instant::now());
+        assert_eq!(stages.events.len(), 2);
+        assert_eq!(stages.events[0]["hit"], true);
+        assert_eq!(stages.events[0]["backend"], "cpu+hmx");
+        assert_eq!(stages.events[1]["backend"], "npu");
+    }
 
     #[test]
     fn warm_modes_share_backings_and_retire_all_fences() {
