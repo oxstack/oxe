@@ -52,3 +52,46 @@ snapshot after plain decode, so expert residency may improve between the
 two measurements. Proposals use committed history or the session drafter.
 The example compares all 32 generated IDs and exits with an error on a
 mismatch. These measurements do not establish cross-backend numerical parity.
+
+## Early slab I/O experiment
+
+On Linux, set `OXE_NEMO_EARLY_SLAB_IO=1` with 17–32 slabs and a populated
+packed sidecar to use two anonymous staging banks shared across the two
+sessions. They use the existing pending-batch allowance of 102 MiB.
+The first batch waits for the router and its own data. Once the current
+bank drains, the other bank starts reading the following batch. During
+each synchronous HMX call the host drains, validates and copies the next
+batch. Immutable slab fills use fresh slots. Scratch rows alternate between
+the weight buffer and the auxiliary session’s existing activation and
+output mappings. Dense operations use session 0. The caller joins the RPC
+before recycling descriptors or reading results. A batch holds at most 16 pairs.
+Each pair has four 816 KiB requests at Nano dimensions.
+The fixed buffer count depends on the locked-memory limit. The counters
+`slab_fixed_pairs` and `slab_ordinary_pairs` count submitted pairs.
+The slab ring reserves its fixed slots before the phase readers. Unregistered
+requests use ordinary aligned host buffers. Set the option to `auto` for
+legacy I/O on ring setup failure. The default remains off.
+`slab_fallback_pairs` sums short or failed reads (`slab_short_pairs`),
+hash failures (`slab_invalid_pairs`) and absent slots (`slab_missing_pairs`).
+Short and invalid pairs bypass the sidecar for the recovery read.
+On the tested Snapdragon X Elite,
+both fixed-buffer registration and direct reads into a system FastRPC
+allocation failed with EFAULT. The host still copies into RPC memory.
+
+Session totals include submission and waiting for packed completions
+(`sync_wait_ms`), validating bank data, staging weights and computing trailers
+(`copy_pack_ms`, including any synchronous fallback reads), and dispatch
+through synchronous RPC return (`aux_session_ms`, including queueing).
+The device-reported `mxfp4_hmx_dsp_ms` is inside the dispatch interval.
+Wait and copy can overlap dispatch. Do not add them to estimate wall time. Subtract earlier totals to
+isolate a second pass. The example reports `nvme_gbps` in decimal GB/s
+and `read_MB_per_tok` from process read counters. Both are observed I/O
+over the measured wall interval. A is committed tokens per round,
+including the anchor. Replay follows plain decode and can have more hits.
+
+For independent A/B runs, `OXE_NEMO_PROTECT_QUARTER=1` protects the
+highest-frequency quarter of eligible trunk decode entries and uses
+recency for the remainder. This affects the mutable cache only. The
+`mxfp4-load-pair` Cargo feature uses a single pointer update per 17-byte
+block in the AArch64 SDOT and FP32 decode loops. It preserves the load
+bounds and arithmetic order. All three experiments default to off.

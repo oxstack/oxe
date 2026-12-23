@@ -7,6 +7,10 @@ use std::borrow::Cow;
 use std::time::Instant;
 #[cfg(target_os = "linux")]
 mod ring;
+#[cfg(all(feature = "npu-prefill", target_os = "linux"))]
+pub(crate) use ring::slab::Stream as SlabStream;
+#[cfg(all(target_os = "linux", feature = "npu-prefill"))]
+pub(crate) const SLAB_PAIR_BYTES: usize = ring::SIZE;
 
 use std::{collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path, sync::Arc};
 // Cache hints are best effort. Only issue whole-file hints at bulk load
@@ -568,7 +572,41 @@ impl ResidentSlot {
     }
 }
 
+// Protect the most frequent quarter of eligible trunk entries. Select
+// victims by recency in the remainder. The caller has already excluded
+// current routes and any rows still needed by an overlapping verification.
+fn select_victims(keys: &mut [usize], need: usize, counts: &[u32], ages: &[u64], quarter: bool) {
+    if need >= keys.len() {
+        return;
+    }
+    let frequency = |&k: &usize| (counts[k], ages[k], k);
+    let protected = keys.len() / 4;
+    if quarter && protected > 0 {
+        let split = (keys.len() - protected).max(need);
+        keys.select_nth_unstable_by_key(split, frequency);
+        if need < split {
+            keys[..split].select_nth_unstable_by_key(need, |&k| (ages[k], k));
+        }
+    } else {
+        keys.select_nth_unstable_by_key(need, frequency);
+    }
+}
+
+#[test]
+fn frequent_quarter_survives_scan() {
+    let counts = [12, 1, 5, 1, 1, 1, 1, 10];
+    let ages = [1, 8, 3, 4, 5, 6, 7, 2];
+    for (quarter, expected) in [(false, 3), (true, 2)] {
+        let mut keys = [7, 0, 2, 3, 6, 4, 5, 1];
+        select_victims(&mut keys, 1, &counts, &ages, quarter);
+        assert_eq!(keys[0], expected);
+        select_victims(&mut keys, 7, &counts, &ages, quarter);
+        assert_eq!(keys[7], 0);
+    }
+}
+
 pub struct Cache {
+    quarter: bool,
     #[cfg(test)]
     pub(crate) completion_order: Option<bool>,
     zip: crate::oxmx4z::Tier,
@@ -628,6 +666,18 @@ impl Cache {
             Some(plan) => PackCache::configured(plan, s, &io.readers)?,
             None => None,
         };
+        #[cfg(feature = "npu-prefill")]
+        let slab = plan
+            .and_then(|p| p.hmx.as_ref())
+            .and_then(|h| h.mxfp4_experts.as_ref());
+        #[cfg(feature = "npu-prefill")]
+        if std::env::var("OXE_NEMO_EARLY_SLAB_IO").as_deref() == Ok("1") {
+            if slab.is_none() {
+                eprintln!("OXE_NEMO_EARLY_SLAB_IO=1 unavailable: missing MXFP4 HMX pools");
+            } else if sidecar.is_none() {
+                eprintln!("OXE_NEMO_EARLY_SLAB_IO=1 unavailable: missing pack sidecar");
+            }
+        }
         let stride = s.latent * s.hidden / 32 * 34;
         #[cfg(target_os = "linux")]
         let (io, prefill_io) = {
@@ -644,6 +694,12 @@ impl Cache {
                 } else {
                     0
                 };
+                // The plan owns the slab ring before phase readers are created.
+                // Share only the remaining quota across both phase issuers.
+                #[cfg(feature = "npu-prefill")]
+                if let Some(slab) = slab {
+                    budget = budget.min(ring::memlock_slots().saturating_sub(slab.fixed_slots()));
+                }
                 let mut enable = |r: &mut Readers| {
                     // Inherit the phase reader's affinity, including explicit CPU masks.
                     if let Some(reader) = r.readers.install(|| ring::RegisteredReader::new(budget))
@@ -692,6 +748,7 @@ impl Cache {
         Ok(Self {
             #[cfg(test)]
             completion_order: None,
+            quarter: std::env::var("OXE_NEMO_PROTECT_QUARTER").as_deref() == Ok("1"),
             zip: crate::oxmx4z::Tier {
                 hot,
                 ..Default::default()
@@ -1721,9 +1778,13 @@ impl Cache {
                 })
                 .collect();
             let need = needed - available;
-            if need < victims.len() {
-                victims.select_nth_unstable_by_key(need, |&k| (self.count[k], self.age[k], k));
-            }
+            select_victims(
+                &mut victims,
+                need,
+                &self.count,
+                &self.age,
+                self.quarter && part == 0 && !stats.prefilling,
+            );
             for k in victims.into_iter().take(need) {
                 let slot = slots.remove(&k).unwrap();
                 self.norms.remove(&k);

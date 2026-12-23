@@ -10,6 +10,8 @@ oxn = ["dep:oxn"]
 # Offline v2 packing only. Allocate trellis searches by down-column energy.
 stq-fisher = []
 portable-stq = []
+# Issue MXFP4 payload and exponent loads from the same base.
+mxfp4-load-pair = []
 testkit = []
 vdraft = ["dep:oxn"]
 npu-prefill = ["vdraft"]
