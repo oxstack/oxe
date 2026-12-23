@@ -3433,19 +3433,19 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn cow_staggered_tenants_and_private_tails() {
         check_staggered_tenants(false);
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn dspark_cow_staggered_tenants_and_private_tails() {
         check_staggered_tenants(true);
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(target_arch = "aarch64")]
     fn check_staggered_tenants(dspark: bool) {
         let (st, dir) = make_minicpm5_state("cow", dspark, 4);
         let p: Vec<u32> = (0..529).map(|i| 2 + i % 57).collect();
@@ -3562,7 +3562,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn cow_sealed_state_and_logits_zero_ulp() {
         use crate::cow_pool::Request;
@@ -3570,7 +3570,7 @@ mod tests {
         let mut guard = st.lock_worker();
         let e = &mut guard.engine;
         e.cow_pool.limit = 64 << 20;
-        #[cfg(feature = "npu-prefill")]
+        #[cfg(all(feature = "npu-prefill", target_os = "linux"))]
         e.enable_test_attention(&dir.join("minicpm5.gguf"));
         let p: Vec<u32> = (0..544).map(|i| 2 + i % 55).collect();
         let scope = st.sam_scope(7, Some("bits"), false).unwrap();
@@ -3594,7 +3594,7 @@ mod tests {
         assert!(e.can_fork(64));
         let branch = e.fork_batch(1).unwrap().pop().unwrap();
         e.prefill_quiet(&p[384..512]).unwrap();
-        #[cfg(feature = "npu-prefill")]
+        #[cfg(all(feature = "npu-prefill", target_os = "linux"))]
         {
             let stats = e.core_engine().npu_prefill_stats().unwrap();
             assert!(stats.calls > 0 && stats.attn_calls > 0 && stats.first_error.is_none());
@@ -3853,7 +3853,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn wide_cow_cancel_and_late_join() {
         let (st, dir) = make_minicpm5_state("wide-cow", false, 32);
@@ -3874,7 +3874,7 @@ mod tests {
         gp.spec_depth = None;
         let mut worker = st.lock_worker();
         let w = &mut *worker;
-        for b in [16, 32] {
+        for b in [4, 8, 12, 16, 32] {
             w.cache.reset(&mut w.engine);
             st.batch.peak_active.store(0, Release);
             st.batch.forked.store(0, Release);
@@ -4279,7 +4279,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(target_arch = "aarch64")]
     fn spec_prompt(i: u32, shared: bool, dspark: bool) -> Vec<u32> {
         let mut prompt = if shared {
             (0..143).map(|j| 2 + (j * 13) % 59).collect::<Vec<u32>>()

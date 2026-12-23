@@ -1,5 +1,5 @@
-//! Worker-owned Linux COW images. A pristine SlotKv pins the sealed memfd even
-//! after fork_prefill closes its fd. Never return a used mapping to this LRU.
+//! Worker-owned private views pin the shared prefix snapshot.
+//! Never return a used mapping to this LRU.
 use crate::workspace_sam::WorkspaceSamScope;
 use model::engine::{Engine, SlotKv};
 use std::collections::VecDeque;
@@ -9,7 +9,6 @@ use std::sync::Arc;
 // Keep the original idle mapping budget independent of live batch width.
 pub(crate) const POOL_FOLLOWERS: usize = 7;
 pub(crate) const MIN_TOKENS: usize = 512;
-#[cfg(target_os = "linux")]
 const MAX_IMAGES: usize = 64;
 pub(crate) const RESERVE: usize = 512 << 20;
 
@@ -51,6 +50,10 @@ fn budget(mib: Option<&str>, total: usize) -> usize {
 
 // Account for every finite ancestor, including the service's enclosing slice.
 // Failure to read a required counter disables allocation.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn headroom() -> Option<usize> {
+    None
+}
 #[cfg(target_os = "macos")]
 pub(crate) fn headroom() -> Option<usize> {
     sched::available_memory().ok()?.try_into().ok()
@@ -130,7 +133,6 @@ struct Image {
     ends: Box<[usize]>,
     logits: Arc<[f32]>,
     views: Vec<SlotKv>,
-    #[cfg(target_os = "linux")]
     charge: usize,
 }
 
@@ -186,8 +188,8 @@ pub(crate) struct Pool {
 
 impl Pool {
     pub(crate) fn new() -> Self {
-        #[cfg(target_os = "macos")]
-        let total = 0; // sealed prefix images are Linux-only
+        #[cfg(not(target_os = "linux"))]
+        let total = headroom().unwrap_or(0);
         #[cfg(target_os = "linux")]
         let total = std::fs::read_to_string("/proc/meminfo")
             .ok()
@@ -225,7 +227,6 @@ impl Pool {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn reserve(&mut self, charge: usize, growth: usize, ctx: usize) -> bool {
         if charge > self.limit {
             return false;
@@ -249,7 +250,6 @@ impl Pool {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn capture(
         &mut self,
         eng: &mut Engine<'_>,
@@ -319,7 +319,6 @@ impl Pool {
     // pool retains at most seven followers plus the original mapping.
     // with_slot_kv restores the live recurrent ring index even on unwind.
     fn refill(image: &mut Image, eng: &mut Engine<'_>, growth: usize) {
-        #[cfg(target_os = "linux")]
         if image.views.len() == 1
             && headroom().is_some_and(|free| {
                 free >= reserve(eng.n_ctx)
@@ -333,8 +332,6 @@ impl Pool {
                 image.views.extend(views);
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (image, eng, growth);
     }
 
     pub(crate) fn replenish(&mut self, eng: &mut Engine<'_>) {

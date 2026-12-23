@@ -2377,6 +2377,10 @@ impl OxeEngine {
     }
 
     pub(crate) fn can_batch(&self, ubatch: usize) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.eng.mini_metal_active() {
+            return false;
+        }
         // Prefill joins its workers before returning. pf_npu_attn_stage_prefix_kv
         // reads the host K/V (including Q8); staging is scratch, not a resident
         // sequence. swap_slot_kv moves GDN/conv state and invalidates KV tracking.
@@ -2390,10 +2394,7 @@ impl OxeEngine {
         {
             return false;
         }
-        cfg!(target_os = "linux")
-            && self.ubatch == ubatch
-            && self.mtp.is_none()
-            && self.nanbeige_spec.is_none()
+        self.ubatch == ubatch && self.mtp.is_none() && self.nanbeige_spec.is_none()
     }
 
     pub(crate) fn capture_cow(
@@ -2402,12 +2403,9 @@ impl OxeEngine {
         logits: Option<&[f32]>,
         growth: usize,
     ) {
-        #[cfg(target_os = "linux")]
         if self.can_fork(req.ubatch) {
             self.cow_pool.capture(&mut self.eng, req, logits, growth);
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (req, logits, growth);
     }
 
     pub(crate) fn capture_extra_cow(
@@ -2417,14 +2415,11 @@ impl OxeEngine {
         logits: &[f32],
         growth: usize,
     ) {
-        #[cfg(target_os = "linux")]
         if self.can_fork(req.ubatch) {
             self.eng.with_slot_kv(kv, |eng| {
                 self.cow_pool.capture(eng, req, Some(logits), growth)
             });
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (kv, req, logits, growth);
     }
 
     pub(crate) fn join_cow(
@@ -2464,7 +2459,6 @@ impl OxeEngine {
     }
 
     pub(crate) fn fork_batch(&mut self, count: usize) -> Option<Vec<OxeBatchSlot>> {
-        #[cfg(target_os = "linux")]
         {
             // As with pooled followers, fork only target state. An empty
             // draft keeps SAM available and skips neural proposals until
@@ -2484,11 +2478,6 @@ impl OxeEngine {
                     })
                     .collect(),
             )
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = count;
-            None
         }
     }
 

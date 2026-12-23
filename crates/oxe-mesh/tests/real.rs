@@ -449,3 +449,95 @@ fn long_context_keeps_small_frames() -> Result<()> {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[cfg(target_arch = "aarch64")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn persistent_delta_loopback_exact() -> Result<()> {
+    use model::{engine::GgufWeights, mlx::LayerRange};
+    use oxe_mesh::{
+        real::{Handoff, PersistentPrefix, PrefixMode, RemotePrefixes},
+        wire::KvCodec,
+    };
+    let path = std::env::temp_dir().join(format!("oxe-delta-{}.gguf", std::process::id()));
+    testkit::mini_minicpm5_context(&path, 64, 16384);
+    let full = GgufWeights::open(&path, LayerRange::new(0, 3, 3), 8448)?;
+    let ids: Vec<_> = (0..8272).map(|i| i % 64).collect();
+    let a = wire::handoff_endpoint(&Network::Local).await?;
+    let b = wire::handoff_endpoint(&Network::Local).await?;
+    let addr = b.addr();
+    let peer = a.id();
+    let codec = KvCodec::ByteShuffleZstd;
+    let mut owner = PersistentPrefix::new(full.stage()?, b.id(), PrefixMode::Strict, codec)?;
+    let job = tokio::task::spawn_blocking(move || -> Result<()> {
+        let weights = GgufWeights::open(&path, LayerRange::new(0, 3, 3), 8448)?;
+        let mut helper = RemotePrefixes::new(
+            vec![weights.stage()?, weights.stage()?],
+            peer,
+            PrefixMode::Strict,
+            codec,
+        )?;
+        tokio::runtime::Handle::current().block_on(async {
+            assert_eq!(helper.serve_next(&b).await?, 0);
+            assert_eq!(helper.serve_next(&b).await?, 0);
+            assert_eq!(helper.serve_next(&b).await?, 8208);
+            assert_eq!(helper.serve_next(&b).await?, 0);
+            for _ in 0..3 {
+                assert_eq!(
+                    helper.serve_next(&b).await.unwrap_err().to_string(),
+                    "unknown or incompatible prefix"
+                );
+            }
+            Result::<()>::Ok(())
+        })?;
+        fs::remove_file(path)?;
+        Ok(())
+    });
+    let mut h = Handoff {
+        streaming_kv: true,
+        serial: false,
+        mid: 0,
+        chunk: 256,
+        link: Link::default(),
+        codec,
+    };
+    let (_, cold) = owner.prefill(&a, addr.clone(), &h, &ids[..8208]).await?;
+    assert_eq!(cold.returned_chunks, 33);
+    owner.decode(9)?;
+    let mut other = PersistentPrefix::new(full.stage()?, addr.id, PrefixMode::Strict, codec)?;
+    other.prefill(&a, addr.clone(), &h, &[2, 3, 4]).await?;
+    let mut wrong = ids.clone();
+    wrong[0] = 1;
+    assert!(owner.prefill(&a, addr.clone(), &h, &wrong).await.is_err());
+    h.codec = KvCodec::Raw;
+    assert!(owner.prefill(&a, addr.clone(), &h, &ids).await.is_err());
+    h.codec = codec;
+    let (last, warm) = owner.prefill(&a, addr.clone(), &h, &ids).await?;
+    let mut third = PersistentPrefix::new(full.stage()?, addr.id, PrefixMode::Strict, codec)?;
+    third.append(&a, addr.clone(), &h, &[5, 6]).await?;
+    // Touching the long prefix moved it ahead of the short one in the LRU.
+    assert!(other.append(&a, addr.clone(), &h, &[7]).await.is_err());
+    for (mode, wrong_codec) in [
+        (PrefixMode::Fast, codec),
+        (PrefixMode::Strict, KvCodec::Raw),
+    ] {
+        let mut wrong = PersistentPrefix::new(full.stage()?, addr.id, mode, wrong_codec)?;
+        h.codec = wrong_codec;
+        assert!(wrong.append(&a, addr.clone(), &h, &[7]).await.is_err());
+    }
+    job.await??;
+    assert_eq!(warm.reused_tokens, 8208);
+    assert_eq!(warm.returned_chunks, 1);
+    assert_eq!(warm.tiles.len(), 1);
+    assert_eq!(warm.transfer.raw * 8208, cold.transfer.raw * 64);
+    assert!(warm.transfer.framed * 4 < cold.transfer.framed);
+    let mut reference = full.stage()?;
+    let mut logits = vec![];
+    for tile in ids.chunks(16) {
+        logits = reference.prompt_tile(tile, &[], reference.pos() + tile.len() == ids.len())?;
+    }
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&last), bits(&logits[logits.len() - 64..]));
+    assert_eq!(bits(&owner.decode(9)?), bits(&reference.tokens(&[9])?));
+    a.close().await;
+    Ok(())
+}

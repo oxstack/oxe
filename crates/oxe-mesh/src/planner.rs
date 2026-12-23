@@ -75,7 +75,18 @@ fn wins(p95: f64, local: f64) -> bool {
 
 impl PrefillPlanController {
     pub fn decide(&self) -> Decision {
+        self.decide_with_prefix("", 0)
+    }
+
+    /// Only a matching full-model helper can reuse the owner's committed
+    /// prefix. Keep memory admission at full context even for a tiny delta.
+    pub fn decide_with_prefix(&self, peer: &str, retained: usize) -> Decision {
         let n = self.prompt_tokens;
+        let warm = !peer.is_empty()
+            && retained > 0
+            && retained <= self.local_prefix_hit_tokens
+            && retained < n
+            && self.recurrent_bytes == 0;
         let cold = n.saturating_sub(self.local_prefix_hit_tokens);
         let local = cold as f64 * 1000. / self.local_tps;
         let mut decision = Decision {
@@ -85,9 +96,8 @@ impl PrefillPlanController {
             best_remote: None,
             best_diagonal: None,
         };
-        // A remote epoch starts cold, even if some local rows could be reused.
-        if cold < 1024
-            || cold <= n / 10
+        if cold == 0
+            || (!warm && (cold < 1024 || cold <= n / 10))
             || decision.local_expected_ms.is_none()
             || self.identity.is_empty()
             || !(1..=1024).contains(&self.layers)
@@ -115,7 +125,12 @@ impl PrefillPlanController {
                     if split == 0 && chunk != 128 {
                         continue;
                     }
-                    let Some(candidate) = self.estimate(h, split, chunk) else {
+                    let hit = warm && h.id == peer && split == 0;
+                    if !hit && (cold < 1024 || cold <= n / 10) {
+                        continue;
+                    }
+                    let rows = if hit { n - retained } else { n };
+                    let Some(candidate) = self.estimate(h, split, chunk, rows) else {
                         continue;
                     };
                     let best = if split == 0 {
@@ -143,7 +158,7 @@ impl PrefillPlanController {
         decision
     }
 
-    fn estimate(&self, h: &Helper, split: usize, chunk: usize) -> Option<Estimate> {
+    fn estimate(&self, h: &Helper, split: usize, chunk: usize, rows: usize) -> Option<Estimate> {
         let n = self.prompt_tokens as u64;
         let kv_state = n.checked_mul(self.kv_bytes_per_token)?;
         let state = kv_state.checked_add(self.recurrent_bytes)?;
@@ -167,7 +182,7 @@ impl PrefillPlanController {
         }
         let f = suffix as f64 / self.layers as f64;
         let c = chunk as f64;
-        let count = self.prompt_tokens.div_ceil(chunk) as f64;
+        let count = rows.div_ceil(chunk) as f64;
         let ms_byte = 0.008 / h.mbps;
         // Conservative complete final chunk. Each round overlaps local work
         // with the preceding activation transfer + helper compute. Return
@@ -270,13 +285,24 @@ mod tests {
         }
     }
     #[test]
+    fn delta_cost_and_full_residency() {
+        let mut p = sample();
+        let cold = p.decide().best_remote.unwrap().p95_ttft_ms;
+        p.local_prefix_hit_tokens = 7936;
+        let warm = p.decide_with_prefix("b", 7936).best_remote.unwrap();
+        assert!(warm.p95_ttft_ms * 4.0 < cold);
+        assert!(p.decide_with_prefix("other", 7936).best_remote.is_none());
+        p.helpers[0].free_bytes = 32 << 20;
+        assert!(p.decide_with_prefix("b", 7936).best_remote.is_none());
+    }
+    #[test]
     fn fractional_rtt_cost() {
         let mut plan = sample();
         for us in [400, 600] {
             plan.helpers[0].rtt_ms = std::time::Duration::from_micros(us).as_secs_f64() * 1000.;
             let h: Helper =
                 serde_json::from_value(serde_json::to_value(&plan.helpers[0]).unwrap()).unwrap();
-            let cost = plan.estimate(&h, 14, 128).unwrap();
+            let cost = plan.estimate(&h, 14, 128, plan.prompt_tokens).unwrap();
             assert!((cost.setup_ms - 3. * us as f64 / 1000.).abs() < 1e-10);
         }
     }
