@@ -161,6 +161,14 @@ fn number<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String> {
 /// Project a server launch onto the inputs used to size a profile. The caller
 /// binds the model and context separately. Keep direct CLI parsing strict.
 pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, String> {
+    profile_args_inner(args, qwen4, true)
+}
+
+fn profile_args_inner(
+    args: &[String],
+    qwen4: bool,
+    expand_placement: bool,
+) -> Result<Vec<String>, String> {
     let mut opts = Vec::new();
     let mut words = args.iter();
     let mut has_cpus = false;
@@ -210,7 +218,7 @@ pub(crate) fn profile_args(args: &[String], qwen4: bool) -> Result<Vec<String>, 
             .ok_or_else(|| format!("{flag} needs a value"))?;
         opts.extend([flag.clone(), value.clone()]);
     }
-    if !has_cpus {
+    if expand_placement && !has_cpus {
         let team = match placement.as_deref() {
             Some("quiet") => sched::placement::quiet_profile_team(),
             Some("all") => Some(sched::online_allowed_cpus()),
@@ -582,7 +590,7 @@ pub(crate) fn fitq_profile(
     ctx: u32,
     args: &[String],
 ) -> Result<Value, String> {
-    let mut p = parse(&profile_args(args, true)?)?;
+    let mut p = parse(&profile_args_inner(args, true, false)?)?;
     p.ctx = Some(ctx as usize);
     fitq_admission::report(path, target, &p, meminfo().0, None)
 }
