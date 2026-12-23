@@ -1409,15 +1409,50 @@ static __attribute__((noinline)) void roof_worker(void *ctx, uint32_t tid, uint3
 #include "oxn_jit_lab.h"
 #endif
 
+int oxn_vae_band(uint8_t *, struct oxn_hvx_pool *, dma_queue *, uint8_t *, uint8_t *, uint8_t *, unsigned, unsigned);
+void oxn_vae_conv(uint8_t *, struct oxn_hvx_pool *, uint32_t *, dma_queue *, uint8_t *);
+
 static __attribute__((noinline)) int op_roof(const struct oxn_cmd *c, struct oxn_rsp *r) {
     uint32_t mode = c->a[0];
-    if (!mode || mode > 3) return fail(r, OXN_E_MODE_ARGS, mode);
-    if (!g.started || g.perop || !g.res.rctx || !g.res.vtcm || g.res.vtcm_bytes < 131072)
+    if (!mode || mode > 6) return fail(r, OXN_E_MODE_ARGS, mode);
+    if (!g.started || g.perop || !g.res.rctx || !g.res.vtcm || g.res.vtcm_bytes < (mode >= 4 ? 8u << 20 : 131072u))
         return fail(r, OXN_E_RES_NOT_HELD, 0);
+    uint8_t *buf[3];
+    if (mode==6) {
+        uint32_t bytes[3];
+        if (!g.dq || !oxn_vae_layout(c->a[4],c->a[5],bytes)) return fail(r,OXN_E_MODE_ARGS,mode);
+        for (unsigned i=0;i<3;++i) {
+            unsigned slot=c->a[i+1];
+            if (slot>=OXN_MAX_SLOTS || g.slot[slot].bytes<bytes[i] ||
+                !g.slot[slot].va || g.slot[slot].va>UINT32_MAX-bytes[i]) return fail(r,OXN_E_MODE_ARGS,i);
+            for (unsigned j=0;j<i;++j) if (g.slot[slot].fd==g.slot[c->a[j+1]].fd) return fail(r,OXN_E_MODE_ARGS,i);
+            buf[i]=(uint8_t *)(uintptr_t)g.slot[slot].va;
+        }
+    }
+    uint8_t *io = NULL;
+    if (mode == 5) {
+        uint32_t slot = c->a[1];
+        if (!g.dq || slot >= OXN_MAX_SLOTS || g.slot[slot].bytes != (384u << 20) ||
+            !g.slot[slot].va || g.slot[slot].va > UINT32_MAX - (384u << 20))
+            return fail(r, OXN_E_MODE_ARGS, slot);
+        io = (uint8_t *)(uintptr_t)g.slot[slot].va;
+    }
     int le = HAP_compute_res_hmx_lock(g.res.rctx);
     if (le) return fail(r, OXN_E_HMX_LOCK, le);
     uint8_t *a = g.res.vtcm, *w = a + 65536;
     g.vdraft_loaded = 0; g.vdraft_crc = 0;
+    if (mode==6) {
+        uint64_t start=HAP_perf_get_qtimer_count();
+        int rc=oxn_vae_band(a,&g.pool,g.dq,buf[0],buf[1],buf[2],c->a[4],c->a[5]);
+        r->v[0]=HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count()-start);
+        HAP_compute_res_hmx_unlock(g.res.rctx);
+        return rc ? fail(r,OXN_E_DMATEST_FAIL,mode) : 0;
+    }
+    if (mode >= 4) {
+        oxn_vae_conv(a, &g.pool, r->v, g.dq, io);
+        HAP_compute_res_hmx_unlock(g.res.rctx);
+        return 0;
+    }
     memset(a, 1, 98304);
     memset(a + 98304, 0, 256);
     asm volatile("syncht" ::: "memory");
@@ -1696,7 +1731,7 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_FITQ2_GEMM: rc = op_fitq2(c, r); used_dma = 1; break;
         case OXN_OP_CERT_INT: rc = op_cert_int(c, r); used_dma = 1; break;
         case OXN_OP_Q4K_PROBE: rc = op_q4k_probe(c, r); used_dma = 1; break;
-        case OXN_OP_ROOF:    rc = op_roof(c, r); break;
+        case OXN_OP_ROOF:    rc = op_roof(c, r); used_dma = c->a[0]>=5; break;
         case OXN_OP_RING_DRAIN: rc = op_ring_drain(c, r); break;
         case OXN_OP_POWER_PROFILE: rc = op_profile(c, r); break;
         case OXN_OP_CAP_INFO: rc = op_cap_info(c, r); break;
@@ -1704,7 +1739,7 @@ static int do_cmd(oxn_remote_arg * pra) {
             uint32_t n = 0;
             for (int i = 0; i < OXN_MAX_SLOTS; i++) n += g.slot[i].bytes ? 1u : 0u;
             r->v[0] = g.res.vtcm_bytes; r->v[1] = (uint32_t) g.started; r->v[2] = n; r->v[3] = OXN_PROTO_VER;
-            r->v[4] = OXN_CAPS_ALL;
+            r->v[4] = OXN_CAPS_ALL; r->v[5] = OXN_VAE_BAND_V1;
             rc = 0; break;
         }
         default: rc = fail(r, OXN_E_BAD_OP, c->op); break;

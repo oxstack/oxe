@@ -56,7 +56,10 @@ enum oxn_op {
     OXN_OP_DOORBELL = 22, /* 16 KiB rpcmem slot */
     OXN_OP_STREAM = 24, /* dedicated rpcmem fd, first sequence */
     OXN_OP_ECHO_LOOP = 23, /* count */
-    OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
+    OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker.
+                          * 4 VAE VTCM, 5 VAE DDR (a[1] owned slot: 128 MiB input, 256 MiB output).
+                          * Both return elapsed us, workers, shift us and edge mismatch count.
+                          * 6 live VAE band: input, weights, output slots, width, channels | (kind << 16). */
     OXN_OP_DSA    = 25, /* FP16 HMX DeepSeek Sparse Attention (resident <=4096, streaming <=65535); see common/oxn_dsa_check.h */
     OXN_OP_CERT_INT = 29, /* ACT, OUT, count of independent 64x32x32 integer tiles */
     /* x,w,y slots, M,K,N, 128-byte aligned weight byte offset, mode. Row-major FP32 x, BF16 w tiles per oxn_tiles.h.
@@ -451,6 +454,25 @@ struct oxn_cmd {
     uint32_t ver;
     uint32_t a[OXN_NARGS];
 };
+
+/* Bits 24..31 store batch size minus one. Bit 23 selects HVX FP16. Bits 16..22 select equal 3x3,
+ * halving 3x3, halving 1x1, or four folded 2x2 upsample phases. */
+#define OXN_VAE_BAND_V1 0x56414504u
+static inline int oxn_vae_layout(uint32_t width, uint32_t shape, uint32_t bytes[3]) {
+    uint32_t k = shape & 65535u, half = (shape >> 23) & 1, kind = (shape >> 16) & 127, count = 1 + (shape >> 24);
+    if (count > 32) return 0;
+    if ((k != 128 && k != 256 && k != 512) || kind > 3 || !width || width % 64 ||
+        width > (kind == 3 ? 131072u : 262144u) / k ||
+        ((kind == 1 || kind == 2) && k == 128)) return 0;
+    uint32_t rows = width*k > 131072u || kind == 3 ? 4 : 8;
+    uint32_t out = kind == 1 || kind == 2 ? k/2 : k;
+    uint32_t phases = kind == 3 ? 4 : 1;
+    uint32_t taps = kind == 3 ? 4 : kind == 2 ? 1 : 9;
+    bytes[0] = count*((rows+2)*width*k + half*8*phases*out);
+    bytes[1] = phases*(taps*k+24)*out;
+    bytes[2] = count*phases*(3-half)*rows*width*out;
+    return 1;
+}
 
 struct oxn_rsp {
     int32_t  status;   /* 0 ok, else an OXN_E_* code (or an AEE code from the framework) */

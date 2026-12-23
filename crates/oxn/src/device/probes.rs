@@ -846,3 +846,79 @@ fn vtcm_draft_stream_and_preserve() {
     d.prefill_stream(false);
     d.close().unwrap();
 }
+
+#[test]
+#[ignore = "attended VAE HMX and HVX parity"]
+fn vae_readout() {
+    use crate::linear::{NpuConfig, NpuCtx, VaeBand};
+    let mut ctx = NpuCtx::new(
+        Box::new(open()),
+        NpuConfig {
+            budget_bytes: 1 << 26,
+            kc_max: 0,
+            ycol: true,
+            pack_threads: 1,
+            cpu_rows_pct: 0,
+            weights: crate::wfmt::WFmt::W8,
+            max_blob_bytes: 0,
+            audit: false,
+            act_bytes: 4 << 20,
+            out_bytes: 4 << 20,
+        },
+    )
+    .unwrap();
+    for (k, width) in [(128, 64), (256, 128), (128, 1024)] {
+        let mut weights = vec![0u8; (9 * k + 24) * k];
+        for c in 0..k {
+            let i = 4 * k + c;
+            weights[(c / 32 * 9 * k + i) / 4 * 128 + c % 32 * 4 + i % 4] = 1;
+            for pass in 0..3 {
+                let pos = 9 * k * k + c / 32 * 768 + pass * 256 + c % 32 * 4;
+                weights[pos..pos + 4]
+                    .copy_from_slice(&(((24 - 8 * pass) as u32) << 10).to_le_bytes());
+                weights[pos + 128..pos + 132].copy_from_slice(&(-128i32).to_le_bytes());
+            }
+        }
+        let pitch = width * k;
+        let (.., count) = ctx
+            .vae_band(
+                (width, 3, true),
+                k,
+                VaeBand::Same,
+                Some(&weights),
+                |input| {
+                    for (b, buf) in input.chunks_exact_mut(10 * pitch + 8 * k).enumerate() {
+                        for i in 0..10 * width {
+                            for c in 0..k {
+                                let off = (i / 64 * k / 32 + c / 32) * 2048
+                                    + i % 64 / 4 * 128
+                                    + c % 32 * 4
+                                    + i % 4;
+                                buf[off] = (i % 64 + 64 + b * 4) as u8;
+                            }
+                        }
+                        for c in 0..k {
+                            let base = 10 * pitch + c * 4;
+                            buf[base..base + 4].copy_from_slice(&2f32.to_le_bytes());
+                            buf[base + 4 * k..base + 4 * k + 4]
+                                .copy_from_slice(&(c as f32).to_le_bytes());
+                        }
+                    }
+                    Ok(())
+                },
+                |output| {
+                    for (i, bytes) in output.as_chunks::<2>().0.iter().enumerate() {
+                        let value = tiles::half_to_f32(u16::from_le_bytes(*bytes));
+                        let expected = 2. * ((i / k % 64 + 4 * (i / (8 * pitch))) as f32 - 64.)
+                            + (i % k) as f32;
+                        assert!(
+                            (value - expected).abs() <= 0.0001,
+                            "k={k} width={width} index={i} value={value} expected={expected}"
+                        );
+                    }
+                },
+            )
+            .unwrap();
+        assert!(count >= 2);
+    }
+}

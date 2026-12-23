@@ -382,6 +382,7 @@ pub struct Window {
     resident: Option<Residency>,
     inactive: Vec<Option<Residency>>,
     block: u32,
+    mixed: bool,
     rotate: bool,
     certify: bool,
     rne: bool,
@@ -400,6 +401,10 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn vae_context(&mut self) -> &mut NpuCtx {
+        &mut self.ctx
+    }
+
     fn report(&mut self) {
         if let Some(p) = self.profile.as_mut().map(std::mem::take) {
             if p.calls == 0 && p.pack_copy_us == 0 {
@@ -567,6 +572,7 @@ impl Window {
             resident: None,
             inactive: (0..ctx.sessions()).map(|_| None).collect(),
             block: 128,
+            mixed: false,
             rotate: false,
             certify: false,
             rne: false,
@@ -624,6 +630,7 @@ impl Window {
             } = image_format(&option)
             {
                 self.block = k_blk;
+                self.mixed = k_blk == 512 && super::mixed_image();
                 self.rotate = fwht64;
                 self.certify = two_pass;
                 self.rne = matches!(option.as_str(), "256-rne" | "512-rne");
@@ -885,6 +892,14 @@ impl Window {
         Ok(Some(y))
     }
 
+    fn image_block(&self, key: &str) -> u32 {
+        if self.mixed && !super::wide_image_projection(key) {
+            128
+        } else {
+            self.block
+        }
+    }
+
     fn projection<R: WeightRows>(
         &mut self,
         key: &str,
@@ -900,13 +915,14 @@ impl Window {
         self.ctx.sess[pd].weight_bytes = 0;
         let pack = std::time::Instant::now();
         let mut pin = None;
+        let block = self.image_block(key);
         if let Some(ring) = &mut self.resident {
             let id = (key.len() <= 512).then(|| (key.to_owned(), k, o));
             if let Some(lin) = id.as_ref().and_then(|key| ring.linears.get(key)).cloned() {
                 return Ok(lin);
             }
             let bytes = DenseWFmt::W8A8 {
-                k_blk: self.block,
+                k_blk: block,
                 fwht64: false,
                 two_pass: false,
             }
@@ -948,6 +964,10 @@ impl Window {
         o: usize,
         read: impl FnOnce() -> Result<R, String>,
     ) -> Result<super::NpuLinear, String> {
+        let block = self.image_block(key);
+        let rotate = self.rotate && block == self.block;
+        let rne = self.rne && rotate;
+        let certify = self.certify && rotate;
         let read = || -> Result<R, String> {
             let rows = read()?;
             if rows.shape() != (o, k) {
@@ -966,8 +986,8 @@ impl Window {
                 DenseWFmt::W4A8 { k_blk }
             } else {
                 DenseWFmt::W8A8 {
-                    k_blk: self.block,
-                    fwht64: self.rotate,
+                    k_blk: block,
+                    fwht64: rotate,
                     two_pass: false,
                 }
             };
@@ -989,17 +1009,7 @@ impl Window {
                 |dst, kc, c, ot, threads, cpus| {
                     let mut insert = None;
                     if let Some(host) = self.host.as_mut().filter(|_| key.len() <= 512) {
-                        let id = (
-                            key.to_owned(),
-                            o,
-                            k,
-                            kc,
-                            c,
-                            ot,
-                            dst.len(),
-                            self.rotate,
-                            self.rne,
-                        );
+                        let id = (key.to_owned(), o, k, kc, c, ot, dst.len(), rotate, rne);
 
                         if let Some((data, l1)) = host.data.get(&id) {
                             peak.fetch_max(*l1, Ordering::Relaxed);
@@ -1037,18 +1047,18 @@ impl Window {
                         rows.as_ref().unwrap(),
                         k,
                         kc,
-                        self.w4.unwrap_or(self.block) as usize,
+                        self.w4.unwrap_or(block) as usize,
                         self.w4.is_some(),
-                        self.rotate,
+                        rotate,
                         c,
                         ot,
                         threads,
                         cpus,
-                        self.certify.then_some(&peak),
+                        certify.then_some(&peak),
                         self.pool.as_ref(),
                     )?;
-                    if self.rne {
-                        tag_records(dst, self.block);
+                    if rne {
+                        tag_records(dst, block);
                     }
                     if let (Some(id), Some(host)) = (insert, &mut self.host) {
                         let mut data = Vec::new();
@@ -1070,10 +1080,10 @@ impl Window {
             )?
         }
         .ok_or_else(|| format!("HMX placement failed for {key}"))?;
-        if self.rne {
+        if rne {
             lin.certified_shift = Some(0);
         }
-        if self.certify {
+        if certify {
             lin.certify_image(peak.into_inner());
             if let Some(p) = &mut self.profile {
                 p.shifts[lin.certified_shift().unwrap_or(0) as usize] += 1;
@@ -1122,20 +1132,23 @@ impl Window {
         let a = (id("gate_up"), k, 2 * o);
         let b = (id("w2"), o, k);
         let pd = self.select_layer(layer);
+        let gate_block = self.image_block(&a.0);
+        let down_block = self.image_block(&b.0);
         let ring = self.resident.as_mut().unwrap();
         let (pair, down) = if let (Some(g), Some(d)) = (ring.linears.get(&a), ring.linears.get(&b))
         {
             (g.clone(), d.clone())
         } else {
             let start = std::time::Instant::now();
-            let len = crate::w8a8_weight_bytes(o as u32, k as u32, self.block);
+            let len = crate::w8a8_weight_bytes(o as u32, k as u32, gate_block);
+            let down_len = crate::w8a8_weight_bytes(k as u32, o as u32, down_block);
             self.ctx.sess[pd].weight_bytes = 0;
             let available = if ring.sealed {
                 0
             } else {
                 HostWeights::available()
             };
-            let pin = ring.prepare(&mut self.ctx, &[2 * len, len], available);
+            let pin = ring.prepare(&mut self.ctx, &[2 * len, down_len], available);
             let pair = self.place(&a.0, k, 2 * o, || {
                 let gate = read(&id("w1"), k, o)?;
                 check()?;

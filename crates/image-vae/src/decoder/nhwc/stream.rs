@@ -212,7 +212,7 @@ fn wide_halos() {
     };
     let plane = Plane::new(input.h, input.w, input.c).unwrap();
     plane.write(0, input.data()).unwrap();
-    let expected = resblock(&b, upsample_conv(&up, input, &cx), &cx);
+    let expected = resblock(&b, upsample_conv(&up, input, &cx).unwrap(), &cx).unwrap();
     cx.gpu.replace(Some(Default::default()));
     let out = plane.block(Some(&up), &b, &cx).unwrap();
     assert!(cx.gpu.take().unwrap().calls > 0);
@@ -245,7 +245,7 @@ fn packed_halo_matches_full_frame() {
     };
     let plane = Plane::new(x.h, x.w, x.c).unwrap();
     plane.write(0, x.data()).unwrap();
-    let expected = upsample_conv(&c, x, &cx);
+    let expected = upsample_conv(&c, x, &cx).unwrap();
     for (lo, hi) in [(0, 17), (15, 34), (31, 38)] {
         let band = plane.view(Some(&c), lo, hi, &cx).unwrap();
         assert_eq!(band.data(), &expected.data()[lo * 48 * 64..hi * 48 * 64]);

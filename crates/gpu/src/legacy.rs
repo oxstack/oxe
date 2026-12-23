@@ -128,6 +128,8 @@ struct Queue {
     pipeline: vk::Pipeline,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
+    #[cfg(all(test, feature = "image"))]
+    stamps: vk::QueryPool,
     done: vk::Fence,
 }
 // SAFETY: all mapped addresses belong to this device. One worker owns
@@ -141,6 +143,8 @@ impl Drop for Queue {
         unsafe {
             let d = &self.device;
             let _ = d.device_wait_idle();
+            #[cfg(all(test, feature = "image"))]
+            d.destroy_query_pool(self.stamps, None);
             d.destroy_fence(self.done, None);
             d.destroy_command_pool(self.pool, None);
             d.destroy_pipeline(self.pipeline, None);
@@ -385,6 +389,8 @@ impl Queue {
             pipeline: Default::default(),
             pool: Default::default(),
             cmd: Default::default(),
+            #[cfg(all(test, feature = "image"))]
+            stamps: Default::default(),
             done: Default::default(),
         };
         s.prepare(s.owner.pd, s.owner.family, kernel, input)?;
@@ -639,7 +645,41 @@ impl Queue {
             );
         }
         if let Some([x, y]) = kernel.groups {
+            #[cfg(all(test, feature = "image"))]
+            if image::probe_kernel(kernel.code)
+                && self
+                    .owner
+                    .context
+                    .instance
+                    .get_physical_device_queue_family_properties(self.owner.pd)
+                    [family as usize]
+                    .timestamp_valid_bits
+                    > 0
+            {
+                self.stamps = d.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(2),
+                    None,
+                )?;
+                d.cmd_reset_query_pool(self.cmd, self.stamps, 0, 2);
+                d.cmd_write_timestamp(
+                    self.cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    self.stamps,
+                    0,
+                );
+            }
             d.cmd_dispatch(self.cmd, x, y, 1);
+            #[cfg(all(test, feature = "image"))]
+            if self.stamps != vk::QueryPool::null() {
+                d.cmd_write_timestamp(
+                    self.cmd,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    self.stamps,
+                    1,
+                );
+            }
         } else {
             d.cmd_dispatch_indirect(self.cmd, self.buffers[0].handle, 0);
             if kernel.ffn {

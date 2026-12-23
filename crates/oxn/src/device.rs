@@ -373,6 +373,7 @@ pub fn live_caps() -> Option<u32> {
 pub struct Device {
     h: *mut Opaque,
     caps: Option<u32>,
+    vae_band_v1: bool,
     last_batch_vtcm: Option<u32>,
     imports: WeightImports,
     import_failed: bool,
@@ -407,6 +408,7 @@ impl Device {
         let mut dev = Device {
             h,
             caps: None,
+            vae_band_v1: false,
             last_batch_vtcm: None,
             imports: WeightImports::new(),
             import_failed: false,
@@ -840,6 +842,7 @@ impl Device {
             return 0;
         };
         self.caps = Some(rsp.v[4]);
+        self.vae_band_v1 = rsp.v[5] == 0x56414504;
         *LIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner()) = self.caps;
         rsp.v[4]
     }
@@ -2203,6 +2206,22 @@ impl Backend for Device {
             self.held_session = None;
         }
         Ok(())
+    }
+
+    fn supports_vae_band(&self) -> bool {
+        self.vae_band_v1
+    }
+    fn vae_band(&mut self, session: usize, [a, w, y, width, k]: [u32; 5]) -> Result<u32, String> {
+        if !self.vae_band_v1 {
+            return Err("missing VAE band ABI".into());
+        }
+        let (v, _) = self.tile_cmd(session, 20, &[6, a, w, y, width, k])?;
+        Ok(v[0])
+    }
+
+    fn vae_roof(&mut self, session: usize) -> Result<[u32; 4], String> {
+        let (v, _) = self.tile_cmd(session, 20, &[4])?;
+        Ok([v[0], v[1], v[2], v[3]])
     }
 
     fn set_hmxclk(&mut self, session: usize, enable: bool) -> Result<u32, String> {

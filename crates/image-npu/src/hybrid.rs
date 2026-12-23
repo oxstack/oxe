@@ -813,6 +813,15 @@ fn attention_f64_rows(
 pub struct IdeogramSession(crate::backend::HmxWindow);
 
 impl IdeogramSession {
+    /// Clear borrowed VAE planes and relinquish HMX before an idle cache hit.
+    pub fn finish_vae(&mut self, budget: u64) -> bool {
+        self.0.window.prepare_reuse(budget)
+    }
+
+    pub fn vae_context(&mut self) -> &mut oxn::linear::NpuCtx {
+        self.0.window.vae_context()
+    }
+
     pub fn take_host(&mut self) -> Option<oxn::linear::stream::HostWeights> {
         self.0.window.take_host()
     }
