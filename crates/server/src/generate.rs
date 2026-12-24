@@ -4094,6 +4094,7 @@ impl<E: Engine> Worker<E> {
         // output, cache writes or request sampler state cross this boundary.
         if p.fast_mode.is_fast() && !prompt.is_empty() && !p.verify && !p.exactness {
             if !self.shadow.stopped
+                && self.cache.tokens.is_empty()
                 && p.sampling.temperature == 0.
                 && self.trace_logits.is_none()
                 && self.engine.n_vocab() <= 262144
