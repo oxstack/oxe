@@ -105,6 +105,7 @@ fn turn(role: &str, blocks: &[Json], out: &mut Vec<Json>) -> Result<(), String> 
 }
 
 pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
+    marks(b)?;
     let mut chat = json!({"model":field(b,"model")?});
     if !count {
         chat["max_tokens"] = b["max_tokens"]
@@ -227,14 +228,493 @@ pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
     Ok(chat)
 }
 
-fn usage_counts(n_prompt: usize, n_decoded: usize, cache_n: usize) -> Json {
+/// An input location, never a client-supplied token offset. Preserve the
+/// existing native template (including its order of tools and system text).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mark {
+    Tool(usize),
+    System(usize),
+    Content(usize, usize),
+}
+
+fn marks(b: &Json) -> Result<Vec<Mark>, String> {
+    let mut out = Vec::new();
+    let mut visit = |block: &Json, mark| -> Result<(), String> {
+        if let Some(c) = block.get("cache_control") {
+            if c["type"] != "ephemeral" || c.get("ttl").is_some_and(|v| v != "5m" && v != "1h") {
+                return Err("expected ephemeral cache_control".into());
+            }
+            if out.len() == 4 {
+                return Err("at most four cache_control breakpoints".into());
+            }
+            out.push(mark);
+        }
+        Ok(())
+    };
+    for (i, t) in b["tools"].as_array().into_iter().flatten().enumerate() {
+        visit(t, Mark::Tool(i))?;
+    }
+    for (i, s) in b["system"].as_array().into_iter().flatten().enumerate() {
+        visit(s, Mark::System(i))?;
+    }
+    for (i, m) in b["messages"].as_array().into_iter().flatten().enumerate() {
+        for (j, c) in m["content"].as_array().into_iter().flatten().enumerate() {
+            visit(c, Mark::Content(i, j))?;
+        }
+    }
+    Ok(out)
+}
+
+impl Mark {
+    /// Perturb only the suffix in a throwaway render. A longest common
+    /// token prefix handles repeated text, escaping, BPE merges at the
+    /// cut and tools reordered by the template. No probe enters the KV.
+    fn probe(self, b: &Json) -> Option<Json> {
+        let mut copy = b.clone();
+        let marker = format!("__oxe_{}", chat::random_string());
+        match self {
+            Self::Tool(i) => {
+                let tools = copy["tools"].as_array_mut()?;
+                tools.truncate(i + 1);
+                tools.push(json!({"name":marker,"input_schema":{"type":"object"}}));
+            }
+            Self::System(i) => {
+                let v = &mut copy["system"][i]["text"];
+                *v = format!("{}{marker}", v.as_str()?).into();
+            }
+            Self::Content(i, j) => {
+                let blocks = copy["messages"][i]["content"].as_array_mut()?;
+                let key = match blocks[j]["type"].as_str()? {
+                    "text" => Some("text"),
+                    "thinking" => Some("thinking"),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    let v = &mut blocks[j][k];
+                    *v = format!("{}{marker}", v.as_str()?).into();
+                } else {
+                    // A text suffix can move before calls during translation.
+                    // Keep the probe in the same native block group.
+                    let suffix = match blocks[j]["type"].as_str()? {
+                        "tool_use" => {
+                            json!({"type":"tool_use","id":marker,"name":marker,"input":{}})
+                        }
+                        "tool_result" => {
+                            json!({"type":"tool_result","tool_use_id":marker,"content":marker})
+                        }
+                        _ => return None,
+                    };
+                    blocks.insert(j + 1, suffix);
+                }
+            }
+        }
+        Some(copy)
+    }
+}
+
+use crate::service::{Reply, State, Tenant};
+use std::sync::Arc;
+
+struct MarkedRequest {
+    gp: crate::generate::GenParams,
+    prompt: Vec<tokenizer::Token>,
+    model: String,
+    parser: chat::Session,
+    stream: bool,
+    history: History,
+}
+
+struct History {
+    session: Option<String>,
+    unspliced: Vec<(usize, usize, usize)>,
+    messages: Json,
+    reasoning: Vec<Option<String>>,
+}
+
+impl History {
+    // Keep original generated token IDs for multi-turn marked requests. Do not
+    // publish a length-cut record when the stream withheld a partial stop.
+    fn record<E: crate::engine::Engine>(
+        &self,
+        st: &State<E>,
+        prompt: &[tokenizer::Token],
+        msg: &chat::ChatMsg,
+        r: &GenResult,
+        delivered: bool,
+    ) {
+        use crate::{echo::TurnEnd, generate::StopType};
+        let (Some(delim), Some(end_id)) = (&st.asst_delim, st.im_end) else {
+            return;
+        };
+        let end = if r.stop == StopType::Eos && r.tokens.last().is_some_and(|&t| st.tok.is_eog(t)) {
+            TurnEnd::Eog
+        } else if r.stop == StopType::Limit
+            && delivered
+            && !r.tokens.iter().any(|&t| st.tok.is_eog(t))
+        {
+            TurnEnd::Length
+        } else {
+            TurnEnd::Other
+        };
+        let session = self.session.as_deref();
+        let mut store = st.echo.lock().unwrap_or_else(|e| e.into_inner());
+        let mut appends = store.adopt(
+            prompt,
+            &self.unspliced,
+            &self.messages,
+            &self.reasoning,
+            session,
+        );
+        let (_, record) =
+            store.record_deferred(prompt, delim, end_id, msg, &r.tokens, end, session);
+        drop(store);
+        appends.extend(record);
+        let files: Vec<_> = appends
+            .into_iter()
+            .filter_map(|a| a.write_buffered())
+            .collect();
+        if !files.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                for f in files {
+                    let _ = f.sync_data();
+                }
+            });
+        }
+    }
+}
+
+/// The generic service exposes only an end-of-turn hint. For explicit
+/// block hints use the HTTP worker runner with the native scheduling marks.
+/// Unsupported template/features fall back to the normal service unchanged.
+fn prepare_marked<E: crate::engine::Engine>(
+    st: &State<E>,
+    body: &[u8],
+    session: Option<&str>,
+    tenant: Tenant,
+    mode: Option<&str>,
+) -> Option<MarkedRequest> {
+    let raw: Json = serde_json::from_slice(body).ok()?;
+    let points = marks(&raw).ok()?;
+    if points.is_empty() || raw["verify"] == true || !st.prompt_cache {
+        return None;
+    }
+    let b = translate(&raw, false).ok()?;
+    let tmpl = st.tmpl.as_ref()?;
+    let inputs = chat::chat_inputs(&b, &st.cfg.chat_opts, tmpl).ok()?;
+    let applied = chat::apply(tmpl, &inputs).ok()?;
+    let text = &applied.prompt;
+    if applied.format.mistral_tools() || st.asst_delim.is_none() {
+        return None;
+    }
+    let (starts, ends) = chat::request::template_marks(tmpl, &inputs, text).ok()??;
+    let bos = !st
+        .tok
+        .bos
+        .and_then(|t| st.tok.token_text(t))
+        .is_some_and(|b| !b.is_empty() && text.starts_with(b));
+    let mut cuts: Vec<_> = starts.iter().chain(&ends).copied().collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let (tokens, at) = st.tok.encode_cuts(text, bos, true, &cuts);
+    if tokens.is_empty() || tokens.len() >= st.n_ctx {
+        return None;
+    }
+    let pos = |b| at[cuts.binary_search(&b).ok()?];
+    // The worker accepts one upper bound. Pick the deepest renderable
+    // cut. Its normal grid/message schedule determines the actual snapshot.
+    let mut snap = 0;
+    for mark in points {
+        let probe = translate(&mark.probe(&raw)?, false).ok()?;
+        let probe = chat::chat_inputs(&probe, &st.cfg.chat_opts, tmpl).ok()?;
+        let other = chat::apply(tmpl, &probe).ok()?;
+        if other.prompt == *text {
+            continue;
+        }
+        let prefix = st.tok.encode(&other.prompt, bos, true);
+        let common = tokens
+            .iter()
+            .zip(&prefix)
+            .take_while(|(x, y)| x == y)
+            .count();
+        snap = snap.max(common);
+    }
+    if snap == 0 {
+        return None;
+    }
+    let role = |b: usize| &text[b + chat::request::IM_START.len()..];
+    let mut spans = Vec::new();
+    for (i, &start) in starts.iter().enumerate() {
+        if !role(start).starts_with("assistant") {
+            continue;
+        }
+        let limit = starts.get(i + 1).copied().unwrap_or(text.len());
+        if let Some(&end) = ends.iter().find(|&&e| e > start && e < limit) {
+            spans.push((pos(start)?, pos(end)?));
+        } else if i + 1 != starts.len() || !inputs.add_generation_prompt {
+            return None;
+        }
+    }
+    let (prompt, echo) = st.echo.lock().unwrap_or_else(|e| e.into_inner()).splice(
+        &tokens,
+        &inputs.messages,
+        &inputs.reasoning_sent,
+        Some(&spans),
+    );
+    if prompt.is_empty()
+        || prompt.len() >= st.n_ctx
+        || prompt.iter().any(|&t| t as usize >= st.n_vocab)
+        || echo.edits.iter().any(|&(a, b, _)| a < snap && snap < b)
+    {
+        return None;
+    }
+    let mut gp = crate::api::gen_params(&b, true).ok()?;
+    let (fast, model) = crate::http::resolve_structured_mode(st, &b, mode);
+    gp.fast_mode = fast;
+    gp.check_exactness(prompt.len()).ok()?;
+    gp.special = false;
+    gp.session = session.map(str::to_owned);
+    gp.sam_scope = match tenant {
+        Tenant::KeyHash(h) => st.sam_scope(h, session, false),
+        Tenant::LocalLoopback => st.sam_scope(0, session, false).map(|mut s| {
+            s.local_loopback = true;
+            s
+        }),
+    };
+    if let Some(s) = &mut gp.sam_scope {
+        s.key.mode = fast.as_str();
+        if !fast.is_fast() {
+            s.match_prior(&prompt);
+        }
+    }
+    gp.snap_keep = true;
+    gp.snap_at = Some(echo.map_pos(snap));
+    gp.query_start = inputs.messages.as_array()?.last()?["role"] == "user";
+    for &start in &starts {
+        let t = echo.map_pos(pos(start)?);
+        gp.msg_starts.push(t);
+        let r = role(start);
+        if r.starts_with("user") {
+            gp.user_starts.push(t);
+        }
+        if r.starts_with("tool\n")
+            || r.starts_with("user\n<tool_response>")
+            || r.starts_with("function\n")
+        {
+            gp.tool_starts.push(t);
+        }
+    }
+    gp.first_user = gp.user_starts.first().copied();
+    gp.preserved_tokens.extend(
+        applied
+            .format
+            .preserved_tokens()
+            .iter()
+            .filter_map(|s| st.tok.token_id(s)),
+    );
+    let markers = applied.format.thinking_markers();
+    if applied.thinking_start.is_some() {
+        gp.preserved_tokens
+            .extend(markers.iter().filter_map(|s| st.tok.token_id(s)));
+    }
+    let generation = &applied.generation_prompt;
+    if let Some(i) = generation.rfind("<think>") {
+        let tail = &generation[i..];
+        let t = st.tok.encode(tail, false, true);
+        if !tail.contains("</think>")
+            && !t.is_empty()
+            && t.len() < prompt.len()
+            && prompt.ends_with(&t)
+        {
+            gp.pre_think = Some(prompt.len() - t.len());
+        }
+    }
+    if gp.thinking_budget.is_some() {
+        if gp.n_predict == 1 || !tmpl.supports_thinking || st.n_ctx - prompt.len() < 2 {
+            return None;
+        }
+        let [open, close] = markers;
+        gp.thinking_markers = inputs
+            .enable_thinking
+            .then_some(crate::thinking_budget::Markers {
+                start: st.tok.token_id(open)?,
+                end: st.tok.token_id(close)?,
+                opened: generation
+                    .rfind(open)
+                    .is_some_and(|i| !generation[i..].contains(close)),
+            });
+    }
+    let cfg = chat::ParserConfig {
+        format: applied.format,
+        tools: inputs.tools,
+        tool_choice: inputs.tool_choice,
+        parallel_tool_calls: inputs.parallel_tool_calls,
+        reasoning_format: inputs.reasoning_format,
+        supports_thinking: tmpl.supports_thinking,
+        lenient: true,
+    };
+    let mut parser = chat::Session::new(
+        cfg,
+        applied.generation_prompt,
+        Box::new(chat::random_string),
+    );
+    parser.incremental = !st.diag.legacy;
+    let history = History {
+        session: gp.session.clone(),
+        unspliced: echo.unspliced,
+        messages: inputs.messages,
+        reasoning: inputs.reasoning_sent,
+    };
+    Some(MarkedRequest {
+        gp,
+        prompt,
+        parser,
+        model,
+        stream: b["stream"] == true,
+        history,
+    })
+}
+
+pub(crate) async fn cached<E: crate::engine::Engine>(
+    st: Arc<State<E>>,
+    body: &[u8],
+    session: Option<&str>,
+    tenant: Tenant,
+    mode: Option<&str>,
+) -> Option<Reply> {
+    let MarkedRequest {
+        mut gp,
+        prompt,
+        mut parser,
+        model,
+        stream,
+        history,
+    } = prepare_marked(&st, body, session, tenant, mode)?;
+    let kept = prompt.clone();
+    st.interrupt_future_turn(true);
+    gp.req_no = Some(st.preempt_idle());
+    let work = Arc::new(st.begin_work());
+    if !stream {
+        return Some(
+            match crate::http::run_structured_blocking(st.clone(), work, prompt, gp, |_| true).await
+            {
+                Ok(r) => match parser.feed(&r.text, true) {
+                    Ok(_) => {
+                        history.record(&st, &kept, parser.msg(), &r, true);
+                        Reply::Json(
+                            200,
+                            response(
+                                &model,
+                                parser.msg(),
+                                &r,
+                                crate::api::finish_reason(
+                                    r.stop,
+                                    !parser.msg().tool_calls.is_empty(),
+                                ),
+                            ),
+                        )
+                    }
+                    Err(e) => Reply::Json(500, error(500, &e)),
+                },
+                Err(e) => {
+                    let status = if matches!(e, crate::generate::GenError::ExceedContext(_, _)) {
+                        400
+                    } else {
+                        500
+                    };
+                    Reply::Json(
+                        status,
+                        error(
+                            status,
+                            crate::http::structured_gen_error_json(e)["error"]["message"]
+                                .as_str()
+                                .unwrap_or("generation failed"),
+                        ),
+                    )
+                }
+            },
+        );
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    tx.try_send(start(&model, prompt.len())).ok()?;
+    let stall = st.partial_stall();
+    let timeout = st.stream_stall;
+    tokio::spawn(async move {
+        let state = Arc::new(std::sync::Mutex::new((parser, Stream::default(), 0usize)));
+        let partial = state.clone();
+        let sender = tx.clone();
+        let mut job = std::pin::pin!(crate::http::run_structured_blocking(
+            st.clone(),
+            work,
+            prompt,
+            gp,
+            move |p| {
+                let mut guard = partial.lock().unwrap();
+                let (parser, stream, fed) = &mut *guard;
+                *fed += p.text.len();
+                match parser.feed(&p.text, false) {
+                    Ok(ds) => ds
+                        .iter()
+                        .all(|d| crate::service::send_frame(&sender, stream.delta(d), stall)),
+                    Err(e) => {
+                        let _ = crate::service::send_frame(&sender, stream_error(&e), stall);
+                        false
+                    }
+                }
+            }
+        ));
+        let result = loop {
+            tokio::select! {
+                _=tx.closed()=>return,
+                r=&mut job=>break r,
+                _=tokio::time::sleep(st.sse_keepalive),if !st.sse_keepalive.is_zero()=>{let _=tx.try_send(": keepalive\n\n".into());}
+            }
+        };
+        let frame = match result {
+            Ok(r) => {
+                let mut guard = state.lock().unwrap();
+                let (parser, stream, fed) = &mut *guard;
+                match parser.feed(r.text.get(*fed..).unwrap_or_default(), true) {
+                    Ok(ds) => {
+                        history.record(&st, &kept, parser.msg(), &r, *fed == r.text.len());
+                        let mut tail = String::new();
+                        for d in ds {
+                            tail.push_str(&stream.delta(&d));
+                        }
+                        tail.push_str(&stream.end(
+                            &r,
+                            crate::api::finish_reason(r.stop, !parser.msg().tool_calls.is_empty()),
+                        ));
+                        tail
+                    }
+                    Err(e) => stream_error(&e),
+                }
+            }
+            Err(crate::generate::GenError::Cancelled) => return,
+            Err(e) => stream_error(
+                crate::http::structured_gen_error_json(e)["error"]["message"]
+                    .as_str()
+                    .unwrap_or("generation failed"),
+            ),
+        };
+        let _ = tokio::time::timeout(timeout, tx.send(frame)).await;
+    });
+    Some(Reply::Stream(rx))
+}
+
+fn usage_counts(n_prompt: usize, n_decoded: usize, cache_n: usize, snap: Option<usize>) -> Json {
     let cached = cache_n.min(n_prompt);
-    let uncached = n_prompt - cached;
-    json!({"input_tokens":uncached,"output_tokens":n_decoded,"cache_read_input_tokens":cached})
+    let created = snap.unwrap_or(0).min(n_prompt).saturating_sub(cached);
+    let uncached = n_prompt - cached - created;
+    json!({"input_tokens":uncached,"output_tokens":n_decoded,"cache_read_input_tokens":cached,"cache_creation_input_tokens":created})
 }
 
 fn usage(r: &GenResult) -> Json {
-    usage_counts(r.n_prompt, r.n_decoded, r.timings.cache_n)
+    usage_counts(
+        r.n_prompt,
+        r.n_decoded,
+        r.timings.cache_n,
+        r.timings.snap_pos,
+    )
 }
 
 fn finish(v: &mut Json, r: &GenResult, reason: &str) {
@@ -293,7 +773,7 @@ pub(crate) fn stream_error(message: &str) -> String {
 pub(crate) fn start(model: &str, input: usize) -> String {
     // Cache hits are known after the worker runs. Send final usage in message_delta.
     let mut msg = envelope(model);
-    msg["usage"] = json!({"input_tokens":input,"output_tokens":0,"cache_read_input_tokens":0});
+    msg["usage"] = usage_counts(input, 0, 0, None);
     event(json!({"message":msg}), "message_start")
 }
 
@@ -381,6 +861,101 @@ mod tests {
     use crate::tests_state_v013::srv;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn total(u: &Json) -> u64 {
+        [
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .map(|k| u[*k].as_u64().unwrap())
+        .sum()
+    }
+
+    #[test]
+    fn marked_blocks_preserve_native_prompt() {
+        let control = json!({"type":"ephemeral"});
+        let mut req = json!({"model":"synth","max_tokens":3,"system":[{"type":"text","text":"static"},{"type":"text","text":"dynamic"}],
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]});
+        let plain = translate(&req, false).unwrap();
+        req["system"][0]["cache_control"] = control.clone();
+        req["tools"][0]["cache_control"] = control.clone();
+        req["messages"][0]["content"][0]["cache_control"] = control;
+        assert_eq!(
+            marks(&req).unwrap(),
+            [Mark::Tool(0), Mark::System(0), Mark::Content(0, 0)]
+        );
+        assert_eq!(translate(&req, false).unwrap(), plain);
+        assert_eq!(plain["messages"][0]["content"], "static\ndynamic");
+        req["tools"][0]["cache_control"]["type"] = "forever".into();
+        assert!(translate(&req, true).is_err());
+        assert_eq!(
+            usage_counts(200, 1, 40, Some(150)),
+            json!({"input_tokens":50,"cache_creation_input_tokens":110,"cache_read_input_tokens":40,"output_tokens":1})
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_breakpoints() {
+        for kind in ["system", "tools", "message"] {
+            let st = srv(false, &["ok", "ok"], None);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(crate::http::serve_with(
+                st,
+                listener,
+                crate::http::Access {
+                    port,
+                    keys: vec![b"test".to_vec()],
+                    extra_hosts: vec![],
+                },
+            ));
+            let mut b = json!({"model":"synth","max_tokens":5,"temperature":0,
+                "messages":[{"role":"user","content":[{"type":"text","text":"a".repeat(384)},{"type":"text","text":"first"}]}]});
+            let c = json!({"type":"ephemeral"});
+            match kind {
+                "system" => {
+                    b["system"] = json!([{"type":"text","text":"s".repeat(384),"cache_control":c},{"type":"text","text":"first"}])
+                }
+                "tools" => {
+                    b["tools"] = json!([{"name":"lookup","description":"d".repeat(384),"input_schema":{"type":"object"},"cache_control":c},{"name":"second","input_schema":{"type":"object"}}])
+                }
+                _ => b["messages"][0]["content"][0]["cache_control"] = c,
+            }
+            let count = post(port, "/count_tokens", &b, 200).await;
+            let cold = post(port, "", &b, 200).await;
+            let u = &cold["usage"];
+            assert_eq!(total(u), count["input_tokens"]);
+            assert_eq!(u["cache_read_input_tokens"], 0);
+            let created = u["cache_creation_input_tokens"].as_u64().unwrap();
+            assert!(created > 0, "{kind}: {cold}");
+            match kind {
+                "system" => b["system"][1]["text"] = "second".into(),
+                "tools" => b["tools"][1]["name"] = "other".into(),
+                _ => b["messages"][0]["content"][1]["text"] = "second".into(),
+            }
+            b["stream"] = true.into();
+            let count = post(port, "/count_tokens", &b, 200).await;
+            let events = post(port, "", &b, 200).await;
+            assert_eq!(total(&events[0]["message"]["usage"]), count["input_tokens"]);
+            let delta = events
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["type"] == "message_delta")
+                .unwrap();
+            let u = &delta["usage"];
+            assert_eq!(total(u), count["input_tokens"]);
+            assert!(
+                u["cache_read_input_tokens"].as_u64().unwrap() >= created,
+                "{kind}: {u}, created {created}"
+            );
+            assert_eq!(u["cache_creation_input_tokens"], 0);
+            server.abort();
+        }
+    }
+
     #[test]
     fn exactness_flags() {
         let mut b = json!({"model":"nano","max_tokens":4,"messages":[{"role":"user","content":"go"}],"exactness":true,"verify":true});
@@ -428,12 +1003,61 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_controls_respect_taint_and_request_isolation() {
+        let st = srv(false, &["ok", "ok", "ok", "ok"], None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(crate::http::serve_with(
+            st.clone(),
+            listener,
+            crate::http::Access {
+                port,
+                keys: vec![b"test".to_vec()],
+                extra_hosts: vec![],
+            },
+        ));
+        let mut b = json!({"model":"synth","max_tokens":4,"temperature":0,
+            "system":[{"type":"text","text":"x".repeat(512),"cache_control":{"type":"ephemeral"}}],
+            "messages":[{"role":"user","content":"first"}]});
+        let cold = post(port, "", &b, 200).await;
+        assert!(
+            cold["usage"]["cache_creation_input_tokens"]
+                .as_u64()
+                .unwrap()
+                > 128
+        );
+        st.lock_worker().cache.mark_fast_taint(128);
+        b["messages"][0]["content"] = "different".into();
+        let strict = post(port, "", &b, 200).await;
+        assert!(strict["usage"]["cache_read_input_tokens"].as_u64().unwrap() <= 128);
+        // The default stub budget is zero. Exercise hold/restore as well
+        // as bypassing all reads and writes for this private request.
+        st.lock_worker().cache.park_budget = 1 << 24;
+        let live = st.lock_worker().cache.tokens.clone();
+        assert!(!live.is_empty());
+        b["messages"][0]["content"] = "private".into();
+        let private = post_with(port, "", &b, 200, "X-Oxe-State-Policy: ephemeral\r\n").await;
+        assert_eq!(private["usage"]["cache_read_input_tokens"], 0);
+        assert_eq!(private["usage"]["cache_creation_input_tokens"], 0);
+        assert_eq!(st.lock_worker().cache.tokens, live);
+        b["system"][0]["cache_control"]["type"] = "invalid".into();
+        assert_eq!(
+            post(port, "", &b, 400).await["error"]["type"],
+            "invalid_request_error"
+        );
+        server.abort();
+    }
+
     async fn post(port: u16, suffix: &str, b: &Json, status: u16) -> Json {
+        post_with(port, suffix, b, status, "").await
+    }
+    async fn post_with(port: u16, suffix: &str, b: &Json, status: u16, extra: &str) -> Json {
         let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
         let body = b.to_string();
-        let req=format!("POST /v1/messages{suffix} HTTP/1.1\r\nHost: localhost:{port}\r\nx-api-key: test\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: prompt-caching-2024-07-31\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+        let req=format!("POST /v1/messages{suffix} HTTP/1.1\r\nHost: localhost:{port}\r\nx-api-key: test\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: prompt-caching-2024-07-31\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",body.len());
         sock.write_all(req.as_bytes()).await.unwrap();
         let mut resp = String::new();
         sock.read_to_string(&mut resp).await.unwrap();
@@ -552,7 +1176,7 @@ mod tests {
         }
         b["max_tokens"] = 256.into();
         let reply = post(port, "", &b, 200).await;
-        assert_eq!(reply["usage"]["input_tokens"], count["input_tokens"]);
+        assert_eq!(total(&reply["usage"]), count["input_tokens"]);
         assert_eq!(reply["stop_reason"], "tool_use", "{reply}");
         let blocks = &reply["content"];
         assert_eq!(blocks[0]["thinking"], "plan");
@@ -569,7 +1193,7 @@ mod tests {
         history.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call["id"],"content":[{"type":"text","text":"sunny"}]}]}));
         let n = post(port, "/count_tokens", &next, 200).await;
         let result = post(port, "", &next, 200).await;
-        assert_eq!(result["usage"]["input_tokens"], n["input_tokens"]);
+        assert_eq!(total(&result["usage"]), n["input_tokens"]);
         assert_eq!(result["content"][0]["text"], "Sunny!", "{result}");
         assert_eq!(result["stop_reason"], "stop_sequence");
         assert_eq!(result["stop_sequence"], "STOP");
@@ -648,12 +1272,12 @@ mod tests {
         assert!(err.contains("prefill"), "{err}");
 
         assert_eq!(
-            usage_counts(1000, 42, 900),
-            json!({"input_tokens": 100, "output_tokens": 42, "cache_read_input_tokens": 900})
+            usage_counts(1000, 42, 900, None),
+            json!({"input_tokens": 100, "output_tokens": 42, "cache_read_input_tokens": 900,"cache_creation_input_tokens":0})
         );
         assert_eq!(
-            usage_counts(100, 10, 250),
-            json!({"input_tokens": 0, "output_tokens": 10, "cache_read_input_tokens": 100})
+            usage_counts(100, 10, 250, Some(90)),
+            json!({"input_tokens": 0, "output_tokens": 10, "cache_read_input_tokens": 100,"cache_creation_input_tokens":0})
         );
     }
 

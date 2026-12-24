@@ -1,0 +1,12 @@
+[package]
+name = "oxe-speculator"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
