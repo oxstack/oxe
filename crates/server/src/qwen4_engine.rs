@@ -10988,6 +10988,11 @@ mod tests {
                         let mut peak = 0;
                         let start = std::time::Instant::now();
                         while ids.len() < 64 {
+                            // Match the worker's remaining output budget. Otherwise
+                            // a 32-row turbo copy can run 80 rows for 64 tokens.
+                            if controls.is_turbo() {
+                                engine.set_copy_budget(64 - ids.len());
+                            }
                             calls += 1;
                             if let Some((extra, winners)) = (arm != 0)
                                 .then(|| engine.decode_spec_argmax(token).unwrap())
