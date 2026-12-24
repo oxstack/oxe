@@ -164,6 +164,8 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
         "qwen4exp/csrc/chain.inc",
         "qwen4exp/csrc/chain.mm",
         "qwen4exp/csrc/step_encoder.inc",
+        "metal/src/moe.mm",
+        "nemoexp/csrc/nemo_metal.mm",
         "../npu/oxn/host/oxn_host.c",
     ] {
         let source = fs::read_to_string(crates.join(graph)).unwrap();
