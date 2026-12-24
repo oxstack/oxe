@@ -7556,16 +7556,16 @@ impl Qwen4Engine {
             self.ctx.set_qsa_topk(0);
             self.ctx.set_verify_relax_v2(0., 0., &self.strict_tokens);
         }
-        let restore_copy = |ctx: &mut qwen4exp::GraphContext,
+        let restore_copy = |ctx: &mut GraphCtx,
                             delta: f32,
                             gap: f32,
-                            strict: &[i32],
+                            strict: &[u32],
                             tau: f32,
                             solo: f32,
-                            min_k: i32,
-                            edge_first: i32,
-                            edge_last: i32,
-                            qsa_top_k: i32| {
+                            min_k: usize,
+                            edge_first: usize,
+                            edge_last: usize,
+                            qsa_top_k: usize| {
             ctx.set_verify_relax_v2(delta, gap, strict);
             ctx.set_moe_prune_v2(tau, solo, min_k, edge_first, edge_last);
             ctx.set_qsa_topk(qsa_top_k);
