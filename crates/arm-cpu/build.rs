@@ -36,7 +36,7 @@ pub fn configure(build: &mut cc::Build, fallback: &str, bitcode: bool) -> String
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         }) {
-            let candidate = format!("-mcpu={cpu}+dotprod+i8mm+fp16+bf16+nosve+nosme");
+            let candidate = format!("-mcpu={cpu}+dotprod+i8mm+fp16+fp16fml+bf16+nosve+nosme");
             if build.is_flag_supported(&candidate).unwrap_or(false) {
                 flag = candidate;
             }

@@ -558,9 +558,9 @@ fn quiet_team(
     avoid: Option<&str>,
     allow: Option<&str>,
 ) -> Option<Vec<usize>> {
-    if !matches!(cpus.len(), 8 | 12)
+    if !matches!(cpus.len(), 8 | 10 | 12)
         || !cpus.contains(&0)
-        || width.is_some_and(|n| n >= cpus.len())
+        || width.is_some_and(|n| n > cpus.len())
         || matches!(avoid, Some("off" | "0"))
         || allow == Some("1")
     {
@@ -625,7 +625,7 @@ pub fn quiet_decode_pool(
     for &id in allowed {
         *groups.entry(cluster(id)?).or_insert(0) += 1;
     }
-    if groups.len() < 2 || groups.values().any(|&n| n != 4) {
+    if groups.len() < 2 || (allowed.len() != 10 && groups.values().any(|&n| n != 4)) {
         return None;
     }
     let mut cpus = stride_by_cluster(allowed, cluster);
@@ -811,7 +811,7 @@ mod tests {
     }
     #[test]
     fn quiet_cluster_teams() {
-        for (n, width) in [(8, 6), (8, 7), (12, 8), (12, 9), (12, 11)] {
+        for (n, width) in [(8, 6), (8, 7), (10, 9), (12, 8), (12, 9), (12, 11)] {
             let order: Vec<_> = (0..4).flat_map(|i| (i..n).step_by(4)).collect();
             let data: Vec<_> = (0..n)
                 .map(|id| CpuData {
@@ -826,7 +826,10 @@ mod tests {
             assert_eq!(profile, order[1..]);
             let team = quiet_team(placed.cpus, Some(width), None, None).unwrap();
             assert_eq!(team, order[1..=width]);
-            assert!(quiet_team(order.clone(), Some(n), None, None).is_none());
+            assert_eq!(
+                quiet_team(order.clone(), Some(n), None, None).unwrap(),
+                order[1..]
+            );
             let width = Some(width);
             assert!(quiet_team(order.clone(), width, Some("0"), None).is_none());
             assert!(quiet_team(order.clone(), width, Some("off"), None).is_none());

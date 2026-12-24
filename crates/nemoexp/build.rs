@@ -61,10 +61,15 @@ fn main() {
         && var("OXE_ASM_KERNELS").as_deref() != Ok("off")
     {
         let os = var("CARGO_CFG_TARGET_OS").unwrap();
+        let asm_build = || {
+            let mut b = cc::Build::new();
+            arm_flags::configure(&mut b, "", false);
+            b
+        };
         if matches!(os.as_str(), "linux" | "macos") {
             println!("cargo:rustc-cfg=nemo_stq_asm");
             let mxfp4 = || {
-                let mut build = cc::Build::new();
+                let mut build = asm_build();
                 if var("CARGO_FEATURE_MXFP4_LOAD_PAIR").is_ok() {
                     build.define("NEMO_MXFP4_LOAD_PAIR", None);
                 }
@@ -81,12 +86,12 @@ fn main() {
                     "src/native16.S",
                 ])
                 .compile("nemo_blocks");
-            cc::Build::new()
+            asm_build()
                 .file("src/q4_sparse.S")
                 .flag("-march=armv8.2-a+fp16+fp16fml")
                 .compile("nemo_q4_sparse");
             println!("cargo:rustc-cfg=nemo_block_asm");
-            cc::Build::new()
+            asm_build()
                 .file("src/mxfp4_fp16.S")
                 .flag("-march=armv8.2-a+fp16")
                 .compile("nemo_mxfp4_fp16");
@@ -94,35 +99,32 @@ fn main() {
                 .file("src/mxfp4_sdot.S")
                 .flag("-march=armv8.2-a+dotprod")
                 .compile("nemo_mxfp4_sdot");
-            cc::Build::new().file("src/q4.S").compile("nemo_q4");
-            cc::Build::new()
+            asm_build().file("src/q4.S").compile("nemo_q4");
+            asm_build()
                 .file("src/q4_i8mm.S")
                 .flag("-march=armv8.2-a+i8mm")
                 .compile("nemo_q4_i8mm");
             println!("cargo:rustc-cfg=nemo_q4_asm");
-            cc::Build::new().file("src/router.S").compile("nemo_router");
+            asm_build().file("src/router.S").compile("nemo_router");
             println!("cargo:rustc-cfg=nemo_router_asm");
-            cc::Build::new()
-                .file("src/fp8_batch.S")
-                .compile("nemo_batch");
+            asm_build().file("src/fp8_batch.S").compile("nemo_batch");
             println!("cargo:rustc-cfg=nemo_batch_asm");
         }
         if !matches!(os.as_str(), "linux" | "macos") {
             return;
         }
-        cc::Build::new()
+        asm_build()
             .file("src/mtp_screen.S")
             .flag("-march=armv8.2-a+dotprod")
             .compile("nemo_screen");
         println!("cargo:rustc-cfg=nemo_screen_asm");
-        cc::Build::new()
+        asm_build()
             .file("src/gdp.S")
             .file("src/graph/dsa.S")
             .file("src/graph/reflect.S")
             .compile("nemo_graph");
         println!("cargo:rustc-cfg=nemo_graph_asm");
-        let mut tiles = cc::Build::new();
-        arm_flags::configure(&mut tiles, "", false);
+        let mut tiles = asm_build();
         tiles
             .file("src/tiles.S")
             .file("src/rotation.S")

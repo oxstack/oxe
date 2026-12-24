@@ -300,7 +300,7 @@ fn default_decode_threads(wide: usize, pinned: bool) -> usize {
 fn quiet_width(wide: usize, explicit: bool) -> usize {
     match (wide, explicit) {
         (18, false) => 12,
-        (12, false) => 8,
+        (10 | 12, false) => 8,
         (8, false) => 6,
         _ => wide,
     }
@@ -435,13 +435,26 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
     }
     // A CPU list fixes placement. A thread count fixes width only.
     let automatic = cpus.is_empty() && cores.is_none();
-    let quiet = if automatic {
+    let quiet = if automatic
+        && !pinned
+        && !explicit_decode
+        && matches!(wide, 8 | 10 | 12)
+        && sched::is_snapdragon()
+    {
+        sched::placement::quiet_profile_team()
+    } else if automatic {
         quiet_team(wide, pinned || (explicit_decode && wide != 18))
     } else {
         None
     };
     // Four or more verify rows use the wide pool too.
+    let desired = quiet_width(wide, pinned || explicit_decode);
     let (wide, decode) = pool_widths(wide, decode, explicit_decode, quiet.as_ref().map(Vec::len));
+    let decode = if automatic && !pinned && !explicit_decode && quiet.is_some() {
+        decode.min(desired)
+    } else {
+        decode
+    };
     let quiet = quiet.filter(|team| team.len() == wide);
     let cpus = quiet.as_deref().unwrap_or(cpus);
     let quiet_decode = if automatic && cpus.is_empty() && explicit_decode {
@@ -481,6 +494,15 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
     } else {
         None
     };
+    // With a sched coordinator the prefill Rayon pool can also service
+    // verification and loaders. Keep explicit decode placement independent.
+    if spin && automatic && !explicit_decode {
+        return Ok(Pools {
+            spin: coordinator,
+            decode: compute_pool(cpus, wide)?,
+            prefill: None,
+        });
+    }
     Ok(Pools {
         spin: coordinator,
         decode: compute_pool(decode_cpus, decode)?,
@@ -2345,7 +2367,7 @@ impl NemoSession {
             )
         };
         let proposed = if copy.is_empty() && draft > 0 {
-            shared.pool.install(propose)?
+            shared.decode_pool(1).install(propose)?
         } else {
             propose()?
         };
@@ -2369,7 +2391,7 @@ impl NemoSession {
         self.graph.stats.prefilling = false;
         let cache = &mut arena.cache;
         shared
-            .pool
+            .decode_pool(1)
             .install(|| self.propose(cache, anchor, &[], room))
     }
     fn propose(

@@ -2208,12 +2208,12 @@ fn norm_conv(
     residual: Option<&F>,
     cx: &Ctx,
 ) -> Result<F, String> {
+    if cx.int8 && i8_ok(conv, x.w) && hmx::eligible(x, conv, cx) && cx.hmx.borrow().is_some() {
+        let y = hmx::run(x, owned, Some(norm), conv, residual, cx)?;
+        cx.hmx_calls.set(cx.hmx_calls.get() + 1);
+        return Ok(y);
+    }
     if cx.int8 && i8_ok(conv, x.w) && cx.gpu.borrow().is_none() {
-        if hmx::eligible(x, conv, cx) && cx.hmx.borrow().is_some() {
-            let y = hmx::run(x, owned, Some(norm), conv, residual, cx)?;
-            cx.hmx_calls.set(cx.hmx_calls.get() + 1);
-            return Ok(y);
-        }
         if x.h >= 128 && x.n() >= 1 << 22 {
             return Ok(packed_bands(x, owned, norm, conv, residual, cx));
         }
@@ -2360,7 +2360,6 @@ fn fused_eligible(b: &ResBlock, x: &F, cx: &Ctx) -> bool {
         && cx.int8
         && b.shortcut.is_none()
         && cx.hmx.borrow().is_some()
-        && cx.gpu.borrow().is_none()
         && b.conv1.k == 3
         && b.conv2.k == 3
         && b.conv1.cout == x.c
@@ -2442,12 +2441,7 @@ fn attn_block(a: &Attn, x: F, cx: &Ctx) -> F {
 /// Nearest x2 upsampling + 3x3 convolution, fused.
 fn upsample_conv(conv: &Conv, mut x: F, cx: &Ctx) -> Result<F, String> {
     cx.hmx_spare.take();
-    if cx.int8
-        && hmx::eligible(&x, conv, cx)
-        && cx.hmx.borrow().is_some()
-        && cx.gpu.borrow().is_none()
-        && !cx.hmx_resnet
-    {
+    if cx.int8 && hmx::eligible(&x, conv, cx) && cx.hmx.borrow().is_some() && !cx.hmx_resnet {
         let o = hmx::run(&mut x, false, None, conv, None, cx)?;
         cx.hmx_calls.set(cx.hmx_calls.get() + 1);
         cx.pool.give(x.d);

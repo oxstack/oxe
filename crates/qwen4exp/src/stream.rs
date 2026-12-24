@@ -25,7 +25,7 @@ use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::os::raw::c_int;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -142,18 +142,68 @@ impl<T> std::ops::Deref for Line<T> {
 
 #[derive(Default)]
 struct SpinBarrier {
-    count: Line<AtomicU64>,
-    gen: Line<AtomicU64>,
+    count: Line<AtomicU32>,
+    gen: Line<AtomicU32>,
+    waiters: Line<AtomicU32>,
 }
 impl SpinBarrier {
     fn wait(&self, nth: usize) {
+        if nth <= 1 {
+            return;
+        }
         let g = self.gen.load(Acquire);
         if self.count.fetch_add(1, AcqRel) as usize + 1 == nth {
             self.count.store(0, Relaxed);
-            self.gen.fetch_add(1, Release);
+            self.gen.store(g.wrapping_add(1), SeqCst);
+            #[cfg(target_os = "linux")]
+            if self.waiters.load(SeqCst) > 0 {
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_futex,
+                        &self.gen.0 as *const AtomicU32,
+                        libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                        i32::MAX,
+                        std::ptr::null::<libc::timespec>(),
+                        std::ptr::null::<u32>(),
+                        0i32,
+                    );
+                }
+            }
         } else {
+            let mut spins = 0u32;
             while self.gen.load(Acquire) == g {
-                std::hint::spin_loop();
+                if spins < 2048 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.waiters.fetch_add(1, SeqCst);
+                        if self.gen.load(SeqCst) == g {
+                            unsafe {
+                                libc::syscall(
+                                    libc::SYS_futex,
+                                    &self.gen.0 as *const AtomicU32,
+                                    libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                                    g,
+                                    std::ptr::null::<libc::timespec>(),
+                                    std::ptr::null::<u32>(),
+                                    0i32,
+                                );
+                            }
+                        }
+                        self.waiters.fetch_sub(1, Relaxed);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        if spins < 4096 {
+                            spins += 1;
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_micros(20));
+                        }
+                    }
+                }
             }
         }
     }

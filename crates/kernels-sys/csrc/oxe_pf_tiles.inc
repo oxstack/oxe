@@ -349,7 +349,7 @@ void oxe_pf_gemm_q4_K(int n, float * s, size_t bs, const void * vx, const void *
 #ifdef KERNELS_SYS_WAVE11
     // Packing savings are measurable at 64 tokens. At larger M the
     // original tile ties or wins once the pack cost is amortized.
-    if (nr == 64) {
+    if (nr >= 8 && nr % 8 == 0) {
         oxe_pf_gemm_q45_run<false, true>(n, s, bs, vx, vy, nr, nc);
         return;
     }
@@ -879,7 +879,7 @@ static void oxe_pf_dense_run(int n, float * s, size_t bs, const void * vx, const
                     }
                     float * f = F + (size_t) gi * ncq * 32;
 #ifdef KERNELS_SYS_WAVE11
-                    if (np == 4 && nr >= 256) {
+                    if (np == 4) {
                         float dx[8];
                         vst1q_f32(dx, vld1q_f32(xd[0]));
                         vst1q_f32(dx + 4, vld1q_f32(xd[2]));

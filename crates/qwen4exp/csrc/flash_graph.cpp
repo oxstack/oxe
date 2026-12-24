@@ -754,7 +754,7 @@ struct fg_ctx {
     int npu_verify_min_tokens = 0;
     int64_t npu_max_act_bytes = 32LL << 20;
     int64_t npu_max_out_bytes = 64LL << 20;
-    bool npu_failed = false;
+    std::atomic<bool> npu_failed{false};
     bool expert_async = false;
     bool dual_microbatch = true;
     fg_npu_mm_fn gpu_mm_fn = nullptr;
@@ -6514,6 +6514,67 @@ void npu_qkv_gate_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 }
 
+// Each worker owns contiguous token quads, including the final partial
+// quad. Keep packed GEMM boundaries unchanged and never share scratch.
+static void fused_cpu_rows(fg_ctx *c, const ggml_tensor *x, ggml_tensor *dst,
+                           int64_t tokens, int64_t width, int ith, int nth,
+                           std::initializer_list<const ggml_tensor *> weights,
+                           const ggml_tensor *down = nullptr) {
+    if (c && ith == 0) c->npu_failed = true;
+    const int64_t groups = (tokens + 3) / 4;
+    const int64_t first = 4 * (groups * ith / nth);
+    const int64_t end = std::min(tokens, 4 * (groups * (ith + 1) / nth));
+    if (first >= end) return;
+    const int64_t count = end - first;
+    ggml_tensor input = *x;
+    input.ne[1] = count;
+    input.ne[2] = input.ne[3] = 1;
+    input.nb[2] = input.nb[3] = input.nb[1] * count;
+    input.data = static_cast<char *>(x->data) + first * x->nb[1];
+    auto project = [&](const ggml_tensor *w, float *out) {
+        ggml_tensor tmp = *dst;
+        tmp.ne[0] = w->ne[1];
+        tmp.ne[1] = count;
+        tmp.ne[2] = tmp.ne[3] = 1;
+        tmp.nb[0] = sizeof(float);
+        tmp.nb[1] = tmp.ne[0] * sizeof(float);
+        tmp.nb[2] = tmp.nb[3] = tmp.nb[1] * count;
+        tmp.data = out;
+        tmp.src[0] = const_cast<ggml_tensor *>(w);
+        tmp.src[1] = &input;
+        if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type))
+            repack_mm_op(&tmp, 0, 1, nullptr);
+        else
+            mm_cols_op(&tmp, 0, 1, nullptr);
+    };
+    float *target = static_cast<float *>(dst->data) + first * width;
+    if (down) {
+        const int64_t m = down->ne[0];
+        std::vector<float> gate(count*m), up(count*m), act(count*m);
+        project(weights.begin()[0], gate.data());
+        project(weights.begin()[1], up.data());
+        for (int64_t t = 0; t < count; ++t)
+            ggml_vec_swiglu_f32((int)m, act.data()+t*m, gate.data()+t*m, up.data()+t*m);
+        input.type = GGML_TYPE_F32;
+        input.ne[0] = m;
+        input.nb[0] = sizeof(float);
+        input.nb[1] = m * sizeof(float);
+        input.nb[2] = input.nb[3] = input.nb[1] * count;
+        input.data = act.data();
+        project(down, target);
+        return;
+    }
+    std::vector<float> part;
+    for (const auto *w : weights) {
+        const int64_t cols = w->ne[1];
+        part.resize(count * cols);
+        project(w, part.data());
+        for (int64_t t = 0; t < count; ++t)
+            std::memcpy(target + t*width, part.data() + t*cols, cols*sizeof(float));
+        target += cols;
+    }
+}
+
 // Async wait half of `npu_qkv_gate_op` for 30 GDN layers (runs hybrid CPU tail `[t_npu..T)` in parallel with HMX).
 void npu_qkv_gate_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     fg_ctx * c = (fg_ctx *) ud;
@@ -6550,29 +6611,7 @@ void npu_qkv_gate_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
     }
     if (rc < 0) {
-        if (ith != 0) return;
-        if (c) c->npu_failed = true;
-        std::vector<float> y1((size_t) (T * O1)), y2((size_t) (T * O2));
-        auto run_cpu = [&](const ggml_tensor * w, float * out, int64_t ow) {
-            ggml_tensor tmp = *dst;
-            tmp.ne[0] = ow;
-            tmp.nb[1] = (size_t) ow * sizeof(float);
-            tmp.data = out;
-            tmp.src[0] = const_cast<ggml_tensor *>(w);
-            tmp.src[1] = const_cast<ggml_tensor *>(x);
-            if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-                repack_mm_op(&tmp, 0, 1, nullptr);
-            } else {
-                mm_cols_op(&tmp, 0, 1, nullptr);
-            }
-        };
-        run_cpu(w1, y1.data(), O1);
-        run_cpu(w2, y2.data(), O2);
-        float * dp = (float *) dst->data;
-        for (int64_t t = 0; t < T; ++t) {
-            std::memcpy(dp + t * O,      y1.data() + t * O1, (size_t) O1 * sizeof(float));
-            std::memcpy(dp + t * O + O1, y2.data() + t * O2, (size_t) O2 * sizeof(float));
-        }
+        fused_cpu_rows(c, x, dst, T, O, ith, nth, {w1, w2});
     }
 }
 
@@ -6599,29 +6638,7 @@ void npu_qkv_gate_sync_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         rc = c->npu_mm_fn(fname, K, O, T, (const float *) x->data, (float *) dst->data, ith, nth, c->npu_mm_ud);
     }
     if (rc < 0) {
-        if (ith != 0) return;
-        if (c) c->npu_failed = true;
-        std::vector<float> y1((size_t) (T * O1)), y2((size_t) (T * O2));
-        auto run_cpu = [&](const ggml_tensor * w, float * out, int64_t ow) {
-            ggml_tensor tmp = *dst;
-            tmp.ne[0] = ow;
-            tmp.nb[1] = (size_t) ow * sizeof(float);
-            tmp.data = out;
-            tmp.src[0] = const_cast<ggml_tensor *>(w);
-            tmp.src[1] = const_cast<ggml_tensor *>(x);
-            if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-                repack_mm_op(&tmp, 0, 1, nullptr);
-            } else {
-                mm_cols_op(&tmp, 0, 1, nullptr);
-            }
-        };
-        run_cpu(w1, y1.data(), O1);
-        run_cpu(w2, y2.data(), O2);
-        float * dp = (float *) dst->data;
-        for (int64_t t = 0; t < T; ++t) {
-            std::memcpy(dp + t * O,      y1.data() + t * O1, (size_t) O1 * sizeof(float));
-            std::memcpy(dp + t * O + O1, y2.data() + t * O2, (size_t) O2 * sizeof(float));
-        }
+        fused_cpu_rows(c, x, dst, T, O, ith, nth, {w1, w2});
     }
 }
 
@@ -6674,29 +6691,7 @@ void npu_shexp_gate_up_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         rc = c->npu_mm_fn(fname, K, O, T, nullptr, (float *) dst->data, ith, nth, c->npu_mm_ud);
     }
     if (rc < 0) {
-        if (ith != 0) return;
-        if (c) c->npu_failed = true;
-        std::vector<float> y1((size_t) (T * O1)), y2((size_t) (T * O2));
-        auto run_cpu = [&](const ggml_tensor * w, float * out, int64_t ow) {
-            ggml_tensor tmp = *dst;
-            tmp.ne[0] = ow;
-            tmp.nb[1] = (size_t) ow * sizeof(float);
-            tmp.data = out;
-            tmp.src[0] = const_cast<ggml_tensor *>(w);
-            tmp.src[1] = const_cast<ggml_tensor *>(x);
-            if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-                repack_mm_op(&tmp, 0, 1, nullptr);
-            } else {
-                mm_cols_op(&tmp, 0, 1, nullptr);
-            }
-        };
-        run_cpu(w1, y1.data(), O1);
-        run_cpu(w2, y2.data(), O2);
-        float * dp = (float *) dst->data;
-        for (int64_t t = 0; t < T; ++t) {
-            std::memcpy(dp + t * O,      y1.data() + t * O1, (size_t) O1 * sizeof(float));
-            std::memcpy(dp + t * O + O1, y2.data() + t * O2, (size_t) O2 * sizeof(float));
-        }
+        fused_cpu_rows(c, x, dst, T, O, ith, nth, {w1, w2});
     }
 }
 
@@ -6756,43 +6751,7 @@ void npu_shexp_chain_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                                    nullptr, (float *) dst->data, ith, nth, c->npu_shexp_chain_ud);
     }
     if (rc < 0) {
-        if (ith != 0) return;
-        if (c) c->npu_failed = true;
-        std::vector<float> y1((size_t) (T * M)), y2((size_t) (T * M)), act((size_t) (T * M));
-        auto run_cpu = [&](const ggml_tensor * w, const ggml_tensor * in, float * out, int64_t ow) {
-            ggml_tensor tmp = *dst;
-            tmp.ne[0] = ow;
-            tmp.ne[1] = T;
-            tmp.nb[0] = sizeof(float);
-            tmp.nb[1] = (size_t) ow * sizeof(float);
-            tmp.nb[2] = tmp.nb[1] * (size_t) T;
-            tmp.nb[3] = tmp.nb[2];
-            tmp.data = out;
-            tmp.src[0] = const_cast<ggml_tensor *>(w);
-            tmp.src[1] = const_cast<ggml_tensor *>(in);
-            if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-                repack_mm_op(&tmp, 0, 1, nullptr);
-            } else {
-                mm_cols_op(&tmp, 0, 1, nullptr);
-            }
-        };
-        run_cpu(w1, x, y1.data(), M);
-        run_cpu(w2, x, y2.data(), M);
-        for (int64_t t = 0; t < T; ++t) {
-            ggml_vec_swiglu_f32((int) M, act.data() + t * M, y1.data() + t * M, y2.data() + t * M);
-        }
-        ggml_tensor act_t = *x;
-        act_t.type = GGML_TYPE_F32;
-        act_t.ne[0] = M;
-        act_t.ne[1] = T;
-        act_t.ne[2] = 1;
-        act_t.ne[3] = 1;
-        act_t.nb[0] = sizeof(float);
-        act_t.nb[1] = (size_t) M * sizeof(float);
-        act_t.nb[2] = act_t.nb[1] * (size_t) T;
-        act_t.nb[3] = act_t.nb[2];
-        act_t.data = act.data();
-        run_cpu(wd, &act_t, (float *) dst->data, O);
+        fused_cpu_rows(c, x, dst, T, O, ith, nth, {w1, w2}, wd);
     }
 }
 
@@ -6851,33 +6810,7 @@ void npu_attn_kv_idx_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         rc = c->npu_mm_fn(fname, K, O, T, nullptr, (float *) dst->data, ith, nth, c->npu_mm_ud);
     }
     if (rc < 0) {
-        if (ith != 0) return;
-        if (c) c->npu_failed = true;
-        std::vector<float> y1((size_t) (T * O1)), y2((size_t) (T * O2)), y3((size_t) (T * O3)), y4((size_t) (T * O4));
-        auto run_cpu = [&](const ggml_tensor * w, float * out, int64_t ow) {
-            ggml_tensor tmp = *dst;
-            tmp.ne[0] = ow;
-            tmp.nb[1] = (size_t) ow * sizeof(float);
-            tmp.data = out;
-            tmp.src[0] = const_cast<ggml_tensor *>(w);
-            tmp.src[1] = const_cast<ggml_tensor *>(x);
-            if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-                repack_mm_op(&tmp, 0, 1, nullptr);
-            } else {
-                mm_cols_op(&tmp, 0, 1, nullptr);
-            }
-        };
-        run_cpu(w1, y1.data(), O1);
-        run_cpu(w2, y2.data(), O2);
-        run_cpu(w3, y3.data(), O3);
-        run_cpu(w4, y4.data(), O4);
-        float * dp = (float *) dst->data;
-        for (int64_t t = 0; t < T; ++t) {
-            std::memcpy(dp + t * O,                  y1.data() + t * O1, (size_t) O1 * sizeof(float));
-            std::memcpy(dp + t * O + O1,             y2.data() + t * O2, (size_t) O2 * sizeof(float));
-            std::memcpy(dp + t * O + O1 + O2,        y3.data() + t * O3, (size_t) O3 * sizeof(float));
-            std::memcpy(dp + t * O + O1 + O2 + O3,   y4.data() + t * O4, (size_t) O4 * sizeof(float));
-        }
+        fused_cpu_rows(c, x, dst, T, O, ith, nth, {w1, w2, w3, w4});
     }
 }
 
@@ -6904,30 +6837,7 @@ void npu_qkv_gate_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         rc = c->npu_mm_fn(fname, K, O, T, (const float *) x->data, (float *) dst->data, ith, nth, c->npu_mm_ud);
     }
     if (rc != 0) {
-        if (ith != 0) return;
-        if (c) c->npu_failed = true;
-        // Fault-latched CPU fallback into temporary buffers, then interleave into dst [O1+O2, T].
-        std::vector<float> y1((size_t) (T * O1)), y2((size_t) (T * O2));
-        auto run_cpu = [&](const ggml_tensor * w, float * out, int64_t ow) {
-            ggml_tensor tmp = *dst;
-            tmp.ne[0] = ow;
-            tmp.nb[1] = (size_t) ow * sizeof(float);
-            tmp.data = out;
-            tmp.src[0] = const_cast<ggml_tensor *>(w);
-            tmp.src[1] = const_cast<ggml_tensor *>(x);
-            if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-                repack_mm_op(&tmp, 0, 1, nullptr);
-            } else {
-                mm_cols_op(&tmp, 0, 1, nullptr);
-            }
-        };
-        run_cpu(w1, y1.data(), O1);
-        run_cpu(w2, y2.data(), O2);
-        float * dp = (float *) dst->data;
-        for (int64_t t = 0; t < T; ++t) {
-            std::memcpy(dp + t * O,      y1.data() + t * O1, (size_t) O1 * sizeof(float));
-            std::memcpy(dp + t * O + O1, y2.data() + t * O2, (size_t) O2 * sizeof(float));
-        }
+        fused_cpu_rows(c, x, dst, T, O, ith, nth, {w1, w2});
     }
 }
 

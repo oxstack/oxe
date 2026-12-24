@@ -39,7 +39,10 @@ OXE_SYM(nemo_q8_\width):
     ldr x7, [x2, #8]
     movi v1.4s, #0
 .endif
-.if \width >= 4
+.if \width == 3
+    ldr x8, [x2, #16]
+    movi v2.4s, #0
+.elseif \width >= 4
     ldp x8, x9, [x2, #16]
     movi v2.4s, #0
     movi v3.4s, #0
@@ -60,44 +63,37 @@ OXE_SYM(nemo_q8_\width):
     ldr x13, [x2, #56]
     movi v7.4s, #0
 .endif
-.if \width == 1
     // Exact 0-ULP replacement for fdiv by 127.0f across all 65,024 finite+inf BF16 values.
     movz x5, #0x0408
     movk x5, #0x8102, lsl #16
     movk x5, #0x2040, lsl #32
     movk x5, #0x3f80, lsl #48
     dup v31.2d, x5
-.else
-    mov w5, #0x42fe0000 // 127.0f
-    dup v31.4s, w5
-.endif
 1:
-.if \width >= 2
     prfm pldl1strm, [x0, #1024]
-.endif
+    prfm pldl1strm, [x0, #1280]
     // Reconstruct four scale table entries directly from BF16 peaks.
     ldr d24, [x1], #8
     shll v24.4s, v24.4h, #16
-.if \width == 1
     fcvtl v28.2d, v24.2s
     fcvtl2 v29.2d, v24.4s
     fmul v28.2d, v28.2d, v31.2d
     fmul v29.2d, v29.2d, v31.2d
     fcvtn v24.2s, v28.2d
     fcvtn2 v24.4s, v29.2d
-.else
-    fdiv v24.4s, v24.4s, v31.4s
-.endif
-    ldp q16, q17, [x0], #32
-    ldp q18, q19, [x0], #32
-    ldp q20, q21, [x0], #32
-    ldp q22, q23, [x0], #32
+    ldnp q16, q17, [x0]
+    ldnp q18, q19, [x0, #32]
+    ldnp q20, q21, [x0, #64]
+    ldnp q22, q23, [x0, #96]
+    add x0, x0, #128
     accumulate x6, v0
 .if \width >= 2
     accumulate x7, v1
 .endif
-.if \width >= 4
+.if \width >= 3
     accumulate x8, v2
+.endif
+.if \width >= 4
     accumulate x9, v3
 .endif
 .if \width >= 5
@@ -118,6 +114,8 @@ OXE_SYM(nemo_q8_\width):
     str q0, [x4]
 .elseif \width == 2
     st2 {v0.4s - v1.4s}, [x4]
+.elseif \width == 3
+    st3 {v0.4s - v2.4s}, [x4]
 .elseif \width == 4
     st4 {v0.4s - v3.4s}, [x4]
 .else
@@ -140,6 +138,7 @@ OXE_FUNC_END(nemo_q8_\width)
 
 q8_tile 1
 q8_tile 2
+q8_tile 3
 q8_tile 4
 q8_tile 5
 q8_tile 6

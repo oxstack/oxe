@@ -241,17 +241,21 @@ size_t oxe_sizeof_block_q8_Kx4(void) { return sizeof(block_q8_Kx4); }
 #if defined(__linux__) && defined(__aarch64__)
 // cpu0 can be either cluster. Ignore MIDR variant and revision and keep the
 // normal i8mm policy if the kernel does not expose the identification file.
-extern "C" bool oxe_m2_linux() {
-    static const bool m2 = [] {
+static unsigned long oxe_linux_part() {
+    static const unsigned long id = [] {
         auto *file = std::fopen("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1", "r");
-        if (!file) return false;
+        if (!file) return 0UL;
         unsigned long midr = 0;
         const int read = std::fscanf(file, "%lx", &midr);
         std::fclose(file);
-        const auto part = midr & 0xff00fff0UL;
-        return read == 1 && (part == 0x61000320 || part == 0x61000330);
+        return read == 1 ? midr & 0xff00fff0UL : 0UL;
     }();
-    return m2;
+    return id;
+}
+static bool oxe_snapdragon() { return (oxe_linux_part() >> 24) == 0x51; }
+extern "C" bool oxe_m2_linux() {
+    const auto part = oxe_linux_part();
+    return part == 0x61000320 || part == 0x61000330;
 }
 #endif
 

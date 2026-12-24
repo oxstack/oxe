@@ -132,6 +132,9 @@ fn production_shapes() {
         && std::env::var("OXE_FORGE_DISPATCH").as_deref() == Ok("auto")
     {
         13
+    } else if sched::is_snapdragon() {
+        // Only expert, single-row and GEMM dispatches go through Forge.
+        13 * (1 + 1 + 4)
     } else {
         533
     };
@@ -205,5 +208,12 @@ fn mixed_quant_reduction_order() {
         }
     }
     assert_eq!(forge::forge_fallbacks(), 0);
-    assert_eq!(forge::forge_hits(), 3 * (16 + 4 + 8 + 16));
+    assert_eq!(
+        forge::forge_hits(),
+        3 * if sched::is_snapdragon() {
+            16
+        } else {
+            16 + 4 + 8 + 16
+        }
+    );
 }

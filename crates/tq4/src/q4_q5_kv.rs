@@ -37,6 +37,52 @@ impl<const N: usize> Block<N> {
     }
     pub fn unpack(&self) -> [f32; 32] {
         let scale = f16::from_le_bytes([self.0[0], self.0[1]]).to_f32();
+        #[cfg(target_arch = "aarch64")]
+        if matches!(N, 18 | 22) {
+            // SAFETY: both layouts have a full 16-byte nibble plane after
+            // the scale, and Q5 has four additional bytes of high bits.
+            unsafe {
+                use std::arch::aarch64::*;
+                let plane = vld1q_u8(self.0[2..].as_ptr());
+                let mut out = [0.; 32];
+                for (half, mut codes) in [vandq_u8(plane, vdupq_n_u8(15)), vshrq_n_u8::<4>(plane)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if N == 22 {
+                        let bits = vcombine_u8(
+                            vdup_n_u8(self.0[18 + half * 2]),
+                            vdup_n_u8(self.0[19 + half * 2]),
+                        );
+                        let mask = vcreate_u8(0x8040201008040201);
+                        codes = vorrq_u8(
+                            codes,
+                            vandq_u8(vtstq_u8(bits, vcombine_u8(mask, mask)), vdupq_n_u8(16)),
+                        );
+                    }
+                    let signed = vreinterpretq_s8_u8(vsubq_u8(
+                        codes,
+                        vdupq_n_u8(if N == 22 { 16 } else { 8 }),
+                    ));
+                    for (i, bytes) in [vget_low_s8(signed), vget_high_s8(signed)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let q = vmovl_s8(bytes);
+                        let ptr = out.as_mut_ptr().add(half * 16 + i * 8);
+                        vst1q_f32(
+                            ptr,
+                            vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q))), scale),
+                        );
+                        vst1q_f32(
+                            ptr.add(4),
+                            vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(q))), scale),
+                        );
+                    }
+                }
+                return out;
+            }
+        }
         std::array::from_fn(|i| {
             let low = (self.0[2 + i % 16] >> (4 * (i / 16))) & 15;
             let q = if N == 22 {
@@ -75,6 +121,23 @@ pub fn causal_window<const N: usize>(
             let add = (dot - peak).exp();
             mass[i] = old * mass[i] + add;
             max[i] = peak;
+            #[cfg(target_arch = "aarch64")]
+            for (dst, values) in out[i]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(v.as_chunks::<4>().0)
+            {
+                // SAFETY: each chunk has four floats. Keep the two multiplies
+                // separate to preserve the scalar recurrence.
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let a = vmulq_n_f32(vld1q_f32(dst.as_ptr()), old);
+                    let b = vmulq_n_f32(vld1q_f32(values.as_ptr()), add);
+                    vst1q_f32(dst.as_mut_ptr(), vaddq_f32(a, b));
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             for (dst, x) in out[i].iter_mut().zip(v) {
                 *dst = *dst * old + x * add;
             }

@@ -4117,7 +4117,8 @@ impl Qwen4Engine {
         } else {
             None
         };
-        eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{threads_batch},{threads_batch}) compute_cpus={:?} dflash2_cpus={:?}",
+        let verify_threads = active_threads(16, threads, threads_batch);
+        eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{verify_threads},{threads_batch}) compute_cpus={:?} dflash2_cpus={:?}",
             ctx.executor_cpus(), dflash2.as_ref().map_or(&[][..], |df| df.pool.cpus()));
         #[cfg(target_os = "linux")]
         {
@@ -4129,10 +4130,16 @@ impl Qwen4Engine {
                     }
                 }
             }
-            let spare =
-                qwen4exp::qwen4_experts::spare_io_cpus(&sched::online_allowed_cpus(), &reserved);
+            let allowed = sched::online_allowed_cpus();
+            let spare = qwen4exp::qwen4_experts::spare_io_cpus(&allowed, &reserved);
             if !spare.is_empty() && model.set_ple_io_cpus(&spare) {
                 eprintln!("qwen4-ple: pinned oxe-ple-io worker to spare io_cpus={spare:?}");
+            } else if spare.is_empty() {
+                if let Some(&svc_cpu) = allowed.first() {
+                    if model.set_ple_io_cpus(&[svc_cpu]) {
+                        eprintln!("qwen4-ple: pinned oxe-ple-io worker to service cpu=[{svc_cpu}]");
+                    }
+                }
             }
         }
         let experts = if cfg!(target_arch = "aarch64") {
@@ -4146,6 +4153,7 @@ impl Qwen4Engine {
             ) {
                 Ok(exp) => Some(exp),
                 Err(e) => {
+                    sched::forbid_fallback("Qwen4 R4 expert admission");
                     eprintln!("qwen4-r4: disabled ({e}); falling back to mapped experts");
                     None
                 }
@@ -13656,7 +13664,11 @@ mod tests {
             for width in [1, 2, 3, 4, 8, 12, 16, 24, 1024] {
                 assert_eq!(
                     active_threads(width, decode, wide),
-                    if width <= 2 { decode } else { wide }
+                    if width <= 2 || (sched::is_snapdragon() && width < 64) {
+                        decode
+                    } else {
+                        wide
+                    }
                 );
             }
         }

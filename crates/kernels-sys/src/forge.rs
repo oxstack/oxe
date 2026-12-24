@@ -5,7 +5,7 @@ use std::sync::{
     OnceLock,
 };
 pub type Gemv = unsafe extern "C" fn(*mut f32, *const u8, *const u8, i32);
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static COUNTS: [sched::Padded<AtomicU64>; 7] = [const { sched::Padded(AtomicU64::new(0)) }; 7];
 /// Q4_K, Q6_K, Q8_0, dense Q4, dense Q6, unsupported format/lanes,
 /// and out-of-shape attempts. Retries through another entry point count again.
 pub fn counters() -> [u64; 7] {
@@ -162,7 +162,9 @@ fn eligible(k: usize, n: usize, n_align: usize, rows: usize) -> bool {
     if !enabled() {
         return false;
     }
-    let admitted = matches!(k, 512 | 2048 | 2560 | 3072 | 4096 | 6144 | 8192 | 10752)
+    let admitted = k > 0
+        && k <= i32::MAX as usize
+        && k.is_multiple_of(256)
         && n > 0
         && n <= i32::MAX as usize
         && n.is_multiple_of(n_align);
@@ -173,11 +175,7 @@ fn eligible(k: usize, n: usize, n_align: usize, rows: usize) -> bool {
 }
 fn miss(i: usize, rows: usize) {
     COUNTS[i].fetch_add(rows as u64, Relaxed);
-    static FORBID: OnceLock<bool> = OnceLock::new();
-    assert!(
-        !*FORBID.get_or_init(|| std::env::var("OXE_FORBID_FALLBACK").as_deref() == Ok("1")),
-        "unsupported Forge projection"
-    );
+    sched::forbid_fallback("unsupported Forge projection");
 }
 #[cfg(forge_asm)]
 type Tile =
@@ -321,7 +319,9 @@ fn leaves(k: usize) -> Option<Leaves> {
         }};
     }
     macro_rules! select {($($k:literal),*)=>{match k {$($k=>Some(family!($k)),)* _=>None}}}
-    select!(512, 2048, 2560, 3072, 4096, 6144, 8192, 10752)
+    select!(
+        512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 8192, 10240, 10752, 12288, 14336
+    )
 }
 // SAFETY: caller provides the same packed spans required by gemv_lanes_raw.
 #[cfg_attr(not(forge_asm), allow(unused_variables))]
@@ -333,7 +333,7 @@ pub(crate) unsafe fn run(
     a: &[*const u8],
     n: usize,
 ) -> bool {
-    if y.len() != 1 && !multi_enabled() {
+    if ty == QType::Q5K || (y.len() != 1 && (!multi_enabled() || sched::is_snapdragon())) {
         return false;
     }
     let n_align = match ty {
@@ -356,7 +356,7 @@ pub(crate) unsafe fn run(
                 return false;
             }
         };
-        let table = leaves(k).unwrap();
+        let Some(table) = leaves(k) else { return false };
         let f = table.single[id];
         let pair = table.pair[id];
         for (out, act) in y.as_chunks::<2>().0.iter().zip(a.as_chunks::<2>().0) {
@@ -388,7 +388,12 @@ pub(crate) unsafe fn dense(
         return unsafe { panels(false, b, w, &[a], &[y.as_mut_ptr()], y.len()) };
     }
     let f = match bytes {
-        148 | 274 => leaves(b * 256).unwrap().dense[usize::from(bytes == 274)],
+        148 | 274 => {
+            let Some(table) = leaves(b * 256) else {
+                return false;
+            };
+            table.dense[usize::from(bytes == 274)]
+        }
         _ => {
             miss(5, 1);
             return false;
@@ -423,14 +428,20 @@ pub(crate) unsafe fn panels(
     y: &[*mut f32],
     n: usize,
 ) -> bool {
-    if !multi_enabled() || !eligible(b * 256, n, 4, a.len()) {
+    if !multi_enabled()
+        || (a.len() > 1 && sched::is_snapdragon())
+        || !eligible(b * 256, n, 4, a.len())
+    {
         return false;
     }
     if !(1..=crate::VL_PANEL_MAX_LANES).contains(&a.len()) || a.len() != y.len() {
         miss(5, a.len());
         return false;
     }
-    let kernels = leaves(b * 256).unwrap().panels[usize::from(!q4)];
+    let Some(table) = leaves(b * 256) else {
+        return false;
+    };
+    let kernels = table.panels[usize::from(!q4)];
     for (act, out) in a.chunks(4).zip(y.chunks(4)) {
         // SAFETY: wave5 validates all v2 panel, activation, and output lengths.
         unsafe { kernels[act.len() - 1](w, act.as_ptr(), out.as_ptr(), b, n / 4, std::ptr::null()) }
@@ -451,7 +462,7 @@ pub(crate) unsafe fn gemm(
     nr: usize,
     nc: usize,
 ) -> bool {
-    if !multi_enabled() {
+    if ty == QType::Q5K || !multi_enabled() {
         return false;
     }
     // On macOS I8MM-capable silicon (M4+), forge_mm.S is built for baseline M1
@@ -483,7 +494,8 @@ pub(crate) unsafe fn gemm(
         }
     };
     // SAFETY: gemm_raw guarantees complete four-row groups and packed panels.
-    unsafe { (leaves(k).unwrap().mm[index])(s, bs, w, a, nr as i32, nc as i32) };
+    let Some(table) = leaves(k) else { return false };
+    unsafe { (table.mm[index])(s, bs, w, a, nr as i32, nc as i32) };
     COUNTS[index].fetch_add(nr as u64, Relaxed);
     true
 }

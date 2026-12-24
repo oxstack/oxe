@@ -1496,25 +1496,30 @@ pub struct PackedKlein {
     singles: Vec<Single>,
 }
 
-// Request-local only. A hit consumes the delta so it cannot be chained.
+// Request-local temporal residual cache. `:fast` (default) consumes each delta
+// once (`max_chain <= 1`); `:turbo` allows up to 2 chained skips while cumulative
+// anchor drift stays within `limit`.
 #[derive(Default)]
 struct FirstBlock {
     steps: usize,
     step: usize,
     hits: usize,
+    chain: usize,
+    max_chain: usize,
     limit: f32,
     anchor: Vec<f32>,
     delta: Vec<f32>,
 }
 impl FirstBlock {
     fn scheduled(mode: &str, steps: usize) -> Option<Self> {
-        let limit = match mode {
-            "fast" => 0.03,
-            "turbo" => 0.09,
+        let (limit, max_chain) = match mode {
+            "fast" => (0.03, 1),
+            "turbo" => (0.09, 2),
             _ => return None,
         };
-        (4..=32).contains(&steps).then_some(Self {
+        ((4..=32).contains(&steps) || (mode == "turbo" && steps == 3)).then_some(Self {
             limit,
+            max_chain,
             steps,
             ..Default::default()
         })
@@ -1525,31 +1530,56 @@ impl FirstBlock {
         if self.step >= self.steps {
             self.delta.clear();
             self.anchor.clear();
+            self.chain = 0;
             return false;
         }
-        if self.step > 1 && self.delta.len() == x.len() && self.anchor.len() == x.len() {
+        let allowed = self.max_chain.max(1);
+        if self.step > 1
+            && self.chain < allowed
+            && self.delta.len() == x.len()
+            && self.anchor.len() == x.len()
+        {
             let drift = crate::ideogram46::relative_l2(&self.anchor, x);
             let hit = drift.is_finite() && drift < f64::from(self.limit);
             if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
                 eprintln!("image klein_first_block_drift={drift} reused={hit}");
             }
             if hit {
-                // Form and validate the prediction in the consumed buffer.
-                // Only exchange ownership after the entire result is finite.
-                let mut max_bits = 0;
-                for (v, &input) in self.delta.iter_mut().zip(x.iter()) {
-                    *v += input;
-                    max_bits = max_bits.max(v.abs().to_bits());
-                }
-                if max_bits < f32::INFINITY.to_bits() {
-                    self.hits += 1;
-                    std::mem::swap(x, &mut self.delta);
-                    self.anchor.clear();
-                    self.delta.clear();
-                    return true;
+                let next_chain = self.chain + 1;
+                if next_chain < allowed {
+                    // Retain anchor + delta for one more chained skip if finite.
+                    let mut out = Vec::with_capacity(x.len());
+                    let mut max_bits = 0u32;
+                    for (&d, &input) in self.delta.iter().zip(x.iter()) {
+                        let v = d + input;
+                        max_bits = max_bits.max(v.abs().to_bits());
+                        out.push(v);
+                    }
+                    if max_bits < f32::INFINITY.to_bits() {
+                        self.hits += 1;
+                        self.chain = next_chain;
+                        *x = out;
+                        return true;
+                    }
+                } else {
+                    // Final hit in chain: consume the delta buffer in place.
+                    let mut max_bits = 0u32;
+                    for (v, &input) in self.delta.iter_mut().zip(x.iter()) {
+                        *v += input;
+                        max_bits = max_bits.max(v.abs().to_bits());
+                    }
+                    if max_bits < f32::INFINITY.to_bits() {
+                        self.hits += 1;
+                        self.chain = 0;
+                        std::mem::swap(x, &mut self.delta);
+                        self.anchor.clear();
+                        self.delta.clear();
+                        return true;
+                    }
                 }
             }
         }
+        self.chain = 0;
         self.anchor.clear();
         // A final full evaluation cannot consume another residual.
         if self.step + 1 == self.steps {
@@ -1559,6 +1589,9 @@ impl FirstBlock {
         false
     }
     fn finish(&mut self, x: &[f32]) {
+        if self.chain > 0 {
+            return;
+        }
         self.delta.clear();
         self.delta
             .extend(x.iter().zip(&self.anchor).map(|(v, a)| v - a));
@@ -3012,15 +3045,17 @@ impl FastModel<'_> {
 
     /// Enable one-step residual reuse for a fresh three-step turbo request.
     pub fn enable_first_block_cache(&mut self) {
-        self.first_block = std::env::var("OXE_KLEIN_FBC")
+        let mut cache = FirstBlock::scheduled("turbo", 3);
+        if let Some(limit) = std::env::var("OXE_KLEIN_FBC")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.)
-            .map(|limit| FirstBlock {
-                steps: 3,
-                limit,
-                ..Default::default()
-            });
+        {
+            if let Some(c) = &mut cache {
+                c.limit = limit;
+            }
+        }
+        self.first_block = cache;
     }
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
@@ -3406,6 +3441,24 @@ mod tests {
         assert!(!c.reuse(&mut vec![10., 20.]));
         c.finish(&x);
         assert!(!c.reuse(&mut vec![f32::NAN, 20.]));
+    }
+
+    #[test]
+    fn first_block_turbo_chains_up_to_two_skips() {
+        let mut c = FirstBlock::scheduled("turbo", 8).unwrap();
+        assert!(!c.reuse(&mut vec![1., 2.]));
+        c.finish(&[3., 1.]);
+        let mut x1 = vec![1.05, 2.];
+        assert!(c.reuse(&mut x1));
+        assert_eq!(x1, [3.05, 1.]);
+        c.finish(&x1);
+        let mut x2 = vec![1.08, 2.];
+        assert!(c.reuse(&mut x2));
+        assert_eq!(x2, [3.08, 1.]);
+        c.finish(&x2);
+        // Third consecutive reuse must be rejected and re-anchored.
+        assert!(!c.reuse(&mut vec![1.09, 2.]));
+        assert_eq!(c.hits, 2);
     }
 
     #[test]
@@ -3999,7 +4052,12 @@ mod temporal_tests {
                     / n as f64;
                 let psnr = 10. * (4. / mse).log10();
                 eprintln!("{mode} steps={steps} skipped={} FLOPs={} relative={relative:.6} PSNR={psnr:.2}dB reference={plain:?} cached={cached:?}",hits,hits*19*2*n);
-                assert_eq!(hits, steps / 2 - 1);
+                let expected_hits = if mode == "turbo" {
+                    ((steps - 2) * 2).div_ceil(3)
+                } else {
+                    steps / 2 - 1
+                };
+                assert_eq!(hits, expected_hits);
                 assert!(relative < 0.001 && psnr > 65.);
             }
         }

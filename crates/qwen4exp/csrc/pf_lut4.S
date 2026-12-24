@@ -4,7 +4,7 @@
 // v24/25 signed scales, v26/27 dots, v28/29 X, v30 mask, v31 LUT.
 // Each iteration consumes four 8-byte slices of K from every lane. Keep
 // all sums live across the eight iterations, with only wide FP state on the stack
-// between 256-weight blocks. |sum| <= 256 * 128 * 128 * 128 < 2^31.
+// between 256-weight blocks. Retain 8-np FP pairs in v8..15 where free. |sum| <= 256 * 128 * 128 * 128 < 2^31.
 
 .text
 .macro pair op, p, a, b, xp, prev, fa, fb
@@ -15,11 +15,11 @@
             .else
                 add \xp, \prev, x4, lsl #9
             .endif
-            .if np <= 4
+            .if \p < (8 - np)
                 movi \fa, #0
                 movi \fb, #0
             .else
-                stp q30, q30, [sp, #(32 * \p)]
+                stp q30, q30, [sp, #(32 * (\p - (8 - np)))]
             .endif
         .endif
         .ifc \op,clear
@@ -44,8 +44,8 @@
         .endif
         .ifc \op,fold
             ldp x19, x20, [x2, #(16 * \p)]
-            .if np > 4
-                ldp q26, q27, [sp, #(32 * \p)]
+            .if \p >= (8 - np)
+                ldp q26, q27, [sp, #(32 * (\p - (8 - np)))]
             .endif
             ldr s18, [x19, x16]
             ldr s19, [x20, x16]
@@ -55,21 +55,21 @@
             dup v18.2d, v18.d[0]
             fmul v20.4s, v16.4s, v18.4s
             fmul v21.4s, v17.4s, v18.4s
-            .if np <= 4
+            .if \p < (8 - np)
                 fmla \fa, v20.4s, v\a\().4s
                 fmla \fb, v21.4s, v\b\().4s
             .else
                 fmla v26.4s, v20.4s, v\a\().4s
                 fmla v27.4s, v21.4s, v\b\().4s
-                stp q26, q27, [sp, #(32 * \p)]
+                stp q26, q27, [sp, #(32 * (\p - (8 - np)))]
             .endif
         .endif
         .ifc \op,store
-            .if np > 4
-                ldp q26, q27, [sp, #(32 * \p)]
+            .if \p >= (8 - np)
+                ldp q26, q27, [sp, #(32 * (\p - (8 - np)))]
             .endif
             ldr x19, [x3, #(16 * \p)]
-            .if np <= 4
+            .if \p < (8 - np)
                 uzp1 v28.4s, \fa, \fb
                 uzp2 v29.4s, \fa, \fb
             .else
@@ -88,10 +88,10 @@
 .endm
 
 .macro pairs op
-    pair \op, 0, 0, 1, x8, x7, v8.4s, v9.4s
-    pair \op, 1, 2, 3, x9, x8, v10.4s, v11.4s
-    pair \op, 2, 4, 5, x10, x9, v12.4s, v13.4s
-    pair \op, 3, 6, 7, x11, x10, v14.4s, v15.4s
+    pair \op, 0, 0, 1, x8, x7, v14.4s, v15.4s
+    pair \op, 1, 2, 3, x9, x8, v12.4s, v13.4s
+    pair \op, 2, 4, 5, x10, x9, v10.4s, v11.4s
+    pair \op, 3, 6, 7, x11, x10, v8.4s, v9.4s
     pair \op, 4, 8, 9, x12, x11, v16.4s, v17.4s
     pair \op, 5, 10, 11, x13, x12, v18.4s, v19.4s
     pair \op, 6, 12, 13, x14, x13, v20.4s, v21.4s
@@ -131,8 +131,8 @@ OXE_SYM(pf_lut4_\n):
     .cfi_offset 78, -32  // d14
     .cfi_offset 79, -24  // d15
     .if np > 4
-        sub sp, sp, #(32 * np)
-        .cfi_def_cfa_offset (96 + 32 * np)
+        sub sp, sp, #(32 * (2 * np - 8))
+        .cfi_def_cfa_offset (96 + 32 * (2 * np - 8))
     .endif
     mov v31.16b, v0.16b
     mov x7, #0
@@ -193,7 +193,7 @@ OXE_SYM(pf_lut4_\n):
     subs x5, x5, #1
     b.ne 1b
     .if np > 4
-        add sp, sp, #(32 * np)
+        add sp, sp, #(32 * (2 * np - 8))
         .cfi_def_cfa_offset 96
     .endif
     ldp d8, d9, [sp, #16]
