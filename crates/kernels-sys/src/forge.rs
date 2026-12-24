@@ -11,18 +11,62 @@ static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub fn counters() -> [u64; 7] {
     std::array::from_fn(|i| COUNTS[i].load(Relaxed))
 }
-fn eligible(k: usize, n: usize, rows: usize) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| match std::env::var("OXE_FORGE_KERNELS").as_deref() {
-        Ok("on") => {
-            if !cfg!(forge_asm) {
-                panic!("Forge requires an ARM64 assembly build")
-            }
-            true
+pub fn forge_hits() -> u64 {
+    counters()[..5].iter().sum()
+}
+pub fn forge_fallbacks() -> u64 {
+    counters()[5..].iter().sum()
+}
+
+fn detected_profile() -> bool {
+    if !cfg!(forge_asm) {
+        return false;
+    }
+    let apple = option_env!("FORGE_APPLE") == Some("true");
+    if cfg!(target_os = "macos") {
+        return apple;
+    }
+    std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| {
+        let field = |key: &str| {
+            info.lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(k, _)| k.trim() == key)
+                .map(|(_, v)| v.trim())
+        };
+        if apple {
+            field("CPU implementer") == Some("0x61")
+        } else {
+            field("CPU implementer") == Some("0x51")
+                && matches!(field("CPU part"), Some("0x001" | "0x002"))
         }
-        Ok("off") | Err(std::env::VarError::NotPresent) => false,
-        _ => panic!("OXE_FORGE_KERNELS expects on or off"),
-    }) {
+    })
+}
+/// Process-wide policy, resolved once before choosing packed projection paths.
+#[inline]
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        match std::env::var("OXE_FORGE_DISPATCH")
+            .or_else(|e| match e {
+                std::env::VarError::NotPresent => std::env::var("OXE_FORGE_KERNELS"),
+                _ => Err(e),
+            })
+            .as_deref()
+        {
+            Ok("auto") => detected_profile(),
+            Ok("on") => {
+                if !cfg!(forge_asm) {
+                    panic!("Forge requires an ARM64 assembly build")
+                }
+                true
+            }
+            Ok("off") | Err(std::env::VarError::NotPresent) => false,
+            _ => panic!("OXE_FORGE_DISPATCH expects off, auto or on"),
+        }
+    })
+}
+fn eligible(k: usize, n: usize, rows: usize) -> bool {
+    if !enabled() {
         return false;
     }
     let admitted = matches!(k, 512 | 2048 | 2560 | 3072 | 4096 | 6144 | 8192 | 10752)
@@ -47,6 +91,7 @@ type Tile =
     unsafe extern "C" fn(*const u8, *const *const u8, *const *mut f32, usize, usize, *const u8);
 #[cfg(forge_asm)]
 struct Leaves {
+    mm: [unsafe extern "C" fn(*mut f32, usize, *const u8, *const u8, i32, i32); 3],
     single: [Gemv; 3],
     pair: [unsafe extern "C" fn(*mut f32, *const u8, *const u8, i32, *mut f32, *const u8); 3],
     dense: [unsafe extern "C" fn(*const u8, *const u8, *mut f32, usize, usize); 2],
@@ -57,6 +102,12 @@ fn leaves(k: usize) -> Option<Leaves> {
     macro_rules! family {
         ($k:literal) => {{
             unsafe extern "C" {
+                #[link_name=concat!("forge_mm4_",stringify!($k))]
+                fn mm4(s: *mut f32, bs: usize, w: *const u8, a: *const u8, nr: i32, nc: i32);
+                #[link_name=concat!("forge_mm6_",stringify!($k))]
+                fn mm6(s: *mut f32, bs: usize, w: *const u8, a: *const u8, nr: i32, nc: i32);
+                #[link_name=concat!("forge_mm8_",stringify!($k))]
+                fn mm8(s: *mut f32, bs: usize, w: *const u8, a: *const u8, nr: i32, nc: i32);
                 #[link_name=concat!("forge_q4_",stringify!($k))]
                 fn q4(y: *mut f32, w: *const u8, a: *const u8, n: i32);
                 #[link_name=concat!("forge_q4_pair_",stringify!($k))]
@@ -168,6 +219,7 @@ fn leaves(k: usize) -> Option<Leaves> {
                 );
             }
             Leaves {
+                mm: [mm4, mm6, mm8],
                 single: [q4, q6, q8],
                 pair: [q4_pair, q6_pair, q8_pair],
                 dense: [dense4, dense6],
@@ -192,7 +244,7 @@ pub(crate) unsafe fn run(
         return false;
     }
     #[cfg(forge_asm)]
-    if (1..=8).contains(&y.len()) && y.len() == a.len() {
+    if (1..=crate::VL_PANEL_MAX_LANES).contains(&y.len()) && y.len() == a.len() {
         let id = match ty {
             QType::Q4K if n.is_multiple_of(8) => 0,
             QType::Q6K if n.is_multiple_of(8) => 1,
@@ -272,7 +324,7 @@ pub(crate) unsafe fn panels(
     if !eligible(b * 256, n, a.len()) {
         return false;
     }
-    if !(1..=8).contains(&a.len()) || a.len() != y.len() {
+    if !(1..=crate::VL_PANEL_MAX_LANES).contains(&a.len()) || a.len() != y.len() {
         miss(5, a.len());
         return false;
     }
@@ -282,5 +334,35 @@ pub(crate) unsafe fn panels(
         unsafe { kernels[act.len() - 1](w, act.as_ptr(), out.as_ptr(), b, n / 4, std::ptr::null()) }
     }
     COUNTS[if q4 { 3 } else { 4 }].fetch_add(a.len() as u64, Relaxed);
+    true
+}
+
+#[cfg(forge_asm)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn gemm(
+    ty: QType,
+    k: usize,
+    s: *mut f32,
+    bs: usize,
+    w: *const u8,
+    a: *const u8,
+    nr: usize,
+    nc: usize,
+) -> bool {
+    if !eligible(k, nc, nr) {
+        return false;
+    }
+    let index = match ty {
+        QType::Q4K => 0,
+        QType::Q6K => 1,
+        QType::Q8_0 => 2,
+        _ => {
+            miss(5, nr);
+            return false;
+        }
+    };
+    // SAFETY: gemm_raw guarantees complete four-row groups and packed panels.
+    unsafe { (leaves(k).unwrap().mm[index])(s, bs, w, a, nr as i32, nc as i32) };
+    COUNTS[index].fetch_add(nr as u64, Relaxed);
     true
 }

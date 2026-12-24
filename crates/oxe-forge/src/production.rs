@@ -222,3 +222,57 @@ pub fn emit(root: &Path, out: &Path, mut compiler: Command, apple: bool, macho: 
     }
     assert!(code.contains("sdot") && code.contains("pldl2keep"));
 }
+
+/// Preserve the interleaved four-row activation layout and the exact I8MM
+/// reduction order. The caller supplies the same ISA flags as repack_subset.
+pub fn emit_gemm(root: &Path, out: &Path, mut compiler: Command) {
+    let vendor = root.join("vendor/ggml-subset");
+    let src = fs::read_to_string(vendor.join("generated/repack_subset.cpp")).unwrap();
+    let mut cpp = src.split_once("// ---- fn ggml_gemv").unwrap().0.to_owned();
+    cpp.push_str(
+        &src[src.find("static inline void decode_q_Kx8").unwrap()
+            ..src.find("// ---- fn ggml_gemv_q4_K_8x8_q8_K  ").unwrap()],
+    );
+    cpp.push_str("\n#if defined(__APPLE__) && !defined(__ARM_FEATURE_MATMUL_INT8)\n#include \"dotprod.h\"\n#define __ARM_FEATURE_MATMUL_INT8 1\n#endif\n");
+    for (q, name) in [
+        (4, "q4_K_8x8_q8_K"),
+        (6, "q6_K_8x8_q8_K"),
+        (8, "q8_0_4x8_q8_0"),
+    ] {
+        let body = src
+            .split_once(&format!("void ggml_gemm_{name}("))
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        let body = body
+            .split_once("int                        nc) {")
+            .unwrap()
+            .1
+            .split_once(&format!("ggml_gemm_{name}_generic("))
+            .unwrap()
+            .0;
+        for k in [512, 2048, 2560, 3072, 4096, 6144, 8192, 10752] {
+            writeln!(cpp,r#"extern "C" void forge_mm{q}_{k}(float * __restrict s,size_t bs,const void * __restrict vx,const void * __restrict vy,int nr,int nc) {{ constexpr int n={k}; {body} }}"#).unwrap();
+        }
+    }
+    let input = out.join("forge_mm.cpp");
+    fs::write(&input, cpp).unwrap();
+    let path = out.join("forge_mm.S");
+    assert!(compiler
+        .args(["-S", "-O3", "-std=gnu++17", "-DNDEBUG", "-g0", "-I"])
+        .arg(&vendor)
+        .arg("-I")
+        .arg(root.join("crates/apple-cpu"))
+        .arg("-I")
+        .arg(vendor.join("generated"))
+        .arg(input)
+        .arg("-o")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let code = fs::read_to_string(path).unwrap();
+    assert!(code.contains("smmla") || code.contains("sdot"));
+}

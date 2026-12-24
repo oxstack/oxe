@@ -411,6 +411,8 @@ pub trait Engine: Send + 'static {
     fn prepare_decode(&self, _mode: FastMode) -> Result<()> {
         Ok(())
     }
+    /// Remaining decode and context allowance including the anchor.
+    fn set_copy_budget(&mut self, _rows: usize) {}
     /// Copy probes tighten verification without changing the request identity.
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
         self.set_decode_mode(if copy { FastMode::Strict } else { request });

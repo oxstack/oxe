@@ -105,6 +105,9 @@ pub struct OxeEngine {
     lexicon: crate::workspace_sam::Lexicon,
     /// Lightweight tokenizer-derived indentation mapper for warm code-edit copy re-anchoring.
     indent_table: model::dflash::IndentReanchorTable,
+    /// Evidence from contiguous exact matches in this turbo request.
+    turbo_copy: Option<model::CopyRamp>,
+    copy_budget: usize,
     /// Row budget for greedy Nanbeige workspace copies, zero for strict.
     copy_rows: usize,
     /// End of a fully accepted workspace burst in this request.
@@ -881,6 +884,8 @@ impl OxeEngine {
             ws_commit_taps: Vec::new(),
             lexicon,
             indent_table,
+            turbo_copy: None,
+            copy_budget: 64,
             copy_rows: 0,
             copy_end: None,
             copy_horizon: Default::default(),
@@ -1736,7 +1741,13 @@ impl OxeEngine {
         triple: Option<&[u32]>,
         deferred: &mut Option<(model::dflash::LinearCopySource, usize)>,
     ) -> bool {
-        if triple.is_none() && self.sam_scope.is_none() {
+        let live_turbo = greedy
+            && self.turbo_copy.is_some()
+            && self
+                .dflash2
+                .as_ref()
+                .is_some_and(|d| d.short_dense_verify && !d.horizon);
+        if triple.is_none() && self.sam_scope.is_none() && !live_turbo {
             return false;
         }
         let p = self.eng.pos();
@@ -1938,13 +1949,20 @@ impl OxeEngine {
                 && triple.is_none();
             if !locked {
                 self.copy_horizon = Default::default();
+                if let Some(r) = &mut self.turbo_copy {
+                    *r = Default::default();
+                }
             }
+            let width = self.turbo_copy.map_or_else(
+                || self.copy_horizon.width(),
+                |r| r.width().min(self.copy_budget),
+            );
             let rows = self
                 .copy_rows
                 .min(self.eng.n_ctx.saturating_sub(p))
-                .min(self.copy_horizon.width());
+                .min(width);
             let sam_k_max = if ramp {
-                sam_k_max.min(self.copy_horizon.width() - 1)
+                sam_k_max.min(rows.saturating_sub(1))
             } else {
                 sam_k_max
             };
@@ -1954,15 +1972,30 @@ impl OxeEngine {
                 && d.sam.len() == p
                 && rows > 16
                 && cfg!(target_os = "linux");
-            let burst =
-                wide && wide_workspace_copy(
+            let live = if ramp && live_turbo && d.sam.len() == p {
+                d.sam.try_draft_with_match_len(
+                    token,
+                    live_min_match,
+                    4,
+                    if wide { rows - 1 } else { sam_k_max },
+                    &mut self.ws_sam_draft_buf,
+                )
+            } else {
+                None
+            };
+            let burst = live.is_none()
+                && wide
+                && wide_workspace_copy(
                     d.sam.tokens(),
                     self.sam_scope.as_ref(),
                     token,
                     rows - 1,
                     &mut self.ws_sam_draft_buf,
-                ) && self.ws_sam_draft_buf.len() >= 16;
-            let Some((copy_src, match_len)) = (if burst {
+                )
+                && self.ws_sam_draft_buf.len() >= 16;
+            let Some((copy_src, match_len)) = (if let Some(len) = live {
+                Some((model::dflash::LinearCopySource::LiveSam, len))
+            } else if burst {
                 Some((model::dflash::LinearCopySource::WorkspaceSam, 32))
             } else if let Some(block) = triple {
                 if sam_k_max < block.len() - 1 {
@@ -2127,7 +2160,11 @@ impl OxeEngine {
             s.verify_s += (t2 - t1).as_secs_f64();
             s.inject_s += (t3 - t2).as_secs_f64();
             if ramp {
-                self.copy_horizon.observe(n, a);
+                if let Some(r) = &mut self.turbo_copy {
+                    r.observe(k, a);
+                } else {
+                    self.copy_horizon.observe(n, a);
+                }
                 self.copy_end = Some(p + a + 1);
             }
             self.ws_last_step = Some((p, a + 1));
@@ -3587,13 +3624,25 @@ impl Engine for OxeEngine {
             d.tree_budget = Default::default();
         }
         self.copy_end = None;
+        self.turbo_copy = None;
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
+    fn set_copy_budget(&mut self, rows: usize) {
+        self.copy_budget = rows.clamp(1, 64);
+    }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
+        if request.is_turbo() {
+            self.turbo_copy.get_or_insert_default();
+        } else {
+            self.turbo_copy = None;
+        }
         self.copy_rows = if request.is_fast() { 64 } else { 0 };
         let mode = if copy { FastMode::Strict } else { request };
         self.set_decode_mode(mode);
+        if let Some(a) = &mut self.advisory {
+            a.calibrate(mode.is_turbo());
+        }
         if mode.is_fast() {
             if let Err(e) = self.eng.start_cpm_decode() {
                 self.set_fast_mode(FastMode::Strict);
@@ -3616,6 +3665,9 @@ impl Engine for OxeEngine {
         self.set_fast_mode(mode);
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
+        if let Some(a) = &mut self.advisory {
+            a.calibrate(mode.is_turbo());
+        }
         if !mode.is_fast() && std::env::var_os("OXE_DSPARK_LOG").is_some() {
             if let Some(d) = &self.dspark {
                 eprintln!(

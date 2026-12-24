@@ -336,3 +336,35 @@ fn marginal_excludes_fixed_cost() {
     }
     assert!((c.marginal_us().unwrap() - 5.).abs() < 1e-9)
 }
+
+/// Request-local exact copy evidence. Each eight consecutive verified
+/// draft tokens earns one wider window. A rejected candidate loses both.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct CopyRamp(u8);
+impl CopyRamp {
+    pub fn width(self) -> usize {
+        16usize << (self.0 / 8)
+    }
+    pub fn observe(&mut self, proposed: usize, accepted: usize) {
+        self.0 = if proposed != 0 && proposed == accepted {
+            self.0.saturating_add(accepted.min(8) as u8).min(16)
+        } else {
+            0
+        };
+    }
+}
+#[test]
+fn turbo_copy_streak() {
+    let mut r = CopyRamp::default();
+    for (n, a, w) in [
+        (7, 7, 16),
+        (1, 1, 32),
+        (31, 31, 64),
+        (63, 62, 16),
+        (15, 15, 32),
+        (16, 0, 16),
+    ] {
+        r.observe(n, a);
+        assert_eq!(r.width(), w);
+    }
+}
