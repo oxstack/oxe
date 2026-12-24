@@ -2659,7 +2659,9 @@ impl<E: Engine> Worker<E> {
     ) -> Result<bool, GenError> {
         let mut i = 0;
         p.note_progress(self.cache.tokens.len(), None);
+        let mut pacer = sched::thermal::PrefillPacer::default();
         while i < seg.len() {
+            pacer.before_chunk(|| p.cancelled());
             if p.cancelled() {
                 self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
@@ -2783,7 +2785,9 @@ impl<E: Engine> Worker<E> {
         let mut i = 0;
         let mut out_logits: Option<(Vec<f32>, usize)> = None;
         p.note_progress(self.cache.tokens.len(), None);
+        let mut pacer = sched::thermal::PrefillPacer::default();
         while i < seg.len() {
+            pacer.before_chunk(|| p.cancelled());
             if p.cancelled() {
                 self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
