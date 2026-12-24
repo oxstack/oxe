@@ -40,11 +40,12 @@ bool fg_ple_ready(MetalPle *,const int32_t *,unsigned);
 // Borrowed only for one synchronous packed step. Each span owns
 // independent recurrent, PLE, index and attention history.
 struct ChatHead {
-    unsigned count, rows[8], base[8];
-    MetalStep **steps[8];
-    RecurrentLayer *layers[8];
-    ggml_tensor *history[8];
-    float *outputs[8], *hidden[8];
+    int32_t *winners;
+    unsigned count, rows[16], base[16];
+    MetalStep **steps[16];
+    RecurrentLayer *layers[16];
+    ggml_tensor *history[16];
+    float *outputs[16], *hidden[16];
 };
 struct StepIn {
     unsigned pos, rows;

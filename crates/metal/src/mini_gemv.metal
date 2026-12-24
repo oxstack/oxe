@@ -8,7 +8,10 @@ kernel void narrow_router(device const float *x, device const float *w, device f
     if (!lane) prob[p.y*160+p.x]=1.f/(1.f+exp(-s));
 }
 
-// One descriptor per four occurrences of an expert. Each route keeps its
+#ifndef MINI_PANEL
+#define MINI_PANEL 4
+#endif
+// One descriptor per panel of an expert. Each route keeps its
 // original output slot so scheduling cannot change the final reduction.
 kernel void narrow_routes(device const float *prob, device const float *bias,
                           device Route *routes, device atomic_uint *counts,
@@ -24,10 +27,10 @@ kernel void narrow_routes(device const float *prob, device const float *bias,
         uint base=0;
         for (uint e=lane;e<160;e+=32) {
             uint count=atomic_load_explicit(counts+e,memory_order_relaxed);
-            uint n=(count+3)/4;
+            uint n=(count+MINI_PANEL-1)/MINI_PANEL;
             uint index=base+simd_prefix_exclusive_sum(n);
-            starts[e]=index*4;
-            for (uint j=0;j<n;++j) panels[index+j]=e|(min(4u,count-j*4)<<8);
+            starts[e]=index*MINI_PANEL;
+            for (uint j=0;j<n;++j) panels[index+j]=e|(min(uint(MINI_PANEL),count-j*MINI_PANEL)<<8);
             base+=simd_sum(n);
         }
         if (!tid) {
@@ -36,8 +39,8 @@ kernel void narrow_routes(device const float *prob, device const float *bias,
             starts[161]=512/16; starts[162]=base; starts[163]=1;
             starts[164]=2048/16; starts[165]=base+sharedCount; starts[166]=1;
             if (sharedCount) {
-                for (uint i=0;i<sharedCount;++i) panels[base+i]=min(4u,rows-i*4)<<8;
-                for (uint t=0;t<rows;++t) slots[base*4+t]=256+t;
+                for (uint i=0;i<sharedCount;++i) panels[base+i]=min(uint(MINI_PANEL),rows-i*MINI_PANEL)<<8;
+                for (uint t=0;t<rows;++t) slots[base*MINI_PANEL+t]=256+t;
             }
         }
     }
@@ -197,12 +200,15 @@ kernel void narrow(device const uchar *w, device const uchar *up,
     // matrix is bound in the otherwise unused up argument.
     if (!Pair && p.y>=starts[160]) w=up;
     uint desc=panels[p.y], live=desc>>8;
-    uint slot[4];
-    for (uint t=0;t<4;++t) slot[t]=slots[p.y*4+min(t,live-1)];
+    uint slot[MINI_PANEL];
+    for (uint t=0;t<MINI_PANEL;++t) slot[t]=slots[p.y*MINI_PANEL+min(t,live-1)];
     #define TILE(W) dual_dot<Q,W,Pair>(w,up,x,y,slot,live,desc&255,p.x/32,lane,Pair ? 2048 : 512,Pair ? 512 : 2048)
     if (live==1) TILE(1);
     else if (live==2) TILE(2);
     else if (live==3) TILE(3);
+#if MINI_PANEL == 8
+    else if (live>4) TILE(8);
+#endif
     else TILE(4);
     #undef TILE
 }
@@ -331,17 +337,39 @@ kernel void mini_qkv(device const float *x, device const float *weight,
     }
 }
 
+// Each packed row carries its own bank, logical prefix and append
+// destination. Masks and positions retain the original packed row index.
+#if MINI_SPANS
+struct MiniRow {
+    device half *bank;
+    MiniPath path;
+    uint dst;
+};
+#define MINI_PATH constant MiniRow *batch
+#define MINI_ROW(t) constant MiniPath &b=batch[t].path
+#else
+#define MINI_PATH constant MiniPath &b
+#define MINI_ROW(t)
+#endif
 kernel void mini_append(device const float *q, device const float *k, device const float *v,
                         device float *query, device half *kv, device const float2 *rope,
-                        constant MiniPath &b, uint2 p [[thread_position_in_grid]]) {
+                        MINI_PATH, uint2 p [[thread_position_in_grid]]) {
     uint t=p.y, h=p.x/64, i=p.x%64;
+    MINI_ROW(t);
+#if MINI_SPANS
+    kv=batch[t].bank;
+#endif
     float2 cs=rope[b.positions[t]*64+i];
     uint j=t*4096+h*128+i;
     query[j]=q[j]*cs.x-q[j+64]*cs.y;
     query[j+64]=q[j+64]*cs.x+q[j]*cs.y;
     if (h>=2) return;
     j=t*256+h*128+i;
+#if MINI_SPANS
+    uint dst=batch[t].dst;
+#else
     uint dst=b.base+b.first+t;
+#endif
     uint head=b.layer*2+h;
     uint key=(head*b.ctx+dst)*128+i;
     kv[key]=half(k[j]*cs.x-k[j+64]*cs.y);
@@ -352,11 +380,15 @@ kernel void mini_append(device const float *q, device const float *k, device con
 }
 
 kernel void mini_scores(device const float4 *query, device const half4 *kv,
-                        device float *scores, constant MiniPath &b,
+                        device float *scores, MINI_PATH,
                         uint2 p [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     // Eight adjacent query heads share a KV head. Fetch each packed key
     // once without changing the SIMD reduction on any individual query.
     uint t=p.y/4, index=p.x/32;
+    MINI_ROW(t);
+#if MINI_SPANS
+    kv=(device const half4 *)batch[t].bank;
+#endif
     if (index>=b.count(t)) return;
     uint head=b.layer*2+p.y%4/2;
     uint key=head*b.ctx+b.physical(t,index);
@@ -371,10 +403,11 @@ kernel void mini_scores(device const float4 *query, device const half4 *kv,
 
 // A full threadgroup per query keeps each lane's long-context scan short.
 // Both reductions use only the logical sequence length.
-kernel void mini_softmax(device float *scores, constant MiniPath &b,
+kernel void mini_softmax(device float *scores, MINI_PATH,
                          uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     // Hold a short row on chip for both scans and the normalized write.
     threadgroup float maxima[4], masses[4], cache[4352];
+    MINI_ROW(row/32);
     uint n=b.count(row/32);
     scores+=row*b.ctx;
     float peak=-INFINITY;
@@ -402,9 +435,14 @@ kernel void mini_softmax(device float *scores, constant MiniPath &b,
 }
 
 kernel void mini_values(device const float *scores, device const half *kv,
-                        device const float *gate, device float *out, constant MiniPath &b,
+                        device const float *gate, device float *out, MINI_PATH,
                         uint2 p [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint t=p.y/8, head=b.layer*2+p.y%8/4, channel=p.x/32*4;
+    uint t=p.y/8;
+    MINI_ROW(t);
+#if MINI_SPANS
+    kv=batch[t].bank;
+#endif
+    uint head=b.layer*2+p.y%8/4, channel=p.x/32*4;
     auto v=kv+28*256*b.ctx+(head*128+channel)*b.stride;
     float4 sum[4]={};
     // Group by logical index, never by prefix length. The vector and
@@ -446,6 +484,9 @@ kernel void mini_values(device const float *scores, device const half *kv,
 
 // Combine directly into the residual in the same route order as combine
 // followed by mini_finish. Shared rows follow all 256 provisional routes.
+#undef MINI_ROW
+#undef MINI_PATH
+
 kernel void mini_merge(device float *x, device const float *projected, device const Route *routes,
                        device float *taps, constant uint2 &cfg, uint2 p [[thread_position_in_grid]]) {
     float sum=0;
@@ -538,3 +579,17 @@ kernel void mini_flash_merge(device const MiniPartial *partials, device const fl
     uint j=row*32+lane;
     out[j]=(sum/mass)/(1.f+exp(-gate[j]));
 }
+
+#ifdef BATCH_MMA_PROBE
+inline float4 batch_weight(device const uchar *w,uint n,uint k,uint stride) {
+    uint j=k/32%8,r=n%8/2*2;
+    auto block=w+(n/8*(stride/256)+k/256)*1152;
+    auto header=(device const half2 *)block;
+    uint off=128+j/2*256+k%32/8*64+r*8;
+    auto pair=mini_gemv_q4k_x8(block,r,j,float2(header[r/2]),float2(header[r/2+4]),
+        *(device const uint4 *)(block+off));
+    auto stripe=pair.get(n%2);
+    return (k%8 ? stripe.hi : stripe.lo)*stripe.d-stripe.m;
+}
+inline float batch_post(float v) { return v; }
+#endif

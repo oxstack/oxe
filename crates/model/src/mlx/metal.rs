@@ -1,6 +1,9 @@
 //! One graph per cache. The graph owns all shared buffers and the queue.
 //! Only the synchronous step borrows host token and result slices.
-use super::{Model, Result};
+use super::{
+    nax_direct::{runtime, Format, Problem, Route},
+    Model, Result,
+};
 use oxe_safetensors::Dtype;
 use std::{ffi::c_void, ptr::NonNull};
 
@@ -39,6 +42,8 @@ unsafe extern "C" {
         rows: u32,
         out: *mut f32,
         argmax: *mut u32,
+        audit_x: *mut f32,
+        audit_y: *mut f32,
     ) -> bool;
     fn oxe_mlx_drop(graph: *mut c_void);
 }
@@ -46,6 +51,76 @@ pub(super) struct Graph {
     ptr: NonNull<c_void>,
     pub(super) vocab: usize,
     capacity: usize,
+    audit: Option<Box<DirectAudit>>,
+}
+
+// Audit the final down projection without a mid-graph synchronization.
+// Allocate once per opted-in graph. Neither direct scores nor half-rounded
+// inputs enter the strict graph or its persistent KV.
+struct DirectAudit {
+    n: usize,
+    k: usize,
+    format: Format,
+    packed: Vec<u8>,
+    scales: Vec<f32>,
+    biases: Vec<f32>,
+    input: Vec<f32>,
+    reference: Vec<f32>,
+    got: Vec<f32>,
+}
+
+impl DirectAudit {
+    fn open(model: &Model, n: usize, k: usize) -> Result<Option<Box<Self>>> {
+        if std::env::var("OXE_MLX_DIRECT_AUDIT").as_deref() != Ok("1")
+            || model.group != 64
+            || k < n
+            || runtime::router().route(8, n, k) != Route::Direct
+        {
+            return Ok(None);
+        }
+        let name = format!("model.layers.{}.mlp.down_proj", model.desc.n_layer - 1);
+        let matrix = model.matrix(&name, n, k)?;
+        let (bits, w, s, b) = matrix
+            .affine64()
+            .ok_or("expected group-64 down projection")?;
+        let groups = n * k / 64;
+        if w.len() + groups * 8 + 128 * (k + 2 * n) * 4 > 128 << 20 {
+            return Err("direct Metal audit exceeds 128 MiB".into());
+        }
+        Ok(Some(Box::new(Self {
+            n,
+            k,
+            format: if bits == 4 { Format::U4 } else { Format::U8 },
+            packed: w.to_vec(),
+            scales: (0..groups).map(|i| s.value(i)).collect(),
+            biases: (0..groups).map(|i| b.value(i)).collect(),
+            input: vec![0.; 128 * k],
+            reference: vec![0.; 128 * n],
+            got: vec![0.; 128 * n],
+        })))
+    }
+    fn check(&mut self, m: usize) -> Result<()> {
+        let problem = Problem {
+            format: self.format,
+            m,
+            n: self.n,
+            k: self.k,
+            a: &self.input[..m * self.k],
+            packed: &self.packed,
+            scales: &self.scales,
+            biases: &self.biases,
+        };
+        let out = &mut self.got[..m * self.n];
+        if !runtime::try_direct(&problem, out)
+            || !out
+                .iter()
+                .zip(&self.reference)
+                .all(|(a, b)| b.is_finite() && (a - b).abs() <= 0.001 + 0.0001 * b.abs())
+        {
+            return Err("direct Metal down projection audit failed".into());
+        }
+        Ok(())
+    }
 }
 // SAFETY: Metal queues and resources may move between threads. All submissions
 // require exclusive access, and wait for completion before returning.
@@ -113,7 +188,8 @@ impl Graph {
             return Ok(None);
         }
         // Revalidate the public descriptor before converting dimensions to the GPU ABI.
-        if d.n_layer > 256
+        if d.n_layer == 0
+            || d.n_layer > 256
             || d.n_vocab > 1048576
             || h > 65536
             || q > 65536
@@ -137,6 +213,7 @@ impl Graph {
                 return Ok(None);
             }
         }
+        let audit = DirectAudit::open(model, h, f)?;
         let config = Config {
             h: h as _,
             q: q as _,
@@ -238,6 +315,7 @@ impl Graph {
         };
         Ok(Some(Self {
             ptr,
+            audit,
             vocab: d.n_vocab,
             capacity,
         }))
@@ -267,8 +345,15 @@ impl Graph {
         let mut chunks = tokens.chunks(128).peekable();
         while let Some(batch) = chunks.next() {
             let last = chunks.peek().is_none();
+            let mut audit = self.audit.as_mut().filter(|_| batch.len() >= 8);
+            let (ax, ay) = audit
+                .as_mut()
+                .map_or((std::ptr::null_mut(), std::ptr::null_mut()), |a| {
+                    (a.input.as_mut_ptr(), a.reference.as_mut_ptr())
+                });
             // SAFETY: bounds above cover the graph's allocated KV, 128 input IDs,
-            // and up to 16 output rows. Only the last chunk writes a result.
+            // and up to 16 output rows. Optional audit planes exclusively hold
+            // 128 rows of the validated final FFN input and output widths.
             if !unsafe {
                 oxe_mlx_step(
                     self.ptr.as_ptr(),
@@ -278,9 +363,14 @@ impl Graph {
                     if last { rows as _ } else { 0 },
                     output.as_mut_ptr(),
                     if last { argmax } else { std::ptr::null_mut() },
+                    ax,
+                    ay,
                 )
             } {
                 return Err("Metal MLX command failed".into());
+            }
+            if let Some(a) = audit {
+                a.check(batch.len())?;
             }
             pos += batch.len();
         }
@@ -300,7 +390,10 @@ mod tests {
             input: *const f32,
             output: *mut f32,
             m: u32,
+            tile: bool,
+            micros: *mut f64,
         ) -> bool;
+        fn oxe_mlx_allocated_bytes() -> usize;
     }
     fn compare(a: &[f32], b: &[f32], limit: f32) {
         assert_eq!(a.len(), b.len());
@@ -338,17 +431,48 @@ mod tests {
             let mut model = Model::open(&path).unwrap();
             let mut graph = Graph::open(&model, 128, true).unwrap().unwrap();
             let mat = model.matrix("model.embed_tokens", 64, 64).unwrap();
-            for m in [1, 7, 8, 9, 12, 13, 15, 16, 35] {
+            for m in [1, 2, 4, 7, 8, 9, 12, 13, 15, 16, 35] {
                 let x: Vec<_> = (0..m * 64)
                     .map(|i| ((i * 31 % 97) as f32 - 48.) / 53.)
                     .collect();
                 let mut y = vec![0.; x.len()];
                 // SAFETY: the fixture's square projection reads and writes m*64 floats.
                 assert!(unsafe {
-                    oxe_mlx_test_project(graph.ptr.as_ptr(), x.as_ptr(), y.as_mut_ptr(), m as _)
+                    oxe_mlx_test_project(
+                        graph.ptr.as_ptr(),
+                        x.as_ptr(),
+                        y.as_mut_ptr(),
+                        m as _,
+                        false,
+                        std::ptr::null_mut(),
+                    )
                 });
                 compare(&y, &mat.portable(&x), 1e-5);
-                if (8..=16).contains(&m) {
+                if [1, 2, 4, 8, 16].contains(&m) {
+                    // SAFETY: the process-wide Metal allocation query has no inputs.
+                    let allocated = || unsafe { oxe_mlx_allocated_bytes() };
+                    let before = allocated();
+                    for tile in [false, true, true, false] {
+                        let mut got = vec![0.; y.len()];
+                        let mut us = 0.;
+                        // SAFETY: the fixture buffers hold exactly m*64 elements.
+                        assert!(unsafe {
+                            oxe_mlx_test_project(
+                                graph.ptr.as_ptr(),
+                                x.as_ptr(),
+                                got.as_mut_ptr(),
+                                m as _,
+                                tile,
+                                &mut us,
+                            )
+                        });
+                        compare(&got, &y, 1e-5);
+                        let exact = got.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits());
+                        println!("MLX U{bits} M={m} tile={tile} us={us:.3} bitwise={exact}");
+                    }
+                    assert_eq!(allocated(), before);
+                }
+                if (4..=16).contains(&m) {
                     let mut plain = [0.; 64];
                     for (input, row) in std::iter::zip(x.as_chunks::<64>().0, y.as_chunks::<64>().0)
                     {
@@ -359,6 +483,8 @@ mod tests {
                                 input.as_ptr(),
                                 plain.as_mut_ptr(),
                                 1,
+                                false,
+                                std::ptr::null_mut(),
                             )
                         });
                         assert!(plain
@@ -368,6 +494,32 @@ mod tests {
                     }
                 }
             }
+            // Check the optional capture ABI even on devices without Apple10.
+            let tokens = [1, 7, 9, 11, 2, 4, 6, 8];
+            let plain = graph.run(0, &tokens, true, None).unwrap();
+            let mut observed = [0.; 8 * 64];
+            let mut input = [0.; 8 * 64];
+            let mut output = [0.; 8 * 64];
+            // SAFETY: this square fixture has eight tokens, 64 output logits
+            // per row and 64 elements on each side of the final down matrix.
+            assert!(unsafe {
+                oxe_mlx_step(
+                    graph.ptr.as_ptr(),
+                    tokens.as_ptr(),
+                    8,
+                    0,
+                    8,
+                    observed.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    input.as_mut_ptr(),
+                    output.as_mut_ptr(),
+                )
+            });
+            assert_eq!(plain, observed);
+            let down = model
+                .matrix("model.layers.1.mlp.down_proj", 64, 64)
+                .unwrap();
+            compare(&output, &down.portable(&input), 1e-5);
             model.scalar = true;
             let mut cpu = model.cache(128).unwrap();
             let prompt: Vec<_> = (0..71).map(|i| (i * 17) % 64).collect();

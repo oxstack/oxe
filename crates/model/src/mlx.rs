@@ -1,5 +1,8 @@
 //! HF text decoder with native mapped dense and MLX affine projections.
 pub mod mtp;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "../../metal/src/nax_direct.rs"]
+pub mod nax_direct;
 use crate::desc::{ExpertGating, FfnKind, LayerKind, ModelDesc};
 pub use mtp::MlxMtpHead;
 use oxe_safetensors::{affine::Matrix, json, Checkpoint};
@@ -126,6 +129,7 @@ use shard::Weights;
 pub use shard::{LayerRange, LayerShard};
 
 pub struct Model {
+    bucket_experts: bool,
     workers: std::sync::OnceLock<Option<sched::DetachedPool>>,
     #[cfg(any(test, feature = "testkit"))]
     scalar: bool,
@@ -269,6 +273,8 @@ impl Model {
             .sqrt()
             .recip();
         let mut model = Self {
+            bucket_experts: cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                && std::env::var("OXE_MLX_EXPERT_BUCKETS").as_deref() == Ok("1"),
             workers: Default::default(),
             #[cfg(any(test, feature = "testkit"))]
             scalar: false,
@@ -617,7 +623,15 @@ impl Model {
         }
         let mut y = vec![0.; x.len()];
         let gate = self.matrix(&format!("{m}.gate"), d.n_expert, d.n_embd)?;
-        for (row, out) in x.chunks_exact(d.n_embd).zip(y.chunks_exact_mut(d.n_embd)) {
+        let bucket = self.bucket_experts
+            && (4..=16).contains(&(x.len() / d.n_embd))
+            && x.len().saturating_mul(d.n_expert_used) <= 1 << 22;
+        let mut groups = std::collections::BTreeMap::new();
+        for (t, (row, out)) in x
+            .chunks_exact(d.n_embd)
+            .zip(y.chunks_exact_mut(d.n_embd))
+            .enumerate()
+        {
             let mut probs = self.mul(gate, row);
             softmax(&mut probs);
             let mut ids: Vec<_> = (0..d.n_expert).collect();
@@ -628,13 +642,40 @@ impl Model {
             } else {
                 1.
             };
-            for i in ids {
+            for (rank, i) in ids.into_iter().enumerate() {
                 let w = probs[i] / sum;
                 if w == 0. {
                     continue;
                 }
+                if bucket {
+                    groups.entry(i).or_insert_with(Vec::new).push((t, rank, w));
+                    continue;
+                }
                 for (a, b) in out.iter_mut().zip(self.ff(m, i, row)?) {
                     *a += w * b;
+                }
+            }
+        }
+        if bucket {
+            // Scatter by original rank and combine in exactly the router order.
+            let mut partials = vec![0.; x.len() * d.n_expert_used];
+            let h = d.n_embd;
+            for (i, group) in groups {
+                let mut input = Vec::with_capacity(group.len() * h);
+                for &(t, _, _) in &group {
+                    input.extend_from_slice(&x[t * h..(t + 1) * h]);
+                }
+                let rows = self.ff(m, i, &input)?;
+                for ((t, rank, w), row) in group.into_iter().zip(rows.chunks_exact(h)) {
+                    let start = (rank * x.len()) + t * h;
+                    for (a, b) in partials[start..start + h].iter_mut().zip(row) {
+                        *a = w * b;
+                    }
+                }
+            }
+            for rank in partials.chunks_exact(x.len()) {
+                for (a, b) in y.iter_mut().zip(rank) {
+                    *a += b;
                 }
             }
         }
@@ -900,5 +941,35 @@ fn parallel_affine_tiles_keep_reference_order() {
         }
     }
     drop(model);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mlx_bucket_replay() {
+    let dir = std::env::temp_dir().join(format!("mlx-buckets-{}", std::process::id()));
+    crate::testkit::mlx_fixture(&dir, "qwen3_moe", 4, true);
+    let mut model = Model::open(&dir).unwrap();
+    for m in [1, 2, 4, 8, 16] {
+        let x: Vec<_> = (0..m * 64)
+            .map(|i| ((i * 17 % 71) as f32 - 35.) / 31.)
+            .collect();
+        let mut expected = None;
+        for bucket in [false, true, true, false] {
+            model.bucket_experts = bucket;
+            let start = std::time::Instant::now();
+            for _ in 0..8 {
+                let y = model.mlp("model.layers.0.mlp", &x).unwrap();
+                let reference = expected.get_or_insert_with(|| y.clone());
+                assert!(y
+                    .iter()
+                    .zip(reference)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+            println!(
+                "MLX routed M={m} bucket={bucket} us={:.3}",
+                start.elapsed().as_secs_f64() * 125000.
+            );
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

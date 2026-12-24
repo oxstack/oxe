@@ -95,6 +95,14 @@ pub(crate) trait BatchEngine: Engine {
     ) -> EngineResult<Scores> {
         Err(EngineError("ragged verification unavailable".into()))
     }
+    fn chat_decode_output<'a>(
+        &mut self,
+        primary: Option<u32>,
+        peers: impl Iterator<Item = (&'a mut Self::Chat, u32)>,
+        _winners: Option<&mut Vec<u32>>,
+    ) -> EngineResult<&[f32]> {
+        self.chat_decode(primary, peers)
+    }
     fn chat_decode<'a>(
         &mut self,
         primary: Option<u32>,
@@ -186,6 +194,12 @@ fn cancel_primary<E: Engine>(w: &mut Worker<E>, slot: &ActiveSlot) {
 pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
     let ctx = w.engine.n_ctx();
     let cap = st.batch.max_seqs().min(8);
+    #[cfg(all(feature = "flash", target_os = "macos", target_arch = "aarch64"))]
+    let cap = if st.batch.qwen4 {
+        st.batch.max_seqs().min(16)
+    } else {
+        cap
+    };
     let watchdog = w.repeat_watchdog;
     let step = w
         .ubatch
@@ -409,8 +423,20 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     }
                     primary_result
                 } else {
+                    let compact = b > 1
+                        && primary
+                            .iter()
+                            .chain(peers.iter().map(|(s, _)| s))
+                            .all(|s| s.gp.sampling.temperature == 0.0 && !s.needs_logits());
+                    #[cfg(test)]
+                    let compact = compact && w.trace_logits.is_none();
+                    let mut winners = Vec::new();
                     let rows = peers.iter_mut().map(|(s, c)| (c, s.pending_tok.unwrap()));
-                    let logits = match w.engine.chat_decode(token, rows) {
+                    let logits = match w.engine.chat_decode_output(
+                        token,
+                        rows,
+                        compact.then_some(&mut winners),
+                    ) {
                         Ok(row) => row,
                         Err(e) => {
                             for (s, _) in peers.drain(..) {
@@ -433,12 +459,25 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                             trace.push(chat.logits().to_vec());
                         }
                     }
-                    let primary_result = primary.as_mut().map_or(Ok(true), |s| {
-                        emit(s, &st.tok, logits, pos + 1, ctx, watchdog)
-                    });
+                    // A compact tick has no reusable full primary score row.
+                    reset_primary |= primary.is_some() && !winners.is_empty();
+                    let emit_row = |s: &mut ActiveSlot, row: &[f32], pos, index: usize| {
+                        if let Some(&t) = winners.get(index) {
+                            if s.gp.cancelled() {
+                                return Err(GenError::Cancelled);
+                            }
+                            s.pending_tok = Some(t);
+                            s.accept_token(&st.tok, t, None, pos, ctx, watchdog, false)
+                        } else {
+                            emit(s, &st.tok, row, pos, ctx, watchdog)
+                        }
+                    };
+                    let primary_result = primary
+                        .as_mut()
+                        .map_or(Ok(true), |s| emit_row(s, logits, pos + 1, 0));
                     for i in (0..peers.len()).rev() {
                         let (s, c) = &mut peers[i];
-                        match emit(s, &st.tok, c.logits(), c.pos(), ctx, watchdog) {
+                        match emit_row(s, c.logits(), c.pos(), i + usize::from(token.is_some())) {
                             Ok(true) => (),
                             done => {
                                 finish(peers.remove(i).0, done);

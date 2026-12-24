@@ -759,7 +759,7 @@ pub(crate) fn mlx_fixture_with_bias(
     use serde_json::json;
     use std::fs::write;
     std::fs::create_dir_all(dir).unwrap();
-    write(dir.join("config.json"),json!({"model_type":arch,"hidden_size":64,"intermediate_size":64,"vocab_size":64,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"max_position_embeddings":128,"quantization_config":{"bits":bits,"group_size":64},"tie_word_embeddings":true,"eos_token_id":63}).to_string()).unwrap();
+    write(dir.join("config.json"),json!({"model_type":arch,"num_experts":4,"num_experts_per_tok":3,"moe_intermediate_size":64,"hidden_size":64,"intermediate_size":64,"vocab_size":64,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"max_position_embeddings":128,"quantization_config":{"bits":bits,"group_size":64},"tie_word_embeddings":true,"eos_token_id":63}).to_string()).unwrap();
     let pattern = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
     let tokenizer = json!({
         "pre_tokenizer": {"type":"Sequence", "pretokenizers":[
@@ -786,7 +786,7 @@ pub(crate) fn mlx_fixture_with_bias(
             if arch == "qwen2" && n != "o" {
                 vector(format!("{a}.bias"), r, 0.02);
             }
-            if arch == "qwen3" && matches!(n, "q" | "k") {
+            if arch.starts_with("qwen3") && matches!(n, "q" | "k") {
                 vector(format!("{p}.self_attn.{n}_norm.weight"), 32, 1.);
             }
             matrices.push((a, r));
@@ -794,8 +794,17 @@ pub(crate) fn mlx_fixture_with_bias(
         if bias {
             vector(format!("{p}.mlp.gate_proj.bias"), 64, 0.25);
         }
-        for n in ["gate", "up", "down"] {
-            matrices.push((format!("{p}.mlp.{n}_proj"), 64));
+        if arch == "qwen3_moe" {
+            matrices.push((format!("{p}.mlp.gate"), 4));
+            for i in 0..4 {
+                for n in ["gate", "up", "down"] {
+                    matrices.push((format!("{p}.mlp.experts.{i}.{n}_proj"), 64));
+                }
+            }
+        } else {
+            for n in ["gate", "up", "down"] {
+                matrices.push((format!("{p}.mlp.{n}_proj"), 64));
+            }
         }
     }
     let mut seed = 17u32;

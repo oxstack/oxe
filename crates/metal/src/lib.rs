@@ -17,7 +17,7 @@ use std::{
 };
 
 pub mod moe;
-pub mod nax_direct;
+pub use model::mlx::nax_direct;
 
 const VOCAB: usize = 166144;
 const FEATURES: usize = 5 * 3072;

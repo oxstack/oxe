@@ -65,6 +65,13 @@ impl<'a> Matrix<'a> {
     pub fn row(&self, r: usize) -> Vec<f32> {
         (0..self.cols).map(|c| self.value(r, c)).collect()
     }
+    /// Borrow the validated packed bytes and affine parameters for a
+    /// group-64 device projection. Dense and other group sizes are ineligible.
+    pub fn affine64(&self) -> Option<(usize, &'a [u8], Tensor<'a>, Tensor<'a>)> {
+        let (s, b) = self.params?;
+        (self.group == 64).then_some((self.bits, self.w.data, s, b))
+    }
+
     pub fn dimensions(&self) -> (usize, usize) {
         (self.rows, self.cols)
     }

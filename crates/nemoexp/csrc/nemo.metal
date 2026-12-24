@@ -244,6 +244,34 @@ kernel void nemo_down_screen(device const Route *routes [[buffer(0)]], constant 
     partials[id.y*d+i]=sum*r.weight;
 }
 
+kernel void nemo_bucket_up(device const Route *routes [[buffer(0)]], device const float *x [[buffer(1)]],
+    constant uint4 &s [[buffer(3)]], device float *hidden [[buffer(6)]],
+    constant uint4 *panels [[buffer(7)]], uint2 id [[thread_position_in_grid]]) {
+    uint4 slots=panels[id.y];
+    uint stride=s.x/32;
+    device const uchar *p=routes[slots.x].image+id.x*stride*17;
+    float4 acc[4]={};
+    for (uint b=0;b<stride;++b,p+=17) {
+        uchar e=p[0];
+        float scale=as_type<float>(e<2 ? (1u<<(21+e)) : ((uint(e)-1)<<23));
+        #pragma unroll
+        for (uint j=0;j<8;++j) {
+            uchar4 c=(uchar4(*(device const packed_uchar4 *)(p+1+(j%4)*4))>>(4*(j/4)))&15;
+            float4 w=float4(lut[c.x],lut[c.y],lut[c.z],lut[c.w]);
+            float4 weights=(2*w)*scale;
+            for(uint t=0;t<4;++t) if(slots[t]!=UINT_MAX) {
+                auto v=(device const float4 *)(x+(slots[t]/s.z)*s.x);
+                acc[t]+=weights*v[8*b+j];
+            }
+        }
+    }
+    for(uint t=0;t<4;++t) if(slots[t]!=UINT_MAX) {
+        float4 v=acc[t];
+        float a=precise::tanh(max((v.x+v.y)+(v.z+v.w),0.f)/16.f)*16.f;
+        hidden[slots[t]*s.y+id.x]=a*a;
+    }
+}
+
 kernel void nemo_down(device const Route *routes [[buffer(0)]], constant uint4 &s [[buffer(3)]],
     device float *partials [[buffer(5)]], device const float *hidden [[buffer(6)]],
     uint2 id [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {
@@ -781,3 +809,15 @@ kernel void nemo_residual(device float *shared, device const float *routed,
                           uint i [[thread_position_in_grid]]) {
     shared[i] += routed[i];
 }
+
+#ifdef BATCH_MMA_PROBE
+inline float4 batch_weight(device const uchar *w,uint n,uint k,uint stride) {
+    auto p=w+(n*(stride/32)+k/32)*17;
+    uchar4 code=(*(device const packed_uchar4 *)(p+1+k%16)>>(k%32>=16 ? 4 : 0))&15;
+    return float4(mx(p[0],code.x),mx(p[0],code.y),mx(p[0],code.z),mx(p[0],code.w));
+}
+inline float batch_post(float v) {
+    float a=precise::tanh(max(v,0.f)/16.f)*16.f;
+    return a*a;
+}
+#endif

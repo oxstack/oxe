@@ -15,7 +15,7 @@ struct Backend {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline[22];
-    id<MTLComputePipelineState> stepTopK, residual;
+    id<MTLComputePipelineState> stepTopK, residual, bucketUp;
 };
 static Backend gpu;
 
@@ -77,6 +77,11 @@ extern "C" bool nemo_metal_init(bool verbose, bool trellis, bool sparseW2, bool 
             auto fn = [lib newFunctionWithName:name];
             return fn ? [gpu.device newComputePipelineStateWithFunction:fn error:nullptr] : nil;
         };
+        auto bucket = std::getenv("OXE_NEMO_METAL_BUCKETS");
+        if (bucket && !strcmp(bucket,"1")) {
+            gpu.bucketUp = optional(@"nemo_bucket_up");
+            if (!gpu.bucketUp || gpu.bucketUp.maxTotalThreadsPerThreadgroup < 128) return false;
+        }
         gpu.stepTopK = optional(@"nemo_step_topk");
         gpu.residual = optional(@"nemo_residual");
         return true;
@@ -293,8 +298,30 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Workspace &ws, Resul
             MTLSize group = MTLSizeMake(128, 1, 1);
             if (op == 0) {
                 [enc setBuffer:scratch offset:partialBytes atIndex:6];
-                if (rank) [enc setBytes:&rank length:4 atIndex:7];
-                [enc dispatchThreads:MTLSizeMake(rank ? 4 * rows : rows, m * k, 1) threadsPerThreadgroup:group];
+                // Group up to four routes sharing the same raw image. Keep
+                // original indices for hidden, down and ordered combine.
+                if (!rank && gpu.bucketUp && m >= 4 && m <= 16 && k > 0 && k <= 10) {
+                    struct Panel { unsigned slot[4]; };
+                    Panel panels[160];
+                    unsigned count = 0;
+                    auto *routes = static_cast<const Route *>(weights.contents);
+                    for (unsigned i = 0; i < k*m; ++i) {
+                        unsigned j = 0;
+                        while (j < count && (panels[j].slot[3] != UINT_MAX ||
+                               routes[panels[j].slot[0]].data != routes[i].data)) ++j;
+                        if (j == count) panels[count++] = {{i,UINT_MAX,UINT_MAX,UINT_MAX}};
+                        else {
+                            auto &slots = panels[j].slot;
+                            *std::find(slots+1, slots+4, UINT_MAX) = i;
+                        }
+                    }
+                    [enc setComputePipelineState:gpu.bucketUp];
+                    [enc setBytes:panels length:count*sizeof(Panel) atIndex:7];
+                    [enc dispatchThreads:MTLSizeMake(rows,count,1) threadsPerThreadgroup:group];
+                } else {
+                    if (rank) [enc setBytes:&rank length:4 atIndex:7];
+                    [enc dispatchThreads:MTLSizeMake(rank ? 4 * rows : rows, m * k, 1) threadsPerThreadgroup:group];
+                }
                 [enc setComputePipelineState:gpu.pipeline[rank ? 21 : 5]];
                 MTLSize down = MTLSizeMake(vectorDown ? shape[0] / 4 : shape[0], m * k, 1);
                 [enc dispatchThreads:down

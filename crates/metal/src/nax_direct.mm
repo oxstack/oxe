@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <mutex>
 
 // Rust OnceLock publishes these immutable objects after both formats compile.
 static id<MTLDevice> device;
@@ -51,16 +52,29 @@ extern "C" bool oxe_direct_run(bool four, unsigned m, unsigned n, unsigned k,
                                const float *b, float *y) {
     @autoreleasepool {
         const size_t mk = size_t(m)*k, nk = size_t(n)*k, mn = size_t(m)*n;
-        const size_t lengths[] = {mk*2, nk/(four ? 2 : 1), nk/16, nk/16, mn*4};
-        if (mk/16 > device.maxBufferLength) return false;
-        auto sums = [device newBufferWithLength:mk/16 options:MTLResourceStorageModePrivate];
-        if (!sums) return false;
-        id<MTLBuffer> buffers[5];
-        for (unsigned i = 0; i < 5; ++i) {
-            if (lengths[i] > device.maxBufferLength) return false;
-            buffers[i] = [device newBufferWithLength:lengths[i] options:MTLResourceStorageModeShared];
-            if (!buffers[i]) return false;
+        const size_t lengths[] = {mk*2, nk/(four ? 2 : 1), nk/16, nk/16, mn*4, mk/16};
+        // One bounded high-water mark for the process. Hold the lease
+        // through completion and readback, including the startup probes.
+        static std::mutex lock;
+        static id<MTLBuffer> buffers[6];
+        std::lock_guard<std::mutex> guard(lock);
+        size_t budget = device.recommendedMaxWorkingSetSize / 8;
+        for (unsigned i = 0; i < 6; ++i) {
+            size_t bytes = lengths[i];
+            if (bytes > device.maxBufferLength) return false;
+            size_t needed = buffers[i].length > bytes ? buffers[i].length : bytes;
+            if (needed > budget) return false;
+            budget -= needed;
         }
+        for (unsigned i = 0; i < 6; ++i) {
+            if (buffers[i].length < lengths[i]) {
+                buffers[i] = nil;
+                auto mode = i == 5 ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
+                buffers[i] = [device newBufferWithLength:lengths[i] options:mode];
+                if (!buffers[i]) return false;
+            }
+        }
+        auto sums = buffers[5];
         auto x = static_cast<__fp16 *>(buffers[0].contents);
         for (size_t i = 0; i < mk; ++i) x[i] = a[i];
         memcpy(buffers[1].contents, w, lengths[1]);
