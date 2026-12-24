@@ -31,6 +31,7 @@ mod hot_session;
 pub mod http;
 mod hypic;
 mod memo;
+pub mod mesh_dispatch;
 pub mod mlx;
 pub mod mtp_guard;
 pub mod nemo;

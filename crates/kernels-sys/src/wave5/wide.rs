@@ -149,6 +149,11 @@ pub(super) fn run(c: &Chunk<'_>, acts: &[&[u8]], outs: &mut [&mut [f32]], mm: bo
         ap[i] = acts[i].as_ptr();
         yp[i] = outs[i].as_mut_ptr();
     }
+    #[cfg(forge_asm)]
+    // SAFETY: panels and pointer tables are complete and checked above.
+    if unsafe { crate::forge::panels(q4, n, data.as_ptr(), &ap[..m], &yp[..m], r) } {
+        return true;
+    }
     let width = if m <= 8 { m } else { m.next_multiple_of(2) };
     // Pad wider odd widths by duplicating the final lane. Both stores issue
     // identical bits to the same address in this single-threaded leaf.

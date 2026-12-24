@@ -1,7 +1,7 @@
 //! Rank #6 Long-Context Low-RAM Foundation (`v0.5.15`):
-//! - [`QuestSubPageIndex`]: `OXEBLK02` `4 × 64`-token sub-page per-channel `(k_min, k_max)`
+//! - [`QuestSubPageIndex`]: `OXEBLK02` `8 × 32`-token sub-page per-channel `(k_min, k_max)`
 //!   bounding boxes per `256`-token KV block, quantized in compact outward-rounded `i8`
-//!   (`~1.5%` of KV8 RAM for `4×64` sub-pages, `~0.4%` for `1×256` blocks) and scored with
+//!   (`~3%` of KV8 RAM for `8×32` sub-pages, `~0.4%` for `1×256` blocks) and scored with
 //!   ARM64 NEON `SDOT` (`vdotq_s32`) in `< 0.15 ms` for `128K–1M` context.
 //! - [`DuoAttentionMask`] & [`DuoHeadProfiler`]: per-`(layer, kv_head)` Retrieval vs Streaming
 //!   head split (`sink 16 + local 1024` O(1) ring for Streaming heads; full Quest top-K recall
@@ -12,19 +12,20 @@ use super::kv8;
 
 /// Tokens per content-addressed `OXEBLK02` block (matches `state_store::BLOCK`).
 pub const QUEST_BLOCK_TOKENS: usize = 256;
-/// Tokens per Quest/ArkVale sub-page bounding box (`4 × 64` sub-pages per 256-token block).
-pub const QUEST_SUBPAGE_TOKENS: usize = 64;
-const DRAFT_SINK: usize = 128 / QUEST_SUBPAGE_TOKENS;
+/// Tokens per Quest/ArkVale sub-page bounding box (`8 × 32` sub-pages per 256-token block).
+pub const QUEST_SUBPAGE_TOKENS: usize = 32;
+pub(super) const DRAFT_CHUNK: usize = 64;
+const DRAFT_SINK: usize = 128 / DRAFT_CHUNK;
 const DRAFT_TOP: usize = 32;
-const DRAFT_TAIL: usize = 512 / QUEST_SUBPAGE_TOKENS + 1;
+const DRAFT_TAIL: usize = 512 / DRAFT_CHUNK + 1;
 pub(super) const DRAFT_RECENT_START: usize = DRAFT_SINK + DRAFT_TOP;
 pub(super) const DRAFT_PAGES: usize = DRAFT_RECENT_START + DRAFT_TAIL;
-/// Number of sub-pages per 256-token block (`256 / 64 = 4`).
+/// Number of sub-pages per 256-token block (`256 / 32 = 8`).
 pub const QUEST_SUBPAGES_PER_BLOCK: usize = QUEST_BLOCK_TOKENS / QUEST_SUBPAGE_TOKENS;
 
 /// Header magic and format version for `OXEBLK02` sub-page bounding-box headers.
 pub const OXEBLK02_MAGIC: &[u8; 8] = b"OXEBLK02";
-pub const OXEBLK02_VERSION: u32 = 2;
+pub const OXEBLK02_VERSION: u32 = 3;
 
 /// Default DuoAttention streaming-head attention sink tokens (`pos < 16`).
 pub const DUO_DEFAULT_SINK_TOKENS: usize = 16;
@@ -215,13 +216,14 @@ fn quantize_box_outward(
     scale
 }
 
-/// Per-layer Quest/ArkVale `4 × 64`-token sub-page bounding-box index (`OXEBLK02` layout).
+/// Per-layer Quest/ArkVale `8 × 32`-token sub-page bounding-box index (`OXEBLK02` layout).
 ///
-/// For each KV head `kvh` and each `64`-token sub-page `sp = pos / 64`, stores outward-rounded
+/// For each KV head `kvh` and each `32`-token sub-page `sp = pos / 32`, stores outward-rounded
 /// symmetric `i8` channel bounds `(k_min[d], k_max[d])` plus one `f32` scale (`2 * hd + 4` B
-/// per 64 tokens = `~4.06 B/tok` per KV head at `hd = 128`, only `~1.5%` of KV8 RAM).
+/// per 32 tokens = `~8.125 B/tok` per KV head at `hd = 128`, only `~3%` of KV8 RAM).
 #[derive(Clone, Debug)]
 pub struct QuestSubPageIndex {
+    page_tokens: usize,
     nkv: usize,
     hd: usize,
     max_subpages: usize,
@@ -230,7 +232,7 @@ pub struct QuestSubPageIndex {
     k_max: Vec<i8>,
     /// Layout: `[kvh * max_subpages + sp]`
     scales: Vec<f32>,
-    /// Number of tokens folded into each sub-page (`0..=64`).
+    /// Number of tokens folded into each sub-page (`0..=32`).
     counts: Vec<u16>,
     /// Exact `f32` staging for the currently open sub-page of each KV head (zero incremental drift).
     open_sp: Vec<usize>,
@@ -242,12 +244,16 @@ impl QuestSubPageIndex {
     /// Allocate a sub-page index for one attention layer (`nkv` KV heads, head dim `hd`, up to
     /// `n_ctx` context positions).
     pub fn new(nkv: usize, hd: usize, n_ctx: usize) -> Self {
-        let max_subpages = n_ctx.div_ceil(QUEST_SUBPAGE_TOKENS).max(1);
+        Self::with_page(nkv, hd, n_ctx, QUEST_SUBPAGE_TOKENS)
+    }
+    fn with_page(nkv: usize, hd: usize, n_ctx: usize, page_tokens: usize) -> Self {
+        let max_subpages = n_ctx.div_ceil(page_tokens).max(1);
         let total_boxes = nkv * max_subpages;
         Self {
             nkv,
             hd,
             max_subpages,
+            page_tokens,
             k_min: vec![0i8; total_boxes * hd],
             k_max: vec![0i8; total_boxes * hd],
             scales: vec![0.0f32; total_boxes],
@@ -296,11 +302,11 @@ impl QuestSubPageIndex {
     }
 
     /// Truncate all sub-pages covering positions `>= pos` (called on rewind / KV truncation).
-    /// Returns the clean sub-page-aligned position `<= pos` (`(pos / 64) * 64`) from which any
-    /// partial tail `[aligned..pos)` must be re-folded if `pos % 64 != 0`.
+    /// Returns the clean sub-page-aligned position `<= pos` (`(pos / 32) * 32`) from which any
+    /// partial tail `[aligned..pos)` must be re-folded if `pos % 32 != 0`.
     pub fn truncate_to(&mut self, pos: usize) -> usize {
-        let keep_sp = pos / QUEST_SUBPAGE_TOKENS;
-        let aligned = keep_sp * QUEST_SUBPAGE_TOKENS;
+        let keep_sp = pos / self.page_tokens;
+        let aligned = keep_sp * self.page_tokens;
         for kvh in 0..self.nkv {
             let base = kvh * self.max_subpages;
             for sp in keep_sp..self.max_subpages {
@@ -323,12 +329,12 @@ impl QuestSubPageIndex {
         aligned
     }
 
-    /// Incrementally fold one K row (`f32`, length `hd`) at `(kvh, pos)` into its `64`-token
+    /// Incrementally fold one K row (`f32`, length `hd`) at `(kvh, pos)` into its `32`-token
     /// sub-page bounding box and keep the outward-rounded `i8` box immediately up-to-date.
     pub fn update_row_f32(&mut self, kvh: usize, pos: usize, k_row: &[f32]) {
         debug_assert!(kvh < self.nkv);
         debug_assert_eq!(k_row.len(), self.hd);
-        let sp = pos / QUEST_SUBPAGE_TOKENS;
+        let sp = pos / self.page_tokens;
         if sp >= self.max_subpages {
             return;
         }
@@ -369,7 +375,7 @@ impl QuestSubPageIndex {
         }
 
         self.counts[box_idx] =
-            (self.counts[box_idx].saturating_add(1)).min(QUEST_SUBPAGE_TOKENS as u16);
+            (self.counts[box_idx].saturating_add(1)).min(self.page_tokens as u16);
         self.scales[box_idx] = quantize_box_outward(
             &self.open_min[open_off..open_off + hd],
             &self.open_max[open_off..open_off + hd],
@@ -430,7 +436,7 @@ impl QuestSubPageIndex {
         (dot as f32) * (pq.q_scale * scale)
     }
 
-    /// Maximum Quest upper-bound score across all `64`-token sub-pages overlapping
+    /// Maximum Quest upper-bound score across all `32`-token sub-pages overlapping
     /// `[chunk_start, chunk_end)` and all query heads in `queries`.
     #[inline]
     pub fn score_chunk_max(
@@ -443,10 +449,8 @@ impl QuestSubPageIndex {
         if chunk_start >= chunk_end || queries.is_empty() {
             return f32::NEG_INFINITY;
         }
-        let sp0 = chunk_start / QUEST_SUBPAGE_TOKENS;
-        let sp1 = chunk_end
-            .div_ceil(QUEST_SUBPAGE_TOKENS)
-            .min(self.max_subpages);
+        let sp0 = chunk_start / self.page_tokens;
+        let sp1 = chunk_end.div_ceil(self.page_tokens).min(self.max_subpages);
         let mut best = f32::NEG_INFINITY;
         for sp in sp0..sp1 {
             if self.counts[kvh * self.max_subpages + sp] == 0 {
@@ -463,7 +467,7 @@ impl QuestSubPageIndex {
     }
 
     /// Populate `out` with sorted `[0, top_mid..., nch_full-3, nch_full-2, nch_full-1]` chunk
-    /// indices for `kvh` using Quest `4×64` sub-page bounding-box upper-bound recall.
+    /// indices for `kvh` using Quest `8×32` sub-page bounding-box upper-bound recall.
     ///
     /// Always pins chunk `0` (`pos < 4` attention sinks) and the last 3 recency chunks!
     #[expect(clippy::too_many_arguments)]
@@ -498,10 +502,10 @@ impl QuestSubPageIndex {
         queries: &[PreparedQuestQuery],
         out: &mut Vec<usize>,
     ) {
-        let full = pos / QUEST_SUBPAGE_TOKENS + 1;
+        let full = pos / DRAFT_CHUNK + 1;
         self.select_pages(
             kvh,
-            QUEST_SUBPAGE_TOKENS,
+            DRAFT_CHUNK,
             pos,
             DRAFT_SINK..full - DRAFT_TAIL,
             full,
@@ -558,8 +562,8 @@ impl QuestSubPageIndex {
         out.extend(mid.end..nch_full);
     }
 
-    /// Serialize the `4 × 64` sub-page bounding boxes of `256`-token block `block_idx` into the
-    /// compact `OXEBLK02` header format (`magic + version + nkv + hd + 4*(scale, count, min, max)`).
+    /// Serialize the `8 × 32` sub-page bounding boxes of `256`-token block `block_idx` into the
+    /// compact `OXEBLK02` header format (`magic + version + nkv + hd + 8*(scale, count, min, max)`).
     pub fn encode_oxeblk02_header(&self, block_idx: usize, out: &mut Vec<u8>) {
         let sp_base = block_idx * QUEST_SUBPAGES_PER_BLOCK;
         out.extend_from_slice(OXEBLK02_MAGIC);
@@ -583,15 +587,17 @@ impl QuestSubPageIndex {
         }
     }
 
-    /// Decode an `OXEBLK02` `4 × 64` sub-page bounding-box header into `block_idx`.
+    /// Decode an `OXEBLK02` `8 × 32` sub-page bounding-box header into `block_idx`.
     /// Returns the number of bytes consumed.
     pub fn decode_oxeblk02_header(
         &mut self,
         block_idx: usize,
         data: &[u8],
     ) -> Result<usize, String> {
-        let sp_base = block_idx * QUEST_SUBPAGES_PER_BLOCK;
-        if sp_base + QUEST_SUBPAGES_PER_BLOCK > self.max_subpages {
+        let sp_base = block_idx
+            .checked_mul(QUEST_SUBPAGES_PER_BLOCK)
+            .ok_or("block index overflow")?;
+        if sp_base.saturating_add(QUEST_SUBPAGES_PER_BLOCK) > self.max_subpages {
             return Err("OXEBLK02 block_idx exceeds index capacity".into());
         }
         let per_box = 4 + 2 + 2 * self.hd;
@@ -652,6 +658,16 @@ pub struct QuestEngineIndex {
 }
 
 impl QuestEngineIndex {
+    // Preserve the independent strict F16 proposal schedule and RAM budget.
+    pub(super) fn draft(n_att: usize, nkv: usize, hd: usize, n_ctx: usize) -> Self {
+        Self {
+            layers: (0..n_att)
+                .map(|_| QuestSubPageIndex::with_page(nkv, hd, n_ctx, DRAFT_CHUNK))
+                .collect(),
+            synced_pos: 0,
+        }
+    }
+
     pub fn new(n_att: usize, nkv: usize, hd: usize, n_ctx: usize) -> Self {
         Self {
             layers: (0..n_att)
@@ -721,9 +737,8 @@ impl QuestEngineIndex {
         dirty: usize,
         keys: impl Fn(usize, usize, usize, &mut [f32], &mut [f32]),
     ) {
-        let end = pos / QUEST_SUBPAGE_TOKENS * QUEST_SUBPAGE_TOKENS;
-        let from =
-            end.min(self.synced_pos).min(dirty) / QUEST_SUBPAGE_TOKENS * QUEST_SUBPAGE_TOKENS;
+        let end = pos / DRAFT_CHUNK * DRAFT_CHUNK;
+        let from = end.min(self.synced_pos).min(dirty) / DRAFT_CHUNK * DRAFT_CHUNK;
         if from == end && end == self.synced_pos {
             return;
         }
@@ -734,11 +749,11 @@ impl QuestEngineIndex {
             let mut lo = vec![0.; layer.hd];
             let mut hi = lo.clone();
             for h in 0..layer.nkv {
-                for p in (from..end).step_by(QUEST_SUBPAGE_TOKENS) {
+                for p in (from..end).step_by(DRAFT_CHUNK) {
                     lo.fill(f32::INFINITY);
                     hi.fill(f32::NEG_INFINITY);
                     keys(ai, h, p, &mut lo, &mut hi);
-                    let b = h * layer.max_subpages + p / QUEST_SUBPAGE_TOKENS;
+                    let b = h * layer.max_subpages + p / DRAFT_CHUNK;
                     let r = b * layer.hd..(b + 1) * layer.hd;
                     layer.scales[b] = quantize_box_outward(
                         &lo,
@@ -746,7 +761,7 @@ impl QuestEngineIndex {
                         &mut layer.k_min[r.clone()],
                         &mut layer.k_max[r],
                     );
-                    layer.counts[b] = QUEST_SUBPAGE_TOKENS as u16;
+                    layer.counts[b] = DRAFT_CHUNK as u16;
                 }
             }
         }
@@ -1357,7 +1372,7 @@ mod tests {
     #[test]
     fn draft_finds_signed_needles_and_reindexes_dirty_pages() {
         for pos in [16384, 32768] {
-            let mut index = QuestEngineIndex::new(1, 2, 64, pos + 64);
+            let mut index = QuestEngineIndex::draft(1, 2, 64, pos + 64);
             for needle in [183, 127] {
                 index.sync_f16(pos, 0, |_, h, p, lo, hi| {
                     lo.fill(0.);
@@ -1395,11 +1410,11 @@ mod tests {
         let n_ctx = 4096usize;
         let mut idx = QuestSubPageIndex::new(nkv, hd, n_ctx);
 
-        // Verify compact RAM footprint: 2*hd + 4 = 260 B per 64-tok subpage per KV head (~4.06 B/tok/head).
+        // Verify compact RAM footprint: 2*hd + 4 = 260 B per 32-tok subpage per KV head (~8.125 B/tok/head).
         let bytes_per_tok_per_head = idx.box_bytes() as f64 / (n_ctx * nkv) as f64;
         assert!(
-            bytes_per_tok_per_head < 4.2,
-            "expected <= 4.2 B/tok/head, got {bytes_per_tok_per_head:.2}"
+            bytes_per_tok_per_head < 8.3,
+            "expected <= 8.3 B/tok/head, got {bytes_per_tok_per_head:.2}"
         );
 
         let mut seed = 0x0515_cafe_babe_0001u64;
@@ -1418,7 +1433,7 @@ mod tests {
                 for x in row.iter_mut() {
                     *x = next_f32() * 2.5;
                 }
-                // Plant a sharp single-token needle at non-aligned pos = 413 inside block 1, subpage 6!
+                // Plant a sharp single-token needle at non-aligned pos = 413 inside block 1, subpage 12!
                 if p == 413 {
                     for d in 0..16 {
                         row[d] = 7.5;
@@ -1451,7 +1466,7 @@ mod tests {
                 "subpage {sp}: Quest UB {ub:.3} < true max {true_max:.3}"
             );
         }
-        // Needle subpage (413 / 64 = 6) MUST be the clear #1 highest-scoring subpage!
+        // Needle subpage (413 / 32 = 12) MUST be the clear #1 highest-scoring subpage!
         let best_sp = (0..n_pos / QUEST_SUBPAGE_TOKENS)
             .max_by(|&a, &b| {
                 idx.score_subpage(0, a, &pq_needle)
@@ -1480,11 +1495,11 @@ mod tests {
     fn quest_neon_scorer_128k_latency_and_exact_scalar_parity() {
         let nkv = 1usize;
         let hd = 128usize;
-        let n_ctx = 131_072usize; // 128K context = 2,048 sub-pages of 64 tokens
+        let n_ctx = 131_072usize; // 128K context = 4,096 sub-pages of 32 tokens
         let n_sp = n_ctx / QUEST_SUBPAGE_TOKENS;
         let mut idx = QuestSubPageIndex::new(nkv, hd, n_ctx);
 
-        // Fill all 2,048 sub-pages directly with deterministic outward boxes.
+        // Fill all 4,096 sub-pages directly with deterministic outward boxes.
         let mut seed = 0x128c_0de0_2026_0515u64;
         let mut next_i8 = || -> i8 {
             seed = seed
@@ -1508,7 +1523,7 @@ mod tests {
             .collect();
         let pq = PreparedQuestQuery::from_f32(&q);
 
-        // Verify NEON dotprod matches scalar bit-for-bit across all 2,048 sub-pages.
+        // Verify NEON dotprod matches scalar bit-for-bit across all 4,096 sub-pages.
         for sp in 0..n_sp {
             let off = sp * hd;
             let got = quest_box_dot_i8(
@@ -1526,7 +1541,7 @@ mod tests {
             assert_eq!(got, exp, "NEON vs scalar mismatch at subpage {sp}");
         }
 
-        // Measure 128K context (2,048 sub-pages) full scan latency!
+        // Measure 128K context (4,096 sub-pages) full scan latency!
         let t0 = std::time::Instant::now();
         let mut acc = 0.0f32;
         for sp in 0..n_sp {
@@ -1534,7 +1549,7 @@ mod tests {
         }
         let us = t0.elapsed().as_secs_f64() * 1e6;
         assert!(acc.is_finite());
-        eprintln!("[long_ctx] 128K Quest 4x64 sub-page scan (2048 boxes, hd=128): {us:.1} us");
+        eprintln!("[long_ctx] 128K Quest 8x32 sub-page scan (4096 boxes, hd=128): {us:.1} us");
     }
 
     #[test]

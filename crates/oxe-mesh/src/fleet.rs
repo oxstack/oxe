@@ -88,6 +88,8 @@ pub enum Frame {
     Feedback(MeshVerifyFeedback),
     Split(MeshCfgSplitRequest),
     Latent(MeshCfgLatentResponse),
+    Forward(crate::peer::HiddenSlab),
+    Forwarded(crate::peer::HiddenSlab),
     Cancel,
 }
 #[derive(Clone, Copy)]
@@ -144,7 +146,7 @@ impl State {
 }
 
 impl Frame {
-    fn encode(&self, tag: Tag) -> Vec<u8> {
+    pub(crate) fn encode(&self, tag: Tag) -> Vec<u8> {
         let mut b = Vec::with_capacity(HEADER + 128);
         b.extend(MAGIC);
         b.extend([0; 5]);
@@ -185,6 +187,21 @@ impl Frame {
                 b.extend(&r.prediction);
                 5
             }
+            Self::Forward(s) | Self::Forwarded(s) => {
+                b.extend(s.epoch.to_le_bytes());
+                b.extend(s.position.to_le_bytes());
+                b.extend(s.start.to_le_bytes());
+                b.extend(s.end.to_le_bytes());
+                b.push(s.hidden.format as u8);
+                for w in &s.hidden.words {
+                    b.extend(w.to_le_bytes());
+                }
+                if matches!(self, Self::Forward(_)) {
+                    7
+                } else {
+                    8
+                }
+            }
             Self::Cancel => 6,
         };
         b[4] = kind;
@@ -192,7 +209,7 @@ impl Frame {
         b[5..9].copy_from_slice(&len.to_le_bytes());
         b
     }
-    fn decode(kind: u8, mut body: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(kind: u8, mut body: &[u8]) -> Result<Self> {
         fn branch(b: &mut &[u8]) -> Result<Branch> {
             match take::<1>(b)?[0] {
                 0 => Ok(Branch::Conditional),
@@ -239,6 +256,20 @@ impl Frame {
                 branch: branch(&mut body)?,
                 prediction: body.to_vec(),
             }),
+            7 | 8 => {
+                let slab = crate::peer::HiddenSlab {
+                    epoch: u64::from_le_bytes(take(&mut body)?),
+                    position: u64::from_le_bytes(take(&mut body)?),
+                    start: word(&mut body)?,
+                    end: word(&mut body)?,
+                    hidden: crate::peer::TensorSlab::decode(body)?,
+                };
+                if kind == 7 {
+                    Self::Forward(slab)
+                } else {
+                    Self::Forwarded(slab)
+                }
+            }
             6 => Self::Cancel,
             _ => return Err("unknown kind".into()),
         })

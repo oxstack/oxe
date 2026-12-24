@@ -146,6 +146,10 @@ pub(super) unsafe fn run(
         if !crate::split_quant_supported() {
             return None;
         }
+        #[cfg(forge_asm)]
+        if crate::forge::dense(bytes, n, data.as_ptr(), act.as_ptr(), out) {
+            return Some(());
+        }
         let kernel = match chunk.kind {
             Kind::Q4 => oxe_w6_dense4,
             Kind::Q6 if bytes == 274 => oxe_w6_dense6,

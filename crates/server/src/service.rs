@@ -136,6 +136,7 @@ pub struct State<E: Engine> {
     pub(crate) decisions: crate::decision::DecisionLog,
     /// requests started so far (an idle job that sees a newer request does not start)
     pub reqs: std::sync::atomic::AtomicU64,
+    request_started: tokio::sync::Notify,
     /// idle jobs finished (tests)
     pub idle_done: std::sync::atomic::AtomicU64,
     /// S8: a stream whose client takes no frame for this long is dropped and its generation
@@ -320,6 +321,7 @@ impl<E: Engine> State<E> {
             idle: Mutex::new(None),
             decisions: Default::default(),
             reqs: Default::default(),
+            request_started: Default::default(),
             idle_done: Default::default(),
             stream_stall: std::time::Duration::from_secs_f64(
                 std::env::var("OXE_STREAM_STALL_SECS")
@@ -403,7 +405,9 @@ impl<E: Engine> State<E> {
     /// state is a prefix of the conversation and stays reusable) or does not start at all.
     pub fn preempt_idle(&self) -> u64 {
         self.preempt_jobs();
-        self.reqs.fetch_add(1, Ordering::SeqCst) + 1
+        let id = self.reqs.fetch_add(1, Ordering::SeqCst) + 1;
+        self.request_started.notify_waiters();
+        id
     }
 
     pub(crate) fn interrupt_future_turn(&self, clear: bool) {
@@ -1564,6 +1568,10 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
             // preload is in flight ([`State::work`]) or a request came since; never a timeout. Any
             // other holder of the worker (a status read, budget / clear) is short: wait for it.
             let work = loop {
+                // Register eagerly before checking the generation to avoid a lost preemption.
+                let preempted = st.request_started.notified();
+                tokio::pin!(preempted);
+                preempted.as_mut().enable();
                 if st.work.load(Ordering::SeqCst) > 0 || st.reqs.load(Ordering::SeqCst) != req_no {
                     return Reply::Json(200, json!({"status": "busy"}));
                 }
@@ -1600,7 +1608,15 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 match step {
                     Ok(work) => break work,
                     Err(Some(status)) => return Reply::Json(200, json!({"status": status})),
-                    Err(None) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
+                    Err(None) => {
+                        // Avoid detaching blocking mutex waiters on the Tokio blocking pool;
+                        // wake immediately on preemption or re-probe the short holder shortly.
+                        tokio::select! {
+                            biased;
+                            _ = preempted => return Reply::Json(200, json!({"status": "busy"})),
+                            _ = tokio::time::sleep(std::time::Duration::from_micros(200)) => {}
+                        }
+                    }
                 }
             };
             let st2 = st.clone();
@@ -1619,9 +1635,15 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                         }
                         match st2.worker.try_lock() {
                             Ok(w) => break w,
-                            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                            Err(std::sync::TryLockError::Poisoned(p)) => {
+                                let mut g = p.into_inner();
+                                let w = &mut *g;
+                                w.cache.reset(&mut w.engine);
+                                st2.worker.clear_poison();
+                                break g;
+                            }
                             Err(std::sync::TryLockError::WouldBlock) => {
-                                std::thread::sleep(std::time::Duration::from_millis(1))
+                                std::thread::sleep(std::time::Duration::from_micros(200));
                             }
                         }
                     };
@@ -2527,24 +2549,35 @@ pub(crate) fn send_frame(
     stall: std::time::Duration,
 ) -> bool {
     use tokio::sync::mpsc::error::TrySendError;
-    let t0 = std::time::Instant::now();
-    let mut frame = frame;
-    loop {
-        match tx.try_send(frame) {
-            Ok(()) => return true,
-            Err(TrySendError::Closed(_)) => return false,
-            Err(TrySendError::Full(f)) => {
-                if stall.is_zero() {
-                    return false;
-                }
-                if t0.elapsed() >= stall {
-                    eprintln!("oxe-server: stream client took no data for {:.0} s: stream dropped, generation cancelled", stall.as_secs_f64());
-                    return false;
-                }
-                frame = f;
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+    let frame = match tx.try_send(frame) {
+        Ok(()) => return true,
+        Err(TrySendError::Closed(_)) => return false,
+        Err(TrySendError::Full(frame)) => frame,
+    };
+    if stall.is_zero() {
+        return false;
+    }
+    // Generation threads need no Tokio runtime. Register with the channel's
+    // waiter queue and preserve the original deadline across spurious wakes.
+    struct WakeThread(std::thread::Thread);
+    impl std::task::Wake for WakeThread {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark()
         }
+    }
+    let start = std::time::Instant::now();
+    let waker = std::task::Waker::from(Arc::new(WakeThread(std::thread::current())));
+    let mut ctx = std::task::Context::from_waker(&waker);
+    let mut send = std::pin::pin!(tx.send(frame));
+    loop {
+        if let std::task::Poll::Ready(r) = std::future::Future::poll(send.as_mut(), &mut ctx) {
+            return r.is_ok();
+        }
+        let remaining = stall.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::park_timeout(remaining);
     }
 }
 
@@ -3665,6 +3698,7 @@ async fn chat_completion<E: Engine>(
         let rows_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rows_seen2 = rows_seen.clone();
         let partial_blocks = blocks.clone();
+        let logprobs = gp.n_probs != 0;
         let error_frame = move |v: Json| {
             if messages {
                 anthropic::stream_error(
@@ -3685,8 +3719,8 @@ async fn chat_completion<E: Engine>(
             {
                 return false;
             }
-            rows_seen2.fetch_add(p.probs.len(), Ordering::Relaxed);
             if !p.probs.is_empty() {
+                rows_seen2.fetch_add(p.probs.len(), Ordering::Relaxed);
                 pend2.lock().unwrap().extend(p.probs);
             }
             let diffs = s2.lock().unwrap().feed(&p.text, false);
@@ -3695,7 +3729,9 @@ async fn chat_completion<E: Engine>(
                     for d in ds {
                         let frame = if let Some(blocks) = &partial_blocks {
                             blocks.lock().unwrap().delta(&d)
-                        } else if d.tool_call_index.is_none() && pend2.lock().unwrap().is_empty() {
+                        } else if d.tool_call_index.is_none()
+                            && (!logprobs || pend2.lock().unwrap().is_empty())
+                        {
                             // Zero-Value fast-path SSE formatter for text/reasoning deltas.
                             fast_sse2.sse_text_delta(&d.reasoning_content_delta, &d.content_delta)
                         } else {

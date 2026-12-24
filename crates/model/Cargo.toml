@@ -18,6 +18,9 @@ npu-device = ["npu-prefill", "oxn/device"]
 testkit = []
 
 [dependencies]
+oxe-silicon-abi = { path = "../oxe-silicon-abi" }
+oxez = { path = "../oxez" }
+tempfile = "3"
 hydra = { path = "../hydra" }
 oxq2h = { path = "../oxq2h" }
 fitq = { path = "../fitq" }

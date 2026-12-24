@@ -2012,6 +2012,7 @@ dependencies = [
  "cc",
  "gguf",
  "int8-gemm",
+ "oxe-forge",
 ]
 
 [[package]]
@@ -2238,13 +2239,16 @@ dependencies = [
  "oxe-ane",
  "oxe-gpu",
  "oxe-safetensors",
+ "oxe-silicon-abi",
  "oxe-tq4",
+ "oxez",
  "oxn",
  "oxq2h",
  "sched",
  "self_cell",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokenizer",
 ]
 
@@ -2746,10 +2750,12 @@ dependencies = [
  "flate2",
  "futures-util",
  "gguf",
+ "half",
  "http-body-util",
  "hyper",
  "hyper-util",
  "image",
+ "image-dit",
  "image-flow",
  "image-resolver",
  "image-spec",
@@ -2764,7 +2770,9 @@ dependencies = [
  "oxe-mesh",
  "oxe-metal",
  "oxe-supervisor",
+ "oxez",
  "oxn",
+ "oxq2h",
  "sched",
  "serde",
  "serde_json",
@@ -2884,6 +2892,8 @@ name = "oxe-silicon-abi"
 version = "0.9.9"
 dependencies = [
  "cc",
+ "kernels-sys",
+ "sched",
 ]
 
 [[package]]
@@ -2931,6 +2941,9 @@ dependencies = [
 [[package]]
 name = "oxez"
 version = "0.9.9"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "oxn"
@@ -3747,6 +3760,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "image-flow",
  "libc",
  "model",
@@ -3755,7 +3769,9 @@ dependencies = [
  "oxe-control",
  "oxe-core",
  "oxe-ir",
+ "oxe-mesh",
  "oxe-metal",
+ "oxe-speculator",
  "oxe-supervisor",
  "oxn",
  "oxw",
