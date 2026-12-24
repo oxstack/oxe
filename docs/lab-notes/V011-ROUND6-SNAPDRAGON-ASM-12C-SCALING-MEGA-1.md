@@ -166,6 +166,117 @@ The following measurements compare baseline and candidate assembly on independen
 | 8 | reflect64 | 802.8 | 853.2 | 0.946× |
 | 8 | Q8 | 1412.1 | 1573.4 | 0.898× |
 
-## Review decision
+## Round 6 review decision
 
 Keep this change open for audit. The solve kernel improved, but the reflection and Q8 medians regressed. Streamed Qwen4, Nanbeige prefill and both image modes also need performance follow-up. Physical evidence only covers the eight-core host. The mandatory local software checks passed. The performance and exhaustive parity gates remain open.
+
+## Round 8 requalification on Snapdragon X Plus
+
+The Round 6 results above describe the earlier branch. For this run A is the original `5133e560` baseline. B is `93df4d66` for text and `ed10f568` for Klein and the standalone kernels, rebased onto `c7f8031e`. The image and assembly paths were unchanged between those revisions. The comparison measures the whole change since A. Both binaries were built in separate Cargo target directories with Rust 1.100.1, release mode, 16 codegen units, LTO disabled and the `flash,npu-device` features. Only the image runs use the accelerators.
+
+### Audit changes
+
+- Forge checks that the aligned K has a compiled leaf before accepting a projection. A negative test requests K=768 with fallback forbidden. All six fused Qwen4 projection retries check the same guard before allocating CPU scratch. The output stride and shared expert chain dimensions are checked before the corresponding writes.
+- The RPC worker prefers an allowed CPU outside the compute mask. On the eight-core 6/6/7 profile Qwen4 uses six prefill workers for streamed experts and seven when fully resident. Expert I/O placement uses the admitted quota. The 10-core topology check rejects unbalanced groups.
+- Packed Klein temporal reuse requires an explicit positive finite relative L2 limit. Strict binds clear it. Ideogram reference edits skip the short schedule and both endpoints retain a two-step margin. The VAE keeps the original Vulkan and HMX exclusion.
+- Nano uses ordinary paired Q8 loads, removes streaming hints and restores the original reflection loop. The three-lane Q8 and solve changes remain. The assembler selects one CPU or fallback architecture flag. A zero-lane mixed dot returns before reading the pointer array.
+
+### Measurement boundaries
+
+The text prompt, context and seed match the 24-token series above. MiniCPM5 uses seven quiet cores. The short reduction kernels keep the earlier prefill cutovers at K ≤ 2048. All text processes use a separate temporary home, a run-local weight cache, speculation off, greedy strict decoding and a 13 GiB cgroup limit. The Qwen4 shards and derived expert cache are isolated copies on NVMe. Each image request uses a fresh server, a 19 GiB limit, the same 512×512 prompt and seed as Round 6, v73 sessions, required HMX and packed Vulkan VAE. Request times include image encoding and response retrieval. Startup and concurrent-build probes are excluded.
+
+### Klein stage timing and parity
+
+| Mode | A1 s | B1 s | B2 s | A2 s | A mean s | B mean s | Limit s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast, four steps | 29.434 | 24.288 | 24.442 | 24.527 | 26.981 | 24.365 | 28.29 |
+| Turbo, three steps | 21.461 | 21.312 | 21.395 | 21.396 | 21.429 | 21.354 | 25.16 |
+
+All eight outputs match the mode-specific PNG and RGB8 SHA-256 values above. Each process recorded 104 Vulkan calls. The text encoder and transformer used v73 HMX. Fast placed 72 linears on HMX and eight on CPU. Turbo placed all 80 on HMX.
+
+The first fast arm spent 5.299 s in the encoder and 4.089 s loading and packing the transformer. These stages took 3.206 s and 1.080 s on A2. The 5.10 s difference exceeds the entire 4.91 s request gap. Processes were fresh and OS file caches were uncontrolled. The fast candidate mean is only 0.162 s faster than A2. The turbo difference is under 0.1 s. Neither comparison establishes a repeatable speedup.
+
+The image code used all eight allowed CPUs independently of the text profile. VAE HMX was off. The single-block tiled path only handles K=32. Fast VAE times were 10.913 / 10.938 / 11.069 / 11.317 s in ABBA order. A separate probe with VAE Vulkan disabled changed the pixel hash and was rejected. Two direct shader variants failed to show consistent gains on large convolutions and were discarded. The earlier two-second slowdown did not reproduce under these conditions. The stage measurements identify a source of variation without isolating the cause of the earlier run.
+
+
+### Mixed SDOT
+
+Each cell gives median paired A/B speedup over three ABBA passes. All 90 timed comparisons beat the C implementation. The harness also checked seven formats, 128 solver and reflection widths and a zero-lane call with null pointers.
+
+| Cores | Format | M=1 | M=4 | M=8 | M=16 | M=25 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 6 | Q2_K | 1.474× | 3.533× | 3.960× | 3.975× | 3.736× |
+| 6 | IQ2_XS | 1.514× | 1.867× | 2.521× | 3.117× | 2.945× |
+| 7 | Q2_K | 1.469× | 3.564× | 4.106× | 4.357× | 3.688× |
+| 7 | IQ2_XS | 1.524× | 1.866× | 2.588× | 3.129× | 3.057× |
+| 8 | Q2_K | 1.471× | 3.722× | 4.116× | 3.754× | 3.701× |
+| 8 | IQ2_XS | 1.521× | 1.858× | 2.534× | 3.113× | 2.971× |
+
+### Nano
+
+Each run of `tools/bench/oryon/check.sh` includes seven ABBA passes with independently initialized inputs per worker. The table combines the initial seven passes and four repeats of the Nano section for 35 paired timings per cell. Columns show median ns per parallel iteration and median paired A/B. Each worker compared output bytes.
+
+| Cores | Kernel | A ns | B ns | A/B |
+| ---: | --- | ---: | ---: | ---: |
+| 6 | solve64 | 5303.38 | 3084.92 | 1.72342× |
+| 6 | reflect64 | 349.12 | 348.87 | 1.00085× |
+| 6 | Q8 | 960.56 | 962.09 | 0.99936× |
+| 7 | solve64 | 5313.60 | 3091.77 | 1.71759× |
+| 7 | reflect64 | 349.27 | 348.99 | 0.99943× |
+| 7 | Q8 | 961.49 | 961.62 | 0.99922× |
+| 8 | solve64 | 5346.40 | 3104.04 | 1.72080× |
+| 8 | reflect64 | 349.29 | 350.04 | 0.99991× |
+| 8 | Q8 | 965.17 | 963.69 | 0.99994× |
+
+### Strict text ABBA
+
+Tok/s in execution order, with the arithmetic means of the two arms. Each request generated 24 tokens with zero prompt-cache hits. The three rows per model per phase are independent passes.
+
+| Model | Phase | A1 | B1 | B2 | A2 | A mean | B mean | Change |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MiniCPM5 1 | Prefill | 214.815 | 223.406 | 204.350 | 206.619 | 210.717 | 213.878 | +1.50% |
+| MiniCPM5 1 | Decode | 57.855 | 54.534 | 56.971 | 56.695 | 57.275 | 55.752 | -2.66% |
+| MiniCPM5 2 | Prefill | 210.391 | 185.760 | 192.786 | 204.513 | 207.452 | 189.273 | -8.76% |
+| MiniCPM5 2 | Decode | 56.163 | 58.139 | 56.306 | 51.392 | 53.778 | 57.222 | +6.41% |
+| MiniCPM5 3 | Prefill | 219.136 | 214.324 | 199.560 | 218.424 | 218.780 | 206.942 | -5.41% |
+| MiniCPM5 3 | Decode | 57.814 | 51.969 | 55.538 | 58.826 | 58.320 | 53.754 | -7.83% |
+| MiniCPM5 mean | Prefill |  |  |  |  | 212.316 | 203.364 | -4.22% |
+| MiniCPM5 mean | Decode |  |  |  |  | 56.457 | 55.576 | -1.56% |
+| Nanbeige 1 | Prefill | 89.329 | 78.179 | 88.593 | 83.552 | 86.440 | 83.386 | -3.53% |
+| Nanbeige 1 | Decode | 10.244 | 11.672 | 11.066 | 11.199 | 10.722 | 11.369 | +6.04% |
+| Nanbeige 2 | Prefill | 90.745 | 93.829 | 94.802 | 74.781 | 82.763 | 94.315 | +13.96% |
+| Nanbeige 2 | Decode | 9.592 | 9.146 | 11.483 | 9.666 | 9.629 | 10.315 | +7.12% |
+| Nanbeige 3 | Prefill | 88.948 | 86.022 | 85.278 | 94.036 | 91.492 | 85.650 | -6.39% |
+| Nanbeige 3 | Decode | 10.242 | 11.132 | 11.296 | 9.643 | 9.942 | 11.214 | +12.79% |
+| Nanbeige mean | Prefill |  |  |  |  | 86.899 | 87.784 | +1.02% |
+| Nanbeige mean | Decode |  |  |  |  | 10.098 | 10.966 | +8.60% |
+| Qwen4 1 | Prefill | 7.986 | 8.140 | 9.224 | 9.966 | 8.976 | 8.682 | -3.27% |
+| Qwen4 1 | Decode | 7.342 | 8.119 | 8.621 | 8.259 | 7.801 | 8.370 | +7.30% |
+| Qwen4 2 | Prefill | 7.936 | 8.056 | 10.010 | 10.704 | 9.320 | 9.033 | -3.08% |
+| Qwen4 2 | Decode | 8.332 | 9.538 | 8.149 | 4.717 | 6.524 | 8.844 | +35.55% |
+| Qwen4 3 | Prefill | 7.435 | 7.894 | 10.259 | 8.503 | 7.969 | 9.076 | +13.89% |
+| Qwen4 3 | Decode | 6.252 | 8.478 | 7.154 | 7.660 | 6.956 | 7.816 | +12.36% |
+| Qwen4 mean | Prefill |  |  |  |  | 8.755 | 8.931 | +2.01% |
+| Qwen4 mean | Decode |  |  |  |  | 7.094 | 8.343 | +17.61% |
+
+### What changed between trials
+
+The first six-worker streamed run reserved CPUs 0 and 7 for I/O but still averaged 6.384 tok/s decode against 8.870 for A. Replacing the timer sleep on pending expert reads with a yield and increasing the CPU barrier spin budget gave 6.915 against 7.426 over three passes at `63dc4c56`. MiniCPM5 on that build averaged 199.703 against 211.899 tok/s prefill and 54.903 against 53.414 decode.
+
+On the partial cache, background page collapse took 298–948 ms in those six B arms. An exploratory ABBA disabling it on B gave 8.724 against 7.352 tok/s decode and 10.844 against 11.096 prefill. The final build skips this post-prewarm work in auto mode only for this streamed profile. Explicit `OXE_THP_COLLAPSE=on` still requests it. These comparisons have separate baseline runs. They cannot isolate a causal effect across passes.
+
+### Correctness and limits
+
+All 36 strict text responses matched their model's 24-token SHA-256 above. Each text and image scope recorded 0 B peak swap. Reserved CMA stayed at 490336 available pages before and after each request with unchanged allocation, release and failure counts. These are scope and device observations for this workload.
+
+All requests set `OXE_FORBID_FALLBACK=1`. The baseline predates the shared guard. No candidate guard fired during the benchmarks. Explicit CPU placements in Klein were intentional. The Forge negative test exercises a forbidden miss. No physical NPU failure was injected into the six fused retry paths. These checks cannot rule out every uninstrumented fallback.
+
+The strict image checks used synthetic reference, text-cache, packed rebind and FirstBlock tests. The full CPU-only strict image workload was excluded. The Vulkan packed convolution and transition checks passed on device.
+
+The reflection source matches A. With ordinary loads restored, the worst Q8 and reflection medians are within 0.1% of parity, but several fall below 1.00000×. The strict per-cell performance requirement remains open.
+
+### Round 8 decision
+
+Qwen4 gained 2.01% in mean prefill and 17.61% in mean decode with 83 of 256 experts per layer and two I/O workers. Its first two prefill passes still trailed A. Nanbeige gained 1.02% and 8.60% respectively. MiniCPM5 lost 4.22% and 1.56%. The earlier 90% prefill gain did not reproduce against the faster baseline in this series. Both Klein modes met their time limits with exact PNG parity. Keep the PR open for further performance qualification.
+
+Rust 1.100.1 passed workspace formatting, all-target Clippy with warnings denied, environment documentation, 25 startup checks, CLI environment scrubbing and the six-package suite (904 passed, 100 ignored). The two opt-in Forge hardware tests also passed together. The tree scan reported zero findings. Changed assembly cross-assembled for arm64 Darwin, including Wave 7 via its parent translation unit. No physical 10-core, 12-core or Darwin timing is inferred.
