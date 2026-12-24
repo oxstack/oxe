@@ -4899,6 +4899,9 @@ impl Engine for OxeEngine {
             .map(|d| d.stats.sam_steps)
             .or_else(|| self.dflash2.as_ref().map(|d| d.stats.sam_steps))
     }
+    fn spec_marginal_ms(&self, depth: usize) -> f64 {
+        self.eng.hydra_slope_us().unwrap_or_default() * depth as f64 / 1000.
+    }
     fn spec_times(&self) -> (f64, f64) {
         if let Some(d) = &self.dspark {
             return (d.stats.draft_s, d.stats.verify_s);

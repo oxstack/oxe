@@ -9,6 +9,7 @@ mod cyclic;
 pub mod descriptor;
 pub mod mmap_vq;
 pub mod pack;
+pub mod rco;
 pub mod reference;
 pub mod rotation;
 mod validate;

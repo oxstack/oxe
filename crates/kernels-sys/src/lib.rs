@@ -172,6 +172,7 @@ pub mod ffi {
             experts: u32, expert: u32, row0: u32, k0: u32) -> i32;
 
         pub fn oxe_sizeof_block_q8_K() -> usize;
+        pub fn oxe_mixed(kind:u32,bytes:usize,k:usize,out:*mut f32,stride:usize,w:*const u8,a:*const u8,lanes:usize,rows:usize);
         pub fn oxe_sizeof_block_q3_K() -> usize;
         pub fn oxe_sizeof_block_q4_K() -> usize;
         pub fn oxe_sizeof_block_q5_K() -> usize;
@@ -767,9 +768,60 @@ pub enum QType {
     Q5K,
     Q6K,
     Q8_0,
+    Q2K,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq1S,
+    Iq3S,
+    Iq2S,
 }
 
+// Keep the row-major dispatch exhaustive as new formats are added.
+macro_rules! row_formats {
+    () => {
+        QType::Q2K
+            | QType::Iq2Xxs
+            | QType::Iq2Xs
+            | QType::Iq3Xxs
+            | QType::Iq1S
+            | QType::Iq3S
+            | QType::Iq2S
+    };
+}
 impl QType {
+    /// These GGUF blocks retain their original byte order in the arena.
+    pub const fn row_major(self) -> bool {
+        self.mixed_id() != 0
+    }
+    const fn mixed_id(self) -> u32 {
+        match self {
+            Self::Q2K => 10,
+            Self::Iq2Xxs => 16,
+            Self::Iq2Xs => 17,
+            Self::Iq3Xxs => 18,
+            Self::Iq1S => 19,
+            Self::Iq3S => 21,
+            Self::Iq2S => 22,
+            _ => 0,
+        }
+    }
+    /// Append-only IDs in the packed weight cache.
+    pub const STORAGE: [QType; 12] = [
+        Self::Q3K,
+        Self::Q4K,
+        Self::Q5K,
+        Self::Q6K,
+        Self::Q8_0,
+        Self::Q2K,
+        Self::Iq2Xxs,
+        Self::Iq2Xs,
+        Self::Iq3Xxs,
+        Self::Iq1S,
+        Self::Iq3S,
+        Self::Iq2S,
+    ];
+    /// Formats with interleaved weight panels.
     pub const ALL: [QType; 5] = [QType::Q3K, QType::Q4K, QType::Q5K, QType::Q6K, QType::Q8_0];
     /// Values per block.
     pub const fn qk(self) -> usize {
@@ -782,6 +834,13 @@ impl QType {
     pub const fn block_bytes(self) -> usize {
         match self {
             QType::Q3K => 110,
+            Self::Q2K => 84,
+            Self::Iq2Xxs => 66,
+            Self::Iq2Xs => 74,
+            Self::Iq3Xxs => 98,
+            Self::Iq1S => 50,
+            Self::Iq3S => 110,
+            Self::Iq2S => 82,
             QType::Q4K => 144,
             QType::Q5K => 176,
             QType::Q6K => 210,
@@ -808,6 +867,13 @@ impl QType {
     pub const fn name(self) -> &'static str {
         match self {
             QType::Q3K => "Q3_K",
+            Self::Q2K => "Q2_K",
+            Self::Iq2Xxs => "IQ2_XXS",
+            Self::Iq2Xs => "IQ2_XS",
+            Self::Iq3Xxs => "IQ3_XXS",
+            Self::Iq1S => "IQ1_S",
+            Self::Iq3S => "IQ3_S",
+            Self::Iq2S => "IQ2_S",
             QType::Q4K => "Q4_K",
             QType::Q5K => "Q5_K",
             QType::Q6K => "Q6_K",
@@ -851,6 +917,10 @@ pub fn repack(ty: QType, src: &[u8], dst: &mut [u8], nrows: usize, k: usize) {
     let rc = unsafe {
         let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
         match ty {
+            row_formats!() => {
+                dst[..bytes].copy_from_slice(&src[..bytes]);
+                0
+            }
             QType::Q3K => ffi::oxe_repack_q3_K_8x8(s, d, n, kk),
             QType::Q4K => ffi::oxe_repack_q4_K_8x8(s, d, n, kk),
             QType::Q5K => ffi::oxe_repack_q5_K_8x8(s, d, n, kk),
@@ -884,7 +954,7 @@ pub fn quantize_q8k(x: &[f32], y: &mut [BlockQ8K]) {
 #[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_raw(ty: QType, k: usize, out: *mut f32, w: *const u8, a: *const u8, nc: usize) {
     debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
-    if forge::run(ty, k, &[out], w, &[a], nc) {
+    if !ty.row_major() && ty != QType::Q3K && forge::run(ty, k, &[out], w, &[a], nc) {
         return;
     }
     let (k, nc) = (
@@ -892,6 +962,17 @@ pub unsafe fn gemv_raw(ty: QType, k: usize, out: *mut f32, w: *const u8, a: *con
         c_int::try_from(nc).expect("rows"),
     );
     match ty {
+        row_formats!() => ffi::oxe_mixed(
+            ty.mixed_id(),
+            ty.block_bytes(),
+            k as usize,
+            out,
+            0,
+            w,
+            a,
+            1,
+            nc as usize,
+        ),
         QType::Q3K => ffi::ggml_gemv_q3_K_8x8_q8_K(k, out, 0, w, a, 1, nc),
         QType::Q4K => ffi::ggml_gemv_q4_K_8x8_q8_K(k, out, 0, w, a, 1, nc),
         QType::Q5K => ffi::ggml_gemv_q5_K_8x8_q8_K(k, out, 0, w, a, 1, nc),
@@ -1148,7 +1229,11 @@ pub unsafe fn gemv_1lane_raw(
     nc: usize,
 ) {
     debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
-    if forge::multi_enabled() && forge::run(ty, k, &[out], w, &[a], nc) {
+    if !ty.row_major()
+        && ty != QType::Q3K
+        && (forge::multi_enabled() || forge::tuned_q4(ty, k))
+        && forge::run(ty, k, &[out], w, &[a], nc)
+    {
         return;
     }
     #[cfg(draft_asm)]
@@ -1227,11 +1312,22 @@ pub unsafe fn gemm_raw(
     debug_assert!(nr % 4 == 0 && nc % ty.nr() == 0 && k % ty.qk() == 0);
     #[cfg(forge_asm)]
     // SAFETY: the generated leaf uses the same buffers and stride as the reference.
-    if unsafe { forge::gemm(ty, k, s, bs, w, a, nr, nc) } {
+    if !ty.row_major() && ty != QType::Q3K && unsafe { forge::gemm(ty, k, s, bs, w, a, nr, nc) } {
         return;
     }
     let (k, nr, nc) = (k as c_int, nr as c_int, nc as c_int);
     match ty {
+        row_formats!() => ffi::oxe_mixed(
+            ty.mixed_id(),
+            ty.block_bytes(),
+            k as usize,
+            s,
+            bs,
+            w,
+            a,
+            nr as usize,
+            nc as usize,
+        ),
         QType::Q3K => ffi::ggml_gemm_q3_K_8x8_q8_K(k, s, bs, w, a, nr, nc),
         QType::Q4K => ffi::ggml_gemm_q4_K_8x8_q8_K(k, s, bs, w, a, nr, nc),
         QType::Q5K => ffi::ggml_gemm_q5_K_8x8_q8_K(k, s, bs, w, a, nr, nc),
@@ -1399,6 +1495,17 @@ pub unsafe fn gemm_generic_raw(
 ) {
     let (k, nr, nc) = (k as c_int, nr as c_int, nc as c_int);
     match ty {
+        row_formats!() => ffi::oxe_mixed(
+            ty.mixed_id(),
+            ty.block_bytes(),
+            k as usize,
+            s,
+            bs,
+            w,
+            a,
+            nr as usize,
+            nc as usize,
+        ),
         QType::Q3K => ffi::ggml_gemm_q3_K_8x8_q8_K_generic(k, s, bs, w, a, nr, nc),
         QType::Q4K => ffi::ggml_gemm_q4_K_8x8_q8_K_generic(k, s, bs, w, a, nr, nc),
         QType::Q5K => ffi::ggml_gemm_q5_K_8x8_q8_K_generic(k, s, bs, w, a, nr, nc),
@@ -1435,6 +1542,7 @@ pub const VL_Q80_MAX_LANES: usize = VL_PANEL_MAX_LANES;
 pub const fn vl_max_lanes_for(ty: QType) -> usize {
     match ty {
         QType::Q3K => VL_WIDE_MAX_LANES,
+        row_formats!() => VL_PANEL_MAX_LANES,
         QType::Q4K => VL_Q4K_MAX_LANES,
         QType::Q5K => VL_Q5K_MAX_LANES,
         QType::Q6K => VL_Q6K_MAX_LANES,
@@ -1646,7 +1754,7 @@ pub unsafe fn gemv_lanes_raw(
     nc: usize,
 ) -> bool {
     let nl = outs.len();
-    if forge::run(ty, k, outs, w, acts, nc) {
+    if !ty.row_major() && ty != QType::Q3K && forge::run(ty, k, outs, w, acts, nc) {
         return true;
     }
     if !matches!(nl, 1..=VL_PANEL_MAX_LANES)
@@ -1675,6 +1783,13 @@ pub unsafe fn gemv_lanes_raw(
         QType::Q5K => 5,
         QType::Q6K => 6,
         QType::Q8_0 => 80,
+        row_formats!() => {
+            for (&out, &a) in outs.iter().zip(acts) {
+                // SAFETY: each pair spans one validated input and output row.
+                ffi::oxe_mixed(ty.mixed_id(), ty.block_bytes(), k, out, 0, w, a, 1, nc);
+            }
+            return true;
+        }
     };
     ffi::oxe_vl_gemv(
         t,
@@ -1790,6 +1905,9 @@ pub fn gemv_generic(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
     // SAFETY: sizes checked above.
     unsafe {
         match ty {
+            row_formats!() => {
+                ffi::oxe_mixed(ty.mixed_id(), ty.block_bytes(), k, o, 0, wp, ap, 1, nc)
+            }
             QType::Q3K => ffi::ggml_gemv_q3_K_8x8_q8_K_generic(kk, o, 0, wp, ap, 1, ncc),
             QType::Q4K => ffi::ggml_gemv_q4_K_8x8_q8_K_generic(kk, o, 0, wp, ap, 1, ncc),
             QType::Q5K => ffi::ggml_gemv_q5_K_8x8_q8_K_generic(kk, o, 0, wp, ap, 1, ncc),
@@ -1811,6 +1929,9 @@ pub fn vec_dot_generic(ty: QType, k: usize, row: &[u8], a: &[u8]) -> f32 {
     // SAFETY: sizes checked above; nrc = 1 writes one float.
     unsafe {
         match ty {
+            row_formats!() => {
+                ffi::oxe_mixed(ty.mixed_id(), ty.block_bytes(), k, &mut s, 0, r, ap, 1, 1)
+            }
             QType::Q3K => ffi::ggml_vec_dot_q3_K_q8_K_generic(kk, &mut s, 0, r, 0, ap, 0, 1),
             QType::Q4K => ffi::ggml_vec_dot_q4_K_q8_K_generic(kk, &mut s, 0, r, 0, ap, 0, 1),
             QType::Q5K => ffi::ggml_vec_dot_q5_K_q8_K_generic(kk, &mut s, 0, r, 0, ap, 0, 1),
@@ -1834,6 +1955,17 @@ pub fn dequantize_row(ty: QType, src: &[u8], out: &mut [f32]) {
             QType::Q4K => ffi::dequantize_row_q4_K(s, o, kk),
             QType::Q5K => ffi::dequantize_row_q5_K(s, o, kk),
             QType::Q6K => ffi::dequantize_row_q6_K(s, o, kk),
+            row_formats!() => ffi::oxe_mixed(
+                ty.mixed_id(),
+                ty.block_bytes(),
+                k,
+                o,
+                0,
+                s,
+                std::ptr::null(),
+                1,
+                1,
+            ),
             QType::Q3K => ffi::dequantize_row_q3_K(s, o, kk),
         }
     }

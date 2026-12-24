@@ -593,6 +593,7 @@ impl BudgetUnion {
 }
 
 struct ThreadState {
+    dense_fitq: fitq::activation::DenseScratch,
     xin: Vec<f32>,
     xn: Vec<f32>,
     acts: Acts,
@@ -1619,6 +1620,7 @@ impl ScratchShape {
             .max(ff_row)
             .max(mtp_width);
         ThreadState {
+            dense_fitq: Default::default(),
             xin: vec![0.0; d.n_embd],
             xn: vec![0.0; d.n_embd],
             acts: Acts::new(wide),
@@ -6299,7 +6301,7 @@ impl<'a> Engine<'a> {
             self.plan.desc.n_layer
         ]));
     }
-    pub(crate) fn hydra_slope_us(&self) -> Option<f64> {
+    pub fn hydra_slope_us(&self) -> Option<f64> {
         let layers = self
             .calibration
             .as_ref()?
@@ -9317,6 +9319,19 @@ impl<'a> Engine<'a> {
         }
         if attached == 0 {
             return Err("FITQ2 archive has no compatible dense FFN up projections".into());
+        }
+        let d = &self.plan.desc;
+        let per_worker = 16 * (d.n_embd / 128 * 136 + d.ff_dense * 4);
+        if per_worker
+            .checked_mul(self.threads.len())
+            .is_none_or(|b| b > 128 << 20)
+        {
+            return Err("FITQ2 scratch exceeds 128 MiB".into());
+        }
+        for worker in &mut self.threads {
+            worker.get_mut()[0].dense_fitq =
+                fitq::activation::DenseScratch::new(d.n_embd, d.ff_dense)
+                    .map_err(|e| e.to_string())?;
         }
         self.fitq2 = Some(FitqOverlay { folder, up });
         Ok(())
@@ -15587,41 +15602,26 @@ impl<'a> Engine<'a> {
         if let Some(up) = overlay
             .filter(|_| !tss.is_empty() && rows.start.is_multiple_of(16) && n.is_multiple_of(16))
         {
-            use fitq::{activation::Activation128, cpu::Backend};
             self.mv_xn_lanes(tss, &wg, 0, rows.clone(), |_, ts| ts.g.as_mut_ptr());
-            let k = up.plan.k;
-            let lanes = tss.len();
-            let x: Vec<_> = tss
-                .iter()
-                .flat_map(|ts| ts.xn[..k].iter().copied())
-                .collect();
-            let mut a = vec![
-                Activation128 {
-                    q: [0; 128],
-                    scale: 1.,
-                    sum: 0
-                };
-                lanes * k / 128
-            ];
-            let mut output = vec![0.; lanes * n];
-            // Encoder uses an unsigned FWHT (all sign bits clear).
-            let signs = vec![0; k / 8];
-            let result = Activation128::prepare_rows(&x, k, Some(&signs), &mut a)
-                .and_then(|()| up.project_range(rows.start, n, &a, &mut output, Backend::Auto));
-            if let Err(err) = result {
-                fitq::counters::record_fallback();
-                assert!(
-                    !std::env::var("OXE_FORBID_FALLBACK")
-                        .ok()
-                        .is_some_and(|v| v.trim() == "1"),
-                    "OXE_FORBID_FALLBACK=1: FITQ2 dense FFN fallback triggered: {err}"
-                );
-                self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
-            } else {
-                for (ts, y) in tss.iter_mut().zip(output.chunks_exact(n)) {
-                    ts.u[..n].copy_from_slice(y)
+            let mut scratch = std::mem::take(&mut tss[0].dense_fitq);
+            match scratch.project(&up, rows.start, n, tss.iter().map(|ts| ts.xn.as_slice())) {
+                Err(err) => {
+                    fitq::counters::record_fallback();
+                    assert!(
+                        !std::env::var("OXE_FORBID_FALLBACK")
+                            .ok()
+                            .is_some_and(|v| v.trim() == "1"),
+                        "OXE_FORBID_FALLBACK=1: FITQ2 dense FFN fallback triggered: {err}"
+                    );
+                    self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
+                }
+                Ok(output) => {
+                    for (ts, y) in tss.iter_mut().zip(output.chunks_exact(n)) {
+                        ts.u[..n].copy_from_slice(y)
+                    }
                 }
             }
+            tss[0].dense_fitq = scratch;
         } else {
             self.mv_xn_pair(
                 tss,

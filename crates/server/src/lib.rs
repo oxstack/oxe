@@ -47,7 +47,10 @@ pub mod routing;
 pub mod sampling;
 pub mod series;
 pub mod service;
+mod shadow_strict;
+mod spec_cost;
 mod telemetry;
+pub mod tune;
 // Exercise the pure Rust planner even when native graph kernels are unavailable.
 #[cfg(all(test, not(feature = "flash")))]
 #[allow(dead_code)]

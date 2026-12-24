@@ -310,6 +310,14 @@ impl<E: Engine> State<E> {
         let mode = std::env::var("OXE_FITQ2").unwrap_or_else(|_| "off".into());
         let mut fitq2 = crate::fitq_sidecar::discover(cfg.model_path.as_ref(), &mode)
             .map_err(|e| e.to_string())?;
+        if mode == "auto"
+            && std::env::var("OXE_AUTO_TUNE").as_deref() == Ok("auto")
+            && fitq2.as_ref().is_some_and(|f| {
+                !model::tune::overlay_eligible(cfg.model_path.as_ref(), f).unwrap_or(false)
+            })
+        {
+            fitq2 = None;
+        }
         if let Some(folder) = &fitq2 {
             if let Err(err) = worker.engine.attach_fitq2(folder.clone()) {
                 if mode.trim().eq_ignore_ascii_case("auto") {
@@ -1370,6 +1378,9 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
         serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON body: {e}")))
     };
     match (method, path) {
+        ("GET", "/metrics") => {
+            Reply::Json(200, json!({"shadow_strict":crate::shadow_strict::status()}))
+        }
         ("GET", "/health") | ("GET", "/v1/health") | ("GET", "/v1/status") | ("GET", "/status") => {
             let quantum = st.fair.quantum();
             let mut health = json!({"status":"ok",
@@ -1377,6 +1388,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if matches!(path, "/v1/status" | "/status") {
+                health["shadow_strict"] = crate::shadow_strict::status();
                 if let Some(fields) = health["throughput"]["silicon"].as_object().cloned() {
                     health.as_object_mut().unwrap().extend(fields);
                 }

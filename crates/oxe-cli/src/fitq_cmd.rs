@@ -4,8 +4,21 @@ use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub fn pack(path: &Path, hessian: Option<&Path>, out: &Path, gate: Option<f64>) -> Result<()> {
+#[cfg(test)]
+fn pack(path: &Path, hessian: Option<&Path>, out: &Path, gate: Option<f64>) -> Result<()> {
+    pack_budget(path, hessian, out, gate, None)
+}
+pub fn pack_budget(
+    path: &Path,
+    hessian: Option<&Path>,
+    out: &Path,
+    gate: Option<f64>,
+    budget: Option<fitq::rco::Budget>,
+) -> Result<()> {
     let overlay = out.extension().is_some_and(|s| s == "fitq2");
+    if overlay && budget.is_some() {
+        return Err("RCO requires a standalone output directory".into());
+    }
     if gate.is_some() && !overlay {
         return Err("SQNR option requires .fitq2".into());
     }
@@ -16,7 +29,7 @@ pub fn pack(path: &Path, hessian: Option<&Path>, out: &Path, gate: Option<f64>) 
         if gate.is_some() {
             return Err("sidecars require GGUF".into());
         }
-        return Ok(fitq::pack::pack_file(path, hessian, out)?);
+        return Ok(fitq::pack::pack_budget(path, hessian, out, budget)?);
     }
     let g = Gguf::open(path)?;
     let mut hasher = Sha256::new();
@@ -35,88 +48,104 @@ pub fn pack(path: &Path, hessian: Option<&Path>, out: &Path, gate: Option<f64>) 
     if let Some(db) = gate {
         writer.sidecar(&digest, db)?;
     }
-    for t in &g.header.tensors {
-        let dims = t
-            .shape
-            .iter()
-            .rev()
-            .map(|&n| usize::try_from(n))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let bytes = g.tensor_data(t);
-        let layer = t
-            .name
-            .strip_prefix("blk.")
-            .and_then(|s| s.split('.').next()?.parse::<usize>().ok()?.checked_sub(1));
-        // Capture is at the input to routed gate/up projections only.
-        let h = calibration
-            .as_ref()
-            .and_then(|c| c.get(layer?))
-            .filter(|_| {
-                t.name.ends_with("ffn_gate_exps.weight") || t.name.ends_with("ffn_up_exps.weight")
-            })
-            .map(Vec::as_slice);
-        let (groups, n, k) = match *dims.as_slice() {
-            [e, n, k] if t.name.ends_with("_exps.weight") => (e, n, k),
-            [n, k] => (1, n, k),
-            _ => {
-                if gate.is_some() {
-                    writer.original(&t.name)?;
+    if budget.is_some() {
+        writer.start_rco();
+    }
+    for pass in 0..=usize::from(budget.is_some()) {
+        for t in &g.header.tensors {
+            let dims = t
+                .shape
+                .iter()
+                .rev()
+                .map(|&n| usize::try_from(n))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let bytes = g.tensor_data(t);
+            let layer = t
+                .name
+                .strip_prefix("blk.")
+                .and_then(|s| s.split('.').next()?.parse::<usize>().ok()?.checked_sub(1));
+            // Capture is at the input to routed gate/up projections only.
+            let h = calibration
+                .as_ref()
+                .and_then(|c| c.get(layer?))
+                .filter(|_| {
+                    t.name.ends_with("ffn_gate_exps.weight")
+                        || t.name.ends_with("ffn_up_exps.weight")
+                })
+                .map(Vec::as_slice);
+            let (groups, n, k) = match *dims.as_slice() {
+                [e, n, k] if t.name.ends_with("_exps.weight") => (e, n, k),
+                [n, k] => (1, n, k),
+                _ => {
+                    if gate.is_some() {
+                        writer.original(&t.name)?;
+                        continue;
+                    }
+                    let (dt, block, _) = t.ty.info().ok_or("unknown GGML type")?;
+                    if block != 1 {
+                        return Err("unsupported quantized tensor rank".into());
+                    }
+                    writer.tensor(&t.name, dt, dims, bytes, None)?;
                     continue;
                 }
-                let (dt, block, _) = t.ty.info().ok_or("unknown GGML type")?;
-                if block != 1 {
-                    return Err("unsupported quantized tensor rank".into());
-                }
-                writer.tensor(&t.name, dt, dims, bytes, None)?;
-                continue;
-            }
-        };
-        let rows = groups
-            .checked_mul(n)
-            .filter(|&r| r > 0)
-            .ok_or("invalid GGUF shape")?;
-        if !bytes.len().is_multiple_of(rows) || bytes.is_empty() {
-            return Err("invalid matrix extent".into());
-        }
-        let stride = bytes.len() / rows;
-        for (i, data) in bytes.chunks_exact(stride * n).enumerate() {
-            let name = if groups == 1 {
-                t.name.clone()
-            } else {
-                format!("{}.expert.{i}", t.name)
             };
-            if gate.is_some()
-                && (!matches!(t.ty.0,0..=3|6..=8|10..=15|20|23|30)
-                    || !n.is_multiple_of(16)
-                    || !k.is_multiple_of(128)
-                    || k > 131072
-                    || n.checked_mul(k).is_none_or(|v| v > 1 << 26)
-                    || data.len() > 256 << 20)
-            {
-                writer.original(&name)?;
-                continue;
+            let rows = groups
+                .checked_mul(n)
+                .filter(|&r| r > 0)
+                .ok_or("invalid GGUF shape")?;
+            if !bytes.len().is_multiple_of(rows) || bytes.is_empty() {
+                return Err("invalid matrix extent".into());
             }
-            match t.ty {
-                GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => {
-                    writer.tensor(&name, t.ty.info().unwrap().0, vec![n, k], data, h)?
+            let stride = bytes.len() / rows;
+            for (i, data) in bytes.chunks_exact(stride * n).enumerate() {
+                let name = if groups == 1 {
+                    t.name.clone()
+                } else {
+                    format!("{}.expert.{i}", t.name)
+                };
+                if gate.is_some()
+                    && (!matches!(t.ty.0,0..=3|6..=8|10..=15|20|23|30)
+                        || !n.is_multiple_of(16)
+                        || !k.is_multiple_of(128)
+                        || k > 131072
+                        || n.checked_mul(k).is_none_or(|v| v > 1 << 26)
+                        || data.len() > 256 << 20)
+                {
+                    writer.original(&name)?;
+                    continue;
                 }
-                _ => {
-                    let count = n
-                        .checked_mul(k)
-                        .filter(|&v| v <= 1 << 26)
-                        .ok_or("quantized matrix exceeds conversion budget")?;
-                    let mut raw = Vec::with_capacity(count * 4);
-                    for row in data.chunks_exact(stride) {
-                        raw.extend(
-                            oxe2::decode_row(t.ty.0, k, row)?
-                                .into_iter()
-                                .flat_map(f32::to_le_bytes),
-                        );
+                match t.ty {
+                    GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => {
+                        writer.tensor(&name, t.ty.info().unwrap().0, vec![n, k], data, h)?
                     }
-                    writer.tensor(&name, "F32", vec![n, k], &raw, h)?;
+                    _ => {
+                        let count = n
+                            .checked_mul(k)
+                            .filter(|&v| v <= 1 << 26)
+                            .ok_or("quantized matrix exceeds conversion budget")?;
+                        let mut raw = Vec::with_capacity(count * 4);
+                        for row in data.chunks_exact(stride) {
+                            #[cfg(target_arch = "aarch64")]
+                            if let Some(q) = model::desc::qtype(t.ty).filter(|q| q.row_major()) {
+                                let mut decoded = vec![0.; k];
+                                kernels_sys::dequantize_row(q, row, &mut decoded);
+                                raw.extend(decoded.into_iter().flat_map(f32::to_le_bytes));
+                                continue;
+                            }
+                            raw.extend(
+                                oxe2::decode_row(t.ty.0, k, row)?
+                                    .into_iter()
+                                    .flat_map(f32::to_le_bytes),
+                            );
+                        }
+                        writer.tensor(&name, "F32", vec![n, k], &raw, h)?;
+                    }
                 }
+                g.release_range(t, i * data.len(), data.len());
             }
-            g.release_range(t, i * data.len(), data.len());
+        }
+        if let Some(b) = budget.filter(|_| pass == 0) {
+            writer.solve_rco(b)?;
         }
     }
     Ok(writer.finish()?)
