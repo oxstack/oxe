@@ -210,9 +210,11 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
         const unsigned ticks=session && model->ticks ? model->ticks : 1;
         const bool chaining=session && model->ticks;
         if (chaining) {
-            if (ticks>8 || rows!=1 || model->stops[0]>16 || !model->chain_out ||
-                !model->top || model->spans || model->taps || model->matrix ||
-                model->path.base>model->context || ticks>model->context-model->path.base) return false;
+            if (ticks>8 || rows!=1 || model->stops[0]>16 || !model->ids || !model->chain_out ||
+                !model->top || model->spans || model->taps || model->matrix || model->path.first ||
+                model->path.base>model->context || ticks>model->context-model->path.base ||
+                model->path.positions[0]!=model->path.base ||
+                model->path.masks[0]!=1) return false;
             if (!session->chain)
                 session->chain=[session->program->device newBufferWithLength:44 options:MTLResourceStorageModeShared];
             if (!session->chain) return false;
@@ -735,9 +737,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         bind(10,{query,hidden,context,a});
 #endif
                         [enc setBytes:args length:16 atIndex:4];
-#ifdef MINI_STAGE8
-                        send(4,(rows+7)/8,256);
-#elif defined(MINI_SHARED_GQA)
+#ifdef MINI_SHARED_GQA
                         send(2,(rows+7)/8,512);
 #else
                         send(32,(rows+7)/8);

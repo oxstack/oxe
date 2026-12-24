@@ -13,9 +13,7 @@ fn source(narrow: bool) -> String {
         } else {
             ""
         },
-        if cfg!(feature = "mini-stage8") {
-            "#define MINI_SHARED_GQA 1\n#define MINI_STAGE8 1\n"
-        } else if cfg!(feature = "mini-shared-gqa") {
+        if cfg!(feature = "mini-shared-gqa") {
             "#define MINI_SHARED_GQA 1\n"
         } else {
             ""
@@ -900,6 +898,8 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
                 || relaxed
                 || !b.taps.is_empty()
                 || b.top.is_none()
+                || b.pos_ids[0] != b.base as u32
+                || b.masks[0] != 1
                 || !(1..=8).contains(&ticks)
                 || ticks > ctx - b.base
                 || stops.len() > 16
