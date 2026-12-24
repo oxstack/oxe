@@ -135,6 +135,65 @@ fn main() -> Result<(), String> {
             );
             assert_eq!(before, after);
         }
+        // Reuse the same session across request modes. No provisional row
+        // may influence the strict replay or its subsequent committed state.
+        use model::engine::FastModeV2Config;
+        for config in [FastModeV2Config::fast(), FastModeV2Config::turbo()] {
+            eng.set_fast_config_v2(config);
+            let mut max_kl = 0.0_f64;
+            let mut matched = 0;
+            for n in 1..=16 {
+                let out = eng.verify(&pool, &ids[..n]);
+                for (i, &winner) in out[..n].iter().enumerate() {
+                    let row = eng.logits_lane(i);
+                    if n < 6 {
+                        check(&eng, i, i, winner);
+                    }
+                    assert!(row.iter().all(|v| v.is_finite()));
+                    assert!(eng.tapped_lane(i).iter().all(|v| v.is_finite()));
+                    let (id, strict, _, _) = &reference[i];
+                    matched += usize::from(*id == winner);
+                    let log_z = |v: &[f32]| {
+                        let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                        m + v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
+                    };
+                    let a = log_z(strict);
+                    let b = log_z(row);
+                    let kl = strict
+                        .iter()
+                        .zip(row)
+                        .map(|(&p, &q)| {
+                            let log_p = p as f64 - a;
+                            log_p.exp() * (log_p - (q as f64 - b))
+                        })
+                        .sum::<f64>();
+                    assert!(kl.is_finite());
+                    max_kl = max_kl.max(kl);
+                }
+            }
+            println!("relaxed winners={matched}/136 worst KL={max_kl:.6}");
+            for n in [8, 16] {
+                let expected = eng.verify(&pool, &ids[..n]);
+                let before = allocated();
+                let start = std::time::Instant::now();
+                let ticks = if n == 8 { 64 } else { 12 };
+                for _ in 0..ticks {
+                    assert_eq!(expected, eng.verify(&pool, &ids[..n]));
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000. / ticks as f64;
+                let after = allocated();
+                println!(
+                    "relaxed B={n} ms={ms:.3} growth={}",
+                    after as i64 - before as i64
+                );
+                assert_eq!(before, after);
+            }
+            eng.set_fast_config_v2(FastModeV2Config::strict());
+            let out = eng.verify(&pool, &ids);
+            for (i, &winner) in out[..16].iter().enumerate() {
+                check(&eng, i, i, winner);
+            }
+        }
     }
     for n in 1..=16 {
         let out = eng.verify(&pool, &ids[..n]);

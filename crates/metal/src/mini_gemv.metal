@@ -628,3 +628,61 @@ inline float4 batch_weight(device const uchar *w,uint n,uint k,uint stride) {
 }
 inline float batch_post(float v) { return v; }
 #endif
+
+// Relaxed verification only. A SIMD group multiplies eight packed
+// output channels by up to eight tokens with FP32 accumulation.
+template<uint Q>
+kernel void mini_matrix(device const uchar *w, device const float *x, device float *y,
+                        constant uint *shape, uint2 p [[thread_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    uint k=shape[0], n=shape[1], rows=shape[2]-8*p.y;
+    uint r=lane/16*4+lane/2%4, c=lane/8%2*4+lane%2*2;
+    uint col=p.x/32;
+    x+=p.y*8*k;
+    y+=p.y*8*n;
+    uint l=min(c,rows-1)*k+r, h=min(c+1,rows-1)*k+r;
+    auto acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint base=0;base<k;base+=256) {
+        auto g=w+(col*(k/256)+base/256)*(Q==4 ? 1152 : 1680);
+        auto header=(device const half *)g;
+        float d=float(header[r]);
+        #pragma unroll
+        for (uint j=0;j<8;++j) {
+            float scale=0,bias=0;
+            if (Q==4) {
+                auto sc=g+32+j*12+r%4;
+                uchar a=sc[0],b=sc[4],z=sc[8];
+                scale=d*float(r<4?a&63:(z&15)|((a&192)>>2));
+                bias=float(header[r+8])*float(r<4?b&63:(z>>4)|((b&192)>>2));
+            }
+            #pragma unroll
+            for (uint t=0;t<4;++t) {
+                uint stripe=t*64+r*8+c;
+                half2 weight;
+                if (Q==4) {
+                    auto bytes=*(device const uchar2 *)(g+128+j/2*256+stripe);
+                    weight=half2(float2((bytes>>(j%2*4))&15)*scale-bias);
+                } else {
+                    auto lo=*(device const uchar2 *)(g+144+(j/4*8+j%2*4)*64+stripe);
+                    auto hi=*(device const uchar2 *)(g+1168+j/4*256+stripe);
+                    auto codes=((lo>>(j/2%2*4))&15)|(((hi>>(j%4*2))&3)<<4);
+                    float s=d*float(((device const char *)g)[16+(2*j+t/2)*8+r]);
+                    weight=half2((float2(codes)-32.f)*s);
+                }
+                uint offset=base+j*32+t*8;
+                simdgroup_half8x8 left,right;
+                left.thread_elements()[0]=weight.x;
+                left.thread_elements()[1]=weight.y;
+                right.thread_elements()[0]=half(x[offset+l]);
+                right.thread_elements()[1]=half(x[offset+h]);
+                simdgroup_multiply_accumulate(acc,left,right,acc);
+            }
+        }
+    }
+    if (c<rows) y[c*n+col*8+r]=acc.thread_elements()[0];
+    if (c+1<rows) y[(c+1)*n+col*8+r]=acc.thread_elements()[1];
+}
+#define MATRIX_OP(Q) template [[host_name("mini_matrix" #Q)]] kernel void mini_matrix<Q>(device const uchar *,device const float *,device float *,constant uint *,uint2,uint);
+MATRIX_OP(4)
+MATRIX_OP(6)
+#undef MATRIX_OP

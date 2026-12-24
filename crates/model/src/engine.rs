@@ -1769,6 +1769,8 @@ pub struct MiniSlot<'b> {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[non_exhaustive]
 pub struct MiniBurst<'b> {
+    /// Request-local permission for approximate verification. Packed slots stay strict.
+    pub relaxed: bool,
     /// Empty for a single sequence. Otherwise masks restart at each slot
     /// and these mappings replace the single base and KV fields.
     pub slots: &'b mut [MiniSlot<'b>],
@@ -5735,6 +5737,7 @@ impl<'a> Engine<'a> {
         let mut top = [[0; 4]; MAX_LANES];
         backend
             .run(MiniBurst {
+                relaxed: self.is_fast_mode(),
                 slots: &mut [],
                 top: greedy.then_some(&mut top[..n]),
                 tokens,
@@ -7979,6 +7982,7 @@ impl<'a> Engine<'a> {
                 .get_mut()
                 .unwrap()
                 .run(MiniBurst {
+                    relaxed: false,
                     slots: &mut slots,
                     top: None,
                     tokens: &toks_buf[..n],
