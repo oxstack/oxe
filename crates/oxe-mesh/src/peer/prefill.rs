@@ -113,6 +113,7 @@ pub struct Traffic {
     pub fp32_bytes: usize,
     pub chunks: usize,
 }
+pub mod cli;
 pub mod quic;
 enum Hop {
     Tcp(Box<Peer>),
@@ -286,114 +287,124 @@ mod tests {
                     let _ = serve(listener.accept().unwrap().0, b"loopback", &mut node);
                 }));
             }
-            let tag = tag();
-            let stream = Stream::connect(&addrs, &cuts, b"loopback", Duration::from_secs(3))?;
-            let mut a = Stage::new(0..1)?;
-            let mut b = Stage::new(0..1)?;
-            let mut tail = Stage::new(hops as usize + 1..L)?;
-            let mut reference = Stage::new(hops as usize + 1..L)?;
-            let ids: Vec<_> = (0..128).map(|i| (i % 63) as u8).collect();
-            let mut expected = vec![];
-            for chunk in ids.chunks(16) {
-                let mut x = b.tokens(chunk)?;
-                for (pair, node) in cuts.windows(2).zip(&mut local) {
-                    let s = Shape {
-                        epoch: 2,
-                        position: node.0.pos() as u64,
-                        start: pair[0],
-                        end: pair[1],
-                        rows: 16,
-                        width: D as u32,
-                    };
-                    let input = Chunk::decode(tag, &s.encode(tag, &x)?)?;
-                    let y = node.prefill_v2(tag, input)?;
-                    x = Chunk::decode(tag, &s.encode(tag, &y)?)?.values;
-                }
-                expected.push(reference.run(&x)?);
-            }
-            let mut input = ids.chunks(16);
-            let mut expected = expected.into_iter();
-            let now = Instant::now();
-            let stats = stream.run(
-                tag,
-                &AtomicBool::new(false),
-                || {
-                    let Some(t) = input.next() else {
-                        return Ok(None);
-                    };
-                    Ok(Some(Chunk {
-                        shape: Shape {
-                            epoch: 2,
-                            position: a.pos() as u64,
-                            start: 1,
-                            end: 2,
-                            rows: 16,
-                            width: D as u32,
-                        },
-                        values: a.tokens(t)?,
-                    }))
-                },
-                |c| {
-                    let logits = tail.run(&c.values)?;
-                    assert!(logits.iter().all(|x| x.is_finite()));
-                    assert!(logits.iter().map(|x| x.to_bits()).eq(expected
-                        .next()
-                        .unwrap()
-                        .iter()
-                        .map(|x| x.to_bits())));
-                    Ok(())
-                },
-            )?;
-            eprintln!("nodes={} {stats:?} elapsed={:?}", hops + 1, now.elapsed());
-            assert_eq!(stats.chunks, 8);
-            assert!(expected.next().is_none());
+            let peers = addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let stream = cli::connect(
+                &["--transport".into(), "tcp".into()],
+                &peers,
+                &cuts,
+                b"loopback",
+            )?
+            .stream;
+            compare(stream, hops, &cuts, local)?;
             for h in handles {
                 h.join().unwrap();
             }
         }
         Ok(())
     }
+    fn compare(stream: Stream, hops: u32, cuts: &[u32], mut local: Vec<Node>) -> Result<()> {
+        let tag = tag();
+        let mut a = Stage::new(0..1)?;
+        let mut b = Stage::new(0..1)?;
+        let mut tail = Stage::new(hops as usize + 1..L)?;
+        let mut reference = Stage::new(hops as usize + 1..L)?;
+        let ids: Vec<_> = (0..128).map(|i| (i % 63) as u8).collect();
+        let mut expected = vec![];
+        for chunk in ids.chunks(16) {
+            let mut x = b.tokens(chunk)?;
+            for (pair, node) in cuts.windows(2).zip(&mut local) {
+                let s = Shape {
+                    epoch: 2,
+                    position: node.0.pos() as u64,
+                    start: pair[0],
+                    end: pair[1],
+                    rows: 16,
+                    width: D as u32,
+                };
+                let input = Chunk::decode(tag, &s.encode(tag, &x)?)?;
+                let y = node.prefill_v2(tag, input)?;
+                x = Chunk::decode(tag, &s.encode(tag, &y)?)?.values;
+            }
+            expected.push(reference.run(&x)?);
+        }
+        let mut input = ids.chunks(16);
+        let mut expected = expected.into_iter();
+        let now = Instant::now();
+        let stats = stream.run(
+            tag,
+            &AtomicBool::new(false),
+            || {
+                let Some(t) = input.next() else {
+                    return Ok(None);
+                };
+                Ok(Some(Chunk {
+                    shape: Shape {
+                        epoch: 2,
+                        position: a.pos() as u64,
+                        start: 1,
+                        end: 2,
+                        rows: 16,
+                        width: D as u32,
+                    },
+                    values: a.tokens(t)?,
+                }))
+            },
+            |c| {
+                let logits = tail.run(&c.values)?;
+                assert!(logits.iter().all(|x| x.is_finite()));
+                assert!(logits.iter().map(|x| x.to_bits()).eq(expected
+                    .next()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_bits())));
+                Ok(())
+            },
+        )?;
+        eprintln!("nodes={} {stats:?} elapsed={:?}", hops + 1, now.elapsed());
+        assert_eq!(stats.chunks, 8);
+        assert!(expected.next().is_none());
+        Ok(())
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn quic_loopback() -> Result<()> {
-        use crate::wire::{endpoint, Network, ALPN};
-        let a = endpoint(&Network::Local).await?;
+        use crate::wire::{endpoint, Network};
         let b = endpoint(&Network::Local).await?;
-        let pin = a.id();
+        let key = iroh::SecretKey::generate();
+        let pin = key.public();
         let addr = b.addr();
+        let peer = format!(
+            "{}@{}",
+            addr.id,
+            addr.ip_addrs().next().ok_or("missing address")?
+        );
         let server = tokio::spawn(async move {
             let conn = b.accept().await.unwrap().await.unwrap();
             let mut node = Node(Stage::new(1..2).unwrap());
             let _ = quic::serve(conn, pin, b"fixture", tag(), &mut node).await;
             node.0.pos()
         });
-        let conn = a.connect(addr.clone(), ALPN).await?;
-        let stream = Stream::quic(vec![(conn, addr.id)], &[1, 2], b"fixture").await?;
-        let traffic = tokio::task::spawn_blocking(move || {
-            let mut input = (0..2).map(|i| Chunk {
-                shape: Shape {
-                    epoch: 2,
-                    position: i * 4,
-                    start: 1,
-                    end: 2,
-                    rows: 4,
-                    width: D as u32,
-                },
-                values: vec![1.; 4 * D],
-            });
-            stream.run(
-                tag(),
-                &AtomicBool::new(false),
-                || Ok(input.next()),
-                |c| {
-                    assert_eq!(c.values.len(), 4 * D);
-                    Ok(())
-                },
-            )
+        tokio::task::spawn_blocking(move || {
+            let dir = tempfile::tempdir()?;
+            let file = dir.path().join("key");
+            std::fs::write(&file, key.to_bytes())?;
+            let args = [
+                "--transport",
+                "quic",
+                "--bind",
+                "127.0.0.1:0",
+                "--key",
+                file.to_str().unwrap(),
+            ]
+            .map(String::from);
+            let links = cli::connect(&args, &peer, &[1, 2], b"fixture")?;
+            compare(links.stream, 1, &[1, 2], vec![Node(Stage::new(1..2)?)])
         })
         .await??;
-        assert_eq!(traffic.chunks, 2);
-        a.close().await;
-        assert_eq!(server.await?, 8);
+        assert_eq!(server.await?, 128);
         Ok(())
     }
     #[test]

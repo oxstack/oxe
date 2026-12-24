@@ -32,73 +32,11 @@ fn winner(stage: &ModelStage, logits: &[f32]) -> Result<u32> {
     }
     Ok(real::winner(row))
 }
-/// A single session per connection. A dropped link invalidates every
-/// tentative row, including a previously successful hop in a failed chain.
-struct Shard {
-    stage: ModelStage,
-    tag: oxe_mesh::fleet::Tag,
-    format: Option<Format>,
-}
-impl Worker for Shard {
-    fn prefill_v2(&mut self, tag: oxe_mesh::fleet::Tag, c: prefill::Chunk) -> Result<Vec<f32>> {
-        let s = c.shape;
-        if self.format.is_some()
-            || tag != self.tag
-            || s.position != self.stage.pos() as u64
-            || s.width as usize != self.stage.hidden_width()
-            || self.stage.memory().layers != (s.start as usize..s.end as usize)
-        {
-            return Err("prefill identity, layer range or position mismatch".into());
-        }
-        self.stage.hidden(c.values)
-    }
-    fn on_authenticated(&mut self) -> Result<()> {
-        self.stage.rewind(0)
-    }
-
-    fn forward(&mut self, tag: oxe_mesh::fleet::Tag, q: &HiddenSlab) -> Result<TensorSlab> {
-        let range = self.stage.memory().layers;
-        if self.tag != tag
-            || self.format != Some(q.hidden.format)
-            || range != (q.start as usize..q.end as usize)
-            || q.position != self.stage.pos() as u64
-            || q.hidden.words.len() != self.stage.hidden_width()
-        {
-            return Err("pipeline identity, range, width or position mismatch".into());
-        }
-        let y = self.stage.hidden(q.hidden.values().collect())?;
-        Ok(pack(q.hidden.format, y))
-    }
-}
-fn pipeline_tag(args: &[String]) -> Result<(oxe_mesh::fleet::Tag, Option<Format>)> {
-    use oxe_mesh::fleet::{BackendIdentity, Tag};
-    let get = |key: &str| {
-        args.windows(2)
-            .find(|a| a[0] == key)
-            .map(|a| a[1].as_str())
-            .ok_or_else(|| format!("missing {key}"))
-    };
-    let tag = Tag {
-        session: get("--session")?.parse()?,
-        epoch: get("--epoch")?.parse()?,
-        identity: BackendIdentity {
-            backend: get("--backend")?.parse()?,
-            kv_layout: get("--kv-layout")?.parse()?,
-            arithmetic: get("--arithmetic")?.parse()?,
-        },
-        fast_taint_pos: get("--taint")?.parse()?,
-    };
-    let precision = match get("--precision")? {
-        "fp16" => Some(Format::Fp16),
-        "bf16" => Some(Format::Bf16),
-        "a8" => None,
-        _ => return Err("invalid precision".into()),
-    };
-    Ok((tag, precision))
-}
-
+#[cfg(test)]
+use prefill::cli::Shard;
+use prefill::cli::{self, pack, pipeline_tag};
 fn pipeline_v2(args: &[String], path: &Path) -> Result<()> {
-    use prefill::{Chunk, Shape, Stream};
+    use prefill::{Chunk, Shape};
     let get = |key: &str| {
         args.windows(2)
             .find(|p| p[0] == key)
@@ -111,11 +49,8 @@ fn pipeline_v2(args: &[String], path: &Path) -> Result<()> {
         .split(',')
         .map(str::parse)
         .collect::<std::result::Result<Vec<u32>, _>>()?;
-    let peers = get("--peers")?
-        .split(',')
-        .map(str::parse)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let stream = Stream::connect(&peers, &cuts, secret.as_bytes(), Duration::from_secs(10))?;
+    let links = cli::connect(args, get("--peers")?, &cuts, secret.as_bytes())?;
+    let stream = links.stream;
     let total = real::layer_count(path)?;
     let end = cuts[cuts.len() - 1] as usize;
     let chunk = get("--chunk").unwrap_or("16").parse::<usize>()?;
@@ -270,16 +205,6 @@ impl Worker for Negative<'_> {
         Ok(slab)
     }
 }
-fn pack(format: Format, values: Vec<f32>) -> TensorSlab {
-    let words = values
-        .into_iter()
-        .map(|v| match format {
-            Format::Fp16 => half::f16::from_f32(v).to_bits(),
-            Format::Bf16 => half::bf16::from_f32(v).to_bits(),
-        })
-        .collect();
-    TensorSlab { format, words }
-}
 fn listen(listener: TcpListener, secret: &[u8], mut worker: impl Worker) -> Result<()> {
     for incoming in listener.incoming() {
         match incoming {
@@ -321,8 +246,14 @@ pub fn run(args: &[String]) -> Result<()> {
             .ok_or_else(|| format!("missing {name}"))
     };
     if args.iter().any(|s| s == "--help") {
-        println!("oxe mesh-pipeline --model PATH --bounds A,B,C,D --peers ADDR,ADDR,ADDR --tokens IDS [identity flags]\noxe mesh-worker --layers A..B --listen ADDR --model PATH [identity flags]\nIdentity flags: --session N --epoch N --taint N --backend N --kv-layout N --arithmetic N --precision fp16|bf16|a8 (experimental a8 takes one or more peers, one extra boundary and --chunk 1..16)\noxe mesh-worker --listen ADDR --model PATH\noxe mesh-worker --listen ADDR --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE\noxe mesh-verify --model PATH --tokens IDS --budget N\noxe mesh-cfg --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE --positive FILE --latent FILE --precision fp16|bf16 --step N --guidance G --output FILE");
+        println!("oxe mesh-pipeline --model PATH --bounds A,B,C,D --peers ADDR,ADDR,ADDR --tokens IDS [identity flags]\noxe mesh-worker --layers A..B --listen ADDR --model PATH [identity flags]\nA8 transport: --transport tcp|quic (QUIC needs --key FILE and worker --pin ID or pipeline --peers ID@ADDR,...)\nIdentity flags: --session N --epoch N --taint N --backend N --kv-layout N --arithmetic N --precision fp16|bf16|a8 (experimental a8 takes one or more peers, one extra boundary and --chunk 1..16)\noxe mesh-worker --listen ADDR --model PATH\noxe mesh-worker --listen ADDR --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE\noxe mesh-verify --model PATH --tokens IDS --budget N\noxe mesh-cfg --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE --positive FILE --latent FILE --precision fp16|bf16 --step N --guidance G --output FILE");
         return Ok(());
+    }
+    if cli::quic_requested(args)?
+        && (!args.iter().any(|s| s == "--layers") && args[0] != "mesh-pipeline"
+            || arg("--precision")? != "a8")
+    {
+        return Err("QUIC requires an A8 layer worker or pipeline".into());
     }
     if args[0] == "mesh-pipeline" {
         return pipeline(args, Path::new(arg("--model")?));
@@ -440,23 +371,10 @@ pub fn run(args: &[String]) -> Result<()> {
         if args[0] == "mesh-cfg" {
             return Err("missing --cfg-model".into());
         }
-        let (listener, secret) = listener()?;
         if args.iter().any(|s| s == "--layers") {
-            let (start, end) = arg("--layers")?
-                .split_once("..")
-                .ok_or("expected START..END")?;
-            let range = start.parse::<usize>()?..end.parse::<usize>()?;
-            let path = Path::new(arg("--model")?);
-            if range.start == 0 || range.is_empty() || range.end >= real::layer_count(path)? {
-                return Err("expected interior layers".into());
-            }
-            let (tag, format) = pipeline_tag(args)?;
-            let stage = ModelStage::open(path, range, false)?;
-            if !stage.single_pass() {
-                return Err("looped stage unsupported".into());
-            }
-            return listen(listener, secret.as_bytes(), Shard { stage, tag, format });
+            return cli::worker(args);
         }
+        let (listener, secret) = listener()?;
         listen(
             listener,
             secret.as_bytes(),

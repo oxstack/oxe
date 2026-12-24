@@ -1843,8 +1843,14 @@ impl std::ops::Deref for LaneScore {
     }
 }
 
+struct FitqOverlay {
+    folder: std::sync::Arc<fitq::container_v2::Folder>,
+    up: Vec<Option<(usize, String)>>,
+}
+
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
+    fitq2: Option<FitqOverlay>,
     router_high: std::collections::HashMap<usize, std::sync::Arc<Vec<u16>>>,
     pld: bool,
     peaks: std::sync::Mutex<Option<(usize, [i32; 3])>>,
@@ -3320,6 +3326,7 @@ impl<'a> Engine<'a> {
             pend_parents: std::array::from_fn(|_| AtomicI32::new(-1)),
             last_verify_drop_layer: AtomicUsize::new(plan.desc.n_layer),
             relax_delta: 0.0,
+            fitq2: None,
             gap_lock: 0.0,
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
@@ -9210,9 +9217,57 @@ impl<'a> Engine<'a> {
         ts.acts.ok[0] = true;
     }
 
+    pub fn attach_fitq2(
+        &mut self,
+        folder: std::sync::Arc<fitq::container_v2::Folder>,
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "aarch64")]
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return Err("FITQ2 requires dotprod".into());
+        }
+        if !cfg!(target_arch = "aarch64") {
+            return Err("FITQ2 requires ARM64".into());
+        }
+        let mut up = vec![None; self.plan.desc.n_layer];
+        for (l, slot) in up.iter_mut().enumerate() {
+            let name = format!("blk.{l}.ffn_up.weight");
+            if let Some(p) = folder.plan(&name) {
+                if p.k != self.plan.desc.n_embd
+                    || p.n != self.plan.desc.ff_dense
+                    || p.k > 131072
+                    || !p.k.is_multiple_of(128)
+                    || p.n.checked_mul(p.k).is_none_or(|v| v > 1 << 26)
+                {
+                    return Err("incompatible FITQ2 dense projection".into());
+                }
+                let index = folder.shard_for(&name).ok_or("missing FITQ2 record")?;
+                folder
+                    .mapped(index)
+                    .ok_or("missing FITQ2 shard")?
+                    .projection(&name)
+                    .map_err(|e| e.to_string())?;
+                *slot = Some((index, name));
+            }
+        }
+        self.fitq2 = Some(FitqOverlay { folder, up });
+        Ok(())
+    }
+    fn fast_up(&self, l: usize, lanes: usize) -> Option<fitq::cpu::Projection<'_>> {
+        let overlay = self.fitq2.as_ref()?;
+        // Fixed-target speculative replay can retain router pruning with zero relaxation.
+        if self.relax_delta <= 0. || lanes > 16 || !self.cpu_projection_available() {
+            return None;
+        }
+        let (index, name) = overlay.up.get(l)?.as_ref()?;
+        overlay.folder.mapped(*index)?.projection(name).ok()
+    }
+
     // The mixer publishes its projection without the residual only when
     // every worker will consume it into private xin before the dense down.
     fn defer_dense_add(&self, l: usize, lanes: usize) -> bool {
+        if self.fast_up(l, lanes).is_some() {
+            return false;
+        }
         #[cfg(feature = "npu-prefill")]
         if self.plan.desc.arch == "minicpm5_moe" && self.verifying_on_npu.load(Relaxed) {
             return false;
@@ -15375,7 +15430,8 @@ impl<'a> Engine<'a> {
             self.wave5_norm(tss, wid, true, [f.gate, f.up, f.down]);
             return;
         }
-        let fused = matches!(&self.layer(l).ffn, Ffn::Dense(f)
+        let fused = self.fast_up(l, tss.len()).is_none()
+            && matches!(&self.layer(l).ffn, Ffn::Dense(f)
             if self.only_q8k(self.w(f.gate)) && self.only_q8k(self.w(f.up)));
         let done = if fused {
             self.norm_lanes(tss, wid, true)
@@ -15422,7 +15478,8 @@ impl<'a> Engine<'a> {
         };
         let (wg, wu) = (*self.w(f.gate), *self.w(f.up));
         let n = rows.len();
-        if let Some(sidecar) = &self.ws.sidecar {
+        let overlay = self.fast_up(l, tss.len());
+        if let (None, Some(sidecar)) = (&overlay, &self.ws.sidecar) {
             let lanes = tss.len();
             if self.only_q8k(&wg)
                 && self.only_q8k(&wu)
@@ -15458,14 +15515,46 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.mv_xn_pair(
-            tss,
-            &wg,
-            &wu,
-            rows.clone(),
-            |_, ts| ts.g.as_mut_ptr(),
-            |_, ts| ts.u.as_mut_ptr(),
-        );
+        if let Some(up) = overlay {
+            use fitq::{activation::Activation128, cpu::Backend};
+            self.mv_xn_lanes(tss, &wg, 0, rows.clone(), |_, ts| ts.g.as_mut_ptr());
+            let k = up.plan.k;
+            let lanes = tss.len();
+            let x: Vec<_> = tss
+                .iter()
+                .flat_map(|ts| ts.xn[..k].iter().copied())
+                .collect();
+            let mut a = vec![
+                Activation128 {
+                    q: [0; 128],
+                    scale: 1.,
+                    sum: 0
+                };
+                lanes * k / 128
+            ];
+            let mut output = vec![0.; lanes * n];
+            // Encoder uses an unsigned FWHT (all sign bits clear).
+            let signs = vec![0; k / 8];
+            let result = Activation128::prepare_rows(&x, k, Some(&signs), &mut a)
+                .and_then(|()| up.project_range(rows.start, n, &a, &mut output, Backend::Auto));
+            if result.is_ok() {
+                for (ts, y) in tss.iter_mut().zip(output.chunks_exact(n)) {
+                    ts.u[..n].copy_from_slice(y)
+                }
+            } else {
+                fitq::counters::record_fallback();
+                self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
+            }
+        } else {
+            self.mv_xn_pair(
+                tss,
+                &wg,
+                &wu,
+                rows.clone(),
+                |_, ts| ts.g.as_mut_ptr(),
+                |_, ts| ts.u.as_mut_ptr(),
+            );
+        }
         let at = self.w(f.down).qtype().act();
         let blk = at.bytes(QK_K);
         for (ln, ts) in tss.iter_mut().enumerate() {

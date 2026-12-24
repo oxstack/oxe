@@ -14,6 +14,7 @@ path = "src/main.rs"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dependencies]
+fitq = { path = "../fitq" }
 sha2.workspace = true
 oxe-speculator = { path = "../oxe-speculator" }
 oxe-mesh = { path = "../oxe-mesh" }

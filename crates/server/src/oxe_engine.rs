@@ -3546,6 +3546,12 @@ impl OxeEngine {
 }
 
 impl Engine for OxeEngine {
+    fn attach_fitq2(
+        &mut self,
+        folder: std::sync::Arc<fitq::container_v2::Folder>,
+    ) -> std::result::Result<(), String> {
+        self.eng.attach_fitq2(folder)
+    }
     type Snapshot = OxeSnapshot;
 
     fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {

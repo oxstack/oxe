@@ -120,6 +120,7 @@ pub struct Config {
 }
 
 pub struct State<E: Engine> {
+    pub fitq2: Option<Arc<fitq::container_v2::Folder>>,
     pub prompt_cache: bool,
     pub cfg: Config,
     safetensors: bool,
@@ -306,7 +307,14 @@ impl<E: Engine> State<E> {
         } else if batch.handles_engine::<E>() && batch.is_explicit() && !fair.is_explicit() {
             fair.set_quantum_ms(0);
         }
+        let mode = std::env::var("OXE_FITQ2").unwrap_or_else(|_| "off".into());
+        let fitq2 = crate::fitq_sidecar::discover(cfg.model_path.as_ref(), &mode)
+            .map_err(|e| e.to_string())?;
+        if let Some(folder) = &fitq2 {
+            worker.engine.attach_fitq2(folder.clone())?;
+        }
         Ok(State {
+            fitq2,
             prompt_cache: true,
             safetensors: std::path::Path::new(&cfg.model_path).is_dir(),
             diag,
@@ -655,6 +663,8 @@ impl<E: Engine> State<E> {
             "eos_token": self.tmpl.as_ref().map(|t| t.eos_token.clone()).unwrap_or_default(),
             "build_info": self.cfg.fingerprint,
             "is_sleeping": false,
+            "fitq2_attached":self.fitq2.is_some(),
+            "fitq_scalar_fallbacks":fitq::counters::scalar_fallbacks(),
             "engine_status": self.cfg.engine_status.clone().unwrap_or(Json::Null),
             // v0.2.0: the request hints this server implements (a client sends H4 / H6 only when listed)
             // `sampling`: the OpenAI sampler fields this server applies (others are refused or ignored)

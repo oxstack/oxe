@@ -14,6 +14,9 @@ mod validate;
 pub mod counters {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SCALAR_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+    pub fn record_fallback() {
+        SCALAR_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn scalar_fallbacks() -> u64 {
         SCALAR_FALLBACKS.load(Ordering::Relaxed)
     }

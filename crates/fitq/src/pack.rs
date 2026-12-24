@@ -8,7 +8,11 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Clone, Copy)]
 struct PathState {
@@ -123,6 +127,7 @@ pub struct Packed {
     pub streams: Vec<u8>,
     pub k: usize,
     pub sqnr: f64,
+    pub kl: f64,
 }
 /// Diagonal is expressed in the rotated input basis.
 pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Packed> {
@@ -148,7 +153,7 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
     let n = w.len() / k;
     let mut scales = Vec::with_capacity(n);
     let mut streams = vec![0; w.len() / 256 * c.tile_bytes];
-    let (mut power, mut error) = (0f64, 0f64);
+    let (mut power, mut error, mut kl) = (0f64, 0f64, 0f64);
     // Each worker owns a row stripe. Bound rotated scratch to 32 MiB and
     // reduce in source order so promotion does not depend on core count.
     let jobs = std::thread::available_parallelism()
@@ -164,6 +169,7 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
         }
         power += stripe.power;
         error += stripe.error;
+        kl += stripe.kl;
     };
     for (batch, rows) in w.chunks(k * 16 * jobs).enumerate() {
         if jobs == 1 {
@@ -189,6 +195,7 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
         k,
         scales,
         streams,
+        kl: kl / (w.len() / 16) as f64,
         sqnr: 10. * (power.max(1e-200) / error.max(1e-200)).log10(),
     })
 }
@@ -198,12 +205,13 @@ struct Stripe {
     streams: Vec<u8>,
     power: f64,
     error: f64,
+    kl: f64,
 }
 fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Stripe> {
     let c = id.spec();
     let mut scales = Vec::with_capacity(16);
     let mut streams = Vec::with_capacity(k / 16 * c.tile_bytes);
-    let (mut power, mut error) = (0., 0.);
+    let (mut power, mut error, mut kl) = (0., 0., 0.);
 
     let mut rotated: Vec<_> = block.iter().map(|&x| x as f64).collect();
     rotation::hadamard(&mut rotated, 128)?;
@@ -224,7 +232,34 @@ fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Resu
         });
         let bytes = tile(c, &target, &weights);
         streams.extend_from_slice(&bytes);
-        for (i, q) in reference::decode(id, &bytes, 256)?.into_iter().enumerate() {
+        let decoded = reference::decode(id, &bytes, 256)?;
+        // Mean KL across rotated one-hot inputs within each 16-row stripe.
+        for col in 0..16 {
+            let logits = |reconstructed: bool| {
+                let mut v: [f64; 16] = std::array::from_fn(|row| {
+                    let i = row * 16 + col;
+                    let y = if reconstructed {
+                        decoded[i] as f64 - c.centre as f64
+                    } else {
+                        target[i]
+                    };
+                    y * scales[row] as f64 * c.unit as f64
+                });
+                let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                for x in &mut v {
+                    *x -= max
+                }
+                let z = v.iter().map(|x| x.exp()).sum::<f64>().ln();
+                v.map(|x| x - z)
+            };
+            kl += logits(false)
+                .into_iter()
+                .zip(logits(true))
+                .map(|(a, b)| a.exp() * (a - b))
+                .sum::<f64>()
+                .max(0.);
+        }
+        for (i, q) in decoded.into_iter().enumerate() {
             let u = scales[i / 16] as f64 * c.unit as f64;
             power += (target[i] * u).powi(2);
             error += ((target[i] + c.centre as f64 - q as f64) * u).powi(2);
@@ -235,6 +270,7 @@ fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Resu
         streams,
         power,
         error,
+        kl,
     })
 }
 const BASE: usize = 256 << 10;
@@ -246,10 +282,27 @@ struct Pending {
     group: &'static str,
     header_budget: usize,
 }
+static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
 pub struct Writer<'a> {
     dir: &'a Path,
+    stage: PathBuf,
+    committed: bool,
     root: Value,
     pending: Option<Pending>,
+    gate: Option<f64>,
+}
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.pending = None;
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.stage);
+        }
+    }
 }
 impl Writer<'_> {
     fn flush(&mut self) -> Result<()> {
@@ -269,8 +322,9 @@ impl Writer<'_> {
         p.file.rewind()?;
         p.file.write_all(&buf)?;
         p.file.set_len(size as u64)?;
+        p.file.sync_all()?;
         drop(p.file);
-        let digest = sha(&map(&self.dir.join(&p.name))?);
+        let digest = sha(&map(&self.stage.join(&p.name))?);
         self.root["meta"]["shards"]
             .as_array_mut()
             .unwrap()
@@ -311,7 +365,7 @@ impl Writer<'_> {
         check(idx < 65536)?;
         if self.pending.is_none() {
             let name = format!("model-{idx:06}.safetensors");
-            let mut file = fs::File::create_new(self.dir.join(&name))?;
+            let mut file = fs::File::create_new(self.stage.join(&name))?;
             file.seek(SeekFrom::Start(BASE as u64))?;
             self.pending = Some(Pending {
                 file,
@@ -345,6 +399,27 @@ impl Writer<'_> {
         self.root["tensors"][name] = r;
         Ok(())
     }
+    /// Sidecars reference all untouched bytes in the immutable source GGUF.
+    pub fn sidecar(&mut self, digest: &str, gate: f64) -> Result<()> {
+        check(gate.is_finite() && digest.len() == 64)?;
+        self.gate = Some(gate);
+        self.root["meta"]["source_sha256"] = json!(digest);
+        self.root["meta"]["sqnr_gate_db"] = json!(gate);
+        self.root["meta"]["quality"] = json!({});
+        // A digest record keeps even an all-original overlay a valid v2 folder.
+        self.add(
+            "fitq_source",
+            json!({"kind":"exact","dtype":"U8","shape":[64],"layer":-1,"role":"core"}),
+            &[("data", "U8", vec![64], digest.as_bytes())],
+        )
+    }
+    pub fn original(&mut self, name: &str) -> Result<()> {
+        check(self.gate.is_some() && name.len() <= 512)?;
+        let q = &mut self.root["meta"]["quality"];
+        check(q.get(name).is_none() && q.as_object().is_some_and(|m| m.len() < 65536))?;
+        q[name] = json!({"source":"gguf","sqnr_db":null,"kl":null});
+        Ok(())
+    }
     pub fn tensor(
         &mut self,
         name: &str,
@@ -354,6 +429,9 @@ impl Writer<'_> {
         h: Option<&[f32]>,
     ) -> Result<()> {
         check(dims.len() <= 64 && !dims.contains(&0) && bytes(dt, &dims)? == raw.len())?;
+        if self.gate.is_some() {
+            self.original(name)?;
+        }
         let layer = name
             .split('.')
             .skip_while(|s| !matches!(*s, "layers" | "blk"))
@@ -394,7 +472,13 @@ impl Writer<'_> {
                 for id in [CodeId::Fq3p5, CodeId::Fq4, CodeId::Fq6] {
                     let p = encode(&w, k, id, h)?;
                     eprintln!("{name} {} SQNR {:.4} dB", id.name(), p.sqnr);
-                    if p.sqnr < 22. {
+                    if let Some(gate) = self.gate {
+                        let packed = p.sqnr >= gate;
+                        self.root["meta"]["quality"][name] = json!({"source":if packed{"fq3p5"}else{"gguf"},"sqnr_db":p.sqnr,"kl":p.kl});
+                        if !packed {
+                            return Ok(());
+                        }
+                    } else if p.sqnr < 22. {
                         continue;
                     }
                     let signs = format!("fitq_signs.{k}");
@@ -405,6 +489,9 @@ impl Writer<'_> {
                     return self.add(name,json!({"kind":"packed","code":id.name(),"shape":dims,"layer":layer,"role":"core","effort":"4","tile_order":"input_major","rot_in":128,"rot_out":1,"sign_in":signs}),&[("s_row","F32",vec![n],&scales),("streams","U32",vec![k/16,n/16,id.spec().tile_bytes/4],&p.streams)]);
                 }
             }
+        }
+        if self.gate.is_some() {
+            return Ok(());
         }
         self.add(
             name,
@@ -463,27 +550,81 @@ pub fn pack_file(model: &Path, hessian: Option<&Path>, out: &Path) -> Result<()>
 }
 impl<'a> Writer<'a> {
     pub fn new(out: &'a Path) -> Result<Self> {
-        fs::create_dir(out)?;
+        if out.try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "FITQ output directory already exists",
+            ));
+        }
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = out
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("fitq");
+        let pid = std::process::id();
+        let mut stage = None;
+        for _ in 0..64 {
+            let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+            let cand = parent.join(format!(".{stem}.fitq-stage.{pid}.{nonce}"));
+            match fs::create_dir(&cand) {
+                Ok(()) => {
+                    stage = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let stage = stage.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate FITQ staging directory",
+            )
+        })?;
         Ok(Writer {
             dir: out,
+            stage,
+            committed: false,
             pending: None,
+            gate: None,
             root: json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"names":{"layers":"model.layers","head":"lm_head","embedding":"model.embed_tokens","experts":"experts"},"snapshot":"2.0","a8_block_size":128,"shards":[],"tensor_sha256":{}},"tensors":{}}),
         })
     }
     pub fn finish(mut self) -> Result<()> {
         self.flush()?;
-        let mut root = self.root;
+        let mut root = self.root.take();
         root["meta"]["weights_sha256"] = json!(identity(&root, true)?);
         root["meta"]["signature"] = json!("0".repeat(64));
         root["meta"]["signature"] = json!(sha(canon(&root).as_bytes()));
         let manifest = canon(&root);
         header(manifest.as_bytes(), true)?;
         use std::io::Write;
-        let out = self.dir;
-        fs::File::create_new(out.join("fitq_manifest.json"))?.write_all(manifest.as_bytes())?;
-        let folder = crate::container_v2::Folder::open(out)?;
+        let mut mf = fs::File::create_new(self.stage.join("fitq_manifest.json"))?;
+        mf.write_all(manifest.as_bytes())?;
+        mf.sync_all()?;
+        drop(mf);
+        let folder = crate::container_v2::Folder::open(&self.stage)?;
         for i in 0..root["meta"]["shards"].as_array().unwrap().len() {
             folder.load(i)?;
+        }
+        drop(folder);
+        sync_dir(&self.stage)?;
+        if self.dir.try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "FITQ output directory already exists",
+            ));
+        }
+        fs::rename(&self.stage, self.dir)?;
+        self.committed = true;
+        if let Some(parent) = self.dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent)?;
+        } else {
+            sync_dir(Path::new("."))?;
         }
         Ok(())
     }
@@ -532,7 +673,7 @@ mod tests {
         out
     }
     fn softmax(x: &[f64], j: usize) -> Vec<f64> {
-        let mut y: Vec<_> = x.chunks_exact(128).map(|r| r[j].exp()).collect();
+        let mut y: Vec<_> = x.as_chunks::<128>().0.iter().map(|r| r[j].exp()).collect();
         let sum = y.iter().sum::<f64>();
         for v in &mut y {
             *v /= sum;
@@ -554,8 +695,8 @@ mod tests {
             let mut kl = 0.;
             let mut signal = 0.;
             let mut error = 0.;
-            for j in 0..128 {
-                let weight = h[j] as f64;
+            for (j, &hj) in h.iter().enumerate() {
+                let weight = hj as f64;
                 for (a, b) in softmax(&original, j).iter().zip(softmax(&x, j)) {
                     kl += weight * a * (a / b).ln();
                 }
@@ -690,7 +831,7 @@ mod tests {
             p.projection().project(&[a], &mut y, Backend::Sdot).unwrap();
             p.projection().project(&[a], &mut z, Backend::I8mm).unwrap();
             assert_eq!(y.map(f32::to_bits), z.map(f32::to_bits));
-            for (row, v) in decode(&p).chunks_exact(128).zip(y) {
+            for (row, v) in decode(&p).as_chunks::<128>().0.iter().zip(y) {
                 let expected = row
                     .iter()
                     .zip(a.q)

@@ -23,6 +23,7 @@ pub mod fair;
     any(target_arch = "aarch64", feature = "fitq-testkit")
 ))]
 pub mod fitq_engine;
+pub mod fitq_sidecar;
 #[cfg(feature = "flash")]
 pub mod flash_engine;
 pub mod flash_switches;

@@ -162,6 +162,8 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 | `OXE_FORGE_DISPATCH` | kernels-sys/src/forge.rs | `off` (default), `auto`, `on` | Read once. Auto requires matching Apple or Oryon build and CPU. On forces supported ARM64 shapes. Overrides legacy OXE_FORGE_KERNELS. | experiment |
 | `OXE_FORGE_KERNELS` | kernels-sys/src/forge.rs | `off` (default), `on` | Opt into exact-shape ARM64 projection kernels. Read once at first projection. | experiment |
 | `OXE_DRAFT_QUANT` | model/src/dflash.rs | off (default), fq3p5 | Experimental ARM64 dotprod DFlash2 and DSpark CPU draft block projections only. Repack at load. Target verification is unchanged. | experiment |
+| `OXE_FITQ2` | server/src/fitq_sidecar.rs | off (default), auto, on | Validate adjacent .fitq2 directory against GGUF. Auto permits absence, on requires attachment. Strict retains source weights. | experiment |
+| `OXE_MESH_TRANSPORT` | oxe-mesh/src/peer/prefill/cli.rs | tcp (default), quic | OXF2 A8 layer worker and pipeline. Explicit --transport wins. QUIC requires pinned peers. | experiment |
 | `OXE_EXPERT_SLRU` | server/src/flash_engine.rs, qwen4exp/src/fitq_experts.rs | 0 (default), 1 | Select segmented LRU and route-only batched prefetch in Flash. Streamed FITQ reserves half the existing hot budget for bounded demand slabs. | experiment |
 | `OXE_FORGE_PROFILE` | kernels-sys/build.rs | apple, oryon | Build profile, defaults to apple on Darwin and oryon elsewhere. | build |
 | `OXE_HETERO_PREFILL` | model/src/engine.rs | off (default), on | Opt into history-aware DualPipe staging on eligible Vulkan + HMX prefills. Auto attention leaves HMX for projections. Explicit attention modes and device limits still apply. | experiment |

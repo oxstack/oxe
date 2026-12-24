@@ -220,6 +220,12 @@ pub struct PrefixHit {
 }
 
 pub trait Engine: Send + 'static {
+    fn attach_fitq2(
+        &mut self,
+        _folder: std::sync::Arc<fitq::container_v2::Folder>,
+    ) -> std::result::Result<(), String> {
+        Err("FITQ2 GGUF overlay unsupported by selected engine".into())
+    }
     /// Opaque saved state at one position (recurrent state + position; KV is kept in place).
     type Snapshot: Send + 'static;
 
