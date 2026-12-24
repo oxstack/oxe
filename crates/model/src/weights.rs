@@ -1195,7 +1195,7 @@ pub(crate) struct Sidecar {
 // Switching on every small/large step would repeatedly discard and refault
 // both mappings. The X1 resident kernels win above these continuous ranges
 // (see docs/lab-notes/X-ELITE-WAVE7-OXE2-LIVE.md).
-fn is_x1_elite(compatible: &[u8]) -> bool {
+pub(crate) fn is_x1_elite(compatible: &[u8]) -> bool {
     compatible.split(|&b| b == 0).any(|s| s == b"qcom,x1e80100")
 }
 

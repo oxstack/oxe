@@ -12,7 +12,10 @@
 #include <cstdlib>
 #include <cstdint>
 #if defined(__linux__)
+#include <linux/futex.h>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 extern "C" void ggml_vec_silu_f32(const int n, float * y, const float * x);
@@ -43,10 +46,11 @@ struct FuseBarrier {
     };
 
     ClusterSlot clusters[MAX_CLUSTERS];
-    // count and gen on separate 128-byte lines (aliasing sweep: arrivals' RMW on count must not bounce the line the
-    // waiters spin on)
+    // count, gen, and waiters on separate 128-byte lines (aliasing sweep: arrivals' RMW on count must not bounce the
+    // line the waiters spin on)
     alignas(128) std::atomic<int> count{0};
     alignas(128) std::atomic<uint32_t> gen{0};
+    alignas(128) std::atomic<uint32_t> waiters{0};
     alignas(128) std::atomic<int64_t> work_next{0}; // dynamic work-stealing counter (reset after barrier)
 #if defined(__APPLE__) && defined(__aarch64__)
     uint32_t router_route = 0;
@@ -63,18 +67,63 @@ struct FuseBarrier {
 
     int layer_idx = -1;                           // transformer layer index (for layer-adaptive MoE pruning)
 
-    static inline void spin_pause(uint32_t & spins) {
+    static inline void spin_pause() {
 #if defined(__aarch64__)
-        __asm__ __volatile__("isb" ::: "memory");
+        static const bool use_isb = [] {
+            const char * v = std::getenv("OXE_QWEN4_FUSE_ISB");
+            return v && v[0] == '1' && v[1] == 0;
+        }();
+        if (use_isb) {
+            __asm__ __volatile__("isb" ::: "memory");
+        } else {
+            __asm__ __volatile__("yield" ::: "memory");
+        }
 #elif defined(__x86_64__) || defined(__i386__)
         __asm__ __volatile__("pause");
 #endif
-        if ((++spins & 65535u) == 0u) {
+    }
+
+    inline void finish_arrive(uint32_t g) {
+        count.store(0, std::memory_order_relaxed);
+        gen.store(g + 1u, std::memory_order_seq_cst);
 #if defined(__linux__)
-            sched_yield();
-#else
-            std::this_thread::yield();
+        if (waiters.load(std::memory_order_seq_cst) > 0u) {
+            syscall(SYS_futex, reinterpret_cast<uint32_t *>(&gen),
+                    FUTEX_WAKE | FUTEX_PRIVATE_FLAG, INT32_MAX, nullptr, nullptr, 0);
+        }
 #endif
+    }
+
+    inline void wait_generation(uint32_t g) {
+        static const uint32_t cap = []() -> uint32_t {
+            const char * s = std::getenv("OXE_QWEN4_SPINS");
+            if (!s || *s < '0' || *s > '9') return 2048;
+            char * end = nullptr;
+            const auto value = std::strtoul(s, &end, 10);
+            return *end == 0 && value <= 65536 ? uint32_t(value) : 2048u;
+        }();
+        uint32_t spins = 0;
+        while (gen.load(std::memory_order_acquire) == g) {
+            if (spins < cap) {
+                ++spins;
+                spin_pause();
+            } else {
+#if defined(__linux__)
+                waiters.fetch_add(1u, std::memory_order_seq_cst);
+                if (gen.load(std::memory_order_seq_cst) == g) {
+                    syscall(SYS_futex, reinterpret_cast<uint32_t *>(&gen),
+                            FUTEX_WAIT | FUTEX_PRIVATE_FLAG, g, nullptr, nullptr, 0);
+                }
+                waiters.fetch_sub(1u, std::memory_order_relaxed);
+#else
+                if (spins < 4096u) {
+                    ++spins;
+                    std::this_thread::yield();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                }
+#endif
+            }
         }
     }
 
@@ -101,13 +150,9 @@ struct FuseBarrier {
     void wait_flat(int nth) {
         const uint32_t g = gen.load(std::memory_order_acquire);
         if (count.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
-            count.store(0, std::memory_order_relaxed);
-            gen.fetch_add(1, std::memory_order_release);
+            finish_arrive(g);
         } else {
-            uint32_t spins = 0;
-            while (gen.load(std::memory_order_acquire) == g) {
-                spin_pause(spins);
-            }
+            wait_generation(g);
         }
     }
 
@@ -137,15 +182,11 @@ struct FuseBarrier {
         }
         if (is_leader) {
             if (count.fetch_add(1, std::memory_order_acq_rel) + 1 == n_clusters) {
-                count.store(0, std::memory_order_relaxed);
-                gen.fetch_add(1, std::memory_order_release);
+                finish_arrive(g);
                 return;
             }
         }
-        uint32_t spins = 0;
-        while (gen.load(std::memory_order_acquire) == g) {
-            spin_pause(spins);
-        }
+        wait_generation(g);
     }
 };
 

@@ -1446,17 +1446,16 @@ const VK_HYBRID_MIN_N: usize = 256;
 ///
 /// - `h_kv < 2`: returns `None` (cannot split a single KV head).
 /// - `h_kv == 2` (`MiniCPM5`): `Some(1)` (`1 GPU + 1 CPU`).
-/// - `h_kv == 8` (`Nanbeige`): `Some(5)` for `nth <= 8` (8c X Plus), `Some(4)` for `nth > 8`
-///   (12c X Elite).
-/// - General `h_kv >= 2`: `((h_kv * 5) / 8).clamp(1, h_kv - 1)` when `nth <= 8` else
+/// - `h_kv == 8` (`Nanbeige`): `Some(5)` for X Plus, `Some(4)` for X Elite.
+/// - General `h_kv >= 2`: `((h_kv * 5) / 8).clamp(1, h_kv - 1)` on X Plus else
 ///   `(h_kv / 2).clamp(1, h_kv - 1)`.
 #[cfg(test)]
 #[inline]
-pub(crate) fn hybrid_gpu_kvh_split(h_kv: usize, nth: usize) -> Option<usize> {
+pub(crate) fn hybrid_gpu_kvh_split(h_kv: usize, elite: bool) -> Option<usize> {
     if h_kv < 2 {
         return None;
     }
-    let gpu = if nth <= 8 {
+    let gpu = if !elite {
         ((h_kv * 5) / 8).clamp(1, h_kv - 1)
     } else {
         (h_kv / 2).clamp(1, h_kv - 1)
@@ -1480,7 +1479,7 @@ pub(crate) fn single_batch_vk_gpu_kvh(
     h_kv: usize,
     n: usize,
     n_kv: usize,
-    nth: usize,
+    elite: bool,
 ) -> Option<usize> {
     if hd != crate::vk_attn::VK_ATTN_HD || !crate::vk_attn::is_supported_group(group) {
         return None;
@@ -1494,7 +1493,7 @@ pub(crate) fn single_batch_vk_gpu_kvh(
             crate::vk_attn::VkAttnMode::Auto => vk_allow_auto,
         };
     if eligible_hybrid {
-        if let Some(gpu_kvh) = hybrid_gpu_kvh_split(h_kv, nth) {
+        if let Some(gpu_kvh) = hybrid_gpu_kvh_split(h_kv, elite) {
             return Some(gpu_kvh);
         }
     }
@@ -1527,17 +1526,17 @@ pub(crate) enum VkSplitPlan {
 /// Causal attention FLOPs for query row `t` at position `pos0 + t` scale with `(pos0 + t + 1)`, so:
 ///   `W_total = n_q * pos0 + n_q * (n_q + 1) / 2`
 ///   `W_gpu(q) = q * pos0 + q * (q + 1) / 2 = (gpu_permille / 1000) * W_total`.
-/// Default `gpu_permille`: `625` on `<= 8` cores (Adreno X1-45 0.48 TF vs 8c Oryon 0.29 TF ->
-/// 62.3% GPU) and `680` on `> 8` cores (12c X Elite + Adreno X1-85).
+/// Default `gpu_permille`: `625` on X Plus (Adreno X1-45 0.48 TF vs 8c Oryon 0.29 TF ->
+/// 62.3% GPU) and `680` on X Elite (12c X Elite + Adreno X1-85).
 #[inline]
 pub(crate) fn hybrid_gpu_token_split(
     n_q: usize,
     pos0: usize,
-    nth: usize,
+    elite: bool,
     gpu_permille_override: Option<usize>,
 ) -> Option<usize> {
     let permille = gpu_permille_override
-        .unwrap_or(if nth <= 8 { 625 } else { 680 })
+        .unwrap_or(if !elite { 625 } else { 680 })
         .clamp(100, 950);
     hybrid_gpu_token_split_aligned(n_q, pos0, permille, 16)
 }
@@ -1611,7 +1610,7 @@ pub(crate) fn single_batch_vk_split(
             crate::vk_attn::VkAttnMode::Auto => vk_allow_auto,
         };
     if eligible_hybrid {
-        if let Some(q_gpu) = hybrid_gpu_token_split(n, pos0, nth, None) {
+        if let Some(q_gpu) = hybrid_gpu_token_split(n, pos0, is_adreno_x1_85_host(nth), None) {
             return Some(VkSplitPlan::TokenSplit { q_gpu });
         }
     }
@@ -1637,7 +1636,7 @@ fn parse_dual_permille_env(key: &str) -> Option<usize> {
 pub(crate) fn dual_ub_gpu_token_split_with_override(
     n_b: usize,
     pos0_b: usize,
-    nth: usize,
+    elite: bool,
     is_dense_ffn: bool,
     group: usize,
     _is_q8: bool,
@@ -1659,24 +1658,18 @@ pub(crate) fn dual_ub_gpu_token_split_with_override(
     if n_b < VK_HYBRID_MIN_N || pos0_b + n_b < 1536 {
         return None;
     }
-    // Calibrated per GQA/arch for 2-SP X1-45 (<=8c) vs 6-SP X1-85 (>8c):
-    // - MiniCPM5 (MoE / GQA=16): 850 (<=8c) / 900 (>8c) — Oryon is busy with uA MoE, so keeping
+    // Calibrated per GQA/arch for 2-SP X1-45 (X Plus) vs 6-SP X1-85 (X Elite):
+    // - MiniCPM5 (MoE / GQA=16): 850 (X Plus) / 900 (X Elite) — Oryon is busy with uA MoE, so keeping
     //   ~85% of uB attention on Adreno avoids adding serial CPU attention onto the critical path
     //   (empirically 451.2 tok/s / 531.1 tok/s 2K chunk vs 412.1 at 550!).
-    // - Nanbeige (Dense GQA=6):  580 (<=8c) / 680 (>8c) — empirical global optimum (334 / 427 2K).
+    // - Nanbeige (Dense GQA=6):  580 (X Plus) / 680 (X Elite) — empirical global optimum (334 / 427 2K).
     let permille = if !is_dense_ffn || group >= 16 {
-        if nth <= 8 {
+        if !elite {
             850
         } else {
             900
         }
-    } else if is_dense_ffn && group == 6 {
-        if nth <= 8 {
-            580
-        } else {
-            680
-        }
-    } else if nth <= 8 {
+    } else if !elite {
         580
     } else {
         680
@@ -1703,7 +1696,7 @@ pub(crate) fn dual_ub_gpu_token_split(
     dual_ub_gpu_token_split_with_override(
         n_b,
         pos0_b,
-        nth,
+        is_adreno_x1_85_host(nth),
         is_dense_ffn,
         group,
         is_q8,
@@ -1717,7 +1710,7 @@ pub(crate) fn dual_ub_gpu_token_split(
 /// a 2-SP/3-SP Adreno X1-45 SoC (Snapdragon X Plus `qcom,x1p*`).
 /// Returns `Some(true)` for X1-85/X2 class, `Some(false)` for X1-45 class, or `None` when
 /// the device-tree string does not name a known Snapdragon X SKU.
-#[cfg(any(test, all(feature = "npu-prefill", target_os = "linux")))]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn classify_adreno_x1_85_from_dt_compatible(compat: &str) -> Option<bool> {
     for entry in compat.split('\0') {
         let s = entry.trim().to_ascii_lowercase();
@@ -1731,24 +1724,25 @@ pub(crate) fn classify_adreno_x1_85_from_dt_compatible(compat: &str) -> Option<b
     None
 }
 
-/// True when this host has a 6-SP+ high-throughput Adreno GPU (12-core Snapdragon X Elite
+/// Select the wide split only above eight workers, even on X1-85.
+/// The eight-worker team uses the measured narrow split (Snapdragon X Elite
 /// Adreno X1-85 or newer), detected once from `/proc/device-tree/compatible` (`qcom,x1e*` vs
 /// `qcom,x1p*`) with fallback to `nth > 8` when device-tree metadata is unavailable.
-#[cfg(all(feature = "npu-prefill", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[inline]
-pub(crate) fn is_adreno_x1_85_host(nth: usize) -> bool {
+pub fn is_adreno_x1_85_host(nth: usize) -> bool {
     static DT_X1_85: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let dt = *DT_X1_85.get_or_init(|| {
         let bytes = std::fs::read("/proc/device-tree/compatible").ok()?;
         let text = String::from_utf8_lossy(&bytes);
         classify_adreno_x1_85_from_dt_compatible(&text)
     });
-    dt.unwrap_or(nth > 8)
+    nth > 8 && dt.unwrap_or(true)
 }
 
-#[cfg(all(feature = "npu-prefill", target_os = "macos"))]
-pub(crate) fn is_adreno_x1_85_host(_: usize) -> bool {
-    false
+#[cfg(not(target_os = "linux"))]
+pub fn is_adreno_x1_85_host(nth: usize) -> bool {
+    nth > 8
 }
 
 /// Frontier C: Auto-tuned GPU/HMX DualPipe attention policy for `NpuAttnMode::Auto`.
@@ -1814,7 +1808,7 @@ enum DualAttnPlan {
 /// - On MoE (`MiniCPM5`), Oryon CPU is busy with `uA MoE` (`moe_tail` + staging), so `q_cpu_b = 0`:
 ///   - Wave 10A (`!attn_v2`): Adreno runs `70-75%` of `uB` during `uA MoE`, HMX sweeps `25-30%`.
 ///   - Wave 10B (`attn_v2`, `2.23x` faster gated HMX attention: `18.75 ms` for 2048): Adreno takes
-///     `50%` (`<=8c` 2-SP X1-45) / `60%` (`>8c` 6-SP X1-85) so GPU finishes strictly inside `uA MoE`
+///     `50%` (2-SP X1-45) / `60%` (6-SP X1-85) so GPU finishes strictly inside `uA MoE`
 ///     with zero wait while Wave 10B HMX sweeps the remaining `40-50%` in `~5-7 ms`!
 /// - On Dense FFN (`Nanbeige`), Oryon CPU is completely free during `ffn_swiglu_uA` (`~28 ms`),
 ///   so Adreno AND Oryon CPU BOTH run in parallel with `ffn_swiglu_uA` for free, leaving the tail
@@ -1827,7 +1821,7 @@ fn dual_npu_hybrid_splits(
     n_a: usize,
     n_b: usize,
     p0: usize,
-    nth: usize,
+    elite: bool,
     is_dense_ffn: bool,
     group: usize,
     attn_v2: bool,
@@ -1838,23 +1832,23 @@ fn dual_npu_hybrid_splits(
     let is_moe_like = !is_dense_ffn || group >= 16;
     let default_ub_p = if is_moe_like {
         if attn_v2 {
-            if nth <= 8 {
+            if !elite {
                 500
             } else {
                 600
             }
-        } else if nth <= 8 {
+        } else if !elite {
             700
         } else {
             750
         }
     } else if attn_v2 {
-        if nth <= 8 {
+        if !elite {
             350
         } else {
             450
         }
-    } else if nth <= 8 {
+    } else if !elite {
         400
     } else {
         500
@@ -1938,7 +1932,7 @@ fn dual_npu_hybrid_splits(
 pub(crate) fn dual_ua_gpu_token_split_with_override(
     n_a: usize,
     p0: usize,
-    nth: usize,
+    elite: bool,
     is_dense_ffn: bool,
     group: usize,
     is_q8: bool,
@@ -1972,22 +1966,22 @@ pub(crate) fn dual_ua_gpu_token_split_with_override(
     if n_a < VK_HYBRID_MIN_N || p0 + n_a < min_kv_a {
         return None;
     }
-    // Calibrated per GQA/arch for 2-SP X1-45 (<=8c) vs 6-SP X1-85 (>8c):
-    // - MiniCPM5 (MoE / GQA=16): 850 (<=8c) / 900 (>8c)
-    // - Nanbeige (Dense GQA=6):  600 (<=8c) / 720 (>8c)
+    // Calibrated per GQA/arch for 2-SP X1-45 (X Plus) vs 6-SP X1-85 (X Elite):
+    // - MiniCPM5 (MoE / GQA=16): 850 (X Plus) / 900 (X Elite)
+    // - Nanbeige (Dense GQA=6):  600 (X Plus) / 720 (X Elite)
     let permille = if !is_dense_ffn || group >= 16 {
-        if nth <= 8 {
+        if !elite {
             850
         } else {
             900
         }
     } else if is_dense_ffn && group == 6 {
-        if nth <= 8 {
+        if !elite {
             600
         } else {
             720
         }
-    } else if nth <= 8 {
+    } else if !elite {
         640
     } else {
         760
@@ -2014,7 +2008,7 @@ pub(crate) fn dual_ua_gpu_token_split(
     dual_ua_gpu_token_split_with_override(
         n_a,
         p0,
-        nth,
+        is_adreno_x1_85_host(nth),
         is_dense_ffn,
         group,
         is_q8,
@@ -11220,7 +11214,7 @@ impl<'a> Engine<'a> {
                 ) {
                     return DualAttnPlan::Legacy;
                 } else {
-                    // 2-SP Adreno X1-45 (<=8c) MoE, >4K context on 6-SP X1-85, or long-context
+                    // 2-SP Adreno X1-45 (X Plus) MoE, >4K context on 6-SP X1-85, or long-context
                     // Dense FFN: 3-way `Adreno || Oryon || HMX` Hybrid overlaps GPU with HMX FFN!
                     true
                 }
@@ -11232,7 +11226,7 @@ impl<'a> Engine<'a> {
                 n_a,
                 n_b,
                 p0,
-                nth,
+                is_adreno_x1_85_host(nth),
                 is_dense_ffn,
                 nh / nkv,
                 attn_v2,
@@ -17535,120 +17529,121 @@ mod tests {
         use crate::vk_attn::VkAttnMode;
 
         // Core split table: (h_kv, nth) -> gpu_kvh
-        assert_eq!(hybrid_gpu_kvh_split(0, 8), None);
-        assert_eq!(hybrid_gpu_kvh_split(1, 8), None);
-        assert_eq!(hybrid_gpu_kvh_split(2, 8), Some(1));
-        assert_eq!(hybrid_gpu_kvh_split(2, 12), Some(1));
-        assert_eq!(hybrid_gpu_kvh_split(4, 8), Some(2));
-        assert_eq!(hybrid_gpu_kvh_split(4, 12), Some(2));
-        assert_eq!(hybrid_gpu_kvh_split(8, 8), Some(5));
-        assert_eq!(hybrid_gpu_kvh_split(8, 12), Some(4));
+        assert_eq!(hybrid_gpu_kvh_split(0, false), None);
+        assert_eq!(hybrid_gpu_kvh_split(1, false), None);
+        assert_eq!(hybrid_gpu_kvh_split(2, false), Some(1));
+        assert_eq!(hybrid_gpu_kvh_split(2, true), Some(1));
+        assert_eq!(hybrid_gpu_kvh_split(4, false), Some(2));
+        assert_eq!(hybrid_gpu_kvh_split(4, true), Some(2));
+        assert_eq!(hybrid_gpu_kvh_split(8, false), Some(5));
+        assert_eq!(hybrid_gpu_kvh_split(8, true), Some(4));
 
         // Single-batch MiniCPM5 1K (n=983, p0=0 => n_kv=983, H_kv=2, GQA=16) -> 1 GPU + 1 CPU!
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 983, 983, 8),
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 983, 983, false),
             Some(1)
         );
         // MiniCPM5 at exact 512 cutoff -> 1 GPU + 1 CPU.
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 512, 512, 8),
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 512, 512, false),
             Some(1)
         );
         // Short prompt below 512 -> CPU only.
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 256, 256, 8),
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 256, 256, false),
             None
         );
         // Short append n=128 at long context n_kv=2176 -> full GPU (0..2).
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 128, 2176, 8),
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 128, 2176, false),
             Some(2)
         );
         // Nanbeige Pass-1 tail (n=352, p0=2048 => n_kv=2400, H_kv=8, GQA=6) -> 5+3 (8c) / 4+4 (12c).
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 6, 8, 352, 2400, 8),
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 6, 8, 352, 2400, false),
             Some(5)
         );
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 6, 8, 352, 2400, 12),
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 6, 8, 352, 2400, true),
             Some(4)
         );
         // Off / disallowed auto / unsupported shape.
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::Off, true, true, 128, 6, 8, 512, 1024, 8),
+            single_batch_vk_gpu_kvh(VkAttnMode::Off, true, true, 128, 6, 8, 512, 1024, false),
             None
         );
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::Auto, false, true, 128, 6, 8, 512, 1024, 8),
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, false, true, 128, 6, 8, 512, 1024, false),
             None
         );
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::On, false, true, 128, 6, 8, 64, 64, 8),
+            single_batch_vk_gpu_kvh(VkAttnMode::On, false, true, 128, 6, 8, 64, 64, false),
             Some(8)
         );
         assert_eq!(
-            single_batch_vk_gpu_kvh(VkAttnMode::On, false, true, 128, 6, 8, 256, 512, 8),
+            single_batch_vk_gpu_kvh(VkAttnMode::On, false, true, 128, 6, 8, 256, 512, false),
             Some(5)
         );
 
         // DualPipe uA TokenSplit: calibrated for Nanbeige Dense (600/720) & MiniCPM5 MoE (680/800)
         // with 64-row alignment on 64-aligned p0 for lock-free persist_q8 & F16 share_kv.
         let nb_ua_8c =
-            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, false, None)
+            dual_ua_gpu_token_split_with_override(1280, 0, false, true, 6, true, false, None)
                 .expect("Nanbeige 2K 8c uA split");
         assert_eq!(nb_ua_8c % 64, 0);
         assert!((960..=1024).contains(&nb_ua_8c), "nb_ua_8c={nb_ua_8c}");
         let nb_ua_12c =
-            dual_ua_gpu_token_split_with_override(1280, 0, 12, true, 6, true, false, None)
+            dual_ua_gpu_token_split_with_override(1280, 0, true, true, 6, true, false, None)
                 .expect("Nanbeige 2K 12c uA split");
         assert_eq!(nb_ua_12c % 64, 0);
         assert!(nb_ua_12c > nb_ua_8c, "12c X1-85 should take >= 8c X1-45");
-        let nb_ua_1k = dual_ua_gpu_token_split_with_override(512, 0, 8, true, 6, true, false, None)
-            .expect("Nanbeige 1K 8c uA 3-way split");
+        let nb_ua_1k =
+            dual_ua_gpu_token_split_with_override(512, 0, false, true, 6, true, false, None)
+                .expect("Nanbeige 1K 8c uA 3-way split");
         assert_eq!(nb_ua_1k % 64, 0);
         assert_eq!(nb_ua_1k, 384);
         let mc_ua_8c =
-            dual_ua_gpu_token_split_with_override(1152, 0, 8, false, 16, false, false, None)
+            dual_ua_gpu_token_split_with_override(1152, 0, false, false, 16, false, false, None)
                 .expect("MiniCPM5 2K 8c uA split");
         assert_eq!(mc_ua_8c % 64, 0);
         assert_eq!(mc_ua_8c, 1088);
         let mc_ua_12c =
-            dual_ua_gpu_token_split_with_override(1152, 0, 12, false, 16, false, false, None)
+            dual_ua_gpu_token_split_with_override(1152, 0, true, false, 16, false, false, None)
                 .expect("MiniCPM5 2K 12c uA split");
         assert_eq!(mc_ua_12c % 64, 0);
         assert!(mc_ua_12c >= mc_ua_8c);
         // MiniCPM5 1K chunk 1 (p0+n_a < 1024) stays full GPU; chunk 2 (p0=512, n_a=512) splits.
         assert_eq!(
-            dual_ua_gpu_token_split_with_override(576, 0, 8, false, 16, false, false, None),
+            dual_ua_gpu_token_split_with_override(576, 0, false, false, 16, false, false, None),
             None
         );
         let mc_ua_p512 =
-            dual_ua_gpu_token_split_with_override(512, 512, 8, false, 16, false, false, None)
+            dual_ua_gpu_token_split_with_override(512, 512, false, false, 16, false, false, None)
                 .expect("MiniCPM5 chunk2 uA split");
         assert_eq!((512 + mc_ua_p512) % 64, 0);
         // Guards & env overrides: 0 -> Some(0), 1000 -> None, force_vk_dual_cpu -> None.
         assert_eq!(
-            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, true, None),
+            dual_ua_gpu_token_split_with_override(1280, 0, false, true, 6, true, true, None),
             None
         );
         assert_eq!(
-            dual_ua_gpu_token_split_with_override(128, 1024, 8, true, 6, true, false, None),
+            dual_ua_gpu_token_split_with_override(128, 1024, false, true, 6, true, false, None),
             None
         );
         assert_eq!(
-            dual_ua_gpu_token_split_with_override(256, 0, 8, true, 6, true, false, None),
+            dual_ua_gpu_token_split_with_override(256, 0, false, true, 6, true, false, None),
             None
         );
         assert_eq!(
-            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, false, Some(0)),
+            dual_ua_gpu_token_split_with_override(1280, 0, false, true, 6, true, false, Some(0)),
             Some(0)
         );
         assert_eq!(
-            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, false, Some(1000)),
+            dual_ua_gpu_token_split_with_override(1280, 0, false, true, 6, true, false, Some(1000)),
             None
         );
         assert_eq!(
-            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, false, Some(500)),
+            dual_ua_gpu_token_split_with_override(1280, 0, false, true, 6, true, false, Some(500)),
             Some(896)
         );
     }
@@ -17702,7 +17697,7 @@ mod tests {
             let nh = d.n_head;
             let nkv = d.n_head_kv;
             let group = nh / nkv;
-            assert_eq!(hybrid_gpu_kvh_split(nkv, 8), Some(gpu_kvh));
+            assert_eq!(hybrid_gpu_kvh_split(nkv, false), Some(gpu_kvh));
 
             let mk_eng = || {
                 Engine::with_options(
@@ -18018,7 +18013,7 @@ mod tests {
     fn w9_4_token_range_split_balance_and_bit_exact_parity() {
         let _slots = VK_PARITY.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Verify exact causal FLOP balance for MiniCPM5 (H_kv=2) & Nanbeige (H_kv=8) across 1K/2K
-        let q_1k = hybrid_gpu_token_split(1024, 0, 8, None).expect("1K token split");
+        let q_1k = hybrid_gpu_token_split(1024, 0, false, None).expect("1K token split");
         assert_eq!(q_1k % 16, 0);
         // Causal FLOPs: q^2 / n^2 ~= 0.625 => q ~= 0.79 * 1024 ~= 800..816
         assert!(
@@ -18027,7 +18022,7 @@ mod tests {
         );
 
         let q_ub_mc_8c =
-            dual_ub_gpu_token_split_with_override(896, 1152, 8, false, 16, false, false, None)
+            dual_ub_gpu_token_split_with_override(896, 1152, false, false, 16, false, false, None)
                 .expect("MiniCPM5 2K uB 8c token split");
         assert_eq!(q_ub_mc_8c % 16, 0);
         assert!(
@@ -18035,7 +18030,7 @@ mod tests {
             "MiniCPM5 2K uB 8c q_gpu_b={q_ub_mc_8c} out of ~85% FLOP range"
         );
         let q_ub_nb_8c =
-            dual_ub_gpu_token_split_with_override(768, 1280, 8, true, 6, true, false, None)
+            dual_ub_gpu_token_split_with_override(768, 1280, false, true, 6, true, false, None)
                 .expect("Nanbeige 2K uB 8c token split");
         assert_eq!(q_ub_nb_8c % 16, 0);
         assert!(
@@ -18043,23 +18038,32 @@ mod tests {
             "Nanbeige 2K uB 8c q_gpu_b={q_ub_nb_8c} out of ~58% FLOP range"
         );
         let q_ub_nb_12c =
-            dual_ub_gpu_token_split_with_override(768, 1280, 12, true, 6, true, false, None)
+            dual_ub_gpu_token_split_with_override(768, 1280, true, true, 6, true, false, None)
                 .expect("Nanbeige 2K uB 12c token split");
         assert!(q_ub_nb_12c > q_ub_nb_8c);
         // Shorter 1K uB hides under uA FFN -> stays full GPU (`None`)
         assert_eq!(
-            dual_ub_gpu_token_split_with_override(512, 512, 8, false, 16, false, false, None),
+            dual_ub_gpu_token_split_with_override(512, 512, false, false, 16, false, false, None),
             None
         );
         assert_eq!(
-            dual_ub_gpu_token_split_with_override(896, 1152, 8, false, 16, false, false, Some(0)),
+            dual_ub_gpu_token_split_with_override(
+                896,
+                1152,
+                false,
+                false,
+                16,
+                false,
+                false,
+                Some(0)
+            ),
             Some(0)
         );
         assert_eq!(
             dual_ub_gpu_token_split_with_override(
                 896,
                 1152,
-                8,
+                false,
                 false,
                 16,
                 false,
@@ -18100,7 +18104,7 @@ mod tests {
             profile: false,
         };
         let n = 256usize;
-        let q_gpu = hybrid_gpu_token_split(n, n, 8, None).unwrap(); // p0=256, n=256 -> ~176
+        let q_gpu = hybrid_gpu_token_split(n, n, false, None).unwrap(); // p0=256, n=256 -> ~176
         let pass1: Vec<u32> = (0..n).map(|i| ((i * 13 + 5) % 64) as u32).collect();
         let pass2: Vec<u32> = (0..n).map(|i| ((i * 29 + 11) % 64) as u32).collect();
 
@@ -19054,7 +19058,7 @@ mod tests {
     #[test]
     fn hybrid_gqa16_4k_gpu_overlap_overrides() {
         let split =
-            |p| dual_npu_hybrid_splits(2048, 2048, 0, 12, false, 16, true, Some(p), None, None);
+            |p| dual_npu_hybrid_splits(2048, 2048, 0, true, false, 16, true, Some(p), None, None);
         let (qa, qb, cpu_b, cpu_tail) = split(850);
         assert_eq!((qa, cpu_b, cpu_tail), (2048, 0, false));
         assert!(qb > split(600).1 && qb < 2048);
@@ -19069,9 +19073,9 @@ mod tests {
         // Wave 10B (`attn_v2=true`) is 2.23x faster gated HMX attention than Wave 10A,
         // so Adreno gets a smaller `uB` share (finishes inside `uA MoE`) and HMX sweeps more!
         let (_qa_10a_8, qb_10a_8, cb_10a_8, _) =
-            dual_npu_hybrid_splits(1024, 1024, 0, 8, false, 16, false, None, None, None);
+            dual_npu_hybrid_splits(1024, 1024, 0, false, false, 16, false, None, None, None);
         let (_qa_10b_8, qb_10b_8, cb_10b_8, _) =
-            dual_npu_hybrid_splits(1024, 1024, 0, 8, false, 16, true, None, None, None);
+            dual_npu_hybrid_splits(1024, 1024, 0, false, false, 16, true, None, None, None);
         assert_eq!(cb_10a_8, 0);
         assert_eq!(cb_10b_8, 0);
         assert!(
@@ -19080,9 +19084,9 @@ mod tests {
         );
 
         let (_qa_10a_12, qb_10a_12, _, _) =
-            dual_npu_hybrid_splits(1024, 1024, 0, 12, false, 16, false, None, None, None);
+            dual_npu_hybrid_splits(1024, 1024, 0, true, false, 16, false, None, None, None);
         let (_qa_10b_12, qb_10b_12, _, _) =
-            dual_npu_hybrid_splits(1024, 1024, 0, 12, false, 16, true, None, None, None);
+            dual_npu_hybrid_splits(1024, 1024, 0, true, false, 16, true, None, None, None);
         assert!(
             qb_10b_12 < qb_10a_12 && qb_10b_12 > qb_10b_8,
             "12c MoE Wave 10B q_gpu_b ({qb_10b_12}) must be < Wave 10A ({qb_10a_12}) and > 8c ({qb_10b_8})"
@@ -19091,9 +19095,9 @@ mod tests {
         // Nanbeige-like Dense FFN (GQA=6, 2K chunk):
         // Wave 10B (`attn_v2=true`) leaves a larger HMX tail (`n_b - (q_gpu_b + q_cpu_b)`) than Wave 10A!
         let (_qa_d_10a, qb_d_10a, cb_d_10a, ua_cpu_10a) =
-            dual_npu_hybrid_splits(1024, 1024, 0, 8, true, 6, false, None, None, None);
+            dual_npu_hybrid_splits(1024, 1024, 0, false, true, 6, false, None, None, None);
         let (_qa_d_10b, qb_d_10b, cb_d_10b, ua_cpu_10b) =
-            dual_npu_hybrid_splits(1024, 1024, 0, 8, true, 6, true, None, None, None);
+            dual_npu_hybrid_splits(1024, 1024, 0, false, true, 6, true, None, None, None);
         assert!(ua_cpu_10a && ua_cpu_10b);
         assert!(cb_d_10b > 0 && qb_d_10b > 0);
         let hmx_10a = 1024 - (qb_d_10a + cb_d_10a);
@@ -19149,6 +19153,20 @@ mod tests {
         mask_turbo_skipped_token(&mut ids8, &mut w8, 0);
         assert!(ids8.iter().all(|&e| e == -1));
         assert!(w8.iter().all(|&v| v == 0.0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn known_adreno_host_requires_wide_team_for_wide_split() {
+        let Ok(dt) = std::fs::read("/proc/device-tree/compatible") else {
+            return;
+        };
+        if let Some(elite) = classify_adreno_x1_85_from_dt_compatible(&String::from_utf8_lossy(&dt))
+        {
+            for nth in 8..=12 {
+                assert_eq!(is_adreno_x1_85_host(nth), nth > 8 && elite);
+            }
+        }
     }
 
     #[test]

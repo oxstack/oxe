@@ -58,6 +58,8 @@ struct Arrival {
 /// Sense-reversing spin barrier for a fixed team size.
 pub struct Barrier {
     n: u32,
+    cluster_quorum: u8,
+    cluster_map: [(u8, u8); 12],
     arrival: Padded<Arrival>,
     clusters: [Padded<AtomicU32>; 3],
     sense: Padded<AtomicU32>,
@@ -114,12 +116,82 @@ fn event_wait(_word: &AtomicU32, _old: u32) {
 impl Barrier {
     pub fn new(n: usize) -> Barrier {
         assert!(n >= 1);
+        let mut cluster_map = [(0u8, 0u8); 12];
+        let cluster_quorum = if (6..=12).contains(&n) {
+            for (tid, slot) in cluster_map.iter_mut().enumerate().take(n) {
+                let idx = tid / 4;
+                let size = (n - 4 * idx).min(4);
+                *slot = (idx as u8, size as u8);
+            }
+            (n as u32).div_ceil(4) as u8
+        } else {
+            0
+        };
         Barrier {
             n: n as u32,
+            cluster_quorum,
+            cluster_map,
             arrival: Padded::default(),
             clusters: Default::default(),
             sense: Padded::default(),
         }
+    }
+
+    /// Build a barrier whose hierarchical arrival groups match actual L2 cache
+    /// clusters when `cpus` spans 2..=3 clusters (e.g. cluster-strided 3x4 Oryon).
+    pub fn new_for_cpus(cpus: &[usize]) -> Barrier {
+        #[cfg(target_os = "linux")]
+        {
+            Self::new_for_cpus_from(std::path::Path::new("/sys/devices/system/cpu"), cpus)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Barrier::new(cpus.len())
+        }
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn new_for_cpus_from(sysfs_cpu_root: &std::path::Path, cpus: &[usize]) -> Barrier {
+        let mut b = Barrier::new(cpus.len());
+        if (6..=12).contains(&cpus.len()) {
+            let mut raw = [0usize; 12];
+            let mut distinct = [0usize; 4];
+            let mut ndistinct = 0usize;
+            let mut ok = true;
+            for (i, &cpu) in cpus.iter().enumerate() {
+                let Some(cid) = placement::read_l2_cluster_from_sysfs(sysfs_cpu_root, cpu) else {
+                    ok = false;
+                    break;
+                };
+                raw[i] = cid;
+                if !distinct[..ndistinct].contains(&cid) {
+                    if ndistinct == 3 {
+                        ok = false;
+                        break;
+                    }
+                    distinct[ndistinct] = cid;
+                    ndistinct += 1;
+                }
+            }
+            if ok && (2..=3).contains(&ndistinct) {
+                let mut counts = [0u8; 3];
+                let mut mapped = [0u8; 12];
+                for i in 0..cpus.len() {
+                    let idx = distinct[..ndistinct]
+                        .iter()
+                        .position(|&c| c == raw[i])
+                        .unwrap();
+                    mapped[i] = idx as u8;
+                    counts[idx] += 1;
+                }
+                for i in 0..cpus.len() {
+                    let idx = mapped[i] as usize;
+                    b.cluster_map[i] = (mapped[i], counts[idx]);
+                }
+                b.cluster_quorum = ndistinct as u8;
+            }
+        }
+        b
     }
 
     pub fn team_size(&self) -> usize {
@@ -136,11 +208,14 @@ impl Barrier {
     // Pool phases have fixed worker indices. Public wait and the pool join
     // have no cluster membership and continue to use the full quorum.
     fn cluster(&self, tid: usize) -> Option<(&AtomicU32, u32)> {
-        if !(6..=12).contains(&self.n) {
+        if self.cluster_quorum == 0 || tid >= self.cluster_map.len() {
             return None;
         }
-        let index = tid / 4;
-        Some((&self.clusters[index], (self.n - 4 * index as u32).min(4)))
+        let (index, size) = self.cluster_map[tid];
+        if size == 0 {
+            return None;
+        }
+        Some((&self.clusters[index as usize], size as u32))
     }
 
     #[inline]
@@ -167,7 +242,7 @@ impl Barrier {
             if last {
                 local.store(0, Relaxed);
             }
-            (last, self.n.div_ceil(4))
+            (last, self.cluster_quorum as u32)
         } else {
             (true, self.n)
         };
@@ -284,6 +359,8 @@ struct Shared {
     idle_spin: Duration,
     job: UnsafeCell<Option<JobPtr>>,
     barrier: Barrier,
+    // Partial teams reuse their quorum and terminal sense across dispatches.
+    prefixes: Vec<Barrier>,
     /// Per-thread barrier sense (each slot touched only by its owner).
     senses: Vec<Padded<UnsafeCell<u32>>>,
 }
@@ -325,6 +402,71 @@ pub fn is_apple_silicon() -> bool {
         cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| apple_cpuinfo(&info))
     })
+}
+
+/// Compute masks of live server engines, including teams still starting up.
+#[cfg(target_os = "linux")]
+static COMPUTE: std::sync::Mutex<Vec<Arc<[usize]>>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+pub struct ComputeReservation(Arc<[usize]>);
+
+#[cfg(target_os = "linux")]
+impl ComputeReservation {
+    pub fn new(cpus: &[usize]) -> Self {
+        let team = Arc::<[usize]>::from(cpus);
+        COMPUTE.lock().unwrap().push(team.clone());
+        Self(team)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ComputeReservation {
+    fn drop(&mut self) {
+        COMPUTE.lock().unwrap().retain(|t| !Arc::ptr_eq(t, &self.0));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn helper_cpu(allowed: &[usize], teams: &[Arc<[usize]>], index: usize) -> Option<usize> {
+    if teams.is_empty() {
+        return None;
+    }
+    let mut spare: Vec<_> = allowed
+        .iter()
+        .rev()
+        .copied()
+        .filter(|cpu| !teams.iter().any(|team| team.contains(cpu)))
+        .collect();
+    // Leave CPU zero for service work whenever another spare exists.
+    if spare.len() > 1 && spare.last() == Some(&0) {
+        spare.pop();
+    }
+    if spare.is_empty() {
+        None
+    } else {
+        Some(spare[index % spare.len()])
+    }
+}
+
+/// Share spare lanes when necessary. With no spare, leave placement to Linux.
+#[cfg(target_os = "linux")]
+pub fn pin_helper(index: usize) {
+    if let Some(cpu) = helper_cpu(&online_allowed_cpus(), &COMPUTE.lock().unwrap(), index) {
+        let _ = pin_current_thread(cpu);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn helper_respects_compute_and_inherited_masks() {
+    let all: Vec<_> = (0..12).collect();
+    for i in 0..3 {
+        assert_eq!(helper_cpu(&all, &[Arc::from(&all[..11])], i), Some(11));
+        assert_eq!(helper_cpu(&all, &[Arc::from(all.as_slice())], i), None);
+        assert_eq!(helper_cpu(&[0, 4, 8], &[Arc::from([4])], i), Some(8));
+        assert_eq!(helper_cpu(&[4], &[Arc::from([4])], i), None);
+    }
 }
 
 /// Preserve sparse affinity masks (e.g. taskset -c 4-7).
@@ -499,7 +641,10 @@ impl Pool {
             busy: AtomicBool::new(false),
             idle_spin,
             job: UnsafeCell::new(None),
-            barrier: Barrier::new(n),
+            barrier: Barrier::new_for_cpus(cpus),
+            prefixes: (1..n)
+                .map(|width| Barrier::new_for_cpus(&cpus[..width]))
+                .collect(),
             senses: (0..n).map(|_| Padded(UnsafeCell::new(0))).collect(),
         });
         let tids: Arc<Vec<AtomicU32>> = Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
@@ -588,14 +733,16 @@ impl Pool {
         if active == self.nthreads() {
             return self.run(job);
         }
-        let barrier = Barrier::new(active);
+        let barrier = &self.shared.prefixes[active - 1];
         self.run(|ctx| {
             if ctx.tid < active {
-                let mut sense = 0;
+                // The outer join orders consecutive jobs. No lane can finish
+                // the first phase until all lanes have sampled this sense.
+                let mut sense = barrier.sense.load(Acquire) & 1;
                 job(&mut Ctx {
                     tid: ctx.tid,
                     nthreads: active,
-                    barrier: &barrier,
+                    barrier,
                     cluster: barrier.cluster(ctx.tid),
                     sense: &mut sense,
                     short_phases: ctx.short_phases,

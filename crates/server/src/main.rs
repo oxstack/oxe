@@ -131,7 +131,7 @@ fn default_qwen4_thread_tiers_from(
     sysfs_cpu_root: &std::path::Path,
 ) -> (usize, usize, usize) {
     let all: Vec<usize> = (0..total_cpus).collect();
-    qwen4_thread_tiers_for_mask(&all, total_cpus, sysfs_cpu_root)
+    qwen4_thread_tiers_for_mask(&all, total_cpus, sysfs_cpu_root, &[])
 }
 
 #[cfg(any(test, feature = "flash"))]
@@ -139,6 +139,7 @@ fn qwen4_thread_tiers_for_mask(
     allowed: &[usize],
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
+    compatible: &[u8],
 ) -> (usize, usize, usize) {
     if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
         if let Ok(placed) =
@@ -159,11 +160,15 @@ fn qwen4_thread_tiers_for_mask(
     if total_cpus == 12 {
         return (8, 8, 8);
     }
-    // Leave two cores for the OS and FastRPC on homogeneous X Plus.
-    // On snapdragon-x-plus (6455b5f6, 198/256 resident), (6, 6, 6) vs (6, 8, 8)
-    // raised 4K HMX prefill from 139.62 to 202.58 tok/s and cut wall time
-    // across five workloads from 90.28 to 74.53 s.
     if total_cpus == 8 {
+        // An affinity-limited X Elite also reports eight available CPUs.
+        if allowed.len() == 8
+            && compatible
+                .split(|&b| b == 0)
+                .any(|id| id == b"qcom,x1p42100")
+        {
+            return (8, 8, 8);
+        }
         return (6, 6, 6);
     }
     let batch = total_cpus.clamp(1, 64);
@@ -2348,6 +2353,7 @@ fn main() {
                 &sched::online_allowed_cpus(),
                 cpus,
                 std::path::Path::new("/sys/devices/system/cpu"),
+                &std::fs::read("/sys/firmware/devicetree/base/compatible").unwrap_or_default(),
             );
             let qwen4_npu_auto = oxe_npu_prefill.is_some_and(|m| m.eq_ignore_ascii_case("auto"));
             let qwen4_npu_mode: Option<&str> = if qwen4_npu_auto {
@@ -3359,7 +3365,11 @@ mod default_pool_tests {
         let empty =
             std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
-        // Homogeneous X Plus and X Elite use the same worker count across stages.
+        let tiers = |compatible: &[u8]| {
+            super::qwen4_thread_tiers_for_mask(&[0, 1, 2, 3, 4, 5, 6, 7], 8, &empty, compatible)
+        };
+        assert_eq!(tiers(b"board\0qcom,x1p42100\0"), (8, 8, 8));
+        assert_eq!(tiers(b"qcom,x1e80100\0"), (6, 6, 6));
         assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 6, 6));
         assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
         let defaults = super::default_qwen4_threads_from(12, &empty);

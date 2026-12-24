@@ -312,14 +312,30 @@ fatal:
     return -1;
 }
 
+static unsigned stream_wait_spins(void) {
+    static unsigned cached = 0;
+    unsigned v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v) return v;
+    const char *env = getenv("OXN_WAIT_SPINS");
+    unsigned parsed = 4096;
+    if (env && *env) {
+        char *end = NULL;
+        unsigned long raw = strtoul(env, &end, 10);
+        if (end != env && *end == '\0' && raw >= 1 && raw <= 65536) parsed = (unsigned)raw;
+    }
+    __atomic_store_n(&cached, parsed, __ATOMIC_RELAXED);
+    return parsed;
+}
+
 static int stream_wait_raw(struct oxn_sess *s, struct oxn_rsp *rsp, double *wall_s, double deadline_override) {
     if (deadline_override > 0.0 && deadline_override < stream_head(s)->deadline)
         stream_head(s)->deadline = deadline_override;
+    const unsigned cap = stream_wait_spins();
     unsigned spins = 0;
     for (;;) {
         int pr = stream_poll_raw(s, rsp, wall_s);
         if (pr != 0) return pr > 0 ? 0 : -1;
-        if (++spins == 4096) {
+        if (++spins >= cap) {
             nanosleep(&(struct timespec){ .tv_nsec = 10000 }, NULL);
             spins = 0;
         }

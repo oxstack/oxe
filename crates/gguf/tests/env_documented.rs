@@ -160,6 +160,7 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
         "kernels-sys/csrc/oxe_vl.inc",
         "kernels-sys/csrc/oxe_plane_head.cpp",
         "qwen4exp/csrc/flash_graph.cpp",
+        "qwen4exp/csrc/flash_fuse_common.h",
         "qwen4exp/csrc/flash_mtp.inc",
         "qwen4exp/csrc/chain.inc",
         "qwen4exp/csrc/chain.mm",

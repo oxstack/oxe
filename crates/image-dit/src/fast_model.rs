@@ -1455,6 +1455,7 @@ pub struct FastModel<'p> {
     doubles: Vec<Double>,
     singles: Vec<Single>,
     attention_store: Option<AttnStore>,
+    step_scratch: (Vec<f32>, Vec<f32>, Vec<f32>),
     txt_cache: Option<(Vec<f32>, Vec<f32>)>,
     first_block: Option<FirstBlock>,
     clk: StageClock,
@@ -1496,25 +1497,30 @@ pub struct PackedKlein {
     singles: Vec<Single>,
 }
 
-// Request-local only. A hit consumes the delta so it cannot be chained.
+// Request-local temporal residual cache. `:fast` (default) consumes each delta
+// once (`max_chain <= 1`); `:turbo` allows up to 2 chained skips while cumulative
+// anchor drift stays within `limit`.
 #[derive(Default)]
 struct FirstBlock {
     steps: usize,
     step: usize,
     hits: usize,
+    chain: usize,
+    max_chain: usize,
     limit: f32,
     anchor: Vec<f32>,
     delta: Vec<f32>,
 }
 impl FirstBlock {
     fn scheduled(mode: &str, steps: usize) -> Option<Self> {
-        let limit = match mode {
-            "fast" => 0.03,
-            "turbo" => 0.09,
+        let (limit, max_chain) = match mode {
+            "fast" => (0.03, 1),
+            "turbo" => (0.09, 2),
             _ => return None,
         };
         (4..=32).contains(&steps).then_some(Self {
             limit,
+            max_chain,
             steps,
             ..Default::default()
         })
@@ -1525,31 +1531,56 @@ impl FirstBlock {
         if self.step >= self.steps {
             self.delta.clear();
             self.anchor.clear();
+            self.chain = 0;
             return false;
         }
-        if self.step > 1 && self.delta.len() == x.len() && self.anchor.len() == x.len() {
+        let allowed = self.max_chain.max(1);
+        if self.step > 1
+            && self.chain < allowed
+            && self.delta.len() == x.len()
+            && self.anchor.len() == x.len()
+        {
             let drift = crate::ideogram46::relative_l2(&self.anchor, x);
             let hit = drift.is_finite() && drift < f64::from(self.limit);
             if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
                 eprintln!("image klein_first_block_drift={drift} reused={hit}");
             }
             if hit {
-                // Form and validate the prediction in the consumed buffer.
-                // Only exchange ownership after the entire result is finite.
-                let mut max_bits = 0;
-                for (v, &input) in self.delta.iter_mut().zip(x.iter()) {
-                    *v += input;
-                    max_bits = max_bits.max(v.abs().to_bits());
-                }
-                if max_bits < f32::INFINITY.to_bits() {
-                    self.hits += 1;
-                    std::mem::swap(x, &mut self.delta);
-                    self.anchor.clear();
-                    self.delta.clear();
-                    return true;
+                let next_chain = self.chain + 1;
+                if next_chain < allowed {
+                    // Retain anchor + delta for one more chained skip if finite.
+                    let mut out = Vec::with_capacity(x.len());
+                    let mut max_bits = 0u32;
+                    for (&d, &input) in self.delta.iter().zip(x.iter()) {
+                        let v = d + input;
+                        max_bits = max_bits.max(v.abs().to_bits());
+                        out.push(v);
+                    }
+                    if max_bits < f32::INFINITY.to_bits() {
+                        self.hits += 1;
+                        self.chain = next_chain;
+                        *x = out;
+                        return true;
+                    }
+                } else {
+                    // Final hit in chain: consume the delta buffer in place.
+                    let mut max_bits = 0u32;
+                    for (v, &input) in self.delta.iter_mut().zip(x.iter()) {
+                        *v += input;
+                        max_bits = max_bits.max(v.abs().to_bits());
+                    }
+                    if max_bits < f32::INFINITY.to_bits() {
+                        self.hits += 1;
+                        self.chain = 0;
+                        std::mem::swap(x, &mut self.delta);
+                        self.anchor.clear();
+                        self.delta.clear();
+                        return true;
+                    }
                 }
             }
         }
+        self.chain = 0;
         self.anchor.clear();
         // A final full evaluation cannot consume another residual.
         if self.step + 1 == self.steps {
@@ -1559,6 +1590,9 @@ impl FirstBlock {
         false
     }
     fn finish(&mut self, x: &[f32]) {
+        if self.chain > 0 {
+            return;
+        }
         self.delta.clear();
         self.delta
             .extend(x.iter().zip(&self.anchor).map(|(v, a)| v - a));
@@ -1568,6 +1602,7 @@ impl FirstBlock {
 impl FastModel<'_> {
     /// Drop request-local activations without giving up the packed model.
     pub fn clear_prompt(&mut self) {
+        self.step_scratch = Default::default();
         self.txt_cache = None;
         self.first_block = None;
         self.attention_store = None;
@@ -1675,6 +1710,7 @@ impl PackedKlein {
             doubles: self.doubles,
             singles: self.singles,
             attention_store: self.attention_store,
+            step_scratch: Default::default(),
             txt_cache: None,
             first_block: None,
             clk: StageClock::default(),
@@ -1982,6 +2018,7 @@ impl<'p> FastModel<'p> {
             doubles,
             singles,
             attention_store: None,
+            step_scratch: Default::default(),
             txt_cache: None,
             first_block: None,
             clk: StageClock::default(),
@@ -3108,11 +3145,13 @@ impl FastModel<'_> {
             return Err("unsupported Metal Klein configuration");
         }
         self.attention_store = None;
+        self.step_scratch = Default::default();
         self.txt_cache = None;
         self.metal = true;
         let result = self.try_forward(input);
         self.metal = false;
         self.attention_store = None;
+        self.step_scratch = Default::default();
         self.txt_cache = None;
         result
     }
@@ -3167,7 +3206,19 @@ impl FastModel<'_> {
             let v = self.token_projection(&self.txt_in, &input.txt, n_txt)?;
             self.txt_cache = Some((input.txt.clone(), v));
         }
-        let mut txt = self.txt_cache.as_ref().expect("set above").1.clone();
+        // Only retain scratch for a matching shape. Failed and cancelled
+        // forwards drop their buffers instead of publishing partial rows.
+        let len = n.checked_mul(h).ok_or("activation size overflow")?;
+        let (mut txt, mut attn, mut gated) = std::mem::take(&mut self.step_scratch);
+        if attn.len() != len {
+            txt = Vec::with_capacity(len);
+            attn = vec![0.; len];
+            gated = Vec::new();
+        } else {
+            attn.fill(0.);
+            txt.clear();
+        }
+        txt.extend_from_slice(&self.txt_cache.as_ref().expect("set above").1);
         let emb = timestep_embedding(input.timestep, 256, 10000.0, 1000.0);
         let mut vec = self.time_in.apply(self.pool, &emb);
         vec.iter_mut().for_each(|v| *v = silu_exact(*v));
@@ -3210,8 +3261,7 @@ impl FastModel<'_> {
             let kv = if fp16 { 256 } else { 136 };
             store.hmx = Some(AlignedBytes::zeroed(24 * n * (256 + 2 * kv)));
         }
-        let mut attn = vec![0.; n * h];
-        let mut gated = Vec::new();
+
         // double blocks
         let t0 = Instant::now();
         // Dependent blocks must finish in order. Only offload QK for the
@@ -3304,12 +3354,13 @@ impl FastModel<'_> {
         times.single_blocks = t0.elapsed().as_secs_f64();
 
         self.attention_store = Some(store);
-        drop((attn, gated));
+
         // final layer on the image tokens (f32)
         let t0 = Instant::now();
         let ada = self.final_ada.apply(self.pool, &sv);
         let (shift, scale) = (&ada[..h], &ada[h..2 * h]);
-        let mut xm = vec![0.0f32; n_img * h];
+        // Attention is dead and the final norm overwrites every image row.
+        let xm = &mut attn[..n_img * h];
         let dst = SyncPtr(xm.as_mut_ptr());
         let plan = even_split(n_img, self.pool.nthreads());
         self.pool.run_job(&|ctx| {
@@ -3319,7 +3370,10 @@ impl FastModel<'_> {
                 layer_norm_modulate(&x[(n_txt + t) * h..(n_txt + t + 1) * h], shift, scale, row);
             }
         });
-        let out = self.token_projection(&self.final_lin, &xm, n_img)?;
+        let out = self.token_projection(&self.final_lin, xm, n_img)?;
+        if n <= 4608 && h <= 3072 && self.mlp <= 12288 && !self.cancelled() {
+            self.step_scratch = (x, attn, gated);
+        }
         times.final_layer = t0.elapsed().as_secs_f64();
         times.total = t_all.elapsed().as_secs_f64();
         let c = &self.clk;
@@ -3406,6 +3460,24 @@ mod tests {
         assert!(!c.reuse(&mut vec![10., 20.]));
         c.finish(&x);
         assert!(!c.reuse(&mut vec![f32::NAN, 20.]));
+    }
+
+    #[test]
+    fn first_block_turbo_chains_up_to_two_skips() {
+        let mut c = FirstBlock::scheduled("turbo", 8).unwrap();
+        assert!(!c.reuse(&mut vec![1., 2.]));
+        c.finish(&[3., 1.]);
+        let mut x1 = vec![1.05, 2.];
+        assert!(c.reuse(&mut x1));
+        assert_eq!(x1, [3.05, 1.]);
+        c.finish(&x1);
+        let mut x2 = vec![1.08, 2.];
+        assert!(c.reuse(&mut x2));
+        assert_eq!(x2, [3.08, 1.]);
+        c.finish(&x2);
+        // Third consecutive reuse must be rejected and re-anchored.
+        assert!(!c.reuse(&mut vec![1.09, 2.]));
+        assert_eq!(c.hits, 2);
     }
 
     #[test]
@@ -3674,6 +3746,13 @@ mod tests {
         };
         let want = model.forward(&inp);
         assert!(model.attention_store.is_some());
+        let ptr = model.step_scratch.1.as_ptr();
+        assert_eq!(model.step_scratch.1.len(), 4 * model.hidden);
+        model.step_scratch.1.fill(f32::NAN);
+        assert_eq!(want, model.forward(&inp));
+        assert_eq!(ptr, model.step_scratch.1.as_ptr());
+        model.clear_prompt();
+        assert_eq!(model.step_scratch.1.capacity(), 0);
         assert_eq!(want, model.forward(&inp));
         assert!(want.iter().all(|x| x.is_finite()));
         let packed = model
@@ -3999,7 +4078,12 @@ mod temporal_tests {
                     / n as f64;
                 let psnr = 10. * (4. / mse).log10();
                 eprintln!("{mode} steps={steps} skipped={} FLOPs={} relative={relative:.6} PSNR={psnr:.2}dB reference={plain:?} cached={cached:?}",hits,hits*19*2*n);
-                assert_eq!(hits, steps / 2 - 1);
+                let expected_hits = if mode == "turbo" {
+                    ((steps - 2) * 2).div_ceil(3)
+                } else {
+                    steps / 2 - 1
+                };
+                assert_eq!(hits, expected_hits);
                 assert!(relative < 0.001 && psnr > 65.);
             }
         }

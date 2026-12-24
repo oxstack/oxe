@@ -39,7 +39,7 @@ use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::raw::c_int;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2500,29 +2500,115 @@ impl<T> std::ops::Deref for Line<T> {
 
 #[derive(Default)]
 struct SpinBarrier {
-    count: Line<AtomicU64>,
-    gen: Line<AtomicU64>,
+    count: Line<AtomicU32>,
+    gen: Line<AtomicU32>,
+    waiters: Line<AtomicU32>,
 }
+#[test]
+fn expert_barrier_wrap_and_park() {
+    let barrier = SpinBarrier::default();
+    barrier.gen.store(u32::MAX - 1, Relaxed);
+    let slots: [AtomicU32; 11] = Default::default();
+    for nth in [11, 10, 11] {
+        std::thread::scope(|scope| {
+            for tid in 0..nth {
+                let (b, slots) = (&barrier, &slots);
+                scope.spawn(move || {
+                    for round in 1..=128 {
+                        slots[tid].store(round, Relaxed);
+                        b.wait_park(nth, 0);
+                        let published = slots[..nth].iter().all(|s| s.load(Relaxed) == round);
+                        b.wait(nth);
+                        assert!(published);
+                    }
+                });
+            }
+        });
+        assert_eq!(barrier.waiters.load(Relaxed), 0);
+    }
+}
+
 impl SpinBarrier {
-    fn wait(&self, nth: usize) {
+    #[inline]
+    fn finish_arrive(&self, g: u32) {
+        self.count.store(0, Relaxed);
+        self.gen.store(g.wrapping_add(1), SeqCst);
+        #[cfg(target_os = "linux")]
+        if self.waiters.load(SeqCst) > 0 {
+            // SAFETY: `self.gen.0` is a valid, aligned `u32` owned by `&self`.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    &self.gen.0 as *const AtomicU32,
+                    libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                    i32::MAX,
+                    std::ptr::null::<libc::timespec>(),
+                    std::ptr::null::<u32>(),
+                    0i32,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn wait_park(&self, nth: usize, spin_cap: u32) {
         if nth <= 1 {
             return;
         }
         let g = self.gen.load(Acquire);
         if self.count.fetch_add(1, AcqRel) as usize + 1 == nth {
-            self.count.store(0, Relaxed);
-            self.gen.fetch_add(1, Release);
+            self.finish_arrive(g);
         } else {
             let mut spins = 0u32;
             while self.gen.load(Acquire) == g {
-                spins += 1;
-                if spins < 4096 {
+                if spins < spin_cap {
+                    spins += 1;
                     std::hint::spin_loop();
                 } else {
-                    std::thread::yield_now();
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.waiters.fetch_add(1, SeqCst);
+                        if self.gen.load(SeqCst) == g {
+                            // SAFETY: `self.gen.0` is a valid, aligned `u32`; wakes on `FUTEX_WAKE_PRIVATE`.
+                            unsafe {
+                                libc::syscall(
+                                    libc::SYS_futex,
+                                    &self.gen.0 as *const AtomicU32,
+                                    libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                                    g,
+                                    std::ptr::null::<libc::timespec>(),
+                                    std::ptr::null::<u32>(),
+                                    0i32,
+                                );
+                            }
+                        }
+                        self.waiters.fetch_sub(1, Relaxed);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        if spins < spin_cap.saturating_add(2048) {
+                            spins += 1;
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_micros(20));
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[inline]
+    fn wait(&self, nth: usize) {
+        static SPINS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let spins = *SPINS.get_or_init(|| {
+            std::env::var("OXE_QWEN4_SPINS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v| v <= 65536)
+                .unwrap_or(2048)
+        });
+        self.wait_park(nth, spins);
     }
 }
 
@@ -3426,8 +3512,9 @@ fn place_io_override(t: &mut io::IoTuning, allowed: &[usize], compute: &[usize])
 
 fn place_expert_io(t: &mut io::IoTuning, spare: Vec<usize>, resident: bool) {
     // Full capacity still needs demand reads during warmup and after eviction.
-    // Park immediately on the queue condition variable between bursts.
-    if resident || spare.is_empty() {
+    // Also park immediately when <= 1 spare core exists (typically CPU 0, shared
+    // with Linux IRQs, FastRPC, and PLE I/O) so oxf-io never spins on a shared core.
+    if resident || spare.len() <= 1 {
         t.idle_spins = 0;
         t.sqpoll = false;
     }
@@ -3999,8 +4086,14 @@ impl Qwen4Experts {
                     ..Default::default()
                 };
                 if cfg!(target_os = "linux") {
-                    let spare = expert_io_cpus(&sched::online_allowed_cpus(), compute);
+                    let allowed = sched::online_allowed_cpus();
+                    let spare = expert_io_cpus(&allowed, compute);
                     place_expert_io(&mut t, spare, quota >= EXPERTS);
+                    if t.cpus.is_empty() {
+                        if let Some(&svc_cpu) = allowed.first() {
+                            t.cpus.push(svc_cpu);
+                        }
+                    }
                 } else {
                     let workers = std::thread::available_parallelism()
                         .map_or(1, |n| (n.get() / 2).clamp(1, io::MAX_WORKERS));
@@ -4323,6 +4416,9 @@ impl Qwen4Experts {
         match std::thread::Builder::new()
             .name("qwen4-prewarm".into())
             .spawn(move || {
+                // The inherited mask may contain only the spawning compute worker.
+                #[cfg(target_os = "linux")]
+                sched::pin_helper(1);
                 // SAFETY: `exp` is heap-pinned in `Box<Qwen4Experts>` and `Drop`/`stop_prewarm`
                 // joins this thread before freeing any field of `Qwen4Experts`.
                 let this = unsafe { &*(exp_addr as *const Qwen4Experts) };
@@ -5387,9 +5483,8 @@ impl Qwen4Experts {
             if spins < 64 {
                 std::hint::spin_loop();
             } else {
-                // Yield the core immediately so the io_uring worker thread is never starved on 8-core CPUs.
                 std::thread::yield_now();
-                if spins.is_multiple_of(256) && t0.elapsed() > WAIT_TIMEOUT {
+                if spins.is_multiple_of(64) && t0.elapsed() > WAIT_TIMEOUT {
                     panic!("qwen4_experts: timed out waiting for expert read");
                 }
             }
@@ -7143,6 +7238,7 @@ impl Qwen4Experts {
                     npu.record_moe_zero_copy_experts(w.locals.len().saturating_sub(staged) as u64);
                 }
                 Err(e) => {
+                    npu.moe_wait_failures.fetch_add(1, Relaxed);
                     eprintln!("qwen4-npu: MoE wave {idx} wait fallback: {e}");
                     w.failed.store(true, Release);
                     let sess = st.w.session as usize;
@@ -7152,7 +7248,9 @@ impl Qwen4Experts {
                 }
             }
         }
-        self.barrier.wait(nth);
+        // Thread 0 blocks in wait_moe_ffn() for Hexagon HMX completion; park peers
+        // quickly on futex instead of burning 100% CPU in spin/yield during HMX wait.
+        self.barrier.wait_park(nth, 64);
         let start = sh.b_wave_bounds[group].0;
         if !w.failed.load(Acquire) {
             let total_tiles = w.tiles.len();
@@ -7171,6 +7269,9 @@ impl Qwen4Experts {
                     c.dst_nb1,
                     c.dst_nb2,
                 ) {
+                    (&*self.npu.unwrap())
+                        .moe_unpack_failures
+                        .fetch_add(1, Relaxed);
                     w.failed.store(true, Release);
                 }
             }
@@ -7178,6 +7279,17 @@ impl Qwen4Experts {
         self.barrier.wait(nth);
         if w.failed.load(Acquire) {
             if ith == 0 {
+                // Unpack errors can originate on any worker. Invalidate once
+                // after the barrier, before the next wave consults the tags.
+                if let Some(cache) = (&mut *self.sh.get())
+                    .moe_w_caches
+                    .get_mut(st.w.session as usize)
+                {
+                    cache.invalidate();
+                }
+                // Finish the graph collectively. The engine rejects its KV
+                // and logits after all outstanding device work has drained.
+                (&*self.npu.unwrap()).moe_cpu_retries.fetch_add(1, Release);
                 eprintln!("qwen4-npu: recomputing MoE wave {idx} on CPU");
             }
             let entries = &sh.b_wave_entries[group % 2];
@@ -9750,8 +9862,12 @@ pub fn moe_split_identity(setting: Option<&str>, nth: usize) -> String {
 fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, nth: usize) -> usize {
     // HMX and CPU experts use different arithmetic. Preserve the original
     // targets unless the caller explicitly requests the eight-worker policy.
-    let fixed = env_val.map(str::trim) == Some("stable");
-    let default_pct = match (overlap, fixed || nth <= 8) {
+    let fixed = match env_val.map(str::trim) {
+        Some("stable") => true,
+        Some("wide") => false,
+        _ => nth <= 8,
+    };
+    let default_pct = match (overlap, fixed) {
         (true, true) => 86,
         (true, false) => 80,
         (false, true) => 72,
@@ -11911,7 +12027,7 @@ mod placement_tests {
                 place_expert_io(&mut t, spare.clone(), resident);
                 assert_eq!(t.workers(), spare.len().max(1));
                 assert_eq!(t.cpus, spare);
-                if resident || spare.is_empty() {
+                if resident || spare.len() <= 1 {
                     assert_eq!(t.idle_spins, 0);
                     assert!(!t.sqpoll);
                 } else {
@@ -14825,6 +14941,7 @@ mod tests {
         // The compatibility default and fixed policy must have distinct
         // identities exactly when their arithmetic differs.
         assert_eq!(moe_split_identity(None, 8), "86/72");
+        assert_eq!(moe_split_identity(Some("wide"), 8), "80/60");
         assert_eq!(moe_split_identity(None, 12), "80/60");
         assert_eq!(moe_split_identity(Some("75"), 12), "75/75");
         assert_eq!(resolve_moe_pct(None, true, 8), 86);
