@@ -339,13 +339,14 @@ fn image_progress() {
     let (tx, rx) = async_channel::bounded(2);
     for kind in ["image_generation", "image_edit"] {
         let input = format!(
-            "event: oxe.image.progress\r\ndata: {{\"type\":\"oxe.image.progress\",\"current\":2,\"total\":8}}\r\n\r\ndata: {{\"type\":\"{kind}.completed\",\"revised_prompt\":\"ok\"}}\n\n"
+            ": keepalive\n\nevent: oxe.image.progress\r\ndata: {{\"type\":\"oxe.image.progress\",\"current\":2,\"total\":8}}\r\n\r\n: keepalive\n\ndata: {{\"type\":\"{kind}.completed\",\"revised_prompt\":\"ok\"}}\n\n"
         );
         assert_eq!(
             image_stream(input.as_bytes(), &tx).unwrap()["revised_prompt"],
             "ok"
         );
         assert!(matches!(rx.try_recv(), Ok(Event::Denoising(2, 8))));
+        assert!(rx.is_empty());
     }
     assert!(image_stream(&[][..], &tx).is_err())
 }

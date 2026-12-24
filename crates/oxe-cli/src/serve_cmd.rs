@@ -98,7 +98,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
     let mut output = None;
     let mut options = json!({});
     let usage =
-        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL PROMPT OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--caption-file FILE] [--progress]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
+        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL (PROMPT | --caption-file FILE) OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--progress]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
     let mut api_key_file: Option<String> = None;
     let mut listen = "127.0.0.1:8090".to_string();
     let mut images = Vec::new();
@@ -191,7 +191,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
     let model = args.next().ok_or(usage)?;
     let prompt = prompt
         .or_else(|| {
-            if options["caption"].is_string() && args.len() <= 1 {
+            if options["caption"].is_string() {
                 Some("")
             } else {
                 args.next()
@@ -1252,6 +1252,7 @@ async fn chat(
                     state.finish_error();
                     return None;
                 };
+                // Time each read separately so SSE comments also reset the silence limit.
                 tokio::time::timeout(
                     UPSTREAM_SILENCE_TIMEOUT,
                     read_stream(stream, &mut state.buf),
@@ -4684,42 +4685,86 @@ mod tests {
         }
     }
 
+    fn image_endpoint(
+        status: &'static str,
+        content_type: &'static str,
+        reply: String,
+    ) -> (String, std::thread::JoinHandle<serde_json::Value>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut len = 0;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    len = n.parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        });
+        (addr.to_string(), worker)
+    }
+
+    #[test]
+    fn image_caption_file_preserves_output_and_size_and_ignores_keepalives() {
+        let dir = tempfile::tempdir().unwrap();
+        let caption = dir.path().join("sign.json");
+        std::fs::write(&caption, "{}").unwrap();
+        let output = dir.path().join("out.png");
+        let reply = concat!(
+            ": keepalive\n\n",
+            "data: {\"type\":\"oxe.image.progress\",\"current\":1,\"total\":2}\n\n",
+            ": keepalive\n\n",
+            "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"iVBORw0KGgo=\"}\n\n",
+        );
+        let (addr, worker) = image_endpoint("200 OK", "text/event-stream", reply.into());
+        super::image(&[
+            "generate".into(),
+            "art".into(),
+            "--caption-file".into(),
+            caption.display().to_string(),
+            output.display().to_string(),
+            "16:9".into(),
+            "--progress".into(),
+            "--listen".into(),
+            addr,
+        ])
+        .unwrap();
+        let request = worker.join().unwrap();
+        assert_eq!(request["caption"], "{}");
+        assert_eq!(request["prompt"], "");
+        assert_eq!(request["size"], "16:9");
+        assert_eq!(request["oxe_progress"], true);
+        assert_eq!(std::fs::read(output).unwrap(), b"\x89PNG\r\n\x1a\n");
+    }
+
     #[test]
     fn image_preserves_server_errors() {
-        use std::io::{BufRead, BufReader, Read, Write};
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("out.png");
         for (status, message) in [
             ("400 Bad Request", "insufficient image memory"),
             ("503 Service Unavailable", "image worker busy"),
         ] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let worker = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(&stream);
-                let mut len = 0;
-                for line in reader.by_ref().lines() {
-                    let line = line.unwrap();
-                    if line.is_empty() {
-                        break;
-                    }
-                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                        len = n.parse().unwrap();
-                    }
-                }
-                reader.read_exact(&mut vec![0; len]).unwrap();
-                let reply = serde_json::json!({"error":{"message":message}}).to_string();
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .unwrap();
-            });
+            let reply = serde_json::json!({"error":{"message":message}}).to_string();
+            let (addr, worker) = image_endpoint(status, "application/json", reply);
             let err = super::image(&[
                 "--listen".into(),
-                addr.to_string(),
+                addr,
                 "art".into(),
                 "prompt".into(),
                 output.display().to_string(),
@@ -5596,7 +5641,7 @@ margin_bytes = 1
                     assert!(req_str.contains("Connection: keep-alive"));
                     assert!(req_str.contains("X-Oxe-Session: sess-42"));
                     assert!(req_str.contains("X-Oxe-Mode: turbo"));
-                    let payload = format!("data: turn-{i}\n\n");
+                    let payload = format!(": keepalive\n\ndata: turn-{i}\n\n");
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
                         payload.len(),
@@ -5633,7 +5678,7 @@ margin_bytes = 1
                     assert!(n > 0);
                     opened.decoder.feed(&tmp[..n], &mut out).unwrap();
                 }
-                assert_eq!(String::from_utf8(out).unwrap(), format!("data: turn-{i}\n\n"));
+                assert_eq!(String::from_utf8(out).unwrap(), format!(": keepalive\n\ndata: turn-{i}\n\n"));
                 assert!(opened.decoder.clean_eof());
                 pool.put(port, 999, opened.stream);
             }

@@ -251,6 +251,18 @@ fn stdio_tool_session() {
     assert!(edit["structuredContent"].get("preview").is_none());
     let mut big = fs::File::create(path.join("big.png")).unwrap();
     big.write_all(&PNG).unwrap();
+    big.set_len((4 << 20) + 1).unwrap();
+    fs::write(path.join("jpeg.png"), b"\xff\xd8\xff").unwrap();
+    for mask in ["big.png", "jpeg.png", "mask.jpg"] {
+        let result = call(
+            "oxe_edit_image",
+            json!({
+                "model":"art","prompt":"edit","image":"a.png","mask":mask,"output":"reject.png"
+            }),
+        );
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], "expected PNG up to 4 MiB");
+    }
     big.set_len(11 << 20).unwrap();
     for extra in [
         json!({}),

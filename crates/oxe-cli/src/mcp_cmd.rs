@@ -117,7 +117,16 @@ fn new_output(name: &str, extension: &str) -> Result<()> {
 }
 
 fn reference(name: &str, remaining: &mut u64, mask: bool) -> Result<String> {
-    filename(name, &["png", "jpg", "jpeg"])?;
+    let invalid = if mask {
+        "expected PNG up to 4 MiB"
+    } else {
+        "expected PNG or JPEG up to 20 MiB"
+    };
+    if mask {
+        filename(name, &["png"]).map_err(|_| invalid)?;
+    } else {
+        filename(name, &["png", "jpg", "jpeg"])?;
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -134,7 +143,7 @@ fn reference(name: &str, remaining: &mut u64, mask: bool) -> Result<String> {
     if bytes.len() > max as usize
         || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !mask && bytes.starts_with(b"\xff\xd8\xff"))
     {
-        return Err("expected PNG or JPEG up to 20 MiB".into());
+        return Err(invalid.into());
     }
     *remaining -= bytes.len() as u64;
     Ok(STANDARD.encode(bytes))

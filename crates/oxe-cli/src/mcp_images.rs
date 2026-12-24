@@ -161,8 +161,7 @@ pub(super) fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
             .collect::<Result<Vec<_>>>()?)
     }
     if let Some(mask) = a.mask {
-        filename(&mask, &["png"])?;
-        body["mask"] = json!(reference(&mask, &mut remaining, true)?)
+        body["mask"] = json!(mask_png(&mask)?)
     }
     if magic {
         let path = if files.is_empty() {
@@ -255,6 +254,27 @@ fn finish(
             .push(json!({"type":"image","mimeType":"image/png","data":encoded}))
     }
     Ok(response)
+}
+
+fn mask_png(name: &str) -> Result<String> {
+    // The server budgets masks separately from the 20 MiB of references.
+    let mut limit = 4 << 20;
+    reference(name, &mut limit, true)
+}
+
+#[test]
+fn image_mask_png_limit_is_inclusive() {
+    let mut mask = tempfile::Builder::new()
+        .prefix("mask-")
+        .suffix(".png")
+        .tempfile_in(".")
+        .unwrap();
+    mask.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+    let name = mask.path().file_name().unwrap().to_str().unwrap();
+    mask.as_file().set_len(4 << 20).unwrap();
+    assert!(mask_png(name).is_ok());
+    mask.as_file().set_len((4 << 20) + 1).unwrap();
+    assert_eq!(mask_png(name).unwrap_err(), "expected PNG up to 4 MiB");
 }
 
 fn thumbnail(img: &image::DynamicImage) -> Result<(Value, String)> {

@@ -118,16 +118,22 @@ fn event_bytes(event: ImageEvent, edit: bool) -> Bytes {
     Bytes::from(out)
 }
 fn streaming(events: Events, edit: bool, guard: Cancel, slot: Arc<OwnedSemaphorePermit>) -> Reply {
+    const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
     let stream = futures_util::stream::unfold(
         (events, guard, slot, false),
         move |(mut events, guard, slot, done)| async move {
             if done {
                 return None;
             }
-            let event = events.next().await;
-            let done = matches!(event, ImageEvent::Completed(_) | ImageEvent::Failed);
+            let (data, done) = match tokio::time::timeout(KEEPALIVE, events.next()).await {
+                Ok(event) => {
+                    let done = matches!(event, ImageEvent::Completed(_) | ImageEvent::Failed);
+                    (event_bytes(event, edit), done)
+                }
+                Err(_) => (Bytes::from_static(b": keepalive\n\n"), false),
+            };
             Some((
-                Ok::<_, Infallible>(hyper::body::Frame::data(event_bytes(event, edit))),
+                Ok::<_, Infallible>(hyper::body::Frame::data(data)),
                 (events, guard, slot, done),
             ))
         },
@@ -601,7 +607,24 @@ mod tests {
         assert_eq!(slot.available_permits(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn silent_stream_keeps_alive_until_completion() {
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let (send, rx) = events();
+        let mut body = streaming(rx, false, Cancel(Arc::default()), Arc::new(slot)).into_body();
+        let start = tokio::time::Instant::now();
+        for seconds in [15, 30] {
+            let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(frame, ": keepalive\n\n");
+            assert_eq!(start.elapsed().as_secs(), seconds);
+        }
+        send(ImageEvent::Completed(json!({})));
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(frame.starts_with(b"event: image_generation.completed"));
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn disconnect_signals_worker_and_drains_before_readmission() {
         let slots = Arc::new(Semaphore::new(1));
         let permit = Arc::new(slots.clone().try_acquire_owned().unwrap());
@@ -610,6 +633,8 @@ mod tests {
         let guard = Cancel(cancel.clone());
         let (send, rx) = events();
         let mut body = streaming(rx, false, guard, permit).into_body();
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(frame, ": keepalive\n\n");
         let work = tokio::task::spawn_blocking(move || {
             let _permit = worker;
             send(ImageEvent::Stage("conditioning"));
