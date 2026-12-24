@@ -70,6 +70,7 @@ struct StepOut {
     uint32_t evaluated;
     const uint32_t *hits;
     const float *second;
+    bool sparse;
 };
 bool fg_metal_step(MetalStep *&,RecurrentLayer *,const PleView &,const StepIn &,StepOut &,bool &submitted);
 bool fg_step_copy_head(MetalStep *, unsigned, float *);

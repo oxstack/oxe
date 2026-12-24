@@ -274,9 +274,11 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
                  }};
     // Sampled top-k also uses argmax_out. Only strict greedy requests
     // can defer full replay to fg_step_copy_head.
-    static const bool cert=metal_option(std::getenv("OXE_METAL_CERT_HEAD"))=="on";
+    static const auto certOption=std::getenv("OXE_METAL_CERT_HEAD");
+    static const bool cert=!certOption || metal_option(certOption)=="on" || metal_option(certOption)=="1";
     static const bool audit=metal_option(std::getenv("OXE_METAL_HEAD_AUDIT"))=="1";
-    static const bool early=metal_option(std::getenv("OXE_METAL_HEAD_EARLY_STOP"))=="1";
+    static const auto earlyOption=std::getenv("OXE_METAL_HEAD_EARLY_STOP");
+    static const bool early=earlyOption ? metal_option(earlyOption)=="1" : cert;
     bool greedy=c->strictGreedy && !c->fused_am.sample_k && ext &&
                 ext->argmax_out && !ext->logits_all && (ext->vmode==1 || (ext->vmode==0 && rows==1));
     static const bool topk=metal_option(std::getenv("OXE_METAL_TOPK"))=="1";
@@ -288,7 +290,7 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv,
-               !relaxed && audit && greedy && supported && !chats,screen,!relaxed && early && greedy && !screen && !audit && !profile && rows>=4, topk && !chats ? unsigned(c->fused_am.sample_k) : 0,
+               !relaxed && audit && greedy && supported && !chats,screen,!relaxed && early && greedy && !chats && !audit && !profile && rows>=4, topk && !chats ? unsigned(c->fused_am.sample_k) : 0,
                isolate,chats,relaxed,
                prune ? c->moe_prune_tau : 0.f,prune ? c->moe_prune_tau_solo : 0.f,
                unsigned(c->moe_prune_min_k),unsigned(c->moe_prune_edge_first),unsigned(c->moe_prune_edge_last)};
@@ -346,11 +348,11 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
         c->last_verify_n=0;
         return 0;
     }
-    c->metal_sparse=screen;
-    c->last_verify_logits=screen ? nullptr : out.logits;
+    c->metal_sparse=screen && out.sparse;
+    c->last_verify_logits=c->metal_sparse ? nullptr : out.logits;
     c->last_verify_n=rows;
     c->skipped_head=((1u<<rows)-1) & ~out.evaluated;
-    if(in.earlyHead)
+    if(in.earlyHead && earlyOption)
         fprintf(stderr,"metal_verify rows=%u skipped=%d\n",rows,__builtin_popcount(c->skipped_head));
     if(ext && ext->h_all) memcpy(ext->h_all,out.hidden,rows*8192*4);
     if(ext && ext->argmax_out) {

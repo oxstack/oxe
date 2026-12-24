@@ -97,14 +97,18 @@ GEMV. Survival depends on the weights, hidden state, partitioning and lane
 count. These guest counts establish neither Oryon latency nor physical
 memory-controller traffic.
 
-## Experimental resident Metal screen
+## Resident Metal screen
 
-On Apple Silicon, `OXE_METAL_CERT_HEAD=on` enables a separate Qwen4 step
-path for strict argmax calls with Q5_K, Q6_K or Q8_0 output weights. The
-default is off. Sampling, logprobs, explicit full rows and unsupported
+On Apple Silicon, Qwen4 screens strict greedy step heads with Q5_K,
+Q6_K or Q8_0 output weights by default. Set `OXE_METAL_CERT_HEAD=off`
+or `0` to disable screening. Sampling, logprobs, explicit full rows and unsupported
 layouts retain dense projection. `OXE_METAL_HEAD_AUDIT=1` runs both paths
 and checks the winner, winning bits, runner-up value and watched bits.
-Screening and auditing both take precedence over early head stopping.
+Audit requires every row. In normal verification at width four and
+above, the first wave evaluates two rows. The first matching child
+determines the only reachable subtree. Until that child has a score,
+all its descendants remain candidates. Evaluate those rows densely
+at their original offsets and reject requests for skipped rows.
 
 The screen reads 768 weights per output and caches five independent
 256-element L2 norms of the remaining weights. It computes activation
@@ -131,7 +135,11 @@ One token uses the largest lower endpoint. Multiple tokens use the
 second largest, counting equal maxima separately. Only strict inequality
 can discard a row. The next speculative ID is always evaluated. Survivors
 repeat the full lane sequence and the existing lowest-ID reduction.
-A later full-row export reruns the single-row Metal projection from
+If more than one quarter of the vocabulary survives, the shader
+sets the cutoff to negative infinity, so every score is computed.
+A first-row miss also selects the tiled dense kernel for subsequent
+calls on this tensor. This cap never truncates the candidate set.
+A later full-row export of a screened row reruns the single-row Metal projection from
 the retained mixed activation without advancing recurrent state.
 
 Run `bash crates/qwen4exp/tests/metal_step.sh --full-head` for packed

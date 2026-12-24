@@ -729,6 +729,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 offsets[e]=e*4096;
                 pick[3*i]=e;
                 pick[3*i+1]=freq[e]++;
+                pick[3*i+2]=0x3f800000u; // live route
             }
             auto cmd=[queue commandBuffer];
             auto enc=[cmd computeCommandEncoder];
@@ -760,6 +761,10 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         // Cross-check compact routes against the full-width selector.
         // Include tied winners, disjoint tokens and partial overlap.
         auto oracle=buffer(64*3);
+        auto router=buffer(256*2048),inputRows=buffer(8*2048),scales=buffer(8);
+        memset(router.contents,0,router.length);
+        memset(inputRows.contents,0,inputRows.length);
+        for(unsigned i=0;i<8;++i) static_cast<float *>(inputRows.contents)[i*2048+i]=1;
         auto offsets=static_cast<unsigned *>(map.contents);
         for(unsigned e=0;e<256;++e) offsets[e]=4096*e;
         for(unsigned rows=1;rows<=(moe ? 8 : 4);++rows) for(unsigned spacing:{8,3,0}) {
@@ -779,10 +784,21 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             };
             bind(@"expert_choose",{scores,oracle,counts});
             [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-            bind(@"step_route",{scores,picks,tiles,map});
+            if(moe) {
+                // One-hot inputs reproduce the oracle scores exactly.
+                for(unsigned t=0;t<rows;++t) for(unsigned e=0;e<256;++e)
+                    static_cast<float *>(router.contents)[e*2048+t]=values[t*256+e];
+                bind(@"step_route_tiles",{scores,picks,tiles,map});
+                [enc setBuffer:inputRows offset:0 atIndex:7];
+                [enc setBuffer:router offset:0 atIndex:8];
+                [enc setBuffer:router offset:0 atIndex:9];
+                [enc setBuffer:scales offset:0 atIndex:10];
+            } else bind(@"step_route",{scores,picks,tiles,map});
+            const float policy[]={0,0,8};
+            [enc setBytes:policy length:sizeof(policy) atIndex:6];
             [enc setBytes:&routes length:4 atIndex:4];
             [enc setBuffer:grid offset:0 atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(rows*32,1,1)];
+            [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(moe ? 256 : rows*32,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
@@ -970,6 +986,49 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(!memcmp(mixed.contents,reference.contents,rows*2048*4));
             assert(!memcmp(inject.contents,injRef.contents,rows*4*4));
             assert(!memcmp(product.contents,fused.contents,rows*512*4));
+            if(rows==25) {
+                // Compare only the live rows against
+                // the panel8 path, whose final tile writes 64 rows.
+                auto panelLow=buffer(64*256),panelWide=buffer(64*8192);
+                cmd=[queue commandBuffer];
+                enc=[cmd computeCommandEncoder];
+                auto send=[&](unsigned n,unsigned threads=128) {
+                    [enc dispatchThreadgroups:MTLSizeMake(n,1,1)
+                         threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+                };
+                unsigned down[]={8,8192,256,rows},up[]={8,256,8192,rows};
+                bind(@"panel8",{hc,streams,panelLow});
+                [enc setBytes:down length:16 atIndex:3]; send(4);
+                bind(@"hc_silu",{panelLow}); send(rows*2);
+                bind(@"panel8",{hc,panelLow,panelWide});
+                [enc setBytes:up length:16 atIndex:3]; send(128);
+                bind(@"hc_mix",{streams,panelWide,reference}); send(rows*16);
+                bind(@"hc_down_inject",{hc,gate,streams,expected,inject});
+                [enc setBytes:&rows length:4 atIndex:5]; send(68);
+                bind(@"hc_up_mix",{hc,expected,streams,mixed});
+                [enc setBytes:&rows length:4 atIndex:4]; send(128);
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                assert(!memcmp(panelLow.contents,expected.contents,rows*256*4));
+                assert(!memcmp(mixed.contents,reference.contents,rows*2048*4));
+                assert(!memcmp(inject.contents,injRef.contents,rows*4*4));
+            }
+            if(rows<=4) {
+                cmd=[queue commandBuffer];
+                enc=[cmd computeCommandEncoder];
+                bind(@"step_hc_raise",{hc,gate,streams,hc,inject,mixed});
+                unsigned shape[]={rows,260};
+                [enc setBytes:shape length:8 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                assert(!memcmp(mixed.contents,reference.contents,rows*2048*4));
+                assert(!memcmp(inject.contents,injRef.contents,rows*4*4));
+            }
         }
         // Generate ordinary GGUF blocks, using the CPU packer only for
         // the device input. Compare against independent raw row dots.

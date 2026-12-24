@@ -231,6 +231,50 @@ kernel void step_raise(device const uchar *w,device const float4 *low,
 RAISE(1) RAISE(2) RAISE(3) RAISE(4) RAISE(6)
 #undef RAISE
 
+// A single threadgroup owns the complete low projection. Each SIMD
+// group handles a disjoint set of output columns after the local join.
+kernel void step_hc_raise(device const uchar *down,device const uchar *inject,
+                          device const float4 *x,device const uchar *up,
+                          device float *inj,device float *mixed,constant uint2 &shape,
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float low[4][256];
+    uint rows=shape.x;
+    for(uint col=group;col<shape.y;col+=8) {
+        auto w=col<256 ? down : inject;
+        float sums[4]={};
+        for(uint j=lane;j<2048;j+=32) {
+            float4 a=float4(unpack4(w,8,col%256,j*4,8192));
+            for(uint t=0;t<rows;++t) sums[t]+=dot(a,x[t*2048+j]);
+        }
+        for(uint t=0;t<rows;++t) {
+            float v=simd_sum(sums[t])*.25f;
+            if(!lane) {
+                if(col<256) low[t][col]=v*logistic(v);
+                else inj[t*4+col-256]=2.f*logistic(v);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint col=group;col<2048;col+=8) {
+        float result[4]={};
+        for(uint stream=0;stream<4;++stream) {
+            uint channel=stream*2048+col;
+            float sums[4]={};
+            for(uint j=lane;j<64;j+=32) {
+                float4 a=float4(unpack4(up,8,channel,j*4,256));
+                for(uint t=0;t<rows;++t)
+                    sums[t]+=dot(a,((threadgroup float4 *)low[t])[j]);
+            }
+            for(uint t=0;t<rows;++t) {
+                float gate=simd_sum(sums[t]);
+                if(!lane) result[t]+=x[t*2048+channel/4][channel%4]*logistic(gate);
+            }
+        }
+        if(!lane) for(uint t=0;t<rows;++t) mixed[t*2048+col]=result[t]*.25f;
+    }
+}
+
 // One SIMD group per shared channel. Both projections consume the same
 // FP32 input, and only the activated product goes to device memory.
 template<uint W>
@@ -298,7 +342,7 @@ inline void step_prune(thread Pick *best,threadgroup uint *ids,constant float *p
         if(n<8) {
             float total=0;
             for(uint i=0;i<n;++i) total+=best[i].weight;
-            for(uint i=0;i<n;++i) best[i].weight/=total;
+            for(uint i=0;i<n;++i) best[i].weight/=max(total,6.103515625e-5f);
         }
         for(uint i=0;i<8;++i) ids[row*8+i]=best[i].weight ? best[i].expert : UINT_MAX;
     }
@@ -318,7 +362,7 @@ inline void step_prune(thread Pick *best,threadgroup uint *ids,constant float *p
         if(active<before) {
             float total=0;
             for(uint i=0;i<8;++i) total+=best[i].weight;
-            for(uint i=0;i<8;++i) best[i].weight/=total;
+            for(uint i=0;i<8;++i) best[i].weight/=max(total,6.103515625e-5f);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -340,28 +384,25 @@ kernel void step_choose_pruned(device const float *scores,device Pick *picks,dev
     }
 }
 
-kernel void step_route(device const float *scores,device Pick *picks,
+inline void build_routes(device const float *scores,device Pick *picks,
                        device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
-                       constant float *policy,uint row [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
-#ifdef QWEN_MOE_TILES
-    threadgroup uint ids[64];
-#else
-    threadgroup uint ids[32];
-#endif
+                       constant float *policy,uint row,uint lane,threadgroup uint *ids,threadgroup uint *sizes) {
     Pick best8[8];
-    expert_top8(scores,row,lane,best8);
+    // In the fused path idle groups must participate in every barrier.
+    bool active=row*8<routes;
+    expert_top8(scores,active ? row : 0,lane,best8);
     if(policy[0]>0 || policy[1]>0) step_prune(best8,ids,policy,routes,row,lane);
     if(!lane) for(uint i=0;i<8;++i) {
         uint r=row*8+i;
-        ids[r]=best8[i].weight ? best8[i].expert : UINT_MAX;
+        ids[r]=active && best8[i].weight ? best8[i].expert : UINT_MAX;
         best8[i].rank=r;
-        picks[r]=best8[i];
+        if(active) picks[r]=best8[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-#ifdef QWEN_MOE_TILES
+#if defined(QWEN_MOE_TILES) || defined(QWEN_ROUTE_TILES)
     // Compare all 64 route IDs in parallel. Each of the first eight
     // lanes keeps the two masks for one of its token's experts.
-    threadgroup uint sizes[8];
+
     uint lo=ids[min(lane,routes-1)],hi=ids[min(lane+32,routes-1)];
     uint2 hits=0;
     uint bit=1u<<lane;
@@ -410,6 +451,45 @@ kernel void step_route(device const float *scores,device Pick *picks,
         tiles[slot].count=n;
     }
 #endif
+}
+
+kernel void step_route(device const float *scores,device Pick *picks,
+                       device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
+                       constant float *policy,uint row [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint ids[64],sizes[8];
+    build_routes(scores,picks,tiles,map,routes,grid,policy,row,lane,ids,sizes);
+}
+
+// Eight groups stripe the router, retaining expert_scores lane ownership.
+// The route builder consumes the scores after every group has published.
+kernel void step_route_tiles(device float *scores,device Pick *picks,device StepTile *tiles,
+                             constant uint *map,constant uint &routes,device uint *grid,
+                             constant float *policy,device const float4 *x,device const float4 *w,
+                             device const float4 *gate,device float *scales,
+                             uint row [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint ids[64],sizes[8];
+    for(uint job=row;job<routes*4;job+=8) {
+        uint t=job/32,e=job%32*8;
+        auto input=x+t*512;
+        float sums[8]={};
+        for(uint j=lane;j<512;j+=32) {
+            float4 v=input[j];
+            for(uint i=0;i<8;++i) sums[i]+=dot(v,w[(e+i)*512+j]);
+        }
+        for(uint i=0;i<8;++i) {
+            float v=simd_sum(sums[i]);
+            if(!lane) scores[t*256+e+i]=v;
+        }
+    }
+    if(row*8<routes) {
+        float g=0;
+        for(uint j=lane;j<512;j+=32) g+=dot(x[row*512+j],gate[j]);
+        g=simd_sum(g);
+        if(!lane) scales[row]=logistic(g);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    build_routes(scores,picks,tiles,map,routes,grid,policy,row,lane,ids,sizes);
+
 }
 kernel void step_tiles(device Pick *picks,device const uint *counts,
                        device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
@@ -1000,7 +1080,20 @@ kernel void head_cut(device const float2 *bounds,device float *cut,constant uint
     if(!tid) {
         best=stripe[0];
         for(uint j=1;j<256;++j) best=head_insert(head_insert(best,stripe[j].x),stripe[j].y);
-        cut[t]=isfinite(best.x) ? (dims.y>1 ? best.y : best.x) : -INFINITY;
+        stripe[0].x=isfinite(best.x) ? (dims.y>1 ? best.y : best.x) : -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float threshold=stripe[0].x;
+    uint kept=0;
+    for(uint i=tid;i<dims.x;i+=256) kept+=uint(bounds[t*dims.x+i].y>=threshold);
+    kept=simd_sum(kept);
+    if(tid%32==0) stripe[tid/32].y=float(kept);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!tid) {
+        uint n=0;
+        for(uint i=0;i<8;++i) n+=uint(stripe[i].y);
+        // A dense refinement never drops a tie or truncates a shortlist.
+        cut[t]=n>dims.x/4 ? -INFINITY : threshold;
     }
 }
 

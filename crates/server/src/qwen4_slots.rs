@@ -1180,26 +1180,33 @@ mod continuous {
         let prompts: Vec<Vec<_>> = (0..16)
             .map(|i| (1..=16 + i).map(|t| t + 100 * i).collect())
             .collect();
+        // Retain one digest per step so the larger fixture stays bounded.
+        let digest = |row: &[f32]| {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            for value in row {
+                hash.update(value.to_le_bytes());
+            }
+            hash.finalize()
+        };
         let mut reference = Vec::new();
         for prompt in &prompts {
             e.reset();
             let mut rows = vec![e.prefill(prompt).unwrap().to_vec()];
-            for _ in 0..8 {
+            for _ in 0..64 {
                 rows.push(e.decode(argmax(rows.last().unwrap())).unwrap().to_vec());
             }
             assert!(rows.iter().flatten().all(|v| v.is_finite()));
-            reference.push(rows);
+            reference.push(
+                rows.iter()
+                    .map(|row| (argmax(row), digest(row)))
+                    .collect::<Vec<_>>(),
+            );
         }
         assert_ne!(e.ctx.metal_step_widths() & 2, 0);
         let check = |row: &[f32], i: usize, t: usize| {
             let expected = &reference[i][t];
-            assert_eq!(row.len(), expected.len());
-            assert!(
-                row.iter()
-                    .zip(expected)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "slot {i} step {t}"
-            );
+            assert_eq!(digest(row), expected.1, "slot {i} step {t}");
             argmax(row)
         };
         for width in [1, 2, 4, 8, 16] {
@@ -1225,7 +1232,7 @@ mod continuous {
             let allocated = || unsafe { oxe_mlx_allocated_bytes() };
             let mut warm = 0;
             let mut winners = Vec::new();
-            for tick in 1..=8 {
+            for (tick, _) in reference[0].iter().enumerate().skip(1) {
                 let start = std::time::Instant::now();
                 let primary = e
                     .chat_decode_output(
@@ -1238,9 +1245,16 @@ mod continuous {
                 if tick == 4 {
                     warm = allocated();
                 }
+                if tick > 4 {
+                    assert_eq!(
+                        allocated(),
+                        warm,
+                        "Metal allocation changed B={width} tick={tick}"
+                    );
+                }
                 if !winners.is_empty() {
                     for (i, &id) in winners.iter().enumerate() {
-                        assert_eq!(id, argmax(&reference[i][tick]));
+                        assert_eq!(id, reference[i][tick].0);
                         next[i] = id;
                     }
                     continue;
@@ -1255,8 +1269,8 @@ mod continuous {
             let growth = allocated() as i64 - warm as i64;
             assert_eq!(growth, 0, "Metal allocation growth B={width}");
             println!(
-                "B={width} growth={growth} parity passed, 8 ticks {:.3} aggregate tok/s",
-                (8 * width) as f64 / elapsed.as_secs_f64()
+                "B={width} growth={growth} parity passed, 64 ticks {:.3} aggregate tok/s",
+                (64 * width) as f64 / elapsed.as_secs_f64()
             );
         }
     }

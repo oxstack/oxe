@@ -13,11 +13,11 @@ kernel void narrow_router(device const float *x, device const float *w, device f
 #endif
 // One descriptor per panel of an expert. Each route keeps its
 // original output slot so scheduling cannot change the final reduction.
-kernel void narrow_routes(device const float *prob, device const float *bias,
+inline void narrow_select(device const float *prob, device const float *bias,
                           device Route *routes, device atomic_uint *counts,
                           device uint *starts, device uint *panels, device uint *slots,
                           constant float &scale, constant uint &rows, constant uint &sharedCount,
-                          uint tid [[thread_index_in_threadgroup]]) {
+                          uint tid) {
     if (tid<160) atomic_store_explicit(counts+tid,0,memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_device);
     uint lane=tid%32, t=tid/32;
@@ -49,6 +49,14 @@ kernel void narrow_routes(device const float *prob, device const float *bias,
         slots[starts[routes[tid].expert]+routes[tid].rank]=tid;
         routes[tid].rank=tid;
     }
+}
+
+kernel void narrow_routes(device const float *prob, device const float *bias,
+                          device Route *routes, device atomic_uint *counts,
+                          device uint *starts, device uint *panels, device uint *slots,
+                          constant float &scale, constant uint &rows, constant uint &sharedCount,
+                          uint tid [[thread_index_in_threadgroup]]) {
+    narrow_select(prob,bias,routes,counts,starts,panels,slots,scale,rows,sharedCount,tid);
 }
 
 // Eight consecutive elements from a packed Q4_K x8 stripe. Factor the
@@ -176,6 +184,34 @@ kernel void mini_shared_router(device const float *x, device const float *w, dev
     }
 }
 
+// Keep the shared expert in the same launch. The first eight SIMD
+// groups also own one token each during the selection phase.
+kernel void mini_route_tiles(device float *prob,device const float *bias,
+                             device Route *routes,device atomic_uint *counts,
+                             device uint *starts,device uint *panels,device uint *slots,
+                             constant float &scale,constant uint &rows,constant uint &sharedCount,
+                             device const float *x,device const float *w,device const uchar *gate,
+                             device const uchar *up,device float *hidden,uint tid [[thread_index_in_threadgroup]]) {
+    uint lane=tid%32;
+    for(uint job=tid/32;job<224*rows;job+=8) {
+        uint t=job/224,e=job%224;
+        if(e<160) {
+            float sum=0;
+            for(uint k=lane;k<2048;k+=32) sum=fma(x[t*2048+k],w[e*2048+k],sum);
+            float s=simd_sum(sum);
+            if(!lane) prob[t*160+e]=1.f/(1.f+exp(-s));
+        } else {
+            uint slot=0;
+            dual_dot<4,1,true>(gate,up,(device const float4 *)(x+t*2048),hidden+(256+t)*512,
+                               &slot,1,0,e-160,lane,2048,512);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if(rows==1) {
+        if(tid<32) select_routes(prob,bias,routes,nullptr,scale,0,lane);
+    } else narrow_select(prob,bias,routes,counts,starts,panels,slots,scale,rows,sharedCount,tid);
+}
+
 // Shared and dense single-row FFNs have no route indirection. Row
 // zero addresses the same activation for both halves of the fused pair.
 kernel void mini_single_pair(device const uchar *gate,device const uchar *up,
@@ -295,14 +331,18 @@ kernel void mini_qkv(device const float *x, device const float *weight,
                      device const uchar *q, device const uchar *gate,
                      device const uchar *k, device const uchar *v,
                      device float *query, device float *gates, device half *kv,
-                     device const float2 *rope, constant MiniPath &b, constant uint &vq,
+                     device const float2 *rope, constant MiniPath &b, constant uint &vq,constant uint &normalized,
                      uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float norm[2048], tile[32];
     uint lane=tid%32, simd=tid/32;
-    float sum=0;
-    for (uint i=lane;i<2048;i+=32) sum+=x[i]*x[i];
-    float d=rsqrt(simd_sum(sum)/2048.f+1e-6f);
-    for (uint i=tid;i<2048;i+=128) norm[i]=(x[i]*d)*weight[i];
+    if(normalized) {
+        for(uint i=tid;i<2048;i+=128) norm[i]=x[i];
+    } else {
+        float sum=0;
+        for (uint i=lane;i<2048;i+=32) sum+=x[i]*x[i];
+        float d=rsqrt(simd_sum(sum)/2048.f+1e-6f);
+        for (uint i=tid;i<2048;i+=128) norm[i]=(x[i]*d)*weight[i];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint block=group<256 ? group%128 : group%8;
@@ -497,6 +537,37 @@ kernel void mini_merge(device float *x, device const float *projected, device co
     uint i=p.y*2048+p.x;
     x[i]+=projected[256*2048+i]+sum;
     if (cfg.y<5) taps[(p.y*5+cfg.y)*2048+p.x]=x[i];
+}
+
+// The residual and taps stay unnormalized. Preserve mini_norm's
+// per-lane accumulation order after the threadgroup has joined.
+kernel void mini_combine_finish_norm(device float *x,device const float *projected,
+                                     device const Route *routes,device float *taps,
+                                     constant uint2 &cfg,device const float *gamma,device float *norm,
+                                     uint row [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float residual[2048];
+    threadgroup float scale;
+    for(uint col=tid;col<2048;col+=256) {
+        uint i=row*2048+col;
+        float sum=0;
+        for(uint j=0;j<16;++j) {
+            Route r=routes[row*16+j];
+            if(r.weight!=0) sum+=r.weight*projected[r.rank*2048+col];
+        }
+        float v=x[i]+(projected[256*2048+i]+sum);
+        residual[col]=v;
+        x[i]=v;
+        if(cfg.y<5) taps[(row*5+cfg.y)*2048+col]=v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<32) {
+        float sum=0;
+        for(uint i=tid;i<2048;i+=32) sum+=residual[i]*residual[i];
+        float d=rsqrt(simd_sum(sum)/2048.f+1e-6f);
+        if(!tid) scale=d;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint i=tid;i<2048;i+=256) norm[row*2048+i]=(residual[i]*scale)*gamma[i];
 }
 
 // One stable (maximum, mass, weighted value) summary per logical 256-key

@@ -178,7 +178,10 @@ kernel void expert_scores4(device const float4 *x,device const float4 *w,device 
 // Both routing paths use the same tie break, mass and reduction order.
 inline void expert_top8(device const float *scores,uint row,uint lane,thread Pick *best8) {
     float s[8];
-    for(uint i=0;i<8;++i) s[i]=scores[row*256+i*32+lane];
+    for(uint i=0;i<8;++i) {
+        float v=scores[row*256+i*32+lane];
+        s[i]=isfinite(v) ? v : -FLT_MAX;
+    }
     float peak=0,total=0;
     for(uint i=0;i<8;++i) {
         uint id=lane;
@@ -192,6 +195,7 @@ inline void expert_top8(device const float *scores,uint row,uint lane,thread Pic
         total+=mass;
         if(!lane) best8[i]=Pick{e,0,mass};
     }
+    total=max(total,6.103515625e-5f);
     if(!lane) for(uint i=0;i<8;++i) best8[i].weight/=total;
 }
 kernel void expert_choose(device const float *scores,device Pick *picks,device atomic_uint *counts,
@@ -607,4 +611,85 @@ kernel void slab16(device const half *packed, device const float4 *x, device flo
     }
     for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
         simdgroup_store(acc[u][v],y+(m+i+u*8)*p.z+n+j+v*8,p.z);
+}
+
+// Preserve the panel path's half operands and FP32 8-wide MMA sequence.
+// Up tiles put 16 matching columns from each stream in one threadgroup.
+// Down tiles use the ordinary contiguous 64 columns and fuse SiLU.
+template<bool Up>
+inline void hc_panel(device const uchar *w,device const float *x,device const float *norm,
+                     device float *dst,uint rows,uint2 tile,uint tid,
+                     threadgroup half *a,threadgroup half *b,threadgroup float *values) {
+    constexpr uint width=Up ? 256 : 8192;
+    uint first=tile.y*64,channel=tile.x*(Up ? 16 : 64);
+    uint row=first+tid/2,col=channel+(Up ? tid/32*2048+tid/2%16 : tid/2);
+    uint i=tid/64*32,j=tid/32%2*32;
+    simdgroup_float8x8 acc[4][4];
+    for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
+        acc[u][v]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint k=0;k<width;k+=32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint h=0;h<4;++h) {
+            uint offset=tid%2*16+h*4;
+            uint index=offset/8*512+tid/2*8+offset%8;
+            *(threadgroup half4 *)(a+index)=row<rows ?
+                half4(*(device const float4 *)(x+row*width+k+offset)) : half4(0);
+            *(threadgroup half4 *)(b+index)=unpack4(w,8,col,k+offset,width);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint t=0;t<32;t+=8) {
+            simdgroup_half8x8 lhs[4],rhs[4];
+            for(uint u=0;u<4;++u) {
+                simdgroup_load(lhs[u],a+(i+8*u)*8+t*64,8);
+                simdgroup_load(rhs[u],b+(j+8*u)*8+t*64,8,ulong2(0),true);
+            }
+            for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
+                simdgroup_multiply_accumulate(acc[u][v],lhs[u],rhs[v],acc[u][v]);
+        }
+    }
+    for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
+        simdgroup_store(acc[u][v],values+(i+8*u)*64+j+8*v,64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint pos=tid;pos<(Up ? 1024u : 4096u);pos+=128) {
+        uint token=first+pos/(Up ? 16 : 64);
+        if(token>=rows) continue;
+        if(Up) {
+            uint c=channel+pos%16;
+            float sum=0;
+            for(uint r=0;r<4;++r)
+                sum+=norm[token*8192+r*2048+c]*logistic(values[pos/16*64+r*16+pos%16]);
+            dst[token*2048+c]=sum*.25f;
+        } else {
+            float v=values[pos]*.25f;
+            dst[token*256+channel+pos%64]=v*logistic(v);
+        }
+    }
+}
+
+kernel void hc_down_inject(device const uchar *w,device const uchar *inject,
+                           device const float *x,device float *low,device float *inj,
+                           constant uint &rows,uint2 tile [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half a[2048],b[2048];
+    threadgroup float values[4096];
+    if(tile.x<4) {
+        hc_panel<false>(w,x,x,low,rows,tile,tid,a,b,values);
+        return;
+    }
+    uint row=tile.y*64+tile.x-4;
+    if(row>=rows) return;
+    uint lane=tid%32,col=tid/32;
+    float sum=0;
+    for(uint j=lane;j<2048;j+=32)
+        sum+=dot(((device const float4 *)x)[row*2048+j],float4(unpack4(inject,8,col,j*4,8192)));
+    sum=simd_sum(sum);
+    if(!lane) inj[row*4+col]=2.f*logistic(sum*.25f);
+}
+
+kernel void hc_up_mix(device const uchar *w,device const float *low,device const float *norm,
+                      device float *mixed,constant uint &rows,uint2 tile [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half a[2048],b[2048];
+    threadgroup float values[4096];
+    hc_panel<true>(w,low,norm,mixed,rows,tile,tid,a,b,values);
 }

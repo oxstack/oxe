@@ -3116,6 +3116,9 @@ impl MetalAdmission {
         let window = false;
         let q8_self = std::env::var("OXE_METAL_KV_Q8_SELF").as_deref() == Ok("1");
         let mut tag = qwen4_metal_tag(kv_v_q4, profile, native, window, q8_self);
+        if std::env::var("OXE_METAL_HC_PREFILL").as_deref() == Ok("1") {
+            tag.push_str(":hc-panel-v1");
+        }
         // Continuation chunks can use individual panels even on fallback.
         if self.low_dense {
             tag.push_str(":dense-low-v1");
@@ -10300,7 +10303,7 @@ mod tests {
         let tokens: Vec<i32> = (196..212).collect();
         let parents = [-1, 0, 0, 2, 1, 1, 4, 6, 2, 4, 7, 5, 9, 8, 12, 12];
         for n in [1, 4, 8, 16] {
-            let mut control = Vec::new();
+            let mut control = vec![0.; n * vocab];
             for (delta, tau, solo, edges) in [
                 (0., 0., 0., 0),
                 (1., 0., 0., 0),
@@ -10310,6 +10313,16 @@ mod tests {
                 engine.ctx.load_compact(&prefix, &state).unwrap();
                 engine.ctx.set_verify_relax_v2(delta, 1., &[]);
                 engine.ctx.set_moe_prune_v2(tau, solo, 3, edges, edges);
+                if delta == 0. {
+                    // The oracle consumes every row, including unreachable siblings.
+                    engine
+                        .ctx
+                        .verify_tree(&tokens[..n], &parents[..n], 8, &mut control, &mut hidden)
+                        .unwrap();
+                    assert!(control.iter().all(|v| v.is_finite()));
+                    engine.ctx.commit_tree(&[0]).unwrap();
+                    continue;
+                }
                 engine
                     .ctx
                     .verify_tree_argmax(&tokens[..n], &parents[..n], 8, &mut winners, &mut hidden)
@@ -10319,10 +10332,6 @@ mod tests {
                 for (i, &id) in winners[..n].iter().enumerate() {
                     engine.ctx.verify_copy_logits_row(i, &mut row).unwrap();
                     assert!(row.iter().all(|x| x.is_finite()));
-                    if delta == 0. {
-                        control.extend_from_slice(&row);
-                        continue;
-                    }
                     changed |= row != control[i * vocab..(i + 1) * vocab];
                     assert_eq!(id as u32, crate::sampling::argmax(&row));
                     assert_eq!(engine.ctx.verify_max_val(i), row[id as usize]);
@@ -10379,8 +10388,11 @@ mod tests {
         let mut logits = vec![0.; 8 * vocab];
         let mut hidden = vec![0.; 8 * engine.ctx.h_dim()];
         let mut copied = vec![0.; vocab];
-        let cert = std::env::var("OXE_METAL_CERT_HEAD").as_deref() == Ok("on");
-        let early = !cert && std::env::var("OXE_METAL_HEAD_EARLY_STOP").as_deref() == Ok("1");
+        let audit = std::env::var("OXE_METAL_HEAD_AUDIT").as_deref() == Ok("1");
+        let cert = !audit
+            && std::env::var("OXE_METAL_CERT_HEAD")
+                .map_or(true, |v| matches!(v.as_str(), "on" | "1"));
+        let early = !audit && std::env::var("OXE_METAL_HEAD_EARLY_STOP").map_or(cert, |v| v == "1");
         engine.set_strict_greedy(true);
         if cert {
             engine.ctx.load_compact(&prefix, &checkpoint).unwrap();

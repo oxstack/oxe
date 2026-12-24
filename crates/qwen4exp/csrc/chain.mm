@@ -66,14 +66,14 @@ static_assert(!stepAttentionTiles(StepTiles::Attention,3));
 static_assert(stepAttentionTiles(StepTiles::Attention,4));
 static_assert(stepAttentionTiles(StepTiles::Attention,6));
 static_assert(stepAttentionTiles(StepTiles::All,1));
-enum class StepSchedule { Default, Fused, Single, Serial };
+enum class StepSchedule { Split, ConcurrentFused, Single, Serial };
 static StepSchedule stepSchedule() {
     static const auto mode=[] {
         const char *v=std::getenv("OXE_METAL_STEP_SCHEDULE");
-        if(v && !strcmp(v,"fused")) return StepSchedule::Fused;
+        if(v && !strcmp(v,"fused")) return StepSchedule::ConcurrentFused;
         if(v && !strcmp(v,"single")) return StepSchedule::Single;
         if(v && !strcmp(v,"serial")) return StepSchedule::Serial;
-        return StepSchedule::Default;
+        return v && !strcmp(v,"split") ? StepSchedule::Split : StepSchedule::ConcurrentFused;
     }();
     return mode;
 }
@@ -83,6 +83,9 @@ static bool batchQsaEnabled() {
         return !v || !strcmp(v,"1");
     }();
     return enabled;
+}
+static bool fusionEnabled(const char *v) {
+    return v && !strcmp(v,"1");
 }
 static bool moeTilesEnabled() {
     static const bool enabled=[] {
@@ -121,6 +124,7 @@ struct Chain {
         auto macros=[NSMutableDictionary dictionary];
         if(slabPrefill) macros[@"QWEN_SLAB_PREFILL"]=@1;
         if(step && stepTiles()==StepTiles::All) macros[@"QWEN_STEP_TILES"]=@1;
+        if(step && fusionEnabled(std::getenv("OXE_METAL_ROUTE_TILES"))) macros[@"QWEN_ROUTE_TILES"]=@1;
         if(step && moeTilesEnabled()) macros[@"QWEN_MOE_TILES"]=@1;
         if(routedEnabled()) macros[@"QWEN_ROUTED"]=@1;
         opt.preprocessorMacros=macros;
@@ -238,7 +242,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(shared_act) X(shared_scale) X(step_advance) X(step_argmax) X(step_topk_stripe) X(step_topk_merge) X(step_down2) X(step_down3)\
     X(step_down4) X(step_down42) X(step_down_one) X(step_down_small) X(step_embedding)\
     X(step_quad4) X(step_quad23) X(step_short4) X(step_short23) X(step_expert2) X(step_expert23) X(step_expert3) X(step_expert4) X(step_expert42)\
-    X(step_expert5) X(step_gate5) X(step_gdn) X(step_hc_1) X(step_hc_2) X(step_hc_3)\
+    X(step_expert5) X(step_gate5) X(step_gdn) X(step_hc_raise) X(step_hc_1) X(step_hc_2) X(step_hc_3)\
     X(step_hc_4) X(step_hc_6) X(step_history) X(step_indices) X(step_max_stripe) X(step_mm17_1)\
     X(step_mm17_13) X(step_mm17_2) X(step_mm17_3) X(step_mm17_4) X(step_mm17_8) X(step_mm3_1)\
     X(step_mm3_16) X(step_mm3_2) X(step_mm3_25) X(step_mm3_3) X(step_mm3_4) X(step_mm3_8)\
@@ -248,7 +252,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm8_1)\
     X(step_mm8_2) X(step_mm8_3) X(step_mm8_4) X(step_ple) X(step_ple_bf16) X(step_pool)\
     X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qk) X(step_qkv) X(step_pv) X(step_raise_1)\
-    X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_choose_pruned) X(step_scores4)\
+    X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route_tiles) X(step_route) X(step_choose_pruned) X(step_scores4)\
     X(step_shared_1) X(step_shared_2) X(step_shared_3) X(step_shared_4) X(step_shared_6)\
     X(step_small_1) X(step_small_2) X(step_small_3) X(step_small_4) X(step_tail) X(step_tiles)\
     X(step_qsa5_8) X(step_qsa5_16) X(step_qsa5_25)\
@@ -272,7 +276,7 @@ struct StepPipelines {
     explicit StepPipelines(id<MTLLibrary> lib) {
         for(size_t i=0;i<std::size(stepNames);++i) {
             if(!batchQsaEnabled() && i>=size_t(StepOp::step_qsa5_8) && i<=size_t(StepOp::step_qsa17_25)) continue;
-            if(i==size_t(StepOp::step_expert_norm) && stepSchedule()==StepSchedule::Default) continue;
+            if(i==size_t(StepOp::step_expert_norm) && stepSchedule()==StepSchedule::Split) continue;
             if(!moeTilesEnabled() && i>=size_t(StepOp::step_quad4) && i<=size_t(StepOp::step_short23)) continue;
             if(i==size_t(StepOp::step_scores4) && !routedEnabled() && !moeTilesEnabled()) continue;
             if(stepTiles()==StepTiles::Off && (i==size_t(StepOp::step_qk) || i==size_t(StepOp::step_pv))) continue;
@@ -509,6 +513,16 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 if(i) start("step_post_norm",{res,out,inj,weight(a.norm[i]),norm});
                 else start("hc_norm",{res,weight(a.norm[i]),norm});
                 send(rows*4);
+                // The short projection and slab paths retain their own arithmetic.
+                static const bool hcPrefill=fusionEnabled(std::getenv("OXE_METAL_HC_PREFILL"));
+                if(hcPrefill && rows>32 && !chain.slabPrefill && a.down[i]->type==GGML_TYPE_Q8_0 && a.up[i]->type==GGML_TYPE_Q8_0 &&
+                   a.inject[i]->type==GGML_TYPE_Q8_0) {
+                    start("hc_down_inject",{weight(a.down[i]),weight(a.inject[i]),norm,low,inj});
+                    [enc setBytes:&rows length:4 atIndex:5]; send(68,capacity/64,128);
+                    start("hc_up_mix",{weight(a.up[i]),low,norm,mixed});
+                    [enc setBytes:&rows length:4 atIndex:4]; send(128,capacity/64,128);
+                    return;
+                }
                 start(stepName(injectKernel(a.inject[i])),{weight(a.inject[i]),norm,inj}); send(4,rows);
                 dense(a.down[i],norm,low);
                 start("hc_silu",{low}); flat(rows*256);

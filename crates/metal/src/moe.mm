@@ -19,7 +19,7 @@ struct MiniProgram {
 #ifdef MINI_GEMV
     unsigned gemvBase=0;
     enum Gemv { Linear4, Linear6, Router, Routes, Pair, Down4, Down6,
-                DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, Argmax, ResAdd, SharedRouter, Qkv, Merge, Flash, FlashMerge, DraftRotate, DraftAttention, DraftTop, DraftTile, GemvCount };
+                DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, Argmax, ResAdd, SharedRouter, Qkv, Merge, Flash, FlashMerge, DraftRotate, DraftAttention, DraftTop, DraftTile, RouteTiles, FinishNorm, GemvCount };
 #endif
     bool multi=false;
     unsigned panelWidth=4;
@@ -52,7 +52,7 @@ struct MiniProgram {
             names = [names arrayByAddingObjectsFromArray:@[@"mini_linear4", @"mini_linear6",
                     @"narrow_router", @"narrow_routes",
                     @"narrow_pair", @"narrow_down4", @"narrow_down6", @"direct_routes",
-                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"winner", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention", @"draft_top64", @"draft_tile"]];
+                    @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"winner", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention", @"draft_top64", @"draft_tile", @"mini_route_tiles", @"mini_combine_finish_norm"]];
             if (names.count!=gemvBase+GemvCount) return;
         }
 #endif
@@ -67,7 +67,7 @@ struct MiniProgram {
             if (i==10 && op.maxTotalThreadsPerThreadgroup<512) return;
 #endif
 #ifdef MINI_GEMV
-            if (narrow && (i==gemvBase+Routes || i==gemvBase+Argmax || i==gemvBase+Flash || i==gemvBase+DraftTop) && op.maxTotalThreadsPerThreadgroup<256) return;
+            if (narrow && (i==gemvBase+RouteTiles || i==gemvBase+FinishNorm || i==gemvBase+Routes || i==gemvBase+Argmax || i==gemvBase+Flash || i==gemvBase+DraftTop) && op.maxTotalThreadsPerThreadgroup<256) return;
 #endif
             if (narrow && StageTimer().enabled)
                 fprintf(stderr,"Metal limits %s threads=%lu static_bytes=%lu\n",
@@ -376,6 +376,19 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             };
             const unsigned promptRows = rows;
+#ifdef MINI_GEMV
+            static const bool fuseRouter=[] {
+                auto v=std::getenv("OXE_MINI_METAL_ROUTE_TILES");
+                return v && !strcmp(v,"1");
+            }();
+            static const bool fuseFinish=[] {
+                auto v=std::getenv("OXE_MINI_METAL_FINISH_NORM");
+                return v && !strcmp(v,"1");
+            }();
+            const bool finishNorm=session && fuseFinish;
+#else
+            constexpr bool finishNorm=false;
+#endif
             auto routed = [&](Buffer inputRows, const size_t *off, unsigned kind, unsigned layer) {
                 const unsigned tiles = (rows * 16 + 63) / 64 + 160;
 #ifdef MINI_GEMV
@@ -386,27 +399,42 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 ) {
                     const unsigned base=program.gemvBase;
                     uint32_t sharedCount=session ? (rows+panelRows-1)/panelRows : 0;
-                    if (session) {
-                        const auto w=model->offsets[layer];
-                        bind(base+MiniProgram::SharedRouter,{inputRows,arena,prob,arena,arena,hidden});
-                        [enc setBufferOffset:w[7] atIndex:3];
-                        [enc setBufferOffset:w[8] atIndex:4];
-                    } else bind(base+MiniProgram::Router,{inputRows,arena,prob});
-                    [enc setBufferOffset:off[0] atIndex:1];
-                    send(session ? 224 : 160,rows);
                     const bool direct=rows==1;
-                    if (direct) {
-                        bind(base+MiniProgram::DirectRoutes,{prob,arena,routes});
-                        [enc setBufferOffset:off[1] atIndex:1];
-                        [enc setBytes:&scale length:4 atIndex:3];
-                        send(1);
-                    } else {
-                        bind(base+MiniProgram::Routes,{prob,arena,routes,counts,starts,experts,tokens});
+                    if(session && fuseRouter && rows<=8) {
+                        const auto w=model->offsets[layer];
+                        bind(base+MiniProgram::RouteTiles,{prob,arena,routes,counts,starts,experts,tokens});
                         [enc setBufferOffset:off[1] atIndex:1];
                         [enc setBytes:&scale length:4 atIndex:7];
                         [enc setBytes:&rows length:4 atIndex:8];
                         [enc setBytes:&sharedCount length:4 atIndex:9];
+                        [enc setBuffer:inputRows offset:0 atIndex:10];
+                        [enc setBuffer:arena offset:off[0] atIndex:11];
+                        [enc setBuffer:arena offset:w[7] atIndex:12];
+                        [enc setBuffer:arena offset:w[8] atIndex:13];
+                        [enc setBuffer:hidden offset:0 atIndex:14];
                         send(1,1,256);
+                    } else {
+                        if (session) {
+                            const auto w=model->offsets[layer];
+                            bind(base+MiniProgram::SharedRouter,{inputRows,arena,prob,arena,arena,hidden});
+                            [enc setBufferOffset:w[7] atIndex:3];
+                            [enc setBufferOffset:w[8] atIndex:4];
+                        } else bind(base+MiniProgram::Router,{inputRows,arena,prob});
+                        [enc setBufferOffset:off[0] atIndex:1];
+                        send(session ? 224 : 160,rows);
+                        if (direct) {
+                            bind(base+MiniProgram::DirectRoutes,{prob,arena,routes});
+                            [enc setBufferOffset:off[1] atIndex:1];
+                            [enc setBytes:&scale length:4 atIndex:3];
+                            send(1);
+                        } else {
+                            bind(base+MiniProgram::Routes,{prob,arena,routes,counts,starts,experts,tokens});
+                            [enc setBufferOffset:off[1] atIndex:1];
+                            [enc setBytes:&scale length:4 atIndex:7];
+                            [enc setBytes:&rows length:4 atIndex:8];
+                            [enc setBytes:&sharedCount length:4 atIndex:9];
+                            send(1,1,256);
+                        }
                     }
                     auto projectExpert = [&](unsigned op, Buffer src, Buffer dst) {
                         if (direct) bind(base+op,{arena,arena,src,dst,routes});
@@ -529,7 +557,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     if (session && rows==1) {
                         MiniPath path=model->path;
                         path.layer=l;
-                        bind(program.gemvBase+MiniProgram::Qkv,{x,arena,arena,arena,arena,arena,query,b,kv,rope});
+                        bind(program.gemvBase+MiniProgram::Qkv,{(finishNorm && l>1) ? norm : x,arena,arena,arena,arena,arena,query,b,kv,rope});
                         [enc setBufferOffset:w[0] atIndex:1];
                         [enc setBufferOffset:w[1] atIndex:2];
                         [enc setBufferOffset:w[4] atIndex:3];
@@ -537,11 +565,13 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         [enc setBufferOffset:w[3] atIndex:5];
                         [enc setBytes:&path length:sizeof(path) atIndex:10];
                         [enc setBytes:&model->types[l][0] length:4 atIndex:11];
+                        unsigned normalized=finishNorm && l>1;
+                        [enc setBytes:&normalized length:4 atIndex:12];
                         send(272,1,128);
                     } else
 #endif
                     {
-                        rms(w[0]);
+                        if(!finishNorm || l<=1) rms(w[0]);
                         if (l<parallelLayers) {
                             bind(18,{arena,gateWeights});
                             [enc setBufferOffset:w[4] atIndex:0];
@@ -744,7 +774,15 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     if (l) routed(norm,w+10,model->types[l][1],l);
                     if (!stage(MiniProfile::Other)) return false;
 #ifdef MINI_GEMV
-                    if (session && l) bind(program.gemvBase+MiniProgram::Merge,{x,projected,routes,taps});
+                    if (session && l) {
+                        bind(program.gemvBase+(finishNorm ? MiniProgram::FinishNorm : MiniProgram::Merge),
+                             {x,projected,routes,taps});
+                        if(finishNorm) {
+                            size_t gamma=l==27 ? model->norm : model->offsets[l+1][0];
+                            [enc setBuffer:arena offset:gamma atIndex:5];
+                            [enc setBuffer:norm offset:0 atIndex:6];
+                        }
+                    }
                     else
 #endif
                         bind(13,{x,shared,y,l <= 25 ? taps : b});
@@ -752,7 +790,8 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     bool save = model->taps && (l==1 || l==7 || l==13 || l==19 || l==25);
                     uint32_t finish[] = {l,save ? tap++ : 5u};
                     [enc setBytes:finish length:8 atIndex:4];
-                    send(64,rows);
+                    if(finishNorm && l) send(rows,1,256);
+                    else send(64,rows);
                     // The last draft feature is now final. The remaining
                     // layers never touch the feature buffer again.
                     if (streaming && ready && l==26) {
@@ -769,7 +808,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 if (!stage(MiniProfile::Head)) return false;
                 size_t outputOffsets[]={model->norm,model->head};
                 if (streaming && !stream.advance(queue,cmd,enc,arena,head,2,outputOffsets)) return false;
-                rms(outputOffsets[0]);
+                if(!finishNorm) rms(outputOffsets[0]);
                 // Reuse projected scratch for all active vocabulary rows.
                 project(outputOffsets[1],6,2048,130560,norm,projected,!session);
 #ifdef MINI_GEMV
@@ -843,8 +882,17 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             }
             memcpy(output,y.contents,rows*2048*4);
         }
-        return true;
     }
+    // Sample retained memory only after the synchronous burst releases
+    // temporary no-copy tap views whose length depends on the draft.
+    static const bool trace=[] {
+        auto v=std::getenv("OXE_METAL_STEP_PROFILE");
+        return v && !strcmp(v,"host");
+    }();
+    if(trace && model && model->session)
+        fprintf(stderr,"mini_step_alloc rows=%u bytes=%llu\n",rows,
+                (unsigned long long)model->session->program->device.currentAllocatedSize);
+    return true;
 }
 
 #ifdef MINI_GEMV

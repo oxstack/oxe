@@ -205,6 +205,7 @@ struct MetalStep {
     bool normReady=false;
     std::vector<unsigned> hot;
     ggml_tensor *normHead=nullptr;
+    ggml_tensor *denseHead=nullptr;
     Buffer replayInput=nil;
     Arg replayWeight;
     unsigned replayRows=0;
@@ -389,7 +390,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }();
         const auto schedule=stepSchedule();
         const bool serial=schedule==StepSchedule::Serial;
-        const bool fuse=schedule!=StepSchedule::Default;
+        const bool fuse=schedule!=StepSchedule::Split;
         const bool single=serial || schedule==StepSchedule::Single;
         const bool timing=host || profile;
         using Clock=std::chrono::steady_clock;
@@ -431,7 +432,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         // bounds and topological order were checked in fg_decode_impl.
         auto paths=tmp(MaxRows*(MaxRows+1));
         auto lists=in.sampleK ? tmp(25*256*64*2) : nil;
-        bool screening=in.auditHead || in.certHead;
+        // A cap miss is sticky for this weight tensor. Subsequent calls
+        // use the normal tiled projection without paying for another bound.
+        bool certified=in.certHead && s.denseHead!=in.head;
+        bool screening=in.auditHead || certified;
         s.replayRows=0;
         if(screening) {
             alloc(s.headNorm,5*248320);
@@ -641,6 +645,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start(StepOp::hc_silu,{low}); flat(rows*256);
                 dense(raise,low,wide);
                 start(StepOp::hc_mix,{norm,wide,mixed}); flat(rows*2048);
+                return;
+            }
+            static const bool hcRaise=fusionEnabled(std::getenv("OXE_METAL_HC_RAISE"));
+            if(hcRaise && rows<=4) {
+                stage(HyperDown);
+                unsigned shape[]={rows,inject ? 260u : 256u};
+                start(StepOp::step_hc_raise,{weight(down),weight(inject ? inject : down),norm,weight(raise),inj,mixed});
+                bytes(6,shape,8); send(1,1,256);
                 return;
             }
             // A six-row tree fits a single projection without a padded tail.
@@ -930,9 +942,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(Router);
             unsigned routes=rows*8, expertThreads=rows>=2 ? 128 : 32;
             const bool shortMoe=moeTilesEnabled() && rows>=2 && rows<=8;
-            if(rows==4 && (routedEnabled() || shortMoe)) {
+            static const bool routeTiles=fusionEnabled(std::getenv("OXE_METAL_ROUTE_TILES"));
+            const bool combined=routeTiles && rows<=8;
+            if(!combined && rows==4 && (routedEnabled() || shortMoe)) {
                 start(StepOp::step_scores4,{mixed,weight(a.router),low}); send(256);
-            } else {
+            } else if(!combined) {
                 start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
             }
             // Shared gate/up and router scores only read mixed. The
@@ -942,22 +956,33 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) {
                 unsigned cols=rows==6 ? 6 : std::min(group,4u);
                 static constexpr StepOp shared[]={StepOp::step_shared_1,StepOp::step_shared_2,StepOp::step_shared_3,StepOp::step_shared_4,StepOp::step_shared_6};
-                start(shared[cols==6 ? 4 : cols-1],{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
+                start(shared[cols==6 ? 4 : cols-1],{weight(a.shared_gate),weight(a.shared_up),mixed,up},!combined);
                 bytes(4,&rows,4); send((rows+cols-1)/cols,512);
             } else {
                 // low still holds router scores. wide is free until the next HC mix.
-                dense(a.shared_gate,mixed,up,true);
+                dense(a.shared_gate,mixed,up,!combined);
                 dense(a.shared_up,mixed,wide,true);
                 start(StepOp::shared_act,{up,wide}); flat(rows*512);
             }
-            start(StepOp::shared_scale,{mixed,weight(a.shared_scale),scale},true); send(rows);
+            if(!combined) {
+                start(StepOp::shared_scale,{mixed,weight(a.shared_scale),scale},true); send(rows);
+            }
             stage(Router);
-            const bool compact=rows<=4 || shortMoe;
+            const bool compact=combined || rows<=4 || shortMoe;
             const bool interior=i>=in.edgeFirst && 39-i>=in.edgeLast;
             const float prune[]={interior ? in.tau : 0.f,interior && rows>1 ? in.solo : 0.f,
                                  float(std::min(in.minK,8u))};
             if(compact) {
-                start(StepOp::step_route,{low,picks,tiles});
+                if(combined) {
+                    start(StepOp::step_route_tiles,{low,picks,tiles},true);
+                    Arg router=weight(a.router),gate=weight(a.shared_scale);
+                    if(ok) {
+                        [enc setBuffer:mixed offset:0 atIndex:7];
+                        [enc setBuffer:router.b offset:router.offset atIndex:8];
+                        [enc setBuffer:gate.b offset:gate.offset atIndex:9];
+                        [enc setBuffer:scale offset:0 atIndex:10];
+                    }
+                } else start(StepOp::step_route,{low,picks,tiles});
                 bytes(6,prune,sizeof(prune));
             } else {
                 start(StepOp::step_reset,{counts},true); flat(256);
@@ -974,7 +999,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bytes(4,&routes,4);
             unsigned gridOffset=timing ? i*6*sizeof(unsigned) : 0;
             if(ok) [enc setBuffer:grid offset:gridOffset atIndex:5];
-            send(1,1,compact ? rows*32 : 256);
+            send(1,1,compact && !combined ? rows*32 : 256);
             stage(GateUp);
             auto gateName=e.gate_format==2 ? StepOp::step_expert2 :
                 e.gate_format==3 ? StepOp::step_expert3 :
@@ -1048,7 +1073,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(in.chats && !in.chats->winners) {
             stage(Head);
             dense(in.head,mixed,logits);
-        } else if(!in.certHead) head(0,in.earlyHead ? 2 : rows);
+        } else if(!certified) head(0,in.earlyHead ? 2 : rows);
         if(in.sampleK) {
             // Reuse the projection scratch for final (logit, ID) pairs.
             start(StepOp::step_topk_stripe,{logits,lists});
@@ -1062,6 +1087,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bytes(3,dims,4); send(rows,1,256);
         }
         if(screening) {
+            unsigned wave=in.earlyHead ? 2 : rows;
             auto sparse=in.auditHead ? s.sparse : logits;
             auto winners=in.auditHead ? counts : ids;
             auto watched=in.auditHead ? inj : watch;
@@ -1075,19 +1101,19 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start(headNorm[fmt],{w,s.headNorm});
                 send(dims[0]);
             }
-            start(StepOp::head_input,{mixed,low}); send(rows);
+            start(StepOp::head_input,{mixed,low}); send(wave);
             start(bound[fmt],{w,mixed,s.headNorm,s.bounds,low});
-            bytes(5,dims,4); send(dims[0],rows);
-            start(StepOp::head_cut,{s.bounds,scale}); bytes(2,dims,8); send(rows,1,256);
+            bytes(5,dims,4); send(dims[0],wave);
+            start(StepOp::head_cut,{s.bounds,scale}); bytes(2,dims,8); send(wave,1,256);
             start(refine[fmt],{w,mixed,s.bounds,scale,sparse,tokens});
-            bytes(6,dims,8); send(dims[0],rows);
-            start(StepOp::step_max_stripe,{sparse,scores}); bytes(2,dims,4); send(256,rows);
+            bytes(6,dims,8); send(dims[0],wave);
+            start(StepOp::step_max_stripe,{sparse,scores}); bytes(2,dims,4); send(256,wave);
             start(StepOp::step_argmax,{sparse,winners,tokens,watched}); bytes(4,dims,8);
             if(ok) [enc setBuffer:scores offset:0 atIndex:5];
-            send(rows,1,256);
+            send(wave,1,256);
             if(rows>1) {
                 start(StepOp::head_second,{sparse,winners,low});
-                bytes(3,dims,4); send(rows,1,256);
+                bytes(3,dims,4); send(wave,1,256);
             }
         }
         [enc endEncoding];
@@ -1180,7 +1206,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
         if(screening) {
             s.normHead=in.head;
-            if(in.certHead) {
+            if(certified && fp(scale)[0]==-INFINITY) {
+                s.denseHead=in.head;
+                if(timing) fprintf(stderr,"metal_head shortlist cap exceeded, using dense projection\n");
+            }
+            if(certified) {
                 s.replayInput=mixed;
                 s.replayWeight=weight(in.head);
                 s.replayRows=rows;
@@ -1222,6 +1252,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     unsigned first=i++;
                     while(i<rows && (tail & (1u<<i))) ++i;
                     head(first,i-first);
+                    if(certified) {
+                        start(StepOp::head_second,{Arg(logits,first*248320*4),Arg(ids,first*4),Arg(low,first*4)});
+                        bytes(3,dims,4); send(i-first,1,256);
+                    }
                 }
                 [enc endEncoding];
                 if(!ok) return false;
@@ -1250,7 +1284,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ready) s.advance=pipes[StepOp::step_advance];
             if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
         }
-        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents),in.relaxed || (in.certHead && rows>1) ? fp(low) : nullptr};
+        if(host) fprintf(stderr,"metal_step_alloc bytes=%llu\n",(unsigned long long)dev.currentAllocatedSize);
+        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents),in.relaxed || (certified && rows>1) ? fp(low) : nullptr,certified};
         return true;
     }
 }

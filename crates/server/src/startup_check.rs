@@ -603,7 +603,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     (
         "OXE_METAL_STEP_SCHEDULE",
-        Kind::Word(&["default", "fused", "single", "serial"]),
+        Kind::Word(&["default", "split", "fused", "single", "serial"]),
     ),
     (
         "OXE_METAL_STEP_TILES",
@@ -847,7 +847,12 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_LLM_VULKAN", Kind::Word(&["auto", "on", "off"])),
     ("OXE_LOWRANK_COLD_EXPERTS", Kind::Any),
     ("OXE_M2_ANE_DRAFT", Kind::Bool01),
-    ("OXE_METAL_CERT_HEAD", Kind::Word(&["on", "off"])),
+    ("OXE_METAL_CERT_HEAD", Kind::Word(&["on", "off", "1", "0"])),
+    ("OXE_METAL_ROUTE_TILES", Kind::Bool01),
+    ("OXE_METAL_HC_RAISE", Kind::Bool01),
+    ("OXE_METAL_HC_PREFILL", Kind::Bool01),
+    ("OXE_MINI_METAL_FINISH_NORM", Kind::Bool01),
+    ("OXE_MINI_METAL_ROUTE_TILES", Kind::Bool01),
     ("OXE_METAL_ROUTED", Kind::Bool01),
     ("OXE_METAL_TOPK", Kind::Bool01),
     ("OXE_MINI_METAL_DSPARK", Kind::Word(&["on", "off", "0"])),
