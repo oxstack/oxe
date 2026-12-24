@@ -140,6 +140,29 @@ with urllib.request.urlopen(req, timeout=7200) as response:
 pathlib.Path("green.png").write_bytes(base64.b64decode(result["data"][0]["b64_json"]))
 ```
 
+## Streaming and Arcade
+
+Use `--progress` to report stages and denoising steps on stderr. The CLI writes the completed PNG to the requested file.
+
+```sh
+oxe image generate ideogram-46 'A letterpress card reading "OXE"' card.png 1:1 --progress
+oxe image edit ideogram-46 'Use blue ink' blue.png --image card.png --progress
+```
+
+Both JSON and multipart requests accept `stream` (default false), `partial_images` (0–3, default 0) and `oxe_progress` (default false). Set `stream` to true for a `text/event-stream` response. Each SSE event name matches the JSON `type` in its data line.
+
+| Generation | Edit | Payload |
+| --- | --- | --- |
+| `image_generation.partial_image` | `image_edit.partial_image` | Zero-based `partial_image_index` and PNG in `b64_json` |
+| `image_generation.completed` | `image_edit.completed` | Full PNG in `b64_json`, optional `revised_prompt` and `oxe` metadata |
+| `oxe.image.progress` | `oxe.image.progress` | Opt-in `stage` with `current` and `total` during denoising |
+
+A terminal `error` or a stream ending before completion means the request failed. Closing the stream cancels the job. Slow clients may miss intermediate progress or previews. Ideogram and declarative samplers can decode intermediate latents on inference grids up to 1,048,576 pixels. This costs extra memory and time. Leave `partial_images` at zero for progress alone. Klein reports stages only.
+
+In **Arcade → Playground → Create**, select an edit-capable route and add references in order. Move a reference left to change its role or remove it with ×. **Match image 1** sends `auto`. Choose a shared aspect preset for a different canvas. Supported models expose Magic Prompt and the returned caption under **Revised prompt**. **Use as image 1** reuses any of the six latest results in memory while retaining the other references. Export files you want to keep before switching models.
+
+For coding agents, see the [seven MCP tools, inline thumbnails and reusable prompts](AI_SETUP.md#inspect-and-iterate).
+
 ## Local Magic Prompt for Ideogram 4.6
 
 Start `oxe serve` with an Ideogram model and a local chat model. Preview the effective prompt without starting the image worker, or expand during generation or editing.
@@ -258,7 +281,7 @@ print(turn(f"The tool saved {asset}. Write the README Markdown to embed it."))
 - Ratio presets use `1:1` (1024×1024), `16:9` (1280×720), `9:16` (720×1280), `4:5` (896×1120), `5:4` (1120×896), `3:2` (1248×832) and `21:9` (1456×624). Other positive integer `A:B` ratios up to 6:1 fit a 1024² pixel budget on a 16-pixel grid.
 - Ideogram accepts 1–4 PNG/JPEG files in arrival order. Repeat CLI `--image` or multipart `image` / `image[]`. In JSON send one field, either `image` (string or array) or `images` (array of strings or objects with one `image_url` or `b64_json` key). Use inline base64 or PNG/JPEG base64 data URLs. HTTP never loads paths or downloads URLs. The request limit is 32 MiB including up to 20 MiB of reference files.
 - Each original is limited to 8192 pixels per side and 20 million pixels. References scale down to the 4096² area budget and a maximum side of 4096, then round each side down to a multiple of 32. Encoded sides must be 256–4096 with at most 6:1 aspect and 20,480 combined 32×32 patches. Omit `size` or use `auto` to infer at the first snapped size and restore its original dimensions with bicubic resizing. Aligned images skip resizing. Snapback defaults on for matching delivered dimensions. A matching alpha PNG mask up to 4 MiB protects opaque pixels of the original first reference. Transparent pixels allow edits.
-- Check `capabilities` on image entries in `/v1/models` for `edit`, `max_references`, `max_side`, `max_pixels` and `presets`. Responses retain `created` and `data[].b64_json`. The `oxe` object reports delivered `width` and `height`, initial `seed`, `mode`, `reference_cache_hits` and `timings` in milliseconds. Ideogram packs references once for all samples. Up to 64 MiB of spare stage memory can retain packed rows across requests, including reordered edits. Pressure can disable retention.
+- Check `capabilities` on image entries in `/v1/models` for `magic_prompt`, `edit`, `max_references`, `max_side`, `max_pixels` and `presets`. Responses retain `created` and `data[].b64_json`. The `oxe` object reports delivered `width` and `height`, initial `seed`, `mode`, `reference_cache_hits` and `timings` in milliseconds. Ideogram packs references once for all samples. Up to 64 MiB of spare stage memory can retain packed rows across requests, including reordered edits. Pressure can disable retention.
 
 ## Memory planning
 

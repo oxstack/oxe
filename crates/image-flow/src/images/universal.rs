@@ -188,11 +188,17 @@ impl Pipeline<'_> {
             context,
             pooled: (!pool.is_empty()).then_some(pool),
         };
+        let observe = |i, z: &[f32]| {
+            job.step(i, sample.steps, || {
+                let dec = load_decoder(self.vae)?.with_cancel(cancel.clone());
+                decode(&dec, z, height, width, threads)
+            })
+        };
         let latent = match &engine {
-            Engine::Cpu(r) => sample.run(r, cancel),
-            Engine::Hmx(r) => sample.run(r, cancel),
+            Engine::Cpu(r) => sample.run_observed(r, cancel, observe),
+            Engine::Hmx(r) => sample.run_observed(r, cancel, observe),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            Engine::Metal(r) => sample.run(r, cancel),
+            Engine::Metal(r) => sample.run_observed(r, cancel, observe),
         }?;
         // Keep device sessions request-local. Reserve 2 GiB within the
         // existing 6 GiB DiT allowance for caches and checkpoint metadata.
@@ -204,6 +210,7 @@ impl Pipeline<'_> {
         } else {
             drop(engine)
         }
+        job.stage("decoding");
         let key = (Stamp::read(self.vae)?, "flux1", fast);
         let dec = stages
             .decoder(key.clone(), || load_decoder(self.vae))?

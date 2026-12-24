@@ -40,7 +40,7 @@ tool_timeout_sec = 900
 
 In OX or Antigravity, add a **stdio** server named `oxe` with executable `oxe` and argument `mcp`. Use the absolute path from `command -v oxe` if the GUI has a different PATH. For a custom local port use `["mcp","--endpoint","http://127.0.0.1:8091"]`. Use a trusted keyless loopback listener. The bridge disables proxies and redirects. It starts no listener of its own.
 
-Set the MCP process working directory to a writable project folder. Use new plain ASCII filenames directly in that folder. Absolute paths, subdirectories, symlink inputs and overwrites are rejected. Edits accept one PNG or JPEG up to 20 MiB. The tool returns a saved path and metadata. Allow extra time for cold model loads.
+Set the MCP process working directory to a writable project folder. Use new plain ASCII filenames directly in that folder. Absolute paths, subdirectories, symlink inputs and overwrites are rejected. Edits accept one to four ordered PNG or JPEG files. Keep all inputs including an optional PNG mask within 20 MiB. Allow extra time for cold model loads.
 
 ## Verify and call
 
@@ -50,12 +50,14 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | oxe mcp
 ```
 
-Expect two response lines and five tools. Call `oxe_list_models` first. Replace the example model names with exact installed IDs. Check `kind`, `mode` and `fit` when available. Strict chat requires explicit strict text metadata. Image routes can default to fast and approximate modes can change pixels.
+Expect two response lines and seven tools. Call `oxe_list_models` first. Replace the example model names with exact installed IDs. Check `kind`, `mode` and `fit` when available. Strict chat requires explicit strict text metadata. Image routes can default to fast and approximate modes can change pixels.
 
 ```json
 [
   {"name":"oxe_list_models","arguments":{}},
-  {"name":"oxe_local_chat","arguments":{"model":"chat","prompt":"Summarize this note.","max_tokens":128}},
+  {"name":"oxe_list_image_models","arguments":{}},
+  {"name":"oxe_magic_prompt","arguments":{"model":"ideogram-46","prompt":"Pine forest in ink"}},
+  {"name":"oxe_chat","arguments":{"model":"chat","prompt":"Summarize this note.","max_tokens":128}},
   {"name":"oxe_generate_image","arguments":{"model":"klein:fast","prompt":"Pine forest in ink","size":"512x512","seed":7,"output":"forest.png"}},
   {"name":"oxe_edit_image","arguments":{"model":"ideogram-46:strict","image":"forest.png","prompt":"Use emerald ink","output":"green.png"}},
   {"name":"oxe_speak","arguments":{"model":"s2-pro","input":"Your image is ready.","voice":"fish","format":"wav","output":"ready.wav"}}
@@ -63,6 +65,20 @@ Expect two response lines and five tools. Call `oxe_list_models` first. Replace 
 ```
 
 Each object is the `params` of one `tools/call` request. For raw audio choose `"format":"pcm"` with a `.pcm` filename.
+
+### Inspect and iterate
+
+`oxe_chat` also accepts its earlier name `oxe_local_chat`. Use `oxe_list_image_models` to check each route’s mode and capabilities. `oxe_magic_prompt` expands a brief or checks a supplied JSON string in `caption` without diffusion. For edits, include `images` in canvas-first order. Check `oxe.magic_prompt.verified` before reusing the returned `data[0].revised_prompt`.
+
+Generation and editing accept `size`, `seed`, `steps`, `quality`, `magic_prompt` (off, auto or on), `caption` and `preview`. For edits choose either `image` or `images`. To preserve the canvas dimensions while borrowing a palette, try this call.
+
+```json
+{"name":"oxe_edit_image","arguments":{"model":"ideogram-46","images":["forest.png","palette.jpg"],"prompt":"Keep the composition of image 1. Use the palette of image 2.","size":"auto","snapback":true,"output":"palette-edit.png"}}
+```
+
+The first content block contains compact JSON matching `structuredContent`. Read `output_path` relative to the workspace, plus the model, mode, seed, delivered width and height, steps, timings and any revised prompt or reference names. The second block contains a base64 PNG thumbnail with a maximum edge of 768 pixels and at most 512 KiB of base64 data. Its dimensions appear in `preview`. Set `preview: false` to omit this block. The full PNG on disk stays byte-for-byte intact.
+
+Use `prompts/list` and `prompts/get` with a name and no arguments. Choose `oxe_typography` for lettering, `oxe_iterative_edit` for successive focused changes, `oxe_reference_composition` for assigning numbered references or `oxe_structured_caption` for caption repair. See [image streaming and Arcade](IMAGES.md#streaming-and-arcade) for interactive progress.
 
 ## Pair Home Fleet
 

@@ -70,9 +70,14 @@ fn can_unload(local: &Json) -> bool {
 }
 
 fn image_resolutions(model: &Json) -> &'static [usize] {
-    let max = model["max_image_side"].as_u64().unwrap_or(u64::MAX);
+    let caps = &model["capabilities"];
+    let max = model["max_image_side"]
+        .as_u64()
+        .or_else(|| caps["max_side"].as_u64())
+        .unwrap_or(u64::MAX);
+    let pixels = caps["max_pixels"].as_u64().unwrap_or(u64::MAX);
     &RESOLUTIONS[..RESOLUTIONS
-        .partition_point(|&side| side as u64 <= max)
+        .partition_point(|&side| side as u64 <= max && (side * side) as u64 <= pixels)
         .max(1)]
 }
 
@@ -83,6 +88,10 @@ fn image_resolution_limit() {
         &[512, 1024]
     );
     assert_eq!(image_resolutions(&json!({})), &RESOLUTIONS);
+    assert_eq!(
+        image_resolutions(&json!({"capabilities":{"max_side":4096,"max_pixels":1048576}})),
+        &[512, 1024]
+    );
 }
 
 fn image_route<'a>(rows: &'a [Json], base: &str, mode: &str) -> Option<&'a str> {
@@ -300,17 +309,86 @@ impl Chat {
     }
 }
 
+#[derive(Clone)]
 enum Source {
     File(std::path::PathBuf),
     Generated(Arc<Image>),
 }
-fn dimensions(side: usize, aspect: usize) -> (usize, usize) {
-    match aspect {
-        1 => (side, side * 9 / 16),
-        2 => (side, side * 3 / 4),
-        3 => (side * 3 / 4, side),
-        _ => (side, side),
+const ASPECTS: [&str; 8] = ["auto", "1:1", "16:9", "9:16", "4:5", "5:4", "3:2", "21:9"];
+const MAGIC: [&str; 3] = ["off", "auto", "on"];
+
+fn reference_limit(model: &Json) -> usize {
+    let caps = &model["capabilities"];
+    if !caps["edit"]
+        .as_bool()
+        .or_else(|| model["supports_edit"].as_bool())
+        .unwrap_or(false)
+    {
+        return 0;
     }
+    caps["max_references"].as_u64().unwrap_or(1).min(4) as usize
+}
+#[derive(Default)]
+struct Studio {
+    sources: Vec<Source>,
+    history: Vec<Arc<Image>>,
+    magic: usize,
+    progress: Option<(u64, u64)>,
+    caption: Option<String>,
+    expanded: bool,
+}
+impl Studio {
+    fn record(&mut self, image: Arc<Image>) {
+        self.history.insert(0, image);
+        self.history.truncate(6);
+    }
+    fn reuse(&mut self, index: usize) {
+        if let Some(image) = self.history.get(index) {
+            let input = Source::Generated(image.clone());
+            if self.sources.is_empty() {
+                self.sources.push(input)
+            } else {
+                self.sources[0] = input
+            }
+        }
+    }
+    fn remove(&mut self, i: usize) {
+        if i < self.sources.len() {
+            self.sources.remove(i);
+        }
+    }
+    fn earlier(&mut self, i: usize) {
+        if i > 0 && i < self.sources.len() {
+            self.sources.swap(i - 1, i)
+        }
+    }
+}
+#[test]
+fn reference_chain_and_limits() {
+    assert_eq!(
+        reference_limit(&json!({"capabilities":{"edit":false,"max_references":4}})),
+        0
+    );
+    assert_eq!(
+        reference_limit(&json!({"capabilities":{"edit":true,"max_references":8}})),
+        4
+    );
+    assert_eq!(reference_limit(&json!({"supports_edit":true})), 1);
+    let mut studio = Studio::default();
+    studio.sources.push(Source::File("canvas.png".into()));
+    studio.sources.push(Source::File("ref.png".into()));
+    studio.earlier(1);
+    assert!(matches!(&studio.sources[0],Source::File(p) if p.ends_with("ref.png")));
+    studio.remove(0);
+    for i in 0..=5 {
+        let image = Arc::new(Image::from_bytes(ImageFormat::Png, vec![i]));
+        studio.record(image.clone());
+        studio.reuse(0);
+        assert!(matches!(&studio.sources[0],Source::Generated(p) if Arc::ptr_eq(p,&image)));
+    }
+    assert_eq!(studio.history.len(), 6);
+    studio.reuse(5);
+    assert!(matches!(&studio.sources[0],Source::Generated(p) if p.bytes==[0]));
 }
 pub struct OxeArcadeView {
     fleet: Fleet,
@@ -353,7 +431,7 @@ pub struct OxeArcadeView {
     image_pending: bool,
     hub: Entity<InputState>,
     mesh: Entity<InputState>,
-    source: Option<Source>,
+    studio_state: Studio,
     temperature: u8,
     wave: Vec<f32>,
     png: Option<Arc<Image>>,
@@ -391,7 +469,7 @@ impl OxeArcadeView {
             image_result: None,
             image_pending: false,
             hub: input("https://huggingface.co/owner/repository", String::new()),
-            source: None,
+            studio_state: Studio::default(),
             prompt: cx.new(|cx| {
                 gpui_component::input::TextareaState::new(window, cx)
                     .auto_grow(1, 5)
@@ -543,7 +621,7 @@ impl OxeArcadeView {
             if self.mode != mode || self.base_id(&id) != self.base_id(&self.model) {
                 self.clear_chat();
                 self.png = None;
-                self.source = None;
+                self.studio_state = Studio::default();
                 self.seed = None;
                 self.aspect = 0;
                 self.resolution = 0;
@@ -594,13 +672,10 @@ impl OxeArcadeView {
         self.note = "Stopped".into();
     }
     fn supports_edit(&self) -> bool {
-        self.selected()["supports_edit"]
-            .as_bool()
-            .unwrap_or_else(|| {
-                CATALOG
-                    .iter()
-                    .any(|c| c.id == self.model && c.supports_edit)
-            })
+        reference_limit(self.selected()) > 0
+    }
+    fn supports_magic(&self) -> bool {
+        self.selected()["capabilities"]["magic_prompt"] == true
     }
     // Discovery of the managed master is independent of local control/SSE.
     // Refresh membership while the radar is open without reconnecting SSE.
@@ -1019,6 +1094,11 @@ impl OxeArcadeView {
                     }
                 }
                 self.select_mode(self.mode);
+                let limit = reference_limit(self.selected());
+                self.studio_state.sources.truncate(limit);
+                if !self.supports_magic() {
+                    self.studio_state.magic = 0
+                }
                 if self.model.is_empty() && self.page == Page::Home {
                     let fallback = self.models().next().map(|(_, mode)| mode);
                     if let Some(mode) = fallback {
@@ -1101,9 +1181,17 @@ impl OxeArcadeView {
             }
             Event::Timings(t) => self.chat.timings = t,
             Event::Wave(samples) => self.wave = samples,
-            Event::Image(png, summary) => {
+            Event::Denoising(k, n) => self.studio_state.progress = Some((k, n)),
+            Event::Image(png, summary, caption) => {
+                self.studio_state.caption = caption;
+                self.studio_state.expanded = false;
+                self.studio_state.progress = None;
                 self.render_info = summary;
-                self.png = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+                let image = Arc::new(Image::from_bytes(ImageFormat::Png, png));
+                if self.supports_edit() {
+                    self.studio_state.record(image.clone())
+                }
+                self.png = Some(image)
             }
         }
     }
@@ -1229,33 +1317,28 @@ impl OxeArcadeView {
                     );
                     return;
                 };
-                let (width, height) = dimensions(side, self.aspect);
-                let mut body = json!({
-                    "model":route,"prompt":prompt,"size":format!("{width}x{height}"),
-                    "response_format":"b64_json","output_format":"png"
-                });
+                let size = if self.aspect == 0 && self.studio_state.sources.is_empty() {
+                    format!("{side}x{side}")
+                } else {
+                    ASPECTS[self.aspect].into()
+                };
+                let mut body = json!({"model":route,"prompt":prompt,"size":size,"stream":true,"oxe_progress":true,"response_format":"b64_json","output_format":"png"});
+                if self.supports_magic() {
+                    body["magic_prompt"] = json!(MAGIC[self.studio_state.magic])
+                }
                 if let Some(seed) = self.seed {
                     body["seed"] = json!(seed)
                 }
-                let path =
-                    if let Some(input) = self.source.as_ref().filter(|_| self.supports_edit()) {
-                        match input {
-                            Source::File(file) => body["source_path"] = json!(file),
-                            Source::Generated(image) => {
-                                use base64::Engine;
-                                if image.bytes.len() > 24 << 20 {
-                                    self.note = "Choose a smaller edit image.".into();
-                                    return;
-                                }
-                                body["image"] =
-                                    json!([base64::engine::general_purpose::STANDARD
-                                        .encode(&image.bytes)]);
-                            }
-                        }
-                        "images/edits"
-                    } else {
-                        "images/generations"
-                    };
+                if self.studio_state.sources.len() > reference_limit(self.selected()) {
+                    self.note = "Too many references for this route.".into();
+                    return;
+                }
+                self.studio_state.progress = None;
+                let path = if self.studio_state.sources.is_empty() {
+                    "images/generations"
+                } else {
+                    "images/edits"
+                };
                 (path, body, "Developing")
             }
         };
@@ -1267,7 +1350,12 @@ impl OxeArcadeView {
             .filter(|_| self.mode == Mode::Chat && self.fleet.route_chat);
         let http = client::generation_agent();
         self.chat.request = Some(Generation(http.clone()));
+        let sources = self.studio_state.sources.clone();
         self.work(label, cx, move |tx| {
+            let mut payload = payload;
+            if path == "images/edits" {
+                payload["image"] = client::references(&sources)?
+            }
             client::submit_with_agent(&http, &base, master.as_deref(), path, payload, tx)
         });
     }

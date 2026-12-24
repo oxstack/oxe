@@ -99,11 +99,12 @@ impl OxeArcadeView {
                     .bg(rgb(p.canvas))
                     .rounded_lg()
                     .child(label(format!("Local MCP · {local}"), p.accent))
-                    .child(label("oxe_generate_image · oxe_edit_image", p.secondary))
                     .child(label(
-                        "oxe_speak · oxe_list_models · oxe_local_chat",
+                        "oxe_list_image_models · oxe_magic_prompt",
                         p.secondary,
                     ))
+                    .child(label("oxe_generate_image · oxe_edit_image", p.secondary))
+                    .child(label("oxe_speak · oxe_list_models · oxe_chat", p.secondary))
                     .child(label(
                         "Merge into .mcp.json or Codex config.toml. Use a writable workspace.",
                         p.muted,
@@ -340,7 +341,7 @@ impl OxeArcadeView {
                                 v.advertise = None;
                                 v.model.clear();
                                 v.image_result = None;
-                                v.source = None;
+                                v.studio_state = Studio::default();
                                 v.png = None
                             }
                             v.overlay = None;
