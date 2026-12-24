@@ -94,6 +94,20 @@ pub mod raw {
     kernel_decls! {
         pub fn i8g_dot8x8(x: *const i8, w: *const i8, steps: usize, out: *mut i32);
         pub fn i8g_udot8x8(x: *const u8, w: *const i8, steps: usize, out: *mut i32);
+        pub fn i8g_sub8x8(
+            x: *const i8,
+            w: *const i8,
+            steps_per_chunk: usize,
+            nchunks: usize,
+            sx: *const f32,
+            sw: *const f32,
+            y: *mut f32,
+            ystride: isize,
+            accumulate: i32,
+            order: i32,
+            sub: *const i16,
+            steps_per_sub: usize,
+        );
         pub fn i8g_tile8x8(
             x: *const i8,
             w: *const i8,
@@ -519,7 +533,13 @@ fn check_pair(
     let (nt, nr) = (tg.len() * G, rg.len() * G);
     assert!(ystride >= nr);
     if nt > 0 && nr > 0 {
-        assert!(ylen >= (nt - 1) * ystride + nr, "y too small");
+        assert!(
+            (nt - 1)
+                .checked_mul(ystride)
+                .and_then(|n| n.checked_add(nr))
+                .is_some_and(|end| end <= ylen),
+            "y too small"
+        );
     }
 }
 
@@ -634,55 +654,30 @@ fn gemm_two_level(
     assert_eq!(sub.scales.len(), w.groups() * nsub_k * G);
     let gb = x.group_bytes();
     let nch = x.nchunks();
-    let sub_per_chunk = x.chunk / sub.sub;
-    let sub_steps = sub.sub / KS;
-    let xd = x.data.as_ptr() as *const i8;
-    let wd = w.data.as_ptr() as *const i8;
-    let mut part = [0i32; 64];
-    for (ti, t) in tg.clone().enumerate() {
+    for (ti, t) in tg.enumerate() {
         for (ri, r) in rg.clone().enumerate() {
-            let mut acc = [0.0f32; 64];
-            if accumulate {
-                for a in 0..G {
-                    for b in 0..G {
-                        acc[a * G + b] = y[(ti * G + a) * ystride + ri * G + b];
-                    }
-                }
-            }
-            for c in 0..nch {
-                let mut isum = [0i32; 64];
-                for j in 0..sub_per_chunk {
-                    let sb = c * sub_per_chunk + j;
-                    let off = sb * sub_steps * 64;
-                    // SAFETY: off + sub_steps*64 <= gb for both operands; `part` holds 64 i32.
-                    unsafe {
-                        raw::i8g_dot8x8(
-                            xd.add(t * gb + off),
-                            wd.add(r * gb + off),
-                            sub_steps,
-                            part.as_mut_ptr(),
-                        )
-                    };
-                    let ss = &sub.scales[(r * nsub_k + sb) * G..(r * nsub_k + sb) * G + G];
-                    for a in 0..G {
-                        for b in 0..G {
-                            isum[a * G + b] += part[a * G + b] * ss[b] as i32;
-                        }
-                    }
-                }
-                let sx = &x.scales()[(t * nch + c) * G..(t * nch + c) * G + G];
-                let sw = &w.scales()[(r * nch + c) * G..(r * nch + c) * G + G];
-                for (a, &x_scale) in sx.iter().enumerate() {
-                    for (b, &w_scale) in sw.iter().enumerate() {
-                        let i = a * G + b;
-                        acc[i] = order.add(acc[i], isum[i] as f32, x_scale, w_scale);
-                    }
-                }
-            }
-            for a in 0..G {
-                for b in 0..G {
-                    y[(ti * G + a) * ystride + ri * G + b] = acc[a * G + b];
-                }
+            // SAFETY: check_pair bounds the strided tile and both groups.
+            // Each group has nch*G scales and nsub_k*G subscales. The
+            // divisibility checks ensure complete steps and sub-blocks.
+            unsafe {
+                raw::i8g_sub8x8(
+                    x.data.as_ptr().add(t * gb).cast(),
+                    w.data.as_ptr().add(r * gb).cast(),
+                    x.chunk / KS,
+                    nch,
+                    x.scales().as_ptr().add(t * nch * G),
+                    w.scales().as_ptr().add(r * nch * G),
+                    y.as_mut_ptr().add(ti * G * ystride + ri * G),
+                    ystride as isize,
+                    accumulate as i32,
+                    match order {
+                        Order::MulAdd => 0,
+                        Order::Fma => 1,
+                        Order::WeightFirst => 2,
+                    },
+                    sub.scales.as_ptr().add(r * nsub_k * G),
+                    sub.sub / KS,
+                )
             }
         }
     }
@@ -783,6 +778,7 @@ mod tests;
 #[path = "tests_v013_review.rs"]
 mod tests_v013_review;
 
+pub mod strict;
 #[cfg(test)]
 #[path = "target_arch_tests.rs"]
 mod target_arch_tests;

@@ -67,6 +67,28 @@ mod not_aarch64 {
         unsafe { raw::i8g_tile8x8(p, p, 1, 1, f, f, y, 0, 0, 0) }
     }
 
+    fn sub8x8() {
+        let p = std::ptr::null();
+        let f = std::ptr::null();
+        // SAFETY: this target only exposes the refusing stub.
+        unsafe {
+            raw::i8g_sub8x8(
+                p,
+                p,
+                1,
+                1,
+                f,
+                f,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                std::ptr::null(),
+                1,
+            )
+        }
+    }
+
     fn utile8x8() {
         let p = std::ptr::null::<u8>();
         let w = std::ptr::null::<i8>();
@@ -202,6 +224,7 @@ mod not_aarch64 {
     const CASES: &[(&str, fn(), &str)] = &[
         ("dot8x8", dot8x8, "i8g_dot8x8"),
         ("udot8x8", udot8x8, "i8g_udot8x8"),
+        ("sub8x8", sub8x8, "i8g_sub8x8"),
         ("tile8x8", tile8x8, "i8g_tile8x8"),
         ("utile8x8", utile8x8, "i8g_utile8x8"),
         ("row_max", row_max, "i8g_row_max"),

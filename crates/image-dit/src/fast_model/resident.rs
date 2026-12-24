@@ -14,12 +14,15 @@ pub struct ResidentKlein<'a> {
 }
 impl<'a> ResidentKlein<'a> {
     pub fn from_source(src: &dyn WeightSource, pool: &'a Workers) -> Result<Self, String> {
+        Self::for_mode(src, pool, "strict")
+    }
+    pub fn for_mode(src: &dyn WeightSource, pool: &'a Workers, mode: &str) -> Result<Self, String> {
         let nd = count_blocks(src, "double_blocks", "img_attn.qkv.weight");
         let ns = count_blocks(src, "single_blocks", "linear1.weight");
         if !(1..=5).contains(&nd) || !(1..=20).contains(&ns) {
             return Err("unsupported Klein depth".into());
         }
-        let mut graph = KleinGraph::new(nd as u32, ns as u32)?;
+        let mut graph = KleinGraph::for_mode(nd as u32, ns as u32, mode)?;
         let mat = |name: &str, rows: usize, k: usize| -> Result<Mat, String> {
             let m = Mat::load(src, name)?;
             if m.rows != rows || m.k != k || m.w.len() != rows * k {

@@ -1605,7 +1605,7 @@ impl Job {
                                 let g = gguf::Gguf::open(transformer).map_err(|e| e.0)?;
                                 let src = GgufSource(&g);
                                 crate::full_ref::check_klein(&src, te.ctx_dim)?;
-                                ResidentKlein::from_source(&src, &pool)?
+                                ResidentKlein::for_mode(&src, &pool, mode)?
                             };
                             let load_ms = load.elapsed().as_secs_f64() * 1000.;
                             let sampling = std::time::Instant::now();

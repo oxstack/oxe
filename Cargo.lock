@@ -1365,6 +1365,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hydra"
+version = "0.9.9"
+
+[[package]]
 name = "hyper"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2897,6 +2901,10 @@ dependencies = [
  "gguf",
  "sha2 0.10.9",
 ]
+
+[[package]]
+name = "oxez"
+version = "0.9.9"
 
 [[package]]
 name = "oxn"

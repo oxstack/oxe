@@ -96,11 +96,8 @@ pub(super) fn run(
     {
         return false;
     }
-    // M4 Pro shares the matrix engine. Never queue CPU workers behind a
-    // streaming region. A losing worker takes its normal SMMLA tile.
-    let Ok(_lease) = ENGINE.try_lock() else {
-        return false;
-    };
+    // The lease protects only hardware occupancy. No shared data to poison.
+    let _lease = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     let count = x.nchunks();
     // SAFETY: both ranges contain whole 32-vector tiles. Packed owns eight
     // codes per K step per vector and one scale per chunk. Check the full
@@ -173,7 +170,7 @@ fn smopa_panel() {
 }
 
 /// Full tiles of the F32 router, matching the NEON dot reduction.
-/// Returns false before touching output when ineligible or busy.
+/// Eligible calls wait for the shared streaming engine.
 ///
 /// # Safety
 /// X and W must be contiguous matrices of m and n rows respectively,
@@ -198,9 +195,8 @@ pub unsafe fn router(
     {
         return false;
     }
-    let Ok(_lease) = ENGINE.try_lock() else {
-        return false;
-    };
+    // The lease protects only hardware occupancy. No shared data to poison.
+    let _lease = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     // At most 1.26 MiB for one active process-wide call. ZA transposes
     // up to 64 weight rows and one 16-token slab, plus two reduction tiles.
     // All scratch is written before it is read.
@@ -233,4 +229,25 @@ pub unsafe fn router(
         }
     });
     true
+}
+
+#[test]
+fn contending_sme_panels_keep_the_matrix_path() {
+    if !enabled() {
+        return;
+    }
+    let x = Packed::from_f32(&vec![0.125; 32 * 256], 32, 256, 256);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut y = vec![0.; 32 * 32];
+                barrier.wait();
+                for _ in 0..8 {
+                    assert!(run(&x, &x, &(0..4), &(0..4), &mut y, 32, Order::MulAdd));
+                }
+                assert!(y.iter().all(|v| (*v - 4.).abs() < 1e-5));
+            });
+        }
+    });
 }

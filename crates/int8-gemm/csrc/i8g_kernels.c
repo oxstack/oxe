@@ -110,8 +110,8 @@ void i8g_udot8x8(const uint8_t *x, const int8_t *w, size_t steps, int32_t *out) 
 //   order == 1:  acc = fma(f32(isum), s, acc)
 //   order == 2:  acc = acc + (f32(isum) * sw) * sx
 // int32 -> f32 is round-to-nearest-even (scvtf).
-void i8g_tile8x8(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_t nchunks, const float *sx, const float *sw,
-                 float *y, ptrdiff_t ystride, int accumulate, int order) {
+static inline __attribute__((always_inline)) void scaled_tile(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_t nchunks, const float *sx, const float *sw,
+                 float *y, ptrdiff_t ystride, int accumulate, int order, const int16_t *sub, size_t steps_per_sub) {
     float32x4_t f[16];
     if (accumulate) {
         for (int p = 0; p < 4; p++)
@@ -122,7 +122,25 @@ void i8g_tile8x8(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_
     }
     for (size_t c = 0; c < nchunks; c++) {
         int32x4_t acc[16];
-        dot8x8(x, w, steps_per_chunk, acc);
+        if (!sub) {
+            dot8x8(x, w, steps_per_chunk, acc);
+        } else {
+            // Stay in SMMLA pair order through the entire integer reduction.
+            for (int i = 0; i < 16; ++i) acc[i] = vdupq_n_s32(0);
+            for (size_t j = 0; j < steps_per_chunk; j += steps_per_sub) {
+                int32x4_t part[16];
+                dot8x8(x + 64 * j, w + 64 * j, steps_per_sub, part);
+                for (int q = 0; q < 4; ++q) {
+                    const int32x4_t scales = vmovl_s16(vld1_s16(sub + (q / 2) * 4));
+                    const int32x2_t pair = (q & 1) ? vget_high_s32(scales) : vget_low_s32(scales);
+                    for (int p = 0; p < 4; ++p) {
+                        int i = p * 4 + q;
+                        acc[i] = vmlaq_s32(acc[i], part[i], vcombine_s32(pair, pair));
+                    }
+                }
+                sub += 8;
+            }
+        }
         x += steps_per_chunk * 64;
         w += steps_per_chunk * 64;
         float32x4_t sxp[4], swq[4];
@@ -158,6 +176,17 @@ void i8g_tile8x8(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_
             vst1_f32(y + (2 * p) * ystride + 2 * q, vget_low_f32(f[p * 4 + q]));
             vst1_f32(y + (2 * p + 1) * ystride + 2 * q, vget_high_f32(f[p * 4 + q]));
         }
+}
+
+void i8g_tile8x8(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_t nchunks, const float *sx, const float *sw,
+                 float *y, ptrdiff_t ystride, int accumulate, int order) {
+    scaled_tile(x, w, steps_per_chunk, nchunks, sx, sw, y, ystride, accumulate, order, NULL, 0);
+}
+
+void i8g_sub8x8(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_t nchunks, const float *sx, const float *sw,
+                 float *y, ptrdiff_t ystride, int accumulate, int order,
+                const int16_t *sub, size_t steps_per_sub) {
+    scaled_tile(x, w, steps_per_chunk, nchunks, sx, sw, y, ystride, accumulate, order, sub, steps_per_sub);
 }
 
 // Unsigned-x variant of the chunk-scaled tile (attention P.V; non-fused order only).

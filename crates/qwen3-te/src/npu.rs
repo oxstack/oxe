@@ -7,7 +7,7 @@
 //! A linear that does not fit the budget, or whose input leaves the fp16 range for one call, runs
 //! on the CPU f32 path instead (counted, never silent).
 
-use crate::cpu::{par_ranges, SendPtr};
+use crate::cpu::SendPtr;
 use crate::encoder::{CpuLinears, CpuMode, Linears};
 use crate::weights::{Kind, TeWeights};
 use oxn::linear::{NpuConfig, NpuCtx, NpuLinear};
@@ -41,6 +41,8 @@ struct Stats {
 
 pub struct NpuLinears<'w, 'a> {
     inner: Mutex<NpuCtx>,
+    #[cfg(target_arch = "aarch64")]
+    io: Option<sched::DetachedPool>,
     placed: HashMap<(usize, Kind), NpuLinear>,
     packed: Option<crate::ggml::GgmlLinears>,
     cpu: CpuLinears<'w, 'a>,
@@ -97,6 +99,21 @@ impl Backend for CountingBackend {
 const F16_MAX: f32 = 65504.0;
 
 impl<'w, 'a> NpuLinears<'w, 'a> {
+    fn tiles(&self, n: usize, work: impl Fn(std::ops::Range<usize>) + Sync) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(team) = self.io.as_ref().filter(|_| n > 1) {
+            use sched::Team;
+            team.run_job(&|ctx| {
+                let width = n.div_ceil(ctx.nthreads);
+                let start = ctx.tid * width;
+                if start < n {
+                    work(start..(start + width).min(n))
+                }
+            });
+            return;
+        }
+        work(0..n)
+    }
     /// Place every linear of `w` (in block order, Q K V O gate up down) that fits `opts.budget_bytes`.
     pub fn new(
         w: &'w TeWeights<'a>,
@@ -140,6 +157,10 @@ impl<'w, 'a> NpuLinears<'w, 'a> {
         }
         Ok(NpuLinears {
             inner: Mutex::new(ctx),
+            #[cfg(target_arch = "aarch64")]
+            io: (opts.io_threads > 1)
+                .then(|| crate::ideogram::panel_pool(opts.io_threads))
+                .flatten(),
             placed,
             packed: None,
             cpu: CpuLinears {
@@ -236,7 +257,7 @@ impl Linears for NpuLinears<'_, '_> {
                 let t = Instant::now();
                 let a = ctx.act(nl.session, 0, n, k, nl.kc)?;
                 let full = n / 32;
-                par_ranges(full, self.opts.io_threads, |rts| {
+                self.tiles(full, |rts| {
                     for rt in rts {
                         // SAFETY: no run reads this buffer now; each worker writes its own token tiles.
                         unsafe { a.put_tile_rows(rt, 0, k, &x[rt * 32 * k..(rt + 1) * 32 * k]) };
@@ -259,7 +280,7 @@ impl Linears for NpuLinears<'_, '_> {
             out.resize(n * o, 0.0);
             let full = n / 32;
             let op = SendPtr(out.as_mut_ptr());
-            par_ranges(full, self.opts.io_threads, |rts| {
+            self.tiles(full, |rts| {
                 #[expect(
                     clippy::redundant_locals,
                     reason = "capture the Send wrapper, not its raw pointer field"
