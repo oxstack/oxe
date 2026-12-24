@@ -63,3 +63,60 @@ pub fn decode(id: CodeId, data: &[u8], values: usize) -> Result<Vec<u8>> {
 pub fn weight(id: CodeId, q: u8, unit: f32, scale: f32) -> f32 {
     (q as f32 - id.spec().centre) * unit * scale
 }
+
+/// Make one Fq3p5 performance fixture tile from 16 normalized rows of 16
+/// consecutive weights. Greedy search with a fixed zero suffix to close
+/// the circular history. This is a benchmark encoder, without calibration.
+pub fn fq3p5_fixture_tile(rows: &[[f32; 16]; 16]) -> [u32; 28] {
+    let mut tile = [0u32; 28];
+    let mut history = 0u32;
+    for t in 0..64 {
+        let lane = t / 4;
+        let phase = t % 4;
+        let mut best = (f32::INFINITY, 0, 0);
+        for choice in 0..if t < 61 { 8 } else { 1 } {
+            let bits = choice * 9;
+            let x = ((history << 6) | bits) & 0xffffff;
+            let a = x.wrapping_mul(K0[phase]).to_le_bytes();
+            let mut loss = 0.;
+            let mut fine = 0;
+            for (i, byte) in a.into_iter().enumerate() {
+                let residual = rows[lane][phase * 4 + i] + 21. - ((byte & 15) + (byte >> 4)) as f32;
+                let level = (residual * 0.25 + 0.5) as u8;
+                let level = level.min(3);
+                fine |= u32::from(level) << (8 * i + 2 * phase);
+                let delta = residual - 4. * f32::from(level);
+                loss += delta * delta;
+            }
+            if loss < best.0 {
+                best = (loss, bits, fine);
+            }
+        }
+        history = ((history << 6) | best.1) & 0xffffff;
+        let index = t * 6 / 32;
+        let end = t * 6 % 32 + 6;
+        if end <= 32 {
+            tile[index] |= best.1 << (32 - end);
+        } else {
+            tile[index] |= best.1 >> (end - 32);
+            tile[index + 1] |= best.1 << (64 - end);
+        }
+        tile[12 + lane] |= best.2;
+    }
+    tile
+}
+
+#[test]
+fn fixture_fine_bits_are_nearest_given_coarse_history() {
+    let rows = std::array::from_fn(|i| std::array::from_fn(|j| (i + j) as f32 - 15.));
+    let bytes: Vec<_> = fq3p5_fixture_tile(&rows)
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let q = decode(CodeId::Fq3p5, &bytes, 256).unwrap();
+    for (i, (&v, &x)) in q.iter().zip(rows.iter().flatten()).enumerate() {
+        let e = v as f32 - 21. - x;
+        let fine = bytes[48 + i / 16 * 4 + i % 4] >> (i / 4 % 4 * 2) & 3;
+        assert!((e <= 2. || fine == 0) && (e >= -2. || fine == 3));
+    }
+}

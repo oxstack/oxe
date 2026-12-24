@@ -106,6 +106,8 @@ struct Kernel {
 // A FITQ plan's panels share one logical device and one Vulkan queue.
 // Plan serializes all submissions and waits before writing the shared input.
 struct LogicalDevice {
+    #[cfg(feature = "hyperdrive")]
+    m2_fitq: bool,
     context: Context,
     device: Device,
     pd: vk::PhysicalDevice,
@@ -369,6 +371,15 @@ impl Queue {
     ) -> Result<Self, vk::Result> {
         Self::on_device(
             std::sync::Arc::new(LogicalDevice {
+                // Queue::init already checked the device ID, API and dot features.
+                // Subsequent output panels inherit the first panel's device.
+                #[cfg(feature = "hyperdrive")]
+                m2_fitq: matches!(shared, Some(External::Fq3p5))
+                    && context
+                        .instance
+                        .get_physical_device_properties(pd)
+                        .vendor_id
+                        == 0x10005,
                 context,
                 device,
                 pd,

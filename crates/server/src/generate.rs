@@ -4827,6 +4827,7 @@ impl<E: Engine> Worker<E> {
             t0,
             stats0,
             n_cached,
+            prompt_replay: greedy && n_cached == n,
             prompt_ms,
             prefill_only,
             thinking_budget: p.thinking_budget.zip(p.thinking_markers.clone()).map(
@@ -4969,6 +4970,7 @@ impl<E: Engine> Worker<E> {
             self.engine.set_distill_mode(p.fast_mode);
             self.engine
                 .set_strict_greedy(p.sampling.temperature == 0.0 && !p.fast_mode.is_fast());
+            self.engine.set_prompt_replay(run.prompt_replay);
             self.engine
                 .select_decode_mode(p.fast_mode, run.copy_until > 0)?;
         }
@@ -6251,6 +6253,7 @@ pub struct GenRun {
     t0: Instant,
     stats0: crate::cache::CacheStats,
     n_cached: usize,
+    prompt_replay: bool,
     prompt_ms: f64,
     prefill_only: bool,
     thinking_budget: Option<crate::thinking_budget::Budget>,

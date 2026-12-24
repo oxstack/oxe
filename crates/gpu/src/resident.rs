@@ -2426,6 +2426,43 @@ mod tests {
     #[test]
     #[ignore = "live Vulkan and ARM64 SDOT projection comparison, run in release"]
     fn fitq_projection_abba() -> Result<()> {
+        fitq_check(2048, 16384, true)
+    }
+
+    #[cfg(all(feature = "hyperdrive", target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    #[ignore = "live Fq3p5 Vulkan vs ARM64 SDOT, including multi-panel heads"]
+    fn fitq_model_shapes() -> Result<()> {
+        // Deduplicated K,N pairs. Small scalar gates are not FITQ tiles.
+        for (k, n) in [
+            (2048, 160),
+            (2048, 256),
+            (2048, 4096),
+            (4096, 2048),
+            (8192, 2048),
+            (2048, 8192),
+            (2048, 512),
+            (512, 2048),
+            (2048, 130560),
+            (8192, 256),
+            (256, 8192),
+            (2048, 32),
+            (2048, 2048),
+            (2048, 248320),
+            (3072, 1024),
+            (6144, 3072),
+            (3072, 6144),
+            (10752, 3072),
+            (3072, 10752),
+            (3072, 166144),
+        ] {
+            fitq_check(k, n, false)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "hyperdrive", target_arch = "aarch64", target_os = "linux"))]
+    fn fitq_check(k: usize, n: usize, timed: bool) -> Result<()> {
         use crate::fitq2::{CodeId, Mode, Output, OwnedResidentPlan, Plan, Shape};
         use fitq::{
             activation::Activation128,
@@ -2433,13 +2470,12 @@ mod tests {
             cpu::{Backend, Projection},
             descriptor::{MatrixPlan, TileOrder},
         };
-        const D: usize = 2048;
-        const N: usize = 16384;
+
         let code = CpuCode::Fq3p5;
         let plan = MatrixPlan {
             code,
-            k: D,
-            n: N,
+            k,
+            n,
             unit: code.spec().unit,
             order: TileOrder::InputMajor,
         };
@@ -2451,36 +2487,39 @@ mod tests {
             })
             .collect();
         let weights: Vec<_> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let scales: Vec<_> = (0..N).map(|i| (1 + i % 13) as f32 / 1024.).collect();
+        let scales: Vec<_> = (0..n).map(|i| (1 + i % 13) as f32 / 1024.).collect();
         let cpu = Projection {
             plan,
             weights: &weights,
             scales: &scales,
             out_signs: None,
         };
-        for m in [1, 4, 8] {
-            let shape = Shape {
-                code: CodeId::Fq3p5,
-                m,
-                k: D,
-                n: N,
-            };
-            let mut fq =
-                OwnedResidentPlan::new(Plan::upload(shape, Mode::Scaled, &words).unwrap(), &scales)
-                    .unwrap();
-            let input: Vec<_> = (0..m * D)
+        let widths: &[usize] = if timed {
+            &[1, 4, 8, 16]
+        } else {
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        };
+        let shape = Shape {
+            code: CodeId::Fq3p5,
+            m: 16,
+            k,
+            n,
+        };
+        let mut fq = OwnedResidentPlan::new(Plan::upload(shape, Mode::Scaled, &words)?, &scales)?;
+        for &m in widths {
+            let input: Vec<_> = (0..m * k)
                 .map(|i| ((i * 71 + i / 97) as i8) as f32 / 128.)
                 .collect();
-            let signs: Vec<_> = (0..D / 8).map(|i| (i * 17) as u8).collect();
-            let mut act = vec![Activation128::prepare(&[0.; 128], None).unwrap(); m * D / 128];
-            Activation128::prepare_rows(&input, D, Some(&signs), &mut act).unwrap();
+            let signs: Vec<_> = (0..k / 8).map(|i| (i * 17) as u8).collect();
+            let mut act = vec![Activation128::prepare(&[0.; 128], None).unwrap(); m * k / 128];
+            Activation128::prepare_rows(&input, k, Some(&signs), &mut act).unwrap();
             assert!(fq.submit_activations(m, plan.unit, &act[1..]).is_err());
             act[0].sum += 1;
             assert!(fq.submit_activations(m, plan.unit, &act).is_err());
             act[0].sum -= 1;
-            let mut gold = vec![0.; m * N];
+            let mut gold = vec![0.; m * n];
             cpu.project(&act, &mut gold, Backend::Sdot).unwrap();
-            let mut out = vec![0.; m * N];
+            let mut out = vec![0.; m * n];
             let mut run = |out: &mut [f32]| {
                 fq.submit_activations(m, plan.unit, &act)
                     .unwrap()
@@ -2497,24 +2536,27 @@ mod tests {
                 })
                 .fold(0f32, f32::max);
             eprintln!(
-                "M={m} max_abs={err} exact={}/{}",
+                "K={k} N={n} M={m} max_abs={err} exact={}/{}",
                 gold.iter()
                     .zip(&out)
                     .filter(|(a, b)| a.to_bits() == b.to_bits())
                     .count(),
                 out.len()
             );
-            assert!(err <= 1e-5);
-            if m == 4 {
+            assert!(gold
+                .iter()
+                .zip(&out)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            if !timed {
                 continue;
             }
-            for (fmt, bytes) in [(TRIPLES, 210), (14, 210), (12, 144)] {
+            for (fmt, bytes) in [(TRIPLES, 210), (14, 210)] {
                 let mut gpu = Gpu::new(512 << 20)?;
-                gpu.alloc(4 * (u64::from(LOGITS) + N as u64 * u64::from(BATCH)), None)?;
+                gpu.alloc(4 * (u64::from(LOGITS) + n as u64 * u64::from(BATCH)), None)?;
                 gpu.alloc(4, None)?;
                 let x: Vec<_> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let emb = gpu.alloc(x.len() as u64, Some(&x))?;
-                let mut data = vec![0u8; D * N / 256 * bytes];
+                let mut data = vec![0u8; k * n / 256 * bytes];
                 for (i, b) in data.chunks_exact_mut(bytes).enumerate() {
                     for (j, v) in b.iter_mut().enumerate() {
                         *v = (i * 31 + j * 73) as u8;
@@ -2530,7 +2572,7 @@ mod tests {
                 } else {
                     gpu.alloc(data.len() as u64, Some(&data))?
                 };
-                let mut model = projection(gpu, emb, w, fmt, D as u32, N as u32)?;
+                let mut model = projection(gpu, emb, w, fmt, k as u32, n as u32)?;
                 let ids: Vec<_> = (0..m as u32).collect();
                 for fit in [false, true, true, false] {
                     let mut call = || -> Result<()> {
@@ -2556,6 +2598,149 @@ mod tests {
         }
         Ok(())
     }
+    #[cfg(all(feature = "hyperdrive", target_arch = "aarch64", target_os = "linux"))]
+    mod fitq_stack {
+        use super::*;
+        use crate::fitq2::{CodeId, Mode, Output, OwnedResidentPlan, Plan, Shape};
+        use fitq::activation::Activation128;
+
+        // Q6_K superblocks in row-major order. Normalize one row at a time
+        // before encoding the input-major FITQ tile. Identity input rotation.
+        fn encode(k: usize, n: usize, data: &[u8]) -> (Vec<u32>, Vec<f32>) {
+            let mut words = vec![0; k * n / 256 * 28];
+            let mut scales = Vec::with_capacity(n);
+            let mut tmp = vec![0.; 16 * k];
+            for (panel, src) in data.chunks_exact(16 * k / 256 * 210).enumerate() {
+                for (row, blocks) in tmp.chunks_exact_mut(k).zip(src.chunks_exact(k / 256 * 210)) {
+                    for (dst, b) in row.chunks_exact_mut(256).zip(blocks.chunks_exact(210)) {
+                        let d = half::f16::from_le_bytes([b[208], b[209]]).to_f32();
+                        for (i, x) in dst.iter_mut().enumerate() {
+                            let h = i / 128;
+                            let j = i / 32 % 4;
+                            let lo = b[h * 64 + i % 64] >> (4 * (j / 2)) & 15;
+                            let hi = b[128 + h * 32 + i % 32] >> (2 * j) & 3;
+                            *x = d * (b[192 + i / 16] as i8 as f32) * ((lo | hi << 4) as f32 - 32.);
+                        }
+                    }
+                    let scale = (row.iter().map(|x| x * x).sum::<f32>() / k as f32)
+                        .sqrt()
+                        .max(1e-12)
+                        / 5.;
+                    assert!(scale.is_finite());
+                    scales.push(scale);
+                    for x in row {
+                        *x /= scale;
+                    }
+                }
+                for j in 0..k / 16 {
+                    let tile =
+                        std::array::from_fn(|i| tmp[i * k + j * 16..][..16].try_into().unwrap());
+                    let offset = (j * (n / 16) + panel) * 28;
+                    words[offset..offset + 28]
+                        .copy_from_slice(&fitq::reference::fq3p5_fixture_tile(&tile));
+                }
+            }
+            (words, scales)
+        }
+
+        #[test]
+        #[ignore = "live Vulkan, requires the fixed MiniCPM5 Q6_K projection bundle"]
+        fn mini_projection_stack() -> Result<()> {
+            use std::io::Read;
+            let mut file = std::fs::File::open("../../target/mini-down.q6")?;
+            let mut gpu = Gpu::new(3 << 30)?;
+            gpu.alloc(4 * (u64::from(LOGITS) + 34816 * 8), None)?;
+            gpu.alloc(4, None)?;
+            let input: Vec<_> = (0..8192 * 8)
+                .map(|i| ((i * 71 + i / 97) as i8) as f32 / 128.)
+                .collect();
+            let bytes: Vec<_> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let emb = gpu.alloc(bytes.len() as u64, Some(&bytes))?;
+            let mut stack = Vec::new();
+            let mut totals = [0usize; 2];
+            for layer in 0..28 {
+                // Q,K,V,gate; attention output; FFN gate+up; down.
+                // Expert rows 0..15 followed by the shared expert.
+                let ff = if layer == 0 { 8192 } else { 17 * 512 };
+                let down = if layer == 0 {
+                    (8192, 2048)
+                } else {
+                    (512, 17 * 2048)
+                };
+                for (k, n) in [(2048, 8704), (4096, 2048), (2048, 2 * ff), down] {
+                    let mut data = vec![0; k * n / 256 * 210];
+                    file.read_exact(&mut data)?;
+                    let w = gpu.repack(&data, 210, 212, triple_block)?;
+                    let set = gpu.descriptor(w, w)?;
+                    let (words, scales) = encode(k, n, &data);
+                    let shape = Shape {
+                        m: 8,
+                        k,
+                        n,
+                        code: CodeId::Fq3p5,
+                    };
+                    let plan = Plan::upload(shape, Mode::Scaled, &words)?;
+                    totals[0] += k * n / 256 * 212;
+                    totals[1] += plan.weight_bytes() + 4 * n;
+                    stack.push((k, n, set, OwnedResidentPlan::new(plan, &scales)?));
+                }
+                eprintln!("uploaded layer {}", layer + 1);
+            }
+            assert_eq!(file.read(&mut [0])?, 0);
+            let mut q6 = projection(gpu, emb, emb, TRIPLES, 2048, 8704)?;
+            let mut act = vec![Activation128::prepare(&[0.; 128], None)?; 8192 * 8 / 128];
+            let mut out = vec![0.; 34816 * 8];
+            for m in [1, 8] {
+                let ids: Vec<_> = (0..m as u32).collect();
+                for fit in [false, true, true, false] {
+                    let mut run = || -> Result<()> {
+                        for (k, n, set, fq) in &mut stack {
+                            let (k, n) = (*k, *n);
+                            if fit {
+                                let a = &mut act[..m * k / 128];
+                                Activation128::prepare_rows(&input[..m * k], k, None, a)?;
+                                fq.submit_activations(m, 1., a)?
+                                    .finish(Output::Scaled(&mut out[..m * n]))?;
+                                assert!(out[..m * n].iter().all(|v| v.is_finite()));
+                            } else {
+                                q6.truncate(0);
+                                q6.vocab = n as u32;
+                                q6.passes[0].op = Op::Embed(k as u32, 0);
+                                q6.passes[1].set = *set;
+                                q6.passes[1].op = Op::Mat {
+                                    fmt: TRIPLES,
+                                    k: k as u32,
+                                    n: n as u32,
+                                    src: X,
+                                    dst: LOGITS,
+                                    pair: false,
+                                    tile: 1,
+                                    cooperative: false,
+                                };
+                                assert!(q6.forward(&ids, true)?.iter().all(|v| v.is_finite()));
+                            }
+                        }
+                        Ok(())
+                    };
+                    run()?;
+                    let start = Instant::now();
+                    for _ in 0..4 {
+                        run()?;
+                    }
+                    let seconds = start.elapsed().as_secs_f64() / 4.;
+                    let payload = totals[usize::from(fit)];
+                    eprintln!(
+                        "stack M={m} fit={fit} bytes={payload} ms={:.3} GB/s={:.3} rows/s={:.3}",
+                        seconds * 1e3,
+                        payload as f64 / seconds / 1e9,
+                        m as f64 / seconds
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
     fn projection(
         mut gpu: Gpu,
         emb: usize,
