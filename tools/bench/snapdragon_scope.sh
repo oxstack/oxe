@@ -32,5 +32,5 @@ fail=$(( $(<"$pool/alloc_pages_fail") - failed ))
 swap=$(<"$group/memory.swap.peak")
 printf 'cma_before=%s cma_after=%s allocated=%s released=%s failures=%s swap_peak_bytes=%s\n' \
     "$before" "$after" "$alloc" "$free" "$fail" "$swap" >&2
-(( before == after && alloc == free && fail == 0 && swap == 0 )) || exit 1
+if (( status == 0 && (before != after || alloc != free || fail || swap) )); then status=1; fi
 exit "$status"

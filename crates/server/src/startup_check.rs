@@ -444,6 +444,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_QUIET_PREFILL", Kind::Bool01),
     ("OXE_QWEN4_FUSE_ISB", Kind::Bool01),
     ("OXE_QWEN4_SPINS", Kind::Uint(0, 65536)),
+    ("OXE_QWEN4_SYNC_BANKS", Kind::Bool01),
     ("OXE_QWEN4_VERIFY_DECODE_TEAM", Kind::Bool01),
     ("OXE_QWEN4_THREADS", Kind::Uint(1, 64)),
     ("OXE_QWEN4_DECODE_THREADS", Kind::Uint(1, 64)),

@@ -39,9 +39,6 @@ def command(args, port):
            "--host", "127.0.0.1", "--alias", "visit", "--ctx-size", "8192",
            "--ubatch-size", "2048", "--oxe-npu-prefill", "device",
            "--echo", "off", "--no-idle-reprefill"]
-    if args.shadow:
-        # Sliced requests bypass the worker monitor. Probe the FIFO path explicitly.
-        cmd += ["--fair-quantum-ms", "0"]
     if args.draft:
         return cmd + ["--draft-model", args.draft, "--draft", "7",
                       "--oxe-cpus", team(args.decode), "--oxe-prefill-cpus", team(args.prefill)]
@@ -63,6 +60,7 @@ def measure(args, port, log):
     inputs = prompts(port)
     modes = ("plain", "strict") if args.mode == "pair" else (args.mode,)
     mismatches = 0
+    long_hashes = set()
     for cycle in range(args.cycles):
         plain = {}
         for mode in modes:
@@ -84,6 +82,8 @@ def measure(args, port, log):
                            ids=hashlib.sha256(json.dumps(tokens).encode()).hexdigest(),
                            prefill=t["prompt_per_second"], decode=t["predicted_per_second"],
                            cached=t["cache_n"], drafted=t.get("draft_n", 0))
+                if case == "4k" and args.mode == "pair":
+                    long_hashes.add((row["ids"], audit))
                 if mode == "plain":
                     plain[case] = tokens, audit
                 elif args.mode == "pair":
@@ -92,10 +92,15 @@ def measure(args, port, log):
                     row["exact"] = tokens == target and audit == witness
                     mismatches += int(not row["exact"])
                 print(json.dumps(row), flush=True)
+    require(mismatches == 0, "strict mismatch")
+    require(len(long_hashes) <= 1, "4K witness changed across cycles")
+
+
+def check_fallbacks(port):
     props = request(port, "/props")
     require(props["speculative"]["fallback"] is None and
             all(v == 0 for k, v in props.items() if k.endswith("_fallbacks")), "backend fallback")
-    require(mismatches == 0, "strict mismatch")
+
 
 
 def quality_visit(args, port, log):
@@ -108,10 +113,21 @@ def quality_visit(args, port, log):
             "messages": [{"role": "user", "content": prompt}], "return_tokens": True,
             "chat_template_kwargs": {"enable_thinking": False}
         })["tokens"]
+        options = {}
+        if case == "json":
+            schema = dict(type="object", additionalProperties=False,
+                          required=["sum", "sorted", "reason"], properties={
+                              "sum": {"type": "integer"},
+                              "sorted": dict(type="array", items={"type": "integer"},
+                                             minItems=4, maxItems=4),
+                              "reason": {"type": "string"}})
+            options["response_format"] = dict(type="json_schema", json_schema=dict(
+                name="arithmetic", strict=True, schema=schema))
         response = request(port, "/completion", dict(
-            prompt=ids, temperature=0, repeat_penalty=1, speculative=True,
+            **options, prompt=ids, temperature=0, repeat_penalty=1, speculative=True,
             oxe_mode=args.mode, cache_prompt=False, return_tokens=True, n_predict=192))
         content = response["content"].strip()
+        reason = None
         try:
             if case == "json":
                 quality(content)
@@ -119,13 +135,14 @@ def quality_visit(args, port, log):
                 expected = ast.parse("def add(a, b): return a + b")
                 require(ast.dump(ast.parse(content)) == ast.dump(expected), "code contract")
             ok = True
-        except (GateFailure, SyntaxError, ValueError):
+        except (GateFailure, SyntaxError, ValueError) as exc:
+            reason = f"{type(exc).__name__}: {exc}"
             ok = False
         check_log(log)
         effective = response["timings"]["mode"]
         stats = request(port, "/metrics")["shadow_strict"]
         print(json.dumps(dict(case=case, requested=args.mode, effective=effective,
-                              passed=ok, shadow=stats)), flush=True)
+                              passed=ok, reason=reason, shadow=stats)), flush=True)
         passed &= ok and effective == args.mode
     require(passed, "quality or effective mode mismatch")
 
@@ -151,7 +168,9 @@ def main():
     require(os.environ.get("OXN_ATTENDED") == "1" and
             (group / "memory.max").read_text().strip() == str(26 << 30) and
             (group / "memory.swap.max").read_text().strip() == "0", "use snapdragon_scope.sh")
-    env = dict(os.environ, OXE_NPU_STRICT="1", OXE_PF_TILES="1021", OXE_PREWARM="1",
+    env = dict(os.environ, OXE_FORBID_FALLBACK="1", OXE_NPU_MOE_PCT="stable",
+               OXE_NPU_DENSE_PCT="75", OXE_QWEN4_VERIFY_DECODE_TEAM="1",
+               OXE_NPU_STRICT="1", OXE_PF_TILES="1021", OXE_PREWARM="1",
                OXE_TRIPLE_AUDIT="1" if args.mode == "pair" else "0",
                OXE_DSPARK_SAM="0", OXE_WORKSPACE_SAM="0", OXE_SAM_TREE_MIN_MATCH="0",
                OXE_QWEN4_EXPERT_LIMIT_MIB="15360")
@@ -193,6 +212,7 @@ def main():
                     quality_visit(args, port, log)
                 else:
                     measure(args, port, log)
+                check_fallbacks(port)
             except Exception:
                 # Only fixed diagnostic categories may leave the process.
                 data = path.read_bytes()

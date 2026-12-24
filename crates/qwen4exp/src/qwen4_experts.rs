@@ -2683,15 +2683,15 @@ struct Shared {
     /// Per-session cold-expert tag cache for `MoeStaging.w` (reuses staged cold experts across
     /// DualPipe `uA` -> `uB` microbatches on the same layer with zero redundant `rpcmem` copies).
     #[cfg(feature = "npu-prefill")]
-    moe_w_caches: Vec<MoeWBankCache>,
+    moe_w_caches: Mutex<Vec<MoeWBankCache>>,
     /// Per-layer dedicated zero-copy `rpcmem` hot-expert slabs for Wave 12 `OXN_MOE_W_W4A8`
     /// (empty when `OXN_W4A8_MOE=off` or `CAP_W4A8_MOE` is absent).
     #[cfg(feature = "npu-prefill")]
-    w4a8_hot: Vec<W4a8LayerHotCache>,
+    w4a8_hot: Mutex<Vec<W4a8LayerHotCache>>,
     /// RAM-headroom-bounded on-demand host cache of packed `OXN_MOE_W_W4A8` experts (`None` when
     /// `OXN_W4A8_MOE=off`, `OXE_W4A8_HOST_BANK_MB=0`, or insufficient RAM above OS floor).
     #[cfg(feature = "npu-prefill")]
-    w4a8_host_bank: Option<W4a8HostBank>,
+    w4a8_host_bank: Mutex<Option<W4a8HostBank>>,
 }
 
 #[derive(Default)]
@@ -4278,11 +4278,11 @@ impl Qwen4Experts {
                 #[cfg(feature = "npu-prefill")]
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
-                moe_w_caches: Vec::new(),
+                moe_w_caches: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_hot,
+                w4a8_hot: Mutex::new(w4a8_hot),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_host_bank,
+                w4a8_host_bank: Mutex::new(w4a8_host_bank),
             }),
             #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
@@ -6948,11 +6948,11 @@ impl Qwen4Experts {
         let banks = if multiwave { 2 } else { 1 };
         let stride = exp_bytes.div_ceil(128) * 128;
         let sess = staging.w.session as usize;
-        if sh.moe_w_caches.len() <= sess {
-            sh.moe_w_caches
-                .resize_with(sess + 1, MoeWBankCache::default);
+        let caches = sh.moe_w_caches.get_mut().unwrap();
+        if caches.len() <= sess {
+            caches.resize_with(sess + 1, MoeWBankCache::default);
         }
-        sh.moe_w_caches[sess].prepare_with_kind(staging, stride, banks, is_w4a8);
+        caches[sess].prepare_with_kind(staging, stride, banks, is_w4a8);
         let gather_rows = can_use_moe_gather_rows(
             npu.supports_moe_ffn_gather_rows(),
             nt,
@@ -6982,12 +6982,12 @@ impl Qwen4Experts {
         };
         let plan_end = if sh.b_grouped { end } else { nd_total };
         let w4a8_hot = if is_w4a8 {
-            sh.w4a8_hot.get_mut(l)
+            sh.w4a8_hot.get_mut().unwrap().get_mut(l)
         } else {
             None
         };
         let w4a8_host_bank = if is_w4a8 {
-            sh.w4a8_host_bank.as_mut()
+            sh.w4a8_host_bank.get_mut().unwrap().as_mut()
         } else {
             None
         };
@@ -7005,7 +7005,7 @@ impl Qwen4Experts {
             // the target share. Use the overlapped policy for both.
             true,
             multiwave,
-            Some(&sh.moe_w_caches[sess]),
+            Some(&caches[sess]),
             l,
             &sh.b_experts[start..end],
             is_w4a8,
@@ -7020,6 +7020,26 @@ impl Qwen4Experts {
             sh.moe_gather_rows = gather_rows;
         }
         assigned
+    }
+
+    /// Diagnostic only on Linux Oryon. The caller owns a mapped, 64-byte
+    /// aligned range until the device submission or worker barrier.
+    #[cfg(feature = "npu-prefill")]
+    unsafe fn sync_moe_bank(ptr: *mut u8, bytes: usize) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ENABLED.get_or_init(|| std::env::var("OXE_QWEN4_SYNC_BANKS").as_deref() == Ok("1"))
+            {
+                debug_assert_eq!(ptr.addr() % 64, 0);
+                for offset in (0..bytes).step_by(64) {
+                    std::arch::asm!("dc civac, {}", in(reg) ptr.add(offset), options(nostack));
+                }
+                std::arch::asm!("dsb sy", options(nostack));
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = (ptr, bytes);
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -7128,34 +7148,34 @@ impl Qwen4Experts {
         if ith == 0 {
             // All threads finished `w.copies` / `w.w4a8_packs` -> commit staged tags & W4A8 hot slots.
             let sess = st.w.session as usize;
-            let sh_mut = &mut *self.sh.get();
-            if let Some(cache) = sh_mut.moe_w_caches.get_mut(sess) {
-                cache.commit_tags(&sh_mut.moe_waves[idx].staged_tags);
+            // Peers retain shared wave references until collection completes.
+            if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
+                cache.commit_tags(&sh.moe_waves[idx].staged_tags);
             }
-            if sh_mut.moe_waves[idx].is_w4a8 {
+            if sh.moe_waves[idx].is_w4a8 {
                 let layer_u = c.il as usize;
-                if let Some(hot) = sh_mut.w4a8_hot.get_mut(layer_u) {
-                    for &(_, _, hot_commit) in &sh_mut.moe_waves[idx].w4a8_copies {
+                if let Some(hot) = sh.w4a8_hot.lock().unwrap().get_mut(layer_u) {
+                    for &(_, _, hot_commit) in &sh.moe_waves[idx].w4a8_copies {
                         if let Some((slot_idx, exp_id)) = hot_commit {
                             hot.commit_packed(slot_idx, exp_id as usize);
                         }
                     }
-                    for task in &sh_mut.moe_waves[idx].w4a8_packs {
+                    for task in &sh.moe_waves[idx].w4a8_packs {
                         if let Some((slot_idx, exp_id)) = task.hot_commit {
                             hot.commit_packed(slot_idx, exp_id as usize);
                         }
                     }
                 }
-                if let Some(bank) = sh_mut.w4a8_host_bank.as_mut() {
-                    for task in &sh_mut.moe_waves[idx].w4a8_packs {
+                if let Some(bank) = sh.w4a8_host_bank.lock().unwrap().as_mut() {
+                    for task in &sh.moe_waves[idx].w4a8_packs {
                         if let Some((slot_idx, _, exp_id)) = task.bank_cache {
                             bank.commit(slot_idx, layer_u, exp_id as usize);
                         }
                     }
                 }
             }
-            let x_failed = sh_mut.moe_x_failed.load(Acquire);
-            let w = &sh_mut.moe_waves[idx];
+            let x_failed = sh.moe_x_failed.load(Acquire);
+            let w = &sh.moe_waves[idx];
             if w.gather_rows && x_failed {
                 w.failed.store(true, Release);
             }
@@ -7174,6 +7194,13 @@ impl Qwen4Experts {
                         w.tok_idx.len(),
                     );
                 }
+                let descriptors = std::mem::size_of_val(w.descs.as_slice());
+                let bytes = if w.gather_rows && !w.tok_idx.is_empty() {
+                    descriptors.next_multiple_of(64) + std::mem::size_of_val(w.tok_idx.as_slice())
+                } else {
+                    descriptors
+                };
+                Self::sync_moe_bank(st.d.ptr.add(d_rel), bytes);
             }
             // The planner alternates disjoint X/Y/D and cold-weight banks.
             // Defer the even bank only when its partner will be staged before
@@ -7181,10 +7208,10 @@ impl Qwen4Experts {
             let npu = &*self.npu.unwrap();
             let first = idx - idx % 2;
             let (defer, ready_only) = npu.moe_pair_policy();
-            let has_pair = first + 1 < sh_mut.moe_waves.len();
+            let has_pair = first + 1 < sh.moe_waves.len();
             let paired = defer && has_pair;
             if !paired || idx != first {
-                let group = &sh_mut.moe_waves[if paired { first } else { idx }..=idx];
+                let group = &sh.moe_waves[if paired { first } else { idx }..=idx];
                 let failed = group.iter().any(|wave| wave.failed.load(Acquire));
                 let result = if failed {
                     Ok(())
@@ -7203,7 +7230,7 @@ impl Qwen4Experts {
                     for wave in group {
                         wave.failed.store(true, Release);
                     }
-                    if let Some(cache) = sh_mut.moe_w_caches.get_mut(sess) {
+                    if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
                         cache.invalidate();
                     }
                 }
@@ -7229,6 +7256,10 @@ impl Qwen4Experts {
             let npu = &*self.npu.unwrap();
             match npu.wait_moe_ffn() {
                 Ok(_) => {
+                    // Wave tiles are consecutive, including after a paired split.
+                    if let Some(&base) = w.y_offs.first() {
+                        Self::sync_moe_bank(st.y.ptr.add(base), w.tiles.len() * N_EMBD * 32 * 2);
+                    }
                     npu.record_moe_experts(w.locals.len() as u64);
                     let staged = if w.is_w4a8 {
                         w.w4a8_packs.len() + w.w4a8_copies.len()
@@ -7242,7 +7273,7 @@ impl Qwen4Experts {
                     eprintln!("qwen4-npu: MoE wave {idx} wait fallback: {e}");
                     w.failed.store(true, Release);
                     let sess = st.w.session as usize;
-                    if let Some(cache) = (&mut *self.sh.get()).moe_w_caches.get_mut(sess) {
+                    if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
                         cache.invalidate();
                     }
                 }
@@ -7281,8 +7312,10 @@ impl Qwen4Experts {
             if ith == 0 {
                 // Unpack errors can originate on any worker. Invalidate once
                 // after the barrier, before the next wave consults the tags.
-                if let Some(cache) = (&mut *self.sh.get())
+                if let Some(cache) = sh
                     .moe_w_caches
+                    .lock()
+                    .unwrap()
                     .get_mut(st.w.session as usize)
                 {
                     cache.invalidate();
@@ -9859,14 +9892,9 @@ pub fn moe_split_identity(setting: Option<&str>, nth: usize) -> String {
 
 #[cfg(feature = "npu-prefill")]
 #[inline]
-fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, nth: usize) -> usize {
-    // HMX and CPU experts use different arithmetic. Preserve the original
-    // targets unless the caller explicitly requests the eight-worker policy.
-    let fixed = match env_val.map(str::trim) {
-        Some("stable") => true,
-        Some("wide") => false,
-        _ => nth <= 8,
-    };
+fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, _nth: usize) -> usize {
+    // Keep HMX membership independent of CPU team width.
+    let fixed = env_val.map(str::trim) != Some("wide");
     let default_pct = match (overlap, fixed) {
         (true, true) => 86,
         (true, false) => 80,
@@ -11642,11 +11670,11 @@ mod mid_verify_tests {
                 #[cfg(feature = "npu-prefill")]
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
-                moe_w_caches: Vec::new(),
+                moe_w_caches: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_hot: Vec::new(),
+                w4a8_hot: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_host_bank: None,
+                w4a8_host_bank: Mutex::new(None),
             }),
             #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
@@ -13688,11 +13716,11 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
-                moe_w_caches: Vec::new(),
+                moe_w_caches: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_hot: Vec::new(),
+                w4a8_hot: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_host_bank: None,
+                w4a8_host_bank: Mutex::new(None),
             }),
             #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
@@ -14110,11 +14138,11 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
-                moe_w_caches: Vec::new(),
+                moe_w_caches: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_hot: Vec::new(),
+                w4a8_hot: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_host_bank: None,
+                w4a8_host_bank: Mutex::new(None),
             }),
             #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
@@ -14930,7 +14958,7 @@ mod tests {
 
         // 20 experts x 20 tokens (= 400 pairs) + 5 tiny experts x 2 tokens (= 10 pairs, np < 4).
         // Total pairs = 410.
-        // 86% selects the first 18 experts. The wide default of 80% selects 17.
+        // 86% selects the first 18 experts. The wide override of 80% selects 17.
         let mut pairs: Vec<Vec<(u32, u32)>> = (0..20)
             .map(|e| (0..20u32).map(|t| (t, (e % TOP_K) as u32)).collect())
             .collect();
@@ -14942,12 +14970,12 @@ mod tests {
         // identities exactly when their arithmetic differs.
         assert_eq!(moe_split_identity(None, 8), "86/72");
         assert_eq!(moe_split_identity(Some("wide"), 8), "80/60");
-        assert_eq!(moe_split_identity(None, 12), "80/60");
+        assert_eq!(moe_split_identity(None, 12), "86/72");
         assert_eq!(moe_split_identity(Some("75"), 12), "75/75");
         assert_eq!(resolve_moe_pct(None, true, 8), 86);
-        assert_eq!(resolve_moe_pct(None, true, 12), 80);
+        assert_eq!(resolve_moe_pct(None, true, 12), 86);
         assert_eq!(resolve_moe_pct(None, false, 8), 72);
-        assert_eq!(resolve_moe_pct(None, false, 12), 60);
+        assert_eq!(resolve_moe_pct(None, false, 12), 72);
         assert_eq!(resolve_moe_pct(Some("75"), true, 8), 75);
         assert_eq!(resolve_moe_pct(Some("0"), true, 8), 1);
         assert_eq!(resolve_moe_pct(Some("150"), false, 12), 100);
@@ -14990,7 +15018,7 @@ mod tests {
                     .flat_map(|w| w.locals.iter().copied())
                     .collect();
                 locals.sort_unstable();
-                let expected = if nth <= 8 { 18 } else { 17 };
+                let expected = 18;
                 assert_eq!(locals, (0..expected).collect::<Vec<_>>(), "nth={nth}");
             }
         }
@@ -15257,11 +15285,11 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
-                moe_w_caches: Vec::new(),
+                moe_w_caches: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_hot: Vec::new(),
+                w4a8_hot: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_host_bank: None,
+                w4a8_host_bank: Mutex::new(None),
             }),
             #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
@@ -16206,11 +16234,11 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
-                moe_w_caches: Vec::new(),
+                moe_w_caches: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_hot: Vec::new(),
+                w4a8_hot: Mutex::new(Vec::new()),
                 #[cfg(feature = "npu-prefill")]
-                w4a8_host_bank: None,
+                w4a8_host_bank: Mutex::new(None),
             }),
             #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),

@@ -2290,7 +2290,7 @@ impl ToolCallJumpTable {
 // Residency and overrides belong to the expert store. Keep the other
 // fast-mode levers independent of whether STQ or OXQ2H is selected.
 fn sidecar_decode_mode(mode: FastMode) -> bool {
-    mode.is_fast() && !mode.is_turbo()
+    mode.is_fast()
 }
 
 /// Decide whether to chain Block 2 for DFlash2 and return the maximum verify width (`Some(cap)`):
@@ -8103,8 +8103,19 @@ impl Qwen4Engine {
                 } else {
                     cfg.fast_vocab_cap
                 };
-                let tau_solo = cfg.moe_prune_tau_solo;
-                let delta = if !cfg.turbo && self.narrow_dflash() {
+                let tau_solo = if self
+                    ._experts
+                    .as_ref()
+                    .is_some_and(|e| e.is_fully_resident())
+                {
+                    0.
+                } else {
+                    cfg.moe_prune_tau_solo
+                };
+                // Preserve early rejection in the fused head for device MTP.
+                let delta = if (self.dflash2.is_none() && self.npu_active())
+                    || (!cfg.turbo && self.narrow_dflash())
+                {
                     0.
                 } else {
                     cfg.relax_delta
@@ -8233,8 +8244,7 @@ impl Engine for Qwen4Engine {
             // Keep the validated mapping active across prefill, copy probes
             // and verification. Switching it off discards its resident pages.
             self.configure_request_controls(controls);
-            self.governor
-                .configure(controls.is_fast() && !controls.is_turbo(), 8);
+            self.governor.configure(controls.is_fast(), 8);
         } else {
             self.set_decode_mode(controls);
             // Copy probes temporarily tighten token controls only.
@@ -8244,8 +8254,7 @@ impl Engine for Qwen4Engine {
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
-        self.governor
-            .configure(mode.is_fast() && !mode.is_turbo(), 8);
+        self.governor.configure(mode.is_fast(), 8);
         if let Some(exp) = &self._experts {
             exp.set_stq_decode(sidecar_decode_mode(mode));
             exp.set_lowrank_decode(mode.is_fast().then_some(mode.is_turbo()));
@@ -9770,13 +9779,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qwen4_sidecars_only_for_fast_decode() {
+    fn qwen4_sidecars_for_fast_and_turbo_decode() {
         use crate::engine::FastConfig;
         assert!(!sidecar_decode_mode(FastMode::Strict));
         assert!(sidecar_decode_mode(FastMode::NearLossless(
             FastConfig::default_near_lossless()
         )));
-        assert!(!sidecar_decode_mode(FastMode::Turbo(
+        assert!(sidecar_decode_mode(FastMode::Turbo(
             FastConfig::default_turbo()
         )));
     }

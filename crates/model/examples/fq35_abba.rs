@@ -50,7 +50,12 @@ fn main() -> std::io::Result<()> {
             let inputs = vec![a.as_ptr(); m];
             let mut y = vec![0.; N * m];
             let mut z = vec![0.; N * m];
-            let outputs: Vec<_> = z.chunks_exact_mut(N).map(|r| r.as_mut_ptr()).collect();
+            let outputs: Vec<_> = z
+                .as_chunks_mut::<N>()
+                .0
+                .iter_mut()
+                .map(|r| r.as_mut_ptr())
+                .collect();
             let mut times = [Vec::new(), Vec::new()];
             for round in 0..=10 {
                 for i in [0, 1, 1, 0] {

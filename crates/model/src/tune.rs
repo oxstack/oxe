@@ -310,9 +310,19 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
     let bytes = rotation(max_llc).ok_or("rotation exceeds tuning budget")?;
     let model = gguf::Gguf::open(path)?;
     let mut hash = Sha256::new();
-    io::copy(&mut io::BufReader::new(model.file()), &mut hash)?;
-    let digest = hash.finalize_reset();
-    hash.update(digest);
+    // Scheduling hint only. Weight integrity and KV identities are independent.
+    let meta = model.file().metadata()?;
+    hash.update(meta.len().to_le_bytes());
+    hash.update(
+        meta.modified()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    let mut header = model.file().take(model.header.data_offset);
+    if io::copy(&mut header, &mut hash)? != model.header.data_offset {
+        return Err("truncated tuning header".into());
+    }
     hash.update([
         kernels_sys::forge::q4_trial().is_some() as u8,
         kernels_sys::forge::enabled() as u8,
@@ -332,7 +342,7 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
         }
     }
     hash.update(format!(
-        "v2 {} {} cpu-only {decode:?} {prefill:?} {max_llc}",
+        "v3 {} {} cpu-only {decode:?} {prefill:?} {max_llc}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH
     ));
@@ -429,6 +439,12 @@ pub fn overlay_eligible(path: &Path, folder: &fitq::container_v2::Folder) -> Res
         .map(|&c| llc(c))
         .collect::<Option<Vec<_>>>()
         .and_then(|v| v.into_iter().max())
+        .or_else(|| {
+            // Some X Elite kernels omit all cache indices. Use a conservative
+            // rotation budget covering all clusters, only on a known SoC.
+            let dt = fs::read("/sys/firmware/devicetree/base/compatible").ok()?;
+            crate::weights::is_x1_elite(&dt).then_some(48 << 20)
+        })
         .and_then(rotation)
     else {
         return Ok(false);
@@ -501,9 +517,31 @@ pub fn overlay_eligible(path: &Path, folder: &fitq::container_v2::Folder) -> Res
         let start = Instant::now();
         let got = scratch.project(&projection, 0, n, std::iter::once(x.as_slice()))?;
         candidate += start.elapsed();
-        if !exact(&y, got) {
+        // FITQ changes the weights. Reject nonfinite or grossly distorted panels.
+        if !overlay_matches(&y, got) {
             return Ok(false);
         }
     }
     Ok(candidate < baseline)
+}
+
+fn overlay_matches(reference: &[f32], candidate: &[f32]) -> bool {
+    if reference.len() != candidate.len() {
+        return false;
+    }
+    let mut energy = 0.;
+    let mut error = 0.;
+    for (&a, &b) in reference.iter().zip(candidate) {
+        energy += f64::from(a).powi(2);
+        error += (f64::from(a) - f64::from(b)).powi(2);
+    }
+    energy.is_finite() && energy > 0. && error <= 0.25 * energy
+}
+
+#[test]
+fn lossy_overlay_witness() {
+    assert!(overlay_matches(&[1.], &[0.9]));
+    assert!(!overlay_matches(&[1.], &[0.]));
+    assert!(!overlay_matches(&[1.], &[f32::NAN]));
+    assert!(!overlay_matches(&[1.], &[]));
 }

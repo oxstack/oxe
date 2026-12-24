@@ -4030,14 +4030,14 @@ impl<E: Engine> Worker<E> {
                 .collect();
         }
         let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
-        self.cache
-            .prepare_mode(&mut self.engine, FastMode::Strict)?;
-        self.admit_elastic(prompt.len(), p.n_predict)?;
-        self.engine.set_cancel(p.cancel.clone());
-        self.engine.set_fast_mode(FastMode::Strict);
-        self.engine.set_sam_scope(None);
         let local = self.enter_ephemeral();
         let result = (|| {
+            self.cache
+                .prepare_mode(&mut self.engine, FastMode::Strict)?;
+            self.admit_elastic(prompt.len(), p.n_predict)?;
+            self.engine.set_cancel(p.cancel.clone());
+            self.engine.set_fast_mode(FastMode::Strict);
+            self.engine.set_sam_scope(None);
             let mut first = self.gen_begin(prompt, &params[0])?;
             if let Some(results) = quantum::try_batch(
                 self,
@@ -4122,6 +4122,22 @@ impl<E: Engine> Worker<E> {
         p: &GenParams,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<GenResult, GenError> {
+        if self.shadow_fallback(tok, prompt, p) {
+            let strict = GenParams {
+                fast_mode: FastMode::Strict,
+                ..p.clone()
+            };
+            return self.generate_once(tok, prompt, &strict, on_partial);
+        }
+        self.generate_once(tok, prompt, p, on_partial)
+    }
+
+    pub(crate) fn shadow_fallback(
+        &mut self,
+        tok: &Tokenizer,
+        prompt: &[Token],
+        p: &GenParams,
+    ) -> bool {
         let n_ctx = self.engine.n_ctx();
         // Use the normal ephemeral lifecycle for both probes. No partial
         // output, cache writes or request sampler state cross this boundary.
@@ -4169,15 +4185,9 @@ impl<E: Engine> Worker<E> {
                     self.shadow.stopped = true;
                 }
             }
-            if self.shadow.stopped {
-                let strict = GenParams {
-                    fast_mode: FastMode::Strict,
-                    ..p.clone()
-                };
-                return self.generate_once(tok, prompt, &strict, on_partial);
-            }
+            return self.shadow.stopped;
         }
-        self.generate_once(tok, prompt, p, on_partial)
+        false
     }
     fn generate_once(
         &mut self,
@@ -4196,16 +4206,24 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
-        self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
-        self.admit_elastic(prompt.len(), p.n_predict)?;
+        let local = (p.ephemeral || p.verify || p.token_heal).then(|| self.enter_ephemeral());
+        if let Err(err) = (|| -> Result<(), GenError> {
+            self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
+            self.admit_elastic(prompt.len(), p.n_predict)?;
+            Ok(())
+        })() {
+            if let Some(held) = local {
+                self.leave_ephemeral(held);
+            }
+            return Err(err);
+        }
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
         // Prompt controls stay strict. Optional fast experts taint their own KV.
         self.engine.set_fast_mode(FastMode::Strict);
-        if p.ephemeral || p.verify || p.token_heal {
+        if let Some(local) = local {
             self.engine.set_sam_scope(None);
-            let local = self.enter_ephemeral();
             // nothing of the request may name or find a stored conversation
             let q = GenParams {
                 ephemeral: true,

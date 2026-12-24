@@ -716,7 +716,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 adaptive->union_used = true;
             return;
         }
-        if (!(nt >= 2 && prune_tau_solo > 0.0f)) return;
+        if (nt < 2 || nt > 16 || prune_min_k >= n_used || !(prune_tau_solo > 0.0f)) return;
         bar->wait(ith, nth);
         if (ith != 0) return;
         uint8_t freq[N_EXPERT];
