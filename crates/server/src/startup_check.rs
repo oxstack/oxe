@@ -847,6 +847,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_LLM_VULKAN", Kind::Word(&["auto", "on", "off"])),
     ("OXE_LOWRANK_COLD_EXPERTS", Kind::Any),
     ("OXE_M2_ANE_DRAFT", Kind::Bool01),
+    ("OXE_CERT_HEAD_V2", Kind::Word(&["auto", "on", "off"])),
     ("OXE_METAL_CERT_HEAD", Kind::Word(&["on", "off"])),
     ("OXE_METAL_ROUTED", Kind::Bool01),
     ("OXE_METAL_TOPK", Kind::Bool01),

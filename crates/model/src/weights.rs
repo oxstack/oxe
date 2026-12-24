@@ -169,6 +169,10 @@ impl Mapping {
     pub fn base(&self) -> *mut u8 {
         self.ptr
     }
+    pub(crate) fn mapped_weight(&self, w: &WeightRef) -> Option<&[u8]> {
+        let off = w.ptr.checked_sub(self.base() as usize)?;
+        (off.checked_add(w.bytes)? <= self.len).then(|| self.slice(off, w.bytes))
+    }
     fn slice(&self, off: usize, len: usize) -> &[u8] {
         assert!(off + len <= self.len);
         // SAFETY: within the mapping.

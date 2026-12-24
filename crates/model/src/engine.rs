@@ -491,6 +491,8 @@ impl Acts {
     }
 }
 
+mod cert_cpu;
+pub use cert_cpu::F16Head;
 mod cluster;
 mod witness;
 
@@ -1828,6 +1830,7 @@ pub struct Engine<'a> {
     ane_ffn: Option<Box<vulkan::AneFfn>>,
     #[cfg(feature = "hyperdrive")]
     gpu: crate::hyperdrive::Target,
+    cert_head: Option<crate::cert_head_v2::CertHeadV2>,
     planes: std::sync::OnceLock<PlaneHead>,
     #[cfg(test)]
     plane_partitions: [AtomicUsize; 2],
@@ -3185,6 +3188,7 @@ impl<'a> Engine<'a> {
             verify_panels: std::env::var("OXE_VERIFY_PANELS").as_deref() == Ok("1"),
             #[cfg(feature = "hyperdrive")]
             gpu: crate::hyperdrive::Target::new(),
+            cert_head: cert_cpu::load(ws, plan.output),
             planes: std::sync::OnceLock::new(),
             #[cfg(test)]
             plane_partitions: Default::default(),
@@ -15598,7 +15602,23 @@ impl<'a> Engine<'a> {
             }
             return;
         }
-        let plane_eligible = !linear_drop
+        // Fixed worker partitions only. The dynamic queue must never
+        // race a worker that took the certified path on its own rows.
+        let mut selected = self.cert_head.as_ref().is_some_and(|h| {
+            !linear_drop
+                && !alternate
+                && !mtp
+                && self.tiles.rows == 0
+                && self.trace.is_none()
+                && run.stop_after_layer.is_none()
+                && self.relax_delta == 0.
+                && !self.fast_loop1_cascade
+                && (!self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
+                && !d.transformer.as_ref().is_some_and(|t| t.final_cap > 0.)
+                && (1..=16).contains(&mask.count_ones())
+                && self.certified(h, &w, tss, mask, rows.clone(), run, &mut best, &mut best2)
+        });
+        let plane_eligible = !selected && !linear_drop
             && !alternate
             && d.arch == "minicpm5_moe"
             && (!self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
@@ -15623,7 +15643,6 @@ impl<'a> Engine<'a> {
                 })
             })
             .filter(|head| head.0 != 0);
-        let mut selected = false;
         if let Some(head) = plane.filter(|_| rows.end <= w.rows && rows.len() >= 2) {
             let mut acts = [std::ptr::null(); MAX_LANES];
             let mut dense = [0; MAX_LANES];

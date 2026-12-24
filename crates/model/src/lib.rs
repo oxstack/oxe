@@ -4,6 +4,7 @@
 pub mod admission;
 #[cfg(target_os = "linux")]
 mod ane;
+mod cert_head_v2;
 pub mod check;
 pub mod cohort_kv;
 pub mod desc;
