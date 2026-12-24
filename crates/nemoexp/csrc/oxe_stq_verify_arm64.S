@@ -899,7 +899,6 @@ vfn_end oxe_stq_sparse_batch1_\rate
     fmla v1.4s,v7.4s,\fvec
     fmla v2.4s,v22.4s,\fvec
     fmla v3.4s,v23.4s,\fvec
-    stp q0,q1,[\ptr]
     stp q2,q3,[\ptr,#32]
     ldp q4,q5,[\ptr,#64]
     ldp q16,q17,[\ptr,#96]
@@ -909,7 +908,7 @@ vfn_end oxe_stq_sparse_batch1_\rate
     fmla v17.4s,v21.4s,\fvec
     stp q4,q5,[\ptr,#64]
     stp q16,q17,[\ptr,#96]
-    add \ptr,\ptr,#128
+    stp q0,q1,[\ptr],#128
 .endm
 
 .macro s_apply_lane ptr, fvec, lane
@@ -925,11 +924,10 @@ vfn_end oxe_stq_sparse_batch1_\rate
     fmla v5.4s,v19.4s,\fvec\().s[\lane]
     fmla v16.4s,v20.4s,\fvec\().s[\lane]
     fmla v17.4s,v21.4s,\fvec\().s[\lane]
-    stp q0,q1,[\ptr]
     stp q2,q3,[\ptr,#32]
     stp q4,q5,[\ptr,#64]
     stp q16,q17,[\ptr,#96]
-    add \ptr,\ptr,#128
+    stp q0,q1,[\ptr],#128
 .endm
 
 .macro s_pair_apply_f16 rate, t0, t1, l0, l1, count

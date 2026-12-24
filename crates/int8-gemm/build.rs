@@ -54,6 +54,14 @@ fn main() {
         .flag("-ffp-contract=off")
         .flag("-fno-fast-math")
         .warnings(true);
+    // Keep the dual-variant M1 build and standalone C probes intact.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        kernels.define("I8G_ASM_TILES", None);
+        cc::Build::new()
+            .file(dir.join("i8g_tiles.S"))
+            .flag(CPU_ARCH)
+            .compile("i8g_tiles");
+    }
     apple_cpu::compile("oxe_int8_gemm", &mut kernels, CPU_ARCH);
     let fattn_arch = if apple_cpu::darwin() {
         apple_cpu::M1

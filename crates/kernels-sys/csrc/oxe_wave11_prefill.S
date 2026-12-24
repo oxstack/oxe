@@ -18,7 +18,8 @@
     smmla v23.4s, v3.16b, v5.16b
 .if \next
     ldp q2, q3, [x1], #32
-    ldp q4, q5, [x2], #32
+    ldnp q4, q5, [x2]
+    add x2, x2, #32
 .endif
 .endm
 
@@ -64,6 +65,8 @@
 .p2align 5
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
+    prfm pldl1strm, [x2, #1024]
+    prfm pldl1strm, [x2, #1152]
     add x8, x2, #1024
     mov w9, #(4 >> \q4)
     movi v24.4s, #0
@@ -78,7 +81,8 @@ OXE_SYM(\name):
     .rept 4
     ldp q0, q1, [x0], #32
     ldp q2, q3, [x1], #32
-    ldp q4, q5, [x2], #32
+    ldnp q4, q5, [x2]
+    add x2, x2, #32
     ldr d6, [x8], #8
     movi v16.4s, #0
     movi v17.4s, #0
@@ -149,7 +153,8 @@ OXE_SYM(oxe_wave11_q80):
     add x2, x2, #8
     fcvtl v6.4s, v6.4h
     fcvtl v7.4s, v7.4h
-    ldp q4, q5, [x2], #32
+    ldnp q4, q5, [x2]
+    add x2, x2, #32
     .irp i,16,17,18,19,20,21,22,23
         movi v\i\().4s, #0
     .endr

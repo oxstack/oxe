@@ -1404,17 +1404,27 @@ wide_pair nemo_mxfp4_up8_2r,8
     ldr x27, [x6, x26, lsl #3]
     ldr s7, [x27, x23, lsl #2]
     ldr x27, [x7, x26, lsl #3]
-    ldp q2, q3, [x27, #(\t * 128)]
+    // The first lane owns a disjoint strip. Keep its first eight
+    // outputs live for all selected neurons in this block.
     ldp q4, q5, [x27, #(\t * 128 + 32)]
     fmul v24.4s, v16.4s, v7.s[0]
-    fadd v2.4s, v2.4s, v24.4s
     fmul v25.4s, v17.4s, v7.s[0]
+.if \t == 0
+    cbnz w26, 71f
+    fadd v0.4s, v0.4s, v24.4s
+    fadd v1.4s, v1.4s, v25.4s
+    b 72f
+71:
+.endif
+    ldp q2, q3, [x27, #(\t * 128)]
+    fadd v2.4s, v2.4s, v24.4s
     fadd v3.4s, v3.4s, v25.4s
+    stp q2, q3, [x27, #(\t * 128)]
+72:
     fmul v26.4s, v18.4s, v7.s[0]
     fadd v4.4s, v4.4s, v26.4s
     fmul v27.4s, v19.4s, v7.s[0]
     fadd v5.4s, v5.4s, v27.4s
-    stp q2, q3, [x27, #(\t * 128)]
     stp q4, q5, [x27, #(\t * 128 + 32)]
     ldp q2, q3, [x27, #(\t * 128 + 64)]
     ldp q4, q5, [x27, #(\t * 128 + 96)]
@@ -1631,6 +1641,8 @@ OXE_SYM(\name):
     shl v14.16b, v14.16b, #2
     shl v15.16b, v15.16b, #2
 .endif
+    ldr x8, [x7]
+    ldp q0, q1, [x8]
 .p2align 4
 3:
     rbit w23, w22
@@ -1641,6 +1653,7 @@ OXE_SYM(\name):
     ldrh w25, [x3, x23, lsl #1]
     cbz w25, 5f
     madd x24, x23, x20, x1
+    prfm pldl1strm, [x24, #1024]
     mov w28, w25
     dg_tile_step 0, v8, v9, 40
 .if \ntiles >= 2
@@ -1654,6 +1667,7 @@ OXE_SYM(\name):
 .endif
 5:
     cbnz w22, 3b
+    stp q0, q1, [x8]
 6:
     add x21, x21, #32
     add x0, x0, x5
@@ -1673,6 +1687,7 @@ OXE_SYM(\name):
     ldrh w25, [x3, x23, lsl #1]
     cbz w25, 81f
     madd x24, x23, x20, x1
+    prfm pldl1strm, [x24, #1024]
     mov w28, w25
     dg_cold_tile_dec 0, 50
 .if \ntiles >= 2

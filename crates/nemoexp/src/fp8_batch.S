@@ -105,6 +105,7 @@
     mov w14,#0x00400000
     mov w15,#0x7fc00000
 2:
+    prfm pldl1strm,[x0,#1024]
     ldrb w13,[x1],#1
     lsl w16,w13,#23
     cmp w13,#0
@@ -116,6 +117,7 @@
     expand \m
 .else
 2:
+    prfm pldl1strm,[x0,#1024]
     ldr q2,[x0],#16
 .if \bits == 16
     fcvtl v30.4s,v2.4h

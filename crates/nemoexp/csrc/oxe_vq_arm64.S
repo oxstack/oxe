@@ -417,6 +417,66 @@ vq_end oxe_vq_w1_3_m1
 .endm
 vq_w1_r3_m1
 
+// Rates 3 and 4 leave v22..v29 free for ordered FP folds.
+.macro vq_resident op,m
+    .ifc \op,fold
+        ldr q14, [x12], #16
+    .endif
+    .ifc \op,store
+        ldr d14, [x5], #8
+        fcvtl v14.4s, v14.4h
+        mov x13, x2
+    .endif
+    .irp i,0,1,2,3,4,5,6,7
+        .if \i < \m
+            vq_resident_row \op, \i
+        .endif
+    .endr
+.endm
+.macro vq_resident_row op,i
+    .if \i == 0
+        vq_row_op \op, 0, 22
+    .endif
+    .if \i == 1
+        vq_row_op \op, 1, 23
+    .endif
+    .if \i == 2
+        vq_row_op \op, 2, 24
+    .endif
+    .if \i == 3
+        vq_row_op \op, 3, 25
+    .endif
+    .if \i == 4
+        vq_row_op \op, 4, 26
+    .endif
+    .if \i == 5
+        vq_row_op \op, 5, 27
+    .endif
+    .if \i == 6
+        vq_row_op \op, 6, 28
+    .endif
+    .if \i == 7
+        vq_row_op \op, 7, 29
+    .endif
+.endm
+.macro vq_row_op op,i,acc
+    .ifc \op,init
+        movi v\acc\().4s, #0
+    .endif
+    .ifc \op,fold
+        .if \i == 4
+            ldr q14, [x12], #16
+        .endif
+        scvtf v\i\().4s, v\i\().4s
+        fmla v\acc\().4s, v\i\().4s, v14.s[\i % 4]
+    .endif
+    .ifc \op,store
+        fmul v\acc\().4s, v\acc\().4s, v14.4s
+        str q\acc, [x13]
+        add x13, x13, x7
+    .endif
+.endm
+
 .macro vq_w1_r3_multi m
 vq_sym oxe_vq_w1_3_m\m
     cbz x6, 9f
@@ -430,6 +490,7 @@ vq_sym oxe_vq_w1_3_m\m
 1:
     mov x8, x1
     mov x12, x4
+    vq_resident init, \m
     mov x10, #0
 2:
     prfm pldl1strm, [x0, #256]
@@ -457,16 +518,11 @@ vq_sym oxe_vq_w1_3_m\m
     .endr
     subs x11, x11, #1
     b.ne 3b
-    cbnz x10, 4f
-    vq_w1_chunk_accum \m, 1
-    b 5f
-4:
-    vq_w1_chunk_accum \m, 0
-5:
+    vq_resident fold, \m
     add x10, x10, #1
     cmp x10, #6
     b.lo 2b
-    vq_w1_scale_out \m
+    vq_resident store, \m
     add x2, x2, #16
     subs x6, x6, #1
     b.ne 1b
@@ -582,7 +638,7 @@ vq_sym oxe_vq_w1_4_m\m
     ldp q18, q19, [x3, #32]
     ldp q20, q21, [x3, #64]
     vq_load_bm x9
-    movi v29.16b, #0x10
+    movi v30.16b, #0x10
     .if \m <= 4
         .set xp_step, 48
         .set xd_off, 16
@@ -593,6 +649,7 @@ vq_sym oxe_vq_w1_4_m\m
 1:
     mov x8, x1
     mov x12, x4
+    vq_resident init, \m
     mov x10, #0
 2:
     prfm pldl1strm, [x0, #256]
@@ -614,7 +671,7 @@ vq_sym oxe_vq_w1_4_m\m
             ushr v12.16b, v9.16b, #4
         .endif
         vq_sgn \st
-        and v13.16b, v13.16b, v29.16b
+        and v13.16b, v13.16b, v30.16b
         orr v12.16b, v12.16b, v13.16b
         tbl v14.16b, {v16.16b-v17.16b}, v12.16b
         vq_w1_sdot_m \m, v14, 0
@@ -626,16 +683,11 @@ vq_sym oxe_vq_w1_4_m\m
     .endr
     subs x11, x11, #1
     b.ne 3b
-    cbnz x10, 4f
-    vq_w1_chunk_accum \m, 1
-    b 5f
-4:
-    vq_w1_chunk_accum \m, 0
-5:
+    vq_resident fold, \m
     add x10, x10, #1
     cmp x10, #4
     b.lo 2b
-    vq_w1_scale_out \m
+    vq_resident store, \m
     add x2, x2, #16
     subs x6, x6, #1
     b.ne 1b
@@ -1511,13 +1563,13 @@ vq_w2_m1_def 4, 3, 4, 40, 160
     add x17, x2, \row_off
     mov w12, #\out_off
     add x17, x17, x12
-    ldp q0, q1, [x17]
+    ldp q14, q15, [x17]
     ldp q2, q3, [x17, #32]
-    fmla v0.4s, v4.4s, v13.s[0]
-    fmla v1.4s, v5.4s, v13.s[0]
+    fmla v14.4s, v4.4s, v13.s[0]
+    fmla v15.4s, v5.4s, v13.s[0]
     fmla v2.4s, v6.4s, v13.s[0]
     fmla v3.4s, v7.4s, v13.s[0]
-    stp q0, q1, [x17]
+    stp q14, q15, [x17]
     stp q2, q3, [x17, #32]
 .endm
 
@@ -1531,6 +1583,39 @@ vq_w2_m1_def 4, 3, 4, 40, 160
 //   +4:  n (u32, 1..=8)
 //   +8:  off[8] (u16)
 //   +24: val[8] (f32)
+// SparseCol and SparseCol8 contain full, initialized arrays. v0/v1
+// survive lookup, expansion and the entire ordered output walk.
+.macro vq_factors is8
+    .if \is8
+        // Values start at byte 24 (not pair-load aligned).
+        add x8, x1, #24
+        ldp q0, q1, [x8]
+        fmul v1.4s, v1.4s, v14.s[0]
+    .else
+        ldr q0, [x1, #16]
+    .endif
+    fmul v0.4s, v0.4s, v14.s[0]
+    add x8, x1, #8
+.endm
+.macro vq_apply_factors is8,offset
+    mov v13.16b, v0.16b
+    .if \is8
+        mov v8.16b, v1.16b
+    .endif
+    mov x11, #0
+7:
+    ldrh w15, [x8, x11, lsl #1]
+    vq_w2_apply_row x15, \offset
+    .if \is8
+        ext v13.16b, v13.16b, v8.16b, #4
+        ext v8.16b, v8.16b, v8.16b, #4
+    .else
+        ext v13.16b, v13.16b, v13.16b, #4
+    .endif
+    add x11, x11, #1
+    cmp x11, x10
+    b.lo 7b
+.endm
 .macro vq_w2_batch_def name, rate, dim, n_blks, blk_sz, p768, is8
 vq_sym \name
     cbz x5, 9f
@@ -1543,7 +1628,7 @@ vq_sym \name
     ldr w10, [x1, #4]           // n
     ldr h14, [x4, x15, lsl #1]  // w2_scale f16
     fcvt s14, h14
-    fmov w8, s14
+    vq_factors \is8
     madd x16, x15, x13, x0      // col w_base
     // Walk blocks b = 0..n_blks
     .set bo, 0
@@ -1557,23 +1642,7 @@ vq_sym \name
                     .set oo, (b_idx * 64 * \dim + \st * 16 * \dim + \dd * 16) * 4
                     vq_w2_lut \rate, \dd
                     vq_w2_expand16
-                    // Loop r = 0..n
-                    mov x11, #0
-2\@:
-                    .if \is8
-                        add x12, x1, #24
-                    .else
-                        add x12, x1, #16
-                    .endif
-                    ldr s13, [x12, x11, lsl #2]
-                    fmov s14, w8
-                    fmul s13, s13, s14
-                    add x12, x1, #8
-                    ldrh w15, [x12, x11, lsl #1]
-                    vq_w2_apply_row x15, oo
-                    add x11, x11, #1
-                    cmp x11, x10
-                    b.lo 2\@b
+                    vq_apply_factors \is8, oo
                 .endif
             .endr
         .endr
@@ -1868,8 +1937,9 @@ vq_sym \name
     mul x7, x15, x9             // col sc_base (in u16)
     .irp b_idx,0,1,2
         add x14, x7, #\b_idx
-        ldr h18, [x3, x14, lsl #1]
-        fcvt s18, h18
+        ldr h14, [x3, x14, lsl #1]
+        fcvt s14, h14
+        vq_factors \is8
         .irp st,0,1,2,3
             ldp q10, q11, [x16, #(\b_idx * 128 + \st * 32)]
             .irp dd,0,1,2,3
@@ -1885,21 +1955,7 @@ vq_sym \name
                 .endif
                 sub v8.16b, v8.16b, v17.16b
                 vq_w2_expand16
-                mov x11, #0
-2\@:
-                .if \is8
-                    add x12, x1, #24
-                .else
-                    add x12, x1, #16
-                .endif
-                ldr s13, [x12, x11, lsl #2]
-                fmul s13, s13, s18
-                add x12, x1, #8
-                ldrh w15, [x12, x11, lsl #1]
-                vq_w2_apply_row x15, oo
-                add x11, x11, #1
-                cmp x11, x10
-                b.lo 2\@b
+                vq_apply_factors \is8, oo
             .endr
         .endr
     .endr

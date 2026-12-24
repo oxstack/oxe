@@ -1,7 +1,7 @@
 #include "../../kernels-sys/csrc/oxe_asm_macros.h"
 
 // One [f32; 32] -> repr(C) Block. Return zero without writing on
-// exceptional inputs so Rust handles non-finites and tiny reciprocals.
+// non-finite inputs. Every finite block stays in the assembly kernel.
 .text
 .p2align 4
 OXE_FUNC_BEGIN(nemo_quant32)
@@ -26,21 +26,35 @@ OXE_SYM(nemo_quant32):
     fmax v20.4s, v20.4s, v22.4s
     fmax v16.4s, v16.4s, v20.4s
     fmaxv s16, v16.4s
-    mov w2, #0x42fe0000
-    fmov s17, w2
+    // Round peak / 127 once to f32 before taking the reciprocal.
+    // For normal scales the nearest nonzero midpoint gap is >= 1/254
+    // ulp, much larger than the error of the double precision product.
+    movz x2, #0x0408
+    movk x2, #0x8102, lsl #16
+    movk x2, #0x2040, lsl #32
+    movk x2, #0x3f80, lsl #48
+    fmov d17, x2
     fmov s18, #1.0
-    fdiv s19, s16, s17
     fmov w3, s16
-    mov w4, #0x04000000 // 2^-119
-    sub w3, w3, w4
-    mov w4, #0x7b800000
+    cbz w3, 2f
+    fcvt d19, s16
+    fmul d19, d19, d17
+    fcvt s19, d19
+    mov w4, #0x7f800000
     cmp w3, w4
     b.hs 1f
+    // A rounded zero scale gives all-zero codes. For nonzero scales
+    // up through 2^-128 the reciprocal would overflow.
+    fmov w3, s19
+    cbz w3, 2f
+    cmp w3, #0x200, lsl #12
+    b.ls 3f
     fdiv s20, s18, s19
     str s19, [x1, #32]
 .irp i,0,1,2,3,4,5,6,7
     fmul v\i\().4s, v\i\().4s, v20.s[0]
 .endr
+4:
 .irp i,0,1,2,3,4,5,6,7
     fcvtns v\i\().4s, v\i\().4s
 .endr
@@ -62,5 +76,21 @@ OXE_SYM(nemo_quant32):
 1:
     mov w0, #0
     ret
+2:
+    stp xzr, xzr, [x1]
+    stp xzr, xzr, [x1, #16]
+    str wzr, [x1, #32]
+    mov w0, #1
+    ret
+3:
+    str s19, [x1, #32]
+    dup v16.4s, v16.s[0]
+    mov w4, #0x42fe0000
+    fmov s17, w4
+.irp i,0,1,2,3,4,5,6,7
+    fdiv v\i\().4s, v\i\().4s, v16.4s
+    fmul v\i\().4s, v\i\().4s, v17.s[0]
+.endr
+    b 4b
 OXE_FUNC_END(nemo_quant32)
 OXE_STACK_NOTE

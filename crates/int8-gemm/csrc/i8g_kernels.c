@@ -89,12 +89,14 @@ static inline __attribute__((always_inline)) void unshuffle_s32(const int32x4_t 
 }
 
 // Pure integer tile: out[t*8+r] = sum_k x[t][k]*w[r][k], k over steps*8.
+#ifndef I8G_ASM_TILES
 void i8g_dot8x8(const int8_t *x, const int8_t *w, size_t steps, int32_t *out) {
     int32x4_t acc[16];
     dot8x8(x, w, steps, acc);
     unshuffle_s32(acc, out);
 }
 
+#endif
 void i8g_udot8x8(const uint8_t *x, const int8_t *w, size_t steps, int32_t *out) {
     int32x4_t acc[16];
     udot8x8(x, w, steps, acc);
@@ -110,6 +112,7 @@ void i8g_udot8x8(const uint8_t *x, const int8_t *w, size_t steps, int32_t *out) 
 //   order == 1:  acc = fma(f32(isum), s, acc)
 //   order == 2:  acc = acc + (f32(isum) * sw) * sx
 // int32 -> f32 is round-to-nearest-even (scvtf).
+#ifndef I8G_ASM_TILES
 static inline __attribute__((always_inline)) void scaled_tile(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_t nchunks, const float *sx, const float *sw,
                  float *y, ptrdiff_t ystride, int accumulate, int order, const int16_t *sub, size_t steps_per_sub) {
     float32x4_t f[16];
@@ -188,6 +191,8 @@ void i8g_sub8x8(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_t
                 const int16_t *sub, size_t steps_per_sub) {
     scaled_tile(x, w, steps_per_chunk, nchunks, sx, sw, y, ystride, accumulate, order, sub, steps_per_sub);
 }
+
+#endif
 
 // Unsigned-x variant of the chunk-scaled tile (attention P.V; non-fused order only).
 void i8g_utile8x8(const uint8_t *x, const int8_t *w, size_t steps_per_chunk, size_t nchunks, const float *sx, const float *sw,
