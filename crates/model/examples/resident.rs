@@ -477,11 +477,82 @@ fn wave(
     Ok(())
 }
 
+/// Check every packed greedy width against the same sequential GPU history.
+/// A fixed prompt and full-logit digest allow comparisons across builds.
+fn packed_widths(path: &Path) -> Result<()> {
+    use oxe_gpu::resident::Resident;
+    let budget = model::weights::mem_available_bytes()
+        .ok_or("memory budget unavailable")?
+        .saturating_sub(1536 << 20);
+    let file = gguf::Gguf::open(path)?;
+    let start = Instant::now();
+    let mut gpu = Resident::packed(&file, budget)?;
+    let prompt: Vec<_> = (1024..1088).collect();
+    let first = gpu.forward(&prompt, false)?;
+    println!(
+        "startup_s={} bytes={}",
+        start.elapsed().as_secs_f64(),
+        gpu.stats().4
+    );
+    if !first.iter().all(|x| x.is_finite()) {
+        return Err("nonfinite prompt logits".into());
+    }
+    let mut tokens = vec![best(&first)];
+    let mut oracle = Vec::with_capacity(16 * first.len());
+    let mut digest = Sha256::new();
+    for i in 0..16 {
+        let row = gpu.greedy(&tokens[i..=i])?;
+        if row.len() != first.len() || !row.iter().all(|x| x.is_finite()) {
+            return Err(format!("invalid oracle row {i}").into());
+        }
+        tokens.push(best(&row));
+        record(&mut digest, &row);
+        oracle.extend(row);
+    }
+    println!("ids={tokens:?} logits_sha256={:x}", digest.finalize());
+    for width in 1..=8 {
+        let expected = &oracle[..width * first.len()];
+        let runs = if width == 1 { 16 } else { 3 };
+        let mut elapsed = Duration::ZERO;
+        for rep in 0..=runs {
+            gpu.truncate(prompt.len() as u32);
+            let before = gpu.stats().1;
+            let start = Instant::now();
+            let rows = gpu.greedy(&tokens[..width])?;
+            let dt = start.elapsed();
+            if rep != 0 {
+                elapsed += dt;
+            }
+            if gpu.stats().1 != before + 1 {
+                return Err("expected one GPU submission".into());
+            }
+            if rows.len() != expected.len()
+                || !rows
+                    .iter()
+                    .zip(expected)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            {
+                return Err(
+                    format!("full-logit mismatch at width {width} repetition {rep}").into(),
+                );
+            }
+        }
+        println!(
+            "M={width} rows_s={:.3}",
+            (width * runs) as f64 / elapsed.as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let path = Path::new(args.get(1).ok_or(
-        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-spec|packed-half|packed-fused DRAFT SOURCE [probe-only|sweep|K]",
+        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-widths or GGUF packed-spec|packed-half|packed-fused DRAFT SOURCE [probe-only|sweep|K]",
     )?);
+    if args.len() == 3 && args[2] == "packed-widths" {
+        return packed_widths(path);
+    }
     if (5..=6).contains(&args.len())
         && matches!(
             args[2].as_str(),

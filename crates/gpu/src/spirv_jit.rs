@@ -184,6 +184,7 @@ fn inst(dst: &mut Vec<u32>, op: Spv, args: &[u32]) {
 }
 struct Shader {
     decode_rows: u32,
+    narrow: bool,
     fp16_kv: bool,
     fp16_prompt: bool,
     width: u32,
@@ -589,7 +590,7 @@ impl Shader {
         )
     }
     // Reuse each 16-element activation strip across output channels.
-    fn decode(&self, op: Op, col: Id, row: Id, z: Id, lane: Id) {
+    fn decode<const STRIPS: usize>(&self, op: Op, col: Id, row: Id, z: Id, lane: Id) {
         let Op::Mat {
             fmt,
             k,
@@ -602,7 +603,7 @@ impl Shader {
         else {
             unreachable!()
         };
-        let channels = if pair { 2 } else { 4 };
+        let channels = STRIPS as u32 / if pair { 2 } else { 1 };
         let col = self.times(col, channels);
         let col = if n > 65535 {
             self.add(self.times(z, n / 4), col)
@@ -618,13 +619,13 @@ impl Shader {
         };
         let stride = self.width * 16;
         // The strip index, scale placement, dot order and reduction are
-        // invariant in M. Load exactly four strips once per K iteration.
+        // invariant in M. Load each strip once per K iteration.
         let sums = self.fold(
             self.u(k / stride),
-            &vec![self.f(0.); 4 * rows as usize],
+            &vec![self.f(0.); STRIPS * rows as usize],
             |block, acc| {
                 let c = self.add(self.times(block, stride), self.times(lane, 16));
-                let weights: [_; 4] = std::array::from_fn(|j| {
+                let weights: [_; STRIPS] = std::array::from_fn(|j| {
                     let j = j as u32;
                     let wi = self.add(self.times(self.plus(col, j % channels), k), c);
                     self.vector_codes(37 + j / channels, wi, fmt)
@@ -647,12 +648,15 @@ impl Shader {
         );
         let sums: Vec<_> = sums.into_iter().map(|v| self.reduce(v)).collect();
         self.leader(lane, || {
-            for (r, values) in sums.as_chunks::<4>().0.iter().enumerate() {
+            for (r, values) in sums.as_chunks::<STRIPS>().0.iter().enumerate() {
                 let base = self.times(self.plus(first, r as u32), n);
                 for j in 0..channels {
                     let x = values[j as usize];
                     let y = if pair {
-                        self.mul(self.mul(x, self.sigmoid(x)), values[j as usize + 2])
+                        self.mul(
+                            self.mul(x, self.sigmoid(x)),
+                            values[j as usize + STRIPS / 2],
+                        )
                     } else {
                         x
                     };
@@ -834,7 +838,13 @@ impl Shader {
                 fmt: VECTOR | TRIPLES | EIGHT,
                 dst: Q | K | V | G | R | H | LOGITS,
                 ..
-            } => self.decode(op, col, row, z, lane),
+            } => {
+                if self.narrow {
+                    self.decode::<2>(op, col, row, z, lane)
+                } else {
+                    self.decode::<4>(op, col, row, z, lane)
+                }
+            }
             Op::Mat {
                 cooperative: true, ..
             } => self.cooperative(op, self.times(col, 16), row, z, lane),
@@ -1603,9 +1613,11 @@ pub(super) fn emit(
     fp16_kv: bool,
     fp16_prompt: bool,
     decode_rows: u32,
+    narrow: bool,
 ) -> Vec<u32> {
     let s = Shader {
         decode_rows,
+        narrow,
         fp16_kv,
         fp16_prompt,
         width,
@@ -1986,26 +1998,45 @@ mod tests {
                         _ if half => 4,
                         _ => 1,
                     };
-                    let words = emit(op, width, half, half, rows);
-                    assert_eq!(words, emit(op, width, half, half, rows));
-                    if validator {
-                        let mut child = Command::new("spirv-val")
-                            .args(["--target-env", "vulkan1.3", "-"])
-                            .stdin(Stdio::piped())
-                            .spawn()
-                            .unwrap();
-                        child
-                            .stdin
-                            .take()
-                            .unwrap()
-                            .write_all(
-                                &words
-                                    .into_iter()
-                                    .flat_map(u32::to_le_bytes)
-                                    .collect::<Vec<_>>(),
-                            )
-                            .unwrap();
-                        assert!(child.wait().unwrap().success(), "{op:?}");
+                    let m2 = width == 32
+                        && !half
+                        && matches!(
+                            op,
+                            Op::Mat {
+                                fmt: TRIPLES | EIGHT,
+                                tile: 1,
+                                dst: H | Q | LOGITS,
+                                ..
+                            }
+                        );
+                    let shapes = [(rows, false)]
+                        .into_iter()
+                        .chain((1..=8).filter(|_| m2).map(|m| (m, m == 1)));
+                    for (rows, narrow) in shapes {
+                        let words = emit(op, width, half, half, rows, narrow);
+                        assert_eq!(words, emit(op, width, half, half, rows, narrow));
+                        if validator {
+                            let mut child = Command::new("spirv-val")
+                                .args(["--target-env", "vulkan1.3", "-"])
+                                .stdin(Stdio::piped())
+                                .spawn()
+                                .unwrap();
+                            child
+                                .stdin
+                                .take()
+                                .unwrap()
+                                .write_all(
+                                    &words
+                                        .into_iter()
+                                        .flat_map(u32::to_le_bytes)
+                                        .collect::<Vec<_>>(),
+                                )
+                                .unwrap();
+                            assert!(
+                                child.wait().unwrap().success(),
+                                "{op:?}, M={rows}, narrow={narrow}"
+                            );
+                        }
                     }
                 }
             }

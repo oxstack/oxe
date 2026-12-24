@@ -32,6 +32,16 @@ pub struct PackedOptions {
     pub fp16_kv: bool,
     pub fp16_prompt: bool,
 }
+// M2 has one 32-lane subgroup per packed projection workgroup. Keep
+// each row's serial dot order, sharing only the unpacked weights.
+fn verification_rows(rows: u32, fused: bool, m2: bool) -> u32 {
+    if (fused || m2) && rows <= 8 {
+        rows
+    } else {
+        1 << rows.trailing_zeros().min(2)
+    }
+}
+
 struct Gpu {
     options: PackedOptions,
     supports_half: bool,
@@ -51,10 +61,11 @@ struct Gpu {
     limit: u64,
     budget: u64,
     width: u32,
+    m2: bool,
     exportable: bool,
     cooperative: bool,
     buffers: Vec<Buffer>,
-    pipelines: HashMap<(Op, u32), vk::Pipeline>,
+    pipelines: HashMap<(Op, u32, bool), vk::Pipeline>,
     emit_time: Duration,
     descriptors: HashMap<(usize, usize), vk::DescriptorSet>,
 }
@@ -252,11 +263,18 @@ impl Gpu {
             }
             let device = i.create_device(p, &info.enabled_extension_names(&extensions), None)?;
             let queue = device.get_device_queue(family, 0);
+            let props = i.get_physical_device_properties(p);
             let mut g = Self {
+                // Asahi Vulkan on the base Apple M2.
+                m2: cfg!(target_os = "linux")
+                    && width == 32
+                    && props.vendor_id == 0x10005
+                    && props.device_id == 0x8112
+                    && props.api_version >= vk::make_api_version(0, 1, 4, 0),
                 options: Default::default(),
                 supports_half: cooperative && supports_half,
                 queries: Default::default(),
-                period: f64::from(i.get_physical_device_properties(p).limits.timestamp_period),
+                period: f64::from(props.limits.timestamp_period),
                 timestamp_bits: i.get_physical_device_queue_family_properties(p)[family as usize]
                     .timestamp_valid_bits,
                 _ctx: ctx,
@@ -413,8 +431,8 @@ impl Gpu {
         }
         Ok(index)
     }
-    fn pipeline(&mut self, op: Op, rows: u32) -> Result<vk::Pipeline> {
-        if let Some(&p) = self.pipelines.get(&(op, rows)) {
+    fn pipeline(&mut self, op: Op, rows: u32, narrow: bool) -> Result<vk::Pipeline> {
+        if let Some(&p) = self.pipelines.get(&(op, rows, narrow)) {
             return Ok(p);
         }
         let start = Instant::now();
@@ -424,6 +442,7 @@ impl Gpu {
             self.options.fp16_kv,
             self.options.fp16_prompt,
             rows,
+            narrow,
         );
         self.emit_time += start.elapsed();
         // SAFETY: generated compute modules use this exact four-binding ABI.
@@ -442,7 +461,7 @@ impl Gpu {
             let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
             d.destroy_shader_module(module, None);
             let p = result.map_err(|(_, e)| e)?[0];
-            self.pipelines.insert((op, rows), p);
+            self.pipelines.insert((op, rows, narrow), p);
             Ok(p)
         }
     }
@@ -1463,6 +1482,18 @@ impl Resident {
                                 begin()?;
                             }
                             let mut op = pass.op;
+                            let m2 = g.m2
+                                && greedy
+                                && !g.options.fp16_kv
+                                && !g.options.fp16_prompt
+                                && matches!(
+                                    op,
+                                    Op::Mat {
+                                        fmt: TRIPLES | EIGHT,
+                                        ..
+                                    }
+                                );
+                            let mut narrow = false;
                             let mut skip = 0;
                             let (nx, ny, nz) = match &mut op {
                                 Op::Checkpoint { .. } => (2048 / g.width, count, 1),
@@ -1546,10 +1577,12 @@ impl Resident {
                                         1
                                     } else if *tile > 1 {
                                         g.width
-                                    } else if *pair {
-                                        2
                                     } else {
-                                        4
+                                        // M=1 needs fewer live weight vectors. The
+                                        // multi-row path amortizes four strips.
+                                        narrow = m2 && batch == 1;
+                                        let strips = if narrow { 2 } else { 4 };
+                                        strips / if *pair { 2 } else { 1 }
                                     };
                                     (
                                         *n / split / columns,
@@ -1590,16 +1623,12 @@ impl Resident {
                                         ..
                                     }
                                 ) {
-                                if self.fused && ny <= 8 {
-                                    ny
-                                } else {
-                                    1 << ny.trailing_zeros().min(2)
-                                }
+                                verification_rows(ny, self.fused, m2)
                             } else {
                                 1
                             };
                             let ny = ny / group;
-                            let pipe = g.pipeline(op, group)?;
+                            let pipe = g.pipeline(op, group, narrow)?;
                             let args = [self.len + start, skip, pass.kv];
                             let bytes = std::slice::from_raw_parts(args.as_ptr().cast(), 12);
                             // Q, K, V and the optional attention gate consume the
@@ -1895,6 +1924,19 @@ impl Prompt {
 mod tests {
     use super::*;
     const BATCH: u32 = VERIFY;
+
+    #[test]
+    fn packed_row_groups_cover_every_verification_width() {
+        for rows in 1..=VERIFY {
+            let base = 1 << rows.trailing_zeros().min(2);
+            assert_eq!(verification_rows(rows, false, false), base);
+            for (fused, m2) in [(true, false), (false, true), (true, true)] {
+                let group = verification_rows(rows, fused, m2);
+                assert_eq!(group, if rows <= 8 { rows } else { base });
+                assert_eq!(rows % group, 0);
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires SIMT32 Vulkan"]
