@@ -2798,6 +2798,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxe-forge"
+version = "0.9.9"
+dependencies = [
+ "half",
+]
+
+[[package]]
 name = "oxe-gpu"
 version = "0.9.9"
 dependencies = [
@@ -2830,6 +2837,7 @@ dependencies = [
  "model",
  "netdev",
  "oxe-core",
+ "oxe-silicon-abi",
  "ring",
  "serde",
  "serde_json",
@@ -2862,6 +2870,13 @@ dependencies = [
  "memmap2",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "oxe-silicon-abi"
+version = "0.9.9"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
