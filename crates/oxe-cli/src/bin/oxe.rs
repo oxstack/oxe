@@ -3084,9 +3084,16 @@ fn teacher(args: &[String], spec: bool) -> Result<(), String> {
     let mut file = std::fs::File::open(a.model()).map_err(|e| e.to_string())?;
     std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
     let bytes = distill(hash.finalize().into(), &traces, a.num("heads", 4))?;
-    std::fs::File::create_new(out)
-        .and_then(|mut f| f.write_all(&bytes))
-        .map_err(|e| e.to_string())
+    let dir = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    tmp.write_all(&bytes).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist_noclobber(out)
+        .map(|_| ())
+        .map_err(|e| e.error.to_string())
 }
 
 fn pack_turbo(model: &str, hessian: Option<&str>) -> Result<(), String> {

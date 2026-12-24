@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
         let bytes = distill(digest, &rows, heads)?;
-        std::fs::File::create_new(output)?.write_all(&bytes)?;
+        write_atomic_new(std::path::Path::new(&output), &bytes)?;
         return Ok(());
     }
     let mut b = initialize(digest, vocab)?;
@@ -64,6 +64,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !trained {
         return Err("empty teacher stream".into());
     }
-    std::fs::File::create_new(output)?.write_all(&b)?;
+    write_atomic_new(std::path::Path::new(&output), &b)?;
+    Ok(())
+}
+
+fn write_atomic_new(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let pid = std::process::id();
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("oxs2-tmp");
+    let mut tmp = None;
+    for attempt in 0..64u32 {
+        let candidate = dir.join(format!(".{base}.tmp.{pid}.{attempt}"));
+        match std::fs::File::create_new(&candidate) {
+            Ok(f) => {
+                tmp = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let (tmp_path, mut file) = tmp.ok_or("unable to create temporary file")?;
+    let res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::hard_link(&tmp_path, path));
+    let _ = std::fs::remove_file(&tmp_path);
+    res?;
     Ok(())
 }
