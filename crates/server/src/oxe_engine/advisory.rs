@@ -1,6 +1,6 @@
 //! Advisory only. No candidate from this sidecar enters target acceptance.
 use super::Core;
-use oxe_speculator::oxs2::{Model, Taps, LIMIT, WIDTH};
+use oxe_speculator::oxs2::{OwnedModel, Taps, LIMIT, WIDTH};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 // Two 32-bit counts per batch. Only aggregate accuracy crosses threads.
@@ -80,8 +80,7 @@ fn online_confidence_recovers() {
 }
 
 pub(super) struct Live {
-    bytes: Vec<u8>,
-    target: [u8; 32],
+    model: OwnedModel,
     taps: Taps,
     hot: Vec<u32>,
     pos: usize,
@@ -91,7 +90,9 @@ pub(super) struct Live {
 }
 impl Live {
     pub fn open(path: &Path, eng: &mut Core) -> Result<Option<Box<Self>>, String> {
-        if std::env::var("OXE_HYDRA_CALIBRATE").as_deref() == Ok("1") {
+        if std::env::var("OXE_HYDRA_CALIBRATE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
+        {
             eng.enable_calibration();
         }
         let Some(file) = std::env::var_os("OXE_OXS2_SPECULATOR") else {
@@ -118,15 +119,14 @@ impl Live {
         std::io::copy(&mut File::open(path).map_err(|e| e.to_string())?, &mut hash)
             .map_err(|e| e.to_string())?;
         let target = hash.finalize().into();
-        Model::load(&bytes, &target)?;
-        if u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize != eng.plan.desc.n_vocab {
+        let model = OwnedModel::load(bytes, &target)?;
+        if model.vocab() != eng.plan.desc.n_vocab {
             return Err("OXS2 vocabulary mismatch".into());
         }
         let online = Online::start().map_err(|e| e.to_string())?;
         eng.set_hidden_tap(&[8, 10]);
         Ok(Some(Box::new(Self {
-            bytes,
-            target,
+            model,
             taps: [[[0; WIDTH]; 2]; 4],
             hot: (0..eng.plan.desc.n_vocab.min(256) as u32).collect(),
             pos: 0,
@@ -162,9 +162,7 @@ impl Live {
         if self.hot.len() < 4096 && !self.hot.contains(&token) {
             self.hot.push(token)
         }
-        if let Ok(y) =
-            Model::load(&self.bytes, &self.target).and_then(|m| m.predict(&self.taps, &self.hot))
-        {
+        if let Ok(y) = self.model.view().predict(&self.taps, &self.hot) {
             if self.turbo {
                 self.prediction = Some(y.token);
                 if !self.online.allow.load(Relaxed) {

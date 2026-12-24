@@ -431,7 +431,12 @@ fn aggregation_affinity_and_failover() {
     let chat = |s: &str| post("chat/completions", s, "qwen4")["node"].clone();
     assert_eq!(chat("first"), "a");
     fs::write(f.dir.path().join("flip"), "").unwrap();
-    wait(|| get("/_cluster/status")["nodes"][1]["active_model"] == "qwen4");
+    // Nodes refresh independently. Wait for both sides of the handoff.
+    wait(|| {
+        let status = get("/_cluster/status");
+        let nodes = &status["nodes"];
+        nodes[1]["active_model"] == "qwen4" && nodes[0]["active_model"].is_null()
+    });
     assert_eq!(chat("new"), "b");
     assert_eq!(chat("first"), "a");
     fs::write(f.dir.path().join("busy"), "").unwrap();
@@ -439,7 +444,12 @@ fn aggregation_affinity_and_failover() {
     assert!(f.dir.path().join("retried").exists());
     fs::remove_file(f.dir.path().join("busy")).unwrap();
     fs::remove_file(f.dir.path().join("flip")).unwrap();
-    wait(|| get("/_cluster/status")["nodes"][0]["active_model"] == "qwen4");
+    // Nodes refresh independently. Wait for both sides of the handoff.
+    wait(|| {
+        let status = get("/_cluster/status");
+        let nodes = &status["nodes"];
+        nodes[0]["active_model"] == "qwen4" && nodes[1]["active_model"].is_null()
+    });
     assert_eq!(chat("another"), "a");
     f.a.stop();
     assert_eq!(chat("another"), "b");

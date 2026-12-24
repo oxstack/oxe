@@ -243,6 +243,7 @@ pub(crate) fn record_text<E: crate::engine::Engine>(
     clock: RequestClock,
     memo: bool,
 ) {
+    state.metrics.record(t, memo);
     let backend = state
         .cfg
         .engine_status
