@@ -614,7 +614,7 @@ pub struct StateStore {
     /// v0.1.3: the budget evicts across every identity under the root (`--state-budget-scope global`)
     pub global_budget: bool,
     /// v0.1.3: files an off-lock write is putting on disk that no manifest names yet (sweeps keep them)
-    pub inflight: std::sync::Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    pub inflight: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, usize>>>,
     /// test hook: an off-lock write sleeps this long before it writes (a slow disk)
     pub stage_delay_ms: u64,
     /// mutation-test hook (0 in production): 1 = no sweep on every enforce, 2 = a live block a sweep
@@ -974,11 +974,11 @@ impl StateStore {
         self.inflight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .keys()
             .any(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(key) && n.ends_with(".st"))
+                    .is_some_and(|n| n.starts_with(key) && n.ends_with(".st.pending"))
             })
     }
 
@@ -2150,7 +2150,7 @@ fn sweep_dir(
     manifests: &HashMap<String, Manifest>,
     kill: &Kill,
     usage: &DiskUsage,
-    inflight: &std::sync::Mutex<HashSet<PathBuf>>,
+    inflight: &std::sync::Mutex<HashMap<PathBuf, usize>>,
     stop: &dyn Fn() -> bool,
 ) -> u64 {
     let mut want: HashSet<PathBuf> = HashSet::new();
@@ -2185,7 +2185,7 @@ fn sweep_dir(
         let ours = (pending && name.ends_with(".pending"))
             || (data && (name.ends_with(".kv") || name.ends_with(".st")) && !want.contains(&p));
         if ours
-            && !busy.contains(&p)
+            && !busy.contains_key(&p)
             && fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
             && rm(kill, usage, &p)
         {
@@ -2252,7 +2252,7 @@ impl Eviction {
         old: &Manifest,
         kill: &Kill,
         usage: &DiskUsage,
-        inflight: &std::sync::Mutex<HashSet<PathBuf>>,
+        inflight: &std::sync::Mutex<HashMap<PathBuf, usize>>,
         stop: &dyn Fn() -> bool,
     ) {
         let new = tier.manifests.get(&old.sid);
@@ -2285,7 +2285,7 @@ impl Eviction {
             owners.remove(&old.sid);
             match owners.len() {
                 0 => {
-                    if !busy.contains(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
+                    if !busy.contains_key(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
                         rm(kill, usage, p);
                     }
                 }
@@ -2455,7 +2455,7 @@ pub struct Staged {
     pub n: usize,
     pub epoch: u64,
     pub delay_ms: u64,
-    inflight: std::sync::Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    inflight: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, usize>>>,
     paths: Vec<PathBuf>,
     /// this write's own `.pending` names (two off-lock writes of the same block never share one)
     tag: String,
@@ -2498,10 +2498,14 @@ impl Staged {
                 .join("snaps")
                 .join(format!("{head_key}.{tag}.st.pending")),
         );
-        st.inflight
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .extend(paths.iter().cloned());
+        // A park can queue behind a reply that shares prefix files. Both
+        // manifests must retain those paths until their own publication.
+        {
+            let mut busy = st.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            for path in &paths {
+                *busy.entry(path.clone()).or_default() += 1;
+            }
+        }
         Staged {
             usage: st.usage.clone(),
             dir: st.dir.clone(),
@@ -2596,7 +2600,12 @@ impl Staged {
     pub fn release(&self) {
         let mut s = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
         for p in &self.paths {
-            s.remove(p);
+            if let Some(count) = s.get_mut(p) {
+                *count -= 1;
+                if *count == 0 {
+                    s.remove(p);
+                }
+            }
         }
     }
 }

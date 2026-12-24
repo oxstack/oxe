@@ -3929,9 +3929,9 @@ impl<E: Engine> Worker<E> {
                     return 0.0;
                 }
             }
-            // One outstanding writer at a time. Standalone workers, large deltas
-            // and interrupted optional checkpoint writes retain the bounded fallback.
-            if !self.park_pending && self.writing_head.is_none() && !p.cancelled() {
+            // At most one park behind the serialized reply writer. Large
+            // deltas and a full queue retain the streaming fallback.
+            if !self.park_pending && !p.cancelled() {
                 if let Some(staged) = self.stage_head(live.as_deref(), PersistMode::Reply, true) {
                     self.park_pending = true;
                     crate::service::spawn_park(owner, staged, live);
@@ -6474,12 +6474,21 @@ mod v055_ttft_tests {
                 .get_or_init(|| std::sync::Arc::downgrade(&st));
             w.engine.prefill(&tokens).unwrap();
             w.cache.appended(&tokens);
+            let prior = w.stage_persist(None).unwrap();
+            w.writing_head = Some((prior.epoch, prior.n));
+            w.engine.prefill(&[5]).unwrap();
+            w.cache.appended(&[5]);
             let p = GenParams {
                 cache_prompt: true,
                 ..Default::default()
             };
             w.park_to_states(&[], &p);
             assert!(w.park_pending);
+            let busy = w.states.as_ref().unwrap().inflight.clone();
+            assert!(busy.lock().unwrap().values().any(|n| *n == 2));
+            prior.release();
+            w.writing_head = None;
+            assert!(busy.lock().unwrap().values().all(|n| *n == 1));
             w.cache.epoch += 1;
             assert_eq!(w.park_to_states(&[], &p), 0.);
             assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -6496,7 +6505,8 @@ mod v055_ttft_tests {
         assert!(!w.park_pending);
         let store = w.states.as_ref().unwrap();
         assert_eq!(store.stats.snaps_written, 1);
-        assert_eq!(store.newest_plan(None).unwrap().snap.pos, tokens.len());
+        assert!(store.inflight.lock().unwrap().is_empty());
+        assert_eq!(store.newest_plan(None).unwrap().snap.pos, tokens.len() + 1);
     }
 
     #[test]
