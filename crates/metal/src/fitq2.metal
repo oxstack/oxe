@@ -43,6 +43,178 @@ inline Pair reduce_pair(Pair p) {
     return Pair{as_type<float>(bits),as_type<float>(second),i,j,simd_max(p.bad)};
 }
 
+inline float4 fq35_finish(float4 z, device const float4 *scales, device const uchar *signs,
+                          constant uint *dims,uint col,uint lane) {
+    z*=scales[col/4]*as_type<float>(dims[3]);
+    z=float4(z.x+z.y,z.x-z.y,z.z+z.w,z.z-z.w);
+    z=float4(z.xy+z.zw,z.xy-z.zw);
+    for (ushort step=1;step<32;step*=2) {
+        float4 peer=simd_shuffle_xor(z,step);
+        z=(lane&step) ? peer-z : z+peer;
+    }
+    z*=0.08838834764831845f;
+    uint bits=signs[col/8]>>(col%8);
+    z=select(z,-z,(bits&uint4(1,2,4,8))!=0);
+    return z;
+}
+
+// Each lane reuses one register load of sixteen activations for four
+// output rows. One SIMD group owns the entire inverse FWHT-128.
+template<uint Width>
+kernel void fq35_dense(device const uint *w, device const A8Block *acts,
+                       device const float4 *scales, device const uchar *signs,
+                       device float4 *out, constant uint *dims,
+                       uint2 pos [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    uint n=dims[0], blocks=dims[1], col=128*pos.x+4*lane;
+    float4 result[Width]={};
+    for (uint b=0;b<blocks;++b) {
+        int4 sums[Width]={};
+        for (uint j=0;j<8;++j) {
+            device const uint *tile=w+((b*8+j)*(n/16)+col/16)*28;
+            uint r=col%16, start=(r/4)*3;
+            uint3 v=*((device const packed_uint3 *)(tile+start));
+            uint4 states=uint4(v.x>>8,((v.x&255)<<16)|(v.y>>16),
+                               ((v.y&65535)<<8)|(v.z>>24),v.z&0xffffffu);
+            uint4 fine=*((device const packed_uint4 *)(tile+12+r));
+            uint prev=tile[start ? start-1 : 11];
+            if (Width==4) {
+                // Pack two centered columns into one modular uint MAD.
+                // Each half sums eight products (8*128*21 <= 21504).
+                // Bias the low sum before extraction to cancel its borrow
+                // from the high half, then widen both before combining.
+                uint4 packed[2][4];
+                for (uint c=0;c<2;++c) {
+                    uint4 x=fq35(prev,states[2*c],fine[2*c]);
+                    uint4 y=fq35(states[2*c],states[2*c+1],fine[2*c+1]);
+                    prev=states[2*c+1];
+                    for(uint i=0;i<4;i++)
+                        packed[c][i]=uint4(as_type<uchar4>(x[i]))+(uint4(as_type<uchar4>(y[i]))<<16)-0x150015u;
+                }
+                for(uint t=0;t<Width;t++) {
+                    uint4 a=*((device const packed_uint4 *)(acts[b*Width+t].q+4*j));
+                    for (uint c=0;c<2;++c) {
+                        uint4 acc=0;
+                        for (uint i=0;i<4;++i)
+                            acc+=packed[c][i]*uint4(int4(as_type<char4>(a[i])));
+                        uint2 z=acc.xy+acc.zw+32768u;
+                        sums[t][2*c]+=int(z.x&65535u)+int(z.y&65535u)-65536;
+                        sums[t][2*c+1]+=(int(z.x)>>16)+(int(z.y)>>16);
+                    }
+                }
+            } else {
+                uint4 packed[4];
+                for (uint c=0;c<4;++c) {
+                    packed[c]=fq35(prev,states[c],fine[c]);
+                    prev=states[c];
+                }
+                for(uint t=0;t<Width;t++) {
+                    device const A8Block &act=acts[b*Width+t];
+                    uint4 a=*((device const packed_uint4 *)(act.q+4*j));
+                    for (uint c=0;c<4;++c) {
+                        // Each component sums four products, bounded by
+                        // 4 * 128 * 42 = 21504. Widen before the horizontal sum.
+                        short4 acc=0;
+                        for (uint i=0;i<4;++i)
+                            acc+=short4(as_type<char4>(a[i]))*short4(as_type<uchar4>(packed[c][i]));
+                        sums[t][c]+=int(acc.x)+acc.y+acc.z+acc.w;
+                    }
+                }
+            }
+        }
+        for(uint t=0;t<Width;t++) {
+            device const A8Block &act=acts[b*Width+t];
+            result[t]+=float4(sums[t]-(Width==4 ? 0 : 21*act.sum))*act.scale;
+        }
+    }
+    for(uint t=0;t<Width;t++)
+        out[(t*n+col)/4]=fq35_finish(result[t],scales,signs,dims,col,lane);
+}
+#define FQ_ROWS(W) template [[host_name("fq35_dense" #W)]] kernel void fq35_dense<W>(device const uint *,device const A8Block *,device const float4 *,device const uchar *,device float4 *,constant uint *,uint2,uint);
+FQ_ROWS(1)
+FQ_ROWS(2)
+FQ_ROWS(3)
+FQ_ROWS(4)
+FQ_ROWS(5)
+FQ_ROWS(6)
+FQ_ROWS(7)
+#undef FQ_ROWS
+
+// Four 8-channel fragments share an A8 panel. Integer inputs are exact
+// in half and every partial dot is integral and below 128*128*42 < 2^24.
+// Scale and inverse rotation stay in the original FP32 order.
+template<uint Panels>
+kernel void fq35_matrix(device const uint *w, device const A8Block *acts,
+                        device const float4 *scales, device const uchar *signs,
+                        device float4 *out, constant uint *dims,
+                        uint2 pos [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    uint n=dims[0], blocks=dims[1], rows=dims[2];
+    uint r=lane/16*4+lane/2%4, c=lane/8%2*4+lane%2*2;
+    uint base=128*pos.x+32*sg;
+    float2 result[Panels][4]={};
+    for (uint b=0;b<blocks;++b) {
+        simdgroup_float8x8 acc[Panels][4];
+        for(uint p=0;p<Panels;p++)
+            for(uint i=0;i<4;i++) acc[p][i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+        #pragma unroll 4
+        for(uint j=0;j<8;j++) {
+            device const uint *tile=w+((b*8+j)*(n/16)+(base+lane)/16)*28;
+            uint id=lane%16, start=id*24/32, shift=(id*24)%32;
+            uint u=tile[start],v=tile[(start+1)%12];
+            uint cur=shift==0 ? u>>8 : shift==8 ? u&0xffffffu :
+                     ((u<<(shift-8))|(v>>(40-shift)))&0xffffffu;
+            uint before=tile[start ? start-1 : 11];
+            uint prev=shift==0 ? before : (before<<shift)|(u>>(32-shift));
+            uint4 packed=fq35(prev,cur,tile[12+id]);
+            for(uint h=0;h<2;++h) {
+                simdgroup_half8x8 right[Panels];
+                for(uint p=0;p<Panels;p++) {
+                    uint t=b*rows+8*p+c;
+                    uint idx=16*j+8*h+r;
+                    right[p].thread_elements()[0]=half(((device const char *)acts[t].q)[idx]);
+                    right[p].thread_elements()[1]=half(((device const char *)acts[t+1].q)[idx]);
+                }
+                for(uint i=0;i<4;++i) {
+                    uint lo=simd_shuffle(packed[2*h],ushort(8*i+r));
+                    uint hi=simd_shuffle(packed[2*h+1],ushort(8*i+r));
+                    uchar4 pair=as_type<uchar4>((c<4 ? lo : hi)>>((c%4)*8));
+                    simdgroup_half8x8 left;
+                    left.thread_elements()[0]=half(pair.x);
+                    left.thread_elements()[1]=half(pair.y);
+                    for(uint p=0;p<Panels;p++)
+                        simdgroup_multiply_accumulate(acc[p][i],left,right[p],acc[p][i]);
+                }
+            }
+        }
+        for(uint p=0;p<Panels;p++) {
+            uint t=b*rows+8*p+c;
+            device const A8Block &a=acts[t], &d=acts[t+1];
+            for(uint i=0;i<4;i++) {
+                float2 dot=float2(acc[p][i].thread_elements()[0],acc[p][i].thread_elements()[1]);
+                result[p][i]+=(dot-21.f*float2(a.sum,d.sum))*float2(a.scale,d.scale);
+            }
+        }
+    }
+    threadgroup float4 scratch[Panels*8*32];
+    threadgroup float *z=(threadgroup float *)scratch;
+    for(uint p=0;p<Panels;p++)
+        for(uint i=0;i<4;i++) {
+            uint idx=(8*p+c)*128+32*sg+8*i+r;
+            z[idx]=result[p][i].x;
+            z[idx+128]=result[p][i].y;
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint col=128*pos.x+4*lane;
+    for(uint m=sg;m<rows;m+=4)
+        out[(m*n+col)/4]=fq35_finish(scratch[m*32+lane],scales,signs,dims,col,lane);
+}
+#define FQ_PANEL(P) template [[host_name("fq35_matrix" #P)]] kernel void fq35_matrix<P>(device const uint *,device const A8Block *,device const float4 *,device const uchar *,device float4 *,constant uint *,uint2,uint,uint);
+FQ_PANEL(1)
+FQ_PANEL(2)
+#undef FQ_PANEL
+
 kernel void fitq_head(device const uint *w, device const A8Block *acts,
                       device const float4 *scales, device const uchar *signs,
                       device float4 *out, constant uint *dims, device Pair *partials,

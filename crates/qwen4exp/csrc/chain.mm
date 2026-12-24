@@ -3,9 +3,11 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "chain.h"
+#include "slru.h"
 #include "metal_scratch.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -16,15 +18,39 @@ using Buffer=id<MTLBuffer>;
 // The pool owns the R4 set. Each queue may additionally wire its own
 // dense views, but the two sets together must fit the same budget.
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+// The two command queues have independent locks. Charge only the extra
+// views here, since the shared expert pool is already subtracted below.
+struct ViewBudget {
+    inline static std::atomic<uint64_t> active{0};
+    uint64_t held=0;
+    ViewBudget()=default;
+    ViewBudget(const ViewBudget &)=delete;
+    ViewBudget &operator=(const ViewBudget &)=delete;
+    bool claim(uint64_t bytes,uint64_t limit) {
+        if(held || bytes>limit) return false;
+        auto used=active.load();
+        do {
+            if(used>limit-bytes) return false;
+        } while(!active.compare_exchange_weak(used,used+bytes));
+        held=bytes;
+        return true;
+    }
+    void release() {
+        if(held) active.fetch_sub(held);
+        held=0;
+    }
+    ~ViewBudget() { release(); }
+};
 struct WeightSet {
     id<MTLResidencySet> set=nil;
-    uint64_t remaining=0;
+    uint64_t remaining=0,capacity=0;
     explicit WeightSet(id<MTLDevice> dev, id<MTLResidencySet> pool=nil) {
         if(@available(macOS 15.0,*)) {
+            if(NSProcessInfo.processInfo.physicalMemory < (36ull<<30)) return;
             if(![dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) return;
             auto limit=dev.recommendedMaxWorkingSetSize/100*85;
             if(pool.allocatedSize>=limit) return;
-            remaining=limit-pool.allocatedSize;
+            capacity=remaining=limit-pool.allocatedSize;
             auto desc=[MTLResidencySetDescriptor new];
             set=[dev newResidencySetWithDescriptor:desc error:nil];
         }
@@ -238,14 +264,14 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(shared_act) X(shared_scale) X(step_advance) X(step_argmax) X(step_topk_stripe) X(step_topk_merge) X(step_down2) X(step_down3)\
     X(step_down4) X(step_down42) X(step_down_one) X(step_down_small) X(step_embedding)\
     X(step_quad4) X(step_quad23) X(step_short4) X(step_short23) X(step_expert2) X(step_expert23) X(step_expert3) X(step_expert4) X(step_expert42)\
-    X(step_expert5) X(step_gate5) X(step_gdn) X(step_hc_1) X(step_hc_2) X(step_hc_3)\
+    X(step_expert5) X(step_gate5) X(step_gdn) X(step_gdn_conv) X(step_hc_1) X(step_hc_2) X(step_hc_3)\
     X(step_hc_4) X(step_hc_6) X(step_history) X(step_indices) X(step_max_stripe) X(step_mm17_1)\
     X(step_mm17_13) X(step_mm17_2) X(step_mm17_3) X(step_mm17_4) X(step_mm17_8) X(step_mm3_1)\
     X(step_mm3_16) X(step_mm3_2) X(step_mm3_25) X(step_mm3_3) X(step_mm3_4) X(step_mm3_8)\
     X(step_mm40_1) X(step_mm40_16) X(step_mm40_2) X(step_mm40_25) X(step_mm40_3) X(step_mm40_4)\
     X(step_mm40_8) X(step_mm4_1) X(step_mm4_16) X(step_mm4_2) X(step_mm4_25) X(step_mm4_3)\
     X(step_mm4_4) X(step_mm4_8) X(step_mm5_1) X(step_mm5_2) X(step_mm5_3) X(step_mm5_4)\
-    X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm8_1)\
+    X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm6_8) X(step_mm8_8) X(step_small_8) X(step_mm8_1)\
     X(step_mm8_2) X(step_mm8_3) X(step_mm8_4) X(step_ple) X(step_ple_bf16) X(step_pool)\
     X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qk) X(step_qkv) X(step_pv) X(step_raise_1)\
     X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_choose_pruned) X(step_scores4)\
@@ -266,11 +292,28 @@ static constexpr const char *stepNames[]={STEP_KERNELS(STEP_NAME)};
 static_assert(std::size(stepNames)==size_t(StepOp::Count));
 static constexpr const char *stepName(StepOp op) { return stepNames[size_t(op)]; }
 
+static bool densePanel8() {
+    static const bool enabled=[] {
+        auto v=std::getenv("OXE_METAL_DENSE8");
+        return v && !strcmp(v,"on");
+    }();
+    return enabled;
+}
+
+// Recomputing normalized keys in every recurrence group regresses decode.
+// Keep the shader for the standalone parity test only.
+static constexpr bool fuseGdnConv() { return false; }
+
 struct StepPipelines {
     id<MTLComputePipelineState> slots[std::size(stepNames)]={};
     bool ready=false;
     explicit StepPipelines(id<MTLLibrary> lib) {
+        auto legacy=std::getenv("OXE_METAL_GDN_CONV_FUSE");
+        if(legacy && !strcmp(legacy,"on"))
+            fprintf(stderr,"Qwen4 fused GDN disabled, using separate convolution and recurrence\n");
         for(size_t i=0;i<std::size(stepNames);++i) {
+            if(!densePanel8() && i>=size_t(StepOp::step_mm6_8) && i<=size_t(StepOp::step_small_8)) continue;
+            if(!fuseGdnConv() && i==size_t(StepOp::step_gdn_conv)) continue;
             if(!batchQsaEnabled() && i>=size_t(StepOp::step_qsa5_8) && i<=size_t(StepOp::step_qsa17_25)) continue;
             if(i==size_t(StepOp::step_expert_norm) && stepSchedule()==StepSchedule::Default) continue;
             if(!moeTilesEnabled() && i>=size_t(StepOp::step_quad4) && i<=size_t(StepOp::step_short23)) continue;
@@ -411,6 +454,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         // Prefill borrows graph views only until the synchronous fence.
         // Detach on every exit, including failed gathers and GPU errors.
+        ViewBudget prefillBudget;
         struct PrefillResidency {
             id<MTLCommandQueue> queue;
             id<MTLResidencySet> pool, dense;
@@ -448,7 +492,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             auto b=qwen_scratch().view(dev,t,bytes,offset);
             if(!b) b=[dev newBufferWithBytes:t->data length:bytes options:MTLResourceStorageModeShared];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-            views.add(b);
+            if(views.set && !views.add(b)) views.set=nil;
 #endif
             return Arg(b,offset);
         };
@@ -494,6 +538,19 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         auto emb=[dev newBufferWithLength:size_t(rows)*2048*4 options:MTLResourceStorageModeShared];
         auto gathered=[dev newSharedEvent];
         if(!emb || !gathered || !ple->gather) { [enc endEncoding]; return false; }
+        // Wide prompt bands may select all 256 experts. Reuse one layer
+        // window, with explicit GPU release before each host overwrite.
+        Buffer staging=nil;
+        id<MTLSharedEvent> filled=nil, consumed=nil;
+        if(layers[0].experts.slru_mb) {
+            size_t span=0;
+            for(unsigned l=0;l<count;++l)
+                span=std::max(span,size_t(layers[l].experts.slot)*256);
+            staging=[dev newBufferWithLength:span options:MTLResourceStorageModeShared];
+            filled=[dev newSharedEvent];
+            consumed=[dev newSharedEvent];
+            if(!staging || !filled || !consumed) { [enc endEncoding]; return false; }
+        }
         Buffer pending[40][4]={};
         Buffer history[40]={},state[40]={};
         for(unsigned l=0;l<count && ok;++l) {
@@ -633,9 +690,15 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             dense(a.proj,y,out);
             mix(1);
             auto &e=a.experts;
-            auto arena=expertBuffer(dev,e);
+            auto arena=staging ? staging : expertBuffer(dev,e);
+            if(staging) {
+                [enc endEncoding];
+                [cmd encodeWaitForEvent:filled value:l+1];
+                enc=[cmd computeCommandEncoder];
+                if(!enc) return false;
+            }
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-            if(!pool) views.add(arena);
+            if(!pool && views.set && !views.add(arena)) views.set=nil;
 #endif
             if((preview || rows>=1024) && a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) pair(a.shared_gate,a.shared_up,low,up);
             else {
@@ -697,6 +760,12 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                                      slice(scale,1),slice(inj,4)});
                 flat(nrows*512);
             }
+            if(staging) {
+                [enc endEncoding];
+                [cmd encodeSignalEvent:consumed value:l+1];
+                enc=[cmd computeCommandEncoder];
+                if(!enc) return false;
+            }
             if(!tapMode) tap(res);
         }
         [enc endEncoding];
@@ -706,7 +775,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             wired.pool=pool;
             [chain.queue addResidencySet:pool];
         }
-        if(views.set) {
+        if(views.set && prefillBudget.claim(views.capacity-views.remaining,views.capacity)) {
             [views.set commit];
             wired.dense=views.set;
             [chain.queue addResidencySet:views.set];
@@ -723,9 +792,17 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                     gathered.signaledValue=1;
                     if(!ok) {
                         if(done) done.signaledValue=count;
+                        if(filled) filled.signaledValue=count;
                         [cmd waitUntilCompleted];
                         return false;
                     }
+                }
+                if(staging) {
+                    while(l && ![consumed waitUntilSignaledValue:l timeoutMS:100])
+                        if(cmd.status>=MTLCommandBufferStatusCompleted) return false;
+                    auto &e=layers[l].experts;
+                    memcpy(staging.contents,e.base,size_t(e.slot)*256);
+                    filled.signaledValue=l+1;
                 }
                 if(!weights || layers[l].query) continue;
                 while(![ready waitUntilSignaledValue:l+1 timeoutMS:100])

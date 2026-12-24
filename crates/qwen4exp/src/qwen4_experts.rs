@@ -3878,6 +3878,18 @@ impl Qwen4Experts {
         .flatten();
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let mapped: Option<Arena> = None;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if metal_slru_mb() != 0 {
+            if mapped.is_none() {
+                return Err("Metal SLRU requires the direct R4 mapping and Metal step".into());
+            }
+            let largest = geom.iter().map(|g| g.slot).max().unwrap();
+            if (metal_slru_mb() as usize) << 20 < largest * (512 + 8 * LAYERS) {
+                return Err(
+                    "Metal SLRU budget too small for staging and eight slots per layer".into(),
+                );
+            }
+        }
         let direct = mapped.is_some();
         let arena = if direct {
             mapped
@@ -4645,6 +4657,7 @@ impl Qwen4Experts {
                         && p.slot == g.slot
                         && g.metal_formats().is_some()
                 })
+                && metal_slru_mb() == 0
                 && pools[0].metal_set.0.is_null()
                 && metal_step_enabled()
             {
@@ -10742,6 +10755,17 @@ pub fn metal_step_enabled() -> bool {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn metal_slru_mb() -> u32 {
+    static MB: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("OXE_METAL_SLRU_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn metal_window_enabled() -> bool {
     // All workers must take the same barriers, including after a failed dispatch.
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -10776,7 +10800,8 @@ unsafe fn metal_grouped(engine: &Qwen4Experts, c: &FgExpertCall, publish: bool) 
         ExpertLayout::Repack8x8(kernels_sys::QType::Q4K) => false,
         _ => return false,
     };
-    if !pool.all_warm
+    if metal_slru_mb() != 0
+        || !pool.all_warm
         || pool.n != 256
         || pool.hot_n != 0
         || pool.map.len() != 256
@@ -10829,6 +10854,7 @@ struct ExpertView {
     down_format: u32,
     offsets: [u32; 256],
     window_preview: u32,
+    slru_mb: u32,
     buffer: *mut c_void,
     residency: *mut c_void,
 }
@@ -10866,6 +10892,7 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
                 || pool.hot_n != 0
                 || pool.map.len() != 256
                 || pool.slot != g.slot
+                || !g.slot.is_multiple_of(4)
                 || g.slot != g.gate_bytes * 2 + g.down_bytes
                 || pool.map.iter().any(|&v| !(0..256).contains(&v))
             {
@@ -10884,6 +10911,7 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
                 down_format,
                 offsets: std::array::from_fn(|i| pool.map[i] as u32 * g.slot as u32),
                 window_preview: u32::from(metal_window_enabled()),
+                slru_mb: metal_slru_mb(),
                 buffer: *pool.metal_view.0.get(),
                 residency: pool.metal_set.0,
             });

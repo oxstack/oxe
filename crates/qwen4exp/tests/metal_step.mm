@@ -295,7 +295,9 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             for(auto buf:args) [enc setBuffer:buf offset:0 atIndex:i++];
             unsigned dims[]={a,b};
             [enc setBytes:dims length:8 atIndex:i];
-            if([name isEqualToString:@"step_indices"])
+            if([name isEqualToString:@"recurrent_conv"])
+                [enc dispatchThreadgroups:MTLSizeMake(64,b,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            else if([name isEqualToString:@"step_indices"])
                 [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
             else if([name isEqualToString:@"qsa_pool"] || [name isEqualToString:@"qsa_tail"]) {
                 unsigned groups=[name isEqualToString:@"qsa_tail"] ? 32 : (a%4+b)/4;
@@ -617,6 +619,35 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             auto bytes=static_cast<char *>(data.contents);
             assert(!memcmp(bytes+4096*4,bytes+8192*4,4096*4));
         }
+        // Compare both the result and all journal entries, including a fork.
+        auto conv=buffer(28*8192),weights=buffer(4*8192),journal=buffer(25*2048);
+        auto changes=buffer(25*4096);
+        for(auto data:{conv,weights}) {
+            auto x=static_cast<float *>(data.contents);
+            for(unsigned i=0;i<data.length/4;++i)
+                x[i]=(int(rng()%2001)-1000)*.0001f;
+        }
+        // Keep the previous journal disjoint from all output planes.
+        auto oldK=buffer(2*2048),oldD=buffer(2*4096);
+        memcpy(oldK.contents,k.contents,oldK.length);
+        memcpy(oldD.contents,delta.contents,oldD.length);
+        for(unsigned n:{1u,2u,3u,4u,5u,6u,7u,8u,16u,25u}) {
+            // Row 2 is a sibling of row 1 only in the three-row tree.
+            path[52]=n==3 ? 1 : 2;
+            path[54]=n==3 ? 2 : 1;
+            run(@"recurrent_conv",{conv,weights,conv,q,k,v,paths},0,n);
+            for(unsigned keep:{0u,2u}) {
+                memcpy(state.contents,initial.contents,state.length);
+                memcpy(ref.contents,initial.contents,ref.length);
+                run(@"step_gdn",{q,k,v,g,state,y,delta,oldK,oldD,g,paths},keep,n);
+                run(@"step_gdn_conv",{conv,weights,journal,g,ref,expected,changes,oldK,oldD,g,paths},keep,n);
+                assert(!memcmp(state.contents,ref.contents,state.length));
+                assert(!memcmp(journal.contents,k.contents,n*2048*4));
+                assert(!memcmp(expected.contents,y.contents,n*4096*4));
+                assert(!memcmp(changes.contents,delta.contents,n*4096*4));
+            }
+        }
+        puts("GDN register convolution matched keys, deltas and output");
         // A continuation can finish an old pool and overwrite the same
         // ring slots. Compare both outputs to a single contiguous stream.
         for(unsigned base:{32,33,34,35}) for(unsigned rows:{24,26,54,127,128}) {

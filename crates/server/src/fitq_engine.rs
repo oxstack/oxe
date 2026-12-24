@@ -392,11 +392,42 @@ impl Native {
                 session.reserve_verify(depth, checkpoints)?;
             }
             session.set_context_copy(mtp)?;
-            let gpu = mtp && budget - plan.total >= 512 << 20 && session.enable_adreno().is_ok();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let metal = match std::env::var("OXE_FITQ2").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("off") => false,
+                Ok(policy @ ("auto" | "on")) => {
+                    let enabled = if budget - plan.total >= 512 << 20 {
+                        session.enable_metal()
+                    } else {
+                        Err(io::Error::other("insufficient FITQ Metal headroom"))
+                    };
+                    match enabled {
+                        Ok(()) => {
+                            eprintln!("FITQ Metal output projection enabled");
+                            true
+                        }
+                        Err(e)
+                            if policy == "auto"
+                                && std::env::var("OXE_FORBID_FALLBACK").as_deref() != Ok("1") =>
+                        {
+                            eprintln!("FITQ Metal head unavailable, using CPU ({e})");
+                            false
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => return Err(io::Error::other("OXE_FITQ2 expects off, auto or on")),
+            };
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let metal = false;
+            let gpu = !metal
+                && mtp
+                && budget - plan.total >= 512 << 20
+                && session.enable_adreno().is_ok();
             eprintln!("FITQ Adreno head={gpu}");
             // The largest supported sidecar and loader scratch fit in
             // 176 MiB. Keep the same headroom for subsequent BF16 staging.
-            let room = budget - if gpu { 512 << 20 } else { 0 };
+            let room = budget - if gpu || metal { 512 << 20 } else { 0 };
             let head = mtp
                 && room - plan.total >= 176 << 20
                 && discover_head(&path, |p| match session.load_discovered_head(p) {
@@ -497,7 +528,9 @@ impl Native {
                     Err(e) => return Err(io::Error::other(e)),
                 }
             }
-            if gpu {
+            if metal {
+                crate::routing::opened("CPU + Metal FITQ head");
+            } else if gpu {
                 crate::routing::opened("CPU + Adreno");
             }
             run(

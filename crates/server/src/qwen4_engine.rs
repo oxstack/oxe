@@ -7223,6 +7223,16 @@ impl Qwen4Engine {
                 (k_chain, false)
             };
             let calibrate = metal_steps && sampler.is_none() && choose.is_none();
+            let margin = if calibrate {
+                match std::env::var("OXE_MTP_EARLY_STOP").as_deref() {
+                    Ok("low") => Some([0.6, 1.4]),
+                    Ok("on" | "medium") => Some([1.0, 2.2]),
+                    Ok("high") => Some([1.4, 2.8]),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let mut second_branch = None;
 
             // Step 1: Build the backbone chain (0..k_chain) using fast cached `slots[0]`
@@ -7370,6 +7380,14 @@ impl Qwen4Engine {
                     n_nodes += 1;
                     max_tree_depth = i + 1;
                     continue;
+                }
+                // The common softmax denominator cancels in the logit gap.
+                // Only trim greedy proposals, before adding siblings or nodes.
+                if let Some(thresholds) = margin {
+                    let gap = probs_i[0].ln() - probs_i[1].ln();
+                    if gap.is_nan() || gap < thresholds[usize::from(i > 0)] {
+                        break;
+                    }
                 }
                 let (bin, p0_step) = if calibrate {
                     self.spec_cost.metal_hits.estimate(i, probs_i[0])
@@ -8071,7 +8089,9 @@ impl Engine for Qwen4Engine {
     ) -> FastMode {
         if requested.is_fast() && self.use_metal_steps() {
             let tail = tok.decode(&prompt[prompt.len().saturating_sub(1024)..], false);
-            if rust_requires_exact_decode(&tail) {
+            if rust_requires_exact_decode(&tail)
+                || (self.mtp.is_some() && pending_tool_arguments(&tail))
+            {
                 return FastMode::Strict;
             }
         }
@@ -9621,6 +9641,36 @@ impl Qwen4Engine {
 #[path = "tests_qwen4_strict_gate.rs"]
 mod qwen4_strict_gate;
 
+// Native MTP loses repeated spans when a relaxed edge changes the
+// structure of a tool call. Protect the continuation before its first value.
+fn pending_tool_arguments(text: &str) -> bool {
+    let Some((prefix, tail)) = text.rsplit_once(r#""arguments""#) else {
+        return false;
+    };
+    let Some(value) = tail.trim_start().strip_prefix(':') else {
+        return false;
+    };
+    matches!(value.trim(), "" | "{")
+        && prefix
+            .rsplit_once('{')
+            .is_some_and(|(_, fields)| fields.contains(r#""name""#))
+}
+
+#[test]
+fn exact_tool_controls_require_a_pending_argument_value() {
+    assert!(pending_tool_arguments(r#"{"name":"lookup","arguments":"#));
+    assert!(pending_tool_arguments(
+        r#"{"name": "lookup", "arguments" : { "#
+    ));
+    assert!(!pending_tool_arguments(
+        r#"{"name":"lookup","arguments":{}}"#
+    ));
+    assert!(!pending_tool_arguments(r#"{"arguments":"#));
+    assert!(!pending_tool_arguments(
+        r#"{"name":"lookup"} {"arguments":"#
+    ));
+}
+
 // A hard operator lock cannot protect a checked_add call omitted several
 // tokens earlier. Keep the whole greedy continuation on the exact schedule.
 fn rust_requires_exact_decode(text: &str) -> bool {
@@ -10820,21 +10870,42 @@ mod tests {
     #[test]
     #[ignore = "requires Apple Silicon and local model weights"]
     fn native_metal_modes_abba() {
-        metal_modes(false);
+        metal_modes(false, None);
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     #[ignore = "requires Apple Silicon and local model weights"]
     fn native_metal_alternate_abba() {
-        metal_modes(true);
+        metal_modes(true, None);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Apple Silicon and local model weights"]
+    fn metal_plain_320() {
+        metal_modes(false, Some(0));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Apple Silicon and local model weights"]
+    fn metal_spec_320() {
+        metal_modes(false, Some(1));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "repeats all prompt shapes on a single Apple Silicon context"]
+    fn metal_warm_replay() {
+        metal_modes(true, Some(0));
     }
 
     // Change one factor per target. Qwen4 compares depth, MiniCPM5
     // gets a code prefix after the edit instruction, and Nanbeige
     // DFlash2 compares the cascade against deferred head evaluation.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn metal_modes(alternate: bool) {
+    fn metal_modes(alternate: bool, only: Option<usize>) {
         use crate::engine::FastConfig;
         use sha2::{Digest, Sha256};
         fn run<E: Engine>(
@@ -10842,6 +10913,8 @@ mod tests {
             tok: &tokenizer::Tokenizer,
             edit_prefix: bool,
             cascade: bool,
+            only: Option<usize>,
+            repeat: bool,
         ) {
             engine.set_strict_tokens(&crate::generate::collect_strict_tokens(tok));
             engine.set_token_lock_tiers(&crate::generate::build_token_lock_tiers(tok));
@@ -10863,66 +10936,103 @@ mod tests {
                     }
                 }
             }
-            for i in [0, 1, 3, 4, 5] {
-                let prompt = &prompts[i];
-                engine.set_greedy_request(false, FastMode::Strict);
-                engine.set_fast_mode(FastMode::Strict);
-                engine.reset();
-                let tail = if i == 3 {
-                    assert_eq!(prompts[2][..512], prompt[..512]);
-                    engine.prefill(&prompt[..512]).unwrap();
-                    let anchor = engine.snapshot().unwrap();
-                    engine.prefill(&prompts[2][512..]).unwrap();
-                    engine.restore(&anchor).unwrap();
-                    &prompt[512..]
-                } else {
-                    prompt.as_slice()
-                };
-                let seed = crate::sampling::argmax(engine.prefill(tail).unwrap());
-                let saved = engine.snapshot().unwrap();
-                let mut reference = None;
-                for arm in [0, 1, 2, 3, 3, 2, 1, 0] {
+            let mut prior = None;
+            for _ in 0..if repeat { 2 } else { 1 } {
+                for i in [0, 1, 3, 4, 5] {
+                    let prompt = &prompts[i];
+                    engine.set_greedy_request(false, FastMode::Strict);
                     engine.set_fast_mode(FastMode::Strict);
-                    engine.restore(&saved).unwrap();
-                    engine.resume_request(prompt.len(), 65);
-                    let controls = engine.greedy_controls(tok, prompt, modes[arm]);
-                    engine.set_greedy_request(true, controls);
-                    engine.select_decode_mode(controls, false).unwrap();
-                    let mut token = seed;
-                    let mut ids = Vec::with_capacity(96);
-                    let mut calls = 0;
-                    let mut peak = 0;
+                    engine.reset();
+                    if only.is_none() && i == 3 {
+                        let start = std::time::Instant::now();
+                        let cold = engine.prefill(prompt).unwrap();
+                        eprintln!(
+                            "cold edit rows={} ms={:.3}",
+                            prompt.len(),
+                            start.elapsed().as_secs_f64() * 1000.
+                        );
+                        assert!(cold.iter().all(|v| v.is_finite()));
+                        engine.reset();
+                    }
+                    let tail = if i == 3 {
+                        assert_eq!(prompts[2][..512], prompt[..512]);
+                        engine.prefill(&prompt[..512]).unwrap();
+                        let anchor = engine.snapshot().unwrap();
+                        engine.prefill(&prompts[2][512..]).unwrap();
+                        engine.restore(&anchor).unwrap();
+                        &prompt[512..]
+                    } else {
+                        prompt.as_slice()
+                    };
                     let start = std::time::Instant::now();
-                    while ids.len() < 64 {
-                        calls += 1;
-                        if let Some((extra, winners)) = (arm != 0)
-                            .then(|| engine.decode_spec_argmax(token).unwrap())
-                            .flatten()
-                        {
-                            peak = peak.max(extra.len());
-                            ids.extend(extra);
-                            token = *winners.last().unwrap();
-                        } else {
-                            token = engine.decode_argmax(token).unwrap();
+                    let seed = crate::sampling::argmax(engine.prefill(tail).unwrap());
+                    eprintln!(
+                        "prefill case={i} rows={} ms={:.3}",
+                        tail.len(),
+                        start.elapsed().as_secs_f64() * 1000.
+                    );
+                    let saved = engine.snapshot().unwrap();
+                    let mut reference = None;
+                    let arms = [0, 1, 2, 3, 3, 2, 1, 0];
+                    for &arm in only.as_ref().map_or(&arms[..], std::slice::from_ref) {
+                        engine.set_fast_mode(FastMode::Strict);
+                        engine.restore(&saved).unwrap();
+                        engine.resume_request(prompt.len(), 65);
+                        let controls = engine.greedy_controls(tok, prompt, modes[arm]);
+                        engine.set_greedy_request(true, controls);
+                        engine.select_decode_mode(controls, false).unwrap();
+                        let mut token = seed;
+                        let before = oxe_metal::allocated_bytes();
+                        let mut ids = Vec::with_capacity(96);
+                        let mut calls = 0;
+                        let mut peak = 0;
+                        let start = std::time::Instant::now();
+                        while ids.len() < 64 {
+                            // Match the worker's remaining output budget. Otherwise
+                            // a 32-row turbo copy can run 80 rows for 64 tokens.
+                            if controls.is_turbo() {
+                                engine.set_copy_budget(64 - ids.len());
+                            }
+                            calls += 1;
+                            if let Some((extra, winners)) = (arm != 0)
+                                .then(|| engine.decode_spec_argmax(token).unwrap())
+                                .flatten()
+                            {
+                                peak = peak.max(extra.len());
+                                ids.extend(extra);
+                                token = *winners.last().unwrap();
+                            } else {
+                                token = engine.decode_argmax(token).unwrap();
+                            }
+                            ids.push(token);
                         }
-                        ids.push(token);
-                    }
-                    let ms = start.elapsed().as_secs_f64() * 1000.;
-                    let generated = ids.len();
-                    ids.truncate(64);
-                    if reference.is_none() {
-                        for id in &ids {
-                            hash.update(id.to_le_bytes());
+                        let ms = start.elapsed().as_secs_f64() * 1000.;
+                        let growth = oxe_metal::allocated_bytes() as i64 - before as i64;
+                        eprintln!("metal memory case={i} arm={arm} growth={growth}");
+                        let generated = ids.len();
+                        ids.truncate(64);
+                        if reference.is_none() {
+                            for id in &ids {
+                                hash.update(id.to_le_bytes());
+                            }
                         }
-                    }
-                    let baseline = reference.get_or_insert_with(|| ids.clone());
-                    eprintln!("wave case={i} arm={arm} prompt={} generated={generated} calls={calls} peak={peak} ms={ms:.3} equal={} {:?}", prompt.len(), ids==*baseline, tok.decode(&[&[seed][..], &ids].concat(), true));
-                    if !controls.is_fast() {
-                        assert_eq!(ids, *baseline, "case={i}");
+                        let baseline = reference.get_or_insert_with(|| ids.clone());
+                        eprintln!("wave case={i} arm={arm} prompt={} generated={generated} calls={calls} peak={peak} ms={ms:.3} equal={} {:?}", prompt.len(), ids==*baseline, tok.decode(&[&[seed][..], &ids].concat(), true));
+                        if !controls.is_fast() {
+                            assert_eq!(ids, *baseline, "case={i}");
+                        }
                     }
                 }
+                let digest = hash.finalize_reset();
+                eprintln!("strict 320 tokens sha256={digest:x}");
+                if let Some(expected) = prior {
+                    assert_eq!(digest, expected);
+                }
+                prior = Some(digest);
             }
-            eprintln!("strict 320/320 sha256={:x}", hash.finalize());
+            if only.is_some() {
+                return;
+            }
             let prefix = "/// Return the larger of the two integers.\npub fn larger(a: i32, b: i32) -> i32 {";
             let prompt = tok.encode(prefix, true, true);
             for (arm, mode) in modes.into_iter().enumerate().skip(1) {
@@ -10953,6 +11063,7 @@ mod tests {
                 );
             }
         }
+        let _activity = oxe_metal::InferenceActivity::begin();
         let target = std::env::var_os("OXE_TEST_MODEL").unwrap();
         let path = Path::new(&target);
         let tok = tokenizer::Tokenizer::from_gguf(path).unwrap();
@@ -10979,7 +11090,14 @@ mod tests {
             )
             .unwrap();
             assert!(engine.use_metal_steps());
-            run(engine, &tok, false, false);
+            run(
+                engine,
+                &tok,
+                false,
+                false,
+                only,
+                alternate && only.is_some(),
+            );
         } else {
             let engine = crate::oxe_engine::OxeEngine::open_head(
                 path,
@@ -10992,7 +11110,14 @@ mod tests {
             )
             .unwrap();
             let mini = engine.has_dspark_drafter();
-            run(engine, &tok, alternate && mini, alternate && !mini);
+            run(
+                engine,
+                &tok,
+                alternate && mini,
+                alternate && !mini,
+                only,
+                false,
+            );
         }
     }
 

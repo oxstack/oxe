@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! CPU pool calibration. Profiles can only select prefixes of the legal
 //! default teams supplied by the placement policy.
+// Match the single-row witness on Apple Silicon. The ordinary dense
+// four-row kernel can accumulate Q4_K minima in a different order.
+#[cfg(target_os = "macos")]
+use kernels_sys::gemm_mmid_raw as calibration_gemm;
+#[cfg(not(target_os = "macos"))]
+use kernels_sys::gemm_raw as calibration_gemm;
 use kernels_sys::{gemv, quantize_act, repack, QType};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,6 +27,33 @@ fn rotation(llc: usize) -> Option<usize> {
         .checked_mul(ROW * 8)?;
     (llc > 0 && n <= 512 << 20).then_some(n)
 }
+#[cfg(target_os = "macos")]
+fn apple_property(key: &str) -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", key])
+        .output()
+        .ok()?;
+    let value = std::str::from_utf8(&out.stdout).ok()?.trim();
+    (out.status.success() && !value.is_empty()).then(|| value.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn llc(_: usize) -> Option<usize> {
+    // Use the largest reported cluster cache. Avoid one subprocess per CPU.
+    static SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        [
+            "hw.perflevel0.l2cachesize",
+            "hw.perflevel1.l2cachesize",
+            "hw.l3cachesize",
+        ]
+        .into_iter()
+        .filter_map(|key| apple_property(key)?.parse().ok())
+        .max()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn llc(cpu: usize) -> Option<usize> {
     (0..16)
         .filter_map(|i| {
@@ -170,7 +203,7 @@ fn measure(weights: &[u8], team: &[usize], width: usize) -> Result<usize> {
                                 // SAFETY: chunks are disjoint four-row slabs, n is a
                                 // multiple of eight, and w has at least n full Q4_K rows.
                                 unsafe {
-                                    kernels_sys::gemm_raw(
+                                    calibration_gemm(
                                         ty,
                                         K,
                                         y.as_mut_ptr(),
@@ -295,6 +328,9 @@ fn projection_trials(w: &[u8]) -> Result<(usize, usize)> {
     Ok((cap, usize::from(valid[4] && valid[3] && cost[4] < cost[3])))
 }
 fn headroom(bytes: usize) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let available = usize::try_from(sched::available_memory()? / 1024)?;
+    #[cfg(not(target_os = "macos"))]
     let available = fs::read_to_string("/proc/meminfo")?
         .lines()
         .find_map(|line| {
@@ -333,7 +369,15 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
     let bytes = rotation(max_llc).ok_or("rotation exceeds tuning budget")?;
     let model = gguf::Gguf::open(path)?;
     let mut hash = Sha256::new();
-    io::copy(&mut io::BufReader::new(model.file()), &mut hash)?;
+    // This key selects CPU team sizes only. Bound startup I/O even for
+    // unusual GGUF alignments and keep content validation independent.
+    let meta = model.file().metadata()?;
+    let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+    hash.update(b"team-header-v2");
+    hash.update(meta.len().to_le_bytes());
+    hash.update(modified.as_nanos().to_le_bytes());
+    let limit = model.header.data_offset.min(16 << 20);
+    io::copy(&mut model.file().take(limit), &mut hash)?;
     let digest = hash.finalize_reset();
     hash.update(digest);
     hash.update([
@@ -343,6 +387,7 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
     ]);
     // Hash device identifiers only. No paths or free-form hardware data
     // are persisted in a profile.
+    #[cfg(target_os = "linux")]
     if let Ok(entries) = fs::read_dir("/sys/class/drm") {
         let mut devices: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         devices.sort();
@@ -359,6 +404,13 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH
     ));
+    #[cfg(target_os = "macos")]
+    {
+        hash.update(b"darwin-cluster-v2");
+        hash.update(apple_property("machdep.cpu.brand_string").ok_or("unknown CPU")?);
+        hash.update(apple_property("kern.osrelease").ok_or("unknown OS")?);
+    }
+    #[cfg(not(target_os = "macos"))]
     for line in fs::read_to_string("/proc/cpuinfo")?.lines() {
         if matches!(
             line.split(':').next().unwrap_or("").trim(),
@@ -431,6 +483,14 @@ fn tune_verify_panels() {
     let mut w = vec![0; raw.len()];
     repack(QType::Q4K, &raw, &mut w, 264, K);
     assert!(matches!(projection_trials(&w).unwrap().0, 4 | 8 | 16));
+    #[cfg(target_os = "macos")]
+    {
+        let team = sched::online_allowed_cpus();
+        let team = &team[..team.len().min(2)];
+        for width in [1, 4] {
+            assert!(choices(team.len()).contains(&measure(&w, team, width).unwrap()));
+        }
+    }
 }
 pub fn install_forge(on: bool) {
     kernels_sys::forge::use_tuned_q4(on)

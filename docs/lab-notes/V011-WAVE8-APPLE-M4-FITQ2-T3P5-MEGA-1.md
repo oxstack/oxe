@@ -140,7 +140,7 @@ slots. They do not establish 16K behavior.
 
 MiniCPM5 uses the `mini_decode --long` probe with
 `model/mini-long-prefill`. A uses the existing direct FP16 fragment reads.
-B adds `mini-stage8` to share a 32-position K/V tile among eight query
+B adds staging to share a 32-position K/V tile among eight query
 heads and skip the first overwrite barrier. Each column is one process
 in ABBA order, with rows in execution order.
 
@@ -160,7 +160,7 @@ full FP32 logits followed by serialized state matched across all arms.
 
 Shared staging regressed both lengths. Some early arms overlapped other
 work. Keep direct reads and the production 4096-row cap; the experimental
-`mini-stage8` feature was removed after this ABBA. The longer
+eight-query staging feature was removed after this ABBA. The longer
 experimental path requires at least 24 GiB recommended working set.
 
 Qwen4 35B A3B UD-Q4_K_S used `native_metal_long_prompt` in the server

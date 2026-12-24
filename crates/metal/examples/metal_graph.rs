@@ -10,9 +10,10 @@ fn main() -> Result<(), String> {
             Some(flag) if flag == "gpu-prefill" => Mode::Fp16Prefill,
             Some(flag) if flag == "gpu-matrix" => Mode::Fp16,
             Some(flag) if flag == "gpu-bf16" => Mode::Bf16,
+            Some(flag) if flag == "resident-320" => Mode::Resident320,
             Some(flag) if flag == "overlap" => Mode::Overlap,
             _ => return Err(
-                "expected cpu-prefill, gpu-integer, gpu-prefill, gpu-matrix, gpu-bf16 or overlap"
+                "expected cpu-prefill, gpu-integer, gpu-prefill, gpu-matrix, gpu-bf16, resident-320 or overlap"
                     .into(),
             ),
         };

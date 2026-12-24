@@ -534,11 +534,15 @@ fn sorted_gguf_files(dir: &Path) -> Vec<PathBuf> {
 /// 2. Sibling directories under `parent/..` and `parent/../..` whose name matches `*DFlash2*`
 ///    (Qwen4 / Nanbeige) or `*DSpark*` (MiniCPM5/other), verified via GGUF header!
 pub fn find_companion_draft(model_path: &Path) -> Option<PathBuf> {
+    discover_companion(model_path, false)
+}
+
+fn discover_companion(model_path: &Path, force_dflash2: bool) -> Option<PathBuf> {
     let g = Gguf::open(model_path).ok()?;
     let (arch, is_qwen4, target_n_embd, target_n_vocab) = target_draft_shape(&g.header)?;
     // Explicit paths are resolved before discovery. A stale sibling must
     // never replace the built-in Qwen4 head on a fresh registration.
-    if is_qwen4 && gguf::qwen4::has_mtp_head(&g.header).ok()? {
+    if is_qwen4 && gguf::qwen4::has_mtp_head(&g.header).ok()? && !force_dflash2 {
         return None;
     }
     let expect_dflash2 = is_qwen4 || arch == "nanbeige";
@@ -620,6 +624,28 @@ pub fn resolve_companion_draft(
         return Some(PathBuf::from(raw));
     }
     find_companion_draft(model_path)
+}
+
+/// Both admission and launch prefer an embedded MTP head. Only an
+/// explicit DFlash2 request may search past it for a matching sibling.
+pub fn resolve_qwen4_draft(
+    model: &Path,
+    explicit: Option<&str>,
+    disabled: bool,
+    force_dflash2: bool,
+) -> std::result::Result<Option<PathBuf>, String> {
+    if disabled || !force_dflash2 {
+        return Ok(resolve_companion_draft(model, explicit, disabled));
+    }
+    let draft = if explicit.is_some() {
+        resolve_companion_draft(model, explicit, false)
+    } else {
+        discover_companion(model, true)
+    };
+    draft
+        .filter(|p| is_dflash2_gguf(p))
+        .map(Some)
+        .ok_or_else(|| "Qwen4 DFlash2 requested but no DFlash2 draft found".into())
 }
 
 /// Resolved Snapdragon Hexagon CDSP runtime paths returned by [`probe_npu_device`].
@@ -930,9 +956,23 @@ impl Drop for ThpBytes {
     }
 }
 
-/// Dense matrix weight stored either as repacked `Q8_0_4x8` / `Q4_K_8x8` (2 MiB THP-backed) or BF16.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod fq35;
+
+fn draft_fq35() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && std::env::var("OXE_DRAFT_QUANT").as_deref() == Ok("fq3p5")
+}
+
+/// Dense draft matrix with a backend-specific packing.
 enum DsparkWeight {
     Fq(fitq::pack::Packed),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Fq35 {
+        projection: std::sync::Mutex<fq35::Draft>,
+        cpu: Box<DsparkWeight>,
+        rows: usize,
+    },
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Paired {
         panel: kernels_sys::ordered::Bfloat,
@@ -959,6 +999,15 @@ enum DsparkWeight {
 }
 
 impl DsparkWeight {
+    fn cpu_fq35(&self) -> bool {
+        match self {
+            Self::Fq(_) => true,
+            #[cfg(target_os = "linux")]
+            Self::Ane { cpu, .. } => cpu.cpu_fq35(),
+            _ => false,
+        }
+    }
+
     fn is_ane(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -975,6 +1024,8 @@ impl DsparkWeight {
         match self {
             Self::Fq(p) => p.k,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Fq35 { cpu, .. } => cpu.k(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Paired { k, .. } => *k,
             #[cfg(target_os = "linux")]
             Self::Ane { cpu, .. } => cpu.k(),
@@ -985,6 +1036,8 @@ impl DsparkWeight {
     #[inline]
     fn act_type(&self) -> Option<ActType> {
         match self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Fq35 { cpu, .. } => cpu.act_type(),
             Self::Fq(_) => None,
             #[cfg(target_os = "linux")]
             Self::Ane { cpu, .. } => cpu.act_type(),
@@ -997,6 +1050,10 @@ impl DsparkWeight {
 
     fn bytes(&self) -> usize {
         match self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Fq35 {
+                cpu, projection, ..
+            } => cpu.bytes() + projection.lock().unwrap().bytes(),
             Self::Fq(p) => p.streams.len() + p.scales.len() * 4,
             #[cfg(target_os = "linux")]
             Self::Ane {
@@ -1033,6 +1090,16 @@ impl DsparkWeight {
             _ => None,
         }
     }
+}
+
+// The draft GGUF identity does not distinguish CPU repacking. Include
+// actual block projections since unsupported shapes keep ordinary weights.
+fn with_cpu_fq35(mut suffix: String, flags: impl Iterator<Item = bool> + Clone) -> String {
+    if flags.clone().any(|v| v) {
+        suffix.push_str(":cpu-fq35-v1-");
+        suffix.extend(flags.map(|v| if v { '1' } else { '0' }));
+    }
+    suffix
 }
 
 fn kv_projection_suffix(flags: impl Iterator<Item = bool> + Clone) -> String {
@@ -2371,7 +2438,8 @@ impl DsparkModel {
         // Under default mixed-precision `Q4K`, keep context projection `fc` and `K/V` projections
         // (<7% of backbone params) in `Q8_0` so cross-attention KV injection stays full precision
         // while the 5 layers' big dense projections (`Q, O, Gate, Up, Down`, ~93%) use MSE-`Q4_K`.
-        let metal_q4 = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        let metal_q4 = !draft_fq35()
+            && cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && quant == DsparkQuant::Q4K
             && n_layer == 5
             && n_embd == 2048
@@ -2959,6 +3027,14 @@ impl DsparkModel {
 
     /// Distinguish persisted draft KV by the actual feature and K/V projections.
     pub fn draft_kv_suffix(&self) -> String {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self
+            .layers
+            .iter()
+            .any(|l| matches!(l.attn_out, DsparkWeight::Fq35 { .. }))
+        {
+            return ":fq35-attn-output-v1".into();
+        }
         if self.metal_q4 {
             return ":mini-metal-q4-v1".into();
         }
@@ -2967,7 +3043,22 @@ impl DsparkModel {
                 .iter()
                 .flat_map(|l| [l.attn_k.is_ane(), l.attn_v.is_ane()]),
         );
-        kv_projection_suffix(flags)
+        let fq = self
+            .layers
+            .iter()
+            .flat_map(|l| {
+                [
+                    &l.attn_q,
+                    &l.attn_k,
+                    &l.attn_v,
+                    &l.attn_out,
+                    &l.ffn_gate,
+                    &l.ffn_up,
+                    &l.ffn_down,
+                ]
+            })
+            .map(DsparkWeight::cpu_fq35);
+        with_cpu_fq35(kv_projection_suffix(flags), fq)
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -13215,6 +13306,30 @@ unsafe fn matmul_dspark_in_job(
     rem: usize,
 ) -> (usize, usize) {
     match w {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        DsparkWeight::Fq35 {
+            projection,
+            cpu,
+            rows,
+        } => {
+            // Attention output is followed by a team barrier. Worker zero
+            // exclusively owns the destination until that barrier.
+            if tid != 0 {
+                return (0, 0);
+            }
+            if col_off == 0 && out_stride == *rows && (1..=16).contains(&m) {
+                // SAFETY: same complete rows and strides as the CPU job.
+                let x = std::slice::from_raw_parts(x_ptr, m * cpu.k());
+                let y = std::slice::from_raw_parts_mut(out_ptr, m * rows);
+                if projection.lock().unwrap().project(x, y).is_ok() {
+                    return (0, *rows);
+                }
+            }
+            fq35::Draft::fallback("unsupported shape or projection failure");
+            matmul_dspark_in_job(
+                0, 1, cpu, x_ptr, act4_ptr, act1_ptr, out_ptr, out_stride, col_off, m, m4, rem,
+            )
+        }
         #[cfg(target_os = "linux")]
         DsparkWeight::Ane {
             cpu,
@@ -14908,7 +15023,8 @@ fn compute_bf16_row_norms(w: &[u16], rows: usize, rank: usize, nth: usize) -> Bo
 fn fq_draft_enabled() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        std::arch::is_aarch64_feature_detected!("dotprod")
+        !cfg!(target_os = "macos")
+            && std::arch::is_aarch64_feature_detected!("dotprod")
             && std::env::var("OXE_DRAFT_QUANT").as_deref() == Ok("fq3p5")
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -14922,6 +15038,15 @@ fn load_dense_weight(
     quant: DsparkQuant,
 ) -> Result<DsparkWeight, String> {
     let cpu = load_cpu_weight(g, ti, quant)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if ti.name.ends_with(".attn_output.weight") && draft_fq35() {
+        let projection = fq35::Draft::bind(g, ti).map_err(|e| e.to_string())?;
+        return Ok(DsparkWeight::Fq35 {
+            projection: std::sync::Mutex::new(projection),
+            cpu: Box::new(cpu),
+            rows: ti.shape[1] as usize,
+        });
+    }
     #[cfg(target_os = "linux")]
     if (ti.name.starts_with("blk.")
         || ti.name == "fc.weight"
@@ -15116,7 +15241,11 @@ fn load_dense_weight_par(
     if oxe_ane::enabled() {
         return load_dense_weight(g, ti, quant);
     }
-    if fq_draft_enabled() || nth <= 1 || ti.shape.len() != 2 {
+    if fq_draft_enabled()
+        || nth <= 1
+        || ti.shape.len() != 2
+        || (ti.name.ends_with(".attn_output.weight") && draft_fq35())
+    {
         return load_dense_weight(g, ti, quant);
     }
     let k = ti.shape[0] as usize;
@@ -17115,12 +17244,37 @@ impl DFlash2Model {
 
     /// Distinguish persisted draft KV by the actual feature and K/V projections.
     pub fn draft_kv_suffix(&self) -> String {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self
+            .layers
+            .iter()
+            .any(|l| matches!(l.attn_out, DsparkWeight::Fq35 { .. }))
+        {
+            return ":fq35-attn-output-v1".into();
+        }
         let flags = std::iter::once(self.fc.is_ane()).chain(
             self.layers
                 .iter()
                 .flat_map(|l| [l.attn_k.is_ane(), l.attn_v.is_ane()]),
         );
-        kv_projection_suffix(flags)
+        let fq = self
+            .layers
+            .iter()
+            .flat_map(|l| {
+                [
+                    &l.attn_q,
+                    &l.attn_k,
+                    &l.attn_v,
+                    &l.attn_out,
+                    &l.ffn_gate,
+                    &l.ffn_up,
+                    &l.ffn_down,
+                    &l.attn_conv_proj,
+                    &l.ffn_conv_proj,
+                ]
+            })
+            .map(DsparkWeight::cpu_fq35);
+        with_cpu_fq35(kv_projection_suffix(flags), fq)
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -22256,6 +22410,10 @@ mod tests {
         assert_eq!(kv_projection_suffix([false; 3].into_iter()), "");
         let k = kv_projection_suffix([false, true, false].into_iter());
         assert!(!k.is_empty());
+        let key = |flags: [bool; 2]| with_cpu_fq35(k.clone(), flags.into_iter());
+        assert_eq!(key([false, false]), k);
+        assert_ne!(key([true, false]), k);
+        assert_ne!(key([true, false]), key([false, true]));
         assert_ne!(k, kv_projection_suffix([false, false, true].into_iter()));
         assert_ne!(k, kv_projection_suffix([true, true, false].into_iter()));
     }
@@ -23796,7 +23954,7 @@ mod tests {
         b.write(path);
     }
 
-    fn write_stub_qwen4_gguf(path: &Path) {
+    fn write_stub_qwen4_gguf(path: &Path, mtp: u32) {
         let mut b = GgufWriter {
             kv: Vec::new(),
             n_kv: 0,
@@ -23804,7 +23962,8 @@ mod tests {
         };
         b.str("general.architecture", "qwen4exp");
         b.u32("qwen4exp.embedding_length", 2048);
-        b.u32("qwen4exp.block_count", 40);
+        b.u32("qwen4exp.block_count", 40 + mtp);
+        b.u32("qwen4exp.nextn_predict_layers", mtp);
         b.tensors.push((
             "token_embd.weight".into(),
             vec![2048, 64],
@@ -23865,10 +24024,25 @@ mod tests {
         std::fs::create_dir_all(&q4_dir).unwrap();
         std::fs::create_dir_all(&q4_df_dir).unwrap();
         let q4_model = q4_dir.join("qwen4.gguf");
-        write_stub_qwen4_gguf(&q4_model);
+        write_stub_qwen4_gguf(&q4_model, 0);
         let q4_draft = q4_df_dir.join("qwen4-dflash2.gguf");
         write_stub_dflash_gguf(&q4_draft, true, 2048, 64);
-        assert_eq!(find_companion_draft(&q4_model), Some(q4_draft));
+        assert_eq!(find_companion_draft(&q4_model), Some(q4_draft.clone()));
+        write_stub_qwen4_gguf(&q4_model, 1);
+        assert_eq!(
+            resolve_qwen4_draft(&q4_model, None, false, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_qwen4_draft(&q4_model, None, false, true).unwrap(),
+            Some(q4_draft.clone())
+        );
+        assert_eq!(
+            resolve_qwen4_draft(&q4_model, None, true, true).unwrap(),
+            None
+        );
+        std::fs::remove_file(q4_draft).unwrap();
+        assert!(resolve_qwen4_draft(&q4_model, None, false, true).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
