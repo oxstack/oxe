@@ -23,6 +23,7 @@ pub mod fair;
     any(target_arch = "aarch64", feature = "fitq-testkit")
 ))]
 pub mod fitq_engine;
+pub mod fitq_sidecar;
 #[cfg(feature = "flash")]
 pub mod flash_engine;
 pub mod flash_switches;
@@ -47,7 +48,10 @@ pub mod routing;
 pub mod sampling;
 pub mod series;
 pub mod service;
+mod shadow_strict;
+mod spec_cost;
 mod telemetry;
+pub mod tune;
 // Exercise the pure Rust planner even when native graph kernels are unavailable.
 #[cfg(all(test, not(feature = "flash")))]
 #[allow(dead_code)]

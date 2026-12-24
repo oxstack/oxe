@@ -236,7 +236,7 @@ pub enum Layout {
 
 impl Layout {
     fn tag(self) -> (u8, u8) {
-        let q = |q: QType| QType::ALL.iter().position(|&x| x == q).unwrap() as u8;
+        let q = |q: QType| QType::STORAGE.iter().position(|&x| x == q).unwrap() as u8;
         match self {
             Layout::F32 => (0, 0),
             Layout::Packed(t) => (1, q(t)),
@@ -244,7 +244,7 @@ impl Layout {
         }
     }
     fn from_tag(a: u8, b: u8) -> Option<Layout> {
-        let q = *QType::ALL.get(b as usize)?;
+        let q = *QType::STORAGE.get(b as usize)?;
         match a {
             0 => Some(Layout::F32),
             1 => Some(Layout::Packed(q)),
@@ -330,16 +330,14 @@ fn layout_for(t: &TensorInfo, embd: bool) -> Result<Layout, String> {
     if t.ty == GgmlType::F32 {
         return Ok(Layout::F32);
     }
-    let q = qtype(t.ty).ok_or_else(|| {
-        format!(
-            "{}: type {} has no kernel (Q3_K/Q4_K/Q5_K/Q6_K/Q8_0/F32)",
-            t.name,
-            t.ty.name()
-        )
-    })?;
+    let q = qtype(t.ty)
+        .ok_or_else(|| format!("{}: type {} has no projection kernel", t.name, t.ty.name()))?;
     if embd {
-        if q == QType::Q3K {
-            return Err(format!("{}: Q3_K embedding rows are not supported", t.name));
+        if t.shape
+            .first()
+            .is_none_or(|&k| k == 0 || k % q.qk() as u64 != 0)
+        {
+            return Err(format!("{}: incomplete embedding block", t.name));
         }
         return Ok(Layout::Raw(q));
     }

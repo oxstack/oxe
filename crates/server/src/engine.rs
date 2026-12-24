@@ -220,6 +220,12 @@ pub struct PrefixHit {
 }
 
 pub trait Engine: Send + 'static {
+    fn attach_fitq2(
+        &mut self,
+        _folder: std::sync::Arc<fitq::container_v2::Folder>,
+    ) -> std::result::Result<(), String> {
+        Err("FITQ2 GGUF overlay unsupported by selected engine".into())
+    }
     /// Opaque saved state at one position (recurrent state + position; KV is kept in place).
     type Snapshot: Send + 'static;
 
@@ -634,6 +640,11 @@ pub trait Engine: Send + 'static {
     /// caller's business: it simply does not call `decode_spec` (the MTP state stays in sync
     /// through `decode`).
     fn spec_set_depth(&mut self, _depth: usize) {}
+    /// Incremental verification milliseconds above one target token.
+    fn spec_marginal_ms(&self, depth: usize) -> f64 {
+        let _ = depth;
+        0.
+    }
     /// Cumulative seconds in draft and target verification.
     fn spec_times(&self) -> (f64, f64) {
         (0., 0.)

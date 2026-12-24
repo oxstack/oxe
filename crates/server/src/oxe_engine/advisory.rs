@@ -169,19 +169,14 @@ impl Live {
                     return;
                 }
             }
+            if self.bytes[39] & 128 != 0 {
+                return;
+            }
             for (i, ids) in y.experts.iter().enumerate() {
                 eng.prefetch_forecast(i + 1, ids)
             }
         }
     }
-}
-fn project(x: &[f32]) -> [i8; WIDTH] {
-    let mut row = [0f32; WIDTH];
-    for (i, &v) in x.iter().enumerate() {
-        row[i % WIDTH] += v;
-    }
-    let peak = row.iter().fold(f32::MIN_POSITIVE, |s, v| s.max(v.abs()));
-    row.map(|v| (v / peak * 127.).round() as i8)
 }
 #[test]
 fn projection() {

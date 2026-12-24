@@ -8851,6 +8851,11 @@ impl Engine for Qwen4Engine {
     fn adaptive_limit(&mut self, limit: usize) {
         self.adaptive_limit = limit;
     }
+    fn spec_marginal_ms(&self, depth: usize) -> f64 {
+        let c = self.spec_cost.inner();
+        // Calibrated expert union includes observed overlap for each width.
+        (c.concave_verify_ms(depth + 1, 0) - c.concave_verify_ms(1, 0)).max(0.)
+    }
     fn spec_times(&self) -> (f64, f64) {
         self.spec_times
     }
@@ -11877,6 +11882,7 @@ mod tests {
             hint: None,
             owners: vec![],
             created: 0,
+            access_seq: 0,
             atime: crate::state_store::now_s(),
             n_tokens: prompt.len(),
             blocks: blocks.clone(),

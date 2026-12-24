@@ -27,7 +27,11 @@ pub fn fix_scales(q: QType, v: &mut [u8]) {
             }
             QType::Q3K => blk[108..110].copy_from_slice(&one),
             QType::Q6K => blk[208..210].copy_from_slice(&one),
-            QType::Q8_0 => blk[0..2].copy_from_slice(&one),
+            QType::Q2K => {
+                blk[80..82].copy_from_slice(&one);
+                blk[82..84].copy_from_slice(&one);
+            }
+            _ => blk[0..2].copy_from_slice(&one),
         }
     }
 }
@@ -159,6 +163,10 @@ pub fn mini_model_used(path: &std::path::Path, used: u32) {
 }
 
 fn mini_model_full(path: &std::path::Path, mtp: bool, ctx_len: u32, used: u32, vocab: u64) {
+    mini_writer(mtp, ctx_len, used, vocab).write(path);
+}
+
+pub(crate) fn mini_writer(mtp: bool, ctx_len: u32, used: u32, vocab: u64) -> GgufWriter {
     let mut w = GgufWriter {
         kv: vec![],
         n_kv: 0,
@@ -242,7 +250,7 @@ fn mini_model_full(path: &std::path::Path, mtp: bool, ctx_len: u32, used: u32, v
         w.tensor(&p("nextn.hnorm.weight"), &[e], f32_, 921);
         w.tensor(&p("nextn.shared_head_norm.weight"), &[e], f32_, 922);
     }
-    w.write(path);
+    w
 }
 
 /// Norms and mixer of layer `il` of the mini models (embedding 256): layer 3 full attention

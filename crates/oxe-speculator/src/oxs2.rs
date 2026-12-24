@@ -92,8 +92,10 @@ impl<'a> Model<'a> {
         if bytes.len() < HEADER || &bytes[..4] != b"OXS2" || &bytes[4..36] != target {
             return Err("OXS2 identity");
         }
-        let vocab = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
-        if bytes.len() != size(vocab)? {
+        let vocab = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize & 0x7fffffff;
+        if compact(bytes) {
+            layout(bytes, vocab)?;
+        } else if bytes.len() != size(vocab)? {
             return Err("OXS2 size");
         }
         Ok(Self { bytes, vocab })
@@ -131,6 +133,12 @@ impl<'a> Model<'a> {
         if hot.is_empty() || hot.len() > 4096 || hot.iter().any(|&id| id as usize >= self.vocab) {
             return Err("OXS2 shortlist");
         }
+        if compact(self.bytes) {
+            return Ok(Forecast {
+                token: self.horizons(taps)?[0],
+                experts: [[0; TOP]; 2],
+            });
+        }
         let x = self.features(taps);
         let score = |id: usize| dot(&self.bytes[HEAD + id * WIDTH..][..WIDTH], &x);
         let mut token = hot[0];
@@ -160,6 +168,9 @@ impl<'a> Model<'a> {
 /// Online prototype fitting from a teacher's next token and two route sets.
 pub fn fit(bytes: &mut [u8], target: &[u8; 32], taps: &Taps, label: &Forecast) -> Result<()> {
     let model = Model::load(bytes, target)?;
+    if compact(bytes) {
+        return Err("use KL trainer");
+    }
     let vocab = model.vocab;
     if label.token as usize >= vocab
         || label
@@ -278,6 +289,9 @@ impl Prompt<'_> {
     /// Queue advisory prefetches only. The target router still chooses all
     /// executed experts and their weights.
     pub fn forecast(&self, mut prefetch: impl FnMut(usize, &[u16; TOP])) -> Result<u32> {
+        if self.model.is_distilled() {
+            return Ok(self.model.horizons(&self.taps)?[0]);
+        }
         let y = self.model.predict(&self.taps, &self.shortlist)?;
         for (i, ids) in y.experts.iter().enumerate() {
             prefetch(i + 1, ids)
@@ -319,3 +333,7 @@ fn prompt_rollback_isolation() {
     assert_eq!(p.forecast(|_, _| {}).unwrap(), 0);
     assert!(!p.shortlist.contains(&4999));
 }
+
+mod distill;
+use distill::{compact, layout};
+pub use distill::{distill, project, Trace};

@@ -23,7 +23,7 @@
 //! bytes do not match is an error: the entry is deleted and the caller resets the engine (a
 //! flipped bit inside a Flash state would otherwise load silently).
 //! Writes go to `<key>.pending` and are renamed when complete; size is capped with LRU
-//! eviction by mtime (a load touches the file). After the write (fsync) and after a load the
+//! eviction by persistent access sequence (mtime is only for TTL). After the write (fsync) and after a load the
 //! file's page cache is dropped (POSIX_FADV_DONTNEED): a 285 MB Flash state would otherwise sit
 //! in the engine scope's memory charge next to the expert cache.
 
@@ -401,7 +401,68 @@ fn tokens_bytes(t: &[u32]) -> Vec<u8> {
     t.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+// The identity-scoped index is advisory. Only keys already validated by
+// read_header enter the live cache. Missing or damaged records sort cold.
+fn order_path(dir: &Path, identity: &str) -> PathBuf {
+    dir.join(format!("{}.lru", entry_key(identity, &[])))
+}
+fn record_access(
+    dir: &Path,
+    identity: &str,
+    entries: &mut [Entry],
+    key: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let seq = entries.iter().map(|e| e.seq).max().unwrap_or(0);
+    if seq == u64::MAX {
+        entries.sort_by_key(|e| e.seq);
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.seq = i as u64;
+        }
+    }
+    let next = entries.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+    let Some(entry) = entries.iter_mut().find(|e| e.key == key) else {
+        return Ok(());
+    };
+    entry.seq = next;
+    let path = order_path(dir, identity);
+    static LRU_PENDING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..64 {
+        let nonce = LRU_PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cand = path.with_extension(format!("lru.{pid}.{nonce}.pending"));
+        match fs::File::create_new(&cand) {
+            Ok(f) => {
+                created = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate pending prefix LRU file",
+        )
+    })?;
+    let result = (|| {
+        for e in entries.iter() {
+            writeln!(f, "{} {}", e.key, e.seq)?;
+        }
+        f.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        fsync_dir(dir);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
 struct Entry {
+    seq: u64,
     key: String,
     tokens: Vec<u32>,
 }
@@ -470,11 +531,31 @@ impl PrefixStore {
                     if let Ok(Some(t)) = read_header(&p, &identity) {
                         let key = p.file_stem().unwrap().to_string_lossy().into_owned();
                         if key == entry_key(&identity, &t) {
-                            entries.push(Entry { key, tokens: t });
+                            entries.push(Entry {
+                                seq: 0,
+                                key,
+                                tokens: t,
+                            });
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Ok(f) = fs::File::open(order_path(dir, &identity)) {
+            use std::io::Read;
+            let mut order = String::new();
+            if f.take(16 << 20).read_to_string(&mut order).is_ok() {
+                let index: std::collections::HashMap<_, _> = order
+                    .lines()
+                    .filter_map(|line| {
+                        let (k, v) = line.split_once(' ')?;
+                        Some((k, v.parse::<u64>().ok()?))
+                    })
+                    .collect();
+                for entry in &mut entries {
+                    entry.seq = index.get(entry.key.as_str()).copied().unwrap_or(0);
+                }
             }
         }
         let st = PrefixStore {
@@ -687,6 +768,12 @@ impl PrefixStore {
                 if let Ok(f) = fs::File::options().write(true).open(&path) {
                     let _ = f.set_modified(SystemTime::now());
                 }
+                let _ = record_access(
+                    &self.dir,
+                    &self.identity,
+                    &mut self.entries.lock().unwrap_or_else(|p| p.into_inner()),
+                    &key,
+                );
                 Ok(Loaded {
                     n,
                     ms: t0.elapsed().as_secs_f64() * 1e3,
@@ -767,10 +854,12 @@ impl PrefixStore {
                     let mut es = entries.lock().unwrap_or_else(|p| p.into_inner());
                     if !es.iter().any(|e| e.key == key) {
                         es.push(Entry {
+                            seq: 0,
                             key: key.clone(),
                             tokens,
                         });
                     }
+                    let _ = record_access(&dir, &identity, &mut es, &key);
                     drop(es);
                     prune(&dir, max_bytes, Some(&key), &entries);
                 }
@@ -837,10 +926,12 @@ impl PrefixStore {
                 let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
                 if !es.iter().any(|e| e.key == key) {
                     es.push(Entry {
+                        seq: 0,
                         key: key.clone(),
                         tokens: tokens.to_vec(),
                     });
                 }
+                let _ = record_access(&self.dir, &self.identity, &mut es, &key);
                 drop(es);
                 prune(&self.dir, self.max_bytes, Some(&key), &self.entries);
                 Ok(len)
@@ -964,25 +1055,12 @@ fn read_header_v(
 /// it) are counted or deleted: a directory shared with another model or engine is left alone
 /// (W4-4 c), so the cap is per identity.
 fn prune(dir: &Path, max_bytes: u64, keep: Option<&str>, entries: &Mutex<Vec<Entry>>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let own: std::collections::HashSet<String> = entries
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+    let mut entries = entries.lock().unwrap_or_else(|p| p.into_inner());
+    let mut files: Vec<_> = entries
         .iter()
-        .map(|e| e.key.clone())
-        .collect();
-    let mut files: Vec<(SystemTime, u64, PathBuf)> = rd
-        .flatten()
-        .filter(|d| d.path().extension().and_then(|e| e.to_str()) == Some("bin"))
-        .filter(|d| {
-            d.path()
-                .file_stem()
-                .map(|s| own.contains(s.to_string_lossy().as_ref()))
-                .unwrap_or(false)
-        })
-        .filter_map(|d| {
-            let m = d.metadata().ok()?;
-            Some((m.modified().ok()?, m.len(), d.path()))
+        .filter_map(|e| {
+            let path = dir.join(format!("{}.bin", e.key));
+            Some((e.seq, path.metadata().ok()?.len(), path))
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
@@ -997,10 +1075,7 @@ fn prune(dir: &Path, max_bytes: u64, keep: Option<&str>, entries: &Mutex<Vec<Ent
         }
         if fs::remove_file(&p).is_ok() {
             total -= len;
-            entries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .retain(|e| e.key != stem);
+            entries.retain(|e| e.key != stem);
         }
     }
 }
@@ -1094,6 +1169,99 @@ mod v055_prefix_sam_tests {
     use crate::engine::StubEngine;
     use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
 
+    #[test]
+    fn logical_lru_process_restart() {
+        const PHASE: &str = "FITQ_TEST_PREFIX_PHASE";
+        if let Ok(phase) = std::env::var(PHASE) {
+            assert!(matches!(phase.as_str(), "seed" | "two" | "one"));
+            let dir = std::env::current_dir().unwrap();
+            let id = "bounded".to_string();
+            // Stale files from a previous process with this PID cannot block publication.
+            if phase == "seed" {
+                let path = order_path(&dir, &id);
+                std::fs::write(
+                    path.with_extension(format!("lru.{}.pending", std::process::id())),
+                    b"stale",
+                )
+                .unwrap();
+                std::fs::write(
+                    path.with_extension(format!("lru.{}.0.pending", std::process::id())),
+                    b"stale",
+                )
+                .unwrap();
+            }
+            let hot = dir.join(format!("{}.bin", entry_key(&id, &[1; 32])));
+            let capacity = if phase == "seed" {
+                1 << 24
+            } else {
+                hot.metadata().unwrap().len() * if phase == "two" { 2 } else { 1 }
+            };
+            let server = crate::tests_state::server(
+                &dir.join("snapshots"),
+                vec![],
+                crate::tests_state::ident("fixture", "strict"),
+                1 << 24,
+            );
+            let mut worker = server.worker.lock().unwrap();
+            let crate::generate::Worker { store, engine, .. } = &mut *worker;
+            let store = store.insert(PrefixStore::open(&dir, id, capacity, 16).unwrap());
+            if phase == "seed" {
+                for i in 1..=3 {
+                    engine.reset();
+                    engine.prefill(&[i; 32]).unwrap();
+                    store.save_async(vec![i; 32], engine.save_state_vec().unwrap());
+                    store.flush();
+                }
+                for i in [1, 2] {
+                    store.load(engine, &[i; 32], 32).unwrap();
+                }
+            } else {
+                assert_eq!(store.contains(&[1; 32]), phase == "two");
+                assert!(store.contains(&[2; 32]));
+                assert!(!store.contains(&[3; 32]));
+            }
+            std::fs::write(dir.join(phase), b"ok").unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for phase in ["seed", "two", "one"] {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(dir.path())
+                .args([
+                    "--exact",
+                    concat!(module_path!(), "::logical_lru_process_restart")
+                        .split_once("::")
+                        .unwrap()
+                        .1
+                ])
+                .env(PHASE, phase)
+                .status()
+                .unwrap()
+                .success());
+            assert!(dir.path().join(phase).is_file());
+        }
+    }
+    #[test]
+    fn logical_lru_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("oxe-lru-{}", std::process::id()));
+        let id = "order".to_string();
+        let mut st = PrefixStore::open(&dir, id.clone(), 1 << 24, 16).unwrap();
+        let mut eng = StubEngine::new(1024, 256, 255, vec![]);
+        for i in 1..=2 {
+            eng.reset();
+            eng.prefill(&[i; 32]).unwrap();
+            st.save_async(vec![i; 32], eng.save_state_vec().unwrap());
+            st.flush();
+        }
+        st.load(&mut eng, &[1; 32], 32).unwrap();
+        drop(st);
+        let hot = dir.join(format!("{}.bin", entry_key(&id, &[1; 32])));
+        let f = fs::File::options().write(true).open(hot).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let st = PrefixStore::open(&dir, id, f.metadata().unwrap().len(), 16).unwrap();
+        assert!(st.contains(&[1; 32]) && !st.contains(&[2; 32]));
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn mixed_kv_restart_isolation_and_eviction() {
         use crate::state_store::{chain, Identity};

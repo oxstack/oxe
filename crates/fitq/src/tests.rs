@@ -160,6 +160,75 @@ mod arm {
         }
     }
     #[test]
+    fn fq35_verify_shapes() {
+        let code = CodeId::Fq3p5;
+        let c = code.spec();
+        // Production projections from V011-MESH-AND-FORGE-BURST-1 plus down projections.
+        for (n, k) in [
+            (512, 2048),
+            (1024, 2048),
+            (2048, 2048),
+            (4096, 2048),
+            (8192, 2048),
+            (10240, 2560),
+            (2048, 512),
+            (2048, 8192),
+            (2560, 10240),
+            (10752, 3072),
+            (3072, 10752),
+        ] {
+            let p = plan(code, n, k);
+            let w = bytes(p.bytes().unwrap());
+            let a = acts(k / 128 * 16);
+            let scales = vec![1.; n];
+            let m = Projection {
+                plan: p,
+                weights: &w,
+                scales: &scales,
+                out_signs: None,
+            };
+            let mut expected = vec![0f32; n * 16];
+            for r in 0..n / 16 {
+                for b in 0..k / 128 {
+                    let mut dot = [[0i32; 16]; 16];
+                    for phase in 0..8 {
+                        let off = ((8 * b + phase) * (n / 16) + r) * c.tile_bytes;
+                        let q = reference::decode(code, &w[off..][..c.tile_bytes], 256).unwrap();
+                        for (j, row) in dot.iter_mut().enumerate() {
+                            let x = &a[b * 16 + j].q[phase * 16..];
+                            for (d, y) in row.iter_mut().zip(q.as_chunks::<16>().0.iter()) {
+                                *d += y
+                                    .iter()
+                                    .zip(x)
+                                    .map(|(&v, &u)| (i32::from(v) - 21) * i32::from(u))
+                                    .sum::<i32>();
+                            }
+                        }
+                    }
+                    for (j, row) in dot.iter().enumerate() {
+                        for (i, &d) in row.iter().enumerate() {
+                            expected[j * n + 16 * r + i] += d as f32 * a[b * 16 + j].scale;
+                        }
+                    }
+                }
+            }
+            for t in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+                let batch: Vec<_> = a
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .flat_map(|x| x[..t].iter().copied())
+                    .collect();
+                let mut out = vec![0.; t * n];
+                m.project(&batch, &mut out, Backend::Sdot).unwrap();
+                for (&y, &x) in out.iter().zip(&expected) {
+                    assert_eq!(y.to_bits(), (x * p.unit).to_bits(), "N={n} K={k} M={t}");
+                }
+                assert_eq!(crate::counters::scalar_fallbacks(), 0);
+            }
+        }
+    }
+    #[test]
     fn shapes() {
         for &code in CodeId::ALL {
             for (n, k) in [(48, 384), (2048, 512), (512, 2048), (2048, 2048)] {

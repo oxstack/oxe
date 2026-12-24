@@ -5,17 +5,20 @@ pub mod code;
 pub mod container_v1;
 pub mod container_v2;
 pub mod cpu;
+mod cyclic;
 pub mod descriptor;
 pub mod mmap_vq;
 pub mod pack;
-#[cfg(any(test, feature = "reference-decode"))]
+pub mod rco;
 pub mod reference;
-#[cfg(any(test, feature = "reference-decode"))]
 pub mod rotation;
 mod validate;
 pub mod counters {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SCALAR_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+    pub fn record_fallback() {
+        SCALAR_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn scalar_fallbacks() -> u64 {
         SCALAR_FALLBACKS.load(Ordering::Relaxed)
     }
