@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one arm per server process. Emit one JSON record per response."""
+"""Run one arm per server process by default. Emit one JSON record per response."""
 
 import argparse
 import hashlib
@@ -17,7 +17,8 @@ def temperature():
     return max(int(p.read_text()) for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"))
 
 
-def run(args, arm):
+def run(args, arm, resident_arms=None):
+    session = "wave7"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -51,7 +52,7 @@ def run(args, arm):
                     cache_prompt=case == "warm", max_tokens=96, temperature=0.,
                     stream=False, chat_template_kwargs=dict(enable_thinking=False))
         req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
-                                     {"Content-Type": "application/json", "X-Oxe-Session": "wave7"})
+                                     {"Content-Type": "application/json", "X-Oxe-Session": session})
         peak = temperature()
         done = threading.Event()
 
@@ -128,13 +129,17 @@ def run(args, arm):
             # An ordinary strict prime would leave a nonempty cache and skip the probe.
             request("shadow", "Return only the word Ready.")
             return
-        request("prime", "Return only the word Ready.")
-        if not (args.long or args.sweep or args.sustained):
-            request("prose", "Explain in one short sentence why ice is slippery.")
-            request("code", "Write a Rust function double that doubles an i32. Return only the function, no markdown.")
-            edit = "Rename inc to add_one. Output only the updated Rust function.\nfn inc(x: i32) -> i32 { x + 1 }"
-            request("cold", edit)
-            request("warm", edit)
+        for index, arm in enumerate(resident_arms or [arm]):
+            # Independent workspace SAM history per arm on one resident engine.
+            if resident_arms:
+                session = f"resident-{index}"
+            request("prime", "Return only the word Ready.")
+            if not (args.long or args.sweep or args.sustained):
+                request("prose", "Explain in one short sentence why ice is slippery.")
+                request("code", "Write a Rust function double that doubles an i32. Return only the function, no markdown.")
+                edit = "Rename inc to add_one. Output only the updated Rust function.\nfn inc(x: i32) -> i32 { x + 1 }"
+                request("cold", edit)
+                request("warm", edit)
         if not args.short:
             # Keep complete inventory records and leave room for the chat template.
             items = ["cups", "bowls", "plates", "forks", "spoons", "bottles", "mugs"]
@@ -178,6 +183,8 @@ if __name__ == "__main__":
     parser.add_argument("--server", default="target/release/oxe-server")
     parser.add_argument("--prefill-e", type=int, choices=(0, 2, 4), default=0,
                         help="add efficiency cores to the four performance cores during prefill")
+    parser.add_argument("--resident", action="store_true",
+                        help="share a draft process across short arms with separate sessions")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--sustained", action="store_true",
                        help="two consecutive uncached inventory requests above 4096 tokens")
@@ -195,5 +202,14 @@ if __name__ == "__main__":
                         "plain strict fast turbo turbo fast strict").split()
     if options.shadow and any(arm in ("plain", "strict") for arm in options.arms):
         parser.error("--shadow requires relaxed arms")
-    for mode in options.arms:
-        run(options, mode)
+    if options.resident:
+        if not options.short or "plain" in options.arms[1:]:
+            parser.error("--resident requires --short and allows plain only as the first arm")
+        if options.arms[0] == "plain":
+            run(options, "plain")
+        arms = [mode for mode in options.arms if mode != "plain"]
+        if arms:
+            run(options, arms[0], arms)
+    else:
+        for mode in options.arms:
+            run(options, mode)
