@@ -26,5 +26,20 @@ for pass in 1 2 3; do
         OMP_NUM_THREADS=$n taskset -c "$start-$((start+n-1))" "$tmp/mixed"
     done
 done
+nano=crates/nemoexp/src
+git archive 5133e560d870f703216095142dac60acf8489163 \
+    "$nano"/{graph/gdp_wy,graph/reflect,tiles}.S "$src/oxe_asm_macros.h" | tar x -C "$tmp"
+for f in graph/gdp_wy graph/reflect tiles; do
+    gcc -c "$tmp/$nano/$f.S" -o "$tmp/reference.o"
+    objcopy --prefix-symbols=base_ "$tmp/reference.o" "$tmp/${f##*/}.o"
+done
+gcc -O3 -fopenmp tools/bench/oryon/nano.c "$tmp"/{gdp_wy,reflect,tiles}.o \
+    "$nano"/{graph/gdp_wy,graph/reflect,tiles}.S -o "$tmp/nano"
+echo 'cores kernel baseline_ns candidate_ns speedup'
+for n in 6 7 8; do
+    start=1
+    if [[ $n == 8 ]]; then start=0; fi
+    OMP_NUM_THREADS=$n taskset -c "$start-$((start+n-1))" "$tmp/nano"
+done
 cat "$scope/memory.swap.peak"
 grep CmaFree /proc/meminfo

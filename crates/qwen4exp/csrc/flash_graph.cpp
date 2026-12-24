@@ -6520,6 +6520,14 @@ static void fused_cpu_rows(fg_ctx *c, const ggml_tensor *x, ggml_tensor *dst,
                            int64_t tokens, int64_t width, int ith, int nth,
                            std::initializer_list<const ggml_tensor *> weights,
                            const ggml_tensor *down = nullptr) {
+    static const bool forbid = [] {
+        const char *v = std::getenv("OXE_FORBID_FALLBACK");
+        if (!v) return false;
+        v += std::strspn(v, " \t\r\n");
+        return *v == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
+    }();
+    GGML_ASSERT(!forbid && "OXE_FORBID_FALLBACK=1: fused NPU projection");
+    GGML_ASSERT(dst->nb[1] == width * sizeof(float));
     if (c && ith == 0) c->npu_failed = true;
     const int64_t groups = (tokens + 3) / 4;
     const int64_t first = 4 * (groups * ith / nth);
@@ -6751,6 +6759,7 @@ void npu_shexp_chain_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                                    nullptr, (float *) dst->data, ith, nth, c->npu_shexp_chain_ud);
     }
     if (rc < 0) {
+        GGML_ASSERT(w1->ne[1] == wd->ne[0] && w2->ne[1] == wd->ne[0]);
         fused_cpu_rows(c, x, dst, T, O, ith, nth, {w1, w2}, wd);
     }
 }

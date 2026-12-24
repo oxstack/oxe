@@ -655,3 +655,14 @@ fn cached_active_barriers_resume_after_odd_rounds() {
         });
     }
 }
+
+#[test]
+fn rpc_uses_spare_within_affinity() {
+    assert_eq!(
+        crate::rpc_cpu(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5]),
+        Some(6)
+    );
+    assert_eq!(crate::rpc_cpu(&[4, 5, 6, 7], &[4, 5, 6]), Some(7));
+    assert_eq!(crate::rpc_cpu(&[4, 5], &[4, 5]), Some(4));
+    assert_eq!(crate::rpc_cpu(&[], &[]), None);
+}

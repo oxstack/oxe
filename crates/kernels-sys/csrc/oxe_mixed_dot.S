@@ -52,6 +52,7 @@
 
 OXE_FUNC_BEGIN(oxe_mixed_dot)
 OXE_SYM(oxe_mixed_dot):
+    cbz x6, 5f
     ldp x7,x8,[x3]
     ldp x9,x10,[x3,#16]
     cmp x6,#4
@@ -64,6 +65,7 @@ OXE_SYM(oxe_mixed_dot):
 2:  mixed_block 2
 3:  mixed_block 3
 4:  mixed_block 4
+5:  ret
 OXE_FUNC_END(oxe_mixed_dot)
 
 // Decode IQ2_XS directly into SDOT for a single contiguous activation.

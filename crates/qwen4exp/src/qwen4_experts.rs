@@ -3506,7 +3506,7 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
     ) -> Result<Box<Self>, String> {
-        Self::open_for_executor(weights, model_path, kv_budget_bytes, &[])
+        Self::open_for_executor(weights, model_path, kv_budget_bytes, &[], None)
     }
 
     /// Open with the persistent graph team's CPU reservation.
@@ -3515,12 +3515,14 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
         compute: &[usize],
+        streamed_width: Option<usize>,
     ) -> Result<Box<Self>, String> {
         Self::open_inner(
             weights,
             model_path,
             kv_budget_bytes,
             compute,
+            streamed_width,
             #[cfg(feature = "npu-prefill")]
             None,
         )
@@ -3538,7 +3540,7 @@ impl Qwen4Experts {
         kv_budget_bytes: u64,
         npu: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
-        Self::open_inner(weights, model_path, kv_budget_bytes, &[], npu)
+        Self::open_inner(weights, model_path, kv_budget_bytes, &[], None, npu)
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -3547,9 +3549,17 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
         compute: &[usize],
+        streamed_width: Option<usize>,
         npu: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
-        Self::open_inner(weights, model_path, kv_budget_bytes, compute, npu)
+        Self::open_inner(
+            weights,
+            model_path,
+            kv_budget_bytes,
+            compute,
+            streamed_width,
+            npu,
+        )
     }
 
     #[cfg_attr(feature = "npu-prefill", expect(clippy::manual_checked_ops))]
@@ -3558,6 +3568,7 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
         compute: &[usize],
+        streamed_width: Option<usize>,
         #[cfg(feature = "npu-prefill")] npu_opt: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
         let mut by_name = std::collections::HashMap::with_capacity(weights.tensors.len());
@@ -4030,6 +4041,11 @@ impl Qwen4Experts {
         debug_assert_eq!(aoff, arena_bytes);
 
         let io = Arc::new(IoQueue::new());
+        // Reserve I/O cores only after the actual expert quota is known.
+        let compute = match streamed_width {
+            Some(n) if quota < EXPERTS => &compute[..n.min(compute.len())],
+            _ => compute,
+        };
         let io_tuning = match std::env::var("OXF_IO") {
             Ok(_) => {
                 let mut t = io::IoTuning::flash_from_env()

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
+#include <thread>
 #if defined(__linux__)
 #include <linux/futex.h>
 #include <sched.h>

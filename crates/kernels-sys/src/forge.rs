@@ -168,6 +168,8 @@ fn eligible(k: usize, n: usize, n_align: usize, rows: usize) -> bool {
         && n > 0
         && n <= i32::MAX as usize
         && n.is_multiple_of(n_align);
+    #[cfg(forge_asm)]
+    let admitted = admitted && leaves(k).is_some();
     if !admitted {
         miss(6, rows);
     }
@@ -519,4 +521,13 @@ pub fn use_tuned_q4(on: bool) {
 #[inline]
 pub(crate) fn tuned_q4(ty: QType, k: usize) -> bool {
     ty == QType::Q4K && k == 2048 && TUNED_Q4.load(Relaxed)
+}
+
+#[cfg(forge_asm)]
+#[test]
+#[ignore = "run with OXE_FORGE_DISPATCH=on and OXE_FORBID_FALLBACK=1"]
+#[should_panic(expected = "unsupported Forge projection")]
+fn aligned_k_without_leaf_is_a_fallback() {
+    assert!(leaves(768).is_none());
+    eligible(768, 512, 8, 1);
 }

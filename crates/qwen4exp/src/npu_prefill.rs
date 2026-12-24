@@ -1847,6 +1847,17 @@ impl Qwen4NpuPrefill {
         min_tokens: usize,
         include_mtp: bool,
     ) -> Result<Box<Self>, String> {
+        Self::open_for_cpus(weights, mode, min_tokens, include_mtp, &[])
+    }
+
+    pub fn open_for_cpus(
+        weights: &gguf::qwen4::Weights,
+        mode: &str,
+        min_tokens: usize,
+        include_mtp: bool,
+        compute: &[usize],
+    ) -> Result<Box<Self>, String> {
+        let rpc_cpu = sched::rpc_cpu(&sched::online_allowed_cpus(), compute);
         let (backend_mode, fmt_override) = match mode.split_once(':') {
             Some((m, f)) => (m, Some(f)),
             None => (mode, None),
@@ -1928,6 +1939,7 @@ impl Qwen4NpuPrefill {
                                 pack_threads,
                                 slab_bytes,
                                 config,
+                                rpc_cpu,
                             )?;
                             let has_fallback = plan.last() != Some(&(nsess, slab_bytes));
                             if has_fallback && npu.has_slot_starved_staging() {
@@ -2100,6 +2112,7 @@ impl Qwen4NpuPrefill {
             pack_threads,
             max_blob_bytes,
             w8a8_prepare_config(),
+            None,
         )
     }
 
@@ -2114,6 +2127,7 @@ impl Qwen4NpuPrefill {
         pack_threads: usize,
         max_blob_bytes: usize,
         w8a8_cfg: oxn::wfmt::W8a8Config,
+        rpc_cpu: Option<usize>,
     ) -> Result<Box<Self>, String> {
         let ns = backend.sessions();
         let vtcm_bytes = backend.vtcm_bytes();
@@ -2739,7 +2753,7 @@ impl Qwen4NpuPrefill {
             .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Self::spawn_async_worker(Arc::clone(&ctx));
+            Self::spawn_async_worker(Arc::clone(&ctx), rpc_cpu);
         Ok(Box::new(Self {
             ctx,
             act_bufs,
@@ -2941,6 +2955,7 @@ impl Qwen4NpuPrefill {
     #[expect(clippy::type_complexity)]
     fn spawn_async_worker(
         ctx: Arc<Mutex<NpuCtx>>,
+        _rpc_cpu: Option<usize>,
     ) -> (
         Arc<Mutex<AsyncSlot>>,
         Arc<Condvar>,
@@ -2964,7 +2979,7 @@ impl Qwen4NpuPrefill {
             .name("qwen4-npu-rpc".into())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
-                if let Some(&svc_cpu) = sched::online_allowed_cpus().first() {
+                if let Some(svc_cpu) = _rpc_cpu {
                     let _ = sched::pin_current_thread(svc_cpu);
                 }
                 loop {
@@ -4399,7 +4414,7 @@ impl Qwen4NpuPrefill {
             .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Self::spawn_async_worker(Arc::clone(&ctx));
+            Self::spawn_async_worker(Arc::clone(&ctx), None);
         Box::new(Self {
             ctx,
             act_bufs,
@@ -4517,7 +4532,7 @@ impl Qwen4NpuPrefill {
             .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Self::spawn_async_worker(Arc::clone(&ctx));
+            Self::spawn_async_worker(Arc::clone(&ctx), None);
         Box::new(Self {
             ctx,
             act_bufs,
@@ -7919,7 +7934,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -8231,7 +8246,7 @@ mod tests {
                 .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -8420,7 +8435,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -8688,7 +8703,7 @@ mod tests {
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -9073,7 +9088,7 @@ mod tests {
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -10127,7 +10142,7 @@ mod tests {
                 .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -10634,7 +10649,7 @@ mod tests {
             .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -10957,7 +10972,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -11469,7 +11484,7 @@ mod tests {
                 .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -11761,7 +11776,7 @@ mod tests {
                 .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
             let npu = Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -11990,7 +12005,7 @@ mod tests {
             .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -12278,7 +12293,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -12554,7 +12569,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -12887,7 +12902,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
         let mut npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -13109,7 +13124,7 @@ mod tests {
                 .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), None);
             let w8a8_cfg = oxn::wfmt::W8a8Config {
                 mode: oxn::wfmt::W8a8Mode::Auto,
                 k_blk: 512,

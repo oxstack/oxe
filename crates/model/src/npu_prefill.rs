@@ -4489,6 +4489,7 @@ impl Prefill {
         pd_usage: Arc<PdUsage>,
         cmd_bufs: Arc<Vec<Option<oxn::Buf>>>,
         vtcm_bytes: usize,
+        _rpc_cpu: Option<usize>,
     ) -> (
         Arc<Mutex<AsyncSlot>>,
         Arc<Condvar>,
@@ -4502,7 +4503,7 @@ impl Prefill {
             .name("oxe-npu-rpc".into())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
-                if let Some(&svc_cpu) = sched::online_allowed_cpus().first() {
+                if let Some(svc_cpu) = _rpc_cpu {
                     let _ = sched::pin_current_thread(svc_cpu);
                 }
                 loop {
@@ -6922,6 +6923,7 @@ impl Prefill {
             Arc::clone(&pd_usage),
             Arc::clone(&cmd_bufs),
             vtcm_bytes,
+            sched::rpc_cpu(&sched::online_allowed_cpus(), pack_cpus),
         );
         let host_bank_bytes = w4a8_host_bank.as_ref().map_or(0, |b| b.buf.len());
         Ok(Self {
@@ -10033,6 +10035,7 @@ mod tests {
             Arc::clone(&pd_usage),
             Arc::clone(&cmd_bufs),
             8 << 20,
+            None,
         );
         let p = Prefill {
             cfg: Config::default(),
@@ -17321,6 +17324,7 @@ mod tests {
             Arc::clone(&pd_usage),
             Arc::clone(&cmd_bufs),
             8 << 20,
+            None,
         );
         Prefill {
             cfg: Config {

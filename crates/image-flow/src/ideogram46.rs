@@ -268,8 +268,10 @@ impl Sampling<'_> {
             && self.grid == (32, 32)
             && refs.is_empty()
             && std::env::var("OXE_IDEOGRAM_EARLY_RAS").as_deref() == Ok("1");
-        let short_schedule =
-            self.threshold > 0.05 && (4..=6).contains(&self.steps) && self.grid == (32, 32);
+        let short_schedule = self.threshold > 0.05
+            && (4..=6).contains(&self.steps)
+            && self.grid == (32, 32)
+            && refs.is_empty();
         let mut state = if short_schedule {
             Cache::with_linear_predictor()
         } else {
@@ -311,7 +313,7 @@ impl Sampling<'_> {
         }
         for (i, t) in schedule(w * 16, h * 16, self.steps)?.windows(2).enumerate() {
             let is_refresh = roi.is_some() && i == self.steps / 2;
-            let margin = if short_schedule { 1 } else { 2 };
+            let margin = 2;
             let limit = if !is_refresh && i >= margin && i + margin < self.steps {
                 threshold
             } else {

@@ -37,7 +37,10 @@ static double run(int q, int m, int fast, int reps, int inter) {
     }
     return (omp_get_wtime() - start) * 1e6 / reps;
 }
+void oxe_mixed_dot(const int8_t *, const int *, const uint8_t *, const uint8_t *const *, int *, size_t,
+                   size_t);
 int main(void) {
+    oxe_mixed_dot(NULL, NULL, NULL, NULL, NULL, 0, 0);
     for (size_t i = 0; i < sizeof w; i++)
         w[i] = rand();
     for (int l = 0; l < M; l++) {

@@ -621,11 +621,20 @@ pub fn quiet_decode_pool(
         return None;
     }
     let cluster = |id| data.iter().find(|c| c.id == id && c.online)?.l2_cluster;
-    let mut groups = BTreeMap::new();
+    let mut groups = BTreeMap::<_, usize>::new();
     for &id in allowed {
         *groups.entry(cluster(id)?).or_insert(0) += 1;
     }
-    if groups.len() < 2 || (allowed.len() != 10 && groups.values().any(|&n| n != 4)) {
+    // Ten-core parts can expose two equal clusters or a 4+3+3 split.
+    let balanced = if allowed.len() == 10 {
+        matches!(groups.len(), 2 | 3)
+            && groups
+                .values()
+                .all(|&n| (n * groups.len()).abs_diff(10) < groups.len())
+    } else {
+        groups.len() >= 2 && groups.values().all(|&n| n == 4)
+    };
+    if !balanced {
         return None;
     }
     let mut cpus = stride_by_cluster(allowed, cluster);
@@ -860,6 +869,12 @@ mod tests {
             quiet_decode_pool(&data, &all, "").unwrap(),
             [4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]
         );
+        assert!(quiet_decode_pool(&data, &all[..10], "").is_none());
+        let mut balanced = data.clone();
+        for cpu in &mut balanced {
+            cpu.l2_cluster = Some(cpu.id / 5);
+        }
+        assert!(quiet_decode_pool(&balanced, &all[..10], "").is_some());
         let irq = "CPU0 CPU1 CPU2 CPU3 CPU4 CPU5 CPU6 CPU7\n 7: 0 5 2 7 8 4 4 9";
         assert_eq!(
             quiet_decode_pool(&data, &all[..8], irq).unwrap(),
