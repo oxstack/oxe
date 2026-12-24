@@ -127,23 +127,37 @@ fn line(reader: &mut impl BufRead) -> Result<Option<String>, String> {
 }
 
 fn is_loopback_endpoint(base: &str) -> bool {
-    let rest = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"))
-        .unwrap_or(base);
-    let authority = rest.split('/').next().unwrap_or("");
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if authority.is_empty() {
+    if base.contains('#') || base.contains('\\') {
         return false;
     }
-    if let Ok(addr) = authority.parse::<SocketAddr>() {
-        return addr.ip().is_loopback();
-    }
-    let host = if let Some(inner) = authority.strip_prefix('[') {
-        inner.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
+    let Ok(uri) = base.parse::<ureq::http::Uri>() else {
+        return false;
     };
+    if uri.query().is_some()
+        || !uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+    {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    if authority.as_str().contains('@') {
+        return false;
+    }
+    let host = authority.host();
+    let expected = match authority.port() {
+        Some(port) => format!("{host}:{}", port.as_str()),
+        None => host.to_owned(),
+    };
+    if authority.as_str() != expected {
+        return false;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -283,5 +297,43 @@ fn chat(base: &str, model: &str, prompt: Option<String>) -> Result<(), String> {
             return Ok(());
         }
         history.push(json!({"role":"assistant","content":reply}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_endpoint;
+
+    #[test]
+    fn loopback_endpoint_rejects_remote_and_ambiguous_urls() {
+        for ok in [
+            "http://127.0.0.1:8090",
+            "HTTP://127.0.0.1:8090",
+            "http://localhost:8090",
+            "http://LOCALHOST",
+            "https://[::1]:8090",
+            "http://[::1]",
+            "http://127.0.0.2:8090/v1",
+        ] {
+            assert!(is_loopback_endpoint(ok), "expected loopback: {ok}");
+        }
+        for bad in [
+            "http://evil.com?@127.0.0.1:8090",
+            "http://evil.com?@localhost:8090",
+            "http://evil.com#@127.0.0.1:8090",
+            "http://evil.com\\@127.0.0.1:8090",
+            "http://user@127.0.0.1:8090",
+            "http://localhost@evil.com:8090",
+            "http://localhost.evil.com:8090",
+            "http://[::1]evil.com:8090",
+            "http://127.0.0.1:notaport",
+            "http://localhost:99999",
+            "http://192.168.1.5:8090",
+            "https://example.com",
+            "ftp://127.0.0.1:8090",
+            "127.0.0.1:8090",
+        ] {
+            assert!(!is_loopback_endpoint(bad), "expected non-loopback: {bad}");
+        }
     }
 }
