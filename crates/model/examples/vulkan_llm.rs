@@ -1,8 +1,15 @@
 //! Compare separate, warmed CPU and approximate Vulkan runs on identical IDs.
+#[cfg(all(feature = "resident", feature = "f32-reference"))]
+#[path = "../../vulkan/audit.rs"]
+mod audit;
 use model::engine::vulkan::generate;
 use sha2::{Digest, Sha256};
 
 fn main() -> Result<(), String> {
+    #[cfg(all(feature = "resident", feature = "f32-reference"))]
+    if std::env::args_os().nth(1).is_some_and(|s| s == "audit") {
+        return audit::run().map_err(|e| e.to_string());
+    }
     let path = std::env::args_os().nth(1).ok_or("expected GGUF")?;
     if std::env::args_os().nth(2).is_some_and(|a| a == "phases") {
         return model::engine::vulkan::qualify(path.as_ref(), &[7, 6, 5, 4, 3, 2, 1, 0], |r| {

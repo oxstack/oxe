@@ -10,6 +10,8 @@ else
   deps=$1
 fi
 ash=("$deps"/libash-*.rlib)
+core=("$deps"/liboxe_core-*.rlib)
+[[ ${#core[@]} == 1 && -f ${core[0]} ]]
 gguf=("$deps"/libgguf-*.rlib)
 [[ ${#ash[@]} == 1 && ${#gguf[@]} == 1 && -f ${ash[0]} && -f ${gguf[0]} ]]
 for shader in quant step coop; do
@@ -19,6 +21,6 @@ for shader in quant step coop; do
 done
 for name in qualify control; do
   rustc --edition 2021 -C panic=abort -C lto=thin -C opt-level=2 -L "dependency=$deps" \
-    --extern "ash=${ash[0]}" --extern "gguf=${gguf[0]}" \
+    --extern "oxe_core=${core[0]}" --extern "ash=${ash[0]}" --extern "gguf=${gguf[0]}" \
     "crates/vulkan/$name.rs" -o "$OUT_DIR/$name"
 done
