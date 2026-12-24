@@ -12909,6 +12909,7 @@ mod tests {
                 |_| 10.0,
                 |_| 9.875,
                 |i| if i <= 3 { 9.0 } else { 9.875 },
+                None,
                 &mut path,
                 &mut out,
             );
