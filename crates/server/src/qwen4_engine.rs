@@ -10293,18 +10293,20 @@ mod tests {
         let source = (0..32)
             .map(|i| format!("fn offset_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
             .collect::<String>();
-        let prompts = [
+        let mut prompts = [
             "A boat drifted through the fog. At the far end of the lake,".to_owned(),
             "/// Find the first duplicate.\nfn duplicate(xs: &[u32]) -> Option<usize> {".to_owned(),
             format!("Refactor to use checked addition.\n{source}\nRewrite offset_3."),
             format!("Refactor to use checked addition.\n{source}\nRewrite offset_7."),
-            format!("Explain this code.\n{source}\n{source}"),
+            source.repeat(7),
         ]
         .map(|s| tokenizer.encode(&s, true, true));
+        prompts[4].truncate(4096);
+        assert_eq!(prompts[4].len(), 4096);
         let run = |spec: bool| {
             let mut engine = Qwen4Engine::open_with_dflash(
                 path,
-                2048,
+                5120,
                 8,
                 8,
                 if spec { 5 } else { 0 },
@@ -10317,9 +10319,20 @@ mod tests {
             .unwrap();
             assert!(engine.use_metal_steps());
             let mut next = 0;
-            let outputs = prompts.each_ref().map(|prompt| {
+            let outputs = [0, 1, 2, 3, 4].map(|index| {
+                let prompt = &prompts[index];
                 engine.reset();
-                let mut token = crate::sampling::argmax(engine.prefill(prompt).unwrap());
+                let tail = if index == 3 {
+                    assert_eq!(prompts[2][..512], prompt[..512]);
+                    engine.prefill(&prompt[..512]).unwrap();
+                    let saved = engine.snapshot().unwrap();
+                    engine.prefill(&prompts[2][512..]).unwrap();
+                    engine.restore(&saved).unwrap();
+                    &prompt[512..]
+                } else {
+                    &prompt[..]
+                };
+                let mut token = crate::sampling::argmax(engine.prefill(tail).unwrap());
                 let mut ids = vec![token];
                 let start = std::time::Instant::now();
                 while ids.len() < 64 {

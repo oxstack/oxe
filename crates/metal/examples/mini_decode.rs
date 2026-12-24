@@ -76,7 +76,7 @@ fn main() -> Result<(), String> {
         }
         // SAFETY: process-wide read-only Metal counter with no arguments.
         let allocated = || unsafe { oxe_mlx_allocated_bytes() };
-        for n in [1, 2, 4, 8, 16] {
+        for n in [1, 2, 3, 4, 5, 6, 7, 8, 16] {
             let expected = eng.verify(&pool, &ids[..n]);
             let before = allocated();
             let start = std::time::Instant::now();
@@ -103,7 +103,7 @@ fn main() -> Result<(), String> {
         let mut slots = (0..16)
             .map(|_| eng.alloc_slot_kv())
             .collect::<Result<Vec<_>, _>>()?;
-        for n in [1, 2, 4, 8, 16] {
+        for n in [1, 2, 3, 4, 5, 6, 7, 8, 16] {
             let mut seqs: Vec<_> = slots
                 .iter_mut()
                 .zip(&ids)
@@ -172,11 +172,11 @@ fn main() -> Result<(), String> {
                 }
             }
             println!("relaxed winners={matched}/136 worst KL={max_kl:.6}");
-            for n in [8, 16] {
+            for n in [6, 7, 8, 9, 16] {
                 let expected = eng.verify(&pool, &ids[..n]);
                 let before = allocated();
                 let start = std::time::Instant::now();
-                let ticks = if n == 8 { 64 } else { 12 };
+                let ticks = if (6..=8).contains(&n) { 64 } else { 12 };
                 for _ in 0..ticks {
                     assert_eq!(expected, eng.verify(&pool, &ids[..n]));
                 }
