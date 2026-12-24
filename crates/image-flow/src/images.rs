@@ -2200,6 +2200,12 @@ impl Job {
                     for (i, p) in rgb.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                         let py = i / rgb.width;
                         let px = i % rgb.width;
+                        let row = (py * gh / rgb.height).min(gh - 1);
+                        let col = (px * gw / rgb.width).min(gw - 1);
+                        if !r.active[row * gw + col] {
+                            p.copy_from_slice(&source.data[3 * i..][..3]);
+                            continue;
+                        }
                         let fy = (py as f32 + 0.5) * gh as f32 / rgb.height as f32 - 0.5;
                         let fx = (px as f32 + 0.5) * gw as f32 / rgb.width as f32 - 0.5;
                         let y0 = fy.floor().clamp(0., (gh - 1) as f32) as usize;

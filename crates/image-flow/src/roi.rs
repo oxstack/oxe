@@ -263,6 +263,7 @@ fn rgb_composite_has_zero_background_drift() {
 /// the highest-energy eighth on the first pass if no alpha mask was supplied.
 pub(crate) struct Regions {
     pub active: Vec<bool>,
+    alpha: Vec<f32>,
     pub width: usize,
 }
 impl Regions {
@@ -270,6 +271,7 @@ impl Regions {
         let mut r = Self {
             width,
             active: Vec::new(),
+            alpha: Vec::new(),
         };
         if let Some(m) = mask {
             r.expand(&m)?;
@@ -277,22 +279,13 @@ impl Regions {
         Ok(r)
     }
     fn expand(&mut self, mask: &[bool]) -> Result<(), String> {
-        self.active = Plan::new(mask, self.width, 1)?
-            .alpha
-            .into_iter()
-            .map(|a| a > 0.)
-            .collect();
+        let alpha = Plan::new(mask, self.width, 1)?.alpha;
+        self.active = alpha.iter().map(|&a| a > 0.).collect();
+        self.alpha = alpha;
         Ok(())
     }
-    pub fn alpha(&self) -> Vec<f32> {
-        Plan::new(&self.active, self.width, 1)
-            .map(|p| p.alpha)
-            .unwrap_or_else(|_| {
-                self.active
-                    .iter()
-                    .map(|&a| if a { 1.0f32 } else { 0.0f32 })
-                    .collect()
-            })
+    pub fn alpha(&self) -> &[f32] {
+        &self.alpha
     }
     pub fn select(&mut self, v: &[f32]) -> Result<(), String> {
         if self.active.is_empty() {
