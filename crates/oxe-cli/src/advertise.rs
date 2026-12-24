@@ -228,7 +228,7 @@ fn snapshot(live: &LiveHost) -> Result<AdvertiseConfigResponse, String> {
                 models.iter().any(|m| {
                     m.advertised
                         && m.kind == "chat"
-                        && ["strict", "fast", "turbo"].iter().any(|&mode| {
+                        && ["strict", "fast"].iter().any(|&mode| {
                             m.variants
                                 .get(mode)
                                 .is_some_and(|v| v.enabled && v.alias == *alias)
@@ -381,13 +381,13 @@ fn edit(cfg: &mut Config, patch: AdvertisePatch) -> Result<(), String> {
         cfg.models.iter().any(|(base, m)| {
             m.advertised
                 && m.routes(base).iter().any(|(alias, mode)| {
-                    alias == id && m.route_metadata(base, mode).playground_text()
+                    alias == id && m.route_metadata(base, mode).selectable_text()
                 })
         })
     };
     if let Some(id) = patch.recommended_client_model {
         if !selectable(&id) {
-            return Err("Choose a shared Exact, Fast or Turbo text model as the default".into());
+            return Err("Choose a shared Exact or Fast text model as the default".into());
         }
         cfg.recommended_model = Some(id);
     } else if cfg

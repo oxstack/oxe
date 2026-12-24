@@ -134,16 +134,34 @@ fn choices(rows: &[Json]) -> impl Iterator<Item = (&str, Mode)> {
     })
 }
 
-struct Engine(std::process::Child);
+struct Engine(Option<std::process::Child>);
+
 impl Drop for Engine {
     fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(None)) {
-            let result = std::process::Command::new("/bin/kill")
-                .arg("-TERM")
-                .arg(self.0.id().to_string())
-                .status();
-            if result.is_ok_and(|s| s.success()) {
-                let _ = self.0.wait();
+        use std::time::{Duration, Instant};
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let result = std::process::Command::new("/bin/kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status();
+        if result.is_ok_and(|s| s.success()) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Even a killed child may be stuck in a kernel driver. Reap off the UI thread.
+            if child.kill().is_ok() {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
             }
         }
     }
@@ -198,6 +216,24 @@ impl Drop for Generation {
 }
 
 impl Chat {
+    fn append_delta(&mut self, field: &str, text: &str, ms: u128) {
+        if let Some(turn) = self.turns.last_mut() {
+            self.ttft.get_or_insert(ms);
+            let value = &mut turn[field];
+            if let Json::String(s) = value {
+                s.push_str(text);
+            } else {
+                *value = json!(text);
+            }
+        }
+    }
+
+    fn empty_response(&self) -> bool {
+        self.turns.last().is_some_and(|row| {
+            row["content"] == "" && row["reasoning_content"].as_str().is_none_or(str::is_empty)
+        })
+    }
+
     fn leave_fleet(&mut self, fleet: &mut Fleet, busy: &mut Option<&'static str>) {
         if std::mem::take(&mut fleet.route_chat) {
             self.clear(busy);
@@ -478,13 +514,7 @@ impl OxeArcadeView {
         if !self.generating() {
             return;
         }
-        if self.busy == Some("Generating")
-            && self
-                .chat
-                .turns
-                .last()
-                .is_some_and(|row| row["content"] == "")
-        {
+        if self.busy == Some("Generating") && self.chat.empty_response() {
             self.chat.turns.pop();
             self.chat.retry = self
                 .chat
@@ -563,6 +593,8 @@ impl OxeArcadeView {
             &self.settings.endpoint,
             join.then_some((addr.trim(), pin.trim(), secret.trim())),
         );
+        self.join_key
+            .update(cx, |s, cx| s.set_value("", window, cx));
         let (agent, rx) = match result {
             Ok(pair) => pair,
             Err(e) => {
@@ -570,8 +602,6 @@ impl OxeArcadeView {
                 return;
             }
         };
-        self.join_key
-            .update(cx, |s, cx| s.set_value("", window, cx));
         self.fleet.agent = Some(agent);
         self.fleet.status = if join {
             "Joining…"
@@ -642,8 +672,8 @@ impl OxeArcadeView {
             self.wait_for_engine(addr, true, cx);
             return;
         }
-        if let Some(engine) = &mut self.engine {
-            match engine.0.try_wait() {
+        if let Some(Engine(Some(engine))) = &mut self.engine {
+            match engine.try_wait() {
                 Ok(Some(_)) => self.engine = None,
                 _ => {
                     self.note =
@@ -656,7 +686,7 @@ impl OxeArcadeView {
             .args(autostart::engine_args(addr))
             .spawn()
         {
-            Ok(child) => self.engine = Some(Engine(child)),
+            Ok(child) => self.engine = Some(Engine(Some(child))),
             Err(e) => {
                 self.note = format!("Cannot start oxe serve: {e}");
                 return;
@@ -676,19 +706,9 @@ impl OxeArcadeView {
             if background {
                 autostart::start_background(addr)?;
             }
-            for _ in 0..50 {
-                if std::net::TcpStream::connect_timeout(
-                    &addr,
-                    std::time::Duration::from_millis(100),
-                )
-                .is_ok()
-                {
-                    tx.send_blocking(Event::Snapshot(Box::new(client::discover(&url)?)))?;
-                    return Ok(());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err("Engine unavailable. Check the local service and refresh.".into())
+            let snapshot = client::discover_when_ready(&url)?;
+            tx.send_blocking(Event::Snapshot(Box::new(snapshot)))?;
+            Ok(())
         });
     }
 
@@ -1000,15 +1020,11 @@ impl OxeArcadeView {
                 }
             }
             Event::Delta(text, ms) => {
-                self.chat.ttft.get_or_insert(ms);
-                if let Some(Json::String(s)) = self
-                    .chat
-                    .turns
-                    .last_mut()
-                    .and_then(|t| t.get_mut("content"))
-                {
-                    s.push_str(&text)
-                }
+                self.chat.append_delta("content", &text, ms);
+                self.chat_scroll.scroll_to_bottom();
+            }
+            Event::ReasoningDelta(text, ms) => {
+                self.chat.append_delta("reasoning_content", &text, ms);
                 self.chat_scroll.scroll_to_bottom();
             }
             Event::Timings(t) => self.chat.timings = t,
@@ -1306,7 +1322,7 @@ fn owned_listener_receives_term_on_drop() {
         .unwrap();
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     assert_eq!(lines.next().unwrap().unwrap(), "started");
-    drop(Engine(child));
+    drop(Engine(Some(child)));
     assert_eq!(lines.next().unwrap().unwrap(), "stopped");
 }
 
@@ -1341,4 +1357,38 @@ fn generation_labels_match_the_control_registry() {
     for (mode, title) in [("strict", "Exact"), ("fast", "Fast"), ("turbo", "Turbo")] {
         assert_eq!(route_badge(&json!({"id":"demo","mode":mode})), title);
     }
+}
+
+#[test]
+fn reasoning_counts_as_the_first_token_and_keeps_the_turn() {
+    let mut chat = Chat::default();
+    chat.turns.push(json!({"role":"assistant","content":""}));
+    assert!(chat.empty_response());
+    chat.append_delta("reasoning_content", "why", 12);
+    assert!(!chat.empty_response());
+    chat.append_delta("reasoning_content", "?", 15);
+    chat.append_delta("content", "answer", 27);
+    assert_eq!(chat.ttft, Some(12));
+    assert_eq!(chat.turns[0]["reasoning_content"], "why?");
+    assert_eq!(chat.turns[0]["content"], "answer");
+}
+
+#[test]
+fn unresponsive_listener_gets_a_bounded_shutdown_grace() {
+    use std::{
+        io::BufRead,
+        time::{Duration, Instant},
+    };
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; echo ready; exec sleep 10"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    let start = Instant::now();
+    drop(Engine(Some(child)));
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert!(lines.next().is_none());
+    assert!(start.elapsed() < Duration::from_secs(8));
 }

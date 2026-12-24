@@ -36,7 +36,7 @@ impl OxeArcadeView {
                 let addr = control::address(&self.settings.endpoint)?;
                 if self.mode != Mode::Chat
                     || !matches!(self.selected()["mode"].as_str(), Some("strict" | "fast"))
-                    || s.integrations[integration]["reason"] == "keyless loopback required"
+                    || s.integrations[integration]["supported"] != true
                 {
                     return None;
                 }

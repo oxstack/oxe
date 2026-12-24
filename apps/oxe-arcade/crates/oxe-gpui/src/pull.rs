@@ -108,13 +108,7 @@ impl ActivePull {
         ) {
             return;
         }
-        let mode = if oxe_control::catalog::cartridge(&self.spec).is_some_and(|c| c.kind == "image")
-        {
-            super::Mode::Create
-        } else {
-            super::Mode::Chat
-        };
-        if super::choices(models).any(|(id, m)| id == self.route && m == mode) {
+        if super::choices(models).any(|(id, _)| id == self.route) {
             self.phase = Phase::Ready;
             self.message.clear();
         } else {
@@ -288,11 +282,11 @@ fn legacy_unknown_and_invalid_progress() {
 }
 
 #[test]
-fn completion_requires_the_installed_route_and_modality() {
+fn completion_requires_the_installed_route_across_modalities() {
     use serde_json::json;
     let mut t = ActivePull::new("flux2-klein".into(), false);
     t.phase = Phase::Reloading;
-    t.catalog_loaded(&[json!({"id":"flux2-klein","kind":"text","mode":"strict"})]);
+    t.catalog_loaded(&[json!({"id":"unrelated","kind":"text","mode":"strict"})]);
     assert_eq!(t.phase, Phase::NeedsReload);
     t.catalog_loaded(&[
         json!({"id":"flux2-klein:fast","base_id":"flux2-klein","kind":"image","mode":"fast"}),
@@ -302,6 +296,11 @@ fn completion_requires_the_installed_route_and_modality() {
     let mut custom = ActivePull::new("hf:acme/test".into(), false);
     custom.update("Registering acme--test", Instant::now());
     custom.phase = Phase::Reloading;
-    custom.catalog_loaded(&[json!({"id":"acme--test","kind":"text","mode":"strict"})]);
+    custom.catalog_loaded(&[
+        json!({"id":"acme--test","base_id":"acme--test","kind":"image","mode":"fast"}),
+    ]);
+    assert_eq!(custom.phase, Phase::Ready);
+    custom.phase = Phase::Reloading;
+    custom.catalog_loaded(&[json!({"id":"acme--test","kind":"audio"})]);
     assert_eq!(custom.phase, Phase::Ready);
 }

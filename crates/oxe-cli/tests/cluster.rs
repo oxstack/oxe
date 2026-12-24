@@ -39,7 +39,7 @@ class Node(BaseHTTPRequestHandler):
         if not self.authorized(): return self.reply({},401)
         if self.path=="/health" and name=="b" and pathlib.Path("sick").exists(): return self.reply({},503)
         if self.path=="/health": return self.reply(dict(status="ok"))
-        if self.path=="/props": return self.reply(dict(platform="linux",silicon="test"))
+        if self.path=="/props": return self.reply(dict(platform="linux",silicon="test",total_memory_bytes=1024))
         if self.path=="/_local/mesh/probe":
             if pathlib.Path("slow").exists(): time.sleep(.2)
             return self.reply("0"*65536)
@@ -345,6 +345,8 @@ fn discovery_and_capacity() {
     assert_eq!(probe["nodes"][0]["loaded_models"], json!(["qwen4"]));
     assert!(probe["nodes"][0]["rtt_ms"].is_number());
     assert_eq!(probe["available_memory_bytes"], 1600);
+    assert_eq!(probe["nodes"][0]["total_memory_bytes"], 1024);
+    assert!(probe["nodes"][0]["transport"].is_null());
     let plan = f.report(&["plan", "qwen4"]);
     assert_eq!(plan["plan"]["primary"], "a");
     assert_eq!(plan["plan"]["replicas"], json!(["b"]));
@@ -1025,6 +1027,7 @@ fn iroh_membership_routing_and_drain() {
     );
     let report = serde_json::from_slice::<Value>(&out.stdout).unwrap();
     assert_eq!(report["nodes"][1]["iroh_origin"], worker);
+    assert_eq!(report["nodes"][1]["transport"], "direct");
     assert!(report["nodes"][1]["models"]
         .to_string()
         .contains("minicpm5"));

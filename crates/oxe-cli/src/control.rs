@@ -252,7 +252,7 @@ impl LiveHost {
                 if cache.state == ModelState::Ready
                     && host.active_requests.load(Ordering::Acquire) == 0
                 {
-                    return json!(*cache);
+                    return host.status_value(&cache);
                 }
             }
             tokio::time::sleep(delay).await;
@@ -325,23 +325,6 @@ impl Host {
         })
     }
 
-    // Client discovery can honor an explicit Turbo choice. Coding integrations
-    // still use the conservative recommendation below.
-    pub(super) fn client_recommendation(&self) -> Option<String> {
-        self.cfg
-            .recommended_model
-            .as_ref()
-            .filter(|id| {
-                self.public.iter().any(|route| {
-                    route.alias == **id
-                        && self.cfg.models[&route.child]
-                            .route_metadata(&route.base, route.mode)
-                            .playground_text()
-                })
-            })
-            .cloned()
-            .or_else(|| self.recommended())
-    }
     pub(super) fn recommended(&self) -> Option<String> {
         if let Some(lifecycle) = self.try_lifecycle() {
             self.observe_lifecycle(&lifecycle);
@@ -373,10 +356,12 @@ impl Host {
                     .as_deref()
                     .and_then(|id| tool.plan(address, &text, id).ok())
                 {
-                    return json!(p);
+                    let mut plan = json!(p);
+                    plan["supported"] = true.into();
+                    return plan;
                 }
             }
-            json!({"binary":tool.binary(),"available":tool.available(),"command":null,"reason":if keyed{"keyless loopback required"}else{"no eligible text model"}})
+            json!({"supported":false,"binary":tool.binary(),"available":tool.available(),"command":null,"reason":if keyed{"keyless loopback required"}else{"no eligible text model"}})
         };
         json!({"model":model,"claude":plan(Integration::Claude),"codex":plan(Integration::Codex)})
     }
@@ -501,6 +486,7 @@ impl Host {
             }
         }
         ControlStatus {
+            mesh_peers: Vec::new(),
             latin_vocab_only: None,
             hardware: HardwareSnapshot {
                 silicon: silicon().into(),
@@ -532,14 +518,22 @@ impl Host {
             *cache = snapshot;
         }
         self.update_status(&mut cache, &lifecycle.status());
-        json!(*cache)
+        self.status_value(&cache)
+    }
+
+    fn status_value(&self, cache: &ControlStatus) -> Value {
+        let mut status = json!(cache);
+        // Sample transient handoffs even when serving a cached lifecycle snapshot.
+        let peers = self.attach_mesh(&mut status["hardware"]);
+        status["mesh_peers"] = peers;
+        status
     }
 
     fn control_status(&self) -> Value {
         let snapshot = Some(Self::empty_status());
         match self.try_lifecycle() {
             Some(lifecycle) => self.refresh_status(&lifecycle, snapshot),
-            None => json!(*self.last_status.lock().unwrap_or_else(|e| e.into_inner())),
+            None => self.status_value(&self.last_status.lock().unwrap_or_else(|e| e.into_inner())),
         }
     }
 
@@ -715,6 +709,7 @@ margin_bytes = 1
         assert!(snapshot["status"]["hardware"]["active_backend"].is_null());
         let _guard = host.lifecycle.lock().unwrap();
         assert_eq!(host.control_status(), snapshot["status"]);
+        assert!(snapshot["status"]["mesh_peers"].is_array());
         assert_eq!(host.recommended().as_deref(), Some("demo"));
         assert_eq!(
             LiveHost::new(host.clone())

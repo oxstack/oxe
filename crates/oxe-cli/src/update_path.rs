@@ -86,3 +86,26 @@ fn install_prefixes() {
         std::env::home_dir().unwrap().join(".local")
     );
 }
+
+#[cfg(target_os = "linux")]
+pub const BUNDLE_GUIDANCE: &str = "This CLI is bundled with OXE Arcade. Update the full OXE Arcade bundle or use your system package manager.";
+
+#[cfg(target_os = "linux")]
+pub fn linux_arcade_cli(exe: &Path) -> bool {
+    exe.ends_with("oxe-arcade/usr/bin/oxe")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_bundle_is_not_a_standalone_install() {
+    for path in [
+        "/usr/lib/oxe-arcade/usr/bin/oxe",
+        "/tmp/oxe-arcade/usr/bin/oxe",
+    ] {
+        assert!(linux_arcade_cli(Path::new(path)));
+    }
+    assert!(!linux_arcade_cli(Path::new("/usr/bin/oxe")));
+    assert!(!linux_arcade_cli(Path::new(
+        "/tmp/other-oxe-arcade/usr/bin/oxe"
+    )));
+}

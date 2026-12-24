@@ -221,7 +221,7 @@ impl OxeArcadeView {
         if v.reload_on_switch {
             header = header.child(badge(p, "Reload on switch"));
         }
-        if v.enabled && matches!(mode, "strict" | "fast" | "turbo") {
+        if v.enabled && matches!(mode, "strict" | "fast") {
             let alias = v.alias.clone();
             let selected = self
                 .advertise
@@ -233,11 +233,7 @@ impl OxeArcadeView {
                     p,
                     ("default", i),
                     if selected {
-                        if mode == "turbo" {
-                            "★ Default · agents use Exact or Fast"
-                        } else {
-                            "★ Default for clients"
-                        }
+                        "★ Default for clients"
                     } else {
                         "☆ Set default"
                     },

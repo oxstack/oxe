@@ -500,7 +500,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GDN_PAIRED_GRAM", Kind::Bool01),
     ("OXE_NPU_MOE_UNSPLIT", Kind::Bool01),
     ("OXE_NPU_EARLY_STREAM", Kind::Bool01),
-    ("OXE_NPU_MOE_YCOL", Kind::Bool01),
+    ("OXE_NPU_MOE_YCOL", Kind::Word(&["auto", "0", "1"])),
     ("OXE_NPU_MOE_VERIFY", Kind::Bool01),
     ("OXE_NPU_FULL_HOT", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
@@ -839,7 +839,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_JSON_FF", Kind::Any),
     ("OXE_KLEIN_CPU_ROWS_PCT", Kind::Any),
     ("OXE_KLEIN_FULL_HMX", Kind::Any),
-    ("OXE_KLEIN_VULKAN_ATTN", Kind::Any),
     ("OXE_KLEIN_WEIGHT_OUTER", Kind::Any),
     ("OXE_KV8_PV_MODE", Kind::Any),
     ("OXE_LLM_VULKAN", Kind::Word(&["auto", "on", "off"])),
@@ -847,12 +846,9 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_M2_ANE_DRAFT", Kind::Bool01),
     ("OXE_METAL_CERT_HEAD", Kind::Word(&["on", "off"])),
     ("OXE_METAL_ROUTED", Kind::Bool01),
-    ("OXE_METAL_STEP_TILES", Kind::Bool01),
     ("OXE_METAL_TOPK", Kind::Bool01),
-    ("OXE_MINI_METAL_DECODE", Kind::Word(&["on", "off"])),
     ("OXE_MINI_METAL_DSPARK", Kind::Word(&["on", "off"])),
     ("OXE_MINI_METAL_FLASH", Kind::Word(&["on", "off"])),
-    ("OXE_MINI_METAL_VERIFY", Kind::Word(&["on", "off"])),
     ("OXE_MOE_CLUSTER_LOCAL", Kind::Word(&["on", "off"])),
     ("OXE_MOE_CLUSTER_STEAL", Kind::Any),
     ("OXE_MOE_SPEC_ADAPTIVE", Kind::Any),
@@ -886,7 +882,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_Q4K_PAIR", Kind::Word(&["on", "off"])),
     ("OXE_QSA_PROGRESSIVE", Kind::Bool01),
     ("OXE_QWEN4_MAX_SLOTS", Kind::Any),
-    ("OXE_QWEN4_MULTI_BATCH", Kind::Bool01),
     ("OXE_QWEN4_TURBO_GAP_LOCK", Kind::Any),
     ("OXE_REPOSAM", Kind::Word(&["on", "off"])),
     ("OXE_TRIPLE_GPU", Kind::Word(&["auto", "staged", "f16"])),
@@ -1620,6 +1615,19 @@ fn overlap_and_metal_profile_modes() {
             );
         }
         assert!(!check_env(&[(key.into(), "invalid".into())])
+            .errors
+            .is_empty());
+    }
+}
+
+#[test]
+fn known_environment_keys_are_unique() {
+    let mut keys = std::collections::HashSet::new();
+    for &(key, _) in KNOWN {
+        assert!(keys.insert(key), "duplicate setting {key}");
+    }
+    for value in ["auto", "0", "1"] {
+        assert!(check_env(&[("OXE_NPU_MOE_YCOL".into(), value.into())])
             .errors
             .is_empty());
     }

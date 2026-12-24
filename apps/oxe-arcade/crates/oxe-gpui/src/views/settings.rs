@@ -339,6 +339,8 @@ impl OxeArcadeView {
                                 v.snapshot = None;
                                 v.advertise = None;
                                 v.model.clear();
+                                v.image_result = None;
+                                v.source = None;
                                 v.png = None
                             }
                             v.overlay = None;

@@ -121,6 +121,13 @@ pub struct Progress {
 
 impl GenParams {
     pub(crate) fn check_exactness(&self, prompt_len: usize) -> Result<(), &'static str> {
+        if self.token_heal
+            && (self.json_schema.is_some()
+                || self.forced_tool.is_some()
+                || self.thinking_budget.is_some())
+        {
+            return Err("token_heal conflicts with json_schema, forced tools or thinking_budget");
+        }
         if !(self.exactness || self.verify) {
             return Ok(());
         }
@@ -5259,6 +5266,7 @@ impl<E: Engine> Worker<E> {
                         prob: token_prob(row, t),
                         top: top_probs(row, p.n_probs)
                             .into_iter()
+                            .filter(|&(id, _)| row[id as usize].is_finite())
                             .map(|(id, prob)| ProbEntry {
                                 id,
                                 piece: piece_for(id),
@@ -6256,6 +6264,7 @@ mod v055_ttft_tests {
             let cold = w.generate(&tok, &[2, 3], &gp, &mut |_| true).unwrap();
             let cached = w.cache.tokens.clone();
             gp.token_heal = true;
+            gp.n_probs = 5;
             let mut stream = String::new();
             let healed = w
                 .generate(&tok, &[2, 3], &gp, &mut |p| {
@@ -6264,6 +6273,8 @@ mod v055_ttft_tests {
                 })
                 .unwrap();
             assert_eq!(healed.tokens, [winner]);
+            assert!(!healed.probs[0].top.is_empty());
+            assert!(healed.probs[0].top.iter().all(|p| matches!(p.id, 3 | 4)));
             assert_eq!(healed.n_prompt, 2);
             assert_eq!(stream, healed.text);
             assert_eq!(stream, suffix);

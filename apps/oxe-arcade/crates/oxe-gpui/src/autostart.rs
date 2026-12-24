@@ -194,8 +194,7 @@ fn linux_entry(item: Item, exe: &Path, addr: SocketAddr) -> Result<String> {
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"")
                 .replace('$', "\\$")
-                .replace('`', "\\`")
-                .replace('\\', "\\\\");
+                .replace('`', "\\`");
             format!(
                 "# {MARK}\n[Desktop Entry]\nType=Application\nName=OXE Arcade\nExec=\"{escaped}\"\nTerminal=false\n"
             )
@@ -578,4 +577,15 @@ mod tests {
         fs::write(&foreign, "custom").unwrap();
         assert!(owned(&foreign).is_err());
     }
+}
+
+#[test]
+fn desktop_exec_escapes_special_characters_once() {
+    let exe = Path::new(r#"/tmp/a"$`\b"#);
+    let entry = linux_entry(Arcade, exe, "127.0.0.1:8090".parse().unwrap()).unwrap();
+    assert!(
+        entry
+            .lines()
+            .any(|line| line == r#"Exec="/tmp/a\"\$\`\\b""#)
+    );
 }

@@ -584,26 +584,13 @@ async fn handle(
         (&Method::GET, "/status" | "/v1/status") => {
             host.refresh_child_throughput().await;
             let mut status = host.health_body();
-            status["throughput"] = host.discovery()["throughput"].take();
+            let mut discovery = host.discovery();
+            status["throughput"] = discovery["throughput"].take();
             if let Some(fields) = status["throughput"]["silicon"].as_object().cloned() {
                 status.as_object_mut().unwrap().extend(fields);
             }
-            let peers = server::routing::local_peers();
-            if !peers.is_empty()
-                || host
-                    .mesh_worker
-                    .get()
-                    .is_some_and(|w| w.decoding.load(Ordering::Acquire))
-            {
-                status["active_backend"] = json!("CPU");
-                if let Some(silicon) = status["throughput"]["silicon"].as_object_mut() {
-                    silicon.insert("active_backend".into(), json!("CPU"));
-                }
-            }
-            status["mesh_peers"] = json!(peers);
-            if let Some(silicon) = status["throughput"]["silicon"].as_object_mut() {
-                silicon.insert("mesh_peers".into(), json!(peers));
-            }
+            status["active_backend"] = discovery["active_backend"].take();
+            status["mesh_peers"] = host.attach_mesh(&mut status);
             json_response(StatusCode::OK, status)
         }
         (&Method::GET, "/props" | "/_local/status") => {
@@ -622,7 +609,7 @@ async fn handle(
         }
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
             let mut catalog = host.models_body();
-            catalog["recommended"] = json!(host.client_recommendation());
+            catalog["recommended"] = json!(host.recommended());
             if server::responses::has_client_version(request.uri().query().unwrap_or("")) {
                 catalog["models"] = json!(host.codex_models());
             }
@@ -2433,6 +2420,10 @@ fn ignored_names(
             "OXE_SERVE_FAKE_MEMORY"
                 | "OXE_AUDIO_EXCLUSIVE"
                 | "OXE_UPDATE_CHANNEL"
+                | "OXE_MODEL_SHA256"
+                | "OXE_UPDATE_BASE_URL"
+                | "OXE_MODEL_DIR"
+                | "OXE_MODELS_DIR"
                 | "OXE_CLUSTER_GATE_URL"
                 | "OXE_CLUSTER_IROH_KEY"
                 | "OXE_CLUSTER_IROH_LOCAL"
@@ -2786,6 +2777,17 @@ impl Host {
         ))
     }
 
+    fn attach_mesh(&self, status: &mut Value) -> Value {
+        let peers = server::routing::local_peers();
+        let decoding = self
+            .mesh_worker
+            .get()
+            .is_some_and(|w| w.decoding.load(Ordering::Acquire));
+        let peers = json!(peers);
+        apply_mesh_status(status, &peers, decoding);
+        peers
+    }
+
     fn health_body(&self) -> Value {
         let lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let status = self.observe_lifecycle(&lifecycle);
@@ -2825,7 +2827,7 @@ impl Host {
         let guard = self.lifecycle.try_lock().ok();
         let status = guard.as_ref().map(|l| self.observe_lifecycle(l));
         let resident = status.as_ref().and_then(|s| s.model);
-        let throughput = status.as_ref().and_then(|status| {
+        let engine = status.as_ref().and_then(|status| {
             if status.state != oxe_supervisor::State::Ready {
                 return None;
             }
@@ -2834,7 +2836,7 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .filter(|(pid, _)| Some(*pid) == status.pid)
-                .and_then(|(_, engine)| engine.throughput.clone())
+                .map(|(_, engine)| engine.clone())
         });
         let sleeping = self
             .sleeping
@@ -2886,10 +2888,12 @@ impl Host {
                     .saturating_sub(p.observed.elapsed().as_millis() as u64);
                 p
             });
+        let (total, available) = server::cache::meminfo();
+        let engine = engine.unwrap_or_default();
         json!({"mesh_decoding":self.mesh_worker.get().is_some_and(|w|w.decoding.load(Ordering::Acquire)),"mesh_gguf":self.mesh_worker.get().and_then(|w|w.capability()),"prefix":prefix,"cache_epoch":epoch,"state":state,"model":model,"model_alias":model,"n_ctx":context,
-            "platform":std::env::consts::OS,"silicon":silicon(),"available_memory_bytes":server::cache::meminfo().1,
+            "platform":std::env::consts::OS,"silicon":silicon(),"available_memory_bytes":available,"total_memory_bytes":total,
             "active_model":audio_active.as_deref().or_else(||resident.filter(|_|sleeping.is_none())),"audio_active":audio_active,"hibernated_models":hibernated,
-            "active_requests":active,"max_concurrent":limit,"throughput":throughput,
+            "active_requests":active,"max_concurrent":limit,"throughput":engine.throughput,"active_backend":engine.active_backend,
             "busy":active>0 || self.gate.active()>0 || server::http::admissions()>0,
             "model_limits":limits,"queued_requests":self.cfg.max_waiters - self.waiters.available_permits(),
             "oxe_hints":{"protocol_version":1,"prefill_only":!text.is_empty(),"cache_warming":!text.is_empty(),"hint_clear":!text.is_empty(),
@@ -4419,7 +4423,17 @@ mod tests {
             ("OXE_METAL_TEST".into(), "1".into()),
             ("OXN_CONFIG".into(), "1".into()),
         ]);
-        let names = ["HOME", "OXE_METAL_TEST", "OXN_CONFIG", "PATH"].map(OsString::from);
+        let names = [
+            "HOME",
+            "OXE_METAL_TEST",
+            "OXN_CONFIG",
+            "PATH",
+            "OXE_MODEL_SHA256",
+            "OXE_UPDATE_BASE_URL",
+            "OXE_MODEL_DIR",
+            "OXE_MODELS_DIR",
+        ]
+        .map(OsString::from);
         assert!(ignored_names(names, &forwarded).is_empty());
         assert_eq!(
             ignored_names(
@@ -5652,4 +5666,54 @@ margin_bytes = 1
         ));
         assert!(!audio_fits(32 * gib, u64::MAX, sample(), u64::MAX, 1));
     }
+}
+
+fn apply_mesh_status(status: &mut Value, peers: &Value, decoding: bool) {
+    let known = |s: &&str| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown");
+    let backend = status["throughput"]["silicon"]["active_backend"]
+        .as_str()
+        .filter(known)
+        .or_else(|| status["active_backend"].as_str().filter(known))
+        .or_else(|| (decoding || peers.as_array().is_some_and(|p| !p.is_empty())).then_some("CPU"))
+        .map(str::to_owned);
+    if let Some(name) = &backend {
+        status["active_backend"] = json!(name);
+    }
+    // An idle child has no throughput sample. Do not synthesize a partial one.
+    if let Some(silicon) = status
+        .pointer_mut("/throughput/silicon")
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(name) = backend {
+            silicon.insert("active_backend".into(), name.into());
+        }
+        silicon.insert("mesh_peers".into(), peers.clone());
+    }
+}
+
+#[test]
+fn mesh_cpu_fallback_preserves_acceleration() {
+    for name in [
+        "Metal prefill",
+        "Hexagon NPU prefill",
+        "Vulkan",
+        "unknown",
+        "",
+    ] {
+        let mut status = json!({"throughput":{"silicon":{"active_backend":name}}});
+        let peers = json!([{"healthy":true,"state":"prefill"}]);
+        apply_mesh_status(&mut status, &peers, false);
+        let expected = if matches!(name, "unknown" | "") {
+            "CPU"
+        } else {
+            name
+        };
+        assert_eq!(status["active_backend"], expected);
+        assert_eq!(status["throughput"]["silicon"]["active_backend"], expected);
+        assert_eq!(status["throughput"]["silicon"]["mesh_peers"], peers);
+    }
+    let mut status = json!({});
+    apply_mesh_status(&mut status, &json!([]), true);
+    assert_eq!(status["active_backend"], "CPU");
+    assert!(status.get("throughput").is_none());
 }

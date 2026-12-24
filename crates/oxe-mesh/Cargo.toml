@@ -1,9 +1,9 @@
 [package]
 name = "oxe-mesh"
-version = "0.9.8"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 half = "2.7"

@@ -55,6 +55,17 @@ impl OxeArcadeView {
                                 .text_size(px(12.)),
                             ),
                     )
+                    .children(
+                        turn["reasoning_content"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| {
+                                col()
+                                    .text_color(rgb(p.muted))
+                                    .child(label("Thinking", p.muted))
+                                    .child(s.to_owned())
+                            }),
+                    )
                     .child(turn["content"].as_str().unwrap_or_default().to_owned()),
             )
         }
@@ -132,7 +143,7 @@ impl OxeArcadeView {
                         .flex_wrap()
                         .justify_between()
                         .child(label(format!("Speed   {speed} tokens/s"), p.phosphor))
-                        .child(label(format!("First word   {ttft}"), CYAN))
+                        .child(label(format!("First token   {ttft}"), CYAN))
                         .child(
                             col()
                                 .w(px(180.))

@@ -309,6 +309,14 @@ mod alignment {
         assert!(
             plan.contains("auto") && plan.contains("fallback") && plan.contains("Helper helper")
         );
+        assert!(matches!(
+            link(&json!({"transport":"relay"}), &Json::Null),
+            Link::Relay
+        ));
+        assert!(matches!(
+            link(&json!({"transport":"direct"}), &Json::Null),
+            Link::Direct
+        ));
         let helper = json!({"name":"worker","healthy":true});
         let streaming = json!({"last_decision":"streaming","helper_node":"worker"});
         assert!(matches!(link(&helper, &streaming), Link::Streaming));

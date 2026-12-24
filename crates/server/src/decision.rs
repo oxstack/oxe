@@ -293,7 +293,13 @@ fn text(mode: Mode, backend: Option<&str>, evaluated: u64, generated: u64, reuse
     let (name, code, stages): (_, _, &[Stage]) = match backend {
         Some("cpu" | "CPU") => ("cpu", 1, &[Stage::Cpu]),
         Some("npu" | "Hexagon NPU prefill") => ("npu", 2, &[Stage::Npu]),
-        Some("gpu" | "Metal prefill") => ("gpu", 3, &[Stage::Gpu]),
+        Some("gpu" | "Metal prefill" | "Vulkan") => ("gpu", 3, &[Stage::Gpu]),
+        Some("Hexagon NPU prefill + Adreno") => ("hybrid", 4, &[Stage::Npu, Stage::Gpu]),
+        Some("CPU + Adreno" | "Hexagon emulator + Adreno") => {
+            ("hybrid", 4, &[Stage::Cpu, Stage::Gpu])
+        }
+        // Emulation executes on the host, without a DSP dispatch.
+        Some(name) if name.starts_with("Hexagon emulator") => ("cpu", 1, &[Stage::Cpu]),
         Some("hybrid") => ("hybrid", 4, &[]),
         _ => ("unknown", 0, &[]),
     };
@@ -696,5 +702,21 @@ mod tests {
         }));
         sup.push(text(Mode::Turbo, Some("gpu"), 4, 4, 0));
         assert_eq!(sup.snapshot(16, 0)["count"], 1);
+    }
+}
+
+#[test]
+fn runtime_backend_labels_are_accounted_for() {
+    for (label, expected) in [
+        ("Vulkan", "gpu"),
+        ("CPU + Adreno", "hybrid"),
+        ("Hexagon NPU prefill + Adreno", "hybrid"),
+        ("Hexagon emulator", "cpu"),
+        ("Hexagon emulator + Adreno", "hybrid"),
+    ] {
+        assert_eq!(
+            text(Mode::Strict, Some(label), 1, 1, 0)["backend"],
+            expected
+        );
     }
 }

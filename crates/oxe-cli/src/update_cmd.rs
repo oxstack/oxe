@@ -806,6 +806,10 @@ pub fn run(args: &[String]) -> Result<()> {
         eprintln!("Warning: trusting a custom release source for downloads and checksums");
     }
     let exe = env::current_exe()?.canonicalize()?;
+    #[cfg(target_os = "linux")]
+    if !check && update_path::linux_arcade_cli(&exe) {
+        return Err(update_path::BUNDLE_GUIDANCE.into());
+    }
     if cfg!(target_os = "macos") && arcade_cli(&exe) {
         let guidance = "Update this bundled CLI from OXE Arcade → Settings → Install & Restart";
         if !check {
