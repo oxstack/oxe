@@ -317,7 +317,7 @@ static unsigned stream_wait_spins(void) {
     unsigned v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (v) return v;
     const char *env = getenv("OXN_WAIT_SPINS");
-    unsigned parsed = 64;
+    unsigned parsed = 4096;
     if (env && *env) {
         char *end = NULL;
         unsigned long raw = strtoul(env, &end, 10);

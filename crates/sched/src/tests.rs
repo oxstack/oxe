@@ -640,3 +640,26 @@ fn cluster_quorums_follow_active_prefix() {
     // Ten team joins and two full-team jobs with 64 phases each.
     assert_eq!(pool.barrier_episodes(), 138);
 }
+
+#[test]
+fn partial_teams_reuse_odd_phase_sense() {
+    let pool = Pool::new(&test_cpus(12), Duration::ZERO).unwrap();
+    let slots: [AtomicUsize; 12] = Default::default();
+    let errors = AtomicUsize::new(0);
+    for round in 1..=128 {
+        for active in [10, 11] {
+            pool.run_active(active, |ctx| {
+                let value = round * 12 + active;
+                slots[ctx.tid].store(value, Relaxed);
+                ctx.barrier();
+                if slots[..active].iter().any(|x| x.load(Relaxed) != value) {
+                    errors.fetch_add(1, Relaxed);
+                }
+            });
+        }
+    }
+    assert_eq!(errors.load(Relaxed), 0);
+    for active in [10, 11] {
+        assert_eq!(pool.shared.prefixes[active - 1].episodes(), 128);
+    }
+}

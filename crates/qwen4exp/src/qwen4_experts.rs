@@ -2504,6 +2504,30 @@ struct SpinBarrier {
     gen: Line<AtomicU32>,
     waiters: Line<AtomicU32>,
 }
+#[test]
+fn expert_barrier_wrap_and_park() {
+    let barrier = SpinBarrier::default();
+    barrier.gen.store(u32::MAX - 1, Relaxed);
+    let slots: [AtomicU32; 11] = Default::default();
+    for nth in [11, 10, 11] {
+        std::thread::scope(|scope| {
+            for tid in 0..nth {
+                let (b, slots) = (&barrier, &slots);
+                scope.spawn(move || {
+                    for round in 1..=128 {
+                        slots[tid].store(round, Relaxed);
+                        b.wait_park(nth, 0);
+                        let published = slots[..nth].iter().all(|s| s.load(Relaxed) == round);
+                        b.wait(nth);
+                        assert!(published);
+                    }
+                });
+            }
+        });
+        assert_eq!(barrier.waiters.load(Relaxed), 0);
+    }
+}
+
 impl SpinBarrier {
     #[inline]
     fn finish_arrive(&self, g: u32) {
@@ -2576,7 +2600,15 @@ impl SpinBarrier {
 
     #[inline]
     fn wait(&self, nth: usize) {
-        self.wait_park(nth, 2048);
+        static SPINS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let spins = *SPINS.get_or_init(|| {
+            std::env::var("OXE_QWEN4_SPINS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v| v <= 65536)
+                .unwrap_or(2048)
+        });
+        self.wait_park(nth, spins);
     }
 }
 
@@ -4386,7 +4418,7 @@ impl Qwen4Experts {
             .spawn(move || {
                 // The inherited mask may contain only the spawning compute worker.
                 #[cfg(target_os = "linux")]
-                let _ = sched::pin_current_thread(0);
+                sched::pin_helper(1);
                 // SAFETY: `exp` is heap-pinned in `Box<Qwen4Experts>` and `Drop`/`stop_prewarm`
                 // joins this thread before freeing any field of `Qwen4Experts`.
                 let this = unsafe { &*(exp_addr as *const Qwen4Experts) };
@@ -5450,11 +5482,8 @@ impl Qwen4Experts {
             spins += 1;
             if spins < 64 {
                 std::hint::spin_loop();
-            } else if spins < 80 {
-                // Yield briefly so the io_uring worker can complete imminent reads on 8-core CPUs.
-                std::thread::yield_now();
             } else {
-                std::thread::sleep(std::time::Duration::from_micros(20));
+                std::thread::yield_now();
                 if spins.is_multiple_of(64) && t0.elapsed() > WAIT_TIMEOUT {
                     panic!("qwen4_experts: timed out waiting for expert read");
                 }
@@ -7209,6 +7238,7 @@ impl Qwen4Experts {
                     npu.record_moe_zero_copy_experts(w.locals.len().saturating_sub(staged) as u64);
                 }
                 Err(e) => {
+                    npu.moe_wait_failures.fetch_add(1, Relaxed);
                     eprintln!("qwen4-npu: MoE wave {idx} wait fallback: {e}");
                     w.failed.store(true, Release);
                     let sess = st.w.session as usize;
@@ -7239,6 +7269,9 @@ impl Qwen4Experts {
                     c.dst_nb1,
                     c.dst_nb2,
                 ) {
+                    (&*self.npu.unwrap())
+                        .moe_unpack_failures
+                        .fetch_add(1, Relaxed);
                     w.failed.store(true, Release);
                 }
             }
@@ -7246,6 +7279,9 @@ impl Qwen4Experts {
         self.barrier.wait(nth);
         if w.failed.load(Acquire) {
             if ith == 0 {
+                // Finish the graph collectively. The engine rejects its KV
+                // and logits after all outstanding device work has drained.
+                (&*self.npu.unwrap()).moe_cpu_retries.fetch_add(1, Release);
                 eprintln!("qwen4-npu: recomputing MoE wave {idx} on CPU");
             }
             let entries = &sh.b_wave_entries[group % 2];

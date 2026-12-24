@@ -1724,7 +1724,8 @@ pub(crate) fn classify_adreno_x1_85_from_dt_compatible(compat: &str) -> Option<b
     None
 }
 
-/// True when this host has a 6-SP+ high-throughput Adreno GPU (12-core Snapdragon X Elite
+/// Select the wide split only above eight workers, even on X1-85.
+/// The eight-worker team uses the measured narrow split (Snapdragon X Elite
 /// Adreno X1-85 or newer), detected once from `/proc/device-tree/compatible` (`qcom,x1e*` vs
 /// `qcom,x1p*`) with fallback to `nth > 8` when device-tree metadata is unavailable.
 #[cfg(target_os = "linux")]
@@ -1736,7 +1737,7 @@ pub fn is_adreno_x1_85_host(nth: usize) -> bool {
         let text = String::from_utf8_lossy(&bytes);
         classify_adreno_x1_85_from_dt_compatible(&text)
     });
-    dt.unwrap_or(nth > 8)
+    nth > 8 && dt.unwrap_or(true)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -19131,14 +19132,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn known_adreno_host_keeps_its_split_when_workers_change() {
+    fn known_adreno_host_requires_wide_team_for_wide_split() {
         let Ok(dt) = std::fs::read("/proc/device-tree/compatible") else {
             return;
         };
         if let Some(elite) = classify_adreno_x1_85_from_dt_compatible(&String::from_utf8_lossy(&dt))
         {
             for nth in 8..=12 {
-                assert_eq!(is_adreno_x1_85_host(nth), elite);
+                assert_eq!(is_adreno_x1_85_host(nth), nth > 8 && elite);
             }
         }
     }

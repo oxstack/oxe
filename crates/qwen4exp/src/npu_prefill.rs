@@ -1790,6 +1790,9 @@ pub struct Qwen4NpuPrefill {
     calls: AtomicU64,
     rows: AtomicU64,
     moe_calls: AtomicU64,
+    pub(crate) moe_cpu_retries: AtomicU64,
+    pub(crate) moe_wait_failures: AtomicU64,
+    pub(crate) moe_unpack_failures: AtomicU64,
     moe_experts: AtomicU64,
     moe_zero_copy_experts: AtomicU64,
     qsa_attn: QsaAttnState,
@@ -2787,6 +2790,9 @@ impl Qwen4NpuPrefill {
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn,
@@ -2964,7 +2970,7 @@ impl Qwen4NpuPrefill {
             .name("qwen4-npu-rpc".into())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
-                let _ = sched::pin_current_thread(0);
+                sched::pin_helper(0);
                 loop {
                 enum Work {
                     Dense(AsyncDenseJob),
@@ -3971,6 +3977,29 @@ impl Qwen4NpuPrefill {
         }
     }
 
+    pub fn moe_failure_counts(&self) -> (u64, u64, u64) {
+        (
+            self.moe_cpu_retries.load(Ordering::Acquire),
+            self.moe_wait_failures.load(Ordering::Relaxed),
+            self.moe_unpack_failures.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Once a device wave has been recomputed on CPU, the graph no
+    /// longer represents the persisted device arithmetic identity.
+    pub fn check_moe_arithmetic(&self) -> Result<(), String> {
+        let retries = self.moe_cpu_retries.load(Ordering::Acquire);
+        if retries == 0 {
+            return Ok(());
+        }
+        self.latch_fail_and_release();
+        Err(format!(
+            "qwen4-npu: rejecting mixed arithmetic, restart engine: moe_cpu_retries={retries} moe_wait_failures={} moe_unpack_failures={}",
+            self.moe_wait_failures.load(Ordering::Relaxed),
+            self.moe_unpack_failures.load(Ordering::Relaxed)
+        ))
+    }
+
     pub fn record_moe_experts(&self, n: u64) {
         self.moe_experts.fetch_add(n, Ordering::Relaxed);
     }
@@ -4444,6 +4473,9 @@ impl Qwen4NpuPrefill {
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState::default(),
@@ -4562,6 +4594,9 @@ impl Qwen4NpuPrefill {
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState::default(),
@@ -7967,6 +8002,9 @@ mod tests {
             w8a8_cfg: oxn::wfmt::W8a8Config::default(),
             shexp_w8a8_swiglu: false,
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState::default(),
@@ -8110,6 +8148,17 @@ mod tests {
             }
         });
         assert!(npu.failed.load(Ordering::Acquire));
+        assert_eq!(npu.moe_failure_counts(), (0, 0, 0));
+        npu.moe_unpack_failures.fetch_add(2, Ordering::Relaxed);
+        npu.moe_wait_failures.fetch_add(1, Ordering::Relaxed);
+        npu.moe_cpu_retries.fetch_add(2, Ordering::Release);
+        assert_eq!(npu.moe_failure_counts(), (2, 1, 2));
+        for _ in 0..2 {
+            assert!(npu
+                .check_moe_arithmetic()
+                .unwrap_err()
+                .contains("moe_cpu_retries=2"));
+        }
     }
 
     #[test]
@@ -8276,6 +8325,9 @@ mod tests {
                 calls: AtomicU64::new(0),
                 rows: AtomicU64::new(0),
                 moe_calls: AtomicU64::new(0),
+                moe_cpu_retries: AtomicU64::new(0),
+                moe_wait_failures: AtomicU64::new(0),
+                moe_unpack_failures: AtomicU64::new(0),
                 moe_experts: AtomicU64::new(0),
                 moe_zero_copy_experts: AtomicU64::new(0),
                 qsa_attn: QsaAttnState::default(),
@@ -8468,6 +8520,9 @@ mod tests {
             w8a8_cfg: oxn::wfmt::W8a8Config::default(),
             shexp_w8a8_swiglu: false,
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState::default(),
@@ -8736,6 +8791,9 @@ mod tests {
                 w8a8_cfg: oxn::wfmt::W8a8Config::default(),
                 shexp_w8a8_swiglu: false,
                 moe_calls: AtomicU64::new(0),
+                moe_cpu_retries: AtomicU64::new(0),
+                moe_wait_failures: AtomicU64::new(0),
+                moe_unpack_failures: AtomicU64::new(0),
                 moe_experts: AtomicU64::new(0),
                 moe_zero_copy_experts: AtomicU64::new(0),
                 qsa_attn: QsaAttnState::default(),
@@ -9121,6 +9179,9 @@ mod tests {
                 w8a8_cfg: oxn::wfmt::W8a8Config::default(),
                 shexp_w8a8_swiglu: false,
                 moe_calls: AtomicU64::new(0),
+                moe_cpu_retries: AtomicU64::new(0),
+                moe_wait_failures: AtomicU64::new(0),
+                moe_unpack_failures: AtomicU64::new(0),
                 moe_experts: AtomicU64::new(0),
                 moe_zero_copy_experts: AtomicU64::new(0),
                 qsa_attn: QsaAttnState::default(),
@@ -10172,6 +10233,9 @@ mod tests {
                 calls: AtomicU64::new(0),
                 rows: AtomicU64::new(0),
                 moe_calls: AtomicU64::new(0),
+                moe_cpu_retries: AtomicU64::new(0),
+                moe_wait_failures: AtomicU64::new(0),
+                moe_unpack_failures: AtomicU64::new(0),
                 moe_experts: AtomicU64::new(0),
                 moe_zero_copy_experts: AtomicU64::new(0),
                 qsa_attn: QsaAttnState::default(),
@@ -10679,6 +10743,9 @@ mod tests {
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState::default(),
@@ -11002,6 +11069,9 @@ mod tests {
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState::default(),
@@ -11514,6 +11584,9 @@ mod tests {
                 calls: AtomicU64::new(0),
                 rows: AtomicU64::new(0),
                 moe_calls: AtomicU64::new(0),
+                moe_cpu_retries: AtomicU64::new(0),
+                moe_wait_failures: AtomicU64::new(0),
+                moe_unpack_failures: AtomicU64::new(0),
                 moe_experts: AtomicU64::new(0),
                 moe_zero_copy_experts: AtomicU64::new(0),
                 qsa_attn: QsaAttnState::default(),
@@ -11806,6 +11879,9 @@ mod tests {
                 calls: AtomicU64::new(0),
                 rows: AtomicU64::new(0),
                 moe_calls: AtomicU64::new(0),
+                moe_cpu_retries: AtomicU64::new(0),
+                moe_wait_failures: AtomicU64::new(0),
+                moe_unpack_failures: AtomicU64::new(0),
                 moe_experts: AtomicU64::new(0),
                 moe_zero_copy_experts: AtomicU64::new(0),
                 qsa_attn: QsaAttnState::default(),
@@ -12035,6 +12111,9 @@ mod tests {
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState {
@@ -12323,6 +12402,9 @@ mod tests {
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState {
@@ -12602,6 +12684,9 @@ mod tests {
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState {
@@ -12932,6 +13017,9 @@ mod tests {
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
+            moe_wait_failures: AtomicU64::new(0),
+            moe_unpack_failures: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             qsa_attn: QsaAttnState::default(),
@@ -13160,6 +13248,9 @@ mod tests {
                 calls: AtomicU64::new(0),
                 rows: AtomicU64::new(0),
                 moe_calls: AtomicU64::new(0),
+                moe_cpu_retries: AtomicU64::new(0),
+                moe_wait_failures: AtomicU64::new(0),
+                moe_unpack_failures: AtomicU64::new(0),
                 moe_experts: AtomicU64::new(0),
                 moe_zero_copy_experts: AtomicU64::new(0),
                 qsa_attn: QsaAttnState::default(),

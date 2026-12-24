@@ -357,6 +357,8 @@ struct Shared {
     idle_spin: Duration,
     job: UnsafeCell<Option<JobPtr>>,
     barrier: Barrier,
+    // Partial teams reuse their quorum and terminal sense across dispatches.
+    prefixes: Vec<Barrier>,
     /// Per-thread barrier sense (each slot touched only by its owner).
     senses: Vec<Padded<UnsafeCell<u32>>>,
 }
@@ -398,6 +400,26 @@ pub fn is_apple_silicon() -> bool {
         cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| apple_cpuinfo(&info))
     })
+}
+
+/// Pin a helper inside the inherited mask, preferring unused lanes in
+/// reverse compute order after the first service CPU.
+#[cfg(target_os = "linux")]
+pub fn pin_helper(index: usize) {
+    let allowed = online_allowed_cpus();
+    if let Some(&first) = allowed.first() {
+        let cpu = if index == 0 {
+            first
+        } else {
+            allowed
+                .iter()
+                .rev()
+                .nth(index - 1)
+                .copied()
+                .unwrap_or(first)
+        };
+        let _ = pin_current_thread(cpu);
+    }
 }
 
 /// Preserve sparse affinity masks (e.g. taskset -c 4-7).
@@ -573,6 +595,9 @@ impl Pool {
             idle_spin,
             job: UnsafeCell::new(None),
             barrier: Barrier::new_for_cpus(cpus),
+            prefixes: (1..n)
+                .map(|width| Barrier::new_for_cpus(&cpus[..width]))
+                .collect(),
             senses: (0..n).map(|_| Padded(UnsafeCell::new(0))).collect(),
         });
         let tids: Arc<Vec<AtomicU32>> = Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
@@ -661,14 +686,16 @@ impl Pool {
         if active == self.nthreads() {
             return self.run(job);
         }
-        let barrier = Barrier::new_for_cpus(&self.cpus[..active]);
+        let barrier = &self.shared.prefixes[active - 1];
         self.run(|ctx| {
             if ctx.tid < active {
-                let mut sense = 0;
+                // The outer join orders consecutive jobs. No lane can finish
+                // the first phase until all lanes have sampled this sense.
+                let mut sense = barrier.sense.load(Acquire) & 1;
                 job(&mut Ctx {
                     tid: ctx.tid,
                     nthreads: active,
-                    barrier: &barrier,
+                    barrier,
                     cluster: barrier.cluster(ctx.tid),
                     sense: &mut sense,
                     short_phases: ctx.short_phases,

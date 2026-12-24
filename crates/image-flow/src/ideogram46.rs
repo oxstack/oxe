@@ -256,7 +256,7 @@ impl Sampling<'_> {
             && refs.is_empty()
             && std::env::var("OXE_IDEOGRAM_EARLY_RAS").as_deref() == Ok("1");
         let short_schedule =
-            self.threshold > 0.05 && (4..=6).contains(&self.steps) && self.grid == (32, 32);
+            self.threshold > 0.05 && self.steps == 6 && self.grid == (32, 32) && refs.is_empty();
         let mut state = if short_schedule {
             Cache::with_linear_predictor()
         } else {
@@ -264,12 +264,11 @@ impl Sampling<'_> {
         };
         let threshold = if short_schedule { 0.13 } else { self.threshold };
         for (i, t) in schedule(w * 16, h * 16, self.steps)?.windows(2).enumerate() {
-            let reuse_window = if self.threshold > 0.05 && self.steps <= 6 {
-                i >= 1 && i + 1 < self.steps
+            let limit = if i >= 2 && i + 2 < self.steps {
+                threshold
             } else {
-                i >= 2 && i + 2 < self.steps
+                0.
             };
-            let limit = if reuse_window { threshold } else { 0. };
             let cache = (self.threshold > 0.).then_some((&mut state, limit));
             let v = graph.velocity(self.weights, &ctx, &z, t[0], cache)?;
             if early_ras {

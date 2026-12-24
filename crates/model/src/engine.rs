@@ -13595,7 +13595,7 @@ impl<'a> Engine<'a> {
             } else {
                 orig_sum / s
             };
-            let scale = if k >= 16 {
+            let scale = if k >= 16 && orig_sum > s {
                 ratio.max(1.0).sqrt()
             } else {
                 ratio

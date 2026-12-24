@@ -4508,7 +4508,7 @@ impl Prefill {
             .name("oxe-npu-rpc".into())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
-                let _ = sched::pin_current_thread(0);
+                sched::pin_helper(0);
                 loop {
                     enum Work {
                         Dense(DenseJob),

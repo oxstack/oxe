@@ -4049,7 +4049,14 @@ impl Qwen4Engine {
             threads_batch,
             ctx.executor_cpus(),
         );
-        eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{threads_batch},{threads_prompt}) compute_cpus={:?} dflash2_cpus={:?}",
+        let threads_verify = if matches!(effective_npu_mode, Some("device" | "auto"))
+            && std::env::var("OXE_QWEN4_VERIFY_DECODE_TEAM").as_deref() == Ok("1")
+        {
+            threads
+        } else {
+            threads_batch
+        };
+        eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{threads_verify},{threads_prompt}) compute_cpus={:?} dflash2_cpus={:?}",
             ctx.executor_cpus(), dflash2.as_ref().map_or(&[][..], |df| df.pool.cpus()));
         #[cfg(target_os = "linux")]
         {
@@ -4173,6 +4180,9 @@ impl Qwen4Engine {
             // Metal admission. Keep those persisted continuations separate.
             tag.push_str(":metal-taps-v1");
         }
+        if threads_verify != threads_batch {
+            tag.push_str(&format!(":verify-team={threads_verify}"));
+        }
         if threads_prompt != threads_batch {
             tag.push_str(&format!(":prompt-team={threads_prompt}"));
         }
@@ -4290,7 +4300,7 @@ impl Qwen4Engine {
             pending_next_prefill: None,
             context,
             threads,
-            threads_verify: threads_batch,
+            threads_verify,
             threads_prompt,
             verify_end: context,
             threads_batch,
@@ -4805,7 +4815,12 @@ impl Qwen4Engine {
                     quiet || !last,
                     if last { winner.take() } else { None },
                     rank,
-                )
+                )?;
+                #[cfg(feature = "flash-npu")]
+                if let Some(npu) = &self._npu {
+                    npu.check_moe_arithmetic().map_err(EngineError)?;
+                }
+                Ok(())
             });
         if (result.is_err() || (!quiet && next_hint.is_none())) && self._model.ple_packed_dirty() {
             self.ctx.release_ple_packed();
@@ -8818,6 +8833,15 @@ impl Engine for Qwen4Engine {
     }
 
     fn report_stats(&self) {
+        #[cfg(feature = "flash-npu")]
+        if let Some(npu) = &self._npu {
+            if self.profile_graph.is_some()
+                || std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1")
+            {
+                let (cpu, wait, unpack) = npu.moe_failure_counts();
+                eprintln!("qwen4-npu: moe_calls={} moe_cpu_retries={cpu} moe_wait_failures={wait} moe_unpack_failures={unpack}", npu.moe_calls());
+            }
+        }
         let l = &self.ladder;
         if l.budget > 0 {
             eprintln!("turn_ladder_rungs_stored={} turn_ladder_hits={} turn_ladder_tokens_saved={} turn_ladder_bytes={}",l.stored,l.hits,l.saved,l.bytes);

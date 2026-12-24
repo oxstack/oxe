@@ -1689,18 +1689,6 @@ fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::Fast
             0 if !cfg.turbo => 32_768,
             cap => cap,
         },
-        npu_verify: cfg.npu_verify,
-        fast_loop1_cascade: cfg.loop1_cascade,
-        loop1_skip_head_gap: if cfg.loop1_cascade {
-            if cfg.turbo {
-                1.8
-            } else {
-                2.2
-            }
-        } else {
-            0.0
-        },
-        fast_max_mid_chunks: cfg.fattn_mid_chunks,
         ..model::engine::FastModeV2Config::strict()
     }
 }
@@ -5461,18 +5449,14 @@ HugePages_Total:       0
     }
 
     #[test]
-    fn nanbeige_decode_keeps_verify_and_cascade_settings() {
+    fn nanbeige_decode_only_caps_draft_vocabulary() {
         use crate::engine::FastConfig;
-        for (cfg, cap, skip_gap) in [
-            (FastConfig::default_near_lossless(), 32_768, 2.2),
-            (FastConfig::default_turbo(), 24_576, 1.8),
+        for (cfg, cap) in [
+            (FastConfig::default_near_lossless(), 32_768),
+            (FastConfig::default_turbo(), 24_576),
         ] {
             let mut expected = model::engine::FastModeV2Config::strict();
             expected.fast_vocab_cap = cap;
-            expected.npu_verify = cfg.npu_verify;
-            expected.fast_loop1_cascade = cfg.loop1_cascade;
-            expected.loop1_skip_head_gap = skip_gap;
-            expected.fast_max_mid_chunks = cfg.fattn_mid_chunks;
             assert_eq!(nanbeige_decode_config(cfg), expected);
             let active = nanbeige_decode_config(FastConfig {
                 loop1_deferred: false,

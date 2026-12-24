@@ -69,7 +69,15 @@ struct FuseBarrier {
 
     static inline void spin_pause() {
 #if defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
+        static const bool use_isb = [] {
+            const char * v = std::getenv("OXE_QWEN4_FUSE_ISB");
+            return v && v[0] == '1' && v[1] == 0;
+        }();
+        if (use_isb) {
+            __asm__ __volatile__("isb" ::: "memory");
+        } else {
+            __asm__ __volatile__("yield" ::: "memory");
+        }
 #elif defined(__x86_64__) || defined(__i386__)
         __asm__ __volatile__("pause");
 #endif
@@ -87,9 +95,16 @@ struct FuseBarrier {
     }
 
     inline void wait_generation(uint32_t g) {
+        static const uint32_t cap = []() -> uint32_t {
+            const char * s = std::getenv("OXE_QWEN4_SPINS");
+            if (!s || *s < '0' || *s > '9') return 2048;
+            char * end = nullptr;
+            const auto value = std::strtoul(s, &end, 10);
+            return *end == 0 && value <= 65536 ? uint32_t(value) : 2048u;
+        }();
         uint32_t spins = 0;
         while (gen.load(std::memory_order_acquire) == g) {
-            if (spins < 2048u) {
+            if (spins < cap) {
                 ++spins;
                 spin_pause();
             } else {
