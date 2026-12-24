@@ -1,7 +1,10 @@
 use super::*;
 use std::ffi::{c_char, c_void, CStr};
 
-static ENGINE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// ACLE gives each invocation private ZA state. Only the router needs
+// admission control, to bound simultaneous scratch allocations to ~10 MiB.
+static ROUTERS: [std::sync::Mutex<()>; 8] = [const { std::sync::Mutex::new(()) }; 8];
+
 extern "C" {
     fn oxe_streaming_bytes() -> usize;
     fn oxe_sme_router(
@@ -96,8 +99,6 @@ pub(super) fn run(
     {
         return false;
     }
-    // The lease protects only hardware occupancy. No shared data to poison.
-    let _lease = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     let count = x.nchunks();
     // SAFETY: both ranges contain whole 32-vector tiles. Packed owns eight
     // codes per K step per vector and one scale per chunk. Check the full
@@ -170,7 +171,7 @@ fn smopa_panel() {
 }
 
 /// Full tiles of the F32 router, matching the NEON dot reduction.
-/// Eligible calls wait for the shared streaming engine.
+/// When all scratch slots are busy, wait for a slot on the SME path.
 ///
 /// # Safety
 /// X and W must be contiguous matrices of m and n rows respectively,
@@ -195,9 +196,11 @@ pub unsafe fn router(
     {
         return false;
     }
-    // The lease protects only hardware occupancy. No shared data to poison.
-    let _lease = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    // At most 1.26 MiB for one active process-wide call. ZA transposes
+    let _slot = ROUTERS
+        .iter()
+        .find_map(|slot| slot.try_lock().ok())
+        .unwrap_or_else(|| ROUTERS[0].lock().unwrap_or_else(|e| e.into_inner()));
+    // At most 1.26 MiB per active call. ZA transposes
     // up to 64 weight rows and one 16-token slab, plus two reduction tiles.
     // All scratch is written before it is read.
     let mut work = Vec::<f32>::new();
@@ -236,18 +239,96 @@ fn contending_sme_panels_keep_the_matrix_path() {
     if !enabled() {
         return;
     }
-    let x = Packed::from_f32(&vec![0.125; 32 * 256], 32, 256, 256);
-    let barrier = std::sync::Barrier::new(2);
+    // More callers than router slots. Distinct signed inputs expose a
+    // clobbered ZA tile even when every worker completes successfully.
+    let barrier = std::sync::Barrier::new(12);
     std::thread::scope(|scope| {
-        for _ in 0..2 {
-            scope.spawn(|| {
+        for worker in 0..12 {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let value = (worker as f32 - 5.5) / 16.;
+                let data = vec![value; 32 * 256];
+                let x = Packed::from_f32(&data, 32, 256, 256);
                 let mut y = vec![0.; 32 * 32];
                 barrier.wait();
                 for _ in 0..8 {
                     assert!(run(&x, &x, &(0..4), &(0..4), &mut y, 32, Order::MulAdd));
+                    assert!(y.iter().all(|v| (*v - value * value * 256.).abs() < 1e-4));
+                    y.fill(f32::NAN);
+                    // SAFETY: complete inputs and a private 32 x 32 output.
+                    assert!(unsafe {
+                        router(
+                            data.as_ptr(),
+                            data.as_ptr(),
+                            y.as_mut_ptr(),
+                            32,
+                            32,
+                            32,
+                            256,
+                        )
+                    });
+                    assert!(y.iter().all(|v| *v == value * value * 256.));
+                    y.fill(f32::NAN);
                 }
-                assert!(y.iter().all(|v| (*v - 4.).abs() < 1e-5));
             });
         }
     });
+}
+
+#[test]
+#[ignore = "requires physical SME2 and an idle host"]
+fn sme_contention() {
+    assert!(enabled());
+    for (size, projection) in [(32, false), (128, false), (128, true)] {
+        let data = vec![0.125; size * 256];
+        let x = Packed::from_f32(&data, size, 256, 256);
+        for threads in [1, 2, 4, 8] {
+            let barrier = std::sync::Barrier::new(threads);
+            let elapsed = std::thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for _ in 0..threads {
+                    workers.push(scope.spawn(|| {
+                        let mut y = vec![0.; size * size];
+                        let tiles = 0..size / G;
+                        let mut panel = || {
+                            if projection {
+                                // SAFETY: two complete read-only matrices and a private square output.
+                                assert!(unsafe {
+                                    router(
+                                        data.as_ptr(),
+                                        data.as_ptr(),
+                                        y.as_mut_ptr(),
+                                        size,
+                                        size,
+                                        size,
+                                        256,
+                                    )
+                                });
+                            } else {
+                                assert!(run(&x, &x, &tiles, &tiles, &mut y, size, Order::MulAdd));
+                            }
+                        };
+                        panel();
+                        barrier.wait();
+                        let start = std::time::Instant::now();
+                        for _ in 0..(32768 / threads) {
+                            panel();
+                        }
+                        let elapsed = start.elapsed();
+                        assert!(y.iter().all(|v| (*v - 4.).abs() < 1e-5));
+                        elapsed
+                    }));
+                }
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .max()
+                    .unwrap()
+            });
+            eprintln!(
+                "{projection} {size} {threads} {:.3}",
+                elapsed.as_secs_f64() * 1000.
+            );
+        }
+    }
 }

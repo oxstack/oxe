@@ -16,16 +16,16 @@ inline void klein_project(device const half *x,device const half *w,device Klein
     simdgroup_float8x8 acc[4];
     simdgroup_half8x8 a[2][2],b[2][2];
     for(uint i=0;i<4;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    for(uint h=0;h<=d.x;h+=8) {
-        uint load=(h/8)%2, use=1-load;
-        if(h<d.x) for(uint j=0;j<2;j++) {
-            simdgroup_load(a[load][j],x+(row+j*8)*d.x+h,d.x);
-            simdgroup_load(b[load][j],w+(col+j*8)*d.x+h,d.x,ulong2(0),true);
-        }
-        if(!h) continue;
-        for(uint i=0;i<4;i++)
-            simdgroup_multiply_accumulate(acc[i],a[use][i/2],b[use][i%2],acc[i]);
-        if(Embed) {
+    if(Embed) {
+        for(uint h=0;h<=d.x;h+=8) {
+            uint load=(h/8)%2, use=1-load;
+            if(h<d.x) for(uint j=0;j<2;j++) {
+                simdgroup_load(a[load][j],x+(row+j*8)*d.x+h,d.x);
+                simdgroup_load(b[load][j],w+(col+j*8)*d.x+h,d.x,ulong2(0),true);
+            }
+            if(!h) continue;
+            for(uint i=0;i<4;i++)
+                simdgroup_multiply_accumulate(acc[i],a[use][i/2],b[use][i%2],acc[i]);
             // Preserve the original global j order even off the diagonal.
             simdgroup_half8x8 tail;
             for(uint j=0;j<4;j++) {
@@ -39,6 +39,24 @@ inline void klein_project(device const half *x,device const half *w,device Klein
                     for(uint i=0;i<2;i++)
                         simdgroup_multiply_accumulate(acc[2*i+j%2],a[use][i],tail,acc[2*i+j%2]);
                 }
+            }
+        }
+    } else {
+        // Fixed K is a multiple of 16. Load both stripes into statically
+        // indexed banks, then issue the products in the original K order.
+        for(uint base=0;base<d.x;base+=16) {
+            #pragma unroll
+            for(uint load=0;load<2;load++) {
+                uint h=base+load*8;
+                for(uint j=0;j<2;j++) {
+                    simdgroup_load(a[load][j],x+(row+j*8)*d.x+h,d.x);
+                    simdgroup_load(b[load][j],w+(col+j*8)*d.x+h,d.x,ulong2(0),true);
+                }
+            }
+            #pragma unroll
+            for(uint use=0;use<2;use++) {
+                for(uint i=0;i<4;i++)
+                    simdgroup_multiply_accumulate(acc[i],a[use][i/2],b[use][i%2],acc[i]);
             }
         }
     }

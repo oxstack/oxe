@@ -361,8 +361,9 @@ kernel void mid_flash(device const half *x [[buffer(0)]],device half *y [[buffer
     }
 }
 
-// Four SIMD groups cover disjoint 16x16 quadrants. Ping-pong the two
-// operand banks, loading the next K stripe before consuming this one.
+// Four SIMD groups cover disjoint 16x16 quadrants. The batch validator
+// guarantees K % 16 == 0. Load two stripes before consuming either bank
+// so the compiler can resolve both matrix indices at compile time.
 kernel void pointwise(device const half *x,device const float *w,device half *y,
     constant uint4 &d,device const float *bias,device atomic_uint *bad,
     uint2 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
@@ -372,15 +373,21 @@ kernel void pointwise(device const half *x,device const float *w,device half *y,
     simdgroup_float8x8 acc[4];
     simdgroup_half8x8 a[2][2],b[2][2];
     for(uint i=0;i<4;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    for(uint h=0;h<=d.z;h+=8) {
-        uint load=(h/8)%2, use=1-load;
-        if(h<d.z) for(uint i=0;i<2;i++) {
-            simdgroup_load(a[load][i],x+(row+i*8)*d.z+h,d.z);
-            for(uint e=0;e<2;e++)
-                b[load][i].thread_elements()[e]=half(w[(col+i*8+f.y+e)*d.z+h+f.x]);
+    for(uint base=0;base<d.z;base+=16) {
+        #pragma unroll
+        for(uint load=0;load<2;load++) {
+            uint h=base+load*8;
+            for(uint i=0;i<2;i++) {
+                simdgroup_load(a[load][i],x+(row+i*8)*d.z+h,d.z);
+                for(uint e=0;e<2;e++)
+                    b[load][i].thread_elements()[e]=half(w[(col+i*8+f.y+e)*d.z+h+f.x]);
+            }
         }
-        if(h) for(uint i=0;i<4;i++)
-            simdgroup_multiply_accumulate(acc[i],a[use][i/2],b[use][i%2],acc[i]);
+        #pragma unroll
+        for(uint use=0;use<2;use++) {
+            for(uint i=0;i<4;i++)
+                simdgroup_multiply_accumulate(acc[i],a[use][i/2],b[use][i%2],acc[i]);
+        }
     }
     for(uint i=0;i<4;i++) for(uint e=0;e<2;e++) {
         uint c=col+i%2*8+f.y+e;
@@ -420,14 +427,20 @@ kernel void win_product(device const half *x,device const half *w,device half *y
     simdgroup_float8x8 acc[4];
     simdgroup_half8x8 a[2][2],b[2][2];
     for(uint i=0;i<4;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    for(uint h=0;h<=d.z;h+=8) {
-        uint load=(h/8)%2, use=1-load;
-        if(h<d.z) for(uint i=0;i<2;i++) {
-            simdgroup_load(a[load][i],x+(row+8*i)*d.z+h,d.z);
-            simdgroup_load(b[load][i],w+(tile.z*d.z+h)*d.w+col+8*i,d.w);
+    for(uint base=0;base<d.z;base+=16) {
+        #pragma unroll
+        for(uint load=0;load<2;load++) {
+            uint h=base+load*8;
+            for(uint i=0;i<2;i++) {
+                simdgroup_load(a[load][i],x+(row+8*i)*d.z+h,d.z);
+                simdgroup_load(b[load][i],w+(tile.z*d.z+h)*d.w+col+8*i,d.w);
+            }
         }
-        if(h) for(uint i=0;i<4;i++)
-            simdgroup_multiply_accumulate(acc[i],a[use][i/2],b[use][i%2],acc[i]);
+        #pragma unroll
+        for(uint use=0;use<2;use++) {
+            for(uint i=0;i<4;i++)
+                simdgroup_multiply_accumulate(acc[i],a[use][i/2],b[use][i%2],acc[i]);
+        }
     }
     uint2 f=image_coords(lane);
     for(uint i=0;i<4;i++) for(uint e=0;e<2;e++)
