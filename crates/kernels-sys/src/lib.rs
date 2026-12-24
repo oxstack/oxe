@@ -849,6 +849,9 @@ impl QType {
     }
     /// Rows interleaved per repacked block (8 for the K-quants, 4 for q8_0_4x8).
     pub const fn nr(self) -> usize {
+        if self.row_major() {
+            return 1;
+        }
         match self {
             QType::Q8_0 => 4,
             _ => 8,

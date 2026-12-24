@@ -28,13 +28,22 @@ mod aarch64 {
         let up = packed.projection();
         let mut scratch = fitq::activation::DenseScratch::new(256, 16).unwrap();
         let mut single = Vec::new();
-        for row in x.chunks_exact(256) {
-            single.extend_from_slice(scratch.project(&up, 0, 16, std::iter::once(row)).unwrap());
+        for row in x.as_chunks::<256>().0 {
+            single.extend_from_slice(
+                scratch
+                    .project(&up, 0, 16, std::iter::once(row.as_slice()))
+                    .unwrap(),
+            );
         }
         for lanes in [1, 4, 8, 16] {
             let before = ALLOCATIONS.with(|n| n.get());
             let out = scratch
-                .project(&up, 0, 16, x[..lanes * 256].chunks_exact(256))
+                .project(
+                    &up,
+                    0,
+                    16,
+                    x.as_chunks::<256>().0[..lanes].iter().map(|r| r.as_slice()),
+                )
                 .unwrap();
             assert_eq!(before, ALLOCATIONS.with(|n| n.get()));
             assert!(out

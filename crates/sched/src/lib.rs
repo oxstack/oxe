@@ -404,23 +404,68 @@ pub fn is_apple_silicon() -> bool {
     })
 }
 
-/// Pin a helper inside the inherited mask, preferring unused lanes in
-/// reverse compute order after the first service CPU.
+/// Compute masks of live server engines, including teams still starting up.
+#[cfg(target_os = "linux")]
+static COMPUTE: std::sync::Mutex<Vec<Arc<[usize]>>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+pub struct ComputeReservation(Arc<[usize]>);
+
+#[cfg(target_os = "linux")]
+impl ComputeReservation {
+    pub fn new(cpus: &[usize]) -> Self {
+        let team = Arc::<[usize]>::from(cpus);
+        COMPUTE.lock().unwrap().push(team.clone());
+        Self(team)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ComputeReservation {
+    fn drop(&mut self) {
+        COMPUTE.lock().unwrap().retain(|t| !Arc::ptr_eq(t, &self.0));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn helper_cpu(allowed: &[usize], teams: &[Arc<[usize]>], index: usize) -> Option<usize> {
+    if teams.is_empty() {
+        return None;
+    }
+    let mut spare: Vec<_> = allowed
+        .iter()
+        .rev()
+        .copied()
+        .filter(|cpu| !teams.iter().any(|team| team.contains(cpu)))
+        .collect();
+    // Leave CPU zero for service work whenever another spare exists.
+    if spare.len() > 1 && spare.last() == Some(&0) {
+        spare.pop();
+    }
+    if spare.is_empty() {
+        None
+    } else {
+        Some(spare[index % spare.len()])
+    }
+}
+
+/// Share spare lanes when necessary. With no spare, leave placement to Linux.
 #[cfg(target_os = "linux")]
 pub fn pin_helper(index: usize) {
-    let allowed = online_allowed_cpus();
-    if let Some(&first) = allowed.first() {
-        let cpu = if index == 0 {
-            first
-        } else {
-            allowed
-                .iter()
-                .rev()
-                .nth(index - 1)
-                .copied()
-                .unwrap_or(first)
-        };
+    if let Some(cpu) = helper_cpu(&online_allowed_cpus(), &COMPUTE.lock().unwrap(), index) {
         let _ = pin_current_thread(cpu);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn helper_respects_compute_and_inherited_masks() {
+    let all: Vec<_> = (0..12).collect();
+    for i in 0..3 {
+        assert_eq!(helper_cpu(&all, &[Arc::from(&all[..11])], i), Some(11));
+        assert_eq!(helper_cpu(&all, &[Arc::from(all.as_slice())], i), None);
+        assert_eq!(helper_cpu(&[0, 4, 8], &[Arc::from([4])], i), Some(8));
+        assert_eq!(helper_cpu(&[4], &[Arc::from([4])], i), None);
     }
 }
 

@@ -802,7 +802,7 @@ impl FastModeV2Config {
             moe_union_budget: 20,
             moe_budget_lane_floor: 4,
             moe_tau_solo: 0.055,
-            moe_k_floor: 8,
+            moe_k_floor: 6,
             npu_verify: true,
             fast_loop1_cascade: true,
             loop1_prune_delta: 1.5,

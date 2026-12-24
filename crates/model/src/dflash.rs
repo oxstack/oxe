@@ -87,8 +87,6 @@ const DSPARK_HOT_VOCAB_MIN_OBS: u64 = 16;
 const MARKOV_TOP_K: usize = 64;
 /// Minimum suffix match length to trigger O(1) SAM fast-path bypass.
 pub const SAM_MIN_MATCH: usize = 6;
-/// Lower suffix match length for `:turbo` SAM copy fast-path bypass.
-pub const SAM_MIN_MATCH_TURBO: usize = 4;
 /// Minimum available continuation tokens after the matched suffix to trigger SAM bypass.
 const SAM_MIN_AVAIL: usize = 4;
 /// Default minimum SAM / N-gram match length merged into unified best-first verify trees

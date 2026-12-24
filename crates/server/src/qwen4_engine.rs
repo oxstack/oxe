@@ -3375,6 +3375,8 @@ fn graph_passes(tokens: &[u32], npu: bool, strict_w4a8: bool) -> std::slice::Chu
 }
 
 pub struct Qwen4Engine {
+    #[cfg(target_os = "linux")]
+    _compute: sched::ComputeReservation,
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
     profile_graph: Option<FgOptions>,
@@ -3833,6 +3835,18 @@ impl Qwen4Engine {
         let (threads, threads_batch) = {
             let available = sched::online_allowed_cpus().len().max(1);
             (threads.min(available), threads_batch.min(available))
+        };
+        #[cfg(target_os = "linux")]
+        let reservation = {
+            let width = threads.max(threads_batch);
+            let compute = team.map(|t| t[..width].to_vec()).unwrap_or_else(|| {
+                qwen4exp::graph::executor_cpus(
+                    Path::new("/sys/devices/system/cpu"),
+                    &sched::online_allowed_cpus(),
+                    width,
+                )
+            });
+            sched::ComputeReservation::new(&compute)
         };
         let use_dflash2 = spec_depth > 0 && draft_model.is_some_and(model::dflash::is_dflash2_gguf);
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
@@ -4362,6 +4376,8 @@ impl Qwen4Engine {
             Some((target.finish(), draft.finish()))
         });
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            _compute: reservation,
             ctx,
             sleeping: false,
             expert_path: path.to_owned(),
@@ -6386,6 +6402,10 @@ impl Qwen4Engine {
                 self.ctx.set_qsa_topk(self.fast_qsa_top_k);
             }
             verified.map_err(EngineError)?;
+            #[cfg(feature = "flash-npu")]
+            if let Some(npu) = &self._npu {
+                npu.check_moe_arithmetic().map_err(EngineError)?;
+            }
             let na = self.ctx.active_lanes().clamp(1, n);
             for i in 0..na {
                 all_am[i] = am[i] as u32;
@@ -7668,6 +7688,10 @@ impl Qwen4Engine {
                 );
             }
             verified.map_err(EngineError)?;
+            #[cfg(feature = "flash-npu")]
+            if let Some(npu) = &self._npu {
+                npu.check_moe_arithmetic().map_err(EngineError)?;
+            }
             self.spec_cost
                 .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
             path_len = walk_candidates(
@@ -7710,6 +7734,10 @@ impl Qwen4Engine {
                 );
             }
             verified.map_err(EngineError)?;
+            #[cfg(feature = "flash-npu")]
+            if let Some(npu) = &self._npu {
+                npu.check_moe_arithmetic().map_err(EngineError)?;
+            }
             if let Some(mean_unique) = self
                 ._experts
                 .as_deref()
@@ -7853,6 +7881,10 @@ impl Qwen4Engine {
             }
             self.ctx.set_verify_survival(&[]);
             verified.map_err(EngineError)?;
+            #[cfg(feature = "flash-npu")]
+            if let Some(npu) = &self._npu {
+                npu.check_moe_arithmetic().map_err(EngineError)?;
+            }
             if let Some(mean_unique) = self
                 ._experts
                 .as_deref()

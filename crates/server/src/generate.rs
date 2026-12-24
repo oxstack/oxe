@@ -4094,6 +4094,7 @@ impl<E: Engine> Worker<E> {
         // output, cache writes or request sampler state cross this boundary.
         if p.fast_mode.is_fast() && !prompt.is_empty() && !p.verify && !p.exactness {
             if !self.shadow.stopped
+                && self.cache.tokens.is_empty()
                 && p.sampling.temperature == 0.
                 && self.trace_logits.is_none()
                 && self.engine.n_vocab() <= 262144
@@ -7881,8 +7882,8 @@ mod v055_ttft_tests {
         assert!(tc.loop1_cascade);
         assert!(tc.loop1_deferred);
         assert_eq!(tc.for_router(8).moe_min_k, 4);
-        assert_eq!(tc.for_router(16).moe_min_k, 8);
-        assert_eq!(fc.for_router(16).moe_min_k, 10);
+        assert_eq!(tc.for_router(16).moe_min_k, 11);
+        assert_eq!(fc.for_router(16).moe_min_k, 12);
         assert!(tc.npu_verify);
         assert!(tc.turbo);
 

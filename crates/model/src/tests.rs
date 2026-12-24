@@ -4894,7 +4894,12 @@ fn mixed_quant_native_gguf() {
                 let mut decoded = [0.; 512];
                 kernels_sys::dequantize_row(q, data, &mut decoded);
                 let mut sum = 0.;
-                for (x, b) in decoded.chunks_exact(256).zip(row.chunks_exact(292)) {
+                for (x, b) in decoded
+                    .as_chunks::<256>()
+                    .0
+                    .iter()
+                    .zip(row.as_chunks::<292>().0)
+                {
                     let scale = f32::from_le_bytes(b[..4].try_into().unwrap()) as f64;
                     for (&v, &y) in x.iter().zip(&b[4..260]) {
                         sum += v as f64 * scale * y as i8 as f64;

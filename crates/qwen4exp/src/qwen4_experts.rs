@@ -7279,6 +7279,14 @@ impl Qwen4Experts {
         self.barrier.wait(nth);
         if w.failed.load(Acquire) {
             if ith == 0 {
+                // Unpack errors can originate on any worker. Invalidate once
+                // after the barrier, before the next wave consults the tags.
+                if let Some(cache) = (&mut *self.sh.get())
+                    .moe_w_caches
+                    .get_mut(st.w.session as usize)
+                {
+                    cache.invalidate();
+                }
                 // Finish the graph collectively. The engine rejects its KV
                 // and logits after all outstanding device work has drained.
                 (&*self.npu.unwrap()).moe_cpu_retries.fetch_add(1, Release);
