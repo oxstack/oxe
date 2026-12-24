@@ -66,6 +66,10 @@ def measure(args, port, log):
         for mode in modes:
             actual = "strict" if mode == "plain" else mode
             for case, prompt in zip(CASES, inputs):
+                if args.focus == "edits" and case == "4k":
+                    continue
+                if args.focus == "long" and case != "4k":
+                    continue
                 result = request(port, "/completion", dict(
                     prompt=prompt, temperature=0, repeat_penalty=1, ignore_eos=True,
                     speculative=mode != "plain", oxe_mode=actual, n_predict=32,
@@ -159,7 +163,11 @@ def main():
     probes = parser.add_mutually_exclusive_group()
     probes.add_argument("--quality", action="store_true")
     probes.add_argument("--shadow", action="store_true")
+    parser.add_argument("--focus", choices=("edits", "long"),
+                        help="Pair diagnostics only. Edits retain prose and code to reset KV.")
     args = parser.parse_args()
+    if args.focus and args.mode != "pair":
+        parser.error("focused diagnostics require pair mode")
     if args.shadow and (args.mode not in ("fast", "turbo") or args.cycles != 1):
         parser.error("shadow requires one fast or turbo visit")
     if args.quality and (args.mode == "pair" or args.cycles != 1):
