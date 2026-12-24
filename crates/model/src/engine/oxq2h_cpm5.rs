@@ -452,11 +452,17 @@ impl super::Engine<'_> {
             if layer.count == 0 {
                 return Err("no routed CPU activations for layer".into());
             }
-            bytes.extend_from_slice(&(layer.samples.len() as u32).to_le_bytes());
-            for x in layer
+            let diag: Vec<f32> = layer
                 .sum
                 .iter()
                 .map(|x| (x / layer.count as f64) as f32)
+                .collect();
+            if diag.iter().any(|v| !v.is_finite() || *v < 0.) || diag.iter().all(|&v| v == 0.) {
+                return Err("invalid calibration Hessian".into());
+            }
+            bytes.extend_from_slice(&(layer.samples.len() as u32).to_le_bytes());
+            for x in diag
+                .into_iter()
                 .chain(layer.samples.iter().copied())
                 .chain(layer.routes.iter().copied())
             {
@@ -466,10 +472,39 @@ impl super::Engine<'_> {
                 bytes.extend_from_slice(&x.to_le_bytes())
             }
         }
-        std::fs::File::create_new(path)
-            .and_then(|mut f| f.write_all(&bytes))
-            .map_err(|e| e.to_string())
+        write_atomic_new(path, &bytes)
     }
+}
+fn write_atomic_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("oxe-tmp");
+    let mut tmp = None;
+    for attempt in 0..64u32 {
+        let candidate = dir.join(format!(".{base}.tmp.{pid}.{attempt}"));
+        match std::fs::File::create_new(&candidate) {
+            Ok(f) => {
+                tmp = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let (tmp_path, mut file) = tmp.ok_or_else(|| "unable to create temporary file".to_string())?;
+    let res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::hard_link(&tmp_path, path));
+    let _ = std::fs::remove_file(&tmp_path);
+    res.map_err(|e| e.to_string())
 }
 struct Layer {
     diag: Vec<f32>,
@@ -500,7 +535,10 @@ fn read_moments(path: &Path, sha: &str) -> Result<Vec<Layer>> {
             .iter()
             .map(|&x| f32::from_le_bytes(x))
             .collect();
-        if h.iter().any(|v| !v.is_finite()) || h[..D].iter().any(|&v| v < 0.) {
+        if h.iter().any(|v| !v.is_finite())
+            || h[..D].iter().any(|&v| v < 0.)
+            || h[..D].iter().all(|&v| v == 0.)
+        {
             return Err("OXH value".into());
         }
         let routes = h.split_off(D + n);

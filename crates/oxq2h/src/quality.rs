@@ -60,6 +60,7 @@ impl Weights<'_> {
             || self.k < 16
             || h.len() != self.k
             || h.iter().any(|&a| !a.is_finite() || a < 0.)
+            || h.iter().all(|&a| a == 0.)
             || !samples.len().is_multiple_of(self.k)
             || !(1..=8).contains(&(samples.len() / self.k))
             || !samples.iter().all(|a| a.is_finite())
