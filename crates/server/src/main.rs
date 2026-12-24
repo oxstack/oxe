@@ -1341,6 +1341,7 @@ fn main() {
         }
         .into();
     }
+    let mut model_arch = None;
     let mut is_nanbeige_looped = false;
     let mut transformer_sam = false;
     let mut tight_mini = None;
@@ -1366,6 +1367,7 @@ fn main() {
                             {
                                 mini_npu = model::npu_prefill::native_multi_pd_eligible(&desc);
                             }
+                            model_arch = Some(desc.arch_kind());
                             tight_mini = model::weights::TightMiniCpm5::detect(&desc, &gguf);
                             transformer_sam = desc.transformer.is_some();
                             is_nanbeige_looped = desc.arch_kind() == model::desc::Arch::Nanbeige
@@ -1928,9 +1930,11 @@ fn main() {
                     }
                     (cpus, pcpus)
                 }
-                (None, None, None) => {
-                    server::tune::automatic(std::path::Path::new(&model), &mut tuned_width)
-                }
+                (None, None, None) => server::tune::automatic_for(
+                    std::path::Path::new(&model),
+                    &mut tuned_width,
+                    model_arch,
+                ),
             };
             // Reuse the quiet eight-core decode team on 12-core W4A8 MiniCPM5
             // hosts. Explicit prefill placement below still takes priority.

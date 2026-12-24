@@ -2576,7 +2576,9 @@ impl SpinBarrier {
 
     #[inline]
     fn wait(&self, nth: usize) {
-        self.wait_park(nth, 2048);
+        // Give short CPU projection phases the original spin budget.
+        // HMX waits call wait_park directly with a much shorter budget.
+        self.wait_park(nth, 4096);
     }
 }
 
@@ -5463,12 +5465,11 @@ impl Qwen4Experts {
             spins += 1;
             if spins < 64 {
                 std::hint::spin_loop();
-            } else if spins < 80 {
-                // Yield briefly so the io_uring worker can complete imminent reads on 8-core CPUs.
-                std::thread::yield_now();
             } else {
-                std::thread::sleep(std::time::Duration::from_micros(20));
-                if spins.is_multiple_of(64) && t0.elapsed() > WAIT_TIMEOUT {
+                // A timer sleep adds wakeup latency to every cold expert. Yield
+                // to the I/O worker and recheck as soon as it releases the CPU.
+                std::thread::yield_now();
+                if spins.is_multiple_of(256) && t0.elapsed() > WAIT_TIMEOUT {
                     panic!("qwen4_experts: timed out waiting for expert read");
                 }
             }
