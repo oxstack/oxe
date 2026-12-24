@@ -1225,7 +1225,7 @@ mod continuous {
             let allocated = || unsafe { oxe_mlx_allocated_bytes() };
             let mut warm = 0;
             let mut winners = Vec::new();
-            for tick in 1..=8 {
+            for (tick, _) in reference[0].iter().enumerate().skip(1) {
                 let start = std::time::Instant::now();
                 let primary = e
                     .chat_decode_output(
