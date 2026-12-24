@@ -140,7 +140,7 @@ def quality_visit(args, port, log):
             ok = False
         check_log(log)
         effective = response["timings"]["mode"]
-        stats = request(port, "/metrics")["shadow_strict"]
+        stats = request(port, "/status")["shadow_strict"]
         print(json.dumps(dict(case=case, requested=args.mode, effective=effective,
                               passed=ok, reason=reason, shadow=stats)), flush=True)
         passed &= ok and effective == args.mode
@@ -203,7 +203,7 @@ def main():
                         prompt="The first time I saw the northern lights, the sky",
                         temperature=0, repeat_penalty=1, speculative=True,
                         oxe_mode=args.mode, cache_prompt=False, n_predict=32))
-                    stats = request(port, "/metrics")["shadow_strict"]
+                    stats = request(port, "/status")["shadow_strict"]
                     print(json.dumps(dict(requested=args.mode, effective=result["timings"]["mode"],
                                           shadow=stats)), flush=True)
                     require(stats["rows"] > 0 and not stats["fallbacks"]
