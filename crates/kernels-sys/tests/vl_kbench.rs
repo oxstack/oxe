@@ -68,7 +68,11 @@ fn weights(ty: QType, rows: usize, k: usize, r: &mut Lcg) -> Vec<u8> {
             }
             QType::Q3K => blk[108..110].copy_from_slice(&d),
             QType::Q6K => blk[208..210].copy_from_slice(&d),
-            QType::Q8_0 => blk[0..2].copy_from_slice(&d),
+            QType::Q2K => {
+                blk[80..82].copy_from_slice(&d);
+                blk[82..84].copy_from_slice(&d);
+            }
+            _ => blk[0..2].copy_from_slice(&d),
         }
     }
     let mut packed = vec![0u8; src.len()];

@@ -273,7 +273,8 @@ fn make_stream(a: &Args, s: &Shards, sidecar: &Path, cfg: &StreamConfig) -> Box<
     st.cache.policy = match a.s("cache-policy", "lfu").as_str() {
         "clock" => Policy::Clock,
         "lfu" => Policy::Lfu,
-        x => die(&format!("--cache-policy {x}: clock|lfu")),
+        "slru" => Policy::Slru,
+        x => die(&format!("--cache-policy {x}: clock|lfu|slru")),
     };
     if a.has("route-trace") {
         st.enable_trace();

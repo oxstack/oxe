@@ -76,6 +76,7 @@ pub(crate) struct Controller {
     // Neural and copy curves are separate at short and long context.
     curves: [[Curve; 2]; 2],
     copy: bool,
+    planner: crate::spec_cost::Planner,
 }
 
 impl Controller {
@@ -92,6 +93,48 @@ impl Controller {
             && std::env::var("OXE_EV_DEPTH").as_deref() == Ok("1")
             && engine.neural_copy_rounds().is_some())
         .then(Box::default)
+    }
+    pub fn plain(&mut self, ms: f64) {
+        self.planner.observe_plain(ms);
+    }
+    pub fn priced<E: crate::engine::Engine>(
+        &mut self,
+        cap: usize,
+        past: usize,
+        engine: &E,
+    ) -> usize {
+        let cap = cap.min(MAX);
+        if cap == 0 {
+            return 0;
+        }
+        if self.planner.probe() {
+            self.planner.rounds += 1;
+            return cap;
+        }
+        let curve = &self.curves[usize::from(past >= 4096)][usize::from(self.copy)];
+        let explore = self.choose(cap, past);
+        if curve.rounds == 0 && self.planner.rounds == 0 {
+            return 0;
+        }
+        if curve.ms[explore - 1] == 0. || curve.rounds.is_multiple_of(12) {
+            return explore;
+        }
+        let mut survival = 1.;
+        let mut expected = 1.;
+        self.planner.choose((0..cap).map(|i| {
+            survival *= if curve.observed[i] {
+                curve.probability[i]
+            } else {
+                0.6
+            };
+            expected += survival;
+            (
+                i + 1,
+                1. + curve.offered[i] * (expected - 1.),
+                curve.ms[i],
+                engine.spec_marginal_ms(i + 1),
+            )
+        }))
     }
     pub fn choose(&self, cap: usize, past: usize) -> usize {
         self.curves[usize::from(past >= 4096)][usize::from(self.copy)].choose(cap)
@@ -114,6 +157,24 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spec_cost_engine_prefers_lower_wall_time() {
+        let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
+        let mut c = Controller::default();
+        assert_eq!(c.priced(7, 0, &engine), 0);
+        c.plain(10.);
+        let curve = &mut c.curves[0][0];
+        curve.rounds = 11;
+        curve.ms[..7].fill(100.);
+        curve.ms[6] = 35.;
+        curve.ms[3] = 21.;
+        curve.observed.fill(true);
+        curve.probability[..7].copy_from_slice(&[1., 1., 0.5, 0.6, 2. / 3., 1., 0.]);
+        curve.offered.fill(1.);
+        assert_eq!(c.priced(7, 0, &engine), 4);
+        c.curves[0][0].ms.fill(100.);
+        assert_eq!(c.priced(7, 0, &engine), 0);
+    }
     #[test]
     fn rejection_censors_suffix_and_short_success_is_not_failure() {
         let mut c = Curve::default();

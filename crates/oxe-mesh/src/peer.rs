@@ -150,13 +150,19 @@ impl Link {
         read(&mut self.io, &mut header, end)?;
         let size = u32::from_le_bytes(header[5..9].try_into()?) as usize;
         let cap = match (client, header[4]) {
+            (false, 9) | (true, 10) => LIMIT,
             (false, 7) | (true, 8) => LIMIT + 25,
             (false, 1) => 12 + 4096 * 4,
             (true, 2) => 64 * 8,
             (false, 4) | (true, 5) => LIMIT + 14,
             _ => return Err("unexpected frame".into()),
         };
-        if &header[..4] != b"OXF1" || size > cap {
+        let magic = if matches!(header[4], 9 | 10) {
+            b"OXF2"
+        } else {
+            b"OXF1"
+        };
+        if &header[..4] != magic || size > cap {
             return Err("frame rejected".into());
         }
         let mut buf = Vec::with_capacity(HEADER + size + 32);
@@ -207,8 +213,12 @@ fn valid_batch(b: &DraftBatch, budget: u32) -> bool {
             .all(|(i, n)| n.parent as usize <= i)
 }
 mod pipeline;
+pub mod prefill;
 pub use pipeline::*;
 pub trait Worker {
+    fn prefill_v2(&mut self, _: Tag, _: prefill::Chunk) -> Result<Vec<f32>> {
+        Err("prefill v2 unavailable".into())
+    }
     /// Invoked once per connection strictly after mutual HMAC authentication succeeds.
     fn on_authenticated(&mut self) -> Result<()> {
         Ok(())
@@ -236,6 +246,7 @@ pub fn serve(io: TcpStream, secret: &[u8], worker: &mut impl Worker) -> Result<(
         link.seq = link.seq.checked_add(1).ok_or("sequence exhausted")?;
         let (tag, msg) = link.receive(false, Instant::now() + IDLE)?;
         let reply = match msg {
+            Frame::PrefillV2(data) => Frame::PrefilledV2(prefill::respond(worker, tag, &data)?),
             Frame::Forward(mut s) => {
                 let logical = Tag {
                     epoch: s.epoch,

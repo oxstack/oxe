@@ -136,6 +136,7 @@ fn oxe_snapshot_glue_and_mtp_driver_resume_exactly_from_the_state_store() {
             hint: None,
             owners: vec![],
             created: 0,
+            access_seq: 0,
             atime: crate::state_store::now_s(),
             n_tokens: 700,
             blocks: blocks.clone(),
