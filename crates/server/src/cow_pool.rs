@@ -245,6 +245,17 @@ impl Pool {
         self.hot = HotCheckpointPool::new(64);
     }
 
+    pub(crate) fn clear_scope(&mut self, matches: &dyn Fn(&str) -> bool) {
+        self.images.retain(|image| {
+            if matches(&image.scope.key.scope_key) {
+                self.hot.invalidate(&image.id);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.images.is_empty()
     }
@@ -542,6 +553,46 @@ mod tests {
         req.splits = &[];
         req.tokens = &[2; 512];
         assert!(!image.matches(&req));
+
+        req.tokens = &tokens;
+        let mut pool = Pool::new();
+        let d = req.digests().unwrap();
+        for scoped in [true, false] {
+            let entry = Image {
+                scope: scope.clone(),
+                tokens: tokens.into(),
+                id: Arc::new(ImageId),
+                digest: d.at(512),
+                ubatch: 64,
+                strict_tail: false,
+                ends: image.ends.clone(),
+                logits: Arc::from([1.]),
+                views: Vec::new(),
+                charge: 1,
+            };
+            let id = Arc::downgrade(&entry.id);
+            assert!(pool
+                .hot
+                .insert(req.identity(), d, 512, None, 1, entry.id.clone()));
+            assert!(pool
+                .hot
+                .restore_to_prefix(req.identity(), d, true)
+                .is_some());
+            pool.images.push_back(entry);
+            if scoped {
+                pool.clear_scope(&|key| key == "other");
+                assert!(!pool.is_empty());
+                pool.clear_scope(&|key| key == "shared");
+            } else {
+                pool.clear();
+            }
+            assert!(pool.is_empty());
+            assert!(id.upgrade().is_none());
+            assert!(pool
+                .hot
+                .restore_to_prefix(req.identity(), d, true)
+                .is_none());
+        }
     }
     #[test]
     fn mixed_kv_long_admission_boundaries() {

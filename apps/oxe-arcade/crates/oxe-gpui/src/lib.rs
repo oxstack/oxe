@@ -331,6 +331,7 @@ fn reference_limit(model: &Json) -> usize {
 #[derive(Default)]
 struct Studio {
     sources: Vec<Source>,
+    mask: Option<std::path::PathBuf>,
     history: Vec<Arc<Image>>,
     magic: usize,
     progress: Option<(u64, u64)>,
@@ -344,6 +345,7 @@ impl Studio {
     }
     fn reuse(&mut self, index: usize) {
         if let Some(image) = self.history.get(index) {
+            self.mask = None;
             let input = Source::Generated(image.clone());
             if self.sources.is_empty() {
                 self.sources.push(input)
@@ -354,11 +356,17 @@ impl Studio {
     }
     fn remove(&mut self, i: usize) {
         if i < self.sources.len() {
+            if i == 0 {
+                self.mask = None;
+            }
             self.sources.remove(i);
         }
     }
     fn earlier(&mut self, i: usize) {
         if i > 0 && i < self.sources.len() {
+            if i == 1 {
+                self.mask = None;
+            }
             self.sources.swap(i - 1, i)
         }
     }
@@ -377,7 +385,9 @@ fn reference_chain_and_limits() {
     let mut studio = Studio::default();
     studio.sources.push(Source::File("canvas.png".into()));
     studio.sources.push(Source::File("ref.png".into()));
+    studio.mask = Some("mask.png".into());
     studio.earlier(1);
+    assert!(studio.mask.is_none());
     assert!(matches!(&studio.sources[0],Source::File(p) if p.ends_with("ref.png")));
     studio.remove(0);
     for i in 0..=5 {
@@ -1096,6 +1106,9 @@ impl OxeArcadeView {
                 self.select_mode(self.mode);
                 let limit = reference_limit(self.selected());
                 self.studio_state.sources.truncate(limit);
+                if limit == 0 {
+                    self.studio_state.mask = None;
+                }
                 if !self.supports_magic() {
                     self.studio_state.magic = 0
                 }
@@ -1351,10 +1364,14 @@ impl OxeArcadeView {
         let http = client::generation_agent();
         self.chat.request = Some(Generation(http.clone()));
         let sources = self.studio_state.sources.clone();
+        let mask = self.studio_state.mask.clone();
         self.work(label, cx, move |tx| {
             let mut payload = payload;
             if path == "images/edits" {
-                payload["image"] = client::references(&sources)?
+                payload["image"] = client::references(&sources)?;
+                if let Some(path) = mask {
+                    payload["mask"] = client::mask_png(&path)?;
+                }
             }
             client::submit_with_agent(&http, &base, master.as_deref(), path, payload, tx)
         });

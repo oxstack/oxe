@@ -3,7 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-tag=${FILE_VERSION:?set FILE_VERSION to the release tag}
+tag=${FILE_VERSION:-v$(awk -F'"' '/^version *=/ {print $2; exit}' "$root/Cargo.toml")}
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]
 [[ $(uname -sm) == "Linux aarch64" ]]
 engine=${1:?pass the matching Linux engine tar.gz}

@@ -205,11 +205,17 @@ pub(super) fn call(
         let response = server
             .http
             .post(format!("{}/v1/{path}", server.base))
+            .config()
+            .http_status_as_error(false)
+            .build()
             .content_type("application/json")
             .send(body.to_string())
             .map_err(|e| e.to_string())?;
         if !response.status().is_success() {
-            return Err("image stream failed".into());
+            return Err(stream_error(
+                response.status().as_u16(),
+                response.into_body().into_reader(),
+            ));
         }
         let mut reader = std::io::BufReader::new(
             response
@@ -253,6 +259,23 @@ pub(super) fn call(
     )
 }
 
+fn stream_error(status: u16, reader: impl std::io::Read) -> String {
+    let mut bytes = Vec::new();
+    if let Err(e) = reader.take(8192).read_to_end(&mut bytes) {
+        return format!("image stream HTTP {status}: {e}");
+    }
+    format!(
+        "image stream HTTP {status}: {}",
+        String::from_utf8_lossy(&bytes)
+    )
+}
+#[test]
+fn stream_status_and_body() {
+    assert_eq!(
+        stream_error(422, &b"invalid mask"[..]),
+        "image stream HTTP 422: invalid mask"
+    );
+}
 fn png_dimensions(png: &[u8]) -> Result<(u32, u32)> {
     const IEND: &[u8; 12] = b"\0\0\0\0IEND\xae\x42\x60\x82";
     // Require signature (8) + IHDR chunk (25) + trailing IEND chunk (12) so
