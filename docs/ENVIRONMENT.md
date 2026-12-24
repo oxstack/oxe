@@ -162,8 +162,8 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 | `OXE_FORGE_DISPATCH` | kernels-sys/src/forge.rs | `off` (default), `auto`, `on` | Read once. Auto requires matching Apple or Oryon build and CPU. On forces supported ARM64 shapes. Overrides legacy OXE_FORGE_KERNELS. | experiment |
 | `OXE_FORGE_KERNELS` | kernels-sys/src/forge.rs | `off` (default), `on` | Opt into exact-shape ARM64 projection kernels. Read once at first projection. | experiment |
 | `OXE_FORGE_PROFILE` | kernels-sys/build.rs | apple, oryon | Build profile, defaults to apple on Darwin and oryon elsewhere. | build |
-| `OXE_FORBID_FALLBACK` | kernels-sys/src/forge.rs | 1 | Fail unsupported projection attempts when Forge is enabled. | experiment |
 | `OXE_HETERO_PREFILL` | model/src/engine.rs | off (default), on | Opt into history-aware DualPipe staging on eligible Vulkan + HMX prefills. Auto attention leaves HMX for projections. Explicit attention modes and device limits still apply. | experiment |
+| `OXE_FORBID_FALLBACK` | kernels-sys/src/forge.rs | 0 (default), 1 | Fail unsupported projection attempts when Forge is enabled. | experiment |
 | `OXE_OXS2_SPECULATOR` | server/src/oxe_engine/advisory.rs | path, unset by default | SHA256-bound advisory L8/L10 head for exclusive target taps and Linux expert prefetch. Turbo updates aggregate token accuracy in the background to gate advisory prefetch. | experiment |
 | `OXE_HYDRA_CALIBRATE` | server/src/oxe_engine/advisory.rs | 1 | Collect layer latency slopes across observed decode widths. Off by default. | experiment |
 | `OXE_MESH_DRAFTER` | server/src/mesh_dispatch.rs | unset or IP and port | Persistent greedy proposal worker for mesh verification. | option |

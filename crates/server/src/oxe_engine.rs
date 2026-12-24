@@ -3662,68 +3662,13 @@ impl Engine for OxeEngine {
                 return;
             }
         }
-        self.set_fast_mode(mode);
+        self.set_fast_mode_inner(mode);
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
-        if let Some(a) = &mut self.advisory {
-            a.calibrate(mode.is_turbo());
+        if !mode.is_fast() {
+            self.clear_copy_state();
         }
-        if !mode.is_fast() && std::env::var_os("OXE_DSPARK_LOG").is_some() {
-            if let Some(d) = &self.dspark {
-                eprintln!(
-                    "DSpark totals: passes={} drafted={} accepted={}",
-                    d.stats.steps, d.stats.drafted, d.stats.accepted
-                );
-            }
-        }
-        if let Some(driver) = &mut self.dflash2 {
-            driver.loop1_deferred = mode.config().is_some_and(|cfg| cfg.loop1_deferred);
-        }
-        match mode {
-            FastMode::Strict => {
-                self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
-            }
-            FastMode::NearLossless(cfg) => {
-                let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
-                let fixed = !cfg.turbo && self.fixed_dspark_target();
-                if fixed {
-                    // A relaxed edge before the first SAM match would make a
-                    // later exact replay depend on which proposals were used.
-                    cfg.relax_delta = 0.;
-                    cfg.moe_min_k = cfg.moe_min_k.max(14);
-                    cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.025);
-                    cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.025);
-                }
-                let mut v2 = if cfg.turbo {
-                    model::engine::FastModeV2Config::turbo()
-                } else {
-                    model::engine::FastModeV2Config::fast()
-                };
-                v2.relax_delta = cfg.relax_delta;
-                v2.gap_lock = cfg.gap_lock;
-                v2.moe_prune_tau = cfg.moe_prune_tau;
-                v2.moe_tau_solo = cfg.moe_prune_tau_solo;
-                if cfg.moe_min_k > 0 {
-                    v2.moe_min_k = cfg.moe_min_k;
-                    v2.moe_k_mid = cfg.moe_min_k;
-                    v2.moe_k_floor = cfg.moe_min_k;
-                }
-                v2.moe_edge_first = cfg.moe_edge_first;
-                v2.moe_edge_last = cfg.moe_edge_last;
-                v2.npu_verify = cfg.npu_verify;
-                v2.fast_loop1_cascade = cfg.loop1_cascade;
-                v2.fast_max_mid_chunks = cfg.fattn_mid_chunks;
-                v2.fast_vocab_cap = cfg.fast_vocab_cap;
-                if fixed {
-                    // A SAM match can arrive inside this round. Keep its
-                    // attention and weight source exact as well as its router.
-                    v2.fast_max_mid_chunks = 0;
-                    v2.npu_verify = false;
-                    v2.allow_oxq3p = false;
-                }
-                self.configure_fast_mode_v2(v2);
-            }
-        }
+        self.set_fast_mode_inner(mode);
     }
     fn set_strict_tokens(&mut self, ids: &[u32]) {
         self.configure_strict_tokens(ids);
@@ -3751,6 +3696,7 @@ impl Engine for OxeEngine {
         if let Some(a) = &mut self.advisory {
             a.reset();
         }
+        self.clear_copy_state();
         self.eng.detach_prefix();
         self.ws_last_step = None;
         if self.sam_scope.is_some() {
@@ -4088,6 +4034,7 @@ impl Engine for OxeEngine {
                 "restore of a snapshot ahead of the current position".into(),
             ));
         }
+        self.clear_copy_state();
         self.ws_last_step = None;
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
@@ -5851,6 +5798,78 @@ mod npu_tests {
 #[cfg(all(test, target_arch = "aarch64"))]
 #[path = "tests_sampled_tree.rs"]
 mod tests_sampled_tree;
+
+impl OxeEngine {
+    fn clear_copy_state(&mut self) {
+        self.turbo_copy = None;
+        self.copy_rows = 0;
+        self.copy_end = None;
+        self.copy_budget = 64;
+        self.copy_horizon = Default::default();
+    }
+
+    fn set_fast_mode_inner(&mut self, mode: FastMode) {
+        if let Some(a) = &mut self.advisory {
+            a.calibrate(mode.is_turbo());
+        }
+        if !mode.is_fast() && std::env::var_os("OXE_DSPARK_LOG").is_some() {
+            if let Some(d) = &self.dspark {
+                eprintln!(
+                    "DSpark totals: passes={} drafted={} accepted={}",
+                    d.stats.steps, d.stats.drafted, d.stats.accepted
+                );
+            }
+        }
+        if let Some(driver) = &mut self.dflash2 {
+            driver.loop1_deferred = mode.config().is_some_and(|cfg| cfg.loop1_deferred);
+        }
+        match mode {
+            FastMode::Strict => {
+                self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
+            }
+            FastMode::NearLossless(cfg) => {
+                let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
+                let fixed = !cfg.turbo && self.fixed_dspark_target();
+                if fixed {
+                    // A relaxed edge before the first SAM match would make a
+                    // later exact replay depend on which proposals were used.
+                    cfg.relax_delta = 0.;
+                    cfg.moe_min_k = cfg.moe_min_k.max(14);
+                    cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.025);
+                    cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.025);
+                }
+                let mut v2 = if cfg.turbo {
+                    model::engine::FastModeV2Config::turbo()
+                } else {
+                    model::engine::FastModeV2Config::fast()
+                };
+                v2.relax_delta = cfg.relax_delta;
+                v2.gap_lock = cfg.gap_lock;
+                v2.moe_prune_tau = cfg.moe_prune_tau;
+                v2.moe_tau_solo = cfg.moe_prune_tau_solo;
+                if cfg.moe_min_k > 0 {
+                    v2.moe_min_k = cfg.moe_min_k;
+                    v2.moe_k_mid = cfg.moe_min_k;
+                    v2.moe_k_floor = cfg.moe_min_k;
+                }
+                v2.moe_edge_first = cfg.moe_edge_first;
+                v2.moe_edge_last = cfg.moe_edge_last;
+                v2.npu_verify = cfg.npu_verify;
+                v2.fast_loop1_cascade = cfg.loop1_cascade;
+                v2.fast_max_mid_chunks = cfg.fattn_mid_chunks;
+                v2.fast_vocab_cap = cfg.fast_vocab_cap;
+                if fixed {
+                    // A SAM match can arrive inside this round. Keep its
+                    // attention and weight source exact as well as its router.
+                    v2.fast_max_mid_chunks = 0;
+                    v2.npu_verify = false;
+                    v2.allow_oxq3p = false;
+                }
+                self.configure_fast_mode_v2(v2);
+            }
+        }
+    }
+}
 
 #[cfg(all(test, target_arch = "aarch64"))]
 #[path = "tests_horizon.rs"]
