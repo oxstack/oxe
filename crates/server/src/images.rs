@@ -53,6 +53,22 @@ impl Service {
         }
     }
 
+    fn models_response(&self) -> Reply {
+        let edit = matches!(self.manifest, Manifest::Ideogram { .. });
+        let capabilities = image_flow::images::capabilities(edit, self.manifest.is_declarative());
+        let data: Vec<_> = self
+            .models
+            .iter()
+            .map(|(id, mode)| {
+                json!({
+                    "id":id, "object":"model", "kind":"image", "created":0, "owned_by":"local",
+                    "mode":mode, "supports_edit":edit, "capabilities":capabilities
+                })
+            })
+            .collect();
+        response(200, json!({"object":"list","data":data}))
+    }
+
     async fn answer(self: Arc<Self>, req: Request<Incoming>) -> Reply {
         let path = req.uri().path();
         if let Err((status, msg)) = self
@@ -70,12 +86,7 @@ impl Service {
                 return response(code, value);
             }
             ("GET", "/health" | "/v1/health") => return response(200, json!({"status":"ok"})),
-            ("GET", "/v1/models" | "/models") => {
-                return response(
-                    200,
-                    json!({"object":"list","data":self.models.iter().map(|(id,_)|json!({"id":id,"object":"model","kind":"image","created":0,"owned_by":"local"})).collect::<Vec<_>>()}),
-                )
-            }
+            ("GET", "/v1/models" | "/models") => return self.models_response(),
             ("POST", "/v1/images/generations") => false,
             ("POST", "/v1/images/edits") => true,
             _ => return error(404, "unknown image route"),

@@ -124,9 +124,12 @@ model="{root}/image.json"
                 break
             except ConnectionRefusedError:
                 time.sleep(0.05)
+        caps = next(m["capabilities"] for m in request("models")["data"] if m["id"] == "ideogram")
+        assert caps["edit"] and caps["max_references"] == 4 and caps["max_side"] == 4096
+        assert "16:9" in caps["presets"]
         assert {"art", "art:strict", "art:fast", "art:turbo", "chat"} <= ids
-        assert not {"chat:fast", "chat:turbo"} & ids
-        assert "chat:strict" not in ids and "reference:fast" not in ids
+        assert "chat:fast" in ids and "chat:turbo" not in ids
+        assert "chat:strict" not in ids and "reference:fast" in ids
         assert {"reference", "reference:strict", "reference:turbo"} <= ids
         # The supervisor must never forward internal child controls.
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -164,6 +167,28 @@ model="{root}/image.json"
         strict = png(request(gen, dict(job, model="art:strict")), "strict")
         assert png(request(gen, dict(job, model="reference")), "strict") == strict
         ref = base64.b64encode(raw).decode()
+        request(edit, dict(job, image=ref, images=[ref]), status=400)
+        request(edit, dict(job, images=[{"image_url": "https://example.invalid/ref.png"}]), status=400)
+        job2 = dict(job, model="art:strict", size="auto", snapback=False)
+        other = png(request(gen, dict(job, seed=42)), "fast")
+        assert other != raw
+        second = base64.b64encode(other).decode()
+        pair = request(edit, dict(job2, images=[{"image_url": "data:image/png;base64," + ref}, {"b64_json": second}]))
+        meta = pair["oxe"]
+        assert (meta["width"], meta["height"], meta["seed"], meta["mode"]) == (256, 256, 17, "strict")
+        assert "reference_cache_hits" in meta and meta["timings"]["total_ms"] >= 0
+        assert pair["data"] == request(edit, dict(job2, image=[ref, second]))["data"]
+        parts = [("image", raw), ("image[]", other)] + [
+            (k, str(v).lower().encode()) for k, v in job2.items()]
+        form = b"".join(b'--abc\r\nContent-Disposition: form-data; name="' + k.encode() +
+                        b'"\r\n\r\n' + v + b"\r\n" for k, v in parts)
+        assert pair["data"] == request(edit, form + b"--abc--\r\n", "multipart/form-data; boundary=abc")["data"]
+        (root / "first.png").write_bytes(raw)
+        (root / "second.png").write_bytes(other)
+        subprocess.run([process.args[0], "image", "--listen", f"127.0.0.1:{port}", "art:strict",
+                        "blue", root / "edit.png", "--image", root / "first.png", "--image", root / "second.png"],
+                       env=dict(os.environ, HOME=str(root)), check=True, timeout=60)
+        assert (root / "edit.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         png(request(edit, dict(job, model="art:fast", image=[ref], snapback=False)), "fast")
         body = b""
         for name, value in [("image[]", raw), ("prompt", b"red"), ("steps", b"1"), ("model", b"art:turbo")]:
