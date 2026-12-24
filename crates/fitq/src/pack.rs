@@ -609,7 +609,7 @@ mod tests {
         out
     }
     fn softmax(x: &[f64], j: usize) -> Vec<f64> {
-        let mut y: Vec<_> = x.chunks_exact(128).map(|r| r[j].exp()).collect();
+        let mut y: Vec<_> = x.as_chunks::<128>().0.iter().map(|r| r[j].exp()).collect();
         let sum = y.iter().sum::<f64>();
         for v in &mut y {
             *v /= sum;
@@ -631,8 +631,8 @@ mod tests {
             let mut kl = 0.;
             let mut signal = 0.;
             let mut error = 0.;
-            for j in 0..128 {
-                let weight = h[j] as f64;
+            for (j, &hj) in h.iter().enumerate() {
+                let weight = hj as f64;
                 for (a, b) in softmax(&original, j).iter().zip(softmax(&x, j)) {
                     kl += weight * a * (a / b).ln();
                 }
@@ -767,7 +767,7 @@ mod tests {
             p.projection().project(&[a], &mut y, Backend::Sdot).unwrap();
             p.projection().project(&[a], &mut z, Backend::I8mm).unwrap();
             assert_eq!(y.map(f32::to_bits), z.map(f32::to_bits));
-            for (row, v) in decode(&p).chunks_exact(128).zip(y) {
+            for (row, v) in decode(&p).as_chunks::<128>().0.iter().zip(y) {
                 let expected = row
                     .iter()
                     .zip(a.q)
