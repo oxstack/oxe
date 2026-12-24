@@ -2065,9 +2065,16 @@ impl OxeEngine {
                 && rows > 16
                 && cfg!(target_os = "linux");
             let live = if ramp && live_turbo && d.sam.len() == p {
+                // An adjacent live match can point at a different occurrence.
+                // Require evidence for the wider continuation on short edits.
+                let min_match = if locked && p < 256 && is_linux_m2() {
+                    live_min_match.max(rows.min(16))
+                } else {
+                    live_min_match
+                };
                 d.sam.try_draft_with_match_len(
                     token,
-                    live_min_match,
+                    min_match,
                     4,
                     if wide { rows - 1 } else { sam_k_max },
                     &mut self.ws_sam_draft_buf,
