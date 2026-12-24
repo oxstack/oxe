@@ -145,3 +145,32 @@ fn mixed_stream_and_corrupt_ans_header() {
         p[offset] = saved;
     }
 }
+
+#[test]
+fn entropy_only_formats_exclude_alignment_padding() {
+    for (id, row, bytes) in [(13u32, 256u64, 176), (20, 32, 18), (23, 256, 136)] {
+        let mut data = b"GGUF".to_vec();
+        data.extend(3u32.to_le_bytes());
+        data.extend(1u64.to_le_bytes());
+        data.extend(0u64.to_le_bytes().repeat(2));
+        data.extend(1u32.to_le_bytes());
+        let dim = data.len();
+        data.extend(row.to_le_bytes());
+        data.extend(id.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        data.resize(data.len().next_multiple_of(32), 0);
+        data.extend([0, 1].repeat(bytes / 2));
+        data.extend([255; 17]);
+        let stats = measure(&mut Cursor::new(&data), 1, |_, s| {
+            assert_eq!(s.scanned, bytes as u64);
+            assert_eq!(s.raw, s.packed);
+            assert_eq!(s.entropy_bits, bytes as f64);
+        })
+        .unwrap();
+        assert_eq!(stats.scanned, bytes as u64);
+        assert_eq!(stats.decoded, 0);
+        assert_eq!(stats.packed, data.len() as u64);
+        data[dim..dim + 8].copy_from_slice(&(row - 1).to_le_bytes());
+        assert!(measure(&mut Cursor::new(data), 1, |_, _| {}).is_err());
+    }
+}

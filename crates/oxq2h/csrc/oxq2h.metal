@@ -79,6 +79,9 @@ kernel void oxq2h_pack(device const Block *x, device const float *initial, devic
                        device float *fit, constant uint2 &args,
                        uint row [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_threadgroup]]) {
+    // Match the CPU codec's separately rounded centroid errors and
+    // ordered squared distances, including first-minimum ties.
+    #pragma clang fp contract(off)
     threadgroup uchar bytes[2048];
     threadgroup float2 terms[2048];
     uint blocks = args.x;
@@ -107,26 +110,40 @@ kernel void oxq2h_pack(device const Block *x, device const float *initial, devic
             if (!vq)
                 w = had(w);
             uint bits = 0;
-            for (uint j = 0; j < 4; j++) {
-                float4 a = w.v[j], q = 0;
-                if (q4) {
-                    q = clamp(round(precise::divide(a, float4(s))), -8.f, 7.f);
+            Block chosen;
+            if (q4) {
+                for (uint j = 0; j < 4; j++) {
+                    float4 q = clamp(round(precise::divide(w.v[j], float4(s))), -8.f, 7.f);
+                    chosen.v[j] = q;
                     uint4 u = uint4(q + 8.f);
                     bytes[8 * i + 2 * j] = u.x | (u.y << 4);
                     bytes[8 * i + 2 * j + 1] = u.z | (u.w << 4);
-                } else {
-                    float best = INFINITY;
-                    for (uint code = 0; code < 64; code++) {
-                        float4 v = vq ? float4(book[code]) : syav(code);
-                        float4 e = a - s * v;
+                }
+            } else {
+                // Reuse each scaled centroid across all four subvectors.
+                // Keep the searches independent and visit codes in order.
+                float4 best = INFINITY;
+                uint4 ids = 0;
+                for (uint code = 0; code < 64; code++) {
+                    float4 v = s * (vq ? float4(book[code]) : syav(code));
+                    #pragma unroll
+                    for (uint j = 0; j < 4; j++) {
+                        float4 e = w.v[j] - v;
                         float cost = e.x * e.x + e.y * e.y + e.z * e.z + e.w * e.w;
-                        if (cost < best) {
-                            best = cost;
-                            bits = (bits & ((1u << (6 * j)) - 1)) | (code << (6 * j));
-                            q = v;
+                        if (cost < best[j]) {
+                            best[j] = cost;
+                            ids[j] = code;
                         }
                     }
                 }
+                for (uint j = 0; j < 4; j++) {
+                    bits |= ids[j] << (6 * j);
+                    chosen.v[j] = best[j] == INFINITY ? float4(0) :
+                                  (vq ? float4(book[ids[j]]) : syav(ids[j]));
+                }
+            }
+            for (uint j = 0; j < 4; j++) {
+                float4 a = w.v[j], q = chosen.v[j];
                 for (uint u = 0; u < 4; u++)
                     terms[lane * 16 + j * 4 + u] = float2(a[u] * q[u], q[u] * q[u]);
             }

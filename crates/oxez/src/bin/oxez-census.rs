@@ -9,7 +9,7 @@ fn show(name: &str, s: &Stats) {
         s.bpw(),
         s.gb_s(),
         s.ratio(),
-        s.entropy_bits / s.decoded.max(1) as f64
+        s.entropy_bits / s.scanned.max(1) as f64
     );
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,19 +22,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.to_string_lossy().parse())
         .transpose()?
         .unwrap_or(std::thread::available_parallelism()?.get().min(16));
-    println!("name\tweights\traw_B\tpacked_B\tsaved_pct\tbpw\tverified_GB_s\tratio\tcoded_H0_bits_per_byte");
+    println!("name\tweights\traw_B\tpacked_B\tsaved_pct\tbpw\tverified_GB_s\tratio\tscanned_H0_bits_per_byte");
     let mut tensors = Stats::default();
-    let mut bf16 = Stats::default();
+    let mut formats = std::collections::BTreeMap::<&str, Stats>::new();
     let total = measure(&mut r, threads, |t, s| {
         show(&t.name, s);
-        if t.id == oxez::Kind::BF16 as u32 {
-            bf16.raw = bf16.raw.saturating_add(s.raw);
-            bf16.packed = bf16.packed.saturating_add(s.packed);
-            bf16.weights = bf16.weights.saturating_add(s.weights);
-            bf16.decoded = bf16.decoded.saturating_add(s.decoded);
-            bf16.elapsed += s.elapsed;
-            bf16.entropy_bits += s.entropy_bits;
-        }
+        let label = match t.id {
+            8 => "Q8_0",
+            12 => "Q4_K",
+            13 => "Q5_K",
+            14 => "Q6_K",
+            20 => "IQ4_NL",
+            23 => "IQ4_XS",
+            30 => "BF16",
+            _ => "other",
+        };
+        let group = formats.entry(label).or_default();
+        group.raw += s.raw;
+        group.packed += s.packed;
+        group.weights += s.weights;
+        group.decoded += s.decoded;
+        group.scanned += s.scanned;
+        group.elapsed += s.elapsed;
+        group.entropy_bits += s.entropy_bits;
         tensors.raw = tensors.raw.saturating_add(s.raw);
         tensors.packed = tensors.packed.saturating_add(s.packed);
     })?;
@@ -43,8 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         packed: tensors.packed,
         ..total
     };
-    if bf16.raw > 0 {
-        show("BF16 tensors", &bf16);
+    for (label, group) in formats {
+        show(&format!("{label} tensors"), &group);
     }
     show("all tensors", &tensors);
     // The file total includes metadata. Keep the tensor denominator visible.
