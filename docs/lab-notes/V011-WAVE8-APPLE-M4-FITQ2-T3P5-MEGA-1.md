@@ -159,7 +159,8 @@ full FP32 logits followed by serialized state matched across all arms.
 - 8192 rows `4c56af772f73b6c2088954c8075582bd729ef9f41fb0419decfc48f0dc492092`
 
 Shared staging regressed both lengths. Some early arms overlapped other
-work. Keep direct reads and the production 4096-row cap. The longer
+work. Keep direct reads and the production 4096-row cap; the experimental
+`mini-stage8` feature was removed after this ABBA. The longer
 experimental path requires at least 24 GiB recommended working set.
 
 Qwen4 35B A3B UD-Q4_K_S used `native_metal_long_prompt` in the server

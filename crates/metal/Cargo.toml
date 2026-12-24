@@ -23,7 +23,6 @@ mini-gpu-gate = []
 mini-fused-gate = []
 mini-experimental = ["mini-gemv"]
 mini-shared-gqa = ["mini-experimental"]
-mini-stage8 = []
 f32-reference = ["model/f32-reference", "dep:gguf"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies.gguf]

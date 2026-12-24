@@ -374,15 +374,10 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
     uint start = tile.y*8, row = start+r;
 #ifdef MINI_GRAPH
 #ifdef MINI_SHARED_GQA
-    // Eight or sixteen groups share the same eight positions on one KV head.
-#ifdef MINI_STAGE8
-    constexpr uint groups=8;
-#else
-    constexpr uint groups=16;
-#endif
+    // Sixteen groups share the same eight positions on one KV head.
     // Load each packed K and V fragment once per threadgroup.
     threadgroup half2 keys[2048], values[2048];
-    tile.x=tile.x*groups+tid/32;
+    tile.x=tile.x*16+tid/32;
 #endif
     // b = {padded V stride, layer, context, rows}
     constexpr uint heads = 32;
@@ -419,7 +414,7 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
     for (uint base=0; base<end; base+=32) {
 #ifdef MINI_SHARED_GQA
         if (base) threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i=tid;i<2048;i+=groups*32) {
+        for (uint i=tid;i<2048;i+=512) {
             keys[i]=((device const half2 *)(kv+base*128))[i];
             values[i]=((device const half2 *)(kv+valueOffset+base*128))[i];
         }
