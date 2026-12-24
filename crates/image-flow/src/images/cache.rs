@@ -84,6 +84,90 @@ pub(super) struct WarmIdeogram {
     pub tensors: image_npu::hybrid::IdeogramTensors,
 }
 
+const REFERENCE_LIMIT: u64 = 64 << 20;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct ReferenceKey {
+    content: [u8; 32],
+    vae: Stamp,
+    stats: [u8; 32],
+    size: (u32, u32),
+    preprocessing_version: u8,
+    arithmetic: (String, usize),
+}
+
+impl ReferenceKey {
+    pub fn new(
+        bytes: &[u8],
+        vae: &Stamp,
+        stats: &Stats,
+        size: (u32, u32),
+        mode: &str,
+        threads: usize,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for v in stats.shift.iter().chain(&stats.scale) {
+            digest.update(v.to_le_bytes());
+        }
+        Self {
+            content: Sha256::digest(bytes).into(),
+            vae: vae.clone(),
+            stats: digest.finalize().into(),
+            size,
+            preprocessing_version: 1,
+            arithmetic: (mode.to_owned(), threads),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct References {
+    entries: VecDeque<(ReferenceKey, Box<[f32]>)>,
+    limit: u64,
+}
+
+impl References {
+    fn cost(key: &ReferenceKey, values: &[f32]) -> u64 {
+        (std::mem::size_of_val(values)
+            + key.vae.0.capacity()
+            + key.arithmetic.0.capacity()
+            + std::mem::size_of::<(ReferenceKey, Box<[f32]>)>()) as u64
+    }
+    fn bytes(&self) -> u64 {
+        self.entries.iter().map(|(k, v)| Self::cost(k, v)).sum()
+    }
+    fn trim(&mut self, limit: u64) {
+        while self.bytes() > limit {
+            self.entries.pop_back();
+        }
+    }
+    // Cache only normalized rows. Sampling prepares position-dependent
+    // conditioning from the current request's grid order on every run.
+    pub fn append(
+        &mut self,
+        key: ReferenceKey,
+        out: &mut Vec<f32>,
+        encode: impl FnOnce(&mut Vec<f32>) -> Result<()>,
+    ) -> Result<bool> {
+        if let Some(i) = self.entries.iter().position(|(k, _)| k == &key) {
+            let entry = self.entries.remove(i).unwrap();
+            out.extend_from_slice(&entry.1);
+            self.entries.push_front(entry);
+            return Ok(true);
+        }
+        let offset = out.len();
+        encode(out)?;
+        let values = &out[offset..];
+        let cost = Self::cost(&key, values);
+        if cost <= self.limit {
+            self.trim(self.limit - cost);
+            self.entries.push_front((key, values.into()));
+        }
+        Ok(false)
+    }
+}
+
 type DecoderKey = (Stamp, &'static str, bool);
 
 // Backing IDs are local to one serialized cache generation. The owning
@@ -200,6 +284,7 @@ impl Ledger {
 
 #[derive(Default)]
 pub(super) struct Stages {
+    pub references: References,
     pub reference_png: Option<Vec<u8>>,
     text: VecDeque<(TextKey, Conditioning)>,
     decoder: Option<(DecoderKey, Box<image_vae::VaeDecoder>)>,
@@ -260,6 +345,7 @@ impl Stages {
             (host, HostRam),
             (device, DmaBuf),
             (tensors, HostRam),
+            (self.references.bytes(), HostRam),
         ]
         .into_iter()
         .enumerate()
@@ -556,7 +642,22 @@ impl ImageStageCache {
             None => stages.snapshot().ok_or("image lease capacity")?,
         };
         let (mut active, admitted) = idle.reserve(surplus);
-        stages.budget = surplus;
+        // Existing tiers have priority. Only spend unreserved surplus on
+        // references, and return the reservation when pressure rises.
+        let room = surplus
+            .saturating_sub(active.broker.charged())
+            .min(REFERENCE_LIMIT);
+        let limit = if admitted >= Tier::Text
+            && (!job.refs.is_empty() || !stages.references.entries.is_empty())
+            && active.admit(6, room, MemoryDomain::HostRam)
+        {
+            room
+        } else {
+            0
+        };
+        stages.references.limit = limit;
+        stages.references.trim(limit);
+        stages.budget = surplus - limit;
         stages.admitted = admitted;
         if admitted < Tier::Text {
             stages.pool = None;
@@ -596,6 +697,86 @@ impl ImageStageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn packed_lru_reuses_rows_but_rebuilds_conditioning() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let stamp = Stamp::read(file.path()).unwrap();
+        let stats = Stats {
+            shift: vec![0.; 128],
+            scale: vec![1.; 128],
+        };
+        let key = |id| ReferenceKey::new(&[id], &stamp, &stats, (32, 32), "strict", 1);
+        let mut cache = References {
+            limit: 2 * References::cost(&key(1), &[0.; 512]),
+            ..Default::default()
+        };
+        let mut assemble = |ids: [u8; 2], hits: [bool; 2]| {
+            let mut rows = vec![];
+            for (id, hit) in ids.into_iter().zip(hits) {
+                let found = cache
+                    .append(key(id), &mut rows, |out| {
+                        let mean: Vec<_> = (0..512)
+                            .map(|i| ((i * usize::from(id)) % 17) as f32 / 16.)
+                            .collect();
+                        stats.pack(&mean, 1, 1, out);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(found, hit);
+                assert!(cache.bytes() <= cache.limit);
+            }
+            rows
+        };
+        let cold = assemble([1, 2], [false, false]);
+        let warm = assemble([1, 2], [true, true]);
+        let reversed = assemble([2, 1], [true, true]);
+        assert_eq!(cold[..512], reversed[512..]);
+        assert_eq!(cold[512..], reversed[..512]);
+        let sample = |rows: &[f32]| {
+            Sampling {
+                graph: miniature(2),
+                weights: &Fixture,
+                grid: (2, 2),
+                steps: 2,
+                threshold: 0.,
+            }
+            .run(vec![1.; 52], rows, &[(1, 1), (1, 1)], 7)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(sample(&cold), sample(&warm));
+        assert_ne!(sample(&cold), sample(&reversed));
+        assemble([3, 1], [false, true]);
+        assemble([2, 1], [false, true]);
+        let other = tempfile::NamedTempFile::new().unwrap();
+        let changed = Stats {
+            shift: vec![1.; 128],
+            scale: vec![1.; 128],
+        };
+        for k in [
+            ReferenceKey::new(
+                &[1],
+                &Stamp::read(other.path()).unwrap(),
+                &stats,
+                (32, 32),
+                "strict",
+                1,
+            ),
+            ReferenceKey::new(&[1], &stamp, &changed, (32, 32), "strict", 1),
+            ReferenceKey::new(&[1], &stamp, &stats, (32, 32), "fast", 1),
+        ] {
+            assert!(cache
+                .append(k, &mut vec![], |_| Err("miss".into()))
+                .is_err());
+        }
+        cache.trim(0);
+        assert_eq!(cache.bytes(), 0);
+    }
 
     #[test]
     fn hmx_decode_preserves_dit_backend_and_vae_hit() {

@@ -85,9 +85,11 @@ pub fn image(args: &[String]) -> Result<(), String> {
         return models_cmd::image_setup(args);
     }
     let usage =
-        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] MODEL PROMPT OUTPUT.png [WIDTHxHEIGHT|2k|4k]";
+        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] MODEL PROMPT OUTPUT.png [auto|WIDTHxHEIGHT|A:B|2k|4k] [--image FILE]...";
     let mut api_key_file: Option<String> = None;
     let mut listen = "127.0.0.1:8090".to_string();
+    let mut images = Vec::new();
+    let mut remaining = 20u64 << 20;
     let mut pos: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -95,6 +97,23 @@ pub fn image(args: &[String]) -> Result<(), String> {
             "-h" | "--help" => {
                 println!("{usage}");
                 return Ok(());
+            }
+            "--image" => {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                use std::io::Read;
+                i += 1;
+                let path = args.get(i).ok_or("--image requires a PNG or JPEG file")?;
+                if images.len() == 4 {
+                    return Err("at most four references".into());
+                }
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .and_then(|f| f.take(remaining + 1).read_to_end(&mut bytes))
+                    .map_err(|e| e.to_string())?;
+                remaining = remaining
+                    .checked_sub(bytes.len() as u64)
+                    .ok_or("references exceed 20 MiB")?;
+                images.push(STANDARD.encode(bytes));
             }
             "--api-key-file" => {
                 i += 1;
@@ -119,7 +138,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
         return Err(usage.into());
     }
     let keys = client_auth::load_keys(api_key_file, "oxe image")?;
-    let body = json!({
+    let mut body = json!({
         "model": pos[0],
         "prompt": pos[1],
         "size": pos.get(3).copied().unwrap_or("auto"),
@@ -130,7 +149,13 @@ pub fn image(args: &[String]) -> Result<(), String> {
         .http_status_as_error(false)
         .build()
         .new_agent();
-    let url = format!("http://{listen}/v1/images/generations");
+    let route = if images.is_empty() {
+        "generations"
+    } else {
+        body["images"] = json!(images);
+        "edits"
+    };
+    let url = format!("http://{listen}/v1/images/{route}");
     let mut req = agent.post(&url).header("Content-Type", "application/json");
     if let Some(key) = keys.first() {
         let token =
@@ -2813,7 +2838,7 @@ impl Host {
                 h.clone()
             } else if row["kind"] == "image" {
                 images.push(id);
-                json!({"image_generation":true})
+                row["capabilities"].clone()
             } else {
                 text.push(id);
                 json!({"text":true,"prefill_only":true,"cache_warming":true,"snapshot_hint":server::cache::MAX_SNAP,"hint_clear":true})
@@ -2951,7 +2976,12 @@ impl Host {
             let model = &self.cfg.models[&r.child];
             let mut entry = row(&r.alias, model);
             if model.image() {
-                entry["supports_edit"] = json!(self.editable_images.contains(&r.base));
+                let edit = self.editable_images.contains(&r.base);
+                entry["supports_edit"] = json!(edit);
+                entry["capabilities"] = image_flow::images::capabilities(
+                    edit,
+                    self.declarative_images.contains(&r.base),
+                );
             }
             if self.declarative_images.contains(&r.base) {
                 entry["max_image_side"] = json!(1024);

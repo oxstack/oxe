@@ -124,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             return
         if self.path == "/v1/images/generations":
-            return self.reply(200, json.dumps({"model": json.loads(body)["model"]}).encode())
+            return self.reply(200, body)
         if self.path == "/v1/responses":
             req = json.loads(body)
             return self.reply(200, json.dumps({
@@ -1778,11 +1778,12 @@ fn image_quality_changes_only_the_base_route() {
                     f.listen
                 ))
                 .header("Content-Type", "application/json")
-                .send(json!({"model":id, "prompt":"a lake"}).to_string())
+                .send(json!({"model":id, "prompt":"a lake","size":"16:9"}).to_string())
                 .unwrap();
             let body: Value =
                 serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
             assert_eq!(body["model"], id, "{body}");
+            assert_eq!(body["size"], "16:9");
         }
         let (args, _, _, _): (Vec<String>, Option<String>, Option<String>, Option<String>) =
             serde_json::from_slice(&std::fs::read(f.marker("art", ".args")).unwrap()).unwrap();
