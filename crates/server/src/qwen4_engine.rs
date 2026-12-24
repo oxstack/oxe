@@ -4568,16 +4568,22 @@ impl Qwen4Engine {
                 .is_some_and(|e| e.is_fully_resident())
     }
 
-    fn decode_winner(&mut self, token: i32, threads: usize) -> Result<u32> {
-        if let Some(id) = self
-            .ctx
-            .decode_head_argmax(token, threads, &mut self.logits)
+    // Borrow only the decode state so prefill can keep its HMX lease alive.
+    fn decode_winner(
+        ctx: &mut GraphCtx,
+        logits: &mut [f32],
+        logits_dirty_row: &mut Option<usize>,
+        token: i32,
+        threads: usize,
+    ) -> Result<u32> {
+        if let Some(id) = ctx
+            .decode_head_argmax(token, threads, logits)
             .map_err(EngineError)?
         {
-            self.logits_dirty_row = Some(0);
+            *logits_dirty_row = Some(0);
             Ok(id)
         } else {
-            Ok(crate::sampling::argmax(&self.logits))
+            Ok(crate::sampling::argmax(logits))
         }
     }
 
@@ -4606,7 +4612,13 @@ impl Qwen4Engine {
         let threads = active_threads(1, self.threads, self.threads_batch);
         let start = std::time::Instant::now();
         if let Some(out) = winner {
-            *out = self.decode_winner(token as i32, threads)?;
+            *out = Self::decode_winner(
+                &mut self.ctx,
+                &mut self.logits,
+                &mut self.logits_dirty_row,
+                token as i32,
+                threads,
+            )?;
         } else {
             self.ctx
                 .decode(&[token as i32], threads, &mut self.logits, None)
@@ -4878,7 +4890,13 @@ impl Qwen4Engine {
                 self.ctx.commit(1).map_err(EngineError)?;
                 self.logits_dirty_row = Some(0);
             } else if let Some(out) = winner.as_deref_mut() {
-                *out = self.decode_winner(ids[0], n_threads)?;
+                *out = Self::decode_winner(
+                    &mut self.ctx,
+                    &mut self.logits,
+                    &mut self.logits_dirty_row,
+                    ids[0],
+                    n_threads,
+                )?;
             } else {
                 if ids.len() == 1 && self.vdraft.as_ref().is_some_and(|d| d.enabled()) {
                     self.spec_hbuf.resize(self.ctx.h_dim(), 0.);
