@@ -705,3 +705,21 @@ kernel void mini_chain(device const uint *record, device uint *state,
     for (uint i=0;i<stops[0];++i)
         if (id==stops[1+i]) state[2]=1;
 }
+
+// Follow only children whose proposed token equals the exact parent winner.
+// Word 0 feeds mini_embed. Words 1..3 are its indirect grid. The host still
+// owns the committed path and can discard this prediction at any boundary.
+kernel void mini_accept(device const uint *records, constant uint *ids,
+                        constant MiniPath &path, constant uint &rows, device uint *next) {
+    uint node=0;
+    for(uint i=1;i<rows;++i) {
+        if((path.masks[i]^(1u<<i))==path.masks[node] && ids[i]==records[node*12])
+            node=i;
+    }
+    uint id=records[node*12];
+    next[0]=id<130560 ? id : 0;
+    next[1]=64;
+    next[2]=1;
+    next[3]=1;
+    next[4]=node;
+}

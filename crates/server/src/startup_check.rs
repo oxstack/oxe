@@ -244,6 +244,7 @@ const KNOWN: &[(&str, Kind)] = &[
                 .ok_or_else(|| "expected a concrete IP:port".into())
         }),
     ),
+    ("OXE_FITQ2", Kind::Word(&["off", "auto", "on"])),
     ("OXE_FITQ_TURBO_PREFILL", Kind::Bool01),
     ("OXE_FITQ_WY", Kind::Bool01),
     ("OXE_FITQ_Q8_ATTN", Kind::Bool01),
@@ -262,6 +263,9 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_HYDRA_CALIBRATE", Kind::Bool01),
     ("OXE_OXS2_SPECULATOR", Kind::Any),
     ("OXE_FORGE_KERNELS", Kind::Word(&["on", "off"])),
+    ("OXE_DRAFT_QUANT", Kind::Word(&["off", "fq3p5"])),
+    ("OXE_EXPERT_SLRU", Kind::Bool01),
+    ("OXE_HETERO_PREFILL", Kind::Word(&["off", "on"])),
     ("OXE_MESH_WAVEFRONT", Kind::Bool01),
     ("OXE_MESH_THUNDERBOLT_PREF", Kind::Bool01),
     ("OXE_NEMO_FLEET_SPEC_AHEAD", Kind::Bool01),
@@ -605,6 +609,17 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Uint(0, u32::MAX as u64),
     ),
     ("OXE_QWEN4_PLE_PACKED", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_METAL_CONC", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_METAL_RESIDENT_KV", Kind::Word(&["off", "on"])),
+    ("OXE_METAL_ACTIVITY", Kind::Word(&["off", "on"])),
+    ("OXE_METAL_GPU_CHAIN", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_METAL_GDN_CONV_FUSE", Kind::Word(&["off", "on"])),
+    ("OXE_METAL_DENSE8", Kind::Word(&["off", "on"])),
+    ("OXE_METAL_KLEIN64", Kind::Word(&["off", "on"])),
+    (
+        "OXE_MTP_EARLY_STOP",
+        Kind::Word(&["off", "auto", "on", "low", "medium", "high"]),
+    ),
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     (
         "OXE_METAL_STEP_PROFILE",
@@ -624,6 +639,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_TURN_STATE_LADDER", Kind::Bool01),
     ("OXE_TURN_STATE_LADDER_MB", Kind::Uint(0, u32::MAX as u64)),
     ("OXE_METAL_QWEN_LONG", Kind::Bool01),
+    ("OXE_METAL_SLRU_MB", Kind::Uint(0, u32::MAX as u64)),
     ("OXE_METAL_QWEN_WINDOW", Kind::Bool01),
     ("OXE_METAL_GROUPED_AUDIT", Kind::Bool01),
     (

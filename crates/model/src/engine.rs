@@ -1993,6 +1993,8 @@ pub struct Engine<'a> {
     /// Optional explicit override for DualPipe (`OXE_DUAL_MICROBATCH`) used by tests.
     #[cfg(feature = "npu-prefill")]
     dual_microbatch: Option<bool>,
+    #[cfg(feature = "npu-prefill")]
+    hetero_prefill: bool,
     /// DEC-PB: step [3] kernel of the tiled f16 decode / verify attention (bit-identical)
     attn_out: AttnOut,
     /// T=1 `AttnCore + AttnOut` fusion (`OXE_ATTN_OUT_FUSED=1|0`, default ON): merges attention
@@ -2106,6 +2108,7 @@ pub struct Engine<'a> {
     #[cfg(feature = "npu-device")]
     cpm5_draft: Option<cpm5_vdraft::Draft>,
     calibration: Option<std::sync::Mutex<Vec<hydra::LayerCost>>>,
+    moments: Option<std::sync::Mutex<Vec<oxq2h_cpm5::Moments>>>,
     hidden_tap: HiddenTap,
     conv_len_all: usize,
     ssm_len_all: usize,
@@ -3268,6 +3271,8 @@ impl<'a> Engine<'a> {
                 .unwrap_or(true),
             #[cfg(feature = "npu-prefill")]
             dual_microbatch: None,
+            #[cfg(feature = "npu-prefill")]
+            hetero_prefill: std::env::var("OXE_HETERO_PREFILL").as_deref() == Ok("on"),
             attn_out: match std::env::var("OXE_ATTN_OUT") {
                 Ok(_) => AttnOut::from_env(),
                 Err(_) if d.arch == "nanbeige" && !kv.packed_v() => {
@@ -3376,6 +3381,7 @@ impl<'a> Engine<'a> {
             #[cfg(feature = "npu-device")]
             cpm5_draft: None,
             calibration: None,
+            moments: None,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
             conv_len_all: n_rec * conv_len,
             ssm_len_all: n_rec * ssm_len,
@@ -14176,8 +14182,7 @@ impl<'a> Engine<'a> {
         users: &[(usize, usize)],
         store: Option<&oxq2h_cpm5::Store>,
     ) {
-        if let Some(store) = store {
-            let expert = store.expert(l, e);
+        if let Some(expert) = store.and_then(|s| s.expert(l, e)) {
             let mut input = std::mem::take(&mut tss[0].cpm_input);
             for group in users.chunks(8) {
                 input.clear();
@@ -14610,6 +14615,14 @@ impl<'a> Engine<'a> {
         let nt = ctx.nthreads;
         let width = self.route_run(tss, l, run, tid);
         let tss = &mut tss[..width];
+        if let Some(capture) = &self.moments {
+            if tid == 0 && (1..=27).contains(&l) {
+                let mut layers = capture.lock().unwrap();
+                for ts in tss.iter() {
+                    layers[l - 1].observe(ts, ne);
+                }
+            }
+        }
         if tid == 0 {
             if let Some(ms) = run.multi_slot {
                 ms.observe_routes(tss, l);

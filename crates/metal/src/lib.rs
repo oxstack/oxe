@@ -1015,3 +1015,33 @@ pub fn audit_resident(path: &Path, tokens: &[u32], integer: bool) -> Result<(), 
 pub fn projection_prefill_enabled() -> bool {
     kernels_sys::metal::prefill() || kernels_sys::metal::forced()
 }
+
+/// Keep App Nap suppression scoped to work, including errors and unwinds.
+pub struct InferenceActivity(NonNull<c_void>);
+
+impl InferenceActivity {
+    pub fn begin() -> Option<Self> {
+        if std::env::var("OXE_METAL_ACTIVITY").as_deref() != Ok("on") {
+            return None;
+        }
+        unsafe extern "C" {
+            fn oxe_activity_begin() -> *mut c_void;
+        }
+        // SAFETY: The bridge returns a retained opaque token or null.
+        let token = NonNull::new(unsafe { oxe_activity_begin() });
+        if token.is_none() {
+            eprintln!("Metal inference activity unavailable");
+        }
+        token.map(Self)
+    }
+}
+
+impl Drop for InferenceActivity {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn oxe_activity_end(handle: *mut c_void);
+        }
+        // SAFETY: This non-cloneable guard owns the sole retained handle.
+        unsafe { oxe_activity_end(self.0.as_ptr()) }
+    }
+}

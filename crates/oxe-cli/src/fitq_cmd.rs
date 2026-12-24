@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+use gguf::{GgmlType, Gguf};
+use sha2::{Digest, Sha256};
+use std::{io::Read, path::Path};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub fn pack(path: &Path, hessian: Option<&Path>, out: &Path) -> Result<()> {
+    let mut magic = [0; 4];
+    std::fs::File::open(path)?.read_exact(&mut magic)?;
+    if &magic != b"GGUF" {
+        return Ok(fitq::pack::pack_file(path, hessian, out)?);
+    }
+    let g = Gguf::open(path)?;
+    let calibration = hessian
+        .map(|h| -> Result<_> {
+            if g.header.architecture() != Some("minicpm5_moe") {
+                return Err("OXH1 requires MiniCPM5".into());
+            }
+            let mut hasher = Sha256::new();
+            std::io::copy(&mut std::io::BufReader::new(g.file()), &mut hasher)?;
+            Ok(model::engine::oxq2h_cpm5::fitq_curvature(
+                h,
+                &format!("{:x}", hasher.finalize()),
+            )?)
+        })
+        .transpose()?;
+    let mut writer = fitq::pack::Writer::new(out)?;
+    for t in &g.header.tensors {
+        let dims = t
+            .shape
+            .iter()
+            .rev()
+            .map(|&n| usize::try_from(n))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let bytes = g.tensor_data(t);
+        let layer = t
+            .name
+            .strip_prefix("blk.")
+            .and_then(|s| s.split('.').next()?.parse::<usize>().ok()?.checked_sub(1));
+        // Capture is at the input to routed gate/up projections only.
+        let h = calibration
+            .as_ref()
+            .and_then(|c| c.get(layer?))
+            .filter(|_| {
+                t.name.ends_with("ffn_gate_exps.weight") || t.name.ends_with("ffn_up_exps.weight")
+            })
+            .map(Vec::as_slice);
+        let (groups, n, k) = match *dims.as_slice() {
+            [e, n, k] if t.name.ends_with("_exps.weight") => (e, n, k),
+            [n, k] => (1, n, k),
+            _ => {
+                let (dt, block, _) = t.ty.info().ok_or("unknown GGML type")?;
+                if block != 1 {
+                    return Err("unsupported quantized tensor rank".into());
+                }
+                writer.tensor(&t.name, dt, dims, bytes, None)?;
+                continue;
+            }
+        };
+        let rows = groups
+            .checked_mul(n)
+            .filter(|&r| r > 0)
+            .ok_or("invalid GGUF shape")?;
+        if !bytes.len().is_multiple_of(rows) || bytes.is_empty() {
+            return Err("invalid matrix extent".into());
+        }
+        let stride = bytes.len() / rows;
+        for (i, data) in bytes.chunks_exact(stride * n).enumerate() {
+            let name = if groups == 1 {
+                t.name.clone()
+            } else {
+                format!("{}.expert.{i}", t.name)
+            };
+            match t.ty {
+                GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => {
+                    writer.tensor(&name, t.ty.info().unwrap().0, vec![n, k], data, h)?
+                }
+                _ => {
+                    let count = n
+                        .checked_mul(k)
+                        .filter(|&v| v <= 1 << 26)
+                        .ok_or("quantized matrix exceeds conversion budget")?;
+                    let mut raw = Vec::with_capacity(count * 4);
+                    for row in data.chunks_exact(stride) {
+                        raw.extend(
+                            oxe2::decode_row(t.ty.0, k, row)?
+                                .into_iter()
+                                .flat_map(f32::to_le_bytes),
+                        );
+                    }
+                    writer.tensor(&name, "F32", vec![n, k], &raw, h)?;
+                }
+            }
+        }
+    }
+    Ok(writer.finish()?)
+}
+
+#[test]
+fn gguf_oxh_roundtrip() -> Result<()> {
+    use model::testkit::GgufWriter;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fixture.gguf");
+    let h = dir.path().join("H.oxh");
+    let out = dir.path().join("packed");
+    let mut g = GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    g.str("general.architecture", "minicpm5_moe");
+    g.u32("minicpm5_moe.embedding_length", 2048);
+    g.tensor(
+        "blk.1.ffn_up_exps.weight",
+        &[2048, 16, 2],
+        GgmlType::Q4_K,
+        73,
+    );
+    g.tensor("token_embd.weight", &[2048, 16], GgmlType::BF16, 91);
+    g.write(&path);
+    let sha = format!("{:x}", Sha256::digest(std::fs::read(&path)?));
+    let mut side = format!("OXH1{sha}").into_bytes();
+    for _ in 0..27 {
+        side.extend(2048u32.to_le_bytes());
+        side.extend(1f32.to_le_bytes().repeat(2048));
+        side.extend((0..2048).flat_map(|i| ((i as f32).sin()).to_le_bytes()));
+        side.extend(1f32.to_le_bytes().repeat(160));
+    }
+    std::fs::write(&h, &side)?;
+    pack(&path, Some(&h), &out)?;
+    let f = fitq::container_v2::Folder::open(&out)?;
+    let name = "token_embd.weight";
+    assert_eq!(
+        f.load(f.shard_for(name).unwrap())?
+            .part(name, "data")
+            .unwrap(),
+        g.tensors[1].3
+    );
+    for i in 0..2 {
+        assert!(f
+            .shard_for(&format!("blk.1.ffn_up_exps.weight.expert.{i}"))
+            .is_some());
+    }
+    side[4] ^= 1;
+    std::fs::write(&h, &side)?;
+    assert!(pack(&path, Some(&h), &dir.path().join("wrong")).is_err());
+    Ok(())
+}

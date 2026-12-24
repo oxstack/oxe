@@ -294,4 +294,5 @@ mod tests {
         assert!(encode(Kind::BF16, &raw[..3]).is_err());
     }
 }
+pub mod luth;
 pub mod trellis;

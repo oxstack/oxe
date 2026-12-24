@@ -20,6 +20,7 @@ pub const READY: u8 = 2;
 pub const FAILED: u8 = 3;
 
 struct Pool {
+    slru: crate::slru::Slru,
     slot: usize,
     n: usize,
     base: *mut u8,
@@ -45,6 +46,7 @@ pub enum Policy {
     /// (counts kept for all experts, halved every LFU_AGE accesses of the layer), ties to the least recently
     /// used. Offline replay (tools/eviction_replay.py, fixed353): -9% misses vs CLOCK at 20 GiB.
     Lfu,
+    Slru,
 }
 
 const LFU_AGE: u64 = 1000;
@@ -127,7 +129,15 @@ impl Cache {
         prefault: bool,
     ) -> std::io::Result<Cache> {
         assert_eq!(quota.len(), N_LAYER);
-        let total: usize = (0..N_LAYER).map(|l| quota[l] * layout.geom[l].slot).sum();
+        let total = (0..N_LAYER)
+            .try_fold(0usize, |sum, l| {
+                let slot = layout.geom.get(l)?.slot;
+                if slot == 0 || slot > u32::MAX as usize || quota[l] < 16 {
+                    return None;
+                }
+                sum.checked_add(quota[l].checked_mul(slot)?)
+            })
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
         let arena = Arena::new(total, prefault)?;
         let mut pools = Vec::new();
         let mut off = 0;
@@ -136,6 +146,7 @@ impl Cache {
             let n = quota[l];
             assert!(n >= 16, "layer {l}: quota {n} < 16 slots");
             pools.push(Pool {
+                slru: crate::slru::Slru::new(n),
                 slot,
                 n,
                 // SAFETY: inside the arena.
@@ -279,6 +290,9 @@ impl Cache {
         let s = p.map[e];
         if s >= 0 {
             let s = s as usize;
+            if demand && self.policy == Policy::Slru {
+                p.slru.access(s, true);
+            }
             p.refb[s] = true;
             if demand {
                 p.last[s] = p.tick;
@@ -366,7 +380,9 @@ impl Cache {
                 || kept(p, h))
         };
         // miss: LFU (empty slot first, else fewest counts, then least recently used) or CLOCK
-        let lfu_victim = if lfu {
+        let lfu_victim = if self.policy == Policy::Slru {
+            p.slru.victim(|h| evictable(p, h))
+        } else if lfu {
             let mut best: Option<(u32, u64, usize)> = None;
             for h in 0..p.n {
                 if !evictable(p, h) {
@@ -418,6 +434,9 @@ impl Cache {
                 sp[v] = false;
                 st.spec_evicted_unused += 1;
             }
+        }
+        if self.policy == Policy::Slru {
+            p.slru.access(v, false);
         }
         p.owner[v] = e as i32;
         p.map[e] = v as i32;
@@ -526,7 +545,11 @@ impl Cache {
             if keep[o / 64] >> (o % 64) & 1 == 1 {
                 continue;
             }
-            let key = (p.cnt[o], p.last[h], h);
+            let key = if self.policy == Policy::Slru {
+                p.slru.rank(h)
+            } else {
+                (p.cnt[o], p.last[h], h)
+            };
             if best.is_none_or(|b| (key.0, key.1) < (b.0, b.1)) {
                 best = Some(key);
             }
@@ -542,6 +565,9 @@ impl Cache {
                 sp[v] = false;
                 st.spec_evicted_unused += 1;
             }
+        }
+        if self.policy == Policy::Slru {
+            p.slru.access(v, false);
         }
         p.owner[v] = e as i32;
         p.map[e] = v as i32;
