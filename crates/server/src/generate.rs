@@ -4964,18 +4964,27 @@ impl<E: Engine> Worker<E> {
         on_partial: &mut dyn FnMut(Partial) -> bool,
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<bool, GenError> {
+        let controls = if run.greedy && p.fast_mode.is_fast() {
+            self.engine.greedy_controls(
+                tok,
+                &self.cache.tokens[..self.cache.tokens.len().saturating_sub(run.n_decoded)],
+                p.fast_mode,
+            )
+        } else {
+            p.fast_mode
+        };
         if !run.prefill_only {
-            self.engine.prepare_decode(p.fast_mode)?;
-            self.engine.set_distill_mode(p.fast_mode);
+            self.engine.prepare_decode(controls)?;
+            self.engine.set_distill_mode(controls);
             self.engine
-                .set_greedy_request(p.sampling.temperature == 0.0, p.fast_mode);
+                .set_greedy_request(p.sampling.temperature == 0.0, controls);
             self.engine
-                .select_decode_mode(p.fast_mode, run.copy_until > 0)?;
+                .select_decode_mode(controls, run.copy_until > 0)?;
         }
         if run.auto_horizon {
             self.engine.set_auto_horizon(true);
         }
-        let res = self.gen_steps_inner(tok, p, run, on_partial, want_yield);
+        let res = self.gen_steps_inner(tok, p, controls, run, on_partial, want_yield);
         let res = self.flush_json_tree(run).and(res);
         if run.cur_depth != usize::MAX {
             if run.adaptive.report.mode != "off" {
@@ -5204,6 +5213,7 @@ impl<E: Engine> Worker<E> {
         &mut self,
         tok: &Tokenizer,
         p: &GenParams,
+        controls: FastMode,
         run: &mut GenRun,
         on_partial: &mut dyn FnMut(Partial) -> bool,
         want_yield: &mut dyn FnMut() -> bool,
@@ -5726,6 +5736,21 @@ impl<E: Engine> Worker<E> {
                                 None
                             };
                             let mut verified = linear;
+                            if verified.is_none()
+                                && run.fast
+                                && !controls.is_fast()
+                                && run.thinking_budget.is_none()
+                                && run.forced_tool.is_none()
+                            {
+                                let remaining = usize::try_from(p.n_predict)
+                                    .unwrap_or(usize::MAX)
+                                    .saturating_sub(run.n_decoded);
+                                verified = self.engine.strict_chain(
+                                    t,
+                                    depth.saturating_add(1).min(remaining),
+                                    if p.ignore_eos { &[] } else { tok.eog_tokens() },
+                                )?;
+                            }
                             let mut trial = None;
                             if verified.is_none() {
                                 if let Some(tool) = &mut run.tool_sam {
@@ -5821,7 +5846,7 @@ impl<E: Engine> Worker<E> {
                                 && echoes_prompt(&self.cache.tokens, &run.tokens);
                             if verified_copy || opening_echo {
                                 if run.copy_until == 0 {
-                                    self.engine.select_decode_mode(p.fast_mode, true)?;
+                                    self.engine.select_decode_mode(controls, true)?;
                                 }
                                 run.copy_until = copy_deadline(
                                     run.copy_until,
@@ -5830,7 +5855,7 @@ impl<E: Engine> Worker<E> {
                                 );
                             } else if run.copy_until != 0 && run.n_decoded >= run.copy_until {
                                 run.copy_until = 0;
-                                self.engine.select_decode_mode(p.fast_mode, false)?;
+                                self.engine.select_decode_mode(controls, false)?;
                             }
                             if let (Some(ev), Some((past, before, start)), Some((extra, _))) =
                                 (&mut run.ev, measurement, &result)
@@ -6768,6 +6793,43 @@ mod v055_ttft_tests {
             },
             ..Default::default()
         }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires MiniCPM5 and OXE_METAL_CHAIN=on"]
+    fn mini_chain_stream_rewind() {
+        let path = std::path::PathBuf::from(std::env::var_os("OXE_TEST_MODEL").unwrap());
+        let tok = tokenizer::Tokenizer::from_gguf(&path).unwrap();
+        let eng = crate::oxe_engine::OxeEngine::open_head(
+            &path,
+            None,
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            None,
+            512,
+            512,
+            0,
+        )
+        .unwrap();
+        assert_eq!(eng.spec_max_depth(), 7);
+        let mut w = Worker::new(eng, 2);
+        let prompt = tok.encode("A boat drifted through the fog.", true, true);
+        let mut params = greedy();
+        params.n_predict = 24;
+        params.ignore_eos = true;
+        params.spec_depth = Some(0);
+        let plain = w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
+        params.spec_depth = Some(7);
+        let mut sent = 0;
+        let _ = w.generate(&tok, &prompt, &params, &mut |_| {
+            sent += 1;
+            sent < 2
+        });
+        assert_eq!(sent, 2);
+        assert_eq!(w.engine.n_past(), w.cache.tokens.len());
+        let replay = w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
+        assert_eq!(plain.tokens, replay.tokens);
+        assert_eq!(w.engine.n_past(), w.cache.tokens.len());
     }
 
     #[test]
