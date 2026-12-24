@@ -285,13 +285,25 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     bool relaxed=c->fused_am.relax_delta>0 && !chats;
     bool prune=c->allow_fast_decode && !chats && rows<=16;
     bool screen=!relaxed && greedy && supported && cert && !audit && !chats;
+    // The draft owns one history. Validate the complete slot mapping
+    // before submitting a step, including after a change of tap layers.
+    auto &t=c->dflash_taps;
+    if(t.active) {
+        if(chats || rows>25 || t.n_taps<1 || t.n_taps>8 || t.embd!=2048) return 1;
+        unsigned mask=0;
+        for(auto &layer:layers)
+            if(layer.tap>=0 && layer.tap<t.n_taps) mask|=1u<<layer.tap;
+        if(mask!=(1u<<t.n_taps)-1) return 1;
+        t.prepare(rows,2048);
+    }
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv,
                !relaxed && audit && greedy && supported && !chats,screen,!relaxed && early && greedy && !screen && !audit && !profile && rows>=4, topk && !chats ? unsigned(c->fused_am.sample_k) : 0,
                isolate,chats,relaxed,
                prune ? c->moe_prune_tau : 0.f,prune ? c->moe_prune_tau_solo : 0.f,
-               unsigned(c->moe_prune_min_k),unsigned(c->moe_prune_edge_first),unsigned(c->moe_prune_edge_last)};
+               unsigned(c->moe_prune_min_k),unsigned(c->moe_prune_edge_first),unsigned(c->moe_prune_edge_last),
+               t.active ? t.buf.data() : nullptr,t.active ? unsigned(t.n_taps) : 0u,unsigned(t.tap_mode)};
     StepOut out{};
     // Before submission the CPU graph can resume from the last accepted
     // bank. A failed command may have written KV, so fail closed after commit.

@@ -4111,6 +4111,11 @@ impl Qwen4Engine {
             0
         };
         let mut tag = admission.tag(kv_v_q4, mtp.is_some());
+        if admission.step && dflash2.is_some() {
+            // Previously the presence of taps forced CPU verification despite
+            // Metal admission. Keep those persisted continuations separate.
+            tag.push_str(":metal-taps-v1");
+        }
         if lab {
             eprintln!("qwen4: experimental Metal prompt schedule may change strict outputs");
             tag.push_str(&format!(":m3-seg={segmented}:ladder={budget}"));
@@ -10265,6 +10270,94 @@ mod tests {
         assert!(engine.logits == second);
         engine.admit_request(198, 1).unwrap();
         assert!(engine.decode(198).unwrap() == third);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires resident Qwen4-35B, DFlash2 and Metal"]
+    fn native_metal_dflash2_edit_parity() {
+        let target = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let draft = std::env::var_os("OXE_DFLASH2_MODEL").unwrap();
+        let path = Path::new(&target);
+        let tokenizer = tokenizer::Tokenizer::from_gguf(path).unwrap();
+        let source = (0..32)
+            .map(|i| format!("fn offset_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
+            .collect::<String>();
+        let prompts = [
+            "A boat drifted through the fog. At the far end of the lake,".to_owned(),
+            "/// Find the first duplicate.\nfn duplicate(xs: &[u32]) -> Option<usize> {".to_owned(),
+            format!("Refactor to use checked addition.\n{source}\nRewrite offset_3."),
+            format!("Refactor to use checked addition.\n{source}\nRewrite offset_7."),
+            format!("Explain this code.\n{source}\n{source}"),
+        ]
+        .map(|s| tokenizer.encode(&s, true, true));
+        let run = |spec: bool| {
+            let mut engine = Qwen4Engine::open_with_dflash(
+                path,
+                2048,
+                8,
+                8,
+                if spec { 5 } else { 0 },
+                &[],
+                None,
+                None,
+                false,
+                spec.then_some(Path::new(&draft)),
+            )
+            .unwrap();
+            assert!(engine.use_metal_steps());
+            let mut next = 0;
+            let outputs = prompts.each_ref().map(|prompt| {
+                engine.reset();
+                let mut token = crate::sampling::argmax(engine.prefill(prompt).unwrap());
+                let mut ids = vec![token];
+                let start = std::time::Instant::now();
+                while ids.len() < 64 {
+                    if spec {
+                        let (accepted, winners) =
+                            engine.decode_spec_argmax(token).unwrap().unwrap();
+                        ids.extend_from_slice(&accepted);
+                        token = *winners.last().unwrap();
+                    } else {
+                        token = crate::sampling::argmax(engine.decode(token).unwrap());
+                    }
+                    ids.push(token);
+                }
+                eprintln!(
+                    "spec={spec} input={} generated={} elapsed={:.6}",
+                    prompt.len(),
+                    ids.len() - 1,
+                    start.elapsed().as_secs_f64()
+                );
+                next = token;
+                ids.truncate(64);
+                ids
+            });
+            let widths = engine.ctx.metal_step_widths();
+            if spec && widths & !3 != 0 {
+                unsafe extern "C" {
+                    fn oxe_mlx_allocated_bytes() -> usize;
+                }
+                // SAFETY: read-only Metal device counter with no arguments.
+                let allocated = || unsafe { oxe_mlx_allocated_bytes() };
+                let before = allocated();
+                for _ in 0..64 {
+                    let (_, winners) = engine.decode_spec_argmax(next).unwrap().unwrap();
+                    next = *winners.last().unwrap();
+                }
+                let after = allocated();
+                eprintln!("DFlash2 64 ticks growth={}", after as i64 - before as i64);
+                assert_eq!(before, after);
+            }
+            (outputs, widths)
+        };
+        let (actual, widths) = run(true);
+        let (expected, plain) = run(false);
+        assert_ne!(plain & 2, 0);
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a, &b);
+        }
+        assert_ne!(widths & !3, 0, "no Metal verification");
     }
 
     #[cfg(target_os = "macos")]

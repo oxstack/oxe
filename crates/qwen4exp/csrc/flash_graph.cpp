@@ -18025,7 +18025,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     c->stepVerify=false;
     c->metal_sparse=false;
     if(fg_metal_step_enabled() && !c->fresh && !dump && !c->opts.profile &&
-       !c->dflash_taps.active && c->head_rows.empty() && c->expert_fn &&
+       c->head_rows.empty() && c->expert_fn &&
        !c->kv_paged && m.shape.layers==40 && c->n_ctx<=65536 &&
        (vmode==1 || (vmode==0 && n_tokens==1))) {
         int rc=run_step(c,tokens,n_tokens,p0,ple_pre_rows,ext,logits,chats);
