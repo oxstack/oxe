@@ -2865,6 +2865,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxe-speculator"
+version = "0.9.9"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "oxe-supervisor"
 version = "0.9.9"
 dependencies = [
