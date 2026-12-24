@@ -98,7 +98,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
     let mut output = None;
     let mut options = json!({});
     let usage =
-        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL PROMPT OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--caption-file FILE]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
+        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL PROMPT OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--caption-file FILE] [--progress]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
     let mut api_key_file: Option<String> = None;
     let mut listen = "127.0.0.1:8090".to_string();
     let mut images = Vec::new();
@@ -110,6 +110,10 @@ pub fn image(args: &[String]) -> Result<(), String> {
             "-h" | "--help" => {
                 println!("{usage}");
                 return Ok(());
+            }
+            "--progress" if !preview => {
+                options["stream"] = json!(true);
+                options["oxe_progress"] = json!(true)
             }
             "--json" if preview => as_json = true,
             flag @ ("--prompt"
@@ -241,6 +245,46 @@ pub fn image(args: &[String]) -> Result<(), String> {
         .send(body.to_string().as_bytes())
         .map_err(|e| e.to_string())?;
     oxe_control::check_response(&mut response)?;
+    if response
+        .headers()
+        .get("content-type")
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"))
+    {
+        use std::io::{BufRead, BufReader, Read};
+        let reader = BufReader::new(response.body_mut().as_reader().take(80 << 20));
+        for line in reader.lines() {
+            let line = line.map_err(|_| "image stream interrupted")?;
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(data).map_err(|_| "invalid image event")?;
+            match event["type"].as_str() {
+                Some("oxe.image.progress") => {
+                    if let (Some(k), Some(n)) = (event["current"].as_u64(), event["total"].as_u64())
+                    {
+                        eprintln!("Denoising {k}/{n}")
+                    } else if let Some(stage @ ("conditioning" | "decoding" | "encoding")) =
+                        event["stage"].as_str()
+                    {
+                        eprintln!("{stage}")
+                    }
+                }
+                Some("image_generation.completed" | "image_edit.completed") => {
+                    use base64::{engine::general_purpose::STANDARD, Engine};
+                    let png = STANDARD
+                        .decode(event["b64_json"].as_str().ok_or("missing image")?)
+                        .map_err(|_| "invalid image")?;
+                    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        return Err("invalid image".into());
+                    }
+                    return std::fs::write(output.ok_or(usage)?, png).map_err(|e| e.to_string());
+                }
+                Some("error") => return Err("image inference failed".into()),
+                _ => {}
+            }
+        }
+        return Err("incomplete image stream".into());
+    }
     let bytes = response
         .body_mut()
         .with_config()
@@ -942,7 +986,7 @@ async fn chat(
     let image = path.starts_with("/v1/images/");
     let request_edit = request.uri().query() == Some("edit=1");
     static IMAGE_QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
-    let _permit = if image {
+    let image_permit = if image {
         match IMAGE_QUEUE.try_acquire() {
             Ok(p) => Some(p),
             Err(_) => return busy_response(messages),
@@ -1053,7 +1097,7 @@ async fn chat(
         }
     }
     let acquired = if let Some(mut job) = image_job {
-        if job.wants_magic() {
+        if job.wants_magic() || path.ends_with("/prompt") {
             if let Err(e) = image_prompt::prepare(&host, &base_id, &mut job).await {
                 return error_response(messages, ServeError::InvalidImage(e));
             }
@@ -1160,6 +1204,7 @@ async fn chat(
         })
         .flatten();
     let state = UpstreamStream {
+        _image_permit: image_permit,
         decisions: ((200..300).contains(&status) && !path.ends_with("/count_tokens"))
             .then(|| (endpoint.clone(), decisions)),
         prefix,
@@ -1653,6 +1698,7 @@ struct UpstreamOpen {
 }
 
 struct UpstreamStream {
+    _image_permit: Option<tokio::sync::SemaphorePermit<'static>>,
     decisions: Option<(Endpoint, Arc<server::decision::DecisionLog>)>,
     prefix: Option<crate::fleet::Prefix>,
     stream: Option<tokio::net::TcpStream>,
@@ -4518,6 +4564,7 @@ mod tests {
             pid: 42,
         };
         let mut state = UpstreamStream {
+            _image_permit: None,
             decisions: Some((endpoint.clone(), log.clone())),
             prefix: None,
             stream: Some(socket),

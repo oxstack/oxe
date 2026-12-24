@@ -24,7 +24,7 @@ pub fn capabilities(edit: bool, declarative: bool) -> serde_json::Value {
     // With the 4096-patch cap and 6:1 ratio, 2496 x 416 is the widest
     // declarative grid. The next width would require at least 432 rows.
     serde_json::json!({
-        "image_generation":true, "edit":edit, "max_references":if edit {4} else {0},
+        "image_generation":true,"magic_prompt":edit, "edit":edit, "max_references":if edit {4} else {0},
         "max_side":if declarative {2496} else {4096},
         "max_pixels":if declarative {1024*1024} else {PIXELS}, "presets":presets
     })

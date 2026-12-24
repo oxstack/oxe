@@ -2744,6 +2744,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "image-flow",
  "image-resolver",
  "image-spec",

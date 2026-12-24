@@ -197,6 +197,14 @@ impl Sample<'_> {
         runner: &Runner<K>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Vec<f32>, String> {
+        self.run_observed(runner, cancel, |_, _| {})
+    }
+    pub(crate) fn run_observed<K: image_dit::declarative::ImageKernels>(
+        &self,
+        runner: &Runner<K>,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut observe: impl FnMut(usize, &[f32]),
+    ) -> Result<Vec<f32>, String> {
         use image_spec::Variant;
         use std::sync::atomic::Ordering;
         let Self {
@@ -249,6 +257,7 @@ impl Sample<'_> {
                 },
                 sigma(i + 1),
             )?;
+            observe(i + 1, &latent);
         }
 
         Ok(latent)

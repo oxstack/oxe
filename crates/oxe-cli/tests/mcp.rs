@@ -46,17 +46,28 @@ fn rejects_remote_and_prints_config_without_writing() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\nmock";
+static PNG: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(1024, 512)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap();
+    buf.into_inner()
+});
 const WAV: &[u8] = b"RIFF\x04\0\0\0WAVE";
 
 fn mock(listener: TcpListener) {
     for expected in [
         "/v1/models",
         "/_control/v1/models",
+        "/v1/models",
+        "/v1/images/prompt",
         "/v1/images/generations",
+        "/v1/images/edits",
         "/v1/images/edits",
         "/v1/audio/speech",
         "/v1/audio/speech",
+        "/v1/models",
+        "/v1/chat/completions",
         "/v1/models",
         "/v1/chat/completions",
         "/v1/models",
@@ -84,17 +95,21 @@ fn mock(listener: TcpListener) {
             serde_json::from_slice(&body).unwrap()
         };
         let response=match expected{
-            "/v1/models"=>json!({"data":[{"id":"chat","base_id":"chat","mode":"strict","kind":"text"},{"id":"other","base_id":"chat","mode":"fast","kind":"text"}]}).to_string().into_bytes(),
+            "/v1/images/prompt"=>json!({"data":[{"revised_prompt":"ok"}]}).to_string().into_bytes(),
+            "/v1/models"=>json!({"data":[{"id":"art","kind":"image","capabilities":{"max_references":4}},{"id":"chat","base_id":"chat","mode":"strict","kind":"text"},{"id":"other","base_id":"chat","mode":"fast","kind":"text"}]}).to_string().into_bytes(),
             "/_control/v1/models"=>json!({"installed":[{"id":"chat","fit":"fits_comfortably"}]}).to_string().into_bytes(),
             "/v1/images/generations"|"/v1/images/edits"=>{
                 if expected.ends_with("edits"){
-                    assert_eq!(a["image"],json!([STANDARD.encode(PNG)]));
+                    if a["snapback"]==false{
+                        assert_eq!(a["image"],json!([STANDARD.encode(&*PNG),STANDARD.encode(&*PNG)]));
+                        assert_eq!(a["steps"],8);
+                    }else{assert_eq!(a["image"],json!([STANDARD.encode(&*PNG)]));}
                 }else{
                     assert_eq!(a["model"],"klein:turbo");
                     assert_eq!(a["seed"],7);
                     assert_eq!(a["size"],"512x512");
                 }
-                json!({"data":[{"b64_json":STANDARD.encode(PNG)}],"oxe":{"seed":7}}).to_string().into_bytes()
+                json!({"data":[{"b64_json":STANDARD.encode(&*PNG)}],"oxe":{"seed":7}}).to_string().into_bytes()
             }
             "/v1/audio/speech"=>if a["response_format"]=="wav"{WAV.to_vec()}else{vec![1,2]},
             _=>{
@@ -159,8 +174,23 @@ fn stdio_tool_session() {
             .as_array()
             .unwrap()
             .len(),
-        5
+        7
     );
+    let prompts = rpc("prompts/list", json!({}));
+    assert_eq!(prompts["prompts"].as_array().unwrap().len(), 4);
+    for p in prompts["prompts"].as_array().unwrap() {
+        assert!(
+            rpc("prompts/get", json!({"name":p["name"]}))["messages"][0]["content"]["text"]
+                .is_string()
+        );
+    }
+    let schema = rpc("tools/list", json!({}));
+    for t in schema["tools"].as_array().unwrap() {
+        assert_eq!(t["inputSchema"]["additionalProperties"], false);
+        if t["name"] == "oxe_edit_image" {
+            assert_eq!(t["inputSchema"]["oneOf"].as_array().unwrap().len(), 2)
+        }
+    }
     let mut call =
         |name: &str, args: Value| rpc("tools/call", json!({"name":name,"arguments":args}));
     let text = |r: Value| {
@@ -168,19 +198,73 @@ fn stdio_tool_session() {
         r["content"][0]["text"].as_str().unwrap().to_owned()
     };
     assert!(text(call("oxe_list_models", json!({}))).contains("fits_comfortably"));
-    let image = text(call(
-        "oxe_generate_image",
-        json!({"model":"klein:turbo","prompt":"sky","seed":7,"size":"512x512","output":"a.png"}),
-    ));
+    assert_eq!(
+        call("oxe_list_image_models", json!({}))["structuredContent"]["data"][0]["id"],
+        "art"
+    );
+    assert_eq!(
+        call("oxe_magic_prompt", json!({"model":"art","prompt":"sky"}))["structuredContent"]
+            ["data"][0]["revised_prompt"],
+        "ok"
+    );
+    let check = |value: Value, out: &str| {
+        let data = &value["structuredContent"];
+        assert_eq!(data["output_path"], out);
+        assert_eq!(data["width"], 1024);
+        assert_eq!(data["preview"]["width"], 768);
+        let thumb = &value["content"][1];
+        assert_eq!(thumb["mimeType"], "image/png");
+        let bytes = STANDARD.decode(thumb["data"].as_str().unwrap()).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (768, 384));
+        assert_eq!(fs::read(path.join(out)).unwrap(), *PNG);
+        text(value)
+    };
+    let image = check(
+        call(
+            "oxe_generate_image",
+            json!({"model":"klein:turbo","prompt":"sky","seed":7,"size":"512x512","output":"a.png"}),
+        ),
+        "a.png",
+    );
     assert_eq!(
         serde_json::from_str::<Value>(&image).unwrap()["metadata"]["seed"],
         7
     );
-    text(call(
+    check(
+        call(
+            "oxe_edit_image",
+            json!({"model":"ideogram-46:strict","prompt":"sun","image":"a.png","output":"b.png"}),
+        ),
+        "b.png",
+    );
+    assert_eq!(fs::read(path.join("b.png")).unwrap(), *PNG);
+    let edit = call(
         "oxe_edit_image",
-        json!({"model":"ideogram-46:strict","prompt":"sun","image":"a.png","output":"b.png"}),
-    ));
-    assert_eq!(fs::read(path.join("b.png")).unwrap(), PNG);
+        json!({"model":"art","prompt":"edit","output":"chain.png","images":["b.png","a.png"],"snapback":false,"steps":8,"preview":false}),
+    );
+    assert_eq!(edit["content"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        edit["structuredContent"]["images"],
+        json!(["b.png", "a.png"])
+    );
+    assert!(edit["structuredContent"].get("preview").is_none());
+    let mut big = fs::File::create(path.join("big.png")).unwrap();
+    big.write_all(&PNG).unwrap();
+    big.set_len(11 << 20).unwrap();
+    for extra in [
+        json!({}),
+        json!({"image":"a.png","images":["a.png"]}),
+        json!({"images":["big.png","big.png"]}),
+        json!({"images":["../a.png"]}),
+        json!({"images":[]}),
+    ] {
+        let mut args = json!({"model":"art","prompt":"edit","output":"reject.png"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(call("oxe_edit_image", args)["isError"], true)
+    }
     for format in ["wav", "pcm"] {
         text(call(
             "oxe_speak",
@@ -194,6 +278,10 @@ fn stdio_tool_session() {
             "oxe_local_chat",
             json!({"model":"chat","prompt":"hi"})
         )),
+        "hello"
+    );
+    assert_eq!(
+        text(call("oxe_chat", json!({"model":"chat","prompt":"hi"}))),
         "hello"
     );
     assert_eq!(

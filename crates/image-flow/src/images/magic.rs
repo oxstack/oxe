@@ -95,20 +95,25 @@ impl Job {
                 output: Err("unavailable"),
             }),
         };
-        let checked = output
-            .map_err(|reason| (reason, reason.to_owned()))
-            .and_then(|s| {
-                if !supported(manifest) {
-                    return Err(("unsupported", "caption requires Ideogram 4.6".into()));
-                }
-                let verified =
-                    caption::verify(&s, edit, !explicit).map_err(|e| ("invalid_caption", e))?;
-                if let Manifest::Ideogram { text_encoder, .. } = manifest {
-                    qwen3_te::check_framed_token_budget(text_encoder, &verified.canonical, edit)
+        let checked = if !supported(manifest) {
+            Err(("unsupported", "caption requires Ideogram 4.6".to_owned()))
+        } else {
+            output
+                .map_err(|reason| (reason, reason.to_owned()))
+                .and_then(|s| {
+                    let verified =
+                        caption::verify(&s, edit, !explicit).map_err(|e| ("invalid_caption", e))?;
+                    if let Manifest::Ideogram { text_encoder, .. } = manifest {
+                        qwen3_te::check_framed_token_budget(
+                            text_encoder,
+                            &verified.canonical,
+                            edit,
+                        )
                         .map_err(|e| ("token_budget", e))?;
-                }
-                Ok(verified.canonical)
-            });
+                    }
+                    Ok(verified.canonical)
+                })
+        };
         let (status, reason) = match checked {
             Ok(prompt) => {
                 self.prompt = prompt;
@@ -166,7 +171,7 @@ impl Job {
     pub fn worker_body(&self) -> Vec<u8> {
         let mut request = json!({
             "model":self.model,"prompt":self.prompt,"magic_prompt":"off",
-            "seed":self.seed,"n":self.n,"steps":self.steps,"size":self.size
+            "stream":self.stream,"partial_images":self.partial_images,"oxe_progress":self.oxe_progress,"seed":self.seed,"n":self.n,"steps":self.steps,"size":self.size
         });
         if self.is_edit() {
             request["snapback"] = json!(self.snapback);

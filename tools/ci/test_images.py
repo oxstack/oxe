@@ -40,6 +40,53 @@ def request(route, body=None, content="application/json", status=200):
     return json.loads(raw)
 
 
+def stream_image(target, route, payload, disconnect=False, content="application/json"):
+    conn = http.client.HTTPConnection("127.0.0.1", target, timeout=60)
+    if isinstance(payload, dict):
+        payload = json.dumps(dict(payload, stream=True, oxe_progress=True, partial_images=0))
+    conn.request("POST", "/v1/" + route, payload, {"Content-Type": content})
+    with conn.getresponse() as response:
+        assert response.status == 200, response.status
+        assert response.getheader("Content-Type").startswith("text/event-stream")
+        events = []
+        while line := response.readline():
+            name = line.decode().strip().removeprefix("event: ")
+            event = json.loads(response.readline().decode().removeprefix("data: "))
+            assert event["type"] == name and not response.readline().strip()
+            events.append(event)
+            if disconnect:
+                assert name == "oxe.image.progress"
+                conn.close()
+                return
+    conn.close()
+    prefix = "image_edit" if route.endswith("edits") else "image_generation"
+    assert any(e["type"] == "oxe.image.progress" for e in events)
+    assert events[-1]["type"] == prefix + ".completed"
+    return base64.b64decode(events[-1]["b64_json"], validate=True)
+
+
+def stream_checks(target, job, raw):
+    generation = "images/generations"
+    assert stream_image(target, generation, job) == raw
+    edit = dict(job, image=base64.b64encode(raw).decode())
+    assert stream_image(target, "images/edits", edit).startswith(b"\x89PNG")
+    stream_image(target, generation, dict(job, steps=32), disconnect=True)
+    # A disconnected worker owns the slot until blocking work unwinds.
+    for _ in range(100):
+        conn = http.client.HTTPConnection("127.0.0.1", target, timeout=30)
+        conn.request("POST", "/v1/" + generation, json.dumps(job), {"Content-Type": "application/json"})
+        with conn.getresponse() as response:
+            status = response.status
+            data = response.read()
+        conn.close()
+        if status == 200:
+            assert png(json.loads(data), "fast") == raw
+            return
+        assert status in (429, 503), status
+        time.sleep(0.05)
+    raise AssertionError("Image slot did not drain")
+
+
 def png(result, mode):
     assert result["oxe"]["mode"] == mode
     raw = base64.b64decode(result["data"][0]["b64_json"], validate=True)
@@ -156,6 +203,10 @@ model="{root}/image.json"
                                 "compositional_deconstruction": {"background": "a", "elements": []}})
         rejected = request(gen, {"model": "ideogram:strict", "caption": oversized}, status=400)
         assert "2048" in rejected["error"]["message"]
+        request(gen, dict(job, partial_images=4), status=400)
+        request("images/prompt", dict(job, model="ideogram:strict", magic_prompt="off"), status=400)
+        unsupported = request("images/prompt", dict(job, model="flux1-dev", magic_prompt="auto"))
+        assert unsupported["oxe"]["magic_prompt"]["reason"] == "unsupported"
         cold = request(gen, job)
         raw = png(cold, "fast")
         assert cold["oxe"]["stage_cache"][0]["hit"] is False
@@ -215,6 +266,39 @@ model="{root}/image.json"
             body += b'--abc\r\nContent-Disposition: form-data; name="' + name.encode() + b'"\r\n\r\n' + value + b"\r\n"
         png(request(edit, body + b"--abc--\r\n", "multipart/form-data; boundary=abc"), "turbo")
         assert request("completions", chat)["timings"]["mode"] == "strict"
+        stream_checks(port, job, raw)
+        assert stream_image(port, gen, dict(job, magic_prompt="on")) == raw
+        options = b"".join(b'--abc\r\nContent-Disposition: form-data; name="' + k +
+                           b'"\r\n\r\n' + v + b"\r\n" for k, v in [
+                               (b"stream", b"true"), (b"oxe_progress", b"true"), (b"partial_images", b"0")])
+        assert stream_image(port, edit, body + options + b"--abc--\r\n",
+                            content="multipart/form-data; boundary=abc").startswith(b"\x89PNG")
+        for action in ("generate", "edit"):
+            cmd = [process.args[0], "image", action, "art", "blue", root / "progress.png",
+                   "256x256", "--progress", "--steps", "2", "--listen", f"127.0.0.1:{port}"]
+            if action == "edit":
+                cmd.extend(["--image", root / "first.png"])
+            result = subprocess.run(cmd, env=dict(os.environ, HOME=str(root)), check=True,
+                                    capture_output=True, timeout=60)
+            assert not result.stdout and b"Denoising" in result.stderr
+            assert (root / "progress.png").read_bytes().startswith(b"\x89PNG")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            direct = sock.getsockname()[1]
+        child = subprocess.Popen([process.args[0].with_name("oxe-server"), "--engine", "image",
+                                  "--model", root / "image.json", "--alias", "art", "--port", str(direct)],
+                                 env=dict(os.environ, HOME=str(root)))
+        try:
+            for _ in range(100):
+                try:
+                    with socket.create_connection(("127.0.0.1", direct)):
+                        break
+                except ConnectionRefusedError:
+                    time.sleep(0.05)
+            stream_checks(direct, job, raw)
+        finally:
+            child.terminate()
+            child.wait(timeout=30)
         print("Image routes and chat → image → chat passed")
     finally:
         process.terminate()

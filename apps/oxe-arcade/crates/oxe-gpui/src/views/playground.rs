@@ -217,26 +217,41 @@ impl OxeArcadeView {
         } else {
             preview.child(label("Your image will appear here", NIGHT.muted))
         };
-        let (width, height) = dimensions(side, self.aspect);
+        let studio = &self.studio_state;
+        let editing = !studio.sources.is_empty();
         let mut page = col()
             .child(preview)
             .child(label(self.render_info.clone(), p.secondary))
             .child(
-                row()
-                    .flex_wrap()
-                    .children(["1:1", "16:9", "4:3", "3:4"].into_iter().enumerate().map(
-                        |(i, ratio)| {
+                row().flex_wrap().children(
+                    ASPECTS
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, ratio)| {
+                            self.selected()["capabilities"]["presets"]
+                                .as_array()
+                                .is_none_or(|list| list.iter().any(|v| v == *ratio))
+                        })
+                        .map(|(i, ratio)| {
                             pill_id(
                                 p,
                                 ("aspect", i),
-                                ratio.into(),
+                                if i == 0 {
+                                    if editing {
+                                        "Match image 1"
+                                    } else {
+                                        "Square size"
+                                    }
+                                } else {
+                                    ratio
+                                }
+                                .into(),
                                 self.aspect == i,
                                 cx,
                                 move |v, _, _| v.aspect = i,
                             )
-                        },
-                    ))
-                    .child(label(format!("{width} × {height}"), p.secondary)),
+                        }),
+                ),
             )
             .child(
                 row()
@@ -261,24 +276,24 @@ impl OxeArcadeView {
                             }),
                     )
                     .child(div().flex_1())
-                    .children(sizes.iter().enumerate().map(|(i, s)| {
-                        key(p, format!("{s} px"), resolution == i, cx, move |v, _, _| {
-                            v.resolution = i
-                        })
-                    })),
+                    .children(
+                        sizes
+                            .iter()
+                            .enumerate()
+                            .filter(|_| self.aspect == 0 && !editing)
+                            .map(|(i, s)| {
+                                key(p, format!("{s} px"), resolution == i, cx, move |v, _, _| {
+                                    v.resolution = i
+                                })
+                            }),
+                    ),
             )
-            .child(label(
-                format!(
-                    "Image uses {:.1} MiB · Drawing needs additional memory{}",
-                    (width * height * 4) as f64 / 1048576.,
-                    if side == 4096 {
-                        "   /   Experimental 4K · peak RAM unverified, may take hours"
-                    } else {
-                        ""
-                    }
-                ),
-                p.secondary,
-            ))
+            .children((self.aspect == 0 && !editing && side == 4096).then(|| {
+                label(
+                    "Experimental 4K · peak RAM unverified, may take hours",
+                    p.secondary,
+                )
+            }))
             .child(
                 row()
                     .child(key(
@@ -314,57 +329,147 @@ impl OxeArcadeView {
                 p.secondary,
             ));
         }
-        if self.supports_edit() {
-            let name = match &self.source {
-                Some(Source::File(path)) => path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                Some(Source::Generated(_)) => "Generated PNG".into(),
-                None => "Optional edit input · PNG or JPEG".into(),
-            };
+        if self.busy == Some("Developing")
+            && let Some((k, n)) = studio.progress
+        {
+            page = page
+                .child(label(format!("Denoising {k}/{n}"), p.accent))
+                .child(
+                    div().w_full().h(px(5.)).bg(rgb(p.line)).child(
+                        div()
+                            .h_full()
+                            .w(relative(k as f32 / n as f32))
+                            .bg(rgb(p.accent)),
+                    ),
+                );
+        }
+        if let Some(caption) = &studio.caption {
+            page = page.child(key(p, "Revised prompt", studio.expanded, cx, |v, _, _| {
+                v.studio_state.expanded = !v.studio_state.expanded
+            }));
+            if studio.expanded {
+                page = page.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.secondary))
+                        .child(caption.clone()),
+                )
+            }
+        }
+        if self.supports_magic() {
             page = page.child(
-                row()
-                    .flex_wrap()
-                    .child(label(name, p.secondary))
-                    .child(key(p, "Browse image…", false, cx, |v, _, cx| {
-                        let model = v.model.clone();
-                        let paths = cx.prompt_for_paths(PathPromptOptions {
-                            files: true,
-                            directories: false,
-                            multiple: false,
-                            prompt: Some("Choose edit image".into()),
-                        });
-                        cx.spawn(async move |this, cx| {
-                            if let Ok(Ok(Some(paths))) = paths.await
-                                && let Some(file) = paths.into_iter().next()
-                            {
-                                let _ = this.update(cx, |v, cx| {
-                                    if v.model == model && v.supports_edit() {
-                                        v.source = Some(Source::File(file));
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        })
-                        .detach();
-                    }))
-                    .children(
-                        self.source
-                            .is_some()
-                            .then(|| key(p, "Clear", false, cx, |v, _, _| v.source = None)),
-                    )
-                    .children(self.png.is_some().then(|| {
-                        key(
-                            p,
-                            "Use generated PNG as edit input",
-                            false,
-                            cx,
-                            |v, _, _| v.source = v.png.clone().map(Source::Generated),
-                        )
-                    })),
+                row().child(label("Magic Prompt", p.secondary)).children(
+                    ["Off", "Auto", "On"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, name)| {
+                            key(p, name, i == studio.magic, cx, move |v, _, _| {
+                                v.studio_state.magic = i
+                            })
+                        }),
+                ),
             );
+        }
+        if self.supports_edit() {
+            let mut strip = row().flex_wrap();
+            for (i, source) in studio.sources.iter().enumerate() {
+                let mut cell = row().child(label(
+                    format!("{} {}", i + 1, if i == 0 { "Canvas" } else { "Ref" }),
+                    p.secondary,
+                ));
+                cell = match source {
+                    Source::File(file) => cell.child(label(
+                        file.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .chars()
+                            .take(20)
+                            .collect::<String>(),
+                        p.secondary,
+                    )),
+                    Source::Generated(image) => cell.child(
+                        img(image.clone())
+                            .size(px(40.))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                };
+                if i > 0 {
+                    cell = cell.child(key_id(
+                        p,
+                        ("earlier", i),
+                        "←",
+                        false,
+                        cx,
+                        move |v, _, _| v.studio_state.earlier(i),
+                    ))
+                }
+                strip = strip.child(cell.child(key_id(
+                    p,
+                    ("remove", i),
+                    "×",
+                    false,
+                    cx,
+                    move |v, _, _| v.studio_state.remove(i),
+                )));
+            }
+            if studio.sources.len() < reference_limit(self.selected()) {
+                strip = strip.child(key(p, "+ Reference", false, cx, |v, _, cx| {
+                    let model = v.model.clone();
+                    let paths = cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some("Choose PNG or JPEG".into()),
+                    });
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Ok(Some(paths))) = paths.await
+                            && let Some(file) = paths.into_iter().next()
+                        {
+                            let _ = this.update(cx, |v, cx| {
+                                if v.model == model
+                                    && v.studio_state.sources.len() < reference_limit(v.selected())
+                                {
+                                    if v.studio_state.sources.is_empty() {
+                                        v.aspect = 0
+                                    }
+                                    v.studio_state.sources.push(Source::File(file));
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }));
+            }
+            page = page.child(strip);
+            if !studio.history.is_empty() {
+                page = page
+                    .child(label("Edit history · newest first", p.secondary))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .children(studio.history.iter().enumerate().map(|(i, image)| {
+                                col()
+                                    .items_center()
+                                    .child(
+                                        img(image.clone())
+                                            .size(px(64.))
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                    .child(key_id(
+                                        p,
+                                        ("reuse", i),
+                                        "Use as image 1",
+                                        false,
+                                        cx,
+                                        move |v, _, _| {
+                                            v.studio_state.reuse(i);
+                                            v.aspect = 0;
+                                        },
+                                    ))
+                            })),
+                    );
+            }
         }
         page
     }

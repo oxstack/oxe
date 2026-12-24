@@ -35,12 +35,115 @@ impl Drop for Companion {
         self.0.evict_all();
     }
 }
-type Reply = Response<Full<Bytes>>;
+use http_body_util::{combinators::UnsyncBoxBody, StreamBody};
+use image_flow::images::ImageEvent;
+use std::sync::Mutex;
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
+type Reply = Response<UnsyncBoxBody<Bytes, Infallible>>;
+
+#[derive(Default)]
+struct Pending {
+    progress: Option<ImageEvent>,
+    preview: Option<ImageEvent>,
+    terminal: Option<ImageEvent>,
+}
+struct Events {
+    pending: Arc<Mutex<Pending>>,
+    wake: mpsc::Receiver<()>,
+}
+fn events() -> (impl Fn(ImageEvent) + Send + Sync, Events) {
+    let pending = Arc::new(Mutex::new(Pending::default()));
+    let queue = pending.clone();
+    let (tx, wake) = mpsc::channel(1);
+    (
+        move |event| {
+            let mut q = queue.lock().unwrap();
+            match event {
+                ImageEvent::Stage(_) | ImageEvent::Step { .. } => q.progress = Some(event),
+                ImageEvent::Preview { .. } => q.preview = Some(event),
+                _ => q.terminal = Some(event),
+            }
+            let _ = tx.try_send(());
+        },
+        Events { pending, wake },
+    )
+}
+impl Events {
+    async fn next(&mut self) -> ImageEvent {
+        loop {
+            {
+                let mut q = self.pending.lock().unwrap();
+                if let Some(event) = q
+                    .progress
+                    .take()
+                    .or_else(|| q.preview.take())
+                    .or_else(|| q.terminal.take())
+                {
+                    return event;
+                }
+            }
+            if self.wake.recv().await.is_none() {
+                return ImageEvent::Failed;
+            }
+        }
+    }
+}
+fn event_bytes(event: ImageEvent, edit: bool) -> Bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let prefix = if edit {
+        "image_edit"
+    } else {
+        "image_generation"
+    };
+    let data = match event {
+        ImageEvent::Stage(stage) => json!({"type":"oxe.image.progress","stage":stage}),
+        ImageEvent::Step { current, total } => {
+            json!({"type":"oxe.image.progress","stage":"denoising","current":current,"total":total})
+        }
+        ImageEvent::Preview { index, png } => {
+            json!({"type":format!("{prefix}.partial_image"),"partial_image_index":index,"b64_json":STANDARD.encode(png),"output_format":"png"})
+        }
+        ImageEvent::Completed(mut v) => {
+            v["type"] = json!(format!("{prefix}.completed"));
+            v["output_format"] = json!("png");
+            v["size"] = json!(format!("{}x{}", v["oxe"]["width"], v["oxe"]["height"]));
+            v
+        }
+        ImageEvent::Failed => json!({"type":"error","error":{"message":"image inference failed"}}),
+    };
+
+    let mut out = format!("event: {}\ndata: ", data["type"].as_str().unwrap()).into_bytes();
+    serde_json::to_writer(&mut out, &data).unwrap();
+    out.extend_from_slice(b"\n\n");
+    Bytes::from(out)
+}
+fn streaming(events: Events, edit: bool, guard: Cancel, slot: Arc<OwnedSemaphorePermit>) -> Reply {
+    let stream = futures_util::stream::unfold(
+        (events, guard, slot, false),
+        move |(mut events, guard, slot, done)| async move {
+            if done {
+                return None;
+            }
+            let event = events.next().await;
+            let done = matches!(event, ImageEvent::Completed(_) | ImageEvent::Failed);
+            Some((
+                Ok::<_, Infallible>(hyper::body::Frame::data(event_bytes(event, edit))),
+                (events, guard, slot, done),
+            ))
+        },
+    );
+    Response::builder()
+        .header("Content-Type", "text/event-stream")
+        .header("Cache-Control", "no-cache")
+        .body(StreamBody::new(stream).boxed_unsync())
+        .unwrap()
+}
+
 fn response(status: u16, v: Value) -> Reply {
     Response::builder()
         .status(status)
         .header("Content-Type", "application/json")
-        .body(Full::new(Bytes::from(v.to_string())))
+        .body(Full::new(Bytes::from(v.to_string())).boxed_unsync())
         .unwrap()
 }
 fn error(status: u16, msg: &str) -> Reply {
@@ -61,7 +164,7 @@ impl Service {
             .iter()
             .map(|(id, mode)| {
                 json!({
-                    "id":id, "object":"model", "kind":"image", "created":0, "owned_by":"local",
+                    "id":id, "base_id":self.models[0].0, "object":"model", "kind":"image", "created":0, "owned_by":"local",
                     "mode":mode, "supports_edit":edit, "capabilities":capabilities
                 })
             })
@@ -129,8 +232,11 @@ impl Service {
         let clock = oxe_core::receipt::RequestClock::start();
         let guard = Cancel(Arc::new(AtomicBool::new(false)));
         let cancel = guard.0.clone();
+        let slot = Arc::new(slot);
+        let worker_slot = slot.clone();
+        let (ready, started) = tokio::sync::oneshot::channel();
         let work = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
+            let _slot = worker_slot;
             let bytes = body.to_bytes();
             let parsed = if report.is_some() {
                 image_flow::images::parse_prepared(&bytes, edit)
@@ -204,6 +310,15 @@ impl Service {
                 return error(503, "image memory headroom unavailable");
             };
             let warm_only = available < required;
+            if job.stream {
+                let (send, events) = events();
+                if ready.send(events).is_err() {
+                    return error(503, "cancelled");
+                }
+                job.events = Some(Box::new(send));
+            } else {
+                drop(ready)
+            }
             let result = cache.0.run_admitted(
                 &job,
                 &self.manifest,
@@ -222,14 +337,39 @@ impl Service {
                         job.shape_bucket(),
                         mode,
                     );
-                    response(200, v)
+                    if let Some(send) = job.events {
+                        let Value::Array(items) = v["data"].take() else {
+                            return error(500, "invalid result");
+                        };
+                        // Keep the standard top-level image fields for a single output.
+                        let mut items = items.into_iter();
+                        let Some(mut completed) = items.next() else {
+                            return error(500, "missing result");
+                        };
+                        completed["created_at"] = v["created"].take();
+                        completed["oxe"] = v["oxe"].take();
+                        if items.len() > 0 {
+                            completed["additional_images"] = Value::Array(items.collect())
+                        }
+                        send(ImageEvent::Completed(completed));
+                        response(200, Value::Null)
+                    } else {
+                        response(200, v)
+                    }
                 }
                 Err(_) => {
+                    if let Some(send) = job.events {
+                        send(ImageEvent::Failed)
+                    }
                     eprintln!("image worker: inference failed");
                     error(503, "image inference failed")
                 }
             }
         });
+        tokio::select! {
+        result=started=>if let Ok(events)=result{return streaming(events,edit,guard,slot)},
+        _=stop.changed()=>guard.0.store(true,Ordering::Release)
+        }
         await_job(work, guard, &mut stop).await
     }
 }
@@ -295,14 +435,17 @@ pub fn serve(
                 }
                 };
                 let state = state.clone();
+                let mut shutdown = state.stopping.subscribe();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req| {
                         let s = state.clone();
                         async move { Ok::<_, Infallible>(s.answer(req).await) }
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                        .await;
+                    let builder = hyper::server::conn::http1::Builder::new();
+                    tokio::select! {
+                    _=builder.serve_connection(hyper_util::rt::TokioIo::new(stream),svc)=>{},
+                    _=shutdown.changed()=>{}
+                    }
                 });
             }
         })
@@ -456,5 +599,70 @@ mod tests {
         tx.send_replace(true);
         assert_eq!(await_job(work, guard, &mut stop).await.status(), 503);
         assert_eq!(slot.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn disconnect_signals_worker_and_drains_before_readmission() {
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = Arc::new(slots.clone().try_acquire_owned().unwrap());
+        let worker = permit.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let guard = Cancel(cancel.clone());
+        let (send, rx) = events();
+        let mut body = streaming(rx, false, guard, permit).into_body();
+        let work = tokio::task::spawn_blocking(move || {
+            let _permit = worker;
+            send(ImageEvent::Stage("conditioning"));
+            let start = std::time::Instant::now();
+            while !cancel.load(Ordering::Acquire) {
+                assert!(start.elapsed().as_secs() < 2);
+                std::thread::yield_now()
+            }
+        });
+        assert!(body.frame().await.is_some());
+        assert!(slots.try_acquire().is_err());
+        drop(body);
+        work.await.unwrap();
+        assert!(slots.try_acquire().is_ok())
+    }
+
+    #[tokio::test]
+    async fn bounded_events_keep_latest_and_terminal() {
+        for edit in [false, true] {
+            let (send, mut rx) = events();
+            for index in 0..3 {
+                send(ImageEvent::Step {
+                    current: index + 1,
+                    total: 4,
+                });
+                send(ImageEvent::Preview {
+                    index,
+                    png: vec![1],
+                });
+            }
+            send(ImageEvent::Completed(json!({"b64_json":"AA=="})));
+            drop(send);
+            assert!(matches!(
+                rx.next().await,
+                ImageEvent::Step { current: 3, .. }
+            ));
+            let prefix = if edit {
+                "image_edit"
+            } else {
+                "image_generation"
+            };
+            for suffix in ["partial_image", "completed"] {
+                let data = event_bytes(rx.next().await, edit);
+                let mut lines = std::str::from_utf8(&data).unwrap().lines();
+                assert_eq!(lines.next().unwrap(), format!("event: {prefix}.{suffix}"));
+                let event: Value =
+                    serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap())
+                        .unwrap();
+                assert_eq!(event["type"], format!("{prefix}.{suffix}"));
+                if suffix == "partial_image" {
+                    assert_eq!(event["partial_image_index"], 2)
+                }
+            }
+        }
     }
 }

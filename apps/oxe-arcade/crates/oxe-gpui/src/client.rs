@@ -3,7 +3,9 @@ use crate::fleet::Master;
 use async_channel::Sender;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oxe_control::advertise::{AdvertiseApplyResponse, AdvertiseConfigResponse, AdvertisePatch};
-use serde_json::{Value as Json, json};
+use serde_json::Value as Json;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
@@ -21,7 +23,8 @@ pub enum Event {
     ReasoningDelta(String, u128),
     Timings(Json),
     Wave(Vec<f32>),
-    Image(Vec<u8>, String),
+    Image(Vec<u8>, String, Option<String>),
+    Denoising(u64, u64),
     Progress(String),
     Note(String),
     Failed(String),
@@ -264,6 +267,88 @@ fn stream(reader: impl Read, start: Instant, tx: &Sender<Event>) -> Result<()> {
     }
     Err("Chat stream interrupted before [DONE]".into())
 }
+pub(super) fn references(sources: &[crate::Source]) -> Result<Json> {
+    if !(1..=4).contains(&sources.len()) {
+        return Err("Choose 1–4 references".into());
+    }
+    let mut remaining = 20 << 20;
+    let mut files = Vec::new();
+    for source in sources {
+        let mut buf = vec![];
+        let bytes = match source {
+            crate::Source::File(path) => {
+                std::fs::File::open(path)?
+                    .take(remaining + 1)
+                    .read_to_end(&mut buf)?;
+                &buf
+            }
+            crate::Source::Generated(image) => &image.bytes,
+        };
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or("References exceed 20 MiB combined")?;
+        if !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")) {
+            return Err("Choose a PNG or JPEG reference".into());
+        }
+        files.push(Json::String(STANDARD.encode(bytes)))
+    }
+    Ok(Json::Array(files))
+}
+#[test]
+fn ordered_references_share_one_budget() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(b"\xff\xd8\xff").unwrap();
+    let input = crate::Source::File(file.path().into());
+    let generated = crate::Source::Generated(std::sync::Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        b"\x89PNG\r\n\x1a\n".to_vec(),
+    )));
+    let pair = [input.clone(), generated.clone()];
+    let encoded = references(&pair).unwrap();
+    assert_eq!(encoded[0], STANDARD.encode(b"\xff\xd8\xff"));
+    assert_eq!(encoded[1], STANDARD.encode(b"\x89PNG\r\n\x1a\n"));
+    file.as_file().set_len(11 << 20).unwrap();
+    assert!(references(&[input.clone(), input]).is_err());
+    assert!(references(&vec![generated; 5]).is_err());
+}
+fn image_stream(reader: impl Read, tx: &Sender<Event>) -> Result<Json> {
+    for line in BufReader::new(reader.take(96 << 20)).lines() {
+        let line = line?;
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let event: Json = serde_json::from_str(data)?;
+        match event["type"].as_str() {
+            Some("oxe.image.progress") => {
+                if let (Some(k), Some(n)) = (event["current"].as_u64(), event["total"].as_u64())
+                    && k <= n
+                    && n > 0
+                {
+                    tx.send_blocking(Event::Denoising(k, n))?
+                }
+            }
+            Some("image_generation.completed" | "image_edit.completed") => return Ok(event),
+            Some("error") => return Err("Image inference failed".into()),
+            _ => {}
+        }
+    }
+    Err("Incomplete image stream".into())
+}
+#[test]
+fn image_progress() {
+    let (tx, rx) = async_channel::bounded(2);
+    for kind in ["image_generation", "image_edit"] {
+        let input = format!(
+            "event: oxe.image.progress\r\ndata: {{\"type\":\"oxe.image.progress\",\"current\":2,\"total\":8}}\r\n\r\ndata: {{\"type\":\"{kind}.completed\",\"revised_prompt\":\"ok\"}}\n\n"
+        );
+        assert_eq!(
+            image_stream(input.as_bytes(), &tx).unwrap()["revised_prompt"],
+            "ok"
+        );
+        assert!(matches!(rx.try_recv(), Ok(Event::Denoising(2, 8))));
+    }
+    assert!(image_stream(&[][..], &tx).is_err())
+}
 pub fn generation_agent() -> ureq::Agent {
     agent(7200)
 }
@@ -282,21 +367,9 @@ pub fn submit_with_agent(
     base: &str,
     master: Option<&Master>,
     path: &str,
-    mut payload: Json,
+    payload: Json,
     tx: &Sender<Event>,
 ) -> Result<()> {
-    if let Some(path) = payload["source_path"].as_str() {
-        let mut bytes = vec![];
-        std::fs::File::open(path)?
-            .take((32 << 20) + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 32 << 20 {
-            return Err("Edit input exceeds 32 MiB".into());
-        }
-        payload.as_object_mut().unwrap().remove("source_path");
-        payload["image"] = json!([STANDARD.encode(bytes)]);
-    }
-    let size = payload["size"].as_str().unwrap_or_default();
     let start = Instant::now();
     let request = if let Some(master) = master {
         http.post(format!("{}/v1/{path}", master.origin))
@@ -311,26 +384,38 @@ pub fn submit_with_agent(
         .header("Content-Type", "application/json")
         .send(payload.to_string())?;
     oxe_control::check_response(&mut response)?;
+    let sse = response
+        .headers()
+        .get("content-type")
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
     let body = response.body_mut();
     match path {
         "chat/completions" => stream(body.as_reader(), start, tx),
         "audio/speech" => play(body.with_config().limit(64 << 20).read_to_vec()?, tx),
         _ => {
-            let data = body.with_config().limit(96 << 20).read_to_vec()?;
-            let reply: Json = serde_json::from_slice(&data)?;
-            let png = STANDARD.decode(
-                reply["data"][0]["b64_json"]
-                    .as_str()
-                    .ok_or("Expected a PNG response")?,
-            )?;
+            let reply: Json = if sse {
+                image_stream(body.as_reader(), tx)?
+            } else {
+                let data = body.with_config().limit(96 << 20).read_to_vec()?;
+                serde_json::from_slice(&data)?
+            };
+            let item = if sse { &reply } else { &reply["data"][0] };
+            let png =
+                STANDARD.decode(item["b64_json"].as_str().ok_or("Expected a PNG response")?)?;
             if !png.starts_with(b"\x89PNG\r\n\x1a\n")
                 || png.len() < 24
                 || [16, 20]
                     .iter()
-                    .any(|i| u32::from_be_bytes(png[*i..*i + 4].try_into().unwrap()) > 4096)
+                    .any(|i| u32::from_be_bytes(png[*i..*i + 4].try_into().unwrap()) > 8192)
             {
                 return Err("Invalid or oversized PNG".into());
             }
+            let side = |i: usize| u32::from_be_bytes(png[i..i + 4].try_into().unwrap());
+            let (w, h) = (side(16), side(20));
+            if w == 0 || h == 0 || w * h > 20_000_000 {
+                return Err("Invalid PNG dimensions".into());
+            }
+            let size = format!("{w} × {h}");
             let detail = &reply["oxe"];
             let mode = detail["mode"]
                 .as_str()
@@ -350,6 +435,7 @@ pub fn submit_with_agent(
                     "{mode} · {size}{seed} · {:.1} seconds",
                     start.elapsed().as_secs_f32()
                 ),
+                item["revised_prompt"].as_str().map(str::to_owned),
             ))?;
             Ok(())
         }
@@ -827,12 +913,12 @@ mod http_tests {
             &base,
             None,
             "images/edits",
-            json!({"source_path":source.path(),"prompt":"green"}),
+            json!({"image":references(&[crate::Source::File(source.path().into())]).unwrap(),"prompt":"green"}),
             &tx,
         )
         .unwrap();
         for _ in 0..2 {
-            assert!(matches!(rx.try_recv(),Ok(Event::Image(bytes,_)) if bytes==png))
+            assert!(matches!(rx.try_recv(),Ok(Event::Image(bytes,_,_)) if bytes==png))
         }
         let edits = &worker.join().unwrap()[1];
         assert!(edits.get("source_path").is_none());
