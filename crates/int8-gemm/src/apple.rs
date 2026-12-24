@@ -3,7 +3,7 @@ use std::ffi::{c_char, c_void, CStr};
 
 // ACLE gives each invocation private ZA state. Only the router needs
 // admission control, to bound simultaneous scratch allocations to ~10 MiB.
-static ROUTERS: [std::sync::Mutex<()>; 8] = [const { std::sync::Mutex::new(()) }; 8];
+static ROUTERS: [std::sync::Mutex<Vec<f32>>; 8] = [const { std::sync::Mutex::new(Vec::new()) }; 8];
 
 extern "C" {
     fn oxe_streaming_bytes() -> usize;
@@ -196,14 +196,15 @@ pub unsafe fn router(
     {
         return false;
     }
-    let _slot = ROUTERS
+    let mut work = ROUTERS
         .iter()
         .find_map(|slot| slot.try_lock().ok())
         .unwrap_or_else(|| ROUTERS[0].lock().unwrap_or_else(|e| e.into_inner()));
     // At most 1.26 MiB per active call. ZA transposes
     // up to 64 weight rows and one 16-token slab, plus two reduction tiles.
     // All scratch is written before it is read.
-    let mut work = Vec::<f32>::new();
+    // Keep the length zero. The native kernel initializes the reserved
+    // storage on every call, including when a model reuses an address.
     if work.try_reserve_exact((n.min(64) + 16) * k + 512).is_err() {
         return false;
     }

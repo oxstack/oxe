@@ -4977,8 +4977,10 @@ impl<E: Engine> Worker<E> {
         }
         let res = self.gen_steps_inner(tok, p, run, on_partial, want_yield);
         let res = self.flush_json_tree(run).and(res);
-        if run.adaptive.report.mode != "off" && run.cur_depth != usize::MAX {
-            self.engine.adaptive_limit(usize::MAX);
+        if run.cur_depth != usize::MAX {
+            if run.adaptive.report.mode != "off" {
+                self.engine.adaptive_limit(usize::MAX);
+            }
             self.engine.spec_set_depth(run.max_d);
             run.cur_depth = usize::MAX;
         }
