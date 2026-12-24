@@ -453,15 +453,21 @@ fn all_profiles_and_codings() {
     let mut gpu = Metal::new().unwrap();
     // Non-power-of-two FWHT chunks, partial down blocks and a final 32-row stripe.
     let k = 224;
-    let n = 83;
-    let data: Vec<_> = (0..n * k)
-        .map(|i| ((i * 157 % 521) as f32 - 260.) / 4096.)
-        .collect();
-    let other: Vec<_> = data.iter().rev().copied().collect();
-    let x: Vec<_> = (0..8 * k)
-        .map(|i| ((i * 221 % 397) as f32 - 198.) / 256.)
-        .collect();
-    for profile in [Profile::Titan32, Profile::Titan48] {
+    for profile in super::PROFILES {
+        // CPM profiles reserve up to 160 high-rate rows. Keep both
+        // groups live so the Metal path also exercises the low-rate tail.
+        let n = match profile {
+            Profile::Titan32 | Profile::Titan48 => 83,
+            _ => 179,
+        };
+        let data: Vec<_> = (0..n * k)
+            .map(|i| ((i * 157 % 521) as f32 - 260.) / 4096.)
+            .collect();
+        let other: Vec<_> = data.iter().rev().copied().collect();
+        let x: Vec<_> = (0..8 * k)
+            .map(|i| ((i * 221 % 397) as f32 - 198.) / 256.)
+            .collect();
+
         for gate in [None, Some(data.as_slice())] {
             let weights = Weights {
                 k,
@@ -525,5 +531,29 @@ fn all_profiles_and_codings() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn legacy_centroid_near_ties_match_cpu() {
+    let mut gpu = Metal::new().unwrap();
+    // The constant rows take all high-rate slots. The last row has a
+    // near tie where contracting the error or squared distance changes
+    // the selected low-rate code on Apple M4 Pro.
+    for mut state in [1_457_666_049u32, 3_504_617_729] {
+        let mut up = vec![32.; 128 * 256];
+        up.extend((0..256).map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 27) as i32 - 16) as f32
+        }));
+        let w = Weights {
+            k: 256,
+            up: &up,
+            gate: None,
+            down: &vec![0.25; up.len()],
+        };
+        let cpu = w.pack(Profile::Cpm25, Rank::Sum, [0; 32]).unwrap();
+        let metal = gpu.pack(&w, Profile::Cpm25, Rank::Sum, [0; 32]).unwrap();
+        assert!(metal == cpu);
     }
 }

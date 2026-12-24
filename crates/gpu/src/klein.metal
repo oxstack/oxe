@@ -6,8 +6,10 @@
 // Both pipelines retain FP32 MMA, normalization, and hidden state.
 #ifdef KLEIN_RELAXED
 typedef half KleinProjection;
+typedef half4 KleinVector;
 #else
 typedef float KleinProjection;
+typedef float4 KleinVector;
 #endif
 kernel void klein_embed(device const half *x, device const half *w, device KleinProjection *y,
     constant uint4 &d, uint2 tile [[threadgroup_position_in_grid]],
@@ -68,9 +70,10 @@ kernel void klein_norm(device const float *x,device const float *mod,device half
         y[base+j]=half((x[base+j]-mean)*inv*(1.f+mod[3072+j])+mod[j]);
 }
 
-kernel void klein_residual(device const KleinProjection *x,device const float *gate,device float *y,
-    constant uint4 &d,uint i [[thread_position_in_grid]]) {
-    y[i]=d.x ? y[i]+float(x[i])*gate[i%3072] : float(x[i]);
+kernel void klein_residual(device const KleinVector *x,device const float4 *gate,device float4 *y,
+    constant uint4 &d,uint2 p [[thread_position_in_grid]]) {
+    uint i=p.y*768+p.x;
+    y[i]=d.x ? y[i]+float4(x[i])*gate[p.x] : float4(x[i]);
 }
 
 kernel void klein_rope(device const KleinProjection *x,device const half *scales,device half *y,
@@ -93,16 +96,17 @@ kernel void klein_rope(device const KleinProjection *x,device const half *scales
     for(uint i=0;i<4;i++) y[dst+i]=half(x[base+i]);
 }
 
-kernel void klein_gate(device const KleinProjection *x,device const half *unused,device half *y,
-    constant uint4 &d,uint i [[thread_position_in_grid]]) {
-    uint row=i/9216,c=i%9216;
-    uint src=row*d.x+d.y+c;
-    float a=x[src];
-    y[row*d.z+d.w+c]=half(a/(1.f+exp(-a))*float(x[src+9216]));
+kernel void klein_gate(device const KleinVector *x,device const half *unused,device half4 *y,
+    constant uint4 &d,uint2 p [[thread_position_in_grid]]) {
+    uint src=(p.y*d.x+d.y)/4+p.x;
+    float4 a=float4(x[src]);
+    y[(p.y*d.z+d.w)/4+p.x]=half4(a/(1.f+exp(-a))*float4(x[src+2304]));
 }
 
 kernel void klein_flash(device const half *x [[buffer(0)]],device half *y [[buffer(2)]],
     constant uint4 &d [[buffer(3)]],device atomic_uint *bad [[buffer(5)]],
-    uint2 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
-    flash<128>(x,y,4608,d.x,tile,lane,bad);
+    uint2 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half4 kv[1024];
+    flash<128>(x,y,4608,d.x,tile,lane,bad,sg,(threadgroup half *)kv);
 }
