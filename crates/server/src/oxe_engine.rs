@@ -1754,9 +1754,13 @@ fn prefer_workspace_replay(
 
 // Back off only after at least two typical neural rounds. A successful
 // shorter round can restore full width. SAM copies use a separate budget.
-fn short_draft_budget(offered: u64, accepted: u64) -> usize {
+fn short_draft_budget(offered: u64, accepted: u64, turbo: bool) -> usize {
     if offered >= 8 && accepted <= offered / 2 {
-        3
+        if turbo {
+            3
+        } else {
+            4
+        }
     } else {
         usize::MAX
     }
@@ -3748,7 +3752,7 @@ impl Engine for OxeEngine {
         self.set_strict_greedy(greedy && !mode.is_fast());
         self.short_draft_start = None;
         if greedy
-            && mode.is_turbo()
+            && mode.is_fast()
             && self.eng.pos() < 256
             && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify)
             && is_linux_m2()
@@ -5026,7 +5030,11 @@ impl Engine for OxeEngine {
             return usize::MAX;
         }
         let (n, a) = self.spec_counters();
-        short_draft_budget(n.saturating_sub(offered), a.saturating_sub(accepted))
+        short_draft_budget(
+            n.saturating_sub(offered),
+            a.saturating_sub(accepted),
+            self.turbo_copy.is_some(),
+        )
     }
     fn spec_max_depth(&self) -> usize {
         if self.metal_chain {
@@ -5708,9 +5716,10 @@ HugePages_Total:       0
 
     #[test]
     fn short_drafts_back_off_and_recover() {
-        assert_eq!(short_draft_budget(7, 0), usize::MAX);
-        assert_eq!(short_draft_budget(8, 4), 3);
-        assert_eq!(short_draft_budget(11, 7), usize::MAX);
+        assert_eq!(short_draft_budget(7, 0, true), usize::MAX);
+        assert_eq!(short_draft_budget(8, 4, true), 3);
+        assert_eq!(short_draft_budget(8, 4, false), 4);
+        assert_eq!(short_draft_budget(11, 7, false), usize::MAX);
     }
 
     #[test]
