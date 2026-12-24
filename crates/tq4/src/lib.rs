@@ -13,6 +13,7 @@
 //! ONE final `H_64` + sign-flip on the output vector.
 
 use half::f16;
+pub mod q4_q5_kv;
 
 pub const BLOCK_DIM: usize = 64;
 pub const BLOCK_BYTES: usize = 34;

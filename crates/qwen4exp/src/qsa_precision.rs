@@ -62,10 +62,7 @@ impl ExactPrefix<'static> {
         if keys.next().is_some() {
             return Err(ScanError::PoolCount);
         }
-        Ok(Self {
-            blocks: rows.chunks(BLOCK).map(Envelope::build).collect(),
-            keys: Keys::Plain(rows.into()),
-        })
+        Ok(Self::plain(rows.into()))
     }
 
     fn progressive(mut keys: impl ExactSizeIterator<Item = PoolKey>) -> Result<Self, ScanError> {
@@ -98,6 +95,7 @@ impl ExactPrefix<'static> {
         }
         Ok(Self {
             keys: Keys::Split(Arc::new(rows)),
+            parents: vec![],
             blocks,
         })
     }

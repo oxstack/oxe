@@ -181,7 +181,7 @@ impl QsaSharedIndexScan {
         &mut self,
         prefix: &Keys,
         branches: &[Branch<'_>],
-        directory: Option<&[qsa_exact_prune::Envelope]>,
+        directory: Option<(&[qsa_exact_prune::Envelope], &[qsa_exact_prune::Envelope])>,
         limit: usize,
         release: Option<&mut Release<'_>>,
     ) -> Result<Traffic, ScanError> {
@@ -222,8 +222,8 @@ impl QsaSharedIndexScan {
                 self.stream(branch.suffix, prefix.len(), b..b + 1, &mut traffic);
             }
         }
-        if let Some(blocks) = directory {
-            self.prune(prefix, blocks, &mut traffic, release);
+        if let Some((blocks, parents)) = directory {
+            self.prune(prefix, blocks, parents, &mut traffic, release);
         } else {
             self.exhaustive(prefix, &mut traffic);
         }

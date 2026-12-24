@@ -99,6 +99,26 @@ pub struct Slabs {
     owners: Vec<Option<(usize, usize)>>,
 }
 impl Slabs {
+    /// Drop payload pages under pressure. Keep the original dimensions
+    /// so recovery cannot exceed the launch allowance. Empty banks bypass
+    /// the cache until a later admission has room for a complete bank.
+    pub(crate) fn resize_payload(&mut self, allowance: &mut usize, trim: bool) -> usize {
+        if trim {
+            self.data = Vec::new();
+            self.owners.fill(None);
+        } else if self.data.is_empty() {
+            let bytes = self.stride * self.owners.len();
+            if bytes <= *allowance && self.data.try_reserve_exact(bytes).is_ok() {
+                self.data.resize(bytes, 0);
+                self.order = Slru::new(self.owners.len());
+                *allowance -= bytes;
+            }
+        }
+        self.resident()
+    }
+    pub(crate) fn resident(&self) -> usize {
+        self.data.capacity()
+    }
     pub fn allocate(stride: usize, budget: usize) -> std::io::Result<Option<Self>> {
         let slots = budget
             .checked_div(stride)
@@ -124,6 +144,9 @@ impl Slabs {
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
     ) -> std::io::Result<&[u8]> {
+        if self.data.is_empty() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
         if len == 0 || len > self.stride {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -161,4 +184,28 @@ fn slru_failed_fill_is_cold() {
         [9; 1024]
     );
     assert_eq!(pool.read(1, 1024, |_| panic!()).unwrap(), [9; 1024]);
+}
+
+#[test]
+fn memory_governor_slab_recovery() {
+    let mut bank = Slabs::allocate(512, 2048).unwrap().unwrap();
+    bank.read(1, 512, |buf| {
+        buf.fill(42);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(bank.resize_payload(&mut 0, true), 0);
+    assert!(bank.read(1, 512, |_| panic!()).is_err());
+    assert_eq!(bank.resize_payload(&mut 2047, false), 0);
+    let mut remaining = 2049;
+    assert_eq!(bank.resize_payload(&mut remaining, false), 2048);
+    assert_eq!(remaining, 1);
+    assert_eq!(
+        bank.read(1, 512, |buf| {
+            buf.fill(9);
+            Ok(())
+        })
+        .unwrap(),
+        [9; 512]
+    );
 }

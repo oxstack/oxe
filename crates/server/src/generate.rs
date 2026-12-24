@@ -493,6 +493,8 @@ impl From<EngineError> for GenError {
 
 /// Owns the engine and its prefix cache; one generation at a time.
 pub struct Worker<E: Engine> {
+    pub(crate) elastic_report: crate::memory_governor::Report,
+    pub(crate) elastic_mode: &'static str,
     shadow: crate::shadow_strict::Monitor,
     pub(crate) adaptive_mode: &'static str,
     pub engine: E,
@@ -1299,7 +1301,10 @@ impl<E: Engine> Worker<E> {
         let turns = 4.min(max_snapshots.saturating_sub(4));
         let mut cache = PrefixCache::new(max_snapshots);
         cache.max_turn = turns;
+        let elastic_mode = crate::adaptive_drafter::mode("OXE_ELASTIC_MEM");
         Worker {
+            elastic_report: crate::memory_governor::report(elastic_mode),
+            elastic_mode,
             shadow: crate::shadow_strict::Monitor::new(),
             adaptive_mode: crate::adaptive_drafter::mode("OXE_ADAPTIVE_DRAFTER"),
             engine,
@@ -2924,7 +2929,7 @@ impl<E: Engine> Worker<E> {
     }
 
     /// Write parked sessions evicted from RAM to the session cache.
-    fn spill_sessions(&mut self) {
+    pub(crate) fn spill_sessions(&mut self) {
         let out = std::mem::take(&mut self.cache.spilled);
         if !self.legacy_writes || self.engine.state_id().is_none() {
             return; // store-depth: the state store holds them (the park write put them there)
@@ -3999,7 +4004,7 @@ impl<E: Engine> Worker<E> {
         let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         self.cache
             .prepare_mode(&mut self.engine, FastMode::Strict)?;
-        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.admit_elastic(prompt.len(), p.n_predict)?;
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);
         self.engine.set_sam_scope(None);
@@ -4163,7 +4168,7 @@ impl<E: Engine> Worker<E> {
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
         self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
-        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.admit_elastic(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
@@ -4268,7 +4273,7 @@ impl<E: Engine> Worker<E> {
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
         self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
-        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.admit_elastic(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);

@@ -292,6 +292,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_KV_TQ4", Kind::Word(&["off", "on", "0", "1"])),
     ("OXE_AUTO_TUNE", Kind::Word(&["off", "auto"])),
     ("OXE_SHADOW_STRICT", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_SHARED_VERIFY", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_ELASTIC_MEM", Kind::Word(&["off", "auto", "on"])),
     ("OXE_ADAPTIVE_DRAFTER", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING_MB", Kind::Uint(0, 2048)),
