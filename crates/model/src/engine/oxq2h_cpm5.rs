@@ -601,3 +601,23 @@ fn wave7_mini_calibration() -> std::result::Result<(), Box<dyn std::error::Error
     );
     Ok(())
 }
+
+/// Diagonal of the empirical second moment in FITQ input coordinates.
+/// Rotating the original diagonal alone would erase within-block anisotropy.
+pub fn fitq_curvature(path: &Path, sha: &str) -> Result<Vec<Vec<f32>>> {
+    read_moments(path, sha)?
+        .into_iter()
+        .map(|layer| {
+            let mut diagonal = vec![0f64; D];
+            for sample in layer.samples.as_chunks::<D>().0 {
+                let mut rotated: Vec<_> = sample.iter().map(|&x| x as f64).collect();
+                fitq::rotation::hadamard(&mut rotated, 128).map_err(|e| e.to_string())?;
+                for (sum, x) in diagonal.iter_mut().zip(rotated) {
+                    *sum += x * x
+                }
+            }
+            let count = (layer.samples.len() / D) as f64;
+            Ok(diagonal.into_iter().map(|v| (v / count) as f32).collect())
+        })
+        .collect()
+}

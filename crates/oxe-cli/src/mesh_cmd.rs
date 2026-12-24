@@ -37,9 +37,21 @@ fn winner(stage: &ModelStage, logits: &[f32]) -> Result<u32> {
 struct Shard {
     stage: ModelStage,
     tag: oxe_mesh::fleet::Tag,
-    format: Format,
+    format: Option<Format>,
 }
 impl Worker for Shard {
+    fn prefill_v2(&mut self, tag: oxe_mesh::fleet::Tag, c: prefill::Chunk) -> Result<Vec<f32>> {
+        let s = c.shape;
+        if self.format.is_some()
+            || tag != self.tag
+            || s.position != self.stage.pos() as u64
+            || s.width as usize != self.stage.hidden_width()
+            || self.stage.memory().layers != (s.start as usize..s.end as usize)
+        {
+            return Err("prefill identity, layer range or position mismatch".into());
+        }
+        self.stage.hidden(c.values)
+    }
     fn on_authenticated(&mut self) -> Result<()> {
         self.stage.rewind(0)
     }
@@ -47,7 +59,7 @@ impl Worker for Shard {
     fn forward(&mut self, tag: oxe_mesh::fleet::Tag, q: &HiddenSlab) -> Result<TensorSlab> {
         let range = self.stage.memory().layers;
         if self.tag != tag
-            || self.format != q.hidden.format
+            || self.format != Some(q.hidden.format)
             || range != (q.start as usize..q.end as usize)
             || q.position != self.stage.pos() as u64
             || q.hidden.words.len() != self.stage.hidden_width()
@@ -55,10 +67,10 @@ impl Worker for Shard {
             return Err("pipeline identity, range, width or position mismatch".into());
         }
         let y = self.stage.hidden(q.hidden.values().collect())?;
-        Ok(pack(self.format, y))
+        Ok(pack(q.hidden.format, y))
     }
 }
-fn pipeline_tag(args: &[String]) -> Result<(oxe_mesh::fleet::Tag, Format)> {
+fn pipeline_tag(args: &[String]) -> Result<(oxe_mesh::fleet::Tag, Option<Format>)> {
     use oxe_mesh::fleet::{BackendIdentity, Tag};
     let get = |key: &str| {
         args.windows(2)
@@ -77,11 +89,101 @@ fn pipeline_tag(args: &[String]) -> Result<(oxe_mesh::fleet::Tag, Format)> {
         fast_taint_pos: get("--taint")?.parse()?,
     };
     let precision = match get("--precision")? {
-        "fp16" => Format::Fp16,
-        "bf16" => Format::Bf16,
+        "fp16" => Some(Format::Fp16),
+        "bf16" => Some(Format::Bf16),
+        "a8" => None,
         _ => return Err("invalid precision".into()),
     };
     Ok((tag, precision))
+}
+
+fn pipeline_v2(args: &[String], path: &Path) -> Result<()> {
+    use prefill::{Chunk, Shape, Stream};
+    let get = |key: &str| {
+        args.windows(2)
+            .find(|p| p[0] == key)
+            .map(|p| p[1].as_str())
+            .ok_or_else(|| format!("missing {key}"))
+    };
+    let (tag, _) = pipeline_tag(args)?;
+    let secret = std::env::var("OXE_MESH_SECRET")?;
+    let cuts = get("--bounds")?
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<u32>, _>>()?;
+    let peers = get("--peers")?
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let stream = Stream::connect(&peers, &cuts, secret.as_bytes(), Duration::from_secs(10))?;
+    let total = real::layer_count(path)?;
+    let end = cuts[cuts.len() - 1] as usize;
+    let chunk = get("--chunk").unwrap_or("16").parse::<usize>()?;
+    if cuts[0] == 0 || end >= total || !(1..=16).contains(&chunk) {
+        return Err("invalid prefill cuts or chunk size".into());
+    }
+    let ids = get("--tokens")?
+        .split(',')
+        .take(real::CONTEXT + 1)
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<u32>, _>>()?;
+    let mut first = ModelStage::open(path, 0..cuts[0] as usize, false)?;
+    let mut last = ModelStage::open(path, end..total, false)?;
+    if !first.single_pass()
+        || !last.single_pass()
+        || ids.is_empty()
+        || ids.len() > real::CONTEXT
+        || ids.len() as u64 > tag.fast_taint_pos
+        || ids.iter().any(|&t| t as usize >= first.vocab())
+    {
+        return Err("invalid prefill schedule".into());
+    }
+    let width = u32::try_from(first.hidden_width())?;
+    let mut chunks = ids.chunks(chunk);
+    let mut next = None;
+    let result = stream.run(
+        tag,
+        &Default::default(),
+        || {
+            let Some(tokens) = chunks.next() else {
+                return Ok(None);
+            };
+            let shape = Shape {
+                position: first.pos() as u64,
+                epoch: tag.epoch,
+                start: cuts[0],
+                end: cuts[1],
+                rows: tokens.len() as u32,
+                width,
+            };
+            Ok(Some(Chunk {
+                shape,
+                values: first.tokens(tokens)?,
+            }))
+        },
+        |c| {
+            let logits = last.hidden(c.values)?;
+            next = Some(winner(&last, &logits)?);
+            Ok(())
+        },
+    );
+    match result {
+        Ok(stats) => {
+            eprintln!(
+                "OXF2 chunks={} framed_bytes={} raw_fp32_bytes={}",
+                stats.chunks, stats.bytes, stats.fp32_bytes
+            );
+            println!("{}", next.ok_or("missing output")?);
+        }
+        Err(e) => {
+            drop(first);
+            drop(last);
+            eprintln!("OXF2 stopped ({e}), replaying full prompt locally");
+            let mut local = ModelStage::open(path, 0..total, false)?;
+            println!("{}", prefill(&mut local, &ids)?);
+        }
+    }
+    Ok(())
 }
 fn pipeline(args: &[String], path: &Path) -> Result<()> {
     let arg = |key: &str| {
@@ -91,6 +193,9 @@ fn pipeline(args: &[String], path: &Path) -> Result<()> {
             .ok_or_else(|| format!("missing {key}"))
     };
     let (tag, format) = pipeline_tag(args)?;
+    let Some(format) = format else {
+        return pipeline_v2(args, path);
+    };
     let secret = std::env::var("OXE_MESH_SECRET")?;
     let total = real::layer_count(path)?;
     let bounds: [u32; 4] = arg("--bounds")?
@@ -216,7 +321,7 @@ pub fn run(args: &[String]) -> Result<()> {
             .ok_or_else(|| format!("missing {name}"))
     };
     if args.iter().any(|s| s == "--help") {
-        println!("oxe mesh-pipeline --model PATH --bounds A,B,C,D --peers ADDR,ADDR,ADDR --tokens IDS [identity flags]\noxe mesh-worker --layers A..B --listen ADDR --model PATH [identity flags]\nIdentity flags: --session N --epoch N --taint N --backend N --kv-layout N --arithmetic N --precision fp16|bf16\noxe mesh-worker --listen ADDR --model PATH\noxe mesh-worker --listen ADDR --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE\noxe mesh-verify --model PATH --tokens IDS --budget N\noxe mesh-cfg --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE --positive FILE --latent FILE --precision fp16|bf16 --step N --guidance G --output FILE");
+        println!("oxe mesh-pipeline --model PATH --bounds A,B,C,D --peers ADDR,ADDR,ADDR --tokens IDS [identity flags]\noxe mesh-worker --layers A..B --listen ADDR --model PATH [identity flags]\nIdentity flags: --session N --epoch N --taint N --backend N --kv-layout N --arithmetic N --precision fp16|bf16|a8 (experimental a8 takes one or more peers, one extra boundary and --chunk 1..16)\noxe mesh-worker --listen ADDR --model PATH\noxe mesh-worker --listen ADDR --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE\noxe mesh-verify --model PATH --tokens IDS --budget N\noxe mesh-cfg --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE --positive FILE --latent FILE --precision fp16|bf16 --step N --guidance G --output FILE");
         return Ok(());
     }
     if args[0] == "mesh-pipeline" {
@@ -392,7 +497,11 @@ mod tests {
                     let _ = serve(
                         listener.accept().unwrap().0,
                         b"fixture",
-                        &mut Shard { stage, tag, format },
+                        &mut Shard {
+                            stage,
+                            tag,
+                            format: Some(format),
+                        },
                     );
                 }));
             }

@@ -262,6 +262,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_HYDRA_CALIBRATE", Kind::Bool01),
     ("OXE_OXS2_SPECULATOR", Kind::Any),
     ("OXE_FORGE_KERNELS", Kind::Word(&["on", "off"])),
+    ("OXE_DRAFT_QUANT", Kind::Word(&["off", "fq3p5"])),
+    ("OXE_EXPERT_SLRU", Kind::Bool01),
     ("OXE_HETERO_PREFILL", Kind::Word(&["off", "on"])),
     ("OXE_MESH_WAVEFRONT", Kind::Bool01),
     ("OXE_MESH_THUNDERBOLT_PREF", Kind::Bool01),

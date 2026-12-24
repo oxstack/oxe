@@ -7,9 +7,8 @@ pub mod container_v2;
 pub mod cpu;
 pub mod descriptor;
 pub mod mmap_vq;
-#[cfg(any(test, feature = "reference-decode"))]
+pub mod pack;
 pub mod reference;
-#[cfg(any(test, feature = "reference-decode"))]
 pub mod rotation;
 mod validate;
 pub mod counters {
