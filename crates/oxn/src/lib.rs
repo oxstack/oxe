@@ -1187,6 +1187,8 @@ pub const CAP2_RING_DOORBELL: u32 = 2;
 pub const CAP2_CAP_INFO: u32 = 4;
 pub const CAP2_MOE_YCOL: u32 = 8;
 pub const CAP2_RMS_QUANT: u32 = 16;
+pub const CAP2_MOE_FULL_LAYER: u32 = 32;
+pub const OP_MOE_FULL_LAYER: u32 = 37;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy)]

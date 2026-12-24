@@ -68,6 +68,7 @@ enum oxn_op {
     OXN_OP_BF16_GEMM = 32,
     OXN_OP_CAP_INFO = 33, /* [ABI, page 0..1] -> eight words in v[0..7] */
     OXN_OP_POWER_PROFILE = 34, /* [profile] -> DCVS and HMX vote results */
+    OXN_OP_MOE_FULL_LAYER = 37, /* Y, routes, output slots and token count */
     OXN_OP_RMS_QUANT = 36, /* private batch producer, followed by tiled W8A8 */
     OXN_OP_RING_DRAIN = 35, /* [slot, epoch, first, count, cancel] */
     OXN_OP_FITQ2_MOE = 31,
@@ -214,8 +215,9 @@ enum {
 #define OXN_CAP2_CAP_INFO 4u
 #define OXN_CAP2_MOE_YCOL 8u
 #define OXN_CAP2_RMS_QUANT 16u
+#define OXN_CAP2_MOE_FULL_LAYER 32u
 #define OXN_CAP2_ALL (OXN_CAP2_POWER_PROFILE | OXN_CAP2_RING_DOORBELL | OXN_CAP2_CAP_INFO | \
-                      OXN_CAP2_MOE_YCOL | OXN_CAP2_RMS_QUANT)
+                      OXN_CAP2_MOE_YCOL | OXN_CAP2_RMS_QUANT | OXN_CAP2_MOE_FULL_LAYER)
 #define OXN_POWER_PREFILL_BURST 1u
 #define OXN_POWER_DECODE_QUIET 0u
 struct oxn_cap_info {

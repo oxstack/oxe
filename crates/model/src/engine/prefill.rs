@@ -16255,7 +16255,13 @@ impl<'a> Engine<'a> {
             // (start_w == 1) must be drained before repacking bank zero.
             let session = npu.moe_session_for_layer(l);
             let first = w - (w - start_w) % 2;
-            let pair = npu.resident_moe && first + 1 < n_waves && npu.moe_pass_enabled(session);
+            // PF_DYN_SPLIT lets the FIFO worker run bank A while the
+            // team fills B. launch_next_bank can still coalesce a pending
+            // A under the queue lock. The w-2 drain above protects reuse.
+            let pair = !pf.dyn_split.load(Relaxed)
+                && npu.resident_moe
+                && first + 1 < n_waves
+                && npu.moe_pass_enabled(session);
             // Only the second single-table wave in a local pair can
             // join a successful predecessor. Only T0 consumes this flag.
             let join_previous = !pair

@@ -52,6 +52,7 @@
 #include "../common/oxn_vtcm_draft_v2_check.h"
 #include "../common/oxn_nemo_mxfp4_check.h"
 #include "../common/oxn_nemo_gdp_check.h"
+#include "../common/oxn_reduce.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -546,6 +547,74 @@ static int op_vtcm_draft(const struct oxn_cmd * c, struct oxn_rsp * r, int * use
     }
 }
 
+/* Draft state includes the KV rewind journal and the end sentinel. Only
+ * the aligned suffix beyond the complete allocation can be borrowed. */
+static uint32_t draft_reserved_bytes(void) {
+    if (!g.vdraft_loaded) return 0;
+    return g.vdraft_loaded == VD2_ABI_VER ? VD2_MIN : OXN_VDRAFT_VTCM_MIN_BYTES;
+}
+
+/* Standalone ordered combine for complete 2048-wide, top-eight layers.
+ * DMA snapshots the route table before validating offsets. The kernel
+ * only borrows the free suffix, including on failed submissions. */
+static int op_moe_full_layer(const struct oxn_cmd *c, struct oxn_rsp *r) {
+    if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
+    if (g.perop || !g.res.vtcm || !g.dq) return fail(r, OXN_E_RES_NOT_HELD, 0);
+    const uint32_t *a = c->a;
+    struct oxn_slot_view sv[OXN_MAX_SLOTS];
+    for (int i = 0; i < OXN_MAX_SLOTS; ++i) sv[i].bytes = g.slot[i].bytes;
+    if (!oxn_reduce_valid(a, sv) || g.slot[a[2]].fd == g.slot[a[0]].fd ||
+        g.slot[a[2]].fd == g.slot[a[1]].fd) return fail(r, OXN_E_BATCH_ARGS, 0);
+    uint32_t start = draft_reserved_bytes(), bytes = a[3]*128;
+    if (start + bytes + 16384 > g.res.vtcm_bytes) return fail(r, OXN_E_GEMM_VTCM_CAP, start);
+    struct oxn_routes *routes = (void *)(g.res.vtcm + start);
+    uint16_t *pair = (void *)(routes + a[3]);
+    float *acc = (void *)(pair + 4096);
+    const uint8_t *y = (void *)(uintptr_t)g.slot[a[0]].va;
+    uint8_t *out = (void *)(uintptr_t)g.slot[a[2]].va;
+    if (!dma_queue_push(g.dq, dma_make_data(routes, (void *)(uintptr_t)g.slot[a[1]].va),
+                        bytes, bytes, bytes, 1)) goto dma_error;
+    dma_queue_pop(g.dq);
+    for (unsigned t = 0; t < a[3]; t++) {
+        for (unsigned j = 0; j < 8; j++) {
+            uint32_t off = routes[t].pair[j] & ~1u;
+            if ((off & 127) || off > sv[a[0]].bytes - (63*2048 + 128) ||
+                !__builtin_isfinite(routes[t].weight[j])) return fail(r, OXN_E_BATCH_ARGS, t);
+        }
+    }
+    for (unsigned t = 0; t < a[3]; t++) {
+        int first = 1;
+        for (unsigned j = 0; j < 8; j++) {
+            float w = routes[t].weight[j];
+            if (w == 0) continue;
+            uint32_t pos = routes[t].pair[j];
+            if (!dma_queue_push(g.dq, dma_make_data(pair, y + (pos & ~1u)), 128, 2048, 128, 64))
+                goto dma_error;
+            dma_queue_pop(g.dq);
+            for (unsigned i = 0; i < 2048; i++) {
+                uint32_t h = pair[2*i + (pos & 1)];
+                if ((h & 0x7c00) == 0x7c00) return fail(r, OXN_E_GEMM_KERNEL, t);
+                /* Exact half expansion, including subnormal significands. */
+                uint32_t bits = ((h & 0x8000) << 16) | (((h & 0x7fff) + 0x1c000) << 13);
+                float x;
+                memcpy(&x, &bits, 4);
+                if (!(h & 0x7c00)) x = (float)(h & 1023) * ((h & 0x8000) ? -0x1p-24f : 0x1p-24f);
+                volatile float product = x * w;
+                acc[i] = first ? product : acc[i] + product;
+            }
+            first = 0;
+        }
+        if (first) memset(acc, 0, 8192);
+        if (!dma_queue_push(g.dq, dma_make_data(out + t*8192, acc), 8192, 8192, 8192, 1))
+            goto dma_error;
+        dma_queue_pop(g.dq);
+    }
+    r->v[0] = a[3];
+    return 0;
+dma_error:
+    return fail(r, OXN_E_GEMM_KERNEL, OXN_GEMM_EDMA);
+}
+
 static int op_nemo_gdp(const struct oxn_cmd * c, struct oxn_rsp * r) {
     if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
     if (!g.res.rctx || !g.res.vtcm || !g.dq) return fail(r, OXN_E_RES_NOT_HELD, 0);
@@ -581,9 +650,16 @@ static int op_nemo_gdp(const struct oxn_cmd * c, struct oxn_rsp * r) {
         int pe = oxn_res_op_begin(&g.res, &d2);
         if (pe) return fail(r, pe, d2);
     }
-    g.vdraft_loaded = 0; g.vdraft_crc = 0;
+    uint32_t reserved = draft_reserved_bytes();
+    if (reserved && (reserved >= g.res.vtcm_bytes ||
+        !oxn_nemo_gdp_pick_layout(T, H, DK, DV, g.res.vtcm_bytes - reserved, 0))) {
+        /* A full-size state still needs exclusive use of the arena. */
+        g.vdraft_loaded = 0;
+        g.vdraft_crc = 0;
+        reserved = 0;
+    }
     struct oxn_nemo_gdp_stats st;
-    int rc = oxn_nemo_gdp_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
+    int rc = oxn_nemo_gdp_run(g.res.vtcm + reserved, g.res.vtcm_bytes - reserved, g.dq, &g.pool,
                               mixed_ddr, alpha_ddr, beta_ddr, si_ddr, so_ddr, out_ddr,
                               T, H, DK, DV, flags, &st);
     if (g.perop) oxn_res_op_end(&g.res);
@@ -776,22 +852,14 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         if (rc) return fail(r, rc, detail);
     }
 
-    if (dma_bytes > g.res.vtcm_bytes) {
+    /* Never destroy resident weights just to inspect an unvalidated list.
+     * Kernels that actually reuse the bank invalidate it at execution. */
+    const uint32_t resident = draft_reserved_bytes();
+    if (resident > g.res.vtcm_bytes || dma_bytes > g.res.vtcm_bytes - resident) {
         if (g.perop) oxn_res_op_end(&g.res);
         return fail(r, OXN_E_BATCH_ARGS, dma_bytes);
     }
-    /* UDMA command list DDR -> VTCM (100% ARM64-coherent!), then copy into g.batch_cmds so all VTCM is free.
-     * When a VTCM drafter is resident, stage commands in the free tail above the resident allocation so
-     * rejected batches and ECHO-only batches leave the resident bank intact. */
-    uint8_t * cmd_vtcm = g.res.vtcm;
-    uint32_t resident = g.vdraft_loaded == VD2_ABI_VER ? VD2_MIN : OXN_VDRAFT_VTCM_MIN_BYTES;
-    if (g.vdraft_loaded && g.res.vtcm_bytes > resident &&
-        dma_bytes <= g.res.vtcm_bytes - resident) {
-        cmd_vtcm = g.res.vtcm + resident;
-    } else {
-        g.vdraft_loaded = 0;
-        g.vdraft_crc = 0;
-    }
+    uint8_t * cmd_vtcm = g.res.vtcm + resident;
     if (!dma_queue_push(g.dq, dma_make_data(cmd_vtcm, cmd_ddr), dma_bytes, dma_bytes, dma_bytes, 1)) {
         if (g.perop) oxn_res_op_end(&g.res);
         return fail(r, OXN_E_GEMM_KERNEL, (uint32_t)OXN_GEMM_EDMA);
@@ -1742,6 +1810,7 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_DSA:          rc = op_dsa(c, r); used_dma = 1; break;
         case OXN_OP_VTCM_DRAFT:   rc = op_vtcm_draft(c, r, &used_dma); break;
         case OXN_OP_NEMO_MXFP4_MOE: rc = op_nemo_mxfp4_moe(c, r); used_dma = 1; break;
+        case OXN_OP_MOE_FULL_LAYER: rc = op_moe_full_layer(c, r); used_dma = 1; break;
         case OXN_OP_NEMO_GDP:     rc = op_nemo_gdp(c, r); used_dma = 1; break;
         case OXN_OP_DMATEST: rc = op_dmatest(c, r); used_dma = 1; break;
         case OXN_OP_POWER:  rc = op_power(c, r); break;

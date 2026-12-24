@@ -28,6 +28,7 @@
 #include "oxn_dsa_check.h"
 #include "oxn_vtcm_draft_v2_check.h"
 #include "oxn_nemo_gdp_check.h"
+#include "oxn_reduce.h"
 #include "oxn_nemo_mxfp4_check.h"
 #include "oxn_host.h"
 
@@ -513,6 +514,19 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
     if (op == OXN_OP_STREAM) return fail(NULL, err, errlen, "stream setup is internal");
     if (tile_op(op) && !valid_tile(&h->s[si], op, a, na))
         return fail(NULL, err, errlen, "invalid tile command or read-only output");
+    if (op == OXN_OP_MOE_FULL_LAYER) {
+        const struct oxn_sess *s = &h->s[si];
+        if (na != 4 || !(s->caps2 & OXN_CAP2_MOE_FULL_LAYER) || !oxn_reduce_valid(a, s->sv))
+            return fail(NULL, err, errlen, "invalid or unsupported MoE reduction");
+        for (unsigned i = 0; i < 3; i++) {
+            if (a[i] >= s->nbuf || !s->bufs[a[i]].dsp_mapped || s->bufs[a[i]].command_store ||
+                s->bufs[a[i]].borrowed_readonly)
+                return fail(NULL, err, errlen, "MoE reduction requires owned data slots");
+            for (unsigned j = 0; j < i; j++)
+                if (s->bufs[a[i]].fd == s->bufs[a[j]].fd)
+                    return fail(NULL, err, errlen, "aliased MoE reduction buffers");
+        }
+    }
     if (op == OXN_OP_CERT_INT) {
         if (na != 3 || !(h->s[si].caps & OXN_CAP_CERT_INT) || !a[2] || a[2] > 64 ||
             a[0] >= h->s[si].nbuf || a[1] >= h->s[si].nbuf || a[0] == a[1] ||

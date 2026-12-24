@@ -1049,6 +1049,26 @@ impl Device {
     fn vtcm_draft_cmd(&mut self, session: usize, a: &[u32; 9]) -> Result<([u32; 12], f64), String> {
         self.tile_cmd(session, OP_VTCM_DRAFT, a)
     }
+    /// Combine eight routed HMX rows per token, in order, into FP32[2048].
+    /// The routes slot has one 128-byte record per token, starting with
+    /// eight aligned row-pair byte offsets (low bit selects odd), then
+    /// eight f32 weights. Slots start at byte zero. Only standard Y is valid.
+    pub fn moe_full_layer(
+        &mut self,
+        session: usize,
+        y: u32,
+        routes: u32,
+        out: u32,
+        tokens: u32,
+    ) -> Result<(), String> {
+        let (rsp, _) =
+            self.tile_cmd(session, crate::OP_MOE_FULL_LAYER, &[y, routes, out, tokens])?;
+        if rsp[0] != tokens {
+            return Err("incomplete MoE reduction".into());
+        }
+        Ok(())
+    }
+
     fn tile_cmd(&mut self, session: usize, op: u32, a: &[u32]) -> Result<([u32; 12], f64), String> {
         if self.failed() {
             return Err("device failed or closed".into());

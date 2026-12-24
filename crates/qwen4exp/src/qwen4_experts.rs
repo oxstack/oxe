@@ -3685,9 +3685,7 @@ impl Qwen4Experts {
                         Ok(s) if s.len() == LAYERS => s,
                         Ok(_) => Vec::new(),
                         Err(e) => {
-                            eprintln!(
-                                "qwen4-r4: W4A8 hot-expert rpcmem tier skipped ({e}); using native MoE"
-                            );
+                            eprintln!("qwen4-r4: W4A8 hot-expert rpcmem tier skipped ({e})");
                             Vec::new()
                         }
                     }
@@ -3704,13 +3702,18 @@ impl Qwen4Experts {
         if layer_w4a8.iter().any(|&b| b)
             && (slices.len() != LAYERS || slices.iter().any(|s| !enough_hot_slots(s.slots)))
         {
-            // Never reinterpret a partially allocated W4A8 slab as native.
-            // Its DMA remains charged to the surplus until session teardown.
-            if let Some(npu) = npu_opt {
-                npu.use_native_moe();
+            // Cold experts already have a bounded packing path in each wave.
+            // Keep the coverage threshold for automatic selection only. Any
+            // partial allocation remains charged via mapped_bytes below.
+            if crate::npu_prefill::w4a8_moe_prepare_mode() == oxn::wfmt::W4a8MoeMode::On {
+                eprintln!("qwen4-r4: low W4A8 coverage, staging cold experts per wave");
+            } else {
+                if let Some(npu) = npu_opt {
+                    npu.use_native_moe();
+                }
+                layer_w4a8.fill(false);
+                eprintln!("qwen4-r4: insufficient automatic W4A8 coverage, using native MoE");
             }
-            layer_w4a8.fill(false);
-            eprintln!("qwen4-r4: insufficient W4A8 coverage, using native MoE");
         }
         let any_layer_w4a8 = layer_w4a8.iter().any(|&b| b);
 
@@ -9736,15 +9739,10 @@ fn streaming_hmx_prefix(
 
 #[cfg(feature = "npu-prefill")]
 #[inline]
-fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, nth: usize) -> usize {
-    // Balanced hybrid overlap defaults so 8-core Oryon `PREP_STEAL` & `TAIL` run concurrently
-    // with Hexagon HMX instead of sitting idle. `OXE_NPU_MOE_PCT` (`1..=100`) overrides cleanly.
-    let default_pct = match (overlap, nth <= 8) {
-        (true, true) => 86,
-        (true, false) => 80,
-        (false, true) => 72,
-        (false, false) => 60,
-    };
+fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, _nth: usize) -> usize {
+    // The boundary selects which experts use HMX arithmetic. Changing the
+    // worker count must leave that set fixed for a given execution plan.
+    let default_pct = if overlap { 86 } else { 72 };
     env_val
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|p| p.clamp(1, 100))
@@ -14811,17 +14809,18 @@ mod tests {
             pairs.push((0..2u32).map(|t| (t, (e % TOP_K) as u32)).collect());
         }
 
-        // Verify balanced defaults (86, 80, 72, 60) and OXE_NPU_MOE_PCT override helper.
+        // Verify width-independent defaults and OXE_NPU_MOE_PCT override helper.
         assert_eq!(resolve_moe_pct(None, true, 8), 86);
-        assert_eq!(resolve_moe_pct(None, true, 12), 80);
+        assert_eq!(resolve_moe_pct(None, true, 12), 86);
         assert_eq!(resolve_moe_pct(None, false, 8), 72);
-        assert_eq!(resolve_moe_pct(None, false, 12), 60);
+        assert_eq!(resolve_moe_pct(None, false, 12), 72);
         assert_eq!(resolve_moe_pct(Some("75"), true, 8), 75);
         assert_eq!(resolve_moe_pct(Some("0"), true, 8), 1);
         assert_eq!(resolve_moe_pct(Some("150"), false, 12), 100);
         assert_eq!(resolve_moe_pct(Some("bad"), true, 8), 86);
 
-        for (nth, want_n) in [(8usize, 18usize), (12usize, 17usize)] {
+        for nth in [4, 6, 8, 10, 11, 12] {
+            let want_n = 18;
             let w_zc = plan_moe_waves(
                 &pairs,
                 &entries_zc,
