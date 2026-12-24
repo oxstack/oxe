@@ -21,7 +21,7 @@ use client::{Event, Snapshot};
 use gpui::{AppContext, Context, Entity, Image, ImageFormat, ScrollHandle, Window};
 use gpui_component::input::{InputEvent, InputState};
 use serde_json::{Value as Json, json};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use theme::{Appearance, Palette, Settings};
 #[path = "../../../../../crates/oxe-cli/src/preferences.rs"]
 mod preferences;
@@ -134,34 +134,88 @@ fn choices(rows: &[Json]) -> impl Iterator<Item = (&str, Mode)> {
     })
 }
 
+#[derive(Clone, Default)]
+struct ShutdownWaiter(Arc<(Mutex<bool>, Condvar)>);
+
+impl ShutdownWaiter {
+    fn wait(&self) {
+        let (done, ready) = &*self.0;
+        let done = done.lock().unwrap_or_else(|e| e.into_inner());
+        let _done = ready
+            .wait_while(done, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn is_done(&self) -> bool {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct SignalOnDrop(ShutdownWaiter);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let (done, ready) = &*self.0.0;
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        ready.notify_all();
+    }
+}
+
+// GPUI drops pending quit futures after 200 ms. At that point the windows
+// are gone, but process exit must still wait for the independent OS threads.
+struct QuitGuard(Vec<ShutdownWaiter>);
+
+impl Drop for QuitGuard {
+    fn drop(&mut self) {
+        for waiter in &self.0 {
+            waiter.wait();
+        }
+    }
+}
+
 struct Engine(Option<std::process::Child>);
 
-impl Drop for Engine {
-    fn drop(&mut self) {
+impl Engine {
+    fn terminate(mut child: std::process::Child) {
         use std::time::{Duration, Instant};
-        let Some(mut child) = self.0.take() else {
+        if !matches!(child.try_wait(), Ok(None)) {
             return;
-        };
-        std::thread::spawn(move || {
+        }
+        // Keep supervising even if the TERM command fails.
+        let _ = std::process::Command::new("/bin/kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status();
+        // Allow the supervisor its full eight seconds for NPU and image workers.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             if !matches!(child.try_wait(), Ok(None)) {
                 return;
             }
-            // Keep supervising even if the TERM command fails.
-            let _ = std::process::Command::new("/bin/kill")
-                .arg("-TERM")
-                .arg(child.id().to_string())
-                .status();
-            // Allow the supervisor its full eight seconds for NPU and image workers.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                if !matches!(child.try_wait(), Ok(None)) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn spawn_terminate(child: std::process::Child) -> ShutdownWaiter {
+        let waiter = ShutdownWaiter::default();
+        let signal = SignalOnDrop(waiter.clone());
+        std::thread::spawn(move || {
+            let _signal = signal;
+            Self::terminate(child);
         });
+        waiter
+    }
+
+    fn shutdown(mut self) -> Option<ShutdownWaiter> {
+        self.0.take().map(Self::spawn_terminate)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.0.take().map(Self::spawn_terminate);
     }
 }
 
@@ -264,6 +318,7 @@ pub struct OxeArcadeView {
     peer: Entity<InputState>,
     desktop: Option<Desktop>,
     engine: Option<Engine>,
+    shutdowns: Vec<ShutdownWaiter>,
     events: Option<gpui::Task<()>>,
     chat: Chat,
     cli_binary: std::path::PathBuf,
@@ -356,6 +411,7 @@ impl OxeArcadeView {
             overlay: None,
             mode: Mode::Chat,
             engine: None,
+            shutdowns: Vec::new(),
             events: None,
             chat: Chat::default(),
             snapshot: None,
@@ -438,12 +494,23 @@ impl OxeArcadeView {
             }
         })
         .detach();
-        cx.on_app_quit(|v, _| {
+        cx.on_app_quit(|v, cx| {
             v.events = None;
-            v.fleet = Fleet::default();
-            v.engine = None;
             v.transfer = None;
-            async {}
+            let mut waiters = std::mem::take(&mut v.shutdowns);
+            waiters.extend(v.fleet.agent.take().and_then(Engine::shutdown));
+            v.fleet = Fleet::default();
+            waiters.extend(v.engine.take().and_then(Engine::shutdown));
+            let guard = QuitGuard(waiters.clone());
+            let task = cx.background_executor().spawn(async move {
+                for waiter in waiters {
+                    waiter.wait();
+                }
+            });
+            async move {
+                task.await;
+                drop(guard);
+            }
         })
         .detach();
         view.refresh(cx);
@@ -645,12 +712,19 @@ impl OxeArcadeView {
         self.fleet.address = None;
         self.fleet.stopping = true;
         self.fleet.status = "Disconnecting…";
-        let agent = self.fleet.agent.take();
+        let waiter = self.fleet.agent.take().and_then(Engine::shutdown);
+        self.shutdowns.retain(|w| !w.is_done());
+        self.shutdowns.extend(waiter.clone());
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .spawn(async move { drop(agent) })
+                .spawn(async move {
+                    if let Some(w) = waiter {
+                        w.wait();
+                    }
+                })
                 .await;
             let _ = this.update(cx, |v, cx| {
+                v.shutdowns.retain(|w| !w.is_done());
                 v.fleet.stopping = false;
                 v.fleet.status = "Disconnected";
                 cx.notify();
@@ -1369,6 +1443,43 @@ fn reasoning_counts_as_the_first_token_and_keeps_the_turn() {
     assert_eq!(chat.ttft, Some(12));
     assert_eq!(chat.turns[0]["reasoning_content"], "why?");
     assert_eq!(chat.turns[0]["content"], "answer");
+}
+
+#[test]
+fn shutdown_waits_for_slow_listener_exit_off_thread() {
+    use std::{
+        io::BufRead,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap 'sleep 0.3; echo stopped; exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    let start = Instant::now();
+    let waiter = Engine(Some(child)).shutdown().unwrap();
+    assert!(start.elapsed() < Duration::from_millis(300));
+    assert!(!waiter.is_done());
+    waiter.wait();
+    assert!(start.elapsed() >= Duration::from_millis(300));
+    assert!(waiter.is_done());
+    assert!(
+        !Command::new("/bin/kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(lines.next().unwrap().unwrap(), "stopped");
 }
 
 #[test]
