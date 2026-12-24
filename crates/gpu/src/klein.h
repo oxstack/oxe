@@ -13,6 +13,7 @@ static void splitHalf(__fp16 *dst, const float *src, size_t n, size_t stride) {
 struct Klein {
     ImageQueue *gpu;
     unsigned doubles, singles, loaded;
+    bool relaxed;
     Buffer weights[3 + 10 * 5 + 3 * 20];
     Buffer hidden, projected, joined, qkv, normalized, pe, mods, input, bad;
     size_t expected(unsigned index) const {
@@ -30,14 +31,22 @@ struct Klein {
 };
 } // namespace
 
-extern "C" Klein *oxe_klein_new(const char *source, unsigned nd, unsigned ns) {
+static ImageQueue &relaxedKleinQueue(const char *source) {
+    static ImageQueue gpu((std::string("#define IMG_HALF 1\n#define KLEIN_RELAXED 1\n") + source).c_str());
+    return gpu;
+}
+
+extern "C" Klein *oxe_klein_new(const char *source, unsigned nd, unsigned ns, bool relaxed) {
     @autoreleasepool {
-        auto &gpu = compactQueue(source);
+        auto &gpu = relaxed ? relaxedKleinQueue(source) : compactQueue(source);
         if (!gpu.queue || nd > 5 || ns > 20 || !nd || !ns)
             return nullptr;
         for (auto op : {gpu.kgemm, gpu.kembed, gpu.knorm, gpu.kres, gpu.krope, gpu.kgate, gpu.kflash})
             if (op.threadExecutionWidth != 32)
                 return nullptr;
+        if (gpu.kgemm.maxTotalThreadsPerThreadgroup < 128 ||
+            gpu.kembed.maxTotalThreadsPerThreadgroup < 128)
+            return nullptr;
         auto p = std::unique_ptr<Klein>(new (std::nothrow) Klein{});
         if (!p)
             return nullptr;
@@ -48,7 +57,8 @@ extern "C" Klein *oxe_klein_new(const char *source, unsigned nd, unsigned ns) {
             return [gpu.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         };
         p->hidden = alloc(N * H * 4);
-        p->projected = alloc(N * 9 * H * 4);
+        p->relaxed = relaxed;
+        p->projected = alloc(N * 9 * H * (relaxed ? 2 : 4));
         p->joined = alloc(N * 4 * H * 2);
         p->qkv = alloc(N * 3 * H * 2);
         p->normalized = alloc(N * H * 2);
@@ -109,7 +119,7 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
             [enc setBuffer:y offset:yo atIndex:2];
             [enc setBytes:shape.data() length:16 atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(cols, rows, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake((op == g.kgemm || op == g.kembed) ? 128 : 32, 1, 1)];
         };
         [enc setBuffer:p->bad offset:0 atIndex:5];
         auto gemm = [&](Buffer x, unsigned wi, Buffer y, size_t m, unsigned k, unsigned n,
@@ -174,7 +184,16 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
         [cmd waitUntilCompleted];
         if (cmd.status != MTLCommandBufferStatusCompleted || *bad)
             return false;
-        memcpy(output, p->projected.contents, I * 128 * 4);
+        if (p->relaxed) {
+            auto src = static_cast<const __fp16 *>(p->projected.contents);
+            for (size_t i = 0; i < I * 128; ++i) {
+                output[i] = src[i];
+                if (!__builtin_isfinite(output[i]))
+                    return false;
+            }
+        } else {
+            memcpy(output, p->projected.contents, I * 128 * 4);
+        }
         return true;
     }
 }

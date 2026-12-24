@@ -898,7 +898,7 @@ mod batch_tests {
 }
 
 unsafe extern "C" {
-    fn oxe_klein_new(src: *const u8, doubles: u32, singles: u32) -> usize;
+    fn oxe_klein_new(src: *const u8, doubles: u32, singles: u32, relaxed: bool) -> usize;
     fn oxe_klein_load(plan: usize, data: *const f32, n: usize) -> bool;
     fn oxe_klein_step(
         plan: usize,
@@ -929,8 +929,12 @@ impl Drop for KleinGraph {
 }
 impl KleinGraph {
     pub fn new(doubles: u32, singles: u32) -> Result<Self, String> {
+        Self::for_mode(doubles, singles, "strict")
+    }
+    pub fn for_mode(doubles: u32, singles: u32, mode: &str) -> Result<Self, String> {
+        let relaxed = matches!(mode, "fast" | "turbo");
         // SAFETY: static NUL-terminated source, native code bounds block counts.
-        let handle = unsafe { oxe_klein_new(SOURCE.as_ptr(), doubles, singles) };
+        let handle = unsafe { oxe_klein_new(SOURCE.as_ptr(), doubles, singles, relaxed) };
         if handle == 0 {
             return Err("Metal Klein initialization failed".into());
         }
@@ -973,5 +977,15 @@ impl KleinGraph {
             return Err("Metal Klein execution failed".into());
         }
         Ok(out)
+    }
+}
+
+#[test]
+#[ignore = "requires an Apple GPU and resident allocation headroom"]
+fn klein_precision_pipeline_creation() {
+    // Alternate precision to exercise pipeline cache isolation in one process.
+    for mode in ["strict", "fast", "strict", "turbo", "strict"] {
+        let graph = KleinGraph::for_mode(1, 1, mode).unwrap();
+        drop(graph);
     }
 }

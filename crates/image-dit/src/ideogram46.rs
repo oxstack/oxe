@@ -1,5 +1,8 @@
 //! Compact, single-sample Ideogram 4.6 forward. Padding never enters the graph.
-use crate::reference::dot;
+#[inline]
+fn dot(x: &[f32], w: &[f32]) -> f32 {
+    int8_gemm::strict::dots([x], w)[0]
+}
 type Result<T> = std::result::Result<T, String>;
 /// Upper bounds on simultaneously mapped storage, in bytes (VAE, DiT).
 pub fn vulkan_scratch(strict: bool) -> (u64, u64) {
@@ -230,6 +233,43 @@ fn softmax_exp(scores: &mut [f32], top: f32, fast: bool) {
     }
 }
 
+fn head_major(
+    qkv: &[f32],
+    queries: usize,
+    d: usize,
+    hd: usize,
+    threads: usize,
+    finish_key: impl Fn(usize, &mut [f32]) + Sync,
+) -> Vec<f32> {
+    let n = qkv.len() / (3 * d);
+    // Device projections still receive native row-major QKV.
+    // Large grids retain the strided path instead of duplicating gigabytes.
+    let mut packed = Vec::new();
+    let span = n * hd;
+    let elements = 2 * n * d;
+    if queries >= 8
+        && elements <= (64 << 20) / size_of::<f32>()
+        && packed.try_reserve_exact(elements).is_ok()
+    {
+        packed.resize(elements, 0.);
+        parallel(&mut packed, 2 * span, threads, |head, kv| {
+            let (keys, values) = kv.split_at_mut(span);
+            let off = head * hd;
+            for (i, ((k, v), r)) in keys
+                .chunks_exact_mut(hd)
+                .zip(values.chunks_exact_mut(hd))
+                .zip(qkv.chunks_exact(3 * d))
+                .enumerate()
+            {
+                k.copy_from_slice(&r[d + off..][..hd]);
+                finish_key(i, k);
+                v.copy_from_slice(&r[2 * d + off..][..hd]);
+            }
+        });
+    }
+    packed
+}
+#[cfg(test)]
 fn online_rows(
     qkv: &[f32],
     queries: usize,
@@ -239,10 +279,25 @@ fn online_rows(
     margin: Option<f32>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Vec<f32> {
+    let kv = head_major(qkv, queries, d, hd, threads, |_, _| {});
+    attention_rows(qkv, &kv, queries, hd, threads, margin, cancel, d)
+}
+#[allow(clippy::too_many_arguments)]
+fn attention_rows(
+    qkv: &[f32],
+    packed: &[f32],
+    queries: usize,
+    hd: usize,
+    threads: usize,
+    margin: Option<f32>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    d: usize,
+) -> Vec<f32> {
     let n = qkv.len() / (3 * d);
     let mut att = vec![0.; queries * d];
     let scale = (hd as f32).sqrt().recip();
     let heads = d / hd;
+    let span = n * hd;
     let fast_exp = margin.is_some() && std::env::var("OXE_IDEOGRAM_FAST_EXP").as_deref() == Ok("1");
     let bounds = margin.map(|_| {
         let mut bounds = vec![0f32; n.div_ceil(TILE) * heads];
@@ -272,14 +327,6 @@ fn online_rows(
         } else {
             vec![]
         };
-        // A 4608-wide QKV row puts successive keys 54 KiB apart. Gather
-        // one head once per query panel, preserving key and FMA order.
-        // Bound scratch to 128 KiB per active worker on relaxed graphs.
-        let mut tile = if margin.is_some() && hd == 256 && query_tile >= 8 {
-            vec![0.; 2 * TILE * hd]
-        } else {
-            Vec::new()
-        };
         for a in 0..heads {
             panel_sum.fill(0.);
             let off = a * hd;
@@ -291,15 +338,17 @@ fn online_rows(
                     return;
                 }
                 let len = kv.len() / (3 * d);
-                let (keys, values, stride, offset, value_offset) = if tile.is_empty() {
+                let (keys, values, stride, offset, value_offset) = if packed.is_empty() {
                     (kv, kv, 3 * d, d + off, 2 * d + off)
                 } else {
-                    let (keys, values) = tile.split_at_mut(TILE * hd);
-                    for (j, r) in kv.chunks_exact(3 * d).enumerate() {
-                        keys[j * hd..][..hd].copy_from_slice(&r[d + off..][..hd]);
-                        values[j * hd..][..hd].copy_from_slice(&r[2 * d + off..][..hd]);
-                    }
-                    (&keys[..], &values[..], hd, 0, 0)
+                    let base = a * 2 * span + b * TILE * hd;
+                    (
+                        &packed[base..][..len * hd],
+                        &packed[base + span..][..len * hd],
+                        hd,
+                        0,
+                        0,
+                    )
                 };
 
                 #[cfg(target_arch = "aarch64")]
@@ -361,9 +410,24 @@ fn online_rows(
                         }
                     }
                     let mut top = old;
-                    for (s, r) in scores[..len].iter_mut().zip(keys.chunks_exact(stride)) {
+                    let batch = if margin.is_none() { len / 4 * 4 } else { 0 };
+                    for (dst, src) in scores[..batch]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(keys.chunks_exact(4 * stride))
+                    {
+                        let group = std::array::from_fn(|j| &src[j * stride + offset..][..hd]);
+                        *dst = int8_gemm::strict::dots(group, q).map(|v| v * scale);
+                    }
+                    for (s, r) in scores[batch..len]
+                        .iter_mut()
+                        .zip(keys[batch * stride..].chunks_exact(stride))
+                    {
                         *s = score(q, &r[offset..][..hd], margin.is_some()) * scale;
-                        top = top.max(*s);
+                    }
+                    for &v in &scores[..len] {
+                        top = top.max(v)
                     }
                     let out = &mut row[off..][..hd];
                     if !panel_sum.is_empty() {
@@ -473,22 +537,14 @@ fn pack_wide(
             }
             for row in start..(start + PANEL).min(o) {
                 // SAFETY: each claim owns distinct eight-row groups, including
-                // their scales. No packed slice is borrowed before scope exit.
+                // their scales. No packed slice is borrowed before the synchronous team joins.
                 unsafe { packed.quantize_unsync(row, 0, &mat[row * k..][..k]) };
             }
         }
     };
-    std::thread::scope(|scope| {
-        for _ in 1..threads.min(12).min(o.div_ceil(PANEL)) {
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, pack)
-                .is_err()
-            {
-                break;
-            }
-        }
-        pack();
-    });
+    let mut jobs = [0.; 12];
+    let count = threads.clamp(1, 12).min(o.div_ceil(PANEL));
+    parallel(&mut jobs[..count], 1, threads, |_, _| pack());
     if next.load(Ordering::Relaxed) < o || cancelled(cancel) {
         return Err("image job cancelled".into());
     }
@@ -540,8 +596,8 @@ fn wide(
     #[cfg(not(target_os = "macos"))]
     let w = Packed::from_f32(mat, o, k, 256);
     let mut y = vec![0.; n.next_multiple_of(8) * o];
-    // One streaming owner avoids competing SMMLA workers falling back
-    // while the matrix engine is leased. Retain bounded activation tiles.
+    // One streaming owner avoids queueing workers for the same engine.
+    // Retain bounded activation tiles.
     #[cfg(target_os = "macos")]
     let threads = if int8_gemm::sme_forced() && o.is_multiple_of(32) && n >= 32 {
         1
@@ -811,19 +867,35 @@ impl Graph {
         } else {
             vec![0.; o]
         };
+        if mat.len() != k * o || b.len() != o || !x.len().is_multiple_of(k) {
+            return Err("invalid projection shape".into());
+        }
         let mut y = vec![0.; x.len() / k * o];
-        // Reuse an output weight row across a panel of tokens without
-        // changing the reduction tree of any dot product.
-        let rows = (x.len() / k).div_ceil(self.threads).clamp(1, 16);
         let cancel = w.cancellation();
-        projection_panels(&mut y, o * rows, self.threads, cancel, |i, panel| {
-            let input = &x[i * rows * k..];
-            for (col, (m, bias)) in mat.chunks(k).zip(&b).enumerate() {
-                for (dst, src) in panel.chunks_mut(o).zip(input.chunks(k)) {
-                    dst[col] = dot(src, m) + bias;
-                }
-            }
-        })?;
+        if x.len() == k {
+            // Time embeddings and modulation have one row. Divide columns
+            // so these projections can also use the whole persistent team.
+            let width = o.div_ceil(self.threads).next_multiple_of(8);
+            projection_panels(&mut y, width, self.threads, cancel, |i, out| {
+                let col = i * width;
+                int8_gemm::strict::project(
+                    x,
+                    &mat[col * k..][..out.len() * k],
+                    &b[col..][..out.len()],
+                    out,
+                )
+            })?;
+        } else {
+            let rows = (x.len() / k).div_ceil(self.threads).clamp(1, 16);
+            projection_panels(&mut y, o * rows, self.threads, cancel, |i, panel| {
+                int8_gemm::strict::project(
+                    &x[i * rows * k..][..panel.len() / o * k],
+                    &mat,
+                    &b,
+                    panel,
+                );
+            })?;
+        }
         Ok(y)
     }
     fn indicate(&self, w: &dyn Weights, x: &mut [f32], out: bool, reference: bool) -> Result<()> {
@@ -910,10 +982,11 @@ impl Graph {
 
         let mut qkv = self.linear(w, &format!("{key}.qkv"), h, d, 3 * d, false)?;
         let start = std::time::Instant::now();
+        let n = qkv.len() / (3 * d);
+        let mut packed = Vec::new();
         for (a, s) in ["q", "k"].iter().enumerate() {
             let gain = w.tensor(&format!("{key}.norm_{s}.weight"), &[hd])?;
-            parallel(&mut qkv, 3 * d, self.threads, |i, row| {
-                let v = &mut row[a * d..][..d];
+            let finish = |i: usize, v: &mut [f32]| {
                 norm(v, &gain, 1e-5);
                 for head in v.chunks_mut(hd) {
                     for j in 0..half {
@@ -923,6 +996,17 @@ impl Graph {
                         head[j + half] = y * cos + x * sin;
                     }
                 }
+            };
+            // Strict CPU K normalization and RoPE write the final head-major
+            // layout directly. Retain native K only for device or large grids.
+            if a == 1 && self.margin.is_none() {
+                packed = head_major(&qkv, n, d, hd, self.threads, finish);
+                if !packed.is_empty() {
+                    continue;
+                }
+            }
+            parallel(&mut qkv, 3 * d, self.threads, |i, row| {
+                finish(i, &mut row[a * d..][..d])
             });
         }
         let norm = start.elapsed();
@@ -943,15 +1027,20 @@ impl Graph {
                 return Ok(projected);
             }
         }
-        let att = online_rows(
+        if self.margin.is_some() {
+            packed = head_major(&qkv, n, d, hd, self.threads, |_, _| {});
+        }
+        let att = attention_rows(
             &qkv,
-            qkv.len() / (3 * d),
-            d,
+            &packed,
+            n,
             hd,
             self.threads,
             self.margin,
             w.cancellation(),
+            d,
         );
+        drop(packed);
         if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
             eprintln!(
                 "image norm_rope_us={} attention_us={}",
@@ -1582,4 +1671,38 @@ fn capped_regions_do_not_reactivate_changed_patches() {
     assert_eq!(state.active, [false, false, true, true]);
     state.select_regions(&[1.; 4 * 128], 2);
     assert!(state.active.iter().all(|x| *x));
+}
+
+#[test]
+fn photon_biased_projections_and_head_epilogue_are_bit_exact() {
+    let start = std::time::Instant::now();
+    let graph = miniature(3);
+    for (n, k, o) in [(1, 256, 31), (7, 53, 17), (13, 512, 64), (16, 128, 64)] {
+        let x = Fixture.tensor("x", &[n, k]).unwrap();
+        let weights = Fixture.tensor("p.weight", &[o, k]).unwrap();
+        let bias = Fixture.tensor("p.bias", &[o]).unwrap();
+        let got = graph.linear(&Fixture, "p", &x, k, o, true).unwrap();
+        for (row, y) in x.chunks_exact(k).zip(got.chunks_exact(o)) {
+            for (j, w) in weights.chunks_exact(k).enumerate() {
+                assert_eq!(
+                    y[j].to_bits(),
+                    (crate::reference::dot(row, w) + bias[j]).to_bits()
+                )
+            }
+        }
+    }
+    let (d, hd, n) = (64, 16, 69);
+    let mut qkv = Fixture.tensor("qkv", &[n, 3 * d]).unwrap();
+    let gain = Fixture.tensor("g", &[hd]).unwrap();
+    let packed = head_major(&qkv, n, d, hd, 3, |_, k| norm(k, &gain, 1e-5));
+    let got = attention_rows(&qkv, &packed, n, hd, 3, None, None, d);
+    for r in qkv.chunks_exact_mut(3 * d) {
+        norm(&mut r[d..2 * d], &gain, 1e-5)
+    }
+    let expected = attention_rows(&qkv, &[], n, hd, 1, None, None, d);
+    assert!(got
+        .iter()
+        .zip(expected)
+        .all(|(x, y)| x.to_bits() == y.to_bits()));
+    eprintln!("PHOTON synthetic parity {:?}", start.elapsed());
 }

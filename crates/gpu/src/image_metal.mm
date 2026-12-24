@@ -194,7 +194,8 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
                 }
                 stage.option = op.taps == 14;
                 stage.op = gpu.win;
-                stage.threads = MTLSizeMake(32, 1, 1);
+                stage.threads = MTLSizeMake(128, 1, 1);
+                if (stage.op.maxTotalThreadsPerThreadgroup < 128) return nullptr;
                 stage.flagFirst = true;
                 stage.bias = copy(op.bias, n);
                 stage.weights = alloc(16 * k * n * 2);
@@ -223,7 +224,8 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
                 stage.bias = op.taps == 8 ? copy(op.bias, n) : plan->bad;
                 stage.op = op.taps == 8 ? gpu.point : gpu.mid;
                 stage.grid = op.taps == 8 ? MTLSizeMake(n / 32, m / 32, 1) : MTLSizeMake(m / 8, 1, 1);
-                stage.threads = MTLSizeMake(32, 1, 1);
+                stage.threads = MTLSizeMake(128, 1, 1);
+                if (stage.op.maxTotalThreadsPerThreadgroup < 128) return nullptr;
                 if (!stage.weights || !stage.bias || stage.op.threadExecutionWidth != 32)
                     return nullptr;
                 plan->outputCount = m * n;
@@ -248,7 +250,8 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
                     k % 8 == 0) {
                     stage.op = gpu.point;
                     stage.grid = MTLSizeMake(n / 32, m / 32, 1);
-                    stage.threads = MTLSizeMake(32, 1, 1);
+                    stage.threads = MTLSizeMake(128, 1, 1);
+                    if (stage.op.maxTotalThreadsPerThreadgroup < 128) return nullptr;
                     if (!stage.weights || !stage.bias || stage.op.threadExecutionWidth != 32)
                         return nullptr;
                     continue;
@@ -332,7 +335,7 @@ extern "C" bool oxe_image_batch(Batch *plan, const float *input) {
                     [enc setBuffer:plan->products offset:0 atIndex:2];
                     [enc setBytes:d length:16 atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(d[3] / 32, 128, 16)
-                        threadsPerThreadgroup:threads];
+                        threadsPerThreadgroup:stage.threads];
                     [enc setComputePipelineState:plan->gpu->inverse];
                     [enc setBuffer:plan->products offset:0 atIndex:0];
                     [enc setBytes:&start length:4 atIndex:1];

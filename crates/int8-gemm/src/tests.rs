@@ -298,7 +298,7 @@ fn two_level_matches_reference_and_values() {
         sub,
         scales: sub_scales,
     });
-    for order in [Order::MulAdd, Order::Fma] {
+    for order in [Order::MulAdd, Order::Fma, Order::WeightFirst] {
         let mut a = vec![0.0f32; n * m];
         let mut b = vec![0.0f32; n * m];
         gemm(&x, &w, 0..1, 0..2, &mut a, m, order, false);
@@ -314,6 +314,9 @@ fn two_level_matches_reference_and_values() {
             }
         }
         assert!(rel_rmse(&a, &want) < 1e-5);
+        gemm(&x, &w, 0..1, 1..2, &mut a[3..], m, order, true);
+        gemm_ref(&x, &w, 0..1, 1..2, &mut b[3..], m, order, true);
+        assert_eq!(bits(&a), bits(&b));
     }
 }
 

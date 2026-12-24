@@ -81,17 +81,18 @@ impl Linears for Stream<'_, '_> {
                 *out = dev.project(&name, x, m.k(), m.o(), || Ok(Borrowed(m)), None)?;
             } else {
                 #[cfg(target_arch = "aarch64")]
-                if matches!((m.k(), m.o()), (4096, 1024 | 4096 | 12288) | (12288, 4096))
+                if m.k().is_multiple_of(256)
+                    && m.o().is_multiple_of(8)
                     && (1..=2048).contains(&n)
                     && std::arch::is_aarch64_feature_detected!("i8mm")
                 {
-                    if x.len() != n * m.k() {
+                    if n.checked_mul(m.k()) != Some(x.len()) {
                         return Err("encoder projection input shape mismatch".into());
                     }
                     if let Some(pool) = &self.pool {
                         let a = packed
                             .get_or_insert_with(|| int8_gemm::Packed::from_f32(x, n, m.k(), 256));
-                        project_panels(m, a, out, pool)?;
+                        project_panels(m, a, out, Some(pool))?;
                         continue;
                     }
                 }
@@ -119,7 +120,7 @@ fn project_panels(
     m: &Mat,
     a: &int8_gemm::Packed,
     out: &mut Vec<f32>,
-    pool: &sched::DetachedPool,
+    pool: Option<&sched::DetachedPool>,
 ) -> Result<(), String> {
     use int8_gemm::{gemm, Order, Packed};
     use sched::Team;
@@ -129,21 +130,24 @@ fn project_panels(
     };
     const WIDTH: usize = 64;
     let (o, k) = m.shape();
-    assert!(o.is_multiple_of(WIDTH));
-    out.resize(a.n() * o, 0.);
+    if !o.is_multiple_of(8) || a.k() != k {
+        return Err("encoder panel shape mismatch".into());
+    }
+    out.resize(a.n().checked_mul(o).ok_or("encoder output overflow")?, 0.);
     struct Output(*mut f32);
     // SAFETY: the allocation is fixed until the synchronous team joins.
     // Only the worker claiming a panel can write those columns.
     unsafe impl Sync for Output {}
     impl Output {
         fn scatter(&self, start: usize, stride: usize, n: usize, tile: &[f32]) {
+            let count = WIDTH.min(stride - start);
             for (i, row) in tile.as_chunks::<WIDTH>().0.iter().take(n).enumerate() {
                 // SAFETY: start is a multiple of WIDTH below stride, n*stride
                 // elements are allocated and the tile is worker-local.
                 unsafe {
                     self.0
                         .add(i * stride + start)
-                        .copy_from_nonoverlapping(row.as_ptr(), WIDTH);
+                        .copy_from_nonoverlapping(row.as_ptr(), count);
                 }
             }
         }
@@ -151,7 +155,7 @@ fn project_panels(
     let dst = Output(out.as_mut_ptr());
     let next = AtomicUsize::new(0);
     let error = OnceLock::new();
-    pool.run_job(&|_| {
+    let worker = || {
         let mut w = Packed::zeroed(WIDTH, k, 256);
         let mut row = vec![0.; k];
         let mut tile = vec![0.; a.n().next_multiple_of(8) * WIDTH];
@@ -160,7 +164,7 @@ fn project_panels(
             if start >= o || error.get().is_some() {
                 break;
             }
-            for i in 0..WIDTH {
+            for i in 0..WIDTH.min(o - start) {
                 if let Err(e) = m.read_row(start + i, &mut row) {
                     let _ = error.set(e);
                     return;
@@ -179,7 +183,12 @@ fn project_panels(
             );
             dst.scatter(start, o, a.n(), &tile);
         }
-    });
+    };
+    if let Some(pool) = pool {
+        pool.run_job(&|_| worker())
+    } else {
+        worker()
+    }
     error.into_inner().map_or(Ok(()), Err)
 }
 
@@ -188,50 +197,15 @@ fn cpu(m: &Mat, x: &[f32], n: usize, out: &mut Vec<f32>, threads: usize) -> Resu
     let o = shape.0;
     #[cfg(target_arch = "aarch64")]
     let k = shape.1;
-    out.resize(n * o, 0.);
+    out.resize(n.checked_mul(o).ok_or("encoder output overflow")?, 0.);
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("i8mm")
         && k.is_multiple_of(256)
         && o.is_multiple_of(8)
     {
-        use int8_gemm::{gemm, Order, Packed};
-        let a = Packed::from_f32(x, n, k, 256);
-        let width = o.div_ceil(threads.clamp(1, 16)).next_multiple_of(8);
-        return std::thread::scope(|scope| {
-            let mut workers = vec![];
-            for start in (0..o).step_by(width) {
-                let a = &a;
-                let cols = width.min(o - start);
-                workers.push(scope.spawn(move || -> Result<_, String> {
-                    let mut w = Packed::zeroed(cols, k, 256);
-                    let mut r = vec![0.; k];
-                    for i in 0..cols {
-                        m.read_row(start + i, &mut r)?;
-                        w.quantize(i, 0, &r);
-                    }
-                    let mut tile = vec![0.; n.next_multiple_of(8) * cols];
-                    gemm(
-                        a,
-                        &w,
-                        0..a.groups(),
-                        0..w.groups(),
-                        &mut tile,
-                        cols,
-                        Order::Fma,
-                        false,
-                    );
-                    Ok((start, cols, tile))
-                }));
-            }
-            for worker in workers {
-                let (start, cols, tile) =
-                    worker.join().map_err(|_| "encoder projection failed")??;
-                for (dst, src) in out.chunks_mut(o).zip(tile.chunks(cols)) {
-                    dst[start..start + cols].copy_from_slice(src)
-                }
-            }
-            Ok(())
-        });
+        // No persistent team available. Keep bounded scratch and run inline.
+        let a = int8_gemm::Packed::from_f32(x, n, k, 256);
+        return project_panels(m, &a, out, None);
     }
     crate::cpu::gemm_f32(m, x, n, out, threads)
 }
@@ -266,7 +240,7 @@ fn shared_input_panels_match_static_shards() {
     for n in [1, 31, 32, 65] {
         let x = &x[..n * 512];
         let a = int8_gemm::Packed::from_f32(x, n, 512, 256);
-        for o in [256, 128] {
+        for o in [256, 128, 72, 24] {
             let mat = Mat::F32 {
                 o,
                 k: 512,
@@ -276,7 +250,7 @@ fn shared_input_panels_match_static_shards() {
             cpu(&mat, x, n, &mut expected, 1).unwrap();
             for threads in [1, 3, 8] {
                 let mut got = vec![f32::NAN; n * o];
-                project_panels(&mat, &a, &mut got, &panel_pool(threads).unwrap()).unwrap();
+                project_panels(&mat, &a, &mut got, panel_pool(threads).as_ref()).unwrap();
                 assert!(got
                     .iter()
                     .zip(&expected)
