@@ -5,6 +5,7 @@ pub mod codec;
 pub mod coordinator;
 pub mod fleet;
 pub mod nemo;
+pub mod peer;
 pub mod planner;
 pub mod real;
 pub mod stage;

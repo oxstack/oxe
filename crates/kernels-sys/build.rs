@@ -15,6 +15,7 @@ const CPU_ARCH: &str = "-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme";
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(draft_asm)");
+    println!("cargo:rustc-check-cfg=cfg(forge_asm)");
     // O-174: the kernels are aarch64 (NEON, dotprod, i8mm). On any other target nothing is
     // compiled and every kernel entry point is a stub that refuses (src/lib.rs `ffi_decls!`), so
     // the crates above build for `oxe-server --engine stub` (x86_64 CI). aarch64: unchanged.
@@ -65,6 +66,21 @@ fn main() {
     ) && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
         && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
 
+    if use_asm {
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let mut compiler = cc::Build::new().cpp(true).get_compiler().to_command();
+        compiler.arg("-march=armv8.2-a+dotprod");
+        if darwin || cc::Build::new().cpp(true).get_compiler().is_like_clang() {
+            compiler.arg("-ffp-contract=off");
+        }
+        oxe_forge::production::emit(&root, &out, compiler, darwin);
+        cc::Build::new()
+            .flag("-march=armv8.2-a+dotprod")
+            .file(out.join("forge.S"))
+            .file(out.join("dense.S"))
+            .compile("oxe_forge");
+        println!("cargo:rustc-cfg=forge_asm");
+    }
     // ggml-cpu C items
     let mut c1 = cc::Build::new();
     base(&mut c1);

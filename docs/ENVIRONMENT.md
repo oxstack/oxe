@@ -159,6 +159,10 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 | `OXE_NEMO_LAN_ADDR` | oxe-mesh/src/nemo/direct.rs | unset or concrete worker IP:port | Nano preferred transport API only. Set on both peers to try a session-specific encrypted TCP connection. Worker binds this address. Default and setup fallback use authenticated iroh. | option |
 | `OXE_NEMO_LAN_QUICKACK` | oxe-mesh/src/nemo/direct.rs | 0 (default), 1 | Best-effort Linux TCP_QUICKACK after each direct socket read. | tuning |
 | `OXE_NEMO_LAN_BUSY_POLL_US` | oxe-mesh/src/nemo/direct.rs | 0–100 (default 0) | Best-effort Linux SO_BUSY_POLL in microseconds. May increase CPU usage. | tuning |
+| `OXE_FORGE_KERNELS` | kernels-sys/src/forge.rs | `off` (default), `on` | Opt into exact-shape ARM64 projection kernels. Read once at first projection. | experiment |
+| `OXE_MESH_DRAFTER` | server/src/mesh_dispatch.rs | unset or IP and port | Persistent greedy proposal worker for mesh verification. | option |
+| `OXE_MESH_CFG_PEER` | server/src/mesh_dispatch.rs | unset or IP and port | Optional negative CFG worker for mesh dispatch. | option |
+| `OXE_MESH_SECRET` | server/src/mesh_dispatch.rs, oxe-cli/src/mesh_cmd.rs | unset | Shared HMAC secret required at both mesh endpoints. Keep local to each process. | option |
 | `OXE_MESH_WAVEFRONT` | nemoexp/src/wavefront.rs | `0` (default) or `1` | Enable the strict Nano RingNode API on every rank. Two to five nodes, one speculative child, resident CPU partitions. See crates/oxe-mesh/NEMO.md. | tuning |
 | `OXE_MESH_THUNDERBOLT_PREF` | oxe-mesh/src/nemo/direct.rs | `0` (default) or `1` | On both peers, try encrypted direct link-local and bridge, thunderbolt or usb interface addresses before configured LAN and iroh. Request 4 MiB socket buffers. | tuning |
 | `OXE_NEMO_FLEET_SPEC_AHEAD` | nemoexp/src/mesh_fleet.rs | `1` enables, default off | LayerSplit coordinator predicts one next seed during greedy or full-logit verification. Takes precedence over Stagger. Reserves an extra GDP bank and 4 MiB at load. | tuning |
