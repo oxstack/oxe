@@ -87,6 +87,8 @@ const DSPARK_HOT_VOCAB_MIN_OBS: u64 = 16;
 const MARKOV_TOP_K: usize = 64;
 /// Minimum suffix match length to trigger O(1) SAM fast-path bypass.
 pub const SAM_MIN_MATCH: usize = 6;
+/// Lower suffix match length for `:turbo` SAM copy fast-path bypass.
+pub const SAM_MIN_MATCH_TURBO: usize = 4;
 /// Minimum available continuation tokens after the matched suffix to trigger SAM bypass.
 const SAM_MIN_AVAIL: usize = 4;
 /// Default minimum SAM / N-gram match length merged into unified best-first verify trees
@@ -10686,8 +10688,19 @@ impl DsparkGuard {
         if bypass || budget <= 1 {
             return budget;
         }
+        static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let mode = MODE
+            .get_or_init(|| std::env::var("OXE_DSPARK_HYDRA").ok())
+            .as_deref();
+        if mode == Some("off") {
+            return budget;
+        }
         let k = cost.hydra.depth(cost, budget - 1);
-        1 + cost.hydra.probe(k, budget - 1)
+        let width = 1 + cost.hydra.probe(k, budget - 1);
+        if mode == Some("trace") {
+            eprintln!("dspark-hydra: budget={budget} width={width}");
+        }
+        width
     }
 
     /// Track consecutive anchor-only neural/hybrid rounds for the independent

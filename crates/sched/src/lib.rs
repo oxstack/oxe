@@ -54,6 +54,8 @@ struct Arrival {
 /// Sense-reversing spin barrier for a fixed team size.
 pub struct Barrier {
     n: u32,
+    cluster_quorum: u8,
+    cluster_map: [(u8, u8); 12],
     arrival: Padded<Arrival>,
     clusters: [Padded<AtomicU32>; 3],
     sense: Padded<AtomicU32>,
@@ -110,12 +112,82 @@ fn event_wait(_word: &AtomicU32, _old: u32) {
 impl Barrier {
     pub fn new(n: usize) -> Barrier {
         assert!(n >= 1);
+        let mut cluster_map = [(0u8, 0u8); 12];
+        let cluster_quorum = if (6..=12).contains(&n) {
+            for (tid, slot) in cluster_map.iter_mut().enumerate().take(n) {
+                let idx = tid / 4;
+                let size = (n - 4 * idx).min(4);
+                *slot = (idx as u8, size as u8);
+            }
+            (n as u32).div_ceil(4) as u8
+        } else {
+            0
+        };
         Barrier {
             n: n as u32,
+            cluster_quorum,
+            cluster_map,
             arrival: Padded::default(),
             clusters: Default::default(),
             sense: Padded::default(),
         }
+    }
+
+    /// Build a barrier whose hierarchical arrival groups match actual L2 cache
+    /// clusters when `cpus` spans 2..=3 clusters (e.g. cluster-strided 3x4 Oryon).
+    pub fn new_for_cpus(cpus: &[usize]) -> Barrier {
+        #[cfg(target_os = "linux")]
+        {
+            Self::new_for_cpus_from(std::path::Path::new("/sys/devices/system/cpu"), cpus)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Barrier::new(cpus.len())
+        }
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn new_for_cpus_from(sysfs_cpu_root: &std::path::Path, cpus: &[usize]) -> Barrier {
+        let mut b = Barrier::new(cpus.len());
+        if (6..=12).contains(&cpus.len()) {
+            let mut raw = [0usize; 12];
+            let mut distinct = [0usize; 4];
+            let mut ndistinct = 0usize;
+            let mut ok = true;
+            for (i, &cpu) in cpus.iter().enumerate() {
+                let Some(cid) = placement::read_l2_cluster_from_sysfs(sysfs_cpu_root, cpu) else {
+                    ok = false;
+                    break;
+                };
+                raw[i] = cid;
+                if !distinct[..ndistinct].contains(&cid) {
+                    if ndistinct == 3 {
+                        ok = false;
+                        break;
+                    }
+                    distinct[ndistinct] = cid;
+                    ndistinct += 1;
+                }
+            }
+            if ok && (2..=3).contains(&ndistinct) {
+                let mut counts = [0u8; 3];
+                let mut mapped = [0u8; 12];
+                for i in 0..cpus.len() {
+                    let idx = distinct[..ndistinct]
+                        .iter()
+                        .position(|&c| c == raw[i])
+                        .unwrap();
+                    mapped[i] = idx as u8;
+                    counts[idx] += 1;
+                }
+                for i in 0..cpus.len() {
+                    let idx = mapped[i] as usize;
+                    b.cluster_map[i] = (mapped[i], counts[idx]);
+                }
+                b.cluster_quorum = ndistinct as u8;
+            }
+        }
+        b
     }
 
     pub fn team_size(&self) -> usize {
@@ -132,11 +204,14 @@ impl Barrier {
     // Pool phases have fixed worker indices. Public wait and the pool join
     // have no cluster membership and continue to use the full quorum.
     fn cluster(&self, tid: usize) -> Option<(&AtomicU32, u32)> {
-        if !(6..=12).contains(&self.n) {
+        if self.cluster_quorum == 0 || tid >= self.cluster_map.len() {
             return None;
         }
-        let index = tid / 4;
-        Some((&self.clusters[index], (self.n - 4 * index as u32).min(4)))
+        let (index, size) = self.cluster_map[tid];
+        if size == 0 {
+            return None;
+        }
+        Some((&self.clusters[index as usize], size as u32))
     }
 
     #[inline]
@@ -163,7 +238,7 @@ impl Barrier {
             if last {
                 local.store(0, Relaxed);
             }
-            (last, self.n.div_ceil(4))
+            (last, self.cluster_quorum as u32)
         } else {
             (true, self.n)
         };
@@ -495,7 +570,7 @@ impl Pool {
             busy: AtomicBool::new(false),
             idle_spin,
             job: UnsafeCell::new(None),
-            barrier: Barrier::new(n),
+            barrier: Barrier::new_for_cpus(cpus),
             senses: (0..n).map(|_| Padded(UnsafeCell::new(0))).collect(),
         });
         let tids: Arc<Vec<AtomicU32>> = Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
@@ -584,7 +659,7 @@ impl Pool {
         if active == self.nthreads() {
             return self.run(job);
         }
-        let barrier = Barrier::new(active);
+        let barrier = Barrier::new_for_cpus(&self.cpus[..active]);
         self.run(|ctx| {
             if ctx.tid < active {
                 let mut sense = 0;

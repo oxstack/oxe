@@ -1203,6 +1203,7 @@ impl OxeEngine {
                     "moe_enabled": s.moe_enabled,
                     "moe_calls": s.moe_calls,
                     "moe_experts": s.moe_experts,
+                    "moe_cpu_retries": s.moe_cpu_retries,
                     "moe_zero_copy_experts": s.moe_zero_copy_experts,
                     "moe_hot_slots_per_layer": s.moe_hot_slots_per_layer,
                     "moe_hot_slabs": s.moe_hot_slabs,
@@ -1252,6 +1253,27 @@ fn dspark_defer_prefill() -> bool {
 /// Cap on lazily queued prompt taps before flushing older chunks so multi-10K prompts stay
 /// bounded in RAM while keeping the final prompt tail deferred past Token #1.
 const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
+
+// Device routing can depend on either pool width. Preserve both in the key.
+#[cfg(feature = "npu-prefill")]
+fn npu_state_id(id: &str, npu: &str, decode: usize, prefill: usize, ubatch: usize) -> String {
+    let tier = |n| u8::from(model::engine::is_adreno_x1_85_host(n));
+    format!(
+        "{id} npu-prefill={npu} teams={decode}/{prefill} ubatch={ubatch} adreno={}/{}",
+        tier(decode),
+        tier(prefill)
+    )
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+#[test]
+fn npu_state_id_separates_hybrid_schedules() {
+    let key = |dec, pf, batch| npu_state_id("cpu", "auto-v2q8", dec, pf, batch);
+    let control = key(8, 8, 2048);
+    assert_ne!(control, key(8, 11, 2048));
+    assert_ne!(control, key(11, 8, 2048));
+    assert_ne!(control, key(8, 8, 1024));
+}
 
 // This identifies the whole scheduling policy, including CPU continuation
 // and fallback. The store opens before the first prompt is submitted.
@@ -1660,6 +1682,18 @@ fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::Fast
             0 if !cfg.turbo => 32_768,
             cap => cap,
         },
+        npu_verify: cfg.npu_verify,
+        fast_loop1_cascade: cfg.loop1_cascade,
+        loop1_skip_head_gap: if cfg.loop1_cascade {
+            if cfg.turbo {
+                1.8
+            } else {
+                2.2
+            }
+        } else {
+            0.0
+        },
+        fast_max_mid_chunks: cfg.fattn_mid_chunks,
         ..model::engine::FastModeV2Config::strict()
     }
 }
@@ -1713,8 +1747,9 @@ impl OxeEngine {
         if max_verify < 5 {
             return false;
         }
-        let prefer_wide =
-            self.fixed_dspark_target() && self.eng.is_fast_mode() && self.eng.relax_delta() == 0.;
+        let prefer_wide = self.fixed_dspark_target()
+            && self.eng.is_fast_mode()
+            && (self.eng.relax_delta() == 0. || self.eng.pruned_copy_active());
         if let Some(d) = &mut self.dspark {
             if !d.sam_enabled || d.model.kv_len() != p {
                 return false;
@@ -1725,7 +1760,11 @@ impl OxeEngine {
             } else {
                 d.depth.min(max_verify.saturating_sub(1))
             };
-            let live_min_match = model::dflash::SAM_MIN_MATCH;
+            let live_min_match = if self.eng.relax_delta() > 0.0 {
+                model::dflash::SAM_MIN_MATCH_TURBO
+            } else {
+                model::dflash::SAM_MIN_MATCH
+            };
             let Some((copy_src, match_len)) = (if let Some(block) = triple {
                 if sam_k_max < block.len() - 1 {
                     return false;
@@ -4101,7 +4140,13 @@ impl Engine for OxeEngine {
         );
         #[cfg(feature = "npu-prefill")]
         let id = match &self.npu_prefill_identity {
-            Some(npu) => format!("{id} npu-prefill={npu}"),
+            Some(npu) => npu_state_id(
+                &id,
+                npu,
+                self.pool.nthreads(),
+                self.prefill_pool.as_ref().map_or(0, |p| p.nthreads()),
+                self.ubatch,
+            ),
             None => id,
         };
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -5384,14 +5429,18 @@ HugePages_Total:       0
     }
 
     #[test]
-    fn nanbeige_decode_only_caps_draft_vocabulary() {
+    fn nanbeige_decode_keeps_verify_and_cascade_settings() {
         use crate::engine::FastConfig;
-        for (cfg, cap) in [
-            (FastConfig::default_near_lossless(), 32_768),
-            (FastConfig::default_turbo(), 24_576),
+        for (cfg, cap, skip_gap) in [
+            (FastConfig::default_near_lossless(), 32_768, 2.2),
+            (FastConfig::default_turbo(), 24_576, 1.8),
         ] {
             let mut expected = model::engine::FastModeV2Config::strict();
             expected.fast_vocab_cap = cap;
+            expected.npu_verify = cfg.npu_verify;
+            expected.fast_loop1_cascade = cfg.loop1_cascade;
+            expected.loop1_skip_head_gap = skip_gap;
+            expected.fast_max_mid_chunks = cfg.fattn_mid_chunks;
             assert_eq!(nanbeige_decode_config(cfg), expected);
         }
     }
@@ -5419,7 +5468,7 @@ HugePages_Total:       0
                 f.moe_k_mid,
                 f.moe_k_floor
             ),
-            (3, 2, 8, 6)
+            (3, 2, 8, 8)
         );
         assert_eq!(f.fast_max_mid_chunks, 2);
         assert!(f.npu_verify);

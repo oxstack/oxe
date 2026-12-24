@@ -7750,8 +7750,8 @@ mod v055_ttft_tests {
         assert!(tc.loop1_cascade);
         assert!(tc.loop1_deferred);
         assert_eq!(tc.for_router(8).moe_min_k, 4);
-        assert_eq!(tc.for_router(16).moe_min_k, 11);
-        assert_eq!(fc.for_router(16).moe_min_k, 12);
+        assert_eq!(tc.for_router(16).moe_min_k, 8);
+        assert_eq!(fc.for_router(16).moe_min_k, 10);
         assert!(tc.npu_verify);
         assert!(tc.turbo);
 

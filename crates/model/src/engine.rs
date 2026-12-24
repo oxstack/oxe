@@ -48,6 +48,9 @@ mod metal;
 pub mod oxq2h_cpm5;
 pub mod pfattn;
 mod prefill;
+
+#[cfg(feature = "npu-prefill")]
+pub use prefill::is_adreno_x1_85_host;
 mod restricted;
 #[cfg(feature = "llm-vulkan")]
 pub mod vulkan;
@@ -791,7 +794,7 @@ impl FastModeV2Config {
             moe_union_budget: 20,
             moe_budget_lane_floor: 4,
             moe_tau_solo: 0.055,
-            moe_k_floor: 6,
+            moe_k_floor: 8,
             npu_verify: true,
             fast_loop1_cascade: true,
             loop1_prune_delta: 1.5,
@@ -3491,6 +3494,10 @@ impl<'a> Engine<'a> {
 
     fn use_cpm_store(&self, multi_slot: bool, exact_copy: bool) -> bool {
         self.cpm_decode && !multi_slot && (!exact_copy || self.pruned_copy())
+    }
+
+    pub fn pruned_copy_active(&self) -> bool {
+        self.pruned_copy()
     }
 
     pub fn oxq3p_active(&self) -> bool {
@@ -13493,15 +13500,21 @@ impl<'a> Engine<'a> {
             let s = ops::sum(&ts.w[..k_eff])
                 .min(f32::INFINITY)
                 .max(6.103515625e-5);
-            if d.expert_weights_norm {
-                for x in &mut ts.w[..k_eff] {
-                    *x /= s;
-                }
+            // High-fanout MoE layers (k >= 16, e.g. MiniCPM5) suffer variance blowup
+            // under full L1 renormalization when pruned aggressively; sqrt(orig_sum / s)
+            // preserves L2 output variance across pruned experts.
+            let ratio = if d.expert_weights_norm {
+                1.0 / s
             } else {
-                let scale = orig_sum / s;
-                for x in &mut ts.w[..k_eff] {
-                    *x *= scale;
-                }
+                orig_sum / s
+            };
+            let scale = if k >= 16 {
+                ratio.max(1.0).sqrt()
+            } else {
+                ratio
+            };
+            for x in &mut ts.w[..k_eff] {
+                *x *= scale;
             }
         }
         ts.k_eff = k_eff;

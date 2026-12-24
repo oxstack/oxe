@@ -302,6 +302,8 @@ pub struct Stats {
     pub moe_hot_bytes: usize,
     pub moe_calls: u64,
     pub moe_experts: u64,
+    /// HMX waves retried on the CPU after dispatch, completion or unpack failed.
+    pub moe_cpu_retries: u64,
     pub moe_zero_copy_experts: u64,
     /// Number of dense linears placed in native 4/5/6-bit quantized format (`Q4_K`/`Q5_K`/`Q6_K`).
     pub native_quant_linears: usize,
@@ -4262,6 +4264,7 @@ pub(crate) struct Prefill {
     gemm_flops: AtomicU64,
     moe_calls: AtomicU64,
     moe_experts: AtomicU64,
+    moe_cpu_retries: AtomicU64,
     moe_zero_copy_experts: AtomicU64,
     batch_calls: AtomicU64,
     verify_calls: AtomicU64,
@@ -4503,88 +4506,92 @@ impl Prefill {
         let cv_bg = Arc::clone(&cv);
         let handle = std::thread::Builder::new()
             .name("oxe-npu-rpc".into())
-            .spawn(move || loop {
-                enum Work {
-                    Dense(DenseJob),
-                    Moe(MoeDispatch),
-                }
-                let work = {
-                    let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    while s.dense_job.is_none() && s.moe_queue.is_empty() && !s.shutdown {
-                        s = cv_bg.wait(s).unwrap_or_else(|e| e.into_inner());
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                let _ = sched::pin_current_thread(0);
+                loop {
+                    enum Work {
+                        Dense(DenseJob),
+                        Moe(MoeDispatch),
                     }
-                    if s.shutdown {
-                        break;
-                    }
-                    if let Some(job) = s.dense_job.take() {
-                        Work::Dense(job)
-                    } else {
-                        Work::Moe(s.moe_queue.pop_front().expect("moe_queue non-empty"))
-                    }
-                };
-                match work {
-                    Work::Dense(job) => {
-                        let res = match job {
-                            DenseJob::Gemms(lins, act) => {
-                                let use_batch = (lins.len() > 1
-                                    || (lins.len() == 1 && lins[0].blobs.len() > 1))
-                                    && cmd_bufs.get(act.session).copied().flatten().is_some()
-                                    && pd_usage.out_buf(act.session).is_some();
-                                if use_batch {
-                                    let out_buf = pd_usage.out_buf(act.session).unwrap();
-                                    let cmd_buf = cmd_bufs[act.session].unwrap();
-                                    execute_batch_gemms(
-                                        &ctx,
-                                        vtcm_bytes,
-                                        out_buf,
-                                        cmd_buf,
-                                        lins.iter(),
-                                        &act,
-                                    )
-                                } else if let Some(lin) = lins.first() {
-                                    ctx.run(lin, &act).map(BatchOut::Single)
-                                } else {
-                                    Err("npu prefill: empty dense job".into())
+                    let work = {
+                        let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        while s.dense_job.is_none() && s.moe_queue.is_empty() && !s.shutdown {
+                            s = cv_bg.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if s.shutdown {
+                            break;
+                        }
+                        if let Some(job) = s.dense_job.take() {
+                            Work::Dense(job)
+                        } else {
+                            Work::Moe(s.moe_queue.pop_front().expect("moe_queue non-empty"))
+                        }
+                    };
+                    match work {
+                        Work::Dense(job) => {
+                            let res = match job {
+                                DenseJob::Gemms(lins, act) => {
+                                    let use_batch = (lins.len() > 1
+                                        || (lins.len() == 1 && lins[0].blobs.len() > 1))
+                                        && cmd_bufs.get(act.session).copied().flatten().is_some()
+                                        && pd_usage.out_buf(act.session).is_some();
+                                    if use_batch {
+                                        let out_buf = pd_usage.out_buf(act.session).unwrap();
+                                        let cmd_buf = cmd_bufs[act.session].unwrap();
+                                        execute_batch_gemms(
+                                            &ctx,
+                                            vtcm_bytes,
+                                            out_buf,
+                                            cmd_buf,
+                                            lins.iter(),
+                                            &act,
+                                        )
+                                    } else if let Some(lin) = lins.first() {
+                                        ctx.run(lin, &act).map(BatchOut::Single)
+                                    } else {
+                                        Err("npu prefill: empty dense job".into())
+                                    }
                                 }
-                            }
-                            DenseJob::SwigluDown {
-                                gate_up,
-                                down,
-                                act,
-                                mid_act,
-                            } => ctx
-                                .run_swiglu_and_down(&gate_up, &down, &act, &mid_act)
-                                .map(BatchOut::Single),
-                            DenseJob::Attn {
-                                session,
-                                params,
-                                out_ptr,
-                                nq,
-                                att_w,
-                            } => ctx.run_attn(session, &params).map(|_| BatchOut::AttnF16 {
-                                ptr: out_ptr,
-                                nq,
-                                att_w,
-                            }),
-                            DenseJob::AttnOutProj {
-                                params,
-                                out_proj,
-                                mid_act,
-                            } => ctx
-                                .run_attn_and_linear(&params, &out_proj, &mid_act)
-                                .map(BatchOut::Single),
-                        };
-                        let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        s.dense_in_flight = false;
-                        s.dense_result = Some(res);
-                        cv_bg.notify_all();
-                    }
-                    Work::Moe(job) => {
-                        let res = job.run(&ctx);
-                        let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        s.moe_in_flight = s.moe_in_flight.saturating_sub(1);
-                        job.complete(res, &mut s.moe_results);
-                        cv_bg.notify_all();
+                                DenseJob::SwigluDown {
+                                    gate_up,
+                                    down,
+                                    act,
+                                    mid_act,
+                                } => ctx
+                                    .run_swiglu_and_down(&gate_up, &down, &act, &mid_act)
+                                    .map(BatchOut::Single),
+                                DenseJob::Attn {
+                                    session,
+                                    params,
+                                    out_ptr,
+                                    nq,
+                                    att_w,
+                                } => ctx.run_attn(session, &params).map(|_| BatchOut::AttnF16 {
+                                    ptr: out_ptr,
+                                    nq,
+                                    att_w,
+                                }),
+                                DenseJob::AttnOutProj {
+                                    params,
+                                    out_proj,
+                                    mid_act,
+                                } => ctx
+                                    .run_attn_and_linear(&params, &out_proj, &mid_act)
+                                    .map(BatchOut::Single),
+                            };
+                            let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            s.dense_in_flight = false;
+                            s.dense_result = Some(res);
+                            cv_bg.notify_all();
+                        }
+                        Work::Moe(job) => {
+                            let res = job.run(&ctx);
+                            let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            s.moe_in_flight = s.moe_in_flight.saturating_sub(1);
+                            job.complete(res, &mut s.moe_results);
+                            cv_bg.notify_all();
+                        }
                     }
                 }
             })
@@ -6984,6 +6991,7 @@ impl Prefill {
             gemm_flops: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             batch_calls: AtomicU64::new(0),
             verify_calls: AtomicU64::new(0),
@@ -7524,6 +7532,10 @@ impl Prefill {
                 Err(e)
             }
         }
+    }
+
+    pub(crate) fn record_moe_cpu_retry(&self) {
+        self.moe_cpu_retries.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_moe_experts(&self, n: u64, zc: u64) {
@@ -9764,6 +9776,7 @@ impl Prefill {
         s.gemm_flops += self.gemm_flops.load(Ordering::Relaxed);
         s.moe_calls = self.moe_calls.load(Ordering::Relaxed);
         s.moe_experts = self.moe_experts.load(Ordering::Relaxed);
+        s.moe_cpu_retries = self.moe_cpu_retries.load(Ordering::Relaxed);
         s.moe_zero_copy_experts = self.moe_zero_copy_experts.load(Ordering::Relaxed);
         s.batch_calls = self.batch_calls.load(Ordering::Relaxed);
         s.verify_calls = self.verify_calls.load(Ordering::Relaxed);
@@ -10085,6 +10098,7 @@ mod tests {
             gemm_flops: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             batch_calls: AtomicU64::new(0),
             verify_calls: AtomicU64::new(0),
@@ -17376,6 +17390,7 @@ mod tests {
             gemm_flops: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             batch_calls: AtomicU64::new(0),
             verify_calls: AtomicU64::new(0),

@@ -2583,17 +2583,27 @@ fn walk_verified_tree_path_relaxed_v2(
 ) -> usize {
     debug_assert!(n_active >= 1 && n_active <= vtoks.len() && n_active <= parents.len());
     let relax_on = relax_delta.is_finite() && relax_delta > 0.0;
+    // Running KL-surprisal leaky token bucket: bounds cumulative divergence across a
+    // multi-token relaxed verify walk so consecutive near-matches cannot drift off-rails.
+    let kl_budget_max = (relax_delta * 3.0).clamp(1.2, 4.5);
+    let kl_refill = (relax_delta * 0.15).clamp(0.06, 0.30);
+    let mut kl_debt = 0.0f32;
     path_out[0] = 0;
     let mut path_len = 1usize;
     let mut cur = 0usize;
     loop {
         let pred = argmax_for_node(cur);
         let mut next_node = None;
+        let mut exact_hit = false;
         for v in (cur + 1)..n_active {
             if parents[v] == cur as i32 && vtoks[v] == pred as i32 {
                 next_node = Some(v);
+                exact_hit = true;
                 break;
             }
+        }
+        if exact_hit {
+            kl_debt = (kl_debt - kl_refill).max(0.0);
         }
         if next_node.is_none() && relax_on && token_lock_tier(pred, strict_tokens, tok_tiers) != 0 {
             let mv = max_val_for_node(cur);
@@ -2617,11 +2627,15 @@ fn walk_verified_tree_path_relaxed_v2(
                     }
                     let thresh = mv - delta_eff;
                     let cv = cand_val_for_lane(v);
-                    if cv >= thresh && cv > best_cv {
+                    let surprisal = (mv - cv).max(0.0);
+                    if cv >= thresh && kl_debt + surprisal <= kl_budget_max && cv > best_cv {
                         best_cv = cv;
                         next_node = Some(v);
                     }
                 }
+            }
+            if next_node.is_some() {
+                kl_debt += (mv - best_cv).max(0.0);
             }
         }
         if let Some(v) = next_node {
@@ -3295,6 +3309,7 @@ pub struct Qwen4Engine {
     context: usize,
     threads: usize,
     threads_verify: usize,
+    threads_prompt: usize,
     // Upper bound on useful greedy verification positions in this request.
     verify_end: usize,
     threads_batch: usize,
@@ -3417,6 +3432,34 @@ fn exact_route_target(tau: f32, solo: f32, qsa: usize, union: bool, w4a8: bool, 
 
 type TreeChoice<'a> = &'a mut dyn FnMut(usize, &[f32], Option<u32>) -> u32;
 type SpecCycle = (Vec<u32>, usize, Vec<u32>);
+
+// The persistent executor dispatches the first N lanes. Keep the full
+// allocation for speculative verification, drafting and MTP catch-up.
+fn prompt_width(enabled: bool, decode: usize, batch: usize, cpus: &[usize]) -> usize {
+    if enabled
+        && matches!(decode, 11 | 12)
+        && batch == decode
+        && cpus.starts_with(&[4, 8, 1, 5, 9, 2, 6, 10])
+    {
+        8
+    } else {
+        batch
+    }
+}
+
+#[test]
+fn quiet_prompt_requires_wide_quiet_executor() {
+    let team = [4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 0];
+    for n in [11, 12] {
+        assert_eq!(prompt_width(true, n, n, &team[..n]), 8);
+        assert_eq!(prompt_width(false, n, n, &team[..n]), n);
+    }
+    assert_eq!(prompt_width(true, 12, 10, &team), 10);
+    assert_eq!(
+        prompt_width(true, 12, 12, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        12
+    );
+}
 
 impl Qwen4Engine {
     #[cfg(feature = "flash-npu")]
@@ -3998,7 +4041,14 @@ impl Qwen4Engine {
         } else {
             None
         };
-        eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{threads_batch},{threads_batch}) compute_cpus={:?} dflash2_cpus={:?}",
+        let threads_prompt = prompt_width(
+            matches!(effective_npu_mode, Some("device" | "auto"))
+                && std::env::var("OXE_QWEN4_QUIET_PREFILL").as_deref() == Ok("1"),
+            threads,
+            threads_batch,
+            ctx.executor_cpus(),
+        );
+        eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{threads_batch},{threads_prompt}) compute_cpus={:?} dflash2_cpus={:?}",
             ctx.executor_cpus(), dflash2.as_ref().map_or(&[][..], |df| df.pool.cpus()));
         #[cfg(target_os = "linux")]
         {
@@ -4010,10 +4060,16 @@ impl Qwen4Engine {
                     }
                 }
             }
-            let spare =
-                qwen4exp::qwen4_experts::spare_io_cpus(&sched::online_allowed_cpus(), &reserved);
+            let allowed = sched::online_allowed_cpus();
+            let spare = qwen4exp::qwen4_experts::spare_io_cpus(&allowed, &reserved);
             if !spare.is_empty() && model.set_ple_io_cpus(&spare) {
                 eprintln!("qwen4-ple: pinned oxe-ple-io worker to spare io_cpus={spare:?}");
+            } else if spare.is_empty() {
+                if let Some(&svc_cpu) = allowed.first() {
+                    if model.set_ple_io_cpus(&[svc_cpu]) {
+                        eprintln!("qwen4-ple: pinned oxe-ple-io worker to service cpu=[{svc_cpu}]");
+                    }
+                }
             }
         }
         let experts = if cfg!(target_arch = "aarch64") {
@@ -4115,6 +4171,19 @@ impl Qwen4Engine {
             // Previously the presence of taps forced CPU verification despite
             // Metal admission. Keep those persisted continuations separate.
             tag.push_str(":metal-taps-v1");
+        }
+        if threads_prompt != threads_batch {
+            tag.push_str(&format!(":prompt-team={threads_prompt}"));
+        }
+        #[cfg(feature = "flash-npu")]
+        if effective_npu_mode.is_some() && experts.is_some() {
+            let setting = std::env::var("OXE_NPU_MOE_PCT").ok();
+            let split = |nth| qwen4exp::qwen4_experts::moe_split_identity(setting.as_deref(), nth);
+            tag.push_str(&format!(
+                ":hmx-moe={}:{}",
+                split(threads),
+                split(threads_prompt)
+            ));
         }
         if lab {
             eprintln!("qwen4: experimental Metal prompt schedule may change strict outputs");
@@ -4221,6 +4290,7 @@ impl Qwen4Engine {
             context,
             threads,
             threads_verify: threads_batch,
+            threads_prompt,
             verify_end: context,
             threads_batch,
             logits: vec![0.; qwen4exp::model::N_VOCAB],
@@ -4775,7 +4845,7 @@ impl Qwen4Engine {
         }
         self.logits_dirty_row = None;
         let ids = tokens.iter().map(|&t| t as i32).collect::<Vec<_>>();
-        let n_threads = active_threads(ids.len(), self.threads, self.threads_batch);
+        let n_threads = active_threads(ids.len(), self.threads, self.threads_prompt);
         #[cfg(feature = "flash-npu")]
         let _npu_lease = self._npu.as_deref().map(|n| {
             let stream_tokens = if tokens.len() >= qwen4exp::npu_prefill::PREFILL_STREAM_MIN
@@ -12478,6 +12548,33 @@ mod tests {
         assert_eq!(cm, 2, "node 0 relaxes to 1, node 1 is gap_locked -> stop");
         assert_eq!(&path[..cm], &[0, 1]);
         assert_eq!(out, vec![31, 40]);
+    }
+
+    #[test]
+    fn relaxed_walk_stops_at_cumulative_margin_and_refills_on_exact_hits() {
+        // Three gaps of 1 exhaust the budget. An exact hit restores 0.15,
+        // enough for the final 0.125 gap.
+        for exact in [false, true] {
+            let mut path = [0; 6];
+            let mut out = Vec::new();
+            let len = walk_verified_tree_path_relaxed_v2(
+                &[1, 31, 32, 33, 34, 35],
+                &[-1, 0, 1, 2, 3, 4],
+                6,
+                |i| if exact && i == 3 { 34 } else { 30 },
+                1.0,
+                0.0,
+                &[],
+                &[],
+                |_| 10.0,
+                |_| 9.875,
+                |i| if i <= 3 { 9.0 } else { 9.875 },
+                &mut path,
+                &mut out,
+            );
+            assert_eq!(len, if exact { 6 } else { 4 });
+            assert_eq!(out.last(), Some(&30));
+        }
     }
 
     #[test]
