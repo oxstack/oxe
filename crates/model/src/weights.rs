@@ -983,6 +983,15 @@ pub enum Backing {
 /// [`Backing::Anon`] (2 MiB `MADV_HUGEPAGE` anonymous arena) for THP TLB reach.
 pub const AUTO_THP_HEADROOM_BYTES: u64 = 2 << 30;
 
+#[cfg(target_os = "linux")]
+fn mini_read_budget(available: Option<u64>, len: usize, page: usize) -> usize {
+    let bytes = available
+        .unwrap_or_default()
+        .saturating_sub(AUTO_THP_HEADROOM_BYTES);
+    let limit = usize::try_from(bytes).unwrap_or(usize::MAX).min(len);
+    limit.checked_div(page).unwrap_or_default() * page
+}
+
 /// Linux `MemAvailable` in bytes from `/proc/meminfo`, if readable.
 #[cfg(target_os = "linux")]
 pub fn mem_available_bytes() -> Option<u64> {
@@ -1349,13 +1358,45 @@ impl Sidecar {
 }
 
 impl WeightStore {
-    /// Request dense tensors up front while preserving fault readahead for prefill.
-    /// Routed expert reads are issued separately after each router decision.
+    /// Under pressure, a sequential scan of the file pulls in unused experts
+    /// and evicts routed pages. Warm only the dense projections shared by
+    /// every token. Charge complete pages, including any partial endpoints.
     #[cfg(target_os = "linux")]
-    fn warm_dense(&self, page: usize) {
-        for w in self.refs.iter().flatten().filter(|w| w.n_expert == 1) {
+    fn warm_dense(&self, embd: Option<Tid>, cancel: Option<&AtomicBool>) -> Result<(), String> {
+        let page = self.info.hint_page;
+        let mut left = mini_read_budget(mem_available_bytes(), self.arena.len(), page);
+        for (id, w) in self.refs.iter().enumerate() {
+            let Some(w) = w else { continue };
+            if w.n_expert != 1 || Some(id) == embd {
+                continue;
+            }
+            let Some(start) = w.ptr.checked_sub(self.arena.base() as usize) else {
+                continue;
+            };
+            let Some(end) = start
+                .checked_add(w.bytes)
+                .filter(|&end| end <= self.arena.len())
+            else {
+                continue;
+            };
+            let off = start - start % page;
+            let len = end - off;
+            let charge = len.div_ceil(page).saturating_mul(page);
+            if charge > left {
+                continue;
+            }
+            left -= charge;
             self.arena.hint_expert(w, 0, page);
+            for chunk in self.arena.slice(off, len).chunks(32 << 20) {
+                if cancel.is_some_and(|c| c.load(Relaxed)) {
+                    return Err("fault-in cancelled".into());
+                }
+                for row in chunk.chunks(page) {
+                    std::hint::black_box(row[0]);
+                }
+            }
         }
+        Ok(())
     }
 
     fn ids(plan: &Plan) -> Vec<Tid> {
@@ -1745,7 +1786,16 @@ impl WeightStore {
         };
         #[cfg(target_os = "linux")]
         if store.info.hint_page != 0 {
-            store.warm_dense(store.info.hint_page);
+            if opt.fault_in.is_none() && std::env::var("OXE_MINI_WARM_DENSE").as_deref() == Ok("1")
+            {
+                store.warm_dense(embd, opt.cancel.as_deref())?;
+            } else {
+                // Default to advisory reads. Synchronous page touches can
+                // evict routed experts when the working set exceeds RAM.
+                for w in store.refs.iter().flatten().filter(|w| w.n_expert == 1) {
+                    store.arena.hint_expert(w, 0, store.info.hint_page);
+                }
+            }
         }
         Ok(store)
     }
@@ -2234,6 +2284,20 @@ mod s1_tests {
             ty,
             offset: 0,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mini_read_budget_keeps_two_gib_and_rounds_down() {
+        let headroom = AUTO_THP_HEADROOM_BYTES;
+        assert_eq!(mini_read_budget(None, 65536, 16384), 0);
+        assert_eq!(mini_read_budget(Some(headroom - 1), 65536, 16384), 0);
+        assert_eq!(
+            mini_read_budget(Some(headroom + 32767), 65536, 16384),
+            16384
+        );
+        assert_eq!(mini_read_budget(Some(u64::MAX), 65535, 16384), 49152);
+        assert_eq!(mini_read_budget(Some(u64::MAX), 65535, 0), 0);
     }
 
     #[test]

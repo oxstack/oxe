@@ -93,6 +93,10 @@ pub struct OxeEngine {
     lexicon: crate::workspace_sam::Lexicon,
     /// Lightweight tokenizer-derived indentation mapper for warm code-edit copy re-anchoring.
     indent_table: model::dflash::IndentReanchorTable,
+    /// Row budget for greedy Nanbeige workspace copies, zero for strict.
+    copy_rows: usize,
+    /// End of a fully accepted workspace burst in this request.
+    copy_end: Option<usize>,
     /// `(pos0, committed_count)` when the last speculative step ran via `OxeEngine`'s cross-turn
     /// `WorkspaceSam` bypass (so `spec_rewind` rewinds target + draft state cleanly).
     ws_last_step: Option<(usize, usize)>,
@@ -536,6 +540,7 @@ impl OxeEngine {
                     dmodel.quant.name(),
                     dmodel.draft_kv_suffix()
                 ));
+                let looped_copy = cfg!(target_os = "linux") && plan.desc.arch == "nanbeige";
                 let mut eng = Core::with_batch_rows(
                     plan,
                     ws,
@@ -546,7 +551,11 @@ impl OxeEngine {
                         kv_type: None,
                     },
                     verify_nthreads,
-                    batch_rows,
+                    if looped_copy {
+                        batch_rows.max(64)
+                    } else {
+                        batch_rows
+                    },
                 )?;
                 let mut drv = DFlash2Driver::new(&mut eng, dmodel, depth)?;
                 drv.short_dense_verify = plan.desc.arch == "nanbeige";
@@ -855,6 +864,8 @@ impl OxeEngine {
             ws_commit_taps: Vec::new(),
             lexicon,
             indent_table,
+            copy_rows: 0,
+            copy_end: None,
             ws_last_step: None,
             #[cfg(test)]
             sampled_tree_steps: 0,
@@ -1526,7 +1537,7 @@ fn build_workspace_sam_tail(
 
 // A short local phrase can match the prompt while a full previous turn
 // matches the entire copy window. Prefer the latter only for fixed-width
-// MiniCPM5 fast replay. The normal verifier still checks every edge.
+// MiniCPM5 replay and batched Nanbeige copies. Verify every edge.
 fn wide_workspace_copy(
     history: &[u32],
     scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
@@ -1681,6 +1692,7 @@ impl OxeEngine {
         &mut self,
         token: u32,
         out: &mut Vec<u32>,
+        greedy: bool,
         triple: Option<&[u32]>,
         deferred: &mut Option<(model::dflash::LinearCopySource, usize)>,
     ) -> bool {
@@ -1877,7 +1889,29 @@ impl OxeEngine {
                 d.depth.min(max_verify.saturating_sub(1))
             };
             let live_min_match = model::dflash::SAM_MIN_MATCH;
-            let Some((copy_src, match_len)) = (if let Some(block) = triple {
+            // Widen only after a full ordinary burst, while the workspace
+            // still matches at least 32 tokens. A rejection or gap ends it.
+            let rows = self.copy_rows.min(self.eng.n_ctx.saturating_sub(p));
+            let locked = self.copy_end.take() == Some(p);
+            let burst = greedy
+                && locked
+                && !adaptive
+                && d.short_dense_verify
+                && d.depth >= single_cap
+                && d.sam.len() == p
+                && rows > 32
+                && cfg!(target_os = "linux")
+                && wide_workspace_copy(
+                    d.sam.tokens(),
+                    self.sam_scope.as_ref(),
+                    token,
+                    rows - 1,
+                    &mut self.ws_sam_draft_buf,
+                )
+                && self.ws_sam_draft_buf.len() >= 32;
+            let Some((copy_src, match_len)) = (if burst {
+                Some((model::dflash::LinearCopySource::WorkspaceSam, 32))
+            } else if let Some(block) = triple {
                 if sam_k_max < block.len() - 1 {
                     return false;
                 }
@@ -1907,19 +1941,37 @@ impl OxeEngine {
                     return false;
                 }
             }
-            let k = self.ws_sam_draft_buf.len();
-            let n = k + 1;
-            let mut vt = [0u32; model::engine::MAX_LANES];
+            let mut k = self.ws_sam_draft_buf.len();
+            let mut n = k + 1;
+            let mut vt = [0u32; 64];
             let mut surv = [1.0f32; model::engine::MAX_LANES];
             vt[0] = token;
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
-            d.copy_survivals
-                .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
+
             let t1 = std::time::Instant::now();
             let vteam =
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
-            let (g, active) = self.eng.verify_copy(vteam, &vt[..n], &surv[..n]);
+            let mut g = [u32::MAX; 64];
+            let packed = if burst {
+                self.eng.verify_nanbeige_copy(vteam, &vt[..n])
+            } else {
+                None
+            };
+            let active = if let Some(ids) = packed {
+                g = ids;
+                n
+            } else {
+                // Attention transitions and memory pressure keep the normal
+                // verifier. Truncate the proposal before indexing lane arrays.
+                k = k.min(sam_k_max);
+                n = k + 1;
+                d.copy_survivals
+                    .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
+                let (ids, active) = self.eng.verify_copy(vteam, &vt[..n], &surv[..n]);
+                g[..active].copy_from_slice(&ids[..active]);
+                active
+            };
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -1936,15 +1988,20 @@ impl OxeEngine {
                 d.cost_model.is_moe(),
                 self.eng.plan.desc.n_layer,
             );
-            d.cost_model.observe_verify_tree_with_drop(
-                n,
-                active,
-                0,
-                0,
-                drop_layer,
-                self.eng.plan.desc.n_layer,
-                verify_ms,
-            );
+            if d.short_dense_verify && n > 32 && std::env::var_os("OXE_DSPARK_LOG").is_some() {
+                eprintln!("Nanbeige copy rows={n} accepted={a}/{k} verify_ms={verify_ms:.2}");
+            }
+            if n <= model::engine::MAX_LANES {
+                d.cost_model.observe_verify_tree_with_drop(
+                    n,
+                    active,
+                    0,
+                    0,
+                    drop_layer,
+                    self.eng.plan.desc.n_layer,
+                    verify_ms,
+                );
+            }
             let pending = d
                 .model
                 .kv_len()
@@ -2002,6 +2059,10 @@ impl OxeEngine {
             s.tokens_out += (a + 1) as u64;
             s.verify_s += (t2 - t1).as_secs_f64();
             s.inject_s += (t3 - t2).as_secs_f64();
+            if greedy && rows > 0 && d.short_dense_verify && a == k && n >= model::engine::MAX_LANES
+            {
+                self.copy_end = Some(p + n);
+            }
             self.ws_last_step = Some((p, a + 1));
             self.observe_sam_scope(&vt[..=a]);
             return true;
@@ -3245,7 +3306,7 @@ impl OxeEngine {
         self.ensure_verify()?;
         let mut out = Vec::new();
         let mut deferred = None;
-        if self.try_ws_sam_step(token, &mut out, None, &mut deferred) {
+        if self.try_ws_sam_step(token, &mut out, false, None, &mut deferred) {
             let rows: Vec<T> = (0..out.len())
                 .map(|i| project(self.eng.logits_lane(i), out[i]))
                 .collect();
@@ -3458,10 +3519,18 @@ impl Engine for OxeEngine {
         if let Some(d) = &mut self.dflash2 {
             d.tree_budget = Default::default();
         }
+        self.copy_end = None;
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
+        self.copy_rows = if request.is_turbo() {
+            64
+        } else if request.is_fast() {
+            48
+        } else {
+            0
+        };
         let mode = if copy { FastMode::Strict } else { request };
         self.set_decode_mode(mode);
         if mode.is_fast() && !mode.is_turbo() {
@@ -4450,7 +4519,7 @@ impl Engine for OxeEngine {
         self.ensure_verify()?;
         let mut out = Vec::new();
         let block = &block[..block.len().min(self.eng.verify_lanes()).min(16)];
-        if !self.try_ws_sam_step(block[0], &mut out, Some(block), &mut None) {
+        if !self.try_ws_sam_step(block[0], &mut out, false, Some(block), &mut None) {
             return Ok(None);
         }
         let g = out.clone();
@@ -4506,7 +4575,7 @@ impl Engine for OxeEngine {
         let _head = self.eng.argmax_head_scope();
         let mut out = Vec::new();
         let mut deferred = None;
-        if self.try_ws_sam_step(token, &mut out, None, &mut deferred) {
+        if self.try_ws_sam_step(token, &mut out, true, None, &mut deferred) {
             let g = out.clone();
             out.pop(); // the bonus token is not in the state yet
             return Ok(Some((out, g)));
@@ -4610,6 +4679,7 @@ impl Engine for OxeEngine {
         Ok(Some((out, g)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
+        self.copy_end = None;
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
         }

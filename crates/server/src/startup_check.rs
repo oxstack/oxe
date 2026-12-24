@@ -852,6 +852,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_TOPK", Kind::Bool01),
     ("OXE_MINI_METAL_DSPARK", Kind::Word(&["on", "off", "0"])),
     ("OXE_MINI_METAL_FLASH", Kind::Word(&["on", "off", "0"])),
+    ("OXE_MINI_WARM_DENSE", Kind::Bool01),
     ("OXE_MOE_CLUSTER_LOCAL", Kind::Word(&["on", "off"])),
     ("OXE_MOE_CLUSTER_STEAL", Kind::Any),
     ("OXE_MOE_SPEC_ADAPTIVE", Kind::Any),

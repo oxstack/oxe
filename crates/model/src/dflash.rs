@@ -22181,6 +22181,20 @@ mod tests {
     }
 
     #[test]
+    fn nanbeige_copy_stops_at_each_packed_group_boundary() {
+        for n in [33, 48, 64] {
+            let ids: Vec<_> = (0..n as u32).collect();
+            let mut winners: Vec<_> = (1..=n as u32).collect();
+            assert_eq!(exact_copy_prefix(&ids, &winners), n - 1);
+            for i in [0, n / 2 - 1, n / 2, n - 2] {
+                winners[i] = 999;
+                assert_eq!(exact_copy_prefix(&ids, &winners), i);
+                winners[i] = ids[i + 1];
+            }
+        }
+    }
+
+    #[test]
     fn copy_streak_stops_at_rejection_or_dropped_lane() {
         let block = [10, 20, 30, 40];
         assert_eq!(exact_copy_prefix(&block, &[20, 30, 40, 50]), 3);
