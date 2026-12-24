@@ -196,6 +196,8 @@ unsafe impl Sync for NpuAttnStaging {}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    /// CPU KV capacity that must remain available through decode.
+    pub kv_reserve: usize,
     pub min_rows: usize,
     pub max_rows: usize,
     pub weight_budget: usize,
@@ -227,6 +229,7 @@ pub const MAX_PREFILL_ROWS: usize = 4096;
 impl Default for Config {
     fn default() -> Self {
         Self {
+            kv_reserve: 0,
             min_rows: 32,
             max_rows: MAX_PREFILL_ROWS,
             weight_budget: 3 << 30,
@@ -295,6 +298,7 @@ pub struct Stats {
     /// Minimum resident slot count across routed layers, including the shared expert.
     pub moe_hot_slots_per_layer: usize,
     pub moe_hot_slabs: usize,
+    pub host_bank_bytes: usize,
     pub moe_hot_bytes: usize,
     pub moe_calls: u64,
     pub moe_experts: u64,
@@ -1960,7 +1964,12 @@ fn read_mem_available_bytes() -> Option<usize> {
 impl W4a8HostBank {
     /// Pre-pack all `MOE_KIND_W4A8` layers across CPU cores once at startup when `MemAvailable`
     /// has at least `4 GiB` headroom above the bank size (OOM-immune under `MemorySwapMax=0`).
-    fn build(plan: &Plan, ws: &WeightStore, moe_layers: &[Option<MoeLayerMeta>]) -> Option<Self> {
+    fn build(
+        plan: &Plan,
+        ws: &WeightStore,
+        moe_layers: &[Option<MoeLayerMeta>],
+        mirror_budget: usize,
+    ) -> Option<Self> {
         let n_expert = plan.desc.n_expert;
         if n_expert == 0 {
             return None;
@@ -1983,6 +1992,14 @@ impl W4a8HostBank {
             total_bytes = total_bytes.checked_add(layer_bytes)?;
         }
         if jobs.is_empty() || total_bytes == 0 {
+            return None;
+        }
+        if total_bytes > mirror_budget {
+            eprintln!(
+                "oxe: W4A8 host bank skipped ({} MiB exceeds {} MiB spare after CPU+KV reserve)",
+                total_bytes >> 20,
+                mirror_budget >> 20
+            );
             return None;
         }
         const SAFETY_FLOOR_BYTES: usize = 4usize << 30;
@@ -4802,7 +4819,17 @@ impl Prefill {
             Err(std::env::VarError::NotPresent) => w4a8,
             _ => return Err("OXE_NPU_FULL_HOT must be 0 or 1".into()),
         };
+        let working = ws.arena.len().saturating_add(cfg.kv_reserve);
+        let free = multipd::available().unwrap_or_default();
+        let spare = multipd::surplus(free, working).unwrap_or_default();
+        eprintln!(
+            "oxe: prefill admission free={} MiB CPU+KV={} MiB DMA budget={} MiB",
+            free >> 20,
+            working >> 20,
+            spare >> 20
+        );
         let budget = multipd::live_dma_budget().map(|bytes| {
+            let bytes = bytes.min(spare);
             if full_hot {
                 bytes
             } else {
@@ -6288,6 +6315,31 @@ impl Prefill {
         let mut moe_window_slots = 0usize;
         let mut moe_window_banks = 0usize;
 
+        #[cfg(feature = "npu-device")]
+        let mirror_budget = || {
+            if guarded_dma {
+                multipd::available()
+                    .and_then(|free| {
+                        multipd::surplus(free, ws.arena.len().saturating_add(cfg.kv_reserve))
+                    })
+                    .unwrap_or_default()
+            } else {
+                usize::MAX
+            }
+        };
+        #[cfg(not(feature = "npu-device"))]
+        let mirror_budget = || usize::MAX;
+        let allocate_mirror = |session, bytes| {
+            if bytes > mirror_budget() {
+                return Err(String::from(
+                    "CPU and KV headroom changed during hot-tier admission",
+                ));
+            }
+            ctx.alloc_aux_buf(session, bytes)
+        };
+        let mut remaining = mirror_budget();
+        let initial_spare = remaining;
+        let initial_dma = pd_usage.total_reserved_bytes();
         let mut allocated_slices: Vec<(usize, Vec<MoeHotSlice>)> = Vec::new();
         if any_moe_staging && moe_slab_supported {
             let max_slots = plan.desc.n_expert + 1;
@@ -6319,7 +6371,13 @@ impl Prefill {
                 } else {
                     HOT_TIER_PD_CAP
                 };
-                let avail_bytes = limit.saturating_sub(reserved);
+                let cap = limit.saturating_sub(reserved);
+                remaining = remaining.min(mirror_budget());
+                let avail_bytes = cap.min(remaining / (ns - s));
+                if avail_bytes < cap {
+                    eprintln!("oxe: pressure limiting PD {s} hot tier to {} MiB (CPU+KV and 3 GiB reserved)",avail_bytes >> 20);
+                }
+                remaining -= avail_bytes;
                 // Leave one slot available even when a command buffer is already mapped.
                 let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
                 let total_need_bytes = sum_slot.saturating_mul(max_slots);
@@ -6342,7 +6400,7 @@ impl Prefill {
                         let mut pool_bufs: Vec<oxn::Buf> = Vec::with_capacity(slabs.len());
                         let mut pool_lens: Vec<usize> = Vec::with_capacity(slabs.len());
                         for (slab_bytes, _) in &slabs {
-                            match ctx.alloc_aux_buf(s, *slab_bytes) {
+                            match allocate_mirror(s, *slab_bytes) {
                                 Ok(buf) => {
                                     pool_bufs.push(buf);
                                     pool_lens.push(*slab_bytes);
@@ -6388,7 +6446,7 @@ impl Prefill {
                         max_slots,
                         avail_slots,
                         avail_bytes,
-                        |bytes| ctx.alloc_aux_buf(s, bytes),
+                        |bytes| allocate_mirror(s, bytes),
                     );
                     let pool_lens: Vec<_> = pool_bufs.iter().map(|b| b.len).collect();
                     let pool_bytes: usize = pool_lens.iter().sum();
@@ -6587,7 +6645,10 @@ impl Prefill {
             && resident_w4a8_slots.saturating_mul(100)
                 >= total_w4a8_needed_slots.saturating_mul(95);
         let w4a8_host_bank = if moe_w4a8_layers > 0 && !skip_w4a8_host_bank {
-            W4a8HostBank::build(plan, ws, &moe_layers)
+            // DMA heap pages may not appear immediately in memory.current.
+            let mapped = pd_usage.total_reserved_bytes().saturating_sub(initial_dma);
+            let spare = initial_spare.saturating_sub(mapped).min(mirror_budget());
+            W4a8HostBank::build(plan, ws, &moe_layers, spare)
         } else {
             None
         };
@@ -6853,6 +6914,7 @@ impl Prefill {
             Arc::clone(&cmd_bufs),
             vtcm_bytes,
         );
+        let host_bank_bytes = w4a8_host_bank.as_ref().map_or(0, |b| b.buf.len());
         Ok(Self {
             cfg,
             ctx,
@@ -6926,6 +6988,7 @@ impl Prefill {
                 output: Vec::new(),
                 audit,
                 stats: Stats {
+                    host_bank_bytes,
                     overlap_shared: cfg.overlap_shared,
                     recurrent_mode: cfg.recurrent.name().into(),
                     recurrent_mask: cfg.recurrent_mask,
@@ -18459,3 +18522,15 @@ mod tests {
 mod wave17;
 
 mod multipd;
+
+#[cfg(feature = "npu-device")]
+pub fn host_headroom() -> Option<usize> {
+    multipd::available()
+}
+
+#[cfg(feature = "npu-device")]
+pub fn decode_under_pressure(weights: usize, kv: usize) -> bool {
+    multipd::available()
+        .and_then(|free| multipd::surplus(free, weights.saturating_add(kv)))
+        .is_none()
+}

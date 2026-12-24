@@ -44,6 +44,7 @@ struct Handoff {
     pack: Option<std::sync::Arc<oxn::vdraft_v2::OxvdPack>>,
     recipe: Option<PrefillRecipe>,
     decoding: bool,
+    pressure_fallback: bool,
     depth: usize,
 }
 
@@ -369,8 +370,7 @@ impl OxeEngine {
         let tight_mini =
             tight_mini.filter(|policy| gguf::Gguf::open(model).is_ok_and(|g| policy.matches(&g)));
         let pressure_sam = tight_mini.is_some();
-        // An anonymous copy of the CPU expert bank competes with the three
-        // rpcmem pools. Keep the CPU mapping reclaimable before PD admission.
+        // Keep automatic backing reclaimable for large multi-PD layouts.
         let automatic = std::env::var_os("OXE_WEIGHTS").is_none()
             && std::env::var_os("OXE_WEIGHTS_BACKING").is_none();
         #[cfg(feature = "npu-device")]
@@ -378,11 +378,26 @@ impl OxeEngine {
             && reserves_fastrpc(prefill)
             && gguf::Gguf::open(model).is_ok_and(|g| {
                 model::desc::ModelDesc::from_header(&g.header).is_ok_and(|desc| {
-                    multi_pd_prefill(
-                        &desc,
-                        oxn::wfmt::w4a8_moe_env_mode(),
-                        std::env::var("OXE_NPU_TRIPLE_MOE").as_deref() == Ok("1"),
-                    )
+                    let kv = n_ctx
+                        .saturating_mul(desc.n_layer)
+                        .saturating_mul(desc.n_head_kv)
+                        .saturating_mul(desc.head_dim)
+                        .saturating_mul(4);
+                    // Charge the CPU copy first when there is room for it and
+                    // staging, but insufficient space for a full mirror too.
+                    let cpu_first = std::fs::metadata(model).ok().is_some_and(|m| {
+                        let working = (m.len() as usize).saturating_add(kv);
+                        model::npu_prefill::host_headroom().is_some_and(|free| {
+                            let spare = free.saturating_sub(working);
+                            (6 << 30..12 << 30).contains(&spare)
+                        })
+                    });
+                    !cpu_first
+                        && multi_pd_prefill(
+                            &desc,
+                            oxn::wfmt::w4a8_moe_env_mode(),
+                            std::env::var("OXE_NPU_TRIPLE_MOE").as_deref() == Ok("1"),
+                        )
                 })
             });
         #[cfg(not(feature = "npu-device"))]
@@ -797,6 +812,7 @@ impl OxeEngine {
                 pack,
                 recipe: None,
                 decoding: false,
+                pressure_fallback: false,
                 depth: 4,
             }
         };
@@ -970,6 +986,7 @@ impl OxeEngine {
                         backend,
                         model::npu_prefill::Config {
                             weights,
+                            kv_reserve: self.eng.estimate_slot_kv_bytes(self.eng.n_ctx),
                             ..Default::default()
                         },
                         pack_cpus,
@@ -1022,7 +1039,9 @@ impl OxeEngine {
             moe_suffix,
         ));
         #[cfg(feature = "npu-device")]
-        if backend_mode == "device" && self.handoff.pack.is_some() {
+        if backend_mode == "device"
+            && (self.handoff.pack.is_some() || self.eng.plan.desc.arch == "minicpm5_moe")
+        {
             self.handoff.recipe = Some(PrefillRecipe {
                 model: model.into(),
                 mode: mode.into(),
@@ -1033,6 +1052,40 @@ impl OxeEngine {
         self.log_npu_prefill();
         Ok(())
     }
+    #[cfg(feature = "npu-device")]
+    fn release_prefill_under_pressure(&mut self) {
+        if self.handoff.recipe.is_none() || self.handoff.pack.is_some() || self.handoff.decoding {
+            return;
+        }
+        // A one-token prompt segment can precede the first real NPU batch.
+        // Keep a compact trunk with no duplicate experts mapped.
+        if self
+            .eng
+            .npu_prefill_stats()
+            .is_some_and(|s| s.calls > 0 && (s.moe_hot_slabs > 0 || s.host_bank_bytes > 0))
+        {
+            self.release_mirrors_if(model::npu_prefill::decode_under_pressure(
+                self.eng.weights().arena.len(),
+                self.eng.estimate_slot_kv_bytes(self.eng.n_ctx),
+            ));
+        }
+    }
+
+    #[cfg(feature = "npu-device")]
+    fn release_mirrors_if(&mut self, pressure: bool) {
+        if self.handoff.pack.is_none()
+            && self.handoff.recipe.is_some()
+            && !self.handoff.decoding
+            && pressure
+        {
+            self.cow_pool.clear();
+            self.eng.release_npu_prefill();
+            self.handoff.decoding = true;
+            self.handoff.pressure_fallback = true;
+            eprintln!("oxe-server: released prefill DMA and host mirrors under decode pressure");
+        }
+    }
+
     #[cfg(feature = "npu-device")]
     fn enter_draft(&mut self) {
         if self.handoff.decoding || self.handoff.depth == 0 {
@@ -1066,7 +1119,9 @@ impl OxeEngine {
             return Ok(());
         }
         if let Some(recipe) = self.handoff.recipe.take() {
-            self.eng.release_cpm5_draft();
+            if !self.handoff.pressure_fallback {
+                self.eng.release_cpm5_draft();
+            }
             let identity = self.npu_prefill_identity.clone();
             let result = self.enable_npu_prefill(
                 &recipe.model,
@@ -1076,6 +1131,14 @@ impl OxeEngine {
             );
             if result.is_err() || self.npu_prefill_identity != identity {
                 self.eng.release_npu_prefill();
+                if self.handoff.pressure_fallback {
+                    // The restored PD geometry differs. Never persist a mixed
+                    // prefix under either the old device or plain CPU key.
+                    self.handoff.recipe = None;
+                    self.handoff.decoding = false;
+                    eprintln!("oxe-server: pressure changed prefill layout, continuing on CPU without persisted state");
+                    return Ok(());
+                }
                 self.npu_prefill_identity = identity;
                 self.handoff.recipe = Some(recipe);
                 return Err(EngineError(
@@ -1086,6 +1149,7 @@ impl OxeEngine {
             return Ok(());
         } // No hardware prefill owner to restore.
         self.handoff.decoding = false;
+        self.handoff.pressure_fallback = false;
         Ok(())
     }
 
@@ -2813,6 +2877,8 @@ impl OxeEngine {
         }
         self.eng.swap_slot_kv(&mut slot.kv);
         self.kv_growth = primary_growth;
+        #[cfg(feature = "npu-device")]
+        self.release_prefill_under_pressure();
         if res.is_err() {
             slot.reset();
         }
@@ -3698,6 +3764,8 @@ impl Engine for OxeEngine {
         self.observe_sam_scope(tokens);
         #[cfg(feature = "npu-prefill")]
         self.log_npu_prefill();
+        #[cfg(feature = "npu-device")]
+        self.release_prefill_under_pressure();
         Ok(self.eng.logits())
     }
     /// MAGIC-PLAN MP-5: a multi-token segment whose logits are not read skips the output head
@@ -3951,6 +4019,10 @@ impl Engine for OxeEngine {
         }))
     }
     fn state_id(&self) -> Option<String> {
+        #[cfg(feature = "npu-device")]
+        if self.handoff.pressure_fallback && !self.handoff.decoding {
+            return None;
+        }
         // Both disk stores and parked sessions derive their keys from this
         // layout. Keep the historical CPU identity byte-for-byte unchanged.
         let id = format!(
@@ -5480,6 +5552,22 @@ mod npu_tests {
         // force a lease rejection before opening any hardware.
         e.handoff.recipe = Some(PrefillRecipe {
             model: path,
+            mode: "emu".into(),
+            go: None,
+            cpus: vec![0, 1],
+        });
+        e.release_mirrors_if(false);
+        assert!(e.eng.npu_prefill_stats().is_some());
+        e.release_mirrors_if(true);
+        assert!(e.eng.npu_prefill_stats().is_none());
+        assert_eq!(e.state_id().unwrap(), id);
+        e.eng.reset();
+        e.enter_prompt().unwrap();
+        assert_eq!(e.prefill(&prompt).unwrap(), expected);
+        assert_eq!(e.state_id().unwrap(), id);
+        // Emulation does not automatically install a device recipe.
+        e.handoff.recipe = Some(PrefillRecipe {
+            model: dir.path().join("mini.gguf"),
             mode: "emu".into(),
             go: None,
             cpus: vec![0, 1],

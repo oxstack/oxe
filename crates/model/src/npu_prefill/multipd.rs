@@ -42,6 +42,74 @@ pub(super) fn dma_budget_with_system_heap(
     }
 }
 
+#[cfg(any(feature = "npu-device", test))]
+fn headroom(host: usize, max: &str, current: &str) -> Option<usize> {
+    if max.trim() == "max" {
+        return Some(host);
+    }
+    Some(
+        host.min(
+            max.trim()
+                .parse::<usize>()
+                .ok()?
+                .saturating_sub(current.trim().parse().ok()?),
+        ),
+    )
+}
+
+#[cfg(feature = "npu-device")]
+pub(super) fn available() -> Option<usize> {
+    use std::{fs::read_to_string, path::Path};
+    let mut free = super::read_mem_available_bytes()?;
+    let groups = read_to_string("/proc/self/cgroup").ok()?;
+    if let Some(path) = groups.lines().find_map(|l| l.strip_prefix("0::/")) {
+        let root = Path::new("/sys/fs/cgroup");
+        if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+            return None;
+        }
+        let leaf = root.join(path);
+        for dir in leaf.ancestors().take_while(|d| *d != root) {
+            let max = match read_to_string(dir.join("memory.max")) {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            if max.trim() != "max" {
+                free = headroom(
+                    free,
+                    &max,
+                    &read_to_string(dir.join("memory.current")).ok()?,
+                )?;
+            }
+        }
+    }
+    Some(free)
+}
+
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn surplus(free: usize, working: usize) -> Option<usize> {
+    free.checked_sub(working)?.checked_sub(3 << 30)
+}
+
+#[cfg(test)]
+#[test]
+fn pressure_admission_and_decode_release() {
+    let g = 1usize << 30;
+    let host = dma_budget("MemAvailable: 27262976 kB").unwrap() + HOST_RESERVE;
+    let free = headroom(host, &(18 * g).to_string(), &(2 * g).to_string()).unwrap();
+    assert_eq!(surplus(free, 9 * g), Some(4 * g));
+    assert_eq!(
+        surplus(headroom(host, "max", "").unwrap(), 9 * g),
+        Some(14 * g)
+    );
+    assert_eq!(headroom(5, "100", "10"), Some(5));
+    assert_eq!(headroom(host, "9", "12"), Some(0));
+    assert_eq!(headroom(host, "bad", "0"), None);
+    assert_eq!(surplus(12 * g, 9 * g), Some(0));
+    assert_eq!(surplus(12 * g - 1, 9 * g), None);
+    assert_eq!(surplus(host, usize::MAX), None);
+}
+
 #[cfg(feature = "npu-device")]
 pub(super) fn live_dma_budget() -> Option<usize> {
     let has_system_dma_heap = std::path::Path::new("/dev/dma_heap/system").exists();
