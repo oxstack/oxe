@@ -98,10 +98,16 @@ fn apple_auto_requires_dotprod_on_every_core() {
 pub fn enabled() -> bool {
     policy().gemv
 }
+/// Generated pairs reread each panel for every pair of verify lanes.
+/// Keep native weight-sharing paths and dedicated decode kernels on Apple Linux.
+#[inline]
+pub fn multi_enabled() -> bool {
+    policy().multi
+}
 #[derive(Clone, Copy, Default)]
 struct Policy {
     gemv: bool,
-    gemm: bool,
+    multi: bool,
 }
 // Linux forge_mm.S targets I8MM even in Apple builds.
 // Cache both choices together so a later environment change cannot widen them.
@@ -119,7 +125,7 @@ fn policy() -> Policy {
                 let ok = detected_profile();
                 Policy {
                     gemv: ok,
-                    gemm: ok
+                    multi: ok
                         && !(cfg!(target_os = "linux")
                             && option_env!("FORGE_APPLE") == Some("true")),
                 }
@@ -130,7 +136,7 @@ fn policy() -> Policy {
                 }
                 Policy {
                     gemv: true,
-                    gemm: true,
+                    multi: true,
                 }
             }
             Ok("off") | Err(std::env::VarError::NotPresent) => Policy::default(),
@@ -313,6 +319,9 @@ pub(crate) unsafe fn run(
     a: &[*const u8],
     n: usize,
 ) -> bool {
+    if y.len() != 1 && !multi_enabled() {
+        return false;
+    }
     let n_align = match ty {
         QType::Q4K | QType::Q6K => 8,
         _ => 4,
@@ -398,7 +407,7 @@ pub(crate) unsafe fn panels(
     y: &[*mut f32],
     n: usize,
 ) -> bool {
-    if !eligible(b * 256, n, 4, a.len()) {
+    if !multi_enabled() || !eligible(b * 256, n, 4, a.len()) {
         return false;
     }
     if !(1..=crate::VL_PANEL_MAX_LANES).contains(&a.len()) || a.len() != y.len() {
@@ -426,7 +435,7 @@ pub(crate) unsafe fn gemm(
     nr: usize,
     nc: usize,
 ) -> bool {
-    if !policy().gemm {
+    if !multi_enabled() {
         return false;
     }
     // On macOS I8MM-capable silicon (M4+), forge_mm.S is built for baseline M1

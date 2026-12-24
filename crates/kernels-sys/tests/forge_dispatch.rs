@@ -125,13 +125,13 @@ fn production_shapes() {
             }
         }
     }
-    // Apple Linux auto deliberately leaves the thirteen four-row GEMMs
-    // per format to the native runtime.
+    // Apple Linux auto leaves expert, multi-lane and GEMM paths native.
+    // Only the single-lane call for each of thirteen shapes enters Forge.
     let hits = if cfg!(target_os = "linux")
         && env!("FORGE_APPLE") == "true"
         && std::env::var("OXE_FORGE_DISPATCH").as_deref() == Ok("auto")
     {
-        481
+        13
     } else {
         533
     };
