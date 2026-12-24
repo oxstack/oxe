@@ -13,6 +13,15 @@ struct Plane {
     c: usize,
 }
 
+// A plane can be read several times, including overlapping halo rows.
+// Keep it hot through the last consumer. Scratch never needs durability.
+impl Drop for Plane {
+    fn drop(&mut self) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = fadvise(&self.file, 0, None, Advice::DontNeed);
+    }
+}
+
 // The input already includes the source halo and uses whole-frame
 // normalization. Quantization is local to each pixel and channel group.
 fn band_conv(conv: &Conv, x: &F, up: bool, cx: &Ctx) -> F {
@@ -47,14 +56,7 @@ impl Plane {
     fn write(&self, y: usize, data: &[f32]) -> io::Result<()> {
         let offset = (y * self.w * self.c * 4) as u64;
         let bytes = bytemuck::cast_slice(data);
-        self.file.write_all_at(bytes, offset)?;
-        let end = offset + bytes.len() as u64;
-        if offset >> 27 != end >> 27 || end == (self.h * self.w * self.c * 4) as u64 {
-            self.file.sync_data()?;
-            #[cfg(not(target_os = "macos"))]
-            let _ = fadvise(&self.file, 0, None, Advice::DontNeed);
-        }
-        Ok(())
+        self.file.write_all_at(bytes, offset)
     }
     fn rows(&self, lo: usize, hi: usize) -> io::Result<F> {
         let mut d = vec![0f32; (hi - lo) * self.w * self.c];
@@ -168,12 +170,25 @@ pub(super) fn finish(dec: &VaeDecoder, x: F, cx: &Ctx) -> io::Result<Vec<f32>> {
     for (y, end) in plane.bands() {
         cx.par.check()?;
         let band = plane.normalized_conv(y, end, &co, &dec.conv_out, cx)?;
-        for (i, px) in band.data().chunks_exact(band.c).enumerate() {
-            for (ch, &v) in px.iter().enumerate() {
-                out[ch * n + y * plane.w + i] = v;
+        // Each task owns one contiguous output row in one channel.
+        let rows: Vec<_> = out
+            .chunks_exact_mut(n)
+            .flat_map(|channel| channel[y * plane.w..end * plane.w].chunks_exact_mut(plane.w))
+            .map(std::sync::Mutex::new)
+            .collect();
+        let height = end - y;
+        let pitch = plane.w * band.c;
+        cx.par.run(rows.len(), &|i| {
+            let channel = i / height;
+            let start = (i % height) * pitch;
+            let src = &band.data()[start..start + pitch];
+            let mut dst = rows[i].lock().unwrap();
+            for (v, pixel) in dst.iter_mut().zip(src.chunks_exact(band.c)) {
+                *v = pixel[channel];
             }
-        }
+        });
     }
+    cx.par.check()?;
     Ok(out)
 }
 
@@ -285,4 +300,30 @@ fn in_memory_bands_match_full_plane() {
             assert!(expected.data() == actual.data());
         }
     }
+}
+
+#[test]
+fn spilled_decode_matches_full_frame_bits() {
+    let (dec, z) = crate::decoder::synthetic_decoder(64);
+    let reference = dec.decode_cpu(&z, 128, 4, 4, 1).unwrap();
+    let (actual, _) = dec
+        .decode_nhwc(
+            &z,
+            128,
+            4,
+            4,
+            4,
+            DecodeOptions {
+                hmx: None,
+                winograd: false,
+                int8: false,
+                vulkan: false,
+                stream: true,
+            },
+        )
+        .unwrap();
+    assert!(actual
+        .iter()
+        .map(|x| x.to_bits())
+        .eq(reference.iter().map(|x| x.to_bits())));
 }

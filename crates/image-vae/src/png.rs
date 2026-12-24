@@ -29,20 +29,66 @@ const CRC_TABLE: [u32; 256] = {
     t
 };
 
+const CRC_SLICES: [[u32; 256]; 8] = {
+    let mut tables = [CRC_TABLE; 8];
+    let mut n = 1;
+    while n < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let c = tables[n - 1][i];
+            tables[n][i] = CRC_TABLE[(c & 255) as usize] ^ (c >> 8);
+            i += 1;
+        }
+        n += 1;
+    }
+    tables
+};
+
 /// CRC-32 (ISO-HDLC, as used by PNG).
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c = CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    let mut c = !0u32;
+    let (blocks, tail) = data.as_chunks::<8>();
+    for block in blocks {
+        let first = (c ^ u32::from_le_bytes(block[..4].try_into().unwrap())).to_le_bytes();
+        c = CRC_SLICES[7][first[0] as usize]
+            ^ CRC_SLICES[6][first[1] as usize]
+            ^ CRC_SLICES[5][first[2] as usize]
+            ^ CRC_SLICES[4][first[3] as usize]
+            ^ CRC_SLICES[3][block[4] as usize]
+            ^ CRC_SLICES[2][block[5] as usize]
+            ^ CRC_SLICES[1][block[6] as usize]
+            ^ CRC_SLICES[0][block[7] as usize];
     }
-    c ^ 0xFFFF_FFFF
+    for &b in tail {
+        c = CRC_TABLE[((c ^ b as u32) & 255) as usize] ^ (c >> 8);
+    }
+    !c
 }
 
 /// Adler-32 (zlib trailer).
 pub fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
+    update_adler(1, data)
+}
+
+fn update_adler(state: u32, data: &[u8]) -> u32 {
+    let (mut a, mut b) = (state & 65535, state >> 16);
     for chunk in data.chunks(5552) {
-        for &x in chunk {
+        // Sum independent byte lanes before applying the prefix weights.
+        let mut lanes = [0u32; 16];
+        let (blocks, tail) = chunk.as_chunks::<16>();
+        for block in blocks {
+            b += 16 * a;
+            let mut sum = 0;
+            for i in 0..16 {
+                lanes[i] += block[i] as u32;
+                sum += block[i] as u32;
+            }
+            a += sum;
+        }
+        for (i, lane) in lanes.iter().enumerate() {
+            b += (16 - i as u32) * lane;
+        }
+        for &x in tail {
             a += x as u32;
             b += a;
         }
@@ -67,30 +113,56 @@ pub fn encode_png(rgb: &Rgb) -> Result<Vec<u8>, String> {
     if w > u32::MAX as usize || h > u32::MAX as usize {
         return Err("png: image too large".into());
     }
-    if rgb.data.len() != w * h * 3 {
-        return Err(format!(
-            "png: data length {} != {}",
-            rgb.data.len(),
-            w * h * 3
-        ));
+    let stride = w.checked_mul(3).ok_or("png: stride overflow")?;
+    let pixels = h.checked_mul(stride).ok_or("png: size overflow")?;
+    if rgb.data.len() != pixels {
+        return Err("png: invalid data length".into());
     }
-    let stride = w * 3;
-    let mut raw = Vec::with_capacity(h * (stride + 1));
-    for row in rgb.data.chunks_exact(stride) {
-        raw.push(0); // filter type None
-        raw.extend_from_slice(row);
-    }
-    let z = zlib_stored(&raw);
-
+    let raw = pixels.checked_add(h).ok_or("png: size overflow")?;
+    let zlen = raw
+        .checked_add(6 + 5 * raw.div_ceil(65535))
+        .filter(|&n| n <= i32::MAX as usize)
+        .ok_or("png: IDAT too large")?;
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&(w as u32).to_be_bytes());
     ihdr.extend_from_slice(&(h as u32).to_be_bytes());
     ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // depth 8, RGB, deflate, adaptive filters, no interlace
 
-    let mut out = Vec::with_capacity(z.len() + 100);
+    let mut out = Vec::with_capacity(zlen + 57);
     out.extend_from_slice(&SIGNATURE);
     write_chunk(&mut out, b"IHDR", &ihdr);
-    write_chunk(&mut out, b"IDAT", &z);
+    // Write stored blocks directly into the single IDAT, splitting even
+    // within scanlines to preserve the original 65535-byte boundaries.
+    out.extend_from_slice(&(zlen as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(&[0x78, 0x01]);
+    let mut adler = 1u32;
+    let mut pos = 0;
+    while pos < raw {
+        let len = (raw - pos).min(65535) as u16;
+        let end = pos + len as usize;
+        out.push(u8::from(end == raw));
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        let block = out.len();
+        while pos < end {
+            let row = pos / (stride + 1);
+            let column = pos % (stride + 1);
+            if column == 0 {
+                out.push(0);
+                pos += 1;
+            } else {
+                let offset = row * stride + column - 1;
+                let count = (stride + 1 - column).min(end - pos);
+                out.extend_from_slice(&rgb.data[offset..offset + count]);
+                pos += count;
+            }
+        }
+        adler = update_adler(adler, &out[block..]);
+    }
+    out.extend_from_slice(&adler.to_be_bytes());
+    out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
     write_chunk(&mut out, b"IEND", &[]);
     Ok(out)
 }
@@ -105,6 +177,7 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 }
 
 /// zlib stream made of stored (uncompressed) deflate blocks.
+#[cfg(test)]
 fn zlib_stored(raw: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
     if raw.is_empty() {
@@ -613,6 +686,50 @@ mod tests {
         };
         let bytes = encode_png(&rgb).unwrap();
         assert_eq!(decode_png(&bytes).unwrap(), rgb);
+    }
+
+    #[test]
+    fn stored_bytes_and_checksums_match_scalar_reference() {
+        let rgb = Rgb {
+            width: 1024,
+            height: 64,
+            data: (0..1024 * 64 * 3).map(|i| i as u8).collect(),
+        };
+        let bytes = encode_png(&rgb).unwrap();
+        let mut raw = Vec::new();
+        for row in rgb.data.as_chunks::<3072>().0 {
+            raw.push(0);
+            raw.extend_from_slice(row);
+        }
+        assert_eq!(&bytes[41..bytes.len() - 16], zlib_stored(&raw));
+        assert_eq!(decode_png(&bytes).unwrap(), rgb);
+        for data in [&raw[..], &vec![255; 5553]] {
+            let (mut a, mut b, mut crc) = (1u32, 0u32, !0u32);
+            for &x in data {
+                a = (a + x as u32) % 65521;
+                b = (b + a) % 65521;
+                crc = CRC_TABLE[((crc ^ x as u32) & 255) as usize] ^ (crc >> 8);
+            }
+            assert_eq!(adler32(data), b << 16 | a);
+            assert_eq!(crc32(data), !crc);
+        }
+    }
+
+    #[test]
+    fn rgba_reader_preserves_rgb_and_drops_alpha() {
+        let mut bytes = SIGNATURE.to_vec();
+        write_chunk(
+            &mut bytes,
+            b"IHDR",
+            &[0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        write_chunk(
+            &mut bytes,
+            b"IDAT",
+            &zlib_stored(&[0, 11, 22, 33, 0, 44, 55, 66, 255]),
+        );
+        write_chunk(&mut bytes, b"IEND", &[]);
+        assert_eq!(decode_png(&bytes).unwrap().data, [11, 22, 33, 44, 55, 66]);
     }
 
     #[test]

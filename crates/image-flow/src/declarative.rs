@@ -146,6 +146,27 @@ pub fn decode(
     w: usize,
     threads: usize,
 ) -> Result<image_vae::Rgb, String> {
+    decode_latent(dec, x, h, w, threads, false)
+}
+
+pub(crate) fn decode_preview(
+    dec: &image_vae::VaeDecoder,
+    x: &[f32],
+    h: usize,
+    w: usize,
+    threads: usize,
+) -> Result<image_vae::Rgb, String> {
+    decode_latent(dec, x, h, w, threads, true)
+}
+
+fn decode_latent(
+    dec: &image_vae::VaeDecoder,
+    x: &[f32],
+    h: usize,
+    w: usize,
+    threads: usize,
+    preview: bool,
+) -> Result<image_vae::Rgb, String> {
     if dec.z_channels() != 16
         || dec.out_channels() != 3
         || h == 0
@@ -174,7 +195,11 @@ pub fn decode(
     if !packed.iter().all(|a| a.is_finite()) {
         return Err("invalid VAE latent".into());
     }
-    let pixels = dec.decode_cpu(&packed, 64, h / 2, w / 2, threads)?;
+    let pixels = if preview {
+        dec.decode_fast(&packed, 64, h / 2, w / 2, threads)?
+    } else {
+        dec.decode_cpu(&packed, 64, h / 2, w / 2, threads)?
+    };
     if pixels.len() != 3 * 64 * h * w || !pixels.iter().all(|v| v.is_finite()) {
         return Err("invalid decoder output".into());
     }

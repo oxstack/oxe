@@ -188,10 +188,12 @@ impl Pipeline<'_> {
             context,
             pooled: (!pool.is_empty()).then_some(pool),
         };
+        let decoder_key = (Stamp::read(self.vae)?, "flux1", fast);
+        let request_decoder = RequestDecoder::new(decoder_key.clone(), || load_decoder(self.vae));
         let observe = |i, z: &[f32]| {
             job.step(i, sample.steps, || {
-                let dec = load_decoder(self.vae)?.with_cancel(cancel.clone());
-                decode(&dec, z, height, width, threads)
+                let dec = request_decoder.preview(stages, cancel)?;
+                crate::declarative::decode_preview(dec, z, height, width, threads)
             })
         };
         let latent = match &engine {
@@ -211,12 +213,9 @@ impl Pipeline<'_> {
             drop(engine)
         }
         job.stage("decoding");
-        let key = (Stamp::read(self.vae)?, "flux1", fast);
-        let dec = stages
-            .decoder(key.clone(), || load_decoder(self.vae))?
-            .with_cancel(cancel.clone());
+        let dec = request_decoder.finish(stages)?.with_cancel(cancel.clone());
         let rgb = decode(&dec, &latent, height, width, threads)?;
-        stages.keep_decoder(key, dec);
+        stages.keep_decoder(decoder_key, dec);
         Ok(rgb)
     }
 }

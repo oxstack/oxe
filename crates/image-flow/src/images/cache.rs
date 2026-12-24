@@ -7,7 +7,18 @@ use std::{collections::VecDeque, os::unix::fs::MetadataExt, sync::Mutex, time::I
 // Reserve independently of the cold peak (which assumes disjoint stages).
 // Klein's validated 5+20 blocks pack ~4B int8 weights plus scales and
 // float embedders. Decoder reserve includes lazy convolution packs.
-const TEXT: u64 = 256 << 20;
+// A full Ideogram caption occupies 2048 * 208 KiB before key overhead.
+// Reserve the ceiling in the broker before accepting any retained entries.
+const TEXT: u64 = 512 << 20;
+fn text_limit(budget: u64) -> u64 {
+    // Preserve the smaller tier for memory-constrained workers.
+    if budget >= TEXT {
+        TEXT
+    } else {
+        256 << 20
+    }
+}
+
 const VAE: u64 = 2 << 30;
 const DIT: u64 = 6 << 30;
 
@@ -170,6 +181,45 @@ impl References {
 
 type DecoderKey = (Stamp, &'static str, bool);
 
+// Keep a checked-out decoder through sampling even when admission does not
+// permit retaining it between requests. Non-streaming jobs still load late.
+pub(super) struct RequestDecoder<F> {
+    key: DecoderKey,
+    load: F,
+    decoder: std::cell::OnceCell<Result<image_vae::VaeDecoder>>,
+}
+
+impl<F: Fn() -> Result<image_vae::VaeDecoder>> RequestDecoder<F> {
+    pub fn new(key: DecoderKey, load: F) -> Self {
+        Self {
+            key,
+            load,
+            decoder: Default::default(),
+        }
+    }
+
+    pub fn preview(
+        &self,
+        stages: &mut Stages,
+        cancel: &std::sync::Arc<AtomicBool>,
+    ) -> Result<&image_vae::VaeDecoder> {
+        self.decoder
+            .get_or_init(|| {
+                stages
+                    .decoder(self.key.clone(), &self.load)
+                    .map(|dec| dec.with_cancel(cancel.clone()))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    pub fn finish(self, stages: &mut Stages) -> Result<image_vae::VaeDecoder> {
+        self.decoder
+            .into_inner()
+            .unwrap_or_else(|| stages.decoder(self.key, self.load))
+    }
+}
+
 // Backing IDs are local to one serialized cache generation. The owning
 // view and the checkout view share a physical allocation until completion.
 struct Ledger {
@@ -249,7 +299,7 @@ impl Ledger {
         let mut active = Self::new(budget);
         let mut admitted = Tier::None;
         for (tier, reserve, range) in [
-            (Tier::Text, TEXT, 0..1),
+            (Tier::Text, text_limit(budget), 0..1),
             (Tier::Decoder, VAE, 1..2),
             (Tier::Transformer, DIT, 2..6),
             (Tier::Split, SPLIT_RESERVE, 6..6),
@@ -440,6 +490,16 @@ impl Stages {
         self.conditioning_inner(key, use_npu, || load(use_npu))
     }
 
+    pub fn cached_conditioning(&mut self, key: &TextKey) -> Option<Conditioning> {
+        let start = Instant::now();
+        let i = self.text.iter().position(|(k, _)| k == key)?;
+        let entry = self.text.remove(i)?;
+        let value = entry.1.clone();
+        self.text.push_front(entry);
+        self.record("encoder", true, start);
+        Some(value)
+    }
+
     fn conditioning_inner(
         &mut self,
         key: TextKey,
@@ -447,11 +507,7 @@ impl Stages {
         load: impl FnOnce() -> Result<Conditioning>,
     ) -> Result<Conditioning> {
         let start = Instant::now();
-        if let Some(i) = self.text.iter().position(|(k, _)| *k == key) {
-            let entry = self.text.remove(i).unwrap();
-            let value = entry.1.clone();
-            self.text.push_front(entry);
-            self.record("encoder", true, start);
+        if let Some(value) = self.cached_conditioning(&key) {
             return Ok(value);
         }
         // Check the complete key, including actual backend arithmetic,
@@ -464,29 +520,34 @@ impl Stages {
             self.release_npu();
         }
         let value = load()?;
+        let backend = if key.arithmetic.starts_with("npu-") {
+            "npu"
+        } else {
+            "cpu"
+        };
+        if self.admitted >= Tier::Text {
+            self.retain_text(key, &value, text_limit(self.budget) as usize);
+        }
+        self.record("encoder", false, start);
+        self.events.last_mut().unwrap()["backend"] = json!(backend);
+        Ok(value)
+    }
+    fn retain_text(&mut self, key: TextKey, value: &Conditioning, limit: usize) {
         let size = |k: &TextKey, v: &Conditioning| {
             v.ctx.len() * 4
                 + k.prompt.len()
                 + k.file.as_ref().map_or(0, |f| f.0.as_os_str().len())
                 + 1024
         };
-        let backend = if key.arithmetic.starts_with("npu-") {
-            "npu"
-        } else {
-            "cpu"
-        };
-        let bytes = size(&key, &value);
-        if self.admitted >= Tier::Text && bytes <= TEXT as usize {
+        let bytes = size(&key, value);
+        if bytes <= limit {
             while self.text.len() >= 8
-                || self.text.iter().map(|(k, v)| size(k, v)).sum::<usize>() + bytes > TEXT as usize
+                || self.text.iter().map(|(k, v)| size(k, v)).sum::<usize>() + bytes > limit
             {
                 self.text.pop_back();
             }
             self.text.push_front((key, value.clone()));
         }
-        self.record("encoder", false, start);
-        self.events.last_mut().unwrap()["backend"] = json!(backend);
-        Ok(value)
     }
     pub fn decoder(
         &mut self,
@@ -613,6 +674,7 @@ impl ImageStageCache {
     pub fn evict_all(&self) {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Stages::default();
+        qwen3_te::evict_caption_tokenizer();
         image_dit::ideogram46::evict_gpu();
     }
     pub fn run(
@@ -894,6 +956,58 @@ mod tests {
         drop(s);
         cache.evict_all();
         assert!(cache.0.lock().unwrap().ideogram_w8.is_none());
+    }
+
+    #[test]
+    fn previews_share_one_checkout_with_final_decode() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let key = (Stamp::read(file.path()).unwrap(), "ideogram", false);
+        let mut stages = Stages::default();
+        let request = RequestDecoder::new(key, || {
+            std::fs::read(file.path()).unwrap();
+            Ok(image_vae::decoder::synthetic_decoder(64).0)
+        });
+        request.preview(&mut stages, &Default::default()).unwrap();
+        std::fs::remove_file(file.path()).unwrap();
+        request.preview(&mut stages, &Default::default()).unwrap();
+        request.finish(&mut stages).unwrap();
+        assert_eq!(stages.events.len(), 1);
+    }
+
+    #[test]
+    fn full_caption_fits_only_with_text_reservation() {
+        let bytes = 2048 * (208u64 << 10) + 4096;
+        let idle = Ledger::new(u64::MAX);
+        let (active, tier) = idle.reserve(TEXT);
+        assert!(tier == Tier::Text);
+        assert!(active.broker.charged() >= bytes);
+        assert!(idle.reserve((256 << 20) - 1).1 == Tier::None);
+
+        // Scale the payload and both ceilings by 1024 to exercise real LRU
+        // insertion and lookup without a pair of 416 MiB test allocations.
+        let key = TextKey {
+            file: None,
+            prompt: "caption".into(),
+            mode: "w8".into(),
+            arithmetic: qwen3_te::ggml_arithmetic(oxn::wfmt::WFmt::W8, ENCODER_BUDGET),
+            threads: 4,
+            klein: false,
+            edit: false,
+            w4: false,
+        };
+        let value = Conditioning {
+            ctx: vec![1.; 2048 * 52],
+            n: 2048,
+            ctx_dim: 52,
+        };
+        let mut stages = Stages::default();
+        stages.retain_text(key.clone(), &value, (text_limit(256 << 20) >> 10) as usize);
+        assert!(!stages.has_text(&key));
+        stages.retain_text(key.clone(), &value, (text_limit(TEXT) >> 10) as usize);
+        let hit = stages
+            .conditioning(key, || panic!("unexpected reload"))
+            .unwrap();
+        assert_eq!(hit.ctx, value.ctx);
     }
 
     #[test]

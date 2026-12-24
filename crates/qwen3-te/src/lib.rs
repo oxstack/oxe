@@ -397,6 +397,56 @@ pub fn ideogram46_with_backend(
     ideogram46_with_precision(path, user, edit, threads, backend, false)
 }
 
+// Magic Prompt validation can precede stage checkout. Share one parsed
+// vocabulary across both callers without retaining a GGUF mapping.
+#[cfg(unix)]
+struct CaptionTokenizer {
+    stamp: (u64, u64, u64, i64, i64),
+    tokenizer: tokenizer::Tokenizer,
+}
+
+#[cfg(unix)]
+static CAPTION_TOKENIZER: std::sync::Mutex<Option<CaptionTokenizer>> = std::sync::Mutex::new(None);
+
+pub fn evict_caption_tokenizer() {
+    #[cfg(unix)]
+    CAPTION_TOKENIZER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+}
+
+fn caption_tokens(path: &Path, user: &str, edit: bool) -> Result<Vec<u32>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut slot = CAPTION_TOKENIZER.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = || {
+            let m = path.metadata().map_err(|e| e.to_string())?;
+            Ok::<_, String>((m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
+        };
+        let before = stamp()?;
+        if let Some(entry) = slot.as_ref().filter(|e| e.stamp == before) {
+            return ideogram_tokens(&entry.tokenizer, user, edit);
+        }
+        *slot = None;
+        let tokenizer = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.0)?;
+        if before != stamp()? {
+            return Err("conditioning tokenizer changed during load".into());
+        }
+        let entry = slot.insert(CaptionTokenizer {
+            stamp: before,
+            tokenizer,
+        });
+        ideogram_tokens(&entry.tokenizer, user, edit)
+    }
+    #[cfg(not(unix))]
+    {
+        let tok = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.0)?;
+        ideogram_tokens(&tok, user, edit)
+    }
+}
+
 /// Request packed W4 for the image encoder when the device supports it.
 pub fn ideogram46_with_precision(
     path: &Path,
@@ -406,9 +456,7 @@ pub fn ideogram46_with_precision(
     backend: TeBackend,
     packed_w4: bool,
 ) -> Result<Vec<f32>, String> {
-    let tok = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.0)?;
-    let tokens = ideogram_tokens(&tok, user, edit)?;
-    drop(tok);
+    let tokens = caption_tokens(path, user, edit)?;
     #[cfg(unix)]
     let mut backend = backend;
     #[cfg(unix)]
@@ -512,9 +560,7 @@ pub fn ideogram46_with_precision(
 }
 /// Check the same frame used by the encoder, without loading weights.
 pub fn check_framed_token_budget(path: &Path, user: &str, edit: bool) -> Result<usize, String> {
-    let tok =
-        tokenizer::Tokenizer::from_gguf(path).map_err(|_| "cannot load conditioning tokenizer")?;
-    ideogram_tokens(&tok, user, edit).map(|tokens| tokens.len())
+    caption_tokens(path, user, edit).map(|tokens| tokens.len())
 }
 
 #[test]

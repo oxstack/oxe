@@ -440,6 +440,7 @@ pub fn serve(
                     return Ok(())
                 }
                 };
+                stream.set_nodelay(true).map_err(|e| e.to_string())?;
                 let state = state.clone();
                 let mut shutdown = state.stopping.subscribe();
                 tokio::spawn(async move {
