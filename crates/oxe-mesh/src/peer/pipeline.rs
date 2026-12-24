@@ -143,9 +143,9 @@ impl Lease<'_> {
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let mut q = self.router.busy.lock().unwrap();
-        q[self.index].0 -= 1;
-        q[self.index].1 -= self.mib;
+        let mut q = self.router.busy.lock().unwrap_or_else(|e| e.into_inner());
+        q[self.index].0 = q[self.index].0.saturating_sub(1);
+        q[self.index].1 = q[self.index].1.saturating_sub(self.mib);
     }
 }
 impl FleetRouter {
@@ -156,7 +156,11 @@ impl FleetRouter {
         }
     }
     pub fn depth(&self, i: usize) -> Option<u32> {
-        self.busy.lock().unwrap().get(i).map(|v| v.0)
+        self.busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(i)
+            .map(|v| v.0)
     }
     /// Hold the queue slot until the requested operation completes, including
     /// error paths. Node indices refer to the supplied capabilities table.
@@ -171,18 +175,13 @@ impl FleetRouter {
             .ok_or("fleet capacity unavailable")?;
         execute(lease.index())
     }
-    /// Reserve different accelerators before starting either CFG branch.
+    /// Reserve two distinct accelerators atomically before starting either CFG branch.
     pub fn parallel_cfg<T: Send>(
         &self,
         mib: u64,
         execute: impl Fn(usize, Branch) -> Result<T> + Sync,
     ) -> Result<(T, T)> {
-        let a = self
-            .reserve(Work::Cfg, mib, None)
-            .ok_or("no CFG accelerator")?;
-        let b = self
-            .reserve(Work::Cfg, mib, Some(a.index()))
-            .ok_or("no second CFG accelerator")?;
+        let (a, b) = self.reserve_cfg_pair(mib)?;
         std::thread::scope(|s| {
             let task = s.spawn(|| execute(b.index(), Branch::Unconditional));
             let cond = execute(a.index(), Branch::Conditional);
@@ -190,17 +189,21 @@ impl FleetRouter {
             Ok((cond?, uncond?))
         })
     }
-    pub fn reserve(&self, work: Work, mib: u64, exclude: Option<usize>) -> Option<Lease<'_>> {
-        let mut busy = self.busy.lock().unwrap();
-        let (index, _) = self
-            .nodes
+    fn pick_index(
+        nodes: &[Node],
+        busy: &[(u32, u64)],
+        work: Work,
+        mib: u64,
+        exclude: Option<usize>,
+    ) -> Option<usize> {
+        nodes
             .iter()
             .enumerate()
             .filter(|(i, n)| {
                 Some(*i) != exclude
                     && n.bandwidth_gbs > 0
                     && busy[*i].0 < u32::MAX
-                    && n.ram_mib - busy[*i].1 >= mib
+                    && n.ram_mib.saturating_sub(busy[*i].1) >= mib
                     && match work {
                         Work::HmxPrefill => n.hmx,
                         Work::Cfg => n.metal || n.vulkan,
@@ -214,7 +217,35 @@ impl FleetRouter {
                     1
                 };
                 u64::from(n.bandwidth_gbs) * boost * 1_000_000 / (1 + u64::from(busy[*i].0))
-            })?;
+            })
+            .map(|(i, _)| i)
+    }
+    fn reserve_cfg_pair(&self, mib: u64) -> Result<(Lease<'_>, Lease<'_>)> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let a = Self::pick_index(&self.nodes, &busy, Work::Cfg, mib, None)
+            .ok_or("no CFG accelerator")?;
+        let b = Self::pick_index(&self.nodes, &busy, Work::Cfg, mib, Some(a))
+            .ok_or("no second CFG accelerator")?;
+        busy[a].0 += 1;
+        busy[a].1 += mib;
+        busy[b].0 += 1;
+        busy[b].1 += mib;
+        Ok((
+            Lease {
+                router: self,
+                index: a,
+                mib,
+            },
+            Lease {
+                router: self,
+                index: b,
+                mib,
+            },
+        ))
+    }
+    pub fn reserve(&self, work: Work, mib: u64, exclude: Option<usize>) -> Option<Lease<'_>> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let index = Self::pick_index(&self.nodes, &busy, work, mib, exclude)?;
         busy[index].0 += 1;
         busy[index].1 += mib;
         Some(Lease {

@@ -65,14 +65,14 @@ pub fn enabled() -> bool {
         }
     })
 }
-fn eligible(k: usize, n: usize, rows: usize) -> bool {
+fn eligible(k: usize, n: usize, n_align: usize, rows: usize) -> bool {
     if !enabled() {
         return false;
     }
     let admitted = matches!(k, 512 | 2048 | 2560 | 3072 | 4096 | 6144 | 8192 | 10752)
         && n > 0
         && n <= i32::MAX as usize
-        && n.is_multiple_of(4);
+        && n.is_multiple_of(n_align);
     if !admitted {
         miss(6, rows);
     }
@@ -240,7 +240,11 @@ pub(crate) unsafe fn run(
     a: &[*const u8],
     n: usize,
 ) -> bool {
-    if !eligible(k, n, y.len()) {
+    let n_align = match ty {
+        QType::Q4K | QType::Q6K => 8,
+        _ => 4,
+    };
+    if !eligible(k, n, n_align, y.len()) {
         return false;
     }
     #[cfg(forge_asm)]
@@ -278,7 +282,7 @@ pub(crate) unsafe fn dense(
     a: *const u8,
     y: &mut [f32],
 ) -> bool {
-    if !eligible(b * 256, y.len(), 1) {
+    if !eligible(b * 256, y.len(), 4, 1) {
         return false;
     }
     if bytes == 210 {
@@ -321,7 +325,7 @@ pub(crate) unsafe fn panels(
     y: &[*mut f32],
     n: usize,
 ) -> bool {
-    if !eligible(b * 256, n, a.len()) {
+    if !eligible(b * 256, n, 4, a.len()) {
         return false;
     }
     if !(1..=crate::VL_PANEL_MAX_LANES).contains(&a.len()) || a.len() != y.len() {
@@ -349,7 +353,7 @@ pub(crate) unsafe fn gemm(
     nr: usize,
     nc: usize,
 ) -> bool {
-    if !eligible(k, nc, nr) {
+    if !eligible(k, nc, 4, nr) {
         return false;
     }
     let index = match ty {

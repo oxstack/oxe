@@ -265,13 +265,14 @@ impl Sampling<'_> {
         };
         let threshold = if short_schedule { 0.13 } else { self.threshold };
         for (i, t) in schedule(w * 16, h * 16, self.steps)?.windows(2).enumerate() {
-            let limit = if i >= 2 && i + 2 < self.steps {
+            let is_refresh = roi.is_some() && i == self.steps / 2;
+            let limit = if !is_refresh && i >= 2 && i + 2 < self.steps {
                 threshold
             } else {
                 0.
             };
             if let Some(r) = roi.as_ref() {
-                state.edit_regions(if i == self.steps / 2 { &[] } else { &r.active });
+                state.edit_regions(if is_refresh { &[] } else { &r.active });
             }
             let cache = (self.threshold > 0.).then_some((&mut state, limit));
             let v = graph.velocity(self.weights, &ctx, &z, t[0], cache)?;
