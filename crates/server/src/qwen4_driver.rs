@@ -378,7 +378,10 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     limits.0 = limit.saturating_sub(b) / greedy.max(1);
                 }
                 limits.1 = limits.1.min(w.engine.neural_depth());
-                let mut chains: Vec<_> = if w.engine.ragged() && limits.0 > 0 {
+                let shared_ok = st.batch.shared_verify
+                    && st.batch.spec != crate::batch::BatchSpec::Off
+                    && limit > b;
+                let mut chains: Vec<_> = if w.engine.ragged() && (limits.0 > 0 || shared_ok) {
                     let grants = st.batch.shared_verify.then(|| {
                         let demand: Vec<_> = primary
                             .iter()

@@ -1890,12 +1890,11 @@ impl<S> PrefixCache<S> {
         }
         before.saturating_sub(self.parked_bytes())
     }
-    pub(crate) fn elastic_entries(&self, limit: usize) -> Vec<crate::memory_governor::Entry> {
+    pub(crate) fn elastic_entries(&self) -> Vec<crate::memory_governor::Entry> {
         let sessions = || self.radix.nodes.iter().flatten().flat_map(|n| &n.sessions);
         let recent = sessions().map(|s| s.used).max().unwrap_or(0);
         sessions()
-            .filter(|s| !s.pinned)
-            .take(limit)
+            .filter(|s| !s.pinned && s.own_bytes() > 0)
             .map(|s| crate::memory_governor::Entry {
                 id: Some(s.id),
                 bytes: s.own_bytes(),

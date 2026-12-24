@@ -1382,7 +1382,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
     match (method, path) {
         ("GET", "/metrics") => Reply::Json(
             200,
-            json!({"shadow_strict":crate::shadow_strict::status(),"elastic_memory":st.elastic_report.lock().unwrap().clone()}),
+            json!({"shadow_strict":crate::shadow_strict::status(),"elastic_memory":st.elastic_report.lock().unwrap_or_else(|e| e.into_inner()).clone()}),
         ),
         ("GET", "/health") | ("GET", "/v1/health") | ("GET", "/v1/status") | ("GET", "/status") => {
             let quantum = st.fair.quantum();
@@ -1392,7 +1392,11 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if matches!(path, "/v1/status" | "/status") {
                 health["shadow_strict"] = crate::shadow_strict::status();
-                health["elastic_memory"] = st.elastic_report.lock().unwrap().clone();
+                health["elastic_memory"] = st
+                    .elastic_report
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 if let Some(fields) = health["throughput"]["silicon"].as_object().cloned() {
                     health.as_object_mut().unwrap().extend(fields);
                 }

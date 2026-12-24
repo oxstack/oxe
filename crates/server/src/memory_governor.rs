@@ -47,8 +47,7 @@ impl<E: Engine> Worker<E> {
             let ctx = self.engine.n_ctx();
             let rows = prompt
                 .saturating_add(usize::try_from(predict).unwrap_or(ctx))
-                .min(ctx)
-                .saturating_sub(self.engine.n_past());
+                .min(ctx);
             let growth = self.engine.elastic_growth(rows);
             self.rebalance(growth);
             // Re-read physical headroom after reclamation. Queued disk I/O,
@@ -84,7 +83,7 @@ impl<E: Engine> Worker<E> {
         if deficit > 0 {
             let orphan = self.cache.reclaim_orphans(deficit, LIMIT);
             deficit = deficit.saturating_sub(orphan);
-            let mut entries = self.cache.elastic_entries(LIMIT);
+            let mut entries = self.cache.elastic_entries();
             if slabs > 0 {
                 // Aggregate SLRU allocation, priced at 2 GiB/s cold read.
                 entries.push(Entry {
@@ -104,7 +103,10 @@ impl<E: Engine> Worker<E> {
             self.spill_sessions();
         }
         let parked = self.cache.parked_bytes();
-        *self.elastic_report.lock().unwrap() = json!({"mode":"on","active_bytes":active,"parked_bytes":parked,
+        *self
+            .elastic_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = json!({"mode":"on","active_bytes":active,"parked_bytes":parked,
             "prefix_bytes_within_parked":self.cache.prefix_bytes(),"expert_slab_bytes":slabs,
             "headroom_bytes":reserve,"free_before_bytes":free,"growth_bytes":growth,
             "swap_budget_bytes":0,"parked_reclaimed_bytes":before.saturating_sub(parked)});
@@ -180,7 +182,7 @@ fn memory_governor_taint_safe_spill() {
             cache.mark_fast_taint(64);
         }
         cache.park_whole(&mut engine).unwrap();
-        let entries = cache.elastic_entries(16);
+        let entries = cache.elastic_entries();
         assert_eq!(entries.len(), 1);
         cache.reclaim_session(entries[0].id.unwrap());
         assert_eq!(cache.parked_bytes(), 0);

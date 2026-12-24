@@ -30,6 +30,11 @@ impl Plan {
     ) -> Result<()> {
         self.weights = self.weights.checked_add(count).ok_or_else(invalid)?;
         check(self.ladders.len() < 262144)?;
+        check(
+            ladder
+                .iter()
+                .all(|&(_, err, _)| err.is_finite() && err >= 0.),
+        )?;
         self.ladders.push((k, name.into(), layer, ladder));
         Ok(())
     }
@@ -154,7 +159,10 @@ impl Plan {
                         return None;
                     }
                     let gain = (loss - err) * factor / cost.max(1) as f64;
-                    // Positive IEEE values sort by unsigned representation.
+                    if !gain.is_finite() || gain <= 0. {
+                        return None;
+                    }
+                    // Positive finite IEEE values sort by unsigned representation.
                     Some((gain.to_bits(), i, j, cost))
                 })
                 .max()
@@ -240,6 +248,7 @@ fn rco_joint_draft_acceptance() {
 }
 
 fn protected(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     [
         "attn",
         "attention",
@@ -252,7 +261,7 @@ fn protected(name: &str) -> bool {
         "o_proj",
     ]
     .iter()
-    .any(|tag| name.contains(tag))
+    .any(|tag| lower.contains(tag))
 }
 
 pub(crate) fn codes(name: &str) -> &'static [CodeId] {
