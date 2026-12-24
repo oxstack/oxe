@@ -33,7 +33,7 @@ impl CodeId {
             Self::Fq6 => 48,
         }
     }
-    fn shader(self, m: usize) -> &'static [u8] {
+    fn shader(self, m: usize, m2: bool) -> &'static [u8] {
         macro_rules! shader {
             ($id:literal) => {
                 if m == 1 {
@@ -58,6 +58,7 @@ impl CodeId {
             Self::Fq2 => shader!("fq2"),
             Self::Fq2p5 => shader!("fq2p5"),
             Self::Fq3 => shader!("fq3"),
+            Self::Fq3p5 if m2 => shader!("fq3p5_m2"),
             Self::Fq3p5 => shader!("fq3p5"),
             Self::Fq4 => shader!("fq4"),
             Self::Fq6 => shader!("fq6"),
@@ -99,7 +100,7 @@ impl Shape {
             .unwrap()
     }
 
-    fn shader(self, rows: usize, mode: Mode) -> &'static [u8] {
+    fn shader(self, rows: usize, mode: Mode, m2: bool) -> &'static [u8] {
         if self.full_head(mode) {
             match rows {
                 13 => return include_bytes!(concat!(env!("OUT_DIR"), "/fq6_head13.spv")),
@@ -109,17 +110,28 @@ impl Shape {
                 _ => {}
             }
         }
-        self.code.shader(rows)
+        self.code.shader(rows, m2)
     }
 
     pub fn stream_words(self) -> R<usize> {
+        let max_k = if matches!(self.code, CodeId::Fq3p5) {
+            16384
+        } else {
+            2048
+        };
+        // Bound logical weight and output extents even
+        // for wider FFNs. Check dimensions before forming products.
         if !(1..=64).contains(&self.m)
-            || !(128..=2048).contains(&self.k)
+            || !(128..=max_k).contains(&self.k)
             || !self.k.is_multiple_of(128)
             || !(16..=248320).contains(&self.n)
             || !self.n.is_multiple_of(16)
+            || self.k * self.n > 512 * 1024 * 1024
         {
-            return Err("FITQ requires M=1..64, K=128..2048 by 128, N=16..248320 by 16".into());
+            return Err(
+                "FITQ requires M=1..64, K=128..2048 (Fq3p5 up to 16384) by 128, N=16..248320 by 16, at most 536870912 weights"
+                    .into(),
+            );
         }
         Ok((self.k / 16) * (self.n / 16) * self.code.tile_words())
     }
@@ -187,7 +199,7 @@ impl Panel {
                     &q.panel_start.to_ne_bytes(),
                 );
                 d.cmd_bind_pipeline(cmd, bind, pipeline);
-                let rows = projection_rows(batch, shape.n);
+                let rows = projection_rows(batch, shape, q.owner.m2_fitq);
                 d.cmd_dispatch(cmd, self.cols as u32 / 128, batch.div_ceil(rows) as u32, 1);
                 let barrier = |stage, access| {
                     d.cmd_pipeline_barrier(
@@ -557,8 +569,8 @@ impl Plan {
         {
             let end = if start < prefix { prefix } else { n };
             let cols = (end - start).min(max_cols);
-            let kernel_for = |batch: usize| {
-                let rows = projection_rows(batch, n);
+            let kernel_for = |batch: usize, m2: bool| {
+                let rows = projection_rows(batch, shape, m2);
                 Kernel {
                     lengths: [
                         k / 16 * (cols / 16) * code.tile_words() * 4,
@@ -570,7 +582,7 @@ impl Plan {
                                 0
                             },
                     ],
-                    code: shape.shader(rows, mode),
+                    code: shape.shader(rows, mode, m2),
                     groups: Some([
                         cols.div_ceil(128) as u32,
                         (batch.div_ceil(rows) * stripes) as u32,
@@ -587,7 +599,7 @@ impl Plan {
                     Queue::on_device(
                         first.queue.owner.clone(),
                         Some(External::Fitq(None)),
-                        kernel_for(1),
+                        kernel_for(1, false),
                         Some(first.queue.buffers[1].handle),
                         // Both fields fit in 14 bits in units of 16 columns.
                         // Panel zero uses the width in the shared header.
@@ -599,7 +611,7 @@ impl Plan {
                     } else {
                         External::Fitq(host.take())
                     };
-                    Queue::init(Some(source), kernel_for(1))
+                    Queue::init(Some(source), kernel_for(1, false))
                 }
             }
             .map_err(|e| {
@@ -617,7 +629,7 @@ impl Plan {
                 .take_while(|&&b| b <= capacity)
             {
                 // SAFETY: stable bindings and shader guards every store by actual row count.
-                unsafe { queue.record(kernel_for(batch)) }
+                unsafe { queue.record(kernel_for(batch, queue.owner.m2_fitq)) }
                     .map_err(|e| format!("FITQ pipeline: {e:?}"))?;
             }
             panels.push(Panel {
@@ -840,7 +852,11 @@ impl Plan {
     }
 }
 
-fn projection_rows(batch: usize, n: usize) -> usize {
+fn projection_rows(batch: usize, shape: Shape, m2: bool) -> usize {
+    let n = shape.n;
+    if m2 && matches!(shape.code, CodeId::Fq3p5) && batch == 8 {
+        return 8;
+    }
     if batch == 1 {
         1
     } else if matches!(batch, 6 | 9 | 12..=16) {
@@ -1042,7 +1058,7 @@ fn exact_head_buckets_are_restricted_to_scaled_full_width() {
     };
     for m in 1..=64 {
         let (_, batch) = shape.bucket(m, Mode::Scaled);
-        let width = projection_rows(batch, shape.n);
+        let width = projection_rows(batch, shape, false);
         assert!(batch >= m && batch.is_multiple_of(width));
         if (13..=16).contains(&m) {
             assert_eq!((batch, width), (m, m));
@@ -1060,5 +1076,27 @@ fn exact_head_buckets_are_restricted_to_scaled_full_width() {
         } else {
             assert_eq!(batch, shape.bucket(m, Mode::Raw).1);
         }
+    }
+}
+
+#[test]
+fn fq3p5_verify_uses_one_row_tile() {
+    for m in 1..=16 {
+        let shape = Shape {
+            code: CodeId::Fq3p5,
+            k: 10752,
+            n: 3072,
+            m,
+        };
+        assert_eq!(shape.stream_words().unwrap(), 10752 * 3072 / 256 * 28);
+        let batch = shape.bucket(m, Mode::Scaled).1;
+        assert_eq!(projection_rows(batch, shape, true), batch);
+        assert!(Shape {
+            code: CodeId::Fq6,
+            ..shape
+        }
+        .stream_words()
+        .is_err());
+        assert!(Shape { n: 248320, ..shape }.stream_words().is_err());
     }
 }

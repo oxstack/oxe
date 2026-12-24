@@ -27,3 +27,7 @@ libc = { workspace = true, optional = true }
 
 [build-dependencies]
 cc.workspace = true
+
+[dev-dependencies]
+fitq = { path = "../fitq", features = ["reference-decode"] }
+half = "2.4"
