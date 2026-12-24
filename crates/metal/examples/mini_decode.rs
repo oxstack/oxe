@@ -74,16 +74,21 @@ fn main() -> Result<(), String> {
         unsafe extern "C" {
             fn oxe_mlx_allocated_bytes() -> usize;
         }
+        const WARM: usize = 4;
+        const TICKS: usize = 64;
         // SAFETY: process-wide read-only Metal counter with no arguments.
         let allocated = || unsafe { oxe_mlx_allocated_bytes() };
         for n in [1, 2, 4, 8, 16] {
             let expected = eng.verify(&pool, &ids[..n]);
-            let before = allocated();
-            let start = std::time::Instant::now();
-            for _ in 0..8 {
+            for _ in 1..WARM {
                 assert_eq!(expected, eng.verify(&pool, &ids[..n]));
             }
-            let ms = start.elapsed().as_secs_f64() * 125.;
+            let before = allocated();
+            let start = std::time::Instant::now();
+            for _ in WARM..TICKS {
+                assert_eq!(expected, eng.verify(&pool, &ids[..n]));
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000. / (TICKS - WARM) as f64;
             let after = allocated();
             println!(
                 "verify B={n} ms={ms:.3} growth={}",
@@ -112,14 +117,16 @@ fn main() -> Result<(), String> {
                     tokens: std::slice::from_ref(id),
                 })
                 .collect();
-            eng.verify_multi_slot(&pool, &mut seqs);
+            for _ in 0..WARM {
+                eng.verify_multi_slot(&pool, &mut seqs);
+            }
             let before = allocated();
             let start = std::time::Instant::now();
             let mut out = [0; model::engine::MAX_BATCH_ROWS];
-            for _ in 0..8 {
+            for _ in WARM..TICKS {
                 out = eng.verify_multi_slot(&pool, &mut seqs).argmax;
             }
-            let ms = start.elapsed().as_secs_f64() * 125.;
+            let ms = start.elapsed().as_secs_f64() * 1000. / (TICKS - WARM) as f64;
             let after = allocated();
             for (lane, (g, row)) in solo.iter().take(n).enumerate() {
                 assert_eq!(out[lane], *g);

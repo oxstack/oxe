@@ -54,6 +54,7 @@ struct MiniProfile {
     Stage stages[capacity];
     unsigned count=0;
     bool wall=false;
+    double previousGpuEnd=0;
 
     void prepare(id<MTLDevice> device) {
         const char *mode=getenv(PROFILE_ENV);
@@ -91,8 +92,12 @@ struct MiniProfile {
         enc=[cmd computeCommandEncoderWithDescriptor:desc];
         return enc!=nil;
     }
-    void report(id<MTLCommandBuffer> cmd,unsigned pos,double encode,double commit,double wait) {
+    void report(id<MTLCommandBuffer> cmd,unsigned pos,unsigned rows,double encode,double commit,double wait,
+                uint64_t expertBytes) {
         if (!wall) return;
+        bool hasPrevious=previousGpuEnd>0;
+        double gap=hasPrevious ? (cmd.GPUStartTime-previousGpuEnd)*1000 : 0;
+        previousGpuEnd=cmd.GPUEndTime;
         double ms[Count]={};
         if (count) {
             auto data=[samples resolveCounterRange:NSMakeRange(0,2*count)];
@@ -104,8 +109,9 @@ struct MiniProfile {
                 ms[stages[i]]+=double(hi-lo)*1e-6;
             }
         }
-        fprintf(stderr,"mini_ms pos=%u passes=%u encode=%.5f commit=%.5f wait=%.5f gpu=%.5f other=%.5f qkv_gate=%.5f attn=%.5f out=%.5f dense=%.5f shared=%.5f routed=%.5f head=%.5f\n",
+        fprintf(stderr,"mini_ms pos=%u passes=%u encode=%.5f commit=%.5f wait=%.5f gpu=%.5f other=%.5f qkv_gate=%.5f attn=%.5f out=%.5f dense=%.5f shared=%.5f routed=%.5f head=%.5f rows=%u has_previous=%u target_gap=%.6f expert_bytes=%llu\n",
                 pos,count,encode,commit,wait,(cmd.GPUEndTime-cmd.GPUStartTime)*1000,
-                ms[Other],ms[QkvGate],ms[Attention],ms[Output],ms[Dense],ms[Shared],ms[Routed],ms[Head]);
+                ms[Other],ms[QkvGate],ms[Attention],ms[Output],ms[Dense],ms[Shared],ms[Routed],ms[Head],
+                rows,unsigned(hasPrevious),gap,(unsigned long long)expertBytes);
     }
 };

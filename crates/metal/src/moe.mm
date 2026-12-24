@@ -403,6 +403,8 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     } else {
                         bind(base+MiniProgram::Routes,{prob,arena,routes,counts,starts,experts,tokens});
                         [enc setBufferOffset:off[1] atIndex:1];
+                        // Preserve per-layer routing counts for diagnostic readback.
+                        if (probe && probe->samples) [enc setBufferOffset:layer*160*4 atIndex:3];
                         [enc setBytes:&scale length:4 atIndex:7];
                         [enc setBytes:&rows length:4 atIndex:8];
                         [enc setBytes:&sharedCount length:4 atIndex:9];
@@ -813,7 +815,23 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             [cmd waitUntilCompleted];
             if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
             if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted) return false;
-            if (probe) probe->report(cmd,model->path.base,submit-start,submitted-submit,stamp()-submitted);
+            if (probe && probe->wall) {
+                double wait=stamp()-submitted;
+                uint64_t expertBytes=0;
+                if (probe->samples) {
+                    // Each panel loads an expert once. Direct dispatch has
+                    // sixteen distinct routes and does not populate counts.
+                    auto routes=static_cast<const uint32_t *>(counts.contents);
+                    for (unsigned l=1;l<28;++l) {
+                        unsigned panels=promptRows==1 ? 16 : 0;
+                        if (promptRows>1) for (unsigned e=0;e<160;++e)
+                            panels+=(routes[l*160+e]+panelRows-1)/panelRows;
+                        unsigned downBytes=model->types[l][1]==4 ? 144 : 210;
+                        expertBytes+=uint64_t(panels)*4096*(2*144+downBytes);
+                    }
+                }
+                probe->report(cmd,model->path.base,promptRows,submit-start,submitted-submit,wait,expertBytes);
+            }
             timer.report(cmd, names, promptRows);
             if (seconds && run>=warmup) seconds[run-warmup] = cmd.GPUEndTime - cmd.GPUStartTime;
         }

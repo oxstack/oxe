@@ -1168,11 +1168,23 @@ mod continuous {
             )
     }
 
+    #[cfg(test)]
+    fn signature(row: &[f32]) -> (u32, [u8; 32]) {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for x in row {
+            assert!(x.is_finite());
+            h.update(x.to_le_bytes());
+        }
+        (crate::sampling::argmax(row), h.finalize().into())
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     #[ignore = "resident Qwen4, OXE_MODEL_QWEN4 and OXE_QWEN4_METAL_SWARM=1"]
     fn metal_swarm_greedy() {
-        use crate::{engine::FastMode, sampling::argmax};
+        use crate::engine::FastMode;
+        const TICKS: usize = 64;
         let path = std::env::var("OXE_MODEL_QWEN4").unwrap();
         let mut e = Qwen4Engine::open(std::path::Path::new(&path), 512, 8, 8).unwrap();
         assert!(e.continuous_http() && e.use_metal_steps());
@@ -1180,27 +1192,22 @@ mod continuous {
         let prompts: Vec<Vec<_>> = (0..16)
             .map(|i| (1..=16 + i).map(|t| t + 100 * i).collect())
             .collect();
+        // Bound reference storage as the allocation soak grows. Keep
+        // every winner and hash the complete finite FP32 logit row.
         let mut reference = Vec::new();
         for prompt in &prompts {
             e.reset();
-            let mut rows = vec![e.prefill(prompt).unwrap().to_vec()];
-            for _ in 0..8 {
-                rows.push(e.decode(argmax(rows.last().unwrap())).unwrap().to_vec());
+            let mut rows = vec![signature(e.prefill(prompt).unwrap())];
+            for _ in 0..TICKS {
+                rows.push(signature(e.decode(rows.last().unwrap().0).unwrap()));
             }
-            assert!(rows.iter().flatten().all(|v| v.is_finite()));
             reference.push(rows);
         }
         assert_ne!(e.ctx.metal_step_widths() & 2, 0);
         let check = |row: &[f32], i: usize, t: usize| {
-            let expected = &reference[i][t];
-            assert_eq!(row.len(), expected.len());
-            assert!(
-                row.iter()
-                    .zip(expected)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "slot {i} step {t}"
-            );
-            argmax(row)
+            let actual = signature(row);
+            assert_eq!(actual, reference[i][t], "slot {i} step {t}");
+            actual.0
         };
         for width in [1, 2, 4, 8, 16] {
             e.reset();
@@ -1225,7 +1232,7 @@ mod continuous {
             let allocated = || unsafe { oxe_mlx_allocated_bytes() };
             let mut warm = 0;
             let mut winners = Vec::new();
-            for tick in 1..=8 {
+            for tick in 1..=TICKS {
                 let start = std::time::Instant::now();
                 let primary = e
                     .chat_decode_output(
@@ -1240,7 +1247,7 @@ mod continuous {
                 }
                 if !winners.is_empty() {
                     for (i, &id) in winners.iter().enumerate() {
-                        assert_eq!(id, argmax(&reference[i][tick]));
+                        assert_eq!(id, reference[i][tick].0);
                         next[i] = id;
                     }
                     continue;
@@ -1255,8 +1262,8 @@ mod continuous {
             let growth = allocated() as i64 - warm as i64;
             assert_eq!(growth, 0, "Metal allocation growth B={width}");
             println!(
-                "B={width} growth={growth} parity passed, 8 ticks {:.3} aggregate tok/s",
-                (8 * width) as f64 / elapsed.as_secs_f64()
+                "B={width} growth={growth} parity passed, {TICKS} ticks {:.3} aggregate tok/s",
+                (TICKS * width) as f64 / elapsed.as_secs_f64()
             );
         }
     }
@@ -1264,21 +1271,12 @@ mod continuous {
     #[test]
     #[ignore = "Linux ARM with OXE_MODEL_QWEN4 and enough RAM for four resident contexts"]
     fn live_chat_step_matches_solo_greedy_trajectories() {
-        use crate::{engine::FastMode, sampling::argmax};
-        use sha2::{Digest, Sha256};
+        use crate::engine::FastMode;
 
         let path = std::env::var("OXE_MODEL_QWEN4").unwrap();
         let mut e = Qwen4Engine::open(std::path::Path::new(&path), 4096, 8, 8).unwrap();
         assert!(e.continuous_cpu() && e.chat_fits(4, 0, 0));
         e.set_decode_mode(FastMode::Strict);
-        let signature = |row: &[f32]| {
-            let mut h = Sha256::new();
-            for x in row {
-                assert!(x.is_finite());
-                h.update(x.to_le_bytes());
-            }
-            (argmax(row), h.finalize())
-        };
         // Cross the QSA selection threshold at different times and join
         // the final two conversations after the first pair has advanced.
         let hybrid = std::env::var("OXE_QWEN4_HYBRID_COHORT")

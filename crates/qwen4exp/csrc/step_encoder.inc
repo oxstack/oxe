@@ -199,6 +199,7 @@ void export_history(ggml_tensor *hist,Buffer b,unsigned n,unsigned accepted) {
 }
 struct MetalStep {
     StepProfile profile;
+    double previousGpuEnd=0;
     LayerBuffers layers[40];
     std::map<ggml_tensor *,Arg> weights;
     Buffer headNorm=nil, bounds=nil, sparse=nil;
@@ -1124,16 +1125,22 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             return false;
         }
         if(host) {
-            double gpu=(cmd.GPUEndTime-(prefix ? prefix.GPUStartTime : cmd.GPUStartTime))*1000;
+            double first=prefix ? prefix.GPUStartTime : cmd.GPUStartTime;
+            double gpu=(cmd.GPUEndTime-first)*1000;
+            // This interval can include drafting and other GPU submissions.
+            bool hasPrevious=s.live && s.previousGpuEnd>0;
+            double between=hasPrevious ? (first-s.previousGpuEnd)*1000 : 0;
+            double splitGap=prefix ? (cmd.GPUStartTime-prefix.GPUEndTime)*1000 : 0;
+            s.previousGpuEnd=cmd.GPUEndTime;
             double sync=elapsed(submittedAt),wall=elapsed(before);
             // Effective weight footprint, excluding KV and activation traffic.
             uint64_t bytes=0;
             for(auto &entry:s.weights) bytes+=entry.first->nb[1]*entry.first->ne[1];
             auto grids=static_cast<const unsigned *>(grid.contents);
             for(unsigned i=0;i<40;++i) bytes+=uint64_t(grids[6*i+1])*layers[i].experts.slot;
-            fprintf(stderr,"metal_step_time rows=%u live=%u buffers=%u barriers=%u dispatches=%u serial=%u encode=%.6f ple=%.6f commit=%.6f gpu=%.6f sync=%.6f wall=%.6f weight_gbs=%.3f\n",
+            fprintf(stderr,"metal_step_time rows=%u live=%u buffers=%u barriers=%u dispatches=%u serial=%u encode=%.6f ple=%.6f commit=%.6f gpu=%.6f sync=%.6f wall=%.6f weight_gbs=%.3f has_previous=%u target_gap=%.6f buffer_gap=%.6f\n",
                     rows,unsigned(s.live),prefix ? 2u : 1u,barriers,dispatches,unsigned(serial),encoded-wait,wait,
-                    commit_ms,gpu,sync,wall,gpu>0 ? bytes/(gpu*1.e6) : 0);
+                    commit_ms,gpu,sync,wall,gpu>0 ? bytes/(gpu*1.e6) : 0,unsigned(hasPrevious),between,splitGap);
         }
         if(profile) {
             // Count explicit barriers in the selected production schedule.
@@ -1145,10 +1152,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             double gap=prefix ? (cmd.GPUStartTime-prefix.GPUEndTime)*1000 : 0;
             unsigned experts=0;
             auto grids=static_cast<const unsigned *>(grid.contents);
-            for(unsigned i=0;i<40;++i) experts+=grids[6*i+1];
-            fprintf(stderr,"metal_step_host_ms rows=%u live=%u experts=%u history=%.6f state=%.6f cache=%.6f ple_wait=%.6f encode_other=%.6f buffer_gap=%.6f commit=%.6f submit_to_gpu=%.6f wake=%.6f\n",
+            uint64_t slotBytes=0;
+            for(unsigned i=0;i<40;++i) {
+                experts+=grids[6*i+1];
+                slotBytes+=uint64_t(grids[6*i+1])*layers[i].experts.slot;
+            }
+            fprintf(stderr,"metal_step_host_ms rows=%u live=%u experts=%u history=%.6f state=%.6f cache=%.6f ple_wait=%.6f encode_other=%.6f buffer_gap=%.6f commit=%.6f submit_to_gpu=%.6f wake=%.6f expert_slot_bytes=%llu\n",
                     rows,unsigned(s.live),experts,history_ms,state_ms,cache_ms,wait,encoded-history_ms-state_ms-cache_ms-wait,gap,
-                    commit_ms,(first-submit)*1000,(wake-cmd.GPUEndTime)*1000);
+                    commit_ms,(first-submit)*1000,(wake-cmd.GPUEndTime)*1000,(unsigned long long)slotBytes);
             if(!probe.report(rows,wall,gpu,in.gather_ms))
                 fprintf(stderr,"Metal step invalid timestamp samples\n");
         }
