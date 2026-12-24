@@ -2231,6 +2231,7 @@ dependencies = [
  "fitq",
  "flate2",
  "gguf",
+ "hydra",
  "kernels-sys",
  "libc",
  "memmap2",
