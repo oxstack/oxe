@@ -525,45 +525,53 @@ struct MiniPartial {
     float peak, mass;
 };
 
+// Four groups per row, two per KV head. Each K/V load feeds two
+// four-head vectors. Keep each vector's reduction order and partial
+// layout unchanged, including the gathered suffix of a tree path.
 kernel void mini_flash_decode(device const float4 *query, device const half *kv,
                               device MiniPartial *partials, constant MiniPath &b,
                               uint2 p [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
-    uint t=p.y/8, start=p.x*256, n=b.count(t);
+    uint t=p.y/4, start=p.x*256, n=b.count(t);
     if (start>=n) return;
-    uint len=min(256u,n-start), head=b.layer*2+p.y%8/4;
+    uint len=min(256u,n-start), head=b.layer*2+p.y%4/2;
     uint lane=tid%32, group=tid/32, pitch=(b.ctx+255)/256;
-    threadgroup float4 scores[256], peaks[8], masses[8];
+    threadgroup float4 scores[2][256], peaks[2][8], masses[2][8];
     auto keys=(device const half4 *)kv+head*b.ctx*32;
     auto v=kv+28*256*b.ctx+head*128*b.stride;
-    auto dst=partials+p.y*4*pitch+p.x;
-    float4 q[4];
-    for (uint h=0;h<4;++h) q[h]=query[(p.y*4+h)*32+lane];
+    auto dst=partials+p.y*8*pitch+p.x;
+    float4 q[8];
+    for (uint h=0;h<8;++h) q[h]=query[(p.y*8+h)*32+lane];
     bool prefix=start+256<=b.base;
     for (uint i=group;i<len;i+=8) {
         uint pos=prefix ? start+i : b.physical(t,start+i);
         float4 k=float4(keys[pos*32+lane]);
-        float4 s=simd_sum(float4(dot(q[0],k),dot(q[1],k),dot(q[2],k),dot(q[3],k)));
-        if (!lane) scores[i]=s*rsqrt(128.f);
+        for (uint z=0;z<2;++z) {
+            auto u=q+4*z;
+            float4 s=simd_sum(float4(dot(u[0],k),dot(u[1],k),dot(u[2],k),dot(u[3],k)));
+            if (!lane) scores[z][i]=s*rsqrt(128.f);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 a=tid<len ? scores[tid] : float4(-INFINITY);
-    float4 peak=simd_max(a);
-    if (!lane) peaks[group]=peak;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    peak=peaks[0];
-    for (uint i=1;i<8;++i) peak=max(peak,peaks[i]);
-    a=exp(a-peak);
-    scores[tid]=a;
-    float4 mass=simd_sum(a);
-    if (!lane) masses[group]=mass;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!tid) {
-        mass=masses[0];
-        for (uint i=1;i<8;++i) mass+=masses[i];
-        for (uint h=0;h<4;++h) {
-            dst[h*pitch].peak=peak[h];
-            dst[h*pitch].mass=mass[h];
+    for (uint z=0;z<2;++z) {
+        float4 a=tid<len ? scores[z][tid] : float4(-INFINITY);
+        float4 peak=simd_max(a);
+        if (!lane) peaks[z][group]=peak;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        peak=peaks[z][0];
+        for (uint i=1;i<8;++i) peak=max(peak,peaks[z][i]);
+        a=exp(a-peak);
+        scores[z][tid]=a;
+        float4 mass=simd_sum(a);
+        if (!lane) masses[z][group]=mass;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!tid) {
+            mass=masses[z][0];
+            for (uint i=1;i<8;++i) mass+=masses[z][i];
+            for (uint h=0;h<4;++h) {
+                dst[(4*z+h)*pitch].peak=peak[h];
+                dst[(4*z+h)*pitch].mass=mass[h];
+            }
         }
     }
     // Each lane owns eight positions across sixteen transposed channels.
@@ -571,17 +579,20 @@ kernel void mini_flash_decode(device const float4 *query, device const half *kv,
     // let the writer store full vectors. The lane and FMA order are fixed.
     #pragma unroll
     for (uint d=0;d<16;d+=4) {
-        float4 sum[4]={};
+        float4 sum[2][4]={};
         for (uint i=lane;i<len;i+=32) {
             uint pos=prefix ? start+i : b.physical(t,start+i);
-            float4 prob=scores[i];
             #pragma unroll
-            for (uint c=0;c<4;++c)
-                sum[c]=fma(prob,float4(v[(group*16+d+c)*b.stride+pos]),sum[c]);
+            for (uint c=0;c<4;++c) {
+                float4 value=float4(v[(group*16+d+c)*b.stride+pos]);
+                for (uint z=0;z<2;++z) sum[z][c]=fma(scores[z][i],value,sum[z][c]);
+            }
         }
-        for (uint c=0;c<4;++c) sum[c]=simd_sum(sum[c]);
-        if (!lane) for (uint h=0;h<4;++h)
-            dst[h*pitch].value[group*4+d/4]=float4(sum[0][h],sum[1][h],sum[2][h],sum[3][h]);
+        for (uint z=0;z<2;++z) {
+            for (uint c=0;c<4;++c) sum[z][c]=simd_sum(sum[z][c]);
+            if (!lane) for (uint h=0;h<4;++h)
+                dst[(4*z+h)*pitch].value[group*4+d/4]=float4(sum[z][0][h],sum[z][1][h],sum[z][2][h],sum[z][3][h]);
+        }
     }
 }
 
