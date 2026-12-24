@@ -78,7 +78,13 @@ impl Draft {
             unit: code.spec().unit,
         };
         let size = plan.bytes()?;
-        let mut pages = memmap2::MmapMut::map_anon(size.next_multiple_of(16384))?;
+        // SAFETY: sysconf reads a process constant and takes no pointers.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(invalid)?;
+        let rounded = size.checked_next_multiple_of(page).ok_or_else(invalid)?;
+        let mut pages = memmap2::MmapMut::map_anon(rounded)?;
         let mut scales = vec![0f32; n];
         // Transform columns of W. The inverse output FWHT restores the
         // original coordinates. No input rotation is required.
@@ -143,15 +149,15 @@ impl Draft {
         })
     }
 
-    pub(super) fn fallback(reason: &str) {
+    pub(super) fn fallback(reason: &str) -> std::io::Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         eprintln!("Fq3p5 draft CPU fallback #{count} ({reason})");
-        assert!(
-            std::env::var("OXE_FORBID_FALLBACK").as_deref() != Ok("1"),
-            "Fq3p5 draft fallback forbidden"
-        );
+        if std::env::var("OXE_FORBID_FALLBACK").as_deref() == Ok("1") {
+            return Err(std::io::Error::other("Fq3p5 draft fallback forbidden"));
+        }
+        Ok(())
     }
 
     pub(super) fn project(&mut self, x: &[f32], y: &mut [f32]) -> std::io::Result<()> {
@@ -174,7 +180,7 @@ impl Draft {
                     }
                 }
                 _ => {
-                    Self::fallback("Metal dispatch failed or invalid output");
+                    Self::fallback("Metal dispatch failed or invalid output")?;
                     let matrix = Projection {
                         plan: self.plan,
                         weights: &self.binding.borrow_owner()[..self.plan.bytes()?],

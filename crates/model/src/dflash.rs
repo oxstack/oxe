@@ -13325,7 +13325,10 @@ unsafe fn matmul_dspark_in_job(
                     return (0, *rows);
                 }
             }
-            fq35::Draft::fallback("unsupported shape or projection failure");
+            // The worker ABI is infallible. Enforce the opt-out only after
+            // dropping the projection guard so a failure cannot poison it.
+            fq35::Draft::fallback("unsupported shape or projection failure")
+                .expect("Fq3p5 draft fallback forbidden");
             matmul_dspark_in_job(
                 0, 1, cpu, x_ptr, act4_ptr, act1_ptr, out_ptr, out_stride, col_off, m, m4, rem,
             )

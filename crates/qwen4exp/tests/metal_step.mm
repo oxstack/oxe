@@ -10,8 +10,24 @@
 #include "metal_dense.mm"
 #include "planes.mm"
 #include "../csrc/step_policy.h"
+#include "../csrc/view_budget.h"
 
 static void check_step_policy() {
+    // The expert pool is shared by two queues. An independent caller
+    // must see both charges and can retry once the prefill views drop.
+    ViewBudget pool, step, independent;
+    assert(pool.claim(60,85));
+    assert(step.claim(15,85));
+    {
+        ViewBudget prefill;
+        assert(prefill.claim(10,85));
+        assert(!independent.claim(1,85));
+    }
+    assert(independent.claim(10,85));
+    pool.release();
+    assert(!pool.claim(UINT64_MAX,85));
+    assert(pool.claim(60,85));
+
     static_assert(step_async_l0(nullptr) && step_async_l0("1"));
     static_assert(!step_async_l0("0") && !step_async_l0("off"));
     static_assert(!step_async_l0("") && !step_async_l0("10"));

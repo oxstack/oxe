@@ -2,7 +2,9 @@
 #import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #include "chain.h"
+#include "view_budget.h"
 #include "slru.h"
 #include "metal_scratch.h"
 #include <algorithm>
@@ -13,44 +15,28 @@
 #include <map>
 #include <string>
 
+// Retained by the pool itself, so a queue retaining the set after the
+// prewarm owner drops still holds the charge. Neither queue pays twice.
+@interface OxePoolCharge : NSObject {
+@public
+    ViewBudget budget;
+}
+@end
+@implementation OxePoolCharge
+@end
+
 namespace {
 using Buffer=id<MTLBuffer>;
-// The pool owns the R4 set. Each queue may additionally wire its own
-// dense views, but the two sets together must fit the same budget.
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-// The two command queues have independent locks. Charge only the extra
-// views here, since the shared expert pool is already subtracted below.
-struct ViewBudget {
-    inline static std::atomic<uint64_t> active{0};
-    uint64_t held=0;
-    ViewBudget()=default;
-    ViewBudget(const ViewBudget &)=delete;
-    ViewBudget &operator=(const ViewBudget &)=delete;
-    bool claim(uint64_t bytes,uint64_t limit) {
-        if(held || bytes>limit) return false;
-        auto used=active.load();
-        do {
-            if(used>limit-bytes) return false;
-        } while(!active.compare_exchange_weak(used,used+bytes));
-        held=bytes;
-        return true;
-    }
-    void release() {
-        if(held) active.fetch_sub(held);
-        held=0;
-    }
-    ~ViewBudget() { release(); }
-};
 struct WeightSet {
     id<MTLResidencySet> set=nil;
     uint64_t remaining=0,capacity=0;
-    explicit WeightSet(id<MTLDevice> dev, id<MTLResidencySet> pool=nil) {
+    explicit WeightSet(id<MTLDevice> dev) {
         if(@available(macOS 15.0,*)) {
             if(NSProcessInfo.processInfo.physicalMemory < (36ull<<30)) return;
             if(![dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) return;
             auto limit=dev.recommendedMaxWorkingSetSize/100*85;
-            if(pool.allocatedSize>=limit) return;
-            capacity=remaining=limit-pool.allocatedSize;
+            capacity=remaining=limit;
             auto desc=[MTLResidencySetDescriptor new];
             set=[dev newResidencySetWithDescriptor:desc error:nil];
         }
@@ -464,7 +450,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             }
         } wired{chain.queue,nil,nil};
         auto pool=(__bridge id<MTLResidencySet>)layers[0].experts.residency;
-        WeightSet views(dev,pool);
+        WeightSet views(dev);
 #endif
         auto cmd=[chain.queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];

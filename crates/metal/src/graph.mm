@@ -179,8 +179,7 @@ struct Graph {
                 const auto limit=device.recommendedMaxWorkingSetSize/100*85;
                 if (!resident || !kv || !rope || NSProcessInfo.processInfo.physicalMemory<(36ull<<30)
                     || ![device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]
-                    || resident.length>limit || kv.length>limit-resident.length
-                    || rope.length>limit-resident.length-kv.length) return false;
+                    || !fitsResidency(limit,{resident,kv,rope})) return false;
                 pinned=[device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
                 if (!pinned) return false;
                 [pinned addAllocation:resident];

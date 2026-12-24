@@ -35,6 +35,11 @@ extern "C" void *fg_metal_prewarm_experts(void *const *bases,const size_t *slots
             if(!weights.add(buffers[i])) return nullptr;
         }
         [set commit];
+        auto charge=[OxePoolCharge new];
+        auto bytes=std::max<uint64_t>(set.allocatedSize,weights.capacity-weights.remaining);
+        if(!charge || !charge->budget.claim(bytes,weights.capacity)) return nullptr;
+        static char chargeKey;
+        objc_setAssociatedObject(set,&chargeKey,charge,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [set requestResidency];
         for(unsigned i=0;i<40;++i) views[i]=(__bridge_retained void *)buffers[i];
         return (__bridge_retained void *)set;
@@ -1296,8 +1301,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }();
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if(@available(macOS 15.0,*)) if(!s.triedResidency) {
-            s.triedResidency=true;
-            WeightSet weights(dev,s.warmed);
+            WeightSet weights(dev);
+            s.triedResidency=NSProcessInfo.processInfo.physicalMemory < (36ull<<30)
+                || ![dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)];
             if(weights.set) {
                 bool fits=true;
                 if(!s.warmed) for(auto &l:s.layers) fits=fits && weights.add(l.arena);
@@ -1308,15 +1314,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     [weights.set commit];
                     [s.queue addResidencySet:weights.set];
                     s.resident=weights.set;
+                    s.triedResidency=true;
                 } else {
                     // Residency is a hint. Keep the tracked Metal command
                     // and its resources intact even on a full device.
-                    fprintf(stderr,"Qwen4 Metal view budget exhausted, using tracked Metal\n");
+                    s.triedResidency=!fits; // A competing claim can clear on the next step.
                 }
             }
         }
 #endif
         if(requireKv && !s.resident) {
+            auto forbid=std::getenv("OXE_FORBID_FALLBACK");
+            if(forbid && !strcmp(forbid,"1")) {
+                [prefix waitUntilCompleted];
+                return false;
+            }
             static std::once_flag reported;
             std::call_once(reported,[] {
                 fprintf(stderr,"Qwen4 KV residency unavailable, retaining Metal dispatch\n");

@@ -142,7 +142,7 @@ struct MiniMetalSession {
             if (NSProcessInfo.processInfo.physicalMemory < (36ull<<30)) return false;
             if (![dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) return false;
             const auto limit=dev.recommendedMaxWorkingSetSize/100*85;
-            if (weights.length>limit || angles.length>limit-weights.length) return false;
+            if (!fitsResidency(limit,{weights,angles})) return false;
             auto desc=[MTLResidencySetDescriptor new];
             resident=[dev newResidencySetWithDescriptor:desc error:nil];
             if (!resident) return false;
@@ -168,8 +168,7 @@ struct MiniMetalSession {
                 const auto limit=program->device.recommendedMaxWorkingSetSize/100*85;
                 if (kv) [resident removeAllocation:kv];
                 kv=nil;
-                if (next && (weights.length>limit || angles.length>limit-weights.length ||
-                             next.length>limit-weights.length-angles.length)) {
+                if (next && !fitsResidency(limit,{weights,angles,next})) {
                     [resident commit];
                     return false;
                 }
