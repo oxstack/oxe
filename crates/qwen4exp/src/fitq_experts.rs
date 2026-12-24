@@ -699,7 +699,7 @@ pub struct Route {
 
 // Keep the shared expert (256) in a separate lane. Clear buckets lazily
 // on first use. Inactive buckets are never visited by the scheduler.
-fn scatter_routes(
+pub(crate) fn scatter_routes(
     routes: &[&[Route]],
     buckets: &mut [Vec<(usize, usize)>],
     order: &mut Vec<usize>,

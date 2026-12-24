@@ -6,6 +6,8 @@ mod context_copy;
 mod exact;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod metal;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use metal::MetalProjection;
 mod qsa;
 mod schema;
 mod svd;

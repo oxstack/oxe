@@ -7,6 +7,7 @@ publish.workspace = true
 description = "qwen35moe descriptor, load-time repack, static per-token plan and the M0 timing executor"
 
 [features]
+mini-long-prefill = []
 ane-profile = ["oxe-ane/profile"]
 resident = ["dep:oxe-gpu", "oxe-gpu/jit"]
 llm-vulkan = ["dep:oxe-gpu", "oxe-gpu/image"]

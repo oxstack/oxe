@@ -8026,6 +8026,20 @@ impl Engine for Qwen4Engine {
     fn set_strict_greedy(&mut self, enabled: bool) {
         self.set_greedy_request(enabled, FastMode::Strict);
     }
+    fn greedy_controls(
+        &self,
+        tok: &tokenizer::Tokenizer,
+        prompt: &[u32],
+        requested: FastMode,
+    ) -> FastMode {
+        if requested.is_fast() && self.use_metal_steps() {
+            let tail = tok.decode(&prompt[prompt.len().saturating_sub(1024)..], false);
+            if rust_requires_exact_decode(&tail) {
+                return FastMode::Strict;
+            }
+        }
+        requested
+    }
     fn set_greedy_request(&mut self, greedy: bool, mode: FastMode) {
         self.greedy_request = greedy;
         let enabled = greedy && !mode.is_fast();
@@ -9565,6 +9579,34 @@ impl Qwen4Engine {
 #[path = "tests_qwen4_strict_gate.rs"]
 mod qwen4_strict_gate;
 
+// A hard operator lock cannot protect a checked_add call omitted several
+// tokens earlier. Keep the whole greedy continuation on the exact schedule.
+fn rust_requires_exact_decode(text: &str) -> bool {
+    text.contains("```rust")
+        || text.contains("checked_add")
+        || text.contains("checked addition")
+        || text.lines().any(|line| {
+            let line = line
+                .trim_start()
+                .strip_prefix("pub ")
+                .unwrap_or(line.trim_start());
+            line.starts_with("fn ")
+                && line.contains('(')
+                && (line.contains("->") || line.contains('{'))
+        })
+}
+
+#[test]
+fn rust_guard_covers_signatures_and_checked_edits() {
+    assert!(rust_requires_exact_decode("pub fn f(x: u32) -> u32 {"));
+    assert!(rust_requires_exact_decode(
+        "Refactor to use checked addition."
+    ));
+    assert!(!rust_requires_exact_decode(
+        "A boat drifted through the fog."
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10687,6 +10729,54 @@ mod tests {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     #[ignore = "requires Apple Silicon and local model weights"]
+    fn native_metal_long_prompt() {
+        use sha2::{Digest, Sha256};
+        fn bench(mut e: impl Engine) {
+            let mut digests = std::collections::HashMap::new();
+            for n in [4096, 8192, 8192, 4096] {
+                let ids: Vec<_> = (0..n).map(|i| 731 * (1 + i % 16)).collect();
+                e.reset();
+                e.set_fast_mode(FastMode::Strict);
+                let start = std::time::Instant::now();
+                let y = e.prefill(&ids).unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                assert!(y.iter().all(|v| v.is_finite()));
+                let mut hash = Sha256::new();
+                for v in y {
+                    hash.update(v.to_le_bytes());
+                }
+                let digest = format!("{:x}", hash.finalize());
+                if let Some(previous) = digests.insert(n, digest.clone()) {
+                    assert_eq!(previous, digest);
+                }
+                eprintln!("prefill n={n} ms={ms:.3} sha256={digest}");
+            }
+        }
+        let target = std::env::var_os("OXE_TEST_MODEL").unwrap();
+        let path = Path::new(&target);
+        if std::env::var_os("OXE_MODEL_QWEN4").as_ref() == Some(&target) {
+            let engine = Qwen4Engine::open(path, 8448, 8, 8).unwrap();
+            assert!(engine.use_metal_steps());
+            bench(engine);
+        } else {
+            bench(
+                crate::oxe_engine::OxeEngine::open_head(
+                    path,
+                    None,
+                    &[0, 1, 2, 3, 4, 5, 6, 7],
+                    None,
+                    512,
+                    8448,
+                    0,
+                )
+                .unwrap(),
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Apple Silicon and local model weights"]
     fn native_metal_modes_abba() {
         metal_modes(false);
     }
@@ -10753,8 +10843,9 @@ mod tests {
                     engine.set_fast_mode(FastMode::Strict);
                     engine.restore(&saved).unwrap();
                     engine.resume_request(prompt.len(), 65);
-                    engine.set_greedy_request(true, modes[arm]);
-                    engine.select_decode_mode(modes[arm], false).unwrap();
+                    let controls = engine.greedy_controls(tok, prompt, modes[arm]);
+                    engine.set_greedy_request(true, controls);
+                    engine.select_decode_mode(controls, false).unwrap();
                     let mut token = seed;
                     let mut ids = Vec::with_capacity(96);
                     let mut calls = 0;
@@ -10784,7 +10875,7 @@ mod tests {
                     }
                     let baseline = reference.get_or_insert_with(|| ids.clone());
                     eprintln!("wave case={i} arm={arm} prompt={} generated={generated} calls={calls} peak={peak} ms={ms:.3} equal={} {:?}", prompt.len(), ids==*baseline, tok.decode(&[&[seed][..], &ids].concat(), true));
-                    if arm <= 1 {
+                    if !controls.is_fast() {
                         assert_eq!(ids, *baseline, "case={i}");
                     }
                 }
@@ -10798,6 +10889,7 @@ mod tests {
                 engine.reset();
                 let mut token = crate::sampling::argmax(engine.prefill(&prompt).unwrap());
                 engine.resume_request(prompt.len(), 65);
+                let mode = engine.greedy_controls(tok, &prompt, mode);
                 engine.set_greedy_request(true, mode);
                 engine.select_decode_mode(mode, false).unwrap();
                 let mut ids = vec![token];

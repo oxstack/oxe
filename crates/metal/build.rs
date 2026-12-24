@@ -13,7 +13,10 @@ fn main() {
         if cfg!(feature = "mini-experimental") {
             build.define("MINI_EXPERIMENTAL", None);
         }
-        if cfg!(feature = "mini-shared-gqa") {
+        if cfg!(feature = "mini-stage8") {
+            build.define("MINI_STAGE8", None);
+        }
+        if cfg!(any(feature = "mini-stage8", feature = "mini-shared-gqa")) {
             build.define("MINI_SHARED_GQA", None);
         }
         build
