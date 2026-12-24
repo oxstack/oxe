@@ -4970,7 +4970,7 @@ impl<E: Engine> Worker<E> {
             self.engine.prepare_decode(p.fast_mode)?;
             self.engine.set_distill_mode(p.fast_mode);
             self.engine
-                .set_strict_greedy(p.sampling.temperature == 0.0 && !p.fast_mode.is_fast());
+                .set_greedy_request(p.sampling.temperature == 0.0, p.fast_mode);
             self.engine
                 .select_decode_mode(p.fast_mode, run.copy_until > 0)?;
         }
