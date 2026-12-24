@@ -930,8 +930,22 @@ impl Drop for ThpBytes {
     }
 }
 
-/// Dense matrix weight stored either as repacked `Q8_0_4x8` / `Q4_K_8x8` (2 MiB THP-backed) or BF16.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod fq35;
+
+fn draft_fq35() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && std::env::var("OXE_DRAFT_QUANT").as_deref() == Ok("fq3p5")
+}
+
+/// Dense draft matrix with a backend-specific packing.
 enum DsparkWeight {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Fq35 {
+        projection: std::sync::Mutex<fq35::Draft>,
+        cpu: Box<DsparkWeight>,
+        rows: usize,
+    },
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Paired {
         panel: kernels_sys::ordered::Bfloat,
@@ -973,6 +987,8 @@ impl DsparkWeight {
     fn k(&self) -> usize {
         match self {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Fq35 { cpu, .. } => cpu.k(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Paired { k, .. } => *k,
             #[cfg(target_os = "linux")]
             Self::Ane { cpu, .. } => cpu.k(),
@@ -983,6 +999,8 @@ impl DsparkWeight {
     #[inline]
     fn act_type(&self) -> Option<ActType> {
         match self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Fq35 { cpu, .. } => cpu.act_type(),
             #[cfg(target_os = "linux")]
             Self::Ane { cpu, .. } => cpu.act_type(),
             DsparkWeight::Packed { ty, .. } => Some(ty.act()),
@@ -994,6 +1012,10 @@ impl DsparkWeight {
 
     fn bytes(&self) -> usize {
         match self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Fq35 {
+                cpu, projection, ..
+            } => cpu.bytes() + projection.lock().unwrap().bytes(),
             #[cfg(target_os = "linux")]
             Self::Ane {
                 cpu, projection, ..
@@ -2367,7 +2389,8 @@ impl DsparkModel {
         // Under default mixed-precision `Q4K`, keep context projection `fc` and `K/V` projections
         // (<7% of backbone params) in `Q8_0` so cross-attention KV injection stays full precision
         // while the 5 layers' big dense projections (`Q, O, Gate, Up, Down`, ~93%) use MSE-`Q4_K`.
-        let metal_q4 = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        let metal_q4 = !draft_fq35()
+            && cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && quant == DsparkQuant::Q4K
             && n_layer == 5
             && n_embd == 2048
@@ -2947,6 +2970,14 @@ impl DsparkModel {
 
     /// Distinguish persisted draft KV by the actual feature and K/V projections.
     pub fn draft_kv_suffix(&self) -> String {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self
+            .layers
+            .iter()
+            .any(|l| matches!(l.attn_out, DsparkWeight::Fq35 { .. }))
+        {
+            return ":fq35-attn-output-v1".into();
+        }
         if self.metal_q4 {
             return ":mini-metal-q4-v1".into();
         }
@@ -13203,6 +13234,29 @@ unsafe fn matmul_dspark_in_job(
     rem: usize,
 ) -> (usize, usize) {
     match w {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        DsparkWeight::Fq35 {
+            projection,
+            cpu,
+            rows,
+        } => {
+            // Attention output is followed by a team barrier. Worker zero
+            // exclusively owns the destination until that barrier.
+            if tid != 0 {
+                return (0, 0);
+            }
+            if col_off == 0 && out_stride == *rows && (1..=16).contains(&m) {
+                // SAFETY: same complete rows and strides as the CPU job.
+                let x = std::slice::from_raw_parts(x_ptr, m * cpu.k());
+                let y = std::slice::from_raw_parts_mut(out_ptr, m * rows);
+                if projection.lock().unwrap().project(x, y).is_ok() {
+                    return (0, *rows);
+                }
+            }
+            matmul_dspark_in_job(
+                0, 1, cpu, x_ptr, act4_ptr, act1_ptr, out_ptr, out_stride, col_off, m, m4, rem,
+            )
+        }
         #[cfg(target_os = "linux")]
         DsparkWeight::Ane {
             cpu,
@@ -14846,6 +14900,15 @@ fn load_dense_weight(
     quant: DsparkQuant,
 ) -> Result<DsparkWeight, String> {
     let cpu = load_cpu_weight(g, ti, quant)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if ti.name.ends_with(".attn_output.weight") && draft_fq35() {
+        let projection = fq35::Draft::bind(g, ti).map_err(|e| e.to_string())?;
+        return Ok(DsparkWeight::Fq35 {
+            projection: std::sync::Mutex::new(projection),
+            cpu: Box::new(cpu),
+            rows: ti.shape[1] as usize,
+        });
+    }
     #[cfg(target_os = "linux")]
     if (ti.name.starts_with("blk.")
         || ti.name == "fc.weight"
@@ -14999,7 +15062,8 @@ fn load_dense_weight_par(
     if oxe_ane::enabled() {
         return load_dense_weight(g, ti, quant);
     }
-    if nth <= 1 || ti.shape.len() != 2 {
+    if nth <= 1 || ti.shape.len() != 2 || (ti.name.ends_with(".attn_output.weight") && draft_fq35())
+    {
         return load_dense_weight(g, ti, quant);
     }
     let k = ti.shape[0] as usize;
@@ -16998,6 +17062,14 @@ impl DFlash2Model {
 
     /// Distinguish persisted draft KV by the actual feature and K/V projections.
     pub fn draft_kv_suffix(&self) -> String {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self
+            .layers
+            .iter()
+            .any(|l| matches!(l.attn_out, DsparkWeight::Fq35 { .. }))
+        {
+            return ":fq35-attn-output-v1".into();
+        }
         let flags = std::iter::once(self.fc.is_ane()).chain(
             self.layers
                 .iter()

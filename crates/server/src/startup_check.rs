@@ -624,6 +624,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_TURN_STATE_LADDER", Kind::Bool01),
     ("OXE_TURN_STATE_LADDER_MB", Kind::Uint(0, u32::MAX as u64)),
     ("OXE_METAL_QWEN_LONG", Kind::Bool01),
+    ("OXE_DRAFT_QUANT", Kind::Word(&["off", "fq3p5"])),
+    ("OXE_METAL_SLRU_MB", Kind::Uint(0, u32::MAX as u64)),
     ("OXE_METAL_QWEN_WINDOW", Kind::Bool01),
     ("OXE_METAL_GROUPED_AUDIT", Kind::Bool01),
     (

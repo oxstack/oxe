@@ -1,160 +1,12 @@
 //! Strict FQ6 and 3.5-bit projections. Errors propagate to the engine without CPU retry.
 use super::{invalid, Weight};
+use fitq::{activation::Activation128, cpu::Projection};
 #[cfg(test)]
-use fitq::descriptor::TileOrder;
-use fitq::{activation::Activation128, code::CodeId, cpu::Projection};
-use std::io::{Error, Result};
+use fitq::{code::CodeId, descriptor::TileOrder};
+use std::io::Result;
 
-const SOURCE: &str = concat!(
-    "#include <metal_stdlib>\nusing namespace metal;\n#pragma clang fp contract(off)\n",
-    include_str!("../../../metal/src/fitq2.metal"),
-    "\0"
-);
-
-unsafe extern "C" {
-    fn oxe_fitq_create(
-        source: *const u8,
-        dims: *const u32,
-        w: *const u8,
-        bytes: usize,
-        offset: usize,
-        scales: *const f32,
-        signs: *const u8,
-    ) -> usize;
-    fn oxe_fitq_destroy(handle: usize);
-    fn oxe_fitq_head(
-        handle: usize,
-        acts: *const Activation128,
-        rows: u32,
-        greedy: bool,
-        out: *mut u32,
-        benchmark: *mut f64,
-    ) -> bool;
-}
-
-fn validate(m: &Projection<'_>) -> Result<()> {
-    let p = m.plan;
-    if !matches!(p.code, CodeId::Fq6 | CodeId::Fq3p5 | CodeId::T3p5)
-        || !(128..=262144).contains(&p.n)
-        || !(128..=8192).contains(&p.k)
-        || !(p.n | p.k).is_multiple_of(128)
-        || p.bytes()? != m.weights.len()
-        || m.scales.len() != p.n
-        || m.out_signs.is_none_or(|v| v.len() != p.n / 8)
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-// Include only complete pages within the original immutable shard. A tensor
-// may begin at a 256-byte boundary within the first of those pages.
-pub(super) fn region<'a>(mapping: &'a [u8], m: &Projection<'_>) -> Result<(&'a [u8], usize)> {
-    validate(m)?;
-    // SAFETY: sysconf takes a constant and no pointers.
-    let page =
-        usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).map_err(|_| invalid())?;
-    if !page.is_power_of_two() || mapping.as_ptr().align_offset(page) != 0 {
-        return Err(invalid());
-    }
-    let off = (m.weights.as_ptr() as usize)
-        .checked_sub(mapping.as_ptr() as usize)
-        .ok_or_else(invalid)?;
-    let end = off
-        .checked_add(m.weights.len())
-        .and_then(|x| x.checked_next_multiple_of(page))
-        .ok_or_else(invalid)?;
-    let start = off / page * page;
-    if !off.is_multiple_of(4) {
-        return Err(invalid());
-    }
-    Ok((mapping.get(start..end).ok_or_else(invalid)?, off - start))
-}
-
-// The page binding cannot outlive the immutable mapping. Each dispatch
-// exclusively borrows this session's activation and reduction scratch.
-pub(super) struct Head<'a> {
-    handle: usize,
-    _pages: &'a [u8],
-    n: usize,
-    blocks: usize,
-}
-impl Drop for Head<'_> {
-    fn drop(&mut self) {
-        // SAFETY: unique owner, all commands are synchronous.
-        unsafe { oxe_fitq_destroy(self.handle) }
-    }
-}
-impl<'a> Head<'a> {
-    pub(super) fn new(mapping: &'a [u8], m: &Projection<'_>) -> Result<Self> {
-        let (pages, offset) = region(mapping, m)?;
-        if m.scales.iter().any(|s| !s.is_finite() || *s == 0.) {
-            return Err(invalid());
-        }
-        let p = m.plan;
-        let blocks = p.k / 128;
-        let dims = [
-            p.n as u32,
-            blocks as u32,
-            match p.code {
-                CodeId::Fq3p5 => 1,
-                CodeId::T3p5 => 2,
-                _ => 0,
-            },
-            p.unit.to_bits(),
-        ];
-        // SAFETY: region checked every plane. Only pages are borrowed after creation.
-        let handle = unsafe {
-            oxe_fitq_create(
-                SOURCE.as_ptr(),
-                dims.as_ptr(),
-                pages.as_ptr(),
-                pages.len(),
-                offset,
-                m.scales.as_ptr(),
-                m.out_signs.unwrap().as_ptr(),
-            )
-        };
-        if handle == 0 {
-            return Err(Error::other("Metal FITQ binding failed"));
-        }
-        Ok(Self {
-            handle,
-            _pages: pages,
-            n: p.n,
-            blocks,
-        })
-    }
-    fn submit(&mut self, acts: &[Activation128], greedy: bool) -> Result<Vec<u32>> {
-        self.dispatch(acts, greedy, None)
-    }
-    fn dispatch(
-        &mut self,
-        acts: &[Activation128],
-        greedy: bool,
-        benchmark: Option<&mut f64>,
-    ) -> Result<Vec<u32>> {
-        let rows = acts.len() / self.blocks;
-        if !(1..=16).contains(&rows) || acts.len() != rows * self.blocks {
-            return Err(invalid());
-        }
-        let mut out = vec![0; rows * if greedy { 12 } else { self.n }];
-        // SAFETY: checked full A8 rows and matching output record count.
-        if !unsafe {
-            oxe_fitq_head(
-                self.handle,
-                acts.as_ptr(),
-                rows as u32,
-                greedy,
-                out.as_mut_ptr(),
-                benchmark.map_or(std::ptr::null_mut(), std::ptr::from_mut),
-            )
-        } {
-            return Err(Error::other("Metal FITQ dispatch failed"));
-        }
-        Ok(out)
-    }
-}
+use fitq::metal::validate;
+pub(super) use fitq::metal::Head;
 
 fn project_chunks(
     head: &mut Head<'_>,
@@ -163,11 +15,11 @@ fn project_chunks(
     greedy: bool,
     mut prepare: impl FnMut(&[f32], &mut Vec<Activation128>) -> Result<()>,
 ) -> Result<Vec<u32>> {
-    if k != head.blocks * 128 || x.is_empty() || !x.len().is_multiple_of(k) {
+    if k != head.blocks() * 128 || x.is_empty() || !x.len().is_multiple_of(k) {
         return Err(invalid());
     }
     let rows = x.len() / k;
-    let row_words = if greedy { 12 } else { head.n };
+    let row_words = if greedy { 12 } else { head.n() };
     let mut acts = Vec::new();
     let mut out = Vec::with_capacity(rows.checked_mul(row_words).ok_or_else(invalid)?);
     for chunk in x.chunks(16 * k) {
@@ -183,7 +35,7 @@ fn project(head: &mut Head<'_>, weight: &Weight<'_>, x: &[f32], greedy: bool) ->
     };
     let p = m.projection();
     validate(&p)?;
-    if p.plan.n != head.n {
+    if p.plan.n != head.n() {
         return Err(invalid());
     }
     project_chunks(head, p.plan.k, x, greedy, |chunk, acts| {
@@ -198,7 +50,7 @@ pub(super) fn proposal(
     check: bool,
 ) -> Result<(usize, f32)> {
     let r = project(head, weight, x, true)?;
-    if r.len() != 12 || r[5] != 0 || r[0] >= r[6] || r[1] >= r[6] || r[6] as usize != head.n {
+    if r.len() != 12 || r[5] != 0 || r[0] >= r[6] || r[1] >= r[6] || r[6] as usize != head.n() {
         return Err(invalid());
     }
     Ok((
@@ -224,7 +76,8 @@ pub(super) fn run(
             .0
             .iter()
             .map(|r| {
-                (r[5] == 0 && r[0] < r[6] && r[1] < r[6] && r[6] as usize == head.n).then_some(r[0])
+                (r[5] == 0 && r[0] < r[6] && r[1] < r[6] && r[6] as usize == head.n())
+                    .then_some(r[0])
             })
             .collect();
         Ok(Vec::new())
@@ -332,14 +185,20 @@ fn check_head(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usize) {
         }
         if rows <= 16 {
             if n == 65536 {
-                let mut seconds = 0.;
-                let repeated = head.dispatch(&acts, false, Some(&mut seconds)).unwrap();
-                assert_eq!(repeated, gpu);
-                eprintln!(
-                    "linear {code:?} M={rows} us={:.3} GBps={:.3}",
-                    seconds * 1e6,
-                    weights.len() as f64 / seconds / 1e9
-                );
+                for trial in 0..8 {
+                    let mut seconds = 0.;
+                    let begin = std::time::Instant::now();
+                    let repeated = head.dispatch(&acts, false, Some(&mut seconds)).unwrap();
+                    let wall = begin.elapsed().as_secs_f64() * 1e6 / 18.;
+                    assert_eq!(repeated, gpu);
+                    if trial >= 3 {
+                        eprintln!(
+                            "linear {code:?} M={rows} gpu={:.3} wall={wall:.3} GBps={:.3}",
+                            seconds * 1e6,
+                            weights.len() as f64 / seconds / 1e9
+                        );
+                    }
+                }
             }
             for mode in 0..3 {
                 let reps = if mode == 2 { reps.max(50) } else { reps };
@@ -483,7 +342,7 @@ impl<'a> MetalProjection<'a> {
 
     /// One through sixteen token-major rows. Quantize after the input FWHT.
     pub fn dense(&mut self, x: &[f32]) -> Result<Vec<f32>> {
-        let k = self.head.blocks * 128;
+        let k = self.head.blocks() * 128;
         if x.is_empty() || !x.len().is_multiple_of(k) || x.len() / k > 16 {
             return Err(invalid());
         }
@@ -517,15 +376,15 @@ impl<'a> MetalProjection<'a> {
     ) -> Result<Vec<f32>> {
         let rows = routes.len();
         let first = experts.first().ok_or_else(invalid)?;
-        let n = first.head.n;
-        let k = first.head.blocks * 128;
+        let n = first.head.n();
+        let k = first.head.blocks() * 128;
         if !(1..=16).contains(&rows)
             || x.len() != rows * k
             || experts.len() > 257
             || n > 8192
             || experts
                 .iter()
-                .any(|e| e.head.n != n || e.head.blocks * 128 != k)
+                .any(|e| e.head.n() != n || e.head.blocks() * 128 != k)
         {
             return Err(invalid());
         }

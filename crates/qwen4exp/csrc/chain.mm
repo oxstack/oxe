@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "chain.h"
+#include "slru.h"
 #include "metal_scratch.h"
 #include <algorithm>
 #include <array>
@@ -494,6 +495,19 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         auto emb=[dev newBufferWithLength:size_t(rows)*2048*4 options:MTLResourceStorageModeShared];
         auto gathered=[dev newSharedEvent];
         if(!emb || !gathered || !ple->gather) { [enc endEncoding]; return false; }
+        // Wide prompt bands may select all 256 experts. Reuse one layer
+        // window, with explicit GPU release before each host overwrite.
+        Buffer staging=nil;
+        id<MTLSharedEvent> filled=nil, consumed=nil;
+        if(layers[0].experts.slru_mb) {
+            size_t span=0;
+            for(unsigned l=0;l<count;++l)
+                span=std::max(span,size_t(layers[l].experts.slot)*256);
+            staging=[dev newBufferWithLength:span options:MTLResourceStorageModeShared];
+            filled=[dev newSharedEvent];
+            consumed=[dev newSharedEvent];
+            if(!staging || !filled || !consumed) { [enc endEncoding]; return false; }
+        }
         Buffer pending[40][4]={};
         Buffer history[40]={},state[40]={};
         for(unsigned l=0;l<count && ok;++l) {
@@ -633,7 +647,13 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             dense(a.proj,y,out);
             mix(1);
             auto &e=a.experts;
-            auto arena=expertBuffer(dev,e);
+            auto arena=staging ? staging : expertBuffer(dev,e);
+            if(staging) {
+                [enc endEncoding];
+                [cmd encodeWaitForEvent:filled value:l+1];
+                enc=[cmd computeCommandEncoder];
+                if(!enc) return false;
+            }
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
             if(!pool) views.add(arena);
 #endif
@@ -697,6 +717,12 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                                      slice(scale,1),slice(inj,4)});
                 flat(nrows*512);
             }
+            if(staging) {
+                [enc endEncoding];
+                [cmd encodeSignalEvent:consumed value:l+1];
+                enc=[cmd computeCommandEncoder];
+                if(!enc) return false;
+            }
             if(!tapMode) tap(res);
         }
         [enc endEncoding];
@@ -723,9 +749,17 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                     gathered.signaledValue=1;
                     if(!ok) {
                         if(done) done.signaledValue=count;
+                        if(filled) filled.signaledValue=count;
                         [cmd waitUntilCompleted];
                         return false;
                     }
+                }
+                if(staging) {
+                    while(l && ![consumed waitUntilSignaledValue:l timeoutMS:100])
+                        if(cmd.status>=MTLCommandBufferStatusCompleted) return false;
+                    auto &e=layers[l].experts;
+                    memcpy(staging.contents,e.base,size_t(e.slot)*256);
+                    filled.signaledValue=l+1;
                 }
                 if(!weights || layers[l].query) continue;
                 while(![ready waitUntilSignaledValue:l+1 timeoutMS:100])

@@ -969,6 +969,23 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
                 auto data=static_cast<const uint32_t *>(y.contents);
                 for (unsigned i=rows*n;i<16*n;++i) if (data[i]!=UINT32_MAX) return false;
             }
+            if (n==65536 && (rows==1 || rows==4 || rows==8 || rows==16)) {
+              for (unsigned trial=0;trial<8;++trial) {
+                auto begin=std::chrono::steady_clock::now();
+                auto timed=[queue commandBuffer];
+                enc=[timed computeCommandEncoder];
+                [enc setBuffer:w offset:0 atIndex:0];
+                for (unsigned rep=0;rep<18;++rep) encode(y,0,rows);
+                [enc endEncoding];
+                [timed commit];
+                [timed waitUntilCompleted];
+                double wall=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-begin).count()/18;
+                if (timed.status!=MTLCommandBufferStatusCompleted ||
+                    memcmp(y.contents,ref.contents,rows*n*4)) return false;
+                if(trial>=3) fprintf(stderr,"Q%u_K N=%u M=%u gpu=%.3f wall=%.3f us (18 dispatches)\n",
+                    q,n,rows,(timed.GPUEndTime-timed.GPUStartTime)*1e6/18,wall);
+              }
+            }
             if (rows==1 && (n==130560 || n==65536))
                 fprintf(stderr,"Q%u_K N=%u %.1f GB/s (18 dispatches)\n",q,n,18.*bytes/1e9/(cmd.GPUEndTime-cmd.GPUStartTime));
         }
