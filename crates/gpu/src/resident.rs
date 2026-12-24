@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub const CONTEXT_ROWS: u32 = CTX;
 const COMPUTE: vk::PipelineStageFlags = vk::PipelineStageFlags::COMPUTE_SHADER;
 const STAGE: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
 
@@ -42,7 +43,14 @@ fn verification_rows(rows: u32, fused: bool, m2: bool) -> u32 {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod cache;
 struct Gpu {
+    #[cfg(target_os = "linux")]
+    props: vk::PhysicalDeviceProperties,
+    #[cfg(target_os = "linux")]
+    disk: Option<cache::Store>,
+    compile_time: Duration,
     options: PackedOptions,
     supports_half: bool,
     _ctx: Context,
@@ -296,6 +304,11 @@ impl Gpu {
                 pipelines: HashMap::new(),
                 descriptors: HashMap::new(),
                 emit_time: Duration::ZERO,
+                compile_time: Duration::ZERO,
+                #[cfg(target_os = "linux")]
+                props,
+                #[cfg(target_os = "linux")]
+                disk: None,
             };
             let d = &g.device;
             g.pool = d.create_command_pool(
@@ -458,9 +471,28 @@ impl Gpu {
                         .stage(STAGE)
                         .name(c"main"),
                 );
-            let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+            let start = Instant::now();
+            let create = |cache| -> Result<_> {
+                match d.create_compute_pipelines(cache, &[info], None) {
+                    Ok(p) => Ok(p[0]),
+                    Err((partial, e)) => {
+                        for p in partial {
+                            d.destroy_pipeline(p, None);
+                        }
+                        Err(e.into())
+                    }
+                }
+            };
+            #[cfg(target_os = "linux")]
+            let result = match &mut self.disk {
+                Some(store) => store.compile(d, &code, create),
+                None => create(vk::PipelineCache::null()),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let result = create(vk::PipelineCache::null());
+            self.compile_time += start.elapsed();
             d.destroy_shader_module(module, None);
-            let p = result.map_err(|(_, e)| e)?[0];
+            let p = result?;
             self.pipelines.insert((op, rows, narrow), p);
             Ok(p)
         }
@@ -557,17 +589,23 @@ fn vector_block(src: &[u8], dst: &mut [u8]) {
 /// Compress each signed strip into three words. Their spare high bits
 /// carry code 15. Retain the original 18 scale bytes once per block.
 fn triple_block(src: &[u8], dst: &mut [u8]) {
-    let mut aligned = [0u8; 256];
-    vector_block(src, &mut aligned);
-    for (strip, packed) in aligned
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<12>().0)
-    {
-        packed.copy_from_slice(&strip[..12]);
-        for (j, word) in packed.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            word[3] |= ((strip[15] >> (j * 2)) & 3) << 6;
+    // Form sixteen independent bytes in parallel. Mask after shifting to
+    // discard the adjacent byte's bits. Pack directly without materializing
+    // a second, 256-byte representation of the entire block.
+    let low_mask = u128::from_ne_bytes([15; 16]);
+    let high_mask = u128::from_ne_bytes([3; 16]);
+    let bias = u128::from_ne_bytes([32; 16]);
+    let load = |i: usize| u128::from_le_bytes(src[i..i + 16].try_into().unwrap());
+    for (g, out) in dst[..192].as_chunks_mut::<12>().0.iter_mut().enumerate() {
+        let lo = load(g / 8 * 64 + g % 4 * 16) >> (4 * (g / 4 % 2));
+        let hi = load(128 + g / 8 * 32 + g % 2 * 16) >> (2 * (g / 2 % 4));
+        let codes = (((lo & low_mask) | ((hi & high_mask) << 4)) ^ bias).to_le_bytes();
+        for (j, bytes) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut word = (u32::from(codes[15]) >> (2 * j)) << 30;
+            for k in 0..5 {
+                word |= u32::from(codes[j * 5 + k]) << (6 * k);
+            }
+            *bytes = word.to_le_bytes();
         }
     }
     dst[192..210].copy_from_slice(&src[192..]);
@@ -980,6 +1018,21 @@ pub struct Resident {
     taps: Vec<f32>,
 }
 impl Resident {
+    /// Opt into driver cache persistence in a private directory under a trusted parent.
+    #[cfg(target_os = "linux")]
+    pub fn pipeline_cache(&mut self, dir: &std::path::Path) -> Result<()> {
+        self.gpu.disk = Some(cache::Store::new(dir, &self.gpu.props)?);
+        Ok(())
+    }
+    /// Pipeline creation wall time, pipeline count and validated cache inputs.
+    pub fn pipeline_stats(&self) -> (Duration, usize, usize) {
+        #[cfg(target_os = "linux")]
+        let hits = self.gpu.disk.as_ref().map_or(0, |s| s.hits);
+        #[cfg(not(target_os = "linux"))]
+        let hits = 0;
+        (self.gpu.compile_time, self.gpu.pipelines.len(), hits)
+    }
+
     /// With compact enabled, routed MiniCPM5 Q4_K codes are rounded to
     /// three-bit midpoints. This changes weights and is only for diagnostics.
     pub fn open(file: &gguf::Gguf, budget: u64, compact: bool) -> Result<Self> {
@@ -1327,7 +1380,7 @@ impl Resident {
     /// Append one causal batch. Score every row for verification, only the
     /// final row for prefill. Call truncate to discard a provisional suffix.
     pub fn forward(&mut self, tokens: &[u32], all: bool) -> Result<Vec<f32>> {
-        self.run(tokens, all, false)
+        self.run(tokens, all, false, false)
     }
     /// Greedy step and verify use the very same row kernels, including the head.
     /// Weights can be shared across independent folds. Prompt-only tiles can reassociate FP32 sums.
@@ -1335,9 +1388,75 @@ impl Resident {
         if self.vocab != 166144 {
             return Err("expected Nanbeige".into());
         }
-        self.run(tokens, true, true)
+        self.run(tokens, true, true, false)
     }
-    fn run(&mut self, tokens: &[u32], all: bool, greedy: bool) -> Result<Vec<f32>> {
+    /// Hash initialized FP32 K and V rows across all 44 Nanbeige layers
+    /// in plane order. Used only by the width parity diagnostic.
+    pub fn kv_digest(&mut self, start: usize, count: usize) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        if self.failed
+            || self.vocab != 166144
+            || self.gpu.options.fp16_kv
+            || count == 0
+            || start
+                .checked_add(count)
+                .is_none_or(|end| end > self.len as usize)
+        {
+            return Err("invalid FP32 KV range".into());
+        }
+        let d = &self.gpu.device;
+        let b = &self.gpu.buffers[1];
+        let stride = 1024 * 4;
+        let plane = CTX as usize * stride;
+        if b.size != (88 * plane) as u64 {
+            return Err("unexpected KV layout".into());
+        }
+        let mut hash = Sha256::new();
+        // SAFETY: run completed the host barrier and fence. Exclusive access
+        // and the checks above restrict each slice to initialized rows.
+        unsafe {
+            let p = d
+                .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                .cast::<u8>();
+            for i in 0..88 {
+                hash.update(std::slice::from_raw_parts(
+                    p.add(i * plane + start * stride),
+                    count * stride,
+                ));
+            }
+            d.unmap_memory(b.mem);
+        }
+        Ok(hash.finalize().into())
+    }
+
+    /// Greedy-only readback. The last pass reduces each 256 logits to
+    /// (score, id, nonzero count) in dead activation space. Sampling and
+    /// relaxed acceptance must use full scores.
+    pub fn greedy_ids(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        if self.vocab != 166144 || self.gpu.width != 32 || self.profile || tokens.len() > 8 {
+            return Err("unsupported winner reduction".into());
+        }
+        let tiles = self.run(tokens, true, true, true)?;
+        let mut ids = Vec::with_capacity(tokens.len());
+        for row in tiles.as_chunks::<{ 649 * 3 }>().0 {
+            let mut best = (f32::NEG_INFINITY, 0);
+            for &[score, id, _] in row.as_chunks::<3>().0 {
+                if score.total_cmp(&best.0).is_gt() {
+                    best = (score, id as u32);
+                }
+            }
+            if !best.0.is_finite()
+                || best.1 >= 166144
+                || row.as_chunks::<3>().0.iter().all(|tile| tile[2] == 0.)
+            {
+                self.failed = true;
+                return Err("invalid winner".into());
+            }
+            ids.push(best.1);
+        }
+        Ok(ids)
+    }
+    fn run(&mut self, tokens: &[u32], all: bool, greedy: bool, winners: bool) -> Result<Vec<f32>> {
         if self.failed
             || tokens.is_empty()
             || tokens.len() > (CTX - self.len) as usize
@@ -1350,7 +1469,12 @@ impl Resident {
         self.failed = true;
         let g = &mut self.gpu;
         let rows = tokens.len() as u32;
-        let mut out = vec![0f32; (self.vocab * if all { rows } else { 1 }) as usize];
+        let (offset, size) = if winners {
+            (X, 649 * 3 * rows)
+        } else {
+            (LOGITS, self.vocab * if all { rows } else { 1 })
+        };
+        let mut out = vec![0f32; size as usize];
         // SAFETY: sole mutable owner. The previous fence completed before mapping
         // IDs, and coherent logits are read only after the host barrier and fence.
         // The validated context and batch bounds cover all dispatch dimensions.
@@ -1374,6 +1498,8 @@ impl Resident {
                 )?;
                 Ok(())
             };
+            let profiling = self.profile;
+            let host_start = profiling.then(Instant::now);
             let (queue, fence) = (g.queue, g.fence);
             let submit = |submits: &mut usize| -> Result<()> {
                 d.cmd_pipeline_barrier(
@@ -1389,16 +1515,26 @@ impl Resident {
                 );
                 d.end_command_buffer(cmd)?;
                 d.reset_fences(&[fence])?;
+                let recorded = host_start.map(|t| t.elapsed());
                 d.queue_submit(
                     queue,
                     &[vk::SubmitInfo::default().command_buffers(&[cmd])],
                     fence,
                 )?;
+                let submitted = host_start.map(|t| t.elapsed());
                 *submits += 1;
                 if let Err(e) = d.wait_for_fences(&[fence], true, u64::MAX) {
                     // No CPU access to shared KV until submitted work retires.
                     let _ = d.device_wait_idle();
                     return Err(e.into());
+                }
+                if let (Some(start), Some(record), Some(submit)) = (host_start, recorded, submitted)
+                {
+                    eprintln!(
+                        "host record={record:?} submit={:?} wait={:?}",
+                        submit - record,
+                        start.elapsed() - submit
+                    );
                 }
                 Ok(())
             };
@@ -1410,6 +1546,7 @@ impl Resident {
                     .iter()
                     .any(|p| matches!(p.op, Op::Mat { dst: PANEL | MIX, fmt, .. } if !matches!(fmt, 12 | 14)));
             let mut stages = Vec::new();
+            let mut formats = Vec::new();
             if self.profile {
                 d.cmd_reset_query_pool(cmd, g.queries, 0, self.passes.len() as u32 + 1);
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, g.queries, 0);
@@ -1469,7 +1606,16 @@ impl Resident {
                             128..=255 => 16,
                             _ => 32,
                         };
-                        for pass in restore.iter().chain(chunk.passes).chain(save.iter()) {
+                        let reduction = winners.then(|| Pass {
+                            op: Op::Winners,
+                            ..chunk.passes[0]
+                        });
+                        for pass in restore
+                            .iter()
+                            .chain(chunk.passes)
+                            .chain(save.iter())
+                            .chain(reduction.iter())
+                        {
                             if let Some((file, stream)) =
                                 self.stream.as_ref().filter(|(_, stream)| {
                                     rows < STREAM_ROWS
@@ -1489,7 +1635,7 @@ impl Resident {
                                 && matches!(
                                     op,
                                     Op::Mat {
-                                        fmt: TRIPLES | EIGHT,
+                                        fmt: VECTOR | TRIPLES | EIGHT,
                                         ..
                                     }
                                 );
@@ -1503,6 +1649,7 @@ impl Resident {
                                     (4, count.div_ceil(2), 1)
                                 }
                                 Op::Capture(d, ..) => (*d / 32, count, 1),
+                                Op::Winners => (649, count, 1),
                                 Op::Clear if grouped => (5, 1, 1),
                                 Op::Bucket(tile) if grouped => {
                                     *tile = height;
@@ -1662,6 +1809,14 @@ impl Resident {
                             d.cmd_push_constants(cmd, g.layout, STAGE, 0, bytes);
                             d.cmd_dispatch(cmd, nx, ny, nz);
                             if self.profile {
+                                formats.push(match op {
+                                    Op::Mat {
+                                        fmt: VECTOR | TRIPLES,
+                                        ..
+                                    } => "q6",
+                                    Op::Mat { fmt: EIGHT, .. } => "q8",
+                                    _ => "other",
+                                });
                                 stages.push(match op {
                                     Op::Mat { dst, src, .. } => match dst {
                                         Q | K | V | G => "qkv",
@@ -1678,6 +1833,7 @@ impl Resident {
                                     Op::Rope { .. } => "rope",
                                     Op::Flash { .. } | Op::Attend { .. } => "attention",
                                     Op::Embed(..) => "embed",
+                                    Op::Winners => "winners",
                                     Op::Clear | Op::Gather | Op::Bucket(_) | Op::Route(..) => {
                                         "router"
                                     }
@@ -1709,9 +1865,11 @@ impl Resident {
                 let mut totals = std::collections::BTreeMap::new();
                 let mut layers = Vec::new();
                 let mut layer_us = 0.;
-                for (stage, t) in stages.iter().zip(times.windows(2)) {
+                let mut quant = std::collections::BTreeMap::new();
+                for ((stage, fmt), t) in stages.iter().zip(formats).zip(times.windows(2)) {
                     let us = (t[1].wrapping_sub(t[0]) & mask) as f64 * g.period / 1000.;
                     *totals.entry(stage).or_insert(0.) += us;
+                    *quant.entry(fmt).or_insert(0.) += us;
                     // Boundaries at down include the preceding residual norm
                     // and any standalone tap from the previous block.
                     if *stage != "embed" {
@@ -1723,7 +1881,7 @@ impl Resident {
                     }
                 }
                 eprintln!(
-                    "GPU rows={rows} dispatches={} stage_us={totals:?} layer_us={layers:?}",
+                    "GPU rows={rows} dispatches={} format_us={quant:?} stage_us={totals:?} layer_us={layers:?}",
                     stages.len()
                 );
                 self.profile = false;
@@ -1731,7 +1889,7 @@ impl Resident {
             let scratch = &g.buffers[0];
             let ptr = d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(
-                ptr.cast::<f32>().add(LOGITS as usize),
+                ptr.cast::<f32>().add(offset as usize),
                 out.as_mut_ptr(),
                 out.len(),
             );
@@ -2003,7 +2161,7 @@ mod tests {
                 p.add(LOGITS as usize).write(1.);
                 g.device.unmap_memory(b.mem);
             }
-            model.run(&[0; 4][..count], false, greedy)?;
+            model.run(&[0; 4][..count], false, greedy, false)?;
             // SAFETY: the host barrier and fence completed. Read only the
             // active A rows and the exact allocated KV arena including guards.
             unsafe {
@@ -2212,6 +2370,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a Vulkan device with 32-lane subgroups"]
+    fn winner_ties_and_invalid_rows() -> Result<()> {
+        let mut gpu = Gpu::new(512 << 20)?;
+        let mut data = vec![0; LOGITS as usize * 4];
+        // Equal winners in different tiles, a lower ID in a higher lane
+        // of the same tile, signed zeros, then an invalid losing tile.
+        for row in 0..4 {
+            for id in 0..166144 {
+                let value = match (row, id) {
+                    (0, 255 | 256) | (1, 31 | 32) => 2.0f32,
+                    (2, 0) => -0.0,
+                    (2, 166143) => 0.0,
+                    (3, 166143) => f32::NAN,
+                    _ => -1.0,
+                };
+                data.extend(value.to_le_bytes());
+            }
+        }
+        gpu.alloc(data.len() as u64, Some(&data))?;
+        drop(data);
+        gpu.alloc(4, None)?;
+        let emb = gpu.alloc(128, Some(&[0; 128]))?;
+        let mut model = projection(gpu, emb, emb, EIGHT, 32, 166144)?;
+        // Retain the embedding dispatch and leave the preset logits intact.
+        model.passes.truncate(1);
+        assert_eq!(model.greedy_ids(&[0; 3])?, [255, 31, 166143]);
+        model.truncate(0);
+        assert!(model.greedy_ids(&[0; 4]).is_err());
+        assert!(model.greedy_ids(&[0]).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires Vulkan subgroup FP32 8x8x8 cooperative matrices"]
     fn klein_q8_projections() -> Result<()> {
         // FLUX.2 Klein 4B single-stream W1 and W2. Exercise real strides
@@ -2359,7 +2550,7 @@ mod tests {
                 ..prefix
             });
         }
-        for rows in [1, 63, 64, 512, 513, 2048, 2559, 2560] {
+        for rows in [1, 63, 64, 512, 513, 2048, CTX - 1, CTX] {
             let chunks = schedule(&passes, rows, Some(&stream)).unwrap();
             let uploads: Vec<_> = chunks.iter().filter_map(|c| c.upload).collect();
             if rows < STREAM_ROWS {
@@ -2378,7 +2569,10 @@ mod tests {
                 assert_eq!(cursor, passes.len());
             }
         }
-        assert_eq!(schedule(&passes, CTX, None).unwrap().len(), 5);
+        assert_eq!(
+            schedule(&passes, CTX, None).unwrap().len(),
+            CTX.div_ceil(super::BATCH) as usize
+        );
     }
     #[test]
     fn all_experts_reuse_alternating_banks() {

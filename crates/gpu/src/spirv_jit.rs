@@ -17,7 +17,7 @@ const DATA: Id = 22;
 const KV: Id = 23;
 pub(super) const VERIFY: u32 = 64;
 pub(super) const BATCH: u32 = 512;
-pub(super) const CTX: u32 = 2560;
+pub(super) const CTX: u32 = if cfg!(feature = "jit-4k") { 4096 } else { 2560 };
 pub(super) const IDS: u32 = 0;
 pub(super) const X: u32 = CTX;
 pub(super) const Y: u32 = X + 3072 * BATCH;
@@ -96,6 +96,7 @@ pub(super) enum Op {
     Pack8(u32),
     Pack16(u32, u32),
     Capture(u32, u32, u32),
+    Winners,
     Clear,
     Bucket(u32),
     Gather,
@@ -1492,6 +1493,42 @@ impl Shader {
                     self.put(A, i, out);
                 }
             }
+            Op::Winners => {
+                // One subgroup per 256 logits. Inverted IEEE total order
+                // gives +0 priority over -0. Invalid values sort first so
+                // the host rejects the whole block even on a losing tile.
+                let start = self.add(self.times(row, 166144), self.times(col, 256));
+                let mut best = self.u(u32::MAX);
+                let mut id = self.u(0);
+                let mut nonzero = self.u(0);
+                for j in 0..256 / width {
+                    let i = self.plus(lane, j * width);
+                    let v = self.get(LOGITS, self.add(start, i));
+                    let bits = self.val(Spv::Bitcast, U, &[v]);
+                    let mag = self.bits(bits, self.u(0), 31);
+                    let finite = self.val(Spv::ULessThan, BOOL, &[mag, self.u(0x7f800000)]);
+                    let positive = self.val(Spv::ULessThan, BOOL, &[bits, self.u(0x80000000)]);
+                    let inv = self.val(Spv::BitwiseXor, U, &[bits, self.u(0x7fffffff)]);
+                    let key = self.val(Spv::Select, U, &[positive, inv, bits]);
+                    let key = self.val(Spv::Select, U, &[finite, key, self.u(0)]);
+                    let better = self.val(Spv::ULessThan, BOOL, &[key, best]);
+                    id = self.val(Spv::Select, U, &[better, i, id]);
+                    best = self.val(Spv::Select, U, &[better, key, best]);
+                    let zero = self.val(Spv::IEqual, BOOL, &[mag, self.u(0)]);
+                    nonzero = self.val(Spv::Select, U, &[zero, nonzero, self.u(1)]);
+                }
+                let win = self.val(Spv::GroupNonUniformUMin, U, &[self.u(3), 0, best]);
+                let tied = self.val(Spv::IEqual, BOOL, &[win, best]);
+                let candidate = self.val(Spv::Select, U, &[tied, id, self.u(256)]);
+                let pick = self.val(Spv::GroupNonUniformUMin, U, &[self.u(3), 0, candidate]);
+                let count = self.val(Spv::GroupNonUniformIAdd, U, &[self.u(3), 0, nonzero]);
+                self.leader(lane, || {
+                    let dst = self.times(self.add(self.times(row, 649), col), 3);
+                    self.put(X, dst, self.get(LOGITS, self.add(start, pick)));
+                    self.put(X + 1, dst, self.float(self.add(self.times(col, 256), pick)));
+                    self.put(X + 2, dst, self.float(count));
+                });
+            }
             Op::Clear => self.emit(
                 Spv::Store,
                 &[self.ptr(COUNTER_VIEW, self.plus(linear, COUNTS)), self.u(0)],
@@ -1831,6 +1868,7 @@ mod tests {
                     kv: 2,
                     gated: true,
                 },
+                Op::Winners,
                 Op::Clear,
                 Op::Bucket(32),
                 Op::Gather,
