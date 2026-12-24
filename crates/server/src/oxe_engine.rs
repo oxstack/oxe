@@ -1203,6 +1203,7 @@ impl OxeEngine {
                     "moe_enabled": s.moe_enabled,
                     "moe_calls": s.moe_calls,
                     "moe_experts": s.moe_experts,
+                    "moe_cpu_retries": s.moe_cpu_retries,
                     "moe_zero_copy_experts": s.moe_zero_copy_experts,
                     "moe_hot_slots_per_layer": s.moe_hot_slots_per_layer,
                     "moe_hot_slabs": s.moe_hot_slabs,
@@ -1252,6 +1253,23 @@ fn dspark_defer_prefill() -> bool {
 /// Cap on lazily queued prompt taps before flushing older chunks so multi-10K prompts stay
 /// bounded in RAM while keeping the final prompt tail deferred past Token #1.
 const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
+
+// Automatic hybrid attention moves rows between devices above eight
+// workers. Either pool can own a prompt segment.
+#[cfg(feature = "npu-prefill")]
+fn npu_state_id(id: &str, npu: &str, decode: usize, prefill: usize, ubatch: usize) -> String {
+    format!("{id} npu-prefill={npu} teams={decode}/{prefill} ubatch={ubatch}")
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+#[test]
+fn npu_state_id_separates_hybrid_schedules() {
+    let key = |dec, pf, batch| npu_state_id("cpu", "auto-v2q8", dec, pf, batch);
+    let control = key(8, 8, 2048);
+    assert_ne!(control, key(8, 11, 2048));
+    assert_ne!(control, key(11, 8, 2048));
+    assert_ne!(control, key(8, 8, 1024));
+}
 
 // This identifies the whole scheduling policy, including CPU continuation
 // and fallback. The store opens before the first prompt is submitted.
@@ -4101,7 +4119,13 @@ impl Engine for OxeEngine {
         );
         #[cfg(feature = "npu-prefill")]
         let id = match &self.npu_prefill_identity {
-            Some(npu) => format!("{id} npu-prefill={npu}"),
+            Some(npu) => npu_state_id(
+                &id,
+                npu,
+                self.pool.nthreads(),
+                self.prefill_pool.as_ref().map_or(0, |p| p.nthreads()),
+                self.ubatch,
+            ),
             None => id,
         };
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
