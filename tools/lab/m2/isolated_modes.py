@@ -22,12 +22,13 @@ def run(args, arm):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
+    prefill = ",".join(map(str, [4, 5, 6, 7] + list(range(args.prefill_e))))
     cmd = [
         args.server, "--host", "127.0.0.1", "--port", str(port),
         "--alias", "lab", "--fast-alias", "lab:fast", "--turbo-alias", "lab:turbo",
         "--engine", "oxe", "--model", args.target, "--ctx-size", "4352",
         "--ubatch-size", "64", "--no-idle-reprefill",
-        "--oxe-cpus", "4,5,6,7", "--oxe-prefill-cpus", "4,5,6,7",
+        "--oxe-cpus", "4,5,6,7", "--oxe-prefill-cpus", prefill,
     ]
     if arm == "plain":
         cmd.extend(["--spec-type", "none"])
@@ -77,7 +78,7 @@ def run(args, arm):
         choice = result["choices"][0]
         answer = choice["message"]["content"]
         digest = hashlib.sha256(answer.encode()).hexdigest()
-        record = dict(memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
+        record = dict(prefill_cpus=prefill, memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
                       model=args.model, arm=arm, case=case, answer=answer,
                       finish=choice["finish_reason"], sha256=digest)
         for key in ("prompt_n", "cache_n", "predicted_n", "prompt_per_second",
@@ -103,7 +104,7 @@ def run(args, arm):
             request("shadow", "Return only the word Ready.")
             return
         request("prime", "Return only the word Ready.")
-        if not args.long and not args.sweep:
+        if not (args.long or args.sweep or args.sustained):
             request("prose", "Explain in one short sentence why ice is slippery.")
             request("code", "Write a Rust function double that doubles an i32. Return only the function, no markdown.")
             edit = "Rename inc to add_one. Output only the updated Rust function.\nfn inc(x: i32) -> i32 { x + 1 }"
@@ -125,15 +126,16 @@ def run(args, arm):
                 req = urllib.request.Request(url + "/tokenize", body, {"Content-Type": "application/json"})
                 with urllib.request.urlopen(req, timeout=10) as response:
                     size = len(json.load(response)["tokens"])
-                if size <= 4080:
+                if size <= (4120 if args.sustained else 4080):
                     lo = mid
                 else:
                     hi = mid
-            if args.sweep:
+            if args.sweep or args.sustained:
                 # No cooldown or cache reuse within or between passes. Record
                 # actual token counts including model-specific chat templates.
+                lengths = (4096,) if args.sustained else (128, 512, 1024, 2048, 4096)
                 for cycle in range(2):
-                    for length in (128, 512, 1024, 2048, 4096):
+                    for length in lengths:
                         request(f"sweep-{cycle}-{length}", inventory(lo * length // 4096), cool=False)
             else:
                 request("4K", inventory(lo))
@@ -149,7 +151,11 @@ if __name__ == "__main__":
     parser.add_argument("target")
     parser.add_argument("draft")
     parser.add_argument("--server", default="target/release/oxe-server")
+    parser.add_argument("--prefill-e", type=int, choices=(0, 2, 4), default=0,
+                        help="add efficiency cores to the four performance cores during prefill")
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--sustained", action="store_true",
+                       help="two consecutive uncached inventory requests above 4096 tokens")
     group.add_argument("--short", action="store_true")
     group.add_argument("--long", action="store_true")
     group.add_argument("--shadow", action="store_true",
