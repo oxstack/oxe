@@ -82,6 +82,8 @@ class Handler(BaseHTTPRequestHandler):
                 {"seq":2,"kind":"text","mode":"fast","backend":"cpu","receipt":{"reused":5,"extra":"private"},"explanation":"private"},
                 {"seq":1,"kind":"image","mode":"strict","plan_key":"a"*64,"stages":[{"stage":"dit","backend":"gpu","warm":False,"prompt":"private"}]}
             ]}).encode())
+        elif self.path == "/props" and alias == "zvision":
+            self.reply(200, b'{"modalities":{"vision":true}}')
         elif self.path == "/props":
             self.reply(200, json.dumps({"build_info": "oxe-test"}).encode())
         else:
@@ -97,6 +99,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, b'{}')
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
+        if alias == "zvision" and self.path == "/v1/chat/completions":
+            caption = {"aspect_ratio":"1:1","high_level_description":"sky",
+                       "compositional_deconstruction":{"background":"blue","elements":[]}}
+            return self.reply(200, json.dumps({"choices":[{"message":{"content":json.dumps(caption)}}]}).encode())
+        if alias == "writer" and self.path == "/v1/chat/completions":
+            assert not os.path.exists(os.path.join(run, "art.pid"))
+            assert json.loads(body)["seed"] == 31
+            mark(".completed")
+            return self.reply(200, b'{"choices":[{"message":{"content":"invalid"}}]}')
+        if self.headers.get("X-Oxe-Image-Report"):
+            assert os.path.exists(os.path.join(run, "writer.completed"))
+            assert json.loads(body)["magic_prompt"] == "off"
+            assert json.loads(body)["seed"] == 17
+            return self.reply(200, self.headers["X-Oxe-Image-Report"].encode())
         with open(os.path.join(run, alias + ".log"), "ab") as f:
             f.write(self.path.encode() + b"\n" + body + b"\n")
         with open(os.path.join(run, alias + ".headers"), "a") as f:
@@ -2177,4 +2193,92 @@ fn decisions_command_reads_the_live_control_log() {
         .call()
         .unwrap();
     assert_eq!(response.status(), 400);
+}
+
+#[cfg(debug_assertions)]
+fn magic_fixture(models: &[(&str, &str)]) -> Fixture {
+    let f = Fixture::new(models);
+    let manifest = f.root.join("art.json");
+    std::fs::write(&manifest, r#"{"architecture":"test-fixture"}"#).unwrap();
+    let mut cfg = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&f.config)
+        .unwrap();
+    writeln!(
+        cfg,
+        "[models.art]\nkind='image'\nmodel='{}'",
+        manifest.display()
+    )
+    .unwrap();
+    f
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn magic_prompt_prefers_local_vision_and_normalizes_its_reply() {
+    let f = magic_fixture(&[("writer", ""), ("zvision", r#", "--multimodal""#)]);
+    let _serve = f.start();
+    let mut response = agent()
+        .post(format!("http://127.0.0.1:{}/v1/images/prompt", f.listen))
+        .header("Content-Type", "application/json")
+        .send(json!({"model":"art","prompt":"sky","magic_prompt":"on"}).to_string())
+        .unwrap();
+    let result: Value =
+        serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(result["oxe"]["magic_prompt"]["provider"], "local_vision");
+    assert_eq!(result["oxe"]["magic_prompt"]["status"], "expanded");
+    assert_eq!(
+        result["data"][0]["revised_prompt"],
+        r#"{"high_level_description":"sky","compositional_deconstruction":{"background":"blue","elements":[]}}"#
+    );
+    assert!(!f.marker("writer", ".pid").exists());
+    assert!(!f.marker("art", ".pid").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn magic_prompt_releases_chat_before_image_admission() {
+    let f = magic_fixture(&[("writer", "")]);
+    let _serve = f.start();
+    let addr = format!("127.0.0.1:{}", f.listen);
+    let preview = Command::new(OXE)
+        .args([
+            "image",
+            "prompt",
+            "art",
+            "--listen",
+            &addr,
+            "--prompt",
+            "sky",
+            "--magic-prompt-seed",
+            "31",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let value: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(value["oxe"]["magic_prompt"]["provider"], "local_text");
+    assert_eq!(value["data"][0]["revised_prompt"], "sky");
+    assert!(!f.marker("art", ".pid").exists());
+    std::fs::remove_file(f.marker("writer", ".completed")).unwrap();
+    let body = json!({
+        "model":"art","prompt":"sky","seed":17,
+        "magic_prompt_seed":31,"magic_prompt":"auto"
+    });
+    let mut response = agent()
+        .post(format!("http://{addr}/v1/images/generations"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let report: Value =
+        serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(report["status"], "fallback");
+    assert_eq!(report["reason"], "invalid_caption");
+    assert!(!report.to_string().contains("sky"));
 }

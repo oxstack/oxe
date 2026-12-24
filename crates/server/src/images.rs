@@ -100,12 +100,24 @@ impl Service {
             .and_then(|s| s.to_str().ok())
             .unwrap_or("")
             .to_string();
+        // The public supervisor strips client-supplied internal headers.
+        let report = req
+            .headers()
+            .get("x-oxe-image-report")
+            .and_then(|h| h.to_str().ok())
+            .filter(|s| self.loopback && !self.access.keys.is_empty() && s.len() < 512)
+            .map(str::to_owned);
         let mut stop = self.stopping.subscribe();
         if *stop.borrow() {
             return error(503, "stopping");
         }
+        let limit = if report.is_some() {
+            image_flow::images::PREPARED_LIMIT
+        } else {
+            32 << 20
+        };
         let body = match upload(
-            Limited::new(req.into_body(), 32 << 20).collect(),
+            Limited::new(req.into_body(), limit).collect(),
             std::time::Duration::from_secs(30),
             &mut stop,
         )
@@ -119,7 +131,14 @@ impl Service {
         let cancel = guard.0.clone();
         let work = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let job = match parse(&ct, &body.to_bytes(), edit) {
+            let bytes = body.to_bytes();
+            let parsed = if report.is_some() {
+                image_flow::images::parse_prepared(&bytes, edit)
+            } else {
+                parse(&ct, &bytes, edit)
+            };
+            drop(bytes);
+            let mut job = match parsed {
                 Ok(j) => j,
                 Err(e) => return error(400, &e),
             };
@@ -128,6 +147,12 @@ impl Service {
             };
             if let Err(e) = job.validate(&self.manifest, mode) {
                 return error(400, &e);
+            }
+            if let Err(e) = job.local_only(&self.manifest) {
+                return error(400, &e);
+            }
+            if let Some(raw) = report {
+                job.accept_report(&raw)
             }
             let Ok(required) = job.required(&self.manifest, mode) else {
                 return error(503, "image weights unavailable");
@@ -199,8 +224,8 @@ impl Service {
                     );
                     response(200, v)
                 }
-                Err(e) => {
-                    eprintln!("image worker: {e}");
+                Err(_) => {
+                    eprintln!("image worker: inference failed");
                     error(503, "image inference failed")
                 }
             }

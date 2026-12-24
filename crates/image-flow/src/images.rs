@@ -1,6 +1,8 @@
 //! Bounded Images API input shared by the supervisor and inference child.
 mod cache;
+pub mod caption;
 mod geometry;
+pub mod magic;
 mod universal;
 use crate::ideogram46::{Sampling, Shards, Stats};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -88,6 +90,12 @@ impl<'de> Deserialize<'de> for Files {
 #[serde(deny_unknown_fields)]
 struct Fields {
     model: String,
+    #[serde(default)]
+    magic_prompt: magic::Mode,
+    magic_prompt_seed: Option<u64>,
+    caption: Option<String>,
+    fallback_prompt: Option<String>,
+    #[serde(default)]
     prompt: String,
     size: Option<String>,
     // SDK compatibility only. These hints do not change local inference.
@@ -122,6 +130,12 @@ impl Reference {
 
 pub struct Job {
     pub model: String,
+    magic_prompt: magic::Mode,
+    magic_seed: u64,
+    caption: Option<String>,
+    fallback_prompt: Option<String>,
+    size: Option<String>,
+    report: Option<magic::Report>,
     prompt: String,
     width: usize,
     height: usize,
@@ -186,14 +200,14 @@ fn multipart(ct: &str, body: &[u8]) -> Result<Fields> {
             }
             let text = std::str::from_utf8(bytes).map_err(|_| "invalid field")?;
             match name {
-                "n" | "steps" | "seed" => {
+                "n" | "steps" | "seed" | "magic_prompt_seed" => {
                     json!(text.parse::<u64>().map_err(|_| "invalid integer")?)
                 }
                 "snapback" => json!(text.parse::<bool>().map_err(|_| "invalid snapback")?),
                 _ => json!(text),
             }
         };
-        if fields.len() > 14 || fields.insert(name.into(), val).is_some() {
+        if fields.len() > 18 || fields.insert(name.into(), val).is_some() {
             return Err("duplicate or excessive fields".into());
         }
     }
@@ -227,7 +241,21 @@ fn file(s: &str) -> Result<Vec<u8>> {
     STANDARD.decode(s).map_err(|_| "invalid base64".into())
 }
 pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
-    if body.len() > 32 << 20 {
+    parse_bounded(ct, body, edit, 32 << 20)
+}
+
+// A 20 MiB multipart upload plus a 4 MiB mask expands to exactly
+// 32 MiB of base64. Leave bounded room for framing and escaped prompt bytes.
+pub const PREPARED_LIMIT: usize = (32 << 20) + (128 << 10);
+pub fn parse_prepared(body: &[u8], edit: bool) -> Result<Job> {
+    let job = parse_bounded("application/json", body, edit, PREPARED_LIMIT)?;
+    if job.wants_magic() {
+        return Err("expected a prepared image request".into());
+    }
+    Ok(job)
+}
+fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job> {
+    if body.len() > limit {
         return Err("body too large".into());
     }
     let f: Fields = match ct.split(';').next().unwrap_or("").trim() {
@@ -239,10 +267,19 @@ pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
     };
     if f.model.is_empty()
         || f.model.len() > 128
-        || f.prompt.trim().is_empty()
+        || (f.prompt.trim().is_empty() && f.caption.is_none())
         || f.prompt.len() > 16384
     {
         return Err("model and non-empty prompt required".into());
+    }
+    if f.caption.as_ref().is_some_and(|s| s.len() > 16384) {
+        return Err("caption exceeds 16 KiB".into());
+    }
+    if f.fallback_prompt
+        .as_ref()
+        .is_some_and(|s| s.trim().is_empty() || s.len() > 16384 || f.caption.is_none())
+    {
+        return Err("fallback_prompt requires a caption and 1..16384 bytes of plain text".into());
     }
     if f.response_format.as_deref().unwrap_or("b64_json") != "b64_json" {
         return Err(
@@ -312,6 +349,12 @@ pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
     Ok(Job {
         model: f.model,
         prompt: f.prompt,
+        size: f.size,
+        magic_prompt: f.magic_prompt,
+        magic_seed: f.magic_prompt_seed.unwrap_or(0),
+        caption: f.caption,
+        fallback_prompt: f.fallback_prompt,
+        report: None,
         width: width as usize,
         height: height as usize,
         output,
@@ -1839,7 +1882,7 @@ impl Job {
             profile_time("png", png);
         }
         let png_ms = png_time.as_secs_f64() * 1000.;
-        Ok(json!({
+        let mut response = json!({
             "created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
             "data":data,
             "oxe":{
@@ -1854,7 +1897,9 @@ impl Job {
                 "skips":skips, "rejected":rejected, "pruned_patches":pruned,
                 "frozen_patches":frozen, "last_relative_l1":drift, "snapback":self.snapback
             }
-        }))
+        });
+        self.annotate(&mut response);
+        Ok(response)
     }
 }
 

@@ -90,6 +90,8 @@ def main():
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("oracle", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--adapter-inventory", action="store_true",
+                        help="report local Magic Prompt LoRA file presence without loading it")
     args = parser.parse_args()
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.oracle).decode()
     if not revision.startswith("8d4685de"):
@@ -98,6 +100,13 @@ def main():
     stats = runpy.run_path(str(src / "latent_norm.py"))
     convert = runpy.run_path(str(src / "autoencoder.py"))["convert_diffusers_state_dict"]
     root, out = args.snapshot.resolve(), args.output.resolve()
+    if args.adapter_inventory:
+        adapter = root / "magic_prompt_lora"
+        expected = ("adapter_config.json", "adapter_model.safetensors",
+                    "lm_head.safetensors", "system_prompts.json")
+        missing = [name for name in expected if not (adapter / name).is_file()]
+        print(json.dumps({"magic_prompt_lora": {"missing": missing,
+                          "files_complete": not missing, "native_loading": False}}))
     vae, = (root / "vae").glob("*.safetensors")
     out.mkdir(parents=True, exist_ok=False)
     save_file(convert(load_file(vae)), out / "vae.safetensors")

@@ -4,7 +4,7 @@
 //! SSE bytes pass through unchanged, including `:` comments and in-stream error events.
 use crate::models_cmd::{self, Config, ModelConfig};
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full, Limited, StreamBody};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -31,6 +31,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 #[path = "control.rs"]
 mod control;
+#[path = "image_prompt.rs"]
+mod image_prompt;
 #[path = "mesh_worker.rs"]
 mod mesh_worker;
 #[path = "profiles.rs"]
@@ -84,8 +86,19 @@ pub fn image(args: &[String]) -> Result<(), String> {
     if matches!(args.first().map(String::as_str), Some("inspect" | "add")) {
         return models_cmd::image_setup(args);
     }
+    let command = args
+        .first()
+        .map(String::as_str)
+        .filter(|s| matches!(*s, "prompt" | "generate" | "edit"));
+    let preview = command == Some("prompt");
+    let args = &args[usize::from(command.is_some())..];
+    let mut as_json = false;
+    let mut prompt = None;
+    let mut size = None;
+    let mut output = None;
+    let mut options = json!({});
     let usage =
-        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] MODEL PROMPT OUTPUT.png [auto|WIDTHxHEIGHT|A:B|2k|4k] [--image FILE]...";
+        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL PROMPT OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--caption-file FILE]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
     let mut api_key_file: Option<String> = None;
     let mut listen = "127.0.0.1:8090".to_string();
     let mut images = Vec::new();
@@ -97,6 +110,42 @@ pub fn image(args: &[String]) -> Result<(), String> {
             "-h" | "--help" => {
                 println!("{usage}");
                 return Ok(());
+            }
+            "--json" if preview => as_json = true,
+            flag @ ("--prompt"
+            | "--size"
+            | "--output"
+            | "--caption-file"
+            | "--magic-prompt"
+            | "--magic-prompt-seed"
+            | "--seed"
+            | "--steps") => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                match flag {
+                    "--prompt" => prompt = Some(val.as_str()),
+                    "--output" => output = Some(val.as_str()),
+                    "--size" => size = Some(val.as_str()),
+                    "--magic-prompt" => options["magic_prompt"] = json!(val),
+                    "--caption-file" => {
+                        use std::io::Read;
+                        let mut s = String::new();
+                        std::fs::File::open(val)
+                            .and_then(|f| f.take(16385).read_to_string(&mut s))
+                            .map_err(|_| "cannot read caption file")?;
+                        if s.len() > 16384 {
+                            return Err("caption exceeds 16 KiB".into());
+                        }
+                        options["caption"] = json!(s);
+                    }
+                    _ => {
+                        options[flag[2..].replace('-', "_")] = json!(val
+                            .parse::<u64>()
+                            .map_err(|_| "expected unsigned integer")?)
+                    }
+                }
             }
             "--image" => {
                 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -134,15 +183,36 @@ pub fn image(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    if !(3..=4).contains(&pos.len()) {
+    let mut args = pos.into_iter();
+    let model = args.next().ok_or(usage)?;
+    let prompt = prompt
+        .or_else(|| {
+            if options["caption"].is_string() && args.len() <= 1 {
+                Some("")
+            } else {
+                args.next()
+            }
+        })
+        .ok_or(usage)?;
+    if !preview {
+        output = output.or_else(|| args.next());
+    }
+    let size = size.or_else(|| args.next()).unwrap_or("auto");
+    if args.next().is_some()
+        || (!preview && output.is_none())
+        || (command == Some("edit") && images.is_empty())
+        || (command == Some("generate") && !images.is_empty())
+    {
         return Err(usage.into());
     }
     let keys = client_auth::load_keys(api_key_file, "oxe image")?;
-    let mut body = json!({
-        "model": pos[0],
-        "prompt": pos[1],
-        "size": pos.get(3).copied().unwrap_or("auto"),
-    });
+    let mut body = options;
+    body["model"] = json!(model);
+    body["prompt"] = json!(prompt);
+    body["size"] = json!(size);
+    if preview && body["magic_prompt"].is_null() {
+        body["magic_prompt"] = json!("on");
+    }
     let agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
@@ -154,6 +224,11 @@ pub fn image(args: &[String]) -> Result<(), String> {
     } else {
         body["images"] = json!(images);
         "edits"
+    };
+    let route = match (preview, route) {
+        (true, "edits") => "prompt?edit=1",
+        (true, _) => "prompt",
+        _ => route,
     };
     let url = format!("http://{listen}/v1/images/{route}");
     let mut req = agent.post(&url).header("Content-Type", "application/json");
@@ -172,8 +247,22 @@ pub fn image(args: &[String]) -> Result<(), String> {
         .limit(80 << 20)
         .read_to_vec()
         .map_err(|e| e.to_string())?;
+    if preview {
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid prompt response")?;
+        if as_json {
+            println!("{value}")
+        } else {
+            println!(
+                "{}",
+                value["data"][0]["revised_prompt"]
+                    .as_str()
+                    .ok_or("missing revised prompt")?
+            )
+        }
+        return Ok(());
+    }
     let png = image_flow::images::first_png(&bytes)?;
-    std::fs::write(pos[2], png).map_err(|e| e.to_string())
+    std::fs::write(output.ok_or(usage)?, png).map_err(|e| e.to_string())
 }
 
 pub fn run(args: &[String]) -> ! {
@@ -640,7 +729,7 @@ async fn handle(
             }
             json_response(StatusCode::OK, catalog)
         }
-        (&Method::POST, "/v1/images/generations" | "/v1/images/edits")
+        (&Method::POST, "/v1/images/generations" | "/v1/images/edits" | "/v1/images/prompt")
         | (&Method::POST, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens")
         | (&Method::POST, "/v1/completions")
         | (&Method::POST, "/v1/responses" | "/responses") => {
@@ -851,6 +940,7 @@ async fn chat(
         }
     }
     let image = path.starts_with("/v1/images/");
+    let request_edit = request.uri().query() == Some("edit=1");
     static IMAGE_QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
     let _permit = if image {
         match IMAGE_QUEUE.try_acquire() {
@@ -884,14 +974,17 @@ async fn chat(
     } else {
         read.await
     };
-    let body = match result {
+    let mut body = match result {
         Ok(body) => body,
         Err(error) => return error_response(messages, error),
     };
     let mut image_job = None;
     let model = if image {
-        let parsed = image_flow::images::parse(&ct, &body, path.ends_with("/edits"));
-        forwarded_headers.push(("Content-Type", ct));
+        let parsed = image_flow::images::parse(
+            &ct,
+            &body,
+            path.ends_with("/edits") || path.ends_with("/prompt") && request_edit,
+        );
         match parsed {
             Ok(job) => {
                 let id = job.model.clone();
@@ -959,7 +1052,23 @@ async fn chat(
             forwarded_headers.push(("X-Oxe-Mode", "fast".to_string()));
         }
     }
-    let acquired = if let Some(job) = image_job {
+    let acquired = if let Some(mut job) = image_job {
+        if job.wants_magic() {
+            if let Err(e) = image_prompt::prepare(&host, &base_id, &mut job).await {
+                return error_response(messages, ServeError::InvalidImage(e));
+            }
+        }
+        if path.ends_with("/prompt") {
+            return json_response(StatusCode::OK, job.preview());
+        }
+        if let Some(report) = job.worker_report() {
+            forwarded_headers.push(("X-Oxe-Image-Report", report));
+            drop(body);
+            body = tokio::task::block_in_place(|| job.worker_body());
+            forwarded_headers.push(("Content-Type", "application/json".into()));
+        } else {
+            forwarded_headers.push(("Content-Type", ct));
+        }
         host.acquire_image(&base_id, job).await
     } else {
         host.acquire(&base_id).await
@@ -3551,12 +3660,26 @@ impl Host {
         limit: usize,
         after: Option<(u64, u64)>,
     ) -> Option<Bytes> {
+        Self::child_request(endpoint, path, limit, after, None).await
+    }
+    async fn child_request(
+        endpoint: &Endpoint,
+        path: &str,
+        limit: usize,
+        after: Option<(u64, u64)>,
+        payload: Option<Vec<u8>>,
+    ) -> Option<Bytes> {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
         let socket = tokio::net::TcpStream::connect(addr).await.ok()?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
             .await
             .ok()?;
         let mut builder = Request::builder().uri(path);
+        if payload.is_some() {
+            builder = builder
+                .method(Method::POST)
+                .header("Content-Type", "application/json");
+        }
         if let Some((instance, seq)) = after {
             if instance != 0 {
                 builder = builder.header("X-Oxe-Instance", instance);
@@ -3567,7 +3690,7 @@ impl Host {
             .header("Host", addr.to_string())
             .header("Authorization", format!("Bearer {}", endpoint.token))
             .header("Connection", "close")
-            .body(Empty::<Bytes>::new())
+            .body(Full::new(Bytes::from(payload.unwrap_or_default())))
             .ok()?;
         let response = async {
             let response = sender.send_request(request).await.ok()?;
