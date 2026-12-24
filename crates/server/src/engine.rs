@@ -373,6 +373,10 @@ pub trait Engine: Send + 'static {
     /// runs under `FastMode::Strict`; decode/verify sets the request's mode and always resets back
     /// to `FastMode::Strict` on completion, cancel, or error.
     fn set_fast_mode(&mut self, _mode: FastMode) {}
+    fn clear_cow_pool(&mut self) {}
+    fn clear_cow_scope(&mut self, _matches: &dyn Fn(&str) -> bool) {
+        self.clear_cow_pool();
+    }
 
     /// Tighten controls before the first greedy step on sensitive inputs.
     fn greedy_controls(
@@ -482,6 +486,18 @@ pub trait Engine: Send + 'static {
     fn snapshot_reuse(&mut self, old: Self::Snapshot) -> Result<Self::Snapshot> {
         drop(old);
         self.snapshot()
+    }
+    fn elastic_growth(&self, rows: usize) -> usize {
+        rows.saturating_mul(self.kv_row_bytes())
+    }
+    fn elastic_peer_bytes(&self) -> usize {
+        self.n_ctx().saturating_mul(self.kv_row_bytes())
+    }
+    fn elastic_active(&self) -> usize {
+        self.state_size_hint()
+    }
+    fn elastic_slabs(&mut self, _allowance: Option<usize>) -> usize {
+        0
     }
     /// Bytes [`Engine::save_state`] will write (capacity hint; 0 = unknown).
     fn state_size_hint(&self) -> usize {
@@ -783,6 +799,14 @@ pub struct StubEngine {
     pub fast_mode: FastMode,
     pub fast_mode_log: Vec<FastMode>,
     #[cfg(test)]
+    pub greedy: bool,
+    #[cfg(test)]
+    pub distill: FastMode,
+    #[cfg(test)]
+    pub fail_select: bool,
+    #[cfg(test)]
+    pub cow_entries: usize,
+    #[cfg(test)]
     pub fast_experts: bool,
     pub prefill_fast_modes: Vec<FastMode>,
     pub decode_fast_modes: Vec<FastMode>,
@@ -819,6 +843,14 @@ impl StubEngine {
             saves: 0,
             fast_mode: FastMode::Strict,
             fast_mode_log: Vec::new(),
+            #[cfg(test)]
+            greedy: false,
+            #[cfg(test)]
+            distill: FastMode::Strict,
+            #[cfg(test)]
+            fail_select: false,
+            #[cfg(test)]
+            cow_entries: 0,
             #[cfg(test)]
             fast_experts: false,
             prefill_fast_modes: Vec::new(),
@@ -875,6 +907,26 @@ impl StubEngine {
 }
 
 impl Engine for StubEngine {
+    #[cfg(test)]
+    fn clear_cow_pool(&mut self) {
+        self.cow_entries = 0;
+    }
+    #[cfg(test)]
+    fn set_greedy_request(&mut self, greedy: bool, _: FastMode) {
+        self.greedy = greedy;
+    }
+    #[cfg(test)]
+    fn set_distill_mode(&mut self, mode: FastMode) {
+        self.distill = mode;
+    }
+    #[cfg(test)]
+    fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
+        self.set_decode_mode(if copy { FastMode::Strict } else { request });
+        if self.fail_select {
+            return Err(EngineError("test selection failure".into()));
+        }
+        Ok(())
+    }
     #[cfg(test)]
     fn resume_request(&mut self, prompt: usize, predict: i64) {
         self.resumed = Some((prompt, predict));

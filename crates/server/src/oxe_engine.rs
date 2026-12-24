@@ -3574,6 +3574,12 @@ impl Engine for OxeEngine {
     ) -> std::result::Result<(), String> {
         self.eng.attach_fitq2(folder)
     }
+    fn clear_cow_pool(&mut self) {
+        self.cow_pool.clear();
+    }
+    fn clear_cow_scope(&mut self, matches: &dyn Fn(&str) -> bool) {
+        self.cow_pool.clear_scope(matches);
+    }
     type Snapshot = OxeSnapshot;
 
     fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {

@@ -267,6 +267,27 @@ fn stream(reader: impl Read, start: Instant, tx: &Sender<Event>) -> Result<()> {
     }
     Err("Chat stream interrupted before [DONE]".into())
 }
+pub(super) fn mask_png(path: &std::path::Path) -> Result<Json> {
+    const LIMIT: u64 = 4 << 20;
+    let mut data = Vec::new();
+    std::fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > LIMIT || !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Choose a PNG mask up to 4 MiB".into());
+    }
+    Ok(Json::String(STANDARD.encode(data)))
+}
+#[test]
+fn bounded_png_mask() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    assert!(mask_png(file.path()).is_err());
+    let png = b"\x89PNG\r\n\x1a\n";
+    file.write_all(png).unwrap();
+    assert_eq!(mask_png(file.path()).unwrap(), STANDARD.encode(png));
+    file.as_file().set_len((4 << 20) + 1).unwrap();
+    assert!(mask_png(file.path()).is_err());
+}
 pub(super) fn references(sources: &[crate::Source]) -> Result<Json> {
     if !(1..=4).contains(&sources.len()) {
         return Err("Choose 1–4 references".into());

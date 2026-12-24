@@ -673,7 +673,7 @@ impl Pager {
         let file = self.files[m.desc.shard as usize]
             .as_ref()
             .ok_or_else(invalid)?;
-        if let Some(slabs) = &mut self.slabs {
+        if let Some(slabs) = self.slabs.as_mut().filter(|s| s.resident() != 0) {
             return slabs.read(index, m.weights.len(), |dst| {
                 self.reads += 1;
                 dst.copy_from_slice(Self::load(&mut self.reader, file, m)?);
@@ -925,6 +925,22 @@ impl<'a> Experts<'a> {
     }
     pub fn descriptors(&self) -> &[[ExpertProjDesc; 3]] {
         &self.descriptors
+    }
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    pub(crate) fn elastic_slabs(&mut self, allowance: Option<usize>) -> usize {
+        let Some(pager) = &mut self.pager else {
+            return 0;
+        };
+        let trim = allowance == Some(0);
+        let mut room = allowance.unwrap_or(0);
+        let mut visit = |p: &mut Pager| {
+            p.slabs
+                .as_mut()
+                .map_or(0, |s| s.resize_payload(&mut room, trim))
+        };
+        self.workers.iter_mut().fold(visit(pager), |sum, p| {
+            sum.saturating_add(visit(p.get_mut().unwrap()))
+        })
     }
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub fn cold_reads(&self) -> u64 {
@@ -1212,7 +1228,8 @@ impl<'a> Experts<'a> {
                 // weights and file descriptors are shared across the team.
                 while self.workers.len() < team.pool.nthreads() {
                     let (stride, budget) = pager.worker_reserve;
-                    let slabs = if self.workers.len() < 16 && budget != 0 {
+                    let suspended = pager.slabs.as_ref().is_some_and(|s| s.resident() == 0);
+                    let slabs = if !suspended && self.workers.len() < 16 && budget != 0 {
                         crate::slru::Slabs::allocate(stride, budget)?
                     } else {
                         None

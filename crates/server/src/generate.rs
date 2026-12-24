@@ -493,6 +493,8 @@ impl From<EngineError> for GenError {
 
 /// Owns the engine and its prefix cache; one generation at a time.
 pub struct Worker<E: Engine> {
+    pub(crate) elastic_report: crate::memory_governor::Report,
+    pub(crate) elastic_mode: &'static str,
     shadow: crate::shadow_strict::Monitor,
     pub(crate) adaptive_mode: &'static str,
     pub engine: E,
@@ -629,6 +631,33 @@ pub struct Worker<E: Engine> {
     /// `prompt[..n-1]` and runs a separate `T=1` pass on `prompt[n-1..]`; when false (default),
     /// folds `prompt[start..n]` into ONE batched prefill pass when `n - start >= 2`.
     pub strict_t1_tail: bool,
+}
+/// Owns the worker borrow through setup and every fallible decode step.
+pub(crate) struct DecodeGuard<'a, E: Engine>(pub &'a mut Worker<E>);
+impl<E: Engine> Drop for DecodeGuard<'_, E> {
+    fn drop(&mut self) {
+        self.0.reset_decode();
+    }
+}
+impl<E: Engine> Worker<E> {
+    pub(crate) fn reset_decode(&mut self) {
+        let engine = &mut self.engine;
+        engine.set_greedy_request(false, FastMode::Strict);
+        engine.set_distill_mode(FastMode::Strict);
+        engine.set_fast_mode(FastMode::Strict);
+    }
+    pub(crate) fn select_request_decode(
+        &mut self,
+        p: &GenParams,
+        copy: bool,
+    ) -> Result<(), GenError> {
+        let engine = &mut self.engine;
+        engine.prepare_decode(p.fast_mode)?;
+        engine.set_distill_mode(p.fast_mode);
+        engine.set_greedy_request(p.sampling.temperature == 0., p.fast_mode);
+        engine.select_decode_mode(p.fast_mode, copy)?;
+        Ok(())
+    }
 }
 
 /// The local live session and its write bookkeeping, held across one ephemeral request.
@@ -1299,7 +1328,10 @@ impl<E: Engine> Worker<E> {
         let turns = 4.min(max_snapshots.saturating_sub(4));
         let mut cache = PrefixCache::new(max_snapshots);
         cache.max_turn = turns;
+        let elastic_mode = crate::adaptive_drafter::mode("OXE_ELASTIC_MEM");
         Worker {
+            elastic_report: crate::memory_governor::report(elastic_mode),
+            elastic_mode,
             shadow: crate::shadow_strict::Monitor::new(),
             adaptive_mode: crate::adaptive_drafter::mode("OXE_ADAPTIVE_DRAFTER"),
             engine,
@@ -2924,7 +2956,7 @@ impl<E: Engine> Worker<E> {
     }
 
     /// Write parked sessions evicted from RAM to the session cache.
-    fn spill_sessions(&mut self) {
+    pub(crate) fn spill_sessions(&mut self) {
         let out = std::mem::take(&mut self.cache.spilled);
         if !self.legacy_writes || self.engine.state_id().is_none() {
             return; // store-depth: the state store holds them (the park write put them there)
@@ -3999,7 +4031,7 @@ impl<E: Engine> Worker<E> {
         let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         self.cache
             .prepare_mode(&mut self.engine, FastMode::Strict)?;
-        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.admit_elastic(prompt.len(), p.n_predict)?;
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);
         self.engine.set_sam_scope(None);
@@ -4164,7 +4196,7 @@ impl<E: Engine> Worker<E> {
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
         self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
-        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.admit_elastic(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
@@ -4269,7 +4301,7 @@ impl<E: Engine> Worker<E> {
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
         self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
-        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.admit_elastic(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);
@@ -5034,40 +5066,43 @@ impl<E: Engine> Worker<E> {
         on_partial: &mut dyn FnMut(Partial) -> bool,
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<bool, GenError> {
+        let guard = DecodeGuard(self);
         let controls = if run.greedy && p.fast_mode.is_fast() {
-            self.engine.greedy_controls(
-                tok,
-                &self.cache.tokens[..self.cache.tokens.len().saturating_sub(run.n_decoded)],
-                p.fast_mode,
-            )
+            let prompt_len = guard.0.cache.tokens.len().saturating_sub(run.n_decoded);
+            guard
+                .0
+                .engine
+                .greedy_controls(tok, &guard.0.cache.tokens[..prompt_len], p.fast_mode)
         } else {
             p.fast_mode
         };
         if !run.prefill_only {
-            self.engine.prepare_decode(controls)?;
-            self.engine.set_distill_mode(controls);
-            self.engine
+            guard.0.engine.prepare_decode(controls)?;
+            guard.0.engine.set_distill_mode(controls);
+            guard
+                .0
+                .engine
                 .set_greedy_request(p.sampling.temperature == 0.0, controls);
-            self.engine.set_prompt_replay(run.prompt_replay);
-            self.engine
+            guard.0.engine.set_prompt_replay(run.prompt_replay);
+            guard.0.engine
                 .select_decode_mode(controls, run.copy_until > 0)?;
         }
+        let worker = &mut *guard.0;
         if run.auto_horizon {
-            self.engine.set_auto_horizon(true);
+            worker.engine.set_auto_horizon(true);
         }
-        let res = self.gen_steps_inner(tok, p, controls, run, on_partial, want_yield);
-        let res = self.flush_json_tree(run).and(res);
+        let res = worker.gen_steps_inner(tok, p, controls, run, on_partial, want_yield);
+        let res = worker.flush_json_tree(run).and(res);
         if run.cur_depth != usize::MAX {
             if run.adaptive.report.mode != "off" {
-                self.engine.adaptive_limit(usize::MAX);
+                worker.engine.adaptive_limit(usize::MAX);
             }
-            self.engine.spec_set_depth(run.max_d);
+            worker.engine.spec_set_depth(run.max_d);
             run.cur_depth = usize::MAX;
         }
         if run.auto_horizon {
-            self.engine.set_auto_horizon(false);
+            worker.engine.set_auto_horizon(false);
         }
-        self.engine.set_fast_mode(FastMode::Strict);
         res
     }
 
@@ -8151,5 +8186,24 @@ mod v055_ttft_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn decode_guard_restores_after_selection_error_and_success() {
+    let mut worker = Worker::new(crate::engine::StubEngine::new(128, 32, 1, vec![]), 1);
+    let mut gp = crate::tests::greedy();
+    gp.fast_mode = FastMode::Turbo(crate::engine::FastConfig::default_turbo());
+    for fail in [true, false] {
+        worker.engine.fail_select = fail;
+        {
+            let guard = DecodeGuard(&mut worker);
+            assert_eq!(guard.0.select_request_decode(&gp, false).is_err(), fail);
+            assert!(guard.0.engine.greedy);
+            assert_eq!(guard.0.engine.distill, gp.fast_mode);
+        }
+        assert!(!worker.engine.greedy);
+        assert_eq!(worker.engine.distill, FastMode::Strict);
+        assert_eq!(worker.engine.fast_mode, FastMode::Strict);
     }
 }

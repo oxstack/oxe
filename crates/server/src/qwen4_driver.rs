@@ -210,7 +210,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
         || w.sessions.is_some()
         || w.ledger.is_some()
         || (model::engine::pf_group() == 0 && model::engine::pf_group_thresholds().1 != 0);
-    while let Some(mut first) = st.batch.pop_pending() {
+    while let Some(mut first) = pop_active(st) {
         if serial || !supported(&first, ctx) || !w.engine.continuous_http() {
             first.gp.queue_ms = ms_since(first.queued);
             let result = w.generate(&st.tok, &first.prompt, &first.gp, &mut *first.on_partial);
@@ -244,10 +244,21 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                             bytes.saturating_add(history_bytes(ctx, s.gp.n_probs))
                         });
                     let shared = peers.iter().map(|(_, c)| c.cohort_credit()).sum();
+                    if w.elastic_mode == "on"
+                        && !w.engine.chat_fits(2 + peers.len(), history, shared)
+                    {
+                        w.rebalance(
+                            history.saturating_add(
+                                w.engine
+                                    .elastic_peer_bytes()
+                                    .saturating_mul(2 + peers.len()),
+                            ),
+                        );
+                    }
                     w.engine.chat_fits(2 + peers.len(), history, shared)
                 });
                 if fits {
-                    let mut req = st.batch.pop_pending().expect("single queue consumer");
+                    let mut req = pop_active(st).expect("single queue consumer");
                     req.gp.queue_ms = ms_since(req.queued);
                     let splits = cold_splits(w.msg_split, w.strict_t1_tail, &req);
                     match w.engine.new_chat() {
@@ -367,15 +378,46 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     limits.0 = limit.saturating_sub(b) / greedy.max(1);
                 }
                 limits.1 = limits.1.min(w.engine.neural_depth());
-                let mut chains: Vec<_> = if w.engine.ragged() && limits.0 > 0 {
+                let shared_ok = st.batch.shared_verify
+                    && st.batch.spec != crate::batch::BatchSpec::Off
+                    && limit > b;
+                let mut chains: Vec<_> = if w.engine.ragged() && (limits.0 > 0 || shared_ok) {
+                    let grants = st.batch.shared_verify.then(|| {
+                        let demand: Vec<_> = primary
+                            .iter()
+                            .map(|s| (s, pos))
+                            .chain(peers.iter().map(|(s, c)| (s, c.pos())))
+                            .map(|(s, p)| {
+                                if s.greedy_spec_ok() && !s.gp.cancelled() {
+                                    s.gp.spec_depth
+                                        .unwrap_or(16)
+                                        .min(16)
+                                        .min(ctx.saturating_sub(p + 1))
+                                        .min(
+                                            usize::try_from(s.gp.n_predict)
+                                                .unwrap_or(usize::MAX)
+                                                .saturating_sub(s.n_decoded + 1),
+                                        )
+                                } else {
+                                    0
+                                }
+                            })
+                            .collect();
+                        shared_verify::distribute(&demand, limit)
+                    });
                     primary
                         .iter_mut()
-                        .map(|s| propose(s, pos, ctx, limits))
-                        .chain(
-                            peers
-                                .iter_mut()
-                                .map(|(s, c)| propose(s, c.pos(), ctx, limits)),
-                        )
+                        .map(|s| (s, pos))
+                        .chain(peers.iter_mut().map(|(s, c)| (s, c.pos())))
+                        .enumerate()
+                        .map(|(i, (s, p))| {
+                            propose(
+                                s,
+                                p,
+                                ctx,
+                                (grants.as_ref().map_or(limits.0, |g| g[i]), limits.1),
+                            )
+                        })
                         .collect()
                 } else {
                     vec![]
@@ -781,6 +823,7 @@ mod tests {
                 gp.sampling.repetition_penalty = 1.;
                 gp.n_probs = 1;
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    lease: None,
                     hashes: None,
                     prompt,
                     gp,

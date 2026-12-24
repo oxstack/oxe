@@ -17,6 +17,7 @@
 
 mod adaptive;
 mod packed;
+mod shared_verify;
 use crate::cache::TaintReuse;
 use crate::engine::{Engine, EngineError, FastMode};
 use crate::generate::{
@@ -108,7 +109,13 @@ fn compatible(gp: &GenParams, sampled_spec: bool) -> bool {
     eligible(gp) && !(sampled_spec && gp.sampling.temperature > 0.0 && gp.spec_depth != Some(0))
 }
 
+fn pop_active<E: Engine>(st: &State<E>) -> Option<PendingReq> {
+    let mut req = st.batch.pop_pending()?;
+    req.lease = st.enter_slot(&req.gp);
+    Some(req)
+}
 struct PendingReq {
+    lease: Option<crate::metrics::Lease>,
     hashes: Option<oxe_core::prefix_hash::Ticket>,
     prompt: Vec<Token>,
     gp: GenParams,
@@ -183,6 +190,7 @@ impl BatchSpec {
 pub struct BatchCoordinator {
     hasher: Option<oxe_core::prefix_hash::PrefixHasher>,
     packed: bool,
+    shared_verify: bool,
     adaptive: bool,
     #[cfg(feature = "flash")]
     qwen4: bool,
@@ -217,6 +225,7 @@ impl BatchCoordinator {
             qwen4: false,
             hasher: None,
             packed: false,
+            shared_verify: false,
             adaptive: false,
             #[cfg(all(
                 feature = "flash",
@@ -255,6 +264,7 @@ impl BatchCoordinator {
             .unwrap_or(0)
             .min(250);
         batch.packed = std::env::var("OXE_PACKED_PREFILL").as_deref() == Ok("1");
+        batch.shared_verify = crate::adaptive_drafter::mode("OXE_SHARED_VERIFY") == "on";
         batch.adaptive = std::env::var("OXE_ADAPTIVE_BATCH").as_deref() == Ok("1");
         if batch.packed {
             batch.hasher = oxe_core::prefix_hash::PrefixHasher::new().ok();
@@ -512,6 +522,7 @@ where
         })
         .and_then(|h| h.submit(Arc::from(prompt.as_slice())));
     let req = PendingReq {
+        lease: None,
         hashes,
         prompt,
         gp,
@@ -745,6 +756,7 @@ fn group_round(active: &mut [ActiveSlot], width: usize) {
 
 /// Per-sequence decode state inside [`BatchCoordinator`].
 struct ActiveSlot {
+    _lease: Option<crate::metrics::Lease>,
     telemetry: Option<Turn<'static>>,
     adaptive: crate::adaptive_drafter::Controller,
     ev: Option<Box<crate::ev_depth::Controller>>,
@@ -1361,7 +1373,7 @@ impl ForkGroup {
         st.batch.forked.fetch_add(slots.len(), Ordering::Relaxed);
         for slot in slots {
             self.ready
-                .push((st.batch.pop_pending().expect("sole batch consumer"), slot));
+                .push((pop_active(st).expect("sole batch consumer"), slot));
         }
     }
 }
@@ -1427,6 +1439,7 @@ fn start_slot<E: Engine>(
         affinity: Affinity::new(&req.prompt),
         prompt: req.prompt,
         gp: req.gp,
+        _lease: req.lease,
         on_partial: req.on_partial,
         done_tx: req.done_tx,
         sampler,
@@ -1488,7 +1501,7 @@ fn admit_primary_slot<E: Engine>(
     if let Err(e) = w
         .cache
         .prepare_mode(&mut w.engine, req.gp.fast_mode)
-        .and_then(|()| w.engine.admit_request(n, req.gp.n_predict))
+        .and_then(|()| w.admit_elastic(n, req.gp.n_predict))
     {
         let _ = req.done_tx.send(Err(GenError::Engine(e)));
         return Ok(None);
@@ -1785,6 +1798,9 @@ fn admit_extra_slot<E: Engine>(
     fork: Option<packed::Resume<'_>>,
 ) -> Option<ActiveSlot> {
     if req.gp.cancelled() {
+        if let Some(resume) = fork {
+            recycle(slot_pool, resume.slot);
+        }
         let _ = req.done_tx.send(Err(GenError::Cancelled));
         return None;
     }
@@ -1966,6 +1982,7 @@ fn admit_extra_slot<E: Engine>(
         affinity: Affinity::new(&req.prompt),
         prompt: req.prompt,
         gp: req.gp,
+        _lease: req.lease,
         on_partial: req.on_partial,
         done_tx: req.done_tx,
         sampler,
@@ -2089,7 +2106,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     // The grouped prefill policy can change the serial call grid.
     let custom_grid = model::engine::pf_group() == 0 && model::engine::pf_group_thresholds().1 != 0;
     if !supports_ms || max_seqs <= 1 || worker_persistence_active || custom_grid {
-        while let Some(mut req) = st.batch.pop_pending() {
+        while let Some(mut req) = pop_active(st) {
             if req.gp.cancelled() {
                 let _ = req.done_tx.send(Err(GenError::Cancelled));
                 continue;
@@ -2105,6 +2122,11 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     let repeat_watchdog = w.repeat_watchdog;
     let mut slot_pool: Vec<OxeBatchSlot> = Vec::with_capacity(max_seqs - 1);
     let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_seqs);
+    // Keep decode controls across consecutive B=1 steps. Re-select only
+    // after admission or after restoring a survivor from a packed batch.
+    let guard = crate::generate::DecodeGuard(w);
+    let w = &mut *guard.0;
+    let mut single_selected = false;
     let mut in_multi_slot_mode = false;
     let mut serial = false;
     let mut peak_rows = 0;
@@ -2128,7 +2150,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         let max_seqs = feedback.as_ref().map_or(max_seqs, adaptive::Driver::limit);
         // 1. If no active slot exists, pull the first pending request.
         if active.is_empty() {
-            let Some(mut req) = st.batch.pop_pending() else {
+            let Some(mut req) = pop_active(st) else {
                 downcast_oxe_mut(&mut w.engine).replenish_cow();
                 break;
             };
@@ -2287,6 +2309,18 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     ),
                 )
             };
+            if w.elastic_mode == "on" {
+                let growth = already_reserved_kv_bytes.saturating_add(needed_kv_bytes);
+                if !fits(
+                    crate::cow_pool::headroom(),
+                    n_ctx,
+                    already_reserved_kv_bytes,
+                    needed_kv_bytes,
+                ) {
+                    slot_pool.clear();
+                }
+                w.rebalance(growth);
+            }
             if feedback.as_mut().is_some_and(|driver| {
                 !driver.fits(
                     active.len() + staged.len(),
@@ -2304,7 +2338,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             ) {
                 break;
             }
-            let Some(req) = st.batch.pop_pending() else {
+            let Some(req) = pop_active(st) else {
                 break;
             };
             let target_b =
@@ -2312,6 +2346,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             // Transitioning `B=1 -> B>=2`: capture Slot 0's live draft state first so
             // prefilling Slot 1..B-1 never clobbers Slot 0's DSpark/SAM state.
             if !in_multi_slot_mode {
+                if single_selected {
+                    w.reset_decode();
+                    single_selected = false;
+                }
                 let slot0 = &mut active[0];
                 let oxe = downcast_oxe_mut(&mut w.engine);
                 oxe.set_fast_mode(FastMode::Strict);
@@ -2399,6 +2437,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             }
         }
         if active.is_empty() {
+            if single_selected {
+                w.reset_decode();
+                single_selected = false;
+            }
             in_multi_slot_mode = false;
             continue;
         }
@@ -2417,12 +2459,17 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             }
             // Always ensure the surviving single slot runs in its own requested FastMode.
             let survivor_mode = active[0].gp.fast_mode;
-            w.engine.set_fast_mode(survivor_mode);
+
             if survivor_mode.is_fast() && active[0].fast_taint_pos.is_none() {
                 active[0].fast_taint_pos = Some(w.engine.n_past());
             }
-            let step_res =
-                step_single_slot_fast(&st.tok, w, &mut active[0], n_ctx, repeat_watchdog);
+            let step_res = (|| {
+                if !single_selected {
+                    w.select_request_decode(&active[0].gp, false)?;
+                    single_selected = true;
+                }
+                step_single_slot_fast(&st.tok, w, &mut active[0], n_ctx, repeat_watchdog)
+            })();
             match step_res {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
@@ -2451,7 +2498,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     } else {
                         w.cache.reset(&mut w.engine);
                     }
-                    w.engine.set_fast_mode(FastMode::Strict);
+                    w.reset_decode();
+                    single_selected = false;
                     w.engine.set_cancel(None);
                     w.engine.set_sam_scope(None);
                     match step_res {
@@ -2497,6 +2545,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         for (active, slot_status) in active.chunks_mut(width).zip(status.chunks_mut(width)) {
             let b = active.len();
             let (sam_cap, neural_cap) = spec.budgets(engine_max_lanes, b);
+            let grants = (st.batch.shared_verify
+                && batch_mode == FastMode::Strict
+                && spec != BatchSpec::Off)
+                .then(|| shared_verify::plan(active, oxe, lanes, n_ctx));
             // Use remainder rows for verified SAM proposals. Always reserve
             // the anchors and base budgets of all later slots in this sweep.
             let mut spare = if spec == BatchSpec::Off { 0 } else { lanes % b };
@@ -2509,7 +2561,9 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 let remaining = usize::try_from(slot.gp.n_predict)
                     .unwrap_or(usize::MAX)
                     .saturating_sub(slot.n_decoded + 1);
-                let cap = (sam_cap + usize::from(spare > 0))
+                let cap = grants
+                    .as_ref()
+                    .map_or(sam_cap + usize::from(spare > 0), |g| g[i])
                     .min(model::engine::MAX_LANES - 1)
                     .min(slot.gp.spec_depth.unwrap_or(usize::MAX))
                     .min(n_ctx.saturating_sub(pos + 1))
@@ -2533,7 +2587,9 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     if draft_buf.is_empty() && oxe.core_engine().speculative_lanes_at(pos, 2) == 2 {
                         draft_buf.extend(hint);
                     }
-                    spare -= draft_buf.len().saturating_sub(sam_cap);
+                    if grants.is_none() {
+                        spare -= draft_buf.len().saturating_sub(sam_cap);
+                    }
                     ends[i + 1] += draft_buf.len();
                     packed[start + 1..ends[i + 1]].copy_from_slice(&draft_buf);
                 }
@@ -3048,6 +3104,81 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     use std::sync::Barrier;
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn shared_verify_four_sessions() {
+        let (mut st, dir) = make_minicpm5_state("shared-verify", false, 4);
+        Arc::get_mut(&mut st).unwrap().batch.shared_verify = true;
+        let prompts: Vec<_> = (0..4).map(|i| spec_prompt(i, false, false)).collect();
+        let params = |i: usize| GenParams {
+            n_predict: 24,
+            ignore_eos: true,
+            cache_prompt: false,
+            spec_depth: Some([4, 2, 1, 5][i]),
+            sampling: SamplingParams {
+                temperature: 0.,
+                seed: i as u64,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let serial: Vec<_> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| run_isolated_b1(&st, p, params(i)).tokens)
+            .collect();
+        let elapsed = start.elapsed();
+        for cancel in [None, Some(2)] {
+            let mut w = st.lock_worker();
+            let mut clients = vec![];
+            for (i, p) in prompts.iter().enumerate() {
+                let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
+                let flag = Arc::new(AtomicBool::new(false));
+                let mut gp = params(i);
+                gp.cancel = Some(flag.clone());
+                st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    prompt: p.clone(),
+                    gp,
+                    hashes: None,
+                    queued: Instant::now(),
+                    done_tx,
+                    on_partial: Box::new(move |part| {
+                        if cancel == Some(i) && part.n_decoded >= 5 {
+                            flag.store(true, Ordering::Release);
+                            return false;
+                        }
+                        true
+                    }),
+                    lease: None,
+                });
+                clients.push(rx);
+            }
+            st.batch.pending_count.store(4, Ordering::Release);
+            let start = Instant::now();
+            drive_oxe_batch(&st, &mut w);
+            let packed = start.elapsed();
+            assert_eq!(st.batch.peak_verified.load(Ordering::Relaxed), 4);
+            if cancel.is_none() {
+                eprintln!(
+                    "serial={elapsed:?} packed={packed:?} speedup={} peak_rows={}",
+                    elapsed.as_secs_f64() / packed.as_secs_f64(),
+                    st.batch.peak_rows.load(Ordering::Relaxed)
+                );
+            }
+            for (i, rx) in clients.into_iter().enumerate() {
+                let result = rx.recv().unwrap();
+                if cancel == Some(i) {
+                    assert!(matches!(result, Err(GenError::Cancelled)));
+                } else {
+                    assert_eq!(result.unwrap().tokens, serial[i]);
+                }
+            }
+        }
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     pub(super) fn test_tokenizer(n_vocab: usize, chat: bool) -> Tokenizer {
         use tokenizer::gguf_meta::Meta;
         let mut toks = Vec::with_capacity(n_vocab);
@@ -3349,6 +3480,7 @@ mod tests {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 receivers.push(rx);
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    lease: None,
                     hashes: None,
                     prompt: prompt.clone(),
                     gp: GenParams {
@@ -3513,6 +3645,7 @@ mod tests {
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     receivers.push(rx);
                     st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                        lease: None,
                         hashes: None,
                         prompt: p,
                         gp,
@@ -3552,6 +3685,7 @@ mod tests {
         let scope =
             |tenant| WorkspaceSamScope::new(WorkspaceSamKey::new(tenant, "team"), store.clone());
         let mut r = PendingReq {
+            lease: None,
             hashes: None,
             prompt: vec![3, 4],
             queued: Instant::now(),
@@ -3659,6 +3793,7 @@ mod tests {
                 let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
                 receivers.push(rx);
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    lease: None,
                     hashes: None,
                     prompt,
                     gp,
@@ -3736,6 +3871,7 @@ mod tests {
                 ..Default::default()
             };
             st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                lease: None,
                 hashes: None,
                 prompt: prompt.to_vec(),
                 gp,
@@ -3831,6 +3967,45 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
+    fn packed_cancel_recycles_private_slot() {
+        let (st, dir) = make_minicpm5_state("packed-cancel", false, 2);
+        let mut w = st.lock_worker();
+        let slot = w.engine.alloc_batch_slot().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let req = PendingReq {
+            lease: None,
+            hashes: None,
+            prompt: vec![2; 768],
+            gp: GenParams {
+                cancel: Some(Arc::new(AtomicBool::new(true))),
+                ..Default::default()
+            },
+            queued: Instant::now(),
+            on_partial: Box::new(|_| true),
+            done_tx: tx,
+        };
+        let mut pool = Vec::new();
+        packed::run(
+            &st,
+            &mut w,
+            vec![packed::Lane {
+                req,
+                slot,
+                logits: Arc::from([]),
+            }],
+            &mut Vec::new(),
+            &mut pool,
+            0,
+        );
+        assert!(matches!(rx.recv(), Ok(Err(GenError::Cancelled))));
+        assert_eq!(pool.len(), 1);
+        drop(w);
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
     fn cow_sealed_state_and_logits_zero_ulp() {
         use crate::cow_pool::Request;
         let (st, dir) = make_minicpm5_state("cow-bits", false, 4);
@@ -3899,7 +4074,9 @@ mod tests {
         assert!(prefix == state(e));
         assert_eq!(lg, bits(e.prefill(&p[512..]).unwrap()));
         assert!(full == state(e));
-        e.cow_pool.clear();
+        e.clear_cow_pool();
+        assert!(e.cow_pool.is_empty());
+        assert!(e.checkout_cow(&divergent, 0).is_none());
         let next = bits(e.decode(17).unwrap());
         // The last FFN row and output head must not change KV. Exercise
         // the final-to-quiet direction with actual host state and logits.
@@ -3985,6 +4162,7 @@ mod tests {
         ] {
             let (done_tx, _) = std::sync::mpsc::sync_channel(1);
             batch.q.lock().unwrap().pending.push_back(PendingReq {
+                lease: None,
                 hashes: None,
                 prompt: vec![1, 2],
                 gp: GenParams {
@@ -4094,6 +4272,7 @@ mod tests {
             for (prompt, gp, ..) in refs.iter().take(b) {
                 let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    lease: None,
                     hashes: None,
                     prompt: prompt.clone(),
                     gp: gp.clone(),
@@ -4158,6 +4337,7 @@ mod tests {
                 let mut join = if i == 0 { late.take() } else { None };
                 let owner = Arc::downgrade(&st);
                 let pending = PendingReq {
+                    lease: None,
                     hashes: None,
                     prompt: prompt.clone(),
                     gp: gp.clone(),
@@ -4634,6 +4814,7 @@ mod tests {
                         let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
                         let (tx, stream) = std::sync::mpsc::channel();
                         st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                            lease: None,
                             hashes: None,
                             prompt: prompt.clone(),
                             gp: gp.clone(),
@@ -4802,6 +4983,7 @@ mod tests {
             ..Default::default()
         };
         ActiveSlot {
+            _lease: None,
             telemetry: None,
             adaptive: crate::adaptive_drafter::Controller::new("off", 1),
             ev: None,

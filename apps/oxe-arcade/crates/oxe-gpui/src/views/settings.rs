@@ -103,7 +103,14 @@ impl OxeArcadeView {
                         "oxe_list_image_models · oxe_magic_prompt",
                         p.secondary,
                     ))
-                    .child(label("oxe_generate_image · oxe_edit_image", p.secondary))
+                    .child(label(
+                        "oxe_generate_image · oxe_edit_image · edit_image · inpaint",
+                        p.secondary,
+                    ))
+                    .child(label(
+                        "Streaming previews · notifications/oxe/image_preview",
+                        p.secondary,
+                    ))
                     .child(label("oxe_speak · oxe_list_models · oxe_chat", p.secondary))
                     .child(label(
                         "Merge into .mcp.json or Codex config.toml. Use a writable workspace.",

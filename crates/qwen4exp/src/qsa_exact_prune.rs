@@ -2,6 +2,9 @@
 //! borrows its source so it cannot outlive a prefix or survive a key rewrite.
 //! Build once, amortize over decode steps. Suffixes never enter the directory.
 use super::*;
+#[path = "qsa_hierarchy.rs"]
+mod hierarchy;
+use hierarchy::FANOUT;
 
 pub(super) const BLOCK: usize = 128;
 pub(super) const MAX_BLOCKS: usize = 8192;
@@ -76,6 +79,7 @@ impl Envelope {
 pub struct ExactPrefix<'a> {
     pub(super) keys: Keys<'a>,
     pub(super) blocks: Vec<Envelope>,
+    pub(super) parents: Vec<Envelope>,
 }
 
 impl<'a> ExactPrefix<'a> {
@@ -83,10 +87,7 @@ impl<'a> ExactPrefix<'a> {
         if keys.len() > BLOCK * MAX_BLOCKS {
             return Err(ScanError::PoolCount);
         }
-        Ok(Self {
-            keys: Keys::Plain(keys.into()),
-            blocks: keys.chunks(BLOCK).map(Envelope::build).collect(),
-        })
+        Ok(Self::plain(keys.into()))
     }
 
     /// Traffic counts fine key reads only. The bounds are read separately.
@@ -95,7 +96,13 @@ impl<'a> ExactPrefix<'a> {
         scan: &mut QsaSharedIndexScan,
         branches: &[Branch<'_>],
     ) -> Result<Traffic, ScanError> {
-        scan.run(&self.keys, branches, Some(&self.blocks), MAX_BRANCHES, None)
+        scan.run(
+            &self.keys,
+            branches,
+            Some((&self.blocks, &self.parents)),
+            MAX_BRANCHES,
+            None,
+        )
     }
 
     pub(crate) fn pool_count(&self) -> usize {
@@ -113,7 +120,7 @@ impl<'a> ExactPrefix<'a> {
         scan.run(
             &self.keys,
             branches,
-            Some(&self.blocks),
+            Some((&self.blocks, &self.parents)),
             MAX_BRANCHES,
             Some(release),
         )
@@ -206,6 +213,7 @@ impl QsaSharedIndexScan {
         &mut self,
         keys: &Keys,
         blocks: &[Envelope],
+        parents: &[Envelope],
         traffic: &mut Traffic,
         mut release: Option<&mut Release<'_>>,
     ) {
@@ -226,14 +234,26 @@ impl QsaSharedIndexScan {
         // Visit promising blocks first. Priority affects efficiency only.
         let mut bounds = Vec::with_capacity(n * blocks.len());
         let mut order = Vec::with_capacity(blocks.len());
-        for (i, block) in blocks.iter().enumerate() {
+        // Certificates may use a looser parent bound for every unseen
+        // child. Keep those bounds immutable while advancing the frontier.
+        let (roots, span) = if parents.is_empty() {
+            (blocks, 1)
+        } else {
+            (parents, FANOUT)
+        };
+        for (group, root) in roots.iter().enumerate() {
+            let first = group * span;
             let mut priority = 0.0_f32;
             for lane in &self.lanes {
-                let ub = block.upper(&lane.query);
+                let ub = root.upper(&lane.query);
                 bounds.push(ub);
                 priority = priority.max(ub);
             }
-            order.push((priority, i));
+            order.push((priority, first));
+            for child in first + 1..blocks.len().min(first + span) {
+                bounds.extend_from_within(first * n..first * n + n);
+                order.push((priority, child));
+            }
         }
         order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         let mut frontiers = release.as_ref().map(|_| {
@@ -245,12 +265,10 @@ impl QsaSharedIndexScan {
             // Each tau is backed by k distinct exact witnesses. It can only
             // increase as more blocks, worker stripes or suffixes are merged.
             // Strict inequality keeps ties for the final ascending-ID rule.
-            if self
-                .lanes
-                .iter()
-                .enumerate()
-                .any(|(b, l)| bounds[i * n + b] >= l.tau)
-            {
+            if self.lanes.iter().enumerate().any(|(b, l)| {
+                bounds[i * n + b] >= l.tau
+                    && (parents.is_empty() || blocks[i].upper(&l.query) >= l.tau)
+            }) {
                 let base = i * BLOCK;
                 let range = base..keys.len().min(base + BLOCK);
                 match keys {
@@ -331,7 +349,7 @@ pub(super) unsafe fn graph(
             .run(
                 &Keys::Plain(keys.into()),
                 &branches,
-                Some(blocks),
+                Some((blocks, &[])),
                 GRAPH_SLOTS,
                 None,
             )

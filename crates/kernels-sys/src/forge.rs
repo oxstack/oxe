@@ -109,39 +109,53 @@ struct Policy {
     gemv: bool,
     multi: bool,
 }
+fn parse_policy(value: Option<&str>, built: bool, auto_ok: bool, linux_apple: bool) -> Policy {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("auto") => Policy {
+            gemv: auto_ok,
+            multi: auto_ok && !linux_apple,
+        },
+        Some("on") => {
+            if !built {
+                panic!("Forge requires an ARM64 assembly build")
+            }
+            Policy {
+                gemv: true,
+                multi: true,
+            }
+        }
+        Some("off") | None => Policy::default(),
+        _ => panic!("OXE_FORGE_DISPATCH expects off, auto or on"),
+    }
+}
+#[test]
+fn forge_setting_trims_and_lowercases() {
+    for v in [" on ", " ON "] {
+        let p = parse_policy(Some(v), true, false, false);
+        assert!(p.gemv && p.multi);
+    }
+    let auto = parse_policy(Some(" Auto "), true, true, true);
+    assert!(auto.gemv && !auto.multi);
+    let off = parse_policy(Some(" OFF "), true, true, false);
+    assert!(!off.gemv && !off.multi);
+}
 // Linux forge_mm.S targets I8MM even in Apple builds.
 // Cache both choices together so a later environment change cannot widen them.
 fn policy() -> Policy {
     static ON: OnceLock<Policy> = OnceLock::new();
     *ON.get_or_init(|| {
-        match std::env::var("OXE_FORGE_DISPATCH")
-            .or_else(|e| match e {
-                std::env::VarError::NotPresent => std::env::var("OXE_FORGE_KERNELS"),
-                _ => Err(e),
-            })
-            .as_deref()
-        {
-            Ok("auto") => {
-                let ok = detected_profile();
-                Policy {
-                    gemv: ok,
-                    multi: ok
-                        && !(cfg!(target_os = "linux")
-                            && option_env!("FORGE_APPLE") == Some("true")),
-                }
-            }
-            Ok("on") => {
-                if !cfg!(forge_asm) {
-                    panic!("Forge requires an ARM64 assembly build")
-                }
-                Policy {
-                    gemv: true,
-                    multi: true,
-                }
-            }
-            Ok("off") | Err(std::env::VarError::NotPresent) => Policy::default(),
-            _ => panic!("OXE_FORGE_DISPATCH expects off, auto or on"),
-        }
+        let raw = match std::env::var("OXE_FORGE_DISPATCH") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => std::env::var("OXE_FORGE_KERNELS").ok(),
+            Err(_) => panic!("OXE_FORGE_DISPATCH expects off, auto or on"),
+        };
+        let linux_apple = cfg!(target_os = "linux") && option_env!("FORGE_APPLE") == Some("true");
+        parse_policy(
+            raw.as_deref(),
+            cfg!(forge_asm),
+            detected_profile(),
+            linux_apple,
+        )
     })
 }
 fn eligible(k: usize, n: usize, n_align: usize, rows: usize) -> bool {

@@ -2382,7 +2382,9 @@ impl DsparkModel {
             && n_vocab == 130560
             && cfg.tap_layers.len() == 5
             && !matches!(
-                std::env::var("OXE_MINI_METAL_DSPARK").as_deref(),
+                std::env::var("OXE_MINI_METAL_DSPARK")
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .as_deref(),
                 Ok("0" | "off")
             );
         let kv_fc_quant = match quant {

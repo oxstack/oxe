@@ -576,7 +576,7 @@ impl PrefixStore {
     /// Delete this store's entries not used for `ttl` (file mtime; a load touches it). Other
     /// identities' files in the same directory are never touched (W4-4 c). Returns how many.
     pub fn prune_older_than(&mut self, ttl: std::time::Duration) -> usize {
-        let mut es = self.entries.lock().unwrap();
+        let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let mut gone = 0;
         let older = |p: &Path| {
             fs::metadata(p)
@@ -628,7 +628,7 @@ impl PrefixStore {
     /// legacy stores, Codex P2/P3 review 1-3). Waits for pending writes first. Returns how many.
     pub fn remove_where(&mut self, f: &dyn Fn(&[u32]) -> bool) -> usize {
         self.flush();
-        let mut es = self.entries.lock().unwrap();
+        let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let before = es.len();
         es.retain(|e| {
             if f(&e.tokens) {
@@ -668,12 +668,12 @@ impl PrefixStore {
     }
 
     pub fn n_entries(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.entries.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Length of the longest stored prefix of `prompt` that is <= `limit` tokens.
     pub fn best(&self, prompt: &[u32], limit: usize) -> Option<usize> {
-        let es = self.entries.lock().unwrap();
+        let es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         es.iter()
             .filter(|e| e.tokens.len() <= limit && prompt.starts_with(&e.tokens))
             .map(|e| e.tokens.len())
@@ -684,14 +684,17 @@ impl PrefixStore {
         if self
             .entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .any(|e| e.tokens == tokens)
         {
             return true;
         }
         let key = entry_key(&self.identity, tokens);
-        self.in_flight.lock().unwrap().contains(&key)
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&key)
     }
 
     /// Load the entry for `prompt[..n]` into `eng`, and on success seed `prompt[..n]` into the
@@ -778,7 +781,10 @@ impl PrefixStore {
             }
             Err(e) => {
                 let _ = fs::remove_file(&path);
-                self.entries.lock().unwrap().retain(|x| x.key != key);
+                self.entries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|x| x.key != key);
                 Err(format!("prefix store: {}: {e}", path.display()))
             }
         }
@@ -789,7 +795,7 @@ impl PrefixStore {
         self.writers.retain(|h| !h.is_finished());
         let key = entry_key(&self.identity, &tokens);
         {
-            let mut fl = self.in_flight.lock().unwrap();
+            let mut fl = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
             if !fl.insert(key.clone()) {
                 return; // already being written in the background
             }
@@ -845,7 +851,7 @@ impl PrefixStore {
             })();
             match w {
                 Ok(()) => {
-                    let mut es = entries.lock().unwrap();
+                    let mut es = entries.lock().unwrap_or_else(|p| p.into_inner());
                     if !es.iter().any(|e| e.key == key) {
                         es.push(Entry {
                             seq: 0,
@@ -917,7 +923,7 @@ impl PrefixStore {
         })();
         match r {
             Ok(len) => {
-                let mut es = self.entries.lock().unwrap();
+                let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
                 if !es.iter().any(|e| e.key == key) {
                     es.push(Entry {
                         seq: 0,
@@ -1049,7 +1055,7 @@ fn read_header_v(
 /// it) are counted or deleted: a directory shared with another model or engine is left alone
 /// (W4-4 c), so the cap is per identity.
 fn prune(dir: &Path, max_bytes: u64, keep: Option<&str>, entries: &Mutex<Vec<Entry>>) {
-    let mut entries = entries.lock().unwrap();
+    let mut entries = entries.lock().unwrap_or_else(|p| p.into_inner());
     let mut files: Vec<_> = entries
         .iter()
         .filter_map(|e| {
@@ -1399,4 +1405,17 @@ mod v055_prefix_sam_tests {
             assert_eq!(s.hex(), want, "streaming mismatch at len={len}");
         }
     }
+}
+
+#[test]
+fn prefix_lookup_recovers_poisoned_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PrefixStore::open(dir.path(), "test".into(), 1024, 1).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _entries = store.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let _flight = store.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        panic!("poison test");
+    }));
+    assert!(!store.contains(&[1]));
+    assert_eq!(store.best(&[1], 1), None);
 }

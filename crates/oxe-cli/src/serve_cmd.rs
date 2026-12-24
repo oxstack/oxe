@@ -971,15 +971,19 @@ async fn chat(
     let mut forwarded_headers: Vec<(&'static str, String)> = Vec::new();
     let mut has_oxe_mode = false;
     for &(lower, canonical) in FORWARD_HEADERS {
+        if lower == "x-oxe-mode" {
+            if let Some(mode) = server::http::oxe_mode_header(request.headers()) {
+                has_oxe_mode = true;
+                forwarded_headers.push((canonical, mode.to_owned()));
+            }
+            continue;
+        }
         if let Some(value) = request
             .headers()
             .get(lower)
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
         {
-            if lower == "x-oxe-mode" {
-                has_oxe_mode = true;
-            }
             forwarded_headers.push((canonical, value.to_owned()));
         }
     }
@@ -1046,9 +1050,12 @@ async fn chat(
             }
         }
     } else {
-        match extract_model(&body) {
-            Ok(Some(model)) => model,
-            Ok(None) => {
+        match extract_route(&body) {
+            Ok((Some(model), explicit)) => {
+                has_oxe_mode |= explicit;
+                model
+            }
+            Ok((None, _)) => {
                 return request_error(
                     messages,
                     StatusCode::BAD_REQUEST,
@@ -1088,13 +1095,8 @@ async fn chat(
             "wrong_modality",
         );
     }
-    if !has_oxe_mode {
-        if host.is_turbo_alias(&model) {
-            forwarded_headers.push(("X-Oxe-Mode", "turbo".to_string()));
-        } else if base_id == model && matches!(host.routes.get(&model), Some((_, "fast"))) && !image
-        {
-            forwarded_headers.push(("X-Oxe-Mode", "fast".to_string()));
-        }
+    if let Some(mode) = host.default_header(&model, has_oxe_mode, image) {
+        forwarded_headers.push(("X-Oxe-Mode", mode.to_owned()));
     }
     let acquired = if let Some(mut job) = image_job {
         if job.wants_magic() || path.ends_with("/prompt") {
@@ -1306,13 +1308,14 @@ async fn chat(
 /// Extract the top-level `"model"` string field from a JSON request body without building a
 /// `serde_json::Value` DOM for the entire payload. Validates full RFC 8259 syntax so malformed
 /// requests still return `400 invalid_json`, and matches `Value::get("model").and_then(as_str)`
-/// (last duplicate key wins; non-string or non-object returns `Ok(None)`).
-fn extract_model(body: &[u8]) -> Result<Option<String>, String> {
+/// (last duplicate model wins). Also report any root-level oxe_mode key.
+fn extract_route(body: &[u8]) -> Result<(Option<String>, bool), String> {
     let text = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8: {e}"))?;
     let mut scanner = JsonScanner {
         text,
         bytes: text.as_bytes(),
         pos: 0,
+        explicit: false,
     };
     scanner.skip_ws();
     let model = if scanner.peek() == Some(b'{') {
@@ -1325,10 +1328,11 @@ fn extract_model(body: &[u8]) -> Result<Option<String>, String> {
     if scanner.pos != scanner.bytes.len() {
         return Err("trailing characters".into());
     }
-    Ok(model)
+    Ok((model, scanner.explicit))
 }
 
 struct JsonScanner<'a> {
+    explicit: bool,
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -1362,11 +1366,15 @@ impl<'a> JsonScanner<'a> {
         loop {
             self.skip_ws();
             let (raw_key, key_esc) = self.scan_string_slice()?;
-            let is_model = if !key_esc {
-                raw_key == "\"model\""
+            let decoded;
+            let key = if key_esc {
+                decoded = decode_json_string(raw_key, true)?;
+                decoded.as_str()
             } else {
-                decode_json_string(raw_key, true)? == "model"
+                &raw_key[1..raw_key.len() - 1]
             };
+            let is_model = key == "model";
+            let is_oxe_mode = key == "oxe_mode";
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err("expected `:` after object key".into());
@@ -1380,6 +1388,16 @@ impl<'a> JsonScanner<'a> {
                 } else {
                     self.skip_value(1)?;
                     model = None;
+                }
+            } else if is_oxe_mode {
+                if self.peek() == Some(b'"') {
+                    let (raw_val, val_esc) = self.scan_string_slice()?;
+                    let decoded = decode_json_string(raw_val, val_esc)?;
+                    if !decoded.trim().is_empty() {
+                        self.explicit = true;
+                    }
+                } else {
+                    self.skip_value(1)?;
                 }
             } else {
                 self.skip_value(1)?;
@@ -2920,8 +2938,15 @@ impl Host {
         self.routes.get(requested).map(|(base, _)| base.as_str())
     }
 
-    fn is_turbo_alias(&self, requested: &str) -> bool {
-        matches!(self.routes.get(requested), Some((_, "turbo")))
+    fn default_header(&self, requested: &str, explicit: bool, image: bool) -> Option<&'static str> {
+        if explicit {
+            return None;
+        }
+        match self.routes.get(requested)? {
+            (_, "turbo") => Some("turbo"),
+            (base, "fast") if !image && base == requested => Some("fast"),
+            _ => None,
+        }
     }
 
     fn record_healthy(&self, pid: u32, now: Instant) {
@@ -5501,7 +5526,7 @@ margin_bytes = 1
             },
         );
 
-        let host = Host::new(cfg).unwrap();
+        let mut host = Host::new(cfg).unwrap();
         let discovery = host.discovery();
         assert_eq!(
             discovery["model_limits"]["demo:turbo"]["context_window"],
@@ -5516,14 +5541,18 @@ margin_bytes = 1
         assert_eq!(host.resolve_base("demo"), Some("demo"));
         assert_eq!(host.resolve_base("demo:fast"), Some("demo"));
         assert_eq!(host.resolve_base("demo:turbo"), Some("demo"));
-        assert!(host.is_turbo_alias("demo:turbo"));
+        assert_eq!(
+            host.default_header("demo:turbo", false, false),
+            Some("turbo")
+        );
+        assert_eq!(host.default_header("demo:turbo", true, false), None);
         assert!(host.models["demo"]
             .config
             .arguments
             .windows(2)
             .any(|w| w[0] == "--turbo-alias" && w[1] == "demo:turbo"));
-        assert!(!host.is_turbo_alias("demo:fast"));
-        assert!(!host.is_turbo_alias("demo"));
+        assert_eq!(host.default_header("demo:fast", false, false), None);
+        assert_eq!(host.default_header("demo", false, false), None);
 
         let list = host.models_body();
         let ids: Vec<&str> = list["data"]
@@ -5533,13 +5562,37 @@ margin_bytes = 1
             .map(|m| m["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, vec!["demo", "demo:fast", "demo:turbo"]);
+        for mode in ["fast", "turbo"] {
+            host.routes.insert(
+                "fast-default-model".into(),
+                ("fast-default-model".into(), mode),
+            );
+            assert_eq!(
+                host.default_header("fast-default-model", false, false),
+                Some(mode)
+            );
+            let (name, explicit) =
+                super::extract_route(br#"{"model":"fast-default-model","oxe_mode":"strict"}"#)
+                    .unwrap();
+            assert_eq!(host.default_header(&name.unwrap(), explicit, false), None);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn extract_model_matches_dom_on_complex_nested_escaped_and_invalid_json() {
-        use super::extract_model;
+        let extract_model = |b: &[u8]| super::extract_route(b).map(|r| r.0);
+        assert!(
+            super::extract_route(br#"{"model":"fast-default-model","oxe_\u006dode":"strict"}"#)
+                .unwrap()
+                .1
+        );
+        assert!(
+            !super::extract_route(br#"{"nested":{"oxe_mode":"strict"}}"#)
+                .unwrap()
+                .1
+        );
         use serde_json::Value;
 
         let dom_extract = |raw: &[u8]| -> Result<Option<String>, ()> {

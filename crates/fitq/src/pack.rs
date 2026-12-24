@@ -19,7 +19,7 @@ use std::{
 struct PathState {
     history: u32,
     cost: f64,
-    symbols: [u8; 64],
+    symbols: [u16; 64],
 }
 
 fn step(c: CodeSpec, t: usize, x: u32, target: &[f64], h: &[f64]) -> (f64, [u8; 4]) {
@@ -33,9 +33,11 @@ fn step(c: CodeSpec, t: usize, x: u32, target: &[f64], h: &[f64]) -> (f64, [u8; 
             + if c.nibbles >= 3 { b[i] & 15 } else { 0 }
             + if c.nibbles == 4 { b[i] >> 4 } else { 0 };
         let diff = target[i] + c.centre as f64 - (q * c.coarse_scale) as f64;
-        fine[i] = (diff / c.delta as f64)
-            .round()
-            .clamp(0., ((1 << c.fine) - 1) as f64) as u8;
+        if c.fine != 0 {
+            fine[i] = (diff / c.delta as f64)
+                .round()
+                .clamp(0., ((1 << c.fine) - 1) as f64) as u8;
+        }
         let e = diff - (fine[i] * c.delta) as f64;
         cost += e * e * h[i];
     }
@@ -66,7 +68,7 @@ fn tile(c: CodeSpec, target: &[f64; 256], h: &[f64; 256]) -> Vec<u8> {
                 next[i..].rotate_right(1);
                 next[i] = *prev;
                 next[i].history = x;
-                next[i].symbols[t] = s as u8;
+                next[i].symbols[t] = s as u16;
                 next[i].cost = cost;
             }
         }
@@ -95,7 +97,7 @@ fn tile(c: CodeSpec, target: &[f64; 256], h: &[f64; 256]) -> Vec<u8> {
                 }
                 if loss < best_loss {
                     best_loss = loss;
-                    symbol = s as u8;
+                    symbol = s as u16;
                 }
             }
             p.symbols[j] = symbol;
@@ -114,7 +116,9 @@ fn tile(c: CodeSpec, target: &[f64; 256], h: &[f64; 256]) -> Vec<u8> {
                 let j = t * c.b + i;
                 words[j / 32] |= ((s as u32 >> (c.b - 1 - i)) & 1) << (31 - j % 32);
             }
-            words[c.b * 2 + t * c.fine / 8] |= u32::from_le_bytes(f) << (t * c.fine % 8);
+            if c.fine != 0 {
+                words[c.b * 2 + t * c.fine / 8] |= u32::from_le_bytes(f) << (t * c.fine % 8);
+            }
         }
         if cost < best.0 {
             best = (cost, words.into_iter().flat_map(u32::to_le_bytes).collect());
@@ -133,7 +137,7 @@ pub struct Packed {
 /// Diagonal is expressed in the rotated input basis.
 pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Packed> {
     check(
-        matches!(id, CodeId::Fq3p5 | CodeId::Fq4 | CodeId::Fq6)
+        CodeId::RCO.contains(&id)
             && k > 0
             && k.is_multiple_of(128)
             && !w.is_empty()
@@ -532,7 +536,12 @@ impl Writer<'_> {
                         _ => f32::from_le_bytes(b.try_into().unwrap()),
                     })
                     .collect();
-                for id in [CodeId::Fq3p5, CodeId::Fq4, CodeId::Fq6] {
+                let codes = if self.plan.measuring || selected.is_some() {
+                    crate::rco::codes(name)
+                } else {
+                    &CodeId::PACK
+                };
+                for &id in codes {
                     if selected.is_some_and(|c| c != Some(id)) {
                         continue;
                     }
@@ -895,6 +904,41 @@ mod tests {
         }
     }
     #[test]
+    fn rco_expert_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("packed");
+        let name = "model.layers.12.experts.0.up_proj.weight";
+        let bytes: Vec<_> = fixture()
+            .into_iter()
+            .cycle()
+            .take(4096)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut writer = Writer::new(&out).unwrap();
+        writer.start_rco();
+        writer
+            .tensor(name, "F32", vec![16, 256], &bytes, None)
+            .unwrap();
+        writer.solve_rco(crate::rco::Budget::Bpw(2.25)).unwrap();
+        writer
+            .tensor(name, "F32", vec![16, 256], &bytes, None)
+            .unwrap();
+        writer.finish().unwrap();
+        let folder = crate::container_v2::Folder::open(&out).unwrap();
+        let shard = folder.load(folder.shard_for(name).unwrap()).unwrap();
+        assert_eq!(shard.projection(name).unwrap().plan.code, CodeId::Fq2);
+        let payload = shard.part(name, "streams").unwrap().len()
+            + shard.part(name, "s_row").unwrap().len()
+            + folder
+                .load(folder.shard_for("fitq_signs.256").unwrap())
+                .unwrap()
+                .part("fitq_signs.256", "bits")
+                .unwrap()
+                .len();
+        assert_eq!(payload, 1120);
+    }
+
+    #[test]
     fn checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("model.safetensors");
@@ -910,7 +954,7 @@ mod tests {
         let constrained = dir.path().join("constrained");
         assert!(pack_budget(&src, None, &constrained, Some(crate::rco::Budget::Bpw(2.5))).is_err());
         assert!(!constrained.exists());
-        pack_budget(&src, None, &constrained, Some(crate::rco::Budget::Bpw(4.))).unwrap();
+        pack_budget(&src, None, &constrained, Some(crate::rco::Budget::Bpw(4.5))).unwrap();
         let budgeted = crate::container_v2::Folder::open(&constrained).unwrap();
         assert_eq!(
             budgeted
@@ -920,7 +964,7 @@ mod tests {
                 .unwrap()
                 .plan
                 .code,
-            CodeId::Fq3p5
+            CodeId::Fq4
         );
         pack_file(&src, None, &out).unwrap();
         let f = crate::container_v2::Folder::open(&out).unwrap();
@@ -941,7 +985,7 @@ mod tests {
         use crate::{activation::Activation128, cpu::Backend};
         let w = fixture();
         let a = Activation128::prepare(w[..128].try_into().unwrap(), Some(&[0; 16])).unwrap();
-        for id in [CodeId::Fq3p5, CodeId::Fq4, CodeId::Fq6] {
+        for id in CodeId::RCO {
             let p = encode(&w, 128, id, None).unwrap();
             let mut y = [0.; 16];
             let mut z = [0.; 16];

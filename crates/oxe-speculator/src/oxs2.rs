@@ -9,6 +9,39 @@ const CONV: usize = 8 * WIDTH;
 const HEAD: usize = HEADER + CONV + 2 * 3 * WIDTH * WIDTH;
 type Result<T> = std::result::Result<T, &'static str>;
 
+/// Immutable backing storage and validated header for a long-lived decoder.
+pub struct OwnedModel {
+    bytes: Vec<u8>,
+    vocab: usize,
+}
+impl OwnedModel {
+    pub fn load(bytes: Vec<u8>, target: &[u8; 32]) -> Result<Self> {
+        let vocab = Model::load(&bytes, target)?.vocab;
+        Ok(Self { bytes, vocab })
+    }
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+    pub fn is_compact(&self) -> bool {
+        compact(&self.bytes)
+    }
+    pub fn view(&self) -> Model<'_> {
+        Model {
+            bytes: &self.bytes,
+            vocab: self.vocab,
+        }
+    }
+}
+#[test]
+fn owned_view_reuses_weights() {
+    let bytes = initialize([0; 32], 64).unwrap();
+    let ptr = bytes.as_ptr();
+    let m = OwnedModel::load(bytes, &[0; 32]).unwrap();
+    assert_eq!(m.vocab(), 64);
+    assert_eq!(m.view().bytes.as_ptr(), ptr);
+    assert!(m.view().predict(&[[[0; WIDTH]; 2]; 4], &[0]).is_ok());
+}
+
 pub struct Model<'a> {
     bytes: &'a [u8],
     vocab: usize,
