@@ -1033,6 +1033,20 @@ impl Stream {
             }
             sh.b_last[l] = bits;
             sh.b_have_last[l] = true;
+            // Limit speculative I/O to known wave-zero routes. The pending
+            // reads are promoted by demand below and overlap activation packing.
+            if self.cache.policy == crate::cache::Policy::Slru {
+                let routes = crate::slru::Routes::<64>::collect(
+                    sh.b_experts.iter().map(|&e| e as usize),
+                    crate::model::N_EXPERT,
+                    wave_max.min(q / 4),
+                );
+                for &e in routes.as_slice() {
+                    if self.cache.prefetch_guarded(&self.io, l, e, &bits) == 2 {
+                        break;
+                    }
+                }
+            }
             // queue wave 0
             sh.stamp += 1;
             let st = sh.stamp;
@@ -1266,7 +1280,8 @@ impl Stream {
         } else {
             0
         };
-        if ith == 0 && ra > 0 && l + 2 < N_LAYER {
+        if ith == 0 && ra > 0 && l + 2 < N_LAYER && self.cache.policy != crate::cache::Policy::Slru
+        {
             let sh = &*shp;
             // targets: what the last op of layer l+1 used (no history: any expert, empty slots only)
             let (keep, want) = if sh.b_have_last[l + 1] {

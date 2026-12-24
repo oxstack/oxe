@@ -10,6 +10,7 @@ use server::service::{Config, State};
 use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME | --no-fast-alias] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
+  Layer worker: --layers A..B --listen ADDR --precision a8 --transport tcp|quic --session N --epoch N --taint N --backend N --kv-layout N --arithmetic N [--key FILE --pin ID]
   [--fitq-preverified (immutable FITQ2 folders with externally verified payloads only)] [--streamed-experts [--hot-experts-bytes N]]
   [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|fitq2|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
@@ -385,6 +386,12 @@ fn main() {
     }
     server::startup_check::run(USAGE); // lane G (v0.1.3): CPU features, OXE_* env, --help / --check-args, EPIPE
     let args = server::upgrade::first_launch(std::env::args().skip(1).collect());
+    if args.iter().any(|a| a == "--layers") {
+        return oxe_mesh::peer::prefill::cli::worker(&args).unwrap_or_else(|e| {
+            eprintln!("mesh worker error {e}");
+            std::process::exit(2)
+        });
+    }
     let mut model = None;
     let mut alias = None;
     let mut image_fast = true;
@@ -1894,6 +1901,7 @@ fn main() {
                 kept
             };
             let env_cpus = std::env::var("OXE_DECODE_CPUS").ok();
+            let mut tuned_width = None;
             let (cpus, default_pcpus) = match (
                 oxe_cpus.as_deref().or(env_cpus.as_deref()),
                 qwen4_decode,
@@ -1932,7 +1940,9 @@ fn main() {
                     }
                     (cpus, pcpus)
                 }
-                (None, None, None) => server::cpu_pools::default_oxe_cpu_pools(),
+                (None, None, None) => {
+                    server::tune::automatic(std::path::Path::new(&model), &mut tuned_width)
+                }
             };
             // Reuse the quiet eight-core decode team on 12-core W4A8 MiniCPM5
             // hosts. Explicit prefill placement below still takes priority.
@@ -2080,6 +2090,11 @@ fn main() {
                     tune_path.as_ref().unwrap().display(),
                     t.buckets
                 );
+            }
+            if let Some(width) = tuned_width
+                .filter(|_| table.is_none() && draft_n_max.is_none() && spec_mtp.is_none())
+            {
+                depth = depth.min(width - 1);
             }
             let max_allowed_depth = if is_dspark || is_self_spec {
                 model::engine::MAX_LANES - 1

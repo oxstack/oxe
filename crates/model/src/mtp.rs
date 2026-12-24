@@ -239,7 +239,7 @@ impl MtpWeights {
             let t = &h.tensors[id];
             if t.ty != GgmlType::F32 && t.ty != GgmlType(30) {
                 let ty = crate::desc::qtype(t.ty).ok_or("unsupported NextN embedding")?;
-                if ty == kernels_sys::QType::Q3K || !d.n_embd.is_multiple_of(ty.qk()) {
+                if !d.n_embd.is_multiple_of(ty.qk()) {
                     return Err("unsupported NextN embedding row".into());
                 }
             }

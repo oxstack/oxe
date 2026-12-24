@@ -22,6 +22,7 @@ pub mod fused_ref;
 mod hydra_policy;
 #[cfg(feature = "hyperdrive")]
 mod hyperdrive;
+pub mod tune;
 #[cfg(feature = "hyperdrive")]
 pub use hyperdrive::QwenTarget;
 pub mod load;

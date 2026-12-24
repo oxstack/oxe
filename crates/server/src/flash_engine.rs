@@ -470,7 +470,9 @@ impl FlashEngine {
             o.quota_weights.as_deref(),
         )?);
         stb.resident_first = !o.exact;
-        if o.cache_lfu {
+        if std::env::var("OXE_EXPERT_SLRU").as_deref() == Ok("1") {
+            stb.cache.policy = qwen4exp::cache::Policy::Slru;
+        } else if o.cache_lfu {
             stb.cache.policy = qwen4exp::cache::Policy::Lfu;
         }
         // G4 prefill compute stack: fast path only (the exact path keeps all three off, as before)

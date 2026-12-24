@@ -127,3 +127,120 @@ chains Linit,first_one,first_pair
 #define STRIP fitq_strip_sdot
 #endif
 #include "fitq_strip.inc"
+
+// Fq3p5 strip leaves. Keep both decoded banks (v16..23) live across
+// every group. Four independent rows give eight accumulator chains.
+.macro fq_four init
+ .irp a,8,9,10,11
+ ldr q\a,[x8],136
+ .endr
+.if \init
+ movi v0.4s,#0
+ movi v1.4s,#0
+ movi v2.4s,#0
+ movi v3.4s,#0
+ movi v4.4s,#0
+ movi v5.4s,#0
+ movi v6.4s,#0
+ movi v7.4s,#0
+.else
+ ldp q0,q1,[x9]
+ ldp q2,q3,[x9,#64]
+ ldp q4,q5,[x9,#128]
+ ldp q6,q7,[x9,#192]
+.endif
+ fq_lane 16,20,0
+ fq_lane 17,21,1
+ fq_lane 18,22,2
+ fq_lane 19,23,3
+ stp q0,q1,[x9]
+ stp q2,q3,[x9,#64]
+ stp q4,q5,[x9,#128]
+ stp q6,q7,[x9,#192]
+ add x9,x9,#256
+.endm
+.macro fq_lane lo,hi,i
+ sdot v0.4s,v\lo\().16b,v8.4b[\i]
+ sdot v1.4s,v\hi\().16b,v8.4b[\i]
+ sdot v2.4s,v\lo\().16b,v9.4b[\i]
+ sdot v3.4s,v\hi\().16b,v9.4b[\i]
+ sdot v4.4s,v\lo\().16b,v10.4b[\i]
+ sdot v5.4s,v\hi\().16b,v10.4b[\i]
+ sdot v6.4s,v\lo\().16b,v11.4b[\i]
+ sdot v7.4s,v\hi\().16b,v11.4b[\i]
+.endm
+// M8 holds all eight activation rows across both four-column banks.
+.macro fq_eight_lane w,i
+ sdot v0.4s,v\w\().16b,v8.4b[\i]
+ sdot v1.4s,v\w\().16b,v9.4b[\i]
+ sdot v2.4s,v\w\().16b,v10.4b[\i]
+ sdot v3.4s,v\w\().16b,v11.4b[\i]
+ sdot v4.4s,v\w\().16b,v12.4b[\i]
+ sdot v5.4s,v\w\().16b,v13.4b[\i]
+ sdot v6.4s,v\w\().16b,v14.4b[\i]
+ sdot v7.4s,v\w\().16b,v15.4b[\i]
+.endm
+.macro fq_eight_bank init,off,a,b,c,d
+.if \init
+ movi v0.4s,#0
+ movi v1.4s,#0
+ movi v2.4s,#0
+ movi v3.4s,#0
+ movi v4.4s,#0
+ movi v5.4s,#0
+ movi v6.4s,#0
+ movi v7.4s,#0
+.else
+ ldr q0,[x9,#(0+\off)]
+ ldr q1,[x9,#(64+\off)]
+ ldr q2,[x9,#(128+\off)]
+ ldr q3,[x9,#(192+\off)]
+ ldr q4,[x9,#(256+\off)]
+ ldr q5,[x9,#(320+\off)]
+ ldr q6,[x9,#(384+\off)]
+ ldr q7,[x9,#(448+\off)]
+.endif
+ fq_eight_lane \a,0
+ fq_eight_lane \b,1
+ fq_eight_lane \c,2
+ fq_eight_lane \d,3
+ str q0,[x9,#(0+\off)]
+ str q1,[x9,#(64+\off)]
+ str q2,[x9,#(128+\off)]
+ str q3,[x9,#(192+\off)]
+ str q4,[x9,#(256+\off)]
+ str q5,[x9,#(320+\off)]
+ str q6,[x9,#(384+\off)]
+ str q7,[x9,#(448+\off)]
+.endm
+.macro fq_rows name,init
+.p2align 5
+\name:
+ mov x10,x3
+ cmp x10,#8
+ b.lo 2f
+1:
+ .irp a,8,9,10,11,12,13,14,15
+ ldr q\a,[x8],136
+ .endr
+ fq_eight_bank \init,0,16,17,18,19
+ fq_eight_bank \init,16,20,21,22,23
+ add x9,x9,#512
+ sub x10,x10,#8
+ cmp x10,#8
+ b.hs 1b
+2:
+ tbz x10,#2,3f
+ fq_four \init
+ sub x10,x10,#4
+3:
+ cbz x10,5f
+4:
+ dual_single \init
+ subs x10,x10,#1
+ b.ne 4b
+5:
+ br x15
+.endm
+fq_rows Lfq_init,1
+fq_rows Lfq_add,0

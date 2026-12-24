@@ -145,3 +145,53 @@ impl ActivationCache {
         Ok(&self.blocks)
     }
 }
+
+/// Per-worker workspace allocated only at dense overlay attachment.
+#[derive(Default)]
+pub struct DenseScratch {
+    blocks: Vec<Activation128>,
+    output: Vec<f32>,
+}
+impl DenseScratch {
+    pub fn new(k: usize, n: usize) -> Result<Self> {
+        check(k > 0 && k <= 131072 && k.is_multiple_of(128) && n > 0 && n <= 524288)?;
+        Ok(Self {
+            blocks: vec![
+                Activation128 {
+                    q: [0; 128],
+                    scale: 1.,
+                    sum: 0
+                };
+                16 * (k / 128)
+            ],
+            output: vec![0.; 16 * n],
+        })
+    }
+    pub fn project<'a, 'b>(
+        &'a mut self,
+        up: &crate::cpu::Projection<'_>,
+        start: usize,
+        n: usize,
+        rows: impl ExactSizeIterator<Item = &'b [f32]>,
+    ) -> Result<&'a [f32]> {
+        let k = up.plan.k;
+        let lanes = rows.len();
+        check(
+            (1..=16).contains(&lanes)
+                && k.is_multiple_of(128)
+                && k > 0
+                && k / 128 <= self.blocks.len() / lanes
+                && n <= self.output.len() / lanes,
+        )?;
+        let a = &mut self.blocks[..lanes * (k / 128)];
+        for (lane, row) in rows.enumerate() {
+            check(row.len() == k)?;
+            for (i, x) in row.as_chunks::<128>().0.iter().enumerate() {
+                a[i * lanes + lane] = Activation128::prepare(x, Some(&[0; 16]))?;
+            }
+        }
+        let output = &mut self.output[..lanes * n];
+        up.project_range(start, n, a, output, crate::cpu::Backend::Auto)?;
+        Ok(output)
+    }
+}

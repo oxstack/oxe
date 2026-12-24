@@ -1,6 +1,6 @@
 //! Advisory only. No candidate from this sidecar enters target acceptance.
 use super::Core;
-use oxe_speculator::oxs2::{Model, Taps, LIMIT, WIDTH};
+use oxe_speculator::oxs2::{project, Model, Taps, LIMIT, WIDTH};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 // Two 32-bit counts per batch. Only aggregate accuracy crosses threads.
@@ -118,8 +118,7 @@ impl Live {
         std::io::copy(&mut File::open(path).map_err(|e| e.to_string())?, &mut hash)
             .map_err(|e| e.to_string())?;
         let target = hash.finalize().into();
-        Model::load(&bytes, &target)?;
-        if u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize != eng.plan.desc.n_vocab {
+        if Model::load(&bytes, &target)?.vocab_size() != eng.plan.desc.n_vocab {
             return Err("OXS2 vocabulary mismatch".into());
         }
         let online = Online::start().map_err(|e| e.to_string())?;
@@ -171,19 +170,14 @@ impl Live {
                     return;
                 }
             }
+            if self.bytes[39] & 128 != 0 {
+                return;
+            }
             for (i, ids) in y.experts.iter().enumerate() {
                 eng.prefetch_forecast(i + 1, ids)
             }
         }
     }
-}
-fn project(x: &[f32]) -> [i8; WIDTH] {
-    let mut row = [0f32; WIDTH];
-    for (i, &v) in x.iter().enumerate() {
-        row[i % WIDTH] += v;
-    }
-    let peak = row.iter().fold(f32::MIN_POSITIVE, |s, v| s.max(v.abs()));
-    row.map(|v| (v / peak * 127.).round() as i8)
 }
 #[test]
 fn projection() {

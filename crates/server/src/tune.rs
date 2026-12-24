@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MIT
+use crate::cpu_pools::default_oxe_cpu_pools;
+use std::path::Path;
+pub type Pools = (Vec<usize>, Option<Vec<usize>>);
+pub fn tune(path: &Path) -> Result<(Pools, usize, bool), Box<dyn std::error::Error>> {
+    let (mut decode, pre) = default_oxe_cpu_pools();
+    let mut pre = pre.unwrap_or_else(|| decode.clone());
+    let [a, b, cap, forge] = model::tune::pools(path, &decode, &pre)?;
+    decode.truncate(a);
+    pre.truncate(b);
+    let distinct = decode != pre;
+    Ok(((decode, distinct.then_some(pre)), cap, forge == 1))
+}
+pub fn automatic(path: &Path, cap: &mut Option<usize>) -> Pools {
+    if std::env::var("OXE_AUTO_TUNE").as_deref() == Ok("auto") {
+        match tune(path) {
+            Ok((p, width, forge)) => {
+                *cap = Some(width);
+                model::tune::install_forge(forge);
+                return p;
+            }
+            Err(e) => eprintln!("CPU tuning unavailable ({e})"),
+        }
+    }
+    default_oxe_cpu_pools()
+}
