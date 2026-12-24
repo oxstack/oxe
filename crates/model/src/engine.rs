@@ -1774,6 +1774,8 @@ pub struct MiniSlot<'b> {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[non_exhaustive]
 pub struct MiniBurst<'b> {
+    /// Match the single-token projection order when checking a copied span.
+    pub exact_copy: bool,
     /// Request-local permission for approximate verification. Packed slots stay strict.
     pub relaxed: bool,
     /// Only single-sequence relaxed decode/verify can request a narrower router.
@@ -5724,7 +5726,12 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn mini_verify(&self, tokens: &[u32], tree: Option<&fattn::TreeSpec>) -> [u32; MAX_LANES] {
+    fn mini_verify(
+        &self,
+        tokens: &[u32],
+        tree: Option<&fattn::TreeSpec>,
+        exact_copy: bool,
+    ) -> [u32; MAX_LANES] {
         let mut backend = self.mini.as_ref().unwrap().lock().unwrap();
         let n = tokens.len();
         let mut masks = [0; MAX_LANES];
@@ -5752,6 +5759,7 @@ impl<'a> Engine<'a> {
         let mut top = [[0; 4]; MAX_LANES];
         backend
             .run(MiniBurst {
+                exact_copy,
                 relaxed: self.is_fast_mode(),
                 routed_k: self.mini_metal_k,
                 slots: &mut [],
@@ -7477,7 +7485,7 @@ impl<'a> Engine<'a> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.mini.is_some() {
             self.governor.pending.store(false, Relaxed);
-            return (self.mini_verify(tokens, spec.as_ref()), n);
+            return (self.mini_verify(tokens, spec.as_ref(), exact_copy), n);
         }
         for ln in 0..n {
             self.rope_init(ln, pos + spec.as_ref().map_or(ln, |s| s.depth[ln] as usize));
@@ -7998,6 +8006,7 @@ impl<'a> Engine<'a> {
                 .get_mut()
                 .unwrap()
                 .run(MiniBurst {
+                    exact_copy: false,
                     relaxed: false,
                     routed_k: 0,
                     slots: &mut slots,

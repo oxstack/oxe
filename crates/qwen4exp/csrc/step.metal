@@ -296,6 +296,19 @@ inline void step_prune(thread Pick *best,threadgroup uint *ids,constant float *p
         for(uint i=0;i<8;++i)
             if((as_type<uint>(best[i].weight)&0x7f800000u)==0x7f800000u)
                 best[i].weight=0;
+        if(policy[3]>0) {
+            uint k=uint(policy[3]);
+            float orig=0, kept=0;
+            for(uint i=0;i<8;++i) {
+                float w=best[i].weight;
+                orig+=w*w;
+                if(i<k) kept+=w*w;
+                else best[i].weight=0;
+            }
+            float scale=kept>0 ? sqrt(orig/kept) : 0;
+            for(uint i=0;i<k;++i) best[i].weight*=scale;
+            return;
+        }
         uint n=8;
         while(n>(floorK ? floorK : 6u) && best[n-1].weight<policy[0]*best[0].weight)
             best[--n].weight=0;
@@ -356,7 +369,7 @@ kernel void step_route(device const float *scores,device Pick *picks,
 #endif
     Pick best8[8];
     expert_top8(scores,row,lane,best8);
-    if(policy[0]>0 || policy[1]>0) step_prune(best8,ids,policy,routes,row,lane);
+    if(policy[0]>0 || policy[1]>0 || policy[3]>0) step_prune(best8,ids,policy,routes,row,lane);
     if(!lane) for(uint i=0;i<8;++i) {
         uint r=row*8+i;
         ids[r]=best8[i].weight ? best8[i].expert : UINT_MAX;

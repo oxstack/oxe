@@ -969,14 +969,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(Router);
             const bool compact=rows<=4 || shortMoe;
             const bool interior=i>=in.edgeFirst && 39-i>=in.edgeLast;
-            const float prune[]={interior ? in.tau : 0.f,interior && rows>1 ? in.solo : 0.f,
-                                 float(std::min(in.minK,8u))};
+            // Keep strict, protected copies and prompt passes on their original route.
+            static const bool fixedK=[] {
+                auto v=std::getenv("OXE_METAL_QWEN_FIXED_K");
+                return v && !strcmp(v,"on");
+            }();
+            const bool capped=fixedK && rows<=16 && in.tau>0 && (in.minK==6 || in.minK==4);
+            const unsigned cap=capped && interior && i>=3 && i<38 ? in.minK : 0;
+            const float prune[]={!capped && interior ? in.tau : 0.f,!capped && interior && rows>1 ? in.solo : 0.f,
+                                 float(std::min(in.minK,8u)),float(cap)};
             if(compact) {
                 start(StepOp::step_route,{low,picks,tiles});
                 bytes(6,prune,sizeof(prune));
             } else {
                 start(StepOp::step_reset,{counts},true); flat(256);
-                if(prune[0]>0 || prune[1]>0) {
+                if(prune[0]>0 || prune[1]>0 || cap) {
                     start(StepOp::step_choose_pruned,{low,picks,counts});
                     bytes(3,prune,sizeof(prune)); bytes(4,&routes,4);
                     send(1,1,rows*32);

@@ -114,7 +114,7 @@ struct MiniMetalSession {
     id<MTLCommandQueue> queue;
     Buffer weights, angles, kv, scratch[24];
     MiniProfile profile;
-    bool flash=false, unretained=false;
+    bool flash=false, unretained=false, prune=false;
     struct MiniDsparkSession { Buffer buffers[12]; } draft;
 };
 
@@ -135,6 +135,9 @@ extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, siz
         if ((program.multi && flash) || !program.ops || !context || context>32768) return nullptr;
         auto session=new MiniMetalSession{};
         session->flash=flash;
+        const char *prune=std::getenv("OXE_MINI_METAL_PRUNE");
+        session->prune=prune ? !strcmp(prune,"on") :
+            [program.device.name isEqualToString:@"Apple M4 Pro"];
         session->unretained=unretained;
         session->program=&program;
         session->queue=[program.device newCommandQueue];
@@ -179,7 +182,7 @@ struct Mini {
     uint32_t *top;
     MiniPath path;
     const MiniSpan *spans;
-    uint32_t relaxed, routed_k;
+    uint32_t matrix, routed_k;
 };
 
 // Encode one routed probe, cold prompt or resident target burst using checked offsets.
@@ -401,7 +404,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     send(session ? 224 : 160,rows);
                     const bool direct=rows==1;
                     // Protect both ends of the model. A packed slot or prompt always uses all routes.
-                    const unsigned keep=session && model->relaxed && !model->spans &&
+                    const unsigned keep=session && session->prune && !model->spans &&
                         layer>=3 && layer<26 && (model->routed_k==8 || model->routed_k==10)
                         ? model->routed_k : 16;
                     if (direct) {
@@ -505,7 +508,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #endif
                     ) {
                         uint32_t shape[]={width,channels,rows};
-                        const bool matrix=session && model->relaxed && rows>=6;
+                        const bool matrix=session && model->matrix && rows>=6;
                         bind(matrix ? program.gemvBase+(q==4 ? MiniProgram::Matrix4 : MiniProgram::Matrix6) : program.linearOp(q,rows),{arena,inputRows,dest});
                         [enc setBufferOffset:weight atIndex:0];
                         [enc setBytes:shape length:sizeof(shape) atIndex:3];

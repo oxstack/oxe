@@ -333,6 +333,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_METAL_SWARM", Kind::Bool01),
     ("OXE_QWEN4_MULTI_BATCH", Kind::Bool01),
     ("OXE_MINI_METAL_DECODE", Kind::Word(&["on", "off", "0"])),
+    ("OXE_MINI_METAL_PRUNE", Kind::Word(&["on", "off"])),
+    ("OXE_METAL_QWEN_FIXED_K", Kind::Word(&["on", "off"])),
     ("OXE_MINI_METAL_VERIFY", Kind::Word(&["on", "off", "0"])),
     ("OXE_METAL_Q6_PLANES_AUDIT", Kind::Bool01),
     ("OXE_NO_DIRECT_QGEMM", Kind::Bool01),
@@ -1608,6 +1610,8 @@ fn overlap_and_metal_profile_modes() {
             "OXE_METAL_RESIDENT_PROFILE",
             &["0", "1", "wall", "decode"][..],
         ),
+        ("OXE_MINI_METAL_PRUNE", &["on", "off"]),
+        ("OXE_METAL_QWEN_FIXED_K", &["on", "off"]),
         ("OXE_COHORT_KV", &["0", "1", "auto"]),
         ("OXE_NEMO_EARLY_SLAB_IO", &["0", "1", "auto"]),
     ] {

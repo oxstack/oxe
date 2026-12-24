@@ -347,7 +347,7 @@ struct Mini {
     top: *mut [u32; 4],
     path: MiniPath,
     spans: *const MiniSpan,
-    relaxed: u32,
+    matrix: u32,
     routed_k: u32,
 }
 
@@ -432,7 +432,7 @@ fn layout(plan: &model::plan::Plan, ws: &model::weights::WeightStore) -> Option<
         top: std::ptr::null_mut(),
         path: MiniPath::default(),
         spans: std::ptr::null(),
-        relaxed: 0,
+        matrix: 0,
         routed_k: 16,
     };
     let q4 = Some(QType::Q4K);
@@ -664,7 +664,6 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     }
     let session = MiniMetalSession {
         draft: DraftLease::default(),
-        prune: std::env::var("OXE_MINI_METAL_PRUNE").as_deref() == Ok("on"),
         model,
         _weights: ws,
         flash,
@@ -706,7 +705,6 @@ impl Drop for DraftLease {
 
 struct MiniMetalSession<'a> {
     draft: DraftLease,
-    prune: bool,
     flash: bool,
     model: Mini,
     _weights: &'a model::weights::WeightStore,
@@ -871,8 +869,11 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
         {
             return Err("invalid MiniCPM5 Metal burst".into());
         }
-        m.relaxed = u32::from(b.relaxed && !packed);
-        m.routed_k = if self.prune && m.relaxed != 0 && n <= 16 && matches!(b.routed_k, 8 | 10) {
+        // The relaxed matrix kernel changes rounding at M >= 6. A SAM
+        // verification must match M=1 even when the router is pruned.
+        let relaxed = b.relaxed && !packed;
+        m.matrix = u32::from(relaxed && !b.exact_copy);
+        m.routed_k = if relaxed && n <= 16 && matches!(b.routed_k, 8 | 10) {
             u32::from(b.routed_k)
         } else {
             16
