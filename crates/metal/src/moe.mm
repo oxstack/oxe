@@ -20,7 +20,7 @@ struct MiniProgram {
     unsigned gemvBase=0;
     enum Gemv { Linear4, Linear6, Router, Routes, Pair, Down4, Down6,
                 DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, Argmax, ResAdd, SharedRouter, Qkv, Merge, Flash, FlashMerge, DraftRotate, DraftAttention, DraftTop, DraftTile, DraftStripes,
-                Verify45, Verify46, Verify47, Verify65, Verify66, Verify67, GemvCount };
+                Verify45, Verify46, Verify47, Verify65, Verify66, Verify67, DraftWide, GemvCount };
     unsigned linearOp(unsigned q,unsigned rows) const {
         if (rows>=5 && rows<=7) return gemvBase+(q==4 ? Verify45 : Verify65)+(rows-5);
         return gemvBase+(q==4 ? Linear4 : Linear6);
@@ -59,7 +59,7 @@ struct MiniProgram {
                     @"narrow_pair", @"narrow_down4", @"narrow_down6", @"direct_routes",
                     @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"winner", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention", @"draft_top64", @"draft_tile", @"draft_stripes",
                     @"mini_verify_4_5", @"mini_verify_4_6", @"mini_verify_4_7",
-                    @"mini_verify_6_5", @"mini_verify_6_6", @"mini_verify_6_7"]];
+                    @"mini_verify_6_5", @"mini_verify_6_6", @"mini_verify_6_7", @"draft_wide"]];
             if (names.count!=gemvBase+GemvCount) return;
         }
 #endif
@@ -75,7 +75,7 @@ struct MiniProgram {
             if (i==10 && op.maxTotalThreadsPerThreadgroup<512) return;
 #endif
 #ifdef MINI_GEMV
-            if (narrow && (i==gemvBase+Routes || i==gemvBase+Argmax || i==gemvBase+Flash) && op.maxTotalThreadsPerThreadgroup<256) return;
+            if (narrow && (i==gemvBase+Routes || i==gemvBase+Argmax || i==gemvBase+Flash || i==gemvBase+DraftWide) && op.maxTotalThreadsPerThreadgroup<256) return;
 #endif
             if (narrow && StageTimer().enabled)
                 fprintf(stderr,"Metal limits %s threads=%lu static_bytes=%lu\n",
@@ -854,10 +854,11 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 // for the independent single-row dispatches and all 16 batch widths.
 extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, size_t bytes,
                                        unsigned q, unsigned k, unsigned n,
-                                       const float *input, float *output) {
+                                       const float *input, float *output, bool draft) {
     @autoreleasepool {
         if ((q!=4 && q!=6) || !k || k%512 || k>8192 || !n || n%8 || n>130560 ||
             bytes!=size_t(k/256)*n*(q==4 ? 144 : 210) || bytes>(224ull<<20)) return false;
+        if (draft && (q!=4 || n%64)) return false;
         auto &program=mini_program(source,true);
         auto device=program.device;
         if (!program.ops || device.recommendedMaxWorkingSetSize<(16ull<<30)) return false;
@@ -867,18 +868,26 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
         auto y=[device newBufferWithLength:16*n*4 options:MTLResourceStorageModeShared];
         auto ref=[device newBufferWithLength:16*n*4 options:MTLResourceStorageModeShared];
         if (!queue || !w || !x || !y || !ref) return false;
-        for (unsigned rows=1;rows<=16;++rows) {
-            memset(y.contents,0xff,rows*n*4);
+        // For draft verification compare the two-plane result with two
+        // independent register tiles, including every partial second tile.
+        for (unsigned rows=draft ? 9 : 1;rows<=16;++rows) {
+            memset(y.contents,0xff,y.length);
             auto cmd=[queue commandBuffer];
             auto enc=[cmd computeCommandEncoder];
             if (!enc) return false;
             [enc setBuffer:w offset:0 atIndex:0];
             auto encode=[&](Buffer dst, unsigned start, unsigned width) {
-                [enc setComputePipelineState:program.ops[program.linearOp(q,width)]];
+                unsigned op=draft ? program.gemvBase+(width==8 ? MiniProgram::DraftTile : MiniProgram::DraftWide)
+                                  : program.linearOp(q,width);
+                [enc setComputePipelineState:program.ops[op]];
                 unsigned shape[]={k,n,width};
                 [enc setBuffer:x offset:start*k*4 atIndex:1];
                 [enc setBuffer:dst offset:start*n*4 atIndex:2];
                 [enc setBytes:shape length:sizeof(shape) atIndex:3];
+                if (draft && width>8) {
+                    [enc dispatchThreadgroups:MTLSizeMake(n/64,2,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+                    return;
+                }
                 unsigned groups=n%32 ? 1 : 4;
                 [enc dispatchThreadgroups:MTLSizeMake(n/(8*groups),1,1)
                     threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
@@ -886,7 +895,10 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
             if (rows==1 && n==130560) {
                 for (unsigned rep=0;rep<16;++rep) encode(ref,0,1);
             }
-            encode(ref,rows-1,1);
+            if (draft) {
+                encode(ref,0,8);
+                encode(ref,8,8);
+            } else encode(ref,rows-1,1);
             encode(y,0,rows);
             [enc endEncoding];
             [cmd commit];
@@ -894,6 +906,10 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
             if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
             if (cmd.status!=MTLCommandBufferStatusCompleted ||
                 memcmp(y.contents,ref.contents,rows*n*4)) return false;
+            if (draft) {
+                auto data=static_cast<const uint32_t *>(y.contents);
+                for (unsigned i=rows*n;i<16*n;++i) if (data[i]!=UINT32_MAX) return false;
+            }
             if (rows==1 && n==130560)
                 fprintf(stderr,"Q6_K head %.1f GB/s (18 dispatches)\n",18.*bytes/1e9/(cmd.GPUEndTime-cmd.GPUStartTime));
         }
@@ -991,11 +1007,14 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
         };
         auto linear=[&](unsigned i,Buffer src,Buffer dst,unsigned in,unsigned out,unsigned n) {
             if (!profile.begin(cmd,enc,MiniProfile::DraftProjection)) return false;
-            bool tile=n>=5 && n<=8;
-            bind(base+(tile ? MiniProgram::DraftTile : MiniProgram::Linear4),{weights[i],src,dst});
+            // Only K/V and the pending-feature projection can exceed eight rows.
+            bool wide=n>8;
+            auto op=wide ? MiniProgram::DraftWide : n>=5 ? MiniProgram::DraftTile : MiniProgram::Linear4;
+            bind(base+op,{weights[i],src,dst});
             uint32_t dims[]={in,out,n};
             [enc setBytes:dims length:sizeof(dims) atIndex:3];
-            send(out/32,1,128);
+            if (wide) send(out/64,2,256);
+            else send(out/32,1,128);
             return profile.begin(cmd,enc,MiniProfile::Other);
         };
         bind(base+MiniProgram::Embed,{s->weights});
