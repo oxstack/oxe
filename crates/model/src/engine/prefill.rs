@@ -397,7 +397,13 @@ pub fn pf_tiles() -> u32 {
     let m = std::env::var("OXE_PF_TILES")
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(PF_TILES_DEFAULT)
+        .unwrap_or_else(|| {
+            #[cfg(target_os = "linux")]
+            if sched::is_apple_silicon() {
+                return PF_TILES_DEFAULT | PF_DYN_SPLIT;
+            }
+            PF_TILES_DEFAULT
+        })
         & 0x7fff_ffff;
     PF_TILES.store(m, Relaxed);
     m

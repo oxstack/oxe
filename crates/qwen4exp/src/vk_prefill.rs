@@ -614,39 +614,7 @@ mod imp {
         bs_off_bytes: u32,
     }
 
-    #[derive(Default)]
-    #[repr(align(128))]
-    struct CacheLine<T>(T);
-
-    #[derive(Default)]
-    struct SpinBarrier {
-        count: CacheLine<AtomicU64>,
-        gen: CacheLine<AtomicU64>,
-    }
-
-    impl SpinBarrier {
-        #[inline]
-        fn wait(&self, nth: usize) {
-            if nth <= 1 {
-                return;
-            }
-            let g = self.gen.0.load(Ordering::Acquire);
-            if self.count.0.fetch_add(1, Ordering::AcqRel) as usize + 1 == nth {
-                self.count.0.store(0, Ordering::Relaxed);
-                self.gen.0.fetch_add(1, Ordering::Release);
-            } else {
-                let mut spins = 0u32;
-                while self.gen.0.load(Ordering::Acquire) == g {
-                    spins += 1;
-                    if spins < 2048 {
-                        std::hint::spin_loop();
-                    } else {
-                        std::thread::yield_now();
-                    }
-                }
-            }
-        }
-    }
+    use sched::WorkerBarrier;
 
     #[derive(Default)]
     struct MtState {
@@ -845,7 +813,7 @@ mod imp {
         linears: HashMap<String, VkLinear>,
         uploads: Vec<Arc<Upload>>,
         indices: HashMap<String, usize>,
-        bar: SpinBarrier,
+        bar: WorkerBarrier,
         mt: UnsafeCell<MtState>,
         failed: AtomicBool,
         calls: AtomicU64,
@@ -1299,7 +1267,7 @@ mod imp {
                 linears: HashMap::new(),
                 uploads: Vec::new(),
                 indices: HashMap::new(),
-                bar: SpinBarrier::default(),
+                bar: WorkerBarrier::default(),
                 mt: UnsafeCell::new(MtState::default()),
                 failed: AtomicBool::new(false),
                 calls: AtomicU64::new(0),

@@ -703,6 +703,23 @@ fn packed_widths(path: &Path, vector: bool, cache: Option<&String>) -> Result<()
             (width * runs) as f64 / elapsed.as_secs_f64()
         );
     }
+    // Replay the cached eight-row recording at a different absolute
+    // position after the timed rewind loops, including compact readback.
+    if gpu.stats().0 == 32 {
+        let suffix = &tokens[8..16];
+        let actual = gpu.greedy(suffix)?;
+        if !actual
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(oracle[8 * first.len()..].iter().map(|x| x.to_bits()))
+        {
+            return Err("shifted eight-row replay changed logits".into());
+        }
+        gpu.truncate(72);
+        if gpu.greedy_ids(suffix)? != tokens[9..=16] {
+            return Err("shifted winner replay changed tokens".into());
+        }
+    }
     Ok(())
 }
 

@@ -4223,6 +4223,27 @@ mod tsunami {
         ) -> bool;
     }
 
+    #[cfg(draft_asm)]
+    #[test]
+    fn apple_streaming_requires_explicit_opt_in() {
+        let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") else {
+            return;
+        };
+        let ids: Vec<_> = info
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key.trim() == "CPU implementer").then(|| value.trim())
+            })
+            .collect();
+        if !ids.is_empty() && ids.iter().all(|id| *id == "0x61") {
+            assert_eq!(
+                wave14_range(),
+                std::env::var("OXE_W14_RANGE").as_deref() == Ok("on")
+            );
+        }
+    }
+
     fn weights(ty: QType, k: usize, n: usize) -> (Vec<u8>, Vec<u8>) {
         let mut rng = Rng::new(321);
         let act = random_act(ty.act(), k, &mut rng);

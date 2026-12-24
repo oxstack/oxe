@@ -23,6 +23,8 @@ impl Drop for Context {
 }
 #[derive(Default, Clone)]
 struct Buffer {
+    // Exposed address of the coherent mapping, owned until device teardown.
+    mapped: Option<usize>,
     handle: vk::Buffer,
     mem: vk::DeviceMemory,
     size: u64,
@@ -33,7 +35,7 @@ pub struct PackedOptions {
     pub fp16_kv: bool,
     pub fp16_prompt: bool,
 }
-// M2 has one 32-lane subgroup per packed projection workgroup. Keep
+// Each packed projection fold belongs to one subgroup. Keep
 // each row's serial dot order, sharing only the unpacked weights.
 fn verification_rows(rows: u32, fused: bool, m2: bool) -> u32 {
     if (fused || m2) && rows <= 8 {
@@ -58,6 +60,8 @@ struct Gpu {
     queue: vk::Queue,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
+    // Two widths, each with a full-score and a compact winner recording.
+    replay: [Option<vk::CommandBuffer>; 4],
     fence: vk::Fence,
     queries: vk::QueryPool,
     period: f64,
@@ -73,7 +77,7 @@ struct Gpu {
     exportable: bool,
     cooperative: bool,
     buffers: Vec<Buffer>,
-    pipelines: HashMap<(Op, u32, bool), vk::Pipeline>,
+    pipelines: HashMap<(Op, u32, bool, bool), vk::Pipeline>,
     emit_time: Duration,
     descriptors: HashMap<(usize, usize), vk::DescriptorSet>,
 }
@@ -93,6 +97,9 @@ impl Drop for Gpu {
             d.destroy_descriptor_pool(self.sets, None);
             d.destroy_descriptor_set_layout(self.bindings, None);
             for b in &self.buffers {
+                if b.mapped.is_some() {
+                    d.unmap_memory(b.mem);
+                }
                 d.destroy_buffer(b.handle, None);
                 d.free_memory(b.mem, None);
             }
@@ -296,6 +303,7 @@ impl Gpu {
                 budget,
                 pool: Default::default(),
                 cmd: Default::default(),
+                replay: [None; 4],
                 fence: Default::default(),
                 bindings: Default::default(),
                 layout: Default::default(),
@@ -444,8 +452,10 @@ impl Gpu {
         }
         Ok(index)
     }
-    fn pipeline(&mut self, op: Op, rows: u32, narrow: bool) -> Result<vk::Pipeline> {
-        if let Some(&p) = self.pipelines.get(&(op, rows, narrow)) {
+    fn pipeline(&mut self, op: Op, rows: u32, narrow: bool, replay: bool) -> Result<vk::Pipeline> {
+        // Specialize only passes that consume the absolute position.
+        let replay = replay && op.replay_position();
+        if let Some(&p) = self.pipelines.get(&(op, rows, narrow, replay)) {
             return Ok(p);
         }
         let start = Instant::now();
@@ -456,6 +466,7 @@ impl Gpu {
             self.options.fp16_prompt,
             rows,
             narrow,
+            replay,
         );
         self.emit_time += start.elapsed();
         // SAFETY: generated compute modules use this exact four-binding ABI.
@@ -493,7 +504,7 @@ impl Gpu {
             self.compile_time += start.elapsed();
             d.destroy_shader_module(module, None);
             let p = result?;
-            self.pipelines.insert((op, rows, narrow), p);
+            self.pipelines.insert((op, rows, narrow, replay), p);
             Ok(p)
         }
     }
@@ -1188,6 +1199,16 @@ impl Resident {
             .into());
         }
         gpu.alloc(scratch, None)?;
+        // Streaming stages map scratch independently between submissions.
+        if stream.is_none() {
+            let b = &mut gpu.buffers[0];
+            // SAFETY: dedicated host-visible allocation, not previously mapped.
+            let ptr = unsafe {
+                gpu.device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+            };
+            b.mapped = Some(ptr.expose_provenance());
+        }
         gpu.alloc(cache, None)?;
         if let Some(stream) = stream.as_deref_mut() {
             // Down projections mix Q4_K and Q6_K across layers. Allocate
@@ -1474,27 +1495,64 @@ impl Resident {
         } else {
             (LOGITS, self.vocab * if all { rows } else { 1 })
         };
-        let mut out = vec![0f32; size as usize];
-        // SAFETY: sole mutable owner. The previous fence completed before mapping
+
+        // SAFETY: sole mutable owner. The previous fence completed before writing
         // IDs, and coherent logits are read only after the host barrier and fence.
         // The validated context and batch bounds cover all dispatch dimensions.
         unsafe {
             let d = g.device.clone();
             let scratch = &g.buffers[0];
-            let ptr = d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?;
+            let ptr = match scratch.mapped {
+                Some(addr) => std::ptr::with_exposed_provenance_mut(addr),
+                None => d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?,
+            };
             std::ptr::copy_nonoverlapping(
                 tokens.as_ptr(),
                 ptr.cast::<u32>().add(self.len as usize),
                 tokens.len(),
             );
-            d.unmap_memory(scratch.mem);
-            let cmd = g.cmd;
+            // Tap configuration is immutable after the first submission.
+            // Streamed, chunked and timestamped graphs always re-record.
+            let slot = (g.m2
+                && self.vocab == 166144
+                && greedy
+                && all
+                && !self.profile
+                && self.stream.is_none()
+                && matches!(rows, 1 | 8))
+            .then_some(2 * usize::from(rows == 8) + usize::from(winners));
+            if slot.is_some() {
+                // Dense only. All context positions fit exactly in f32.
+                ptr.cast::<f32>()
+                    .add(REPLAY_POSITION as usize)
+                    .write(self.len as f32);
+            }
+            if scratch.mapped.is_none() {
+                d.unmap_memory(scratch.mem);
+            }
+            let cached = slot.and_then(|i| g.replay[i]);
+            let cmd = match (slot, cached) {
+                (_, Some(cmd)) => cmd,
+                (Some(i), None) => {
+                    let cmd = d.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(g.pool)
+                            .command_buffer_count(1),
+                    )?[0];
+                    g.replay[i] = Some(cmd);
+                    cmd
+                }
+                _ => g.cmd,
+            };
             let begin = || -> Result<()> {
                 d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
                 d.begin_command_buffer(
                     cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    &vk::CommandBufferBeginInfo::default().flags(if slot.is_some() {
+                        vk::CommandBufferUsageFlags::empty()
+                    } else {
+                        vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+                    }),
                 )?;
                 Ok(())
             };
@@ -1502,18 +1560,20 @@ impl Resident {
             let host_start = profiling.then(Instant::now);
             let (queue, fence) = (g.queue, g.fence);
             let submit = |submits: &mut usize| -> Result<()> {
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    COMPUTE,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::HOST_READ)],
-                    &[],
-                    &[],
-                );
-                d.end_command_buffer(cmd)?;
+                if cached.is_none() {
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        COMPUTE,
+                        vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::HOST_READ)],
+                        &[],
+                        &[],
+                    );
+                    d.end_command_buffer(cmd)?;
+                }
                 d.reset_fences(&[fence])?;
                 let recorded = host_start.map(|t| t.elapsed());
                 d.queue_submit(
@@ -1538,6 +1598,10 @@ impl Resident {
                 }
                 Ok(())
             };
+            if cached.is_some() {
+                submit(&mut self.submits)?;
+                return self.readback(rows, offset, size);
+            }
             begin()?;
             let can_group = g.cooperative
                 && self.passes.iter().any(|p| matches!(p.op, Op::Bucket(_)))
@@ -1629,7 +1693,6 @@ impl Resident {
                             }
                             let mut op = pass.op;
                             let m2 = g.m2
-                                && greedy
                                 && !g.options.fp16_kv
                                 && !g.options.fp16_prompt
                                 && matches!(
@@ -1727,12 +1790,18 @@ impl Resident {
                                     } else {
                                         // M=1 needs fewer live weight vectors. The
                                         // multi-row path amortizes four strips.
-                                        narrow = m2 && batch == 1;
+                                        narrow = m2
+                                            && batch == 1
+                                            && (*n / split).is_multiple_of(
+                                                DECODE_SUBGROUPS * if *pair { 1 } else { 2 },
+                                            );
                                         let strips = if narrow { 2 } else { 4 };
                                         strips / if *pair { 2 } else { 1 }
                                     };
                                     (
-                                        *n / split / columns,
+                                        *n / split
+                                            / columns
+                                            / if narrow { DECODE_SUBGROUPS } else { 1 },
                                         batch / *tile,
                                         if routed { 16 } else { split },
                                     )
@@ -1760,9 +1829,20 @@ impl Resident {
                                 Op::Flash { .. } => unreachable!(),
                                 Op::Attend { heads, .. } => (*heads, count, 1),
                             };
-                            // Group independent row folds only for the packed decode shader.
-                            // A ragged width can always use the one-row oracle.
-                            let group = if greedy
+                            // Only the packed decode shader consumes a row group.
+                            // Forward may also use it on untiled dense tails.
+                            let group = if (greedy
+                                || (m2
+                                    && ny <= 8
+                                    && matches!(
+                                        op,
+                                        Op::Mat {
+                                            tile: 1,
+                                            cooperative: false,
+                                            dst: Q | K | V | G | R | H | LOGITS,
+                                            ..
+                                        }
+                                    )))
                                 && matches!(
                                     op,
                                     Op::Mat {
@@ -1775,8 +1855,12 @@ impl Resident {
                                 1
                             };
                             let ny = ny / group;
-                            let pipe = g.pipeline(op, group, narrow)?;
-                            let args = [self.len + start, skip, pass.kv];
+                            let pipe = g.pipeline(op, group, narrow, slot.is_some())?;
+                            let args = [
+                                if slot.is_some() { 0 } else { self.len + start },
+                                skip,
+                                pass.kv,
+                            ];
                             let bytes = std::slice::from_raw_parts(args.as_ptr().cast(), 12);
                             // Q, K, V and the optional attention gate consume the
                             // same norm and write disjoint regions. The barrier at
@@ -1886,15 +1970,30 @@ impl Resident {
                 );
                 self.profile = false;
             }
-            let scratch = &g.buffers[0];
-            let ptr = d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?;
+        }
+        self.readback(rows, offset, size)
+    }
+
+    // The caller has waited for the submission fence. Only publish the
+    // new context length after checking the coherent output.
+    fn readback(&mut self, rows: u32, offset: u32, size: u32) -> Result<Vec<f32>> {
+        let mut out = vec![0f32; size as usize];
+        let d = &self.gpu.device;
+        let scratch = &self.gpu.buffers[0];
+        // SAFETY: run bounds the rows and selects one of the allocated
+        // logit or winner ranges. No submission overlaps these copies.
+        unsafe {
+            let ptr = match scratch.mapped {
+                Some(addr) => std::ptr::with_exposed_provenance_mut(addr),
+                None => d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?,
+            };
             std::ptr::copy_nonoverlapping(
                 ptr.cast::<f32>().add(offset as usize),
                 out.as_mut_ptr(),
                 out.len(),
             );
             if self.tap_stride != 0 {
-                self.taps.resize(tokens.len() * self.tap_stride, 0.);
+                self.taps.resize(rows as usize * self.tap_stride, 0.);
                 // tap_layers and the one-batch limit bound this range to MIX..PANEL.
                 std::ptr::copy_nonoverlapping(
                     ptr.cast::<f32>().add(MIX as usize),
@@ -1902,7 +2001,9 @@ impl Resident {
                     self.taps.len(),
                 );
             }
-            d.unmap_memory(scratch.mem);
+            if scratch.mapped.is_none() {
+                d.unmap_memory(scratch.mem);
+            }
         }
         if !out.iter().all(|v| v.is_finite()) || out.iter().all(|v| *v == 0.) {
             return Err("invalid logits".into());
