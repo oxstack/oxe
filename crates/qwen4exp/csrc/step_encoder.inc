@@ -588,7 +588,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             // Keep adjacent four-token tiles on the same output so they
             // can reuse packed cache lines without spilling accumulators.
             unsigned tile=t->type==GGML_TYPE_BF16 ? group : std::min(group,4u);
-            if(t->type==GGML_TYPE_Q6_K && rows==6) tile=6;
+            if(t->type==GGML_TYPE_Q6_K && rows>=5 && rows<=7) tile=rows;
             bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
             const unsigned tiles=(rows+tile-1)/tile;
             bool grouped=t->type==GGML_TYPE_Q6_K && rows>=8;
@@ -601,7 +601,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             };
             StepOp op;
             if(grouped) op=StepOp::step_q6_wide;
+            else if(tile==5) op=StepOp::step_mm6_5;
             else if(tile==6) op=StepOp::step_mm6_6;
+            else if(tile==7) op=StepOp::step_mm6_7;
             else if(tile==8) op=StepOp::step_mm17_8;
             else if(tile==13) op=StepOp::step_mm17_13;
             else if(!small && t->type==GGML_TYPE_Q8_0 && rows>4) op=StepOp::step_q8_wide;

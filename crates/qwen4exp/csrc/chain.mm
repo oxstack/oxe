@@ -245,7 +245,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(step_mm40_1) X(step_mm40_16) X(step_mm40_2) X(step_mm40_25) X(step_mm40_3) X(step_mm40_4)\
     X(step_mm40_8) X(step_mm4_1) X(step_mm4_16) X(step_mm4_2) X(step_mm4_25) X(step_mm4_3)\
     X(step_mm4_4) X(step_mm4_8) X(step_mm5_1) X(step_mm5_2) X(step_mm5_3) X(step_mm5_4)\
-    X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm8_1)\
+    X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_5) X(step_mm6_6) X(step_mm6_7) X(step_mm8_1)\
     X(step_mm8_2) X(step_mm8_3) X(step_mm8_4) X(step_ple) X(step_ple_bf16) X(step_pool)\
     X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qk) X(step_qkv) X(step_pv) X(step_raise_1)\
     X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_choose_pruned) X(step_scores4)\

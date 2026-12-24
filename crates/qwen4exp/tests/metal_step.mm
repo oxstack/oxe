@@ -368,9 +368,9 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                     else if(i>2 || threads==256) [enc setBytes:dims+1 length:i==5 ? 4 : 8 atIndex:i];
                     [enc dispatchThreadgroups:MTLSizeMake(a,b,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
                 };
-                unsigned tile=fmt==6 && rows==6 ? 6 : std::min(rows,4u);
+                unsigned tile=fmt==6 && rows>=5 && rows<=7 ? rows : std::min(rows,4u);
                 unsigned tiles=(rows+tile-1)/tile;
-                unsigned channels=fmt==8 ? 4 : fmt==5 || tile<=2 ? 8 : tile==6 ? 2 : 4;
+                unsigned channels=fmt==8 ? 4 : fmt==5 || tile<=2 ? 8 : tile>4 ? 2 : 4;
                 bool grouped=fmt==6 && rows>=8;
                 NSString *name=grouped ? @"step_q6_wide" : fmt==8 && rows>4 ? @"step_q8_wide" :
                     [NSString stringWithFormat:@"step_mm%u_%u",fmt,tile];
@@ -422,12 +422,14 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 bytes[i]=i%1680<16 ? (i%2 ? 0x20 : i%256) : (i*37+11)%256;
             auto input=static_cast<float *>(x.contents);
             for(unsigned i=0;i<25*k;++i) input[i]=float(int(i%127)-63)/64;
-            for(unsigned rows=8;rows<=25;++rows) {
+            for(unsigned rows=5;rows<=25;++rows) {
                 unsigned dims[]={k,n,rows,0},tiles=(rows+3)/4;
                 auto cmd=[queue commandBuffer];
                 auto enc=[cmd computeCommandEncoder];
                 for(bool grouped:{false,true}) {
-                    auto fn=[lib newFunctionWithName:grouped ? @"step_q6_wide" : @"step_mm6_4"];
+                    bool single=grouped && rows<=7;
+                    auto fn=[lib newFunctionWithName:single ? [NSString stringWithFormat:@"step_mm6_%u",rows] :
+                        grouped ? @"step_q6_wide" : @"step_mm6_4"];
                     auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
                     assert(pipe);
                     [enc setComputePipelineState:pipe];
@@ -435,8 +437,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                     [enc setBuffer:x offset:0 atIndex:1];
                     [enc setBuffer:grouped ? actual : ref offset:0 atIndex:2];
                     [enc setBytes:dims length:16 atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(grouped ? 1 : tiles,n/4,1)
-                         threadsPerThreadgroup:MTLSizeMake(grouped ? tiles*32 : 32,1,1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(grouped ? 1 : tiles,n/(single ? 2 : 4),1)
+                         threadsPerThreadgroup:MTLSizeMake(grouped && !single ? tiles*32 : 32,1,1)];
                 }
                 [enc endEncoding];
                 memset(actual.contents,0xa5,actual.length);
@@ -447,7 +449,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 auto result=static_cast<unsigned *>(actual.contents);
                 for(unsigned i=rows*n;i<(rows+1)*n;++i) assert(result[i]==0xa5a5a5a5);
             }
-            puts("18 grouped Q6_K widths matched independent tiles");
+            puts("21 Q6_K widths matched independent tiles");
         }
         // Verify final and partial stripes, ties across SIMD groups,
         // watched logits and non-multiple-of-8192 vocabulary length.
@@ -729,6 +731,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 offsets[e]=e*4096;
                 pick[3*i]=e;
                 pick[3*i+1]=freq[e]++;
+                pick[3*i+2]=0x3f800000u; // Weight 1.0. Zero denotes a pruned route.
             }
             auto cmd=[queue commandBuffer];
             auto enc=[cmd computeCommandEncoder];
@@ -782,6 +785,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             bind(@"step_route",{scores,picks,tiles,map});
             [enc setBytes:&routes length:4 atIndex:4];
             [enc setBuffer:grid offset:0 atIndex:5];
+            float policy[]={0,0,0};
+            [enc setBytes:policy length:sizeof(policy) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(rows*32,1,1)];
             [enc endEncoding];
             [cmd commit];

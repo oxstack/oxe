@@ -100,9 +100,13 @@ WIDTHS(6)
 MM(1,5) MM(2,5) MM(3,5) MM(4,5)
 template [[host_name("step_q6_wide")]] kernel void step_mm<4,6,0,true>(
     device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
-// The common split tree has six nodes. Two output channels keep all
-// six accumulators per output resident in a single Q6_K pass.
+// Two channels per SIMD group keep five to seven rows in one Q6_K
+// pass with the same per-lane dot order as the four-row reference.
+template [[host_name("step_mm6_5")]] kernel void step_mm<5,6,2>(
+    device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 template [[host_name("step_mm6_6")]] kernel void step_mm<6,6,2>(
+    device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
+template [[host_name("step_mm6_7")]] kernel void step_mm<7,6,2>(
     device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 MM(25,6)
 // The 8192 -> 256 hyperconnection and 2048 -> 512 K/V
