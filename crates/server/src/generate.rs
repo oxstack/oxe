@@ -639,6 +639,7 @@ impl<E: Engine> Drop for DecodeGuard<'_, E> {
 impl<E: Engine> Worker<E> {
     pub(crate) fn reset_decode(&mut self) {
         let engine = &mut self.engine;
+        engine.set_prompt_replay(false);
         engine.set_greedy_request(false, FastMode::Strict);
         engine.set_distill_mode(FastMode::Strict);
         engine.set_fast_mode(FastMode::Strict);
@@ -4854,6 +4855,7 @@ impl<E: Engine> Worker<E> {
             t0,
             stats0,
             n_cached,
+            prompt_replay: greedy && n_cached == n,
             prompt_ms,
             prefill_only,
             thinking_budget: p.thinking_budget.zip(p.thinking_markers.clone()).map(
@@ -5008,6 +5010,7 @@ impl<E: Engine> Worker<E> {
                 .0
                 .engine
                 .set_greedy_request(p.sampling.temperature == 0.0, controls);
+            guard.0.engine.set_prompt_replay(run.prompt_replay);
             guard
                 .0
                 .engine
@@ -6310,6 +6313,7 @@ pub struct GenRun {
     t0: Instant,
     stats0: crate::cache::CacheStats,
     n_cached: usize,
+    prompt_replay: bool,
     prompt_ms: f64,
     prefill_only: bool,
     thinking_budget: Option<crate::thinking_budget::Budget>,

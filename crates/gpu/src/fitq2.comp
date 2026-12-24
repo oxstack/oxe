@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 // One lane decodes four consecutive K steps for a column, reusing each
 // packed weight across up to sixteen activation rows. No unpacked weight arena.
@@ -13,7 +14,12 @@ layout(binding=1,std430) readonly buffer Input {
 layout(binding=2,std430) writeonly buffer Output { int y[]; };
 layout(push_constant) uniform Panel { uint command; };
 // All tiles contain a multiple of four words, including the coarse ring.
+#if M2 && ROWS > 1
+layout(binding=0,std430) readonly buffer ScalarStream { uint words[]; };
+uint wordAt(uint i) { return words[i]; }
+#else
 uint wordAt(uint i) { return weights[i>>2][i&3]; }
+#endif
 const uint mask = 0x0f0f0f0fu;
 const uvec4 k0 = uvec4(0xA4B0A0D3u,0x56A38BFBu,0x67BC822Du,0xED744423u);
 const uvec4 k1 = uvec4(0xCA260199u,0xE0A3BAE7u,0x30541CA5u,0x6764AA37u);
@@ -74,6 +80,55 @@ uvec4 decode(uint base, uint r) {
 #endif
 }
 
+#if M2 && ROWS > 1
+// On M2 packed integer dot is emulated. Expand A8 once per workgroup
+// and unpack each q stripe once per lane. Every product and partial
+// sum is an exact integer in FP32 (128 * 128 * 42 < 2^24).
+shared vec4 activations[2*32*ROWS];
+
+void main() {
+    uint start = (command & 65535u)*16;
+    uint cols = command==0 ? width & 0x7fffffffu : (command>>16)*16;
+    uint lane = gl_GlobalInvocationID.x;
+    uint n = min(lane, cols-1);
+    uint stripes = raw!=0 ? blocks : 1;
+    uint first = gl_GlobalInvocationID.y/stripes*ROWS;
+    precise float z[ROWS];
+    [[unroll]] for (uint i=0; i<ROWS; ++i) z[i]=0.;
+    for (uint b=gl_GlobalInvocationID.y%stripes; b<blocks; b+=stripes) {
+        uint bank = (b & 1u)*32*ROWS;
+        for (uint i=gl_LocalInvocationIndex; i<32*ROWS; i+=128) {
+            int x = data[total+((first+i/32)*blocks+b)*34+2+i%32];
+            activations[bank+i] = vec4(ivec4(x<<24,x<<16,x<<8,x)>>24);
+        }
+        barrier();
+        vec4 acc[ROWS];
+        [[unroll]] for (uint i=0; i<ROWS; ++i) acc[i]=vec4(0);
+        for (uint j=0; j<8; ++j) {
+            uint tile = (8*b+j)*(cols/16)+n/16;
+            uvec4 q = decode(tile*28,n%16);
+            [[unroll]] for (uint v=0; v<4; ++v) {
+                vec4 w = vec4((uvec4(q[v]) >> uvec4(0,8,16,24)) & 255u);
+                [[unroll]] for (uint i=0; i<ROWS; ++i)
+                    acc[i] = fma(w,activations[bank+i*32+j*4+v],acc[i]);
+            }
+        }
+        [[unroll]] for (uint i=0; i<ROWS; ++i) {
+            uint mb = (first+i)*blocks+b;
+            int r = 2*int(dot(acc[i],vec4(1)))-42*data[total+mb*34];
+            if (raw==0) z[i] += (intBitsToFloat(data[total+mb*34+1])*0.5)*float(r);
+            else if (lane<cols && first+i<rows) y[mb*cols+n]=r;
+        }
+    }
+    if (lane<cols && raw==0) {
+        [[unroll]] for (uint i=0; i<ROWS; ++i) {
+            precise float value = intBitsToFloat(data[start+n])*unit*z[i];
+            if (first+i<rows) y[(first+i)*cols+n]=floatBitsToInt(value);
+        }
+    }
+}
+
+#else
 #if ROWS >= 6
 // Alternate two banks so loading the next contiguous activation stripes
 // cannot overwrite a slower lane's current block. The intervening barrier
@@ -248,3 +303,4 @@ void main() {
         y[(first+i)*cols+n] = floatBitsToInt(value);
     }
 }
+#endif

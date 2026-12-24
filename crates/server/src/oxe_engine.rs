@@ -111,6 +111,7 @@ pub struct OxeEngine {
     copy_budget: usize,
     /// Row budget for greedy Nanbeige workspace copies, zero for strict.
     copy_rows: usize,
+    prefer_workspace: bool,
     /// End of a fully accepted workspace burst in this request.
     copy_end: Option<usize>,
     copy_horizon: model::dflash::CopyHorizon,
@@ -898,6 +899,7 @@ impl OxeEngine {
             turbo_copy: None,
             copy_budget: 64,
             copy_rows: 0,
+            prefer_workspace: false,
             copy_end: None,
             copy_horizon: Default::default(),
             logit_pool: Default::default(),
@@ -1705,6 +1707,15 @@ fn try_workspace_sam_bypass(
     let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
     let tail_len = build_workspace_sam_tail(live_sam.tokens(), anchor, &mut tail_buf);
     scope.try_draft_min_avail(&tail_buf[..tail_len], 6, 4, max_draft, out)
+}
+
+fn prefer_workspace_replay(
+    replay: bool,
+    dense: bool,
+    pos: usize,
+    m2: impl FnOnce() -> bool,
+) -> bool {
+    replay && dense && pos < 256 && m2()
 }
 
 fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::FastModeV2Config {
@@ -3645,16 +3656,38 @@ impl Engine for OxeEngine {
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
+    fn set_prompt_replay(&mut self, replay: bool) {
+        static M2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.prefer_workspace = prefer_workspace_replay(
+            replay,
+            self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify),
+            self.eng.pos(),
+            || {
+                cfg!(target_os = "linux")
+                    && *M2.get_or_init(|| {
+                        std::fs::read("/proc/device-tree/compatible")
+                            .is_ok_and(|v| v.split(|&b| b == 0).any(|s| s == b"apple,t8112"))
+                    })
+            },
+        );
+    }
     fn set_copy_budget(&mut self, rows: usize) {
         self.copy_budget = rows.clamp(1, 64);
     }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
-        if request.is_turbo() {
+        // Short Nanbeige edits can already have a complete workspace
+        // continuation. Keep the ordinary SAM priority before opening
+        // an expanding live-copy window on Apple Linux.
+        if request.is_turbo() && !self.prefer_workspace {
             self.turbo_copy.get_or_insert_default();
         } else {
             self.turbo_copy = None;
         }
-        self.copy_rows = if request.is_fast() { 64 } else { 0 };
+        self.copy_rows = if request.is_fast() && !self.prefer_workspace {
+            64
+        } else {
+            0
+        };
         let mode = if copy { FastMode::Strict } else { request };
         self.set_decode_mode(mode);
         if let Some(a) = &mut self.advisory {
@@ -5531,6 +5564,15 @@ HugePages_Total:       0
     }
 
     #[test]
+    fn short_dense_replay_only_on_m2() {
+        assert!(prefer_workspace_replay(true, true, 69, || true));
+        assert!(!prefer_workspace_replay(false, true, 69, || true));
+        assert!(!prefer_workspace_replay(true, false, 69, || true));
+        assert!(!prefer_workspace_replay(true, true, 256, || true));
+        assert!(!prefer_workspace_replay(true, true, 69, || false));
+    }
+
+    #[test]
     fn nanbeige_decode_only_caps_draft_vocabulary() {
         use crate::engine::FastConfig;
         for (cfg, cap) in [
@@ -5855,6 +5897,7 @@ mod tests_sampled_tree;
 
 impl OxeEngine {
     fn clear_copy_state(&mut self) {
+        self.prefer_workspace = false;
         self.turbo_copy = None;
         self.copy_rows = 0;
         self.copy_end = None;

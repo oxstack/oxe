@@ -425,6 +425,8 @@ pub trait Engine: Send + 'static {
     fn prepare_decode(&self, _mode: FastMode) -> Result<()> {
         Ok(())
     }
+    /// Request-local hint for proposal selection on a fully cached greedy turn.
+    fn set_prompt_replay(&mut self, _replay: bool) {}
     /// Remaining decode and context allowance including the anchor.
     fn set_copy_budget(&mut self, _rows: usize) {}
     /// Copy probes tighten verification without changing the request identity.
