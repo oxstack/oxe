@@ -630,14 +630,17 @@ fn reference_rgb(img: &RgbaImage) -> Rgb {
 }
 // sRGB / D65 CIELAB. Apply a single colour offset measured outside the changed core.
 fn lab(p: &[u8]) -> [f32; 3] {
-    let [r, g, b] = [p[0], p[1], p[2]].map(|v| {
-        let x = v as f32 / 255.;
-        if x <= 0.04045 {
-            x / 12.92
-        } else {
-            ((x + 0.055) / 1.055).powf(2.4)
-        }
+    static LINEAR: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|v| {
+            let x = v as f32 / 255.;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        })
     });
+    let [r, g, b] = [p[0], p[1], p[2]].map(|v| LINEAR[v as usize]);
     let [x, y, z] = [
         (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047,
         0.2126729 * r + 0.7151522 * g + 0.072175 * b,
@@ -667,16 +670,66 @@ fn srgb([l, a, b]: [f32; 3]) -> [u8; 3] {
         -0.969266 * x + 1.8760108 * y + 0.041556 * z,
         0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
     ]
-    .map(|v| {
-        let x = if v <= 0.0031308 {
-            12.92 * v
-        } else {
-            1.055 * v.powf(1. / 2.4) - 0.055
-        };
-        (255. * x).round_ties_even() as u8
-    })
+    .map(encoded)
 }
-fn match_shade(rgb: &mut [u8], src: &RgbaImage, dist: &[f32]) {
+
+fn transfer(v: f32) -> u8 {
+    let x = if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1. / 2.4) - 0.055
+    };
+    (255. * x).round_ties_even() as u8
+}
+
+// Find the first positive f32 that rounds up to each code using the
+// original transfer function (including round-to-even at the boundary).
+fn encoded(v: f32) -> u8 {
+    static CUT: std::sync::LazyLock<[f32; 255]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|code| {
+            let (mut lo, mut hi) = (0, 1f32.to_bits());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if transfer(f32::from_bits(mid)) as usize > code {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            f32::from_bits(lo)
+        })
+    });
+    CUT.partition_point(|&edge| edge <= v) as u8
+}
+
+fn bands<T: Send>(
+    pool: Option<&dyn sched::Team>,
+    data: &mut [T],
+    stride: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let Some(team) = pool.filter(|t| t.nthreads() > 1 && data.len() / stride >= 256) else {
+        f(0, data);
+        return;
+    };
+    let rows = (data.len() / stride).div_ceil(team.nthreads()).max(128);
+    let chunks: Vec<_> = data
+        .chunks_mut(rows * stride)
+        .map(std::sync::Mutex::new)
+        .collect();
+    team.run_job(&|ctx| {
+        if let Some(chunk) = chunks.get(ctx.tid) {
+            f(ctx.tid * rows, &mut chunk.lock().unwrap());
+        }
+    });
+}
+fn match_shade(
+    rgb: &mut [u8],
+    src: &RgbaImage,
+    dist: &[f32],
+    w: usize,
+    pool: Option<&dyn sched::Team>,
+) {
     let mut sum = [0f64; 3];
     let mut count = 0;
     for (i, &r) in dist.iter().enumerate() {
@@ -691,73 +744,103 @@ fn match_shade(rgb: &mut [u8], src: &RgbaImage, dist: &[f32]) {
     }
     if count > 50 {
         let offset = sum.map(|v| (v / count as f64) as f32);
-        for (p, &r) in rgb.chunks_mut(3).zip(dist) {
-            if r < 60. {
-                let mut color = lab(p);
-                for j in 0..3 {
-                    color[j] += offset[j]
+        bands(pool, rgb, 3 * w, |row, rgb| {
+            for (p, &r) in rgb.chunks_mut(3).zip(&dist[row * w..]) {
+                if r < 60. {
+                    let mut color = lab(p);
+                    for j in 0..3 {
+                        color[j] += offset[j]
+                    }
+                    p.copy_from_slice(&srgb(color))
                 }
-                p.copy_from_slice(&srgb(color))
+            }
+        });
+    }
+}
+fn chamfer(dist: &mut [f32], w: usize, h: usize) {
+    for dir in [1isize, -1] {
+        for k in 0..dist.len() {
+            let i = if dir > 0 { k } else { dist.len() - 1 - k };
+            for (dx, dy, c) in [
+                (-1, 0, 1.),
+                (0, -1, 1.),
+                (-1, -1, 1.4),
+                (1, -1, 1.4),
+                (-2, -1, 2.1969),
+                (2, -1, 2.1969),
+                (-1, -2, 2.1969),
+                (1, -2, 2.1969),
+            ] {
+                let x = (i % w) as isize + dir * dx;
+                let y = (i / w) as isize + dir * dy;
+                if x >= 0 && x < w as isize && y >= 0 && y < h as isize {
+                    dist[i] = dist[i].min(dist[y as usize * w + x as usize] + c)
+                }
             }
         }
     }
 }
 
-/// Feather changed regions, then apply the independent API protection mask.
-fn restore(out: &mut Rgb, src: &RgbaImage, mask: Option<&RgbaImage>, snap: bool) {
+fn restore(
+    out: &mut Rgb,
+    src: &RgbaImage,
+    mask: Option<&RgbaImage>,
+    snap: bool,
+    pool: Option<&dyn sched::Team>,
+) {
     let (w, h) = (out.width, out.height);
     let mut dist = vec![0f32; w * h];
     if snap {
-        let delta = image::ImageBuffer::<image::Luma<f32>, Vec<f32>>::from_fn(
-            w as u32,
-            h as u32,
-            |x, y| {
-                let i = (y as usize * w + x as usize) * 3;
-                let sum: u16 = out.data[i..i + 3]
-                    .iter()
-                    .zip(src[(x, y)].0)
-                    .map(|(&a, b)| a.abs_diff(b) as u16)
-                    .sum();
-                image::Luma([sum as f32 / 765.])
-            },
-        );
-        let blur = image::imageops::blur(&delta, 8.);
-        for (i, p) in blur.into_raw().into_iter().enumerate() {
-            if p < 15. / 255. && mask.is_none_or(|m| m.as_raw()[i * 4 + 3] >= 128) {
-                dist[i] = 60.
+        bands(pool, &mut dist, w, |row, band| {
+            // Each vertical pixel costs at least 1 and distance saturates
+            // at 60. Include the Gaussian radius outside that halo too.
+            let end = row + band.len() / w;
+            let top = row.saturating_sub(60);
+            let bottom = (end + 60).min(h);
+            let start = top.saturating_sub(26);
+            let stop = (bottom + 26).min(h);
+            let delta = image::ImageBuffer::<image::Luma<f32>, Vec<f32>>::from_fn(
+                w as u32,
+                (stop - start) as u32,
+                |x, y| {
+                    let i = (start + y as usize) * w + x as usize;
+                    let sum: u16 = out.data[3 * i..3 * i + 3]
+                        .iter()
+                        .zip(&src.as_raw()[4 * i..])
+                        .map(|(&a, &b)| a.abs_diff(b) as u16)
+                        .sum();
+                    image::Luma([sum as f32 / 765.])
+                },
+            );
+            let mut blur = image::imageops::blur(&delta, 8.).into_raw();
+            drop(delta);
+            let local = &mut blur[(top - start) * w..(bottom - start) * w];
+            for (j, p) in local.iter_mut().enumerate() {
+                let i = top * w + j;
+                *p = if *p < 15. / 255. && mask.is_none_or(|m| m.as_raw()[4 * i + 3] >= 128) {
+                    60.
+                } else {
+                    0.
+                };
+            }
+            chamfer(local, w, bottom - top);
+            band.copy_from_slice(&local[(row - top) * w..(end - top) * w]);
+        });
+        match_shade(&mut out.data, src, &dist, w, pool);
+    }
+    bands(pool, &mut out.data, 3 * w, |row, rgb| {
+        for (i, p) in rgb.chunks_mut(3).enumerate() {
+            let i = i + row * w;
+            let a = 1. - dist[i] / 60.;
+            let weight = a
+                * a
+                * (3. - 2. * a)
+                * (1. - mask.map_or(0., |m| m.as_raw()[4 * i + 3] as f32 / 255.));
+            for (v, &original) in p.iter_mut().zip(&src.as_raw()[i * 4..]) {
+                *v = (original as f32 + weight * (*v as f32 - original as f32)) as u8
             }
         }
-        for dir in [1isize, -1] {
-            for k in 0..dist.len() {
-                let i = if dir > 0 { k } else { dist.len() - 1 - k };
-                for (dx, dy, c) in [
-                    (-1, 0, 1.),
-                    (0, -1, 1.),
-                    (-1, -1, 1.4),
-                    (1, -1, 1.4),
-                    (-2, -1, 2.1969),
-                    (2, -1, 2.1969),
-                    (-1, -2, 2.1969),
-                    (1, -2, 2.1969),
-                ] {
-                    let x = (i % w) as isize + dir * dx;
-                    let y = (i / w) as isize + dir * dy;
-                    if x >= 0 && x < w as isize && y >= 0 && y < h as isize {
-                        dist[i] = dist[i].min(dist[y as usize * w + x as usize] + c)
-                    }
-                }
-            }
-        }
-        match_shade(&mut out.data, src, &dist);
-    }
-    for (i, p) in out.data.chunks_mut(3).enumerate() {
-        let a = 1. - dist[i] / 60.;
-        let weight =
-            a * a * (3. - 2. * a) * (1. - mask.map_or(0., |m| m.as_raw()[4 * i + 3] as f32 / 255.));
-        for (v, &original) in p.iter_mut().zip(&src.as_raw()[i * 4..]) {
-            *v = (original as f32 + weight * (*v as f32 - original as f32)) as u8
-        }
-    }
+    });
 }
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1000,6 +1083,39 @@ impl Job {
         mode: &str,
         cancel: &std::sync::Arc<AtomicBool>,
         stages: &mut Stages,
+    ) -> Result<Value> {
+        self.render(manifest, mode, cancel, stages, None)
+    }
+
+    /// Local single-image hop. Move the encoder buffer directly to the
+    /// caller, avoiding JSON, base64 and a second PNG allocation.
+    pub fn run_png(
+        &self,
+        manifest: &Manifest,
+        mode: &str,
+        cancel: &std::sync::Arc<AtomicBool>,
+    ) -> Result<Vec<u8>> {
+        if self.n != 1 {
+            return Err("expected one image".into());
+        }
+        let mut png = Vec::new();
+        self.render(
+            manifest,
+            mode,
+            cancel,
+            &mut Stages::default(),
+            Some(&mut png),
+        )?;
+        Ok(png)
+    }
+
+    fn render(
+        &self,
+        manifest: &Manifest,
+        mode: &str,
+        cancel: &std::sync::Arc<AtomicBool>,
+        stages: &mut Stages,
+        mut raw: Option<&mut Vec<u8>>,
     ) -> Result<Value> {
         self.validate(manifest, mode)?;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
@@ -1756,8 +1872,8 @@ impl Job {
                         {
                             return Err("selective Klein requires 80 resident W8A8 projections and no CPU split".into());
                         }
-                        if !metal && mode == "turbo" && steps == 3 {
-                            model.enable_first_block_cache();
+                        if !metal {
+                            model.temporal_cache(mode, steps);
                         }
                         let load_ms = load.elapsed().as_secs_f64() * 1000.;
                         let sampling = std::time::Instant::now();
@@ -1772,6 +1888,7 @@ impl Job {
                         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
                         let result = sample(&mut model)?;
                         let sample_ms = sampling.elapsed().as_secs_f64() * 1000.;
+                        skips += model.temporal_hits();
                         if let Some(stats) = model.npu_stats() {
                             eprintln!(
                                 "klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.6} reserve_s={:.6} slots={} last_step_calls={} dsp_us={}",
@@ -1987,18 +2104,40 @@ impl Job {
                 rgb = geometry::resize(rgb, self.output.delivered);
             }
             if let Some(src) = &original {
-                restore(&mut rgb, src, mask.as_ref(), self.snapback)
+                if stages.pool.is_none() && rgb.height >= 256 {
+                    let mut cpus =
+                        sched::placement::cluster_strided_cpus(&sched::online_allowed_cpus());
+                    cpus.truncate(threads);
+                    if cpus.len() > 1 {
+                        stages.pool =
+                            sched::DetachedPool::new(&cpus, std::time::Duration::ZERO).ok();
+                    }
+                }
+                restore(
+                    &mut rgb,
+                    src,
+                    mask.as_ref(),
+                    self.snapback,
+                    stages.pool.as_ref().map(|p| p as &dyn sched::Team),
+                )
             }
             self.stage("encoding");
             let png = std::time::Instant::now();
-            data.push(json!({"b64_json":STANDARD.encode(image_vae::png::encode_png(&rgb)?)}));
+            let encoded = image_vae::png::encode_png(&rgb)?;
+            if let Some(dst) = raw.take() {
+                *dst = encoded;
+                return Ok(Value::Null);
+            }
+            let mut entry = serde_json::Map::new();
+            entry.insert("b64_json".into(), Value::String(STANDARD.encode(encoded)));
+            data.push(Value::Object(entry));
             png_time += png.elapsed();
             profile_time("png", png);
         }
         let png_ms = png_time.as_secs_f64() * 1000.;
         let mut response = json!({
             "created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
-            "data":data,
+            "data":null,
             "oxe":{
                 "width":self.output.delivered.0, "height":self.output.delivered.1,
                 "mode":mode, "seed":self.seed, "steps":steps,
@@ -2012,16 +2151,32 @@ impl Job {
                 "frozen_patches":frozen, "last_relative_l1":drift, "snapback":self.snapback
             }
         });
+        response["data"] = Value::Array(data);
         self.annotate(&mut response);
         Ok(response)
     }
 }
 
 pub fn first_png(bytes: &[u8]) -> Result<Vec<u8>> {
-    let result: Value = serde_json::from_slice(bytes).map_err(|_| "invalid image response")?;
+    // Borrow unescaped base64 directly from the wire. Skip metadata
+    // without constructing a second owned JSON tree.
+    #[derive(Deserialize)]
+    struct Response<'a> {
+        #[serde(borrow)]
+        data: Vec<Entry<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Entry<'a> {
+        #[serde(borrow)]
+        b64_json: Option<std::borrow::Cow<'a, str>>,
+    }
+    let result: Response<'_> =
+        serde_json::from_slice(bytes).map_err(|_| "invalid image response")?;
     let png = file(
-        result["data"][0]["b64_json"]
-            .as_str()
+        result
+            .data
+            .first()
+            .and_then(|e| e.b64_json.as_deref())
             .ok_or("missing image")?,
     )?;
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -2039,7 +2194,7 @@ fn snapback_mask_is_absolute() {
     let src = RgbaImage::from_pixel(128, 128, image::Rgba([1, 2, 3, 255]));
     let mut mask = src.clone();
     mask[(64, 64)][3] = 0;
-    restore(&mut rgb, &src, Some(&mask), true);
+    restore(&mut rgb, &src, Some(&mask), true, None);
     for (i, p) in rgb.data.chunks(3).enumerate() {
         if i == 64 * 128 + 64 {
             assert_eq!(p, [240; 3])
@@ -2370,5 +2525,219 @@ fn intermediate_decodes_are_opt_in() {
             });
         }
         assert_eq!(calls, expected)
+    }
+}
+
+#[cfg(test)]
+mod photon_tests {
+    use super::*;
+    #[test]
+    fn transfer_codes() {
+        for i in 0..=65536 {
+            let v = i as f32 / 65536.;
+            assert_eq!(encoded(v), transfer(v));
+        }
+    }
+    #[cfg(debug_assertions)]
+    #[test]
+    fn png_hop_matches_wire() {
+        let job = parse(
+            "application/json",
+            br#"{"model":"art","prompt":"x","size":"256x256","seed":23,"steps":1}"#,
+            false,
+        )
+        .unwrap();
+        let cancel = Default::default();
+        let wire = job.run(&Manifest::Test, "strict", &cancel).unwrap();
+        let raw = job.run_png(&Manifest::Test, "strict", &cancel).unwrap();
+        assert_eq!(raw, first_png(&serde_json::to_vec(&wire).unwrap()).unwrap());
+    }
+
+    fn compare(w: usize, h: usize) {
+        let cpus = sched::online_allowed_cpus();
+        let pool = sched::DetachedPool::new(&cpus[..cpus.len().min(8)], std::time::Duration::ZERO)
+            .unwrap();
+        let src = RgbaImage::from_fn(w as u32, h as u32, |x, y| {
+            image::Rgba([x as u8, y as u8, (x + y) as u8, 255])
+        });
+        let mask = RgbaImage::from_fn(w as u32, h as u32, |x, y| {
+            image::Rgba([0, 0, 0, if (x + 2 * y) % 391 < 12 { 0 } else { 210 }])
+        });
+        let mut serial = reference_rgb(&src);
+        for (i, p) in serial.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            p[0] = p[0].saturating_add(4);
+            if (i / w + i % w) % 270 < 72 {
+                p[1] = 255 - p[1];
+            }
+        }
+        let mut parallel = Rgb {
+            width: w,
+            height: h,
+            data: serial.data.clone(),
+        };
+        let now = std::time::Instant::now();
+        baseline::restore(&mut serial, &src, Some(&mask), true);
+        let elapsed = now.elapsed();
+        let now = std::time::Instant::now();
+        restore(&mut parallel, &src, Some(&mask), true, Some(&pool));
+        eprintln!("{w}x{h} serial={elapsed:?} parallel={:?}", now.elapsed());
+        let max = parallel
+            .data
+            .iter()
+            .zip(&serial.data)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert_eq!(max, 0);
+    }
+    #[test]
+    fn uneven_bands() {
+        compare(329, 519);
+    }
+    #[test]
+    #[ignore = "release timing"]
+    fn restore_benchmark() {
+        compare(2048, 1080);
+        compare(3840, 2160);
+    }
+    mod baseline {
+        use super::*;
+        fn lab(p: &[u8]) -> [f32; 3] {
+            let [r, g, b] = [p[0], p[1], p[2]].map(|v| {
+                let x = v as f32 / 255.;
+                if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            let [x, y, z] = [
+                (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047,
+                0.2126729 * r + 0.7151522 * g + 0.072175 * b,
+                (0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883,
+            ]
+            .map(|x| {
+                if x > 0.008856 {
+                    x.cbrt()
+                } else {
+                    7.787 * x + 16. / 116.
+                }
+            });
+            [116. * y - 16., 500. * (x - y), 200. * (y - z)]
+        }
+        fn srgb([l, a, b]: [f32; 3]) -> [u8; 3] {
+            let t = (l + 16.) / 116.;
+            let [x, y, z] = [t + a / 500., t, t - b / 200.].map(|v| {
+                if v > 6. / 29. {
+                    v * v * v
+                } else {
+                    (v - 16. / 116.) / 7.787
+                }
+            });
+            let (x, z) = (x * 0.95047, z * 1.08883);
+            [
+                3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+                -0.969266 * x + 1.8760108 * y + 0.041556 * z,
+                0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
+            ]
+            .map(|v| {
+                let x = if v <= 0.0031308 {
+                    12.92 * v
+                } else {
+                    1.055 * v.powf(1. / 2.4) - 0.055
+                };
+                (255. * x).round_ties_even() as u8
+            })
+        }
+        fn match_shade(rgb: &mut [u8], src: &RgbaImage, dist: &[f32]) {
+            let mut sum = [0f64; 3];
+            let mut count = 0;
+            for (i, &r) in dist.iter().enumerate() {
+                if r > 0. && r < 60. {
+                    let a = lab(&src.as_raw()[4 * i..]);
+                    let b = lab(&rgb[3 * i..]);
+                    for j in 0..3 {
+                        sum[j] += f64::from(a[j] - b[j])
+                    }
+                    count += 1;
+                }
+            }
+            if count > 50 {
+                let offset = sum.map(|v| (v / count as f64) as f32);
+                for (p, &r) in rgb.chunks_mut(3).zip(dist) {
+                    if r < 60. {
+                        let mut color = lab(p);
+                        for j in 0..3 {
+                            color[j] += offset[j]
+                        }
+                        p.copy_from_slice(&srgb(color))
+                    }
+                }
+            }
+        }
+
+        /// Feather changed regions, then apply the independent API protection mask.
+        pub(super) fn restore(
+            out: &mut Rgb,
+            src: &RgbaImage,
+            mask: Option<&RgbaImage>,
+            snap: bool,
+        ) {
+            let (w, h) = (out.width, out.height);
+            let mut dist = vec![0f32; w * h];
+            if snap {
+                let delta = image::ImageBuffer::<image::Luma<f32>, Vec<f32>>::from_fn(
+                    w as u32,
+                    h as u32,
+                    |x, y| {
+                        let i = (y as usize * w + x as usize) * 3;
+                        let sum: u16 = out.data[i..i + 3]
+                            .iter()
+                            .zip(src[(x, y)].0)
+                            .map(|(&a, b)| a.abs_diff(b) as u16)
+                            .sum();
+                        image::Luma([sum as f32 / 765.])
+                    },
+                );
+                let blur = image::imageops::blur(&delta, 8.);
+                for (i, p) in blur.into_raw().into_iter().enumerate() {
+                    if p < 15. / 255. && mask.is_none_or(|m| m.as_raw()[i * 4 + 3] >= 128) {
+                        dist[i] = 60.
+                    }
+                }
+                for dir in [1isize, -1] {
+                    for k in 0..dist.len() {
+                        let i = if dir > 0 { k } else { dist.len() - 1 - k };
+                        for (dx, dy, c) in [
+                            (-1, 0, 1.),
+                            (0, -1, 1.),
+                            (-1, -1, 1.4),
+                            (1, -1, 1.4),
+                            (-2, -1, 2.1969),
+                            (2, -1, 2.1969),
+                            (-1, -2, 2.1969),
+                            (1, -2, 2.1969),
+                        ] {
+                            let x = (i % w) as isize + dir * dx;
+                            let y = (i / w) as isize + dir * dy;
+                            if x >= 0 && x < w as isize && y >= 0 && y < h as isize {
+                                dist[i] = dist[i].min(dist[y as usize * w + x as usize] + c)
+                            }
+                        }
+                    }
+                }
+                match_shade(&mut out.data, src, &dist);
+            }
+            for (i, p) in out.data.chunks_mut(3).enumerate() {
+                let a = 1. - dist[i] / 60.;
+                let weight = a
+                    * a
+                    * (3. - 2. * a)
+                    * (1. - mask.map_or(0., |m| m.as_raw()[4 * i + 3] as f32 / 255.));
+                for (v, &original) in p.iter_mut().zip(&src.as_raw()[i * 4..]) {
+                    *v = (original as f32 + weight * (*v as f32 - original as f32)) as u8
+                }
+            }
+        }
     }
 }

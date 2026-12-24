@@ -648,6 +648,22 @@ fn wide(
     y.truncate(n * o);
     Ok(y)
 }
+/// Relative probe displacement. Accumulate in f64 so a finite f32
+/// activation cannot overflow the norm. Zero energy fails closed.
+pub(crate) fn relative_l2(old: &[f32], new: &[f32]) -> f64 {
+    if old.len() != new.len() {
+        return f64::INFINITY;
+    }
+    let (mut energy, mut diff) = (0., 0.);
+    for (&a, &b) in old.iter().zip(new) {
+        let a = f64::from(a);
+        let d = f64::from(b) - a;
+        energy += a * a;
+        diff += d * d;
+    }
+    (diff / energy).sqrt()
+}
+
 /// Three full evaluations, on actual scheduler times. Predictions never enter history.
 #[derive(Default)]
 pub struct Cache {
@@ -756,7 +772,11 @@ impl Cache {
 
     fn verify(&mut self, x: &mut [f32], t: f32, limit: f32, ctx: &Context) -> bool {
         if self.probe.len() == x.len() && !self.refresh && limit > 0. {
-            let pred = if self.short_schedule {
+            let stable = relative_l2(&self.probe, x) < f64::from(limit);
+            let pred = if !stable {
+                self.rejected += 1;
+                None
+            } else if self.short_schedule || self.history.len() == 2 {
                 self.linear_forecast(t)
             } else {
                 self.forecast(t)
