@@ -97,6 +97,8 @@ pub struct OxeEngine {
     copy_rows: usize,
     /// End of a fully accepted workspace burst in this request.
     copy_end: Option<usize>,
+    copy_horizon: model::dflash::CopyHorizon,
+    logit_pool: crate::engine::LogitPool,
     /// `(pos0, committed_count)` when the last speculative step ran via `OxeEngine`'s cross-turn
     /// `WorkspaceSam` bypass (so `spec_rewind` rewinds target + draft state cleanly).
     ws_last_step: Option<(usize, usize)>,
@@ -866,6 +868,8 @@ impl OxeEngine {
             indent_table,
             copy_rows: 0,
             copy_end: None,
+            copy_horizon: Default::default(),
+            logit_pool: Default::default(),
             ws_last_step: None,
             #[cfg(test)]
             sampled_tree_steps: 0,
@@ -1655,7 +1659,10 @@ fn try_workspace_sam_bypass(
 }
 
 fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::FastModeV2Config {
+    let cascade = cfg.loop1_cascade && !cfg.loop1_deferred;
     model::engine::FastModeV2Config {
+        turbo_decode: cascade && cfg.turbo,
+        fast_loop1_cascade: cascade,
         fast_vocab_cap: match cfg.fast_vocab_cap {
             0 if !cfg.turbo => 32_768,
             cap => cap,
@@ -1889,26 +1896,39 @@ impl OxeEngine {
                 d.depth.min(max_verify.saturating_sub(1))
             };
             let live_min_match = model::dflash::SAM_MIN_MATCH;
-            // Widen only after a full ordinary burst, while the workspace
-            // still matches at least 32 tokens. A rejection or gap ends it.
-            let rows = self.copy_rows.min(self.eng.n_ctx.saturating_sub(p));
+            // Grow after complete hits. A position gap resets the window.
             let locked = self.copy_end.take() == Some(p);
-            let burst = greedy
-                && locked
-                && !adaptive
+            let ramp = greedy
+                && self.copy_rows > 0
                 && d.short_dense_verify
+                && !adaptive
+                && triple.is_none();
+            if !locked {
+                self.copy_horizon = Default::default();
+            }
+            let rows = self
+                .copy_rows
+                .min(self.eng.n_ctx.saturating_sub(p))
+                .min(self.copy_horizon.width());
+            let sam_k_max = if ramp {
+                sam_k_max.min(self.copy_horizon.width() - 1)
+            } else {
+                sam_k_max
+            };
+            let wide = ramp
+                && locked
                 && d.depth >= single_cap
                 && d.sam.len() == p
-                && rows > 32
-                && cfg!(target_os = "linux")
-                && wide_workspace_copy(
+                && rows > 16
+                && cfg!(target_os = "linux");
+            let burst =
+                wide && wide_workspace_copy(
                     d.sam.tokens(),
                     self.sam_scope.as_ref(),
                     token,
                     rows - 1,
                     &mut self.ws_sam_draft_buf,
-                )
-                && self.ws_sam_draft_buf.len() >= 32;
+                ) && self.ws_sam_draft_buf.len() >= 16;
             let Some((copy_src, match_len)) = (if burst {
                 Some((model::dflash::LinearCopySource::WorkspaceSam, 32))
             } else if let Some(block) = triple {
@@ -1928,9 +1948,23 @@ impl OxeEngine {
                     self.sam_scope.as_ref(),
                     &self.indent_table,
                     token,
-                    sam_k_max,
+                    if wide { rows - 1 } else { sam_k_max },
                     &mut self.ws_sam_draft_buf,
                 )
+                .or_else(|| {
+                    if !ramp || d.sam.len() != p {
+                        return None;
+                    }
+                    let mut tail = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
+                    let len = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail);
+                    let (ml, v) = self.sam_scope.as_ref()?.edit_hint(
+                        &self.lexicon,
+                        &tail[..len],
+                        if wide { rows - 1 } else { sam_k_max },
+                    )?;
+                    self.ws_sam_draft_buf = v;
+                    Some((model::dflash::LinearCopySource::ReanchoredSam, ml))
+                })
             }) else {
                 return false;
             };
@@ -1953,7 +1987,7 @@ impl OxeEngine {
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             let mut g = [u32::MAX; 64];
-            let packed = if burst {
+            let packed = if wide && n > 16 {
                 self.eng.verify_nanbeige_copy(vteam, &vt[..n])
             } else {
                 None
@@ -2059,9 +2093,9 @@ impl OxeEngine {
             s.tokens_out += (a + 1) as u64;
             s.verify_s += (t2 - t1).as_secs_f64();
             s.inject_s += (t3 - t2).as_secs_f64();
-            if greedy && rows > 0 && d.short_dense_verify && a == k && n >= model::engine::MAX_LANES
-            {
-                self.copy_end = Some(p + n);
+            if ramp {
+                self.copy_horizon.observe(n, a);
+                self.copy_end = Some(p + a + 1);
             }
             self.ws_last_step = Some((p, a + 1));
             self.observe_sam_scope(&vt[..=a]);
@@ -3524,16 +3558,10 @@ impl Engine for OxeEngine {
         self.sam_scope = scope;
     }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
-        self.copy_rows = if request.is_turbo() {
-            64
-        } else if request.is_fast() {
-            48
-        } else {
-            0
-        };
+        self.copy_rows = if request.is_fast() { 64 } else { 0 };
         let mode = if copy { FastMode::Strict } else { request };
         self.set_decode_mode(mode);
-        if mode.is_fast() && !mode.is_turbo() {
+        if mode.is_fast() {
             if let Err(e) = self.eng.start_cpm_decode() {
                 self.set_fast_mode(FastMode::Strict);
                 return Err(EngineError(e));
@@ -3546,7 +3574,8 @@ impl Engine for OxeEngine {
         // broke both short imports and long workspace copies. Bound only the
         // static draft head and retain exact split-loop target decisions.
         if let Some(cfg) = mode.config() {
-            if self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify) {
+            if let Some(driver) = self.dflash2.as_mut().filter(|d| d.short_dense_verify) {
+                driver.loop1_deferred = cfg.loop1_deferred;
                 self.configure_fast_mode_v2(nanbeige_decode_config(cfg));
                 return;
             }
@@ -4377,6 +4406,9 @@ impl Engine for OxeEngine {
         }
         Ok(())
     }
+    fn recycle_logits(&mut self, row: Vec<f32>) {
+        self.logit_pool.recycle(row)
+    }
     fn decode_sampled_tree(
         &mut self,
         token: u32,
@@ -4430,7 +4462,7 @@ impl Engine for OxeEngine {
         let rows = if retain_logits {
             d.last_path()
                 .iter()
-                .map(|&lane| self.eng.logits_lane(lane).to_vec())
+                .map(|&lane| self.logit_pool.copy(self.eng.logits_lane(lane)))
                 .collect()
         } else {
             vec![Vec::new(); out.len()]
@@ -4524,7 +4556,7 @@ impl Engine for OxeEngine {
         out.pop();
         let rows = if retain {
             (0..g.len())
-                .map(|i| self.eng.logits_lane(i).to_vec())
+                .map(|i| self.logit_pool.copy(self.eng.logits_lane(i)))
                 .collect()
         } else {
             Vec::new()
@@ -5393,6 +5425,12 @@ HugePages_Total:       0
             let mut expected = model::engine::FastModeV2Config::strict();
             expected.fast_vocab_cap = cap;
             assert_eq!(nanbeige_decode_config(cfg), expected);
+            let active = nanbeige_decode_config(FastConfig {
+                loop1_deferred: false,
+                ..cfg
+            });
+            assert!(active.fast_loop1_cascade);
+            assert_eq!(active.turbo_decode, cfg.turbo);
         }
     }
 

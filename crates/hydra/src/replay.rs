@@ -120,13 +120,13 @@ pub fn curve(s: &str) -> Result<Curve> {
         .split_whitespace()
         .map(|v| v.parse::<f64>().map_err(|_| "invalid number"))
         .collect::<Result<Vec<_>>>()?;
-    if values.len() != 36 {
-        return Err("expected expert fork kv then 33 latencies");
+    if !matches!(values.len(), 36 | 68) {
+        return Err("expected expert fork kv then 33 or 65 latencies");
     }
     Ok(Curve {
         expert: values[0],
         fork: values[1],
         kv: values[2],
-        width: values[3..].try_into().unwrap(),
+        width: std::array::from_fn(|i| values[(3 + i).min(values.len() - 1)]),
     })
 }

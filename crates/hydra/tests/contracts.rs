@@ -49,7 +49,7 @@ fn every_quarter_simplex_pair() {
 fn marginal_cost_and_strict_walk() {
     let mut f = trace("- 0 1 1,2 0\n- 1 0.5 1,2 0\n- 2 0.4 3,3 4\n0 3 0.3 1 0").unwrap();
     let c = Curve {
-        width: [100.; 33],
+        width: [100.; 65],
         expert: 2.,
         kv: 1.,
         fork: 4.,
@@ -77,7 +77,7 @@ fn marginal_cost_and_strict_walk() {
 fn break_even_is_strict() {
     let f = trace("- 0 1 -\n- 1 0.5 -").unwrap();
     let mut c = Curve {
-        width: [3.; 33],
+        width: [3.; 65],
         expert: 0.,
         kv: 0.,
         fork: 0.,
@@ -150,7 +150,7 @@ fn overlapping_experts_change_the_choice() {
     assert_eq!(f.plan(&c, 1).unwrap().active, [1]);
     f.nodes[0].routes = vec![vec![2, 1]];
     assert_eq!(f.plan(&c, 1).unwrap().active, [0]);
-    assert!(f.plan(&c, 33).is_err());
+    assert!(f.plan(&c, 65).is_err());
     assert!(curve("0 0 0").is_err());
     assert!(trace("- 0 1 -\n- 0 1 -\n- 1 0.2 -")
         .unwrap()

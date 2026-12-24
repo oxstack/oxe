@@ -136,6 +136,7 @@ pub struct State<E: Engine> {
     pub(crate) decisions: crate::decision::DecisionLog,
     /// requests started so far (an idle job that sees a newer request does not start)
     pub reqs: std::sync::atomic::AtomicU64,
+    request_started: tokio::sync::Notify,
     /// idle jobs finished (tests)
     pub idle_done: std::sync::atomic::AtomicU64,
     /// S8: a stream whose client takes no frame for this long is dropped and its generation
@@ -320,6 +321,7 @@ impl<E: Engine> State<E> {
             idle: Mutex::new(None),
             decisions: Default::default(),
             reqs: Default::default(),
+            request_started: Default::default(),
             idle_done: Default::default(),
             stream_stall: std::time::Duration::from_secs_f64(
                 std::env::var("OXE_STREAM_STALL_SECS")
@@ -403,7 +405,9 @@ impl<E: Engine> State<E> {
     /// state is a prefix of the conversation and stays reusable) or does not start at all.
     pub fn preempt_idle(&self) -> u64 {
         self.preempt_jobs();
-        self.reqs.fetch_add(1, Ordering::SeqCst) + 1
+        let id = self.reqs.fetch_add(1, Ordering::SeqCst) + 1;
+        self.request_started.notify_waiters();
+        id
     }
 
     pub(crate) fn interrupt_future_turn(&self, clear: bool) {
@@ -1564,6 +1568,8 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
             // preload is in flight ([`State::work`]) or a request came since; never a timeout. Any
             // other holder of the worker (a status read, budget / clear) is short: wait for it.
             let work = loop {
+                // Register before checking the generation to avoid a lost preemption.
+                let preempted = st.request_started.notified();
                 if st.work.load(Ordering::SeqCst) > 0 || st.reqs.load(Ordering::SeqCst) != req_no {
                     return Reply::Json(200, json!({"status": "busy"}));
                 }
@@ -1600,7 +1606,18 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 match step {
                     Ok(work) => break work,
                     Err(Some(status)) => return Reply::Json(200, json!({"status": status})),
-                    Err(None) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
+                    Err(None) => {
+                        // Wait on the mutex off the reactor, then recheck admission.
+                        let wait = st.clone();
+                        tokio::select! {
+                            _ = preempted => return Reply::Json(200, json!({"status": "busy"})),
+                            result = tokio::task::spawn_blocking(move || drop(wait.lock_worker())) => {
+                                if result.is_err() {
+                                    return Reply::Json(500, api::error_json(500, "worker wait failed"));
+                                }
+                            }
+                        }
+                    }
                 }
             };
             let st2 = st.clone();
@@ -1612,19 +1629,10 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 // (v0.1.4 FLAKY-PRELOAD-TEST, then PRELOAD-RACE: a preempted short holder outlived
                 // the old 200 ms bound under CPU load).
                 let r = (|| {
-                    let mut w = loop {
-                        if flag.load(Ordering::SeqCst) || st2.reqs.load(Ordering::SeqCst) != req_no
-                        {
-                            return ("cancelled", 0, 0.0);
-                        }
-                        match st2.worker.try_lock() {
-                            Ok(w) => break w,
-                            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-                            Err(std::sync::TryLockError::WouldBlock) => {
-                                std::thread::sleep(std::time::Duration::from_millis(1))
-                            }
-                        }
-                    };
+                    if flag.load(Ordering::SeqCst) || st2.reqs.load(Ordering::SeqCst) != req_no {
+                        return ("cancelled", 0, 0.0);
+                    }
+                    let mut w = st2.lock_worker();
                     if flag.load(Ordering::SeqCst) || st2.reqs.load(Ordering::SeqCst) != req_no {
                         return ("cancelled", 0, 0.0);
                     }
@@ -2527,24 +2535,35 @@ pub(crate) fn send_frame(
     stall: std::time::Duration,
 ) -> bool {
     use tokio::sync::mpsc::error::TrySendError;
-    let t0 = std::time::Instant::now();
-    let mut frame = frame;
-    loop {
-        match tx.try_send(frame) {
-            Ok(()) => return true,
-            Err(TrySendError::Closed(_)) => return false,
-            Err(TrySendError::Full(f)) => {
-                if stall.is_zero() {
-                    return false;
-                }
-                if t0.elapsed() >= stall {
-                    eprintln!("oxe-server: stream client took no data for {:.0} s: stream dropped, generation cancelled", stall.as_secs_f64());
-                    return false;
-                }
-                frame = f;
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+    let frame = match tx.try_send(frame) {
+        Ok(()) => return true,
+        Err(TrySendError::Closed(_)) => return false,
+        Err(TrySendError::Full(frame)) => frame,
+    };
+    if stall.is_zero() {
+        return false;
+    }
+    // Generation threads need no Tokio runtime. Register with the channel's
+    // waiter queue and preserve the original deadline across spurious wakes.
+    struct WakeThread(std::thread::Thread);
+    impl std::task::Wake for WakeThread {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark()
         }
+    }
+    let start = std::time::Instant::now();
+    let waker = std::task::Waker::from(Arc::new(WakeThread(std::thread::current())));
+    let mut ctx = std::task::Context::from_waker(&waker);
+    let mut send = std::pin::pin!(tx.send(frame));
+    loop {
+        if let std::task::Poll::Ready(r) = std::future::Future::poll(send.as_mut(), &mut ctx) {
+            return r.is_ok();
+        }
+        let remaining = stall.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::park_timeout(remaining);
     }
 }
 

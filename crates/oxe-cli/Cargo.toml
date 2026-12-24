@@ -13,6 +13,8 @@ npu-prefill = ["model/npu-prefill", "dep:oxn", "nemoexp/npu-prefill"]
 npu-device = ["image-flow/npu-device", "npu-prefill", "model/npu-device", "oxn/device", "nemoexp/npu-device"]
 
 [dependencies]
+oxez = { path = "../oxez" }
+oxq2h = { path = "../oxq2h" }
 nemoexp = { path = "../nemoexp" }
 oxe-control = { path = "../oxe-control" }
 oxe-core = { path = "../oxe-core" }
