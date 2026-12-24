@@ -648,6 +648,35 @@ mod batch_tests {
 
     #[test]
     #[ignore = "requires Metal"]
+    fn pointwise_paired_stripes() {
+        // Exercise a single pair and an odd number of pairs. Select from
+        // both halves of the last pair and vary the bias across quadrants.
+        for k in [16, 48] {
+            let x: Vec<_> = (0..32 * k).map(|i| (i % 127) as f32).collect();
+            let mut weights = vec![0.; 32 * k];
+            let mut bias = [0.; 32];
+            for (c, b) in bias.iter_mut().enumerate() {
+                *b = c as f32;
+                weights[c * k + k - 16 + c % 16] = 1.;
+            }
+            let mut plan = Batch::new(
+                [4, 8, k],
+                &[Stage::Pointwise {
+                    weights: &weights,
+                    bias: &bias,
+                }],
+                true,
+            )
+            .unwrap();
+            plan.run(&x).unwrap();
+            for (i, y) in plan.read().unwrap().into_iter().enumerate() {
+                assert_eq!(y, x[(i / 32 + 1) * k - 16 + i % 16] + bias[i % 32]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Metal"]
     fn winograd_edges_and_stripe_reuse() {
         let mut w = vec![0.; 9 * 32 * 32];
         // Sample one pixel above and to the left in the matching channel.
