@@ -48,7 +48,13 @@ impl MeshDispatch {
         hash: u64,
         mut target: impl FnMut() -> Result<u32>,
     ) -> Result<Vec<u32>> {
-        let batch = self.draft.as_mut().and_then(|p| p.propose(q, hash).ok());
+        let batch = self.draft.as_mut().and_then(|p| match p.propose(q, hash) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("mesh draft fallback: {e}");
+                None
+            }
+        });
         let mut result = vec![];
         let mut parent = 0;
         loop {

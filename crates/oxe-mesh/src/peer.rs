@@ -74,27 +74,30 @@ fn key(secret: &[u8]) -> Result<hmac::Key> {
 }
 fn remaining(end: Instant) -> Result<Duration> {
     end.checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
         .ok_or_else(|| "mesh deadline".into())
 }
 fn read(s: &mut TcpStream, mut b: &mut [u8], end: Instant) -> Result<()> {
     while !b.is_empty() {
         s.set_read_timeout(Some(remaining(end)?))?;
-        let n = s.read(b)?;
-        if n == 0 {
-            return Err("peer closed".into());
+        match s.read(b) {
+            Ok(0) => return Err("peer closed".into()),
+            Ok(n) => b = &mut b[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
         }
-        b = &mut b[n..];
     }
     Ok(())
 }
 fn write(s: &mut TcpStream, mut b: &[u8], end: Instant) -> Result<()> {
     while !b.is_empty() {
         s.set_write_timeout(Some(remaining(end)?))?;
-        let n = s.write(b)?;
-        if n == 0 {
-            return Err("peer closed".into());
+        match s.write(b) {
+            Ok(0) => return Err("peer closed".into()),
+            Ok(n) => b = &b[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
         }
-        b = &b[n..];
     }
     Ok(())
 }
@@ -124,8 +127,12 @@ impl Link {
             let mut proof = [0; 32];
             read(&mut io, &mut proof, end)?;
             hmac::verify(&key, b"OXF1 worker", &proof).map_err(|_| "authentication failed")?;
+            write(&mut io, hmac::sign(&key, b"OXF1 client").as_ref(), end)?;
         } else {
-            write(&mut io, hmac::sign(&key, b"OXF1 worker").as_ref(), end)?
+            write(&mut io, hmac::sign(&key, b"OXF1 worker").as_ref(), end)?;
+            let mut proof = [0; 32];
+            read(&mut io, &mut proof, end)?;
+            hmac::verify(&key, b"OXF1 client", &proof).map_err(|_| "authentication failed")?;
         }
         Ok(Self { io, key, seq: 0 })
     }
@@ -206,8 +213,11 @@ pub trait Worker {
         Err("CFG unavailable".into())
     }
 }
+const HANDSHAKE: Duration = Duration::from_secs(2);
+const BACKOFF: Duration = Duration::from_secs(5);
+
 pub fn serve(io: TcpStream, secret: &[u8], worker: &mut impl Worker) -> Result<()> {
-    let mut link = Link::new(io, &key(secret)?, false, Instant::now() + IDLE)?;
+    let mut link = Link::new(io, &key(secret)?, false, Instant::now() + HANDSHAKE)?;
     loop {
         link.seq = link.seq.checked_add(1).ok_or("sequence exhausted")?;
         let (tag, msg) = link.receive(false, Instant::now() + IDLE)?;
@@ -242,6 +252,7 @@ struct Peer {
     secret: hmac::Key,
     timeout: Duration,
     link: Option<Link>,
+    backoff_until: Option<Instant>,
 }
 impl Peer {
     fn new(addr: SocketAddr, secret: &[u8], timeout: Duration) -> Result<Self> {
@@ -253,9 +264,23 @@ impl Peer {
             secret: key(secret)?,
             timeout,
             link: None,
+            backoff_until: None,
         })
     }
     fn exchange(&mut self, frame: Frame, hash: u64) -> Result<Frame> {
+        if let Some(until) = self.backoff_until {
+            if Instant::now() < until {
+                return Err("mesh peer in cooldown".into());
+            }
+            self.backoff_until = None;
+        }
+        let res = self.exchange_inner(frame, hash);
+        if res.is_err() {
+            self.backoff_until = Some(Instant::now() + BACKOFF);
+        }
+        res
+    }
+    fn exchange_inner(&mut self, frame: Frame, hash: u64) -> Result<Frame> {
         let end = Instant::now() + self.timeout;
         let mut link = match self.link.take() {
             Some(s) => s,
@@ -338,10 +363,25 @@ pub fn cfg(
     positive: impl FnOnce() -> TensorSlab,
     negative: impl FnOnce() -> TensorSlab,
 ) -> Result<(Vec<f32>, bool)> {
+    if !guidance.is_finite() {
+        return Err("nonfinite guidance".into());
+    }
     let (cond, remote) = if let Some(p) = peer {
         std::thread::scope(|s| {
             let h = s.spawn(|| p.negative(step, id, x));
-            (positive(), h.join().ok().and_then(Result::ok))
+            let pos = positive();
+            let rem = match h.join() {
+                Ok(Ok(slab)) => Some(slab),
+                Ok(Err(e)) => {
+                    eprintln!("mesh cfg fallback (remote error: {e})");
+                    None
+                }
+                Err(_) => {
+                    eprintln!("mesh cfg fallback (remote thread panicked)");
+                    None
+                }
+            };
+            (pos, rem)
         })
     } else {
         (positive(), None)
@@ -354,14 +394,15 @@ pub fn cfg(
     {
         return Err("CFG shape mismatch".into());
     }
-    Ok((
-        uncond
-            .values()
-            .zip(cond.values())
-            .map(|(u, c)| u + guidance * (c - u))
-            .collect(),
-        used,
-    ))
+    let out: Vec<f32> = uncond
+        .values()
+        .zip(cond.values())
+        .map(|(u, c)| u + guidance * (c - u))
+        .collect();
+    if !out.iter().all(|v| v.is_finite()) {
+        return Err("nonfinite CFG output".into());
+    }
+    Ok((out, used))
 }
 
 #[cfg(test)]

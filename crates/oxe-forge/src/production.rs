@@ -87,16 +87,24 @@ pub fn emit(root: &Path, out: &Path, mut compiler: Command, apple: bool) {
                 ),
             )
             .replace("    subs x6,x6,#1", "")
-            .replace("    b.ne 2b", "    .endr");
+            .replace("    b.ne 2b", "    .endr")
+            .replace("    prfm pldl1strm,[x0,#1024]\n", "");
         assert_eq!(specialized.matches(".rept").count(), 2);
         for q in [4, 6] {
             let sym = format!("{prefix}forge_dense{q}_{k}");
+            let entry_hdr = if apple {
+                format!(".p2align 5\n.globl {sym}\n{sym}:")
+            } else {
+                format!(".p2align 5\n.globl {sym}\n.type {sym},%function\n{sym}:")
+            };
+            let finish_ftr = if apple {
+                "ret".to_owned()
+            } else {
+                format!("ret\n.size {sym},.-{sym}")
+            };
             specialized = specialized
-                .replace(
-                    &format!("entry oxe_w6_dense{q}"),
-                    &format!(".p2align 5\n.globl {sym}\n{sym}:"),
-                )
-                .replace(&format!("finish oxe_w6_dense{q}"), "ret");
+                .replace(&format!("entry oxe_w6_dense{q}"), &entry_hdr)
+                .replace(&format!("finish oxe_w6_dense{q}"), &finish_ftr);
         }
         asm.push_str(&specialized);
     }
@@ -109,8 +117,22 @@ pub fn emit(root: &Path, out: &Path, mut compiler: Command, apple: bool) {
         .0
         .replace("#include \"oxe_asm_macros.h\"", "")
         .replace("w7_kernel name,q,m,mm", "w7_kernel name,q,m,mm,blocks")
-        .replace("entry \\name", ".p2align 5\n.globl \\name\n\\name:")
-        .replace("finish \\name", "ret")
+        .replace(
+            "entry \\name",
+            if apple {
+                ".p2align 5\n.globl \\name\n\\name:"
+            } else {
+                ".p2align 5\n.globl \\name\n.type \\name,%function\n\\name:"
+            },
+        )
+        .replace(
+            "finish \\name",
+            if apple {
+                "ret"
+            } else {
+                "ret\n.size \\name,.-\\name"
+            },
+        )
         .replace(
             "    mov x7,x3\n2:",
             &format!("    .rept \\blocks\n    prfm pldl2keep,[x0,#{l2}]"),
@@ -134,6 +156,9 @@ pub fn emit(root: &Path, out: &Path, mut compiler: Command, apple: bool) {
                 .unwrap();
             }
         }
+    }
+    if !apple {
+        asm.push_str(".section .note.GNU-stack,\"\",%progbits\n");
     }
     let input = out.join("forge.cpp");
     fs::write(&input, cpp).unwrap();

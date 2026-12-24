@@ -60,7 +60,11 @@ impl Worker for Negative<'_> {
         }
         self.input.timestep = *self.sigmas.get(step as usize).ok_or("unknown step")?;
         self.input.img = x.values().collect();
-        Ok(pack(x.format, self.net.forward(&self.input)))
+        let slab = pack(x.format, self.net.forward(&self.input));
+        if !slab.values().all(|v| v.is_finite()) {
+            return Err("nonfinite prediction after precision pack".into());
+        }
+        Ok(slab)
     }
 }
 fn pack(format: Format, values: Vec<f32>) -> TensorSlab {
@@ -74,9 +78,14 @@ fn pack(format: Format, values: Vec<f32>) -> TensorSlab {
     TensorSlab { format, words }
 }
 fn listen(listener: TcpListener, secret: &[u8], mut worker: impl Worker) -> Result<()> {
-    for stream in listener.incoming() {
-        if let Err(e) = serve(stream?, secret, &mut worker) {
-            eprintln!("mesh session ended ({e})")
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                if let Err(e) = serve(stream, secret, &mut worker) {
+                    eprintln!("mesh session ended ({e})")
+                }
+            }
+            Err(e) => eprintln!("mesh accept error ({e})"),
         }
     }
     Ok(())
