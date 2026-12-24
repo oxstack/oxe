@@ -1,9 +1,15 @@
-use hydra::{replay::*, Curve, Forest};
+use hydra::{replay::*, Curve, Forest, HydraMode};
 use std::{collections::BTreeSet, io::Read};
-fn run(label: &str, f: &Forest, c: &Curve, updates: &[Vec<f64>]) -> hydra::Result<()> {
+fn run(
+    label: &str,
+    f: &Forest,
+    c: &Curve,
+    updates: &[Vec<f64>],
+    mode: HydraMode,
+) -> hydra::Result<()> {
     let mut union: Vec<BTreeSet<u16>> =
         f.root.iter().map(|r| r.iter().copied().collect()).collect();
-    for m in 1..=32.min(f.nodes.len()) {
+    for m in 1..=64.min(f.nodes.len()) {
         let p = f.plan(c, m)?;
         for (u, r) in union.iter_mut().zip(&f.nodes[m - 1].routes) {
             u.extend(r)
@@ -18,7 +24,7 @@ fn run(label: &str, f: &Forest, c: &Curve, updates: &[Vec<f64>]) -> hydra::Resul
             p.thresholds
         );
     }
-    let mut p = f.plan(c, 32)?;
+    let mut p = f.plan(c, 64)?;
     let mut posterior = f.clone();
     for (step, l) in [6, 8].into_iter().enumerate() {
         if l < f.root.len() {
@@ -30,7 +36,8 @@ fn run(label: &str, f: &Forest, c: &Curve, updates: &[Vec<f64>]) -> hydra::Resul
                     node.mass = *mass
                 }
             }
-            p = posterior.prune(c, &p, l)?;
+            let mass: Vec<_> = posterior.nodes.iter().map(|b| b.mass).collect();
+            p = posterior.with_survival(mode, &mass, l)?.prune(c, &p, l)?;
             eprintln!("{label} L{l} kept {:?} cost_us {:.3}", p.active, p.micros)
         }
     }
@@ -49,7 +56,12 @@ fn read(path: &str) -> std::io::Result<String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("scenario\tM\tmean_union_with_root\tactive\tcommits\tus\ttok_s\tbreak_even_mass");
     let args: Vec<_> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+    let (mode, args) = match args.as_slice() {
+        [flag, args @ ..] if flag == "--turbo" => (HydraMode::Turbo, args),
+        [flag, args @ ..] if flag == "--fast" => (HydraMode::Fast, args),
+        args => (HydraMode::Strict, args),
+    };
+    match args {
         [] => {
             for (m, (name, ..)) in MODELS.iter().enumerate() {
                 for (i, chip) in CHIPS.iter().enumerate() {
@@ -58,6 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &synthetic(m),
                         &scenario(i),
                         &[],
+                        mode,
                     )?
                 }
             }
@@ -72,9 +85,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .collect::<Result<Vec<f64>, _>>()?,
                 );
             }
-            run("trace", &trace(&read(a)?)?, &curve(&read(b)?)?, &updates)?
+            run(
+                "trace",
+                &trace(&read(a)?)?,
+                &curve(&read(b)?)?,
+                &updates,
+                mode,
+            )?
         }
-        _ => return Err("usage: hydra-sim [TRACE CURVE [L6_MASSES [L8_MASSES]]]".into()),
+        _ => {
+            return Err(
+                "usage: hydra-sim [--fast|--turbo] [TRACE CURVE [L6_MASSES [L8_MASSES]]]".into(),
+            )
+        }
     }
     Ok(())
 }

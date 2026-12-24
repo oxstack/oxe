@@ -31,3 +31,4 @@ pub use sampler::FlowInputs;
 pub mod declarative;
 pub mod ideogram46;
 pub mod images;
+pub mod roi;

@@ -76,13 +76,14 @@ fn fingerprint(bytes: &[u8]) -> u32 {
 #[derive(Default, Debug, Clone)]
 pub(super) struct ContextIndex {
     indexed: usize,
+    lines: Vec<u32>,
     // Separate two-way tables for normalized spellings and signature suffixes.
     slots: Vec<[u32; 2]>,
 }
 
 impl ContextIndex {
     pub(super) fn bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<[u32; 2]>()
+        self.slots.capacity() * size_of::<[u32; 2]>() + self.lines.capacity() * 4
     }
 
     fn slots_for(lex: &Lexicon, tail: &[u32]) -> [Option<usize>; 2] {
@@ -94,6 +95,11 @@ impl ContextIndex {
         ]
     }
 
+    fn line_key(ids: &[u32]) -> usize {
+        ids.iter()
+            .fold(0u32, |h, &id| h.wrapping_mul(16777619) ^ id) as usize
+            % BUCKETS
+    }
     fn update(&mut self, lex: &Lexicon, tokens: &[u32]) {
         if self.slots.is_empty() {
             self.slots.resize(2 * BUCKETS, [u32::MAX; 2]);
@@ -105,6 +111,15 @@ impl ContextIndex {
             if tokens[i + 1] == TURN_SENTINEL {
                 continue;
             }
+            if i >= 2
+                && (i == 2 || tokens[i - 3] == TURN_SENTINEL || lex.get(tokens[i - 3]) == LINE)
+                && !tokens[i - 2..=i].contains(&TURN_SENTINEL)
+            {
+                if self.lines.is_empty() {
+                    self.lines.resize(BUCKETS, u32::MAX)
+                }
+                self.lines[Self::line_key(&tokens[i - 2..=i])] = i as u32;
+            }
             for slot in Self::slots_for(lex, &tokens[..=i]).into_iter().flatten() {
                 self.slots[slot] = [i as u32, self.slots[slot][0]];
             }
@@ -113,6 +128,31 @@ impl ContextIndex {
 }
 
 impl CompactSam {
+    pub(super) fn edit(
+        &mut self,
+        lex: &Lexicon,
+        tail: &[u32],
+        cap: usize,
+    ) -> Option<(usize, Vec<u32>)> {
+        if cap == 0 || lex.0.is_empty() {
+            return None;
+        }
+        let cap = cap.min(63);
+        if let Some(hit) = self.slot(lex, tail, cap) {
+            return Some(hit);
+        }
+        let key = tail.last_chunk::<3>()?;
+        if tail.len() > 3 && lex.get(tail[tail.len() - 4]) != LINE {
+            return None;
+        }
+        self.context.update(lex, &self.tokens);
+        let ep = *self.context.lines.get(ContextIndex::line_key(key))? as usize;
+        if ep >= self.tokens.len() || self.tokens[ep - 2..=ep] != *key {
+            return None;
+        }
+        let n = self.avail_after(tail, ep, cap);
+        (n > 0).then(|| (3, self.tokens[ep + 1..][..n].to_vec()))
+    }
     fn fusion(&mut self, lex: &Lexicon, tail: &[u32], depth: usize) -> Vec<(usize, Vec<u32>)> {
         let mut hints = self.query_tree_branches(tail, 4, 2, depth);
         if hints.len() == 2 || lex.0.is_empty() || tail.is_empty() || depth == 0 {
@@ -240,7 +280,7 @@ mod tests {
         assert!(s.fusion(&lex, &[7, 2, 8, 4], 15).is_empty());
         s.observe_stream(&[11; 16], true);
         assert!(s.fusion(&lex, &[10], 15).is_empty());
-        assert!(s.context.bytes() <= 65536);
+        assert!(s.context.bytes() <= 81920);
     }
 
     #[test]
@@ -320,3 +360,22 @@ mod tests {
 
 #[cfg(test)]
 mod replay;
+
+#[test]
+fn line_bookmark_is_exact_and_turn_bounded() {
+    let mut s = CompactSam::new(128);
+    let lex = Lexicon(vec![LINE, WORD, WORD, WORD], vec![]);
+    let mut span = vec![0, 1, 2, 3];
+    span.extend(10..90);
+    s.observe_stream(&span, true);
+    assert_eq!(
+        s.edit(&lex, &[0, 1, 2, 3], 90).unwrap().1,
+        (10..73).collect::<Vec<_>>()
+    );
+    s.observe_stream(&[1, 2, 3, 42], true);
+    s.observe_stream(&[4, 5], true);
+    assert_eq!(s.edit(&lex, &[1, 2, 3], 63).unwrap().1, [42]);
+    assert!(s.edit(&lex, &[1, 2, 4], 63).is_none());
+    s.clear();
+    assert!(s.edit(&lex, &[1, 2, 3], 63).is_none());
+}

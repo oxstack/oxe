@@ -55,8 +55,42 @@ pub fn pack(
     threads: usize,
     layers: usize,
 ) -> Result<()> {
+    pack_with_diagonal(model, output, profile, coding, threads, layers, None)
+}
+
+// Exact zero on the calibrated Hessian diagonal means the intermediate
+// neuron was inactive throughout calibration. Never infer deadness from a
+// small positive value. Keep original dimensions in the archive.
+fn prune_dead(down: &mut [f32], diagonal: &[f32]) -> Result<()> {
+    if diagonal.len() != F
+        || down.len() != F * D
+        || diagonal.iter().any(|&x| !x.is_finite() || x < 0.)
+        || diagonal.iter().all(|&x| x == 0.)
+    {
+        return Err("invalid Hessian diagonal".into());
+    }
+    for (row, &h) in down.as_chunks_mut::<D>().0.iter_mut().zip(diagonal) {
+        if h == 0. {
+            row.fill(0.)
+        }
+    }
+    Ok(())
+}
+
+pub fn pack_with_diagonal(
+    model: &Path,
+    output: &Path,
+    profile: Profile,
+    coding: Coding,
+    threads: usize,
+    layers: usize,
+    diagonal: Option<&[f32]>,
+) -> Result<()> {
     if !(1..=32).contains(&threads) || !(1..=27).contains(&layers) {
         return Err("expected threads 1..32 and layers 1..27".into());
+    }
+    if diagonal.is_some_and(|v| v.len() != layers * E * F) {
+        return Err("Hessian dimensions".into());
     }
     let g = gguf::Gguf::open(model).map_err(|e| e.to_string())?;
     if g.header.architecture() != Some("minicpm5_moe") {
@@ -70,7 +104,11 @@ pub fn pack(
         let encode = |e: usize| -> Result<Vec<u8>> {
             let gate = matrix(&g, l, e, "gate")?;
             let up = matrix(&g, l, e, "up")?;
-            let down = matrix(&g, l, e, "down")?;
+            let mut down = matrix(&g, l, e, "down")?;
+            if let Some(h) = diagonal {
+                let offset = ((l - 1) * E + e) * F;
+                prune_dead(&mut down, &h[offset..offset + F])?;
+            }
             Weights {
                 k: D,
                 up: &up,
@@ -116,9 +154,26 @@ self_cell::self_cell! {
 impl Store {
     pub(super) fn open(path: &Path, sha: &str) -> Result<Self> {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        if file.metadata().map_err(|e| e.to_string())?.len() > 6u64 << 30 {
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("expert store must be a regular file".into());
+        }
+        if meta.len() > 6u64 << 30 {
             return Err("oversized expert store".into());
         }
+        // Decode to anonymous storage on the sidecar filesystem, never a
+        // multi-GiB heap allocation. Verify before exposing the mapping.
+        let file = if path.extension().is_some_and(|x| x == "oxq2z") {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut dst = tempfile::tempfile_in(parent).map_err(|e| e.to_string())?;
+            oxez::trellis::unpack(file, &mut dst, 6u64 << 30).map_err(|e| e.to_string())?;
+            dst
+        } else {
+            file
+        };
         // SAFETY: the archive is immutable for its lifetime, like the GGUF.
         // Packer uses create_new so it never truncates a mapped archive.
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
@@ -183,4 +238,51 @@ fn archive_rejects_damage_and_slot_swaps() {
     assert!(Expert::open(&record, tag).is_err());
     assert!(parse(MAGIC, "a").is_err());
     assert!(parse(&[0; 20], "a").is_err());
+}
+
+#[test]
+fn zero_curvature_prunes_only_dead_rows() {
+    let mut rows = vec![1.; F * D];
+    let mut diagonal = [f32::MIN_POSITIVE; F];
+    diagonal[1] = 0.;
+    prune_dead(&mut rows, &diagonal).unwrap();
+    assert!(rows[D..2 * D].iter().all(|&x| x == 0.));
+    assert_eq!(rows.iter().filter(|&&x| x != 0.).count(), (F - 1) * D);
+    diagonal[0] = f32::NAN;
+    assert!(prune_dead(&mut rows, &diagonal).is_err());
+}
+
+#[test]
+fn trellis_expert_survives_entropy_archive() {
+    let data: Vec<f32> = (0..16 * 96).map(|i| (i % 17) as f32 - 8.).collect();
+    let tag = fingerprint("test", 1);
+    let record = Weights {
+        k: 16,
+        up: &data,
+        gate: Some(&data),
+        down: &data,
+    }
+    .pack_coded(
+        Profile::Cpm15,
+        Rank::Product,
+        tag,
+        Coding::Trellis,
+        |_, _, _, _| None,
+    )
+    .unwrap();
+    let digest: [u8; 32] = Sha256::digest(&record).into();
+    let mut compressed = Vec::new();
+    assert_eq!(
+        oxez::trellis::pack(&record[..], &mut compressed).unwrap(),
+        digest
+    );
+    let mut restored = Vec::new();
+    assert_eq!(
+        oxez::trellis::unpack(&compressed[..], &mut restored, record.len() as u64).unwrap(),
+        digest
+    );
+    assert_eq!(record, restored);
+    let expert = Expert::open(&restored, tag).unwrap();
+    assert_eq!(expert.shape(), (16, 96));
+    assert_eq!(expert.coding(), Coding::Trellis);
 }

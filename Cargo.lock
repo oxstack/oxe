@@ -2240,12 +2240,14 @@ dependencies = [
  "oxe-gpu",
  "oxe-safetensors",
  "oxe-tq4",
+ "oxez",
  "oxn",
  "oxq2h",
  "sched",
  "self_cell",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokenizer",
 ]
 
@@ -2767,7 +2769,9 @@ dependencies = [
  "oxe-mesh",
  "oxe-metal",
  "oxe-supervisor",
+ "oxez",
  "oxn",
+ "oxq2h",
  "sched",
  "serde",
  "serde_json",
@@ -2933,6 +2937,9 @@ dependencies = [
 [[package]]
 name = "oxez"
 version = "0.9.9"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "oxn"

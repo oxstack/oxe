@@ -7,7 +7,7 @@ const HD: usize = 128;
 const ROW: usize = 68;
 const PAIR: usize = ROW * 2;
 pub(super) struct Cache {
-    start: usize,
+    pub(super) start: usize,
     heads: Vec<RwLock<Vec<u8>>>,
 }
 
@@ -83,6 +83,12 @@ impl Cache {
 impl Engine<'_> {
     pub(super) fn finish_tq4(&mut self) {
         let Some(cache) = self.tq4.take() else { return };
+        if self.tq4_stale.swap(false, AcqRel) || self.pos() < cache.start {
+            return;
+        }
+        if self.pos() > cache.start {
+            self.tq4_tainted.store(true, Release);
+        }
         for (index, head) in cache.heads.into_iter().enumerate() {
             let rows = head.into_inner().unwrap();
             let (ai, h) = (index / 2, index % 2);

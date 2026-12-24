@@ -6398,7 +6398,7 @@ impl GenRun {
             }
             NextRow::Argmax(g) => self.next_tok = Some(g),
             NextRow::Sampled(g, r) => {
-                self.logits = r;
+                engine.recycle_logits(std::mem::replace(&mut self.logits, r));
                 self.next_tok = Some(g);
             }
         }
