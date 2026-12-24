@@ -368,8 +368,32 @@ pub trait Engine: Send + 'static {
     /// to `FastMode::Strict` on completion, cancel, or error.
     fn set_fast_mode(&mut self, _mode: FastMode) {}
 
+    /// Tighten controls before the first greedy step on sensitive inputs.
+    fn greedy_controls(
+        &self,
+        _tok: &tokenizer::Tokenizer,
+        _prompt: &[u32],
+        requested: FastMode,
+    ) -> FastMode {
+        requested
+    }
+
+    fn strict_chain(
+        &mut self,
+        _token: u32,
+        _ticks: usize,
+        _stops: &[u32],
+    ) -> Result<Option<VerifiedBlock>> {
+        Ok(None)
+    }
+
     /// Request policy stays fixed even when copy verification temporarily
     /// switches to strict or sampling falls back to lazy row verification.
+    fn set_greedy_request(&mut self, greedy: bool, mode: FastMode) {
+        self.set_strict_greedy(greedy && !mode.is_fast());
+    }
+
+    /// Strict-only backends and the strict batch scheduler use this hook.
     fn set_strict_greedy(&mut self, _enabled: bool) {}
 
     /// Restore request-local decode bounds after a fair scheduling switch.

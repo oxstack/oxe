@@ -871,8 +871,9 @@ impl PromptLookup {
         cap: usize,
         scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
         lex: &crate::workspace_sam::Lexicon,
-        wide_greedy: bool,
+        width: CopyWidth,
     ) -> [Option<native_sam::Copy>; 2] {
+        let wide_greedy = width != CopyWidth::Standard;
         let Some(sam) = self
             .native_sam
             .as_ref()
@@ -895,6 +896,9 @@ impl PromptLookup {
             .map(|len| {
                 out.truncate(match len {
                     4..=7 => PL_MAX_DEPTH,
+                    // A long local match can fill a linear graph even on
+                    // the first round after restoring a prompt snapshot.
+                    64.. if width == CopyWidth::Metal => 24,
                     _ if self.hit_ewma < 0.8 => 15,
                     _ => 24,
                 });
@@ -928,7 +932,14 @@ impl PromptLookup {
         cap: usize,
         scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
     ) -> Option<Vec<i32>> {
-        let mut copies = self.native_copies(pos, anchor, cap, scope, &Default::default(), false);
+        let mut copies = self.native_copies(
+            pos,
+            anchor,
+            cap,
+            scope,
+            &Default::default(),
+            CopyWidth::Standard,
+        );
         native_sam::Race::gate(&mut copies, None);
         copies
             .into_iter()
@@ -3239,15 +3250,43 @@ fn dflash_head(tree: &model::dflash::CandidateTree) -> Option<(u32, f32)> {
         .reduce(|a, b| if b.1 > a.1 { b } else { a })
 }
 
-fn wide_copy_eligible(strict_greedy: bool, resident_backend: bool, special_verifier: bool) -> bool {
-    strict_greedy && resident_backend && !special_verifier
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyWidth {
+    Standard,
+    ResidentCpu,
+    Metal,
+}
+
+impl CopyWidth {
+    fn select(greedy: bool, strict: bool, metal: bool, resident_cpu: bool, special: bool) -> Self {
+        if !greedy || special {
+            Self::Standard
+        } else if metal {
+            Self::Metal
+        } else if resident_cpu && strict {
+            Self::ResidentCpu
+        } else {
+            Self::Standard
+        }
+    }
 }
 
 #[test]
 fn sampled_fallback_without_sampler_never_widens() {
-    assert!(!wide_copy_eligible(false, true, false));
-    assert!(wide_copy_eligible(true, true, false));
-    assert!(!wide_copy_eligible(true, true, true));
+    use CopyWidth::*;
+    for strict in [false, true] {
+        assert_eq!(
+            CopyWidth::select(false, strict, true, false, false),
+            Standard
+        );
+        assert_eq!(CopyWidth::select(true, strict, true, false, true), Standard);
+        assert_eq!(CopyWidth::select(true, strict, true, false, false), Metal);
+    }
+    assert_eq!(CopyWidth::select(true, false, false, true, false), Standard);
+    assert_eq!(
+        CopyWidth::select(true, true, false, true, false),
+        ResidentCpu
+    );
 }
 
 fn greedy_verify_end(context: usize, prompt: usize, predict: i64) -> usize {
@@ -3352,6 +3391,7 @@ pub struct Qwen4Engine {
     arith_id: String,
     vdraft: Option<Box<vdraft::Draft>>,
     spec_enabled: bool,
+    greedy_request: bool,
     strict_greedy: bool,
     mtp: Option<Qwen4Mtp>,
     dflash2: Option<Qwen4DFlash2>,
@@ -4299,6 +4339,7 @@ impl Qwen4Engine {
                 None
             },
             spec_enabled: spec_depth > 0,
+            greedy_request: false,
             strict_greedy: false,
             pending_history: false,
             lookup: PromptLookup {
@@ -6792,11 +6833,14 @@ impl Qwen4Engine {
                 ._experts
                 .as_ref()
                 .is_some_and(|e| e.is_fully_resident());
-        let wide_greedy = wide_copy_eligible(
+        let width = CopyWidth::select(
+            self.greedy_request,
             self.strict_greedy && !self.is_fast_mode_active(),
-            metal_steps || resident_cpu,
+            metal_steps,
+            resident_cpu,
             sampler.is_some() || choose.is_some() || triple.is_some(),
         );
+        let wide_greedy = width != CopyWidth::Standard;
         let mut copies = if triple.is_some() {
             [None, None]
         } else {
@@ -6806,7 +6850,7 @@ impl Qwen4Engine {
                 copy_cap,
                 self.sam_scope.as_ref(),
                 &self.lexicon,
-                wide_greedy,
+                width,
             )
         };
         let ready = self.lookup.sources.ready.take();
@@ -7503,16 +7547,52 @@ impl Qwen4Engine {
             exp.reset_verify_expert_stats();
         }
         let tv = std::time::Instant::now();
+        // A linear Metal copy must use the full target even below the 16-row
+        // pruning limit and across `need_all_logits` paths. Restore on errors too.
+        let protect_copy =
+            width == CopyWidth::Metal && used_pl && !is_tree && self.is_fast_mode_active();
+        if protect_copy {
+            self.ctx.set_moe_prune_v2(0., 0., 0, 0, 0);
+            self.ctx.set_qsa_topk(0);
+            self.ctx.set_verify_relax_v2(0., 0., &self.strict_tokens);
+        }
+        let restore_copy = |ctx: &mut GraphCtx,
+                            delta: f32,
+                            gap: f32,
+                            strict: &[u32],
+                            tau: f32,
+                            solo: f32,
+                            min_k: usize,
+                            edge_first: usize,
+                            edge_last: usize,
+                            qsa_top_k: usize| {
+            ctx.set_verify_relax_v2(delta, gap, strict);
+            ctx.set_moe_prune_v2(tau, solo, min_k, edge_first, edge_last);
+            ctx.set_qsa_topk(qsa_top_k);
+        };
         if let Some(draw) = choose.as_deref_mut().filter(|_| rank > 0) {
-            self.ctx
-                .verify_topk(
-                    vslice,
-                    is_tree.then_some(&parents[..n]),
-                    v_threads,
-                    rank,
-                    &mut self.spec_hbuf,
-                )
-                .map_err(EngineError)?;
+            let verified = self.ctx.verify_topk(
+                vslice,
+                is_tree.then_some(&parents[..n]),
+                v_threads,
+                rank,
+                &mut self.spec_hbuf,
+            );
+            if protect_copy {
+                restore_copy(
+                    &mut self.ctx,
+                    self.fast_relax_delta,
+                    self.fast_gap_lock,
+                    &self.strict_tokens,
+                    self.fast_moe_prune_tau,
+                    self.fast_moe_prune_tau_solo,
+                    self.fast_moe_min_k,
+                    self.fast_moe_edge_first,
+                    self.fast_moe_edge_last,
+                    self.fast_qsa_top_k,
+                );
+            }
+            verified.map_err(EngineError)?;
             self.spec_cost
                 .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
             path_len = walk_candidates(
@@ -7528,21 +7608,33 @@ impl Qwen4Engine {
             self.logits_dirty_row = Some(path[path_len - 1] as usize);
         } else if need_all_logits {
             self.spec_lbuf.resize(n * n_vocab, 0.0);
-            if is_tree {
-                self.ctx
-                    .verify_tree(
-                        vslice,
-                        &parents[..n],
-                        v_threads,
-                        &mut self.spec_lbuf,
-                        &mut self.spec_hbuf,
-                    )
-                    .map_err(EngineError)?;
+            let verified = if is_tree {
+                self.ctx.verify_tree(
+                    vslice,
+                    &parents[..n],
+                    v_threads,
+                    &mut self.spec_lbuf,
+                    &mut self.spec_hbuf,
+                )
             } else {
                 self.ctx
                     .verify(vslice, v_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
-                    .map_err(EngineError)?;
+            };
+            if protect_copy {
+                restore_copy(
+                    &mut self.ctx,
+                    self.fast_relax_delta,
+                    self.fast_gap_lock,
+                    &self.strict_tokens,
+                    self.fast_moe_prune_tau,
+                    self.fast_moe_prune_tau_solo,
+                    self.fast_moe_min_k,
+                    self.fast_moe_edge_first,
+                    self.fast_moe_edge_last,
+                    self.fast_qsa_top_k,
+                );
             }
+            verified.map_err(EngineError)?;
             if let Some(mean_unique) = self
                 ._experts
                 .as_deref()
@@ -7636,7 +7728,8 @@ impl Qwen4Engine {
             };
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             // Arm only head witnesses. Hidden and recurrent rows stay complete.
-            self.ctx.arm_verify(&[], !self.is_fast_mode_active());
+            self.ctx
+                .arm_verify(&[], protect_copy || !self.is_fast_mode_active());
             let adaptive =
                 !used_pl && triple.is_none() && !used_vtcm && n <= 16 && self.governor.budget() > 0;
             if adaptive {
@@ -7668,6 +7761,20 @@ impl Qwen4Engine {
             };
             if adaptive {
                 pruned = self.ctx.set_union_budget(0);
+            }
+            if protect_copy {
+                restore_copy(
+                    &mut self.ctx,
+                    self.fast_relax_delta,
+                    self.fast_gap_lock,
+                    &self.strict_tokens,
+                    self.fast_moe_prune_tau,
+                    self.fast_moe_prune_tau_solo,
+                    self.fast_moe_min_k,
+                    self.fast_moe_edge_first,
+                    self.fast_moe_edge_last,
+                    self.fast_qsa_top_k,
+                );
             }
             self.ctx.set_verify_survival(&[]);
             verified.map_err(EngineError)?;
@@ -7955,6 +8062,25 @@ impl Engine for Qwen4Engine {
         self.observe_workspace_sam(&[token]);
     }
     fn set_strict_greedy(&mut self, enabled: bool) {
+        self.set_greedy_request(enabled, FastMode::Strict);
+    }
+    fn greedy_controls(
+        &self,
+        tok: &tokenizer::Tokenizer,
+        prompt: &[u32],
+        requested: FastMode,
+    ) -> FastMode {
+        if requested.is_fast() && self.use_metal_steps() {
+            let tail = tok.decode(&prompt[prompt.len().saturating_sub(1024)..], false);
+            if rust_requires_exact_decode(&tail) {
+                return FastMode::Strict;
+            }
+        }
+        requested
+    }
+    fn set_greedy_request(&mut self, greedy: bool, mode: FastMode) {
+        self.greedy_request = greedy;
+        let enabled = greedy && !mode.is_fast();
         self._model.report_ple_cache();
         self.strict_greedy = enabled;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -9491,6 +9617,34 @@ impl Qwen4Engine {
 #[path = "tests_qwen4_strict_gate.rs"]
 mod qwen4_strict_gate;
 
+// A hard operator lock cannot protect a checked_add call omitted several
+// tokens earlier. Keep the whole greedy continuation on the exact schedule.
+fn rust_requires_exact_decode(text: &str) -> bool {
+    text.contains("```rust")
+        || text.contains("checked_add")
+        || text.contains("checked addition")
+        || text.lines().any(|line| {
+            let line = line
+                .trim_start()
+                .strip_prefix("pub ")
+                .unwrap_or(line.trim_start());
+            line.starts_with("fn ")
+                && line.contains('(')
+                && (line.contains("->") || line.contains('{'))
+        })
+}
+
+#[test]
+fn rust_guard_covers_signatures_and_checked_edits() {
+    assert!(rust_requires_exact_decode("pub fn f(x: u32) -> u32 {"));
+    assert!(rust_requires_exact_decode(
+        "Refactor to use checked addition."
+    ));
+    assert!(!rust_requires_exact_decode(
+        "A boat drifted through the fog."
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9697,12 +9851,16 @@ mod tests {
 
     #[test]
     fn wide_copy_respects_residency_and_verify_rows() {
-        assert!(!wide_copy_eligible(true, false, false));
+        assert_eq!(
+            CopyWidth::select(true, true, false, false, false),
+            CopyWidth::Standard
+        );
         let mut lookup = PromptLookup::new();
         lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
         lookup.extend(&(1..=100).collect::<Vec<_>>());
         lookup.extend(&(1..64).collect::<Vec<_>>());
-        lookup.hit_ewma = 1.;
+        assert_eq!(lookup.hit_ewma, 0.);
+        assert_eq!(lookup.native_copy(163, 64, 24, None).unwrap().len(), 15);
         for cap in [5, 16, 25, 50] {
             let rows =
                 Qwen4Engine::verify_cap_with_graph_slots(Some(cap), DEFAULT_GRAPH_VERIFY_SLOTS);
@@ -9712,7 +9870,7 @@ mod tests {
                 rows - 1,
                 None,
                 &Default::default(),
-                true,
+                CopyWidth::Metal,
             );
             assert_eq!(
                 native_sam::Race::confident_copy(&copies),
@@ -9753,7 +9911,8 @@ mod tests {
         lookup.extend(&(1..=40).collect::<Vec<_>>());
         lookup.extend(&[1, 2, 3]);
         assert_eq!(lookup.native_copy(43, 4, 24, None).unwrap(), [5, 6, 7, 8]);
-        let mut copies = lookup.native_copies(43, 4, 24, None, &Default::default(), false);
+        let mut copies =
+            lookup.native_copies(43, 4, 24, None, &Default::default(), CopyWidth::Standard);
         native_sam::Race::gate(&mut copies, Some((5, 0.50)));
         assert_eq!(copies[0].as_ref().unwrap().tokens, [5, 6, 7, 8, 9, 10, 11]);
         lookup.extend(&[4, 5, 6, 7]);
@@ -10375,7 +10534,7 @@ mod tests {
             "/// Find the first duplicate.\nfn duplicate(xs: &[u32]) -> Option<usize> {".to_owned(),
             format!("Refactor to use checked addition.\n{source}\nRewrite offset_3."),
             format!("Refactor to use checked addition.\n{source}\nRewrite offset_7."),
-            source.repeat(7),
+            source.repeat(9),
         ]
         .map(|s| tokenizer.encode(&s, true, true));
         prompts[4].truncate(4096);
@@ -10470,7 +10629,7 @@ mod tests {
             "/// Find the first duplicate.\nfn duplicate(xs: &[u32]) -> Option<usize> {".to_owned(),
             format!("Refactor to use checked addition.\n{source}\nRewrite offset_3."),
             format!("Refactor to use checked addition.\n{source}\nRewrite offset_7."),
-            source.repeat(7),
+            source.repeat(9),
             "Return only a JSON tool call for adding 17 and 25.\n{\"name\":\"add\",\"arguments\":"
                 .to_owned(),
         ]
@@ -10548,6 +10707,396 @@ mod tests {
                         tokenizer.decode(&ids[..65], true)
                     );
                     assert_ne!(engine.ctx.metal_step_widths() & !3, 0);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires resident Qwen4 weights on Metal"]
+    fn native_metal_strict_320() {
+        let target = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp(Path::new(&target), 512, 8, 8, 3, &[]).unwrap();
+        assert!(engine.use_metal_steps());
+        let vocab = engine.logits.len();
+        let mut rows = vec![f32::NAN; 16 * vocab];
+        let mut hidden = vec![f32::NAN; 16 * engine.ctx.h_dim()];
+        // Only one 64-token reference stays live. Compare exact bits,
+        // including signed zero, then export both KV and recurrent state.
+        for seed in [1462, 2193, 2924, 3655, 4386] {
+            engine.reset();
+            engine.set_fast_mode(FastMode::Strict);
+            let mut token = crate::sampling::argmax(engine.prefill(&[seed]).unwrap());
+            let (prefix, anchor) = engine.ctx.save_compact().unwrap();
+            let mut ids = Vec::with_capacity(64);
+            let mut reference = Vec::with_capacity(64 * vocab);
+            for _ in 0..64 {
+                ids.push(token as i32);
+                let logits = engine.decode(token).unwrap();
+                assert!(logits.iter().all(|v| v.is_finite()));
+                reference.extend(logits.iter().map(|v| v.to_bits()));
+                token = crate::sampling::argmax(logits);
+            }
+            let state = engine.ctx.save_compact().unwrap();
+            for width in [8, 16] {
+                engine.ctx.load_compact(&prefix, &anchor).unwrap();
+                for (block, expected) in ids
+                    .chunks_exact(width)
+                    .zip(reference.chunks_exact(width * vocab))
+                {
+                    let actual = &mut rows[..expected.len()];
+                    actual.fill(f32::NAN);
+                    engine.ctx.verify(block, 8, actual, &mut hidden).unwrap();
+                    assert!(
+                        actual.iter().zip(expected).all(|(a, b)| a.to_bits() == *b),
+                        "logits seed={seed} width={width}"
+                    );
+                    engine.ctx.commit(width).unwrap();
+                }
+                assert_ne!(engine.ctx.metal_step_widths() & (1 << width), 0);
+                assert!(
+                    engine.ctx.save_compact().unwrap() == state,
+                    "state seed={seed} width={width}"
+                );
+            }
+        }
+        eprintln!("320/320 strict full logits and compact state at widths 8 and 16");
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Apple Silicon and local model weights"]
+    fn native_metal_long_prompt() {
+        use sha2::{Digest, Sha256};
+        fn bench(mut e: impl Engine) {
+            let mut digests = std::collections::HashMap::new();
+            for n in [4096, 8192, 8192, 4096] {
+                let ids: Vec<_> = (0..n).map(|i| 731 * (1 + i % 16)).collect();
+                e.reset();
+                e.set_fast_mode(FastMode::Strict);
+                let start = std::time::Instant::now();
+                let y = e.prefill(&ids).unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                assert!(y.iter().all(|v| v.is_finite()));
+                let mut hash = Sha256::new();
+                for v in y {
+                    hash.update(v.to_le_bytes());
+                }
+                let digest = format!("{:x}", hash.finalize());
+                if let Some(previous) = digests.insert(n, digest.clone()) {
+                    assert_eq!(previous, digest);
+                }
+                eprintln!("prefill n={n} ms={ms:.3} sha256={digest}");
+            }
+        }
+        let target = std::env::var_os("OXE_TEST_MODEL").unwrap();
+        let path = Path::new(&target);
+        if std::env::var_os("OXE_MODEL_QWEN4").as_ref() == Some(&target) {
+            let engine = Qwen4Engine::open(path, 8448, 8, 8).unwrap();
+            assert!(engine.use_metal_steps());
+            bench(engine);
+        } else {
+            bench(
+                crate::oxe_engine::OxeEngine::open_head(
+                    path,
+                    None,
+                    &[0, 1, 2, 3, 4, 5, 6, 7],
+                    None,
+                    512,
+                    8448,
+                    0,
+                )
+                .unwrap(),
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Apple Silicon and local model weights"]
+    fn native_metal_modes_abba() {
+        metal_modes(false);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Apple Silicon and local model weights"]
+    fn native_metal_alternate_abba() {
+        metal_modes(true);
+    }
+
+    // Change one factor per target. Qwen4 compares depth, MiniCPM5
+    // gets a code prefix after the edit instruction, and Nanbeige
+    // DFlash2 compares the cascade against deferred head evaluation.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn metal_modes(alternate: bool) {
+        use crate::engine::FastConfig;
+        use sha2::{Digest, Sha256};
+        fn run<E: Engine>(
+            mut engine: E,
+            tok: &tokenizer::Tokenizer,
+            edit_prefix: bool,
+            cascade: bool,
+        ) {
+            engine.set_strict_tokens(&crate::generate::collect_strict_tokens(tok));
+            engine.set_token_lock_tiers(&crate::generate::build_token_lock_tiers(tok));
+            let mut prompts = metal_route_prompts(tok);
+            if edit_prefix {
+                prompts[3].extend(tok.encode("\nfn offset_7(x: i32) -> i32 {", false, false));
+            }
+            let mut hash = Sha256::new();
+            let mut modes = [
+                FastMode::Strict,
+                FastMode::Strict,
+                FastMode::NearLossless(FastConfig::default_near_lossless()),
+                FastMode::NearLossless(FastConfig::default_turbo()),
+            ];
+            if cascade {
+                for mode in &mut modes[2..] {
+                    if let FastMode::NearLossless(config) = mode {
+                        config.loop1_deferred = false;
+                    }
+                }
+            }
+            for i in [0, 1, 3, 4, 5] {
+                let prompt = &prompts[i];
+                engine.set_greedy_request(false, FastMode::Strict);
+                engine.set_fast_mode(FastMode::Strict);
+                engine.reset();
+                let tail = if i == 3 {
+                    assert_eq!(prompts[2][..512], prompt[..512]);
+                    engine.prefill(&prompt[..512]).unwrap();
+                    let anchor = engine.snapshot().unwrap();
+                    engine.prefill(&prompts[2][512..]).unwrap();
+                    engine.restore(&anchor).unwrap();
+                    &prompt[512..]
+                } else {
+                    prompt.as_slice()
+                };
+                let seed = crate::sampling::argmax(engine.prefill(tail).unwrap());
+                let saved = engine.snapshot().unwrap();
+                let mut reference = None;
+                for arm in [0, 1, 2, 3, 3, 2, 1, 0] {
+                    engine.set_fast_mode(FastMode::Strict);
+                    engine.restore(&saved).unwrap();
+                    engine.resume_request(prompt.len(), 65);
+                    let controls = engine.greedy_controls(tok, prompt, modes[arm]);
+                    engine.set_greedy_request(true, controls);
+                    engine.select_decode_mode(controls, false).unwrap();
+                    let mut token = seed;
+                    let mut ids = Vec::with_capacity(96);
+                    let mut calls = 0;
+                    let mut peak = 0;
+                    let start = std::time::Instant::now();
+                    while ids.len() < 64 {
+                        calls += 1;
+                        if let Some((extra, winners)) = (arm != 0)
+                            .then(|| engine.decode_spec_argmax(token).unwrap())
+                            .flatten()
+                        {
+                            peak = peak.max(extra.len());
+                            ids.extend(extra);
+                            token = *winners.last().unwrap();
+                        } else {
+                            token = engine.decode_argmax(token).unwrap();
+                        }
+                        ids.push(token);
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    let generated = ids.len();
+                    ids.truncate(64);
+                    if reference.is_none() {
+                        for id in &ids {
+                            hash.update(id.to_le_bytes());
+                        }
+                    }
+                    let baseline = reference.get_or_insert_with(|| ids.clone());
+                    eprintln!("wave case={i} arm={arm} prompt={} generated={generated} calls={calls} peak={peak} ms={ms:.3} equal={} {:?}", prompt.len(), ids==*baseline, tok.decode(&[&[seed][..], &ids].concat(), true));
+                    if !controls.is_fast() {
+                        assert_eq!(ids, *baseline, "case={i}");
+                    }
+                }
+            }
+            eprintln!("strict 320/320 sha256={:x}", hash.finalize());
+            let prefix = "/// Return the larger of the two integers.\npub fn larger(a: i32, b: i32) -> i32 {";
+            let prompt = tok.encode(prefix, true, true);
+            for (arm, mode) in modes.into_iter().enumerate().skip(1) {
+                engine.set_fast_mode(FastMode::Strict);
+                engine.set_greedy_request(false, FastMode::Strict);
+                engine.reset();
+                let mut token = crate::sampling::argmax(engine.prefill(&prompt).unwrap());
+                engine.resume_request(prompt.len(), 65);
+                let mode = engine.greedy_controls(tok, &prompt, mode);
+                engine.set_greedy_request(true, mode);
+                engine.select_decode_mode(mode, false).unwrap();
+                let mut ids = vec![token];
+                while ids.len() < 65 {
+                    if let Some((extra, winners)) = engine.decode_spec_argmax(token).unwrap() {
+                        ids.extend(extra);
+                        token = *winners.last().unwrap();
+                    } else {
+                        token = engine.decode_argmax(token).unwrap();
+                    }
+                    ids.push(token);
+                    if tok.decode(&ids, true).contains("\n}") {
+                        break;
+                    }
+                }
+                eprintln!(
+                    "rust arm={arm} {:?}",
+                    format!("{prefix}{}", tok.decode(&ids, true))
+                );
+            }
+        }
+        let target = std::env::var_os("OXE_TEST_MODEL").unwrap();
+        let path = Path::new(&target);
+        let tok = tokenizer::Tokenizer::from_gguf(path).unwrap();
+        let draft = std::env::var_os("OXE_TEST_DRAFT");
+        let head = draft.as_deref().map(Path::new);
+        if std::env::var_os("OXE_MODEL_QWEN4").as_ref() == Some(&target) {
+            let depth = match (head.is_some(), alternate) {
+                (true, false) => 7,
+                (true, true) => 5,
+                (false, false) => 3,
+                (false, true) => 4,
+            };
+            let engine = Qwen4Engine::open_with_dflash(
+                path,
+                5120,
+                8,
+                8,
+                depth,
+                &[],
+                None,
+                None,
+                false,
+                head,
+            )
+            .unwrap();
+            assert!(engine.use_metal_steps());
+            run(engine, &tok, false, false);
+        } else {
+            let engine = crate::oxe_engine::OxeEngine::open_head(
+                path,
+                head,
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                None,
+                512,
+                5120,
+                if head.is_some() { 15 } else { 3 },
+            )
+            .unwrap();
+            let mini = engine.has_dspark_drafter();
+            run(engine, &tok, alternate && mini, alternate && !mini);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires resident Qwen4 weights on Metal"]
+    fn native_metal_copy_abba() {
+        use crate::engine::FastConfig;
+        let target = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let path = Path::new(&target);
+        let tokenizer = tokenizer::Tokenizer::from_gguf(path).unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp(path, 5120, 8, 8, 3, &[]).unwrap();
+        assert!(engine.use_metal_steps());
+        engine.set_strict_tokens(&crate::generate::collect_strict_tokens(&tokenizer));
+        engine.set_token_lock_tiers(&crate::generate::build_token_lock_tiers(&tokenizer));
+        let prompts = metal_route_prompts(&tokenizer);
+        for (i, prompt) in prompts.iter().enumerate() {
+            if !matches!(i, 0 | 1 | 3 | 4) {
+                continue;
+            }
+            engine.set_greedy_request(false, FastMode::Strict);
+            engine.set_fast_mode(FastMode::Strict);
+            engine.reset();
+            let seed = if i == 3 {
+                assert_eq!(&prompts[2][..512], &prompt[..512]);
+                engine.prefill(&prompt[..512]).unwrap();
+                let saved = engine.snapshot().unwrap();
+                engine.prefill(&prompts[2][512..]).unwrap();
+                engine.restore(&saved).unwrap();
+                crate::sampling::argmax(engine.prefill(&prompt[512..]).unwrap())
+            } else {
+                crate::sampling::argmax(engine.prefill(prompt).unwrap())
+            };
+            let saved = engine.snapshot().unwrap();
+            for (label, mode) in [
+                ("strict", FastMode::Strict),
+                (
+                    "fast",
+                    FastMode::NearLossless(FastConfig::default_near_lossless()),
+                ),
+                ("turbo", FastMode::NearLossless(FastConfig::default_turbo())),
+            ] {
+                let mut baseline = None;
+                for speculative in [false, true, true, false] {
+                    engine.set_greedy_request(false, FastMode::Strict);
+                    engine.set_fast_mode(FastMode::Strict);
+                    engine.restore(&saved).unwrap();
+                    engine.resume_request(prompt.len(), 64);
+                    engine.set_fast_mode(mode);
+                    engine.set_greedy_request(true, mode);
+                    let mut token = seed;
+                    let mut ids = Vec::with_capacity(64);
+                    let mut calls = 0;
+                    let start = std::time::Instant::now();
+                    while ids.len() < 64 {
+                        calls += 1;
+                        let result = if speculative {
+                            engine.decode_spec_argmax(token).unwrap()
+                        } else {
+                            None
+                        };
+                        if let Some((extra, winners)) = result {
+                            ids.extend(extra);
+                            token = *winners.last().unwrap();
+                        } else {
+                            token = engine.decode_argmax(token).unwrap();
+                        }
+                        ids.push(token);
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(ids.len(), 64);
+                    let reference = baseline.get_or_insert_with(|| ids.clone());
+                    eprintln!("copy case={i} {label} spec={speculative} calls={calls} ms={ms:.3} equal={}", *reference==ids);
+                    if label == "strict" {
+                        assert_eq!(*reference, ids);
+                    }
+                }
+                // Replay a known continuation to isolate the cost of verification
+                // at perfect acceptance. No lookup or draft time in this measurement.
+                if i == 4 && label == "strict" {
+                    let ids = baseline.unwrap();
+                    let input: Vec<_> = std::iter::once(seed)
+                        .chain(ids.iter().copied())
+                        .take(64)
+                        .map(|t| t as i32)
+                        .collect();
+                    let mut hidden = vec![0.; engine.ctx.h_dim() * 25];
+                    let mut winners = [0i32; 64];
+                    let mut state = None;
+                    for wide in [16, 25] {
+                        for width in [1, wide, wide, 1] {
+                            engine.restore(&saved).unwrap();
+                            let start = std::time::Instant::now();
+                            for (block, out) in input.chunks(width).zip(winners.chunks_mut(width)) {
+                                engine
+                                    .ctx
+                                    .verify_argmax(block, 8, out, &mut hidden)
+                                    .unwrap();
+                                engine.ctx.commit(block.len()).unwrap();
+                            }
+                            let ms = start.elapsed().as_secs_f64() * 1000.;
+                            assert_ne!(engine.ctx.metal_step_widths() & (1 << width), 0);
+                            assert!(winners.iter().zip(&ids).all(|(&a, &b)| a as u32 == b));
+                            let bytes = engine.ctx.save_recurrent();
+                            assert!(*state.get_or_insert_with(|| bytes.clone()) == bytes);
+                            eprintln!("perfect width={width} ms={ms:.3}");
+                        }
+                    }
                 }
             }
         }

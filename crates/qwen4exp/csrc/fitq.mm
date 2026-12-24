@@ -12,7 +12,16 @@ struct FitqQueue {
         device=MTLCreateSystemDefaultDevice();
         if (!device.hasUnifiedMemory) return;
         auto options=[MTLCompileOptions new];
-        options.mathMode=MTLMathModeSafe;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (@available(macOS 15.0, *)) options.mathMode=MTLMathModeSafe;
+        else
+#endif
+        {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            options.fastMathEnabled=NO;
+#pragma clang diagnostic pop
+        }
         NSError *error=nil;
         auto lib=[device newLibraryWithSource:[NSString stringWithUTF8String:source]
                                      options:options error:&error];
@@ -28,7 +37,7 @@ struct Head {
     FitqQueue *gpu;
     id<MTLBuffer> w, a, scales, signs, y, partial, result;
     size_t offset;
-    uint32_t n, blocks, unit;
+    uint32_t n, blocks, unit, format;
 };
 }
 
@@ -41,12 +50,12 @@ extern "C" Head *oxe_fitq_create(const char *source, const uint32_t *dims, const
         const size_t n=dims[0], blocks=dims[1];
         // Upper bounds also prove all scratch products fit size_t and shader indices.
         if (n<128 || n>262144 || n%128 || !blocks || blocks>64 ||
-            n>(bytes-offset)/96/blocks) return nullptr;
+            dims[2]>2 || n>(bytes-offset)/(dims[2] ? 56 : 96)/blocks) return nullptr;
         static FitqQueue gpu(source);
         if (!gpu.queue || bytes>gpu.device.maxBufferLength) return nullptr;
         auto h=std::unique_ptr<Head>(new(std::nothrow) Head{});
         if (!h) return nullptr;
-        h->gpu=&gpu; h->offset=offset; h->n=n; h->blocks=blocks; h->unit=dims[3];
+        h->gpu=&gpu; h->offset=offset; h->n=n; h->blocks=blocks; h->unit=dims[3]; h->format=dims[2];
         h->w=[gpu.device newBufferWithBytesNoCopy:const_cast<void *>(weights) length:bytes
                            options:MTLResourceStorageModeShared deallocator:nil];
         auto alloc=[&](size_t len) {
@@ -64,11 +73,11 @@ extern "C" Head *oxe_fitq_create(const char *source, const uint32_t *dims, const
 }
 extern "C" void oxe_fitq_destroy(Head *h) { delete h; }
 
-extern "C" bool oxe_fitq_head(Head *h, const void *acts, uint32_t rows, bool greedy, void *dest) {
+extern "C" bool oxe_fitq_head(Head *h, const void *acts, uint32_t rows, bool greedy, void *dest, double *benchmark) {
     @autoreleasepool {
         if (!h || !acts || !dest || !rows || rows>16) return false;
         auto &gpu=*h->gpu;
-        uint32_t dims[]={h->n,h->blocks,rows,h->unit,uint32_t(greedy)};
+        uint32_t dims[]={h->n,h->blocks,rows,h->unit,uint32_t(greedy),h->format};
         memcpy(h->a.contents,acts,136*h->blocks*rows);
         auto cmd=[gpu.queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];
@@ -81,7 +90,9 @@ extern "C" bool oxe_fitq_head(Head *h, const void *acts, uint32_t rows, bool gre
         [enc setBuffer:h->y offset:0 atIndex:4];
         [enc setBytes:dims length:sizeof(dims) atIndex:5];
         [enc setBuffer:h->partial offset:0 atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake((h->n+511)/512,rows,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        // Match the isolated Q4_K/Q6_K linear probe's 18 dispatches.
+        for (unsigned i=0;i<(benchmark ? 18u : 1u);++i)
+            [enc dispatchThreadgroups:MTLSizeMake((h->n+511)/512,rows,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         if (greedy) {
             [enc setComputePipelineState:gpu.top];
             [enc setBuffer:h->partial offset:0 atIndex:0];
@@ -94,6 +105,7 @@ extern "C" bool oxe_fitq_head(Head *h, const void *acts, uint32_t rows, bool gre
         [cmd waitUntilCompleted];
         if (cmd.error) NSLog(@"FITQ Metal: %@",cmd.error.localizedDescription);
         if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
+        if (benchmark) *benchmark=(cmd.GPUEndTime-cmd.GPUStartTime)/18.;
         memcpy(dest,greedy ? h->result.contents : h->y.contents,rows*(greedy ? 48 : 4*h->n));
         return true;
     }
