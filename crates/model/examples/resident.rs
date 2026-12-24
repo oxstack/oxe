@@ -720,13 +720,30 @@ fn packed_widths(path: &Path, vector: bool, cache: Option<&String>) -> Result<()
             return Err("shifted winner replay changed tokens".into());
         }
     }
+    // Profile separately so timestamp queries do not disable cached replay during timing.
+    for width in 3..=8 {
+        gpu.truncate(prompt.len() as u32);
+        if gpu.profile_next().is_err() {
+            break;
+        }
+        let start = Instant::now();
+        let rows = gpu.greedy(&tokens[..width])?;
+        println!("M={width} profile_wall_us={}", start.elapsed().as_micros());
+        if !rows
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(oracle[..width * first.len()].iter().map(|x| x.to_bits()))
+        {
+            return Err("profiled replay changed logits".into());
+        }
+    }
     Ok(())
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let path = Path::new(args.get(1).ok_or(
-        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-widths|vector-widths [STARTUP_CACHE_DIR] or GGUF paced-4k DELAY_MS or GGUF live-fp32|live-fast|live-turbo DRAFT SOURCE or GGUF packed-spec|packed-half|packed-fused DRAFT SOURCE [probe-only|sweep|K]",
+        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-widths|vector-widths [STARTUP_CACHE_DIR] or GGUF thermal-4k or GGUF paced-4k DELAY_MS or GGUF live-fp32|live-fast|live-turbo DRAFT SOURCE or GGUF packed-spec|packed-half|packed-fused DRAFT SOURCE [probe-only|sweep|K]",
     )?);
     if (3..=4).contains(&args.len())
         && matches!(args[2].as_str(), "packed-widths" | "vector-widths")
@@ -763,11 +780,16 @@ fn main() -> Result<()> {
             },
         );
     }
-    if args.len() == 4 && args[2] == "paced-4k" {
+    let thermal = args.len() == 3 && args[2] == "thermal-4k";
+    if thermal || (args.len() == 4 && args[2] == "paced-4k") {
         if oxe_gpu::resident::CONTEXT_ROWS < 4096 {
             return Err("build with oxe-gpu/jit-4k".into());
         }
-        let delay = Duration::from_millis(args[3].parse::<u64>()?);
+        let delay = if thermal {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(args[3].parse::<u64>()?)
+        };
         let file = gguf::Gguf::open(path)?;
         let budget = model::weights::mem_available_bytes()
             .ok_or("unknown budget")?
@@ -775,11 +797,16 @@ fn main() -> Result<()> {
         let mut gpu = oxe_gpu::resident::Resident::packed(&file, budget)?;
         let ids: Vec<u32> = (1024..5120).collect();
         let start = Instant::now();
-        for (i, chunk) in ids.as_chunks::<256>().0.iter().enumerate() {
+        let mut pacer = sched::thermal::PrefillPacer::default();
+        for (i, chunk) in ids.chunks(if thermal { 32 } else { 256 }).enumerate() {
             if i > 0 {
                 std::thread::sleep(delay);
             }
-            cool(64000)?;
+            if thermal {
+                pacer.before_chunk(|| false);
+            } else {
+                cool(64000)?;
+            }
             let t = Instant::now();
             let logits = gpu.forward(chunk, false)?;
             println!(

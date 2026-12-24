@@ -437,6 +437,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_THREADS", Kind::Uint(1, 64)),
     ("OXE_QWEN4_DECODE_THREADS", Kind::Uint(1, 64)),
     ("OXE_NEMO_DECODE_THREADS", Kind::Uint(1, 64)),
+    ("OXE_THERMAL_PACE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_PF_TILES", Kind::Mask(PF_TILES_KNOWN)),
     ("OXE_VL", Kind::Mask(VL_KNOWN)),
     ("OXE_PF_GROUP", Kind::Uint(0, 16)),
@@ -1541,7 +1542,11 @@ fn astra_proposal_flags() {
 #[test]
 fn adaptive_and_rewind_settings() {
     let valid = |key: &str, value: &str| check_env(&[(key.into(), value.into())]).errors.is_empty();
-    for key in ["OXE_ADAPTIVE_DRAFTER", "OXE_HOT_REWIND_RING"] {
+    for key in [
+        "OXE_ADAPTIVE_DRAFTER",
+        "OXE_HOT_REWIND_RING",
+        "OXE_THERMAL_PACE",
+    ] {
         for mode in ["off", "auto", "on", " AUTO "] {
             assert!(valid(key, mode));
         }
