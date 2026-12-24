@@ -126,10 +126,6 @@ impl Access {
         LOOPBACK_NAMES.contains(&name.as_str()) || self.extra_hosts.contains(&name)
     }
 
-    fn key_ok(&self, headers: &HeaderMap) -> bool {
-        self.matched_key_hash_inner(headers).0
-    }
-
     /// Constant-time API key check returning `(matched, per_process_key_hash)`.
     /// When `self.keys` is empty, returns `(true, 0)`.
     fn matched_key_hash_inner(&self, headers: &HeaderMap) -> (bool, u64) {
@@ -140,17 +136,12 @@ impl Access {
             .get_all("authorization")
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .filter_map(bearer_token)
-            .map(<[u8]>::to_vec);
-        let xkey = headers
-            .get_all("x-api-key")
-            .iter()
-            .map(|v| v.as_bytes().to_vec());
-        let given: Vec<Vec<u8>> = bearer.chain(xkey).collect();
+            .filter_map(bearer_token);
+        let xkey = headers.get_all("x-api-key").iter().map(|v| v.as_bytes());
         // check every (given, key) pair so the time does not depend on which key matched
         let mut ok = false;
         let mut matched_hash = 0u64;
-        for g in &given {
+        for g in bearer.chain(xkey) {
             for k in &self.keys {
                 let m = ct_eq(g, k);
                 let h = crate::workspace_sam::hash_api_key(k);
@@ -174,6 +165,15 @@ impl Access {
         path: &str,
         headers: &HeaderMap,
     ) -> Result<(), (u16, &'static str)> {
+        self.authorize(method, path, headers).map(|_| ())
+    }
+
+    fn authorize(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<u64, (u16, &'static str)> {
         let hosts = headers.get_all("host").iter().map(|v| v.as_bytes());
         check_host(hosts, self.port, &self.extra_hosts).map_err(|message| (403, message))?;
         for o in headers.get_all("origin") {
@@ -191,14 +191,19 @@ impl Access {
                 .get("authorization")
                 .and_then(|h| h.to_str().ok())
                 .and_then(bearer_token);
-            if !token.is_some_and(|t| self.keys.iter().any(|k| ct_eq(t, k))) {
-                return Err((401, "Invalid API Key"));
-            }
+            // Only the first bearer can authorize hibernation. Do not
+            // rescan other headers or let an X-Api-Key substitute for it.
+            let t = token.ok_or((401, "Invalid API Key"))?;
+            let valid = self.keys.iter().fold(false, |ok, k| ok | ct_eq(t, k));
+            return valid
+                .then(|| crate::workspace_sam::hash_api_key(t))
+                .ok_or((401, "Invalid API Key"));
         }
-        if !self.keys.is_empty() && !self.key_ok(headers) {
+        let (matched, hash) = self.matched_key_hash_inner(headers);
+        if !matched {
             return Err((401, "Invalid API Key"));
         }
-        Ok(())
+        Ok(hash)
     }
 }
 
@@ -400,9 +405,10 @@ async fn answer<E: Engine>(
         };
         json_resp(code, &body)
     };
-    if let Err((code, msg)) = access.check(&method, &path, req.headers()) {
-        return error(code, msg);
-    }
+    let key_hash = match access.authorize(&method, &path, req.headers()) {
+        Ok(h) => h,
+        Err((code, msg)) => return error(code, msg),
+    };
     if method == "GET" && path == "/_control/v1/decisions" {
         if !loopback {
             return error(403, "loopback only");
@@ -479,7 +485,7 @@ async fn answer<E: Engine>(
     let tenant = if local_loopback {
         Tenant::LocalLoopback
     } else {
-        Tenant::KeyHash(access.api_key_hash(req.headers()))
+        Tenant::KeyHash(key_hash)
     };
     let capacity = body_capacity(
         req.headers()
@@ -505,8 +511,19 @@ async fn answer<E: Engine>(
         Ok(b) => b,
         Err(e) => return error(400, &e),
     };
-    if method == "POST" && (path == "/v1/chat/completions" || path == "/completion") {
-        if let Some(reply) = try_handle_json_schema_request(
+    let special = if method == "POST"
+        && path == "/v1/messages"
+        && !ephemeral
+        && !hints.snapshot_keep
+        && turn_kind.is_none()
+        && (body.contains(&b'\\') || body.windows(13).any(|s| s == b"cache_control"))
+    {
+        crate::anthropic::cached(st.clone(), &body, session.as_deref(), tenant, mode_hdr).await
+    } else if method == "POST"
+        && (path == "/v1/chat/completions" || path == "/completion")
+        && schema_request(&body)
+    {
+        try_handle_json_schema_request(
             st.clone(),
             &path,
             &body,
@@ -515,29 +532,28 @@ async fn answer<E: Engine>(
             mode_hdr,
         )
         .await
-        {
-            return match reply {
-                Reply::Json(code, v) => json_resp(code, &v),
-                Reply::Stream(rx) => Response::builder()
-                    .status(200)
-                    .header("Content-Type", "text/event-stream")
-                    .header("Cache-Control", "no-cache")
-                    .body(RBody::Chan(rx))
-                    .unwrap(),
-            };
-        }
+    } else {
+        None
+    };
+    if let Some(reply) = special {
+        return render_reply(reply);
     }
     let digest = digest.map(|mut h| {
         h.update(&(body.len() as u64).to_le_bytes());
         h.update(&body);
         h
     });
-    match handle_for_tenant(
-        st, &method, &path, &query, &body, session, turn_kind, ephemeral, hints, tenant, mode_hdr,
-        digest,
+    render_reply(
+        handle_for_tenant(
+            st, &method, &path, &query, &body, session, turn_kind, ephemeral, hints, tenant,
+            mode_hdr, digest,
+        )
+        .await,
     )
-    .await
-    {
+}
+
+fn render_reply(reply: Reply) -> Response<RBody> {
+    match reply {
         Reply::Json(code, v) => json_resp(code, &v),
         Reply::Stream(rx) => Response::builder()
             .status(200)
@@ -594,7 +610,7 @@ fn tokenize_completion_prompt<E: Engine>(
 /// Run structured-output generation on a blocking thread with full cancellation & lifecycle parity
 /// (`DropCancel` on client disconnect, `st.begin_work()`, `st.preload` preemption, `st.fair`
 /// slicing, and `st.running` registration for SIGTERM shutdown cancellation).
-async fn run_structured_blocking<E: Engine, F>(
+pub(crate) async fn run_structured_blocking<E: Engine, F>(
     st: Arc<State<E>>,
     work: Arc<crate::service::WorkGuard>,
     prompt: Vec<tokenizer::Token>,
@@ -672,7 +688,7 @@ where
 }
 
 /// Resolve per-request `(fast_mode, echoed_model)` identically to `service::State::resolve_request_mode`.
-fn resolve_structured_mode<E: Engine>(
+pub(crate) fn resolve_structured_mode<E: Engine>(
     st: &State<E>,
     body: &serde_json::Value,
     header_mode: Option<&str>,
@@ -747,12 +763,71 @@ fn attach_chat_logprobs(
 
 /// Format a non-cancellation generation error as an OpenAI error JSON object (identical to
 /// `service::gen_error_json`).
-fn structured_gen_error_json(e: crate::generate::GenError) -> serde_json::Value {
+pub(crate) fn structured_gen_error_json(e: crate::generate::GenError) -> serde_json::Value {
     match e {
         crate::generate::GenError::ExceedContext(np, nc) => crate::api::exceed_context_json(np, nc),
         crate::generate::GenError::Engine(m) => crate::api::error_json(500, &m.0),
         crate::generate::GenError::Cancelled => crate::api::error_json(500, "cancelled"),
     }
+}
+
+/// Read only structural delimiters and small routing strings. The service still
+/// owns validation. Last duplicate key wins, just as for serde_json::Value.
+/// Never allocate a prompt or descend recursively on this path.
+fn schema_request(body: &[u8]) -> bool {
+    fn matches_string(quoted: &[u8], wanted: &str) -> bool {
+        let raw = &quoted[1..quoted.len() - 1];
+        raw == wanted.as_bytes()
+            || (raw.len() <= wanted.len() * 6
+                && raw.contains(&b'\\')
+                && serde_json::from_slice::<String>(quoted).is_ok_and(|s| s == wanted))
+    }
+    let mut depth = 0usize;
+    let (mut format, mut kind, mut schema) = (false, false, false);
+    let mut i = 0;
+    while i < body.len() {
+        let byte = body[i];
+        i += 1;
+        match byte {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' => {
+                let start = i;
+                while i < body.len() && body[i] != b'"' {
+                    i += 1 + usize::from(body[i] == b'\\');
+                }
+                if i >= body.len() {
+                    return false;
+                }
+                let raw = &body[start - 1..=i];
+                i += 1;
+                if depth > 2 {
+                    continue;
+                }
+                while body.get(i).is_some_and(u8::is_ascii_whitespace) {
+                    i += 1
+                }
+                if body.get(i) == Some(&b':') {
+                    if depth == 1 {
+                        format = matches_string(raw, "response_format");
+                        kind = false;
+                        if format {
+                            schema = false;
+                        }
+                    } else if depth == 2 && format {
+                        kind = matches_string(raw, "type");
+                        if kind {
+                            schema = false;
+                        }
+                    }
+                } else if depth == 2 && kind {
+                    schema = matches_string(raw, "json_schema");
+                }
+            }
+            _ => {}
+        }
+    }
+    schema
 }
 
 /// Handle OpenAI `response_format: { "type": "json_schema", "json_schema": { "schema": ... } }`
@@ -1184,4 +1259,48 @@ async fn structured_token_healing_is_a_bad_request() {
     .await;
     assert!(matches!(reply, Some(Reply::Json(400, _))));
     assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn schema_routing_matches_dom() {
+    for body in [
+        r#"{"messages":[{"response_format":{"type":"json_schema"}}]}"#,
+        r#"{"prompt":"\"response_format\":{\"type\":\"json_schema\"}"}"#,
+        r#"{"response_f\u006frmat":{"t\u0079pe":"json_\u0073chema","schema":{"type":"number"}}}"#,
+        r#"{"response_format":{"type":"json_schema","type":null}}"#,
+        r#"{"response_format":{"type":"json_schema"},"response_format":{"type":"text"}}"#,
+        r#"{"response_format":{"schema":{"type":"text"},"type" : "json_schema"},"prompt":"hello"}"#,
+        r#"{"response_format":{"type":"json_object"}}"#,
+    ] {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            schema_request(body.as_bytes()),
+            v["response_format"]["type"] == "json_schema",
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn tenant_matches_last_valid_header() {
+    let a = Access {
+        port: 8888,
+        keys: vec![b"first".to_vec(), b"second".to_vec()],
+        extra_hosts: vec![],
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "localhost:8888".parse().unwrap());
+    headers.append("authorization", "Bearer first".parse().unwrap());
+    headers.append("x-api-key", "second".parse().unwrap());
+    headers.append("x-api-key", "wrong".parse().unwrap());
+    assert_eq!(
+        a.authorize("POST", "/completion", &headers),
+        Ok(crate::workspace_sam::hash_api_key(b"second"))
+    );
+    headers.insert("authorization", "Bearer invalid".parse().unwrap());
+    assert!(a
+        .authorize("POST", "/internal/hibernate", &headers)
+        .is_err());
+    headers.remove("x-api-key");
+    assert!(a.authorize("POST", "/completion", &headers).is_err());
 }
