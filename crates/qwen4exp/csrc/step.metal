@@ -292,12 +292,17 @@ inline void step_prune(thread Pick *best,threadgroup uint *ids,constant float *p
                        uint routes,uint row,uint lane) {
     uint floorK=uint(policy[2]);
     if(!lane) {
+        // Check exponent bits so Metal fast math cannot assume finite weights.
+        for(uint i=0;i<8;++i)
+            if((as_type<uint>(best[i].weight)&0x7f800000u)==0x7f800000u)
+                best[i].weight=0;
         uint n=8;
         while(n>(floorK ? floorK : 6u) && best[n-1].weight<policy[0]*best[0].weight)
             best[--n].weight=0;
         if(n<8) {
             float total=0;
             for(uint i=0;i<n;++i) total+=best[i].weight;
+            total=max(total,6.103515625e-5f);
             for(uint i=0;i<n;++i) best[i].weight/=total;
         }
         for(uint i=0;i<8;++i) ids[row*8+i]=best[i].weight ? best[i].expert : UINT_MAX;
@@ -318,6 +323,7 @@ inline void step_prune(thread Pick *best,threadgroup uint *ids,constant float *p
         if(active<before) {
             float total=0;
             for(uint i=0;i<8;++i) total+=best[i].weight;
+            total=max(total,6.103515625e-5f);
             for(uint i=0;i<8;++i) best[i].weight/=total;
         }
     }

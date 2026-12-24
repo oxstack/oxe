@@ -51,6 +51,7 @@ toml_edit = "0.25"
 oxe-metal = { path = "../metal" }
 
 [dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
 nemoexp = { path = "../nemoexp", features = ["testkit"] }
 sha2.workspace = true
 model = { path = "../model", features = ["testkit"] }
