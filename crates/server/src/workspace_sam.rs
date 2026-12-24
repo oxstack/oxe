@@ -106,6 +106,23 @@ pub struct WorkspaceSamScope {
 }
 
 impl WorkspaceSamScope {
+    pub(crate) fn edit_hint(
+        &self,
+        lex: &Lexicon,
+        tail: &[u32],
+        cap: usize,
+    ) -> Option<(usize, Vec<u32>)> {
+        if !self.store.enabled {
+            return None;
+        }
+        let mut inner = self.store.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = inner.entries.iter_mut().find(|e| e.key == self.key)?;
+        entry
+            .sam
+            .edit(lex, tail, cap)
+            .or_else(|| entry.repo.as_mut()?.edit(lex, tail, cap))
+    }
+
     pub fn new(key: WorkspaceSamKey, store: Arc<WorkspaceSamStore>) -> Self {
         Self {
             key,

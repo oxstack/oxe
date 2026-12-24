@@ -709,6 +709,7 @@ pub struct EngineConfig {
 /// `FastModeV2Config::strict()` (default) sets every lever to zero/false (100% bit-exact strict).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FastModeV2Config {
+    pub turbo_decode: bool,
     /// Permit the optional planar sidecar only in the fast preset.
     pub allow_oxq3p: bool,
     pub adaptive_verify: bool,
@@ -756,6 +757,7 @@ impl FastModeV2Config {
     /// 100% strictly-lossless configuration (every fast lever disabled).
     pub const fn strict() -> Self {
         Self {
+            turbo_decode: false,
             allow_oxq3p: false,
             adaptive_verify: false,
             relax_delta: 0.0,
@@ -782,6 +784,7 @@ impl FastModeV2Config {
     /// Near-lossless `:fast` preset (2x-4x decode speedup, 0 B extra model RAM).
     pub const fn fast() -> Self {
         Self {
+            turbo_decode: false,
             allow_oxq3p: true,
             adaptive_verify: true,
             relax_delta: 0.25,
@@ -808,6 +811,7 @@ impl FastModeV2Config {
     /// Aggressive `:turbo` preset (4x-10x decode speedup, 0 B extra model RAM).
     pub const fn turbo() -> Self {
         Self {
+            turbo_decode: true,
             allow_oxq3p: false,
             adaptive_verify: false,
             relax_delta: 0.45,
@@ -1830,6 +1834,15 @@ pub trait MiniBackend: Send {
     fn run(&mut self, burst: MiniBurst<'_>) -> Result<(), String>;
 }
 
+#[repr(align(128))]
+struct LaneScore(AtomicU32);
+impl std::ops::Deref for LaneScore {
+    type Target = AtomicU32;
+    fn deref(&self) -> &AtomicU32 {
+        &self.0
+    }
+}
+
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
     router_high: std::collections::HashMap<usize, std::sync::Arc<Vec<u16>>>,
@@ -2047,6 +2060,9 @@ pub struct Engine<'a> {
     cpm_decode: bool,
     cpm_panel: bool,
     tq4: Option<cpm_tq4::Cache>,
+    tq4_stale: std::sync::atomic::AtomicBool,
+    tq4_tainted: std::sync::atomic::AtomicBool,
+    turbo_decode: bool,
     tq_requested: bool,
     /// v0.5.11 batch-aware singleton (`freq[e] == 1`) tail pruning threshold (`0.055` `:fast`, `0.075` `:turbo`).
     moe_tau_solo: f32,
@@ -2082,7 +2098,7 @@ pub struct Engine<'a> {
     quest_synced_pos: AtomicUsize,
     quest_dirty_from: AtomicUsize,
     /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
-    cand_val: [AtomicU32; MAX_LANES],
+    cand_val: [LaneScore; MAX_LANES],
     mtp: Option<MtpRt<'a>>,
     #[cfg(feature = "npu-device")]
     cpm5_draft: Option<cpm5_vdraft::Draft>,
@@ -3310,6 +3326,9 @@ impl<'a> Engine<'a> {
             cpm_decode: false,
             cpm_panel: true,
             tq4: None,
+            tq4_stale: std::sync::atomic::AtomicBool::new(false),
+            tq4_tainted: std::sync::atomic::AtomicBool::new(false),
+            turbo_decode: false,
             tq_requested: opt.kv_type == Some(KvType::Tq4),
             moe_union_budget: 0,
             moe_budget_lane_floor: 0,
@@ -3336,7 +3355,9 @@ impl<'a> Engine<'a> {
             quest_index: RwLock::new(None),
             quest_synced_pos: AtomicUsize::new(0),
             quest_dirty_from: AtomicUsize::new(usize::MAX),
-            cand_val: std::array::from_fn(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
+            cand_val: std::array::from_fn(|_| {
+                LaneScore(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
+            }),
             mtp,
             #[cfg(feature = "npu-device")]
             cpm5_draft: None,
@@ -3426,7 +3447,18 @@ impl<'a> Engine<'a> {
         } else {
             0
         };
-        self.finish_tq4();
+        // Drop any stale packed KV left behind by `reset()` or a rewind before `cache.start`.
+        if self.tq4_stale.swap(false, AcqRel)
+            || self.tq4.as_ref().is_some_and(|c| self.pos() < c.start)
+        {
+            self.tq4 = None;
+        }
+        // Within one turbo generation the native attention kernel can keep
+        // updating the packed suffix. Always materialize on a mode boundary.
+        if !self.turbo_decode || !cfg.turbo_decode {
+            self.finish_tq4();
+        }
+        self.turbo_decode = cfg.turbo_decode;
         self.cpm_decode = false;
         self.moe_union_budget = 0;
         self.moe_budget_lane_floor = cfg.moe_budget_lane_floor;
@@ -3554,7 +3586,14 @@ impl<'a> Engine<'a> {
         if !self.cpm_shape() || !self.is_fast_mode() {
             return Ok(());
         }
-        let tq4 = if self.tq_requested || oxe_tq4::enabled() || KvType::from_env()? == KvType::Tq4 {
+        if self.tq4_stale.swap(false, AcqRel)
+            || self.tq4.as_ref().is_some_and(|c| self.pos() < c.start)
+        {
+            self.tq4 = None;
+        }
+        if self.tq4.is_none()
+            && (self.tq_requested || oxe_tq4::enabled() || KvType::from_env()? == KvType::Tq4)
+        {
             if self.kv != KvType::F16
                 || self.plan.desc.n_head != 32
                 || self.plan.desc.has_qk_norm
@@ -3562,16 +3601,17 @@ impl<'a> Engine<'a> {
             {
                 return Err("TQ4 requires MiniCPM5 F16 prompt and GQA 16:1".into());
             }
-            Some(cpm_tq4::Cache::new(self)?)
-        } else {
-            None
-        };
+            self.tq4 = Some(cpm_tq4::Cache::new(self)?);
+        }
         let explicit = std::env::var_os("OXE_CPM5_OXQ2H_PATH");
         let automatic = explicit.is_none();
-        if let Some(path) = explicit.or_else(|| self.cpm_sibling("oxq2h")) {
+        if let Some(path) = explicit.or_else(|| self.cpm_sibling("oxq2h")).or_else(|| {
+            self.turbo_decode
+                .then(|| self.cpm_sibling("oxq2z"))
+                .flatten()
+        }) {
             if !self.moe_fused || self.trace.is_some() || !oxq2h::native_panel_available() {
                 if automatic {
-                    self.tq4 = tq4;
                     return Ok(());
                 }
                 return Err("MiniCPM5 expert store requires fused CPU MoE and native SDOT".into());
@@ -3582,7 +3622,7 @@ impl<'a> Engine<'a> {
                         Ok(store) => store,
                         Err(e) if automatic => {
                             eprintln!("OXQ2H disabled: {e}");
-                            self.tq4 = tq4;
+
                             return Ok(());
                         }
                         Err(e) => return Err(e),
@@ -3595,7 +3635,7 @@ impl<'a> Engine<'a> {
             );
             self.cpm_decode = true;
         }
-        self.tq4 = tq4;
+
         if std::env::var_os("OXE_DSPARK_LOG").is_some() {
             eprintln!(
                 "MiniCPM5 fast decode: expert_store={} panel={} kv={} union_budget={}",
@@ -3620,18 +3660,33 @@ impl<'a> Engine<'a> {
     }
 
     /// Record that KV rows at or after `from_pos` were mutated or invalidated so the Quest
-    /// sub-page index retains the already-indexed prefix `[0..from_pos & !63)` instead of
+    /// sub-page index retains the already-indexed prefix `[0..from_pos & !31)` instead of
     /// rebuilding from position 0.
     #[inline]
     fn invalidate_quest_from(&self, from_pos: usize) {
         self.quest_dirty_from.fetch_min(from_pos, Release);
     }
 
-    /// Lazily allocate and incrementally sync the Quest `4×64` sub-page bounding-box index up to
+    /// Lazily allocate and incrementally sync the Quest `8×32` sub-page bounding-box index up to
     /// `pos` when `:fast` / `:turbo` sparse Q8_0 attention is active (`0 B` and `0 ns` in `:strict`).
     fn sync_quest_index_if_fast(&self, pos: usize) {
-        if self.fast_max_mid_chunks == 0 || self.kv != KvType::KV8 || pos < 4096 || self.n_att == 0
+        if self.fast_max_mid_chunks == 0
+            || self.kv != KvType::KV8
+            || pos < fattn::sparse_start(self.fast_max_mid_chunks)
+            || self.n_att == 0
         {
+            return;
+        }
+        // The full index scales with configured context, even for a short
+        // request. Keep the existing non-indexed scorer on oversized shapes.
+        let d = &self.plan.desc;
+        let bytes = self
+            .n_ctx
+            .div_ceil(long_ctx::QUEST_SUBPAGE_TOKENS)
+            .saturating_mul(self.n_att)
+            .saturating_mul(d.n_head_kv)
+            .saturating_mul(d.head_dim.saturating_mul(2).saturating_add(6));
+        if bytes > 512 << 20 {
             return;
         }
         let dirty = self.quest_dirty_from.swap(usize::MAX, AcqRel);
@@ -3817,6 +3872,17 @@ impl<'a> Engine<'a> {
     }
 
     #[inline]
+    pub(crate) fn greedy_head_only(&self) -> bool {
+        !self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0
+    }
+
+    pub fn loop1_skip_gap(&self) -> f32 {
+        if self.turbo_decode {
+            1.8
+        } else {
+            3.5
+        }
+    }
     pub fn loop1_skip_head_gap(&self) -> f32 {
         self.loop1_skip_head_gap
     }
@@ -4647,6 +4713,8 @@ impl<'a> Engine<'a> {
     /// are never weighted (the same invariant `restore_recurrent` relies on), so they are
     /// left as they are. A cold request no longer writes (and makes resident) the whole arena.
     pub fn reset(&self) {
+        self.tq4_stale.store(true, Release);
+        self.tq4_tainted.store(false, Release);
         self.clear_cpm5_draft();
         if self.pld {
             *self.peaks.lock().unwrap() = None;
@@ -5338,6 +5406,13 @@ impl<'a> Engine<'a> {
         // f16: the string of every earlier build (existing prefix stores and session files stay
         // valid); int8 types name themselves (kv=k8|v8|kv8), so no file is read across types
         let mut kv = self.kv_type().state_tag();
+        if self.cpm_decode {
+            kv.push_str(if self.turbo_decode {
+                " decode=turbo-oxq2h-v1"
+            } else {
+                " decode=fast-oxq2h-v1"
+            })
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(backend) = &self.mini {
             let guard = backend.lock().unwrap();
@@ -5374,7 +5449,11 @@ impl<'a> Engine<'a> {
         &self,
         mut visit: impl FnMut(&[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        if self.tq4.is_some() || self.cpm_decode || self.moe_union_budget > 0 {
+        if self.tq4.is_some()
+            || self.tq4_tainted.load(Acquire)
+            || self.cpm_decode
+            || self.moe_union_budget > 0
+        {
             return Err(std::io::Error::other(
                 "request-local fast KV is not exportable",
             ));
@@ -5439,7 +5518,11 @@ impl<'a> Engine<'a> {
             // SAFETY: plain-old-data slices (u16 / f32) viewed as bytes.
             unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
         }
-        if self.tq4.is_some() || self.cpm_decode || self.moe_union_budget > 0 {
+        if self.tq4.is_some()
+            || self.tq4_tainted.load(Acquire)
+            || self.cpm_decode
+            || self.moe_union_budget > 0
+        {
             return Err(std::io::Error::other(
                 "request-local fast KV is not exportable",
             ));
@@ -7163,7 +7246,7 @@ impl<'a> Engine<'a> {
         {
             let mut guard = self.quest_index.write().expect("quest_index lock");
             let index = guard.get_or_insert_with(|| {
-                long_ctx::QuestEngineIndex::new(self.n_att, heads, hd, self.n_ctx)
+                long_ctx::QuestEngineIndex::draft(self.n_att, heads, hd, self.n_ctx)
             });
             index.sync_f16(
                 pos,
@@ -7794,7 +7877,7 @@ impl<'a> Engine<'a> {
             || self.mtp.is_some()
             || !self.head_rows.is_empty()
             || self.kv_type() != KvType::KV8
-            || !(33..=64).contains(&n)
+            || !(17..=64).contains(&n)
             || n > self.n_ctx.saturating_sub(pos)
             || n > self.max_batch_rows
             || tokens.iter().any(|&t| t as usize >= d.n_vocab)
@@ -12007,7 +12090,10 @@ impl<'a> Engine<'a> {
         }
         if self.fused_at(last, nl) {
             if qkv_row_split {
-                if self.drafting_quest || (self.fast_max_mid_chunks > 0 && pos0 >= 4096) {
+                if self.drafting_quest
+                    || (self.fast_max_mid_chunks > 0
+                        && pos0 >= fattn::sparse_start(self.fast_max_mid_chunks))
+                {
                     for kvh in 0..nkv {
                         self.pack_q_local_kvh(tss, l, kvh, &qheads);
                     }
@@ -12855,7 +12941,8 @@ impl<'a> Engine<'a> {
             } else {
                 None
             };
-            if self.fast_max_mid_chunks > 0 && pos0 >= 4096 {
+            if self.fast_max_mid_chunks > 0 && pos0 >= fattn::sparse_start(self.fast_max_mid_chunks)
+            {
                 let q_guard = self.quest_index.read().expect("quest_index read");
                 let quest_fresh = self.quest_synced_pos.load(Acquire) >= pos0
                     && self.quest_dirty_from.load(Acquire) >= pos0;
@@ -12909,7 +12996,7 @@ impl<'a> Engine<'a> {
             nl,
             pos0,
             ch: if self.drafting_quest {
-                long_ctx::QUEST_SUBPAGE_TOKENS
+                long_ctx::DRAFT_CHUNK
             } else {
                 self.attn_fused_ch
             },
@@ -19603,11 +19690,16 @@ mod w5c_tests {
             .unwrap();
             eng_hi.set_moe_fused(moe_fused);
             // Simulate stale request settings and require strict to clear them.
+            let strict_id = eng_hi.state_layout();
+            eng_hi.turbo_decode = true;
             eng_hi.moe_union_budget = 20;
             eng_hi.cpm_decode = true;
+            assert_ne!(strict_id, eng_hi.state_layout());
+            assert!(eng_hi.write_state(&mut std::io::sink()).is_err());
             eng_hi.set_fast_config_v2(FastModeV2Config::strict());
             assert_eq!(eng_hi.moe_union_budget, 0);
             assert!(!eng_hi.cpm_decode);
+            assert_eq!(eng_hi.state_layout(), strict_id);
             let (am_hi, active_hi) = eng_hi.verify_with_survivals(&pool, &toks, None, &high_surv);
             assert_eq!(active_hi, 6);
             for ln in 0..6 {
@@ -20570,7 +20662,7 @@ mod w5c_tests {
         assert!(batch.verify_nanbeige_copy(&pool, &tokens).is_none());
         assert!(batch.verify_nanbeige_copy(&pool, &[64; 48]).is_none());
         assert_eq!(batch.pos(), 0);
-        for n in [33, 48, 64] {
+        for n in [17, 24, 32, 33, 48, 64] {
             batch.reset();
             let plain = make();
             for tok in [9, 1, 11] {
@@ -21625,6 +21717,28 @@ mod w5c_tests {
                 e
             };
 
+            // The lazy linear queue must materialize every accepted K/V
+            // before exposing the position, even when all heads are skipped.
+            for (count, mask) in [(16, 0), (7, 1 << 6), (1, 0)] {
+                let lazy = make_eng();
+                let plain = make_eng();
+                let tokens = &[5u32; 16][..count];
+                let mut hidden = Vec::new();
+                lazy.verify_loop1_cached(&pool, tokens, None, &mut hidden);
+                lazy.verify_loop2_only(&pool, tokens, &hidden, None, mask);
+                lazy.commit(count);
+                for &t in tokens {
+                    plain.step(&pool, t);
+                }
+                assert_eq!(plain.pos(), lazy.pos());
+                for ai in 0..plan.desc.n_attention() {
+                    for head in 0..plan.desc.n_head_kv {
+                        let (k, v) = lazy.kv_head_f32(ai, head, count);
+                        let (kr, vr) = plain.kv_head_f32(ai, head, count);
+                        assert!(same_bits(&k, &kr) && same_bits(&v, &vr));
+                    }
+                }
+            }
             let eng_cas = make_eng();
             let eng_ref = make_eng();
 

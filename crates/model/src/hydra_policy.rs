@@ -80,7 +80,7 @@ impl HydraController {
             };
         }
         let mut curve = Curve {
-            width: [0.; 33],
+            width: [0.; 65],
             expert: 0.,
             fork: 0.,
             kv: 0.,
@@ -204,7 +204,7 @@ mod tests {
         h.observe(1, 1);
         assert_eq!(&h.trials[..3], &[2, 1, 0]);
         let mut c = Curve {
-            width: [2.5; 33],
+            width: [2.5; 65],
             expert: 0.,
             fork: 0.,
             kv: 0.,

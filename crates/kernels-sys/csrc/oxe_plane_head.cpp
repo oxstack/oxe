@@ -7,6 +7,8 @@
 #include <mutex>
 #include <new>
 #ifdef __linux__
+#include <cerrno>
+#include <pthread.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/vfs.h>
@@ -23,7 +25,8 @@ struct OxePlane {
     mutable std::mutex lock;
     mutable int users = 0, lanes = 0, rank = 0;
     mutable Activation keys[max_lanes][8];
-    mutable Threshold floors[max_lanes];
+    struct alignas(128) Floor : Threshold {};
+    mutable Floor floors[max_lanes];
 };
 
 namespace {
@@ -61,12 +64,41 @@ class Batch {
 // Invert make_block_q6_Kx8 in bounded tiles. Write both streams directly
 // to anonymous memory or an unnamed disk file. Never write through a
 // file mapping (ENOSPC must not deliver SIGBUS).
-static bool convert(int fd, void *memory, const uint8_t *src, int rows) {
+struct Conversion {
+    int fd;
+    void *memory;
+    const uint8_t *src;
+    int rows;
+    std::atomic<int> next{0};
+    std::atomic<bool> failed{false};
+};
+static bool pwrite_all(int fd, const void *buf, size_t n, off_t off) {
+    const auto *p = static_cast<const uint8_t *>(buf);
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t w = pwrite(fd, p + done, n - done, off + static_cast<off_t>(done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        done += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+static bool convert_tiles(Conversion &job) {
+    const int fd = job.fd, rows = job.rows;
+    void *memory = job.memory;
+    const uint8_t *src = job.src;
     constexpr int tile = 64;
+    if (rows <= 0 || rows % tile != 0) return false;
     struct Tile { High hi[tile * 8]; Low lo[tile * 8]; };
     std::unique_ptr<Tile> t(new (std::nothrow) Tile);
     if (!t) return false;
-    for (int row = 0; row < rows; row += tile) {
+    while (!job.failed.load(std::memory_order_relaxed)) {
+        const int row = job.next.fetch_add(tile, std::memory_order_relaxed);
+        if (row >= rows) break;
         for (int r = 0; r < tile; ++r) {
             for (int b = 0; b < 8; ++b) {
                 const int lane = r % 8;
@@ -81,14 +113,40 @@ static bool convert(int fd, void *memory, const uint8_t *src, int rows) {
         }
         if (memory) {
             auto *hi = static_cast<High *>(memory);
-            auto *lo = reinterpret_cast<Low *>(hi + rows * 8);
-            std::memcpy(hi + row * 8, t->hi, sizeof(t->hi));
-            std::memcpy(lo + row * 8, t->lo, sizeof(t->lo));
-        } else if (pwrite(fd, t->hi, sizeof(t->hi), row * 8 * sizeof(High)) != sizeof(t->hi) ||
-            pwrite(fd, t->lo, sizeof(t->lo), rows * 8 * sizeof(High) + row * 8 * sizeof(Low)) != sizeof(t->lo))
-            return false;
+            auto *lo = reinterpret_cast<Low *>(hi + static_cast<size_t>(rows) * 8);
+            std::memcpy(hi + static_cast<size_t>(row) * 8, t->hi, sizeof(t->hi));
+            std::memcpy(lo + static_cast<size_t>(row) * 8, t->lo, sizeof(t->lo));
+        } else {
+            const off_t hi_off = static_cast<off_t>(row) * 8 * static_cast<off_t>(sizeof(High));
+            const off_t lo_off = static_cast<off_t>(rows) * 8 * static_cast<off_t>(sizeof(High)) +
+                                 static_cast<off_t>(row) * 8 * static_cast<off_t>(sizeof(Low));
+            if (!pwrite_all(fd, t->hi, sizeof(t->hi), hi_off) ||
+                !pwrite_all(fd, t->lo, sizeof(t->lo), lo_off))
+                return false;
+        }
     }
     return true;
+}
+
+static void *convert_worker(void *arg) {
+    auto &job = *static_cast<Conversion *>(arg);
+    if (!convert_tiles(job)) job.failed.store(true);
+    return nullptr;
+}
+
+static bool convert(int fd, void *memory, const uint8_t *src, int rows) {
+    if (rows <= 0 || rows % 64 != 0) return false;
+    Conversion job{fd, memory, src, rows};
+    pthread_t workers[7];
+    int n = 0;
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    while (n < 7 && n + 1 < cpus && rows >= (n + 2) * 512) {
+        if (pthread_create(&workers[n], nullptr, convert_worker, &job)) break;
+        ++n;
+    }
+    convert_worker(&job);
+    while (n) pthread_join(workers[--n], nullptr);
+    return !job.failed.load();
 }
 
 static void *file_plane(const void *packed, size_t bytes, int rows) {

@@ -80,6 +80,8 @@ mod fused_ref_cmd;
 mod hf;
 #[path = "../mcp_cmd.rs"]
 mod mcp_cmd;
+#[path = "../mesh_cmd.rs"]
+mod mesh_cmd;
 #[path = "../models_cmd.rs"]
 mod models_cmd;
 #[path = "../preferences.rs"]
@@ -3002,6 +3004,69 @@ fn cmd_vocab_freq(a: &Args) {
     }
 }
 
+fn pack_turbo(model: &str, hessian: Option<&str>) -> Result<(), String> {
+    use std::fs::File;
+    let raw = format!("{model}.oxq2h");
+    let compressed = format!("{model}.oxq2z");
+    let dir = std::path::Path::new(model)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    for name in [&raw, &compressed] {
+        if std::path::Path::new(name).symlink_metadata().is_ok() {
+            return Err("turbo sidecar already exists".into());
+        }
+    }
+    let diagonal = if let Some(path) = hessian {
+        use std::io::Read;
+        const LEN: usize = 27 * 160 * 512 * 4;
+        let mut b = vec![0; LEN];
+        let mut f = File::open(path).map_err(|e| e.to_string())?;
+        f.read_exact(&mut b).map_err(|e| e.to_string())?;
+        if f.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+            return Err("oversized Hessian".into());
+        }
+        Some(
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
+    let tmp = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
+    let archive = tmp.path().join("archive");
+    let z = tmp.path().join("compressed");
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    model::engine::oxq2h_cpm5::pack_with_diagonal(
+        model.as_ref(),
+        &archive,
+        oxq2h::Profile::Cpm31,
+        oxq2h::Coding::Trellis,
+        workers,
+        27,
+        diagonal.as_deref(),
+    )?;
+    (|| -> std::io::Result<()> {
+        let src = File::open(&archive)?;
+        let size = src.metadata()?.len();
+        let hash = oxez::trellis::pack(src, File::create_new(&z)?)?;
+        if oxez::trellis::unpack(File::open(&z)?, std::io::sink(), size)? != hash {
+            return Err(std::io::Error::other("archive mismatch"));
+        }
+        std::fs::hard_link(&z, &compressed)?;
+        if let Err(e) = std::fs::hard_link(&archive, &raw) {
+            let _ = std::fs::remove_file(&compressed);
+            return Err(e);
+        }
+        Ok(())
+    })()
+    .map_err(|e| e.to_string())
+}
+
 fn cmd_cache(a: &Args) {
     let s = setup(a, 256);
     let info = &s.loaded.ws.info;
@@ -3618,6 +3683,17 @@ fn main() {
     {
         let raw: Vec<String> = std::env::args().skip(1).collect();
         match raw.first().map(String::as_str) {
+            Some("cache") if raw.get(1).is_some_and(|v| v == "pack-turbo") => {
+                let result = match &raw[2..] {
+                    [model] => pack_turbo(model, None),
+                    [model, flag, file] if flag == "--hessian" => pack_turbo(model, Some(file)),
+                    _ => Err("expected cache pack-turbo MODEL [--hessian FILE]".into()),
+                };
+                return result.unwrap_or_else(|e| die(&e));
+            }
+            Some("mesh-worker" | "mesh-verify" | "mesh-cfg") => {
+                return mesh_cmd::run(&raw).unwrap_or_else(|e| die(&format!("mesh error {e}")));
+            }
             Some("cluster") => {
                 return cluster_cmd::run(&raw[1..])
                     .unwrap_or_else(|e| die(&format!("cluster: {e}")))

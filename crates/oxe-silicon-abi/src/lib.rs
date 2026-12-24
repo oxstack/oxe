@@ -1,4 +1,5 @@
 //! ABI v1. Each ring belongs to one generation. Drop both endpoints before reset.
+pub mod engine;
 use std::{
     cell::UnsafeCell,
     sync::atomic::{
