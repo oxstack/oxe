@@ -6155,6 +6155,16 @@ impl<'a> Engine<'a> {
         self.ws
     }
 
+    /// Whether this engine can host exclusive `OXS2` L8/L10 advisory taps.
+    /// Fixed-tap resident backends (such as MiniCPM5 Metal) must be rejected.
+    pub fn supports_advisory_taps(&self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            return false;
+        }
+        self.plan.desc.n_layer > 10 && self.hidden_tap_layers().is_empty()
+    }
+
     pub fn enable_calibration(&mut self) {
         self.calibration = Some(std::sync::Mutex::new(vec![
             hydra::LayerCost::default();
@@ -6162,7 +6172,11 @@ impl<'a> Engine<'a> {
         ]));
     }
     pub(crate) fn hydra_slope_us(&self) -> Option<f64> {
-        let layers = self.calibration.as_ref()?.lock().unwrap();
+        let layers = self
+            .calibration
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         layers
             .iter()
             .map(|c| {
@@ -6175,7 +6189,9 @@ impl<'a> Engine<'a> {
             .sum()
     }
     pub fn layer_costs(&self) -> Option<Vec<hydra::LayerCost>> {
-        self.calibration.as_ref().map(|c| c.lock().unwrap().clone())
+        self.calibration
+            .as_ref()
+            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
     pub fn prefetch_forecast(&self, layer: usize, ids: &[u16]) {
         #[cfg(target_os = "linux")]
@@ -8523,9 +8539,11 @@ impl<'a> Engine<'a> {
                     && run.start_at_layer.is_none()
                     && run.stop_after_layer.is_none()
             })
-            .map(|c| {
+            .map(|_| {
                 (
-                    c.lock().unwrap(),
+                    Vec::<(usize, usize, std::time::Duration)>::with_capacity(
+                        self.plan.desc.n_layer,
+                    ),
                     None::<(usize, usize, std::time::Instant)>,
                 )
             });
@@ -8603,12 +8621,10 @@ impl<'a> Engine<'a> {
                 }
             }
             let tss = &mut all[..active];
-            if let Some((costs, last)) = &mut calibration {
+            if let Some((samples, last)) = &mut calibration {
                 if last.is_none_or(|(l, _, _)| l != phase.layer) || phase.kind == PhaseKind::Head {
                     if let Some((layer, width, start)) = last.take() {
-                        if let Some(c) = costs.get_mut(layer) {
-                            c.observe(width, start.elapsed());
-                        }
+                        samples.push((layer, width, start.elapsed()));
                     }
                     if phase.kind != PhaseKind::Head {
                         *last = Some((phase.layer, active, std::time::Instant::now()));
@@ -8975,6 +8991,19 @@ impl<'a> Engine<'a> {
                 s.phase_wait[k] += ticks() - t1;
             } else if phase.barrier_after {
                 ctx.barrier();
+            }
+        }
+        if let Some((mut samples, last)) = calibration {
+            if let Some((layer, width, start)) = last {
+                samples.push((layer, width, start.elapsed()));
+            }
+            if let Some(lock) = &self.calibration {
+                let mut costs = lock.lock().unwrap_or_else(|e| e.into_inner());
+                for (layer, width, dur) in samples {
+                    if let Some(c) = costs.get_mut(layer) {
+                        c.observe(width, dur);
+                    }
+                }
             }
         }
         if let Some(record) = observer {

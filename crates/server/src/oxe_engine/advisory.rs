@@ -25,8 +25,8 @@ impl Live {
         eng: &mut Core,
         file: &std::ffi::OsStr,
     ) -> Result<Option<Box<Self>>, String> {
-        if eng.plan.desc.n_layer <= 10 || !eng.hidden_tap_layers().is_empty() {
-            return Err("OXS2 needs exclusive L8/L10 taps".into());
+        if !eng.supports_advisory_taps() {
+            return Err("OXS2 needs exclusive L8/L10 taps on a non-fixed-tap backend".into());
         }
         let mut bytes = Vec::new();
         File::open(file)

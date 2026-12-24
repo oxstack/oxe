@@ -40,6 +40,10 @@ struct Shard {
     format: Format,
 }
 impl Worker for Shard {
+    fn on_authenticated(&mut self) -> Result<()> {
+        self.stage.rewind(0)
+    }
+
     fn forward(&mut self, tag: oxe_mesh::fleet::Tag, q: &HiddenSlab) -> Result<TensorSlab> {
         let range = self.stage.memory().layers;
         if self.tag != tag
@@ -346,12 +350,7 @@ pub fn run(args: &[String]) -> Result<()> {
             if !stage.single_pass() {
                 return Err("looped stage unsupported".into());
             }
-            let mut worker = Shard { stage, tag, format };
-            for stream in listener.incoming() {
-                worker.stage.rewind(0)?;
-                let _ = serve(stream?, secret.as_bytes(), &mut worker);
-            }
-            return Ok(());
+            return listen(listener, secret.as_bytes(), Shard { stage, tag, format });
         }
         listen(
             listener,

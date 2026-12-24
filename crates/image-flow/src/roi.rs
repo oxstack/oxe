@@ -284,6 +284,16 @@ impl Regions {
             .collect();
         Ok(())
     }
+    pub fn alpha(&self) -> Vec<f32> {
+        Plan::new(&self.active, self.width, 1)
+            .map(|p| p.alpha)
+            .unwrap_or_else(|_| {
+                self.active
+                    .iter()
+                    .map(|&a| if a { 1.0f32 } else { 0.0f32 })
+                    .collect()
+            })
+    }
     pub fn select(&mut self, v: &[f32]) -> Result<(), String> {
         if self.active.is_empty() {
             let mut energies: Vec<_> = v

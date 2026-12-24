@@ -209,6 +209,11 @@ fn valid_batch(b: &DraftBatch, budget: u32) -> bool {
 mod pipeline;
 pub use pipeline::*;
 pub trait Worker {
+    /// Invoked once per connection strictly after mutual HMAC authentication succeeds.
+    fn on_authenticated(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// The worker must match the complete logical tag and shard before execution.
     fn forward(&mut self, _: Tag, _: &HiddenSlab) -> Result<TensorSlab> {
         Err("shard unavailable".into())
@@ -226,6 +231,7 @@ const BACKOFF: Duration = Duration::from_secs(5);
 
 pub fn serve(io: TcpStream, secret: &[u8], worker: &mut impl Worker) -> Result<()> {
     let mut link = Link::new(io, &key(secret)?, false, Instant::now() + HANDSHAKE)?;
+    worker.on_authenticated()?;
     loop {
         link.seq = link.seq.checked_add(1).ok_or("sequence exhausted")?;
         let (tag, msg) = link.receive(false, Instant::now() + IDLE)?;

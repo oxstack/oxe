@@ -1169,8 +1169,9 @@ impl Job {
         let mut drift = 0.;
         let start = std::time::Instant::now();
         let refs = &self.refs;
-        let edit_roi =
-            !refs.is_empty() && (mode == "turbo" || (mode == "fast" && self.mask.is_some()));
+        let edit_roi = !refs.is_empty()
+            && ((self.mask.is_some() && matches!(mode, "fast" | "turbo"))
+                || (mode == "turbo" && self.snapback));
         let original = if self.snapback || self.mask.is_some() || edit_roi {
             Some(decode(&refs[0].bytes)?)
         } else {
@@ -2187,14 +2188,40 @@ impl Job {
                                 .ok();
                     }
                 }
-                if let Some(r) = regions.as_ref().filter(|_| mask.is_none()) {
+                if let Some(r) = regions
+                    .as_ref()
+                    .filter(|r| mask.is_none() && self.snapback && !r.active.is_empty())
+                {
                     let source =
                         geometry::resize(reference_rgb(src), (rgb.width as u32, rgb.height as u32));
+                    let patch_alpha = r.alpha();
+                    let gh = grid.0.max(1);
+                    let gw = grid.1.max(1);
                     for (i, p) in rgb.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                        let row = i / rgb.width * grid.0 / rgb.height;
-                        let col = i % rgb.width * grid.1 / rgb.width;
-                        if !r.active[row * grid.1 + col] {
+                        let py = i / rgb.width;
+                        let px = i % rgb.width;
+                        let fy = (py as f32 + 0.5) * gh as f32 / rgb.height as f32 - 0.5;
+                        let fx = (px as f32 + 0.5) * gw as f32 / rgb.width as f32 - 0.5;
+                        let y0 = fy.floor().clamp(0., (gh - 1) as f32) as usize;
+                        let x0 = fx.floor().clamp(0., (gw - 1) as f32) as usize;
+                        let y1 = (y0 + 1).min(gh - 1);
+                        let x1 = (x0 + 1).min(gw - 1);
+                        let ty = (fy - y0 as f32).clamp(0., 1.);
+                        let tx = (fx - x0 as f32).clamp(0., 1.);
+                        let a00 = patch_alpha[y0 * gw + x0];
+                        let a01 = patch_alpha[y0 * gw + x1];
+                        let a10 = patch_alpha[y1 * gw + x0];
+                        let a11 = patch_alpha[y1 * gw + x1];
+                        let w = (a00 * (1. - tx) + a01 * tx) * (1. - ty)
+                            + (a10 * (1. - tx) + a11 * tx) * ty;
+                        if w <= 0. {
                             p.copy_from_slice(&source.data[3 * i..][..3]);
+                        } else if w < 1. {
+                            for (dst, &orig) in p.iter_mut().zip(&source.data[3 * i..][..3]) {
+                                *dst = (orig as f32 + w * (*dst as f32 - orig as f32))
+                                    .round()
+                                    .clamp(0., 255.) as u8;
+                            }
                         }
                     }
                 } else {
