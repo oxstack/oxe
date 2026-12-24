@@ -3,6 +3,7 @@ pub mod adaptive;
 pub mod attune_kv;
 pub mod codec;
 pub mod coordinator;
+pub mod fleet;
 pub mod nemo;
 pub mod planner;
 pub mod real;

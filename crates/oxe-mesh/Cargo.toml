@@ -10,6 +10,7 @@ half = "2.7"
 blake3 = "1"
 futures-util = "0.3"
 oxe-core = { path = "../oxe-core" }
+oxe-silicon-abi = { path = "../oxe-silicon-abi" }
 ring = "0.17"
 netdev = { version = "0.48.1", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
@@ -17,7 +18,7 @@ iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "sync"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time", "io-util", "sync"] }
 zstd = { version = "0.13", default-features = false }
 model = { path = "../model" }
 tokenizer = { path = "../tokenizer" }
