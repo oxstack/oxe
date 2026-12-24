@@ -98,6 +98,7 @@ fn fitq_shaders() {
         ("fq2p5", 10, 0, 3, 45),
         ("fq3", 8, 1, 2, 38),
         ("fq3p5", 6, 2, 2, 42),
+        ("fq3p5_m2", 6, 2, 2, 42),
         ("fq4", 8, 2, 3, 57),
         ("fq6", 8, 4, 4, 240),
     ] {
@@ -136,6 +137,7 @@ fn fitq_shaders() {
                     &format!("-DQ={q}"),
                     &format!("-DCENTER2={c}"),
                     &format!("-DROWS={rows}"),
+                    &format!("-DM2={}", u8::from(id == "fq3p5_m2")),
                     &format!("-DHEAD={}", u8::from(head)),
                     "src/fitq2.comp",
                     "-o",
@@ -146,10 +148,14 @@ fn fitq_shaders() {
             let dis = String::from_utf8_lossy(&result.stdout);
             assert!(
                 result.status.success()
-                    && dis
-                        .lines()
-                        .any(|l| l.contains("OpSUDot ") && l.contains("PackedVectorFormat4x8Bit")),
-                "{id}{suffix} requires validated packed mixed dot: {}\n{dis}",
+                    && (if id == "fq3p5_m2" && rows > 1 {
+                        dis.contains("OpDot ")
+                    } else {
+                        dis.lines().any(|l| {
+                            l.contains("OpSUDot ") && l.contains("PackedVectorFormat4x8Bit")
+                        })
+                    }),
+                "{id}{suffix} unexpected projection instructions: {}\n{dis}",
                 String::from_utf8_lossy(&result.stderr)
             );
         }
