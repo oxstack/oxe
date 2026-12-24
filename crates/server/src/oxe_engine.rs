@@ -4321,11 +4321,9 @@ impl Engine for OxeEngine {
             let (q, toks, h, hl) = d.export_state();
             w.write_all(&(q as u64).to_le_bytes()).map_err(e)?;
             w.write_all(&(toks.len() as u64).to_le_bytes()).map_err(e)?;
-            for t in toks {
-                w.write_all(&t.to_le_bytes()).map_err(e)?;
-            }
-            for x in h.iter().chain(&hl) {
-                w.write_all(&x.to_le_bytes()).map_err(e)?;
+            crate::state_store::write_le_words(w, &toks, u32::to_le_bytes).map_err(e)?;
+            for values in [&h, &hl] {
+                crate::state_store::write_le_words(w, values, f32::to_le_bytes).map_err(e)?;
             }
         }
         if let Some(d) = &mut self.dspark {

@@ -300,7 +300,23 @@ fn tok_bytes(t: &[u32]) -> Vec<u8> {
     t.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// Chain hashes h_1..h_k of the full blocks of `tokens` (index i holds h_{i+1}).
+/// Encode bounded chunks without per-word dynamic dispatch or native-endian casts.
+pub(crate) fn write_le_words<T: Copy>(
+    out: &mut dyn Write,
+    words: &[T],
+    encode: fn(T) -> [u8; 4],
+) -> std::io::Result<()> {
+    let mut buf = vec![[0u8; 4]; words.len().min(16384)];
+    for chunk in words.chunks(16384) {
+        for (dst, &word) in buf.iter_mut().zip(chunk) {
+            *dst = encode(word);
+        }
+        out.write_all(buf[..chunk.len()].as_flattened())?;
+    }
+    Ok(())
+}
+
+/// Chain hashes of complete token blocks, starting from the identity or a known prefix.
 pub fn chain(id_hash: &str, tokens: &[u32]) -> Vec<String> {
     let mut prev = id_hash.to_string();
     tokens
@@ -588,6 +604,7 @@ pub struct StateStore {
     /// a write is skipped while MemAvailable is below this (P2b, M2: the save floor; a write holds
     /// at most a 4 MiB buffer and one 5.5 MiB block, never a state-sized one)
     pub min_mem_bytes: u64,
+    dirty_atime: HashSet<String>,
     /// MemAvailable reader (tests replace it)
     pub mem_available: fn() -> Option<u64>,
     /// crash-test hook (see [`Kill`])
@@ -597,7 +614,7 @@ pub struct StateStore {
     /// v0.1.3: the budget evicts across every identity under the root (`--state-budget-scope global`)
     pub global_budget: bool,
     /// v0.1.3: files an off-lock write is putting on disk that no manifest names yet (sweeps keep them)
-    pub inflight: std::sync::Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    pub inflight: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, usize>>>,
     /// test hook: an off-lock write sleeps this long before it writes (a slow disk)
     pub stage_delay_ms: u64,
     /// mutation-test hook (0 in production): 1 = no sweep on every enforce, 2 = a live block a sweep
@@ -675,10 +692,14 @@ fn rm(k: &Kill, usage: &DiskUsage, p: &Path) -> bool {
     }
 }
 
+enum Payload<'a> {
+    Checked(&'a [u8], u64),
+    Stream(&'a mut dyn FnMut(&mut dyn Write) -> Result<(), String>),
+}
+
 /// Write a file atomically: `<tmp>.pending` (0600, O_NOFOLLOW) streamed through a 4 MiB
 /// buffer, fsync, rename to `final_name(payload checksum)` in `dir`, directory fsync. The payload
-/// goes through a checksum while it is written (no state-sized buffer: the shutdown write's
-/// memory floor), and `header(len, sum)` (HDR bytes, or 0 for a plain file) is written over the
+/// uses the checksum of its immutable buffer or computes it while streaming (shutdown), and `header(len, sum)` (HDR bytes, or 0 for a plain file) is written over the
 /// placeholder at the start before the fsync. Returns (final path, payload length, checksum).
 /// Kill steps: payload written, fsync'd, renamed.
 #[allow(clippy::too_many_arguments)]
@@ -687,10 +708,13 @@ fn atomic_stream(
     usage: &DiskUsage,
     dir: &Path,
     tmp: &str,
+    batch: Option<&mut HashSet<PathBuf>>,
     hdr_len: u64,
     header: &dyn Fn(u64, u64) -> Vec<u8>,
     final_name: &dyn Fn(u64) -> String,
-    write: &mut dyn FnMut(&mut dyn Write) -> Result<(), String>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] mem_available: fn()
+        -> Option<u64>,
+    payload: Payload<'_>,
 ) -> Result<(PathBuf, u64, u64), String> {
     use std::io::{Seek, SeekFrom};
     let pending = dir.join(format!("{tmp}.pending"));
@@ -706,12 +730,20 @@ fn atomic_stream(
             .map_err(io)?;
         let mut w = BufWriter::with_capacity(4 << 20, f);
         w.write_all(&vec![0u8; hdr_len as usize]).map_err(io)?;
-        let mut sw = Sum {
-            w: &mut w,
-            c: Check64::default(),
+        let (len, sum) = match payload {
+            Payload::Checked(data, sum) => {
+                w.write_all(data).map_err(io)?;
+                (data.len() as u64, sum)
+            }
+            Payload::Stream(write) => {
+                let mut sw = Sum {
+                    w: &mut w,
+                    c: Check64::default(),
+                };
+                write(&mut sw)?;
+                (sw.c.len, sw.c.finish())
+            }
         };
-        write(&mut sw)?;
-        let (len, sum) = (sw.c.len, sw.c.finish());
         let mut f = w.into_inner().map_err(|e| e.into_error().to_string())?;
         if hdr_len > 0 {
             f.seek(SeekFrom::Start(0)).map_err(io)?;
@@ -723,22 +755,28 @@ fn atomic_stream(
             return Err(e);
         }
         f.sync_all().map_err(io)?;
-        // SAFETY: valid fd; advisory (drop the written pages: no state in the page cache).
         #[cfg(target_os = "linux")]
-        unsafe {
-            libc::posix_fadvise(
-                std::os::fd::AsRawFd::as_raw_fd(&f),
-                0,
-                0,
-                libc::POSIX_FADV_DONTNEED,
-            );
+        if len >= 1 << 20 && mem_available().is_some_and(|m| m < 1 << 30) {
+            // SAFETY: advisory only, f owns the open fd.
+            unsafe {
+                libc::posix_fadvise(
+                    std::os::fd::AsRawFd::as_raw_fd(&f),
+                    0,
+                    0,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
         }
         k.step()?;
         let path = dir.join(final_name(sum));
         fs::rename(&pending, &path).map_err(io)?;
         published = Some((path.clone(), hdr_len + len));
         k.step()?;
-        fsync_dir(dir);
+        if let Some(dirs) = batch {
+            dirs.insert(dir.to_owned());
+        } else {
+            fsync_dir(dir);
+        }
         Ok((path, len, sum))
     })();
     if let Some((path, size)) = published {
@@ -767,13 +805,18 @@ fn atomic_write(k: &Kill, usage: &DiskUsage, path: &Path, data: &[u8]) -> Result
         usage,
         dir,
         &name,
+        None,
         0,
         &|_, _| Vec::new(),
         &|_| name.clone(),
-        &mut |w| w.write_all(data).map_err(io),
+        || None,
+        Payload::Checked(data, 0),
     )
     .map(|_| ())
 }
+
+#[cfg(test)]
+thread_local! { static STREAM_HASH_BYTES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)}; }
 
 /// Writer that checksums what passes through.
 struct Sum<'a> {
@@ -784,6 +827,8 @@ struct Sum<'a> {
 impl Write for Sum<'_> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         let n = self.w.write(b)?;
+        #[cfg(test)]
+        STREAM_HASH_BYTES.with(|count| count.set(count.get() + n));
         self.c.update(&b[..n]);
         Ok(n)
     }
@@ -838,6 +883,7 @@ fn open_checked(
     magic: &[u8; 8],
     id_hash: &str,
     pos: u64,
+    capacity: usize,
 ) -> Result<(BufReader<fs::File>, u64, u64), String> {
     let f = fs::OpenOptions::new()
         .read(true)
@@ -845,7 +891,7 @@ fn open_checked(
         .open(path)
         .map_err(io)?;
     let file_len = f.metadata().map_err(io)?.len();
-    let mut r = BufReader::with_capacity(4 << 20, f);
+    let mut r = BufReader::with_capacity(capacity, f);
     let mut h = vec![0u8; HDR as usize];
     r.read_exact(&mut h)
         .map_err(|_| "truncated header".to_string())?;
@@ -860,7 +906,7 @@ fn open_checked(
         return Err("position mismatch".into());
     }
     let (len, sum) = (u64at(84), u64at(92));
-    if file_len != HDR + len {
+    if HDR.checked_add(len) != Some(file_len) {
         return Err(format!(
             "length {file_len} != header {HDR} + payload {len} (truncated?)"
         ));
@@ -868,27 +914,34 @@ fn open_checked(
     Ok((r, len, sum))
 }
 
-// A cold restore has no live prefix to skip. Keep at most four 4 MiB
-// readers in flight. Each checksum covers the exact bytes later consumed
-// by the engine. A short read or unavailable worker takes the ordinary
-// checked path, which also owns error reporting and bad-file eviction.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+// Bound the four simultaneous readers to 128 MiB. Short reads use the
+// ordinary streaming path, which also owns bad-file eviction.
 fn prefetch_blocks(
     dir: &Path,
     id: &str,
     blocks: &[(String, String)],
     first: usize,
     expected: usize,
+    ram: &[Option<std::sync::Arc<Vec<u8>>>; 4],
 ) -> [Option<BufReader<fs::File>>; 4] {
     std::thread::scope(|scope| {
         let jobs: [_; 4] = std::array::from_fn(|offset| {
+            if ram[offset].is_some() {
+                return None;
+            }
             let i = first + offset;
             let (h, c) = blocks.get(i)?;
             std::thread::Builder::new()
                 .spawn_scoped(scope, move || {
                     let path = block_path_in(dir, h, c);
-                    let (reader, len, sum) =
-                        open_checked(&path, MAGIC_BLOCK, id, (i * BLOCK) as u64).ok()?;
+                    let (reader, len, sum) = open_checked(
+                        &path,
+                        MAGIC_BLOCK,
+                        id,
+                        (i * BLOCK) as u64,
+                        expected + HDR as usize,
+                    )
+                    .ok()?;
                     (len == expected as u64
                         && reader.buffer().len() == expected
                         && format!("{sum:016x}") == *c
@@ -901,7 +954,36 @@ fn prefetch_blocks(
     })
 }
 
+// Flush on early return too. An interrupted write may leave reusable blocks.
+#[derive(Default)]
+pub(crate) struct BlockBatch(pub HashSet<PathBuf>);
+impl Drop for BlockBatch {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            fsync_dir(dir);
+        }
+    }
+}
+
 impl StateStore {
+    pub(crate) fn indexed_block(&self, block: &(String, String)) -> bool {
+        self.usage
+            .lock()
+            .sizes
+            .contains_key(&self.block_path(&block.0, &block.1))
+    }
+    pub(crate) fn staging_head(&self, key: &str) -> bool {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(key) && n.ends_with(".st.pending"))
+            })
+    }
+
     /// Open the store of identity `ident` under `root` (created 0700). `root` must lie inside the
     /// user's home (the encrypted home, design sec. 6) unless `allow_anywhere` (tests).
     pub fn open(
@@ -966,6 +1048,7 @@ impl StateStore {
             stats: StoreStats::default(),
             min_free_bytes: 5 << 30,
             min_mem_bytes: 512 << 20,
+            dirty_atime: HashSet::new(),
             mem_available: crate::prefix_store::proc_mem_available,
             kill: Kill::default(),
             max_snaps: MAX_SNAPS,
@@ -1252,25 +1335,38 @@ impl StateStore {
             eng.reset();
         }
         let id = self.ident.hash.clone();
-        let expected_blk_bytes = BLOCK * eng.kv_row_bytes();
+        let expected_blk_bytes = BLOCK
+            .checked_mul(eng.kv_row_bytes())
+            .ok_or("block size overflow")?;
         let mut from_ram = 0usize;
         let mut from_disk = 0usize;
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
         let mut batch = [const { None }; 4];
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let read_ahead = live_blocks.is_empty()
-            && plan.blocks.len() >= 16
-            && expected_blk_bytes <= (4 << 20) - HDR as usize;
+        let mut ram = [const { None }; 4];
+        let read_ahead = plan.blocks.len() - skip >= 4
+            && expected_blk_bytes <= (32 << 20) - HDR as usize
+            && (self.mem_available)().is_none_or(|free| {
+                free.saturating_sub(self.min_mem_bytes) >= 4 * (expected_blk_bytes as u64 + HDR)
+            });
         for (i, (h, c)) in plan.blocks.iter().enumerate().skip(skip) {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err("state cache: load cancelled".into());
             }
             let a = i * BLOCK;
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if i % 4 == 0 {
-                batch = [const { None }; 4];
+
+            let slot = (i - skip) % 4;
+            if read_ahead && slot == 0 {
+                ram = std::array::from_fn(|offset| {
+                    let (h, c) = plan.blocks.get(i + offset)?;
+                    ram_block(i + offset, h, c)
+                });
+                batch = prefetch_blocks(&self.dir, &id, &plan.blocks, i, expected_blk_bytes, &ram);
             }
-            if let Some(arc) = ram_block(i, h, c) {
+            if let Some(arc) = if read_ahead {
+                ram[slot].take()
+            } else {
+                ram_block(i, h, c)
+            } {
                 if arc.len() == expected_blk_bytes {
                     let sum = check64(&arc);
                     if format!("{sum:016x}") == *c {
@@ -1281,12 +1377,9 @@ impl StateStore {
                     }
                 }
             }
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
             if read_ahead {
-                if i % batch.len() == 0 {
-                    batch = prefetch_blocks(&self.dir, &id, &plan.blocks, i, expected_blk_bytes);
-                }
-                if let Some(reader) = batch[i % 4].take() {
+                if let Some(reader) = batch[slot].take() {
                     let mut bytes = reader.buffer();
                     eng.kv_rows_load(a, a + BLOCK, &mut bytes)
                         .map_err(|e| format!("state cache: block {i}: {}", e.0))?;
@@ -1299,7 +1392,7 @@ impl StateStore {
             }
             let p = self.block_path(h, c);
             let r = (|| -> Result<(), String> {
-                let (mut r, len, sum) = open_checked(&p, MAGIC_BLOCK, &id, a as u64)?;
+                let (mut r, len, sum) = open_checked(&p, MAGIC_BLOCK, &id, a as u64, 4 << 20)?;
                 if len != expected_blk_bytes as u64 {
                     return Err("block payload of another size".into());
                 }
@@ -1324,7 +1417,7 @@ impl StateStore {
         let s = &plan.snap;
         let p = self.snap_path(&s.key, &s.c);
         let r = (|| -> Result<(), String> {
-            let (mut r, len, sum) = open_checked(&p, MAGIC_SNAP, &id, s.pos as u64)?;
+            let (mut r, len, sum) = open_checked(&p, MAGIC_SNAP, &id, s.pos as u64, 4 << 20)?;
             let mut cr = Checked {
                 r: &mut r,
                 left: len,
@@ -1365,9 +1458,11 @@ impl StateStore {
         self.stats.cow_blocks_ram += from_ram as u64;
         self.stats.cow_blocks_disk += from_disk as u64;
         if let Some(m) = self.manifests.get_mut(&plan.sid) {
-            m.atime = now_s();
-            let m = m.clone();
-            let _ = self.write_manifest(&m);
+            let now = now_s();
+            if now != m.atime {
+                self.dirty_atime.insert(plan.sid.clone());
+            }
+            m.atime = now;
         }
         Ok(CowLoadReport {
             ms,
@@ -1410,6 +1505,7 @@ impl StateStore {
     }
 
     fn remove_session(&mut self, sid: &str) {
+        self.dirty_atime.remove(sid);
         remove_manifest_in(&self.dir, &mut self.manifests, sid, &self.kill, &self.usage);
     }
 
@@ -1455,6 +1551,17 @@ impl StateStore {
         i: usize,
         buf: &mut Vec<u8>,
     ) -> Result<String, String> {
+        self.write_block_batch(eng, h, i, buf, None)
+    }
+
+    pub(crate) fn write_block_batch<E: Engine>(
+        &mut self,
+        eng: &mut E,
+        h: &str,
+        i: usize,
+        buf: &mut Vec<u8>,
+        mut batch: Option<&mut HashSet<PathBuf>>,
+    ) -> Result<String, String> {
         let a = i * BLOCK;
         buf.clear();
         eng.kv_rows_save(a, a + BLOCK, buf).map_err(|e| e.0)?;
@@ -1469,7 +1576,11 @@ impl StateStore {
         if !sub.is_dir() {
             mkdir(&sub)?;
             // the new directory entry must be durable before a manifest names a block in it
-            fsync_dir(&self.dir.join("blocks"));
+            if let Some(dirs) = batch.as_mut() {
+                dirs.insert(self.dir.join("blocks"));
+            } else {
+                fsync_dir(&self.dir.join("blocks"));
+            }
         }
         let id = self.ident.hash.clone();
         let name = format!("{h}.{c}.kv");
@@ -1479,10 +1590,12 @@ impl StateStore {
             &self.usage,
             &sub,
             &format!("{h}.w.kv"),
+            batch,
             HDR,
             &|len, sum| header(MAGIC_BLOCK, &id, a as u64, len, sum),
             &|_| name.clone(),
-            &mut |w| w.write_all(data).map_err(io),
+            self.mem_available,
+            Payload::Checked(data, sum),
         )?;
         self.stats.blocks_written += 1;
         self.stats.bytes_written += HDR + buf.len() as u64;
@@ -1539,17 +1652,19 @@ impl StateStore {
             &self.usage,
             &dir,
             &format!("{key}.w.st"),
+            None,
             HDR,
             &|len, sum| header(MAGIC_SNAP, &id, pos as u64, len, sum),
             &|sum| format!("{key}.{sum:016x}.st"),
-            &mut |w| {
+            self.mem_available,
+            Payload::Stream(&mut |w| {
                 let mut cw = Cancellable {
                     w,
                     cancel,
                     deadline,
                 };
                 snap_payload(eng, pos, snap, &mut cw)
-            },
+            }),
         )?;
         let bytes = HDR + len;
         self.stats.snaps_written += 1;
@@ -1583,14 +1698,60 @@ impl StateStore {
         eng: &mut E,
         pos: usize,
     ) -> Result<(String, Vec<u8>), String> {
+        self.stage_checkpoint(eng, pos, None, 512 << 20)
+    }
+
+    pub(crate) fn stage_checkpoint<E: Engine>(
+        &self,
+        eng: &mut E,
+        pos: usize,
+        snap: Option<&E::Snapshot>,
+        remaining: usize,
+    ) -> Result<(String, Vec<u8>), String> {
+        // Reserve headroom for the engine and other workers. Fall back to
+        // streaming when a snapshot cannot be staged within this bound.
+        let limit = (self.mem_available)()
+            .unwrap_or(u64::MAX)
+            .saturating_sub(self.min_mem_bytes)
+            .min(512 << 20)
+            .min(remaining as u64) as usize;
         let mut buf = Vec::new();
-        snap_payload(eng, pos, None, &mut buf)?;
+        snap_payload(
+            eng,
+            pos,
+            snap,
+            &mut BoundedSnapshot {
+                buf: &mut buf,
+                limit,
+            },
+        )?;
         Ok((format!("{:016x}", check64(&buf)), buf))
+    }
+
+    pub(crate) fn accept_progress(
+        &mut self,
+        s: Staged,
+        bytes: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) {
+        let sid = s.manifest.sid.clone();
+        self.stats.blocks_written += s.blocks.iter().filter(|b| b.3.is_some()).count() as u64;
+        self.stats.snaps_written += 1;
+        self.stats.bytes_written += bytes;
+        self.dirty_atime.remove(&sid);
+        self.manifests.insert(sid.clone(), s.manifest.clone());
+        for old in &s.absorbed {
+            self.drop_session(old);
+        }
+        if self.used_bytes() > self.budget {
+            self.enforce_cancellable(Some(&sid), cancel);
+        }
     }
 
     /// Store / replace a session's manifest (written last: blocks and snapshots are on disk).
     pub fn put_manifest(&mut self, m: Manifest) -> Result<(), String> {
         self.write_manifest(&m)?;
+        self.dirty_atime.remove(&m.sid);
         self.manifests.insert(m.sid.clone(), m);
         Ok(())
     }
@@ -1752,6 +1913,16 @@ impl StateStore {
         }
         let before = self.used_bytes();
         let now = now_s();
+        // Coalesce touches until maintenance, using only the current manifest.
+        while let Some(sid) = self.dirty_atime.iter().next().cloned() {
+            if stop() {
+                return 0;
+            }
+            self.dirty_atime.remove(&sid);
+            if let Some(m) = self.manifests.get(&sid) {
+                let _ = self.write_manifest(m);
+            }
+        }
         // audit v0.1.2 N3: a last use in the future (the wall clock stepped back) would read as age
         // 0 until the clock caught up, pinning the session against TTL and budget eviction; it is
         // last used "now" instead and ages normally from here (persisted, so a restart agrees)
@@ -1983,7 +2154,7 @@ fn sweep_dir(
     manifests: &HashMap<String, Manifest>,
     kill: &Kill,
     usage: &DiskUsage,
-    inflight: &std::sync::Mutex<HashSet<PathBuf>>,
+    inflight: &std::sync::Mutex<HashMap<PathBuf, usize>>,
     stop: &dyn Fn() -> bool,
 ) -> u64 {
     let mut want: HashSet<PathBuf> = HashSet::new();
@@ -2018,7 +2189,7 @@ fn sweep_dir(
         let ours = (pending && name.ends_with(".pending"))
             || (data && (name.ends_with(".kv") || name.ends_with(".st")) && !want.contains(&p));
         if ours
-            && !busy.contains(&p)
+            && !busy.contains_key(&p)
             && fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
             && rm(kill, usage, &p)
         {
@@ -2085,7 +2256,7 @@ impl Eviction {
         old: &Manifest,
         kill: &Kill,
         usage: &DiskUsage,
-        inflight: &std::sync::Mutex<HashSet<PathBuf>>,
+        inflight: &std::sync::Mutex<HashMap<PathBuf, usize>>,
         stop: &dyn Fn() -> bool,
     ) {
         let new = tier.manifests.get(&old.sid);
@@ -2118,7 +2289,7 @@ impl Eviction {
             owners.remove(&old.sid);
             match owners.len() {
                 0 => {
-                    if !busy.contains(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
+                    if !busy.contains_key(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
                         rm(kill, usage, p);
                     }
                 }
@@ -2194,6 +2365,29 @@ fn foreign_tiers(root: &Path, own: &Path, stop: &dyn Fn() -> bool) -> Vec<Tier> 
     v
 }
 
+struct BoundedSnapshot<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+}
+impl Write for BoundedSnapshot<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.buf.len()) {
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        if self.buf.len() + bytes.len() > self.buf.capacity() {
+            let grow = bytes.len().max(4 << 20).min(self.limit - self.buf.len());
+            self.buf
+                .try_reserve_exact(grow)
+                .map_err(std::io::Error::other)?;
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The snapshot payload at `pos` (the bytes after the file header): u64 KV bytes, the KV rows of the
 /// partial block from the live state, then the checkpoint's non-KV state (`snap`, or the live one).
 fn snap_payload<E: Engine>(
@@ -2256,6 +2450,7 @@ pub struct Staged {
     pub head_key: String,
     pub head_c: String,
     pub head_payload: Vec<u8>,
+    pub(crate) extras: Vec<(String, String, usize, Vec<u8>)>,
     /// the manifest to commit (blocks, the consistent snapshots of its lineage, this head)
     pub manifest: Manifest,
     /// ancestors the manifest absorbs (dropped at commit)
@@ -2264,7 +2459,11 @@ pub struct Staged {
     pub n: usize,
     pub epoch: u64,
     pub delay_ms: u64,
-    inflight: std::sync::Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    mem_available: fn() -> Option<u64>,
+    released: bool,
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) first_user: Option<usize>,
+    inflight: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, usize>>>,
     paths: Vec<PathBuf>,
     /// this write's own `.pending` names (two off-lock writes of the same block never share one)
     tag: String,
@@ -2282,33 +2481,41 @@ impl Staged {
         head_key: String,
         head_c: String,
         head_payload: Vec<u8>,
+        extras: Vec<(String, String, usize, Vec<u8>)>,
         manifest: Manifest,
         absorbed: Vec<String>,
         n: usize,
         epoch: u64,
+        tokens: Vec<u32>,
+        first_user: Option<usize>,
     ) -> Staged {
         let tag = format!(
             "s{}",
             STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let mut paths = Vec::new();
+        let mut paths: Vec<_> = manifest_files(&st.dir, &manifest).into_iter().collect();
+        for (key, _, _, _) in &extras {
+            paths.push(st.dir.join("snaps").join(format!("{key}.{tag}.st.pending")));
+        }
         for (h, _, c, data) in &blocks {
             if data.is_some() {
                 let p = block_path_in(&st.dir, h, c);
                 paths.push(p.with_file_name(format!("{h}.{tag}.kv.pending")));
-                paths.push(p);
             }
         }
-        paths.push(snap_path_in(&st.dir, &head_key, &head_c));
         paths.push(
             st.dir
                 .join("snaps")
                 .join(format!("{head_key}.{tag}.st.pending")),
         );
-        st.inflight
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .extend(paths.iter().cloned());
+        // A park can queue behind a reply that shares prefix files. Both
+        // manifests must retain those paths until their own publication.
+        {
+            let mut busy = st.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            for path in &paths {
+                *busy.entry(path.clone()).or_default() += 1;
+            }
+        }
         Staged {
             usage: st.usage.clone(),
             dir: st.dir.clone(),
@@ -2317,15 +2524,33 @@ impl Staged {
             head_key,
             head_c,
             head_payload,
+            extras,
             manifest,
             absorbed,
             n,
             epoch,
             delay_ms: st.stage_delay_ms,
+            mem_available: st.mem_available,
+            released: false,
+            tokens,
+            first_user,
             inflight: st.inflight.clone(),
             paths,
             tag,
         }
+    }
+
+    // Only used while the prefill loop holds the worker exclusively through join.
+    pub(crate) fn write_progress(&self) -> Result<u64, String> {
+        let bytes = self.write()?;
+        write_manifest_in(
+            &self.dir,
+            &self.id_hash,
+            &self.manifest,
+            &Kill::default(),
+            &self.usage,
+        )?;
+        Ok(bytes)
     }
 
     /// Write the staged blocks and the head snapshot (atomic: `.pending`, fsync, rename, directory
@@ -2336,54 +2561,77 @@ impl Staged {
         }
         let k = Kill::default();
         let mut bytes = 0;
+        let mut batch = BlockBatch::default();
+        let dirs = &mut batch.0;
         for (h, i, c, data) in &self.blocks {
             let Some(data) = data else { continue };
             let sub = self.dir.join("blocks").join(&h[..2]);
             if !sub.is_dir() {
                 mkdir(&sub)?;
-                fsync_dir(&self.dir.join("blocks"));
+                dirs.insert(self.dir.join("blocks"));
             }
             let a = (i * BLOCK) as u64;
             let name = format!("{h}.{c}.kv");
-            let (_, len, sum) = atomic_stream(
+            let (_, len, _) = atomic_stream(
                 &k,
                 &self.usage,
                 &sub,
                 &format!("{h}.{}.kv", self.tag),
+                Some(dirs),
                 HDR,
                 &|len, sum| header(MAGIC_BLOCK, &self.id_hash, a, len, sum),
                 &|_| name.clone(),
-                &mut |w| w.write_all(data).map_err(io),
+                self.mem_available,
+                Payload::Checked(data, u64::from_str_radix(c, 16).map_err(|e| e.to_string())?),
             )?;
-            if format!("{sum:016x}") != *c {
-                return Err("staged block changed on its way to disk".into());
-            }
             bytes += HDR + len;
         }
-        let pos = self.n as u64;
-        let name = format!("{}.{}.st", self.head_key, self.head_c);
-        let (_, len, sum) = atomic_stream(
-            &k,
-            &self.usage,
-            &self.dir.join("snaps"),
-            &format!("{}.{}.st", self.head_key, self.tag),
-            HDR,
-            &|len, sum| header(MAGIC_SNAP, &self.id_hash, pos, len, sum),
-            &|_| name.clone(),
-            &mut |w| w.write_all(&self.head_payload).map_err(io),
-        )?;
-        if format!("{sum:016x}") != self.head_c {
-            return Err("staged snapshot changed on its way to disk".into());
+        for (key, c, pos, data) in
+            std::iter::once((&self.head_key, &self.head_c, self.n, &self.head_payload)).chain(
+                self.extras
+                    .iter()
+                    .map(|(key, c, pos, data)| (key, c, *pos, data)),
+            )
+        {
+            let name = format!("{key}.{c}.st");
+            let (_, len, _) = atomic_stream(
+                &k,
+                &self.usage,
+                &self.dir.join("snaps"),
+                &format!("{key}.{}.st", self.tag),
+                Some(dirs),
+                HDR,
+                &|len, sum| header(MAGIC_SNAP, &self.id_hash, pos as u64, len, sum),
+                &|_| name.clone(),
+                self.mem_available,
+                Payload::Checked(data, u64::from_str_radix(c, 16).map_err(|e| e.to_string())?),
+            )?;
+            bytes += HDR + len;
         }
-        Ok(bytes + HDR + len)
+        drop(batch);
+        Ok(bytes)
     }
 
     /// The files are named by a manifest (or given up): sweeps may take what is unnamed again.
-    pub fn release(&self) {
+    pub fn release(&mut self) {
+        if std::mem::replace(&mut self.released, true) {
+            return;
+        }
         let mut s = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
         for p in &self.paths {
-            s.remove(p);
+            if let Some(count) = s.get_mut(p) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    s.remove(p);
+                }
+            }
         }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -2534,6 +2782,44 @@ pub fn eng_err(e: EngineError) -> String {
 mod budget_tests {
     use super::*;
     use crate::tests_state::{fill, tmp};
+
+    #[test]
+    fn bulk_words_match_scalar_state_encoding() {
+        let words: Vec<_> = [0, 1, u32::MAX, 0x80000000, 0x7fc01234, 0xff800000]
+            .into_iter()
+            .cycle()
+            .take(32769)
+            .collect();
+        let floats: Vec<_> = words.iter().copied().map(f32::from_bits).collect();
+        let mut bytes = vec![];
+        write_le_words(&mut bytes, &words, u32::to_le_bytes).unwrap();
+        write_le_words(&mut bytes, &floats, f32::to_le_bytes).unwrap();
+        write_le_words(&mut bytes, &[], f32::to_le_bytes).unwrap();
+        let expected: Vec<_> = words
+            .iter()
+            .chain(&words)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn restore_defers_manifest_touch_and_replays_exact_rows() {
+        let root = tmp("touch");
+        let mut w = fill(&root, 1 << 40, &[2049]);
+        let st = w.states.as_mut().unwrap();
+        let plan = st.newest_plan(None).unwrap();
+        st.manifests.get_mut(&plan.sid).unwrap().atime = 0;
+        let before = st.kill.taken();
+        st.load(&mut w.engine, &plan).unwrap();
+        assert_eq!(before, st.kill.taken());
+        assert_eq!(w.engine.tokens, w.cache.tokens);
+        assert!(st.dirty_atime.contains(&plan.sid));
+        st.enforce(None);
+        assert!(st.dirty_atime.is_empty());
+        assert!(st.kill.taken() > before);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn enforce_does_not_walk_directories_under_or_over_budget() {
@@ -2760,8 +3046,14 @@ mod budget_tests {
                 ..Default::default()
             },
         );
-        let staged = w.stage_persist(Some("synthetic")).unwrap();
+        let mut staged = w.stage_persist(Some("synthetic")).unwrap();
+        STREAM_HASH_BYTES.with(|count| count.set(0));
         staged.write().unwrap();
+        assert_eq!(
+            STREAM_HASH_BYTES.with(|count| count.get()),
+            0,
+            "immutable staged bytes already checksummed"
+        );
         let st = w.states.as_mut().unwrap();
         assert_eq!(st.used_bytes(), dir_bytes(&root));
         let before = st.used_bytes();

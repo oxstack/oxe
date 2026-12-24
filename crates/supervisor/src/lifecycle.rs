@@ -314,6 +314,20 @@ impl Lifecycle {
         self.forward_stderr = true;
     }
 
+    /// Wake the caller for early readiness probes without increasing the
+    /// steady process-exit and memory sampling interval during a long load.
+    pub fn startup_poll_delay(&self, now: Instant, interval: Duration) -> Duration {
+        self.supervisor
+            .as_ref()
+            .filter(|s| s.state() == State::Starting)
+            .map_or(interval, |s| {
+                s.next_health
+                    .saturating_duration_since(now)
+                    .min(interval)
+                    .max(Duration::from_millis(1))
+            })
+    }
+
     pub fn status(&self) -> Status<'_> {
         Status {
             model: self.model.as_ref().map(|m| m.name.as_str()),

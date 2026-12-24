@@ -745,6 +745,12 @@ pub struct Worker<E: Engine> {
     /// v0.1.3: the post-reply write copies the head snapshot and the new blocks under the worker lock
     /// and writes them without it (`--state-write-offlock on|off`)
     pub offlock: bool,
+    /// Weak so an idle worker cannot keep the service alive.
+    pub(crate) persist_owner: PersistOwner<E>,
+    pub(crate) park_pending: bool,
+    // At most one writing reply and one queued park, in submission order.
+    pub(crate) pending_writes:
+        std::collections::VecDeque<std::sync::Arc<crate::service::PendingWrite>>,
     /// The serialized post-reply writer owns this exact live head until
     /// it returns to commit the manifest. Never race it with a park write.
     pub(crate) writing_head: Option<(u64, usize)>,
@@ -1406,6 +1412,43 @@ impl DiagKnobs {
     }
 }
 
+pub(crate) type PersistOwner<E> =
+    std::sync::Arc<std::sync::OnceLock<std::sync::Weak<crate::service::State<E>>>>;
+
+// low_water is lowered on every truncation or reset. During continuous prefill
+// reuse that prefix of the chain and the store's synchronized publication index.
+// Reply and shutdown reconcile externally deleted files.
+fn persist_chain(
+    st: &crate::state_store::StateStore,
+    tokens: &[Token],
+    live: &[(String, String)],
+    low_water: usize,
+    progress: bool,
+) -> (Vec<String>, usize) {
+    use crate::state_store::{chain, BLOCK};
+    let limit = (low_water.min(tokens.len()) / BLOCK).min(live.len());
+    let reuse = if progress { limit } else { 0 };
+    let mut hs: Vec<_> = live[..reuse].iter().map(|(h, _)| h.clone()).collect();
+    let suffix = chain(
+        hs.last().unwrap_or(&st.ident.hash),
+        &tokens[reuse * BLOCK..],
+    );
+    hs.extend(suffix);
+    let valid = live[..limit]
+        .iter()
+        .zip(&hs)
+        .take_while(|(block, h)| {
+            block.0 == **h
+                && if progress {
+                    st.indexed_block(block)
+                } else {
+                    st.has_block(&block.0, &block.1)
+                }
+        })
+        .count();
+    (hs, valid)
+}
+
 impl<E: Engine> Worker<E> {
     pub fn new(engine: E, max_snapshots: usize) -> Self {
         // turn checkpoints use only the slots beyond the 4 anchor/query/tail checkpoints need
@@ -1451,6 +1494,9 @@ impl<E: Engine> Worker<E> {
             user_window: 16 << 10,
             park_write: true,
             offlock: true,
+            persist_owner: Default::default(),
+            park_pending: false,
+            pending_writes: Default::default(),
             writing_head: None,
             snaps_pending: true,
             live_hint: None,
@@ -1931,10 +1977,24 @@ impl<E: Engine> Worker<E> {
         mode: PersistMode,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> PersistReport {
+        // The caller holds the worker. Join just the file phase, then publish
+        // earlier writes ourselves before starting a synchronous fallback.
+        while let Some(job) = self.pending_writes.front().cloned() {
+            job.finish(self);
+        }
+        self.persist_now(hint, mode, cancel)
+    }
+
+    fn persist_now(
+        &mut self,
+        hint: Option<&str>,
+        mode: PersistMode,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> PersistReport {
         if self.engine.state_id().is_none() {
             return PersistReport::default();
         }
-        use crate::state_store::{chain, snap_key, thin_max, Manifest, SnapRef, BLOCK};
+        use crate::state_store::{snap_key, thin_max, Manifest, SnapRef, BLOCK};
         let mut rep = PersistReport::default();
         let rb = self.engine.kv_row_bytes();
         let Some(st) = self.states.as_mut() else {
@@ -1979,7 +2039,13 @@ impl<E: Engine> Worker<E> {
         // but never past this hard bound (inside the controller's 10 s unload grace)
         let file_deadline = deadline.map(|d| d + self.shutdown_file_grace);
         let tokens = self.cache.tokens[..n].to_vec();
-        let hs = chain(&st.ident.hash, &tokens);
+        let (hs, valid) = persist_chain(
+            st,
+            &tokens,
+            &self.live_blocks,
+            self.cache.low_water,
+            mode == PersistMode::Progress,
+        );
         let head_key = snap_key(&st.ident.hash, &hs, &tokens, n);
         // nothing changed since the last complete write and its head is still listed: done (the
         // shutdown after a finished post-reply write costs a lookup, not a 63 MiB re-hash); a reply
@@ -1990,6 +2056,21 @@ impl<E: Engine> Worker<E> {
             .any(|m| m.snaps.iter().any(|x| x.key == head_key && x.pos == n));
         // v0.1.3 store-depth: a shutdown too (a SIGTERM right after a reply cut its optional writes;
         // the restart then resumed at an older point than the legacy park had kept)
+        if mode == PersistMode::Progress
+            && (st.staging_head(&head_key)
+                || (listed
+                    && valid == hs.len()
+                    && st.manifests.values().any(|m| {
+                        m.n_tokens >= n
+                            && m.blocks.starts_with(&self.live_blocks[..valid])
+                            && m.snaps.iter().any(|x| {
+                                x.pos == n && x.key == head_key && st.has_snap(&x.key, &x.c)
+                            })
+                    })))
+        {
+            rep.note = Some("progress covered by existing head".into());
+            return rep;
+        }
         if !self.state_dirty
             && self.persisted_head.as_deref() == Some(head_key.as_str())
             && listed
@@ -1998,16 +2079,9 @@ impl<E: Engine> Worker<E> {
             rep.note = Some("already on disk".into());
             return rep;
         }
-        let lw = self.cache.low_water.min(n) / BLOCK;
-        // still on disk: a sweep removes blocks no manifest names yet (a write a request cut short)
-        let valid = (0..self.live_blocks.len().min(lw).min(hs.len()))
-            .take_while(|&i| {
-                self.live_blocks[i].0 == hs[i]
-                    && st.has_block(&self.live_blocks[i].0, &self.live_blocks[i].1)
-            })
-            .count();
         self.live_blocks.truncate(valid);
-        let mut buf = Vec::with_capacity(BLOCK * rb);
+        let mut buf = Vec::new();
+        let mut batch = crate::state_store::BlockBatch::default();
         for i in valid..hs.len() {
             if stop() {
                 rep.note = Some(format!(
@@ -2018,7 +2092,7 @@ impl<E: Engine> Worker<E> {
                 return rep;
             }
             let before = st.stats.bytes_written;
-            match st.write_block(&mut self.engine, &hs[i], i, &mut buf) {
+            match st.write_block_batch(&mut self.engine, &hs[i], i, &mut buf, Some(&mut batch.0)) {
                 Ok(c) => {
                     self.live_blocks.push((hs[i].clone(), c));
                     rep.blocks += 1;
@@ -2031,10 +2105,13 @@ impl<E: Engine> Worker<E> {
                 }
             }
         }
+        drop(batch); // make all block directories durable before publishing any manifest
         self.cache.low_water = n;
         self.cache.set_radix_identity(st.ident.hash.clone());
         self.cache.set_live_blocks_hex(&self.live_blocks);
-        self.cache.attach_disk_refs(&tokens, &self.live_blocks);
+        if mode != PersistMode::Progress {
+            self.cache.attach_disk_refs(&tokens, &self.live_blocks);
+        }
         let now = crate::state_store::now_s();
         let (sid, absorbed, prev, kept0) =
             lineage(st, &hs, &tokens, &self.live_blocks, self.last_first_user);
@@ -2256,9 +2333,18 @@ impl<E: Engine> Worker<E> {
     /// nothing to stage; the caller then runs [`Worker::persist_states`] on the lock (nothing new,
     /// only optional snapshots left, more than `STAGE_MAX_BLOCKS` new blocks, a refused write).
     pub fn stage_persist(&mut self, hint: Option<&str>) -> Option<crate::state_store::Staged> {
+        self.stage_head(hint, PersistMode::Reply, false)
+    }
+
+    fn stage_head(
+        &mut self,
+        hint: Option<&str>,
+        mode: PersistMode,
+        park: bool,
+    ) -> Option<crate::state_store::Staged> {
         self.engine.state_id()?;
         use crate::state_store::{
-            chain, snap_key, thin_max, Manifest, SnapRef, Staged, BLOCK, STAGE_MAX_BLOCKS,
+            snap_key, thin_max, Manifest, SnapRef, Staged, BLOCK, STAGE_MAX_BLOCKS,
         };
         if !self.offlock || self.cache.strict_taint_pos().is_some() {
             return None;
@@ -2275,7 +2361,13 @@ impl<E: Engine> Worker<E> {
             return None;
         }
         let tokens = self.cache.tokens.clone();
-        let hs = chain(&st.ident.hash, &tokens);
+        let (hs, valid) = persist_chain(
+            st,
+            &tokens,
+            &self.live_blocks,
+            self.cache.low_water,
+            mode == PersistMode::Progress,
+        );
         let head_key = snap_key(&st.ident.hash, &hs, &tokens, n);
         if st
             .manifests
@@ -2284,14 +2376,14 @@ impl<E: Engine> Worker<E> {
         {
             return None;
         }
-        let lw = self.cache.low_water.min(n) / BLOCK;
-        let valid = (0..self.live_blocks.len().min(lw).min(hs.len()))
-            .take_while(|&i| {
-                self.live_blocks[i].0 == hs[i]
-                    && st.has_block(&self.live_blocks[i].0, &self.live_blocks[i].1)
-            })
-            .count();
-        if hs.len() - valid > STAGE_MAX_BLOCKS {
+        let added = hs.len() - valid;
+        let reserve = added.saturating_mul(BLOCK).saturating_mul(rb);
+        // Bound a whole staged write, including optional turn snapshots.
+        let mut remaining = (1usize << 30).checked_sub(reserve)?;
+        if added > STAGE_MAX_BLOCKS
+            || (st.mem_available)()
+                .is_some_and(|m| m.saturating_sub(st.min_mem_bytes) < reserve as u64)
+        {
             return None;
         }
         let mut blocks = Vec::with_capacity(hs.len() - valid);
@@ -2304,21 +2396,40 @@ impl<E: Engine> Worker<E> {
                 }
             }
         }
-        let (head_c, head_payload) = match st.stage_snap(&mut self.engine, n) {
+        let (head_c, head_payload) = match st.stage_checkpoint(&mut self.engine, n, None, remaining)
+        {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("oxe-server: state cache: head snapshot not staged: {e}");
                 return None;
             }
         };
+        remaining = remaining.saturating_sub(head_payload.capacity());
         let mut live: Vec<(String, String)> = self.live_blocks[..valid].to_vec();
         live.extend(blocks.iter().map(|b| (b.0.clone(), b.2.clone())));
         let (sid, absorbed, prev, kept0) = lineage(st, &hs, &tokens, &live, self.last_first_user);
+        // Parked sessions may no longer be live at commit. Include the same
+        // reusable turn points the synchronous writer would have selected.
+        let checkpoints = self.cache.checkpoints();
+        let candidates = checkpoints
+            .iter()
+            .filter_map(|&(pos, prio, clean, snap)| {
+                if !park || pos < BLOCK || pos >= n || kept0.iter().any(|r| r.pos == pos) {
+                    return None;
+                }
+                Some((pos, snap_class(prio)?, clean, snap))
+            })
+            .collect::<Vec<_>>();
         let keep = thin_max(
             kept0
                 .iter()
                 .filter(|r| r.pos != n)
                 .map(|r| (r.pos, must_keep(&r.class)))
+                .chain(
+                    candidates
+                        .iter()
+                        .map(|&(pos, class, _, _)| (pos, must_keep(class))),
+                )
                 .chain([(n, true)])
                 .collect(),
             n,
@@ -2328,6 +2439,26 @@ impl<E: Engine> Worker<E> {
             .into_iter()
             .filter(|r| r.pos != n && keep.contains(&r.pos))
             .collect();
+        let mut extras = Vec::new();
+        for (pos, class, clean, snap) in candidates {
+            if !keep.contains(&pos) || snaps.iter().any(|r| r.pos == pos) {
+                continue;
+            }
+            let key = snap_key(&st.ident.hash, &hs, &tokens, pos);
+            let (c, bytes) = st
+                .stage_checkpoint(&mut self.engine, pos, Some(snap), remaining)
+                .ok()?;
+            remaining = remaining.saturating_sub(bytes.capacity());
+            snaps.push(SnapRef {
+                pos,
+                class: class.into(),
+                key: key.clone(),
+                c: c.clone(),
+                clean,
+                bytes: crate::state_store::HDR_BYTES + bytes.len() as u64,
+            });
+            extras.push((key, c, pos, bytes));
+        }
         snaps.push(SnapRef {
             pos: n,
             class: "head".into(),
@@ -2364,10 +2495,13 @@ impl<E: Engine> Worker<E> {
             head_key,
             head_c,
             head_payload,
+            extras,
             m,
             absorbed,
             n,
             self.cache.epoch,
+            tokens,
+            self.last_first_user,
         ))
     }
 
@@ -2377,45 +2511,70 @@ impl<E: Engine> Worker<E> {
     /// budget follow on the lock (cut by `cancel` between and inside files).
     pub fn commit_staged(
         &mut self,
-        s: crate::state_store::Staged,
+        mut s: crate::state_store::Staged,
         written: Result<u64, String>,
         hint: Option<&str>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> PersistReport {
         if self.engine.state_id().is_none() {
-            s.release();
             return PersistReport::default();
         }
         let mut rep = PersistReport::default();
         let Some(st) = self.states.as_mut() else {
-            s.release();
             return rep;
         };
         let bytes = match written {
             Ok(b) => b,
             Err(e) => {
-                s.release();
                 eprintln!("oxe-server: state cache: off-lock write failed: {e}");
                 rep.note = Some(format!("off-lock write failed: {e}"));
                 return rep;
             }
         };
-        if st
-            .manifests
-            .get(&s.manifest.sid)
-            .is_some_and(|m| m.n_tokens > s.n)
-        {
-            // a newer write of this lineage landed while ours was on its way; ours is older (its
-            // files are swept at the next enforce)
-            s.release();
+        // A preceding reply may have claimed our provisional sid, advanced
+        // an ancestor or published additional checkpoints since staging.
+        let hs = s
+            .manifest
+            .blocks
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect::<Vec<_>>();
+        let (sid, absorbed, prev, mut kept) =
+            lineage(st, &hs, &s.tokens, &s.manifest.blocks, s.first_user);
+        if prev.as_ref().is_some_and(|m| m.n_tokens > s.n) {
             rep.note = Some("superseded by a newer write".into());
             return rep;
         }
-        // EG5: owners recorded since the stage (another hint wrote this lineage) are kept
         let mut man = s.manifest.clone();
-        if let Some(cur) = st.manifests.get(&man.sid) {
-            man.owners = crate::state_store::merge_owners([cur, &s.manifest].into_iter(), None);
+        man.sid = sid.clone();
+        let mut ancestors = prev
+            .iter()
+            .chain(absorbed.iter().filter_map(|a| st.manifests.get(a)));
+        man.owners = crate::state_store::merge_owners(ancestors.clone().chain([&s.manifest]), None);
+        if hint.is_none() {
+            man.hint = ancestors.find_map(|m| m.hint.clone()).or(man.hint);
         }
+        if let Some(cur) = &prev {
+            man.created = cur.created;
+            man.atime = man.atime.max(cur.atime);
+        }
+        // Prefer the current manifest at equal positions. Only thin the
+        // combined set after considering newly published turn points.
+        for snap in man.snaps.drain(..) {
+            if !kept.iter().any(|r| r.pos == snap.pos) {
+                kept.push(snap);
+            }
+        }
+        let keep = crate::state_store::thin_max(
+            kept.iter()
+                .map(|r| (r.pos, r.pos == s.n || must_keep(&r.class)))
+                .collect(),
+            s.n,
+            st.max_snaps,
+        );
+        kept.retain(|r| keep.contains(&r.pos));
+        kept.sort_by_key(|r| r.pos);
+        man.snaps = kept;
         let r = st.put_manifest(man);
         s.release();
         if let Err(e) = r {
@@ -2423,29 +2582,29 @@ impl<E: Engine> Worker<E> {
             rep.note = Some(format!("manifest not written: {e}"));
             return rep;
         }
-        for a in &s.absorbed {
+        for a in &absorbed {
             st.drop_session(a);
         }
         let new_blocks = s.blocks.iter().filter(|b| b.3.is_some()).count();
         st.stats.blocks_written += new_blocks as u64;
-        st.stats.snaps_written += 1;
+        st.stats.snaps_written += 1 + s.extras.len() as u64;
         st.stats.bytes_written += bytes;
         rep.blocks = new_blocks;
         rep.bytes = bytes;
         rep.head = Some(s.n);
-        rep.sid = Some(s.manifest.sid.clone());
+        rep.sid = Some(sid.clone());
         if self.cache.epoch == s.epoch && self.cache.tokens.len() == s.n {
             self.live_blocks = s.manifest.blocks.clone();
             self.cache.set_live_blocks_hex(&self.live_blocks);
             self.cache.low_water = s.n;
             self.persisted_head = Some(s.head_key.clone());
             self.state_dirty = false;
-            let r2 = self.persist(hint, PersistMode::Reply, cancel);
+            let r2 = self.persist_now(hint, PersistMode::Reply, cancel);
             rep.snaps = r2.snaps;
             rep.bytes += r2.bytes;
             rep.note = r2.note;
         } else if let Some(st) = self.states.as_mut() {
-            st.enforce_cancellable(Some(&s.manifest.sid), cancel);
+            st.enforce_cancellable(Some(&sid), cancel);
         }
         rep
     }
@@ -2497,6 +2656,63 @@ impl<E: Engine> Worker<E> {
         log
     }
 
+    // A strict chunk reads the engine while the writer owns only immutable
+    // bytes. Join before returning to the generation loop, including on engine
+    // error. No second progress write, sweep or session switch can interleave.
+    fn prefill_with_progress<R>(&mut self, p: &GenParams, run: impl FnOnce(&mut E) -> R) -> R {
+        let n = self.cache.tokens.len();
+        if !self.overlap_progress(p) || n < self.progress_mark.saturating_add(self.persist_every) {
+            return run(&mut self.engine);
+        }
+        let Some(mut staged) = self.stage_head(p.session.as_deref(), PersistMode::Progress, false)
+        else {
+            self.persist_progress(p);
+            return run(&mut self.engine);
+        };
+        let (result, written) = std::thread::scope(|scope| {
+            let job = std::thread::Builder::new().spawn_scoped(scope, || staged.write_progress());
+            let result = run(&mut self.engine);
+            let written = match job {
+                Ok(job) => job
+                    .join()
+                    .unwrap_or_else(|_| Err("progress writer panicked".into())),
+                Err(_) => staged.write_progress(),
+            };
+            (result, written)
+        });
+        staged.release();
+        self.progress_mark = n;
+        match written {
+            Ok(bytes) => {
+                let st = self.states.as_mut().unwrap();
+                self.live_blocks = staged.manifest.blocks.clone();
+                self.cache.low_water = n;
+                self.cache.set_radix_identity(st.ident.hash.clone());
+                self.cache.set_live_blocks_hex(&self.live_blocks);
+                self.persisted_head = Some(staged.head_key.clone());
+                self.state_dirty = false;
+                st.accept_progress(staged, bytes, p.cancel.as_deref());
+            }
+            Err(e) => eprintln!("oxe-server: state cache: prefill checkpoint failed: {e}"),
+        }
+        result
+    }
+
+    fn overlap_progress(&self, p: &GenParams) -> bool {
+        self.offlock
+            && self.persist_every != 0
+            && !p.ephemeral
+            && p.fast_mode == FastMode::Strict
+            && p.future_prefix.is_none()
+            && self.cache.strict_taint_pos().is_none()
+            && self.writing_head.is_none()
+            && !self.park_pending
+            && self
+                .states
+                .as_ref()
+                .is_some_and(|st| st.budget != 0 && st.kill.at.is_none())
+    }
+
     /// M1: inside a long prefill, write the progress every `persist_every` new tokens (called
     /// between prefill chunks, where the engine and the cache agree). Never fails the request.
     fn persist_progress(&mut self, p: &GenParams) {
@@ -2508,7 +2724,7 @@ impl<E: Engine> Worker<E> {
             return;
         }
         let n = self.cache.tokens.len();
-        if n < self.progress_mark + self.persist_every {
+        if n < self.progress_mark.saturating_add(self.persist_every) {
             return;
         }
         let t0 = Instant::now();
@@ -2664,7 +2880,7 @@ impl<E: Engine> Worker<E> {
                     self.engine
                         .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
                 }
-                self.engine.prefill_quiet(chunk)
+                self.prefill_with_progress(p, |engine| engine.prefill_quiet(chunk))
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
@@ -2702,7 +2918,9 @@ impl<E: Engine> Worker<E> {
             if let Some(turn) = telemetry.as_deref_mut() {
                 turn.note_prefill(self.cache.tokens.len());
             }
-            self.persist_progress(p);
+            if i == seg.len() || !self.overlap_progress(p) {
+                self.persist_progress(p);
+            }
         }
         Ok(false)
     }
@@ -2793,9 +3011,11 @@ impl<E: Engine> Worker<E> {
             {
                 Ok(Some((logits, chunk.len())))
             } else if is_last {
-                self.engine
-                    .prefill(chunk)
-                    .map(|l| Some((l.to_vec(), chunk.len())))
+                self.prefill_with_progress(p, |engine| {
+                    engine
+                        .prefill(chunk)
+                        .map(|l| Some((l.to_vec(), chunk.len())))
+                })
             } else {
                 let seg_rest = &seg[i + take..];
                 if let Some(next_take) =
@@ -2804,7 +3024,8 @@ impl<E: Engine> Worker<E> {
                     self.engine
                         .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
                 }
-                self.engine.prefill_quiet(chunk).map(|()| None)
+                self.prefill_with_progress(p, |engine| engine.prefill_quiet(chunk))
+                    .map(|()| None)
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
@@ -2842,7 +3063,9 @@ impl<E: Engine> Worker<E> {
             if let Some(turn) = telemetry.as_deref_mut() {
                 turn.note_prefill(self.cache.tokens.len());
             }
-            self.persist_progress(p);
+            if i == seg.len() || !self.overlap_progress(p) {
+                self.persist_progress(p);
+            }
         }
         out_logits
             .map(Some)
@@ -3738,18 +3961,41 @@ impl<E: Engine> Worker<E> {
             .zip(prompt)
             .take_while(|(a, b)| a == b)
             .count();
-        // A continuation can replace the generated tail at a live
-        // checkpoint while the off-lock writer finishes the previous
-        // head. Keep the full park write for unrelated sessions.
+        let has_points_after = |start| {
+            self.cache.checkpoints().iter().any(|&(pos, prio, _, _)| {
+                pos > start
+                    && pos >= crate::state_store::BLOCK
+                    && pos < n
+                    && snap_class(prio).is_some()
+            })
+        };
         if lcp >= n
             || (self.writing_head == Some((self.cache.epoch, n))
                 && lcp > 0
-                && self.cache.has_snapshot_at(lcp))
+                && self.cache.has_snapshot_at(lcp)
+                && !has_points_after(lcp))
         {
             return 0.0;
         }
         let t0 = Instant::now();
         let live = self.live_hint.clone();
+        if let Some(owner) = self.persist_owner.get().and_then(std::sync::Weak::upgrade) {
+            if self.offlock && (self.park_pending || self.writing_head.is_some()) {
+                let hs = crate::state_store::chain(&st.ident.hash, &self.cache.tokens);
+                let key = crate::state_store::snap_key(&st.ident.hash, &hs, &self.cache.tokens, n);
+                if st.staging_head(&key) && !has_points_after(0) {
+                    return 0.0;
+                }
+            }
+            // At most one park behind the serialized reply writer. Large
+            // deltas and a full queue retain the streaming fallback.
+            if !self.park_pending && !p.cancelled() {
+                if let Some(staged) = self.stage_head(live.as_deref(), PersistMode::Reply, true) {
+                    crate::service::spawn_park(owner, self, staged, live);
+                    return ms_since(t0);
+                }
+            }
+        }
         let r = self.persist(live.as_deref(), PersistMode::Reply, p.cancel.as_deref());
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         if r.head.is_some() || r.snaps > 0 {
@@ -6260,6 +6506,67 @@ mod v055_ttft_tests {
     use crate::prefix_store::PrefixStore;
     use crate::sampling::SamplingParams;
     use crate::tests_echo::synth_tokenizer;
+
+    #[test]
+    fn repeated_progress_at_a_durable_head_does_no_io() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = crate::tests_state::fill(root.path(), 1 << 40, &[1024]);
+        w.persist_every = 256;
+        w.state_dirty = true;
+        let before = w.states.as_ref().unwrap().kill.taken();
+        w.persist_progress(&GenParams::default());
+        assert_eq!(w.progress_mark, 1024);
+        assert_eq!(w.states.as_ref().unwrap().kill.taken(), before);
+    }
+
+    #[tokio::test]
+    async fn park_stages_one_head_while_writer_is_gated() {
+        let root = tempfile::tempdir().unwrap();
+        let st = crate::tests_state_v013::srv(false, &[], Some(root.path()));
+        let tokens = crate::tests_state_p2b::toks(1024, 4);
+        {
+            let _gate = st.persist_gate.lock().unwrap();
+            let mut w = st.lock_worker();
+            w.persist_owner
+                .get_or_init(|| std::sync::Arc::downgrade(&st));
+            w.engine.prefill(&tokens).unwrap();
+            w.cache.appended(&tokens);
+            let mut prior = w.stage_persist(None).unwrap();
+            w.writing_head = Some((prior.epoch, prior.n));
+            w.engine.prefill(&[5]).unwrap();
+            w.cache.appended(&[5]);
+            let p = GenParams {
+                cache_prompt: true,
+                ..Default::default()
+            };
+            w.park_to_states(&[], &p);
+            assert!(w.park_pending);
+            let busy = w.states.as_ref().unwrap().inflight.clone();
+            assert!(busy.lock().unwrap().values().any(|n| *n == 2));
+            prior.release();
+            prior.release();
+            drop(prior);
+            w.writing_head = None;
+            assert!(busy.lock().unwrap().values().all(|n| *n == 1));
+            w.cache.epoch += 1;
+            assert_eq!(w.park_to_states(&[], &p), 0.);
+            assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(w.states.as_ref().unwrap().manifests.is_empty());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while st.work.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let w = st.lock_worker();
+        assert!(!w.park_pending);
+        let store = w.states.as_ref().unwrap();
+        assert_eq!(store.stats.snaps_written, 1);
+        assert!(store.inflight.lock().unwrap().is_empty());
+        assert_eq!(store.newest_plan(None).unwrap().snap.pos, tokens.len() + 1);
+    }
 
     #[test]
     fn healing_stream_preserves_boundary_and_isolates_cache() {

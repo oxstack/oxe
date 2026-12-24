@@ -199,83 +199,99 @@ impl Folder {
         let path = self.dir.join(string(&sh["file"])?);
         let map = map(&path)?;
         check(map.len() == num(&sh["bytes"])?)?;
-        if verify {
-            check(sha(&map) == hash(&sh["sha256"])?)?;
-        }
-        let base = num(&sh["data_offset"])?;
-        check(u64::from_le_bytes(map[..8].try_into().unwrap()) == (base - 8) as u64)?;
-        let h = parse(&map[8..base])?;
-        let info = &h["__metadata__"];
-        check(
-            info["format"] == "fitq"
-                && info["tile_order"] == "input_major"
-                && info["manifest"] == "fitq_manifest.json"
-                && info["version"] == meta["snapshot"],
-        )?;
-        let mut ranges = BTreeMap::new();
-        let mut offsets = Vec::new();
-        for (name, v) in obj(&h)? {
-            if name == "__metadata__" {
-                continue;
-            }
-            let d = shape(&v["shape"])?;
-            let dt = string(&v["dtype"])?;
-            let o = &v["data_offsets"];
-            check(o.as_array().is_some_and(|a| a.len() == 2))?;
-            let start = base.checked_add(num(&o[0])?).ok_or_else(invalid)?;
-            let end = base.checked_add(num(&o[1])?).ok_or_else(invalid)?;
-            check(end <= map.len() && end.checked_sub(start) == Some(bytes(dt, &d)?))?;
-            offsets.push((start, end));
-            if name.starts_with("__fitq_pad_") || name == "__fitq_shard_pad" {
-                check(dt == "U8" && d.len() == 1 && map[start..end].iter().all(|&b| b == 0))?;
+        // Shard and tensor certificates cover different byte sequences. Overlap
+        // them on the same mapping and join before exposing any borrowed views.
+        let (parts, descriptors) = std::thread::scope(|scope| -> Result<_> {
+            let shard = if verify {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || sha(&map))
+                    .ok()
             } else {
-                ranges.insert(name.as_str(), (dt, d, start..end));
-            }
-        }
-        offsets.sort_unstable();
-        let mut pos = base;
-        for (start, end) in offsets {
-            check(pos == start)?;
-            pos = end;
-        }
-        check(pos == map.len())?;
-        let mut parts = BTreeMap::new();
-        let mut descriptors = BTreeMap::new();
-        for (name, rec) in &self.records {
-            if rec.shard != index {
-                continue;
-            }
-            let r = &self.root["tensors"][name];
-            let mut digest = Sha256::new();
-            let mut local = BTreeMap::new();
-            for (key, (dtype, dims)) in &rec.layout.parts {
-                let st = string(&r["parts"][key])?;
-                let (dt, d, range) = ranges.remove(st).ok_or_else(invalid)?;
-                check(dt == dtype && d == *dims)?;
-                if range.len() >= 256
-                    || matches!(key.as_str(), "streams" | "u8" | "s_row" | "scale")
-                {
-                    check(range.start.is_multiple_of(256))?;
+                None
+            };
+            let base = num(&sh["data_offset"])?;
+            check(u64::from_le_bytes(map[..8].try_into().unwrap()) == (base - 8) as u64)?;
+            let h = parse(&map[8..base])?;
+            let info = &h["__metadata__"];
+            check(
+                info["format"] == "fitq"
+                    && info["tile_order"] == "input_major"
+                    && info["manifest"] == "fitq_manifest.json"
+                    && info["version"] == meta["snapshot"],
+            )?;
+            let mut ranges = BTreeMap::new();
+            let mut offsets = Vec::new();
+            for (name, v) in obj(&h)? {
+                if name == "__metadata__" {
+                    continue;
                 }
-                let data = &map[range.clone()];
-                payload(r, key, data, true)?;
+                let d = shape(&v["shape"])?;
+                let dt = string(&v["dtype"])?;
+                let o = &v["data_offsets"];
+                check(o.as_array().is_some_and(|a| a.len() == 2))?;
+                let start = base.checked_add(num(&o[0])?).ok_or_else(invalid)?;
+                let end = base.checked_add(num(&o[1])?).ok_or_else(invalid)?;
+                check(end <= map.len() && end.checked_sub(start) == Some(bytes(dt, &d)?))?;
+                offsets.push((start, end));
+                if name.starts_with("__fitq_pad_") || name == "__fitq_shard_pad" {
+                    check(dt == "U8" && d.len() == 1 && map[start..end].iter().all(|&b| b == 0))?;
+                } else {
+                    ranges.insert(name.as_str(), (dt, d, start..end));
+                }
+            }
+            offsets.sort_unstable();
+            let mut pos = base;
+            for (start, end) in offsets {
+                check(pos == start)?;
+                pos = end;
+            }
+            check(pos == map.len())?;
+            let mut parts = BTreeMap::new();
+            let mut descriptors = BTreeMap::new();
+            for (name, rec) in &self.records {
+                if rec.shard != index {
+                    continue;
+                }
+                let r = &self.root["tensors"][name];
+                let mut digest = Sha256::new();
+                let mut local = BTreeMap::new();
+                for (key, (dtype, dims)) in &rec.layout.parts {
+                    let st = string(&r["parts"][key])?;
+                    let (dt, d, range) = ranges.remove(st).ok_or_else(invalid)?;
+                    check(dt == dtype && d == *dims)?;
+                    if range.len() >= 256
+                        || matches!(key.as_str(), "streams" | "u8" | "s_row" | "scale")
+                    {
+                        check(range.start.is_multiple_of(256))?;
+                    }
+                    let data = &map[range.clone()];
+                    payload(r, key, data, true)?;
+                    if verify {
+                        digest.update(data);
+                    }
+                    local.insert(key.clone(), range);
+                }
                 if verify {
-                    digest.update(data);
+                    check(format!("{:x}", digest.finalize()) == meta["tensor_sha256"][name])?;
                 }
-                local.insert(key.clone(), range);
+                if let Some(plan) = rec.layout.plan {
+                    descriptors.insert(
+                        name.clone(),
+                        crate::descriptor::ExpertProjDesc::from_record(plan, r, index, &local)?,
+                    );
+                }
+                parts.insert(name.clone(), local);
             }
+            check(ranges.is_empty() && !parts.is_empty())?;
             if verify {
-                check(format!("{:x}", digest.finalize()) == meta["tensor_sha256"][name])?;
+                let digest = match shard {
+                    Some(job) => job.join().map_err(|_| invalid())?,
+                    None => sha(&map),
+                };
+                check(digest == hash(&sh["sha256"])?)?;
             }
-            if let Some(plan) = rec.layout.plan {
-                descriptors.insert(
-                    name.clone(),
-                    crate::descriptor::ExpertProjDesc::from_record(plan, r, index, &local)?,
-                );
-            }
-            parts.insert(name.clone(), local);
-        }
-        check(ranges.is_empty() && !parts.is_empty())?;
+            Ok((parts, descriptors))
+        })?;
         Ok(Shard {
             map,
             parts,

@@ -33,12 +33,15 @@ impl DenseImage {
             // changing the certificate or trusting file names and timestamps.
             let digest = std::thread::Builder::new()
                 .spawn_scoped(scope, || {
-                    super::mapped_digest(&source.mmap, source.mmap.len())
+                    use sha2::{Digest, Sha256};
+                    <[u8; 32]>::from(Sha256::digest(&source.mmap[..]))
                 })
                 .map_err(super::ioerr)?;
-            let archive = Archive::open(path)?;
+            let archive = Archive::open_inner(path, Some(&source.mmap))?;
             Ok((archive, digest.join().map_err(|_| super::invalid())?))
         })?;
+        // Both readers have finished with the source mapping.
+        super::discard(&source.mmap, 0, source.mmap.len());
         if !archive.dense || archive.size != source.mmap.len() || archive.source_sha256() != digest
         {
             return Err(Error("expected a v2 image of this GGUF".into()));

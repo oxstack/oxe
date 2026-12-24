@@ -1619,31 +1619,29 @@ impl WeightStore {
 
         let streaming = opt.tight_mini.is_some_and(|policy| policy.matches(&g));
         let built = hdr.is_none();
-        let (map, hdr) = match hdr {
+        let (map, hdr, f) = match hdr {
             Some((f, h)) => {
                 let t = timing.now();
                 drop(g); // warm load: the GGUF is not needed at all
                 let len = (h.data_off + h.total) as usize;
                 let m = Mapping::file(&f, len, false).map_err(|e| format!("mmap cache: {e}"))?;
                 timing.record("map", t);
-                (m, h)
+                (m, h, f)
             }
             None => {
                 let t = timing.now();
-                let h = build_cache(
+                let (h, f) = build_cache(
                     &g, &tensors, &ids, embd, &offs, total, &path, &eid, &sha, opt,
                 )?;
                 drop(g); // unmap the GGUF (its pages were already released per tensor)
                 info.built_seconds = (timing.now() - t).as_secs_f64();
                 timing.record("build", t);
                 let t = timing.now();
-                let f = open_ro_nofollow(&path)?;
-                // drop the written pages so the verification reads what is on disk
-                fadvise_dontneed(&f, 0, 0);
+                // Use the descriptor whose contents we just hashed, even across a competing rename.
                 let len = (h.data_off + h.total) as usize;
                 let m = Mapping::file(&f, len, false).map_err(|e| format!("mmap cache: {e}"))?;
                 timing.record("map", t);
-                (m, h)
+                (m, h, f)
             }
         };
         info.cache_hit = !built;
@@ -1673,7 +1671,8 @@ impl WeightStore {
         }
         // verification
         let tv = Instant::now();
-        let verify = if built { Verify::Full } else { opt.verify };
+        // Every expert was hashed in its final layout before msync and publication.
+        let verify = if built { Verify::None } else { opt.verify };
         let sel: Vec<usize> = match verify {
             Verify::Full => (0..hdr.entries.len()).collect(),
             Verify::None => vec![],
@@ -1717,8 +1716,6 @@ impl WeightStore {
                 // (27.68 GiB peak for Ornith with the old full-map copy).
                 let t = timing.now();
                 drop(map);
-                let f = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                fadvise_dontneed(&f, 0, 0); // the verify sample's pages
                 let a = Mapping::anon(hdr.total as usize, true)
                     .map_err(|e| format!("anon arena: {e}"))?;
                 chunked_read_into(
@@ -1726,7 +1723,9 @@ impl WeightStore {
                     hdr.data_off,
                     a.base(),
                     hdr.total as usize,
-                    opt.threads.clamp(1, 4),
+                    opt.threads
+                        .clamp(1, 8)
+                        .min(std::thread::available_parallelism().map_or(1, usize::from)),
                 )?;
                 timing.record("copy", t);
                 info.backing = "anon".into();
@@ -2112,7 +2111,7 @@ fn build_cache(
     eid: &str,
     sha: &str,
     opt: &LoadOptions,
-) -> Result<CacheHeader, String> {
+) -> Result<(CacheHeader, File), String> {
     let t0 = Instant::now();
     let _ = ids;
     // header size bound: fixed part + entries
@@ -2270,7 +2269,7 @@ fn build_cache(
             t0.elapsed().as_secs_f64()
         );
     }
-    Ok(h)
+    Ok((h, f))
 }
 
 #[cfg(test)]
