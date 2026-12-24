@@ -939,6 +939,7 @@ const LOCAL: &[&str] = &[
     "OXE_TEST_CPUS",
     "OXE_TEST_CTX",
     "OXE_TEST_DSPARK_GGUF",
+    "OXE_TEST_DRAFT",
     "OXE_TEST_MODEL",
     "OXE_TEST_MTP",
     "OXE_TEST_NGEN",

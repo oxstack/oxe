@@ -370,6 +370,11 @@ pub trait Engine: Send + 'static {
 
     /// Request policy stays fixed even when copy verification temporarily
     /// switches to strict or sampling falls back to lazy row verification.
+    fn set_greedy_request(&mut self, greedy: bool, mode: FastMode) {
+        self.set_strict_greedy(greedy && !mode.is_fast());
+    }
+
+    /// Strict-only backends and the strict batch scheduler use this hook.
     fn set_strict_greedy(&mut self, _enabled: bool) {}
 
     /// Restore request-local decode bounds after a fair scheduling switch.
