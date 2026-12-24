@@ -1082,7 +1082,7 @@ pub unsafe fn gemv_expert_1lane_raw(
     nc: usize,
 ) {
     #[cfg(draft_asm)]
-    if !forge::enabled() && unsafe { try_gemv_expert_1lane(ty, k, out, w, a, nc) } {
+    if !forge::multi_enabled() && unsafe { try_gemv_expert_1lane(ty, k, out, w, a, nc) } {
         return;
     }
     unsafe { gemv_1lane_raw(ty, k, out, w, a, nc) }
@@ -1148,7 +1148,7 @@ pub unsafe fn gemv_1lane_raw(
     nc: usize,
 ) {
     debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
-    if forge::run(ty, k, &[out], w, &[a], nc) {
+    if forge::multi_enabled() && forge::run(ty, k, &[out], w, &[a], nc) {
         return;
     }
     #[cfg(draft_asm)]

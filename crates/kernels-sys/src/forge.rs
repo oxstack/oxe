@@ -26,62 +26,93 @@ fn detected_profile() -> bool {
     if cfg!(target_os = "macos") {
         return apple;
     }
-    std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| {
-        let mut saw_core = false;
-        let mut saw_impl = false;
-        let mut saw_part = false;
-        let mut saw_feat = false;
-        let mut ok_core = true;
-        for line in info.lines() {
-            let Some((k, v)) = line.split_once(':') else {
-                continue;
-            };
-            let key = k.trim();
-            let val = v.trim();
-            match key {
-                "processor" => {
-                    if saw_core && (!ok_core || !saw_impl || !saw_feat || (!apple && !saw_part)) {
-                        return false;
-                    }
-                    saw_core = true;
-                    saw_impl = false;
-                    saw_part = false;
-                    saw_feat = false;
-                    ok_core = true;
+    std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| matches_cpu(&info, apple))
+}
+fn matches_cpu(info: &str, apple: bool) -> bool {
+    let mut saw_core = false;
+    let mut saw_impl = false;
+    let mut saw_part = false;
+    let mut saw_feat = false;
+    let mut ok_core = true;
+    for line in info.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "processor" => {
+                if saw_core && (!ok_core || !saw_impl || !saw_feat || (!apple && !saw_part)) {
+                    return false;
                 }
-                "CPU implementer" => {
-                    saw_impl = true;
-                    ok_core &= if apple { val == "0x61" } else { val == "0x51" };
-                }
-                "CPU part" => {
-                    saw_part = true;
-                    if !apple {
-                        ok_core &= matches!(val, "0x001" | "0x002");
-                    }
-                }
-                "Features" => {
-                    saw_feat = true;
-                    let mut has_dp = false;
-                    let mut has_i8mm = false;
-                    for tok in val.split_whitespace() {
-                        if tok == "asimddp" {
-                            has_dp = true;
-                        } else if tok == "i8mm" {
-                            has_i8mm = true;
-                        }
-                    }
-                    ok_core &= has_dp && has_i8mm;
-                }
-                _ => {}
+                saw_core = true;
+                saw_impl = false;
+                saw_part = false;
+                saw_feat = false;
+                ok_core = true;
             }
+            "CPU implementer" => {
+                saw_impl = true;
+                ok_core &= if apple { val == "0x61" } else { val == "0x51" };
+            }
+            "CPU part" => {
+                saw_part = true;
+                if !apple {
+                    ok_core &= matches!(val, "0x001" | "0x002");
+                }
+            }
+            "Features" => {
+                saw_feat = true;
+                let mut has_dp = false;
+                let mut has_i8mm = false;
+                for tok in val.split_whitespace() {
+                    if tok == "asimddp" {
+                        has_dp = true;
+                    } else if tok == "i8mm" {
+                        has_i8mm = true;
+                    }
+                }
+                ok_core &= has_dp && (apple || has_i8mm);
+            }
+            _ => {}
         }
-        saw_core && ok_core && saw_impl && saw_feat && (apple || saw_part)
-    })
+    }
+    saw_core && ok_core && saw_impl && saw_feat && (apple || saw_part)
+}
+
+#[test]
+fn apple_auto_requires_dotprod_on_every_core() {
+    let dp = "processor: 0\nCPU implementer: 0x61\nFeatures: asimd asimddp\n";
+    assert!(matches_cpu(dp, true));
+    assert!(!matches_cpu(
+        &format!("{dp}processor: 1\nCPU implementer: 0x61\nFeatures: asimd\n"),
+        true
+    ));
+    let oryon = "processor: 0\nCPU implementer: 0x51\nCPU part: 0x001\nFeatures: asimddp";
+    assert!(!matches_cpu(oryon, false));
+    assert!(matches_cpu(&format!("{oryon} i8mm"), false));
+    assert!(!matches_cpu(oryon, true));
 }
 /// Process-wide policy, resolved once before choosing packed projection paths.
 #[inline]
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    policy().gemv
+}
+/// Generated pairs reread each panel for every pair of verify lanes.
+/// Keep native weight-sharing paths and dedicated decode kernels on Apple Linux.
+#[inline]
+pub fn multi_enabled() -> bool {
+    policy().multi
+}
+#[derive(Clone, Copy, Default)]
+struct Policy {
+    gemv: bool,
+    multi: bool,
+}
+// Linux forge_mm.S targets I8MM even in Apple builds.
+// Cache both choices together so a later environment change cannot widen them.
+fn policy() -> Policy {
+    static ON: OnceLock<Policy> = OnceLock::new();
     *ON.get_or_init(|| {
         match std::env::var("OXE_FORGE_DISPATCH")
             .or_else(|e| match e {
@@ -90,14 +121,25 @@ pub fn enabled() -> bool {
             })
             .as_deref()
         {
-            Ok("auto") => detected_profile(),
+            Ok("auto") => {
+                let ok = detected_profile();
+                Policy {
+                    gemv: ok,
+                    multi: ok
+                        && !(cfg!(target_os = "linux")
+                            && option_env!("FORGE_APPLE") == Some("true")),
+                }
+            }
             Ok("on") => {
                 if !cfg!(forge_asm) {
                     panic!("Forge requires an ARM64 assembly build")
                 }
-                true
+                Policy {
+                    gemv: true,
+                    multi: true,
+                }
             }
-            Ok("off") | Err(std::env::VarError::NotPresent) => false,
+            Ok("off") | Err(std::env::VarError::NotPresent) => Policy::default(),
             _ => panic!("OXE_FORGE_DISPATCH expects off, auto or on"),
         }
     })
@@ -277,6 +319,9 @@ pub(crate) unsafe fn run(
     a: &[*const u8],
     n: usize,
 ) -> bool {
+    if y.len() != 1 && !multi_enabled() {
+        return false;
+    }
     let n_align = match ty {
         QType::Q4K | QType::Q6K => 8,
         _ => 4,
@@ -362,7 +407,7 @@ pub(crate) unsafe fn panels(
     y: &[*mut f32],
     n: usize,
 ) -> bool {
-    if !eligible(b * 256, n, 4, a.len()) {
+    if !multi_enabled() || !eligible(b * 256, n, 4, a.len()) {
         return false;
     }
     if !(1..=crate::VL_PANEL_MAX_LANES).contains(&a.len()) || a.len() != y.len() {
@@ -390,6 +435,9 @@ pub(crate) unsafe fn gemm(
     nr: usize,
     nc: usize,
 ) -> bool {
+    if !multi_enabled() {
+        return false;
+    }
     // On macOS I8MM-capable silicon (M4+), forge_mm.S is built for baseline M1
     // dotprod; keep native smmla in oxe_ggml_cpp active instead of downgrading.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -4979,8 +4979,10 @@ impl<E: Engine> Worker<E> {
         }
         let res = self.gen_steps_inner(tok, p, run, on_partial, want_yield);
         let res = self.flush_json_tree(run).and(res);
-        if run.adaptive.report.mode != "off" && run.cur_depth != usize::MAX {
-            self.engine.adaptive_limit(usize::MAX);
+        if run.cur_depth != usize::MAX {
+            if run.adaptive.report.mode != "off" {
+                self.engine.adaptive_limit(usize::MAX);
+            }
             self.engine.spec_set_depth(run.max_d);
             run.cur_depth = usize::MAX;
         }
@@ -5591,6 +5593,14 @@ impl<E: Engine> Worker<E> {
                         }
                     }
                     depth = depth.min(self.engine.spec_budget(p.n_predict, run.n_decoded));
+                    // A successful neural block already supplies the bonus winner.
+                    // Bound the last greedy round before setting the draft depth.
+                    if run.greedy
+                        && p.fast_mode.is_fast()
+                        && self.engine.neural_copy_rounds().is_some()
+                    {
+                        depth = depth.min(neural_tail_budget(p.n_predict, run.n_decoded));
+                    }
                     depth = run.adaptive.cap(depth);
                     let adaptive = run.adaptive.report.mode != "off";
                     let costs = adaptive.then(|| self.engine.spec_times());
@@ -6117,6 +6127,10 @@ impl<E: Engine> Worker<E> {
         run.telemetry.finish(&result.timings);
         Ok(result)
     }
+}
+
+fn neural_tail_budget(predict: i64, decoded: usize) -> usize {
+    usize::try_from(predict).map_or(usize::MAX, |n| n.saturating_sub(decoded).saturating_sub(1))
 }
 
 const COPY_PROBE: usize = 16;
@@ -6713,6 +6727,15 @@ mod v055_ttft_tests {
             &[1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6]
         ));
         assert!(!echoes_prompt(&echo, &[]));
+    }
+
+    #[test]
+    fn neural_tail_reserves_bonus_without_limiting_open_ended_requests() {
+        assert_eq!(neural_tail_budget(32, 24), 7);
+        assert_eq!(neural_tail_budget(32, 29), 2);
+        assert_eq!(neural_tail_budget(32, 31), 0);
+        assert_eq!(neural_tail_budget(32, 32), 0);
+        assert_eq!(neural_tail_budget(-1, 99), usize::MAX);
     }
 
     #[test]

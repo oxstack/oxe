@@ -9581,7 +9581,7 @@ impl<'a> Engine<'a> {
         };
         // Prefer the generated packed kernel before delta and sidecar shortcuts.
         // Keep alternate weight layouts and partial panels on their own paths.
-        if vl && kernels_sys::forge::enabled() && n<=vl_max && !rows.is_empty()
+        if vl && kernels_sys::forge::multi_enabled() && n<=vl_max && !rows.is_empty()
             && matches!(w.qtype(),QType::Q4K|QType::Q6K|QType::Q8_0)
             && rows.len().is_multiple_of(w.qtype().nr())
             // SAFETY: as in the full-width path below, each output owns a

@@ -73,6 +73,8 @@ const HOST: vk::ExternalMemoryHandleTypeFlags =
 enum External {
     #[cfg(feature = "hyperdrive")]
     Fitq(Option<Box<[u32]>>),
+    #[cfg(feature = "hyperdrive")]
+    Fq3p5,
     #[cfg(feature = "suffix")]
     Index(SharedMemory),
     #[cfg(feature = "hyperdrive")]
@@ -86,7 +88,7 @@ impl External {
             #[cfg(feature = "hyperdrive")]
             Self::Activations(ref m) => Some(m.as_fd()),
             #[cfg(feature = "hyperdrive")]
-            Self::Fitq(_) => None,
+            Self::Fitq(_) | Self::Fq3p5 => None,
         }
     }
 }
@@ -247,9 +249,20 @@ impl Queue {
                 let portable_test = cfg!(test) && feat.shader_integer_dot_product != 0;
                 if fitq {
                     let props = i.get_physical_device_properties(p);
-                    if props.vendor_id != 0x5143
+                    // Asahi advertises packed mixed dot support without native
+                    // acceleration. Admit only the measured copied Fq3p5 path.
+                    #[cfg(feature = "hyperdrive")]
+                    let apple = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                        && props.vendor_id == 0x10005
+                        && props.device_id == 0x8112
+                        && props.api_version >= vk::make_api_version(0, 1, 4, 0)
+                        && matches!(shared, Some(External::Fq3p5));
+                    #[cfg(not(feature = "hyperdrive"))]
+                    let apple = false;
+                    let adreno = props.vendor_id == 0x5143
+                        && idp.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0;
+                    if !(apple || adreno)
                         || feat.shader_integer_dot_product == 0
-                        || idp.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == 0
                         || kernel
                             .lengths
                             .iter()
