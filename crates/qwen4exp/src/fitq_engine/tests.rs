@@ -52,6 +52,27 @@ fn miniature() {
     }
     let batch = draft.prefill(&mut Executor::Cpu, &prompt).unwrap();
     assert_eq!(logits, batch);
+    // A later unprefilled bank must not consume the first bank's neural draft.
+    let before = draft.last.clone();
+    let mut chains = [
+        batch::Chain {
+            slot: None,
+            ids: vec![1],
+            neural: 1,
+            rows: vec![],
+        },
+        batch::Chain {
+            slot: Some(draft.new_slot()),
+            ids: vec![2],
+            neural: 0,
+            rows: vec![],
+        },
+    ];
+    assert!(draft.verify_chats(&mut Executor::Cpu, &mut chains).is_err());
+    assert_eq!(chains[0].ids, [1]);
+    assert!(!draft.broken);
+    assert!(draft.checkpoint.is_none());
+    assert_eq!(draft.last, before);
     let cpus = sched::online_allowed_cpus();
     if cpus.len() >= 2
         && cpus[..2].iter().all(|&id| {

@@ -8,9 +8,9 @@ use crate::{
 use half::f16;
 use std::{collections::HashMap, sync::OnceLock};
 
-const K: usize = 768;
-const D: usize = 3072;
-const STRIDE: usize = K / 32 * 17;
+pub(crate) const K: usize = 768;
+pub(crate) const D: usize = 3072;
+pub(crate) const STRIDE: usize = K / 32 * 17;
 
 fn dot(x: &[f32], y: &[f32]) -> f32 {
     debug_assert_eq!(x.len(), y.len());
@@ -28,7 +28,7 @@ fn dot(x: &[f32], y: &[f32]) -> f32 {
     }
     sums.iter().sum::<f32>() + tail
 }
-fn f16_ceil(v: f32) -> f16 {
+pub(crate) fn f16_ceil(v: f32) -> f16 {
     if v <= 0. {
         return f16::ZERO;
     }
@@ -42,12 +42,12 @@ fn f16_ceil(v: f32) -> f16 {
         h
     }
 }
-fn add(dst: &mut [f32], src: &[f32], factor: f32) {
+pub(crate) fn add(dst: &mut [f32], src: &[f32], factor: f32) {
     for (v, w) in dst.iter_mut().zip(src) {
         *v += factor * w;
     }
 }
-fn random(seed: &mut u64) -> f32 {
+pub(crate) fn random(seed: &mut u64) -> f32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
     (*seed >> 32) as i32 as f32 / 2147483648.
 }
@@ -95,12 +95,12 @@ fn rotate(rows: &mut [Vec<f32>], i: usize, j: usize, c: f32, s: f32) {
         (*a, *b) = (c * *a - s * *b, s * *a + c * *b);
     }
 }
-struct Basis {
-    v: Vec<Vec<f32>>,
-    captured: f32,
+pub(crate) struct Basis {
+    pub(crate) v: Vec<Vec<f32>>,
+    pub(crate) captured: f32,
 }
 impl Basis {
-    fn build(w: &[f32], rank: usize) -> Option<Self> {
+    pub(crate) fn build(w: &[f32], rank: usize) -> Option<Self> {
         if w.len() != K * D || !matches!(rank, 8 | 16) {
             return None;
         }
@@ -163,7 +163,7 @@ impl Basis {
         orthogonalize(&mut v)?;
         Some(Self { v, captured })
     }
-    fn project(&self, x: &[f32]) -> Projection {
+    pub(crate) fn project(&self, x: &[f32]) -> Projection {
         let mut z = [0.; 16];
         let mut rem = [0.; K];
         rem.copy_from_slice(x);
@@ -194,22 +194,22 @@ impl Basis {
     }
 }
 pub(crate) struct Projection {
-    z: [f32; 16],
-    perp: f32,
+    pub(crate) z: [f32; 16],
+    pub(crate) perp: f32,
 }
 
 #[repr(C)]
 // Keep the largest-variance coefficient in FP32. Remaining projections
 // share a symmetric signed four-bit scale. Quantization makes the skip
 // approximate even at c=1. Only an all-zero W1 row gets a dead sentinel.
-struct Row<const B: usize> {
-    p0: f32,
-    alpha: f16,
-    scale: f16,
-    codes: [u8; B],
+pub(crate) struct Row<const B: usize> {
+    pub(crate) p0: f32,
+    pub(crate) alpha: f16,
+    pub(crate) scale: f16,
+    pub(crate) codes: [u8; B],
 }
 impl<const B: usize> Row<B> {
-    fn pack(basis: &Basis, bytes: &[u8]) -> Self {
+    pub(crate) fn pack(basis: &Basis, bytes: &[u8]) -> Self {
         let mut w = [0.; K];
         for (block, dst) in bytes
             .as_chunks::<17>()
@@ -253,12 +253,13 @@ impl<const B: usize> Row<B> {
         if self.alpha == f16::NEG_ONE {
             return true;
         }
-        let valid_half = |v: f16| v.is_normal() && v.is_sign_positive();
-        (self.alpha.to_bits() == 0 || valid_half(self.alpha))
-            && valid_half(self.scale)
-            && self.upper(p, c) <= tau
+        self.valid_halves() && self.upper(p, c) <= tau
     }
-    fn valid(p: &Projection, c: f32, tau: f32) -> bool {
+    pub(crate) fn valid_halves(&self) -> bool {
+        let valid_half = |v: f16| v.is_normal() && v.is_sign_positive();
+        (self.alpha.to_bits() == 0 || valid_half(self.alpha)) && valid_half(self.scale)
+    }
+    pub(crate) fn valid(p: &Projection, c: f32, tau: f32) -> bool {
         tau.is_finite()
             && c.is_finite()
             && !c.is_sign_negative()
@@ -268,7 +269,7 @@ impl<const B: usize> Row<B> {
             // A negative overflow here could otherwise pass the threshold.
             && p.z[..2 * B].iter().all(|v| v.abs() <= f32::MAX / 256.)
     }
-    fn radius(p: &Projection, c: f32) -> f32 {
+    pub(crate) fn radius(p: &Projection, c: f32) -> f32 {
         // Round before multiplying by alpha, including underflow to zero.
         (c * p.perp).next_up()
     }

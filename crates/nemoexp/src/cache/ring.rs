@@ -332,10 +332,14 @@ impl Drop for Lease {
     }
 }
 
-fn buffer_count(budget: usize, bytes: u64) -> usize {
-    budget.min((bytes / SIZE as u64) as usize)
+fn buffer_count(budget: usize, bytes: u64, size: usize) -> usize {
+    budget.min((bytes / size as u64) as usize)
 }
+#[cfg(feature = "npu-prefill")]
 pub(super) fn memlock_slots() -> usize {
+    buffer_count(usize::MAX, memlock_bytes(), SIZE)
+}
+fn memlock_bytes() -> u64 {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -344,16 +348,16 @@ pub(super) fn memlock_slots() -> usize {
     if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
         return 0;
     }
-    buffer_count(usize::MAX, limit.rlim_cur)
+    limit.rlim_cur
 }
 const BOUNCE: usize = 4 << 20;
 fn buffers(ring: &IoUring, budget: usize, bounce: bool) -> Option<Vec<Home>> {
-    let n = budget.min(memlock_slots());
-    let (n, size) = if bounce {
-        (n.min(1), BOUNCE)
+    let (budget, size) = if bounce {
+        (budget.min(1), BOUNCE)
     } else {
-        (n, SIZE)
+        (budget, SIZE)
     };
+    let n = buffer_count(budget, memlock_bytes(), size);
     if n == 0 {
         return None;
     }
@@ -440,6 +444,7 @@ impl Issuer {
                 .map(|r| (r, "coop"))
         })
         .or_else(|| IoUring::new(512).ok().map(|r| (r, "plain")))?;
+        let bounce = matches!(active, "sqpoll" | "defer");
         let pool = buffers(&ring, budget, bounce).unwrap_or_default();
         if bounce {
             eprintln!(
@@ -689,9 +694,11 @@ mod tests {
 
     #[test]
     fn limits_and_registration_errors() {
-        assert_eq!(buffer_count(8, SIZE as u64 - 1), 0);
-        assert_eq!(buffer_count(8, 8 << 20), 2);
-        assert_eq!(buffer_count(4, u64::MAX), 4);
+        assert_eq!(buffer_count(8, SIZE as u64 - 1, SIZE), 0);
+        assert_eq!(buffer_count(1, BOUNCE as u64 - 1, BOUNCE), 0);
+        assert_eq!(buffer_count(1, BOUNCE as u64, BOUNCE), 1);
+        assert_eq!(buffer_count(8, 8 << 20, SIZE), 2);
+        assert_eq!(buffer_count(4, u64::MAX, SIZE), 4);
         let (_file, src) = fixture(1);
         for (files, buffers) in [(true, false), (false, true), (true, true)] {
             FAIL_FILES.set(files);

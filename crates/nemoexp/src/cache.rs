@@ -1503,6 +1503,9 @@ impl Cache {
                         pool.remove(k);
                     }
                     self.spectral.remove(k);
+                    #[cfg(target_os = "macos")]
+                    self.metal_spectral
+                        .remove((k / self.s.experts, k % self.s.experts));
                     self.norms.remove(&k);
                     self.images[slot] = ResidentSlot::default();
                     self.free.push(slot);
@@ -1930,6 +1933,9 @@ impl Cache {
                     pool.remove(k);
                 }
                 self.spectral.remove(k);
+                #[cfg(target_os = "macos")]
+                self.metal_spectral
+                    .remove((k / self.s.experts, k % self.s.experts));
                 self.norms.remove(&k);
                 self.free.push(slot);
                 if budget > 0 {

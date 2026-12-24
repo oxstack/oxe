@@ -761,7 +761,8 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             b.replace_cache(lease.clone());
         }
         let mut views = lease.0.lock().unwrap();
-        if views.is_none() {
+        // A linked lease with no views already failed to bind. Retry only on a new lease.
+        if !linked {
             let matrices = std::array::from_fn::<_, 37, _>(|i| b.matrices[i].as_ptr());
             let norms = std::array::from_fn::<_, 22, _>(|i| b.norms[i].as_ptr());
             // SAFETY: checked spans above. The caller ties all mappings to

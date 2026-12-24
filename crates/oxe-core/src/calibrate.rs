@@ -509,6 +509,9 @@ pub fn plan_columns(reader: std::io::Result<impl std::io::Read>, n: usize) -> us
             return Err(io::Error::other("oversized plan"));
         }
         let plan: PlanProfile = json.parse()?;
+        if plan.schema >= 3 && plan.accelerator != Accelerator::Adreno {
+            return Ok(0);
+        }
         Ok(plan.split_rows(n as u64) as usize)
     };
     read().unwrap_or_else(|e| {
@@ -525,6 +528,20 @@ fn plan_schema() {
     p.ycol_3pd = true;
     p.prfm_distance_bytes = 256;
     assert_eq!(p.split_rows(511), 128);
+    for (schema, accelerator, expected) in [
+        (2, Accelerator::Cpu, 128),
+        (3, Accelerator::Cpu, 0),
+        (3, Accelerator::Hexagon, 0),
+        (3, Accelerator::Adreno, 128),
+    ] {
+        let plan = PlanProfile {
+            schema,
+            accelerator,
+            ..p
+        }
+        .to_string();
+        assert_eq!(plan_columns(Ok(plan.as_bytes()), 511), expected);
+    }
     assert_eq!(p.to_string().parse::<PlanProfile>().unwrap(), p);
     for (team, distance, valid) in [
         (0, 0, false),

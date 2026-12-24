@@ -149,18 +149,30 @@ impl FitqQwen4Engine<'_> {
         {
             return Err(invalid());
         }
+        #[cfg(feature = "npu-prefill")]
+        if matches!(exec, Executor::HybridQFloat(..)) {
+            return Err(invalid());
+        }
+        // Check every bank before drafting or arming any rollback journal.
+        let backend = Some(self.backend(exec));
+        for c in chains.iter() {
+            let (broken, last, identity, pos) = match c.slot.as_deref() {
+                Some(s) => (s.broken, &s.last, s.identity, s.pos),
+                None => (self.broken, &self.last, self.identity, self.pos),
+            };
+            if broken
+                || last.is_empty()
+                || identity != backend
+                || c.ids.len() + c.neural > self.capacity.saturating_sub(pos)
+                || c.ids.iter().any(|&id| id as usize >= self.s.vocab)
+            {
+                return Err(invalid());
+            }
+        }
         let width = 4 * self.s.d;
         let mut x = Vec::new();
         for c in chains.iter_mut() {
             self.with_bank(c.slot.as_deref_mut(), |e| {
-                if e.broken
-                    || e.last.is_empty()
-                    || e.identity != Some(e.backend(exec))
-                    || c.ids.len() + c.neural > e.capacity.saturating_sub(e.pos)
-                    || c.ids.iter().any(|&id| id as usize >= e.s.vocab)
-                {
-                    return Err(invalid());
-                }
                 if c.neural > 0 && e.mtp.is_some() {
                     c.ids = e.draft_ids(exec, c.ids[0], c.neural)?;
                     e.broken = false;
@@ -193,7 +205,6 @@ impl FitqQwen4Engine<'_> {
                 cpu = Executor::CpuTeam(team);
                 &mut cpu
             }
-            Executor::HybridQFloat(..) => return Err(invalid()),
             _ => &mut *exec,
         };
         #[cfg(not(feature = "npu-prefill"))]

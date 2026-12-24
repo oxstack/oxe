@@ -47,6 +47,12 @@ impl Mode {
     }
 }
 
+// Lane zero stages complete keys in n_ctx elements. At least one must fit
+// so the key scan always advances, even without context padding.
+pub(super) fn supports_head(n_ctx: usize, hd: usize) -> bool {
+    matches!(hd, 64 | 128 | 256) && n_ctx >= hd
+}
+
 // The measured envelope is one decode token per continuation. Keep ragged
 // verification, mixed images and long tails opt-in until timed separately.
 pub(super) fn measured_shape(g: &Group, seqs: &[MultiSlotSeqMeta]) -> bool {
@@ -329,6 +335,14 @@ impl Engine<'_> {
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 mod tests {
     use super::*;
+    #[test]
+    fn key_staging_requires_one_full_head() {
+        for hd in [64, 128, 256] {
+            assert!(!supports_head(hd - 1, hd));
+            assert!(supports_head(hd, hd));
+        }
+        assert!(!supports_head(256, 0));
+    }
     #[test]
     fn auto_teams() {
         for (dt, ok) in [

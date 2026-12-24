@@ -939,9 +939,10 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
                 struct oxn_rsp one = {0};
                 const int gdp = sub->op == OXN_OP_NEMO_GDP;
                 int err = gdp ? op_nemo_gdp(sub, &one) : op_nemo_mxfp4_moe(sub, &one);
+                // The batch has passed validation and may already have written outputs.
                 if (err) {
-                    r->v[6] = i;
-                    return fail(r, err, one.v[OXN_V_DETAIL]);
+                    run_rc = err;
+                    break;
                 }
                 st.pcycles = one.v[0] | ((uint64_t)one.v[1] << 32);
                 st.wait_pcycles = one.v[2] | ((uint64_t)one.v[3] << 32);

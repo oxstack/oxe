@@ -4644,12 +4644,19 @@ fn custom_attention_budgets_full_f16_prefill() {
         .prefill_per_thread
     };
     let full = bytes(&d, PfAttn::Tiled);
-    for (window, cap) in [(4, 0.), (0, 2.), (0, 0.)] {
+    let standard = (d.head_dim as f32).sqrt().recip();
+    for (window, cap, scale) in [
+        (4, 0., standard),
+        (0, 2., standard),
+        (0, 0., standard.next_up()),
+        (0, 0., standard),
+    ] {
         let t = d.transformer.as_mut().unwrap();
         t.window = window;
         t.attention_cap = cap;
+        t.attention_scale = scale;
         for mode in [PfAttn::Auto, PfAttn::Fa2, PfAttn::Pfg] {
-            if window != 0 || cap != 0. {
+            if window != 0 || cap != 0. || scale != standard {
                 assert_eq!(bytes(&d, mode), full, "{mode:?}");
             } else {
                 assert!(bytes(&d, mode) < full, "{mode:?}");
