@@ -49,6 +49,7 @@ pub struct PrefillPacer {
     hot: bool,
     last: Option<Instant>,
     integral: f64,
+    step: u8,
 }
 
 static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -56,6 +57,31 @@ pub fn thermal_pauses() -> u64 {
     PAUSES.load(std::sync::atomic::Ordering::Relaxed)
 }
 static SENSOR: OnceLock<Option<Sensor>> = OnceLock::new();
+
+pub fn pi_enabled() -> bool {
+    SENSOR
+        .get_or_init(discover)
+        .as_ref()
+        .is_some_and(|s| s.target.is_some())
+}
+
+#[test]
+fn thermal_team_hysteresis_before_delay() {
+    let mut p = PrefillPacer::default();
+    for (error, step, delay) in [
+        (-4., 0, false),
+        (1., 1, false),
+        (2., 2, false),
+        (1., 2, true),
+        (-1., 2, true),
+        (-2., 1, false),
+        (-2.5, 1, false),
+        (-3., 0, false),
+    ] {
+        assert_eq!(p.step_team(error), delay);
+        assert_eq!(p.step, step);
+    }
+}
 
 impl PrefillPacer {
     /// Optional decode feedback. Legacy hysteresis applies only to prefill.
@@ -67,7 +93,7 @@ impl PrefillPacer {
             return;
         };
         if let Some(target) = sensor.target {
-            self.feedback(sensor, target, cancelled);
+            self.feedback(sensor, target, false, cancelled);
         }
     }
 
@@ -78,7 +104,27 @@ impl PrefillPacer {
         (0.10 * error + 0.025 * self.integral).clamp(0., 1.)
     }
 
-    fn feedback(&mut self, sensor: &Sensor, target: u32, cancelled: impl Fn() -> bool) {
+    // Shed one pair per sample. Restore a pair only after cooling another
+    // two degrees. A hot first sample must still traverse the middle team.
+    fn step_team(&mut self, error: f64) -> bool {
+        self.step = match (self.step, error) {
+            (0, e) if e >= -1. => 1,
+            (1, e) if e >= 0. => 2,
+            (2, e) if e <= -2. => 1,
+            (1, e) if e <= -3. => 0,
+            (step, _) => return step == 2,
+        };
+        self.integral = 0.;
+        false
+    }
+
+    fn feedback(
+        &mut self,
+        sensor: &Sensor,
+        target: u32,
+        teams: bool,
+        cancelled: impl Fn() -> bool,
+    ) {
         let now = Instant::now();
         let dt = self
             .last
@@ -93,9 +139,14 @@ impl PrefillPacer {
         self.last = Some(now);
         let Some(temp) = temp else {
             self.integral = 0.;
+            self.step = 0;
             return;
         };
-        let ratio = self.control((temp as f64 - target as f64) / 1000., dt);
+        let error = (temp as f64 - target as f64) / 1000.;
+        if teams && !self.step_team(error) {
+            return;
+        }
+        let ratio = self.control(error, dt);
         let mut remaining = Duration::from_secs_f64(ratio * dt.min(2.));
         while !remaining.is_zero() && !cancelled() {
             let slice = remaining.min(Duration::from_millis(50));
@@ -103,6 +154,21 @@ impl PrefillPacer {
             remaining -= slice;
         }
         self.last = Some(Instant::now());
+    }
+
+    /// Return the number of pairs to park for this prompt chunk.
+    pub fn team_step(&mut self, teams: bool, cancelled: impl Fn() -> bool) -> u8 {
+        if let Some((sensor, target)) = SENSOR
+            .get_or_init(discover)
+            .as_ref()
+            .filter(|_| teams)
+            .and_then(|s| Some((s, s.target?)))
+        {
+            self.feedback(sensor, target, true, cancelled);
+            return self.step;
+        }
+        self.before_chunk(cancelled);
+        0
     }
 
     /// Poll only between chunks and stop on cancellation or sensor loss.
@@ -114,7 +180,7 @@ impl PrefillPacer {
             return;
         };
         if let Some(target) = sensor.target {
-            return self.feedback(sensor, target, cancelled);
+            return self.feedback(sensor, target, false, cancelled);
         }
         self.pace(
             sensor.trigger,

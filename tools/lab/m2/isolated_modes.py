@@ -55,10 +55,28 @@ def run(args, arm):
         peak = temperature()
         done = threading.Event()
 
+        # Record busy efficiency CPUs from per-thread execution time. Ignore
+        # tiny scheduling bursts and threads which exit during the sample.
+        efficiency_samples = [0] * 5
+
         def sample():
             nonlocal peak
+            previous = {}
             while not done.wait(0.25):
                 peak = max(peak, temperature())
+                if args.prefill_e:
+                    active = set()
+                    for stat in Path(f"/proc/{server.pid}/task").glob("*/stat"):
+                        try:
+                            fields = stat.read_text().rsplit(")", 1)[1].split()
+                        except FileNotFoundError:
+                            continue
+                        cpu = int(fields[36])
+                        ticks = int(fields[11]) + int(fields[12])
+                        if cpu < 4 and ticks - previous.get(stat, ticks) >= os.sysconf("SC_CLK_TCK") / 10:
+                            active.add(cpu)
+                        previous[stat] = ticks
+                    efficiency_samples[len(active)] += 1
 
         monitor = threading.Thread(target=sample)
         monitor.start()
@@ -73,15 +91,15 @@ def run(args, arm):
         status = Path(f"/proc/{server.pid}/status").read_text().splitlines()
         memory = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in status
                   if line.startswith(("VmRSS:", "VmHWM:", "VmSwap:", "RssAnon:", "RssFile:"))}
-        with urllib.request.urlopen(url + "/metrics", timeout=10) as response:
+        with urllib.request.urlopen(url + "/status", timeout=10) as response:
             shadow = json.load(response)["shadow_strict"]
         choice = result["choices"][0]
         answer = choice["message"]["content"]
         digest = hashlib.sha256(answer.encode()).hexdigest()
-        record = dict(prefill_cpus=prefill, memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
+        record = dict(prefill_cpus=prefill, efficiency_samples=efficiency_samples, memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
                       model=args.model, arm=arm, case=case, answer=answer,
                       finish=choice["finish_reason"], sha256=digest)
-        for key in ("prompt_n", "cache_n", "predicted_n", "prompt_per_second",
+        for key in ("prompt_ms", "predicted_ms", "prompt_n", "cache_n", "predicted_n", "prompt_per_second",
                     "predicted_per_second", "draft_n", "draft_n_accepted"):
             record[key] = result["timings"].get(key)
         print(json.dumps(record), flush=True)

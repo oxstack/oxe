@@ -2538,7 +2538,18 @@ impl<E: Engine> Worker<E> {
     // A strict chunk reads the engine while the writer owns only immutable
     // bytes. Join before returning to the generation loop, including on engine
     // error. No second progress write, sweep or session switch can interleave.
-    fn prefill_with_progress<R>(&mut self, p: &GenParams, run: impl FnOnce(&mut E) -> R) -> R {
+    fn prefill_with_progress<R>(
+        &mut self,
+        p: &GenParams,
+        step_down: u8,
+        run: impl FnOnce(&mut E) -> R,
+    ) -> R {
+        let run = |engine: &mut E| {
+            engine.set_thermal_step(step_down);
+            let result = run(engine);
+            engine.set_thermal_step(0);
+            result
+        };
         let n = self.cache.tokens.len();
         if !self.overlap_progress(p) || n < self.progress_mark.saturating_add(self.persist_every) {
             return run(&mut self.engine);
@@ -2697,7 +2708,7 @@ impl<E: Engine> Worker<E> {
         p.note_progress(self.cache.tokens.len(), None);
         let mut pacer = sched::thermal::PrefillPacer::default();
         while i < seg.len() {
-            pacer.before_chunk(|| p.cancelled());
+            let step_down = pacer.team_step(self.engine.thermal_teams(), || p.cancelled());
             if p.cancelled() {
                 self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
@@ -2761,7 +2772,7 @@ impl<E: Engine> Worker<E> {
                     self.engine
                         .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
                 }
-                self.prefill_with_progress(p, |engine| engine.prefill_quiet(chunk))
+                self.prefill_with_progress(p, step_down, |engine| engine.prefill_quiet(chunk))
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
@@ -2823,7 +2834,7 @@ impl<E: Engine> Worker<E> {
         p.note_progress(self.cache.tokens.len(), None);
         let mut pacer = sched::thermal::PrefillPacer::default();
         while i < seg.len() {
-            pacer.before_chunk(|| p.cancelled());
+            let step_down = pacer.team_step(self.engine.thermal_teams(), || p.cancelled());
             if p.cancelled() {
                 self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
@@ -2894,7 +2905,7 @@ impl<E: Engine> Worker<E> {
             {
                 Ok(Some((logits, chunk.len())))
             } else if is_last {
-                self.prefill_with_progress(p, |engine| {
+                self.prefill_with_progress(p, step_down, |engine| {
                     engine
                         .prefill(chunk)
                         .map(|l| Some((l.to_vec(), chunk.len())))
@@ -2907,7 +2918,7 @@ impl<E: Engine> Worker<E> {
                     self.engine
                         .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
                 }
-                self.prefill_with_progress(p, |engine| engine.prefill_quiet(chunk))
+                self.prefill_with_progress(p, step_down, |engine| engine.prefill_quiet(chunk))
                     .map(|()| None)
             };
             #[cfg(feature = "flash")]
@@ -5084,14 +5095,26 @@ impl<E: Engine> Worker<E> {
                 .engine
                 .set_greedy_request(p.sampling.temperature == 0.0, controls);
             guard.0.engine.set_prompt_replay(run.prompt_replay);
-            guard.0.engine
+            guard
+                .0
+                .engine
                 .select_decode_mode(controls, run.copy_until > 0)?;
         }
         let worker = &mut *guard.0;
         if run.auto_horizon {
             worker.engine.set_auto_horizon(true);
         }
+        let profile = std::env::var_os("OXE_DSPARK_LOG").map(|_| worker.engine.spec_times());
         let res = worker.gen_steps_inner(tok, p, controls, run, on_partial, want_yield);
+        if let Some((draft, verify)) = profile {
+            let (d, v) = worker.engine.spec_times();
+            eprintln!(
+                "spec profile replay={} draft_us={:.0} verify_us={:.0}",
+                run.prompt_replay,
+                (d - draft) * 1e6,
+                (v - verify) * 1e6
+            );
+        }
         let res = worker.flush_json_tree(run).and(res);
         if run.cur_depth != usize::MAX {
             if run.adaptive.report.mode != "off" {

@@ -69,6 +69,8 @@ pub struct OxeEngine {
     pool: DetachedPool,
     /// prefill team when it differs from the decode cpus
     prefill_pool: Option<DetachedPool>,
+    middle_pool: Option<DetachedPool>,
+    thermal_step: u8,
     ubatch: usize,
     n_vocab: usize,
     /// MTP speculation (None = off)
@@ -460,6 +462,21 @@ impl OxeEngine {
                     .map_err(|e| format!("prefill thread pool: {e}"))?,
             ),
             _ => None,
+        };
+        // Reuse the existing decode team at the lowest power level.
+        // Only opt in for the explicit M2 performance-first topology.
+        let middle_pool = if cpus == [4, 5, 6, 7]
+            && prefill_cpus == Some(&[4, 5, 6, 7, 0, 1, 2, 3][..])
+            && sched::thermal::pi_enabled()
+            && std::fs::read("/proc/device-tree/compatible")
+                .is_ok_and(|v| v.split(|&b| b == 0).any(|s| s == b"apple,t8112"))
+        {
+            Some(
+                DetachedPool::new(&[4, 5, 6, 7, 0, 1], Duration::from_micros(200))
+                    .map_err(|e| format!("thermal thread pool: {e}"))?,
+            )
+        } else {
+            None
         };
         let cfg = EngineConfig {
             n_ctx,
@@ -876,6 +893,8 @@ impl OxeEngine {
             eng,
             pool,
             prefill_pool,
+            middle_pool,
+            thermal_step: 0,
             ubatch: ubatch.max(1),
             mtp,
             dspark,
@@ -1872,6 +1891,12 @@ impl OxeEngine {
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+            if std::env::var_os("OXE_DSPARK_LOG").is_some() {
+                eprintln!(
+                    "copy source={copy_src:?} rows={n} active={active} accepted={a} verify_us={}",
+                    (t2 - t1).as_micros()
+                );
+            }
             d.copy_survivals.observe(copy_src, k, a);
             let surv_at_active = if active < n { surv[active] } else { 1.0 };
             let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
@@ -2101,6 +2126,12 @@ impl OxeEngine {
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+            if std::env::var_os("OXE_DSPARK_LOG").is_some() {
+                eprintln!(
+                    "copy source={copy_src:?} rows={n} active={active} accepted={a} verify_us={}",
+                    (t2 - t1).as_micros()
+                );
+            }
             d.copy_survivals.observe(copy_src, k, a);
             let surv_at_active = if active < n { surv[active] } else { 1.0 };
             let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
@@ -3889,6 +3920,13 @@ impl Engine for OxeEngine {
         self.observe_sam_scope(tokens);
         Ok(self.eng.logits())
     }
+    fn thermal_teams(&self) -> bool {
+        self.middle_pool.is_some()
+    }
+    fn set_thermal_step(&mut self, step: u8) {
+        self.thermal_step = step;
+    }
+
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         #[cfg(feature = "npu-device")]
         self.enter_prompt()?;
@@ -3909,7 +3947,11 @@ impl Engine for OxeEngine {
         }
         self.ensure_kv(self.eng.pos() + tokens.len())?;
         self.ws_last_step = None;
-        let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
+        let team = match self.thermal_step {
+            1 => team_for(&self.middle_pool, &self.pool, tokens.len()),
+            2 => &self.pool,
+            _ => team_for(&self.prefill_pool, &self.pool, tokens.len()),
+        };
         if let Some(d) = &mut self.dspark {
             if tokens.len() == 1 {
                 let mut out = Vec::new();
@@ -3985,7 +4027,11 @@ impl Engine for OxeEngine {
         }
         self.ensure_kv(self.eng.pos() + tokens.len())?;
         self.ws_last_step = None;
-        let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
+        let team = match self.thermal_step {
+            1 => team_for(&self.middle_pool, &self.pool, tokens.len()),
+            2 => &self.pool,
+            _ => team_for(&self.prefill_pool, &self.pool, tokens.len()),
+        };
         if let Some(d) = &mut self.dspark {
             dspark_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, true, None);
         } else if let Some(d) = &mut self.dflash2 {
