@@ -1,5 +1,11 @@
 # Environment variables of the engine workspace
 
+`oxe serve` forwards registered engine tuning and experiment names by exact match.
+Credentials, update and cluster setup, build settings, test fixtures, model identity
+overrides and unrelated host variables stay local. Explicit model configuration
+takes precedence. Packed prefill and adaptive batching remain independent opt-ins
+with `1`. Neither selects an automatic policy.
+
 The engine reads its environment once, at start (or at engine construction), unless a row says otherwise. Rows of class `experiment` are A/B switches between code paths and are candidates for removal once lab numbers pick a winner.
 
 The [three-pass M4 Pro tier run](lab-notes/V071-MONOTONIC-FAST-TURBO.md) used `OXE_METAL=auto`, `OXE_BATCH_MAX_SEQS=1` and Qwen4 `OXE_PREWARM=1` with the speculation overrides unset. MiniCPM5 summary medians were 74.9 / 100.5 / 101.8 tok/s in strict / fast / turbo order. 5/16 rows were ordered across all three tiers.
@@ -243,7 +249,7 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 | `OXE_STREAM_STALL_SECS` | server/src/service.rs | positive seconds as float; unset or invalid: 30 | stream stall timeout (`--stream-stall-timeout`) | option |
 | `OXE_AUDIO_EXCLUSIVE` | oxe-cli/src/serve_cmd.rs | 1 forces exclusive audio, default automatic | Require the exclusive supervisor lease and hibernate resident text before audio. See [Scheduling](SERVE.md#scheduling). | option |
 | `OXE_FAIR_QUANTUM_MS` | server/src/fair.rs | 0..=600000 ms, default 250 | Minimum decode turn for concurrent chats. Zero selects single-stream FIFO. Both `oxe serve` and `oxe-server` accept `--fair-quantum-ms` to override it. See [Scheduling](SERVE.md#scheduling). | option |
-| `OXE_COHORT_KV` | model/src/engine/cohort.rs | `auto` (default), `1` force eligible, `0` off | Auto on X1P42100, eight workers, MiniCPM5-15B, B=2/4/8 single-token lanes, 512–2048 shared positions, up to 128 private tokens. Share dense F16 KV reads across up to 16 active slots per forced sweep from the same surviving COW image, through 32768 positions. Fused, legacy and quantized attention retain their normal paths. | tuning |
+| `OXE_COHORT_KV` | model/src/engine/cohort.rs | `auto` (default), `1` force eligible, `0` off | Auto on X1P42100 with eight workers or X1E80100 with eight or twelve workers, MiniCPM5-15B, B=2/4/8 single-token lanes, 512–2048 shared positions, up to 128 private tokens. Share dense F16 KV reads across up to 16 active slots per forced sweep from the same surviving COW image, through 32768 positions. Fused, legacy and quantized attention retain their normal paths. | tuning |
 | `OXE_EXACT_DELTA` | model/src/engine.rs | `1` enables, default off | Try exact packed Q4_K integer reuse across 2–8 verify lanes, width up to 8192, at most one changed Q8_K code per 256 per child versus lane zero. Dense groups fall back to wide GEMV. | tuning |
 | `OXE_HTTP_BATCH` | server/src/batch.rs, server/src/oxe_engine.rs | `auto` (default), `on`, `off` | Strict HTTP batching. With no explicit fair quantum, use `on` to select native batching on supported engines instead of default fair turns. On requests up to 32 slots including recurrent models. A numeric `OXE_BATCH_MAX_SEQS` above one also selects native batching in auto mode when no quantum is set. The cap still applies. Off disables batching. Shared KV requires the same authenticated key and explicit WorkspaceSam session, or the same workspace (including the default) on a keyless loopback listener. | tuning |
 | `OXE_PACKED_PREFILL` | server/src/batch.rs | 0 (default), 1 | Enable background 64-token prefix keys and round-robin strict prefill on eligible native batch peers. Each round budgets 8192 tokens or one larger indivisible backend call. Keeps the primary prompt schedule and exact scope, token and call checks. | tuning |

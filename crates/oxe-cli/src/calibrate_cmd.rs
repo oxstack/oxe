@@ -1,14 +1,16 @@
 use oxe_control::settings::write_calibration;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use oxe_core::calibrate::{calibrate_apple, AppleMeasurements};
-use oxe_core::calibrate::{CalibrationReport, PlanProfile};
+use oxe_core::calibrate::{Accelerator, CalibrationReport, PackForecast, PlanProfile};
 use serde_json::{json, Value};
 use std::path::Path;
 
 const HELP: &str = "usage: oxe calibrate [--plan] [--write PATH] [--json] [--verbose]
 Measure memory speed on Linux or Apple Silicon macOS and preview oxe.toml. Use --write oxe.toml to save it.
 --plan saves a whole-plan profile (default oxe/plan.json in the config directory).
-Set measured device policy with --ycol-3pd, --prfm-distance BYTES and --gpu-cpu-split PCT (0..50).";
+Set measured device policy with --ycol-3pd, --prfm-distance BYTES and --gpu-cpu-split PCT (0..50).
+--accelerator cpu|adreno|metal|hexagon|hexagon_v73|hexagon_v81 selects plan policy.
+--forecast REUSE SAVED_MS_PER_RUN PACK_MS supplies measured packing costs (default disabled).";
 
 #[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
 fn hardware(compatible: &[u8]) -> &'static str {
@@ -102,6 +104,8 @@ fn report(r: &CalibrationReport, chip: &str) -> Value {
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut args = args.iter();
     let mut plan = false;
+    let mut accelerator = None;
+    let mut forecast = None;
     let (mut ycol, mut prfm, mut split) = (false, None, None);
     let (mut json, mut verbose, mut path) = (false, false, None);
     while let Some(arg) = args.next() {
@@ -114,6 +118,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 )
             }
             "--plan" => plan = true,
+            "--accelerator" if accelerator.is_none() => {
+                accelerator = Some(
+                    serde_json::from_value::<Accelerator>(json!(args.next().ok_or(HELP)?))
+                        .map_err(|_| HELP)?,
+                );
+            }
+            "--forecast" if forecast.is_none() => {
+                let expected_reuse = args.next().ok_or(HELP)?.parse().map_err(|_| HELP)?;
+                let mut cost = || {
+                    args.next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|n| n.is_finite() && *n >= 0.)
+                        .ok_or(HELP)
+                };
+                forecast = Some(PackForecast {
+                    expected_reuse,
+                    saved_ms_per_run: cost()?,
+                    pack_ms: cost()?,
+                });
+            }
             "--ycol-3pd" => ycol = true,
             "--prfm-distance" if prfm.is_none() => {
                 prfm = Some(args.next().ok_or(HELP)?.parse::<u32>().map_err(|_| HELP)?)
@@ -135,7 +159,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             _ => return Err(HELP.into()),
         }
     }
-    if !plan && (ycol || prfm.is_some() || split.is_some()) {
+    if !plan
+        && (accelerator.is_some()
+            || forecast.is_some()
+            || ycol
+            || prfm.is_some()
+            || split.is_some())
+    {
         return Err(HELP.into());
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -159,6 +189,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
             profile.schema = 3;
             profile.apple = measurements;
         }
+        profile.accelerator = accelerator.unwrap_or(if measurements.is_some() {
+            Accelerator::Metal
+        } else if split.unwrap_or_default() > 0 || chip.starts_with("Snapdragon X") {
+            Accelerator::Adreno
+        } else {
+            Accelerator::Cpu
+        });
+        profile.forecast = Some(forecast.unwrap_or_default());
         profile.ycol_3pd = ycol;
         profile.prfm_distance_bytes = prfm.unwrap_or_default();
         profile.gpu_cpu_split_pct = split.unwrap_or_default();
@@ -279,4 +317,60 @@ fn apple_plan_replaces_legacy_profile_atomically() {
     assert!(write_calibration(&path, &invalid).is_err());
     assert_eq!(read_calibration::<PlanProfile>(&path).unwrap(), p);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn calibrated_plan_reaches_router_packer_and_adreno() {
+    use server::routing::{Geometry, PlanRouter};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("plan.json");
+    run(&[
+        "--plan",
+        "--write",
+        file.to_str().unwrap(),
+        "--accelerator",
+        "adreno",
+        "--gpu-cpu-split",
+        "25",
+        "--forecast",
+        "4",
+        "1.5",
+        "3",
+    ]
+    .map(String::from))
+    .unwrap();
+    let mut profile: PlanProfile = oxe_control::settings::read_calibration(&file).unwrap();
+    assert_eq!(profile.schema, 3);
+    assert!(profile.roof_gbps.unwrap() > 0.);
+    assert!(profile.available_ram_bytes.unwrap() > 0);
+    for schema in [3, 2] {
+        profile.schema = schema;
+        let text = profile.to_string();
+        let router: PlanRouter = text.parse().unwrap();
+        assert_eq!(router.profile, profile);
+        assert_eq!(router.roof_gbps, profile.roof_gbps);
+        let policy = router.route(
+            Geometry {
+                total_bytes: 1024,
+                active_bytes: 512,
+                is_moe: true,
+                context_len: 2048,
+                batch_size: 1,
+                quality_profile: Default::default(),
+            },
+            1024,
+            None,
+        );
+        assert_eq!(
+            (policy.workers, policy.gpu_split_pct),
+            (profile.core_team, 25)
+        );
+        assert!(server::bg_pack::eligible(Some(policy), router.profile.forecast).is_some());
+        assert!(server::bg_pack::eligible(Some(policy), Some(PackForecast::default())).is_none());
+        assert_eq!(
+            oxe_core::calibrate::plan_columns(Ok(text.as_bytes()), 2048),
+            512
+        );
+    }
 }

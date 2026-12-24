@@ -238,6 +238,9 @@ impl Nano {
         .collect::<Vec<_>>();
         self.inner.curate_draft_vocab(&ids);
     }
+    pub fn active_backend(&self) -> &'static str {
+        self.inner.active_backend()
+    }
     pub fn open_with_cpus(
         path: &std::path::Path,
         ctx: usize,

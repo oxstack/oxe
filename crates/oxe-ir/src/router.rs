@@ -37,27 +37,16 @@ impl FromStr for PlanRouter {
     type Err = io::Error;
     fn from_str(s: &str) -> io::Result<Self> {
         let v: serde_json::Value = serde_json::from_str(s)?;
-        let profile = match s.parse::<PlanProfile>() {
-            Ok(p) => p,
-            // On pre-schema-3 builds validate just the shared fields with the public parser.
-            Err(_) if v["schema"] == 3 => {
-                let mut shared: PlanProfile = serde_json::from_str(s)?;
-                shared.schema = 2;
-                shared.to_string().parse::<PlanProfile>()?;
-                shared.schema = 3;
-                shared
-            }
-            Err(e) => return Err(e),
-        };
-        let positive = |key: &str| v[key].as_f64().filter(|n| n.is_finite() && *n > 0.);
-        let accelerator = match v["accelerator"].as_str() {
-            Some("metal" | "adreno") => BackendKind::Gpu,
-            Some("hexagon" | "hexagon_v73" | "hexagon_v81") => BackendKind::Npu,
-            _ => BackendKind::Cpu,
+        use oxe_core::calibrate::Accelerator::*;
+        let profile = s.parse::<PlanProfile>()?;
+        let accelerator = match profile.accelerator {
+            Metal | Adreno => BackendKind::Gpu,
+            Hexagon | HexagonV73 | HexagonV81 => BackendKind::Npu,
+            Cpu => BackendKind::Cpu,
         };
         Ok(Self {
             profile,
-            roof_gbps: positive("roof_gbps").or_else(|| {
+            roof_gbps: profile.roof_gbps.or_else(|| {
                 v["samples"]
                     .as_array()?
                     .iter()
@@ -69,7 +58,10 @@ impl FromStr for PlanRouter {
                 .iter()
                 .filter_map(|key| v[*key].as_u64())
                 .min(),
-            nvme_gbps: positive("nvme_gbps").unwrap_or_default(),
+            nvme_gbps: v["nvme_gbps"]
+                .as_f64()
+                .filter(|n| *n > 0.)
+                .unwrap_or_default(),
             accelerator,
         })
     }
@@ -135,7 +127,17 @@ mod tests {
         }
     }
     fn machine(team: usize, roof: u32, device: &str, ram: u64) -> PlanRouter {
-        json!({"schema":3,"core_team":team,"roof_gbps":roof,"accelerator":device,"available_ram_bytes":ram,"nvme_gbps":3.5,"gpu_cpu_split_pct":35}).to_string().parse().unwrap()
+        let mut value = json!({"schema":3,"core_team":team,"roof_gbps":roof,"accelerator":device,"available_ram_bytes":ram,"nvme_gbps":3.5,"gpu_cpu_split_pct":35});
+        if device == "metal" {
+            value["apple"] = json!({
+                "performance_cpus": 8,
+                "logical_cpus": team.max(12),
+                "sme2": true,
+                "cpu_read_mb_s": 120000,
+                "metal_copy_mb_s": 200000
+            });
+        }
+        value.to_string().parse().unwrap()
     }
     #[test]
     fn unified() {
@@ -177,6 +179,17 @@ mod tests {
             p.route(geometry(), 8, None).residency,
             Residency::Insufficient
         );
+    }
+    #[test]
+    fn legacy_split_and_flat_pack_costs() {
+        let plan:PlanRouter=r#"{"schema":2,"core_team":6,"gpu_cpu_split_pct":25,"expected_reuse":3,"saved_ms_per_run":2.0,"pack_ms":4.0}"#.parse().unwrap();
+        assert_eq!(plan.route(geometry(), 8, None).gpu_split_pct, 25);
+        assert_eq!(plan.profile.forecast.unwrap().expected_reuse, 3);
+        for schema in [2, 3] {
+            let bad=json!({"schema":schema,"core_team":4,"forecast":{"expected_reuse":1,"saved_ms_per_run":1,"pack_ms":-1}}).to_string();
+            assert!(bad.parse::<PlanProfile>().is_err());
+            assert!(bad.parse::<PlanRouter>().is_err());
+        }
     }
     #[test]
     fn limits() {

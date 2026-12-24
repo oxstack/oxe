@@ -3,7 +3,7 @@
 //!
 //! Reader = a string literal matching `^OX[EFIN]_[A-Z0-9_]+$` in non-test source of
 //! `crates/*/src/**/*.rs` or `crates/*/build.rs`. Not scanned: files named `tests*.rs`, files under
-//! a `tests/` directory, line comments, and everything from an inline `#[cfg(test)] mod x {`.
+//! a `tests/` directory, line comments, and inline `#[cfg(test)]` modules.
 //! Two registries are not readers and are skipped: `server/src/startup_check.rs` (the list of
 //! known names it validates) and the `ARITH_KNOBS` array of `server/src/state_store.rs` (names
 //! that go into the state identity). Names built at run time would need a prefix entry here; the
@@ -88,7 +88,18 @@ fn non_test_text(raw: &str) -> String {
                 || item.starts_with("pub mod ")
                 || item.starts_with("pub(crate) mod ");
             if is_mod && item.ends_with('{') {
-                break;
+                // Production code can follow an inline test module. Resume
+                // after its closing brace at the same indentation.
+                let indent = lines[j].len() - lines[j].trim_start().len();
+                i = j + 1;
+                while i < lines.len()
+                    && !(lines[i].trim() == "}"
+                        && lines[i].len() - lines[i].trim_start().len() == indent)
+                {
+                    i += 1;
+                }
+                i += 1;
+                continue;
             }
         }
         if !t.starts_with("//") {
@@ -149,9 +160,12 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
         "kernels-sys/csrc/oxe_vl.inc",
         "kernels-sys/csrc/oxe_plane_head.cpp",
         "qwen4exp/csrc/flash_graph.cpp",
+        "qwen4exp/csrc/flash_mtp.inc",
         "qwen4exp/csrc/chain.inc",
         "qwen4exp/csrc/chain.mm",
         "qwen4exp/csrc/step_encoder.inc",
+        "metal/src/moe.mm",
+        "nemoexp/csrc/nemo_metal.mm",
         "../npu/oxn/host/oxn_host.c",
     ] {
         let source = fs::read_to_string(crates.join(graph)).unwrap();

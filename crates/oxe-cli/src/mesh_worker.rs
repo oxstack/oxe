@@ -124,6 +124,7 @@ impl Worker {
                     s.tokens,
                 )?;
                 let mut stage = weights.stage()?;
+                let _peer = server::routing::begin_handoff();
                 tokio::runtime::Handle::current()
                     .block_on(serve_handoff(&ep, id, &mut stage, s.mid, s.tokens))
             });
@@ -172,6 +173,7 @@ impl Worker {
                 codec: KvCodec::Raw,
             };
             let addr = iroh::EndpointAddr::new(p.id.parse()?).with_ip_addr(p.addr);
+            let _peer = server::routing::begin_handoff();
             let result = tokio::runtime::Handle::current().block_on(async {
                 timeout(
                     Duration::from_millis(p.budget_ms.min(120000)),

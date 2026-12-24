@@ -217,7 +217,7 @@ const MTP_CONFIDENCE: Kind = Kind::Check(|v| {
         .ok_or_else(|| "expected 0..1".into())
 });
 
-/// Every `OXE_*` variable the engine, server and tools read (`grep -rhoE '"OXE_[A-Z0-9_]+"' crates`), with its form.
+/// Runtime engine switches and their accepted forms.
 const KNOWN: &[(&str, Kind)] = &[
     (
         "OXE_NEMO_DENSE_QUANT",
@@ -249,6 +249,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_FITQ_Q8_ATTN", Kind::Bool01),
     ("OXE_FITQ_SPLIT_FQ6", Kind::Bool01),
     ("OXE_FITQ_DECODE_3WAY", Kind::Bool01),
+    ("OXE_FITQ_NOCACHE", Kind::Bool01),
+    ("OXE_MINI_METAL_UNRETAINED", Kind::Word(&["on", "off"])),
     ("OXE_FITQ_HOST_FQ6", Kind::Bool01),
     ("OXE_FITQ_PACK_MOE", Kind::Bool01),
     ("OXE_FITQ_PACK_HMX", Kind::Bool01),
@@ -571,22 +573,19 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     ("OXE_MTP_DRAFT_K", Kind::Uint(1, u64::MAX)),
     ("OXE_OXE2_SIDECAR", Kind::Word(&["auto", "on", "off"])),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    // Keep validation and the supervised launch contract independent of the
+    // build host. The selected engine gates execution on the actual device.
     ("OXE_METAL_PREFILL", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_SME2_ROUTERS", Kind::Bool01),
     ("OXE_SILICON_ROUTER", Kind::Word(&["auto", "strict", "off"])),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_RESIDENT", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_LAYER_STREAM", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    ("OXE_METAL_RESIDENT_PROFILE", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    (
+        "OXE_METAL_RESIDENT_PROFILE",
+        Kind::Word(&["0", "1", "wall", "decode"]),
+    ),
     ("OXE_METAL_WY_AUDIT", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_QWEN_PREFILL", Kind::Bool01),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_QWEN_STEP", Kind::Bool01),
     ("OXE_METAL_MMA_PREFILL", Kind::Word(&["auto", "on", "off"])),
     ("OXE_METAL_MOE_TILES", Kind::Bool01),
@@ -664,7 +663,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     ("OXE_COW_PREFIX_POOL_MB", Kind::Uint(0, u64::MAX)),
     // v0.5.0 Qwen4 / MiniCPM5 / NPU / Vulkan / Speculative / Memory switches
-    ("OXE_API_KEY", Kind::Any),
     ("OXE_ATTN_FUSED_1LANE_MIN_KV", Kind::Any),
     ("OXE_ATTN_FUSED_MIN_KV", Kind::Any),
     ("OXE_ATTN_OUT", Kind::Word(&["legacy", "pb"])),
@@ -743,7 +741,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_ROUTER_SHARED", Kind::Bool01),
     ("OXE_ROUTE_FOREST", Kind::Word(&["auto", "on", "off"])),
     ("OXE_MID_VERIFY_DROP", Kind::Any),
-    ("OXE_MODEL_QWEN4", Kind::Any),
     ("OXE_LUT4_PAIRED", Kind::Bool01),
     ("OXE_MOE_MULTIWAVE", Kind::Any),
     ("OXE_NPU_CAL_DYN", Kind::Any),
@@ -778,9 +775,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_MTP_TAIL", Kind::Bool01),
     ("OXE_QWEN4_NVME_KV", Kind::Any),
     ("OXE_QWEN4_NVME_KV_CACHE_MB", Kind::Any),
-    ("OXE_SCHED_EPIPE_CHILD", Kind::Any),
-    ("OXE_SERVE_FAKE_MEMORY", Kind::Any),
-    ("OXE_SKIP_PLAIN", Kind::Any),
     ("OXE_ROUTE_REPAIR", Kind::Word(&["auto", "0", "1"])),
     ("OXE_SPEC_TREE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_SPEC_HORIZON", Kind::Word(&["auto", "0", "1"])),
@@ -792,12 +786,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_SPEC_COPYRO", Kind::Any),
     ("OXE_STATE_BUDGET_SCOPE", Kind::Any),
     ("OXE_STRICT_T1_TAIL", Kind::Any),
-    ("OXE_TEST_CTX", Kind::Any),
-    ("OXE_TEST_DSPARK_GGUF", Kind::Any),
-    ("OXE_TEST_NGEN", Kind::Any),
-    ("OXE_TEST_N_GEN", Kind::Any),
-    ("OXE_TEST_TARGET_GGUF", Kind::Any),
-    ("OXE_TEST_THREADS", Kind::Any),
     // v0.5.19 `:turbo`-only Skip-Token MoE prefill (`auto|off|<keep_pct>` in 1..=99)
     ("OXE_TURBO_SKIP_MOE", Kind::Check(check_turbo_skip_moe)),
     ("OXE_URING_SQPOLL", Kind::Any),
@@ -809,9 +797,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_VK_QSA", Kind::Any),
     ("OXE_VK_QSA_ASYNC", Kind::Any),
     ("OXE_MLOCK", Kind::Any),
-    ("OXE_API_KEY_FILE", Kind::Any),
-    ("OXE_MODEL_SHA256", Kind::Any),
-    ("OXE_GIT_COMMIT", Kind::Any),
     ("OXE_ATTN_STATS", Kind::Any),
     ("OXE_TIMING_DIAG", Kind::Any),
     // Shared by the suffix helper and Hyperdrive (including Qwen4 gate and head tiles).
@@ -823,30 +808,141 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_MTP_LOG", Kind::Any),
     ("OXE_MTP_FROM", Kind::Any),
     ("OXE_MTP_DRAFT_VOCAB", Kind::Any),
-    ("OXE_TOKENIZER_GGUF", Kind::Any),
     ("OXE_SERVER_LEGACY", Kind::Any),
     ("OXE_KV", Kind::Any),
     // tests, benches and build scripts (never read by a serving process; listed so they are not "unknown")
-    ("OXE_TEST_MODEL", Kind::Any),
-    ("OXE_TEST_CPUS", Kind::Any),
-    ("OXE_TEST_MTP", Kind::Any),
-    ("OXE_MODEL_QWEN36", Kind::Any),
-    ("OXE_MODEL_ORNITH", Kind::Any),
-    ("OXE_NPU_TEST_GGUF", Kind::Any),
-    ("OXE_MINI_OUT", Kind::Any),
-    ("OXE_FUZZ_RECORDING", Kind::Any),
-    ("OXE_NUMERICS_GOLDEN_UNLISTED", Kind::Any),
-    ("OXE_SCHED_PANIC_CHILD", Kind::Any),
-    ("OXE_KERNEL_CFLAGS", Kind::Any),
-    ("OXE_INT8_GEMM_CFLAGS", Kind::Any),
-    ("OXE_KBENCH_THREADS", Kind::Any),
-    ("OXE_KBENCH_REPS", Kind::Any),
-    ("OXE_KBENCH_CPUS", Kind::Any),
-    ("OXE_KBENCH_CASES", Kind::Any),
-    ("OXE_KBENCH_LAYERS", Kind::Any),
-    ("OXE_KBENCH_CTX", Kind::Any),
-    ("OXE_KBENCH_CH", Kind::Any),
+    ("OXE_ADAPTIVE_MOE_SPEC", Kind::Any),
+    ("OXE_ANE_IMAGE_FFN", Kind::Bool01),
+    ("OXE_ANE_PREFILL", Kind::Bool01),
+    ("OXE_ATTN_F16_FUSED", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_COHORT_KV", Kind::Word(&["0", "1", "auto"])),
+    ("OXE_CONSTRAINED_ROWS", Kind::Uint(0, 2048)),
+    ("OXE_CONSTRAINED_TREE", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_CPM5_FUSED_NORM", Kind::Word(&["on", "off"])),
+    ("OXE_CPM5_MEGAKERNEL", Kind::Word(&["on", "off"])),
+    ("OXE_CPM5_OXQ3P_PATH", Kind::Any),
+    ("OXE_CPM5_VTCM_DRAFT", Kind::Any),
+    ("OXE_DFLASH_NPU", Kind::Any),
+    ("OXE_DSPARK_VECTOR_EXP", Kind::Bool01),
+    ("OXE_DUO_ATTN", Kind::Any),
+    (
+        "OXE_DYNAMIC_TILES",
+        Kind::Word(&["auto", "off", "on", "64", "128", "256"]),
+    ),
+    ("OXE_EXACT_DELTA", Kind::Bool01),
+    ("OXE_EXPERT_THP_ARENA", Kind::Word(&["on", "off"])),
+    ("OXE_FISH_Q4", Kind::Bool01),
+    ("OXE_HMX_CERT_INT", Kind::Any),
+    ("OXE_IDEOGRAM_CACHE", Kind::Any),
+    ("OXE_IDEOGRAM_EMBEDDINGS", Kind::Any),
+    ("OXE_IMAGE_MIXED", Kind::Any),
+    ("OXE_JSON_FF", Kind::Any),
+    ("OXE_KLEIN_CPU_ROWS_PCT", Kind::Any),
+    ("OXE_KLEIN_FULL_HMX", Kind::Any),
+    ("OXE_KLEIN_VULKAN_ATTN", Kind::Any),
+    ("OXE_KLEIN_WEIGHT_OUTER", Kind::Any),
+    ("OXE_KV8_PV_MODE", Kind::Any),
+    ("OXE_LLM_VULKAN", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_LOWRANK_COLD_EXPERTS", Kind::Any),
+    ("OXE_M2_ANE_DRAFT", Kind::Bool01),
+    ("OXE_METAL_CERT_HEAD", Kind::Word(&["on", "off"])),
+    ("OXE_METAL_ROUTED", Kind::Bool01),
+    ("OXE_METAL_STEP_TILES", Kind::Bool01),
+    ("OXE_METAL_TOPK", Kind::Bool01),
+    ("OXE_MINI_METAL_DECODE", Kind::Word(&["on", "off"])),
+    ("OXE_MINI_METAL_DSPARK", Kind::Word(&["on", "off"])),
+    ("OXE_MINI_METAL_FLASH", Kind::Word(&["on", "off"])),
+    ("OXE_MINI_METAL_VERIFY", Kind::Word(&["on", "off"])),
+    ("OXE_MOE_CLUSTER_LOCAL", Kind::Word(&["on", "off"])),
+    ("OXE_MOE_CLUSTER_STEAL", Kind::Any),
+    ("OXE_MOE_SPEC_ADAPTIVE", Kind::Any),
+    ("OXE_MOE_SPEC_CORE", Kind::Uint(12, 16)),
+    ("OXE_MOE_SPLIT_WAVE2", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_NEMO_CYCLE_COPY", Kind::Any),
+    ("OXE_NEMO_EARLY_SLAB_IO", Kind::Word(&["0", "1", "auto"])),
+    ("OXE_NEMO_FLEET_OWNERSHIP", Kind::Any),
+    ("OXE_NEMO_FLEET_STAGGER", Kind::Bool01),
+    ("OXE_NEMO_HOT_SLABS", Kind::Bool01),
+    ("OXE_NEMO_METAL_DSA", Kind::Word(&["off", "verify"])),
+    ("OXE_NEMO_METAL_STQ", Kind::Bool01),
+    ("OXE_NEMO_MTP_SLOTS", Kind::Any),
+    ("OXE_NEMO_ORACLE_GATE", Kind::Any),
+    ("OXE_NEMO_PACK_CACHE_BUILD", Kind::Any),
+    (
+        "OXE_NEMO_PACK_VERIFY",
+        Kind::Word(&["fast", "crc32", "full"]),
+    ),
+    ("OXE_NEMO_PROTECT_QUARTER", Kind::Bool01),
+    ("OXE_NEMO_STATE_CACHE_MAX_MB", Kind::Uint(0, u64::MAX)),
+    ("OXE_NEMO_STATE_CHECKPOINT_STRIDE", Kind::Uint(0, u64::MAX)),
+    ("OXE_NEMO_STATE_DIR", Kind::Any),
+    (
+        "OXE_NPU_DENSE_Q6K_MOE",
+        Kind::Word(&["1", "0", "true", "false", "on", "off"]),
+    ),
+    ("OXE_PLANE_HEAD", Kind::Any),
+    ("OXE_PLANE_HEAD_3BIT", Kind::Word(&["on", "off"])),
+    ("OXE_PLD_PLUS", Kind::Word(&["on", "off"])),
+    ("OXE_Q4K_PAIR", Kind::Word(&["on", "off"])),
+    ("OXE_QSA_PROGRESSIVE", Kind::Bool01),
+    ("OXE_QWEN4_MAX_SLOTS", Kind::Any),
+    ("OXE_QWEN4_MULTI_BATCH", Kind::Bool01),
+    ("OXE_QWEN4_TURBO_GAP_LOCK", Kind::Any),
+    ("OXE_REPOSAM", Kind::Word(&["on", "off"])),
+    ("OXE_TRIPLE_GPU", Kind::Word(&["auto", "staged", "f16"])),
+    ("OXE_VDRAFT_ASYNC", Kind::Bool01),
+    ("OXN_ATTENDED", Kind::Any),
+    ("OXN_DEVICE_SESSIONS", Kind::Uint(1, 8)),
+    ("OXN_DOORBELL", Kind::Word(&["auto", "off", "on"])),
+    ("OXN_POLL_MODE", Kind::Uint(0, u64::MAX)),
+    ("OXN_WAVE16_PASS", Kind::Word(&["auto", "on", "off"])),
+    ("OXN_WAVE18_FFN", Kind::Bool01),
+    ("OXN_WAVE18_READY", Kind::Bool01),
 ];
+
+/// Direct server credentials, cache identity overrides, build and test controls
+/// are recognized for diagnostics but never inherited by supervised engines.
+const LOCAL: &[&str] = &[
+    "OXE_API_KEY",
+    "OXE_API_KEY_FILE",
+    "OXE_FUZZ_RECORDING",
+    "OXE_GIT_COMMIT",
+    "OXE_INT8_GEMM_CFLAGS",
+    "OXE_KBENCH_CASES",
+    "OXE_KBENCH_CH",
+    "OXE_KBENCH_CPUS",
+    "OXE_KBENCH_CTX",
+    "OXE_KBENCH_LAYERS",
+    "OXE_KBENCH_REPS",
+    "OXE_KBENCH_THREADS",
+    "OXE_KERNEL_CFLAGS",
+    "OXE_MINI_OUT",
+    "OXE_MODEL_ORNITH",
+    "OXE_MODEL_QWEN36",
+    "OXE_MODEL_QWEN4",
+    "OXE_MODEL_SHA256",
+    "OXE_NPU_TEST_GGUF",
+    "OXE_NUMERICS_GOLDEN_UNLISTED",
+    "OXE_SCHED_EPIPE_CHILD",
+    "OXE_SCHED_PANIC_CHILD",
+    "OXE_SERVE_FAKE_MEMORY",
+    "OXE_SKIP_PLAIN",
+    "OXE_TEST_CPUS",
+    "OXE_TEST_CTX",
+    "OXE_TEST_DSPARK_GGUF",
+    "OXE_TEST_MODEL",
+    "OXE_TEST_MTP",
+    "OXE_TEST_NGEN",
+    "OXE_TEST_N_GEN",
+    "OXE_TEST_TARGET_GGUF",
+    "OXE_TEST_THREADS",
+    "OXE_TOKENIZER_GGUF",
+];
+
+/// The launcher inherits only these exact names, never arbitrary prefixes.
+pub fn runtime_keys() -> impl Iterator<Item = &'static str> {
+    KNOWN.iter().map(|&(key, _)| key)
+}
 
 fn check_mtp_stage1_k(v: &str) -> Result<(), String> {
     let trimmed = v.trim();
@@ -1031,6 +1127,9 @@ pub fn check_env(env: &[(String, String)]) -> EnvReport {
         .collect();
     env.sort();
     for (k, v) in env {
+        if LOCAL.contains(&k.as_str()) {
+            continue;
+        }
         match KNOWN.iter().find(|(n, _)| n == k) {
             Some((_, kind)) => match check_one(k, *kind, v) {
                 Ok(eff) => {
@@ -1500,5 +1599,28 @@ fn klein_attention_precision() {
     for value in ["0", "1", "f16", "f32"] {
         let report = check_env(&[("OXE_KLEIN_ATTN".into(), value.into())]);
         assert_eq!(report.errors.is_empty(), value != "f32");
+    }
+}
+
+#[test]
+fn overlap_and_metal_profile_modes() {
+    for (key, valid) in [
+        (
+            "OXE_METAL_RESIDENT_PROFILE",
+            &["0", "1", "wall", "decode"][..],
+        ),
+        ("OXE_COHORT_KV", &["0", "1", "auto"]),
+        ("OXE_NEMO_EARLY_SLAB_IO", &["0", "1", "auto"]),
+    ] {
+        for v in valid {
+            let report = check_env(&[(key.into(), (*v).into())]);
+            assert!(
+                report.errors.is_empty() && report.warnings.is_empty(),
+                "{key}={v}"
+            );
+        }
+        assert!(!check_env(&[(key.into(), "invalid".into())])
+            .errors
+            .is_empty());
     }
 }
