@@ -714,7 +714,9 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         assert(chosen[2047]==2050 && chosen[2048]==2052);
         // Reuse the same buffers as the grid shrinks. Include expert 255
         // and routes that cross every SIMD prefix boundary.
-        auto picks=buffer(1016*3),counts=buffer(256),tiles=buffer(297*27);
+        struct Pick { unsigned expert,rank; float weight; };
+        static_assert(sizeof(Pick)==3*sizeof(unsigned));
+        auto picks=buffer(1017*3),counts=buffer(256),tiles=buffer(297*27);
         auto map=buffer(256),grid=buffer(6);
         auto fn=[lib newFunctionWithName:@"step_tiles"];
         auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
@@ -722,26 +724,29 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         for(unsigned routes:{8u,32u,200u,432u,1016u}) for(unsigned distinct:{200u,37u,8u}) {
             memset(counts.contents,0,counts.length);
             auto freq=static_cast<unsigned *>(counts.contents);
-            auto pick=static_cast<unsigned *>(picks.contents);
+            auto pick=static_cast<Pick *>(picks.contents);
             auto offsets=static_cast<unsigned *>(map.contents);
             for(unsigned i=0;i<routes;++i) {
                 unsigned e=255-i%distinct;
                 offsets[e]=e*4096;
-                pick[3*i]=e;
-                pick[3*i+1]=freq[e]++;
+                pick[i]={e,freq[e]++,1.f};
             }
+            // A pruned pick must neither overwrite route zero nor acquire a rank.
+            pick[routes]={255,0,0.f};
+            unsigned submitted=routes+1;
             auto cmd=[queue commandBuffer];
             auto enc=[cmd computeCommandEncoder];
             [enc setComputePipelineState:pipe];
             unsigned index=0;
             for(auto b:{picks,counts,tiles,map}) [enc setBuffer:b offset:0 atIndex:index++];
-            [enc setBytes:&routes length:4 atIndex:4];
+            [enc setBytes:&submitted length:4 atIndex:4];
             [enc setBuffer:grid offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
+            assert(pick[routes].rank==0);
             unsigned n=0;
             for(unsigned e=256-distinct;e<256;++e) {
                 for(unsigned first=0;first<freq[e];first+=25) {
@@ -750,7 +755,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                     assert(tile[0]==offsets[e] && tile[1]==count);
                     for(unsigned j=0;j<count;++j) {
                         unsigned id=255-e+(first+j)*distinct;
-                        assert(tile[2+j]==id && pick[3*id+1]==id);
+                        assert(tile[2+j]==id && pick[id].rank==id);
                     }
                 }
             }
@@ -1204,7 +1209,6 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             if(down) {
                 // Compare the single-token projection and residual update to
                 // the first eight sparse singleton routes followed by expert_post.
-                struct Pick { unsigned expert,rank; float weight; };
                 auto picks=buffer(8*3), shared=buffer(2048), scale=buffer(1), inject=buffer(4);
                 auto reference=buffer(8192), fused=buffer(8192), input=buffer(8*512);
                 for(unsigned i=0;i<8;++i) {

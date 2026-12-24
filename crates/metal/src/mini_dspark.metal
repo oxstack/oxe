@@ -136,19 +136,35 @@ kernel void draft_top64(device const uint2 *stripes, device uint2 *top,
     }
 }
 
-// Draft only. Four independent SIMD groups per threadgroup. Populate
-// both matrix fragments in registers using the same 8x8 lane layout as
-// flash_prefill. The last fragment row is padding for short blocks.
-kernel void draft_tile(device const uchar *w, device const float *x, device float *y,
-                       constant uint *shape, uint tid [[thread_position_in_grid]],
+// Draft only. Keep the original four-SIMD register tile at widths 5–8.
+// Both variants use the same 8x8 fragment layout and FP32 accumulation.
+template<bool Wide>
+kernel void draft_projection(device const uchar *w, device const float *x, device float *y,
+                       constant uint *shape, uint2 p [[thread_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
     uint k=shape[0], n=shape[1], rows=shape[2];
     uint r=lane/16*4+lane/2%4, c=lane/8%2*4+lane%2*2;
-    uint col=tid/32;
+    uint col=p.x/32;
+    // Two independent planes for 9–16 rows. Each group shares one
+    // transposed 8 x 256 activation panel across 64 output channels.
+    threadgroup half panel[Wide ? 256 : 1][8];
+    if (Wide) {
+        x+=p.y*8*k;
+        y+=p.y*8*n;
+        rows-=p.y*8;
+    }
     uint l=min(c,rows-1)*k+r, h=min(c+1,rows-1)*k+r;
     w+=col*(k/256)*1152;
     auto acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
     for (uint base=0;base<k;base+=256) {
+        if (Wide) {
+            for (uint i=p.x%256;i<512;i+=256) {
+                auto a=(device const float4 *)(x+min(i/64,rows-1)*k+base);
+                half4 v=half4(a[i%64]);
+                for (uint t=0;t<4;++t) panel[i%64*4+t][i/64]=v[t];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
         auto g=w+base/256*1152;
         auto scales=(device const half *)g;
         float d=float(scales[r]),m=float(scales[r+8]);
@@ -163,15 +179,27 @@ kernel void draft_tile(device const uchar *w, device const float *x, device floa
             for (uint t=0;t<4;++t) {
                 uchar2 bytes=*(device const uchar2 *)(codes+t*64);
                 half2 weight=half2(float2((bytes>>(j%2*4))&15)*scale-bias);
-                auto u=x+base+j*32+t*8;
+                uint offset=j*32+t*8;
                 simdgroup_half8x8 left,right;
                 left.thread_elements()[0]=weight.x;
                 left.thread_elements()[1]=weight.y;
-                right.thread_elements()[0]=half(u[l]);
-                right.thread_elements()[1]=half(u[h]);
+                right.thread_elements()[0]=Wide ? panel[offset+r][c] : half(x[base+offset+l]);
+                right.thread_elements()[1]=Wide ? panel[offset+r][c+1] : half(x[base+offset+h]);
                 simdgroup_multiply_accumulate(acc,left,right,acc);
             }
         }
+        if (Wide) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    simdgroup_store(acc,y+col*8,n,ulong2(0),true);
+    if (Wide) {
+        // The FC destination holds only nine rows. Never store padding.
+        if (c<rows) y[c*n+col*8+r]=acc.thread_elements()[0];
+        if (c+1<rows) y[(c+1)*n+col*8+r]=acc.thread_elements()[1];
+    } else {
+        simdgroup_store(acc,y+col*8,n,ulong2(0),true);
+    }
 }
+
+template [[host_name("draft_tile")]] kernel void draft_projection<false>(
+    device const uchar *,device const float *,device float *,constant uint *,uint2,uint);
+template [[host_name("draft_wide")]] kernel void draft_projection<true>(
+    device const uchar *,device const float *,device float *,constant uint *,uint2,uint);
