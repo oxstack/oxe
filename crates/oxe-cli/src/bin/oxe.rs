@@ -461,7 +461,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe qual MODEL.gguf [strict|fast|turbo|all] [context]\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json] [--watch|-w]\n       oxe decisions [--limit N] [--json] [--endpoint URL]\n       oxe unload [--endpoint URL] [--json]\n       oxe settings --help\n       oxe models --help\n       oxe update --help\n       oxe tune MODEL.gguf\n       oxe pack-fitq2 MODEL [--hessian H.oxh] --out DIR|MODEL.fitq2 [--sqnr-db 22 | --rco-budget-bpw N | --rco-budget-gib N | --profile fast|turbo] [--rco-draft-weight W]\n       oxe cache calibrate MODEL --prompts FILE --out H.oxh\n       oxe cache pack-turbo MODEL [--hessian H.oxh]\n       oxe spec-train MODEL --prompts FILE --out DRAFT.oxs2 [--heads 1..4]\n       oxe calibrate [--plan] [--write PATH] [--json] [--verbose]\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe qual MODEL.gguf [strict|fast|turbo|all] [context]\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json] [--watch|-w]\n       oxe decisions [--limit N] [--json] [--endpoint URL]\n       oxe unload [--endpoint URL] [--json]\n       oxe settings --help\n       oxe models --help\n       oxe update --help\n       oxe chat [model] [prompt] [--endpoint URL]\n       oxe mesh --help\n       oxe image --help\n       oxe tune MODEL.gguf\n       oxe pack-fitq2 MODEL [--hessian H.oxh] --out DIR|MODEL.fitq2 [--sqnr-db 22 | --rco-budget-bpw N | --rco-budget-gib N | --profile fast|turbo] [--rco-draft-weight W]\n       oxe cache calibrate MODEL --prompts FILE --out H.oxh\n       oxe cache pack-turbo MODEL [--hessian H.oxh]\n       oxe spec-train MODEL --prompts FILE --out DRAFT.oxs2 [--heads 1..4]\n       oxe calibrate [--plan] [--write PATH] [--json] [--verbose]\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
         names.join("|")
     )
 }
@@ -3798,6 +3798,10 @@ fn main() {
         let raw: Vec<String> = std::env::args().skip(1).collect();
         match raw.first().map(String::as_str) {
             Some("tune") => {
+                if matches!(raw.get(1).map(String::as_str), Some("-h" | "--help")) {
+                    println!("usage: oxe tune MODEL.gguf\nCalibrate CPU pools and verification width for this model. Set OXE_AUTO_TUNE=auto when serving to use the profile.");
+                    return;
+                }
                 if raw.len() != 2 {
                     die("expected tune MODEL.gguf");
                 }
@@ -3926,6 +3930,14 @@ fn main() {
             Some("--help" | "-h") => return println!("{}", usage_line()),
             Some("pull") => {
                 return pull_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("pull: {e}")))
+            }
+            Some("chat") => {
+                let args = if raw.len() == 1 {
+                    &["auto".to_owned()][..]
+                } else {
+                    &raw[1..]
+                };
+                return run_cmd::run(args).unwrap_or_else(|e| die(&format!("chat: {e}")));
             }
             Some("run") => {
                 return run_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("run: {e}")))

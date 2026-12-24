@@ -4,7 +4,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 
 const HELP: &str = "usage: oxe run <model|GGUF|FITQ|checkpoint-directory> [prompt] [--endpoint URL] [--config PATH]
-Use a registered model or auto, qwen4, minicpm5, nanbeige. Missing local presets download automatically.
+       oxe chat [model] [prompt] [--endpoint URL] [--config PATH]
+Bare oxe chat uses auto. Use a registered model or auto, qwen4, minicpm5, nanbeige. Missing local presets download automatically.
 With no prompt, chat using /clear, /model, /stats, /exit or Ctrl-D.
 Default: http://127.0.0.1:8090 (starts a temporary local server if needed).";
 

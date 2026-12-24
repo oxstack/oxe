@@ -3138,6 +3138,7 @@ mod tests {
                 let mut gp = params(i);
                 gp.cancel = Some(flag.clone());
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    lease: st.metrics.enter(&gp, true),
                     prompt: p.clone(),
                     gp,
                     hashes: None,
