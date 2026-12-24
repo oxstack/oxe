@@ -246,6 +246,7 @@ impl Panel {
     }
 }
 pub struct Plan {
+    qualification: bool,
     scales: Vec<u32>,
     commands: Vec<ash::vk::CommandBuffer>,
     shape: Shape,
@@ -328,7 +329,7 @@ impl OwnedResidentPlan {
                 Ok(())
             },
         )?;
-        Self::new(plan, scales)
+        Self::new(plan.for_qualification(), scales)
     }
     pub fn new(plan: Plan, scales: &[f32]) -> R<Self> {
         if scales.len() != plan.shape.n {
@@ -699,6 +700,7 @@ impl Plan {
         let input = &panels[0].queue.buffers[1];
         unsafe { input.mapped.unwrap().as_ptr().write_bytes(0, input.len) };
         Ok(Self {
+            qualification: false,
             scales: Vec::new(),
             commands: Vec::with_capacity(panels.len()),
             shape,
@@ -710,6 +712,14 @@ impl Plan {
     pub fn run(&mut self, x: &Input<'_>, out: Output<'_>) -> R<()> {
         self.submit_async(self.shape.m, x, false)?.finish(out)
     }
+    /// Explicitly exercise unqualified projection widths for parity and timing.
+    /// This never changes the shader, encoding or fallback policy.
+    #[must_use]
+    pub fn for_qualification(mut self) -> Self {
+        self.qualification = true;
+        self
+    }
+
     pub fn weight_bytes(&self) -> usize {
         self.panels.iter().map(|p| p.queue.buffers[0].len).sum()
     }
@@ -821,6 +831,15 @@ impl Plan {
         }
         let blocks = k / 128;
         let mb = rows * blocks;
+        // Q6_K and Fq3p5 are different encodings. Reject before touching
+        // mapped buffers. A caller cannot reinterpret this payload as Q6_K.
+        if self.panels[0].queue.owner.m2_fitq
+            && !self.qualification
+            && self.mode == Mode::Scaled
+            && !m2_projection_qualified(self.shape, rows)
+        {
+            return Err("unqualified Apple M2 Fq3p5 projection shape or width".into());
+        }
         let (index, batch) = self.shape.bucket(rows, self.mode);
         let input = &self.panels[0].queue.buffers[1];
         // SAFETY: exclusive initialized coherent mapping. All prior fences completed.
@@ -907,6 +926,27 @@ impl Plan {
             output,
         })
     }
+}
+
+// The stack trial has a different workload. Only admit standalone
+// widths with an isolated win. Never round an unmeasured M up to a bucket.
+fn m2_projection_qualified(shape: Shape, rows: usize) -> bool {
+    !matches!(shape.code, CodeId::Fq3p5)
+        || (shape.k == 2048 && shape.n == 16384 && matches!(rows, 1 | 4))
+}
+
+#[test]
+fn m2_admission_uses_actual_width() {
+    let shape = Shape {
+        code: CodeId::Fq3p5,
+        m: 16,
+        k: 2048,
+        n: 16384,
+    };
+    for m in 1..=16 {
+        assert_eq!(m2_projection_qualified(shape, m), matches!(m, 1 | 4));
+    }
+    assert!(!m2_projection_qualified(Shape { n: 8192, ..shape }, 1));
 }
 
 fn projection_rows(batch: usize, shape: Shape, m2: bool) -> usize {

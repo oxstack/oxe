@@ -1197,10 +1197,19 @@ struct Run<'r> {
     /// Wave B of Two-Wave Split-Loop verify so Wave A lanes `0..lane_offset` remain intact.
     lane_offset: usize,
     union_budget: usize,
-    /// Copy verification uses all experts and exact conditional head decisions.
+    /// Preserve the configured fast router only on explicit greedy workspace replay.
+    replay_router: bool,
+    /// Copy verification always requires exact conditional head decisions.
     exact_copy: bool,
     /// Optional multi-slot packed batch metadata (`verify_multi_slot`); `None` for `B=1` (0 overhead).
     multi_slot: Option<&'r MultiSlotRun>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum VerifyKind {
+    Speculative,
+    Copy,
+    FastReplay,
 }
 
 /// Column padding of the decode attention scratch with OXE_DEC_ATTN_PAD=1 (elements; 13 cache
@@ -6556,6 +6565,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
             union_budget: 0,
+            replay_router: false,
             exact_copy: false,
             multi_slot: None,
         };
@@ -6750,6 +6760,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
             union_budget: 0,
+            replay_router: false,
             exact_copy: false,
             multi_slot: None,
         };
@@ -6867,6 +6878,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
             union_budget: 0,
+            replay_router: false,
             exact_copy: false,
             multi_slot: None,
         };
@@ -7323,6 +7335,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: None,
             lane_offset,
             union_budget: 0,
+            replay_router: false,
             exact_copy: false,
             multi_slot: None,
         };
@@ -7477,7 +7490,7 @@ impl<'a> Engine<'a> {
             // direct wide head for full tiles, even under a joint override.
             let winners = if self.is_fast_mode() {
                 // exact_copy disables head relaxation and lane dropping.
-                self.verify_impl(pool, &inputs[base..base + n], None, None, true)
+                self.verify_impl(pool, &inputs[base..base + n], None, None, VerifyKind::Copy)
                     .0
             } else if n == 1 {
                 let _head = self.enter_argmax_scope();
@@ -7507,7 +7520,9 @@ impl<'a> Engine<'a> {
         );
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.mini.is_some() {
-            return self.verify_impl(pool, tokens, None, None, false).0;
+            return self
+                .verify_impl(pool, tokens, None, None, VerifyKind::Speculative)
+                .0;
         }
         self.verify_rows::<false, _>(pool, tokens, &[], None, true)
     }
@@ -7563,6 +7578,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: blocks.map(|b| b.end - 1),
             lane_offset: 0,
             union_budget: 0,
+            replay_router: false,
             exact_copy: false,
             multi_slot: None,
         };
@@ -7612,7 +7628,7 @@ impl<'a> Engine<'a> {
         tokens: &[u32],
         parents: &[i32],
     ) -> [u32; MAX_LANES] {
-        let (out, _) = self.verify_impl(pool, tokens, Some(parents), None, false);
+        let (out, _) = self.verify_impl(pool, tokens, Some(parents), None, VerifyKind::Speculative);
         out
     }
 
@@ -7636,7 +7652,13 @@ impl<'a> Engine<'a> {
             survivals.len(),
             tokens.len()
         );
-        self.verify_impl(pool, tokens, parents, Some(survivals), false)
+        self.verify_impl(
+            pool,
+            tokens,
+            parents,
+            Some(survivals),
+            VerifyKind::Speculative,
+        )
     }
 
     /// Verify a greedy copy with fixed-width or full routing. Neither the conditional
@@ -7648,7 +7670,7 @@ impl<'a> Engine<'a> {
         survivals: &[f32],
     ) -> ([u32; MAX_LANES], usize) {
         assert_eq!(tokens.len(), survivals.len());
-        self.verify_impl(pool, tokens, None, Some(survivals), true)
+        self.verify_impl(pool, tokens, None, Some(survivals), VerifyKind::Copy)
     }
 
     /// Exact first layer index (`0..n_layer`) where Mid-Verify Lane Drop shrank `active_lanes`
@@ -7665,9 +7687,37 @@ impl<'a> Engine<'a> {
         tokens: &[u32],
     ) -> [u32; MAX_LANES] {
         if self.governor.budget.load(Relaxed) > 0 {
-            self.verify_impl(pool, tokens, None, None, false).0
+            self.verify_impl(pool, tokens, None, None, VerifyKind::Speculative)
+                .0
         } else {
             self.verify(pool, tokens)
+        }
+    }
+
+    /// Greedy replay against the same fixed router as ordinary fast decode.
+    /// Keep this local to one dispatch so strict and sampled calls cannot inherit it.
+    pub fn verify_fast_replay<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        survivals: &[f32],
+    ) -> ([u32; MAX_LANES], usize) {
+        assert_eq!(tokens.len(), survivals.len());
+        let kind = self.replay_kind();
+        self.verify_impl(pool, tokens, None, Some(survivals), kind)
+    }
+
+    fn replay_kind(&self) -> VerifyKind {
+        if self.plan.desc.arch == "minicpm5_moe"
+            && self.plan.desc.n_expert_used == 16
+            && self.moe_k_mid == 14
+            && self.fixed_router_width()
+            && self.relax_delta == 0.
+            && self.greedy_head_only()
+        {
+            VerifyKind::FastReplay
+        } else {
+            VerifyKind::Copy
         }
     }
 
@@ -7677,8 +7727,9 @@ impl<'a> Engine<'a> {
         tokens: &[u32],
         parents: Option<&[i32]>,
         survivals: Option<&[f32]>,
-        exact_copy: bool,
+        kind: VerifyKind,
     ) -> ([u32; MAX_LANES], usize) {
+        let exact_copy = kind != VerifyKind::Speculative;
         #[cfg(feature = "f32-reference")]
         assert!(
             self.f32_reference.is_none(),
@@ -7765,6 +7816,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: None,
             lane_offset: 0,
             union_budget,
+            replay_router: kind == VerifyKind::FastReplay,
             exact_copy,
             multi_slot: None,
         };
@@ -8093,6 +8145,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: None,
             lane_offset: 0,
             union_budget: 0,
+            replay_router: false,
             exact_copy: true,
             multi_slot: Some(&ms),
         };
@@ -8268,6 +8321,7 @@ impl<'a> Engine<'a> {
                 .unwrap()
                 .run(MiniBurst {
                     chain: None,
+                    replay_router: false,
                     exact_copy: false,
                     relaxed: false,
                     routed_k: 0,
@@ -8347,6 +8401,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: None,
             lane_offset: 0,
             union_budget: 0,
+            replay_router: false,
             exact_copy: false,
             multi_slot: Some(&ms),
         };
@@ -8443,6 +8498,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: None,
             lane_offset: 0,
             union_budget: 0,
+            replay_router: false,
             exact_copy: false,
             multi_slot: None,
         };
@@ -8487,6 +8543,7 @@ impl<'a> Engine<'a> {
             stop_after_layer: None,
             lane_offset: 0,
             union_budget: 0,
+            replay_router: false,
             exact_copy: false,
             multi_slot: None,
         };
@@ -14079,9 +14136,9 @@ impl<'a> Engine<'a> {
 
     // Only callers that consume the returned active width may truncate.
     fn route_run(&self, tss: &mut [ThreadState], l: usize, run: &Run, tid: usize) -> usize {
-        // Only a relaxed fixed-width target can reuse pruned routing.
+        // Explicit fast replay uses the same fixed width with exact head comparisons.
         // Other copies flow through route_verify at full width.
-        if run.exact_copy && self.pruned_copy() {
+        if run.exact_copy && (run.replay_router || self.pruned_copy()) {
             self.route_all(tss, l, false);
             return tss.len();
         }
@@ -18766,6 +18823,14 @@ mod w5c_tests {
         e.relax_delta = 0.;
         assert!(!e.use_cpm_store(false, true));
         assert!(!e.pruned_copy());
+        {
+            let _head = e.argmax_head_scope();
+            assert!(e.replay_kind() == VerifyKind::FastReplay);
+            e.set_fast_config_v2(FastModeV2Config::strict());
+            assert!(e.replay_kind() == VerifyKind::Copy);
+            e.set_fast_config_v2(cfg);
+            assert!(e.replay_kind() == VerifyKind::Copy);
+        }
         e.relax_delta = cfg.relax_delta;
         assert!(!e.use_cpm_store(true, true));
         assert!(!e.use_cpm_store(true, false));

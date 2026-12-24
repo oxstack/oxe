@@ -114,6 +114,7 @@ pub struct OxeEngine {
     /// Row budget for greedy Nanbeige workspace copies, zero for strict.
     copy_rows: usize,
     prefer_workspace: bool,
+    fast_replay: bool,
     /// End of a fully accepted workspace burst in this request.
     copy_end: Option<usize>,
     copy_horizon: model::dflash::CopyHorizon,
@@ -468,8 +469,7 @@ impl OxeEngine {
         let middle_pool = if cpus == [4, 5, 6, 7]
             && prefill_cpus == Some(&[4, 5, 6, 7, 0, 1, 2, 3][..])
             && sched::thermal::pi_enabled()
-            && std::fs::read("/proc/device-tree/compatible")
-                .is_ok_and(|v| v.split(|&b| b == 0).any(|s| s == b"apple,t8112"))
+            && is_linux_m2()
         {
             Some(
                 DetachedPool::new(&[4, 5, 6, 7, 0, 1], Duration::from_micros(200))
@@ -919,6 +919,7 @@ impl OxeEngine {
             copy_budget: 64,
             copy_rows: 0,
             prefer_workspace: false,
+            fast_replay: false,
             copy_end: None,
             copy_horizon: Default::default(),
             logit_pool: Default::default(),
@@ -1728,6 +1729,15 @@ fn try_workspace_sam_bypass(
     scope.try_draft_min_avail(&tail_buf[..tail_len], 6, 4, max_draft, out)
 }
 
+fn is_linux_m2() -> bool {
+    static M2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "linux")
+        && *M2.get_or_init(|| {
+            std::fs::read("/proc/device-tree/compatible")
+                .is_ok_and(|v| v.split(|&b| b == 0).any(|s| s == b"apple,t8112"))
+        })
+}
+
 fn prefer_workspace_replay(
     replay: bool,
     dense: bool,
@@ -1737,13 +1747,19 @@ fn prefer_workspace_replay(
     replay && dense && pos < 256 && m2()
 }
 
-fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::FastModeV2Config {
+fn nanbeige_decode_config(
+    cfg: crate::engine::FastConfig,
+    m2: bool,
+) -> model::engine::FastModeV2Config {
     let cascade = cfg.loop1_cascade && !cfg.loop1_deferred;
     model::engine::FastModeV2Config {
         turbo_decode: cascade && cfg.turbo,
         fast_loop1_cascade: cascade,
         fast_vocab_cap: match cfg.fast_vocab_cap {
             0 if !cfg.turbo => 32_768,
+            // The narrower turbo draft loses useful candidates on M2 edits.
+            // Keep the target settings unchanged and retain custom budgets.
+            24_576 if m2 && cfg.turbo => 32_768,
             cap => cap,
         },
         ..model::engine::FastModeV2Config::strict()
@@ -1883,7 +1899,15 @@ impl OxeEngine {
             let vteam =
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
-            let (g, active) = self.eng.verify_copy(vteam, &vt[..n], &surv[..n]);
+            let (g, active) = if self.fast_replay
+                && greedy
+                && prefer_wide
+                && copy_src == model::dflash::LinearCopySource::WorkspaceSam
+            {
+                self.eng.verify_fast_replay(vteam, &vt[..n], &surv[..n])
+            } else {
+                self.eng.verify_copy(vteam, &vt[..n], &surv[..n])
+            };
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -3694,19 +3718,17 @@ impl Engine for OxeEngine {
         self.sam_scope = scope;
     }
     fn set_prompt_replay(&mut self, replay: bool) {
-        static M2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.prefer_workspace = prefer_workspace_replay(
             replay,
             self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify),
             self.eng.pos(),
-            || {
-                cfg!(target_os = "linux")
-                    && *M2.get_or_init(|| {
-                        std::fs::read("/proc/device-tree/compatible")
-                            .is_ok_and(|v| v.split(|&b| b == 0).any(|s| s == b"apple,t8112"))
-                    })
-            },
+            is_linux_m2,
         );
+        self.fast_replay = replay
+            && self.fixed_dspark_target()
+            && self.eng.pos() < 256
+            && is_linux_m2()
+            && std::env::var("OXE_M2_REPLAY_K14").as_deref() == Ok("1");
     }
     fn set_copy_budget(&mut self, rows: usize) {
         self.copy_budget = rows.clamp(1, 64);
@@ -3726,6 +3748,7 @@ impl Engine for OxeEngine {
             0
         };
         let mode = if copy { FastMode::Strict } else { request };
+        self.fast_replay &= mode.is_fast() && !mode.is_turbo();
         self.set_decode_mode(mode);
         if let Some(a) = &mut self.advisory {
             a.calibrate(mode.is_turbo());
@@ -3745,7 +3768,7 @@ impl Engine for OxeEngine {
         if let Some(cfg) = mode.config() {
             if let Some(driver) = self.dflash2.as_mut().filter(|d| d.short_dense_verify) {
                 driver.loop1_deferred = cfg.loop1_deferred;
-                self.configure_fast_mode_v2(nanbeige_decode_config(cfg));
+                self.configure_fast_mode_v2(nanbeige_decode_config(cfg, is_linux_m2()));
                 return;
             }
         }
@@ -5636,11 +5659,16 @@ HugePages_Total:       0
         ] {
             let mut expected = model::engine::FastModeV2Config::strict();
             expected.fast_vocab_cap = cap;
-            assert_eq!(nanbeige_decode_config(cfg), expected);
-            let active = nanbeige_decode_config(FastConfig {
-                loop1_deferred: false,
-                ..cfg
-            });
+            assert_eq!(nanbeige_decode_config(cfg, false), expected);
+            expected.fast_vocab_cap = 32_768;
+            assert_eq!(nanbeige_decode_config(cfg, true), expected);
+            let active = nanbeige_decode_config(
+                FastConfig {
+                    loop1_deferred: false,
+                    ..cfg
+                },
+                false,
+            );
             assert!(active.fast_loop1_cascade);
             assert_eq!(active.turbo_decode, cfg.turbo);
         }
@@ -5953,6 +5981,7 @@ mod tests_sampled_tree;
 impl OxeEngine {
     fn clear_copy_state(&mut self) {
         self.prefer_workspace = false;
+        self.fast_replay = false;
         self.turbo_copy = None;
         self.copy_rows = 0;
         self.copy_end = None;

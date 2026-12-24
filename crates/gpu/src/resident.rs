@@ -2505,7 +2505,10 @@ mod tests {
             k,
             n,
         };
-        let mut fq = OwnedResidentPlan::new(Plan::upload(shape, Mode::Scaled, &words)?, &scales)?;
+        let mut fq = OwnedResidentPlan::new(
+            Plan::upload(shape, Mode::Scaled, &words)?.for_qualification(),
+            &scales,
+        )?;
         for &m in widths {
             let input: Vec<_> = (0..m * k)
                 .map(|i| ((i * 71 + i / 97) as i8) as f32 / 128.)
