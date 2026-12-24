@@ -4111,6 +4111,16 @@ impl Qwen4Engine {
             0
         };
         let mut tag = admission.tag(kv_v_q4, mtp.is_some());
+        #[cfg(feature = "flash-npu")]
+        if effective_npu_mode.is_some() && experts.is_some() {
+            let setting = std::env::var("OXE_NPU_MOE_PCT").ok();
+            let split = |nth| qwen4exp::qwen4_experts::moe_split_identity(setting.as_deref(), nth);
+            tag.push_str(&format!(
+                ":hmx-moe={}:{}",
+                split(threads),
+                split(threads_batch)
+            ));
+        }
         if lab {
             eprintln!("qwen4: experimental Metal prompt schedule may change strict outputs");
             tag.push_str(&format!(":m3-seg={segmented}:ladder={budget}"));
