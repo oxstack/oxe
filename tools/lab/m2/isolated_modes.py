@@ -36,6 +36,8 @@ def run(args, arm):
         cmd.extend(["--draft-model", args.draft, "--spec-type", spec, "--spec-draft-n-max", "7"])
     env = dict(os.environ, OXE_FORGE_DISPATCH="off", OXE_WEIGHTS="file", OXE_THERMAL_PACE="auto")
     env.pop("OXE_FORGE_PROFILE", None)
+    if args.shadow:
+        env["OXE_SHADOW_STRICT"] = "on"
 
     def request(case, prompt, *, cool=True):
         deadline = time.monotonic() + 180
@@ -82,6 +84,8 @@ def run(args, arm):
                     "predicted_per_second", "draft_n", "draft_n_accepted"):
             record[key] = result["timings"].get(key)
         print(json.dumps(record), flush=True)
+        if args.shadow and not shadow["rows"]:
+            raise RuntimeError("empty shadow probe")
 
     server = subprocess.Popen(cmd, env=env)
     try:
@@ -94,6 +98,10 @@ def run(args, arm):
                 time.sleep(0.3)
         else:
             raise RuntimeError("server unavailable")
+        if args.shadow:
+            # An ordinary strict prime would leave a nonempty cache and skip the probe.
+            request("shadow", "Return only the word Ready.")
+            return
         request("prime", "Return only the word Ready.")
         if not args.long and not args.sweep:
             request("prose", "Explain in one short sentence why ice is slippery.")
@@ -143,10 +151,17 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--short", action="store_true")
     group.add_argument("--long", action="store_true")
+    group.add_argument("--shadow", action="store_true",
+                       help="probe relaxed aliases on empty caches and require shadow rows")
     group.add_argument("--sweep", action="store_true",
                        help="two uninterrupted variable-length inventory passes per arm")
     parser.add_argument("--arms", nargs="+", choices=["plain", "strict", "fast", "turbo"],
-                        default="plain strict fast turbo turbo fast strict".split())
+                        default=None)
     options = parser.parse_args()
+    if options.arms is None:
+        options.arms = ("fast turbo turbo fast" if options.shadow else
+                        "plain strict fast turbo turbo fast strict").split()
+    if options.shadow and any(arm in ("plain", "strict") for arm in options.arms):
+        parser.error("--shadow requires relaxed arms")
     for mode in options.arms:
         run(options, mode)
