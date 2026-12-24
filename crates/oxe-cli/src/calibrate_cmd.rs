@@ -178,6 +178,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if !cfg!(target_os = "linux") {
             return Err("Calibration requires Linux or Apple Silicon macOS.".into());
         }
+        if matches!(accelerator, Some(Accelerator::Metal)) {
+            return Err("--accelerator metal requires Apple Silicon macOS measurements".into());
+        }
         let chip = hardware(&std::fs::read("/proc/device-tree/compatible").unwrap_or_default());
         let r = oxe_core::calibrate::calibrate()
             .map_err(|e| format!("Cannot measure this system: {e}"))?;
@@ -373,4 +376,14 @@ fn calibrated_plan_reaches_router_packer_and_adreno() {
             512
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn metal_requires_apple_measurements() {
+    assert!(
+        run(&["--plan".into(), "--accelerator".into(), "metal".into()])
+            .unwrap_err()
+            .contains("Apple Silicon")
+    );
 }

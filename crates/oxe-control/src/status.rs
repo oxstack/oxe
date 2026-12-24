@@ -33,6 +33,8 @@ pub struct LatinVocabOnly {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ControlStatus {
+    #[serde(default)]
+    pub mesh_peers: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latin_vocab_only: Option<LatinVocabOnly>,
     pub hardware: HardwareSnapshot,

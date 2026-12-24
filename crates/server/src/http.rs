@@ -813,7 +813,7 @@ async fn try_handle_json_schema_request<E: Engine>(
     }
     let (fast_mode, model) = resolve_structured_mode(&st, &b, header_mode);
     gp.fast_mode = fast_mode;
-    gp.ephemeral = ephemeral;
+    gp.ephemeral = ephemeral || gp.verify || gp.token_heal;
     gp.session = session;
 
     let (prompt, prompt_text) = if is_chat {
@@ -1162,5 +1162,26 @@ async fn structured_stream_registers_work_before_first_poll() {
     };
     assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 1);
     while rx.recv().await.is_some() {}
+    assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn structured_token_healing_is_a_bad_request() {
+    let st =
+        crate::tests_long_append::slow_state(std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let body = serde_json::json!({
+        "prompt":"hello", "token_heal":true,
+        "response_format":{"type":"json_schema","json_schema":{"schema":{"type":"string"}}}
+    });
+    let reply = try_handle_json_schema_request(
+        st.clone(),
+        "/v1/completions",
+        &serde_json::to_vec(&body).unwrap(),
+        None,
+        false,
+        None,
+    )
+    .await;
+    assert!(matches!(reply, Some(Reply::Json(400, _))));
     assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

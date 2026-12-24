@@ -1422,6 +1422,13 @@ fn local_control_and_use_match_ready_text_model() {
     let status = get("status");
     assert_eq!(status["model"], "tiny");
     assert_eq!(status["hardware"]["active_backend"], "fixture-backend");
+    let public = read_local(fixture.listen, "/status");
+    assert_eq!(
+        public["active_backend"],
+        status["hardware"]["active_backend"]
+    );
+    assert_eq!(public["mesh_peers"], json!([]));
+    assert_eq!(public["mesh_peers"], status["mesh_peers"]);
     assert_eq!(
         status["hardware"]["hexagon_v73"],
         json!({"hmx_w4a8":true,"dsa":false,"vtcm_draft":true})
@@ -1480,6 +1487,7 @@ fn local_control_and_use_match_ready_text_model() {
         let command = String::from_utf8(out.stdout).unwrap();
         assert!(!command.contains("secret"));
         assert!(command.trim().ends_with(" tiny"));
+        assert_eq!(integrations[name]["supported"], true);
         assert_eq!(command.trim(), integrations[name]["command"]);
         for alias in ["accelerated", "aaa:fast"] {
             let fast_out = launch(name)
@@ -2055,7 +2063,7 @@ fn advertise_editor_rejects_cross_site_and_unbounded_input() {
 mod fitq;
 
 #[test]
-fn turbo_default_is_available_to_playground_but_not_coding_agents() {
+fn turbo_is_available_only_as_an_explicit_route() {
     let f = Fixture::new(&[("tiny", "")]);
     let _serve = f.start();
     let editor = "/_control/v1/advertise";
@@ -2064,12 +2072,17 @@ fn turbo_default_is_available_to_playground_but_not_coding_agents() {
         f.listen,
         &json!({"revision":state["revision"],"recommended_client_model":"sprint","models":[{"id":"tiny","turbo":{"enabled":true,"alias":"sprint"}}]}),
     );
+    assert_eq!(code, 400, "{result}");
+    let (code, result) = put_editor(
+        f.listen,
+        &json!({"revision":state["revision"],"models":[{"id":"tiny","turbo":{"enabled":true,"alias":"sprint"}}]}),
+    );
     assert_eq!(code, 200, "{result}");
-    assert_eq!(
+    assert_ne!(
         read_local(f.listen, editor)["recommended_client_model"],
         "sprint"
     );
-    assert_eq!(read_local(f.listen, "/v1/models")["recommended"], "sprint");
+    assert_ne!(read_local(f.listen, "/v1/models")["recommended"], "sprint");
     assert_ne!(
         read_local(f.listen, "/_control/v1/integrations")["model"],
         "sprint"

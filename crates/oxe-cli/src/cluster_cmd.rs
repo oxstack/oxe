@@ -596,6 +596,10 @@ struct Report {
     queued_requests: u64,
     max_concurrent: Option<u64>,
     available_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transport: Option<String>,
     rtt_ms: Option<f64>,
     priority: i32,
     throughput: u32,
@@ -664,6 +668,10 @@ async fn probe(node: &Node) -> Report {
             .unwrap_or(0),
         queued_requests: num("queued_requests").unwrap_or(0),
         max_concurrent: num("max_concurrent"),
+        transport: node.peer.and_then(mesh::transport),
+        total_memory_bytes: num("total_memory_bytes")
+            .or_else(|| num("total_bytes"))
+            .or_else(|| num("mem_total_bytes")),
         available_memory_bytes: num("available_memory_bytes")
             .or_else(|| num("available_bytes"))
             .or_else(|| num("mem_available_bytes")),
@@ -1706,6 +1714,23 @@ mod tests {
             throughput: speed,
             models: vec!["test".into()],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fleet_report_round_trips_optional_telemetry() {
+        let mut report = node("worker", 4, 1);
+        let legacy = json!(report);
+        assert!(serde_json::from_value::<Report>(legacy)
+            .unwrap()
+            .transport
+            .is_none());
+        report.total_memory_bytes = Some(16);
+        for link in ["direct", "relay"] {
+            report.transport = Some(link.into());
+            let wire = summary(std::slice::from_ref(&report));
+            assert_eq!(wire["nodes"][0]["transport"], link);
+            assert_eq!(wire["nodes"][0]["total_memory_bytes"], 16);
         }
     }
 

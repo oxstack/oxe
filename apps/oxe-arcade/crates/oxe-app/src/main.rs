@@ -47,16 +47,20 @@ fn main() {
                     let view = cx.new(|cx| OxeArcadeView::standalone(window, cx));
                     #[cfg(target_os = "macos")]
                     window.on_next_frame(|_, _| confirm_startup());
-                    cx.new(|cx| Root::new(view, window, cx))
+                    // The view's quit hook is weak. Keep it alive when the last
+                    // window closes before GPUI invokes the hook.
+                    let root = cx.new(|cx| Root::new(view.clone(), window, cx));
+                    cx.on_window_closed(move |cx, _| {
+                        let _keep_alive = &view;
+                        if cx.windows().is_empty() {
+                            cx.quit()
+                        }
+                    })
+                    .detach();
+                    root
                 },
             )
             .expect("open OXE Arcade window");
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit()
-                }
-            })
-            .detach();
             cx.activate(true);
         });
 }

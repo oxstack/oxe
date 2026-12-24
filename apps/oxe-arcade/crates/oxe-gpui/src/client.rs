@@ -18,6 +18,7 @@ pub enum Event {
     Unloaded(u64, std::result::Result<Json, String>),
     Snapshot(Box<Snapshot>),
     Delta(String, u128),
+    ReasoningDelta(String, u128),
     Timings(Json),
     Wave(Vec<f32>),
     Image(Vec<u8>, String),
@@ -133,8 +134,21 @@ pub fn catalog(addr: std::net::SocketAddr) -> Result<(Vec<Json>, Json)> {
 }
 
 fn get_json(http: &ureq::Agent, url: &str) -> Result<Json> {
+    get_json_until(http, url, None)
+}
+
+fn get_json_until(http: &ureq::Agent, url: &str, deadline: Option<Instant>) -> Result<Json> {
+    let timeout = deadline
+        .map(|end| {
+            end.checked_duration_since(Instant::now())
+                .ok_or("Discovery timed out")
+        })
+        .transpose()?;
     let data = http
         .get(url)
+        .config()
+        .timeout_global(timeout)
+        .build()
         .call()?
         .body_mut()
         .with_config()
@@ -144,9 +158,28 @@ fn get_json(http: &ureq::Agent, url: &str) -> Result<Json> {
 }
 
 pub fn discover(base: &str) -> Result<Snapshot> {
+    discover_until(base, None)
+}
+
+pub fn discover_when_ready(base: &str) -> Result<Snapshot> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(snapshot) = discover_until(base, Some(deadline)) {
+            return Ok(snapshot);
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100)),
+        );
+    }
+    Err("Engine unavailable. Check the local service and refresh.".into())
+}
+
+fn discover_until(base: &str, deadline: Option<Instant>) -> Result<Snapshot> {
     let base = endpoint(base)?;
     let http = agent(5);
-    let get = |path: &str| get_json(&http, &format!("{base}{path}"));
+    let get = |path: &str| get_json_until(&http, &format!("{base}{path}"), deadline);
     let launcher = crate::terminal::use_launcher();
     if let Some(addr) = crate::control::address(&base)
         && let Ok(caps) = get("/_control/v1/capabilities")
@@ -166,7 +199,7 @@ pub fn discover(base: &str) -> Result<Snapshot> {
             control: Some(addr),
             advertise_config: caps["advertise_config"] == true,
             advertise: (caps["advertise_config"] == true)
-                .then(|| get_advertise(addr).ok())
+                .then(|| serde_json::from_value(get("/_control/v1/advertise").ok()?).ok())
                 .flatten(),
             jobs: jobs.get_mut("jobs").map(Json::take).unwrap_or_default(),
             integrations: get("/_control/v1/integrations").unwrap_or_default(),
@@ -212,11 +245,18 @@ fn stream(reader: impl Read, start: Instant, tx: &Sender<Event>) -> Result<()> {
         if let Some(error) = chunk["error"]["message"].as_str() {
             return Err(error.into());
         }
-        if let Some(text) = chunk["choices"][0]["delta"]["content"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-        {
-            tx.send_blocking(Event::Delta(text.into(), start.elapsed().as_millis()))?;
+        let delta = &chunk["choices"][0]["delta"];
+        let ms = start.elapsed().as_millis();
+        for (key, event) in [
+            (
+                "reasoning_content",
+                Event::ReasoningDelta as fn(String, u128) -> Event,
+            ),
+            ("content", Event::Delta),
+        ] {
+            if let Some(text) = delta[key].as_str().filter(|s| !s.is_empty()) {
+                tx.send_blocking(event(text.into(), ms))?;
+            }
         }
         if chunk["timings"].is_object() {
             tx.send_blocking(Event::Timings(chunk["timings"].clone()))?
@@ -504,8 +544,9 @@ mod tests {
     #[test]
     fn sse() {
         let (tx, rx) = async_channel::bounded(4);
-        let data = ": ping\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ø\"}}]}\r\n\r\ndata: {\"timings\":{\"cache_n\":7}}\n\ndata: [DONE]\n";
+        let data = ": ping\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\",\"content\":\"ø\"}}]}\r\n\r\ndata: {\"timings\":{\"cache_n\":7}}\n\ndata: [DONE]\n";
         stream(data.as_bytes(), Instant::now(), &tx).unwrap();
+        assert!(matches!(rx.try_recv(),Ok(Event::ReasoningDelta(s,_)) if s=="why"));
         assert!(matches!(rx.try_recv(),Ok(Event::Delta(s,_)) if s=="ø"));
         assert!(matches!(rx.try_recv(),Ok(Event::Timings(t)) if t["cache_n"]==7));
         assert!(stream("data: {}".as_bytes(), Instant::now(), &tx).is_err());
@@ -690,6 +731,23 @@ mod http_tests {
         );
         assert!(matches!(sub.updates.recv_blocking(),Ok(Update::Jobs(j)) if j[0]["id"]==2));
         assert!(matches!(sub.updates.recv_blocking(),Ok(Update::Status(s)) if s["state"]=="Empty"));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn startup_retries_a_listener_with_an_unready_catalog() {
+        let (base, worker) = server(vec![
+            ("GET /_control/v1/capabilities", "null".into()),
+            ("GET /v1/models", "{}".into()),
+            ("GET /_control/v1/capabilities", "null".into()),
+            (
+                "GET /v1/models",
+                json!({"data":[{"id":"ready"}]}).to_string(),
+            ),
+            ("GET /_local/status", "null".into()),
+            ("GET /_cluster/status", "null".into()),
+        ]);
+        assert_eq!(discover_when_ready(&base).unwrap().models[0]["id"], "ready");
         worker.join().unwrap();
     }
 

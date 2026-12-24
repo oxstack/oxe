@@ -38,6 +38,19 @@ pub fn check(dev: bool) -> Result<Check> {
         message: format!("Engine · {message}. Signed Arcade DMGs are available on Stable only."),
         offer: None,
     });
+    #[cfg(target_os = "linux")]
+    if message.contains("update available") && {
+        let exe = crate::terminal::resolve_sibling_oxe();
+        exe.is_absolute()
+            && exe
+                .canonicalize()
+                .is_ok_and(|exe| update_path::linux_arcade_cli(&exe))
+    } {
+        return Ok(Check {
+            message: format!("{message}. {}", update_path::BUNDLE_GUIDANCE),
+            offer: None,
+        });
+    }
     #[cfg(not(target_os = "macos"))]
     Ok(Check {
         offer: message

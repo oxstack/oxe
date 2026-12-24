@@ -627,6 +627,25 @@ pub(super) fn forget(id: EndpointId) {
     }
 }
 
+// Report only the path carrying traffic. A relay may remain open after hole punching.
+pub(super) fn transport(id: EndpointId) -> Option<String> {
+    let slot = MESH.get()?.pool.lock().unwrap().get(&id)?.clone();
+    let entry = slot.try_lock().ok()?;
+    let conn = &entry.as_ref()?.conn;
+    if conn.close_reason().is_some() {
+        return None;
+    }
+    let paths = conn.paths();
+    let path = paths.iter().find(|path| path.is_selected())?;
+    if path.is_ip() {
+        Some("direct".into())
+    } else if path.is_relay() {
+        Some("relay".into())
+    } else {
+        None
+    }
+}
+
 pub(super) fn active() -> bool {
     MESH.initialized()
 }

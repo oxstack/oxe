@@ -267,7 +267,7 @@ pub(super) fn link(node: &Json, plan: &Json) -> Link {
     }
     match node["transport"].as_str() {
         Some("direct" | "p2p") => Link::Direct,
-        Some("helsinki" | "relay-hel1") => Link::Relay,
+        Some("relay" | "helsinki" | "relay-hel1") => Link::Relay,
         _ if node["healthy"] == true => Link::Online,
         _ => Link::Unknown,
     }

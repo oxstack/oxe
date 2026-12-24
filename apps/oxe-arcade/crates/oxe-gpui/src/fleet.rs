@@ -205,11 +205,12 @@ pub fn start(
     } else {
         None
     };
-    let mut child = Engine(
-        cmd.spawn()
-            .map_err(|_| "Could not start oxe. Check the app bundle or PATH.")?,
-    );
-    let stderr = child.0.stderr.take().ok_or("No agent status stream.")?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "Could not start oxe. Check the app bundle or PATH.")?;
+    let stderr = child.stderr.take();
+    let child = Engine(Some(child));
+    let stderr = stderr.ok_or("No agent status stream.")?;
     let (tx, rx) = async_channel::bounded(8);
     let host = worker.is_none();
     std::thread::spawn(move || {
