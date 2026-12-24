@@ -1174,29 +1174,8 @@ impl SpinBarrier {
     }
 
     #[inline]
-    fn wait_inner(&self, nth: usize, yield_after: u32) {
-        if nth <= 1 {
-            return;
-        }
-        let g = self.gen.0.load(Ordering::Acquire);
-        if self.count.0.fetch_add(1, Ordering::AcqRel) as usize + 1 == nth {
-            self.finish_arrive(g);
-        } else {
-            let mut spins = 0u32;
-            while self.gen.0.load(Ordering::Acquire) == g {
-                spins += 1;
-                if spins < yield_after {
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::yield_now();
-                }
-            }
-        }
-    }
-
-    #[inline]
     fn wait(&self, nth: usize) {
-        self.wait_inner(nth, 2048);
+        self.wait_yield(nth);
     }
 
     #[inline]
@@ -2983,7 +2962,12 @@ impl Qwen4NpuPrefill {
         let moe_bg = Arc::clone(&moe_ready);
         let handle = std::thread::Builder::new()
             .name("qwen4-npu-rpc".into())
-            .spawn(move || loop {
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(&svc_cpu) = sched::online_allowed_cpus().first() {
+                    let _ = sched::pin_current_thread(svc_cpu);
+                }
+                loop {
                 enum Work {
                     Dense(AsyncDenseJob),
                     Moe(MoeDispatch),
@@ -3106,6 +3090,7 @@ impl Qwen4NpuPrefill {
                         moe_bg.fetch_add(ready, Ordering::Release);
                         cv_bg.notify_all();
                     }
+                }
                 }
             })
             .expect("qwen4-npu: failed to spawn async rpc worker");

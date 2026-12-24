@@ -39,7 +39,7 @@ use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::raw::c_int;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2500,29 +2500,83 @@ impl<T> std::ops::Deref for Line<T> {
 
 #[derive(Default)]
 struct SpinBarrier {
-    count: Line<AtomicU64>,
-    gen: Line<AtomicU64>,
+    count: Line<AtomicU32>,
+    gen: Line<AtomicU32>,
+    waiters: Line<AtomicU32>,
 }
 impl SpinBarrier {
-    fn wait(&self, nth: usize) {
+    #[inline]
+    fn finish_arrive(&self, g: u32) {
+        self.count.store(0, Relaxed);
+        self.gen.store(g.wrapping_add(1), SeqCst);
+        #[cfg(target_os = "linux")]
+        if self.waiters.load(SeqCst) > 0 {
+            // SAFETY: `self.gen.0` is a valid, aligned `u32` owned by `&self`.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    &self.gen.0 as *const AtomicU32,
+                    libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                    i32::MAX,
+                    std::ptr::null::<libc::timespec>(),
+                    std::ptr::null::<u32>(),
+                    0i32,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn wait_park(&self, nth: usize, spin_cap: u32) {
         if nth <= 1 {
             return;
         }
         let g = self.gen.load(Acquire);
         if self.count.fetch_add(1, AcqRel) as usize + 1 == nth {
-            self.count.store(0, Relaxed);
-            self.gen.fetch_add(1, Release);
+            self.finish_arrive(g);
         } else {
             let mut spins = 0u32;
             while self.gen.load(Acquire) == g {
-                spins += 1;
-                if spins < 4096 {
+                if spins < spin_cap {
+                    spins += 1;
                     std::hint::spin_loop();
                 } else {
-                    std::thread::yield_now();
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.waiters.fetch_add(1, SeqCst);
+                        if self.gen.load(SeqCst) == g {
+                            // SAFETY: `self.gen.0` is a valid, aligned `u32`; wakes on `FUTEX_WAKE_PRIVATE`.
+                            unsafe {
+                                libc::syscall(
+                                    libc::SYS_futex,
+                                    &self.gen.0 as *const AtomicU32,
+                                    libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                                    g,
+                                    std::ptr::null::<libc::timespec>(),
+                                    std::ptr::null::<u32>(),
+                                    0i32,
+                                );
+                            }
+                        }
+                        self.waiters.fetch_sub(1, Relaxed);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        if spins < spin_cap.saturating_add(2048) {
+                            spins += 1;
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_micros(20));
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[inline]
+    fn wait(&self, nth: usize) {
+        self.wait_park(nth, 2048);
     }
 }
 
@@ -3426,8 +3480,9 @@ fn place_io_override(t: &mut io::IoTuning, allowed: &[usize], compute: &[usize])
 
 fn place_expert_io(t: &mut io::IoTuning, spare: Vec<usize>, resident: bool) {
     // Full capacity still needs demand reads during warmup and after eviction.
-    // Park immediately on the queue condition variable between bursts.
-    if resident || spare.is_empty() {
+    // Also park immediately when <= 1 spare core exists (typically CPU 0, shared
+    // with Linux IRQs, FastRPC, and PLE I/O) so oxf-io never spins on a shared core.
+    if resident || spare.len() <= 1 {
         t.idle_spins = 0;
         t.sqpoll = false;
     }
@@ -3999,8 +4054,14 @@ impl Qwen4Experts {
                     ..Default::default()
                 };
                 if cfg!(target_os = "linux") {
-                    let spare = expert_io_cpus(&sched::online_allowed_cpus(), compute);
+                    let allowed = sched::online_allowed_cpus();
+                    let spare = expert_io_cpus(&allowed, compute);
                     place_expert_io(&mut t, spare, quota >= EXPERTS);
+                    if t.cpus.is_empty() {
+                        if let Some(&svc_cpu) = allowed.first() {
+                            t.cpus.push(svc_cpu);
+                        }
+                    }
                 } else {
                     let workers = std::thread::available_parallelism()
                         .map_or(1, |n| (n.get() / 2).clamp(1, io::MAX_WORKERS));
@@ -5386,10 +5447,12 @@ impl Qwen4Experts {
             spins += 1;
             if spins < 64 {
                 std::hint::spin_loop();
-            } else {
-                // Yield the core immediately so the io_uring worker thread is never starved on 8-core CPUs.
+            } else if spins < 80 {
+                // Yield briefly so the io_uring worker can complete imminent reads on 8-core CPUs.
                 std::thread::yield_now();
-                if spins.is_multiple_of(256) && t0.elapsed() > WAIT_TIMEOUT {
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(20));
+                if spins.is_multiple_of(64) && t0.elapsed() > WAIT_TIMEOUT {
                     panic!("qwen4_experts: timed out waiting for expert read");
                 }
             }
@@ -7152,7 +7215,9 @@ impl Qwen4Experts {
                 }
             }
         }
-        self.barrier.wait(nth);
+        // Thread 0 blocks in wait_moe_ffn() for Hexagon HMX completion; park peers
+        // quickly on futex instead of burning 100% CPU in spin/yield during HMX wait.
+        self.barrier.wait_park(nth, 64);
         let start = sh.b_wave_bounds[group].0;
         if !w.failed.load(Acquire) {
             let total_tiles = w.tiles.len();
@@ -11899,7 +11964,7 @@ mod placement_tests {
                 place_expert_io(&mut t, spare.clone(), resident);
                 assert_eq!(t.workers(), spare.len().max(1));
                 assert_eq!(t.cpus, spare);
-                if resident || spare.is_empty() {
+                if resident || spare.len() <= 1 {
                     assert_eq!(t.idle_spins, 0);
                     assert!(!t.sqpoll);
                 } else {

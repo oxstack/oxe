@@ -2583,17 +2583,27 @@ fn walk_verified_tree_path_relaxed_v2(
 ) -> usize {
     debug_assert!(n_active >= 1 && n_active <= vtoks.len() && n_active <= parents.len());
     let relax_on = relax_delta.is_finite() && relax_delta > 0.0;
+    // Running KL-surprisal leaky token bucket: bounds cumulative divergence across a
+    // multi-token relaxed verify walk so consecutive near-matches cannot drift off-rails.
+    let kl_budget_max = (relax_delta * 3.0).clamp(1.2, 4.5);
+    let kl_refill = (relax_delta * 0.15).clamp(0.06, 0.30);
+    let mut kl_debt = 0.0f32;
     path_out[0] = 0;
     let mut path_len = 1usize;
     let mut cur = 0usize;
     loop {
         let pred = argmax_for_node(cur);
         let mut next_node = None;
+        let mut exact_hit = false;
         for v in (cur + 1)..n_active {
             if parents[v] == cur as i32 && vtoks[v] == pred as i32 {
                 next_node = Some(v);
+                exact_hit = true;
                 break;
             }
+        }
+        if exact_hit {
+            kl_debt = (kl_debt - kl_refill).max(0.0);
         }
         if next_node.is_none() && relax_on && token_lock_tier(pred, strict_tokens, tok_tiers) != 0 {
             let mv = max_val_for_node(cur);
@@ -2617,11 +2627,15 @@ fn walk_verified_tree_path_relaxed_v2(
                     }
                     let thresh = mv - delta_eff;
                     let cv = cand_val_for_lane(v);
-                    if cv >= thresh && cv > best_cv {
+                    let surprisal = (mv - cv).max(0.0);
+                    if cv >= thresh && kl_debt + surprisal <= kl_budget_max && cv > best_cv {
                         best_cv = cv;
                         next_node = Some(v);
                     }
                 }
+            }
+            if next_node.is_some() {
+                kl_debt += (mv - best_cv).max(0.0);
             }
         }
         if let Some(v) = next_node {
@@ -4010,10 +4024,16 @@ impl Qwen4Engine {
                     }
                 }
             }
-            let spare =
-                qwen4exp::qwen4_experts::spare_io_cpus(&sched::online_allowed_cpus(), &reserved);
+            let allowed = sched::online_allowed_cpus();
+            let spare = qwen4exp::qwen4_experts::spare_io_cpus(&allowed, &reserved);
             if !spare.is_empty() && model.set_ple_io_cpus(&spare) {
                 eprintln!("qwen4-ple: pinned oxe-ple-io worker to spare io_cpus={spare:?}");
+            } else if spare.is_empty() {
+                if let Some(&svc_cpu) = allowed.first() {
+                    if model.set_ple_io_cpus(&[svc_cpu]) {
+                        eprintln!("qwen4-ple: pinned oxe-ple-io worker to service cpu=[{svc_cpu}]");
+                    }
+                }
             }
         }
         let experts = if cfg!(target_arch = "aarch64") {

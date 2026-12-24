@@ -88,12 +88,12 @@ pub struct FastConfig {
 }
 
 impl FastConfig {
-    /// MiniCPM5 routes sixteen experts. Applying an eight-way router's
-    /// absolute floor here caused incoherent output in live HTTP trials.
+    /// MiniCPM5 routes sixteen experts. With L2 variance-preserving rescaling
+    /// in `route_finalize`, `:fast` holds at >=10 and `:turbo` at >=8 cleanly.
     pub(crate) fn for_router(mut self, used: usize) -> Self {
         if used >= 16 {
-            self.moe_min_k = self.moe_min_k.max(if self.turbo { 11 } else { 12 });
-            self.relax_delta = self.relax_delta.min(if self.turbo { 1.1 } else { 0.5 });
+            self.moe_min_k = self.moe_min_k.max(if self.turbo { 8 } else { 10 });
+            self.relax_delta = self.relax_delta.min(if self.turbo { 1.4 } else { 0.6 });
         }
         self
     }

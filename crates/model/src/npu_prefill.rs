@@ -4503,88 +4503,94 @@ impl Prefill {
         let cv_bg = Arc::clone(&cv);
         let handle = std::thread::Builder::new()
             .name("oxe-npu-rpc".into())
-            .spawn(move || loop {
-                enum Work {
-                    Dense(DenseJob),
-                    Moe(MoeDispatch),
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(&svc_cpu) = sched::online_allowed_cpus().first() {
+                    let _ = sched::pin_current_thread(svc_cpu);
                 }
-                let work = {
-                    let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    while s.dense_job.is_none() && s.moe_queue.is_empty() && !s.shutdown {
-                        s = cv_bg.wait(s).unwrap_or_else(|e| e.into_inner());
+                loop {
+                    enum Work {
+                        Dense(DenseJob),
+                        Moe(MoeDispatch),
                     }
-                    if s.shutdown {
-                        break;
-                    }
-                    if let Some(job) = s.dense_job.take() {
-                        Work::Dense(job)
-                    } else {
-                        Work::Moe(s.moe_queue.pop_front().expect("moe_queue non-empty"))
-                    }
-                };
-                match work {
-                    Work::Dense(job) => {
-                        let res = match job {
-                            DenseJob::Gemms(lins, act) => {
-                                let use_batch = (lins.len() > 1
-                                    || (lins.len() == 1 && lins[0].blobs.len() > 1))
-                                    && cmd_bufs.get(act.session).copied().flatten().is_some()
-                                    && pd_usage.out_buf(act.session).is_some();
-                                if use_batch {
-                                    let out_buf = pd_usage.out_buf(act.session).unwrap();
-                                    let cmd_buf = cmd_bufs[act.session].unwrap();
-                                    execute_batch_gemms(
-                                        &ctx,
-                                        vtcm_bytes,
-                                        out_buf,
-                                        cmd_buf,
-                                        lins.iter(),
-                                        &act,
-                                    )
-                                } else if let Some(lin) = lins.first() {
-                                    ctx.run(lin, &act).map(BatchOut::Single)
-                                } else {
-                                    Err("npu prefill: empty dense job".into())
+                    let work = {
+                        let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        while s.dense_job.is_none() && s.moe_queue.is_empty() && !s.shutdown {
+                            s = cv_bg.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if s.shutdown {
+                            break;
+                        }
+                        if let Some(job) = s.dense_job.take() {
+                            Work::Dense(job)
+                        } else {
+                            Work::Moe(s.moe_queue.pop_front().expect("moe_queue non-empty"))
+                        }
+                    };
+                    match work {
+                        Work::Dense(job) => {
+                            let res = match job {
+                                DenseJob::Gemms(lins, act) => {
+                                    let use_batch = (lins.len() > 1
+                                        || (lins.len() == 1 && lins[0].blobs.len() > 1))
+                                        && cmd_bufs.get(act.session).copied().flatten().is_some()
+                                        && pd_usage.out_buf(act.session).is_some();
+                                    if use_batch {
+                                        let out_buf = pd_usage.out_buf(act.session).unwrap();
+                                        let cmd_buf = cmd_bufs[act.session].unwrap();
+                                        execute_batch_gemms(
+                                            &ctx,
+                                            vtcm_bytes,
+                                            out_buf,
+                                            cmd_buf,
+                                            lins.iter(),
+                                            &act,
+                                        )
+                                    } else if let Some(lin) = lins.first() {
+                                        ctx.run(lin, &act).map(BatchOut::Single)
+                                    } else {
+                                        Err("npu prefill: empty dense job".into())
+                                    }
                                 }
-                            }
-                            DenseJob::SwigluDown {
-                                gate_up,
-                                down,
-                                act,
-                                mid_act,
-                            } => ctx
-                                .run_swiglu_and_down(&gate_up, &down, &act, &mid_act)
-                                .map(BatchOut::Single),
-                            DenseJob::Attn {
-                                session,
-                                params,
-                                out_ptr,
-                                nq,
-                                att_w,
-                            } => ctx.run_attn(session, &params).map(|_| BatchOut::AttnF16 {
-                                ptr: out_ptr,
-                                nq,
-                                att_w,
-                            }),
-                            DenseJob::AttnOutProj {
-                                params,
-                                out_proj,
-                                mid_act,
-                            } => ctx
-                                .run_attn_and_linear(&params, &out_proj, &mid_act)
-                                .map(BatchOut::Single),
-                        };
-                        let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        s.dense_in_flight = false;
-                        s.dense_result = Some(res);
-                        cv_bg.notify_all();
-                    }
-                    Work::Moe(job) => {
-                        let res = job.run(&ctx);
-                        let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        s.moe_in_flight = s.moe_in_flight.saturating_sub(1);
-                        job.complete(res, &mut s.moe_results);
-                        cv_bg.notify_all();
+                                DenseJob::SwigluDown {
+                                    gate_up,
+                                    down,
+                                    act,
+                                    mid_act,
+                                } => ctx
+                                    .run_swiglu_and_down(&gate_up, &down, &act, &mid_act)
+                                    .map(BatchOut::Single),
+                                DenseJob::Attn {
+                                    session,
+                                    params,
+                                    out_ptr,
+                                    nq,
+                                    att_w,
+                                } => ctx.run_attn(session, &params).map(|_| BatchOut::AttnF16 {
+                                    ptr: out_ptr,
+                                    nq,
+                                    att_w,
+                                }),
+                                DenseJob::AttnOutProj {
+                                    params,
+                                    out_proj,
+                                    mid_act,
+                                } => ctx
+                                    .run_attn_and_linear(&params, &out_proj, &mid_act)
+                                    .map(BatchOut::Single),
+                            };
+                            let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            s.dense_in_flight = false;
+                            s.dense_result = Some(res);
+                            cv_bg.notify_all();
+                        }
+                        Work::Moe(job) => {
+                            let res = job.run(&ctx);
+                            let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            s.moe_in_flight = s.moe_in_flight.saturating_sub(1);
+                            job.complete(res, &mut s.moe_results);
+                            cv_bg.notify_all();
+                        }
                     }
                 }
             })

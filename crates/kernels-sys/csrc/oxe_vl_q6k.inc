@@ -25,24 +25,7 @@ extern "C" void oxe_w12_q6(int, float *, const void *, const void *, int);
 extern "C" void oxe_apple_q6(int, float *, const void *, const void *, int);
 extern "C" void oxe_apple_q6_panel(int, float *, const void *, const void *, int);
 // Resolve once for native callers too (including the standalone VL harness).
-static const bool apple_q6 = [] {
-#if defined(__APPLE__) && defined(__aarch64__)
-    return true;
-#else
-    auto *info = std::fopen("/proc/cpuinfo", "r");
-    if (!info) return false;
-    char line[256];
-    unsigned id;
-    bool found = false;
-    while (std::fgets(line, sizeof line, info)) {
-        if (std::sscanf(line, "CPU implementer : %x", &id) != 1) continue;
-        found = id == 0x61;
-        if (!found) break;
-    }
-    std::fclose(info);
-    return found;
-#endif
-}();
+static const bool apple_q6 = oxe_apple_silicon();
 #endif
 OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const void * x, int nc) {
 #ifdef KERNELS_SYS_WAVE14
