@@ -18027,12 +18027,18 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     if(fg_metal_step_enabled() && !c->fresh && !dump && !c->opts.profile &&
        !c->dflash_taps.active && c->head_rows.empty() && c->expert_fn &&
        !c->kv_paged && m.shape.layers==40 && c->n_ctx<=65536 &&
-       (vmode==1 || (vmode==0 && n_tokens==1)) && c->fused_am.relax_delta<=0) {
+       (vmode==1 || (vmode==0 && n_tokens==1))) {
         int rc=run_step(c,tokens,n_tokens,p0,ple_pre_rows,ext,logits,chats);
         if(rc<=0) {
             if(rc<0) { c->toks.resize(p0); c->rs_dirty=true; }
             return rc;
         }
+    }
+    if(!c->fresh && c->stepWidths && (vmode==1 || (vmode==0 && n_tokens==1))) {
+        static std::once_flag reported;
+        std::call_once(reported,[&] {
+            fprintf(stderr,"Qwen4 Metal step CPU fallback rows=%d\n",n_tokens);
+        });
     }
     fg_step_finish(c->step,c->gdn_bank ? nullptr : c->s_l);
 #endif

@@ -579,18 +579,32 @@ pub(super) fn prompt(
         .map(|(i, _)| i as u32)
 }
 
-/// Verification is a batching choice within the same numerical backend.
-/// With batching disabled each lane gets its own submission and ancestor list.
+/// The native session checks unified memory and the working-set limit.
 pub fn decode_enabled() -> bool {
-    std::env::var("OXE_MINI_METAL_DECODE").as_deref() == Ok("on")
+    cfg!(feature = "mini-gemv")
+        && crate::resident_enabled()
+        && !matches!(
+            std::env::var("OXE_MINI_METAL_DECODE").as_deref(),
+            Ok("0" | "off")
+        )
 }
 
 pub fn attach(engine: &mut Engine<'_>) -> Result<(), String> {
     if !decode_enabled() || engine.plan.desc.arch != "minicpm5_moe" {
         return Ok(());
     }
-    let batch = std::env::var("OXE_MINI_METAL_VERIFY").as_deref() == Ok("on");
-    install(engine, batch)
+    // Disabling batched verification keeps each lane on the same backend.
+    let batch = !matches!(
+        std::env::var("OXE_MINI_METAL_VERIFY").as_deref(),
+        Ok("0" | "off")
+    );
+    match install(engine, batch) {
+        Err(reason) if std::env::var_os("OXE_MINI_METAL_DECODE").is_none() => {
+            eprintln!("MiniCPM5 Metal unavailable ({reason}), using CPU");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
@@ -620,7 +634,10 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     model.context = engine.n_ctx as u32;
     let source = source(true);
     let angles = rotary(plan, engine.n_ctx);
-    let flash = std::env::var("OXE_MINI_METAL_FLASH").as_deref() == Ok("on");
+    let flash = !matches!(
+        std::env::var("OXE_MINI_METAL_FLASH").as_deref(),
+        Ok("0" | "off")
+    );
     // SAFETY: source and one rotary row per context position are consumed
     // synchronously. The session borrows the mapped weights through Drop.
     model.session = unsafe {
@@ -645,7 +662,9 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
         scale: plan.desc.expert_weights_scale,
         batch,
     };
-    engine.install_mini_backend(Box::new(session))
+    engine.install_mini_backend(Box::new(session))?;
+    eprintln!("oxe Metal: resident MiniCPM5 decode verify={batch} flash={flash}");
+    Ok(())
 }
 
 struct DraftViews(std::ptr::NonNull<c_void>);

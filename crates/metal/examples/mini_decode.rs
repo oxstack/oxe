@@ -310,7 +310,10 @@ fn main() -> Result<(), String> {
             let mut e = make()?;
             let mut draft = if speculative {
                 let mut d = DsparkModel::load(&sidecar, 28, 2048, 130560, 4352, 8)?;
-                if std::env::var("OXE_MINI_METAL_DSPARK").as_deref() == Ok("on") {
+                if !matches!(
+                    std::env::var("OXE_MINI_METAL_DSPARK").as_deref(),
+                    Ok("0" | "off")
+                ) {
                     d.apply_draft_vocab_from_env(&target)?;
                 }
                 let mut driver = DsparkDriver::new(&mut e, d, 0)?;
@@ -369,7 +372,12 @@ fn main() -> Result<(), String> {
                 }
             }
             let sec = start.elapsed().as_secs_f64();
-            if gpu && std::env::var("OXE_MINI_METAL_DSPARK").as_deref() == Ok("on") {
+            if gpu
+                && !matches!(
+                    std::env::var("OXE_MINI_METAL_DSPARK").as_deref(),
+                    Ok("0" | "off")
+                )
+            {
                 if let Some(d) = &draft {
                     eprintln!("Metal draft rounds={}", d.model.metal_rounds);
                     assert!(d.model.metal_rounds > 0);

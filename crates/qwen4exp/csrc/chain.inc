@@ -282,12 +282,16 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     static const bool topk=metal_option(std::getenv("OXE_METAL_TOPK"))=="1";
     bool supported=m.output->type==GGML_TYPE_Q6_K || m.output->type==GGML_TYPE_Q5_K ||
                    m.output->type==GGML_TYPE_Q8_0;
-    bool screen=greedy && supported && cert && !audit && !chats;
+    bool relaxed=c->fused_am.relax_delta>0 && !chats;
+    bool prune=c->allow_fast_decode && !chats && rows<=16;
+    bool screen=!relaxed && greedy && supported && cert && !audit && !chats;
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv,
-               audit && greedy && supported && !chats,screen,early && greedy && !screen && !audit && !profile && rows>=4, topk && !chats ? unsigned(c->fused_am.sample_k) : 0,
-               isolate,chats};
+               !relaxed && audit && greedy && supported && !chats,screen,!relaxed && early && greedy && !screen && !audit && !profile && rows>=4, topk && !chats ? unsigned(c->fused_am.sample_k) : 0,
+               isolate,chats,relaxed,
+               prune ? c->moe_prune_tau : 0.f,prune ? c->moe_prune_tau_solo : 0.f,
+               unsigned(c->moe_prune_min_k),unsigned(c->moe_prune_edge_first),unsigned(c->moe_prune_edge_last)};
     StepOut out{};
     // Before submission the CPU graph can resume from the last accepted
     // bank. A failed command may have written KV, so fail closed after commit.
@@ -346,7 +350,7 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     c->last_verify_logits=screen ? nullptr : out.logits;
     c->last_verify_n=rows;
     c->skipped_head=((1u<<rows)-1) & ~out.evaluated;
-    if(early && greedy)
+    if(in.earlyHead)
         fprintf(stderr,"metal_verify rows=%u skipped=%d\n",rows,__builtin_popcount(c->skipped_head));
     if(ext && ext->h_all) memcpy(ext->h_all,out.hidden,rows*8192*4);
     if(ext && ext->argmax_out) {

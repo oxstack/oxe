@@ -2377,7 +2377,10 @@ impl DsparkModel {
             && n_ff == 8192
             && n_vocab == 130560
             && cfg.tap_layers.len() == 5
-            && std::env::var("OXE_MINI_METAL_DSPARK").as_deref() == Ok("on");
+            && !matches!(
+                std::env::var("OXE_MINI_METAL_DSPARK").as_deref(),
+                Ok("0" | "off")
+            );
         let kv_fc_quant = match quant {
             DsparkQuant::Q4K if metal_q4 => DsparkQuant::Q4K,
             DsparkQuant::Q4K => DsparkQuant::Q8_0,
@@ -3704,6 +3707,9 @@ impl DsparkModel {
                             *dst = (id, f32::from_bits(bits));
                         }
                         self.scratch.top64_counts[..n_blk].fill(MARKOV_TOP_K);
+                        if self.metal_rounds == 0 {
+                            eprintln!("oxe Metal: resident MiniCPM5 DSpark");
+                        }
                         self.metal_rounds += 1;
                     }
                 }

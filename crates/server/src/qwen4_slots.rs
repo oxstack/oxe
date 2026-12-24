@@ -1162,7 +1162,10 @@ mod continuous {
 
     fn compact_metal_enabled() -> bool {
         cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            && std::env::var("OXE_METAL_BATCH_QSA").as_deref() == Ok("1")
+            && matches!(
+                std::env::var("OXE_METAL_BATCH_QSA").as_deref(),
+                Err(std::env::VarError::NotPresent) | Ok("1")
+            )
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

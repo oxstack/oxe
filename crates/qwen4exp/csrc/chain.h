@@ -60,6 +60,9 @@ struct StepIn {
     unsigned sampleK;
     bool isolate;
     ChatHead *chats;
+    bool relaxed;
+    float tau, solo;
+    unsigned minK, edgeFirst, edgeLast;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;
