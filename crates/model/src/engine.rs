@@ -18817,12 +18817,7 @@ mod w5c_tests {
         cfg.allow_oxq3p = false;
         e.set_fast_config_v2(cfg);
         assert!(!e.use_cpm_store(false, true));
-        e.cpm_decode = true;
-        assert!(e.use_cpm_store(false, false));
-        assert!(e.use_cpm_store(false, true));
         e.relax_delta = 0.;
-        assert!(!e.use_cpm_store(false, true));
-        assert!(!e.pruned_copy());
         {
             let _head = e.argmax_head_scope();
             assert!(e.replay_kind() == VerifyKind::FastReplay);
@@ -18831,6 +18826,12 @@ mod w5c_tests {
             e.set_fast_config_v2(cfg);
             assert!(e.replay_kind() == VerifyKind::Copy);
         }
+        e.cpm_decode = true;
+        assert!(e.use_cpm_store(false, false));
+        assert!(e.use_cpm_store(false, true));
+        e.relax_delta = 0.;
+        assert!(!e.use_cpm_store(false, true));
+        assert!(!e.pruned_copy());
         e.relax_delta = cfg.relax_delta;
         assert!(!e.use_cpm_store(true, true));
         assert!(!e.use_cpm_store(true, false));

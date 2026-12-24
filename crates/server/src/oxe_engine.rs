@@ -1747,19 +1747,13 @@ fn prefer_workspace_replay(
     replay && dense && pos < 256 && m2()
 }
 
-fn nanbeige_decode_config(
-    cfg: crate::engine::FastConfig,
-    m2: bool,
-) -> model::engine::FastModeV2Config {
+fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::FastModeV2Config {
     let cascade = cfg.loop1_cascade && !cfg.loop1_deferred;
     model::engine::FastModeV2Config {
         turbo_decode: cascade && cfg.turbo,
         fast_loop1_cascade: cascade,
         fast_vocab_cap: match cfg.fast_vocab_cap {
             0 if !cfg.turbo => 32_768,
-            // The narrower turbo draft loses useful candidates on M2 edits.
-            // Keep the target settings unchanged and retain custom budgets.
-            24_576 if m2 && cfg.turbo => 32_768,
             cap => cap,
         },
         ..model::engine::FastModeV2Config::strict()
@@ -3768,7 +3762,7 @@ impl Engine for OxeEngine {
         if let Some(cfg) = mode.config() {
             if let Some(driver) = self.dflash2.as_mut().filter(|d| d.short_dense_verify) {
                 driver.loop1_deferred = cfg.loop1_deferred;
-                self.configure_fast_mode_v2(nanbeige_decode_config(cfg, is_linux_m2()));
+                self.configure_fast_mode_v2(nanbeige_decode_config(cfg));
                 return;
             }
         }
@@ -5659,16 +5653,11 @@ HugePages_Total:       0
         ] {
             let mut expected = model::engine::FastModeV2Config::strict();
             expected.fast_vocab_cap = cap;
-            assert_eq!(nanbeige_decode_config(cfg, false), expected);
-            expected.fast_vocab_cap = 32_768;
-            assert_eq!(nanbeige_decode_config(cfg, true), expected);
-            let active = nanbeige_decode_config(
-                FastConfig {
-                    loop1_deferred: false,
-                    ..cfg
-                },
-                false,
-            );
+            assert_eq!(nanbeige_decode_config(cfg), expected);
+            let active = nanbeige_decode_config(FastConfig {
+                loop1_deferred: false,
+                ..cfg
+            });
             assert!(active.fast_loop1_cascade);
             assert_eq!(active.turbo_decode, cfg.turbo);
         }
