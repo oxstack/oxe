@@ -74,7 +74,9 @@ OXE_SYM(nemo_q8_\width):
     movk x5, #0x3f80, lsl #48
     dup v31.2d, x5
 1:
+.if \width >= 2
     prfm pldl1strm, [x0, #1024]
+.endif
     // Reconstruct four scale table entries directly from BF16 peaks.
     ldr d24, [x1], #8
     shll v24.4s, v24.4h, #16
@@ -84,11 +86,18 @@ OXE_SYM(nemo_q8_\width):
     fmul v29.2d, v29.2d, v31.2d
     fcvtn v24.2s, v28.2d
     fcvtn2 v24.4s, v29.2d
+.if \width >= 2
     ldnp q16, q17, [x0]
     ldnp q18, q19, [x0, #32]
     prfm pldl1strm, [x0, #1088]
     ldnp q20, q21, [x0, #64]
     ldnp q22, q23, [x0, #96]
+.else
+    ldp q16, q17, [x0]
+    ldp q18, q19, [x0, #32]
+    ldp q20, q21, [x0, #64]
+    ldp q22, q23, [x0, #96]
+.endif
     add x0, x0, #128
     accumulate x6, v0
 .if \width >= 2

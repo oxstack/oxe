@@ -68,7 +68,6 @@ VQ:
     fmla \acc, v18.4s, v22.4s
 .endm
 1:
-    prfm pldl1strm, [x0, #1024]
     ldrh w8, [x0], #2
     ldrb w9, [x0], #1
     orr w8, w8, w9, lsl #16

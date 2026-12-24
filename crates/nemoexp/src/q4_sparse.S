@@ -150,11 +150,11 @@ OXE_SYM(nemo_q4_sparse_cols_m1):
     cmp x2, #2
     b.lo 4f
     ldr x7, [x0]
-    prfm pldl1strm, [x7]
-    prfm pldl1strm, [x7, #192]
-    prfm pldl1strm, [x7, #448]
-    prfm pldl1strm, [x7, #960]
-    prfm pldl1strm, [x7, #1472]
+    prfm pldl1keep, [x7]
+    prfm pldl1keep, [x7, #192]
+    prfm pldl1keep, [x7, #448]
+    prfm pldl1keep, [x7, #960]
+    prfm pldl1keep, [x7, #1472]
 4:
     add x9, x6, x10
     mov x12, x3
@@ -264,7 +264,6 @@ OXE_FUNC_END(nemo_q4_sparse_cols_m1)
     ldr q3, [x6, x5]
 .if \is_hi == 0
     add x13, x6, x5
-    prfm pldl1strm, [x13, #1024]
 .endif
     lsl w16, w16, #16
     fmov s12, w16

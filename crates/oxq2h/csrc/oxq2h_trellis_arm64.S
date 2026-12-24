@@ -24,7 +24,6 @@ DOT:
     uxtl v7.8h, v7.8b
     uxtl v7.4s, v7.4h
 1:
-    prfm pldl1strm, [x0, #1024]
     ldrh w8, [x0], #2
     ldrb w9, [x0], #1
     orr w8, w8, w9, lsl #16

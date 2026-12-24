@@ -27,7 +27,6 @@ SY:
     .endr
 2:
     cbnz w5, 3f
-    prfm pldl1strm, [x0, #1024]
     ldr d0, [x0], #8
     ushr v1.8b, v0.8b, #4
     and v0.16b, v0.16b, v6.16b
@@ -36,7 +35,6 @@ SY:
     b 4f
 3:
     // Read exactly 24 bits, including at the end of the last row.
-    prfm pldl1strm, [x0, #1024]
     ldrh w8, [x0], #2
     ldrb w9, [x0], #1
     orr w8, w8, w9, lsl #16

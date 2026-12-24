@@ -1027,7 +1027,6 @@ OXE_SYM(\name):
     ldrh w25, [x3, x23, lsl #1]
     cbz w25, 5f
     madd x24, x23, x20, x1
-    prfm pldl1strm, [x24, #1024]
     mov w28, w25
 .if \ntiles >= 3
     dg_h_load_tile_scales 0
@@ -1075,7 +1074,6 @@ OXE_SYM(\name):
     ldrh w25, [x3, x23, lsl #1]
     cbz w25, 81f
     madd x24, x23, x20, x1
-    prfm pldl1strm, [x24, #1024]
     mov w28, w25
     dg_cold_tile 0, 50
 .if \ntiles >= 2

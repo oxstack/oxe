@@ -40,6 +40,26 @@ use quant_scalar as quant_block;
 
 #[test]
 fn block_transform_bits() {
+    for value in [
+        -0.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        500.0,
+        -500.0,
+    ] {
+        let b = [value; 16];
+        for (actual, expected) in rotate_block(b).into_iter().zip(crate::codec::had(b)) {
+            if expected.is_nan() {
+                assert!(actual.is_nan());
+            } else {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        for scale in [0.0, -0.0, 1.0] {
+            assert_eq!(quant_block(&b, scale), quant_scalar(&b, scale));
+        }
+    }
     for i in 0..257 {
         let b = std::array::from_fn(|j| ((i * 71 + j * 13) % 257) as f32 - 128.);
         assert_eq!(

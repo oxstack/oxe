@@ -4,7 +4,7 @@
 // x4,x5 = accumulator quads, x6,x7 = Q4 low/high bsum bytes.
 // v16..23 are the sub-block dots, v24..31 the scaled integer sums.
 .text
-.macro step next
+.macro step next, q80=0
     smmla v16.4s, v0.16b, v4.16b
     smmla v17.4s, v0.16b, v5.16b
     smmla v18.4s, v1.16b, v4.16b
@@ -18,8 +18,12 @@
     smmla v23.4s, v3.16b, v5.16b
 .if \next
     ldp q2, q3, [x1], #32
+.if \q80
+    ldp q4, q5, [x2], #32
+.else
     ldnp q4, q5, [x2]
     add x2, x2, #32
+.endif
 .endif
 .endm
 
@@ -153,14 +157,14 @@ OXE_SYM(oxe_wave11_q80):
     add x2, x2, #8
     fcvtl v6.4s, v6.4h
     fcvtl v7.4s, v7.4h
-    ldnp q4, q5, [x2]
-    add x2, x2, #32
+    // The scale header leaves the payload only 8-byte aligned.
+    ldp q4, q5, [x2], #32
     .irp i,16,17,18,19,20,21,22,23
         movi v\i\().4s, #0
     .endr
-    step 1
-    step 1
-    step 1
+    step 1, 1
+    step 1, 1
+    step 1, 1
     step 0
     ldur d4, [x2,#-136]
     fcvtl v4.4s, v4.4h
