@@ -492,6 +492,12 @@ fn read_events(
                 return serde_json::to_vec(&json!({"data":[item],"oxe":metadata}))
                     .map_err(|e| e.to_string());
             }
+            Some("error") => {
+                return Err(event["error"]["message"]
+                    .as_str()
+                    .unwrap_or("image inference failed")
+                    .to_owned())
+            }
             Some("oxe.image.progress") => {}
             _ => return Err("image stream failed".into()),
         }

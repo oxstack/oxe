@@ -330,7 +330,12 @@ pub fn image(args: &[String]) -> Result<(), String> {
                     }
                     return std::fs::write(output.ok_or(usage)?, png).map_err(|e| e.to_string());
                 }
-                Some("error") => return Err("image inference failed".into()),
+                Some("error") => {
+                    return Err(event["error"]["message"]
+                        .as_str()
+                        .unwrap_or("image inference failed")
+                        .to_owned())
+                }
                 _ => {}
             }
         }

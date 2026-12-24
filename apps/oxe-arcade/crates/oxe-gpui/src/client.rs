@@ -379,7 +379,13 @@ fn image_stream(reader: impl Read, tx: &Sender<Event>) -> Result<Json> {
                 tx.send_blocking(Event::Preview(bytes))?;
             }
             Some("image_generation.completed" | "image_edit.completed") => return Ok(event),
-            Some("error") => return Err("Image inference failed".into()),
+            Some("error") => {
+                return Err(event["error"]["message"]
+                    .as_str()
+                    .unwrap_or("image inference failed")
+                    .to_owned()
+                    .into());
+            }
             _ => {}
         }
     }
@@ -399,6 +405,13 @@ fn image_progress() {
         assert!(matches!(rx.try_recv(), Ok(Event::Denoising(2, 8))));
         assert!(rx.is_empty());
     }
+    let failed = br#"data: {"type":"error","error":{"message":"tile decode failed"}}
+
+"#;
+    assert_eq!(
+        image_stream(&failed[..], &tx).unwrap_err().to_string(),
+        "tile decode failed"
+    );
     assert!(image_stream(&[][..], &tx).is_err())
 }
 pub fn generation_agent() -> ureq::Agent {
