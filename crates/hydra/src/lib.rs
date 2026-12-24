@@ -296,3 +296,75 @@ fn turbo_cut_and_full_width() {
         );
     }
 }
+
+/// Online latency regression per layer. A single observed width cannot
+/// distinguish fixed cost from marginal cost.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct LayerCost {
+    n: u64,
+    width: f64,
+    us: f64,
+    variance: f64,
+    covariance: f64,
+}
+impl LayerCost {
+    pub fn observe(&mut self, width: usize, elapsed: std::time::Duration) {
+        let x = width as f64;
+        let y = elapsed.as_secs_f64() * 1e6;
+        self.n += 1;
+        let dx = x - self.width;
+        self.width += dx / self.n as f64;
+        self.us += (y - self.us) / self.n as f64;
+        self.variance += dx * (x - self.width);
+        self.covariance += dx * (y - self.us);
+    }
+    pub fn marginal_us(&self) -> Option<f64> {
+        (self.variance > 0.).then(|| (self.covariance / self.variance).max(0.))
+    }
+    pub fn samples(&self) -> u64 {
+        self.n
+    }
+}
+#[test]
+fn marginal_excludes_fixed_cost() {
+    let mut c = LayerCost::default();
+    for width in [1, 1, 4, 2] {
+        c.observe(
+            width,
+            std::time::Duration::from_micros(12 + 5 * width as u64),
+        );
+    }
+    assert!((c.marginal_us().unwrap() - 5.).abs() < 1e-9)
+}
+
+/// Request-local exact copy evidence. Each eight consecutive verified
+/// draft tokens earns one wider window. A rejected candidate loses both.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct CopyRamp(u8);
+impl CopyRamp {
+    pub fn width(self) -> usize {
+        16usize << (self.0 / 8)
+    }
+    pub fn observe(&mut self, proposed: usize, accepted: usize) {
+        self.0 = if proposed != 0 && proposed == accepted {
+            self.0.saturating_add(accepted.min(8) as u8).min(16)
+        } else {
+            0
+        };
+    }
+}
+#[test]
+fn turbo_copy_streak() {
+    let mut r = CopyRamp::default();
+    for (n, a, w) in [
+        (7, 7, 16),
+        (1, 1, 32),
+        (31, 31, 64),
+        (63, 62, 16),
+        (15, 15, 32),
+        (16, 0, 16),
+    ] {
+        r.observe(n, a);
+        assert_eq!(r.width(), w);
+    }
+}

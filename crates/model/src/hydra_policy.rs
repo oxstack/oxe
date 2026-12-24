@@ -67,7 +67,16 @@ impl HydraController {
         best
     }
 
+    #[cfg(test)]
     pub fn depth(&self, cost: &SpecCostModel, max_k: usize) -> usize {
+        self.calibrated_depth(cost, max_k, None)
+    }
+    pub fn calibrated_depth(
+        &self,
+        cost: &SpecCostModel,
+        max_k: usize,
+        marginal_us: Option<f64>,
+    ) -> usize {
         if !cost.is_moe() || self.full || self.trials[0] < 4 || max_k >= N {
             return max_k;
         }
@@ -90,6 +99,12 @@ impl HydraController {
             // predict_verify_ms already prices the unique expert union for
             // sparse widths. Never charge it twice on measured widths.
             *width = 1000. * (cost.draft_ms + cost.predict_verify_ms(k + 1));
+            if let Some(slope) = marginal_us.filter(|_| !cost.measured_width(k + 1)) {
+                // Blend two estimates of the same incremental work. The
+                // measured width always wins once it has been observed.
+                let measured = 1000. * (cost.draft_ms + cost.plain_verify_ms()) + slope * k as f64;
+                *width = (*width + measured) * 0.5;
+            }
         }
         self.best(&curve, max_k)
     }

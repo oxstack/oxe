@@ -546,3 +546,5 @@ fn profile_tags_and_splits() {
         }
     }
 }
+mod quality;
+pub use quality::{layer_kl, Quality};

@@ -1,11 +1,27 @@
 #![cfg(all(target_arch = "aarch64", forge_asm))]
 use kernels_sys::{ffi, forge, gemv_lanes_raw, quantize_act, QType};
 #[test]
-#[ignore = "run in a fresh process with OXE_FORGE_KERNELS=on"]
+#[ignore = "run in a fresh process with OXE_FORGE_DISPATCH=on"]
 fn production_shapes() {
+    assert_eq!(std::env::var("OXE_FORBID_FALLBACK").as_deref(), Ok("1"));
     for ty in [QType::Q4K, QType::Q6K, QType::Q8_0] {
-        for n in [512, 1024, 2048, 4096, 8192, 10240] {
-            let k = if n == 10240 { 2560 } else { 2048 };
+        for (k, n) in [
+            // Qwen4 experts and MiniCPM5 attention and shared projections.
+            (2048, 512),
+            (2048, 1024),
+            (2048, 2048),
+            (2048, 4096),
+            (2048, 8192),
+            // Nanbeige gate projections.
+            (2560, 10240),
+            (3072, 10752),
+            (512, 512),
+            (3072, 512),
+            (4096, 512),
+            (6144, 512),
+            (8192, 512),
+            (10752, 512),
+        ] {
             let mut weights = vec![0u8; n * ty.row_bytes(k)];
             for (i, block) in weights.chunks_exact_mut(ty.block_x_bytes()).enumerate() {
                 for (j, b) in block.iter_mut().enumerate() {
@@ -41,7 +57,63 @@ fn production_shapes() {
                     )
                 }
             }
+            let mut expert = vec![f32::NAN; n];
+            // SAFETY: complete expert panel and one packed activation.
+            unsafe {
+                kernels_sys::gemv_expert_1lane_raw(
+                    ty,
+                    k,
+                    expert.as_mut_ptr(),
+                    weights.as_ptr(),
+                    acts[0].as_ptr(),
+                    n,
+                );
+            }
+            assert!(expert
+                .iter()
+                .zip(&gold[0])
+                .all(|(x, y)| x.to_bits() == y.to_bits()));
             let a: Vec<_> = acts.iter().map(|v| v.as_ptr()).collect();
+            let mut packed = vec![0; 4 * acts[0].len()];
+            let stride = n + 8;
+            let mut reference = vec![0.; 4 * stride];
+            let mut got = reference.clone();
+            let kernel = match ty {
+                QType::Q4K => ffi::ggml_gemm_q4_K_8x8_q8_K,
+                QType::Q6K => ffi::ggml_gemm_q6_K_8x8_q8_K,
+                _ => ffi::ggml_gemm_q8_0_4x8_q8_0,
+            };
+            // SAFETY: four complete rows, packed weights and padded output stride.
+            unsafe {
+                kernels_sys::interleave_rows4_raw(
+                    ty.act(),
+                    a[..4].try_into().unwrap(),
+                    packed.as_mut_ptr(),
+                    k,
+                );
+                kernel(
+                    k as i32,
+                    reference.as_mut_ptr(),
+                    stride,
+                    weights.as_ptr(),
+                    packed.as_ptr(),
+                    4,
+                    n as i32,
+                );
+                kernels_sys::gemm_raw(
+                    ty,
+                    k,
+                    got.as_mut_ptr(),
+                    stride,
+                    weights.as_ptr(),
+                    packed.as_ptr(),
+                    4,
+                    n,
+                );
+            }
+            for (u, v) in got.iter().zip(&reference) {
+                assert_eq!(u.to_bits(), v.to_bits(), "gemm {ty:?} k={k} n={n}");
+            }
             for m in 1..=8 {
                 let mut got = vec![vec![f32::NAN; n]; m];
                 let y: Vec<_> = got.iter_mut().map(|v| v.as_mut_ptr()).collect();
@@ -53,7 +125,9 @@ fn production_shapes() {
             }
         }
     }
-    assert_eq!(forge::counters(), [216, 216, 216, 0, 0, 0, 0]);
+    assert_eq!(forge::counters(), [533, 533, 533, 0, 0, 0, 0]);
+    assert_eq!(forge::forge_hits(), 1599);
+    assert_eq!(forge::forge_fallbacks(), 0);
     // A scheduler can split a projection into smaller ranges. Make that visible.
     let ty = QType::Q8_0;
     let weights = vec![0; 256 * ty.row_bytes(2048)];
@@ -71,5 +145,5 @@ fn production_shapes() {
         );
     }
     assert_eq!(out, [0.; 256]);
-    assert_eq!(forge::counters(), [216, 216, 216, 0, 0, 0, 1]);
+    assert_eq!(forge::counters(), [533, 533, 534, 0, 0, 0, 0]);
 }

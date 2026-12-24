@@ -73,9 +73,24 @@ fn main() {
         if darwin || cc::Build::new().cpp(true).get_compiler().is_like_clang() {
             compiler.arg("-ffp-contract=off");
         }
-        oxe_forge::production::emit(&root, &out, compiler, darwin);
+        println!("cargo:rerun-if-env-changed=OXE_FORGE_PROFILE");
+        let apple = match std::env::var("OXE_FORGE_PROFILE").as_deref() {
+            Ok("apple") => true,
+            Ok("oryon") => false,
+            Err(_) => darwin,
+            _ => panic!("invalid Forge profile"),
+        };
+        println!("cargo:rustc-env=FORGE_APPLE={apple}");
+        let mut mm = cc::Build::new().cpp(true).get_compiler().to_command();
+        mm.arg(arch);
+        if darwin || cc::Build::new().cpp(true).get_compiler().is_like_clang() {
+            mm.arg("-ffp-contract=off");
+        }
+        oxe_forge::production::emit_gemm(&root, &out, mm);
+        oxe_forge::production::emit(&root, &out, compiler, apple, darwin);
         cc::Build::new()
-            .flag("-march=armv8.2-a+dotprod")
+            .flag(arch)
+            .file(out.join("forge_mm.S"))
             .file(out.join("forge.S"))
             .file(out.join("dense.S"))
             .compile("oxe_forge");

@@ -19,6 +19,7 @@ npu-device = ["npu-prefill", "oxn/device"]
 testkit = []
 
 [dependencies]
+oxe-silicon-abi = { path = "../oxe-silicon-abi" }
 oxez = { path = "../oxez" }
 tempfile = "3"
 hydra = { path = "../hydra" }
@@ -42,6 +43,7 @@ oxn = { path = "../oxn" }
 flate2 = "1"
 
 [dev-dependencies]
+oxe-speculator = {path="../oxe-speculator"}
 tokenizer = { path = "../tokenizer" }
 
 [[example]]

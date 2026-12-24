@@ -136,6 +136,12 @@ pub fn layer_count(path: &Path) -> Result<usize> {
         .ok_or("invalid layer count")? as usize)
 }
 impl ModelStage {
+    pub fn hidden_width(&self) -> usize {
+        self.width
+    }
+    pub fn single_pass(&self) -> bool {
+        self.passes == 1
+    }
     pub fn open(path: &Path, layers: Range<usize>, greedy: bool) -> Result<Self> {
         Self::open_with_context(path, layers, greedy, CONTEXT)
     }

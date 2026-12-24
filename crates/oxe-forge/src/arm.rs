@@ -2,6 +2,7 @@
 //! f32 scale, f32 exact signed sum). x1 points to column-pair-major W,
 //! each group containing two 32-byte Q8 or 16-byte Q4 columns (low
 //! nibbles first), f32 scale[2], f32 min[2]. x2 row-major Y, x3 bias.
+//! Q6 uses signed expanded bytes and four i16 subscales instead of minima.
 //! Packed scales absorb the GGUF Q4_K six-bit subscale and super-scale.
 use super::*;
 use std::fmt::Write;
@@ -21,6 +22,7 @@ _oxe_tile:
 #else
 .text
 .globl oxe_tile
+.type oxe_tile,%function
 oxe_tile:
 #endif
 "#,
@@ -60,7 +62,26 @@ oxe_tile:
         }
         for r in (0..p.mr).step_by(if p.op == Op::Smmla { 2 } else { 1 }) {
             a.push_str("ldnp q4,q5,[x5]\nmovi v18.4s,#0\n");
-            if p.op == Op::Sdot {
+            if s.quant == QuantFmt::Q6K {
+                // Fold the two signed 16-value subscales into each integer dot
+                // before the sole FP32 conversion. v17 holds [a0,a1,b0,b1].
+                a.push_str(
+                    "movi v19.4s,#0
+movi v6.4s,#0
+movi v7.4s,#0
+sdot v18.4s,v4.16b,v0.16b
+sdot v19.4s,v5.16b,v1.16b
+sdot v6.4s,v4.16b,v2.16b
+sdot v7.4s,v5.16b,v3.16b
+addp v18.4s,v18.4s,v19.4s
+addp v6.4s,v6.4s,v7.4s
+addp v18.4s,v18.4s,v6.4s
+sshll v19.4s,v17.4h,#0
+mul v18.4s,v18.4s,v19.4s
+addp v18.4s,v18.4s,v18.4s
+",
+                );
+            } else if p.op == Op::Sdot {
                 a.push_str(
                     "movi v19.4s,#0
 sdot v18.4s,v4.16b,v0.16b
@@ -133,6 +154,10 @@ addp v18.4s,v18.4s,v18.4s
         writeln!(a, "str d{i},[x5]\nadd x5,x5,x7").unwrap()
     }
     a.push_str("add x2,x2,#8\nsubs x4,x4,#1\nb.ne 1b\nret\n");
+    a.push_str("#ifndef __APPLE__\n.size oxe_tile,.-oxe_tile\n.section .note.GNU-stack,\"\",%progbits\n.text\n#endif\n");
+    if s.target == SiliconTarget::AppleM2Avalanche {
+        a = a.replace("ldnp ", "ldp ").replace("pldl1strm", "pldl1keep");
+    }
     check_registers(&a, p.registers)?;
     Ok((a, p))
 }

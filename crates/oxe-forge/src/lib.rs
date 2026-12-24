@@ -148,7 +148,8 @@ pub fn synthesize(s: KernelSpec) -> Result<Schedule, &'static str> {
     let groups = s.k / 32;
     let (op, mr, nr, unroll, prefetch, registers, limit) = match s.target {
         AppleM2Avalanche | SnapdragonOryon => {
-            if !matches!(s.quant, QuantFmt::Q4K | QuantFmt::Q8_0)
+            if !matches!(s.quant, QuantFmt::Q4K | QuantFmt::Q6K | QuantFmt::Q8_0)
+                || (s.quant == QuantFmt::Q6K && !s.k.is_multiple_of(256))
                 || s.m > 8
                 || !s.n.is_multiple_of(2)
                 || !s.k.is_multiple_of(32)
@@ -165,12 +166,16 @@ pub fn synthesize(s: KernelSpec) -> Result<Schedule, &'static str> {
             } else {
                 (1, 2, 4, 4)
             };
-            let op = if dot > mma { Op::Sdot } else { Op::Smmla };
+            let op = if dot > mma || s.quant == QuantFmt::Q6K {
+                Op::Sdot
+            } else {
+                Op::Smmla
+            };
             let scratch = if op == Op::Sdot { 12 } else { 16 };
             let mr = s.m.min(24 - scratch);
             let unroll = [4, 2, 1]
                 .into_iter()
-                .find(|&u| u <= cap && groups.is_multiple_of(u) && u * mr <= 16)
+                .find(|&u| u <= cap && groups.is_multiple_of(u))
                 .unwrap();
             let bytes = if s.quant == QuantFmt::Q4K { 48 } else { 80 };
             (op, mr, 2, unroll, bytes * lookahead, scratch + mr, 32)

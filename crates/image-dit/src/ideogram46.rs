@@ -680,6 +680,12 @@ pub struct Cache {
     pub last_relative_l1: f32,
 }
 impl Cache {
+    /// Preserve conditioning and original rotary positions through the RAS compact pass.
+    pub fn edit_regions(&mut self, mask: &[bool]) {
+        self.active.clear();
+        self.active.extend_from_slice(mask);
+    }
+
     pub fn with_linear_predictor() -> Self {
         Self {
             short_schedule: true,

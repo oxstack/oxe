@@ -2239,6 +2239,8 @@ dependencies = [
  "oxe-ane",
  "oxe-gpu",
  "oxe-safetensors",
+ "oxe-silicon-abi",
+ "oxe-speculator",
  "oxe-tq4",
  "oxez",
  "oxn",
@@ -2768,6 +2770,7 @@ dependencies = [
  "oxe-core",
  "oxe-mesh",
  "oxe-metal",
+ "oxe-speculator",
  "oxe-supervisor",
  "oxez",
  "oxn",
@@ -2890,6 +2893,7 @@ version = "0.9.9"
 dependencies = [
  "cc",
  "kernels-sys",
+ "sched",
 ]
 
 [[package]]
@@ -3757,6 +3761,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "image-flow",
  "libc",
  "model",
@@ -3767,6 +3772,7 @@ dependencies = [
  "oxe-ir",
  "oxe-mesh",
  "oxe-metal",
+ "oxe-speculator",
  "oxe-supervisor",
  "oxn",
  "oxw",

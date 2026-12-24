@@ -1993,6 +1993,8 @@ pub struct Engine<'a> {
     /// Optional explicit override for DualPipe (`OXE_DUAL_MICROBATCH`) used by tests.
     #[cfg(feature = "npu-prefill")]
     dual_microbatch: Option<bool>,
+    #[cfg(feature = "npu-prefill")]
+    hetero_prefill: bool,
     /// DEC-PB: step [3] kernel of the tiled f16 decode / verify attention (bit-identical)
     attn_out: AttnOut,
     /// T=1 `AttnCore + AttnOut` fusion (`OXE_ATTN_OUT_FUSED=1|0`, default ON): merges attention
@@ -2097,6 +2099,7 @@ pub struct Engine<'a> {
     duo_mask: Option<long_ctx::DuoAttentionMask>,
     /// Lazy page bounds for sparse fast KV8 attention or opt-in F16 self-drafts.
     quest_index: RwLock<Option<long_ctx::QuestEngineIndex>>,
+    quest_sync_count: AtomicUsize,
     quest_synced_pos: AtomicUsize,
     quest_dirty_from: AtomicUsize,
     /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
@@ -2104,6 +2107,8 @@ pub struct Engine<'a> {
     mtp: Option<MtpRt<'a>>,
     #[cfg(feature = "npu-device")]
     cpm5_draft: Option<cpm5_vdraft::Draft>,
+    calibration: Option<std::sync::Mutex<Vec<hydra::LayerCost>>>,
+    moments: Option<std::sync::Mutex<Vec<oxq2h_cpm5::Moments>>>,
     hidden_tap: HiddenTap,
     conv_len_all: usize,
     ssm_len_all: usize,
@@ -3266,6 +3271,8 @@ impl<'a> Engine<'a> {
                 .unwrap_or(true),
             #[cfg(feature = "npu-prefill")]
             dual_microbatch: None,
+            #[cfg(feature = "npu-prefill")]
+            hetero_prefill: std::env::var("OXE_HETERO_PREFILL").as_deref() == Ok("on"),
             attn_out: match std::env::var("OXE_ATTN_OUT") {
                 Ok(_) => AttnOut::from_env(),
                 Err(_) if d.arch == "nanbeige" && !kv.packed_v() => {
@@ -3364,6 +3371,7 @@ impl<'a> Engine<'a> {
             fast_vocab_cap: 0,
             duo_mask: long_ctx::DuoAttentionMask::from_env(n_att, d.n_head_kv),
             quest_index: RwLock::new(None),
+            quest_sync_count: AtomicUsize::new(0),
             quest_synced_pos: AtomicUsize::new(0),
             quest_dirty_from: AtomicUsize::new(usize::MAX),
             cand_val: std::array::from_fn(|_| {
@@ -3372,6 +3380,8 @@ impl<'a> Engine<'a> {
             mtp,
             #[cfg(feature = "npu-device")]
             cpm5_draft: None,
+            calibration: None,
+            moments: None,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
             conv_len_all: n_rec * conv_len,
             ssm_len_all: n_rec * ssm_len,
@@ -3723,6 +3733,11 @@ impl<'a> Engine<'a> {
             });
         }
         self.quest_synced_pos.store(pos, Release);
+        self.quest_sync_count.fetch_add(1, Relaxed);
+    }
+
+    pub fn quest_sync_count(&self) -> usize {
+        self.quest_sync_count.load(Relaxed)
     }
 
     /// Set the packed 2-bit per-token lock tier table (4 tokens/byte, 64 KiB for 256K vocab):
@@ -6261,6 +6276,56 @@ impl<'a> Engine<'a> {
         self.ws
     }
 
+    /// Whether this engine can host exclusive `OXS2` L8/L10 advisory taps.
+    /// Fixed-tap resident backends (such as MiniCPM5 Metal) must be rejected.
+    pub fn supports_advisory_taps(&self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            return false;
+        }
+        self.plan.desc.n_layer > 10 && self.hidden_tap_layers().is_empty()
+    }
+
+    pub fn enable_calibration(&mut self) {
+        self.calibration = Some(std::sync::Mutex::new(vec![
+            hydra::LayerCost::default();
+            self.plan.desc.n_layer
+        ]));
+    }
+    pub(crate) fn hydra_slope_us(&self) -> Option<f64> {
+        let layers = self
+            .calibration
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        layers
+            .iter()
+            .map(|c| {
+                if c.samples() >= 8 {
+                    c.marginal_us()
+                } else {
+                    None
+                }
+            })
+            .sum()
+    }
+    pub fn layer_costs(&self) -> Option<Vec<hydra::LayerCost>> {
+        self.calibration
+            .as_ref()
+            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+    pub fn prefetch_forecast(&self, layer: usize, ids: &[u16]) {
+        #[cfg(target_os = "linux")]
+        if layer < self.plan.desc.n_layer
+            && matches!(self.layer(layer).ffn, crate::plan::Ffn::Moe(_))
+        {
+            for &id in ids {
+                self.hint_routed_expert(layer, id as usize);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (layer, ids);
+    }
     /// Configure the optional multi-layer hidden-state tap (0-based post-layer residual `x2`
     /// indices, in output concatenation order). On looped transformers (`num_loops >= 2`, e.g.
     /// `Arch::Nanbeige`), indices are unrolled layer indices `loop_idx * n_blocks + block_idx`
@@ -7501,7 +7566,7 @@ impl<'a> Engine<'a> {
             self.verifying_on_npu
                 .store(self.verify_on_npu(&run), Relaxed);
             pool.run_job(&|ctx| {
-                self.thread_run::<true>(
+                self.thread_run::<true, false>(
                     ctx,
                     &run,
                     input,
@@ -8483,8 +8548,16 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")]
         self.verifying_on_npu
             .store(copy_pf.is_some() || self.verify_on_npu(run), Relaxed);
+        // Select once per dispatch. The default phase loop has no clock,
+        // lock or per-phase calibration branch.
+        let execute = if self.calibration.is_some() {
+            Self::thread_run::<false, true>
+        } else {
+            Self::thread_run::<false, false>
+        };
         pool.run_job(&|ctx: &mut Ctx| {
-            self.thread_run::<false>(
+            execute(
+                self,
                 ctx,
                 run,
                 &[],
@@ -8546,7 +8619,7 @@ impl<'a> Engine<'a> {
                 .is_some_and(|p| p.resident_copy_ready(self.plan.desc.n_expert))
     }
 
-    fn thread_run<const SHARD: bool>(
+    fn thread_run<const SHARD: bool, const CALIBRATE: bool>(
         &self,
         ctx: &mut Ctx,
         run: &Run,
@@ -8582,6 +8655,26 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
+        let mut calibration = self
+            .calibration
+            .as_ref()
+            .filter(|_| {
+                CALIBRATE
+                    && tid == 0
+                    && !SHARD
+                    && !run.mtp
+                    && run.head_mask != 0
+                    && run.start_at_layer.is_none()
+                    && run.stop_after_layer.is_none()
+            })
+            .map(|_| {
+                (
+                    Vec::<(usize, usize, std::time::Duration)>::with_capacity(
+                        self.plan.desc.n_layer,
+                    ),
+                    None::<(usize, usize, std::time::Instant)>,
+                )
+            });
         let started = observer.map(|_| ticks()).unwrap_or_default();
         let sample = observer.is_some() && all[0].prof.tokens.is_multiple_of(32);
         let mut spans = sample.then(Prof::default);
@@ -8656,6 +8749,16 @@ impl<'a> Engine<'a> {
                 }
             }
             let tss = &mut all[..active];
+            if let Some((samples, last)) = &mut calibration {
+                if last.is_none_or(|(l, _, _)| l != phase.layer) || phase.kind == PhaseKind::Head {
+                    if let Some((layer, width, start)) = last.take() {
+                        samples.push((layer, width, start.elapsed()));
+                    }
+                    if phase.kind != PhaseKind::Head {
+                        *last = Some((phase.layer, active, std::time::Instant::now()));
+                    }
+                }
+            }
             let t0 = if prof || sample { ticks() } else { 0 };
             let w = &phase.work[tid];
             let l = phase.layer;
@@ -9016,6 +9119,19 @@ impl<'a> Engine<'a> {
                 s.phase_wait[k] += ticks() - t1;
             } else if phase.barrier_after {
                 ctx.barrier();
+            }
+        }
+        if let Some((mut samples, last)) = calibration {
+            if let Some((layer, width, start)) = last {
+                samples.push((layer, width, start.elapsed()));
+            }
+            if let Some(lock) = &self.calibration {
+                let mut costs = lock.lock().unwrap_or_else(|e| e.into_inner());
+                for (layer, width, dur) in samples {
+                    if let Some(c) = costs.get_mut(layer) {
+                        c.observe(width, dur);
+                    }
+                }
             }
         }
         if let Some(record) = observer {
@@ -9467,6 +9583,17 @@ impl<'a> Engine<'a> {
         } else {
             1
         };
+        // Prefer the generated packed kernel before delta and sidecar shortcuts.
+        // Keep alternate weight layouts and partial panels on their own paths.
+        if vl && kernels_sys::forge::enabled() && n<=vl_max && !rows.is_empty()
+            && matches!(w.qtype(),QType::Q4K|QType::Q6K|QType::Q8_0)
+            && rows.len().is_multiple_of(w.qtype().nr())
+            // SAFETY: as in the full-width path below, each output owns a
+            // complete row range and each activation covers K columns.
+            && unsafe{kernels_sys::gemv_lanes_raw(w.qtype(),w.k,&outs[..n],w.rows_ptr(e,rows.start),&acts[..n],rows.len())}
+        {
+            return;
+        }
         // Only compare siblings of this projection (same layer, expert and rows).
         // SAFETY: same input/output contract as the lane GEMV immediately below.
         if self.exact_delta
@@ -14055,8 +14182,7 @@ impl<'a> Engine<'a> {
         users: &[(usize, usize)],
         store: Option<&oxq2h_cpm5::Store>,
     ) {
-        if let Some(store) = store {
-            let expert = store.expert(l, e);
+        if let Some(expert) = store.and_then(|s| s.expert(l, e)) {
             let mut input = std::mem::take(&mut tss[0].cpm_input);
             for group in users.chunks(8) {
                 input.clear();
@@ -14489,6 +14615,14 @@ impl<'a> Engine<'a> {
         let nt = ctx.nthreads;
         let width = self.route_run(tss, l, run, tid);
         let tss = &mut tss[..width];
+        if let Some(capture) = &self.moments {
+            if tid == 0 && (1..=27).contains(&l) {
+                let mut layers = capture.lock().unwrap();
+                for ts in tss.iter() {
+                    layers[l - 1].observe(ts, ne);
+                }
+            }
+        }
         if tid == 0 {
             if let Some(ms) = run.multi_slot {
                 ms.observe_routes(tss, l);

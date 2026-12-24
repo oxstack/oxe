@@ -48,7 +48,19 @@ struct Handoff {
     depth: usize,
 }
 
+mod advisory;
+impl OxeEngine {
+    pub fn quest_sync_count(&self) -> usize {
+        self.eng.quest_sync_count()
+    }
+    pub fn hydra_marginals(&self) -> Option<Vec<Option<f64>>> {
+        self.eng
+            .layer_costs()
+            .map(|layers| layers.iter().map(|c| c.marginal_us()).collect())
+    }
+}
 pub struct OxeEngine {
+    advisory: Option<Box<advisory::Live>>,
     #[cfg(test)]
     pub(crate) http_states: Option<std::collections::BTreeMap<u64, Vec<u8>>>,
     eng: Core<'static>,
@@ -94,6 +106,9 @@ pub struct OxeEngine {
     lexicon: crate::workspace_sam::Lexicon,
     /// Lightweight tokenizer-derived indentation mapper for warm code-edit copy re-anchoring.
     indent_table: model::dflash::IndentReanchorTable,
+    /// Evidence from contiguous exact matches in this turbo request.
+    turbo_copy: Option<model::CopyRamp>,
+    copy_budget: usize,
     /// Row budget for greedy Nanbeige workspace copies, zero for strict.
     copy_rows: usize,
     /// End of a fully accepted workspace burst in this request.
@@ -838,7 +853,10 @@ impl OxeEngine {
             }
             core
         };
+        let mut eng = eng;
+        let advisory = advisory::Live::open(model, &mut eng)?;
         Ok(OxeEngine {
+            advisory,
             #[cfg(test)]
             http_states: None,
             n_vocab: plan.desc.n_vocab,
@@ -877,6 +895,8 @@ impl OxeEngine {
             ws_commit_taps: Vec::new(),
             lexicon,
             indent_table,
+            turbo_copy: None,
+            copy_budget: 64,
             copy_rows: 0,
             copy_end: None,
             copy_horizon: Default::default(),
@@ -1732,7 +1752,13 @@ impl OxeEngine {
         triple: Option<&[u32]>,
         deferred: &mut Option<(model::dflash::LinearCopySource, usize)>,
     ) -> bool {
-        if triple.is_none() && self.sam_scope.is_none() {
+        let live_turbo = greedy
+            && self.turbo_copy.is_some()
+            && self
+                .dflash2
+                .as_ref()
+                .is_some_and(|d| d.short_dense_verify && !d.horizon);
+        if triple.is_none() && self.sam_scope.is_none() && !live_turbo {
             return false;
         }
         let p = self.eng.pos();
@@ -1934,13 +1960,20 @@ impl OxeEngine {
                 && triple.is_none();
             if !locked {
                 self.copy_horizon = Default::default();
+                if let Some(r) = &mut self.turbo_copy {
+                    *r = Default::default();
+                }
             }
+            let width = self.turbo_copy.map_or_else(
+                || self.copy_horizon.width(),
+                |r| r.width().min(self.copy_budget),
+            );
             let rows = self
                 .copy_rows
                 .min(self.eng.n_ctx.saturating_sub(p))
-                .min(self.copy_horizon.width());
+                .min(width);
             let sam_k_max = if ramp {
-                sam_k_max.min(self.copy_horizon.width() - 1)
+                sam_k_max.min(rows.saturating_sub(1))
             } else {
                 sam_k_max
             };
@@ -1950,15 +1983,30 @@ impl OxeEngine {
                 && d.sam.len() == p
                 && rows > 16
                 && cfg!(target_os = "linux");
-            let burst =
-                wide && wide_workspace_copy(
+            let live = if ramp && live_turbo && d.sam.len() == p {
+                d.sam.try_draft_with_match_len(
+                    token,
+                    live_min_match,
+                    4,
+                    if wide { rows - 1 } else { sam_k_max },
+                    &mut self.ws_sam_draft_buf,
+                )
+            } else {
+                None
+            };
+            let burst = live.is_none()
+                && wide
+                && wide_workspace_copy(
                     d.sam.tokens(),
                     self.sam_scope.as_ref(),
                     token,
                     rows - 1,
                     &mut self.ws_sam_draft_buf,
-                ) && self.ws_sam_draft_buf.len() >= 16;
-            let Some((copy_src, match_len)) = (if burst {
+                )
+                && self.ws_sam_draft_buf.len() >= 16;
+            let Some((copy_src, match_len)) = (if let Some(len) = live {
+                Some((model::dflash::LinearCopySource::LiveSam, len))
+            } else if burst {
                 Some((model::dflash::LinearCopySource::WorkspaceSam, 32))
             } else if let Some(block) = triple {
                 if sam_k_max < block.len() - 1 {
@@ -2123,7 +2171,11 @@ impl OxeEngine {
             s.verify_s += (t2 - t1).as_secs_f64();
             s.inject_s += (t3 - t2).as_secs_f64();
             if ramp {
-                self.copy_horizon.observe(n, a);
+                if let Some(r) = &mut self.turbo_copy {
+                    r.observe(k, a);
+                } else {
+                    self.copy_horizon.observe(n, a);
+                }
                 self.copy_end = Some(p + a + 1);
             }
             self.ws_last_step = Some((p, a + 1));
@@ -3583,13 +3635,25 @@ impl Engine for OxeEngine {
             d.tree_budget = Default::default();
         }
         self.copy_end = None;
+        self.turbo_copy = None;
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
+    fn set_copy_budget(&mut self, rows: usize) {
+        self.copy_budget = rows.clamp(1, 64);
+    }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
+        if request.is_turbo() {
+            self.turbo_copy.get_or_insert_default();
+        } else {
+            self.turbo_copy = None;
+        }
         self.copy_rows = if request.is_fast() { 64 } else { 0 };
         let mode = if copy { FastMode::Strict } else { request };
         self.set_decode_mode(mode);
+        if let Some(a) = &mut self.advisory {
+            a.calibrate(mode.is_turbo());
+        }
         if mode.is_fast() {
             if let Err(e) = self.eng.start_cpm_decode() {
                 self.set_fast_mode(FastMode::Strict);
@@ -3609,70 +3673,13 @@ impl Engine for OxeEngine {
                 return;
             }
         }
-        self.set_fast_mode(mode);
+        self.set_fast_mode_inner(mode);
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
-        if !mode.is_fast() && std::env::var_os("OXE_DSPARK_LOG").is_some() {
-            if let Some(d) = &self.dspark {
-                eprintln!(
-                    "DSpark totals: passes={} drafted={} accepted={}",
-                    d.stats.steps, d.stats.drafted, d.stats.accepted
-                );
-            }
+        if !mode.is_fast() {
+            self.clear_copy_state();
         }
-        if let Some(driver) = &mut self.dflash2 {
-            driver.loop1_deferred = mode.config().is_some_and(|cfg| cfg.loop1_deferred);
-        }
-        match mode {
-            FastMode::Strict => {
-                self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
-            }
-            FastMode::NearLossless(cfg) => {
-                let caller_moe_min_k = cfg.moe_min_k;
-                let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
-                let fixed = !cfg.turbo && self.fixed_dspark_target();
-                if fixed {
-                    // A relaxed edge before the first SAM match would make a
-                    // later exact replay depend on which proposals were used.
-                    cfg.relax_delta = 0.;
-                    cfg.moe_min_k = cfg.moe_min_k.max(14);
-                    cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.025);
-                    cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.025);
-                }
-                let mut v2 = if cfg.turbo {
-                    model::engine::FastModeV2Config::turbo()
-                } else {
-                    model::engine::FastModeV2Config::fast()
-                };
-                v2.relax_delta = cfg.relax_delta;
-                v2.gap_lock = cfg.gap_lock;
-                v2.moe_prune_tau = cfg.moe_prune_tau;
-                v2.moe_tau_solo = cfg.moe_prune_tau_solo;
-                if cfg.moe_min_k > 0 {
-                    v2.moe_min_k = cfg.moe_min_k;
-                    v2.moe_k_mid = cfg.moe_min_k;
-                    v2.moe_k_floor = cfg.moe_min_k;
-                }
-                // Opt-in OXE_MINI_METAL_PRUNE=on uses L2-rescaled K=10 (:fast) /
-                // K=8 (:turbo) for default configs, while honoring fixed DSpark
-                // exact-replay mode and any explicit caller moe_min_k floor.
-                v2.mini_metal_k = resolve_mini_metal_k(v2.mini_metal_k, caller_moe_min_k, fixed);
-                v2.moe_edge_first = cfg.moe_edge_first;
-                v2.moe_edge_last = cfg.moe_edge_last;
-                v2.npu_verify = cfg.npu_verify;
-                v2.fast_loop1_cascade = cfg.loop1_cascade;
-                v2.fast_max_mid_chunks = cfg.fattn_mid_chunks;
-                v2.fast_vocab_cap = cfg.fast_vocab_cap;
-                if fixed {
-                    // A SAM match can arrive inside this round. Keep its
-                    // attention and weight source exact as well as its router.
-                    v2.fast_max_mid_chunks = 0;
-                    v2.npu_verify = false;
-                    v2.allow_oxq3p = false;
-                }
-                self.configure_fast_mode_v2(v2);
-            }
-        }
+        self.set_fast_mode_inner(mode);
     }
     fn set_strict_tokens(&mut self, ids: &[u32]) {
         self.configure_strict_tokens(ids);
@@ -3697,6 +3704,10 @@ impl Engine for OxeEngine {
         self.configure_token_lock_tiers(&remapped);
     }
     fn reset(&mut self) {
+        if let Some(a) = &mut self.advisory {
+            a.reset();
+        }
+        self.clear_copy_state();
         self.eng.detach_prefix();
         self.ws_last_step = None;
         if self.sam_scope.is_some() {
@@ -3893,6 +3904,13 @@ impl Engine for OxeEngine {
                 }
             }
         }
+        if let Some(a) = &mut self.advisory {
+            if tokens.len() == 1 {
+                a.commit(&self.eng, tokens[0]);
+            } else {
+                a.reset();
+            }
+        }
         self.observe_sam_scope(tokens);
         #[cfg(feature = "npu-prefill")]
         self.log_npu_prefill();
@@ -3932,6 +3950,13 @@ impl Engine for OxeEngine {
             target_prompt(&mut self.eng, team, tokens, self.ubatch, true);
             if let Some(d) = &mut self.nanbeige_spec {
                 d.observe_prefill(p0, tokens);
+            }
+        }
+        if let Some(a) = &mut self.advisory {
+            if tokens.len() == 1 {
+                a.commit(&self.eng, tokens[0]);
+            } else {
+                a.reset();
             }
         }
         self.observe_sam_scope(tokens);
@@ -4000,6 +4025,9 @@ impl Engine for OxeEngine {
                 .map_or(0, |d| self.eng.pos() * (d.kv_row_bytes() + 4))
     }
     fn restore(&mut self, s: &OxeSnapshot) -> Result<()> {
+        if let Some(a) = &mut self.advisory {
+            a.reset();
+        }
         let decoded;
         let rec = match &s.rec {
             RecurrentPoint::Raw(r) => r,
@@ -4017,6 +4045,7 @@ impl Engine for OxeEngine {
                 "restore of a snapshot ahead of the current position".into(),
             ));
         }
+        self.clear_copy_state();
         self.ws_last_step = None;
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
@@ -4564,6 +4593,9 @@ impl Engine for OxeEngine {
                 None => self.eng.step(&self.pool, token),
             }
         };
+        if let Some(a) = &mut self.advisory {
+            a.commit(&self.eng, token);
+        }
         self.observe_sam_scope(&[token]);
         Ok(next)
     }
@@ -5843,6 +5875,83 @@ mod tests_mini_metal_k {
         assert_eq!(resolve_mini_metal_k(10, 12, false), 0);
         assert_eq!(resolve_mini_metal_k(8, 11, false), 0);
         assert_eq!(resolve_mini_metal_k(8, 8, false), 8);
+    }
+}
+
+impl OxeEngine {
+    fn clear_copy_state(&mut self) {
+        self.turbo_copy = None;
+        self.copy_rows = 0;
+        self.copy_end = None;
+        self.copy_budget = 64;
+        self.copy_horizon = Default::default();
+    }
+
+    fn set_fast_mode_inner(&mut self, mode: FastMode) {
+        if let Some(a) = &mut self.advisory {
+            a.calibrate(mode.is_turbo());
+        }
+        if !mode.is_fast() && std::env::var_os("OXE_DSPARK_LOG").is_some() {
+            if let Some(d) = &self.dspark {
+                eprintln!(
+                    "DSpark totals: passes={} drafted={} accepted={}",
+                    d.stats.steps, d.stats.drafted, d.stats.accepted
+                );
+            }
+        }
+        if let Some(driver) = &mut self.dflash2 {
+            driver.loop1_deferred = mode.config().is_some_and(|cfg| cfg.loop1_deferred);
+        }
+        match mode {
+            FastMode::Strict => {
+                self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
+            }
+            FastMode::NearLossless(cfg) => {
+                let caller_moe_min_k = cfg.moe_min_k;
+                let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
+                let fixed = !cfg.turbo && self.fixed_dspark_target();
+                if fixed {
+                    // A relaxed edge before the first SAM match would make a
+                    // later exact replay depend on which proposals were used.
+                    cfg.relax_delta = 0.;
+                    cfg.moe_min_k = cfg.moe_min_k.max(14);
+                    cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.025);
+                    cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.025);
+                }
+                let mut v2 = if cfg.turbo {
+                    model::engine::FastModeV2Config::turbo()
+                } else {
+                    model::engine::FastModeV2Config::fast()
+                };
+                v2.relax_delta = cfg.relax_delta;
+                v2.gap_lock = cfg.gap_lock;
+                v2.moe_prune_tau = cfg.moe_prune_tau;
+                v2.moe_tau_solo = cfg.moe_prune_tau_solo;
+                if cfg.moe_min_k > 0 {
+                    v2.moe_min_k = cfg.moe_min_k;
+                    v2.moe_k_mid = cfg.moe_min_k;
+                    v2.moe_k_floor = cfg.moe_min_k;
+                }
+                // Opt-in OXE_MINI_METAL_PRUNE=on uses L2-rescaled K=10 (:fast) /
+                // K=8 (:turbo) for default configs, while honoring fixed DSpark
+                // exact-replay mode and any explicit caller moe_min_k floor.
+                v2.mini_metal_k = resolve_mini_metal_k(v2.mini_metal_k, caller_moe_min_k, fixed);
+                v2.moe_edge_first = cfg.moe_edge_first;
+                v2.moe_edge_last = cfg.moe_edge_last;
+                v2.npu_verify = cfg.npu_verify;
+                v2.fast_loop1_cascade = cfg.loop1_cascade;
+                v2.fast_max_mid_chunks = cfg.fattn_mid_chunks;
+                v2.fast_vocab_cap = cfg.fast_vocab_cap;
+                if fixed {
+                    // A SAM match can arrive inside this round. Keep its
+                    // attention and weight source exact as well as its router.
+                    v2.fast_max_mid_chunks = 0;
+                    v2.npu_verify = false;
+                    v2.allow_oxq3p = false;
+                }
+                self.configure_fast_mode_v2(v2);
+            }
+        }
     }
 }
 

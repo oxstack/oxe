@@ -22,6 +22,7 @@ pub use darwin::*;
 use darwin::{futex_wait, futex_wake_all, in_mask};
 pub mod cli;
 pub mod decode_team;
+pub mod hetero;
 pub mod placement;
 #[cfg(target_os = "linux")]
 pub mod thp;
