@@ -6,6 +6,8 @@ type Kernel =
 macro_rules! kernels {
     ($($name:ident),*) => {
         unsafe extern "C" {
+            #[cfg(target_os = "linux")]
+            safe fn oxe_m2_linux() -> bool;
             fn oxe_w6_split_quant() -> bool;
             $(fn $name(w:*const u8,a:*const *const u8,y:*const *mut f32,n:usize,panels:usize,pairs:*const u8);)*
         }
@@ -16,12 +18,16 @@ kernels!(
     oxe_w7_q4_m2_dot,
     oxe_w7_q4_m2_mm,
     oxe_w7_q4_m3_dot,
+    oxe_w7_q4_m5_dot,
+    oxe_w7_q4_m7_dot,
     oxe_w7_q4_m4_dot,
     oxe_w7_q4_m4_mm,
     oxe_w7_q4_m8_dot,
     oxe_w7_q6_m2_dot,
     oxe_w7_q6_m2_mm,
     oxe_w7_q6_m3_dot,
+    oxe_w7_q6_m5_dot,
+    oxe_w7_q6_m7_dot,
     oxe_w7_q6_m4_dot,
     oxe_w7_q6_m4_mm,
     oxe_w7_q6_m8_dot,
@@ -143,8 +149,8 @@ pub(super) fn run(c: &Chunk<'_>, acts: &[&[u8]], outs: &mut [&mut [f32]], mm: bo
         ap[i] = acts[i].as_ptr();
         yp[i] = outs[i].as_mut_ptr();
     }
-    let width = if m == 3 { 3 } else { m.next_multiple_of(2) };
-    // Pad odd widths by duplicating the final lane. Both stores issue
+    let width = if m <= 8 { m } else { m.next_multiple_of(2) };
+    // Pad wider odd widths by duplicating the final lane. Both stores issue
     // identical bits to the same address in this single-threaded leaf.
     if width != m {
         ap[m] = ap[m - 1];
@@ -155,22 +161,27 @@ pub(super) fn run(c: &Chunk<'_>, acts: &[&[u8]], outs: &mut [&mut [f32]], mm: bo
         // kernel consumes exactly width pointers and r/4 whole panels.
         unsafe { kernel(data.as_ptr(), ap.as_ptr(), yp.as_ptr(), n, r / 4, packed) }
     };
-    // Three SDOT lanes need neither a duplicate store nor paired scratch.
-    if width == 3 {
-        call(
-            if q4 {
-                oxe_w7_q4_m3_dot
-            } else {
-                oxe_w7_q6_m3_dot
-            },
-            std::ptr::null(),
-        );
+    // The native odd leaves read exactly m pointers and need no paired scratch.
+    let native: Option<Kernel> = match (q4, m) {
+        (true, 3) => Some(oxe_w7_q4_m3_dot),
+        (true, 5) => Some(oxe_w7_q4_m5_dot),
+        (true, 7) => Some(oxe_w7_q4_m7_dot),
+        (false, 3) => Some(oxe_w7_q6_m3_dot),
+        (false, 5) => Some(oxe_w7_q6_m5_dot),
+        (false, 7) => Some(oxe_w7_q6_m7_dot),
+        _ => None,
+    };
+    if let Some(kernel) = native {
+        call(kernel, std::ptr::null());
         return true;
     }
     let dot = if q4 { Q4 } else { Q6 }[width / 2 - 1];
     let mixed = q4 && width >= 6;
     // Bound worker scratch to 32 KiB, including for atypically large K.
     let need = n * width * if mixed { 16 } else { 256 };
+    // Avalanche SDOT wins at four lanes even before charging for packing.
+    #[cfg(target_os = "linux")]
+    let mm = mm && !(width == 4 && oxe_m2_linux());
     if !mm || need > 32768 || (!q4 && !matches!(width, 2 | 4 | 8)) {
         call(dot, std::ptr::null());
         return true;

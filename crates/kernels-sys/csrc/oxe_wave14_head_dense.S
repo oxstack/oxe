@@ -97,7 +97,7 @@ OXE_FUNC_END(\name)
     five 18,20,4,16
 .endm
 
-.macro asymmetric name,bits,stream=1
+.macro asymmetric name,bits,stream=1,fused_min=0
 start \name,8,3
 .if \bits == 5
     movi v30.16b,#1
@@ -221,10 +221,15 @@ start \name,8,3
     // Q5 minimum correction rounds after each pair of sub-blocks.
     scvtf v2.4s,v2.4s
     scvtf v4.4s,v4.4s
+.if \fused_min
+    fmls v26.4s,v24.4s,v2.4s
+    fmls v27.4s,v25.4s,v4.4s
+.else
     fmul v2.4s,v24.4s,v2.4s
     fmul v4.4s,v25.4s,v4.4s
     fsub v26.4s,v26.4s,v2.4s
     fsub v27.4s,v27.4s,v4.4s
+.endif
 .endif
 .set step14,step14+1
 .endr
@@ -812,6 +817,10 @@ OXE_SYM(oxe_k4_v6):
     ldp x29,x30,[sp],#48
     b OXE_SYM(oxe_w14_q6)
 OXE_FUNC_END(oxe_k4_v6)
+
+#ifdef __linux__
+asymmetric oxe_w14_q5_fused,5,1,1
+#endif
 
 #ifdef __APPLE__
 // Append the temporal variants without moving existing Mach-O entry points.

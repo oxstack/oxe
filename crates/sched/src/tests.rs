@@ -578,3 +578,26 @@ fn short_phase_and_normal_waits_share_the_same_sense() {
     }
     assert_eq!(errors.load(Relaxed), 0);
 }
+
+#[test]
+fn cluster_quorums_follow_active_prefix() {
+    let pool = Pool::new(&test_cpus(12), Duration::ZERO).unwrap();
+    let slots: [AtomicUsize; 12] = Default::default();
+    let errors = AtomicUsize::new(0);
+    for (job, active) in [12, 6, 9, 4, 8, 11, 7, 10, 1, 12].into_iter().enumerate() {
+        pool.run_active(active, |ctx| {
+            for round in 1..=32 {
+                let value = job * 32 + round;
+                slots[ctx.tid].store(value, Relaxed);
+                ctx.barrier();
+                if slots[..active].iter().any(|x| x.load(Relaxed) != value) {
+                    errors.fetch_add(1, Relaxed);
+                }
+                ctx.short_phase_barrier();
+            }
+        });
+    }
+    assert_eq!(errors.load(Relaxed), 0);
+    // Ten team joins and two full-team jobs with 64 phases each.
+    assert_eq!(pool.barrier_episodes(), 138);
+}

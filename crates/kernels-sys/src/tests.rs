@@ -4578,3 +4578,105 @@ fn pld_peaks_preserve_probability_bits() {
 #[cfg(draft_asm)]
 #[path = "dspark_tests.rs"]
 mod dspark;
+
+#[test]
+fn titan_verify_panel_tails() {
+    let mut rng = Rng::new(0x715a);
+    for ty in [QType::Q4K, QType::Q5K, QType::Q6K, QType::Q8_0] {
+        for k in [512, 2048, 4096] {
+            // Include the long-slice dispatch boundaries as well as an
+            // incomplete last panel (Q8_0 works in whole groups of four).
+            let rows = match ty {
+                QType::Q4K => 256,
+                QType::Q8_0 => 2048,
+                _ => 24,
+            };
+            let source = random_rows(ty, rows, k, &mut rng);
+            let mut packed = vec![0; source.len()];
+            repack(ty, &source, &mut packed, rows, k);
+            let acts: Vec<_> = (0..64).map(|_| random_act(ty.act(), k, &mut rng)).collect();
+            let inputs: Vec<_> = acts.iter().map(|a| a.as_ptr()).collect();
+            let mut expected = vec![vec![0.; rows]; 64];
+            for (y, a) in expected.iter_mut().zip(&acts) {
+                gemv(ty, k, y, &packed, a);
+            }
+            for m in (1..=16).chain([17, 24, 31, 32, 47, 48, 63, 64]) {
+                for n in [rows, if ty == QType::Q8_0 { 20 } else { 19 }] {
+                    let mut result = vec![vec![f32::NAN; rows + 1]; m];
+                    let outs: Vec<_> = result.iter_mut().map(|r| r.as_mut_ptr()).collect();
+                    // SAFETY: each input covers K, packed includes the final group
+                    // and every distinct destination has space for n and a sentinel.
+                    assert!(unsafe {
+                        gemv_lanes_raw(ty, k, &outs, packed.as_ptr(), &inputs[..m], n)
+                    });
+                    for (out, reference) in result.iter().zip(&expected) {
+                        for j in 0..n {
+                            assert_eq!(
+                                out[j].to_bits(),
+                                reference[j].to_bits(),
+                                "{ty:?} K={k} M={m} rows={n} j={j}"
+                            );
+                        }
+                        assert!(out[n..].iter().all(|x| x.is_nan()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Exercise the contracted leaf even when this compiler emits a split minimum.
+#[cfg(all(draft_asm, target_os = "linux"))]
+#[test]
+fn q5_fused_decode_matches_wide_minimum() {
+    unsafe extern "C" {
+        fn oxe_w14_q5_fused(k: i32, out: *mut f32, w: *const u8, a: *const u8, rows: i32);
+        fn oxe_wide5_1(
+            w: *const u8,
+            a: *const u8,
+            gather: *const u8,
+            out: *mut f32,
+            blocks: i32,
+            groups: i32,
+            fused: i32,
+        );
+    }
+    let gather: [u8; 48] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19, 8, 9, 10, 11, 8, 9, 10, 11, 20, 21,
+        22, 23, 20, 21, 22, 23, 0, 0, 0, 0, 252, 252, 252, 252, 0, 0, 0, 0, 252, 252, 252, 252,
+    ];
+    let mut rng = Rng::new(7155);
+    let ty = QType::Q5K;
+    for k in [512, 768, 2048, 3072, 4096] {
+        let rows = 264;
+        let source = random_rows(ty, rows, k, &mut rng);
+        let mut w = vec![0; source.len()];
+        repack(ty, &source, &mut w, rows, k);
+        let a = random_act(ty.act(), k, &mut rng);
+        let mut reference = vec![0.; rows];
+        let mut result = vec![f32::NAN; rows];
+        // SAFETY: both leaves consume whole eight-row groups and K/256
+        // blocks, the three gather vectors are complete and outputs disjoint.
+        unsafe {
+            oxe_wide5_1(
+                w.as_ptr(),
+                a.as_ptr(),
+                gather.as_ptr(),
+                reference.as_mut_ptr(),
+                (k / 256) as i32,
+                (rows / 8) as i32,
+                1,
+            );
+            oxe_w14_q5_fused(
+                k as i32,
+                result.as_mut_ptr(),
+                w.as_ptr(),
+                a.as_ptr(),
+                rows as i32,
+            );
+        }
+        for (a, b) in reference.iter().zip(&result) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+}

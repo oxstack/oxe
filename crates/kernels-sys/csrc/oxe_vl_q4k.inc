@@ -581,7 +581,8 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
     }
 #ifdef KERNELS_SYS_REQUIRE_WIDE
     // Differential builds must reach the native leaf for every lane tile.
-    __builtin_trap();
+    // Five to eight pairs use oxe_q4k_dot_wide below.
+    if constexpr (NP <= 4 || !use_asm || !USE_PRE || Fused) __builtin_trap();
 #endif
 #endif
     const int ng = nc / 8;
@@ -875,7 +876,14 @@ static __attribute__((noinline)) void oxe_down_pair_512(float * const *out, cons
 
 static void oxe_vl_gemv_q4_K(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
 #if defined(KERNELS_SYS_WIDE) && defined(KERNELS_SYS_Q4K_PAIR)
-    if (nl > 8 && n >= QK_K && n <= 48*QK_K) {
+    // On M2 the existing single-unpack SMMLA tile beats two narrower
+    // passes for long row scans. Keep small worker slices on the split path.
+#if defined(__linux__) && defined(KERNELS_SYS_Q4K_ASM)
+    const bool single = nl > 8 && n >= 512 && n <= 4096 && nc >= 256 && oxe_m2_linux();
+#else
+    constexpr bool single = false;
+#endif
+    if (nl > 8 && !single && n >= QK_K && n <= 48*QK_K) {
         // Leave at least two lanes in the second tile. Bound the distance
         // to the second read of each weight panel to 256 KiB per worker.
         const int first = nl == 9 ? 6 : 8;
