@@ -251,3 +251,32 @@ VAE normalization or residency sets. No 32-row native tile, new pruning
 or KL rule, routed OXQ2H model path, Qwen4 chaining or indirect command
 buffer was qualified. No model-level OXQ2H versus Q4_K speedup follows
 from the packing measurements. No release or website numbers changed.
+
+## Qwen4 strict control and checks
+
+The native `server` library test `native_metal_dflash2_edit_parity` with
+the `flash` feature passed on the Qwen4 target and BF16 DFlash2 companion.
+It compared five 64-ID sequences against plain decoding on Metal with
+5,120 context and depth 5. The second edit restored a 512-token snapshot.
+All 320 IDs matched, widths above one used Metal and 64 additional
+speculative ticks measured 0 B allocation growth. This checks greedy
+IDs, without claiming full-logit equality or a Qwen4 runtime speedup.
+
+| Prompt tokens | DFlash2 generated after prefill | DFlash2 s | Plain generated after prefill | Plain s |
+|---|---:|---:|---:|---:|
+| 15 | 63 | 1.225671 | 63 | 1.246870 |
+| 21 | 64 | 0.726425 | 63 | 1.210699 |
+| 730 | 67 | 0.701510 | 63 | 1.228833 |
+| 730 restored | 66 | 0.986886 | 63 | 1.254561 |
+| 4096 | 66 | 0.523302 | 63 | 1.341340 |
+
+The driver truncates the last speculative block to 64 IDs including
+the prefill winner for comparison. Times exclude prefill. The control
+ran speculative then plain once. Only the separate packing tests above
+measure a retained Metal change.
+
+Workspace formatting, Clippy with warnings denied for all targets in
+`oxez` and `oxq2h`, eight `oxez` tests, eighteen `oxq2h` tests, both
+environment documentation tests and the tracked tree scan passed.
+Two opt-in CPU benchmarks stayed ignored. The full workspace suite
+was not run. The main integration preserved the #738 Apple patch.
