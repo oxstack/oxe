@@ -230,7 +230,7 @@ impl Sampling<'_> {
         grids: &[(usize, usize)],
         seed: u64,
     ) -> Result<(Vec<f32>, Cache), String> {
-        self.run_observed(text, refs, grids, seed, |_, _| {})
+        self.run_observed(text, refs, grids, seed, None, |_, _| {})
     }
     pub(crate) fn run_observed(
         &self,
@@ -238,6 +238,7 @@ impl Sampling<'_> {
         refs: &[f32],
         grids: &[(usize, usize)],
         seed: u64,
+        mut roi: Option<&mut crate::roi::Regions>,
         mut observe: impl FnMut(usize, &[f32]),
     ) -> Result<(Vec<f32>, Cache), String> {
         let (h, w) = self.grid;
@@ -269,9 +270,14 @@ impl Sampling<'_> {
             } else {
                 0.
             };
+            if let Some(r) = roi.as_ref() {
+                state.edit_regions(if i == self.steps / 2 { &[] } else { &r.active });
+            }
             let cache = (self.threshold > 0.).then_some((&mut state, limit));
             let v = graph.velocity(self.weights, &ctx, &z, t[0], cache)?;
-            if early_ras {
+            if let Some(r) = roi.as_mut() {
+                r.select(&v)?;
+            } else if early_ras {
                 if self.steps == 3 {
                     state.select_top_regions(&v, 416);
                 } else {
@@ -287,7 +293,10 @@ impl Sampling<'_> {
                     },
                 );
             }
-            for (a, b) in z.iter_mut().zip(v) {
+            for (j, (a, b)) in z.iter_mut().zip(v).enumerate() {
+                if roi.as_ref().is_some_and(|r| !r.active[j / 128]) {
+                    continue;
+                }
                 *a += b * (t[1] - t[0]);
             }
             if !z.iter().all(|x| x.is_finite()) {

@@ -92,7 +92,7 @@ struct Fields {
     #[serde(default)]
     stream: bool,
     #[serde(default)]
-    partial_images: usize,
+    partial_images: Option<usize>,
     #[serde(default)]
     oxe_progress: bool,
     model: String,
@@ -319,7 +319,7 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
     ) {
         return Err("unsupported quality".into());
     }
-    if f.partial_images > 3 {
+    if f.partial_images.unwrap_or(1) > 3 {
         return Err("partial_images must be 0..3".into());
     }
     let n = f.n.unwrap_or(1);
@@ -371,7 +371,7 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
     }
     Ok(Job {
         stream: f.stream,
-        partial_images: f.partial_images,
+        partial_images: f.partial_images.unwrap_or(usize::from(f.stream)),
         oxe_progress: f.oxe_progress,
         events: None,
         model: f.model,
@@ -782,6 +782,16 @@ fn chamfer(dist: &mut [f32], w: usize, h: usize) {
     }
 }
 
+fn preview_tokens((h, w): (usize, usize), z: &[f32]) -> (usize, usize, Vec<f32>) {
+    let stride = h.max(w).div_ceil(32);
+    let mut out = Vec::with_capacity(h.div_ceil(stride) * w.div_ceil(stride) * 128);
+    for y in (0..h).step_by(stride) {
+        for x in (0..w).step_by(stride) {
+            out.extend_from_slice(&z[(y * w + x) * 128..][..128]);
+        }
+    }
+    (h.div_ceil(stride), w.div_ceil(stride), out)
+}
 fn restore(
     out: &mut Rgb,
     src: &RgbaImage,
@@ -909,9 +919,25 @@ impl Job {
             return;
         }
         let count = self.partial_images.min(total - 1);
-        let index = current * (count + 1) / total;
+        let index = if count == 1 {
+            usize::from(current == 1)
+        } else {
+            current * (count + 1) / total
+        };
         if index > (current - 1) * (count + 1) / total {
-            if let Ok(png) = decode().and_then(|rgb| image_vae::png::encode_png(&rgb)) {
+            if let Ok(png) = decode().and_then(|rgb| {
+                let side = rgb.width.max(rgb.height);
+                let rgb = if side > 512 {
+                    let size = (
+                        (rgb.width * 512 / side).max(1) as u32,
+                        (rgb.height * 512 / side).max(1) as u32,
+                    );
+                    geometry::resize(rgb, size)
+                } else {
+                    rgb
+                };
+                image_vae::png::encode_png(&rgb)
+            }) {
                 self.emit(ImageEvent::Preview {
                     index: index - 1,
                     png,
@@ -1005,7 +1031,7 @@ impl Job {
         let (vae_scratch, dit_scratch) = image_dit::ideogram46::vulkan_scratch(mode == "strict");
         Ok(base.max(decode + vae_scratch).max(encode).max(
             dit + dit_scratch
-                + if self.previews() && !matches!(manifest, Manifest::Klein { .. }) {
+                + if self.previews() {
                     decode + vae_scratch
                 } else {
                     0
@@ -1143,7 +1169,9 @@ impl Job {
         let mut drift = 0.;
         let start = std::time::Instant::now();
         let refs = &self.refs;
-        let original = if self.snapback || self.mask.is_some() {
+        let edit_roi =
+            !refs.is_empty() && (mode == "turbo" || (mode == "fast" && self.mask.is_some()));
+        let original = if self.snapback || self.mask.is_some() || edit_roi {
             Some(decode(&refs[0].bytes)?)
         } else {
             None
@@ -1275,6 +1303,22 @@ impl Job {
                 return Err("image job cancelled".into());
             }
             let seed = self.seed.wrapping_add(sample as u64);
+            let mut regions = if edit_roi {
+                let dirty = mask.as_ref().map(|m| {
+                    let mut dirty = vec![false; count];
+                    for (x, y, p) in m.enumerate_pixels() {
+                        if p[3] < 255 {
+                            let col = x as usize * grid.1 / m.width() as usize;
+                            let row = y as usize * grid.0 / m.height() as usize;
+                            dirty[row * grid.1 + col] = true;
+                        }
+                    }
+                    dirty
+                });
+                Some(crate::roi::Regions::new(grid.1, dirty)?)
+            } else {
+                None
+            };
             let mut rgb = match manifest {
                 Manifest::ZImageTurbo { .. } | Manifest::Schnell { .. } | Manifest::Dev { .. } => {
                     manifest
@@ -1463,21 +1507,27 @@ impl Job {
                                 &packed,
                                 &grids,
                                 seed,
+                                regions.as_mut(),
                                 |current, z| {
                                     self.step(current, steps, || {
                                         let decoder = request_decoder.preview(stages, cancel)?;
                                         if !decoder.fits_flux2_budget() {
                                             return Err("VAE shape".into());
                                         }
+                                        let (h, w, tokens) = preview_tokens(grid, z);
                                         let planes = decoder.decode_fast(
-                                            &stats.unpack(z),
+                                            &stats.unpack(&tokens),
                                             128,
-                                            grid.0,
-                                            grid.1,
+                                            h,
+                                            w,
                                             threads,
                                         )?;
                                         Ok(image_vae::parallel_rgb(
-                                            &planes, height, width, threads, true,
+                                            &planes,
+                                            h * 16,
+                                            w * 16,
+                                            threads,
+                                            true,
                                         ))
                                     })
                                 },
@@ -1688,6 +1738,23 @@ impl Job {
                         sigma_end: 0.,
                     };
                     let load = std::time::Instant::now();
+                    let observe = |i: usize, x: &[f32], v: &[f32]| {
+                        self.step(i + 1, steps, || {
+                            let (h, w, mut z) = preview_tokens(grid, x);
+                            let (_, _, vel) = preview_tokens(grid, v);
+                            let (sigma, next) = inp.sigma_pair(i);
+                            for (a, b) in z.iter_mut().zip(vel) {
+                                *a += (next - sigma) * b;
+                            }
+                            let nchw = crate::latent::tokens_to_nchw(&z, 128, h, w)?;
+                            let latent = crate::latent::diffusion_to_vae_latents(&nchw, 128, h, w)?;
+                            let dec = image_vae::load_decoder(vae)?.with_cancel(cancel.clone());
+                            if !dec.fits_flux2_budget() {
+                                return Err("VAE shape".into());
+                            }
+                            image_vae::decode_with(&dec, &latent, 128, h, w, threads)
+                        })
+                    };
                     let sample = |model: &mut dyn image_dit::model::DitBackend| {
                         eprintln!("klein transformer load+pack {:?}", load.elapsed());
                         let mut step = std::time::Instant::now();
@@ -1696,7 +1763,8 @@ impl Job {
                                 model,
                                 &inp,
                                 cancel,
-                                &mut |i, _, _| {
+                                &mut |i, x, v| {
+                                    observe(i, x, v);
                                     eprintln!("klein step {i} {:?}", step.elapsed());
                                     step = std::time::Instant::now();
                                 },
@@ -1734,7 +1802,7 @@ impl Job {
                             let result = crate::sampler::run_checked(
                                 &inp,
                                 cancel,
-                                &mut |_, _, _| {},
+                                &mut { observe },
                                 |input| model.step(input),
                             )?;
                             stages.events.push(json!({
@@ -1880,7 +1948,7 @@ impl Job {
                         let sampling = std::time::Instant::now();
                         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                         let result = if metal {
-                            crate::sampler::run_checked(&inp, cancel, &mut |_, _, _| {}, |input| {
+                            crate::sampler::run_checked(&inp, cancel, &mut { observe }, |input| {
                                 model.forward_metal(input).map_err(String::from)
                             })?
                         } else {
@@ -2077,13 +2145,17 @@ impl Job {
                         &packed,
                         &grids,
                         seed,
-                        |current, _| {
-                            if self.oxe_progress {
-                                self.emit(ImageEvent::Step {
-                                    current,
-                                    total: steps,
+                        regions.as_mut(),
+                        |current, z| {
+                            self.step(current, steps, || {
+                                Ok(Rgb {
+                                    width,
+                                    height,
+                                    data: (0..width * height * 3)
+                                        .map(|i| (128. + 32. * z[i % z.len()]) as u8)
+                                        .collect(),
                                 })
-                            }
+                            })
                         },
                     )?;
                     skips += cache.skips;
@@ -2115,13 +2187,25 @@ impl Job {
                                 .ok();
                     }
                 }
-                restore(
-                    &mut rgb,
-                    src,
-                    mask.as_ref(),
-                    self.snapback,
-                    stages.pool.as_ref().map(|p| p as &dyn sched::Team),
-                )
+                if let Some(r) = regions.as_ref().filter(|_| mask.is_none()) {
+                    let source =
+                        geometry::resize(reference_rgb(src), (rgb.width as u32, rgb.height as u32));
+                    for (i, p) in rgb.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        let row = i / rgb.width * grid.0 / rgb.height;
+                        let col = i % rgb.width * grid.1 / rgb.width;
+                        if !r.active[row * grid.1 + col] {
+                            p.copy_from_slice(&source.data[3 * i..][..3]);
+                        }
+                    }
+                } else {
+                    restore(
+                        &mut rgb,
+                        src,
+                        mask.as_ref(),
+                        self.snapback,
+                        stages.pool.as_ref().map(|p| p as &dyn sched::Team),
+                    )
+                }
             }
             self.stage("encoding");
             let png = std::time::Instant::now();
@@ -2382,6 +2466,61 @@ mod edit_tests {
             &serde_json::to_vec(&body).unwrap(),
             true,
         )
+    }
+    #[cfg(debug_assertions)]
+    #[test]
+    fn live_mask_compacts_and_restores() {
+        let src = STANDARD.encode(png(41, 256, 256));
+        let mut mask = RgbaImage::from_pixel(256, 256, image::Rgba([255; 4]));
+        for y in 96..112 {
+            for x in 96..112 {
+                mask[(x, y)][3] = 0;
+            }
+        }
+        let mut bytes = Cursor::new(Vec::new());
+        mask.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let job=edit(json!({"model":"art","image":src,"mask":STANDARD.encode(bytes.into_inner()),"prompt":"sky","size":"256x256","steps":4,"snapback":false})).unwrap();
+        for mode in ["fast", "turbo"] {
+            let result = job.run(&Manifest::Test, mode, &Default::default()).unwrap();
+            assert!(result["oxe"]["pruned_patches"].as_u64().unwrap() > 0);
+            let out =
+                decode(&file(result["data"][0]["b64_json"].as_str().unwrap()).unwrap()).unwrap();
+            let mut changed = false;
+            for (x, y, p) in out.enumerate_pixels() {
+                if mask[(x, y)][3] == 255 {
+                    assert_eq!(&p.0[..3], &[41; 3]);
+                } else {
+                    changed |= p.0[..3] != [41; 3];
+                }
+            }
+            assert!(changed);
+        }
+    }
+    #[test]
+    fn progressive_defaults_to_first_step() {
+        let mut job = parse(
+            "application/json",
+            br#"{"model":"art","prompt":"sky","stream":true,"size":"1024x1024"}"#,
+            false,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.events = Some(Box::new(move |e| tx.send(e).unwrap()));
+        let (h, w, x) = preview_tokens((64, 64), &vec![0.; 64 * 64 * 128]);
+        assert_eq!((h, w, x.len()), (32, 32, 32 * 32 * 128));
+        job.step(1, 4, || {
+            Ok(Rgb {
+                width: 512,
+                height: 512,
+                data: vec![42; 512 * 512 * 3],
+            })
+        });
+        let ImageEvent::Preview { index, png } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(index, 0);
+        assert_eq!(decode(&png).unwrap().dimensions(), (512, 512));
+        job.step(2, 4, || panic!("duplicate preview"));
     }
     #[test]
     fn ordered_inline_references_match_multipart() {

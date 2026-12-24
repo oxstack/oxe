@@ -494,6 +494,82 @@ async fn upload<T, E>(
 mod tests {
     use super::*;
 
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn progressive_http() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for edit in [false, true] {
+            let state = Arc::new(Service {
+                decisions: Default::default(),
+                loopback: true,
+                stopping: tokio::sync::watch::channel(false).0,
+                access: Access {
+                    port: 8080,
+                    extra_hosts: vec![],
+                    keys: vec![],
+                },
+                models: vec![("art:turbo".into(), "turbo")],
+                manifest: Manifest::Test,
+                cache: LazyCompanionPool::new(std::time::Duration::from_secs(5)),
+                slot: Arc::new(Semaphore::new(1)),
+            });
+            let (mut client, io) = tokio::io::duplex(8192);
+            let server = tokio::spawn(async move {
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        hyper_util::rt::TokioIo::new(io),
+                        hyper::service::service_fn(move |req| {
+                            let s = state.clone();
+                            async move { Ok::<_, Infallible>(s.answer(req).await) }
+                        }),
+                    )
+                    .await
+                    .unwrap()
+            });
+            let mut body = json!({"model":"art:turbo","size":"256x256","steps":3,"prompt":"trees","stream":true});
+            let (path, prefix) = if edit {
+                let png = |mask: bool| {
+                    let pixels = image::RgbaImage::from_fn(256, 256, |x, y| {
+                        image::Rgba([6, 7, 8, if mask && x < 16 && y < 16 { 0 } else { 255 }])
+                    });
+                    let mut out = std::io::Cursor::new(Vec::new());
+                    pixels.write_to(&mut out, image::ImageFormat::Png).unwrap();
+                    STANDARD.encode(out.into_inner())
+                };
+                body["image"] = json!(png(false));
+                body["mask"] = json!(png(true));
+                ("edits", "image_edit")
+            } else {
+                ("generations", "image_generation")
+            };
+            let body = body.to_string();
+            client.write_all(format!("POST /v1/images/{path} HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).await.unwrap();
+            server.await.unwrap();
+            assert!(
+                reply.starts_with("HTTP/1.1 200"),
+                "{}",
+                &reply[..reply.len().min(500)]
+            );
+            let events: Vec<Value> = reply
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            assert_eq!(events.len(), 2);
+            for (e, suffix) in events.iter().zip(["partial_image", "completed"]) {
+                assert_eq!(e["type"], format!("{prefix}.{suffix}"));
+                let bytes = STANDARD.decode(e["b64_json"].as_str().unwrap()).unwrap();
+                let decoded = image::load_from_memory(&bytes).unwrap().into_rgb8();
+                assert_eq!(decoded.dimensions(), (256, 256));
+                if edit && suffix == "completed" {
+                    assert_eq!(decoded.get_pixel(255, 255).0, [6, 7, 8]);
+                }
+            }
+        }
+    }
     #[test]
     fn sdk_hints_work_for_generations_and_multipart_edits() {
         use base64::{engine::general_purpose::STANDARD, Engine};

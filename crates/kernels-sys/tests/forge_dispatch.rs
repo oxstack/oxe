@@ -3,9 +3,22 @@ use kernels_sys::{ffi, forge, gemv_lanes_raw, quantize_act, QType};
 #[test]
 #[ignore = "run in a fresh process with OXE_FORGE_KERNELS=on"]
 fn production_shapes() {
+    assert_eq!(std::env::var("OXE_FORBID_FALLBACK").as_deref(), Ok("1"));
     for ty in [QType::Q4K, QType::Q6K, QType::Q8_0] {
-        for n in [512, 1024, 2048, 4096, 8192, 10240] {
-            let k = if n == 10240 { 2560 } else { 2048 };
+        for (k, n) in [
+            (2048, 512),
+            (2048, 1024),
+            (2048, 2048),
+            (2048, 4096),
+            (2048, 8192),
+            (2560, 10240),
+            (512, 512),
+            (3072, 512),
+            (4096, 512),
+            (6144, 512),
+            (8192, 512),
+            (10752, 512),
+        ] {
             let mut weights = vec![0u8; n * ty.row_bytes(k)];
             for (i, block) in weights.chunks_exact_mut(ty.block_x_bytes()).enumerate() {
                 for (j, b) in block.iter_mut().enumerate() {
@@ -53,7 +66,7 @@ fn production_shapes() {
             }
         }
     }
-    assert_eq!(forge::counters(), [216, 216, 216, 0, 0, 0, 0]);
+    assert_eq!(forge::counters(), [432, 432, 432, 0, 0, 0, 0]);
     // A scheduler can split a projection into smaller ranges. Make that visible.
     let ty = QType::Q8_0;
     let weights = vec![0; 256 * ty.row_bytes(2048)];
@@ -71,5 +84,5 @@ fn production_shapes() {
         );
     }
     assert_eq!(out, [0.; 256]);
-    assert_eq!(forge::counters(), [216, 216, 216, 0, 0, 0, 1]);
+    assert_eq!(forge::counters(), [432, 432, 433, 0, 0, 0, 0]);
 }
