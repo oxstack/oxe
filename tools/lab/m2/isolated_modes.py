@@ -122,7 +122,8 @@ def run(args, arm):
             while lo + 1 < hi:
                 mid = (lo + hi) // 2
                 body = json.dumps({"content": inventory(mid)}).encode()
-                with urllib.request.urlopen(url + "/tokenize", body, timeout=10) as response:
+                req = urllib.request.Request(url + "/tokenize", body, {"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=10) as response:
                     size = len(json.load(response)["tokens"])
                 if size <= 4080:
                     lo = mid

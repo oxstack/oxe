@@ -2601,7 +2601,7 @@ mod tests {
     #[cfg(all(feature = "hyperdrive", target_arch = "aarch64", target_os = "linux"))]
     mod fitq_stack {
         use super::*;
-        use crate::fitq2::{CodeId, Mode, Output, OwnedResidentPlan, Plan, Shape};
+        use crate::fitq2::{CodeId, Output, OwnedResidentPlan, Shape};
         use fitq::activation::Activation128;
 
         // Q6_K superblocks in row-major order. Normalize one row at a time
@@ -2661,7 +2661,7 @@ mod tests {
                 .collect();
             let bytes: Vec<_> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
             let emb = gpu.alloc(bytes.len() as u64, Some(&bytes))?;
-            let mut stack = Vec::new();
+            let mut stack: Vec<(_, _, _, OwnedResidentPlan)> = Vec::with_capacity(112);
             let mut totals = [0usize; 2];
             for layer in 0..28 {
                 // Q,K,V,gate; attention output; FFN gate+up; down.
@@ -2684,10 +2684,15 @@ mod tests {
                         n,
                         code: CodeId::Fq3p5,
                     };
-                    let plan = Plan::upload(shape, Mode::Scaled, &words)?;
+                    let plan = OwnedResidentPlan::stack_projection(
+                        stack.first().map(|entry| &entry.3),
+                        shape,
+                        &words,
+                        &scales,
+                    )?;
                     totals[0] += k * n / 256 * 212;
-                    totals[1] += plan.weight_bytes() + 4 * n;
-                    stack.push((k, n, set, OwnedResidentPlan::new(plan, &scales)?));
+                    totals[1] += words.len() * 4 + 4 * n;
+                    stack.push((k, n, set, plan));
                 }
                 eprintln!("uploaded layer {}", layer + 1);
             }
