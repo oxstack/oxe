@@ -1635,7 +1635,13 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                         }
                         match st2.worker.try_lock() {
                             Ok(w) => break w,
-                            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                            Err(std::sync::TryLockError::Poisoned(p)) => {
+                                let mut g = p.into_inner();
+                                let w = &mut *g;
+                                w.cache.reset(&mut w.engine);
+                                st2.worker.clear_poison();
+                                break g;
+                            }
                             Err(std::sync::TryLockError::WouldBlock) => {
                                 std::thread::sleep(std::time::Duration::from_micros(200));
                             }
