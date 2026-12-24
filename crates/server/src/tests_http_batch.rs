@@ -562,3 +562,43 @@ fn decisions_http_is_bounded_and_private() {
     assert_eq!(get("?limit=0", 200)["count"], 1);
     assert_eq!(get("?limit=2", 200)["count"], 2);
 }
+
+#[test]
+fn schema_aliases_strict_precedence_and_metrics() {
+    let tok = synth_tokenizer_padded(6);
+    let eng = StubEngine::new(
+        2048,
+        tok.n_vocab(),
+        tok.eos.unwrap(),
+        tok.encode("done", false, true),
+    );
+    let (st, port, _rt) = start(eng);
+    let send = |method: &str, path: &str, body: &str| {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(socket,"{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer test-key\r\nX-Oxe-Mode: fast\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+        response
+    };
+    for path in [
+        "/v1/chat/completions",
+        "/chat/completions",
+        "/v1/completions",
+        "/completions",
+        "/completion",
+    ] {
+        let body = json!({"model":"fast-default-model","oxe_mode":"strict","service_tier":"priority","oxe_fast":true,"temperature":0,"messages":[{"role":"user","content":"hi"}],"prompt":"hi","max_tokens":8,"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"string"}}}});
+        let response = send("POST", path, &body.to_string());
+        let result: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(result["timings"]["mode"], "strict", "{response}");
+    }
+    let _locked = st.lock_worker();
+    let metrics = send("GET", "/metrics", "");
+    assert!(metrics.contains("text/plain; version=0.0.4"));
+    assert!(metrics.contains("oxe_requests_total 5\n"), "{metrics}");
+}

@@ -113,8 +113,10 @@ pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
             .filter(|n| *n > 0)
             .ok_or("max_tokens must be a positive integer")?
             .into();
-        if let Some(priority) = b.get("priority") {
-            chat["priority"] = priority.clone();
+        for key in ["priority", "service_tier", "oxe_fast", "oxe_mode"] {
+            if let Some(value) = b.get(key) {
+                chat[key] = value.clone();
+            }
         }
         for key in [
             "temperature",
@@ -468,7 +470,7 @@ fn prepare_marked<E: crate::engine::Engine>(
         return None;
     }
     let mut gp = crate::api::gen_params(&b, true).ok()?;
-    let (fast, model) = crate::http::resolve_structured_mode(st, &b, mode);
+    let (fast, model) = st.resolve_request_mode(&b, mode);
     gp.fast_mode = fast;
     gp.check_exactness(prompt.len()).ok()?;
     gp.special = false;
@@ -1309,5 +1311,14 @@ mod tests {
         assert_eq!(msgs[2]["role"], "tool");
         assert_eq!(msgs[2]["tool_call_id"], "toolu_1");
         assert_eq!(msgs[3], json!({"role": "user", "content": "Thanks!"}));
+    }
+}
+
+#[test]
+fn preserves_modes_through_translation() {
+    let raw = json!({"model":"fast-default-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"oxe_mode":"strict","oxe_fast":true,"service_tier":"priority"});
+    let chat = translate(&raw, false).unwrap();
+    for key in ["oxe_mode", "oxe_fast", "service_tier"] {
+        assert_eq!(chat[key], raw[key]);
     }
 }

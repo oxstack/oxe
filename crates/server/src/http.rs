@@ -238,26 +238,20 @@ pub fn snapshot_keep(headers: &HeaderMap) -> bool {
 
 /// v0.5.10 `X-Oxe-Mode: fast` (case-insensitive): opt into per-request near-lossless `:fast` decode.
 pub fn fast_mode_header(headers: &HeaderMap) -> bool {
-    headers
-        .get_all("x-oxe-mode")
-        .iter()
-        .any(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"fast"))
+    oxe_mode_header(headers) == Some("fast")
 }
 
 /// v0.5.11 `X-Oxe-Mode` header parser (`turbo` | `fast` | `strict`, case-insensitive).
 pub fn oxe_mode_header(headers: &HeaderMap) -> Option<&'static str> {
-    let mut out = None;
-    for v in headers.get_all("x-oxe-mode") {
-        let b = v.as_bytes().trim_ascii();
-        if b.eq_ignore_ascii_case(b"turbo") {
-            return Some("turbo");
-        } else if b.eq_ignore_ascii_case(b"fast") {
-            out = Some("fast");
-        } else if b.eq_ignore_ascii_case(b"strict") && out.is_none() {
-            out = Some("strict");
-        }
-    }
-    out
+    let raw = headers
+        .get_all("x-oxe-mode")
+        .iter()
+        .next_back()?
+        .as_bytes()
+        .trim_ascii();
+    ["strict", "fast", "turbo"]
+        .into_iter()
+        .find(|m| raw.eq_ignore_ascii_case(m.as_bytes()))
 }
 
 /// Whether a `--host` bind address keeps the port on this machine: a loopback IP (`127.0.0.0/8`,
@@ -354,6 +348,22 @@ pub fn admissions() -> usize {
 }
 
 impl Admission {
+    fn lock_dir(dir: &std::path::Path) -> Option<Option<std::fs::File>> {
+        let result = std::fs::File::open(dir).and_then(|f| {
+            f.try_lock_shared().map_err(std::io::Error::from)?;
+            Ok(f)
+        });
+        match result {
+            Ok(f) => Some(Some(f)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(e) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(||eprintln!("update admission lock unavailable ({e}), continuing without filesystem coordination"));
+                Some(None)
+            }
+        }
+    }
+
     pub fn enter() -> Option<Self> {
         static BIN: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
         let dir = BIN.get_or_init(|| {
@@ -368,9 +378,7 @@ impl Admission {
             }
         });
         let file = if let Some(dir) = dir {
-            let f = std::fs::File::open(dir).ok()?;
-            f.try_lock_shared().ok()?;
-            Some(f)
+            Self::lock_dir(dir)?
         } else {
             None
         };
@@ -409,6 +417,12 @@ async fn answer<E: Engine>(
         Ok(h) => h,
         Err((code, msg)) => return error(code, msg),
     };
+    if method == "GET" && path == "/metrics" {
+        return Response::builder()
+            .header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            .body(RBody::Full(Some(Bytes::from(st.metrics.render()))))
+            .unwrap();
+    }
     if method == "GET" && path == "/_control/v1/decisions" {
         if !loopback {
             return error(403, "loopback only");
@@ -511,16 +525,28 @@ async fn answer<E: Engine>(
         Ok(b) => b,
         Err(e) => return error(400, &e),
     };
+    let digest = digest.map(|mut h| {
+        h.update(&(body.len() as u64).to_le_bytes());
+        h.update(&body);
+        h
+    });
     let special = if method == "POST"
         && path == "/v1/messages"
         && !ephemeral
         && !hints.snapshot_keep
         && turn_kind.is_none()
-        && (body.contains(&b'\\') || body.windows(13).any(|s| s == b"cache_control"))
+        && routing_match(&body, true)
     {
         crate::anthropic::cached(st.clone(), &body, session.as_deref(), tenant, mode_hdr).await
     } else if method == "POST"
-        && (path == "/v1/chat/completions" || path == "/completion")
+        && matches!(
+            path.as_str(),
+            "/v1/chat/completions"
+                | "/chat/completions"
+                | "/completion"
+                | "/completions"
+                | "/v1/completions"
+        )
         && schema_request(&body)
     {
         try_handle_json_schema_request(
@@ -530,6 +556,10 @@ async fn answer<E: Engine>(
             session.clone(),
             ephemeral,
             mode_hdr,
+            tenant,
+            hints.snapshot_keep,
+            turn_kind.as_deref(),
+            digest.clone(),
         )
         .await
     } else {
@@ -538,11 +568,6 @@ async fn answer<E: Engine>(
     if let Some(reply) = special {
         return render_reply(reply);
     }
-    let digest = digest.map(|mut h| {
-        h.update(&(body.len() as u64).to_le_bytes());
-        h.update(&body);
-        h
-    });
     render_reply(
         handle_for_tenant(
             st, &method, &path, &query, &body, session, turn_kind, ephemeral, hints, tenant,
@@ -571,35 +596,8 @@ fn tokenize_completion_prompt<E: Engine>(
     p: &serde_json::Value,
     add_special: bool,
 ) -> Result<(Vec<tokenizer::Token>, String), String> {
-    let toks = match p {
-        serde_json::Value::String(s) => st.tok.encode(s, add_special, true),
-        serde_json::Value::Array(a) => {
-            let mut out = Vec::new();
-            let mut first = true;
-            for x in a {
-                match x {
-                    serde_json::Value::Number(n) => out.push(
-                        n.as_u64()
-                            .and_then(|v| tokenizer::Token::try_from(v).ok())
-                            .ok_or("bad token")?,
-                    ),
-                    serde_json::Value::String(s) => {
-                        out.extend(st.tok.encode(s, add_special && first, true));
-                        first = false;
-                    }
-                    _ => return Err("prompt array must contain strings or token ids".into()),
-                }
-            }
-            out
-        }
-        _ => return Err("\"prompt\" must be a string or an array".into()),
-    };
-    if let Some(&bad_id) = toks.iter().find(|&&t| t as usize >= st.n_vocab) {
-        return Err(format!("token id {bad_id} out of vocab"));
-    }
-    if toks.is_empty() {
-        return Err("empty prompt".into());
-    }
+    let toks = st.tokenize_prompt(p, add_special)?;
+    st.check_tokens(&toks)?;
     let prompt_text = match p {
         serde_json::Value::String(s) => s.clone(),
         _ => st.tok.decode(&toks, true),
@@ -667,6 +665,7 @@ where
         }
         let r = {
             let _running = ClearRunning(&st.running);
+            let _slot = st.enter_slot(&gp);
             w.generate(&st.tok, &prompt, &gp, &mut on_partial)
         };
         if w.last_resume.0 != "cold" && r.as_ref().is_ok_and(|r| r.timings.preload_ms.is_some()) {
@@ -685,59 +684,6 @@ where
         crate::decision::record_text(&owner, &result.timings, clock, false);
     }
     r
-}
-
-/// Resolve per-request `(fast_mode, echoed_model)` identically to `service::State::resolve_request_mode`.
-pub(crate) fn resolve_structured_mode<E: Engine>(
-    st: &State<E>,
-    body: &serde_json::Value,
-    header_mode: Option<&str>,
-) -> (crate::engine::FastMode, String) {
-    let req_model = body.get("model").and_then(serde_json::Value::as_str);
-    let fast_alias = st
-        .cfg
-        .fast_alias
-        .as_deref()
-        .filter(|fa| !fa.is_empty() && *fa != st.cfg.model_name);
-    let turbo_alias = st
-        .turbo_alias
-        .as_deref()
-        .filter(|ta| !ta.is_empty() && *ta != st.cfg.model_name && Some(*ta) != fast_alias);
-    let matched_turbo_alias = turbo_alias.is_some_and(|ta| req_model == Some(ta));
-    let matched_fast_alias = fast_alias.is_some_and(|fa| req_model == Some(fa));
-    let body_mode = body
-        .get("oxe_mode")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let body_fast = body
-        .get("oxe_fast")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let is_turbo = matched_turbo_alias
-        || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"))
-        || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"));
-    let is_fast = matched_fast_alias
-        || body_fast
-        || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"))
-        || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"));
-    let fast_mode = if is_turbo {
-        crate::engine::FastMode::Turbo(crate::engine::FastConfig::default_turbo())
-    } else if is_fast {
-        crate::engine::FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless())
-    } else {
-        crate::engine::FastMode::Strict
-    };
-    let echoed = if matched_turbo_alias {
-        turbo_alias
-            .unwrap_or(st.cfg.model_name.as_str())
-            .to_string()
-    } else if matched_fast_alias {
-        fast_alias.unwrap_or(st.cfg.model_name.as_str()).to_string()
-    } else {
-        st.cfg.model_name.clone()
-    };
-    (fast_mode, echoed)
 }
 
 /// Attach per-token logprobs onto a streamed OpenAI `chat.completion.chunk` (identical to
@@ -775,6 +721,9 @@ pub(crate) fn structured_gen_error_json(e: crate::generate::GenError) -> serde_j
 /// owns validation. Last duplicate key wins, just as for serde_json::Value.
 /// Never allocate a prompt or descend recursively on this path.
 fn schema_request(body: &[u8]) -> bool {
+    routing_match(body, false)
+}
+fn routing_match(body: &[u8], cache_control: bool) -> bool {
     fn matches_string(quoted: &[u8], wanted: &str) -> bool {
         let raw = &quoted[1..quoted.len() - 1];
         raw == wanted.as_bytes()
@@ -801,13 +750,19 @@ fn schema_request(body: &[u8]) -> bool {
                 }
                 let raw = &body[start - 1..=i];
                 i += 1;
-                if depth > 2 {
+                if !cache_control && depth > 2 {
                     continue;
                 }
                 while body.get(i).is_some_and(u8::is_ascii_whitespace) {
                     i += 1
                 }
                 if body.get(i) == Some(&b':') {
+                    if cache_control {
+                        if matches_string(raw, "cache_control") {
+                            return true;
+                        }
+                        continue;
+                    }
                     if depth == 1 {
                         format = matches_string(raw, "response_format");
                         kind = false;
@@ -820,7 +775,7 @@ fn schema_request(body: &[u8]) -> bool {
                             schema = false;
                         }
                     }
-                } else if depth == 2 && kind {
+                } else if !cache_control && depth == 2 && kind {
                     schema = matches_string(raw, "json_schema");
                 }
             }
@@ -834,6 +789,7 @@ fn schema_request(body: &[u8]) -> bool {
 /// requests using the exact deterministic JSON Schema fast-forward engine (`crate::json_ff`),
 /// while leaving all other requests (`text`, `json_object`, `grammar`, etc.) on the standard
 /// `service` path untouched.
+#[allow(clippy::too_many_arguments)]
 async fn try_handle_json_schema_request<E: Engine>(
     st: Arc<State<E>>,
     path: &str,
@@ -841,6 +797,10 @@ async fn try_handle_json_schema_request<E: Engine>(
     session: Option<String>,
     ephemeral: bool,
     header_mode: Option<&str>,
+    tenant: Tenant,
+    snapshot_keep: bool,
+    turn_kind: Option<&str>,
+    digest: Option<crate::prefix_store::Sha256>,
 ) -> Option<Reply> {
     let b: serde_json::Value = serde_json::from_slice(body).ok()?;
     let rf = b.get("response_format")?;
@@ -852,7 +812,7 @@ async fn try_handle_json_schema_request<E: Engine>(
         return None;
     }
 
-    let is_chat = path == "/v1/chat/completions";
+    let is_chat = matches!(path, "/v1/chat/completions" | "/chat/completions");
     let choices = if is_chat {
         match crate::api::check_n(&b) {
             Ok(n) => n,
@@ -886,57 +846,27 @@ async fn try_handle_json_schema_request<E: Engine>(
     if let Some(ff) = b.get("json_ff").and_then(serde_json::Value::as_bool) {
         gp.json_ff = ff;
     }
-    let (fast_mode, model) = resolve_structured_mode(&st, &b, header_mode);
+    let (fast_mode, model) = st.resolve_request_mode(&b, header_mode);
     gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral || gp.verify || gp.token_heal;
-    gp.session = session;
-
+    gp.cache_prompt &= st.prompt_cache;
+    gp.sam_scope = tenant.scope(&st, session.as_deref(), gp.ephemeral);
+    if let Some(scope) = &mut gp.sam_scope {
+        scope.key.mode = fast_mode.as_str();
+    }
+    let snapshot_keep = snapshot_keep && !gp.ephemeral;
+    if !gp.ephemeral {
+        gp.session = session;
+    }
+    gp.snap_keep = snapshot_keep;
+    gp.turn_kind = turn_kind
+        .map(crate::service::ledger_label)
+        .filter(|k| !k.is_empty());
     let (prompt, prompt_text) = if is_chat {
-        let rendered = if let Some(ref tmpl) = st.tmpl {
-            let inputs = match chat::chat_inputs(&b, &st.cfg.chat_opts, tmpl) {
-                Ok(i) => i,
-                Err(e) => {
-                    return Some(Reply::Json(
-                        400,
-                        crate::api::error_json(400, &e.to_string()),
-                    ))
-                }
-            };
-            match chat::apply(tmpl, &inputs) {
-                Ok(app) => app.prompt,
-                Err(e) => {
-                    return Some(Reply::Json(
-                        400,
-                        crate::api::error_json(400, &format!("{e:#}")),
-                    ))
-                }
-            }
-        } else {
-            let mut joined = String::new();
-            if let Some(msgs) = b.get("messages").and_then(serde_json::Value::as_array) {
-                for m in msgs {
-                    if let Some(c) = m.get("content").and_then(serde_json::Value::as_str) {
-                        joined.push_str(c);
-                        joined.push('\n');
-                    }
-                }
-            }
-            joined
-        };
-        // Avoid doubling BOS when the chat template already emitted `bos_token` (matches `State::render`).
-        let add_special = !st
-            .tok
-            .bos
-            .and_then(|t| st.tok.token_text(t))
-            .is_some_and(|b| !b.is_empty() && rendered.starts_with(b));
-        let toks = st.tok.encode(&rendered, add_special, true);
-        if toks.is_empty() {
-            return Some(Reply::Json(
-                400,
-                crate::api::error_json(400, "empty prompt"),
-            ));
+        match st.structured_prompt(&b, &mut gp) {
+            Ok(pair) => pair,
+            Err(reply) => return Some(reply),
         }
-        (toks, rendered)
     } else {
         let prompt_json = b
             .get("prompt")
@@ -948,6 +878,9 @@ async fn try_handle_json_schema_request<E: Engine>(
         }
     };
 
+    if !is_chat {
+        gp.snap_at = snapshot_keep.then_some(prompt.len());
+    }
     if let Err(msg) = gp.check_exactness(prompt.len()) {
         return Some(Reply::Json(400, crate::api::error_json(400, msg)));
     }
@@ -999,9 +932,8 @@ async fn try_handle_json_schema_request<E: Engine>(
             .await,
         );
     }
-    let work = Arc::new(st.begin_work());
     if !stream {
-        let res = run_structured_blocking(st, work, prompt, gp.clone(), |_| true).await;
+        let res = crate::service::run_final(&st, prompt, gp.clone(), digest).await;
         return Some(match res {
             Ok(r) => {
                 if is_chat {
@@ -1048,10 +980,11 @@ async fn try_handle_json_schema_request<E: Engine>(
             Err(crate::generate::GenError::Cancelled) => {
                 Reply::Json(499, crate::api::error_json(499, "request cancelled"))
             }
-            Err(e) => Reply::Json(500, crate::api::error_json(500, &format!("{e:?}"))),
+            Err(e) => Reply::Json(500, structured_gen_error_json(e)),
         });
     }
 
+    let work = Arc::new(st.begin_work());
     let (tx, rx) = mpsc::channel::<String>(256);
     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     gp.cancel = Some(cancel_flag.clone());
@@ -1231,6 +1164,10 @@ async fn structured_stream_registers_work_before_first_poll() {
         None,
         false,
         None,
+        Tenant::KeyHash(1),
+        false,
+        None,
+        None,
     )
     .await
     else {
@@ -1255,6 +1192,10 @@ async fn structured_token_healing_is_a_bad_request() {
         &serde_json::to_vec(&body).unwrap(),
         None,
         false,
+        None,
+        Tenant::KeyHash(1),
+        false,
+        None,
         None,
     )
     .await;
@@ -1304,4 +1245,68 @@ fn tenant_matches_last_valid_header() {
         .is_err());
     headers.remove("x-api-key");
     assert!(a.authorize("POST", "/completion", &headers).is_err());
+}
+
+#[test]
+fn admission_distinguishes_contention_from_open_failure() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        Admission::lock_dir(&d.path().join("missing")),
+        Some(None)
+    ));
+    let f = std::fs::File::open(d.path()).unwrap();
+    f.try_lock().unwrap();
+    assert!(Admission::lock_dir(d.path()).is_none());
+    drop(f);
+    assert!(matches!(Admission::lock_dir(d.path()), Some(Some(_))));
+}
+#[test]
+fn cache_routing_checks_only_keys() {
+    assert!(!routing_match(
+        br#"{"text":"cache_control \u0061 \n \""}"#,
+        true
+    ));
+    assert!(routing_match(
+        br#"{"messages":[{"cache_\u0063ontrol":{}}]}"#,
+        true
+    ));
+    assert!(routing_match(br#"{"cache_control":{}}"#, true));
+}
+#[test]
+fn last_mode_header_wins() {
+    let mut h = HeaderMap::new();
+    for m in ["turbo", "fast", "strict", "fast"] {
+        h.append("x-oxe-mode", m.parse().unwrap());
+        assert_eq!(oxe_mode_header(&h), Some(m));
+    }
+}
+
+#[tokio::test]
+async fn schema_requires_chat_template_and_formats_engine_errors() {
+    let mut st =
+        crate::tests_long_append::slow_state(std::time::Duration::ZERO, std::time::Duration::ZERO);
+    Arc::get_mut(&mut st).unwrap().tmpl = None;
+    let body = serde_json::json!({"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"string"}}}});
+    let reply = try_handle_json_schema_request(
+        st,
+        "/chat/completions",
+        &serde_json::to_vec(&body).unwrap(),
+        None,
+        false,
+        None,
+        Tenant::KeyHash(1),
+        false,
+        None,
+        None,
+    )
+    .await;
+    let Some(Reply::Json(500, error)) = reply else {
+        panic!("expected missing template error")
+    };
+    assert_eq!(error["error"]["message"], "model has no chat template");
+    let engine = crate::generate::GenError::Engine(crate::engine::EngineError("bad input".into()));
+    assert_eq!(
+        structured_gen_error_json(engine)["error"]["message"],
+        "bad input"
+    );
 }

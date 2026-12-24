@@ -11,17 +11,35 @@ static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub fn counters() -> [u64; 7] {
     std::array::from_fn(|i| COUNTS[i].load(Relaxed))
 }
+fn enabled(value: Option<&str>, built: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("on") if built => true,
+        Some("off") | None => false,
+        Some("on") => {
+            eprintln!("Forge disabled: requires ARM64 assembly");
+            false
+        }
+        _ => {
+            eprintln!("Forge disabled: OXE_FORGE_KERNELS expects on or off");
+            false
+        }
+    }
+}
+#[test]
+fn forge_setting() {
+    for v in [" on ", " ON "] {
+        assert!(enabled(Some(v), true));
+    }
+    assert!(!enabled(Some("bad"), true));
+    assert!(!enabled(Some("on"), false));
+}
 fn eligible(k: usize, n: usize, n_align: usize, rows: usize) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| match std::env::var("OXE_FORGE_KERNELS").as_deref() {
-        Ok("on") => {
-            if !cfg!(forge_asm) {
-                panic!("Forge requires an ARM64 assembly build")
-            }
-            true
-        }
-        Ok("off") | Err(std::env::VarError::NotPresent) => false,
-        _ => panic!("OXE_FORGE_KERNELS expects on or off"),
+    if !*ON.get_or_init(|| {
+        enabled(
+            std::env::var("OXE_FORGE_KERNELS").ok().as_deref(),
+            cfg!(forge_asm),
+        )
     }) {
         return false;
     }

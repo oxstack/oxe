@@ -163,7 +163,7 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 | `OXE_FORGE_PROFILE` | kernels-sys/build.rs | apple, oryon | Build profile, defaults to apple on Darwin and oryon elsewhere. | build |
 | `OXE_FORBID_FALLBACK` | kernels-sys/src/forge.rs | 1 | Fail unsupported projection attempts when Forge is enabled. | experiment |
 | `OXE_OXS2_SPECULATOR` | server/src/oxe_engine/advisory.rs | path, unset by default | SHA256-bound advisory L8/L10 head for exclusive target taps and Linux expert prefetch. | experiment |
-| `OXE_HYDRA_CALIBRATE` | server/src/oxe_engine/advisory.rs | 1 | Collect layer latency slopes across observed decode widths. Off by default. | experiment |
+| `OXE_HYDRA_CALIBRATE` | server/src/oxe_engine/advisory.rs | 1 or on | Collect layer latency slopes across observed decode widths. Off by default. | experiment |
 | `OXE_MESH_DRAFTER` | server/src/mesh_dispatch.rs | unset or IP and port | Persistent greedy proposal worker for mesh verification. | option |
 | `OXE_MESH_CFG_PEER` | server/src/mesh_dispatch.rs | unset or IP and port | Optional negative CFG worker for mesh dispatch. | option |
 | `OXE_MESH_SECRET` | server/src/mesh_dispatch.rs, oxe-cli/src/mesh_cmd.rs | unset | Shared HMAC secret required at both mesh endpoints. Keep local to each process. | option |

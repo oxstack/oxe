@@ -36,9 +36,16 @@ pub struct PrefillPacer {
     hot: bool,
 }
 
+static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn thermal_pauses() -> u64 {
+    PAUSES.load(std::sync::atomic::Ordering::Relaxed)
+}
 impl PrefillPacer {
     /// Poll only between chunks and stop on cancellation or sensor loss.
     pub fn before_chunk(&mut self, cancelled: impl Fn() -> bool) {
+        if cancelled() {
+            return;
+        }
         static SENSOR: OnceLock<Option<Sensor>> = OnceLock::new();
         let Some(sensor) = SENSOR.get_or_init(discover) else {
             return;
@@ -56,7 +63,12 @@ impl PrefillPacer {
                 if cancelled() {
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                for _ in 0..5 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    if cancelled() {
+                        return false;
+                    }
+                }
                 true
             },
         );
@@ -71,9 +83,15 @@ impl PrefillPacer {
         // Hysteresis avoids re-submitting as soon as the temperature dips.
         // Bound stalls even if a sensor freezes or another process keeps the die hot.
         let mut limit = if self.hot { 70_000 } else { trigger };
-        for _ in 0..100 {
+        for i in 0..100 {
             if !matches!(read(), Some(t) if (limit..=125_000).contains(&t)) || !wait() {
                 break;
+            }
+            if i == 0 {
+                let n = PAUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n.is_multiple_of(128) {
+                    eprintln!("thermal pacing paused prefill at threshold {limit} m°C");
+                }
             }
             self.hot = true;
             limit = 65_000;
@@ -122,6 +140,7 @@ mod tests {
             );
             assert_eq!(waits, expected);
         }
+        assert!(thermal_pauses() >= 3);
         let mut reads = 0;
         PrefillPacer::default().pace(
             70000,
