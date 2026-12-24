@@ -105,7 +105,7 @@ impl Linears for Stream<'_, '_> {
 
 #[cfg(target_arch = "aarch64")]
 pub(super) fn panel_pool(threads: usize) -> Option<sched::DetachedPool> {
-    let mut cpus = sched::placement::cluster_strided_cpus(&sched::online_allowed_cpus());
+    let mut cpus = sched::placement::compute_cpus();
     cpus.truncate(threads.clamp(1, 16));
     if cpus.is_empty() {
         return None;

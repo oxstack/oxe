@@ -1146,6 +1146,12 @@ impl Job {
     ) -> Result<Value> {
         self.validate(manifest, mode)?;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
+        #[cfg(target_os = "linux")]
+        let threads = if sched::is_apple_silicon() {
+            threads.min(sched::placement::compute_cpus().len().max(1))
+        } else {
+            threads
+        };
         let (width, height) = (self.width, self.height);
         let grid = (height / 16, width / 16);
         let count = grid.0 * grid.1;
@@ -1819,8 +1825,7 @@ impl Job {
                         unreachable!()
                     } else if packed_cpu {
                         use image_dit::fast_model::{FastModel, GgufSource};
-                        let mut cpus =
-                            sched::placement::cluster_strided_cpus(&sched::online_allowed_cpus());
+                        let mut cpus = sched::placement::compute_cpus();
                         cpus.truncate(threads);
                         if cpus.is_empty() {
                             return Err("no available image CPUs".into());
@@ -2179,8 +2184,7 @@ impl Job {
             }
             if let Some(src) = &original {
                 if stages.pool.is_none() && rgb.height >= 256 {
-                    let mut cpus =
-                        sched::placement::cluster_strided_cpus(&sched::online_allowed_cpus());
+                    let mut cpus = sched::placement::compute_cpus();
                     cpus.truncate(threads);
                     if cpus.len() > 1 {
                         stages.pool =

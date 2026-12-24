@@ -24,25 +24,6 @@ extern "C" void oxe_w12_q6(int, float *, const void *, const void *, int);
 #ifdef KERNELS_SYS_WAVE14
 extern "C" void oxe_apple_q6(int, float *, const void *, const void *, int);
 extern "C" void oxe_apple_q6_panel(int, float *, const void *, const void *, int);
-// Resolve once for native callers too (including the standalone VL harness).
-static const bool apple_q6 = [] {
-#if defined(__APPLE__) && defined(__aarch64__)
-    return true;
-#else
-    auto *info = std::fopen("/proc/cpuinfo", "r");
-    if (!info) return false;
-    char line[256];
-    unsigned id;
-    bool found = false;
-    while (std::fgets(line, sizeof line, info)) {
-        if (std::sscanf(line, "CPU implementer : %x", &id) != 1) continue;
-        found = id == 0x61;
-        if (!found) break;
-    }
-    std::fclose(info);
-    return found;
-#endif
-}();
 #endif
 OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const void * x, int nc) {
 #ifdef KERNELS_SYS_WAVE14
@@ -53,7 +34,7 @@ OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const
     if (oxe_w14_slice(6, n, s, w, x, nc)) return;
     if (oxe_w14_dense(n, nc) || (n == 2048 && (nc == 151936 || nc == 248320)))
     {
-        if (apple_q6 && n == 2048) return oxe_apple_q6(n, s, w, x, nc);
+        if (oxe_apple_silicon() && n == 2048) return oxe_apple_q6(n, s, w, x, nc);
 #ifdef __linux__
         return oxe_w14_q6_base(n, s, w, x, nc);
 #else
@@ -62,7 +43,7 @@ OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const
     }
     // Keep the dense dispatch above and streaming panels on their existing
     // kernels. The paired high-plane loop wins on cache-resident M2 slices.
-    if (apple_q6 && n >= 256 && n <= 2560 && nc >= 8 && nc <= 2048)
+    if (oxe_apple_silicon() && n >= 256 && n <= 2560 && nc >= 8 && nc <= 2048)
         return oxe_apple_q6_panel(n, s, w, x, nc);
 #endif
     oxe_w12_q6(n, s, w, x, nc);

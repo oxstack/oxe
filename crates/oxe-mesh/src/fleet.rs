@@ -88,6 +88,8 @@ pub enum Frame {
     Feedback(MeshVerifyFeedback),
     Split(MeshCfgSplitRequest),
     Latent(MeshCfgLatentResponse),
+    PrefillV2(Vec<u8>),
+    PrefilledV2(Vec<u8>),
     Forward(crate::peer::HiddenSlab),
     Forwarded(crate::peer::HiddenSlab),
     Cancel,
@@ -202,6 +204,15 @@ impl Frame {
                     8
                 }
             }
+            Self::PrefillV2(data) | Self::PrefilledV2(data) => {
+                b[..4].copy_from_slice(b"OXF2");
+                b.extend(data);
+                if matches!(self, Self::PrefillV2(_)) {
+                    9
+                } else {
+                    10
+                }
+            }
             Self::Cancel => 6,
         };
         b[4] = kind;
@@ -270,6 +281,8 @@ impl Frame {
                     Self::Forwarded(slab)
                 }
             }
+            9 => Self::PrefillV2(body.to_vec()),
+            10 => Self::PrefilledV2(body.to_vec()),
             6 => Self::Cancel,
             _ => return Err("unknown kind".into()),
         })

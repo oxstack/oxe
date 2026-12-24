@@ -5847,37 +5847,6 @@ mod npu_tests {
 #[path = "tests_sampled_tree.rs"]
 mod tests_sampled_tree;
 
-#[inline]
-fn resolve_mini_metal_k(base_k: u8, caller_moe_min_k: usize, fixed: bool) -> u8 {
-    if fixed || (caller_moe_min_k > 0 && caller_moe_min_k > usize::from(base_k)) {
-        0
-    } else {
-        base_k
-    }
-}
-
-#[cfg(test)]
-mod tests_mini_metal_k {
-    use super::resolve_mini_metal_k;
-    use crate::engine::FastConfig;
-
-    #[test]
-    fn resolve_mini_metal_k_honors_caller_floor_and_fixed_mode() {
-        assert_eq!(
-            resolve_mini_metal_k(10, FastConfig::default_near_lossless().moe_min_k, false),
-            10
-        );
-        assert_eq!(
-            resolve_mini_metal_k(8, FastConfig::default_turbo().moe_min_k, false),
-            8
-        );
-        assert_eq!(resolve_mini_metal_k(10, 0, true), 0);
-        assert_eq!(resolve_mini_metal_k(10, 12, false), 0);
-        assert_eq!(resolve_mini_metal_k(8, 11, false), 0);
-        assert_eq!(resolve_mini_metal_k(8, 8, false), 8);
-    }
-}
-
 impl OxeEngine {
     fn clear_copy_state(&mut self) {
         self.turbo_copy = None;
@@ -5952,6 +5921,37 @@ impl OxeEngine {
                 self.configure_fast_mode_v2(v2);
             }
         }
+    }
+}
+
+#[inline]
+fn resolve_mini_metal_k(base_k: u8, caller_moe_min_k: usize, fixed: bool) -> u8 {
+    if fixed || (caller_moe_min_k > 0 && caller_moe_min_k > usize::from(base_k)) {
+        0
+    } else {
+        base_k
+    }
+}
+
+#[cfg(test)]
+mod tests_mini_metal_k {
+    use super::resolve_mini_metal_k;
+    use crate::engine::FastConfig;
+
+    #[test]
+    fn resolve_mini_metal_k_honors_caller_floor_and_fixed_mode() {
+        assert_eq!(
+            resolve_mini_metal_k(10, FastConfig::default_near_lossless().moe_min_k, false),
+            10
+        );
+        assert_eq!(
+            resolve_mini_metal_k(8, FastConfig::default_turbo().moe_min_k, false),
+            8
+        );
+        assert_eq!(resolve_mini_metal_k(10, 0, true), 0);
+        assert_eq!(resolve_mini_metal_k(10, 12, false), 0);
+        assert_eq!(resolve_mini_metal_k(8, 11, false), 0);
+        assert_eq!(resolve_mini_metal_k(8, 8, false), 8);
     }
 }
 

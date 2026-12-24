@@ -367,6 +367,7 @@ pub struct Manifest {
     pub owners: Vec<String>,
     pub created: u64,
     pub atime: u64,
+    pub access_seq: u64,
     pub n_tokens: usize,
     pub blocks: Vec<(String, String)>,
     pub snaps: Vec<SnapRef>,
@@ -376,7 +377,7 @@ impl Manifest {
     fn to_json(&self, id_hash: &str) -> Json {
         json!({
             "version": VERSION, "identity_hash": id_hash, "sid": self.sid, "hint": self.hint, "owners": self.owners, "created": self.created,
-            "atime": self.atime, "n_tokens": self.n_tokens,
+            "atime": self.atime,"access_seq":self.access_seq, "n_tokens": self.n_tokens,
             "blocks": self.blocks.iter().map(|(h, c)| json!([h, c])).collect::<Vec<_>>(),
             "snaps": self.snaps.iter().map(|s| json!({"pos": s.pos, "class": s.class, "key": s.key, "c": s.c, "clean": s.clean, "bytes": s.bytes})).collect::<Vec<_>>(),
         })
@@ -448,6 +449,7 @@ impl Manifest {
             hint,
             owners,
             created: v.get("created")?.as_u64()?,
+            access_seq: v.get("access_seq").and_then(Json::as_u64).unwrap_or(0),
             atime: v.get("atime")?.as_u64()?,
             n_tokens: v.get("n_tokens")?.as_u64()? as usize,
             blocks,
@@ -604,6 +606,7 @@ pub struct StateStore {
     /// a write is skipped while MemAvailable is below this (P2b, M2: the save floor; a write holds
     /// at most a 4 MiB buffer and one 5.5 MiB block, never a state-sized one)
     pub min_mem_bytes: u64,
+    access_clock: std::sync::atomic::AtomicU64,
     dirty_atime: HashSet<String>,
     /// MemAvailable reader (tests replace it)
     pub mem_available: fn() -> Option<u64>,
@@ -1048,6 +1051,7 @@ impl StateStore {
             stats: StoreStats::default(),
             min_free_bytes: 5 << 30,
             min_mem_bytes: 512 << 20,
+            access_clock: Default::default(),
             dirty_atime: HashSet::new(),
             mem_available: crate::prefix_store::proc_mem_available,
             kill: Kill::default(),
@@ -1059,6 +1063,12 @@ impl StateStore {
             mutant: 0,
         };
         st.load_manifests();
+        *st.access_clock.get_mut() = st
+            .manifests
+            .values()
+            .map(|m| m.access_seq)
+            .max()
+            .unwrap_or(0);
         st.sweep();
         st.orphan_sweep();
         st.enforce(None);
@@ -1278,7 +1288,7 @@ impl StateStore {
             self.manifests
                 .values()
                 .filter(|m| f(m) && !m.snaps.is_empty())
-                .max_by_key(|m| (m.atime, m.n_tokens, m.sid.clone()))
+                .max_by_key(|m| (m.access_seq, m.atime, m.n_tokens, m.sid.clone()))
                 .cloned()
         };
         let m = hint
@@ -1457,11 +1467,11 @@ impl StateStore {
         self.stats.cow_blocks_skipped += skip as u64;
         self.stats.cow_blocks_ram += from_ram as u64;
         self.stats.cow_blocks_disk += from_disk as u64;
+        let seq = self.next_access();
         if let Some(m) = self.manifests.get_mut(&plan.sid) {
             let now = now_s();
-            if now != m.atime {
-                self.dirty_atime.insert(plan.sid.clone());
-            }
+            m.access_seq = seq;
+            self.dirty_atime.insert(plan.sid.clone());
             m.atime = now;
         }
         Ok(CowLoadReport {
@@ -1748,8 +1758,23 @@ impl StateStore {
         }
     }
 
+    fn next_access(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut old = self.access_clock.load(Relaxed);
+        loop {
+            let next = old.saturating_add(1);
+            match self
+                .access_clock
+                .compare_exchange_weak(old, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return next,
+                Err(v) => old = v,
+            }
+        }
+    }
     /// Store / replace a session's manifest (written last: blocks and snapshots are on disk).
-    pub fn put_manifest(&mut self, m: Manifest) -> Result<(), String> {
+    pub fn put_manifest(&mut self, mut m: Manifest) -> Result<(), String> {
+        m.access_seq = self.next_access();
         self.write_manifest(&m)?;
         self.dirty_atime.remove(&m.sid);
         self.manifests.insert(m.sid.clone(), m);
@@ -2061,7 +2086,12 @@ impl StateStore {
                             ));
                         }
                         for (v, pos) in cands {
-                            if best.as_ref().is_none_or(|b| v < b.0) {
+                            if best.as_ref().is_none_or(|b| {
+                                v < b.0
+                                    || (v == b.0
+                                        && (m.access_seq, &m.sid)
+                                            < (tiers[b.1].manifests[&b.2].access_seq, &b.2))
+                            }) {
                                 best = Some((v, ti, m.sid.clone(), pos));
                             }
                         }
@@ -2482,13 +2512,14 @@ impl Staged {
         head_c: String,
         head_payload: Vec<u8>,
         extras: Vec<(String, String, usize, Vec<u8>)>,
-        manifest: Manifest,
+        mut manifest: Manifest,
         absorbed: Vec<String>,
         n: usize,
         epoch: u64,
         tokens: Vec<u32>,
         first_user: Option<usize>,
     ) -> Staged {
+        manifest.access_seq = st.next_access();
         let tag = format!(
             "s{}",
             STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -2803,6 +2834,24 @@ mod budget_tests {
         assert_eq!(bytes, expected);
     }
 
+    #[test]
+    fn logical_lru_state_restart() {
+        let root = tmp("logical-order");
+        let mut w = fill(&root, 1 << 40, &[1200, 1300]);
+        let st = w.states.as_mut().unwrap();
+        let plan = st.newest_plan(Some(&hint_hash("s0"))).unwrap();
+        assert_ne!(plan.sid, st.newest_plan(None).unwrap().sid);
+        st.load(&mut w.engine, &plan).unwrap();
+        st.enforce(None);
+        let seq = st.manifests[&plan.sid].access_seq;
+        drop(w);
+        let st =
+            crate::tests_state::open(&root, crate::tests_state::ident("sha256:m", ""), 1 << 40);
+        assert_eq!(st.newest_plan(None).unwrap().sid, plan.sid);
+        assert_eq!(st.manifests[&plan.sid].access_seq, seq);
+        assert!(st.next_access() > seq);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn restore_defers_manifest_touch_and_replays_exact_rows() {
         let root = tmp("touch");

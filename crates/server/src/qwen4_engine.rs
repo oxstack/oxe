@@ -11927,6 +11927,7 @@ mod tests {
             hint: None,
             owners: vec![],
             created: 0,
+            access_seq: 0,
             atime: crate::state_store::now_s(),
             n_tokens: prompt.len(),
             blocks: blocks.clone(),

@@ -262,6 +262,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_HYDRA_CALIBRATE", Kind::Bool01),
     ("OXE_OXS2_SPECULATOR", Kind::Any),
     ("OXE_FORGE_KERNELS", Kind::Word(&["on", "off"])),
+    ("OXE_DRAFT_QUANT", Kind::Word(&["off", "fq3p5"])),
+    ("OXE_EXPERT_SLRU", Kind::Bool01),
     ("OXE_HETERO_PREFILL", Kind::Word(&["off", "on"])),
     ("OXE_MESH_WAVEFRONT", Kind::Bool01),
     ("OXE_MESH_THUNDERBOLT_PREF", Kind::Bool01),
@@ -436,6 +438,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_THREADS", Kind::Uint(1, 64)),
     ("OXE_QWEN4_DECODE_THREADS", Kind::Uint(1, 64)),
     ("OXE_NEMO_DECODE_THREADS", Kind::Uint(1, 64)),
+    ("OXE_THERMAL_PACE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_PF_TILES", Kind::Mask(PF_TILES_KNOWN)),
     ("OXE_VL", Kind::Mask(VL_KNOWN)),
     ("OXE_PF_GROUP", Kind::Uint(0, 16)),
@@ -1541,7 +1544,11 @@ fn astra_proposal_flags() {
 #[test]
 fn adaptive_and_rewind_settings() {
     let valid = |key: &str, value: &str| check_env(&[(key.into(), value.into())]).errors.is_empty();
-    for key in ["OXE_ADAPTIVE_DRAFTER", "OXE_HOT_REWIND_RING"] {
+    for key in [
+        "OXE_ADAPTIVE_DRAFTER",
+        "OXE_HOT_REWIND_RING",
+        "OXE_THERMAL_PACE",
+    ] {
         for mode in ["off", "auto", "on", " AUTO "] {
             assert!(valid(key, mode));
         }

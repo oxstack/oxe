@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: MIT
 //! FITQ containers and native ARM64 A8 projections. Mapped files must remain immutable.
 pub mod activation;
+mod beam;
 pub mod code;
 pub mod container_v1;
 pub mod container_v2;
 pub mod cpu;
 pub mod descriptor;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub mod metal;
 pub mod mmap_vq;
 pub mod pack;
-#[cfg(any(test, feature = "reference-decode"))]
 pub mod reference;
-#[cfg(any(test, feature = "reference-decode"))]
 pub mod rotation;
 mod validate;
 pub mod counters {

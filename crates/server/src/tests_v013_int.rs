@@ -235,6 +235,7 @@ fn a_tiled_state_is_never_resumed_by_an_fa2_engine_and_vice_versa() {
             hint: None,
             owners: vec![],
             created: 0,
+            access_seq: 0,
             atime: crate::state_store::now_s(),
             n_tokens: n,
             blocks,

@@ -71,6 +71,8 @@ mod expert_price;
 #[cfg(feature = "f32-reference")]
 #[path = "../f32_proof.rs"]
 mod f32_proof;
+#[path = "../fitq_cmd.rs"]
+mod fitq_cmd;
 #[path = "../fleet.rs"]
 mod fleet;
 #[cfg(feature = "f32-reference")]
@@ -459,7 +461,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe qual MODEL.gguf [strict|fast|turbo|all] [context]\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json] [--watch|-w]\n       oxe decisions [--limit N] [--json] [--endpoint URL]\n       oxe unload [--endpoint URL] [--json]\n       oxe settings --help\n       oxe models --help\n       oxe update --help\n       oxe cache calibrate MODEL --prompts FILE --out H.oxh\n       oxe cache pack-turbo MODEL [--hessian H.oxh]\n       oxe spec-train MODEL --prompts FILE --out DRAFT.oxs2 [--heads 1..4]\n       oxe calibrate [--plan] [--write PATH] [--json] [--verbose]\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe qual MODEL.gguf [strict|fast|turbo|all] [context]\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json] [--watch|-w]\n       oxe decisions [--limit N] [--json] [--endpoint URL]\n       oxe unload [--endpoint URL] [--json]\n       oxe settings --help\n       oxe models --help\n       oxe update --help\n       oxe pack-fitq2 MODEL [--hessian H.oxh] --out DIR\n       oxe cache calibrate MODEL --prompts FILE --out H.oxh\n       oxe cache pack-turbo MODEL [--hessian H.oxh]\n       oxe spec-train MODEL --prompts FILE --out DRAFT.oxs2 [--heads 1..4]\n       oxe calibrate [--plan] [--write PATH] [--json] [--verbose]\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
         names.join("|")
     )
 }
@@ -3791,6 +3793,17 @@ fn main() {
     {
         let raw: Vec<String> = std::env::args().skip(1).collect();
         match raw.first().map(String::as_str) {
+            Some("pack-fitq2") => {
+                let (model, h, out) = match &raw[1..] {
+                    [m, f, o] if f == "--out" => (m, None, o),
+                    [m, a, d, f, o] if a == "--hessian" && f == "--out" => {
+                        (m, Some(std::path::Path::new(d)), o)
+                    }
+                    _ => die("expected pack-fitq2 MODEL [--hessian H.oxh] --out DIR"),
+                };
+                return fitq_cmd::pack(model.as_ref(), h, out.as_ref())
+                    .unwrap_or_else(|e| die(&e.to_string()));
+            }
             Some("spec-train") => return teacher(&raw[1..], true).unwrap_or_else(|e| die(&e)),
             Some("cache") if raw.get(1).is_some_and(|v| v == "calibrate") => {
                 return teacher(&raw[2..], false).unwrap_or_else(|e| die(&e))
