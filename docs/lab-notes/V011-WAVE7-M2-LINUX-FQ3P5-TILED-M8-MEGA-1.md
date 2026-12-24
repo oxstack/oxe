@@ -1,6 +1,6 @@
 # V011-WAVE7-M2-LINUX-FQ3P5-TILED-M8-MEGA-1
 
-Physical Apple M2, Linux aarch64, Vulkan 1.4 Honeykrisp, 16 GiB unified RAM, four performance cores and four efficiency cores. Based on `02eab8c5` with main through `261fa0b4`. Release Rust 1.99.1 with 16 codegen units, LTO and debug information disabled, `OXE_FORGE_PROFILE=apple` at build time. Experimental measurements only.
+Physical Apple M2, Linux aarch64, Vulkan 1.4 Honeykrisp, 16 GiB unified RAM, four performance cores and four efficiency cores. The initial measurements used the code at `cd6fe6d8`, based on `02eab8c5` with main through `261fa0b4`. The final inventory prompt is in `d381477a`. See the separate repeat after integrating main through `cc95167a`. Release Rust 1.99.1 with 16 codegen units, LTO and debug information disabled, `OXE_FORGE_PROFILE=apple` at build time. Experimental measurements only.
 
 ## One projection
 
@@ -50,7 +50,7 @@ Nanbeige4.3-3B Q6_K with DFlash2 Q4_K_M, MiniCPM5-15B-A2.5B Q4_K_M with DSpark. 
 
 ### Warm-edit diagnosis
 
-At the merge base in `OxeEngine::select_decode_mode`, the assignment `self.copy_rows = if request.is_fast() { 64 } else { 0 }` enabled the expanding window for both fast modes. Turbo also initialized `self.turbo_copy`. In `try_ws_sam_step` this enables the live override, width cap and edit hint. That can displace the usual SAM proposal. Keeping the draft vocabulary caps and disabling the expanding window for short Nanbeige prompts changed warm acceptance from 23/26 and 23/49 to 25/25 and 25/25 in isolated diagnostic calls. The old 23/33 count was not invariant. Disabling it on cold prompts hurt acceptance. These diagnostics compared counts only and overlapped development activity.
+Before this change in `OxeEngine::select_decode_mode`, the assignment `self.copy_rows = if request.is_fast() { 64 } else { 0 }` enabled the expanding window for both fast modes. Turbo also initialized `self.turbo_copy`. In `try_ws_sam_step` this enables the live override, width cap and edit hint. That can displace the usual SAM proposal. Keeping the draft vocabulary caps and disabling the expanding window for short Nanbeige prompts changed warm acceptance from 23/26 and 23/49 to 25/25 and 25/25 in isolated diagnostic calls. The old 23/33 count was not invariant. Disabling it on cold prompts hurt acceptance. These diagnostics compared counts only and overlapped development activity.
 
 The final change passes the full-cache greedy replay flag through `GenRun` on every resume. Only short Nanbeige DFlash2 replays on Apple M2 Linux skip the expanding window. Existing vocabulary caps, target verification, prompt arithmetic, strict cache taint and cold proposal policy remain in place. This experiment isolates the window policy as a group. It does not distinguish the cost of every branch inside it or establish the same cause for MiniCPM5. MiniCPM5 warm edits accepted 20/20 in every speculative arm even when fast trailed strict.
 
@@ -124,3 +124,56 @@ SHA-256 of UTF-8 message content including any Markdown fences. Strict compariso
 All short responses finished with a stop signal. After stripping fences, the three distinct Rust functions compiled and passed checks for −999, −1, 0, 1, 2 and 999. Nanbeige added code fences despite the formatting instruction. Both models fenced edits. The prose answers were readable single sentences. MiniCPM5 varied its explanation with mode. This is a narrow coherence check. The plain Nanbeige pilot on an earlier 4,088-token repeated-word prompt reached the 96-token limit. We dropped that prompt before the full series and used a varied inventory with one known final item for all long arms.
 
 **The zero-inversion gate failed.** Nanbeige warm draft counts are now identical, but the strict pass still narrowly leads. MiniCPM5 fast warm trails strict in both directions. Prose and cold-edit draft counts also vary between fresh processes. No default mode change or general monotonic speed claim follows from these data.
+
+All 14 inventory calls returned the expected word “compass” and stopped normally. The initial series had 20/20 strict response matches across all five workloads. Sampled peaks were 82.576°C and 76.073°C on short prompts for Nanbeige and MiniCPM5 respectively, and 83.057°C and 79.772°C for inventory. An earlier plain pilot overlapped compilation and reached 87.475°C. We stopped it and restarted the series after cooldown.
+
+## Repeat after integration
+
+Main merged the updated #751, #747 and #750 during measurements. The integrated server at `bea8f943` preserves main’s greedy control selection and depth restoration. We repeated the short matrix and the live Vulkan shape sweep. The 4K and projection timing tables above remain from the first build. The shape sweep again matched all 81,460,736 outputs. The short arm setup stayed identical.
+
+Decode tok/s
+
+| Model | Case | Plain | Strict | Fast | Turbo | Turbo | Fast | Strict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| nano | prose | 7.78 | 7.29 | 9.34 | 9.38 | 9.38 | 9.29 | 9.30 |
+| nano | code | 7.63 | 24.35 | 24.68 | 24.57 | 24.66 | 24.66 | 12.49 |
+| nano | cold | 7.80 | 15.13 | 21.55 | 19.38 | 19.37 | 21.52 | 14.99 |
+| nano | warm | 7.80 | 39.28 | 39.25 | 39.25 | 39.29 | 23.03 | 39.26 |
+| mini | prose | 9.13 | 10.47 | 13.49 | 10.37 | 15.92 | 16.09 | 21.14 |
+| mini | code | 6.96 | 22.24 | 24.69 | 12.85 | 25.77 | 25.39 | 28.97 |
+| mini | cold | 17.98 | 25.52 | 28.77 | 22.82 | 24.07 | 26.25 | 35.64 |
+| mini | warm | 13.67 | 81.66 | 75.02 | 94.37 | 93.54 | 72.61 | 81.80 |
+
+Accepted / drafted. A dash indicates no draft count in the response.
+
+| Model | Case | Plain | Strict | Fast | Turbo | Turbo | Fast | Strict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| nano | prose | — | 12/44 | 13/50 | 13/50 | 13/50 | 13/52 | 13/52 |
+| nano | code | — | 23/25 | 23/25 | 23/25 | 23/25 | 23/25 | 23/23 |
+| nano | cold | — | 20/52 | 20/31 | 21/45 | 21/45 | 20/31 | 20/52 |
+| nano | warm | — | 25/25 | 25/25 | 25/25 | 25/25 | 25/25 | 25/25 |
+| mini | prose | — | 11/52 | 13/47 | 2/2 | 15/45 | 13/45 | 10/13 |
+| mini | code | — | 14/18 | 14/23 | — | 12/14 | 12/20 | 11/15 |
+| mini | cold | — | 16/32 | 16/32 | 7/15 | 15/34 | 16/29 | 16/31 |
+| mini | warm | — | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 |
+
+Output tokens
+
+| Model | Case | Plain | Strict | Fast | Turbo | Turbo | Fast | Strict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| nano | prose | 26 | 26 | 26 | 26 | 26 | 26 | 26 |
+| nano | code | 28 | 28 | 28 | 28 | 28 | 28 | 28 |
+| nano | cold | 27 | 27 | 27 | 27 | 27 | 27 | 27 |
+| nano | warm | 27 | 27 | 27 | 27 | 27 | 27 | 27 |
+| mini | prose | 33 | 33 | 34 | 38 | 39 | 34 | 33 |
+| mini | code | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
+| mini | cold | 22 | 22 | 22 | 22 | 22 | 22 | 22 |
+| mini | warm | 22 | 22 | 22 | 22 | 22 | 22 | 22 |
+
+All 16 strict answers matched the same plain digests as above. Every response stopped naturally. The two MiniCPM5 turbo prose answers differed slightly in wording. The code outputs were unchanged. Nanbeige fast reached only 23.03 tok/s on its second warm pass with 25/25 accepted. The proposal fix does not eliminate latency variance. Sampled peaks were 84.353°C for Nanbeige and 75.873°C for MiniCPM5.
+
+## Checks
+
+Every measured process ran under a user systemd scope with `MemorySwapMax=0` and a verified zero cgroup swap limit. The recorded peak swap was 0 B. Host swap was disabled. Thermal readings are the maximum across available zones sampled approximately every 150 ms. Compilation ran separately and exceeded the benchmark temperature threshold.
+
+Formatting and Clippy with warnings denied passed, including an additional GPU and FITQ test build with JIT and hyperdrive enabled. Clippy used CI Rust 1.100.1. The host default 1.99.1 reported unrelated loop lints. The M2 replay policy, environment key uniqueness, launcher scrubbing, environment documentation and FITQ tests passed (26 FITQ tests, two PMU tests ignored). Three portable Vulkan integration tests passed, seven Adreno-only tests were excluded. The live M2 tests are detailed above. The repository scanner found zero issues. No new runtime environment keys.
