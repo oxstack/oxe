@@ -646,6 +646,10 @@ pub trait Engine: Send + 'static {
     fn spec_max_depth(&self) -> usize {
         usize::MAX
     }
+    /// Allow opt-in cost-based depth on supported relaxed requests.
+    fn relaxed_ev_depth(&self) -> bool {
+        false
+    }
     /// Optional draft cap near the output limit. The anchor is already emitted.
     fn spec_budget(&self, _predict: i64, _decoded: usize) -> usize {
         usize::MAX

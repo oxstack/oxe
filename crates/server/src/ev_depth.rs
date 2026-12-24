@@ -84,9 +84,10 @@ impl Controller {
         engine: &E,
         params: &crate::generate::GenParams,
         tuned: bool,
+        allow_relaxed: bool,
     ) -> Option<Box<Self>> {
         (!tuned
-            && !params.fast_mode.is_fast()
+            && (!params.fast_mode.is_fast() || (allow_relaxed && engine.relaxed_ev_depth()))
             && params.sampling.temperature <= 0.
             && params.spec_depth.is_none()
             && (2..=MAX).contains(&engine.spec_max_depth())

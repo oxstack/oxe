@@ -5008,7 +5008,12 @@ impl<E: Engine> Worker<E> {
             spec_table: self.spec_table.clone(),
             mtp_max_ctx: self.mtp_max_ctx,
             ev: if (fast || audit) && triple.is_none() {
-                crate::ev_depth::Controller::for_request(&self.engine, p, self.spec_table.is_some())
+                crate::ev_depth::Controller::for_request(
+                    &self.engine,
+                    p,
+                    self.spec_table.is_some(),
+                    n_cached != n,
+                )
             } else {
                 None
             },
