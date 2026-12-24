@@ -468,9 +468,9 @@ fn prepare_marked<E: crate::engine::Engine>(
         return None;
     }
     let mut gp = crate::api::gen_params(&b, true).ok()?;
-    gp.check_exactness(prompt.len()).ok()?;
     let (fast, model) = crate::http::resolve_structured_mode(st, &b, mode);
     gp.fast_mode = fast;
+    gp.check_exactness(prompt.len()).ok()?;
     gp.special = false;
     gp.session = session.map(str::to_owned);
     gp.sam_scope = match tenant {
@@ -590,6 +590,7 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
         history,
     } = prepare_marked(&st, body, session, tenant, mode)?;
     let kept = prompt.clone();
+    st.interrupt_future_turn(true);
     gp.req_no = Some(st.preempt_idle());
     let work = Arc::new(st.begin_work());
     if !stream {
@@ -614,15 +615,22 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
                     }
                     Err(e) => Reply::Json(500, error(500, &e)),
                 },
-                Err(e) => Reply::Json(
-                    500,
-                    error(
-                        500,
-                        crate::http::structured_gen_error_json(e)["error"]["message"]
-                            .as_str()
-                            .unwrap_or("generation failed"),
-                    ),
-                ),
+                Err(e) => {
+                    let status = if matches!(e, crate::generate::GenError::ExceedContext(_, _)) {
+                        400
+                    } else {
+                        500
+                    };
+                    Reply::Json(
+                        status,
+                        error(
+                            status,
+                            crate::http::structured_gen_error_json(e)["error"]["message"]
+                                .as_str()
+                                .unwrap_or("generation failed"),
+                        ),
+                    )
+                }
             },
         );
     }

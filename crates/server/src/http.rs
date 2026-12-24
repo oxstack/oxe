@@ -958,6 +958,7 @@ async fn try_handle_json_schema_request<E: Engine>(
         ));
     }
 
+    st.interrupt_future_turn(true);
     let req_no = st.preempt_idle();
     gp.req_no = Some(req_no);
 

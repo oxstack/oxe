@@ -406,6 +406,12 @@ impl<E: Engine> State<E> {
         self.reqs.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    pub(crate) fn interrupt_future_turn(&self, clear: bool) {
+        if let Some(ft) = &self.future_turn {
+            ft.interrupt(clear);
+        }
+    }
+
     /// Raise the cancel flags of the pending background jobs (idle re-prefill, state write,
     /// preload), as a starting request does; also a suspended generation whose turn came back.
     pub(crate) fn preempt_jobs(&self) {
