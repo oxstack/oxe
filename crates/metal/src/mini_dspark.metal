@@ -70,7 +70,15 @@ kernel void draft_attention(device const float4 *query, device const float4 *k,
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mass=mass*scale+(masses[0]+masses[1]+masses[2]+masses[3]);
         sum*=scale;
-        for (uint j=0;j<size;++j) {
+        uint j=0;
+        if ((b.start|b.stride)%4==0) {
+            for (;j+4<=size && base+j+4<=prefix;j+=4) {
+                uint offset=(h*128+tid)*b.stride+b.start+base+j;
+                float4 value=float4(*(device const half4 *)(values+offset));
+                for (uint i=0;i<4;++i) sum=fma(scores[j+i],value[i],sum);
+            }
+        }
+        for (;j<size;++j) {
             uint i=base+j;
             float value=i<prefix ? float(values[(h*128+tid)*b.stride+b.start+i])
                                  : v[((i-prefix)*2+head)*128+tid];
@@ -81,25 +89,23 @@ kernel void draft_attention(device const float4 *query, device const float4 *k,
     out[row*128+tid]=sum/mass;
 }
 
-// The owner of the removed maximum rescans its stripe. Break ties by
-// the lowest static vocabulary row. Only 64 pairs per slot leave Metal.
-kernel void draft_top64(device const float *logits, device uint2 *top,
-                        uint row [[threadgroup_position_in_grid]],
-                        uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float peaks[8];
-    threadgroup uint ids[8];
-    uint lane=tid%32, group=tid/32;
-    logits+=row*16384;
-    uint2 seen=0;
+// Each SIMD group ranks a disjoint stripe. Only its winner revisits
+// its 16 entries. The final 32-way merge advances one cursor per rank.
+kernel void draft_stripes(device const float *logits, device uint2 *stripes,
+                          uint2 p [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    logits+=p.y*16384;
+    uint first=p.x*512+lane;
+    uint seen=0, index=UINT_MAX;
     float best=-INFINITY;
-    uint index=UINT_MAX;
     for (uint rank=0;rank<64;++rank) {
         if (index==UINT_MAX) {
             best=-INFINITY;
-            for (uint i=0;i<64;++i) {
-                uint j=i*256+tid;
+            #pragma unroll
+            for (uint i=0;i<16;++i) {
+                uint j=first+i*32;
                 float score=logits[j];
-                if (!(seen[i/32]&(1u<<(i%32))) && score>best) {
+                if (!(seen&(1u<<i)) && score>best) {
                     best=score;
                     index=j;
                 }
@@ -107,68 +113,65 @@ kernel void draft_top64(device const float *logits, device uint2 *top,
         }
         float peak=simd_max(best);
         uint id=simd_min(peak==best ? index : UINT_MAX);
-        if (!lane) {
-            peaks[group]=peak;
-            ids[group]=id;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float candidate=lane<8 ? peaks[lane] : -INFINITY;
-        peak=simd_max(candidate);
-        id=simd_min(lane<8 && peak==candidate ? ids[lane] : UINT_MAX);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!tid) top[row*64+rank]=uint2(id,as_type<uint>(peak));
+        if (!lane) stripes[(p.y*32+p.x)*64+rank]=uint2(id,as_type<uint>(peak));
         if (index==id && id!=UINT_MAX) {
-            uint i=index/256;
-            seen[i/32]|=1u<<(i%32);
+            seen|=1u<<((id-first)/32);
             index=UINT_MAX;
         }
     }
 }
 
-// Draft-only 8 x 16 panel. A single SIMD group stages one 32-wide K
-// interval. Never substitute this half-input path in target verification.
+kernel void draft_top64(device const uint2 *stripes, device uint2 *top,
+                        uint row [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    stripes+=(row*32+lane)*64;
+    uint cursor=0;
+    uint2 item=stripes[0];
+    for (uint rank=0;rank<64;++rank) {
+        float score=as_type<float>(item.y);
+        float peak=simd_max(score);
+        uint id=simd_min(score==peak ? item.x : UINT_MAX);
+        if (!lane) top[row*64+rank]=uint2(id,as_type<uint>(peak));
+        if (item.x==id && id!=UINT_MAX && rank<63) item=stripes[++cursor];
+    }
+}
+
+// Draft only. Four independent SIMD groups per threadgroup. Populate
+// both matrix fragments in registers using the same 8x8 lane layout as
+// flash_prefill. The last fragment row is padding for short blocks.
 kernel void draft_tile(device const uchar *w, device const float *x, device float *y,
-                       constant uint *shape, uint group [[threadgroup_position_in_grid]],
+                       constant uint *shape, uint tid [[thread_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half a[256], b[512];
     uint k=shape[0], n=shape[1], rows=shape[2];
-    uint row=lane%8, stripe=lane/8, r=row%4*2;
-    auto block=w+(group*2+row/4)*(k/256)*1152;
-    simdgroup_float8x8 c[2];
-    for (uint i=0;i<2;++i) c[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    uint r=lane/16*4+lane/2%4, c=lane/8%2*4+lane%2*2;
+    uint col=tid/32;
+    uint l=min(c,rows-1)*k+r, h=min(c+1,rows-1)*k+r;
+    w+=col*(k/256)*1152;
+    auto acc=make_filled_simdgroup_matrix<float,8,8>(0.f);
     for (uint base=0;base<k;base+=256) {
-        // Adjacent sub-blocks share the packed codes. Expose both
-        // nibbles and the constant scale offsets to the compiler.
-        auto g=block+base/256*1152;
+        auto g=w+base/256*1152;
+        auto scales=(device const half *)g;
+        float d=float(scales[r]),m=float(scales[r+8]);
         #pragma unroll
         for (uint j=0;j<8;++j) {
-            auto scales=(device const half2 *)g;
-            auto packed=*(device const uint4 *)(g+128+j/2*256+stripe*64+r*8);
-            auto pair=mini_gemv_q4k_x8(g,r,j,float2(scales[r/2]),float2(scales[4+r/2]),packed);
-            auto input=(device const float4 *)(x+min(row,rows-1)*k+base+j*32+stripe*8);
-            half4 lo=half4(input[0]), hi=half4(input[1]);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            auto src=(threadgroup half4 *)(a+stripe*64+row*8);
-            src[0]=lo;
-            src[1]=hi;
-            #pragma unroll
-            for (uint i=0;i<2;++i) {
-                Stripe s=pair.get(i);
-                auto dst=(threadgroup half4 *)(b+stripe*128+(row*2+i)*8);
-                dst[0]=half4(s.lo*s.d-s.m);
-                dst[1]=half4(s.hi*s.d-s.m);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto sc=g+32+j*12+r%4;
+            uchar a=sc[0],b=sc[4],z=sc[8];
+            float scale=d*float(r<4?a&63:(z&15)|((a&192)>>2));
+            float bias=m*float(r<4?b&63:(z>>4)|((b&192)>>2));
+            auto codes=g+128+j/2*256+r*8+c;
             #pragma unroll
             for (uint t=0;t<4;++t) {
-                simdgroup_half8x8 l,right;
-                simdgroup_load(l,a+t*64,8);
-                for (uint i=0;i<2;++i) {
-                    simdgroup_load(right,b+t*128+i*64,8,ulong2(0),true);
-                    simdgroup_multiply_accumulate(c[i],l,right,c[i]);
-                }
+                uchar2 bytes=*(device const uchar2 *)(codes+t*64);
+                half2 weight=half2(float2((bytes>>(j%2*4))&15)*scale-bias);
+                auto u=x+base+j*32+t*8;
+                simdgroup_half8x8 left,right;
+                left.thread_elements()[0]=weight.x;
+                left.thread_elements()[1]=weight.y;
+                right.thread_elements()[0]=half(u[l]);
+                right.thread_elements()[1]=half(u[h]);
+                simdgroup_multiply_accumulate(acc,left,right,acc);
             }
         }
     }
-    for (uint i=0;i<2;++i) simdgroup_store(c[i],y+group*16+i*8,n);
+    simdgroup_store(acc,y+col*8,n,ulong2(0),true);
 }

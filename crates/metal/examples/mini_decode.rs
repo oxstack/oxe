@@ -80,10 +80,11 @@ fn main() -> Result<(), String> {
             let expected = eng.verify(&pool, &ids[..n]);
             let before = allocated();
             let start = std::time::Instant::now();
-            for _ in 0..8 {
+            let ticks = if n == 8 { 64 } else { 8 };
+            for _ in 0..ticks {
                 assert_eq!(expected, eng.verify(&pool, &ids[..n]));
             }
-            let ms = start.elapsed().as_secs_f64() * 125.;
+            let ms = start.elapsed().as_secs_f64() * 1000. / f64::from(ticks);
             let after = allocated();
             println!(
                 "verify B={n} ms={ms:.3} growth={}",
@@ -249,7 +250,7 @@ fn main() -> Result<(), String> {
     assert_eq!(long.len(), 4096);
     if matches!(
         sidecar.to_str(),
-        Some("--profile128" | "--profile" | "--profile512" | "--profile2048")
+        Some("--profile-widths" | "--profile128" | "--profile" | "--profile512" | "--profile2048")
     ) {
         if matches!(sidecar.to_str(), Some("--profile512" | "--profile128")) {
             long.truncate(512);
@@ -275,6 +276,16 @@ fn main() -> Result<(), String> {
             )
         );
         let _head = e.argmax_head_scope();
+        if sidecar.as_os_str() == "--profile-widths" {
+            for width in [1, 5, 6, 7, 8] {
+                eprintln!("profile_width={width}");
+                let expected = e.verify(&pool, &ids[..width]);
+                for _ in 0..8 {
+                    assert_eq!(e.verify(&pool, &ids[..width]), expected);
+                }
+            }
+            return Ok(());
+        }
         let steps = if sidecar.as_os_str() == "--profile128" {
             128
         } else {

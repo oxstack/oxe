@@ -2107,8 +2107,8 @@ type DraftCache = Option<Box<dyn std::any::Any + Send + Sync>>;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub struct MiniDraft<'a> {
     cache: &'a mut DraftCache,
-    pub matrices: Vec<&'a [u8]>,
-    pub norms: Vec<&'a [f32]>,
+    pub matrices: [&'a [u8]; 37],
+    pub norms: [&'a [f32]; 22],
     pub ids: &'a [u32],
     pub taps: &'a [f32],
     pub k: &'a mut [u16],
@@ -3557,8 +3557,6 @@ impl DsparkModel {
         let (pend_m4, pend_rem) = if n_pend > 0 {
             let (m4, rem) = split_m_pad(n_pend);
             let m_pad = if m4 > 0 { m4 } else { n_pend };
-            self.scratch.inj_in[..n_pend * fc_k]
-                .copy_from_slice(&self.pending_taps[..n_pend * fc_k]);
             if n_pend < m_pad {
                 self.scratch.inj_in[n_pend * fc_k..m_pad * fc_k].fill(0.0);
                 self.scratch.inj_g[n_pend * self.cfg.n_embd..m_pad * self.cfg.n_embd].fill(0.0);
@@ -3635,6 +3633,7 @@ impl DsparkModel {
             && n_rows == 16384
             && n_dyn == 0
             && n_blk <= 7
+            && self.layers.len() == 5
             && n_pend <= 9
             && self.cfg.rms_eps == 1e-6
             && self.cfg.rope_freq_base == 5_000_000.
@@ -3649,17 +3648,19 @@ impl DsparkModel {
                 let mut ids = [self.cfg.mask_token_id; 7];
                 ids[0] = x_anchor;
                 ids[1..1 + n_seed].copy_from_slice(&seed_arr[..n_seed]);
-                let mut norms = vec![self.enc_output_norm.as_ref()];
-                let mut matrices = vec![self.fc.packed_q4k_slice()];
-                for l in &self.layers {
-                    norms.extend([
+                let mut norms: [&[f32]; 22] = [&[]; 22];
+                let mut matrices: [&[u8]; 37] = [&[]; 37];
+                norms[0] = &self.enc_output_norm;
+                matrices[0] = self.fc.packed_q4k_slice().unwrap_or_default();
+                for (i, l) in self.layers.iter().enumerate() {
+                    norms[1 + i * 4..5 + i * 4].copy_from_slice(&[
                         l.attn_norm.as_ref(),
                         l.attn_q_norm.as_deref().unwrap_or_default(),
                         l.attn_k_norm.as_deref().unwrap_or_default(),
                         l.ffn_norm.as_ref(),
                     ]);
-                    matrices.extend(
-                        [
+                    matrices[1 + i * 7..8 + i * 7].copy_from_slice(
+                        &[
                             &l.attn_q,
                             &l.attn_k,
                             &l.attn_v,
@@ -3668,12 +3669,12 @@ impl DsparkModel {
                             &l.ffn_up,
                             &l.ffn_down,
                         ]
-                        .map(DsparkWeight::packed_q4k_slice),
+                        .map(|m| m.packed_q4k_slice().unwrap_or_default()),
                     );
                 }
-                norms.push(&self.output_norm);
-                matrices.push(Some(head.static_w.as_slice()));
-                if let Some(matrices) = matrices.into_iter().collect::<Option<Vec<_>>>() {
+                norms[21] = &self.output_norm;
+                matrices[36] = head.static_w.as_slice();
+                if matrices.iter().all(|m| !m.is_empty()) {
                     let mut top = [[0u32; 2]; 7 * MARKOV_TOP_K];
                     let top = &mut top[..n_blk * MARKOV_TOP_K];
                     // SAFETY: all retained allocations belong to this model.
@@ -3714,6 +3715,10 @@ impl DsparkModel {
                     }
                 }
             }
+        }
+        if !gpu_done && n_pend != 0 {
+            self.scratch.inj_in[..n_pend * fc_k]
+                .copy_from_slice(&self.pending_taps[..n_pend * fc_k]);
         }
         let mut out_drafts = [0u32; MAX_LANES];
         let mut out_confs = [1.0f32; MAX_LANES];
@@ -11024,8 +11029,6 @@ pub struct DsparkDriver {
     /// so callers reading target logits (e.g. `OxeEngine::decode_spec`) index `logits_lane(path[i])`.
     last_path: [usize; MAX_LANES],
     last_path_len: usize,
-    /// Reusable buffer for packing `a + 1` committed lanes' tapped features.
-    commit_taps: Vec<f32>,
     /// Reusable buffer for SAM bypass drafts.
     sam_draft_buf: Vec<u32>,
     /// Reusable buffer for CoPyro non-`[MASK]` slot seed tokens.
@@ -11062,7 +11065,6 @@ impl DsparkDriver {
             ));
         }
         eng.set_hidden_tap(&model.cfg.tap_layers);
-        let tap_dim = model.cfg.tap_layers.len() * model.cfg.n_embd;
         let use_optimal_stop = optimal_stop_from_env();
         let conf_thresh = conf_thresh_from_env().unwrap_or(0.65);
         let mut cost_model = SpecCostModel::for_desc(&eng.plan.desc);
@@ -11113,7 +11115,6 @@ impl DsparkDriver {
             last: None,
             last_path: [0; MAX_LANES],
             last_path_len: 0,
-            commit_taps: Vec::with_capacity(MAX_LANES * tap_dim),
             sam_draft_buf: Vec::with_capacity(MAX_LANES),
             copyro_seed_buf: Vec::with_capacity(COPYRO_MAX_SEED_SLOTS),
         })
@@ -11735,12 +11736,10 @@ impl DsparkDriver {
             verify_ms,
         );
 
-        self.commit_taps.clear();
         for ln in 0..=a {
-            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+            self.model
+                .queue_target_features(eng.tapped_lane(ln), p + ln, 1);
         }
-        self.model
-            .queue_target_features(&self.commit_taps, p, a + 1);
         if self.sam.len() == p {
             let hist = self.sam.tokens();
             let hist_tail = &hist[hist.len().saturating_sub(2)..];
@@ -11831,12 +11830,10 @@ impl DsparkDriver {
             verify_ms,
         );
 
-        self.commit_taps.clear();
-        for &ln in &path[..commit_m] {
-            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+        for (i, &ln) in path[..commit_m].iter().enumerate() {
+            self.model
+                .queue_target_features(eng.tapped_lane(ln), p + i, 1);
         }
-        self.model
-            .queue_target_features(&self.commit_taps, p, commit_m);
         if self.sam.len() == p {
             let hist = self.sam.tokens();
             let hist_tail = &hist[hist.len().saturating_sub(2)..];
@@ -12333,12 +12330,10 @@ impl DsparkDriver {
         );
 
         // Gather tapped hidden states STRICTLY along `path[0..commit_m]`!
-        self.commit_taps.clear();
-        for &ln in &path[..commit_m] {
-            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+        for (i, &ln) in path[..commit_m].iter().enumerate() {
+            self.model
+                .queue_target_features(eng.tapped_lane(ln), p + i, 1);
         }
-        self.model
-            .queue_target_features(&self.commit_taps, p, commit_m);
         if self.sam.len() == p {
             let hist = self.sam.tokens();
             let hist_tail = &hist[hist.len().saturating_sub(2)..];
@@ -12664,12 +12659,10 @@ impl DsparkDriver {
             .observe_acceptance_for(&confs, a, self.model.conf_proj_w.is_some(), fast);
 
         // Lazily queue the `a + 1` committed tapped hidden states (flushed on next neural draft!).
-        self.commit_taps.clear();
         for ln in 0..=a {
-            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+            self.model
+                .queue_target_features(eng.tapped_lane(ln), p + ln, 1);
         }
-        self.model
-            .queue_target_features(&self.commit_taps, p, a + 1);
         if self.sam.len() == p {
             let hist = self.sam.tokens();
             let hist_tail = &hist[hist.len().saturating_sub(2)..];
@@ -12847,12 +12840,10 @@ impl DsparkDriver {
         self.cost_model
             .observe_acceptance(&confs, a, self.model.conf_proj_w.is_some());
 
-        self.commit_taps.clear();
         for ln in 0..=a {
-            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+            self.model
+                .queue_target_features(eng.tapped_lane(ln), p + ln, 1);
         }
-        self.model
-            .queue_target_features(&self.commit_taps, p, a + 1);
         if self.sam.len() == p {
             let hist = self.sam.tokens();
             let hist_tail = &hist[hist.len().saturating_sub(2)..];

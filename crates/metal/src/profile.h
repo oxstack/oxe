@@ -3,7 +3,7 @@
 struct StageTimer {
     bool enabled, ok = true, started = false;
     unsigned last = 0;
-    static constexpr unsigned capacity = 52;
+    static constexpr unsigned capacity = 64;
     double ms[capacity] = {};
     unsigned calls[capacity] = {};
 
@@ -47,7 +47,7 @@ struct StageTimer {
 // MiniCPM5 diagnostic mode. Stage timestamps use one command buffer.
 // GPU events serialize diagnostic passes so sibling work cannot overlap.
 struct MiniProfile {
-    enum Stage { Other, QkvGate, Attention, Output, Dense, Shared, Routed, Head, Count };
+    enum Stage { Other, QkvGate, Attention, Output, Dense, Shared, Routed, Head, DraftProjection, DraftShortlist, Count };
     static constexpr unsigned capacity=256;
     id<MTLCounterSampleBuffer> samples=nil;
     id<MTLEvent> fence=nil;
@@ -103,6 +103,11 @@ struct MiniProfile {
                 if (!lo || hi==MTLCounterErrorValue || hi<lo) return;
                 ms[stages[i]]+=double(hi-lo)*1e-6;
             }
+        }
+        if (ms[DraftProjection]) {
+            fprintf(stderr,"draft_ms pos=%u projections=%.5f shortlist=%.5f\n",
+                    pos,ms[DraftProjection],ms[DraftShortlist]);
+            return;
         }
         fprintf(stderr,"mini_ms pos=%u passes=%u encode=%.5f commit=%.5f wait=%.5f gpu=%.5f other=%.5f qkv_gate=%.5f attn=%.5f out=%.5f dense=%.5f shared=%.5f routed=%.5f head=%.5f\n",
                 pos,count,encode,commit,wait,(cmd.GPUEndTime-cmd.GPUStartTime)*1000,

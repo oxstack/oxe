@@ -1125,7 +1125,7 @@ mod narrow_tests {
         unsafe extern "C" {
             fn oxe_mini_top_probe(source: *const u8, input: *const f32, top: *mut u32) -> bool;
         }
-        for stride in [1, 256, 997] {
+        for stride in [0, 1, 32, 256, 512, 997] {
             let mut input = vec![-12.0f32; 16384];
             for i in 0..64 {
                 input[(i * stride + 255) % 16384] = (i / 3) as f32;
