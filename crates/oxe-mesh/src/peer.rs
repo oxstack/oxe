@@ -215,7 +215,16 @@ fn valid_batch(b: &DraftBatch, budget: u32) -> bool {
 mod pipeline;
 pub mod prefill;
 pub use pipeline::*;
+/// No state from a partial pipeline may survive the connection that owns it.
+struct Session<'a, W: Worker>(&'a mut W);
+impl<W: Worker> Drop for Session<'_, W> {
+    fn drop(&mut self) {
+        self.0.end_session();
+    }
+}
 pub trait Worker {
+    /// Release tentative attention and recurrent state even on cancellation.
+    fn end_session(&mut self) {}
     fn prefill_v2(&mut self, _: Tag, _: prefill::Chunk) -> Result<Vec<f32>> {
         Err("prefill v2 unavailable".into())
     }
@@ -241,6 +250,8 @@ const BACKOFF: Duration = Duration::from_secs(5);
 
 pub fn serve(io: TcpStream, secret: &[u8], worker: &mut impl Worker) -> Result<()> {
     let mut link = Link::new(io, &key(secret)?, false, Instant::now() + HANDSHAKE)?;
+    let session = Session(worker);
+    let worker = &mut *session.0;
     worker.on_authenticated()?;
     loop {
         link.seq = link.seq.checked_add(1).ok_or("sequence exhausted")?;
@@ -403,6 +414,26 @@ pub fn cfg(
     positive: impl FnOnce() -> TensorSlab,
     negative: impl FnOnce() -> TensorSlab,
 ) -> Result<(Vec<f32>, bool)> {
+    try_cfg(
+        peer,
+        step,
+        id,
+        x,
+        guidance,
+        || Ok(positive()),
+        || Ok(negative()),
+    )
+}
+/// Fallible model calls preserve backend errors through both paths.
+pub fn try_cfg(
+    peer: Option<&mut MeshCfgPeer>,
+    step: u32,
+    id: u64,
+    x: &TensorSlab,
+    guidance: f32,
+    positive: impl FnOnce() -> Result<TensorSlab>,
+    negative: impl FnOnce() -> Result<TensorSlab>,
+) -> Result<(Vec<f32>, bool)> {
     if !guidance.is_finite() {
         return Err("nonfinite guidance".into());
     }
@@ -427,7 +458,11 @@ pub fn cfg(
         (positive(), None)
     };
     let used = remote.is_some();
-    let uncond = remote.unwrap_or_else(negative);
+    let cond = cond?;
+    let uncond = match remote {
+        Some(value) => value,
+        None => negative()?,
+    };
     if [&cond, &uncond]
         .iter()
         .any(|v| v.words.len() != x.words.len() || v.format != x.format)

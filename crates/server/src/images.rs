@@ -83,7 +83,7 @@ impl Events {
                 }
             }
             if self.wake.recv().await.is_none() {
-                return ImageEvent::Failed;
+                return ImageEvent::Failed("image worker stopped".into());
             }
         }
     }
@@ -109,7 +109,7 @@ fn event_bytes(event: ImageEvent, edit: bool) -> Bytes {
             v["size"] = json!(format!("{}x{}", v["oxe"]["width"], v["oxe"]["height"]));
             v
         }
-        ImageEvent::Failed => json!({"type":"error","error":{"message":"image inference failed"}}),
+        ImageEvent::Failed(message) => json!({"type":"error","error":{"message":message}}),
     };
 
     let mut out = format!("event: {}\ndata: ", data["type"].as_str().unwrap()).into_bytes();
@@ -127,7 +127,7 @@ fn streaming(events: Events, edit: bool, guard: Cancel, slot: Arc<OwnedSemaphore
             }
             let (data, done) = match tokio::time::timeout(KEEPALIVE, events.next()).await {
                 Ok(event) => {
-                    let done = matches!(event, ImageEvent::Completed(_) | ImageEvent::Failed);
+                    let done = matches!(event, ImageEvent::Completed(_) | ImageEvent::Failed(_));
                     (event_bytes(event, edit), done)
                 }
                 Err(_) => (Bytes::from_static(b": keepalive\n\n"), false),
@@ -260,6 +260,12 @@ impl Service {
             if let Err(e) = job.validate(&self.manifest, mode) {
                 return error(400, &e);
             }
+            if let Some(cfg) = job.oxe_mesh_cfg {
+                match crate::mesh_dispatch::MeshDispatch::serving_cfg(cfg) {
+                    Ok(hook) => job.guidance = Some(hook),
+                    Err(e) => return error(503, &e.to_string()),
+                }
+            }
             if let Err(e) = job.local_only(&self.manifest) {
                 return error(400, &e);
             }
@@ -363,12 +369,13 @@ impl Service {
                         response(200, v)
                     }
                 }
-                Err(_) => {
+                Err(cause) => {
+                    let message = format!("image inference failed: {cause}");
                     if let Some(send) = job.events {
-                        send(ImageEvent::Failed)
+                        send(ImageEvent::Failed(message.clone()))
                     }
-                    eprintln!("image worker: inference failed");
-                    error(503, "image inference failed")
+                    eprintln!("image worker: {message}");
+                    error(503, &message)
                 }
             }
         });
@@ -767,4 +774,21 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn inference_error_keeps_detail_in_one_sse_frame() {
+    let msg = "failed to decode\ninvalid tile";
+    let frame = event_bytes(ImageEvent::Failed(msg.into()), true);
+    let text = std::str::from_utf8(&frame).unwrap();
+    let data = text
+        .strip_prefix("event: error\ndata: ")
+        .unwrap()
+        .strip_suffix("\n\n")
+        .unwrap();
+    assert!(!data.contains('\n'));
+    assert_eq!(
+        serde_json::from_str::<Value>(data).unwrap()["error"]["message"],
+        msg
+    );
 }

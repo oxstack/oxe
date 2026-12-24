@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Advisory prefill only. A8 is lossy and never admitted by strict Mesh.
+//! Mesh v3 OXF2. The width flag requires exact blocks on both crossings.
+//! Lossless transport alone does not certify a peer's arithmetic or KV layout.
+const EXACT: u32 = 1 << 31;
 use super::*;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -27,7 +29,7 @@ impl Shape {
         if self.start >= self.end
             || !(1..=16).contains(&self.rows)
             || self.width == 0
-            || n > (LIMIT - 32) / 132 * 128
+            || n > (LIMIT - 32) / 516 * 128
             || self
                 .position
                 .checked_add(self.rows as u64)
@@ -44,16 +46,31 @@ impl Shape {
         let mut data = Vec::with_capacity(32 + 132 * x.len().div_ceil(128));
         data.extend(self.epoch.to_le_bytes());
         data.extend(self.position.to_le_bytes());
-        for v in [self.start, self.end, self.rows, self.width] {
+        for v in [self.start, self.end, self.rows, self.width | EXACT] {
             data.extend(v.to_le_bytes());
         }
         for block in x.chunks(128) {
             let peak = block.iter().fold(0f32, |a, v| a.max(v.abs()));
-            let scale = (peak / 127.).max(f32::MIN_POSITIVE);
-            data.extend(scale.to_le_bytes());
-            for i in 0..128 {
-                let v = block.get(i).copied().unwrap_or(0.);
-                data.push((v / scale).round().clamp(-127., 127.) as i8 as u8);
+            let scale = if peak <= 127. && block.iter().all(|v| v.fract() == 0.) {
+                1.
+            } else {
+                (peak / 127.).max(f32::MIN_POSITIVE)
+            };
+            let mut codes = [0; 128];
+            let exact = block.iter().zip(&mut codes).all(|(&v, code)| {
+                let q = (v / scale).round().clamp(-127., 127.) as i8;
+                *code = q as u8;
+                (scale * f32::from(q)).to_bits() == v.to_bits()
+            });
+            if exact {
+                data.extend(scale.to_le_bytes());
+                data.extend(codes);
+            } else {
+                // A zero scale escapes to raw IEEE words, including signed zero.
+                data.extend(0u32.to_le_bytes());
+                for v in block {
+                    data.extend(v.to_le_bytes());
+                }
             }
         }
         Ok(data)
@@ -65,33 +82,48 @@ impl Chunk {
             return Err("short chunk".into());
         }
         let u = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+        if u(28) & EXACT == 0 {
+            return Err("mesh v3 exact prefill required".into());
+        }
         let shape = Shape {
             epoch: u64::from_le_bytes(data[..8].try_into()?),
             position: u64::from_le_bytes(data[8..16].try_into()?),
             start: u(16),
             end: u(20),
             rows: u(24),
-            width: u(28),
+            width: u(28) & !EXACT,
         };
         let n = shape.count(tag)?;
-        if data.len() != 32 + 132 * n.div_ceil(128) {
-            return Err("chunk length".into());
-        }
+        let mut rest = &data[32..];
         let mut values = Vec::with_capacity(n);
-        for b in data[32..].as_chunks::<132>().0 {
-            let scale = f32::from_le_bytes(b[..4].try_into()?);
-            if !scale.is_finite() || scale <= 0. {
-                return Err("invalid scale".into());
-            }
-            for &q in &b[4..] {
-                let v = scale * (q as i8 as f32);
-                if !v.is_finite() || q == 128 || (values.len() == n && q != 0) {
-                    return Err("invalid activation".into());
+        while values.len() < n {
+            let (word, tail) = rest.split_first_chunk::<4>().ok_or("missing scale")?;
+            let scale = f32::from_le_bytes(*word);
+            let count = (n - values.len()).min(128);
+            if scale.to_bits() == 0 {
+                let (raw, next) = tail.split_at_checked(4 * count).ok_or("short raw block")?;
+                values.extend(
+                    raw.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|w| f32::from_le_bytes(*w)),
+                );
+                rest = next;
+            } else {
+                let (codes, next) = tail.split_first_chunk::<128>().ok_or("short A8 block")?;
+                if !scale.is_finite()
+                    || scale <= 0.
+                    || codes.contains(&128)
+                    || codes[count..].iter().any(|&q| q != 0)
+                {
+                    return Err("invalid A8 block".into());
                 }
-                if values.len() < n {
-                    values.push(v)
-                }
+                values.extend(codes[..count].iter().map(|&q| scale * (q as i8 as f32)));
+                rest = next;
             }
+        }
+        if !rest.is_empty() || values.iter().any(|v| !v.is_finite()) {
+            return Err("invalid activation payload".into());
         }
         Ok(Self { shape, values })
     }
@@ -173,6 +205,7 @@ impl Stream {
             .filter(|h| matches!(h, Hop::Tcp(_)))
             .count()
             * 128;
+        let bytes = &std::sync::atomic::AtomicUsize::new(handshake);
         std::thread::scope(|scope| {
             let (tx, mut rx) = sync_channel(1);
             scope.spawn(move || {
@@ -204,7 +237,12 @@ impl Stream {
                                 return Err("unexpected chunk".into());
                             }
                             let data = shape.encode(tag, &c.values)?;
+                            let sent = data.len();
                             let body = peer.exchange(tag, data)?;
+                            bytes.fetch_add(
+                                sent + body.len() + 2 * (HEADER + 32),
+                                Ordering::Relaxed,
+                            );
                             let y = Chunk::decode(tag, &body)?;
                             if y.shape != shape {
                                 return Err("stale chunk".into());
@@ -231,7 +269,7 @@ impl Stream {
                     return Err("cancelled".into());
                 }
                 let Some(c) = item else { break };
-                stats.bytes += 2 * hops * (HEADER + 32 + 32 + c.values.len().div_ceil(128) * 132);
+                stats.bytes = bytes.load(Ordering::Relaxed);
                 stats.fp32_bytes += 2 * hops * c.values.len() * 4;
                 stats.chunks += 1;
                 consume(c)?;
@@ -272,7 +310,7 @@ mod tests {
     }
     #[test]
     fn authenticated_loopback() -> Result<()> {
-        for hops in [1, 2] {
+        for hops in [1, 2, 3] {
             let mut handles = vec![];
             let mut addrs = vec![];
             let mut local = vec![];
@@ -325,9 +363,13 @@ mod tests {
                     rows: 16,
                     width: D as u32,
                 };
-                let input = Chunk::decode(tag, &s.encode(tag, &x)?)?;
-                let y = node.prefill_v2(tag, input)?;
-                x = Chunk::decode(tag, &s.encode(tag, &y)?)?.values;
+                x = node.prefill_v2(
+                    tag,
+                    Chunk {
+                        shape: s,
+                        values: x,
+                    },
+                )?;
             }
             expected.push(reference.run(&x)?);
         }
@@ -372,21 +414,27 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn quic_loopback() -> Result<()> {
         use crate::wire::{endpoint, Network};
-        let b = endpoint(&Network::Local).await?;
         let key = iroh::SecretKey::generate();
         let pin = key.public();
-        let addr = b.addr();
-        let peer = format!(
-            "{}@{}",
-            addr.id,
-            addr.ip_addrs().next().ok_or("missing address")?
-        );
-        let server = tokio::spawn(async move {
-            let conn = b.accept().await.unwrap().await.unwrap();
-            let mut node = Node(Stage::new(1..2).unwrap());
-            let _ = quic::serve(conn, pin, b"fixture", tag(), &mut node).await;
-            node.0.pos()
-        });
+        let mut servers = vec![];
+        let mut peers = vec![];
+        for i in 1..=3 {
+            let b = endpoint(&Network::Local).await?;
+            let addr = b.addr();
+            let peer = format!(
+                "{}@{}",
+                addr.id,
+                addr.ip_addrs().next().ok_or("missing address")?
+            );
+            let server = tokio::spawn(async move {
+                let conn = b.accept().await.unwrap().await.unwrap();
+                let mut node = Node(Stage::new(i..i + 1).unwrap());
+                let _ = quic::serve(conn, pin, b"fixture", tag(), &mut node).await;
+                node.0.pos()
+            });
+            servers.push(server);
+            peers.push(peer);
+        }
         tokio::task::spawn_blocking(move || {
             let dir = tempfile::tempdir()?;
             let file = dir.path().join("key");
@@ -400,11 +448,20 @@ mod tests {
                 file.to_str().unwrap(),
             ]
             .map(String::from);
-            let links = cli::connect(&args, &peer, &[1, 2], b"fixture")?;
-            compare(links.stream, 1, &[1, 2], vec![Node(Stage::new(1..2)?)])
+            let links = cli::connect(&args, &peers.join(","), &[1, 2, 3, 4], b"fixture")?;
+            compare(
+                links.stream,
+                3,
+                &[1, 2, 3, 4],
+                (1..=3)
+                    .map(|i| Node(Stage::new(i..i + 1).unwrap()))
+                    .collect(),
+            )
         })
         .await??;
-        assert_eq!(server.await?, 128);
+        for server in servers {
+            assert_eq!(server.await?, 128);
+        }
         Ok(())
     }
     #[test]
@@ -446,17 +503,7 @@ mod tests {
                     }))
                 },
                 |c| {
-                    // Each block has its own peak. Reproduce both crossings
-                    // independently for every hop, including non-unit scales.
-                    let mut expected: Vec<_> = (0..4096).map(|i| (i % 255) as f32 - 127.).collect();
-                    for _ in 0..hops * 2 {
-                        for block in expected.as_chunks_mut::<128>().0 {
-                            let scale = block.iter().map(|v| v.abs()).fold(0f32, f32::max) / 127.;
-                            for v in block {
-                                *v = (*v / scale).round() * scale
-                            }
-                        }
-                    }
+                    let expected: Vec<_> = (0..4096).map(|i| (i % 255) as f32 - 127.).collect();
                     assert_eq!(c.values, expected);
                     Ok(())
                 },
@@ -472,6 +519,103 @@ mod tests {
                 );
                 assert!(stats.fp32_bytes as f64 / stats.bytes as f64 > 3.75);
             }
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn mixed_exact_blocks() -> Result<()> {
+        let mut x = vec![1.; 128];
+        x.extend([-0., f32::from_bits(1), f32::MAX, 0.1]);
+        let shape = Shape {
+            epoch: 2,
+            position: 0,
+            start: 1,
+            end: 2,
+            rows: 1,
+            width: x.len() as u32,
+        };
+        let mut data = shape.encode(tag(), &x)?;
+        assert_eq!(data.len(), 32 + 132 + 4 + 16);
+        let y = Chunk::decode(tag(), &data)?;
+        assert!(y
+            .values
+            .iter()
+            .zip(&x)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        data.pop();
+        assert!(Chunk::decode(tag(), &data).is_err());
+        data[31] &= 127;
+        assert!(Chunk::decode(tag(), &data).is_err());
+        Ok(())
+    }
+    #[test]
+    fn abort_each_hop_releases_all_sessions() -> Result<()> {
+        struct Hybrid {
+            fail: bool,
+            kv: Vec<f32>,
+            recurrent: f32,
+        }
+        impl Worker for Hybrid {
+            fn prefill_v2(&mut self, _: Tag, mut c: Chunk) -> Result<Vec<f32>> {
+                self.recurrent += c.values[0];
+                self.kv.push(self.recurrent);
+                if self.fail && c.shape.position == 2 {
+                    return Err("disconnect".into());
+                }
+                c.values[0] = self.recurrent;
+                Ok(c.values)
+            }
+            fn end_session(&mut self) {
+                self.kv.clear();
+                self.recurrent = 0.;
+            }
+        }
+        for failed in 0..3 {
+            let mut handles = vec![];
+            let mut addrs = vec![];
+            for hop in 0..3 {
+                let listener = TcpListener::bind("127.0.0.1:0")?;
+                addrs.push(listener.local_addr()?);
+                handles.push(std::thread::spawn(move || {
+                    let mut node = Hybrid {
+                        fail: hop == failed,
+                        kv: vec![],
+                        recurrent: 0.,
+                    };
+                    let _ = serve(listener.accept().unwrap().0, b"fixture", &mut node);
+                    assert!(node.kv.is_empty() && node.recurrent == 0.);
+                }));
+            }
+            let stream =
+                Stream::connect(&addrs, &[1, 2, 3, 4], b"fixture", Duration::from_secs(2))?;
+            let mut rows = 0..32;
+            let mut seen = vec![];
+            let result = stream.run(
+                tag(),
+                &Default::default(),
+                || {
+                    Ok(rows.next().map(|position| Chunk {
+                        shape: Shape {
+                            epoch: 2,
+                            position,
+                            start: 1,
+                            end: 2,
+                            rows: 1,
+                            width: 1,
+                        },
+                        values: vec![1.],
+                    }))
+                },
+                |c| {
+                    seen.push(c.values[0]);
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(seen, [1., 4.]);
             for h in handles {
                 h.join().unwrap();
             }

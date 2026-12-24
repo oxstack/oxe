@@ -4236,7 +4236,10 @@ impl<E: Engine> Worker<E> {
                 ..p.clone()
             };
             let r = self
-                .generate_inner(tok, prompt, &q, on_partial)
+                .cache
+                .prepare_mode(&mut self.engine, p.fast_mode)
+                .map_err(GenError::from)
+                .and_then(|_| self.generate_inner(tok, prompt, &q, on_partial))
                 .and_then(|mut result| {
                     if q.verify {
                         if q.cancelled() {
@@ -4319,7 +4322,10 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
-        self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
+        let isolated = p.ephemeral || p.verify || p.token_heal;
+        if !isolated {
+            self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
+        }
         self.admit_elastic(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
@@ -4929,6 +4935,16 @@ impl<E: Engine> Worker<E> {
         let fast = fast && !audit && !receipt;
         Ok(GenRun {
             telemetry: turn,
+            remote: if fast
+                && !p.fast_mode.is_fast()
+                && spec_ok
+                && max_d > 0
+                && self.engine.linear_capable()
+            {
+                crate::mesh_dispatch::MeshDispatch::serving_draft()
+            } else {
+                None
+            },
             oracle: None,
             receipt: receipt.then(Box::default),
             next_score: None,
@@ -5864,6 +5880,31 @@ impl<E: Engine> Worker<E> {
                             };
                             let mut verified = linear;
                             if verified.is_none()
+                                && run.series.is_none()
+                                && run.thinking_budget.is_none()
+                                && run.forced_tool.is_none()
+                                && self.cache.tokens.len() == self.engine.n_past()
+                            {
+                                if let Some(remote) = run.remote.as_mut() {
+                                    let budget = depth
+                                        .min(self.engine.linear_draft_limit())
+                                        .min(n_ctx.saturating_sub(self.engine.n_past() + 1))
+                                        .min(
+                                            usize::try_from(p.n_predict)
+                                                .unwrap_or(usize::MAX)
+                                                .saturating_sub(run.n_decoded + 1),
+                                        );
+                                    if let Some(block) = remote.block(
+                                        &self.cache.tokens,
+                                        t,
+                                        budget,
+                                        self.engine.n_vocab(),
+                                    ) {
+                                        verified = self.engine.decode_linear(&block, false)?;
+                                    }
+                                }
+                            }
+                            if verified.is_none()
                                 && run.fast
                                 && !controls.is_fast()
                                 && run.thinking_budget.is_none()
@@ -6410,6 +6451,7 @@ fn sse_throughput() {
 pub struct GenRun {
     telemetry: Turn<'static>,
     tool_sam: Option<Box<crate::tool_sam::ToolSam>>,
+    remote: Option<Box<crate::mesh_dispatch::MeshDispatch>>,
     oracle: Option<Box<crate::compiler_oracle::CompilerOracle>>,
     series: Option<Box<crate::series::Series>>,
     triple: Option<model::triple::Lookahead>,

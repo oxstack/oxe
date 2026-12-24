@@ -6,6 +6,7 @@ pub(super) struct AdvertiseDraft {
     pub original: AdvertiseConfigResponse,
     pub data: AdvertiseConfigResponse,
     pub saving: bool,
+    conflict: Option<AdvertiseConfigResponse>,
     pub needs_reload: bool,
     pub error: Option<String>,
 }
@@ -17,6 +18,7 @@ impl AdvertiseDraft {
             original: data.clone(),
             data,
             saving: false,
+            conflict: None,
             error: None,
         }
     }
@@ -29,6 +31,10 @@ impl AdvertiseDraft {
 
     pub fn revert(&mut self) {
         if !self.saving {
+            if let Some(latest) = self.conflict.take() {
+                *self = Self::new(latest);
+                return;
+            }
             self.data = self.original.clone();
             self.error = None;
         }
@@ -131,18 +137,21 @@ impl OxeArcadeView {
         d.saving = true;
         d.error = None;
         cx.spawn(async move |this, cx| {
-            let (result, latest) = cx.background_executor().spawn(async move {
-                let result = client::save_advertise(addr, &patch);
-                let conflict = result.as_ref().is_err_and(|e| {
-                    matches!(e.downcast_ref::<ureq::Error>(), Some(ureq::Error::StatusCode(409)))
-                });
-                let latest = if result.is_ok() || conflict {
-                    client::get_advertise(addr).ok()
-                } else {
-                    None
-                };
-                (result.map_err(|e| e.to_string()), latest)
-            }).await;
+            let (result, latest) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = client::save_advertise(addr, &patch);
+                    let conflict = result
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().starts_with("HTTP 409 "));
+                    let latest = if result.is_ok() || conflict {
+                        client::get_advertise(addr).ok()
+                    } else {
+                        None
+                    };
+                    (result.map_err(|e| e.to_string()), latest)
+                })
+                .await;
             let _ = this.update(cx, |v, cx| {
                 if v.snapshot.as_ref().and_then(|s| s.control) != Some(addr) {
                     return;
@@ -153,9 +162,11 @@ impl OxeArcadeView {
                 d.saving = false;
                 match (result, latest) {
                     (Ok(_), Some(data)) => *d = AdvertiseDraft::new(data),
-                    (Err(_), Some(data)) => {
-                        *d = AdvertiseDraft::new(data);
-                        d.error = Some("The catalogue changed. Latest settings loaded. Review your choices and retry.".into());
+                    (Err(e), Some(data)) => {
+                        d.conflict = Some(data);
+                        d.error = Some(format!(
+                            "{e}. Your draft is intact. Revert to load the latest settings."
+                        ));
                     }
                     (Err(e), None) => d.error = Some(format!("Could not save. {e}")),
                     (Ok(reply), None) => {
@@ -166,7 +177,8 @@ impl OxeArcadeView {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 }
 

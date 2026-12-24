@@ -128,7 +128,7 @@ impl OxeArcadeView {
                 Some(pill_id(
                     p,
                     d.id,
-                    d.title.into(),
+                    format!(":{}", d.id),
                     id == self.model,
                     cx,
                     move |v, _, _| v.switch_model(id.clone(), Mode::Chat),
@@ -145,6 +145,11 @@ impl OxeArcadeView {
         col()
             .gap_2()
             .child(tiers)
+            .children(self.cockpit.as_ref().map(|c| {
+                col()
+                    .child(label(c.verification.clone(), p.secondary))
+                    .children(c.acceptance.map(|v| meter(v, CYAN)))
+            }))
             .children(
                 self.selected()["mode"]
                     .as_str()
@@ -212,7 +217,7 @@ impl OxeArcadeView {
         let resolution = self.resolution.min(sizes.len() - 1);
         let side = sizes[resolution];
         let preview = screen(p).h(px(270.)).items_center().justify_center();
-        let preview = if let Some(png) = &self.png {
+        let preview = if let Some(png) = self.studio_state.preview.as_ref().or(self.png.as_ref()) {
             preview.child(img(png.clone()).size_full().object_fit(ObjectFit::Contain))
         } else {
             preview.child(label("Your image will appear here", NIGHT.muted))
@@ -477,6 +482,13 @@ impl OxeArcadeView {
                 ));
                 if let Some(mask) = &studio.mask {
                     tools = tools
+                        .child(
+                            img(mask.clone())
+                                .size(px(64.))
+                                .bg(rgb(CYAN))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(label("Transparent pixels edit the canvas", p.secondary))
                         .child(label(
                             mask.file_name()
                                 .unwrap_or_default()

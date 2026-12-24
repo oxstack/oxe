@@ -93,6 +93,7 @@ struct Fields {
     stream: bool,
     #[serde(default)]
     partial_images: Option<usize>,
+    oxe_mesh_cfg: Option<MeshCfg>,
     #[serde(default)]
     oxe_progress: bool,
     model: String,
@@ -139,10 +140,19 @@ pub enum ImageEvent {
     Step { current: usize, total: usize },
     Preview { index: usize, png: Vec<u8> },
     Completed(Value),
-    Failed,
+    Failed(String),
 }
 
+/// An operator-provisioned unconditional branch. No request-supplied endpoints.
+#[derive(Clone, Copy, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshCfg {
+    pub conditioning: u64,
+    pub guidance: f32,
+}
 pub struct Job {
+    pub oxe_mesh_cfg: Option<MeshCfg>,
+    pub guidance: Option<Box<dyn crate::ideogram46::Guidance>>,
     pub stream: bool,
     partial_images: usize,
     oxe_progress: bool,
@@ -369,7 +379,14 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
             return Err("expected matching PNG mask".into());
         }
     }
+    if let Some(cfg) = f.oxe_mesh_cfg {
+        if edit || n != 1 || !(0.0..=30.).contains(&cfg.guidance) {
+            return Err("mesh CFG requires one generation and guidance in 0..30".into());
+        }
+    }
     Ok(Job {
+        oxe_mesh_cfg: f.oxe_mesh_cfg,
+        guidance: None,
         stream: f.stream,
         partial_images: f.partial_images.unwrap_or(usize::from(f.stream)),
         oxe_progress: f.oxe_progress,
@@ -909,9 +926,15 @@ impl Job {
         }
     }
     fn previews(&self) -> bool {
-        self.stream && self.partial_images > 0 && self.width * self.height <= 1024 * 1024
+        self.stream && self.partial_images > 0
     }
-    fn step(&self, current: usize, total: usize, decode: impl FnOnce() -> Result<Rgb>) {
+    fn step(
+        &self,
+        current: usize,
+        total: usize,
+        canvas: Option<(&RgbaImage, &RgbaImage)>,
+        decode: impl FnOnce() -> Result<Rgb>,
+    ) {
         if self.oxe_progress {
             self.emit(ImageEvent::Step { current, total })
         }
@@ -919,15 +942,12 @@ impl Job {
             return;
         }
         let count = self.partial_images.min(total - 1);
-        let index = if count == 1 {
-            usize::from(current == 1)
-        } else {
-            current * (count + 1) / total
-        };
-        if index > (current - 1) * (count + 1) / total {
+        // Reserve the first frame for step one even on long schedules.
+        let index = (current - 1) * count / (total - 1);
+        if current == 1 || index > (current - 2) * count / (total - 1) {
             if let Ok(png) = decode().and_then(|rgb| {
                 let side = rgb.width.max(rgb.height);
-                let rgb = if side > 512 {
+                let mut rgb = if side > 512 {
                     let size = (
                         (rgb.width * 512 / side).max(1) as u32,
                         (rgb.height * 512 / side).max(1) as u32,
@@ -936,12 +956,23 @@ impl Job {
                 } else {
                     rgb
                 };
+                if let Some((src, mask)) = canvas {
+                    for (i, pixel) in rgb.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        let x = (i % rgb.width) * src.width() as usize / rgb.width;
+                        let y = (i / rgb.width) * src.height() as usize / rgb.height;
+                        let k = 4 * (y * src.width() as usize + x);
+                        let keep = u32::from(mask.as_raw()[k + 3]);
+                        for (channel, &original) in pixel.iter_mut().zip(&src.as_raw()[k..]) {
+                            *channel = ((u32::from(original) * keep
+                                + u32::from(*channel) * (255 - keep)
+                                + 127)
+                                / 255) as u8;
+                        }
+                    }
+                }
                 image_vae::png::encode_png(&rgb)
             }) {
-                self.emit(ImageEvent::Preview {
-                    index: index - 1,
-                    png,
-                })
+                self.emit(ImageEvent::Preview { index, png })
             }
         }
     }
@@ -999,7 +1030,12 @@ impl Job {
                 // x, norm, QKV, output/projection or two FFN planes, plus
                 // probe and three residuals in approximate modes. Allow packing.
                 let planes = if mode == "strict" { 8 } else { 12 };
-                (3 << 30) + rows * 4608 * 4 * planes
+                let cfg_buffers = if self.oxe_mesh_cfg.is_some() {
+                    rows * 128 * 32
+                } else {
+                    0
+                };
+                (3 << 30) + rows * 4608 * 4 * planes + cfg_buffers
             }
             Manifest::Klein { npu_dit, .. } => {
                 // Fast load overlaps mapped Q8_0, packed rows, float embedders and DMA.
@@ -1040,6 +1076,11 @@ impl Job {
     }
 
     pub fn validate(&self, manifest: &Manifest, mode: &str) -> Result<()> {
+        if self.oxe_mesh_cfg.is_some()
+            && (mode != "fast" || !matches!(manifest, Manifest::Ideogram { .. }))
+        {
+            return Err("mesh CFG requires a fast Ideogram generation route".into());
+        }
         match manifest {
             Manifest::ZImageTurbo { .. } | Manifest::Schnell { .. } | Manifest::Dev { .. }
                 if !self.refs.is_empty()
@@ -1145,6 +1186,9 @@ impl Job {
         mut raw: Option<&mut Vec<u8>>,
     ) -> Result<Value> {
         self.validate(manifest, mode)?;
+        if self.oxe_mesh_cfg.is_some() && self.guidance.is_none() {
+            return Err("mesh CFG dispatch missing".into());
+        }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
         #[cfg(target_os = "linux")]
         let threads = if sched::is_apple_silicon() {
@@ -1514,29 +1558,35 @@ impl Job {
                                 &packed,
                                 &grids,
                                 seed,
-                                regions.as_mut(),
+                                (regions.as_mut(), self.guidance.as_deref()),
                                 |current, z| {
-                                    self.step(current, steps, || {
-                                        let decoder = request_decoder.preview(stages, cancel)?;
-                                        if !decoder.fits_flux2_budget() {
-                                            return Err("VAE shape".into());
-                                        }
-                                        let (h, w, tokens) = preview_tokens(grid, z);
-                                        let planes = decoder.decode_fast(
-                                            &stats.unpack(&tokens),
-                                            128,
-                                            h,
-                                            w,
-                                            threads,
-                                        )?;
-                                        Ok(image_vae::parallel_rgb(
-                                            &planes,
-                                            h * 16,
-                                            w * 16,
-                                            threads,
-                                            true,
-                                        ))
-                                    })
+                                    self.step(
+                                        current,
+                                        steps,
+                                        original.as_ref().zip(mask.as_ref()),
+                                        || {
+                                            let decoder =
+                                                request_decoder.preview(stages, cancel)?;
+                                            if !decoder.fits_flux2_budget() {
+                                                return Err("VAE shape".into());
+                                            }
+                                            let (h, w, tokens) = preview_tokens(grid, z);
+                                            let planes = decoder.decode_fast(
+                                                &stats.unpack(&tokens),
+                                                128,
+                                                h,
+                                                w,
+                                                threads,
+                                            )?;
+                                            Ok(image_vae::parallel_rgb(
+                                                &planes,
+                                                h * 16,
+                                                w * 16,
+                                                threads,
+                                                true,
+                                            ))
+                                        },
+                                    )
                                 },
                             )?;
                             stages.events[dit_event]["sample_ms"] =
@@ -1746,7 +1796,7 @@ impl Job {
                     };
                     let load = std::time::Instant::now();
                     let observe = |i: usize, x: &[f32], v: &[f32]| {
-                        self.step(i + 1, steps, || {
+                        self.step(i + 1, steps, original.as_ref().zip(mask.as_ref()), || {
                             let (h, w, mut z) = preview_tokens(grid, x);
                             let (_, _, vel) = preview_tokens(grid, v);
                             let (sigma, next) = inp.sigma_pair(i);
@@ -2110,7 +2160,7 @@ impl Job {
                 }
                 #[cfg(debug_assertions)]
                 Manifest::Test => {
-                    if count > 256 {
+                    if count > if cfg!(test) { 1024 } else { 256 } {
                         return Err("fixture size".into());
                     }
                     let key = TextKey {
@@ -2151,9 +2201,9 @@ impl Job {
                         &packed,
                         &grids,
                         seed,
-                        regions.as_mut(),
+                        (regions.as_mut(), None),
                         |current, z| {
-                            self.step(current, steps, || {
+                            self.step(current, steps, original.as_ref().zip(mask.as_ref()), || {
                                 Ok(Rgb {
                                     width,
                                     height,
@@ -2517,9 +2567,22 @@ mod edit_tests {
         let mut bytes = Cursor::new(Vec::new());
         mask.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         let job=edit(json!({"model":"art","image":src,"mask":STANDARD.encode(bytes.into_inner()),"prompt":"sky","size":"256x256","steps":4,"snapback":false})).unwrap();
+        let cache = ImageStageCache::default();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
         for mode in ["fast", "turbo"] {
-            let result = job.run(&Manifest::Test, mode, &Default::default()).unwrap();
-            assert!(result["oxe"]["pruned_patches"].as_u64().unwrap() > 0);
+            let render = || {
+                cache
+                    .run(&job, &Manifest::Test, mode, &cancel, 1 << 30)
+                    .unwrap()
+            };
+            let result = render();
+            let retained = cache.retained();
+            for _ in 0..3 {
+                drop(render());
+                assert_eq!(cache.retained(), retained);
+                assert_eq!(std::sync::Arc::strong_count(&cancel), 1);
+            }
+            assert_eq!(result["oxe"]["pruned_patches"], 4 * (256 - 9));
             let out =
                 decode(&file(result["data"][0]["b64_json"].as_str().unwrap()).unwrap()).unwrap();
             let mut changed = false;
@@ -2545,7 +2608,7 @@ mod edit_tests {
         job.events = Some(Box::new(move |e| tx.send(e).unwrap()));
         let (h, w, x) = preview_tokens((64, 64), &vec![0.; 64 * 64 * 128]);
         assert_eq!((h, w, x.len()), (32, 32, 32 * 32 * 128));
-        job.step(1, 4, || {
+        job.step(1, 4, None, || {
             Ok(Rgb {
                 width: 512,
                 height: 512,
@@ -2557,7 +2620,7 @@ mod edit_tests {
         };
         assert_eq!(index, 0);
         assert_eq!(decode(&png).unwrap().dimensions(), (512, 512));
-        job.step(2, 4, || panic!("duplicate preview"));
+        job.step(2, 4, None, || panic!("duplicate preview"));
     }
     #[test]
     fn ordered_inline_references_match_multipart() {
@@ -2697,7 +2760,7 @@ fn intermediate_decodes_are_opt_in() {
         job.events = Some(Box::new(|_| {}));
         let mut calls = 0;
         for current in 1..=8 {
-            job.step(current, 8, || {
+            job.step(current, 8, None, || {
                 calls += 1;
                 Err("test".into())
             });
@@ -2918,4 +2981,39 @@ mod photon_tests {
             }
         }
     }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn progressive_three_frames() {
+    let mut job=parse("application/json",br#"{"model":"art","prompt":"sky","size":"512x512","steps":8,"stream":true,"partial_images":3}"#,false).unwrap();
+    let start = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    job.events = Some(Box::new(move |event| {
+        if let ImageEvent::Preview { index, png } = event {
+            tx.send((index, start.elapsed(), png)).unwrap()
+        }
+    }));
+    job.run(&Manifest::Test, "turbo", &Default::default())
+        .unwrap();
+    for index in 0..3 {
+        let (actual, elapsed, png) = rx.try_recv().unwrap();
+        assert_eq!(actual, index);
+        assert_eq!(decode(&png).unwrap().dimensions(), (512, 512));
+        eprintln!("synthetic preview {index} at {elapsed:?}");
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn cfg_plan_survives_supervisor_and_rejects_edits() {
+    let body=br#"{"model":"art:fast","prompt":"sky","size":"512x512","oxe_mesh_cfg":{"conditioning":17,"guidance":2.0}}"#;
+    let job = parse("application/json", body, false).unwrap();
+    let forwarded = parse_prepared(&job.worker_body(), false).unwrap();
+    let cfg = forwarded.oxe_mesh_cfg.unwrap();
+    assert_eq!((cfg.conditioning, cfg.guidance), (17, 2.0));
+    assert!(parse("application/json", body, true).is_err());
+    let mut bad: Value = serde_json::from_slice(body).unwrap();
+    bad["oxe_mesh_cfg"]["guidance"] = json!(99);
+    assert!(parse("application/json", bad.to_string().as_bytes(), false).is_err());
 }

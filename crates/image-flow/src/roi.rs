@@ -263,6 +263,7 @@ fn rgb_composite_has_zero_background_drift() {
 /// the highest-energy eighth on the first pass if no alpha mask was supplied.
 pub(crate) struct Regions {
     pub active: Vec<bool>,
+    pub explicit: bool,
     alpha: Vec<f32>,
     pub width: usize,
 }
@@ -271,10 +272,32 @@ impl Regions {
         let mut r = Self {
             width,
             active: Vec::new(),
+            explicit: mask.is_some(),
             alpha: Vec::new(),
         };
         if let Some(m) = mask {
             r.expand(&m)?;
+            // Expand the bounding rectangle by one tile on all sides.
+            r.active.fill(false);
+            let mut left = width;
+            let mut right = 0;
+            let mut top = m.len() / width;
+            let mut bottom = 0;
+            for (i, &dirty) in m.iter().enumerate() {
+                if dirty {
+                    left = left.min(i % width);
+                    right = right.max(i % width);
+                    top = top.min(i / width);
+                    bottom = bottom.max(i / width);
+                }
+            }
+            if left <= right {
+                for row in top.saturating_sub(1)..=(bottom + 1).min(m.len() / width - 1) {
+                    r.active[row * width + left.saturating_sub(1)
+                        ..row * width + (right + 2).min(width)]
+                        .fill(true);
+                }
+            }
         }
         Ok(r)
     }

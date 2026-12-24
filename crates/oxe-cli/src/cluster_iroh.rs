@@ -170,6 +170,7 @@ fn enroll(key: &SecretKey, url: &str, cache: &Path) -> Result<i64, String> {
         }
     }
     let mut response = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(3)))
@@ -179,9 +180,7 @@ fn enroll(key: &SecretKey, url: &str, cache: &Path) -> Result<i64, String> {
         .header("Content-Type", "application/json")
         .send(enrollment(key, now).to_string())
         .map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("gate returned {}", response.status()));
-    }
+    oxe_control::check_response(&mut response)?;
     let bytes = response
         .body_mut()
         .with_config()

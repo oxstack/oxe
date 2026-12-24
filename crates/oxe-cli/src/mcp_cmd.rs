@@ -51,10 +51,21 @@ pub fn run(args: &[String]) -> Result<()> {
             _ => return Err(HELP.into()),
         }
     }
+    let keys = oxe_supervisor::client_auth::load_keys(None, "oxe mcp")?;
+    let bearer = keys
+        .first()
+        .map(|k| {
+            std::str::from_utf8(k)
+                .map(|v| format!("Bearer {v}"))
+                .map_err(|_| "invalid API key encoding")
+        })
+        .transpose()?;
     let server = Server {
+        bearer,
         base: format!("http://{addr}"),
         fleet,
         http: ureq::Agent::config_builder()
+            .http_status_as_error(false)
             .proxy(None)
             .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(3)))
@@ -158,15 +169,17 @@ fn save(name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 struct Server {
+    bearer: Option<String>,
     base: String,
     fleet: bool,
     http: ureq::Agent,
 }
 
-fn read(response: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Vec<u8>> {
-    if !response.status().is_success() {
-        return Err("unexpected HTTP status, redirects disabled".into());
+fn read(mut response: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Vec<u8>> {
+    if response.status().is_redirection() {
+        return Err("MCP redirects disabled".into());
     }
+    oxe_control::check_response(&mut response)?;
     response
         .into_body()
         .into_with_config()
@@ -177,17 +190,19 @@ fn read(response: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Vec<u8
 
 impl Server {
     fn get(&self, path: &str) -> Result<Value> {
-        let response = self
-            .http
-            .get(format!("{}{path}", self.base))
-            .call()
-            .map_err(|e| e.to_string())?;
+        let mut req = self.http.get(format!("{}{path}", self.base));
+        if let Some(key) = &self.bearer {
+            req = req.header("Authorization", key.as_str());
+        }
+        let response = req.call().map_err(|e| e.to_string())?;
         serde_json::from_slice(&read(response, 2 << 20)?).map_err(|e| e.to_string())
     }
     fn post(&self, path: &str, body: Value, limit: u64) -> Result<Vec<u8>> {
-        let response = self
-            .http
-            .post(format!("{}/v1/{path}", self.base))
+        let mut req = self.http.post(format!("{}/v1/{path}", self.base));
+        if let Some(key) = &self.bearer {
+            req = req.header("Authorization", key.as_str());
+        }
+        let response = req
             .content_type("application/json")
             .send(body.to_string())
             .map_err(|e| e.to_string())?;
@@ -448,6 +463,7 @@ mod tests {
     #[test]
     fn recovers_after_oversized_or_malformed_line() {
         let server = Server {
+            bearer: None,
             http: ureq::Agent::new_with_defaults(),
             base: String::new(),
             fleet: false,

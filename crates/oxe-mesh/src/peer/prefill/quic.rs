@@ -104,6 +104,8 @@ pub async fn serve(
     worker: &mut impl Worker,
 ) -> Result<()> {
     let mut q = Quic::open(conn, pin, secret, false).await?;
+    let session = Session(worker);
+    let worker = &mut *session.0;
     let mut pos = 0;
     loop {
         let data = timeout(DEADLINE, q.receive(9, tag)).await??;

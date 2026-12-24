@@ -141,3 +141,64 @@ fn deadline() -> Result<()> {
     assert!(!used);
     Ok(())
 }
+
+#[test]
+fn simulated_cfg_latency() -> Result<()> {
+    struct Delayed;
+    fn branch(x: TensorSlab) -> TensorSlab {
+        thread::sleep(Duration::from_millis(20));
+        x
+    }
+    impl Worker for Delayed {
+        fn negative(&mut self, _: u32, _: u64, x: TensorSlab) -> Result<TensorSlab> {
+            Ok(branch(x))
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut peer = MeshCfgPeer::new(listener.local_addr()?, SECRET, TIME)?;
+    let worker = thread::spawn(move || {
+        let _ = serve(listener.accept().unwrap().0, SECRET, &mut Delayed);
+    });
+    let x = TensorSlab {
+        format: Format::Fp16,
+        words: vec![0x3800; 8192],
+    };
+    let cond = TensorSlab {
+        format: Format::Fp16,
+        words: vec![0x3c00; 8192],
+    };
+    let mut samples = vec![];
+    for _ in 0..5 {
+        let start = Instant::now();
+        let (serial, _) = cfg(
+            None,
+            0,
+            1,
+            &x,
+            3.125,
+            || branch(cond.clone()),
+            || branch(x.clone()),
+        )?;
+        let split = Instant::now();
+        let (parallel, used) = cfg(
+            Some(&mut peer),
+            0,
+            1,
+            &x,
+            3.125,
+            || branch(cond.clone()),
+            || panic!(),
+        )?;
+        samples.push((split - start).as_secs_f64() / split.elapsed().as_secs_f64());
+        assert!(used);
+        assert!(serial
+            .iter()
+            .zip(parallel)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    samples.sort_by(f64::total_cmp);
+    eprintln!("simulated CFG median {:.3}x", samples[2]);
+    drop(peer);
+    worker.join().unwrap();
+    Ok(())
+}

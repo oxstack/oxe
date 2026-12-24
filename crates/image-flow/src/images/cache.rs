@@ -673,6 +673,10 @@ impl ImageStageCache {
         }
         surplus
     }
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn retained(&self) -> u64 {
+        self.0.lock().unwrap().resident_bytes()
+    }
     pub fn evict_all(&self) {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Stages::default();

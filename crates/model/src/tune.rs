@@ -45,6 +45,36 @@ fn exact(a: &[f32], b: &[f32]) -> bool {
             .zip(b)
             .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits())
 }
+// Only the 3.5-bit overlay changes the representation of Q4_K here.
+// Require both directional agreement and >= 15 dB signal-to-error power.
+fn overlay_quality(a: &[f32], b: &[f32]) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let (mut signal, mut power, mut dot, mut noise) = (0f64, 0f64, 0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        signal += x * x;
+        power += y * y;
+        dot += x * y;
+        noise += (x - y) * (x - y);
+    }
+    signal.is_finite()
+        && power.is_finite()
+        && signal > 0.
+        && power > 0.
+        && dot >= 0.985 * (signal * power).sqrt()
+        && noise * 10f64.powf(1.5) <= signal
+}
+#[test]
+fn lossy_overlay_checks_direction_and_magnitude() {
+    let y = [1., -2., 3.];
+    assert!(overlay_quality(&y, &[1.1, -2., 2.9]));
+    assert!(!exact(&y, &[1.1, -2., 2.9]));
+    for bad in [[0.; 3], [f32::NAN; 3], [2., -4., 6.], [-1., 2., -3.]] {
+        assert!(!overlay_quality(&y, &bad));
+    }
+}
 fn choices(n: usize) -> [usize; 3] {
     [n, (n * 3 / 4).max(1), n.div_ceil(2)]
 }
@@ -517,31 +547,14 @@ pub fn overlay_eligible(path: &Path, folder: &fitq::container_v2::Folder) -> Res
         let start = Instant::now();
         let got = scratch.project(&projection, 0, n, std::iter::once(x.as_slice()))?;
         candidate += start.elapsed();
-        // FITQ changes the weights. Reject nonfinite or grossly distorted panels.
-        if !overlay_matches(&y, got) {
+        let accepted = if projection.plan.code == fitq::code::CodeId::Fq3p5 {
+            overlay_quality(&y, got)
+        } else {
+            exact(&y, got)
+        };
+        if !accepted {
             return Ok(false);
         }
     }
     Ok(candidate < baseline)
-}
-
-fn overlay_matches(reference: &[f32], candidate: &[f32]) -> bool {
-    if reference.len() != candidate.len() {
-        return false;
-    }
-    let mut energy = 0.;
-    let mut error = 0.;
-    for (&a, &b) in reference.iter().zip(candidate) {
-        energy += f64::from(a).powi(2);
-        error += (f64::from(a) - f64::from(b)).powi(2);
-    }
-    energy.is_finite() && energy > 0. && error <= 0.25 * energy
-}
-
-#[test]
-fn lossy_overlay_witness() {
-    assert!(overlay_matches(&[1.], &[0.9]));
-    assert!(!overlay_matches(&[1.], &[0.]));
-    assert!(!overlay_matches(&[1.], &[f32::NAN]));
-    assert!(!overlay_matches(&[1.], &[]));
 }
