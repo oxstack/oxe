@@ -23,6 +23,8 @@ use darwin::{futex_wait, futex_wake_all, in_mask};
 pub mod cli;
 pub mod decode_team;
 pub mod placement;
+mod worker_barrier;
+pub use worker_barrier::WorkerBarrier;
 #[cfg(target_os = "linux")]
 pub mod thp;
 

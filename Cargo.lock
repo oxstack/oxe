@@ -2827,6 +2827,8 @@ dependencies = [
  "libc",
  "oxe-core",
  "oxn",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

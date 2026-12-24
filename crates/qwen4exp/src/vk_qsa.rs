@@ -4235,39 +4235,7 @@ mod imp {
         last_used: u64,
     }
 
-    #[derive(Default)]
-    #[repr(align(128))]
-    struct CacheLine<T>(T);
-
-    #[derive(Default)]
-    struct SpinBarrier {
-        count: CacheLine<AtomicU64>,
-        gen: CacheLine<AtomicU64>,
-    }
-
-    impl SpinBarrier {
-        #[inline]
-        fn wait(&self, nth: usize) {
-            if nth <= 1 {
-                return;
-            }
-            let g = self.gen.0.load(Ordering::Acquire);
-            if self.count.0.fetch_add(1, Ordering::AcqRel) as usize + 1 == nth {
-                self.count.0.store(0, Ordering::Relaxed);
-                self.gen.0.fetch_add(1, Ordering::Release);
-            } else {
-                let mut spins = 0u32;
-                while self.gen.0.load(Ordering::Acquire) == g {
-                    spins += 1;
-                    if spins < 2048 {
-                        std::hint::spin_loop();
-                    } else {
-                        std::thread::yield_now();
-                    }
-                }
-            }
-        }
-    }
+    use sched::WorkerBarrier;
 
     #[derive(Clone, Copy, Default)]
     struct KvSyncCache {
@@ -4513,7 +4481,7 @@ mod imp {
         cb: VkCommandBuffer,
         fence: VkFence,
         union_scratch: UnsafeCell<Vec<UnionWorkerScratch>>,
-        bar: SpinBarrier,
+        bar: WorkerBarrier,
         mt: UnsafeCell<MtQsaState>,
         failed: AtomicBool,
         in_flight: AtomicBool,
@@ -5088,7 +5056,7 @@ mod imp {
                 cb,
                 fence,
                 union_scratch: UnsafeCell::new(Vec::new()),
-                bar: SpinBarrier::default(),
+                bar: WorkerBarrier::default(),
                 mt: UnsafeCell::new(MtQsaState::default()),
                 failed: AtomicBool::new(false),
                 in_flight: AtomicBool::new(false),
@@ -6093,7 +6061,7 @@ mod imp {
         ///   - Submit compute command buffer on `ith == 0` and return immediately.
         ///
         /// Barrier discipline: NEVER reads mutable `failed`/`in_flight` state before the first
-        /// `self.bar.wait(nth)`, eliminating any `SpinBarrier` early-return deadlock hazard.
+        /// `self.bar.wait(nth)`, eliminating any `WorkerBarrier` early-return deadlock hazard.
         #[allow(clippy::too_many_arguments)]
         unsafe fn submit_ggml_inner(
             &self,
@@ -7678,8 +7646,8 @@ mod imp {
                 );
             }
 
-            // 3. SpinBarrier error-path deadlock test: trigger `failed=true` and verify all 8 threads
-            //    exit cleanly with `rc = 1` (never hanging in `SpinBarrier`).
+            // 3. WorkerBarrier error-path deadlock test: trigger `failed=true` and verify all 8 threads
+            //    exit cleanly with `rc = 1` (never hanging in `WorkerBarrier`).
             eng.failed.store(true, Ordering::Release);
             let eng_ref: &Qwen4VkQsa = &eng;
             let q_addr = q.as_ptr() as usize;
