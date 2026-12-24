@@ -321,7 +321,10 @@ impl Lifecycle {
             .as_ref()
             .filter(|s| s.state() == State::Starting)
             .map_or(interval, |s| {
-                s.next_health.saturating_duration_since(now).min(interval)
+                s.next_health
+                    .saturating_duration_since(now)
+                    .min(interval)
+                    .max(Duration::from_millis(1))
             })
     }
 

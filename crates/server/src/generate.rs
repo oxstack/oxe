@@ -748,6 +748,9 @@ pub struct Worker<E: Engine> {
     /// Weak so an idle worker cannot keep the service alive.
     pub(crate) persist_owner: PersistOwner<E>,
     pub(crate) park_pending: bool,
+    // At most one writing reply and one queued park, in submission order.
+    pub(crate) pending_writes:
+        std::collections::VecDeque<std::sync::Arc<crate::service::PendingWrite>>,
     /// The serialized post-reply writer owns this exact live head until
     /// it returns to commit the manifest. Never race it with a park write.
     pub(crate) writing_head: Option<(u64, usize)>,
@@ -1493,6 +1496,7 @@ impl<E: Engine> Worker<E> {
             offlock: true,
             persist_owner: Default::default(),
             park_pending: false,
+            pending_writes: Default::default(),
             writing_head: None,
             snaps_pending: true,
             live_hint: None,
@@ -1968,6 +1972,20 @@ impl<E: Engine> Worker<E> {
     /// new manifest starts, under `session_id` or, when that id is a sibling's (a fork, a retry, an
     /// edit), under an id of its own: a sibling's head is never replaced.
     pub fn persist(
+        &mut self,
+        hint: Option<&str>,
+        mode: PersistMode,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> PersistReport {
+        // The caller holds the worker. Join just the file phase, then publish
+        // earlier writes ourselves before starting a synchronous fallback.
+        while let Some(job) = self.pending_writes.front().cloned() {
+            job.finish(self);
+        }
+        self.persist_now(hint, mode, cancel)
+    }
+
+    fn persist_now(
         &mut self,
         hint: Option<&str>,
         mode: PersistMode,
@@ -2482,6 +2500,8 @@ impl<E: Engine> Worker<E> {
             absorbed,
             n,
             self.cache.epoch,
+            tokens,
+            self.last_first_user,
         ))
     }
 
@@ -2491,45 +2511,70 @@ impl<E: Engine> Worker<E> {
     /// budget follow on the lock (cut by `cancel` between and inside files).
     pub fn commit_staged(
         &mut self,
-        s: crate::state_store::Staged,
+        mut s: crate::state_store::Staged,
         written: Result<u64, String>,
         hint: Option<&str>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> PersistReport {
         if self.engine.state_id().is_none() {
-            s.release();
             return PersistReport::default();
         }
         let mut rep = PersistReport::default();
         let Some(st) = self.states.as_mut() else {
-            s.release();
             return rep;
         };
         let bytes = match written {
             Ok(b) => b,
             Err(e) => {
-                s.release();
                 eprintln!("oxe-server: state cache: off-lock write failed: {e}");
                 rep.note = Some(format!("off-lock write failed: {e}"));
                 return rep;
             }
         };
-        if st
-            .manifests
-            .get(&s.manifest.sid)
-            .is_some_and(|m| m.n_tokens > s.n)
-        {
-            // a newer write of this lineage landed while ours was on its way; ours is older (its
-            // files are swept at the next enforce)
-            s.release();
+        // A preceding reply may have claimed our provisional sid, advanced
+        // an ancestor or published additional checkpoints since staging.
+        let hs = s
+            .manifest
+            .blocks
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect::<Vec<_>>();
+        let (sid, absorbed, prev, mut kept) =
+            lineage(st, &hs, &s.tokens, &s.manifest.blocks, s.first_user);
+        if prev.as_ref().is_some_and(|m| m.n_tokens > s.n) {
             rep.note = Some("superseded by a newer write".into());
             return rep;
         }
-        // EG5: owners recorded since the stage (another hint wrote this lineage) are kept
         let mut man = s.manifest.clone();
-        if let Some(cur) = st.manifests.get(&man.sid) {
-            man.owners = crate::state_store::merge_owners([cur, &s.manifest].into_iter(), None);
+        man.sid = sid.clone();
+        let mut ancestors = prev
+            .iter()
+            .chain(absorbed.iter().filter_map(|a| st.manifests.get(a)));
+        man.owners = crate::state_store::merge_owners(ancestors.clone().chain([&s.manifest]), None);
+        if hint.is_none() {
+            man.hint = ancestors.find_map(|m| m.hint.clone()).or(man.hint);
         }
+        if let Some(cur) = &prev {
+            man.created = cur.created;
+            man.atime = man.atime.max(cur.atime);
+        }
+        // Prefer the current manifest at equal positions. Only thin the
+        // combined set after considering newly published turn points.
+        for snap in man.snaps.drain(..) {
+            if !kept.iter().any(|r| r.pos == snap.pos) {
+                kept.push(snap);
+            }
+        }
+        let keep = crate::state_store::thin_max(
+            kept.iter()
+                .map(|r| (r.pos, r.pos == s.n || must_keep(&r.class)))
+                .collect(),
+            s.n,
+            st.max_snaps,
+        );
+        kept.retain(|r| keep.contains(&r.pos));
+        kept.sort_by_key(|r| r.pos);
+        man.snaps = kept;
         let r = st.put_manifest(man);
         s.release();
         if let Err(e) = r {
@@ -2537,7 +2582,7 @@ impl<E: Engine> Worker<E> {
             rep.note = Some(format!("manifest not written: {e}"));
             return rep;
         }
-        for a in &s.absorbed {
+        for a in &absorbed {
             st.drop_session(a);
         }
         let new_blocks = s.blocks.iter().filter(|b| b.3.is_some()).count();
@@ -2547,19 +2592,19 @@ impl<E: Engine> Worker<E> {
         rep.blocks = new_blocks;
         rep.bytes = bytes;
         rep.head = Some(s.n);
-        rep.sid = Some(s.manifest.sid.clone());
+        rep.sid = Some(sid.clone());
         if self.cache.epoch == s.epoch && self.cache.tokens.len() == s.n {
             self.live_blocks = s.manifest.blocks.clone();
             self.cache.set_live_blocks_hex(&self.live_blocks);
             self.cache.low_water = s.n;
             self.persisted_head = Some(s.head_key.clone());
             self.state_dirty = false;
-            let r2 = self.persist(hint, PersistMode::Reply, cancel);
+            let r2 = self.persist_now(hint, PersistMode::Reply, cancel);
             rep.snaps = r2.snaps;
             rep.bytes += r2.bytes;
             rep.note = r2.note;
         } else if let Some(st) = self.states.as_mut() {
-            st.enforce_cancellable(Some(&s.manifest.sid), cancel);
+            st.enforce_cancellable(Some(&sid), cancel);
         }
         rep
     }
@@ -2619,7 +2664,7 @@ impl<E: Engine> Worker<E> {
         if !self.overlap_progress(p) || n < self.progress_mark.saturating_add(self.persist_every) {
             return run(&mut self.engine);
         }
-        let Some(staged) = self.stage_head(p.session.as_deref(), PersistMode::Progress, false)
+        let Some(mut staged) = self.stage_head(p.session.as_deref(), PersistMode::Progress, false)
         else {
             self.persist_progress(p);
             return run(&mut self.engine);
@@ -3916,7 +3961,20 @@ impl<E: Engine> Worker<E> {
             .zip(prompt)
             .take_while(|(a, b)| a == b)
             .count();
-        if lcp >= n || self.writing_head == Some((self.cache.epoch, n)) {
+        let has_points_after = |start| {
+            self.cache.checkpoints().iter().any(|&(pos, prio, _, _)| {
+                pos > start
+                    && pos >= crate::state_store::BLOCK
+                    && pos < n
+                    && snap_class(prio).is_some()
+            })
+        };
+        if lcp >= n
+            || (self.writing_head == Some((self.cache.epoch, n))
+                && lcp > 0
+                && self.cache.has_snapshot_at(lcp)
+                && !has_points_after(lcp))
+        {
             return 0.0;
         }
         let t0 = Instant::now();
@@ -3925,7 +3983,7 @@ impl<E: Engine> Worker<E> {
             if self.offlock && (self.park_pending || self.writing_head.is_some()) {
                 let hs = crate::state_store::chain(&st.ident.hash, &self.cache.tokens);
                 let key = crate::state_store::snap_key(&st.ident.hash, &hs, &self.cache.tokens, n);
-                if st.staging_head(&key) {
+                if st.staging_head(&key) && !has_points_after(0) {
                     return 0.0;
                 }
             }
@@ -3933,8 +3991,7 @@ impl<E: Engine> Worker<E> {
             // deltas and a full queue retain the streaming fallback.
             if !self.park_pending && !p.cancelled() {
                 if let Some(staged) = self.stage_head(live.as_deref(), PersistMode::Reply, true) {
-                    self.park_pending = true;
-                    crate::service::spawn_park(owner, staged, live);
+                    crate::service::spawn_park(owner, self, staged, live);
                     return ms_since(t0);
                 }
             }
@@ -6474,7 +6531,7 @@ mod v055_ttft_tests {
                 .get_or_init(|| std::sync::Arc::downgrade(&st));
             w.engine.prefill(&tokens).unwrap();
             w.cache.appended(&tokens);
-            let prior = w.stage_persist(None).unwrap();
+            let mut prior = w.stage_persist(None).unwrap();
             w.writing_head = Some((prior.epoch, prior.n));
             w.engine.prefill(&[5]).unwrap();
             w.cache.appended(&[5]);
@@ -6487,6 +6544,8 @@ mod v055_ttft_tests {
             let busy = w.states.as_ref().unwrap().inflight.clone();
             assert!(busy.lock().unwrap().values().any(|n| *n == 2));
             prior.release();
+            prior.release();
+            drop(prior);
             w.writing_head = None;
             assert!(busy.lock().unwrap().values().all(|n| *n == 1));
             w.cache.epoch += 1;

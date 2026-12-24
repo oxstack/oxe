@@ -56,6 +56,11 @@ fn load_requires_memory_and_holds_lease_through_readiness_and_unload() {
     assert_eq!(owner.status().pid, None);
     owner.load(model("one"), now, Ok(memory())).unwrap();
     assert!(owner.try_request().is_err());
+    // A slow probe has already consumed the next startup interval.
+    assert_eq!(
+        owner.startup_poll_delay(now + Duration::from_secs(2), Duration::from_millis(20)),
+        Duration::from_millis(1)
+    );
     poll(&mut owner, now, memory());
     let active = owner.try_request().unwrap();
     assert!(owner.unload(now).is_err());

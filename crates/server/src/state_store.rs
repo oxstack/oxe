@@ -712,6 +712,8 @@ fn atomic_stream(
     hdr_len: u64,
     header: &dyn Fn(u64, u64) -> Vec<u8>,
     final_name: &dyn Fn(u64) -> String,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] mem_available: fn()
+        -> Option<u64>,
     payload: Payload<'_>,
 ) -> Result<(PathBuf, u64, u64), String> {
     use std::io::{Seek, SeekFrom};
@@ -754,8 +756,7 @@ fn atomic_stream(
         }
         f.sync_all().map_err(io)?;
         #[cfg(target_os = "linux")]
-        if len >= 1 << 20 && crate::prefix_store::proc_mem_available().is_some_and(|m| m < 1 << 30)
-        {
+        if len >= 1 << 20 && mem_available().is_some_and(|m| m < 1 << 30) {
             // SAFETY: advisory only, f owns the open fd.
             unsafe {
                 libc::posix_fadvise(
@@ -808,6 +809,7 @@ fn atomic_write(k: &Kill, usage: &DiskUsage, path: &Path, data: &[u8]) -> Result
         0,
         &|_, _| Vec::new(),
         &|_| name.clone(),
+        || None,
         Payload::Checked(data, 0),
     )
     .map(|_| ())
@@ -1592,6 +1594,7 @@ impl StateStore {
             HDR,
             &|len, sum| header(MAGIC_BLOCK, &id, a as u64, len, sum),
             &|_| name.clone(),
+            self.mem_available,
             Payload::Checked(data, sum),
         )?;
         self.stats.blocks_written += 1;
@@ -1653,6 +1656,7 @@ impl StateStore {
             HDR,
             &|len, sum| header(MAGIC_SNAP, &id, pos as u64, len, sum),
             &|sum| format!("{key}.{sum:016x}.st"),
+            self.mem_available,
             Payload::Stream(&mut |w| {
                 let mut cw = Cancellable {
                     w,
@@ -1735,9 +1739,9 @@ impl StateStore {
         self.stats.snaps_written += 1;
         self.stats.bytes_written += bytes;
         self.dirty_atime.remove(&sid);
-        self.manifests.insert(sid.clone(), s.manifest);
-        for old in s.absorbed {
-            self.drop_session(&old);
+        self.manifests.insert(sid.clone(), s.manifest.clone());
+        for old in &s.absorbed {
+            self.drop_session(old);
         }
         if self.used_bytes() > self.budget {
             self.enforce_cancellable(Some(&sid), cancel);
@@ -2455,6 +2459,10 @@ pub struct Staged {
     pub n: usize,
     pub epoch: u64,
     pub delay_ms: u64,
+    mem_available: fn() -> Option<u64>,
+    released: bool,
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) first_user: Option<usize>,
     inflight: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, usize>>>,
     paths: Vec<PathBuf>,
     /// this write's own `.pending` names (two off-lock writes of the same block never share one)
@@ -2478,6 +2486,8 @@ impl Staged {
         absorbed: Vec<String>,
         n: usize,
         epoch: u64,
+        tokens: Vec<u32>,
+        first_user: Option<usize>,
     ) -> Staged {
         let tag = format!(
             "s{}",
@@ -2520,6 +2530,10 @@ impl Staged {
             n,
             epoch,
             delay_ms: st.stage_delay_ms,
+            mem_available: st.mem_available,
+            released: false,
+            tokens,
+            first_user,
             inflight: st.inflight.clone(),
             paths,
             tag,
@@ -2567,6 +2581,7 @@ impl Staged {
                 HDR,
                 &|len, sum| header(MAGIC_BLOCK, &self.id_hash, a, len, sum),
                 &|_| name.clone(),
+                self.mem_available,
                 Payload::Checked(data, u64::from_str_radix(c, 16).map_err(|e| e.to_string())?),
             )?;
             bytes += HDR + len;
@@ -2588,6 +2603,7 @@ impl Staged {
                 HDR,
                 &|len, sum| header(MAGIC_SNAP, &self.id_hash, pos as u64, len, sum),
                 &|_| name.clone(),
+                self.mem_available,
                 Payload::Checked(data, u64::from_str_radix(c, 16).map_err(|e| e.to_string())?),
             )?;
             bytes += HDR + len;
@@ -2597,16 +2613,25 @@ impl Staged {
     }
 
     /// The files are named by a manifest (or given up): sweeps may take what is unnamed again.
-    pub fn release(&self) {
+    pub fn release(&mut self) {
+        if std::mem::replace(&mut self.released, true) {
+            return;
+        }
         let mut s = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
         for p in &self.paths {
             if let Some(count) = s.get_mut(p) {
-                *count -= 1;
+                *count = count.saturating_sub(1);
                 if *count == 0 {
                     s.remove(p);
                 }
             }
         }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -3021,7 +3046,7 @@ mod budget_tests {
                 ..Default::default()
             },
         );
-        let staged = w.stage_persist(Some("synthetic")).unwrap();
+        let mut staged = w.stage_persist(Some("synthetic")).unwrap();
         STREAM_HASH_BYTES.with(|count| count.set(0));
         staged.write().unwrap();
         assert_eq!(

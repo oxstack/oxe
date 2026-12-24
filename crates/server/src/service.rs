@@ -166,6 +166,7 @@ pub struct State<E: Engine> {
     /// included). The cache endpoints take it first, so they see a store with no write in flight;
     /// generation requests never take it. Writes queue behind each other in reply order.
     pub persist_gate: Mutex<()>,
+    persist_queue: Mutex<std::collections::VecDeque<PersistJob<E>>>,
     persist_owner: crate::generate::PersistOwner<E>,
     pub shutting_down: AtomicBool,
     /// cancel flag of the running generation (SIGTERM cancels it so the bounded shutdown write runs)
@@ -337,6 +338,7 @@ impl<E: Engine> State<E> {
             persist: Mutex::new(None),
             persist_done: Default::default(),
             persist_gate: Mutex::new(()),
+            persist_queue: Default::default(),
             shutting_down: AtomicBool::new(false),
             running: Mutex::new(None),
             preload: Mutex::new(None),
@@ -2340,34 +2342,126 @@ fn spawn_idle_reprefill<E: Engine>(
     });
 }
 
-pub(crate) fn spawn_park<E: Engine>(
-    st: Arc<State<E>>,
-    staged: crate::state_store::Staged,
-    hint: Option<String>,
-) {
+type PersistJob<E> = Box<dyn FnOnce(&State<E>) + Send>;
+
+// Lock acquisition order on the blocking pool is unspecified. Whoever
+// acquires the gate runs the oldest submission, including its commit.
+fn enqueue<E: Engine>(st: &Arc<State<E>>, job: impl FnOnce(&State<E>) + Send + 'static) {
     let work = st.begin_work();
+    st.persist_queue.lock().unwrap().push_back(Box::new(job));
+    let st = st.clone();
     tokio::task::spawn_blocking(move || {
         let _work = work;
         let _gate = st.persist_gate.lock().unwrap_or_else(|p| p.into_inner());
-        flush_staged(&st, staged, hint.as_deref(), None);
+        let job = st.persist_queue.lock().unwrap().pop_front().unwrap();
+        job(&st);
     });
 }
 
-// Serialize the off-lock file phase with clear, eviction and post-reply persistence.
+struct FilePhase {
+    staged: crate::state_store::Staged,
+    written: Option<Result<u64, String>>,
+}
+
+pub(crate) struct PendingWrite {
+    file: Mutex<Option<FilePhase>>,
+    hint: Option<String>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl PendingWrite {
+    fn register<E: Engine>(
+        w: &mut Worker<E>,
+        staged: crate::state_store::Staged,
+        hint: Option<String>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Arc<Self> {
+        if cancel.is_some() {
+            w.writing_head = Some((staged.epoch, staged.n));
+        } else {
+            w.park_pending = true;
+        }
+        let job = Arc::new(Self {
+            file: Mutex::new(Some(FilePhase {
+                staged,
+                written: None,
+            })),
+            hint,
+            cancel,
+        });
+        w.pending_writes.push_back(job.clone());
+        job
+    }
+
+    fn remove<E: Engine>(self: &Arc<Self>, w: &mut Worker<E>) -> bool {
+        let Some(i) = w.pending_writes.iter().position(|j| Arc::ptr_eq(j, self)) else {
+            return false;
+        };
+        w.pending_writes.remove(i);
+        if self.cancel.is_some() {
+            w.writing_head = None;
+        } else {
+            w.park_pending = false;
+        }
+        true
+    }
+
+    // Called with the worker locked. A synchronous writer may claim the
+    // commit while the background task is writing or waiting for the gate.
+    pub(crate) fn finish<E: Engine>(
+        self: &Arc<Self>,
+        w: &mut Worker<E>,
+    ) -> crate::generate::PersistReport {
+        if !self.remove(w) {
+            return Default::default();
+        }
+        let Some(file) = self.file.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return Default::default();
+        };
+        let written = file.written.unwrap_or_else(|| file.staged.write());
+        w.commit_staged(
+            file.staged,
+            written,
+            self.hint.as_deref(),
+            self.cancel.as_deref(),
+        )
+    }
+}
+
+pub(crate) fn spawn_park<E: Engine>(
+    st: Arc<State<E>>,
+    w: &mut Worker<E>,
+    staged: crate::state_store::Staged,
+    hint: Option<String>,
+) {
+    let job = PendingWrite::register(w, staged, hint, None);
+    enqueue(&st, move |st| {
+        flush_staged(st, job);
+    });
+}
+
 fn flush_staged<E: Engine>(
     st: &State<E>,
-    staged: crate::state_store::Staged,
-    hint: Option<&str>,
-    flag: Option<&AtomicBool>,
+    job: Arc<PendingWrite>,
 ) -> crate::generate::PersistReport {
-    let written = staged.write();
-    let mut w = st.lock_worker();
-    if flag.is_none() {
-        w.park_pending = false;
-    } else {
-        w.writing_head = None;
+    struct Reset<'a, E: Engine>(&'a State<E>, Option<&'a Arc<PendingWrite>>);
+    impl<E: Engine> Drop for Reset<'_, E> {
+        fn drop(&mut self) {
+            if let Some(job) = self.1 {
+                job.remove(&mut self.0.lock_worker());
+            }
+        }
     }
-    w.commit_staged(staged, written, hint, flag)
+    let mut reset = Reset(st, Some(&job));
+    // Never acquire the worker under the file lock. The fallback takes
+    // these locks in the other order.
+    if let Some(file) = job.file.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        file.written = Some(file.staged.write());
+    }
+    let mut w = st.lock_worker();
+    let report = job.finish(&mut w);
+    reset.1 = None;
+    report
 }
 
 /// CACHE-PERFECT P2: write the live state to the state store after the reply (off the request
@@ -2383,10 +2477,7 @@ fn spawn_persist<E: Engine>(st: &Arc<State<E>>, session: Option<String>, req_no:
     let req_no = st.fair.post_reply_req(req_no);
     let flag = Arc::new(AtomicBool::new(false));
     *st.persist.lock().unwrap() = Some(flag.clone());
-    let work = st.begin_work();
-    let st2 = st.clone();
-    tokio::task::spawn_blocking(move || {
-        let _gate = st2.persist_gate.lock().unwrap_or_else(|p| p.into_inner());
+    enqueue(st, move |st2| {
         let t0 = std::time::Instant::now();
         // v0.1.3 (item 6): phase 1 copies the head snapshot and the new blocks under the lock ...
         let staged = {
@@ -2395,7 +2486,6 @@ fn spawn_persist<E: Engine>(st: &Arc<State<E>>, session: Option<String>, req_no:
                 None
             } else {
                 let s = w.stage_persist(session.as_deref());
-                w.writing_head = s.as_ref().map(|head| (head.epoch, head.n));
                 if s.is_none() {
                     // nothing to stage (or more than the stage holds): the on-lock writer, as before
                     let n = w.persist_states(session.as_deref(), Some(&flag));
@@ -2406,18 +2496,17 @@ fn spawn_persist<E: Engine>(st: &Arc<State<E>>, session: Option<String>, req_no:
                         );
                     }
                 }
-                s
+                s.map(|s| PendingWrite::register(&mut w, s, session, Some(flag)))
             }
         };
         if let Some(s) = staged {
             // ... phase 2 writes them without it (a request that arrives now runs at once; the
             // write completes behind it), phase 3 commits the manifest under the lock again
-            let r = flush_staged(&st2, s, session.as_deref(), Some(&flag));
+            let r = flush_staged(st2, s);
             if r.head.is_some() {
                 eprintln!("oxe-server: state cache: {} files written in {:.0} ms (head off the worker lock)", r.files(), t0.elapsed().as_secs_f64() * 1e3);
             }
         }
-        drop(work);
         st2.persist_done.fetch_add(1, Ordering::SeqCst);
     });
 }

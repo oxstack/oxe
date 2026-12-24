@@ -1724,7 +1724,7 @@ impl WeightStore {
                     a.base(),
                     hdr.total as usize,
                     opt.threads
-                        .max(1)
+                        .clamp(1, 8)
                         .min(std::thread::available_parallelism().map_or(1, usize::from)),
                 )?;
                 timing.record("copy", t);

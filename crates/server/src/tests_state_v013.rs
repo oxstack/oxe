@@ -409,6 +409,119 @@ fn a_session_being_left_keeps_its_resume_points_on_disk() {
     }
 }
 
+#[tokio::test]
+async fn unrelated_switch_during_reply_parks_turns_before_fallback() {
+    for fallback in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let st = srv(false, &[], Some(dir.path()));
+        let a;
+        {
+            // Keep the queued park behind the in-flight reply until after
+            // the switch. A second switch must be able to drain it inline.
+            let _gate = st.persist_gate.lock().unwrap();
+            let mut w = st.lock_worker();
+            w.persist_owner.get_or_init(|| Arc::downgrade(&st));
+            w.persist_every = 0;
+            a = session_with_points(&mut w, 1);
+            let reply = w.stage_persist(Some("a")).unwrap();
+            w.writing_head = Some((reply.epoch, reply.n));
+            let mut b = toks(1400, 9);
+            b[0] += 1;
+            gen(&mut w, &b, &greedy(3));
+            assert!(w.park_pending);
+            let written = reply.write();
+            w.writing_head = None;
+            w.commit_staged(reply, written, Some("a"), None);
+            if fallback {
+                gen(&mut w, &toks(1300, 7), &greedy(3));
+                assert!(!w.park_pending);
+                assert_eq!(w.states.as_ref().unwrap().manifests.len(), 2);
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while st.work.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(st
+            .lock_worker()
+            .states
+            .as_ref()
+            .unwrap()
+            .inflight
+            .lock()
+            .unwrap()
+            .is_empty());
+        drop(st);
+        let mut restarted = worker(dir.path());
+        let r = gen(&mut restarted, &a[..1000], &greedy(2));
+        assert_eq!(r.timings.resume_src, "disk");
+        assert_eq!(r.timings.cache_n, 896);
+    }
+}
+
+#[test]
+fn late_equal_head_keeps_the_published_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = worker(dir.path());
+    w.persist_every = 0;
+    session_with_points(&mut w, 1);
+    let reply = w.stage_persist(None).unwrap();
+    let written = reply.write();
+    w.persist_states(None, None);
+    let before = w
+        .states
+        .as_ref()
+        .unwrap()
+        .manifests
+        .values()
+        .next()
+        .unwrap()
+        .snaps
+        .clone();
+    assert!(before.len() >= 4);
+    w.cache.epoch += 1;
+    let sid = w.commit_staged(reply, written, None, None).sid.unwrap();
+    let reopened = open(dir.path(), ident("sha256:m", ""), 1 << 40);
+    assert_eq!(reopened.manifests[&sid].snaps, before);
+}
+
+#[test]
+fn staged_fork_reconciles_the_sid_claimed_by_an_earlier_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = worker(dir.path());
+    w.persist_every = 0;
+    w.park_write = false;
+    let a = toks(1500, 1);
+    gen(&mut w, &a, &greedy(3));
+    let a_head = w.cache.tokens.clone();
+    let reply = w.stage_persist(Some("a")).unwrap();
+    let mut b = a;
+    b[3 * BLOCK] += 1;
+    b.truncate(1300);
+    gen(&mut w, &b, &greedy(3));
+    let b_head = w.cache.tokens.clone();
+    let fork = w.stage_persist(Some("b")).unwrap();
+    assert_eq!(reply.manifest.sid, fork.manifest.sid);
+    let written = reply.write();
+    let first = w.commit_staged(reply, written, Some("a"), None);
+    let written = fork.write();
+    let second = w.commit_staged(fork, written, Some("b"), None);
+    assert_ne!(first.sid, second.sid);
+    drop(w);
+    let mut restarted = worker(dir.path());
+    let store = restarted.states.as_mut().unwrap();
+    assert_eq!(store.manifests.len(), 2);
+    for (tokens, sid) in [(a_head, first.sid), (b_head, second.sid)] {
+        let plan = store.lookup(&tokens, tokens.len(), 0).unwrap();
+        assert_eq!(plan.sid, sid.unwrap());
+        assert_eq!(plan.snap.pos, tokens.len());
+        store.load(&mut restarted.engine, &plan).unwrap();
+    }
+}
+
 /// The state store serializes snapshots, not whole-sequence states. Its fake disk delay must
 /// cover both saved checkpoints and the live head so timing tests exercise the actual write path.
 #[test]

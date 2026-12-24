@@ -369,7 +369,7 @@ impl Supervisor {
                     self.diagnostic = reader
                         .into_inner()
                         .unwrap_or_else(|e| e.into_inner())
-                        .recv_timeout(Duration::from_millis(10))
+                        .recv_timeout(Duration::from_millis(25))
                         .ok()
                         .filter(|s| !s.is_empty());
                 }
