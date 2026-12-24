@@ -18967,6 +18967,11 @@ static int step_chats(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int
         }
         for(int i=0;i<count;++i) append(i,ple.data());
         int rc=run_step(ctxs[0],tokens,total,bases[0],ple.data(),nullptr,winners ? nullptr : logits[0],&batch);
+        if(rc==1) {
+            // No submission. Undo only the speculative history append.
+            for(int i=0;i<count;++i) ctxs[i]->toks.resize(bases[i]);
+            return -5;
+        }
         for(int i=0;i<count;++i) {
             auto *c=ctxs[i];
             c->pend.rewind_ok=c->stepVerify=c->metal_sparse=false;

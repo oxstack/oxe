@@ -55,7 +55,46 @@ static int stall(remote_handle64 handle) {
 static int finish(remote_handle64 handle) { (void)handle; if (close_error) return -1; closed++; return 0; }
 static void release(void *p) { assert(closed == 1); freed++; free(p); }
 
+static void test_nemo_validation(void) {
+    struct oxn_host *h = calloc(1, sizeof *h);
+    assert(h);
+    const uint32_t op = OXN_OP_NEMO_MXFP4_MOE;
+    uint32_t a[OXN_NARGS] = {
+        [OXN_NEMO_MOE_Y_SLOT] = 1, [OXN_NEMO_MOE_D_SLOT] = 2, [OXN_NEMO_MOE_R_SLOT] = 3,
+        [OXN_NEMO_MOE_N_XY] = 0x10001, [OXN_NEMO_MOE_K] = 32, [OXN_NEMO_MOE_FF] = 32,
+        [OXN_NEMO_MOE_E] = 1, [OXN_NEMO_MOE_TOTAL_R] = 1,
+    };
+    for (int i = 0; i < 4; ++i) h->s[0].sv[i].bytes = 4096;
+    h->s[0].vtcm = 4u << 20;
+    assert(validate_cmd(h, 0, op, a, OXN_NARGS, NULL, 0));
+    h->s[0].caps = OXN_CAP_NEMO_MXFP4_MOE;
+    assert(!validate_cmd(h, 0, op, a, OXN_NARGS, NULL, 0));
+    assert(validate_cmd(h, 0, op, a, OXN_NARGS - 1, NULL, 0));
+    h->s[0].bufs[1].borrowed_readonly = 1;
+    assert(validate_cmd(h, 0, op, a, OXN_NARGS, NULL, 0));
+#ifdef __aarch64__
+    struct oxn_mail ring[64] = {0};
+    h->n = h->s[0].stream_enabled = 1;
+    h->s[0].ring = ring;
+    assert(oxn_host_stream_submit(h, 0, op, a, OXN_NARGS, NULL, 0) == -2);
+    assert(oxn_host_stream_submit(h, 0, OXN_OP_BATCH, NULL, 0, NULL, 0) == -2);
+    assert(!h->s[0].inflight);
+#endif
+    a[OXN_NEMO_MOE_Y_SLOT] = OXN_MAX_SLOTS;
+    assert(validate_cmd(h, 0, op, a, OXN_NARGS, NULL, 0));
+    assert(!h->failed && !h->invoke_count);
+    free(h);
+
+    struct oxn_rsp rsp = {.magic = OXN_MAGIC, .op = OXN_OP_BATCH, .status = OXN_E_NEMO_MOE_ARGS};
+    assert(check_rsp(0, rsp.op, 0, &rsp, NULL, 0) == -2);
+    rsp.status = OXN_E_NEMO_GDP_ARGS;
+    assert(check_rsp(0, rsp.op, 0, &rsp, NULL, 0) == -2);
+    rsp.status = OXN_E_GEMM_KERNEL;
+    assert(check_rsp(0, rsp.op, 0, &rsp, NULL, 0) == -1);
+}
+
 int main(void) {
+    test_nemo_validation();
     struct oxn_host *partial = NULL;
     assert(!setenv("FASTRPC_LIB", "/dev/null", 1));
     assert(!setenv("OXN_ATTENDED", "1", 1));

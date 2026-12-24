@@ -283,8 +283,8 @@ pub(crate) const fn persist_q8_stage_begin(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum VerifyKv {
     F16(*const u16, usize, *const u16, usize),
-    // Full layer, equal K/V head strides measured in rows.
-    Packed(*const u8, *const u8, usize),
+    // Full layer, equal K/V head strides measured in rows, then head dimension.
+    Packed(*const u8, *const u8, usize, usize),
 }
 
 #[cfg(target_os = "linux")]
@@ -10637,6 +10637,10 @@ mod imp {
             scale: f32,
             kv_hints: Option<super::VerifyKv>,
         ) -> Result<(), String> {
+            if matches!(kv_hints, Some(super::VerifyKv::Packed(_, _, _, hd)) if hd != super::VK_ATTN_HD)
+            {
+                return Err("vk-attn verify: packed KV requires head dimension 128".into());
+            }
             if !is_q8 && self.pipe_verify_f16 == 0 {
                 return Err("vk-attn verify: shaderFloat16 unavailable".into());
             }
@@ -10692,7 +10696,7 @@ mod imp {
                 && self.ext_mem_host.is_some()
             {
                 kv_hints.and_then(|hint| {
-                    let super::VerifyKv::Packed(k, v, rows) = hint else {
+                    let super::VerifyKv::Packed(k, v, rows, _) = hint else {
                         return None;
                     };
                     let bytes = rows.checked_mul(h_kv)?.checked_mul(Q8_0_ROW_BYTES)?;
@@ -10701,13 +10705,24 @@ mod imp {
                         return None;
                     }
                     self.ensure_host_import_cache_headroom(0, 2);
+                    let key = (k as usize, bytes);
+                    let cached = self.kv_host_cache.contains_key(&key);
                     let (buffer, range) = self.get_or_import_kv_host_buf(k.cast(), bytes)?;
                     let ki = VkDescriptorBufferInfo {
                         buffer,
                         range,
                         offset: 0,
                     };
-                    let (buffer, range) = self.get_or_import_kv_host_buf(v.cast(), bytes)?;
+                    let Some((buffer, range)) = self.get_or_import_kv_host_buf(v.cast(), bytes)
+                    else {
+                        // An older mapping may still be in use by another slot.
+                        if !cached {
+                            if let Some(hb) = self.kv_host_cache.remove(&key) {
+                                hb.destroy(&self.f, self.dev);
+                            }
+                        }
+                        return None;
+                    };
                     Some((
                         ki,
                         VkDescriptorBufferInfo {

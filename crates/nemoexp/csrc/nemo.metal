@@ -181,7 +181,11 @@ inline bool skip_row(device const uchar *base, uint i, constant Projection &p) {
         int lo=int((code&15)^8)-8, hi=int((code>>4)^8)-8;
         sum+=float(lo)*p.z[2*j]+float(hi)*p.z[2*j+1];
     }
-    float upper=p0*p.z[0]+scale*sum+0.5f*scale*p.abs_z+p.c*alpha*p.perp;
+    // Match the CPU bound before cancellation. Tail codes have magnitude at most 7.
+    float head=p0*p.z[0], quant=0.5f*scale*p.abs_z, residual=p.c*alpha*p.perp;
+    float magnitude=abs(head)+16.f*quant+residual;
+    float margin=magnitude*(16.f*FLT_EPSILON)+FLT_MIN;
+    float upper=head+scale*sum+quant+residual+margin;
     return isfinite(upper) && upper<=0.f;
 }
 

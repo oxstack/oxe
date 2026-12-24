@@ -1097,7 +1097,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
         if(cmd.status!=MTLCommandBufferStatusCompleted) {
             fprintf(stderr,"Qwen4 Metal step failed: %s\n",cmd.error.localizedDescription.UTF8String);
-            s.live=false;
+            for(unsigned i=0;i<streams;++i) states[i]->live=false;
             return false;
         }
         if(host) {

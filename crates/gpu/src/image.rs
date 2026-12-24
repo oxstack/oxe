@@ -158,6 +158,9 @@ pub(super) fn open_compute(
                 {
                     return None;
                 }
+                if code == VAE_ATTN && prop.limits.max_compute_shared_memory_size < 32768 {
+                    return None;
+                }
                 if code == ATTN || code == ATTN_HALF || code == VAE_ATTN {
                     let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
                     i.get_physical_device_properties2(

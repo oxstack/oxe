@@ -227,9 +227,11 @@ impl ModelDesc {
         }
     }
     pub fn custom_attention(&self) -> bool {
-        self.transformer
-            .as_ref()
-            .is_some_and(|t| t.window > 0 || t.attention_cap > 0.)
+        self.transformer.as_ref().is_some_and(|t| {
+            t.window > 0
+                || t.attention_cap > 0.
+                || t.attention_scale != (self.head_dim as f32).sqrt().recip()
+        })
     }
     pub fn cap_logits(&self, x: &mut [f32]) {
         if let Some(t) = &self.transformer {

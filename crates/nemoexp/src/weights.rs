@@ -2245,15 +2245,28 @@ pub(crate) fn compact() -> Result<DenseQuantMode> {
 
 // Bounded OXVD file + decoded payload + standalone DMA mapping and shortlist.
 // Reserve before sizing the expert cache, including during router admission.
-fn draft_budget(requested: bool, online: bool) -> u64 {
-    if cfg!(feature = "npu-prefill") && requested {
+fn draft_budget(eagle3: bool, requested: bool, online: bool) -> u64 {
+    if cfg!(feature = "npu-prefill") && requested && !eagle3 {
         (24 + if online { 192 } else { 0 }) << 20
     } else {
         0
     }
 }
-fn configured_draft_budget() -> u64 {
+#[test]
+fn eagle3_replaces_vtcm_draft_budget() {
+    assert_eq!(draft_budget(true, true, true), 0);
+    assert_eq!(
+        draft_budget(false, true, true),
+        if cfg!(feature = "npu-prefill") {
+            216 << 20
+        } else {
+            0
+        }
+    );
+}
+fn configured_draft_budget(eagle3: bool) -> u64 {
     draft_budget(
+        eagle3,
         std::env::var_os("OXE_NEMO_VTCM_DRAFTER").is_some(),
         matches!(
             std::env::var("OXE_NEMO_ONLINE_DISTILL").as_deref(),
@@ -2267,9 +2280,10 @@ fn inspect_mode(path: &Path, mode: DenseQuantMode, hmx: Option<HmxPlan>) -> Resu
 }
 
 pub fn inspect(path: &Path) -> Result<u64> {
+    let eagle3 = std::env::var_os("OXE_NEMO_EAGLE3").is_some();
     Ok(inspect_mode(path, compact()?, configured_plan()?)?
-        + configured_draft_budget()
-        + eagle3_bytes(std::env::var_os("OXE_NEMO_EAGLE3").is_some()))
+        + configured_draft_budget(eagle3)
+        + eagle3_bytes(eagle3))
 }
 
 fn eagle3_bytes(enabled: bool) -> u64 {
@@ -2289,6 +2303,7 @@ pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> 
     Ok(files.build_plan(&desc, NANO, false, mode, hmx, None)?.bytes
         + eagle3_bytes(environment.contains_key("OXE_NEMO_EAGLE3"))
         + draft_budget(
+            environment.contains_key("OXE_NEMO_EAGLE3"),
             environment.contains_key("OXE_NEMO_VTCM_DRAFTER"),
             environment
                 .get("OXE_NEMO_ONLINE_DISTILL")
@@ -2380,7 +2395,7 @@ pub(crate) fn load(
     };
     let extra = eagle3_bytes(overlay.is_some());
     let slots = slots(
-        estimate.bytes + scratch + tap_scratch + configured_draft_budget() + extra,
+        estimate.bytes + scratch + tap_scratch + configured_draft_budget(overlay.is_some()) + extra,
         initial(ctx, grow),
         avail,
     );

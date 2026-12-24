@@ -370,7 +370,8 @@ static int check_rsp(int si, uint32_t op, int rc, const struct oxn_rsp *rsp, cha
                op == OXN_OP_CAP_INFO || op == OXN_OP_POWER_PROFILE) && e == OXN_E_MODE_ARGS) ||
              (op == OXN_OP_K1 && e == OXN_E_K1_ARGS) ||
              (op == OXN_OP_DMATEST && e == OXN_E_DMATEST_ARGS) ||
-             (op == OXN_OP_BATCH && e == OXN_E_BATCH_ARGS) ||
+             (op == OXN_OP_BATCH && (e == OXN_E_BATCH_ARGS || e == OXN_E_NEMO_MOE_ARGS ||
+                                    e == OXN_E_NEMO_GDP_ARGS)) ||
              ((op == OXN_OP_ATTN || op == OXN_OP_BATCH) && e == OXN_E_ATTN_ARGS) ||
              ((op == OXN_OP_DSA || op == OXN_OP_BATCH) && e == OXN_E_DSA_ARGS) ||
              (op == OXN_OP_NEMO_MXFP4_MOE && (e == OXN_E_NEMO_MOE_ARGS || e == OXN_E_GEMM_VTCM_CAP)) ||
@@ -603,6 +604,19 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
                         (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
         }
     }
+    if (op == OXN_OP_NEMO_MXFP4_MOE) {
+        if (na < OXN_NEMO_MOE_NARGS)
+            return fail(NULL, err, errlen, "NEMO_MXFP4_MOE: %d args, need %d", na, OXN_NEMO_MOE_NARGS);
+        if (!(h->s[si].caps & OXN_CAP_NEMO_MXFP4_MOE))
+            return fail(NULL, err, errlen, "NEMO_MXFP4_MOE: missing MXFP4 capability");
+        uint32_t detail = 0;
+        int lc = oxn_nemo_mxfp4_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        if (lc)
+            return fail(NULL, err, errlen, "local refusal: session %d oxn_nemo_mxfp4_check 0x%08x detail %u: %s",
+                        si, (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
+        if (h->s[si].bufs[a[OXN_NEMO_MOE_Y_SLOT]].borrowed_readonly)
+            return fail(NULL, err, errlen, "NEMO_MXFP4_MOE output is a read-only imported weight slot");
+    }
     if (op == OXN_OP_NEMO_GDP) {
         if (na < OXN_GDP_NARGS) return fail(NULL, err, errlen, "NEMO_GDP: %d args, need %d", na, OXN_GDP_NARGS);
         if (!(h->s[si].caps & OXN_CAP_NEMO_GDP))
@@ -782,7 +796,9 @@ int oxn_host_stream_submit(struct oxn_host *h, int session, uint32_t op, const u
     if (!s->stream_enabled || !s->ring) { set_err(err, errlen, "stream_submit: stream not active"); return -2; }
     if (s->inflight) { set_err(err, errlen, "stream_submit: command already in flight"); return -2; }
     if (!stream_eligible(op)) { set_err(err, errlen, "stream_submit: op %u not stream-eligible", (unsigned)op); return -2; }
-    if (validate_cmd(h, session, op, a, na, err, errlen)) return tile_op(op) ? -2 : -1;
+    if (validate_cmd(h, session, op, a, na, err, errlen))
+        return !h->failed && (tile_op(op) || op == OXN_OP_BATCH || op == OXN_OP_NEMO_MXFP4_MOE ||
+                              op == OXN_OP_NEMO_GDP) ? -2 : -1;
     struct oxn_cmd c;
     memset(&c, 0, sizeof c);
     c.op = op;

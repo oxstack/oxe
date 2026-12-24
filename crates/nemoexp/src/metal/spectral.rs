@@ -1,189 +1,19 @@
 //! Optional Metal MXFP4 decode. W_down maps 3072 channels to 768 latent
 //! channels, so use its *left* singular vectors. No activation calibration.
 use super::{Expert, Image, Mapping, Registration};
+#[cfg(test)]
+use crate::spectral_w1::{add, f16_ceil, random};
 use crate::{
-    mxfp4,
+    spectral_w1::{Basis, Row, D, K, STRIDE},
     weights::{MatrixPolicy, Plan},
     Shape,
 };
 use half::f16;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
 
-const K: usize = 768;
-const D: usize = 3072;
-const STRIDE: usize = K / 32 * 17;
-
-fn dot(x: &[f32], y: &[f32]) -> f32 {
-    debug_assert_eq!(x.len(), y.len());
-    let mut sums = [0.; 8];
-    let (xc, xr) = x.as_chunks::<8>();
-    let (yc, yr) = y.as_chunks::<8>();
-    for (a, b) in xc.iter().zip(yc) {
-        for i in 0..8 {
-            sums[i] += a[i] * b[i];
-        }
-    }
-    let mut tail = 0.;
-    for (&a, &b) in xr.iter().zip(yr) {
-        tail += a * b;
-    }
-    sums.iter().sum::<f32>() + tail
-}
-fn f16_ceil(v: f32) -> f16 {
-    if v <= 0. {
-        return f16::ZERO;
-    }
-    if !v.is_finite() || v > f16::MAX.to_f32() {
-        return f16::INFINITY;
-    }
-    let h = f16::from_f32(v);
-    if h.to_f32() < v {
-        f16::from_bits(h.to_bits() + 1)
-    } else {
-        h
-    }
-}
-fn add(dst: &mut [f32], src: &[f32], factor: f32) {
-    for (v, w) in dst.iter_mut().zip(src) {
-        *v += factor * w;
-    }
-}
-fn random(seed: &mut u64) -> f32 {
-    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-    (*seed >> 32) as i32 as f32 / 2147483648.
-}
-fn orthogonalize(q: &mut [Vec<f32>]) -> Option<()> {
-    for i in 0..q.len() {
-        let (prev, tail) = q.split_at_mut(i);
-        let v = &mut tail[0];
-        let mut n = 0.;
-        for attempt in 0..2 {
-            if attempt == 1 {
-                // An exactly low-rank block can exhaust its range before
-                // the oversampling lanes. Complete the orthogonal frame.
-                let mut seed = 31 + i as u64;
-                for a in v.iter_mut() {
-                    *a = random(&mut seed);
-                }
-            }
-            let before = dot(v, v).sqrt();
-            for _ in 0..2 {
-                for u in prev.iter() {
-                    let proj = dot(v, u);
-                    add(v, u, -proj);
-                }
-            }
-            n = dot(v, v).sqrt();
-            if !n.is_finite() {
-                return None;
-            }
-            if n > before * 1e-6 {
-                break;
-            }
-        }
-        if n == 0. {
-            return None;
-        }
-        for a in v {
-            *a /= n;
-        }
-    }
-    Some(())
-}
-fn rotate(rows: &mut [Vec<f32>], i: usize, j: usize, c: f32, s: f32) {
-    let (left, right) = rows.split_at_mut(j);
-    for (a, b) in left[i].iter_mut().zip(&mut right[0]) {
-        (*a, *b) = (c * *a - s * *b, s * *a + c * *b);
-    }
-}
-struct Basis {
-    v: Vec<Vec<f32>>,
-    captured: f32,
-}
-impl Basis {
-    fn build(w: &[f32], rank: usize) -> Option<Self> {
-        if w.len() != K * D || !matches!(rank, 8 | 16) {
-            return None;
-        }
-        let total = dot(w, w);
-        if !total.is_finite() || total <= 0. {
-            return None;
-        }
-        let mut seed = 17;
-        let mut q: Vec<Vec<_>> = (0..rank + 4)
-            .map(|_| (0..K).map(|_| random(&mut seed)).collect())
-            .collect();
-        let mut y = vec![vec![0.; D]; q.len()];
-        for step in 0..=3 {
-            orthogonalize(&mut q)?;
-            for (u, r) in q.iter_mut().zip(&mut y) {
-                r.fill(0.);
-                for (&a, row) in u.iter().zip(w.as_chunks::<D>().0.iter()) {
-                    add(r, row, a);
-                }
-                if step < 3 {
-                    for (a, row) in u.iter_mut().zip(w.as_chunks::<D>().0.iter()) {
-                        *a = dot(row, r);
-                    }
-                }
-            }
-        }
-        // Rayleigh-Ritz: cyclic Jacobi rotations diagonalize Y Y^T and
-        // simultaneously rotate the trial basis, without a full K x K Gram.
-        for _ in 0..16 {
-            let mut changed = false;
-            for j in 1..q.len() {
-                for i in 0..j {
-                    let a = dot(&y[i], &y[i]);
-                    let b = dot(&y[j], &y[j]);
-                    let h = dot(&y[i], &y[j]);
-                    if h.abs() <= 1e-6 * a.sqrt() * b.sqrt() {
-                        continue;
-                    }
-                    let t = (b - a) / (2. * h);
-                    let u = t.signum() / (t.abs() + t.hypot(1.));
-                    let c = 1. / u.hypot(1.);
-                    rotate(&mut y, i, j, c, c * u);
-                    rotate(&mut q, i, j, c, c * u);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let mut pairs: Vec<_> = q
-            .into_iter()
-            .zip(y)
-            .map(|(v, row)| (dot(&row, &row), v))
-            .collect();
-        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-        pairs.truncate(rank);
-        let captured = pairs.iter().map(|p| p.0).sum::<f32>() / total;
-        let mut v: Vec<_> = pairs.into_iter().map(|p| p.1).collect();
-        orthogonalize(&mut v)?;
-        Some(Self { v, captured })
-    }
-    fn project(&self, x: &[f32]) -> Projection {
-        let mut z = [0.; 16];
-        let mut rem = [0.; K];
-        rem.copy_from_slice(x);
-        for (a, v) in z.iter_mut().zip(&self.v) {
-            *a = dot(x, v);
-            add(&mut rem, v, -*a);
-        }
-        Projection {
-            z,
-            abs_z: z[1..].iter().map(|a| a.abs()).sum(),
-            c: 1.,
-            trace: 0,
-            perp: dot(&rem, &rem).sqrt(),
-        }
-    }
-}
 #[repr(C)]
 struct Projection {
     z: [f32; 16],
@@ -191,51 +21,6 @@ struct Projection {
     abs_z: f32,
     c: f32,
     trace: u32,
-}
-
-#[repr(C)]
-// Keep the largest-variance coefficient in FP32. Remaining projections
-// share a symmetric signed four-bit scale. The shader adds the half-step
-// rounding allowance for every quantized coefficient. Only an all-zero W1 row gets a dead sentinel.
-struct Row<const B: usize> {
-    p0: f32,
-    alpha: f16,
-    scale: f16,
-    codes: [u8; B],
-}
-impl<const B: usize> Row<B> {
-    fn pack(basis: &Basis, bytes: &[u8]) -> Self {
-        let mut w = [0.; K];
-        for (block, dst) in bytes
-            .as_chunks::<17>()
-            .0
-            .iter()
-            .zip(w.as_chunks_mut::<32>().0)
-        {
-            for (i, v) in dst.iter_mut().enumerate() {
-                *v = mxfp4::dequant(block[0], mxfp4::nibble(block, i));
-            }
-        }
-        let dead = w.iter().all(|&a| a == 0.);
-        let p = basis.project(&w);
-        let peak = p.z[1..2 * B].iter().fold(0f32, |a, x| a.max(x.abs()));
-        let scale = f16_ceil((peak / 7.).max(f16::MIN_POSITIVE.to_f32()));
-        let mut codes = [0; B];
-        for (i, &a) in p.z.iter().enumerate().take(2 * B).skip(1) {
-            let q = (a / scale.to_f32()).round().clamp(-7., 7.) as i8;
-            codes[i / 2] |= (q as u8 & 15) << (4 * (i % 2));
-        }
-        Self {
-            p0: p.z[0],
-            alpha: if dead {
-                f16::from_f32(-1.)
-            } else {
-                f16_ceil(p.perp)
-            },
-            scale,
-            codes,
-        }
-    }
 }
 
 // Reserve space for up to 1024 resident sketches, the 33 bases and
@@ -269,7 +54,7 @@ impl Sketch {
             .zip(data.get(..4096 * STRIDE)?.as_chunks::<STRIDE>().0)
         {
             let r = Row::<B>::pack(basis, src);
-            if !r.p0.is_finite() || !r.alpha.is_finite() || !r.scale.is_finite() {
+            if !r.p0.is_finite() || (r.alpha != f16::NEG_ONE && !r.valid_halves()) {
                 return None;
             }
             dst[..4].copy_from_slice(&r.p0.to_ne_bytes());
@@ -284,13 +69,44 @@ impl Sketch {
     }
 }
 
+type Key = (usize, usize);
+
+#[derive(Default)]
+struct SketchCache {
+    entries: HashMap<Key, Arc<Sketch>>,
+    order: VecDeque<Key>,
+}
+
+impl SketchCache {
+    fn remove(&mut self, key: Key) {
+        if self.entries.remove(&key).is_some() {
+            self.order.retain(|&k| k != key);
+        }
+    }
+
+    fn insert(&mut self, key: Key, sketch: Arc<Sketch>) {
+        if self.entries.len() >= LIMIT {
+            let oldest = self.order.pop_front().unwrap();
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, sketch);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Spectral {
     bases: HashMap<usize, Basis>,
     // Keys name immutable model experts, never reusable physical slots.
-    rows: Mutex<HashMap<(usize, usize), Arc<Sketch>>>,
+    rows: Mutex<SketchCache>,
 }
 impl Spectral {
+    pub(crate) fn remove(&mut self, key: Key) {
+        if let Ok(rows) = self.rows.get_mut() {
+            rows.remove(key);
+        }
+    }
+
     pub(crate) fn load(plan: Option<&Plan>, s: Shape) -> Self {
         let mut state = Self::default();
         if (s.latent, s.d, s.hidden) != (K, D, 4096) {
@@ -349,25 +165,27 @@ impl Spectral {
         {
             return None;
         }
-        let projection = basis.project(x);
-        if !projection.abs_z.is_finite()
-            || !projection.z[0].is_finite()
-            || !projection.perp.is_finite()
-        {
+        let p = basis.project(x);
+        // Unused coefficients are zero for rank 8. Check all 16 before dispatch.
+        if !Row::<8>::valid(&p, 1., 0.) {
             return None;
         }
+        let projection = Projection {
+            z: p.z,
+            perp: Row::<8>::radius(&p, 1.),
+            abs_z: p.z[1..].iter().map(|a| a.abs()).sum(),
+            c: 1.,
+            trace: 0,
+        };
         let mut rows = self.rows.lock().ok()?;
         let mut sketches = Vec::with_capacity(ids.len());
         for (&id, expert) in ids.iter().zip(experts) {
             let Expert::Resident(data, _) = expert else {
                 return None;
             };
-            if let Some(row) = rows.get(&(b, id)) {
+            if let Some(row) = rows.entries.get(&(b, id)) {
                 sketches.push(row.clone());
                 continue;
-            }
-            if rows.len() >= LIMIT {
-                return None;
             }
             let sketch = Arc::new(if basis.v.len() == 8 {
                 Sketch::pack::<4>(basis, data)?
@@ -453,6 +271,25 @@ mod tests {
             }
         }
         (down, w)
+    }
+
+    #[test]
+    fn sketch_eviction_and_readmission() {
+        let sketch = Arc::new(Sketch {
+            mapping: Default::default(),
+            bytes: memmap2::MmapMut::map_anon(4096).unwrap(),
+        });
+        let mut rows = SketchCache::default();
+        for id in 0..LIMIT {
+            rows.insert((4, id), sketch.clone());
+        }
+        rows.remove((4, 0));
+        rows.insert((4, 0), sketch.clone());
+        rows.insert((5, 0), sketch);
+        assert_eq!(rows.entries.len(), LIMIT);
+        assert!(rows.entries.contains_key(&(4, 0)));
+        assert!(!rows.entries.contains_key(&(4, 1)));
+        assert!(rows.entries.contains_key(&(5, 0)));
     }
 
     #[test]

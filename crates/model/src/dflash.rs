@@ -3621,12 +3621,19 @@ impl DsparkModel {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let mut gpu_done = false;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let metal_start = self
+            .kv
+            .start
+            .min(kv_end_after_pend)
+            .max(kv_end_after_pend.saturating_sub(self.attention_window));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.metal_q4
             && use_top64
             && n_rows == 16384
             && n_dyn == 0
             && n_blk <= 7
-            && n_pend <= 16
+            && n_pend <= 9
+            && kv_end_after_pend - metal_start <= 4352
             && self.cfg.rms_eps == 1e-6
             && self.cfg.rope_freq_base == 5_000_000.
             && self.kv.n_ctx >= 128
@@ -3681,11 +3688,7 @@ impl DsparkModel {
                             v: self.kv.vt.metal_kv(),
                             context: self.kv.n_ctx,
                             stride: self.kv.v_stride,
-                            start: self
-                                .kv
-                                .start
-                                .min(kv_end_after_pend)
-                                .max(kv_end_after_pend.saturating_sub(self.attention_window)),
+                            start: metal_start,
                             end: kv_end_after_pend,
                             position: pos,
                             hidden: &mut self.scratch.u_norm[..n_blk * de],

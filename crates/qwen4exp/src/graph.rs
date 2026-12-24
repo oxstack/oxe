@@ -2804,7 +2804,9 @@ impl GraphCtx {
         let mut contexts = [std::ptr::null_mut(); 16];
         let mut tokens = [0; 16];
         let mut outputs = [std::ptr::null_mut(); 16];
-        if !(1..=16).contains(&rows.len()) || !(1..=i32::MAX as usize).contains(&threads) {
+        // The full-logit path supports a single decode. Compact output requires peers.
+        let min_rows = if winners.is_some() { 2 } else { 1 };
+        if !(min_rows..=16).contains(&rows.len()) || !(1..=i32::MAX as usize).contains(&threads) {
             return Err("invalid Qwen4 multi-chat dimensions".into());
         }
         let rows_len = rows.len();

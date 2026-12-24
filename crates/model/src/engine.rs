@@ -4579,17 +4579,21 @@ impl<'a> Engine<'a> {
         (pos > root && pos - root <= MAX_LANES).then_some(peaks)
     }
 
-    /// Forget everything (recurrent state, KV cache, position). Only V^T rows up to the
-    /// high-water mark are zeroed (as a fresh cache, finite); K rows at or past the position
-    /// are never weighted (the same invariant `restore_recurrent` relies on), so they are
-    /// left as they are. A cold request no longer writes (and makes resident) the whole arena.
-    pub fn reset(&self) {
+    fn clear_cpm5_draft(&self) {
         #[cfg(feature = "npu-device")]
         if let Some(d) = &self.cpm5_draft {
             if let Ok(mut ready) = d.ready.lock() {
                 ready.take();
             }
         }
+    }
+
+    /// Forget everything (recurrent state, KV cache, position). Only V^T rows up to the
+    /// high-water mark are zeroed (as a fresh cache, finite); K rows at or past the position
+    /// are never weighted (the same invariant `restore_recurrent` relies on), so they are
+    /// left as they are. A cold request no longer writes (and makes resident) the whole arena.
+    pub fn reset(&self) {
+        self.clear_cpm5_draft();
         if self.pld {
             *self.peaks.lock().unwrap() = None;
         }
@@ -5180,6 +5184,7 @@ impl<'a> Engine<'a> {
     /// copied). Used to prefill or restore an independent slot through the exact `B=1` prefill
     /// path (CPU or Hexagon HMX NPU).
     pub fn swap_slot_kv(&mut self, slot: &mut SlotKv) {
+        self.clear_cpm5_draft();
         self.check_slot_compat(slot);
         std::mem::swap(&mut self.fork_range, &mut slot.fork_range);
         std::mem::swap(&mut self.shared_prefix, &mut slot.shared_prefix);
@@ -5235,6 +5240,7 @@ impl<'a> Engine<'a> {
     /// `>=` the snapshot's are zeroed: they get probability 0 in attention anyway, but zero
     /// keeps them finite, as a fresh cache is.
     pub fn restore_recurrent(&self, s: &RecurrentSnapshot) {
+        self.clear_cpm5_draft();
         #[cfg(feature = "f32-reference")]
         assert!(
             self.f32_reference.is_none(),
@@ -7591,12 +7597,7 @@ impl<'a> Engine<'a> {
     /// pos0 + m and the recurrent state is the one after lane m-1 (slot index change). May be
     /// called again with a smaller `m` until the next run (to drop tokens a caller did not use).
     pub fn commit(&self, m: usize) {
-        #[cfg(feature = "npu-device")]
-        if let Some(d) = &self.cpm5_draft {
-            if let Ok(mut ready) = d.ready.lock() {
-                ready.take();
-            }
-        }
+        self.clear_cpm5_draft();
         let (pos0, cur0, n, prev) = (
             self.pend[0].load(Relaxed),
             self.pend[1].load(Relaxed),
@@ -7950,6 +7951,7 @@ impl<'a> Engine<'a> {
     /// after [`Engine::verify_multi_slot`]: zeroes rejected V rows in each slot's own KV cache and
     /// advances each slot's `pos` and recurrent `cur_slot` independently.
     pub fn commit_multi_slot(&self, seqs: &mut [MultiSlotSeq<'_>], keep_counts: &[usize]) {
+        self.clear_cpm5_draft();
         assert_eq!(
             seqs.len(),
             keep_counts.len(),
@@ -10434,6 +10436,7 @@ impl<'a> Engine<'a> {
                     self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
                     self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
                     self.n_ctx,
+                    hd,
                 ))
             };
             // SAFETY: tid == 0 owns Vulkan prepare; slot_ok published by ibar below.
@@ -10589,11 +10592,11 @@ impl<'a> Engine<'a> {
         let wkn = k_norm.map(|id| self.w(id).f32_slice());
 
         if !d.custom_attention()
+            && cohort::supports_head(self.n_ctx, hd)
             && ms.cohorts.iter().any(|g| g.shared > 0)
             && self.attn_tiled
             && !self.kv.any8()
             && self.trace.is_none()
-            && matches!(hd, 64 | 128 | 256)
             && group <= 16
             && ms.seqs[..ms.n_seqs].iter().all(|seq| {
                 let nl = seq.lane_end - seq.lane_start;
