@@ -80,6 +80,8 @@ mod fused_ref_cmd;
 mod hf;
 #[path = "../mcp_cmd.rs"]
 mod mcp_cmd;
+#[path = "../mesh_cmd.rs"]
+mod mesh_cmd;
 #[path = "../models_cmd.rs"]
 mod models_cmd;
 #[path = "../preferences.rs"]
@@ -3618,6 +3620,9 @@ fn main() {
     {
         let raw: Vec<String> = std::env::args().skip(1).collect();
         match raw.first().map(String::as_str) {
+            Some("mesh-worker" | "mesh-verify" | "mesh-cfg") => {
+                return mesh_cmd::run(&raw).unwrap_or_else(|e| die(&format!("mesh error {e}")))
+            }
             Some("cluster") => {
                 return cluster_cmd::run(&raw[1..])
                     .unwrap_or_else(|e| die(&format!("cluster: {e}")))

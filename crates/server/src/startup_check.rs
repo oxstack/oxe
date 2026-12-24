@@ -257,6 +257,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_FITQ_MTP_KEY_EXACT_NPU", Kind::Bool01),
     ("OXE_NEMO_LAN_QUICKACK", Kind::Bool01),
     ("OXE_NEMO_LAN_BUSY_POLL_US", Kind::Uint(0, 100)),
+    ("OXE_FORGE_KERNELS", Kind::Word(&["on", "off"])),
     ("OXE_MESH_WAVEFRONT", Kind::Bool01),
     ("OXE_MESH_THUNDERBOLT_PREF", Kind::Bool01),
     ("OXE_NEMO_FLEET_SPEC_AHEAD", Kind::Bool01),
@@ -902,6 +903,9 @@ const KNOWN: &[(&str, Kind)] = &[
 /// Direct server credentials, cache identity overrides, build and test controls
 /// are recognized for diagnostics but never inherited by supervised engines.
 const LOCAL: &[&str] = &[
+    "OXE_MESH_SECRET",
+    "OXE_MESH_DRAFTER",
+    "OXE_MESH_CFG_PEER",
     "OXE_API_KEY",
     "OXE_API_KEY_FILE",
     "OXE_FUZZ_RECORDING",

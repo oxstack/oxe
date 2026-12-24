@@ -13,6 +13,7 @@ pub use int8_gemm::{sme_enabled, sme_router};
 pub mod adaptive;
 pub mod exact_delta;
 pub mod forest;
+pub mod forge;
 pub mod glue;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod metal;
@@ -883,6 +884,9 @@ pub fn quantize_q8k(x: &[f32], y: &mut [BlockQ8K]) {
 #[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_raw(ty: QType, k: usize, out: *mut f32, w: *const u8, a: *const u8, nc: usize) {
     debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
+    if forge::run(ty, k, &[out], w, &[a], nc) {
+        return;
+    }
     let (k, nc) = (
         c_int::try_from(k).expect("columns"),
         c_int::try_from(nc).expect("rows"),
@@ -1140,6 +1144,9 @@ pub unsafe fn gemv_1lane_raw(
     nc: usize,
 ) {
     debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
+    if forge::run(ty, k, &[out], w, &[a], nc) {
+        return;
+    }
     #[cfg(draft_asm)]
     if wave6_decode(ty, k, out, w, a, nc) {
         return;
@@ -1438,6 +1445,9 @@ pub unsafe fn gemv_q4k_lanes_raw(
         return gemv_lanes_raw(QType::Q4K, k, outs, w, acts, nc);
     }
     debug_assert!(outs.len() == acts.len() && k % QK_K == 0);
+    if forge::run(QType::Q4K, k, outs, w, acts, nc) {
+        return true;
+    }
     let nl = outs.len();
     #[cfg(draft_asm)]
     if nl == 1 && wave6_decode(QType::Q4K, k, outs[0], w, acts[0], nc) {
@@ -1508,6 +1518,9 @@ pub unsafe fn gemv_q6k_lanes_raw(
         return gemv_lanes_raw(QType::Q6K, k, outs, w, acts, nc);
     }
     debug_assert!(outs.len() == acts.len() && k % QK_K == 0);
+    if forge::run(QType::Q6K, k, outs, w, acts, nc) {
+        return true;
+    }
     let nl = outs.len();
     if !(1..=VL_Q6K_MAX_LANES).contains(&nl) || nc == 0 {
         return false;
@@ -1538,6 +1551,9 @@ pub unsafe fn gemv_q80_lanes_raw(
     nc: usize,
 ) -> bool {
     debug_assert!(outs.len() == acts.len() && nc % QType::Q8_0.nr() == 0 && k % QK8_0 == 0);
+    if forge::run(QType::Q8_0, k, outs, w, acts, nc) {
+        return true;
+    }
     let nl = outs.len();
     #[cfg(draft_asm)]
     if nl == 1 && wave6_decode(QType::Q8_0, k, outs[0], w, acts[0], nc) {
@@ -1614,6 +1630,9 @@ pub unsafe fn gemv_lanes_raw(
     nc: usize,
 ) -> bool {
     let nl = outs.len();
+    if forge::run(ty, k, outs, w, acts, nc) {
+        return true;
+    }
     if !matches!(nl, 1..=VL_PANEL_MAX_LANES)
         || nl != acts.len()
         || nc == 0
