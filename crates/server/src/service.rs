@@ -166,6 +166,7 @@ pub struct State<E: Engine> {
     /// included). The cache endpoints take it first, so they see a store with no write in flight;
     /// generation requests never take it. Writes queue behind each other in reply order.
     pub persist_gate: Mutex<()>,
+    persist_owner: crate::generate::PersistOwner<E>,
     pub shutting_down: AtomicBool,
     /// cancel flag of the running generation (SIGTERM cancels it so the bounded shutdown write runs)
     pub running: Mutex<Option<Arc<AtomicBool>>>,
@@ -310,6 +311,7 @@ impl<E: Engine> State<E> {
             cfg,
             tok: Arc::new(tok),
             tmpl,
+            persist_owner: worker.persist_owner.clone(),
             worker: Mutex::new(worker),
             n_ctx,
             n_vocab,
@@ -1642,7 +1644,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 let _gate = st2.persist_gate.lock().unwrap_or_else(|p| p.into_inner());
                 let mut w = st2.worker.try_lock().map_err(|_| (409, "a request is running".to_string()))?;
                 // fair slicing: a suspended generation is a running request (a resume would undo a clear)
-                if st2.fair.suspended() > 0 {
+                if w.park_pending || st2.fair.suspended() > 0 {
                     return Err((409, "a request is running".to_string()));
                 }
                 let w = &mut *w;
@@ -2052,6 +2054,7 @@ pub(crate) async fn run_choices<E: Engine>(
     mut render: impl FnMut(&mut GenResult) -> Result<Json, Reply>,
 ) -> Reply {
     let clock = oxe_core::receipt::RequestClock::start();
+    st.persist_owner.get_or_init(|| Arc::downgrade(st));
     let queued = std::time::Instant::now();
     let work = st.begin_work();
     let owner = st;
@@ -2164,6 +2167,7 @@ where
 {
     // `timings.queue_ms`: from here until the generation first holds the worker
     let clock = oxe_core::receipt::RequestClock::start();
+    st.persist_owner.get_or_init(|| Arc::downgrade(&st));
     let queued = std::time::Instant::now();
     let flag = gp
         .cancel
@@ -2336,6 +2340,36 @@ fn spawn_idle_reprefill<E: Engine>(
     });
 }
 
+pub(crate) fn spawn_park<E: Engine>(
+    st: Arc<State<E>>,
+    staged: crate::state_store::Staged,
+    hint: Option<String>,
+) {
+    let work = st.begin_work();
+    tokio::task::spawn_blocking(move || {
+        let _work = work;
+        let _gate = st.persist_gate.lock().unwrap_or_else(|p| p.into_inner());
+        flush_staged(&st, staged, hint.as_deref(), None);
+    });
+}
+
+// Serialize the off-lock file phase with clear, eviction and post-reply persistence.
+fn flush_staged<E: Engine>(
+    st: &State<E>,
+    staged: crate::state_store::Staged,
+    hint: Option<&str>,
+    flag: Option<&AtomicBool>,
+) -> crate::generate::PersistReport {
+    let written = staged.write();
+    let mut w = st.lock_worker();
+    if flag.is_none() {
+        w.park_pending = false;
+    } else {
+        w.writing_head = None;
+    }
+    w.commit_staged(staged, written, hint, flag)
+}
+
 /// CACHE-PERFECT P2: write the live state to the state store after the reply (off the request
 /// path, in the client's idle gap). A newer request preempts it between blocks; what was written
 /// stays valid, the next reply writes the rest.
@@ -2378,10 +2412,7 @@ fn spawn_persist<E: Engine>(st: &Arc<State<E>>, session: Option<String>, req_no:
         if let Some(s) = staged {
             // ... phase 2 writes them without it (a request that arrives now runs at once; the
             // write completes behind it), phase 3 commits the manifest under the lock again
-            let written = s.write();
-            let mut w = st2.lock_worker();
-            w.writing_head = None;
-            let r = w.commit_staged(s, written, session.as_deref(), Some(&flag));
+            let r = flush_staged(&st2, s, session.as_deref(), Some(&flag));
             if r.head.is_some() {
                 eprintln!("oxe-server: state cache: {} files written in {:.0} ms (head off the worker lock)", r.files(), t0.elapsed().as_secs_f64() * 1e3);
             }

@@ -36,7 +36,7 @@ impl DenseImage {
                     super::mapped_digest(&source.mmap, source.mmap.len())
                 })
                 .map_err(super::ioerr)?;
-            let archive = Archive::open(path)?;
+            let archive = Archive::open_inner(path, Some(&source.mmap))?;
             Ok((archive, digest.join().map_err(|_| super::invalid())?))
         })?;
         if !archive.dense || archive.size != source.mmap.len() || archive.source_sha256() != digest

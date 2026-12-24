@@ -333,7 +333,11 @@ pub struct Archive {
 impl Archive {
     /// Validate both SHA-256 certificates and the semantic index before exposing any view.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let map = mapping(path.as_ref())?;
+        Self::open_inner(path.as_ref(), None)
+    }
+
+    fn open_inner(path: &Path, source: Option<&[u8]>) -> Result<Self> {
+        let map = mapping(path)?;
         let (body, hash) = map.split_at(map.len().saturating_sub(32));
         if map.len() < PAGE * 3
             || !map.len().is_multiple_of(PAGE)
@@ -369,7 +373,9 @@ impl Archive {
             dense,
             projections,
         };
-        archive.stats = archive.reconstruct(io::sink())?;
+        // With the original GGUF available, compare decoded bytes directly.
+        // The one source hash then certifies both streams.
+        archive.stats = archive.decode(io::sink(), source)?;
         Ok(archive)
     }
     pub fn stats(&self) -> &Stats {
@@ -448,7 +454,10 @@ impl Archive {
         }
         Ok(())
     }
-    pub fn reconstruct(&self, mut out: impl Write) -> Result<Stats> {
+    pub fn reconstruct(&self, out: impl Write) -> Result<Stats> {
+        self.decode(out, None)
+    }
+    fn decode(&self, mut out: impl Write, mut source: Option<&[u8]>) -> Result<Stats> {
         let mut stats = Stats {
             source_bytes: self.size as u64,
             compiled_bytes: self.map.len() as u64,
@@ -457,8 +466,15 @@ impl Archive {
         let mut hash = Sha256::new();
         let mut flags = HashMap::<String, (Sha256, Sha256)>::new();
         let mut write = |bytes: &[u8]| {
-            hash.update(bytes);
-            out.write_all(bytes).map_err(ioerr)
+            if let Some(input) = &mut source {
+                if take(input, bytes.len())? != bytes {
+                    return Err(invalid());
+                }
+            } else {
+                hash.update(bytes);
+                out.write_all(bytes).map_err(ioerr)?;
+            }
+            Ok(())
         };
         // Decode independent dense chunks concurrently. The owner always
         // folds bytes in file order, including passthrough and sparse gaps.
@@ -544,7 +560,10 @@ impl Archive {
                 }
             }
         }
-        if &hash.finalize()[..] != self.source_sha256() {
+        if source.map_or_else(
+            || &hash.finalize()[..] != self.source_sha256(),
+            |rest| !rest.is_empty(),
+        ) {
             return Err(invalid());
         }
         out.flush().map_err(ioerr)?;

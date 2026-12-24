@@ -3598,7 +3598,9 @@ impl Host {
                 self.clear_healthy();
                 return Err(ServeError::Engine(describe(&status)));
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(
+                lifecycle.startup_poll_delay(Instant::now(), Duration::from_millis(20)),
+            );
         };
         Ok(pid)
     }
@@ -3718,6 +3720,7 @@ impl Host {
     ) -> Option<Bytes> {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
         let socket = tokio::net::TcpStream::connect(addr).await.ok()?;
+        socket.set_nodelay(true).ok()?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
             .await
             .ok()?;

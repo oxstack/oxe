@@ -93,6 +93,7 @@ pub struct Supervisor {
     state: State,
     deadline: Instant,
     next_health: Instant,
+    startup_probe: usize,
     pub(crate) launch_started: Instant,
     bad_health: u32,
     restarts: u32,
@@ -169,6 +170,7 @@ impl Supervisor {
             state: State::Stopped,
             deadline: now,
             next_health: now,
+            startup_probe: 0,
             launch_started: now,
             bad_health: 0,
             restarts: 0,
@@ -250,6 +252,7 @@ impl Supervisor {
                 self.state = State::Starting;
                 self.deadline = now + self.config.startup_timeout;
                 self.next_health = now;
+                self.startup_probe = 0;
                 self.bad_health = 0;
                 self.killed = false;
                 Ok(())
@@ -366,7 +369,7 @@ impl Supervisor {
                     self.diagnostic = reader
                         .into_inner()
                         .unwrap_or_else(|e| e.into_inner())
-                        .recv_timeout(Duration::from_millis(250))
+                        .recv_timeout(Duration::from_millis(10))
                         .ok()
                         .filter(|s| !s.is_empty());
                 }
@@ -400,6 +403,11 @@ impl Supervisor {
                     if healthy().unwrap_or(false) {
                         self.bad_health = 0;
                         self.state = State::Ready;
+                    } else if self.state == State::Starting {
+                        const DELAYS: [u64; 7] = [5, 10, 20, 40, 80, 150, 250];
+                        let delay = Duration::from_millis(DELAYS[self.startup_probe]);
+                        self.startup_probe = (self.startup_probe + 1).min(DELAYS.len() - 1);
+                        self.next_health = now + delay.min(self.config.health_interval);
                     } else if self.state == State::Ready {
                         self.bad_health = self.bad_health.saturating_add(1);
                         if self.bad_health >= self.config.unhealthy_limit {

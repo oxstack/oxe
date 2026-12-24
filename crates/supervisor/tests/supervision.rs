@@ -407,3 +407,29 @@ fn healthy_restarts_do_not_reset_the_crash_budget() {
     reap(&mut s, now + Duration::from_secs(3), State::Failed);
     assert_eq!(s.pid(), None);
 }
+
+#[test]
+fn readiness_backs_off_then_uses_steady_interval() {
+    let mut now = Instant::now();
+    let mut s = Supervisor::new(config("exec /bin/sleep 60")).unwrap();
+    s.start(now).unwrap();
+    for ms in [5, 10, 20, 40, 80, 150, 250, 250] {
+        let mut called = false;
+        s.poll(now, || {
+            called = true;
+            Ok(false)
+        })
+        .unwrap();
+        assert!(called);
+        now += Duration::from_millis(ms);
+        s.poll(now - Duration::from_millis(1), || panic!("early probe"))
+            .unwrap();
+    }
+    assert_eq!(s.poll(now, || Ok(true)).unwrap(), State::Ready);
+    s.poll(now + Duration::from_millis(999), || {
+        panic!("early steady probe")
+    })
+    .unwrap();
+    s.stop(now).unwrap();
+    reap(&mut s, now + Duration::from_secs(3), State::Stopped);
+}
