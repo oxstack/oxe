@@ -63,6 +63,8 @@ struct StepIn {
     bool relaxed;
     float tau, solo;
     unsigned minK, edgeFirst, edgeLast;
+    float *taps;
+    unsigned tapCount, tapMode;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;
