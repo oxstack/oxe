@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub const CONTEXT_ROWS: u32 = CTX;
 const COMPUTE: vk::PipelineStageFlags = vk::PipelineStageFlags::COMPUTE_SHADER;
 const STAGE: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
 
@@ -22,6 +23,8 @@ impl Drop for Context {
 }
 #[derive(Default, Clone)]
 struct Buffer {
+    // Exposed address of the coherent mapping, owned until device teardown.
+    mapped: Option<usize>,
     handle: vk::Buffer,
     mem: vk::DeviceMemory,
     size: u64,
@@ -32,7 +35,7 @@ pub struct PackedOptions {
     pub fp16_kv: bool,
     pub fp16_prompt: bool,
 }
-// M2 has one 32-lane subgroup per packed projection workgroup. Keep
+// Each packed projection fold belongs to one subgroup. Keep
 // each row's serial dot order, sharing only the unpacked weights.
 fn verification_rows(rows: u32, fused: bool, m2: bool) -> u32 {
     if (fused || m2) && rows <= 8 {
@@ -42,7 +45,14 @@ fn verification_rows(rows: u32, fused: bool, m2: bool) -> u32 {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod cache;
 struct Gpu {
+    #[cfg(target_os = "linux")]
+    props: vk::PhysicalDeviceProperties,
+    #[cfg(target_os = "linux")]
+    disk: Option<cache::Store>,
+    compile_time: Duration,
     options: PackedOptions,
     supports_half: bool,
     _ctx: Context,
@@ -50,6 +60,8 @@ struct Gpu {
     queue: vk::Queue,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
+    // Two widths, each with a full-score and a compact winner recording.
+    replay: [Option<vk::CommandBuffer>; 4],
     fence: vk::Fence,
     queries: vk::QueryPool,
     period: f64,
@@ -65,7 +77,7 @@ struct Gpu {
     exportable: bool,
     cooperative: bool,
     buffers: Vec<Buffer>,
-    pipelines: HashMap<(Op, u32, bool), vk::Pipeline>,
+    pipelines: HashMap<(Op, u32, bool, bool), vk::Pipeline>,
     emit_time: Duration,
     descriptors: HashMap<(usize, usize), vk::DescriptorSet>,
 }
@@ -85,6 +97,9 @@ impl Drop for Gpu {
             d.destroy_descriptor_pool(self.sets, None);
             d.destroy_descriptor_set_layout(self.bindings, None);
             for b in &self.buffers {
+                if b.mapped.is_some() {
+                    d.unmap_memory(b.mem);
+                }
                 d.destroy_buffer(b.handle, None);
                 d.free_memory(b.mem, None);
             }
@@ -288,6 +303,7 @@ impl Gpu {
                 budget,
                 pool: Default::default(),
                 cmd: Default::default(),
+                replay: [None; 4],
                 fence: Default::default(),
                 bindings: Default::default(),
                 layout: Default::default(),
@@ -296,6 +312,11 @@ impl Gpu {
                 pipelines: HashMap::new(),
                 descriptors: HashMap::new(),
                 emit_time: Duration::ZERO,
+                compile_time: Duration::ZERO,
+                #[cfg(target_os = "linux")]
+                props,
+                #[cfg(target_os = "linux")]
+                disk: None,
             };
             let d = &g.device;
             g.pool = d.create_command_pool(
@@ -431,8 +452,10 @@ impl Gpu {
         }
         Ok(index)
     }
-    fn pipeline(&mut self, op: Op, rows: u32, narrow: bool) -> Result<vk::Pipeline> {
-        if let Some(&p) = self.pipelines.get(&(op, rows, narrow)) {
+    fn pipeline(&mut self, op: Op, rows: u32, narrow: bool, replay: bool) -> Result<vk::Pipeline> {
+        // Specialize only passes that consume the absolute position.
+        let replay = replay && op.replay_position();
+        if let Some(&p) = self.pipelines.get(&(op, rows, narrow, replay)) {
             return Ok(p);
         }
         let start = Instant::now();
@@ -443,6 +466,7 @@ impl Gpu {
             self.options.fp16_prompt,
             rows,
             narrow,
+            replay,
         );
         self.emit_time += start.elapsed();
         // SAFETY: generated compute modules use this exact four-binding ABI.
@@ -458,10 +482,29 @@ impl Gpu {
                         .stage(STAGE)
                         .name(c"main"),
                 );
-            let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+            let start = Instant::now();
+            let create = |cache| -> Result<_> {
+                match d.create_compute_pipelines(cache, &[info], None) {
+                    Ok(p) => Ok(p[0]),
+                    Err((partial, e)) => {
+                        for p in partial {
+                            d.destroy_pipeline(p, None);
+                        }
+                        Err(e.into())
+                    }
+                }
+            };
+            #[cfg(target_os = "linux")]
+            let result = match &mut self.disk {
+                Some(store) => store.compile(d, &code, create),
+                None => create(vk::PipelineCache::null()),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let result = create(vk::PipelineCache::null());
+            self.compile_time += start.elapsed();
             d.destroy_shader_module(module, None);
-            let p = result.map_err(|(_, e)| e)?[0];
-            self.pipelines.insert((op, rows, narrow), p);
+            let p = result?;
+            self.pipelines.insert((op, rows, narrow, replay), p);
             Ok(p)
         }
     }
@@ -557,17 +600,23 @@ fn vector_block(src: &[u8], dst: &mut [u8]) {
 /// Compress each signed strip into three words. Their spare high bits
 /// carry code 15. Retain the original 18 scale bytes once per block.
 fn triple_block(src: &[u8], dst: &mut [u8]) {
-    let mut aligned = [0u8; 256];
-    vector_block(src, &mut aligned);
-    for (strip, packed) in aligned
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<12>().0)
-    {
-        packed.copy_from_slice(&strip[..12]);
-        for (j, word) in packed.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            word[3] |= ((strip[15] >> (j * 2)) & 3) << 6;
+    // Form sixteen independent bytes in parallel. Mask after shifting to
+    // discard the adjacent byte's bits. Pack directly without materializing
+    // a second, 256-byte representation of the entire block.
+    let low_mask = u128::from_ne_bytes([15; 16]);
+    let high_mask = u128::from_ne_bytes([3; 16]);
+    let bias = u128::from_ne_bytes([32; 16]);
+    let load = |i: usize| u128::from_le_bytes(src[i..i + 16].try_into().unwrap());
+    for (g, out) in dst[..192].as_chunks_mut::<12>().0.iter_mut().enumerate() {
+        let lo = load(g / 8 * 64 + g % 4 * 16) >> (4 * (g / 4 % 2));
+        let hi = load(128 + g / 8 * 32 + g % 2 * 16) >> (2 * (g / 2 % 4));
+        let codes = (((lo & low_mask) | ((hi & high_mask) << 4)) ^ bias).to_le_bytes();
+        for (j, bytes) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut word = (u32::from(codes[15]) >> (2 * j)) << 30;
+            for k in 0..5 {
+                word |= u32::from(codes[j * 5 + k]) << (6 * k);
+            }
+            *bytes = word.to_le_bytes();
         }
     }
     dst[192..210].copy_from_slice(&src[192..]);
@@ -980,6 +1029,21 @@ pub struct Resident {
     taps: Vec<f32>,
 }
 impl Resident {
+    /// Opt into driver cache persistence in a private directory under a trusted parent.
+    #[cfg(target_os = "linux")]
+    pub fn pipeline_cache(&mut self, dir: &std::path::Path) -> Result<()> {
+        self.gpu.disk = Some(cache::Store::new(dir, &self.gpu.props)?);
+        Ok(())
+    }
+    /// Pipeline creation wall time, pipeline count and validated cache inputs.
+    pub fn pipeline_stats(&self) -> (Duration, usize, usize) {
+        #[cfg(target_os = "linux")]
+        let hits = self.gpu.disk.as_ref().map_or(0, |s| s.hits);
+        #[cfg(not(target_os = "linux"))]
+        let hits = 0;
+        (self.gpu.compile_time, self.gpu.pipelines.len(), hits)
+    }
+
     /// With compact enabled, routed MiniCPM5 Q4_K codes are rounded to
     /// three-bit midpoints. This changes weights and is only for diagnostics.
     pub fn open(file: &gguf::Gguf, budget: u64, compact: bool) -> Result<Self> {
@@ -1135,6 +1199,16 @@ impl Resident {
             .into());
         }
         gpu.alloc(scratch, None)?;
+        // Streaming stages map scratch independently between submissions.
+        if stream.is_none() {
+            let b = &mut gpu.buffers[0];
+            // SAFETY: dedicated host-visible allocation, not previously mapped.
+            let ptr = unsafe {
+                gpu.device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+            };
+            b.mapped = Some(ptr.expose_provenance());
+        }
         gpu.alloc(cache, None)?;
         if let Some(stream) = stream.as_deref_mut() {
             // Down projections mix Q4_K and Q6_K across layers. Allocate
@@ -1327,7 +1401,7 @@ impl Resident {
     /// Append one causal batch. Score every row for verification, only the
     /// final row for prefill. Call truncate to discard a provisional suffix.
     pub fn forward(&mut self, tokens: &[u32], all: bool) -> Result<Vec<f32>> {
-        self.run(tokens, all, false)
+        self.run(tokens, all, false, false)
     }
     /// Greedy step and verify use the very same row kernels, including the head.
     /// Weights can be shared across independent folds. Prompt-only tiles can reassociate FP32 sums.
@@ -1335,9 +1409,75 @@ impl Resident {
         if self.vocab != 166144 {
             return Err("expected Nanbeige".into());
         }
-        self.run(tokens, true, true)
+        self.run(tokens, true, true, false)
     }
-    fn run(&mut self, tokens: &[u32], all: bool, greedy: bool) -> Result<Vec<f32>> {
+    /// Hash initialized FP32 K and V rows across all 44 Nanbeige layers
+    /// in plane order. Used only by the width parity diagnostic.
+    pub fn kv_digest(&mut self, start: usize, count: usize) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        if self.failed
+            || self.vocab != 166144
+            || self.gpu.options.fp16_kv
+            || count == 0
+            || start
+                .checked_add(count)
+                .is_none_or(|end| end > self.len as usize)
+        {
+            return Err("invalid FP32 KV range".into());
+        }
+        let d = &self.gpu.device;
+        let b = &self.gpu.buffers[1];
+        let stride = 1024 * 4;
+        let plane = CTX as usize * stride;
+        if b.size != (88 * plane) as u64 {
+            return Err("unexpected KV layout".into());
+        }
+        let mut hash = Sha256::new();
+        // SAFETY: run completed the host barrier and fence. Exclusive access
+        // and the checks above restrict each slice to initialized rows.
+        unsafe {
+            let p = d
+                .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                .cast::<u8>();
+            for i in 0..88 {
+                hash.update(std::slice::from_raw_parts(
+                    p.add(i * plane + start * stride),
+                    count * stride,
+                ));
+            }
+            d.unmap_memory(b.mem);
+        }
+        Ok(hash.finalize().into())
+    }
+
+    /// Greedy-only readback. The last pass reduces each 256 logits to
+    /// (score, id, nonzero count) in dead activation space. Sampling and
+    /// relaxed acceptance must use full scores.
+    pub fn greedy_ids(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        if self.vocab != 166144 || self.gpu.width != 32 || self.profile || tokens.len() > 8 {
+            return Err("unsupported winner reduction".into());
+        }
+        let tiles = self.run(tokens, true, true, true)?;
+        let mut ids = Vec::with_capacity(tokens.len());
+        for row in tiles.as_chunks::<{ 649 * 3 }>().0 {
+            let mut best = (f32::NEG_INFINITY, 0);
+            for &[score, id, _] in row.as_chunks::<3>().0 {
+                if score.total_cmp(&best.0).is_gt() {
+                    best = (score, id as u32);
+                }
+            }
+            if !best.0.is_finite()
+                || best.1 >= 166144
+                || row.as_chunks::<3>().0.iter().all(|tile| tile[2] == 0.)
+            {
+                self.failed = true;
+                return Err("invalid winner".into());
+            }
+            ids.push(best.1);
+        }
+        Ok(ids)
+    }
+    fn run(&mut self, tokens: &[u32], all: bool, greedy: bool, winners: bool) -> Result<Vec<f32>> {
         if self.failed
             || tokens.is_empty()
             || tokens.len() > (CTX - self.len) as usize
@@ -1350,58 +1490,118 @@ impl Resident {
         self.failed = true;
         let g = &mut self.gpu;
         let rows = tokens.len() as u32;
-        let mut out = vec![0f32; (self.vocab * if all { rows } else { 1 }) as usize];
-        // SAFETY: sole mutable owner. The previous fence completed before mapping
+        let (offset, size) = if winners {
+            (X, 649 * 3 * rows)
+        } else {
+            (LOGITS, self.vocab * if all { rows } else { 1 })
+        };
+
+        // SAFETY: sole mutable owner. The previous fence completed before writing
         // IDs, and coherent logits are read only after the host barrier and fence.
         // The validated context and batch bounds cover all dispatch dimensions.
         unsafe {
             let d = g.device.clone();
             let scratch = &g.buffers[0];
-            let ptr = d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?;
+            let ptr = match scratch.mapped {
+                Some(addr) => std::ptr::with_exposed_provenance_mut(addr),
+                None => d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?,
+            };
             std::ptr::copy_nonoverlapping(
                 tokens.as_ptr(),
                 ptr.cast::<u32>().add(self.len as usize),
                 tokens.len(),
             );
-            d.unmap_memory(scratch.mem);
-            let cmd = g.cmd;
+            // Tap configuration is immutable after the first submission.
+            // Streamed, chunked and timestamped graphs always re-record.
+            let slot = (g.m2
+                && self.vocab == 166144
+                && greedy
+                && all
+                && !self.profile
+                && self.stream.is_none()
+                && matches!(rows, 1 | 8))
+            .then_some(2 * usize::from(rows == 8) + usize::from(winners));
+            if slot.is_some() {
+                // Dense only. All context positions fit exactly in f32.
+                ptr.cast::<f32>()
+                    .add(REPLAY_POSITION as usize)
+                    .write(self.len as f32);
+            }
+            if scratch.mapped.is_none() {
+                d.unmap_memory(scratch.mem);
+            }
+            let cached = slot.and_then(|i| g.replay[i]);
+            let cmd = match (slot, cached) {
+                (_, Some(cmd)) => cmd,
+                (Some(i), None) => {
+                    let cmd = d.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(g.pool)
+                            .command_buffer_count(1),
+                    )?[0];
+                    g.replay[i] = Some(cmd);
+                    cmd
+                }
+                _ => g.cmd,
+            };
             let begin = || -> Result<()> {
                 d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
                 d.begin_command_buffer(
                     cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    &vk::CommandBufferBeginInfo::default().flags(if slot.is_some() {
+                        vk::CommandBufferUsageFlags::empty()
+                    } else {
+                        vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+                    }),
                 )?;
                 Ok(())
             };
+            let profiling = self.profile;
+            let host_start = profiling.then(Instant::now);
             let (queue, fence) = (g.queue, g.fence);
             let submit = |submits: &mut usize| -> Result<()> {
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    COMPUTE,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::HOST_READ)],
-                    &[],
-                    &[],
-                );
-                d.end_command_buffer(cmd)?;
+                if cached.is_none() {
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        COMPUTE,
+                        vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::HOST_READ)],
+                        &[],
+                        &[],
+                    );
+                    d.end_command_buffer(cmd)?;
+                }
                 d.reset_fences(&[fence])?;
+                let recorded = host_start.map(|t| t.elapsed());
                 d.queue_submit(
                     queue,
                     &[vk::SubmitInfo::default().command_buffers(&[cmd])],
                     fence,
                 )?;
+                let submitted = host_start.map(|t| t.elapsed());
                 *submits += 1;
                 if let Err(e) = d.wait_for_fences(&[fence], true, u64::MAX) {
                     // No CPU access to shared KV until submitted work retires.
                     let _ = d.device_wait_idle();
                     return Err(e.into());
                 }
+                if let (Some(start), Some(record), Some(submit)) = (host_start, recorded, submitted)
+                {
+                    eprintln!(
+                        "host record={record:?} submit={:?} wait={:?}",
+                        submit - record,
+                        start.elapsed() - submit
+                    );
+                }
                 Ok(())
             };
+            if cached.is_some() {
+                submit(&mut self.submits)?;
+                return self.readback(rows, offset, size);
+            }
             begin()?;
             let can_group = g.cooperative
                 && self.passes.iter().any(|p| matches!(p.op, Op::Bucket(_)))
@@ -1410,6 +1610,7 @@ impl Resident {
                     .iter()
                     .any(|p| matches!(p.op, Op::Mat { dst: PANEL | MIX, fmt, .. } if !matches!(fmt, 12 | 14)));
             let mut stages = Vec::new();
+            let mut formats = Vec::new();
             if self.profile {
                 d.cmd_reset_query_pool(cmd, g.queries, 0, self.passes.len() as u32 + 1);
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, g.queries, 0);
@@ -1469,7 +1670,16 @@ impl Resident {
                             128..=255 => 16,
                             _ => 32,
                         };
-                        for pass in restore.iter().chain(chunk.passes).chain(save.iter()) {
+                        let reduction = winners.then(|| Pass {
+                            op: Op::Winners,
+                            ..chunk.passes[0]
+                        });
+                        for pass in restore
+                            .iter()
+                            .chain(chunk.passes)
+                            .chain(save.iter())
+                            .chain(reduction.iter())
+                        {
                             if let Some((file, stream)) =
                                 self.stream.as_ref().filter(|(_, stream)| {
                                     rows < STREAM_ROWS
@@ -1483,13 +1693,12 @@ impl Resident {
                             }
                             let mut op = pass.op;
                             let m2 = g.m2
-                                && greedy
                                 && !g.options.fp16_kv
                                 && !g.options.fp16_prompt
                                 && matches!(
                                     op,
                                     Op::Mat {
-                                        fmt: TRIPLES | EIGHT,
+                                        fmt: VECTOR | TRIPLES | EIGHT,
                                         ..
                                     }
                                 );
@@ -1503,6 +1712,7 @@ impl Resident {
                                     (4, count.div_ceil(2), 1)
                                 }
                                 Op::Capture(d, ..) => (*d / 32, count, 1),
+                                Op::Winners => (649, count, 1),
                                 Op::Clear if grouped => (5, 1, 1),
                                 Op::Bucket(tile) if grouped => {
                                     *tile = height;
@@ -1580,12 +1790,18 @@ impl Resident {
                                     } else {
                                         // M=1 needs fewer live weight vectors. The
                                         // multi-row path amortizes four strips.
-                                        narrow = m2 && batch == 1;
+                                        narrow = m2
+                                            && batch == 1
+                                            && (*n / split).is_multiple_of(
+                                                DECODE_SUBGROUPS * if *pair { 1 } else { 2 },
+                                            );
                                         let strips = if narrow { 2 } else { 4 };
                                         strips / if *pair { 2 } else { 1 }
                                     };
                                     (
-                                        *n / split / columns,
+                                        *n / split
+                                            / columns
+                                            / if narrow { DECODE_SUBGROUPS } else { 1 },
                                         batch / *tile,
                                         if routed { 16 } else { split },
                                     )
@@ -1613,9 +1829,20 @@ impl Resident {
                                 Op::Flash { .. } => unreachable!(),
                                 Op::Attend { heads, .. } => (*heads, count, 1),
                             };
-                            // Group independent row folds only for the packed decode shader.
-                            // A ragged width can always use the one-row oracle.
-                            let group = if greedy
+                            // Only the packed decode shader consumes a row group.
+                            // Forward may also use it on untiled dense tails.
+                            let group = if (greedy
+                                || (m2
+                                    && ny <= 8
+                                    && matches!(
+                                        op,
+                                        Op::Mat {
+                                            tile: 1,
+                                            cooperative: false,
+                                            dst: Q | K | V | G | R | H | LOGITS,
+                                            ..
+                                        }
+                                    )))
                                 && matches!(
                                     op,
                                     Op::Mat {
@@ -1628,8 +1855,12 @@ impl Resident {
                                 1
                             };
                             let ny = ny / group;
-                            let pipe = g.pipeline(op, group, narrow)?;
-                            let args = [self.len + start, skip, pass.kv];
+                            let pipe = g.pipeline(op, group, narrow, slot.is_some())?;
+                            let args = [
+                                if slot.is_some() { 0 } else { self.len + start },
+                                skip,
+                                pass.kv,
+                            ];
                             let bytes = std::slice::from_raw_parts(args.as_ptr().cast(), 12);
                             // Q, K, V and the optional attention gate consume the
                             // same norm and write disjoint regions. The barrier at
@@ -1662,6 +1893,14 @@ impl Resident {
                             d.cmd_push_constants(cmd, g.layout, STAGE, 0, bytes);
                             d.cmd_dispatch(cmd, nx, ny, nz);
                             if self.profile {
+                                formats.push(match op {
+                                    Op::Mat {
+                                        fmt: VECTOR | TRIPLES,
+                                        ..
+                                    } => "q6",
+                                    Op::Mat { fmt: EIGHT, .. } => "q8",
+                                    _ => "other",
+                                });
                                 stages.push(match op {
                                     Op::Mat { dst, src, .. } => match dst {
                                         Q | K | V | G => "qkv",
@@ -1678,6 +1917,7 @@ impl Resident {
                                     Op::Rope { .. } => "rope",
                                     Op::Flash { .. } | Op::Attend { .. } => "attention",
                                     Op::Embed(..) => "embed",
+                                    Op::Winners => "winners",
                                     Op::Clear | Op::Gather | Op::Bucket(_) | Op::Route(..) => {
                                         "router"
                                     }
@@ -1709,9 +1949,11 @@ impl Resident {
                 let mut totals = std::collections::BTreeMap::new();
                 let mut layers = Vec::new();
                 let mut layer_us = 0.;
-                for (stage, t) in stages.iter().zip(times.windows(2)) {
+                let mut quant = std::collections::BTreeMap::new();
+                for ((stage, fmt), t) in stages.iter().zip(formats).zip(times.windows(2)) {
                     let us = (t[1].wrapping_sub(t[0]) & mask) as f64 * g.period / 1000.;
                     *totals.entry(stage).or_insert(0.) += us;
+                    *quant.entry(fmt).or_insert(0.) += us;
                     // Boundaries at down include the preceding residual norm
                     // and any standalone tap from the previous block.
                     if *stage != "embed" {
@@ -1723,20 +1965,35 @@ impl Resident {
                     }
                 }
                 eprintln!(
-                    "GPU rows={rows} dispatches={} stage_us={totals:?} layer_us={layers:?}",
+                    "GPU rows={rows} dispatches={} format_us={quant:?} stage_us={totals:?} layer_us={layers:?}",
                     stages.len()
                 );
                 self.profile = false;
             }
-            let scratch = &g.buffers[0];
-            let ptr = d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?;
+        }
+        self.readback(rows, offset, size)
+    }
+
+    // The caller has waited for the submission fence. Only publish the
+    // new context length after checking the coherent output.
+    fn readback(&mut self, rows: u32, offset: u32, size: u32) -> Result<Vec<f32>> {
+        let mut out = vec![0f32; size as usize];
+        let d = &self.gpu.device;
+        let scratch = &self.gpu.buffers[0];
+        // SAFETY: run bounds the rows and selects one of the allocated
+        // logit or winner ranges. No submission overlaps these copies.
+        unsafe {
+            let ptr = match scratch.mapped {
+                Some(addr) => std::ptr::with_exposed_provenance_mut(addr),
+                None => d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?,
+            };
             std::ptr::copy_nonoverlapping(
-                ptr.cast::<f32>().add(LOGITS as usize),
+                ptr.cast::<f32>().add(offset as usize),
                 out.as_mut_ptr(),
                 out.len(),
             );
             if self.tap_stride != 0 {
-                self.taps.resize(tokens.len() * self.tap_stride, 0.);
+                self.taps.resize(rows as usize * self.tap_stride, 0.);
                 // tap_layers and the one-batch limit bound this range to MIX..PANEL.
                 std::ptr::copy_nonoverlapping(
                     ptr.cast::<f32>().add(MIX as usize),
@@ -1744,7 +2001,9 @@ impl Resident {
                     self.taps.len(),
                 );
             }
-            d.unmap_memory(scratch.mem);
+            if scratch.mapped.is_none() {
+                d.unmap_memory(scratch.mem);
+            }
         }
         if !out.iter().all(|v| v.is_finite()) || out.iter().all(|v| *v == 0.) {
             return Err("invalid logits".into());
@@ -2003,7 +2262,7 @@ mod tests {
                 p.add(LOGITS as usize).write(1.);
                 g.device.unmap_memory(b.mem);
             }
-            model.run(&[0; 4][..count], false, greedy)?;
+            model.run(&[0; 4][..count], false, greedy, false)?;
             // SAFETY: the host barrier and fence completed. Read only the
             // active A rows and the exact allocated KV arena including guards.
             unsafe {
@@ -2212,6 +2471,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a Vulkan device with 32-lane subgroups"]
+    fn winner_ties_and_invalid_rows() -> Result<()> {
+        let mut gpu = Gpu::new(512 << 20)?;
+        let mut data = vec![0; LOGITS as usize * 4];
+        // Equal winners in different tiles, a lower ID in a higher lane
+        // of the same tile, signed zeros, then an invalid losing tile.
+        for row in 0..4 {
+            for id in 0..166144 {
+                let value = match (row, id) {
+                    (0, 255 | 256) | (1, 31 | 32) => 2.0f32,
+                    (2, 0) => -0.0,
+                    (2, 166143) => 0.0,
+                    (3, 166143) => f32::NAN,
+                    _ => -1.0,
+                };
+                data.extend(value.to_le_bytes());
+            }
+        }
+        gpu.alloc(data.len() as u64, Some(&data))?;
+        drop(data);
+        gpu.alloc(4, None)?;
+        let emb = gpu.alloc(128, Some(&[0; 128]))?;
+        let mut model = projection(gpu, emb, emb, EIGHT, 32, 166144)?;
+        // Retain the embedding dispatch and leave the preset logits intact.
+        model.passes.truncate(1);
+        assert_eq!(model.greedy_ids(&[0; 3])?, [255, 31, 166143]);
+        model.truncate(0);
+        assert!(model.greedy_ids(&[0; 4]).is_err());
+        assert!(model.greedy_ids(&[0]).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires Vulkan subgroup FP32 8x8x8 cooperative matrices"]
     fn klein_q8_projections() -> Result<()> {
         // FLUX.2 Klein 4B single-stream W1 and W2. Exercise real strides
@@ -2359,7 +2651,7 @@ mod tests {
                 ..prefix
             });
         }
-        for rows in [1, 63, 64, 512, 513, 2048, 2559, 2560] {
+        for rows in [1, 63, 64, 512, 513, 2048, CTX - 1, CTX] {
             let chunks = schedule(&passes, rows, Some(&stream)).unwrap();
             let uploads: Vec<_> = chunks.iter().filter_map(|c| c.upload).collect();
             if rows < STREAM_ROWS {
@@ -2378,7 +2670,10 @@ mod tests {
                 assert_eq!(cursor, passes.len());
             }
         }
-        assert_eq!(schedule(&passes, CTX, None).unwrap().len(), 5);
+        assert_eq!(
+            schedule(&passes, CTX, None).unwrap().len(),
+            CTX.div_ceil(super::BATCH) as usize
+        );
     }
     #[test]
     fn all_experts_reuse_alternating_banks() {

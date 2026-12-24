@@ -296,6 +296,21 @@ inline void step_prune(thread Pick *best,threadgroup uint *ids,constant float *p
         for(uint i=0;i<8;++i)
             if((as_type<uint>(best[i].weight)&0x7f800000u)==0x7f800000u)
                 best[i].weight=0;
+        if(policy[3]>0) {
+            uint k=min(uint(policy[3]),8u);
+            float orig=0, kept=0;
+            for(uint i=0;i<8;++i) {
+                float w=best[i].weight;
+                orig+=w*w;
+                if(i<k) kept+=w*w;
+                else best[i].weight=0;
+            }
+            float scale=kept>0 ? sqrt(orig/kept) : 0;
+            if(!isfinite(scale)) scale=0;
+            for(uint i=0;i<k;++i)
+                if(best[i].weight!=0) best[i].weight*=scale;
+            return;
+        }
         uint n=8;
         while(n>(floorK ? floorK : 6u) && best[n-1].weight<policy[0]*best[0].weight)
             best[--n].weight=0;
@@ -356,7 +371,7 @@ kernel void step_route(device const float *scores,device Pick *picks,
 #endif
     Pick best8[8];
     expert_top8(scores,row,lane,best8);
-    if(policy[0]>0 || policy[1]>0) step_prune(best8,ids,policy,routes,row,lane);
+    if(policy[0]>0 || policy[1]>0 || policy[3]>0) step_prune(best8,ids,policy,routes,row,lane);
     if(!lane) for(uint i=0;i<8;++i) {
         uint r=row*8+i;
         ids[r]=best8[i].weight ? best8[i].expert : UINT_MAX;
@@ -993,7 +1008,7 @@ inline float2 head_insert(float2 pair,float v) {
 // for its token, so even nonfinite rows follow exhaustive evaluation.
 kernel void head_cut(device const float2 *bounds,device float *cut,constant uint2 &dims,
                      uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float2 stripe[256];
+    threadgroup float2 stripe[8];
     float2 best=float2(-INFINITY);
     bool valid=true;
     for(uint i=tid;i<dims.x;i+=256) {
@@ -1001,12 +1016,21 @@ kernel void head_cut(device const float2 *bounds,device float *cut,constant uint
         valid &= isfinite(b.y);
         best=head_insert(best,b.x);
     }
-    stripe[tid]=valid ? best : float2(INFINITY);
+    // Merge sorted pairs, retaining duplicate maxima and invalid sentinels.
+    if(!valid) best=float2(INFINITY);
+    for(uint delta=16;delta;delta>>=1) {
+        float2 peer=simd_shuffle_xor(best,delta);
+        best=head_insert(head_insert(best,peer.x),peer.y);
+    }
+    if(tid%32==0) stripe[tid/32]=best;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(!tid) {
-        best=stripe[0];
-        for(uint j=1;j<256;++j) best=head_insert(head_insert(best,stripe[j].x),stripe[j].y);
-        cut[t]=isfinite(best.x) ? (dims.y>1 ? best.y : best.x) : -INFINITY;
+    if(tid<32) {
+        best=tid<8 ? stripe[tid] : float2(-INFINITY);
+        for(uint delta=4;delta;delta>>=1) {
+            float2 peer=simd_shuffle_xor(best,delta);
+            best=head_insert(head_insert(best,peer.x),peer.y);
+        }
+        if(!tid) cut[t]=isfinite(best.x) ? (dims.y>1 ? best.y : best.x) : -INFINITY;
     }
 }
 

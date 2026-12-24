@@ -6,7 +6,7 @@ fn main() {}
 fn main() -> Result<(), String> {
     use model::engine::{Engine, EngineConfig, EngineOptions, KvType};
     use std::{path::PathBuf, time::Duration};
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let target = PathBuf::from(args.next().ok_or("expected GGUF")?);
     let pool = sched::Pool::new(&[7, 6, 5, 4, 3, 2, 1, 0], Duration::from_micros(50))
         .map_err(|e| e.to_string())?;
@@ -37,6 +37,268 @@ fn main() -> Result<(), String> {
         "enable Metal decode"
     );
     let ids: Vec<_> = (1..=16).map(|i| i * 731).collect();
+    // Replay generated continuations at every verify width. Keep only
+    // one sequence of full logits live and compare the committed KV too.
+    if args.peek().is_some_and(|arg| arg == "--strict-widths") {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for &seed in &ids[1..=5] {
+            eng.reset();
+            let mut token = seed;
+            let mut tokens = vec![];
+            let mut plain = vec![];
+            for _ in 0..64 {
+                tokens.push(token);
+                token = eng.step(&pool, token);
+                hash.update(token.to_le_bytes());
+                plain.push((token, eng.logits().to_vec()));
+            }
+            let mut reference = vec![];
+            eng.write_state(&mut reference).unwrap();
+            for width in 1..=16 {
+                eng.reset();
+                for (block, input) in tokens.chunks(width).enumerate() {
+                    let winners = eng.verify(&pool, input);
+                    for (lane, &actual) in winners[..input.len()].iter().enumerate() {
+                        let (winner, row) = &plain[block * width + lane];
+                        assert_eq!(actual, *winner);
+                        assert_eq!(row.len(), eng.logits_lane(lane).len());
+                        assert!(eng
+                            .logits_lane(lane)
+                            .iter()
+                            .zip(row)
+                            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                    }
+                    eng.commit(input.len());
+                }
+                let mut replay = vec![];
+                eng.write_state(&mut replay).unwrap();
+                assert!(replay == reference);
+            }
+        }
+        println!(
+            "widths 1..=16 each 320/320 logits and KV {:x}",
+            hash.finalize()
+        );
+        return Ok(());
+    }
+    unsafe extern "C" {
+        fn oxe_mlx_allocated_bytes() -> usize;
+    }
+    // SAFETY: process-wide read-only Metal counter with no arguments.
+    let allocated = || unsafe { oxe_mlx_allocated_bytes() };
+    if args.peek().is_some_and(|arg| arg == "--copy-abba") {
+        use model::{dflash::SuffixAutomaton, engine::FastModeV2Config};
+        use std::time::Instant;
+        let tok = tokenizer::Tokenizer::from_gguf(&target).map_err(|e| e.to_string())?;
+        assert!(!matches!(
+            std::env::var("OXE_MINI_METAL_VERIFY").as_deref(),
+            Ok("off" | "0")
+        ));
+        let source = (0..32)
+            .map(|i| format!("fn offset_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
+            .collect::<String>();
+        let mut prefix = tok.encode(
+            &format!("Refactor to use checked addition.\n{source}"),
+            true,
+            true,
+        );
+        prefix.truncate(512);
+        assert_eq!(prefix.len(), 512);
+        for block in prefix.chunks(16) {
+            eng.verify(&pool, block);
+            eng.commit(block.len());
+        }
+        let mut anchor = Vec::new();
+        eng.write_state(&mut anchor).map_err(|e| e.to_string())?;
+        let cases = [
+            ("warm", "\nRewrite offset_7."),
+            (
+                "copy",
+                concat!(
+                    "\nCopy the original functions verbatim.\n",
+                    "fn offset_0(x: i32) -> i32 { x + 0 }\nfn offset_1"
+                ),
+            ),
+        ];
+        for (label, tail) in cases {
+            let suffix = tok.encode(tail, false, true);
+            let mut strict = None;
+            for (mode, cfg) in [
+                ("strict", FastModeV2Config::strict()),
+                ("fast", FastModeV2Config::fast()),
+                ("turbo", FastModeV2Config::turbo()),
+                ("replay", FastModeV2Config::strict()),
+            ] {
+                let mut reference = None;
+                for width in [1, 16, 16, 1] {
+                    eng.set_fast_config_v2(FastModeV2Config::strict());
+                    eng.reset();
+                    eng.read_state(&mut anchor.as_slice(), prefix.len())
+                        .map_err(|e| e.to_string())?;
+                    let mut token = 0;
+                    for block in suffix.chunks(16) {
+                        token = eng.verify(&pool, block)[block.len() - 1];
+                        eng.commit(block.len());
+                    }
+                    eng.set_fast_config_v2(cfg);
+                    let mut sam = SuffixAutomaton::new();
+                    sam.extend_slice(&prefix);
+                    sam.extend_slice(&suffix);
+                    let mut out = Vec::with_capacity(64);
+                    let mut draft = Vec::with_capacity(15);
+                    let mut block = [0; 16];
+                    let (mut calls, mut proposed, mut full) = (0, 0, 0);
+                    let before = allocated();
+                    let start = Instant::now();
+                    while out.len() < 64 {
+                        let cap = width.min(64 - out.len());
+                        block[0] = token;
+                        let n = if cap >= 5
+                            && sam.try_draft(
+                                token,
+                                if mode == "turbo" { 4 } else { 6 },
+                                4,
+                                cap - 1,
+                                &mut draft,
+                            ) {
+                            block[1..=draft.len()].copy_from_slice(&draft);
+                            draft.len() + 1
+                        } else {
+                            1
+                        };
+                        let (winners, active) = eng.verify_copy(&pool, &block[..n], &[1.; 16][..n]);
+                        assert_eq!(active, n);
+                        let keep = 1 + winners
+                            .iter()
+                            .zip(&block[1..n])
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        eng.commit(keep);
+                        sam.extend_slice(&block[..keep]);
+                        out.extend_from_slice(&winners[..keep]);
+                        token = winners[keep - 1];
+                        calls += 1;
+                        proposed += n - 1;
+                        full += usize::from(n == 16);
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(before, allocated());
+                    assert!(eng.mini_metal_active());
+                    let mut state = Vec::new();
+                    eng.write_state(&mut state).map_err(|e| e.to_string())?;
+                    println!("{label} {mode} M={width} ms={ms:.3} calls={calls} proposed={proposed} full={full} growth=0 {:?}",tok.decode(&out,true));
+                    if mode == "strict" && width == 1 {
+                        strict = Some((out.clone(), state.clone()));
+                    }
+                    if mode == "replay" {
+                        let (ids, kv) = strict.as_ref().unwrap();
+                        assert_eq!(ids, &out);
+                        assert!(*kv == state);
+                    }
+                    if let Some((ids, kv)) = &reference {
+                        assert_eq!(ids, &out);
+                        assert!(*kv == state);
+                    } else {
+                        reference = Some((out, state));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    // Use separate processes to compare the session-level pruning switch.
+    let route_once = args.peek().is_some_and(|arg| arg == "--route-once");
+    if route_once || args.peek().is_some_and(|arg| arg == "--route-abba") {
+        use model::engine::FastModeV2Config;
+        use std::time::Instant;
+        let tok = tokenizer::Tokenizer::from_gguf(&target).map_err(|e| e.to_string())?;
+        let edit = (0..32)
+            .map(|i| format!("fn offset_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
+            .collect::<String>();
+        let mut prefix = tok.encode(
+            &format!("Refactor to use checked addition.\n{edit}"),
+            true,
+            true,
+        );
+        prefix.truncate(512);
+        assert_eq!(prefix.len(), 512);
+        let mut anchor = Vec::new();
+        let rust = concat!(
+            "/// Return the index of the first duplicate value.\n",
+            "pub fn first_duplicate(values: &[u32]) -> Option<usize> {\n    "
+        );
+        let prose = "A small boat drifted through the morning fog. At the far end of the lake,";
+        let cases = [
+            ("tool", "Return only a JSON tool call for adding 17 and 25.\n{\"name\":\"add\",\"arguments\":"),
+            ("prose", prose),
+            ("rust", rust),
+            ("cold", "\nRewrite offset_3."),
+            ("warm", "\nRewrite offset_7."),
+            (
+                "json",
+                "Return JSON only for the three primary colors.\n{\"colors\":",
+            ),
+        ];
+        for (label, prompt) in cases {
+            let editing = matches!(label, "cold" | "warm");
+            let suffix = tok.encode(prompt, !editing, true);
+            for (mode, cfg) in [
+                ("fast", FastModeV2Config::fast()),
+                ("turbo", FastModeV2Config::turbo()),
+            ] {
+                let mut reference = [None, None];
+                let arms: &[bool] = if route_once {
+                    &[true]
+                } else {
+                    &[false, true, true, false]
+                };
+                for &relaxed in arms {
+                    eng.set_fast_config_v2(FastModeV2Config::strict());
+                    eng.reset();
+                    let start = Instant::now();
+                    if label == "warm" {
+                        eng.read_state(&mut anchor.as_slice(), prefix.len())
+                            .map_err(|e| e.to_string())?;
+                    } else if editing {
+                        for block in prefix.chunks(16) {
+                            eng.verify(&pool, block);
+                            eng.commit(block.len());
+                        }
+                        if anchor.is_empty() {
+                            eng.write_state(&mut anchor).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    let mut token = 0;
+                    for block in suffix.chunks(16) {
+                        token = eng.verify(&pool, block)[block.len() - 1];
+                        eng.commit(block.len());
+                    }
+                    let prefill = start.elapsed();
+                    if relaxed {
+                        eng.set_fast_config_v2(cfg);
+                    }
+                    let mut out = vec![token];
+                    let before = allocated();
+                    let begin = Instant::now();
+                    for _ in 0..64 {
+                        token = eng.step(&pool, token);
+                        out.push(token);
+                    }
+                    let ms = begin.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(before, allocated());
+                    let slot = &mut reference[usize::from(relaxed)];
+                    if let Some(prev) = slot {
+                        assert_eq!(*prev, out);
+                    } else {
+                        *slot = Some(out.clone());
+                    }
+                    println!("{label} {mode} relaxed={relaxed} prefill_ms={:.3} decode_ms={ms:.3} growth=0 {:?}",prefill.as_secs_f64()*1000.,tok.decode(&out,true));
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut reference = Vec::new();
     let state = |engine: &Engine| {
         let mut bytes = Vec::new();
@@ -71,11 +333,6 @@ fn main() -> Result<(), String> {
     if args.len() == 0 {
         use model::engine::MultiSlotSeq;
         assert!(eng.mini_metal_active());
-        unsafe extern "C" {
-            fn oxe_mlx_allocated_bytes() -> usize;
-        }
-        // SAFETY: process-wide read-only Metal counter with no arguments.
-        let allocated = || unsafe { oxe_mlx_allocated_bytes() };
         for n in [1, 2, 3, 4, 5, 6, 7, 8, 16] {
             let expected = eng.verify(&pool, &ids[..n]);
             let before = allocated();
@@ -140,6 +397,21 @@ fn main() -> Result<(), String> {
         use model::engine::FastModeV2Config;
         for config in [FastModeV2Config::fast(), FastModeV2Config::turbo()] {
             eng.set_fast_config_v2(config);
+            // Below the relaxed MMA cutoff, the grouped router must
+            // reproduce each direct step with the same routing policy.
+            let mut direct = Vec::new();
+            eng.reset();
+            for &id in &ids[..5] {
+                let winner = eng.step(&pool, id);
+                direct.push((winner, eng.logits().to_vec(), eng.tapped_lane(0).to_vec()));
+            }
+            eng.reset();
+            let pruned = direct.iter().zip(&reference).any(|(a, b)| a.1 != b.1);
+            match std::env::var("OXE_MINI_METAL_PRUNE").as_deref() {
+                Ok("on") => assert!(pruned),
+                Ok(_) => assert!(!pruned),
+                Err(_) => println!("default pruned={pruned}"),
+            }
             let mut max_kl = 0.0_f64;
             let mut matched = 0;
             for n in 1..=16 {
@@ -147,7 +419,19 @@ fn main() -> Result<(), String> {
                 for (i, &winner) in out[..n].iter().enumerate() {
                     let row = eng.logits_lane(i);
                     if n < 6 {
-                        check(&eng, i, i, winner);
+                        if pruned {
+                            let (id, logits, taps) = &direct[i];
+                            assert_eq!(winner, *id);
+                            for (actual, expected) in [(row, logits), (eng.tapped_lane(i), taps)] {
+                                assert_eq!(actual.len(), expected.len());
+                                assert!(actual
+                                    .iter()
+                                    .zip(expected)
+                                    .all(|(x, y)| x.to_bits() == y.to_bits()));
+                            }
+                        } else {
+                            check(&eng, i, i, winner);
+                        }
                     }
                     assert!(row.iter().all(|v| v.is_finite()));
                     assert!(eng.tapped_lane(i).iter().all(|v| v.is_finite()));

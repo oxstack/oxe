@@ -66,21 +66,12 @@ _oxe_m4_i8:
     b.ne 1b
     ret
 
-// Four separate 16x16 integer dots. The caller owns ZA, but is in
-// nonstreaming mode. Save the ABI-preserved low halves across SM changes.
+// Streaming caller owns ZA and validates the 512-bit vector length.
 // Inputs [batch][word][4 subblocks][16 rows][4 bytes], output
 // [batch][16 tokens][4 subblocks][16 channels].
 .p2align 5
 .globl _oxe_m4_blocks
 _oxe_m4_blocks:
-    stp d8, d9, [sp, #-64]!
-    stp d10, d11, [sp, #16]
-    stp d12, d13, [sp, #32]
-    stp d14, d15, [sp, #48]
-    smstart sm
-    cntw x5
-    cmp x5, #16
-    b.ne 4f
     ptrue pn8.s
     ptrue p0.b
 1:
@@ -111,13 +102,4 @@ _oxe_m4_blocks:
     subs x4, x4, #1
     b.ne 1b
     mov w0, #1
-    b 5f
-4:
-    mov w0, #0
-5:
-    smstop sm
-    ldp d14, d15, [sp, #48]
-    ldp d12, d13, [sp, #32]
-    ldp d10, d11, [sp, #16]
-    ldp d8, d9, [sp], #64
     ret

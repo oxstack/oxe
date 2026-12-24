@@ -2492,6 +2492,40 @@ pub struct Qwen4DFlash2Stats {
     pub episodic_accepted: u64,
 }
 
+/// Conservative price for exchanging the winner and candidate probabilities
+/// in a unit-temperature softmax. Their contribution to KL is (p-q)*gap.
+/// Conditioning on the pair increases that difference to tanh(gap/2).
+/// This bounds only the local exchange, not pruning or future prefix drift.
+#[cfg(test)]
+struct SwapBudget {
+    credit: f64,
+    kl_budget_max: f64,
+    kl_refill: f64,
+}
+
+#[cfg(test)]
+impl SwapBudget {
+    fn new() -> Self {
+        Self {
+            credit: 0.25,
+            kl_budget_max: 0.25,
+            kl_refill: 0.02,
+        }
+    }
+
+    fn accept(&mut self, gap: f64) -> bool {
+        if !gap.is_finite() || gap < 0. {
+            return false;
+        }
+        let cost = gap * (gap * 0.5).tanh();
+        if cost > self.credit {
+            return false;
+        }
+        self.credit -= cost;
+        true
+    }
+}
+
 /// Decode a token's 2-bit lock tier (`0 = HARD_LOCK (0.0)`, `1 = TIGHT (0.35)`,
 /// `2/3 = NORMAL (1.0)`), synchronized identically with C++ `repack_mm_op` Wave-A walk.
 #[inline]
@@ -2578,6 +2612,7 @@ fn walk_verified_tree_path_relaxed_v2(
     mut max_val_for_node: impl FnMut(usize) -> f32,
     mut second_val_for_node: impl FnMut(usize) -> f32,
     mut cand_val_for_lane: impl FnMut(usize) -> f32,
+    #[cfg(test)] mut budget: Option<&mut SwapBudget>,
     path_out: &mut [i32],
     argmaxes_out: &mut Vec<u32>,
 ) -> usize {
@@ -2588,6 +2623,10 @@ fn walk_verified_tree_path_relaxed_v2(
     let mut cur = 0usize;
     loop {
         let pred = argmax_for_node(cur);
+        #[cfg(test)]
+        if let Some(b) = budget.as_deref_mut() {
+            b.credit = (b.credit + b.kl_refill).min(b.kl_budget_max);
+        }
         let mut next_node = None;
         for v in (cur + 1)..n_active {
             if parents[v] == cur as i32 && vtoks[v] == pred as i32 {
@@ -2621,6 +2660,13 @@ fn walk_verified_tree_path_relaxed_v2(
                         best_cv = cv;
                         next_node = Some(v);
                     }
+                }
+            }
+            // Charge once, after choosing the best unlocked sibling.
+            #[cfg(test)]
+            if let (Some(_), Some(b)) = (next_node, budget.as_deref_mut()) {
+                if !b.accept(f64::from(mv) - f64::from(best_cv)) {
+                    next_node = None;
                 }
             }
         }
@@ -2663,6 +2709,8 @@ fn walk_verified_tree_path_relaxed(
         max_val_for_node,
         |_| f32::NEG_INFINITY,
         cand_val_for_lane,
+        #[cfg(test)]
+        None,
         path_out,
         argmaxes_out,
     )
@@ -3330,6 +3378,8 @@ pub struct Qwen4Engine {
     repair: Option<route_repair::Repair>,
     extent: Option<Box<extent_tree::Request>>,
     extent_identity: Option<(u64, u64)>,
+    #[cfg(test)]
+    swap_budget: Option<SwapBudget>,
     fast_relax_delta: f32,
     fast_gap_lock: f32,
     governor: qwen4exp::qwen4_experts::Governor,
@@ -4278,6 +4328,8 @@ impl Qwen4Engine {
             repair: None,
             extent: None,
             extent_identity,
+            #[cfg(test)]
+            swap_budget: None,
             fast_relax_delta: 0.0,
             fast_gap_lock: 0.0,
             governor: Default::default(),
@@ -4612,6 +4664,17 @@ impl Qwen4Engine {
             || self.dflash2.is_some()
             || self.vdraft.is_some()
         {
+            if self.profile_graph.is_some() {
+                eprintln!(
+                    "Qwen4 single-token catch-up admitted={} resident={} pending={} mtp={} dflash2={} vdraft={}",
+                    self.admission.step,
+                    self._experts.as_ref().is_some_and(|e| e.is_fully_resident()),
+                    self.pending_next_prefill.is_some(),
+                    self.mtp.as_ref().is_some_and(|m| m.synced),
+                    self.dflash2.is_some(),
+                    self.vdraft.is_some()
+                );
+            }
             return self.prefill_inner(&[token], false, winner);
         }
         if token as usize >= self.n_vocab() || self.n_past() >= self.context {
@@ -6227,6 +6290,10 @@ impl Qwen4Engine {
                 |cur| self.ctx.verify_max_val(cur),
                 |cur| self.ctx.verify_second_val(cur),
                 |ln| self.ctx.verify_cand_val(ln),
+                #[cfg(test)]
+                self.swap_budget
+                    .as_mut()
+                    .filter(|_| self.fast_relax_delta > 0.),
                 &mut path,
                 &mut argmaxes,
             );
@@ -7642,6 +7709,10 @@ impl Qwen4Engine {
                 |cur| self.ctx.verify_max_val(cur),
                 |cur| self.ctx.verify_second_val(cur),
                 |ln| self.ctx.verify_cand_val(ln),
+                #[cfg(test)]
+                self.swap_budget
+                    .as_mut()
+                    .filter(|_| self.fast_relax_delta > 0.),
                 &mut path,
                 &mut argmaxes,
             );
@@ -10390,6 +10461,191 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn metal_route_prompts(tokenizer: &tokenizer::Tokenizer) -> [Vec<u32>; 6] {
+        let source = (0..32)
+            .map(|i| format!("fn offset_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
+            .collect::<String>();
+        let mut prompts = [
+            "A boat drifted through the fog. At the far end of the lake,".to_owned(),
+            "/// Find the first duplicate.\nfn duplicate(xs: &[u32]) -> Option<usize> {".to_owned(),
+            format!("Refactor to use checked addition.\n{source}\nRewrite offset_3."),
+            format!("Refactor to use checked addition.\n{source}\nRewrite offset_7."),
+            source.repeat(7),
+            "Return only a JSON tool call for adding 17 and 25.\n{\"name\":\"add\",\"arguments\":"
+                .to_owned(),
+        ]
+        .map(|s| tokenizer.encode(&s, true, true));
+        prompts[4].truncate(4096);
+        assert_eq!(prompts[4].len(), 4096);
+        prompts
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires resident Qwen4-35B, DFlash2 and Metal"]
+    fn native_metal_dflash2_budget_abba() {
+        use crate::engine::FastConfig;
+        let target = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let draft = std::env::var_os("OXE_DFLASH2_MODEL").unwrap();
+        let path = Path::new(&target);
+        let tokenizer = tokenizer::Tokenizer::from_gguf(path).unwrap();
+        let mut engine = Qwen4Engine::open_with_dflash(
+            path,
+            5120,
+            8,
+            8,
+            5,
+            &[],
+            None,
+            None,
+            false,
+            Some(Path::new(&draft)),
+        )
+        .unwrap();
+        assert!(engine.use_metal_steps());
+        engine.set_strict_tokens(&crate::generate::collect_strict_tokens(&tokenizer));
+        engine.set_token_lock_tiers(&crate::generate::build_token_lock_tiers(&tokenizer));
+        let prompts = metal_route_prompts(&tokenizer);
+        for (i, prompt) in prompts.iter().enumerate() {
+            engine.set_fast_mode(FastMode::Strict);
+            engine.reset();
+            let tail = if i == 3 {
+                assert_eq!(prompts[2][..512], prompt[..512]);
+                engine.prefill(&prompt[..512]).unwrap();
+                let saved = engine.snapshot().unwrap();
+                engine.prefill(&prompts[2][512..]).unwrap();
+                engine.restore(&saved).unwrap();
+                &prompt[512..]
+            } else {
+                prompt.as_slice()
+            };
+            let seed = crate::sampling::argmax(engine.prefill(tail).unwrap());
+            let saved = engine.snapshot().unwrap();
+            for cfg in [
+                FastConfig::default_near_lossless(),
+                FastConfig::default_turbo(),
+            ] {
+                for budget in [false, true, true, false] {
+                    engine.set_fast_mode(FastMode::Strict);
+                    engine.restore(&saved).unwrap();
+                    engine.set_fast_mode(FastMode::NearLossless(cfg));
+                    engine.swap_budget = budget.then(SwapBudget::new);
+                    let mut token = seed;
+                    let mut ids = vec![token];
+                    let start = std::time::Instant::now();
+                    while ids.len() < 65 {
+                        let (accepted, winners) =
+                            engine.decode_spec_argmax(token).unwrap().unwrap();
+                        ids.extend_from_slice(&accepted);
+                        token = *winners.last().unwrap();
+                        ids.push(token);
+                    }
+                    let elapsed = start.elapsed().as_secs_f64();
+                    eprintln!(
+                        "case={i} turbo={} budget={budget} generated={} elapsed={elapsed:.6} {:?}",
+                        cfg.turbo,
+                        ids.len() - 1,
+                        tokenizer.decode(&ids[..65], true)
+                    );
+                    assert_ne!(engine.ctx.metal_step_widths() & !3, 0);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires resident Qwen4 weights on Metal"]
+    fn native_metal_route_quality() {
+        use crate::engine::FastConfig;
+        fn log_z(row: &[f32]) -> f64 {
+            assert!(row.iter().all(|x| x.is_finite()));
+            let m = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            m + row
+                .iter()
+                .map(|&x| (f64::from(x) - m).exp())
+                .sum::<f64>()
+                .ln()
+        }
+        let target = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let path = Path::new(&target);
+        let tokenizer = tokenizer::Tokenizer::from_gguf(path).unwrap();
+        let mut engine = Qwen4Engine::open(path, 5120, 8, 8).unwrap();
+        assert!(engine.use_metal_steps());
+        engine.set_strict_tokens(&crate::generate::collect_strict_tokens(&tokenizer));
+        engine.set_token_lock_tiers(&crate::generate::build_token_lock_tiers(&tokenizer));
+        let prompts = metal_route_prompts(&tokenizer);
+        for (i, prompt) in prompts.iter().enumerate() {
+            engine.set_fast_mode(FastMode::Strict);
+            engine.reset();
+            let seed = if i == 3 {
+                assert_eq!(&prompts[2][..512], &prompt[..512]);
+                engine.prefill(&prompt[..512]).unwrap();
+                let saved = engine.snapshot().unwrap();
+                engine.prefill(&prompts[2][512..]).unwrap();
+                engine.restore(&saved).unwrap();
+                crate::sampling::argmax(engine.prefill(&prompt[512..]).unwrap())
+            } else {
+                crate::sampling::argmax(engine.prefill(prompt).unwrap())
+            };
+            let saved = engine.snapshot().unwrap();
+            let mut reference = Vec::new();
+            let mut inputs = vec![];
+            for (label, mode) in [
+                ("strict", FastMode::Strict),
+                (
+                    "fast",
+                    FastMode::NearLossless(FastConfig::default_near_lossless()),
+                ),
+                ("turbo", FastMode::NearLossless(FastConfig::default_turbo())),
+            ] {
+                engine.set_fast_mode(FastMode::Strict);
+                engine.restore(&saved).unwrap();
+                engine.set_fast_mode(mode);
+                let mut out = vec![seed];
+                let start = std::time::Instant::now();
+                for _ in 0..64 {
+                    let token =
+                        crate::sampling::argmax(engine.decode(*out.last().unwrap()).unwrap());
+                    out.push(token);
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                assert_ne!(engine.ctx.metal_step_widths() & 2, 0);
+                eprintln!(
+                    "case={i} {label} ms={ms:.3} {:?}",
+                    tokenizer.decode(&out, true)
+                );
+                if label == "strict" {
+                    inputs.extend_from_slice(&out[..16]);
+                }
+                engine.set_fast_mode(FastMode::Strict);
+                engine.restore(&saved).unwrap();
+                engine.set_fast_mode(mode);
+                let mut kl = 0.;
+                for (j, &id) in inputs.iter().enumerate() {
+                    let q = engine.decode(id).unwrap();
+                    let zq = log_z(q);
+                    if label == "strict" {
+                        reference.push(q.to_vec());
+                    }
+                    let p = &reference[j];
+                    let zp = log_z(p);
+                    assert_eq!(p.len(), q.len());
+                    kl += p
+                        .iter()
+                        .zip(q)
+                        .map(|(&a, &b)| {
+                            let lp = f64::from(a) - zp;
+                            lp.exp() * (lp - (f64::from(b) - zq))
+                        })
+                        .sum::<f64>();
+                }
+                eprintln!("case={i} {label} mean_kl={:.9}", kl / inputs.len() as f64);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires resident Qwen4-35B, OXE_MODEL_QWEN4 and Metal"]
     fn native_metal_prompt_matches_plain_and_quiet_replay() {
@@ -10447,15 +10703,19 @@ mod tests {
         let parents = [-1, 0, 0, 2, 1, 1, 4, 6, 2, 4, 7, 5, 9, 8, 12, 12];
         for n in [1, 4, 8, 16] {
             let mut control = Vec::new();
-            for (delta, tau, solo, edges) in [
-                (0., 0., 0., 0),
-                (1., 0., 0., 0),
-                (1., 1., 1., 20),
-                (1., 1., 1., 2),
+            for (delta, tau, solo, edges, k) in [
+                (0., 0., 0., 0, 3),
+                (1., 0., 0., 0, 3),
+                (1., 1., 1., 20, 3),
+                (1., 1., 1., 2, 3),
+                (1., 1., 1., 20, 6),
+                (1., 1., 1., 2, 6),
+                (1., 1., 1., 20, 4),
+                (1., 1., 1., 2, 4),
             ] {
                 engine.ctx.load_compact(&prefix, &state).unwrap();
                 engine.ctx.set_verify_relax_v2(delta, 1., &[]);
-                engine.ctx.set_moe_prune_v2(tau, solo, 3, edges, edges);
+                engine.ctx.set_moe_prune_v2(tau, solo, k, edges, edges);
                 engine
                     .ctx
                     .verify_tree_argmax(&tokens[..n], &parents[..n], 8, &mut winners, &mut hidden)
@@ -12431,6 +12691,42 @@ mod tests {
     }
 
     #[test]
+    fn swap_budget_prices_only_unlocked_winners() {
+        let mut budget = SwapBudget::new();
+        let mut walk = |locked: &[u32]| {
+            let mut out = Vec::new();
+            walk_verified_tree_path_relaxed_v2(
+                &[1, 3, 4],
+                &[-1, 0, 0],
+                3,
+                |_| 2,
+                1.,
+                0.,
+                locked,
+                &[],
+                |_| 2.,
+                |_| 1.5,
+                |i| if i == 1 { 1.4 } else { 1.5 },
+                Some(&mut budget),
+                &mut [0; 3],
+                &mut out,
+            );
+            out[0]
+        };
+        assert_eq!(walk(&[2]), 2);
+        assert_eq!(walk(&[3, 4]), 2);
+        assert_eq!(walk(&[]), 4);
+        assert_eq!(walk(&[]), 4);
+        assert_eq!(walk(&[]), 2);
+        for _ in 0..6 {
+            assert_eq!(walk(&[2]), 2);
+        }
+        assert_eq!(walk(&[]), 4);
+        assert!(!budget.accept(f64::NAN));
+        assert!(!budget.accept(-1.));
+    }
+
+    #[test]
     fn v0511_gap12_adaptive_relax_and_2bit_token_lock_tiers() {
         // Pack a 2-bit table covering tokens 0..128 with default tier 2 (NORMAL).
         let mut tiers = vec![0xAAu8; 32]; // 0b10_10_10_10 -> NORMAL (2)
@@ -12502,6 +12798,7 @@ mod tests {
             |u| max_v[u],
             |u| sec_v[u],
             |ln| cand_v[ln],
+            None,
             &mut path,
             &mut out,
         );

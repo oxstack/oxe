@@ -13,3 +13,4 @@ cc.workspace = true
 
 [dev-dependencies]
 half = "2"
+oxez = { path = "../oxez" }

@@ -273,18 +273,86 @@ fn proof(path: &Path, prompt: &[u32]) -> Result<()> {
     Ok(())
 }
 
+// Cool outside the timed sections. Check the die sensor before each
+// submission because the host cannot suspend work already on the queue.
+fn cool(limit: u32) -> Result<()> {
+    let zone = std::fs::read_dir("/sys/class/thermal")?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| {
+            std::fs::read_to_string(p.join("type")).is_ok_and(|v| v.trim() == "macsmc_soc_die")
+        })
+        .ok_or("missing Apple Silicon die sensor")?;
+    let start = Instant::now();
+    loop {
+        let temp = std::fs::read_to_string(zone.join("temp"))?
+            .trim()
+            .parse::<u32>()?;
+        if temp < limit {
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(90) {
+            return Err("cooldown timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn relaxed(row: &[f32], pred: u32, cand: u32, tiers: &[u8], delta: f32, lock: f32) -> bool {
+    use tokenizer::locks::{token_lock_tier, TOKEN_LOCK_HARD, TOKEN_LOCK_TIGHT};
+    if pred == cand {
+        return false;
+    }
+    let scale = match token_lock_tier(tiers, pred).min(token_lock_tier(tiers, cand)) {
+        TOKEN_LOCK_HARD => return false,
+        TOKEN_LOCK_TIGHT => 0.35,
+        _ => 1.0,
+    };
+    let winner = row[pred as usize];
+    let score = row[cand as usize];
+    if score < winner - delta * scale {
+        return false;
+    }
+    let second = row
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != pred as usize)
+        .map(|(_, v)| *v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let eff = delta * scale * (1. - (winner - second).max(0.) / lock).clamp(0., 1.);
+    eff > 0. && score >= winner - eff
+}
+
+#[test]
+fn two_sided_locks() {
+    let scores = [1., 0.6];
+    for table in [2, 8, 6, 9] {
+        assert!(!relaxed(&scores, 0, 1, &[table], 0.8, 3.));
+    }
+    assert!(relaxed(&scores, 0, 1, &[10], 0.8, 3.));
+}
+
 /// Replay the single-user, thinking-disabled Wave 5 requests with Nanbeige's
 /// native chat framing. Supply workspace_sam.rs from v0.5.18 as the source.
 fn wave(
     path: &Path,
     draft_path: &Path,
     source: &Path,
-    half: bool,
+    mode: &str,
     probe_only: bool,
-    fused: bool,
     width: Option<usize>,
 ) -> Result<()> {
     use model::dflash::SuffixAutomaton;
+    let half = mode == "packed-half";
+    let live = mode.starts_with("live-");
+    // Apply only the dense verifier margins. The target graph, KV and
+    // prefill stay FP32 for every arm. No speculative state is persisted.
+    let margin = match mode {
+        "live-fast" => Some((0.80, 3.0)),
+        "live-turbo" => Some((1.9, 4.5)),
+        _ => None,
+    };
+    let fused = live || mode == "packed-fused";
     use oxe_gpu::resident::{PackedOptions, Resident};
 
     // All slices end before 7200 characters. Bound input even for an unrelated file.
@@ -305,6 +373,9 @@ fn wave(
         ("code", 65),
         ("edit", 1066),
     ] {
+        if live && case == "prefill2k" {
+            continue;
+        }
         let t = &manifest["prompts"][case];
         let slice = source
             .chars()
@@ -314,6 +385,17 @@ fn wave(
         if format!("{:x}", Sha256::digest(content.as_bytes())) != t["sha256"] {
             return Err("Wave 5 prompt digest mismatch".into());
         }
+        let content = if live && case == "edit" {
+            let edit: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../docs/lab-notes/V091-APPLE-M2-LINUX-FINAL.json"
+            ))?;
+            edit["inputs"]["cold"]["prompt"]
+                .as_str()
+                .ok_or("missing edit")?
+                .to_owned()
+        } else {
+            content
+        };
         let text = format!(
             "<|im_start|>system\n你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。<|im_end|>\n\
              <|im_start|>user\n{content}<|im_end|>\n\
@@ -321,15 +403,22 @@ fn wave(
         );
         let ids = tok.encode(&text, false, true);
         let limit = t["max_tokens"].as_u64().unwrap() as usize;
-        if ids.len() != n || !(2..=2560 - n).contains(&limit) {
+        if (!(live && case == "edit") && ids.len() != n)
+            || ids.len() > 2048 && live
+            || !(2..=2560 - n).contains(&limit)
+        {
             return Err(format!("{case}: {} prompt IDs, expected {n}", ids.len()).into());
         }
-        cases.push((case, ids, limit));
+        cases.push((case, ids, if live { 16 } else { limit }));
     }
     let eog = tok.eog_tokens().to_vec();
+    let tiers = margin.map(|_| tokenizer::locks::build_token_lock_tiers(&tok));
     drop(tok);
     let file = gguf::Gguf::open(path)?;
     let (pool, mut draft, embed) = load_draft(&file, path, draft_path, 2560)?;
+    if mode == "live-turbo" {
+        draft.set_fast_vocab_cap(24576);
+    }
     let budget = model::weights::mem_available_bytes()
         .ok_or("memory budget unavailable")?
         .saturating_sub(1536 << 20);
@@ -337,7 +426,7 @@ fn wave(
         &file,
         budget,
         PackedOptions {
-            fp16_kv: true,
+            fp16_kv: !live,
             fp16_prompt: half,
         },
     )?;
@@ -346,15 +435,18 @@ fn wave(
         gpu.fuse_verification()?;
     }
     let mut embedding = vec![0.; 3072];
-    probe_widths(&mut gpu, half)?;
+    if !live {
+        probe_widths(&mut gpu, half)?;
+    }
     if probe_only {
         return Ok(());
     }
 
     let mut references = std::collections::HashMap::new();
-    for pass in 1..=if width.is_some() { 1 } else { 3 } {
+    for pass in 1..=if live || width.is_some() { 1 } else { 3 } {
         for &(case, ref prompt, limit) in &cases {
             let widths: &[usize] = match width {
+                _ if live => &[0, 7, 7, 0],
                 Some(0) => &[0, 7, 6, 5, 4, 3, 2, 1],
                 _ => &[0, width.unwrap_or(7)],
             };
@@ -362,13 +454,16 @@ fn wave(
                 let spec = k != 0;
                 gpu.truncate(0);
                 draft.reset();
+                if live {
+                    cool(73000)?;
+                }
                 let now = Instant::now();
                 let mut first = vec![];
                 // Keep full cooperative tiles when a ragged prompt tail
                 // would otherwise force hundreds of independent row dots.
                 let mut offset = 0;
                 while offset < prompt.len() {
-                    let left = (prompt.len() - offset).min(512);
+                    let left = (prompt.len() - offset).min(if live { 128 } else { 512 });
                     let count = if left >= 64 {
                         left / 64 * 64
                     } else if left >= 8 {
@@ -405,6 +500,9 @@ fn wave(
                     }
                     let mut hist = [0usize; 8];
                     let mut copies = 0;
+                    if live {
+                        cool(74500)?;
+                    }
                     let start = Instant::now();
                     while ids.len() < limit && !eog.contains(&anchor) {
                         let cap = k.min(2560 - pos - 1).min(limit - ids.len() - 1);
@@ -423,12 +521,34 @@ fn wave(
                         let mut block = vec![anchor];
                         block.extend(proposal.into_iter().take(cap));
                         let before = gpu.stats().1;
-                        let logits = gpu.greedy(&block)?;
+                        let winners = if live && spec && margin.is_none() {
+                            gpu.greedy_ids(&block)?
+                        } else {
+                            let logits = gpu.greedy(&block)?;
+                            let mut winners = Vec::new();
+                            for (i, row) in logits.as_chunks::<166144>().0.iter().enumerate() {
+                                let mut id = best(row);
+                                if let (Some((delta, lock)), Some(table), Some(&cand)) =
+                                    (margin, &tiers, block.get(i + 1))
+                                {
+                                    if relaxed(row, id, cand, table, delta, lock) {
+                                        id = cand;
+                                    }
+                                }
+                                winners.push(id);
+                                if !live {
+                                    record(&mut digest, row);
+                                }
+                                if eog.contains(&id) || block.get(i + 1) != Some(&id) {
+                                    break;
+                                }
+                            }
+                            winners
+                        };
                         assert_eq!(gpu.stats().1 - before, 1);
                         let mut committed = 0;
-                        for row in logits.as_chunks::<166144>().0 {
-                            anchor = best(row);
-                            record(&mut digest, row);
+                        for id in winners {
+                            anchor = id;
                             ids.push(anchor);
                             committed += 1;
                             if eog.contains(&anchor) || block.get(committed) != Some(&anchor) {
@@ -451,7 +571,10 @@ fn wave(
                         hist[committed - 1] += 1;
                     }
                     let tg = (ids.len() - 1) as f64 / start.elapsed().as_secs_f64();
-                    let hashes = (hash(&ids), format!("{:x}", digest.finalize()));
+                    let hashes = (
+                        hash(&ids),
+                        (!live).then(|| format!("{:x}", digest.finalize())),
+                    );
                     let name = if warm {
                         "edit_warm"
                     } else if case == "edit" {
@@ -463,12 +586,13 @@ fn wave(
                         "{}",
                         json!({"k":k,"pass":pass,"case":name,"spec":spec,"n":prompt.len(),"out":ids.len(),"pp":(!warm).then_some(pp),"tg":tg,"ids":hashes.0,"logits":hashes.1,"hist":hist,"sam":copies})
                     );
-                    if let Some(expected) = references.get(case) {
+                    let key = (case, margin.is_some() && spec);
+                    if let Some(expected) = references.get(&key) {
                         if expected != &hashes {
                             return Err(format!("parity failure: {name}").into());
                         }
                     } else {
-                        references.insert(case, hashes);
+                        references.insert(key, hashes);
                     }
                 }
             }
@@ -479,14 +603,27 @@ fn wave(
 
 /// Check every packed greedy width against the same sequential GPU history.
 /// A fixed prompt and full-logit digest allow comparisons across builds.
-fn packed_widths(path: &Path) -> Result<()> {
+fn packed_widths(path: &Path, vector: bool, cache: Option<&String>) -> Result<()> {
     use oxe_gpu::resident::Resident;
     let budget = model::weights::mem_available_bytes()
         .ok_or("memory budget unavailable")?
         .saturating_sub(1536 << 20);
     let file = gguf::Gguf::open(path)?;
     let start = Instant::now();
-    let mut gpu = Resident::packed(&file, budget)?;
+    let mut gpu = if vector {
+        Resident::open(&file, budget, false)?
+    } else {
+        Resident::packed(&file, budget)?
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = cache {
+        gpu.pipeline_cache(Path::new(dir))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if cache.is_some() {
+        return Err("pipeline persistence requires Linux".into());
+    }
+    println!("open_s={}", start.elapsed().as_secs_f64());
     let prompt: Vec<_> = (1024..1088).collect();
     let first = gpu.forward(&prompt, false)?;
     println!(
@@ -497,11 +634,20 @@ fn packed_widths(path: &Path) -> Result<()> {
     if !first.iter().all(|x| x.is_finite()) {
         return Err("nonfinite prompt logits".into());
     }
+    println!("pipeline={:?}", gpu.pipeline_stats());
+    if cache.is_some() {
+        return Ok(());
+    }
     let mut tokens = vec![best(&first)];
     let mut oracle = Vec::with_capacity(16 * first.len());
     let mut digest = Sha256::new();
     for i in 0..16 {
+        let profiled = i == 1 && gpu.profile_next().is_ok();
+        let t = Instant::now();
         let row = gpu.greedy(&tokens[i..=i])?;
+        if profiled {
+            println!("profile_wall_us={}", t.elapsed().as_micros());
+        }
         if row.len() != first.len() || !row.iter().all(|x| x.is_finite()) {
             return Err(format!("invalid oracle row {i}").into());
         }
@@ -510,8 +656,20 @@ fn packed_widths(path: &Path) -> Result<()> {
         oracle.extend(row);
     }
     println!("ids={tokens:?} logits_sha256={:x}", digest.finalize());
+    let history = (1..=8)
+        .map(|n| gpu.kv_digest(64, n))
+        .collect::<Result<Vec<_>>>()?;
     for width in 1..=8 {
         let expected = &oracle[..width * first.len()];
+        gpu.truncate(prompt.len() as u32);
+        if gpu.stats().0 == 32 {
+            if gpu.greedy_ids(&tokens[..width])? != tokens[1..=width] {
+                return Err(format!("winner mismatch at width {width}").into());
+            }
+            if gpu.kv_digest(64, width)? != history[width - 1] {
+                return Err(format!("winner KV mismatch at width {width}").into());
+            }
+        }
         let runs = if width == 1 { 16 } else { 3 };
         let mut elapsed = Duration::ZERO;
         for rep in 0..=runs {
@@ -522,6 +680,9 @@ fn packed_widths(path: &Path) -> Result<()> {
             let dt = start.elapsed();
             if rep != 0 {
                 elapsed += dt;
+            }
+            if rep == 0 && gpu.kv_digest(64, width)? != history[width - 1] {
+                return Err(format!("KV mismatch at width {width}").into());
             }
             if gpu.stats().1 != before + 1 {
                 return Err("expected one GPU submission".into());
@@ -542,30 +703,71 @@ fn packed_widths(path: &Path) -> Result<()> {
             (width * runs) as f64 / elapsed.as_secs_f64()
         );
     }
+    // Replay the cached eight-row recording at a different absolute
+    // position after the timed rewind loops, including compact readback.
+    if gpu.stats().0 == 32 {
+        let suffix = &tokens[8..16];
+        let actual = gpu.greedy(suffix)?;
+        if !actual
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(oracle[8 * first.len()..].iter().map(|x| x.to_bits()))
+        {
+            return Err("shifted eight-row replay changed logits".into());
+        }
+        gpu.truncate(72);
+        if gpu.greedy_ids(suffix)? != tokens[9..=16] {
+            return Err("shifted winner replay changed tokens".into());
+        }
+    }
+    // Profile separately so timestamp queries do not disable cached replay during timing.
+    for width in 3..=8 {
+        gpu.truncate(prompt.len() as u32);
+        if gpu.profile_next().is_err() {
+            break;
+        }
+        let start = Instant::now();
+        let rows = gpu.greedy(&tokens[..width])?;
+        println!("M={width} profile_wall_us={}", start.elapsed().as_micros());
+        if !rows
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(oracle[..width * first.len()].iter().map(|x| x.to_bits()))
+        {
+            return Err("profiled replay changed logits".into());
+        }
+    }
     Ok(())
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let path = Path::new(args.get(1).ok_or(
-        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-widths or GGUF packed-spec|packed-half|packed-fused DRAFT SOURCE [probe-only|sweep|K]",
+        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-widths|vector-widths [STARTUP_CACHE_DIR] or GGUF thermal-4k or GGUF paced-4k DELAY_MS or GGUF live-fp32|live-fast|live-turbo DRAFT SOURCE or GGUF packed-spec|packed-half|packed-fused DRAFT SOURCE [probe-only|sweep|K]",
     )?);
-    if args.len() == 3 && args[2] == "packed-widths" {
-        return packed_widths(path);
+    if (3..=4).contains(&args.len())
+        && matches!(args[2].as_str(), "packed-widths" | "vector-widths")
+    {
+        return packed_widths(path, args[2] == "vector-widths", args.get(3));
     }
     if (5..=6).contains(&args.len())
+        && !(args.len() == 6 && args[2].starts_with("live-"))
         && matches!(
             args[2].as_str(),
-            "packed-spec" | "packed-half" | "packed-fused"
+            "live-fp32"
+                | "live-fast"
+                | "live-turbo"
+                | "packed-spec"
+                | "packed-half"
+                | "packed-fused"
         )
     {
         return wave(
             path,
             Path::new(&args[3]),
             Path::new(&args[4]),
-            args[2] == "packed-half",
+            &args[2],
             args.get(5).is_some_and(|v| v == "probe-only"),
-            args[2] == "packed-fused",
             match args.get(5).map(String::as_str) {
                 None | Some("probe-only") => None,
                 Some("sweep") => Some(0),
@@ -577,6 +779,44 @@ fn main() -> Result<()> {
                 ),
             },
         );
+    }
+    let thermal = args.len() == 3 && args[2] == "thermal-4k";
+    if thermal || (args.len() == 4 && args[2] == "paced-4k") {
+        if oxe_gpu::resident::CONTEXT_ROWS < 4096 {
+            return Err("build with oxe-gpu/jit-4k".into());
+        }
+        let delay = if thermal {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(args[3].parse::<u64>()?)
+        };
+        let file = gguf::Gguf::open(path)?;
+        let budget = model::weights::mem_available_bytes()
+            .ok_or("unknown budget")?
+            .saturating_sub(1536 << 20);
+        let mut gpu = oxe_gpu::resident::Resident::packed(&file, budget)?;
+        let ids: Vec<u32> = (1024..5120).collect();
+        let start = Instant::now();
+        let mut pacer = sched::thermal::PrefillPacer::default();
+        for (i, chunk) in ids.chunks(if thermal { 32 } else { 256 }).enumerate() {
+            if i > 0 {
+                std::thread::sleep(delay);
+            }
+            if thermal {
+                pacer.before_chunk(|| false);
+            } else {
+                cool(64000)?;
+            }
+            let t = Instant::now();
+            let logits = gpu.forward(chunk, false)?;
+            println!(
+                "chunk={i} seconds={} id={} elapsed={}",
+                t.elapsed().as_secs_f64(),
+                best(&logits),
+                start.elapsed().as_secs_f64()
+            );
+        }
+        return Ok(());
     }
     let n = args.get(2).map_or(Ok(64), |v| v.parse::<usize>())?;
     let steps = args.get(3).map_or(Ok(64), |v| v.parse::<usize>())?;

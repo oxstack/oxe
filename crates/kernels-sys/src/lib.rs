@@ -1099,6 +1099,10 @@ unsafe fn try_gemv_expert_1lane(
     nc: usize,
 ) -> bool {
     #[cfg(target_os = "linux")]
+    if !wave14_range() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
     if k == 512 {
         return unsafe { minicpm5::down_1lane_slice(ty, w, a, out, nc) };
     }

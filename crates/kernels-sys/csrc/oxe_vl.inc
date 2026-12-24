@@ -107,6 +107,30 @@ extern "C" void oxe_w14_q4_base(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q6_base(int, float *, const void *, const void *, int);
 #endif
 extern "C" bool oxe_w6_split_quant();
+// Resolve once for native callers too (including the standalone VL harness).
+static bool oxe_apple_silicon() {
+    static const bool apple = [] {
+#if defined(__APPLE__) && defined(__aarch64__)
+        return true;
+#elif defined(__linux__) && defined(__aarch64__)
+        auto *info = std::fopen("/proc/cpuinfo", "r");
+        if (!info) return false;
+        char line[256];
+        unsigned id;
+        bool found = false;
+        while (std::fgets(line, sizeof line, info)) {
+            if (std::sscanf(line, "CPU implementer : %x", &id) != 1) continue;
+            found = id == 0x61;
+            if (!found) break;
+        }
+        std::fclose(info);
+        return found;
+#else
+        return false;
+#endif
+    }();
+    return apple;
+}
 extern "C" bool oxe_w14_range() {
 #ifdef __APPLE__
     // Preserve the tuned Apple decode and resident head selection.
@@ -114,6 +138,7 @@ extern "C" bool oxe_w14_range() {
 #else
     static const bool enabled = [] {
         const char *value = std::getenv("OXE_W14_RANGE");
+        if (oxe_apple_silicon()) return value && std::strcmp(value, "on") == 0;
         return !value || std::strcmp(value, "off") != 0;
     }();
     return enabled;
