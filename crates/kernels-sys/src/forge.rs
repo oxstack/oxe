@@ -27,18 +27,55 @@ fn detected_profile() -> bool {
         return apple;
     }
     std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| {
-        let field = |key: &str| {
-            info.lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(k, _)| k.trim() == key)
-                .map(|(_, v)| v.trim())
-        };
-        if apple {
-            field("CPU implementer") == Some("0x61")
-        } else {
-            field("CPU implementer") == Some("0x51")
-                && matches!(field("CPU part"), Some("0x001" | "0x002"))
+        let mut saw_core = false;
+        let mut saw_impl = false;
+        let mut saw_part = false;
+        let mut saw_feat = false;
+        let mut ok_core = true;
+        for line in info.lines() {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "processor" => {
+                    if saw_core && (!ok_core || !saw_impl || !saw_feat || (!apple && !saw_part)) {
+                        return false;
+                    }
+                    saw_core = true;
+                    saw_impl = false;
+                    saw_part = false;
+                    saw_feat = false;
+                    ok_core = true;
+                }
+                "CPU implementer" => {
+                    saw_impl = true;
+                    ok_core &= if apple { val == "0x61" } else { val == "0x51" };
+                }
+                "CPU part" => {
+                    saw_part = true;
+                    if !apple {
+                        ok_core &= matches!(val, "0x001" | "0x002");
+                    }
+                }
+                "Features" => {
+                    saw_feat = true;
+                    let mut has_dp = false;
+                    let mut has_i8mm = false;
+                    for tok in val.split_whitespace() {
+                        if tok == "asimddp" {
+                            has_dp = true;
+                        } else if tok == "i8mm" {
+                            has_i8mm = true;
+                        }
+                    }
+                    ok_core &= has_dp && has_i8mm;
+                }
+                _ => {}
+            }
         }
+        saw_core && ok_core && saw_impl && saw_feat && (apple || saw_part)
     })
 }
 /// Process-wide policy, resolved once before choosing packed projection paths.
@@ -65,14 +102,14 @@ pub fn enabled() -> bool {
         }
     })
 }
-fn eligible(k: usize, n: usize, rows: usize) -> bool {
+fn eligible(k: usize, n: usize, n_align: usize, rows: usize) -> bool {
     if !enabled() {
         return false;
     }
     let admitted = matches!(k, 512 | 2048 | 2560 | 3072 | 4096 | 6144 | 8192 | 10752)
         && n > 0
         && n <= i32::MAX as usize
-        && n.is_multiple_of(4);
+        && n.is_multiple_of(n_align);
     if !admitted {
         miss(6, rows);
     }
@@ -240,7 +277,11 @@ pub(crate) unsafe fn run(
     a: &[*const u8],
     n: usize,
 ) -> bool {
-    if !eligible(k, n, y.len()) {
+    let n_align = match ty {
+        QType::Q4K | QType::Q6K => 8,
+        _ => 4,
+    };
+    if !eligible(k, n, n_align, y.len()) {
         return false;
     }
     #[cfg(forge_asm)]
@@ -278,7 +319,7 @@ pub(crate) unsafe fn dense(
     a: *const u8,
     y: &mut [f32],
 ) -> bool {
-    if !eligible(b * 256, y.len(), 1) {
+    if !eligible(b * 256, y.len(), 4, 1) {
         return false;
     }
     if bytes == 210 {
@@ -321,7 +362,7 @@ pub(crate) unsafe fn panels(
     y: &[*mut f32],
     n: usize,
 ) -> bool {
-    if !eligible(b * 256, n, a.len()) {
+    if !eligible(b * 256, n, 4, a.len()) {
         return false;
     }
     if !(1..=crate::VL_PANEL_MAX_LANES).contains(&a.len()) || a.len() != y.len() {
@@ -349,12 +390,28 @@ pub(crate) unsafe fn gemm(
     nr: usize,
     nc: usize,
 ) -> bool {
-    if !eligible(k, nc, nr) {
+    // On macOS I8MM-capable silicon (M4+), forge_mm.S is built for baseline M1
+    // dotprod; keep native smmla in oxe_ggml_cpp active instead of downgrading.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::arch::is_aarch64_feature_detected!("i8mm") {
+        return false;
+    }
+    if nr == 0 || nr > i32::MAX as usize || !nr.is_multiple_of(4) {
+        if enabled() {
+            miss(5, nr);
+        }
+        return false;
+    }
+    let n_align = match ty {
+        QType::Q4K | QType::Q6K => 8,
+        _ => 4,
+    };
+    if !eligible(k, nc, n_align, nr) {
         return false;
     }
     let index = match ty {
-        QType::Q4K => 0,
-        QType::Q6K => 1,
+        QType::Q4K if nc.is_multiple_of(8) => 0,
+        QType::Q6K if nc.is_multiple_of(8) => 1,
         QType::Q8_0 => 2,
         _ => {
             miss(5, nr);
