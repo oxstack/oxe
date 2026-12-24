@@ -7547,16 +7547,52 @@ impl Qwen4Engine {
             exp.reset_verify_expert_stats();
         }
         let tv = std::time::Instant::now();
+        // A linear Metal copy must use the full target even below the 16-row
+        // pruning limit and across `need_all_logits` paths. Restore on errors too.
+        let protect_copy =
+            width == CopyWidth::Metal && used_pl && !is_tree && self.is_fast_mode_active();
+        if protect_copy {
+            self.ctx.set_moe_prune_v2(0., 0., 0, 0, 0);
+            self.ctx.set_qsa_topk(0);
+            self.ctx.set_verify_relax_v2(0., 0., &self.strict_tokens);
+        }
+        let restore_copy = |ctx: &mut GraphCtx,
+                            delta: f32,
+                            gap: f32,
+                            strict: &[u32],
+                            tau: f32,
+                            solo: f32,
+                            min_k: usize,
+                            edge_first: usize,
+                            edge_last: usize,
+                            qsa_top_k: usize| {
+            ctx.set_verify_relax_v2(delta, gap, strict);
+            ctx.set_moe_prune_v2(tau, solo, min_k, edge_first, edge_last);
+            ctx.set_qsa_topk(qsa_top_k);
+        };
         if let Some(draw) = choose.as_deref_mut().filter(|_| rank > 0) {
-            self.ctx
-                .verify_topk(
-                    vslice,
-                    is_tree.then_some(&parents[..n]),
-                    v_threads,
-                    rank,
-                    &mut self.spec_hbuf,
-                )
-                .map_err(EngineError)?;
+            let verified = self.ctx.verify_topk(
+                vslice,
+                is_tree.then_some(&parents[..n]),
+                v_threads,
+                rank,
+                &mut self.spec_hbuf,
+            );
+            if protect_copy {
+                restore_copy(
+                    &mut self.ctx,
+                    self.fast_relax_delta,
+                    self.fast_gap_lock,
+                    &self.strict_tokens,
+                    self.fast_moe_prune_tau,
+                    self.fast_moe_prune_tau_solo,
+                    self.fast_moe_min_k,
+                    self.fast_moe_edge_first,
+                    self.fast_moe_edge_last,
+                    self.fast_qsa_top_k,
+                );
+            }
+            verified.map_err(EngineError)?;
             self.spec_cost
                 .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
             path_len = walk_candidates(
@@ -7572,21 +7608,33 @@ impl Qwen4Engine {
             self.logits_dirty_row = Some(path[path_len - 1] as usize);
         } else if need_all_logits {
             self.spec_lbuf.resize(n * n_vocab, 0.0);
-            if is_tree {
-                self.ctx
-                    .verify_tree(
-                        vslice,
-                        &parents[..n],
-                        v_threads,
-                        &mut self.spec_lbuf,
-                        &mut self.spec_hbuf,
-                    )
-                    .map_err(EngineError)?;
+            let verified = if is_tree {
+                self.ctx.verify_tree(
+                    vslice,
+                    &parents[..n],
+                    v_threads,
+                    &mut self.spec_lbuf,
+                    &mut self.spec_hbuf,
+                )
             } else {
                 self.ctx
                     .verify(vslice, v_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
-                    .map_err(EngineError)?;
+            };
+            if protect_copy {
+                restore_copy(
+                    &mut self.ctx,
+                    self.fast_relax_delta,
+                    self.fast_gap_lock,
+                    &self.strict_tokens,
+                    self.fast_moe_prune_tau,
+                    self.fast_moe_prune_tau_solo,
+                    self.fast_moe_min_k,
+                    self.fast_moe_edge_first,
+                    self.fast_moe_edge_last,
+                    self.fast_qsa_top_k,
+                );
             }
+            verified.map_err(EngineError)?;
             if let Some(mean_unique) = self
                 ._experts
                 .as_deref()
@@ -7680,15 +7728,6 @@ impl Qwen4Engine {
             };
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             // Arm only head witnesses. Hidden and recurrent rows stay complete.
-            // A linear copy must use the full target even below the 16-row
-            // pruning limit. Restore the request controls on errors too.
-            let protect_copy =
-                width == CopyWidth::Metal && used_pl && !is_tree && self.is_fast_mode_active();
-            if protect_copy {
-                self.ctx.set_moe_prune_v2(0., 0., 0, 0, 0);
-                self.ctx.set_qsa_topk(0);
-                self.ctx.set_verify_relax_v2(0., 0., &self.strict_tokens);
-            }
             self.ctx
                 .arm_verify(&[], protect_copy || !self.is_fast_mode_active());
             let adaptive =
@@ -7724,19 +7763,18 @@ impl Qwen4Engine {
                 pruned = self.ctx.set_union_budget(0);
             }
             if protect_copy {
-                self.ctx.set_verify_relax_v2(
+                restore_copy(
+                    &mut self.ctx,
                     self.fast_relax_delta,
                     self.fast_gap_lock,
                     &self.strict_tokens,
-                );
-                self.ctx.set_moe_prune_v2(
                     self.fast_moe_prune_tau,
                     self.fast_moe_prune_tau_solo,
                     self.fast_moe_min_k,
                     self.fast_moe_edge_first,
                     self.fast_moe_edge_last,
+                    self.fast_qsa_top_k,
                 );
-                self.ctx.set_qsa_topk(self.fast_qsa_top_k);
             }
             self.ctx.set_verify_survival(&[]);
             verified.map_err(EngineError)?;
