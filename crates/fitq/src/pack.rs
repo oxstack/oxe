@@ -8,7 +8,11 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Clone, Copy)]
 struct PathState {
@@ -246,10 +250,29 @@ struct Pending {
     group: &'static str,
     header_budget: usize,
 }
+static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
 pub struct Writer<'a> {
     dir: &'a Path,
+    stage: PathBuf,
+    committed: bool,
     root: Value,
     pending: Option<Pending>,
+}
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.pending = None;
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.stage);
+        }
+    }
 }
 impl Writer<'_> {
     fn flush(&mut self) -> Result<()> {
@@ -269,8 +292,9 @@ impl Writer<'_> {
         p.file.rewind()?;
         p.file.write_all(&buf)?;
         p.file.set_len(size as u64)?;
+        p.file.sync_all()?;
         drop(p.file);
-        let digest = sha(&map(&self.dir.join(&p.name))?);
+        let digest = sha(&map(&self.stage.join(&p.name))?);
         self.root["meta"]["shards"]
             .as_array_mut()
             .unwrap()
@@ -311,7 +335,7 @@ impl Writer<'_> {
         check(idx < 65536)?;
         if self.pending.is_none() {
             let name = format!("model-{idx:06}.safetensors");
-            let mut file = fs::File::create_new(self.dir.join(&name))?;
+            let mut file = fs::File::create_new(self.stage.join(&name))?;
             file.seek(SeekFrom::Start(BASE as u64))?;
             self.pending = Some(Pending {
                 file,
@@ -463,27 +487,80 @@ pub fn pack_file(model: &Path, hessian: Option<&Path>, out: &Path) -> Result<()>
 }
 impl<'a> Writer<'a> {
     pub fn new(out: &'a Path) -> Result<Self> {
-        fs::create_dir(out)?;
+        if out.try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "FITQ output directory already exists",
+            ));
+        }
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = out
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("fitq");
+        let pid = std::process::id();
+        let mut stage = None;
+        for _ in 0..64 {
+            let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+            let cand = parent.join(format!(".{stem}.fitq-stage.{pid}.{nonce}"));
+            match fs::create_dir(&cand) {
+                Ok(()) => {
+                    stage = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let stage = stage.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate FITQ staging directory",
+            )
+        })?;
         Ok(Writer {
             dir: out,
+            stage,
+            committed: false,
             pending: None,
             root: json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"names":{"layers":"model.layers","head":"lm_head","embedding":"model.embed_tokens","experts":"experts"},"snapshot":"2.0","a8_block_size":128,"shards":[],"tensor_sha256":{}},"tensors":{}}),
         })
     }
     pub fn finish(mut self) -> Result<()> {
         self.flush()?;
-        let mut root = self.root;
+        let mut root = self.root.clone();
         root["meta"]["weights_sha256"] = json!(identity(&root, true)?);
         root["meta"]["signature"] = json!("0".repeat(64));
         root["meta"]["signature"] = json!(sha(canon(&root).as_bytes()));
         let manifest = canon(&root);
         header(manifest.as_bytes(), true)?;
         use std::io::Write;
-        let out = self.dir;
-        fs::File::create_new(out.join("fitq_manifest.json"))?.write_all(manifest.as_bytes())?;
-        let folder = crate::container_v2::Folder::open(out)?;
+        let mut mf = fs::File::create_new(self.stage.join("fitq_manifest.json"))?;
+        mf.write_all(manifest.as_bytes())?;
+        mf.sync_all()?;
+        drop(mf);
+        let folder = crate::container_v2::Folder::open(&self.stage)?;
         for i in 0..root["meta"]["shards"].as_array().unwrap().len() {
             folder.load(i)?;
+        }
+        drop(folder);
+        sync_dir(&self.stage)?;
+        if self.dir.try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "FITQ output directory already exists",
+            ));
+        }
+        fs::rename(&self.stage, self.dir)?;
+        self.committed = true;
+        if let Some(parent) = self.dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent)?;
+        } else {
+            sync_dir(Path::new("."))?;
         }
         Ok(())
     }

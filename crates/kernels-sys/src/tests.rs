@@ -3721,7 +3721,7 @@ fn sme_scaled_panels_match_neon() {
         let src = random_rows(q, n, k, &mut rng);
         let mut weights = vec![0; src.len()];
         repack(q, &src, &mut weights, n, k);
-        for m in [8, 12, 16, 20, 32] {
+        for m in [4, 8, 12, 16, 20, 32, 124, 128] {
             let x: Vec<_> = (0..m * k).map(|_| rng.f32() * 2. - 1.).collect();
             let mut activations = mat_act(q.act(), &x, m, k);
             let mut expected = vec![0.; m * n];
@@ -4221,6 +4221,27 @@ mod tsunami {
             x: *const u8,
             n: i32,
         ) -> bool;
+    }
+
+    #[cfg(draft_asm)]
+    #[test]
+    fn apple_streaming_requires_explicit_opt_in() {
+        let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") else {
+            return;
+        };
+        let ids: Vec<_> = info
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key.trim() == "CPU implementer").then(|| value.trim())
+            })
+            .collect();
+        if !ids.is_empty() && ids.iter().all(|id| *id == "0x61") {
+            assert_eq!(
+                wave14_range(),
+                std::env::var("OXE_W14_RANGE").as_deref() == Ok("on")
+            );
+        }
     }
 
     fn weights(ty: QType, k: usize, n: usize) -> (Vec<u8>, Vec<u8>) {

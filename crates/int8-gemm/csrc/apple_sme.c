@@ -105,9 +105,15 @@ __arm_locally_streaming __arm_new("za") int oxe_sme_router(const float *x, const
     return 1;
 }
 
-// Let Clang handle lazy ZA saving even when called from a streaming caller.
-extern int oxe_m4_blocks(const int8_t *, const int8_t *, int32_t *, size_t, size_t) __arm_out("za");
-__arm_new("za") int oxe_sme_blocks(const int8_t *x, const int8_t *w, int32_t *y, size_t words,
-                                    size_t batch) {
-    return oxe_m4_blocks(x, w, y, words, batch);
+// Each token group has a padded 4096-byte activation panel. The
+// assembly writes exactly batch * 4 tiles of 16 by 16 partial sums.
+extern int oxe_m4_blocks(const int8_t *, const int8_t *, int32_t *, size_t, size_t)
+    __arm_streaming __arm_out("za");
+__arm_locally_streaming __arm_new("za") int oxe_sme_blocks(
+    const int8_t *x, const int8_t *w, int32_t *y, size_t words, size_t batch, size_t groups) {
+    if (svcntw() != 16)
+        return 0;
+    for (size_t i = 0; i < groups; ++i)
+        oxe_m4_blocks(x + i * 4096, w, y + i * batch * 1024, words, batch);
+    return 1;
 }

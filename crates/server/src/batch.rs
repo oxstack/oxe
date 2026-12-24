@@ -1586,7 +1586,9 @@ fn admit_primary_slot<E: Engine>(
         let can_plan = untainted && (cache_n == 0 || cow.is_some()) && w.engine.n_past() == cache_n;
         let mut pos = cache_n;
         let plan_steps: Vec<(usize, bool)> = prefill_plan(cache_n, splits, n, step).collect();
+        let mut pacer = sched::thermal::PrefillPacer::default();
         for (idx, &(end, last)) in plan_steps.iter().enumerate() {
+            pacer.before_chunk(|| req.gp.cancelled());
             if req.gp.cancelled() {
                 w.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);

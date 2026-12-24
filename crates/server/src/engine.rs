@@ -170,21 +170,7 @@ impl FastConfig {
     }
 }
 
-/// 2-bit token lock tier constants for [`Engine::set_token_lock_tiers`].
-pub const TOKEN_LOCK_HARD: u8 = 0;
-pub const TOKEN_LOCK_TIGHT: u8 = 1;
-pub const TOKEN_LOCK_NORMAL: u8 = 2;
-
-/// Read the 2-bit lock tier (`0` = HARD_LOCK, `1` = TIGHT, `2` = NORMAL) for `id` from a packed
-/// table built by `generate::build_token_lock_tiers`.
-#[inline]
-pub fn token_lock_tier(tiers: &[u8], id: u32) -> u8 {
-    let idx = (id as usize) >> 2;
-    let shift = ((id as usize) & 3) * 2;
-    tiers
-        .get(idx)
-        .map_or(TOKEN_LOCK_NORMAL, |&b| (b >> shift) & 0x03)
-}
+pub use tokenizer::locks::{token_lock_tier, TOKEN_LOCK_HARD, TOKEN_LOCK_NORMAL, TOKEN_LOCK_TIGHT};
 
 /// Per-request inference precision mode. `Strict` is always the default and 100% lossless.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

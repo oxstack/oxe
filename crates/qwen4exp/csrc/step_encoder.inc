@@ -205,7 +205,7 @@ struct MetalStep {
     bool normReady=false;
     std::vector<unsigned> hot;
     ggml_tensor *normHead=nullptr;
-    Buffer replayInput=nil;
+    Buffer replayInput=nil, replayOutput=nil;
     Arg replayWeight;
     unsigned replayRows=0;
     Buffer scratch[24]={}, ple[2]={}, packedQkv=nil;
@@ -251,7 +251,8 @@ bool fg_step_copy_head(MetalStep *s,unsigned row,float *dst) {
         std::lock_guard guard(step_chain().lock);
         auto cmd=[s->queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];
-        auto output=[s->queue.device newBufferWithLength:248320*4 options:MTLResourceStorageModeShared];
+        // The chain lock spans dispatch, completion and the host copy.
+        auto output=s->replayOutput;
         if(!enc || !output) return false;
         auto q=s->normHead->type;
         auto op=q==GGML_TYPE_Q6_K ? StepOp::step_mm6_1 :
@@ -442,6 +443,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             alloc(s.headNorm,5*248320);
             alloc(s.bounds,2*MaxRows*248320);
             if(in.auditHead) alloc(s.sparse,MaxRows*248320);
+            if(in.certHead) alloc(s.replayOutput,248320);
         }
         if(!ok) return false;
         auto path=static_cast<unsigned *>(paths.contents);
@@ -967,14 +969,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(Router);
             const bool compact=rows<=4 || shortMoe;
             const bool interior=i>=in.edgeFirst && 39-i>=in.edgeLast;
-            const float prune[]={interior ? in.tau : 0.f,interior && rows>1 ? in.solo : 0.f,
-                                 float(std::min(in.minK,8u))};
+            // Keep strict, protected copies and prompt passes on their original route.
+            static const bool fixedK=[] {
+                auto v=std::getenv("OXE_METAL_QWEN_FIXED_K");
+                return v && !strcmp(v,"on");
+            }();
+            const bool capped=fixedK && rows<=16 && in.tau>0 && (in.minK==6 || in.minK==4);
+            const unsigned cap=capped && interior && i>=3 && i<38 ? in.minK : 0;
+            const float prune[]={!capped && interior ? in.tau : 0.f,!capped && interior && rows>1 ? in.solo : 0.f,
+                                 float(std::min(in.minK,8u)),float(cap)};
             if(compact) {
                 start(StepOp::step_route,{low,picks,tiles});
                 bytes(6,prune,sizeof(prune));
             } else {
                 start(StepOp::step_reset,{counts},true); flat(256);
-                if(prune[0]>0 || prune[1]>0) {
+                if(prune[0]>0 || prune[1]>0 || cap) {
                     start(StepOp::step_choose_pruned,{low,picks,counts});
                     bytes(3,prune,sizeof(prune)); bytes(4,&routes,4);
                     send(1,1,rows*32);

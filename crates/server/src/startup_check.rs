@@ -341,6 +341,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_METAL_SWARM", Kind::Bool01),
     ("OXE_QWEN4_MULTI_BATCH", Kind::Bool01),
     ("OXE_MINI_METAL_DECODE", Kind::Word(&["on", "off", "0"])),
+    ("OXE_MINI_METAL_PRUNE", Kind::Word(&["on", "off"])),
+    ("OXE_METAL_QWEN_FIXED_K", Kind::Word(&["on", "off"])),
     ("OXE_MINI_METAL_VERIFY", Kind::Word(&["on", "off", "0"])),
     ("OXE_METAL_Q6_PLANES_AUDIT", Kind::Bool01),
     ("OXE_NO_DIRECT_QGEMM", Kind::Bool01),
@@ -435,6 +437,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_THREADS", Kind::Uint(1, 64)),
     ("OXE_QWEN4_DECODE_THREADS", Kind::Uint(1, 64)),
     ("OXE_NEMO_DECODE_THREADS", Kind::Uint(1, 64)),
+    ("OXE_THERMAL_PACE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_PF_TILES", Kind::Mask(PF_TILES_KNOWN)),
     ("OXE_VL", Kind::Mask(VL_KNOWN)),
     ("OXE_PF_GROUP", Kind::Uint(0, 16)),
@@ -1537,7 +1540,11 @@ fn astra_proposal_flags() {
 #[test]
 fn adaptive_and_rewind_settings() {
     let valid = |key: &str, value: &str| check_env(&[(key.into(), value.into())]).errors.is_empty();
-    for key in ["OXE_ADAPTIVE_DRAFTER", "OXE_HOT_REWIND_RING"] {
+    for key in [
+        "OXE_ADAPTIVE_DRAFTER",
+        "OXE_HOT_REWIND_RING",
+        "OXE_THERMAL_PACE",
+    ] {
         for mode in ["off", "auto", "on", " AUTO "] {
             assert!(valid(key, mode));
         }
@@ -1619,6 +1626,8 @@ fn overlap_and_metal_profile_modes() {
             "OXE_METAL_RESIDENT_PROFILE",
             &["0", "1", "wall", "decode"][..],
         ),
+        ("OXE_MINI_METAL_PRUNE", &["on", "off"]),
+        ("OXE_METAL_QWEN_FIXED_K", &["on", "off"]),
         ("OXE_COHORT_KV", &["0", "1", "auto"]),
         ("OXE_NEMO_EARLY_SLAB_IO", &["0", "1", "auto"]),
     ] {

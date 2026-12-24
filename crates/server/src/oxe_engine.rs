@@ -5828,6 +5828,7 @@ impl OxeEngine {
                 self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
             }
             FastMode::NearLossless(cfg) => {
+                let caller_moe_min_k = cfg.moe_min_k;
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
                 let fixed = !cfg.turbo && self.fixed_dspark_target();
                 if fixed {
@@ -5852,6 +5853,10 @@ impl OxeEngine {
                     v2.moe_k_mid = cfg.moe_min_k;
                     v2.moe_k_floor = cfg.moe_min_k;
                 }
+                // Opt-in OXE_MINI_METAL_PRUNE=on uses L2-rescaled K=10 (:fast) /
+                // K=8 (:turbo) for default configs, while honoring fixed DSpark
+                // exact-replay mode and any explicit caller moe_min_k floor.
+                v2.mini_metal_k = resolve_mini_metal_k(v2.mini_metal_k, caller_moe_min_k, fixed);
                 v2.moe_edge_first = cfg.moe_edge_first;
                 v2.moe_edge_last = cfg.moe_edge_last;
                 v2.npu_verify = cfg.npu_verify;
@@ -5868,6 +5873,37 @@ impl OxeEngine {
                 self.configure_fast_mode_v2(v2);
             }
         }
+    }
+}
+
+#[inline]
+fn resolve_mini_metal_k(base_k: u8, caller_moe_min_k: usize, fixed: bool) -> u8 {
+    if fixed || (caller_moe_min_k > 0 && caller_moe_min_k > usize::from(base_k)) {
+        0
+    } else {
+        base_k
+    }
+}
+
+#[cfg(test)]
+mod tests_mini_metal_k {
+    use super::resolve_mini_metal_k;
+    use crate::engine::FastConfig;
+
+    #[test]
+    fn resolve_mini_metal_k_honors_caller_floor_and_fixed_mode() {
+        assert_eq!(
+            resolve_mini_metal_k(10, FastConfig::default_near_lossless().moe_min_k, false),
+            10
+        );
+        assert_eq!(
+            resolve_mini_metal_k(8, FastConfig::default_turbo().moe_min_k, false),
+            8
+        );
+        assert_eq!(resolve_mini_metal_k(10, 0, true), 0);
+        assert_eq!(resolve_mini_metal_k(10, 12, false), 0);
+        assert_eq!(resolve_mini_metal_k(8, 11, false), 0);
+        assert_eq!(resolve_mini_metal_k(8, 8, false), 8);
     }
 }
 

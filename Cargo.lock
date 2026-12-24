@@ -2832,6 +2832,8 @@ dependencies = [
  "libc",
  "oxe-core",
  "oxn",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -2967,6 +2969,7 @@ dependencies = [
  "cc",
  "crc32fast",
  "half",
+ "oxez",
 ]
 
 [[package]]

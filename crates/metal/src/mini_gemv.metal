@@ -17,11 +17,12 @@ kernel void narrow_routes(device const float *prob, device const float *bias,
                           device Route *routes, device atomic_uint *counts,
                           device uint *starts, device uint *panels, device uint *slots,
                           constant float &scale, constant uint &rows, constant uint &sharedCount,
+                          constant uint &keep,
                           uint tid [[thread_index_in_threadgroup]]) {
     if (tid<160) atomic_store_explicit(counts+tid,0,memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_device);
     uint lane=tid%32, t=tid/32;
-    for (;t<rows;t+=8) select_routes(prob,bias,routes,counts,scale,t,lane);
+    for (;t<rows;t+=8) select_routes(prob,bias,routes,counts,scale,t,lane,keep);
     threadgroup_barrier(mem_flags::mem_device);
     if (tid<32) {
         uint base=0;
@@ -45,7 +46,7 @@ kernel void narrow_routes(device const float *prob, device const float *bias,
         }
     }
     threadgroup_barrier(mem_flags::mem_device);
-    if (tid<rows*16) {
+    if (tid<rows*16 && tid%16<keep) {
         slots[starts[routes[tid].expert]+routes[tid].rank]=tid;
         routes[tid].rank=tid;
     }
@@ -219,21 +220,21 @@ NARROW("narrow_down6",6,false)
 #undef NARROW
 
 kernel void direct_routes(device const float *prob, device const float *bias,
-                          device Route *routes, constant float &scale,
+                          device Route *routes, constant float &scale, constant uint &keep,
                           uint lane [[thread_index_in_simdgroup]]) {
-    select_routes(prob,bias,routes,nullptr,scale,0,lane);
+    select_routes(prob,bias,routes,nullptr,scale,0,lane,keep);
 }
 
 template<uint Q, bool Pair>
 kernel void direct(device const uchar *w, device const uchar *up,
                    device const float4 *x, device float *y, device const Route *routes,
-                   uint2 p [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    bool shared=!Pair && p.y==16;
+                   constant uint &keep, uint2 p [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    bool shared=!Pair && p.y==keep;
     uint slot=shared ? 256 : p.y;
     uint expert=shared ? 0 : routes[slot].expert;
     dual_dot<Q,1,Pair>(shared ? up : w,up,x,y,&slot,1,expert,p.x/32,lane,Pair ? 2048 : 512,Pair ? 512 : 2048);
 }
-#define DIRECT(NAME,Q,PAIR) template [[host_name(NAME)]] kernel void direct<Q,PAIR>(device const uchar *,device const uchar *,device const float4 *,device float *,device const Route *,uint2,uint);
+#define DIRECT(NAME,Q,PAIR) template [[host_name(NAME)]] kernel void direct<Q,PAIR>(device const uchar *,device const uchar *,device const float4 *,device float *,device const Route *,constant uint &,uint2,uint);
 DIRECT("direct_pair",4,true)
 DIRECT("direct_down4",4,false)
 DIRECT("direct_down6",6,false)

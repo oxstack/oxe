@@ -6,12 +6,15 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-jit = ["dep:oxe-core", "dep:ash", "dep:gguf"]
+jit-4k = ["jit"]
+jit = ["dep:oxe-core", "dep:ash", "dep:gguf", "dep:sha2", "dep:tempfile", "dep:libc"]
 image = ["dep:ash", "dep:libc", "dep:half"]
 suffix = ["dep:ash", "dep:oxn", "dep:libc"]
 hyperdrive = ["dep:ash", "dep:oxn", "dep:libc"]
 
 [dependencies]
+sha2 = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }
 oxe-core = { path = "../oxe-core", optional = true }
 gguf = { path = "../gguf", optional = true }
 half = { version = "2.4", optional = true }

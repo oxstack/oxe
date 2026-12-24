@@ -426,8 +426,27 @@ fn record_access(
     };
     entry.seq = next;
     let path = order_path(dir, identity);
-    let tmp = path.with_extension(format!("lru.{}.pending", std::process::id()));
-    let mut f = fs::File::create_new(&tmp)?;
+    static LRU_PENDING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..64 {
+        let nonce = LRU_PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cand = path.with_extension(format!("lru.{pid}.{nonce}.pending"));
+        match fs::File::create_new(&cand) {
+            Ok(f) => {
+                created = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate pending prefix LRU file",
+        )
+    })?;
     let result = (|| {
         for e in entries.iter() {
             writeln!(f, "{} {}", e.key, e.seq)?;

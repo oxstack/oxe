@@ -159,7 +159,14 @@ pub fn default_oxe_cpu_pools() -> (Vec<usize>, Option<Vec<usize>>) {
     } else {
         None
     };
-    select_pools(&all, root, stride, apple, interrupts.as_deref())
+    let (decode, prefill) = select_pools(&all, root, stride, apple, interrupts.as_deref());
+    // Keep the wider team for dynamic prefill only. An explicit static
+    // kernel mask reuses the high-capacity decode team.
+    #[cfg(target_os = "linux")]
+    if apple && model::engine::pf_tiles() & model::engine::PF_DYN_SPLIT == 0 {
+        return (decode, None);
+    }
+    (decode, prefill)
 }
 
 #[test]
