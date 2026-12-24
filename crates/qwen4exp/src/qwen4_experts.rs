@@ -2719,6 +2719,8 @@ pub enum WarmStepStatus {
 pub(crate) struct PrewarmCtl {
     #[cfg(target_os = "linux")]
     collapse: Mutex<Option<sched::thp::Worker>>,
+    #[cfg(target_os = "linux")]
+    streamed_x_plus: bool,
     pauses: AtomicUsize,
     stop: AtomicBool,
     in_step: AtomicBool,
@@ -2737,6 +2739,8 @@ impl PrewarmCtl {
         Self {
             #[cfg(target_os = "linux")]
             collapse: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            streamed_x_plus: false,
             pauses: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             in_step: AtomicBool::new(false),
@@ -4205,7 +4209,11 @@ impl Qwen4Experts {
             sidecar_fd: sidecar.into_raw_fd(),
             io,
             io_thread: Some(io_thread),
-            prewarm: Arc::new(PrewarmCtl::new()),
+            prewarm: Arc::new(PrewarmCtl {
+                #[cfg(target_os = "linux")]
+                streamed_x_plus: streamed_width.is_some() && quota < EXPERTS,
+                ..PrewarmCtl::new()
+            }),
             prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -4539,6 +4547,12 @@ impl Qwen4Experts {
     #[cfg(target_os = "linux")]
     fn collapse_preloaded(&self, pools: &[LayerPool]) {
         let Some(arena) = &self._arena else { return };
+        // Avoid competing with both NVMe readers for a rotating partial cache.
+        if self.prewarm.streamed_x_plus
+            && !std::env::var("OXE_THP_COLLAPSE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("on"))
+        {
+            return;
+        }
         let mut worker = self.prewarm.collapse.lock().unwrap();
         let bytes = pools.iter().map(|p| (p.main_n - p.hot_n) * p.slot).sum();
         if worker.is_some() || !sched::thp::enabled(bytes) {
