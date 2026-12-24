@@ -186,7 +186,7 @@ type DecoderKey = (Stamp, &'static str, bool);
 pub(super) struct RequestDecoder<F> {
     key: DecoderKey,
     load: F,
-    decoder: std::cell::OnceCell<Result<image_vae::VaeDecoder>>,
+    decoder: std::cell::OnceCell<image_vae::VaeDecoder>,
 }
 
 impl<F: Fn() -> Result<image_vae::VaeDecoder>> RequestDecoder<F> {
@@ -203,19 +203,21 @@ impl<F: Fn() -> Result<image_vae::VaeDecoder>> RequestDecoder<F> {
         stages: &mut Stages,
         cancel: &std::sync::Arc<AtomicBool>,
     ) -> Result<&image_vae::VaeDecoder> {
-        self.decoder
-            .get_or_init(|| {
-                stages
-                    .decoder(self.key.clone(), &self.load)
-                    .map(|dec| dec.with_cancel(cancel.clone()))
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+        if let Some(dec) = self.decoder.get() {
+            return Ok(dec);
+        }
+        // Only cache successful checkouts so a transient preview load error
+        // (e.g. while the DiT is still resident) can retry on finish().
+        let dec = stages
+            .decoder(self.key.clone(), &self.load)?
+            .with_cancel(cancel.clone());
+        Ok(self.decoder.get_or_init(|| dec))
     }
 
     pub fn finish(self, stages: &mut Stages) -> Result<image_vae::VaeDecoder> {
         self.decoder
             .into_inner()
+            .map(Ok)
             .unwrap_or_else(|| stages.decoder(self.key, self.load))
     }
 }

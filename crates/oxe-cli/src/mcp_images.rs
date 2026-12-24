@@ -213,7 +213,13 @@ pub(super) fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
 }
 
 fn png_dimensions(png: &[u8]) -> Result<(u32, u32)> {
-    let header = png.get(..24).ok_or("invalid PNG response")?;
+    const IEND: &[u8; 12] = b"\0\0\0\0IEND\xae\x42\x60\x82";
+    // Require signature (8) + IHDR chunk (25) + trailing IEND chunk (12) so
+    // preview=false never persists a truncated PNG payload.
+    if png.len() < 45 || !png.ends_with(IEND) {
+        return Err("invalid PNG response".into());
+    }
+    let header = &png[..24];
     if &header[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" {
         return Err("invalid PNG response".into());
     }
@@ -227,14 +233,18 @@ fn png_dimensions(png: &[u8]) -> Result<(u32, u32)> {
 
 #[test]
 fn dimensions_need_only_ihdr() {
-    let mut header = *b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x10\0\0\0\x08\0";
-    assert_eq!(png_dimensions(&header).unwrap(), (4096, 2048));
-    assert!(png_dimensions(&header[..23]).is_err());
-    header[17] = 1;
-    assert!(png_dimensions(&header).is_err());
-    header[17] = 0;
-    header[12] = 0;
-    assert!(png_dimensions(&header).is_err());
+    let mut png = Vec::with_capacity(45);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x10\0\0\0\x08\0");
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    png.extend_from_slice(b"\0\0\0\0IEND\xae\x42\x60\x82");
+    assert_eq!(png_dimensions(&png).unwrap(), (4096, 2048));
+    assert!(png_dimensions(&png[..24]).is_err());
+    assert!(png_dimensions(&png[..png.len() - 1]).is_err());
+    png[17] = 1;
+    assert!(png_dimensions(&png).is_err());
+    png[17] = 0;
+    png[12] = 0;
+    assert!(png_dimensions(&png).is_err());
 }
 
 fn finish(
@@ -347,7 +357,7 @@ fn thumbnail(img: &image::DynamicImage) -> Result<(Value, String)> {
             ));
         }
         if attempt == 0 {
-            thumb = sample_thumbnail(&thumb, 300);
+            thumb = sample_thumbnail(img, 300.min(edge));
         }
     }
     Err("thumbnail exceeds preview budget".into())
