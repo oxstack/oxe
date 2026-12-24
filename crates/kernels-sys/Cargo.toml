@@ -9,6 +9,7 @@ links = "oxe_kernels"
 build = "build.rs"
 
 [build-dependencies]
+oxe-forge = { path = "../oxe-forge" }
 cc.workspace = true
 
 [dependencies]

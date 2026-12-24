@@ -80,6 +80,8 @@ mod fused_ref_cmd;
 mod hf;
 #[path = "../mcp_cmd.rs"]
 mod mcp_cmd;
+#[path = "../mesh_cmd.rs"]
+mod mesh_cmd;
 #[path = "../models_cmd.rs"]
 mod models_cmd;
 #[path = "../preferences.rs"]
@@ -3688,6 +3690,9 @@ fn main() {
                     _ => Err("expected cache pack-turbo MODEL [--hessian FILE]".into()),
                 };
                 return result.unwrap_or_else(|e| die(&e));
+            }
+            Some("mesh-worker" | "mesh-verify" | "mesh-cfg") => {
+                return mesh_cmd::run(&raw).unwrap_or_else(|e| die(&format!("mesh error {e}")));
             }
             Some("cluster") => {
                 return cluster_cmd::run(&raw[1..])

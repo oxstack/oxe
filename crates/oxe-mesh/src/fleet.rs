@@ -144,7 +144,7 @@ impl State {
 }
 
 impl Frame {
-    fn encode(&self, tag: Tag) -> Vec<u8> {
+    pub(crate) fn encode(&self, tag: Tag) -> Vec<u8> {
         let mut b = Vec::with_capacity(HEADER + 128);
         b.extend(MAGIC);
         b.extend([0; 5]);
@@ -192,7 +192,7 @@ impl Frame {
         b[5..9].copy_from_slice(&len.to_le_bytes());
         b
     }
-    fn decode(kind: u8, mut body: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(kind: u8, mut body: &[u8]) -> Result<Self> {
         fn branch(b: &mut &[u8]) -> Result<Branch> {
             match take::<1>(b)?[0] {
                 0 => Ok(Branch::Conditional),

@@ -302,6 +302,8 @@ pub struct Stats {
     pub moe_hot_bytes: usize,
     pub moe_calls: u64,
     pub moe_experts: u64,
+    /// HMX waves retried on the CPU after dispatch, completion or unpack failed.
+    pub moe_cpu_retries: u64,
     pub moe_zero_copy_experts: u64,
     /// Number of dense linears placed in native 4/5/6-bit quantized format (`Q4_K`/`Q5_K`/`Q6_K`).
     pub native_quant_linears: usize,
@@ -4262,6 +4264,7 @@ pub(crate) struct Prefill {
     gemm_flops: AtomicU64,
     moe_calls: AtomicU64,
     moe_experts: AtomicU64,
+    moe_cpu_retries: AtomicU64,
     moe_zero_copy_experts: AtomicU64,
     batch_calls: AtomicU64,
     verify_calls: AtomicU64,
@@ -6984,6 +6987,7 @@ impl Prefill {
             gemm_flops: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             batch_calls: AtomicU64::new(0),
             verify_calls: AtomicU64::new(0),
@@ -7524,6 +7528,10 @@ impl Prefill {
                 Err(e)
             }
         }
+    }
+
+    pub(crate) fn record_moe_cpu_retry(&self) {
+        self.moe_cpu_retries.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_moe_experts(&self, n: u64, zc: u64) {
@@ -9764,6 +9772,7 @@ impl Prefill {
         s.gemm_flops += self.gemm_flops.load(Ordering::Relaxed);
         s.moe_calls = self.moe_calls.load(Ordering::Relaxed);
         s.moe_experts = self.moe_experts.load(Ordering::Relaxed);
+        s.moe_cpu_retries = self.moe_cpu_retries.load(Ordering::Relaxed);
         s.moe_zero_copy_experts = self.moe_zero_copy_experts.load(Ordering::Relaxed);
         s.batch_calls = self.batch_calls.load(Ordering::Relaxed);
         s.verify_calls = self.verify_calls.load(Ordering::Relaxed);
@@ -10085,6 +10094,7 @@ mod tests {
             gemm_flops: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             batch_calls: AtomicU64::new(0),
             verify_calls: AtomicU64::new(0),
@@ -17376,6 +17386,7 @@ mod tests {
             gemm_flops: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_cpu_retries: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
             batch_calls: AtomicU64::new(0),
             verify_calls: AtomicU64::new(0),

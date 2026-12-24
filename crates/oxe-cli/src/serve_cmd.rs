@@ -4968,6 +4968,9 @@ margin_bytes = 1
                         | "OXE_AUDIO_EXCLUSIVE"
                         | "OXE_CHANNEL"
                         | "OXE_CLUSTER_GATE_URL"
+                        | "OXE_MESH_SECRET"
+                        | "OXE_MESH_DRAFTER"
+                        | "OXE_MESH_CFG_PEER"
                         | "OXE_CLUSTER_IROH_KEY"
                         | "OXE_CLUSTER_IROH_LOCAL"
                         | "OXE_CLUSTER_JOIN_KEY_FILE"
@@ -4990,6 +4993,7 @@ margin_bytes = 1
             "OXE_API_KEY_FILE",
             "OXE_CLUSTER_IROH_KEY",
             "OXE_METAL_SECRET",
+            "OXE_MESH_SECRET",
             "OXN_TOKEN",
             "OXE_TEST_MODEL",
             "OXE_MODEL_SHA256",

@@ -2012,6 +2012,7 @@ dependencies = [
  "cc",
  "gguf",
  "int8-gemm",
+ "oxe-forge",
 ]
 
 [[package]]
@@ -2748,10 +2749,12 @@ dependencies = [
  "flate2",
  "futures-util",
  "gguf",
+ "half",
  "http-body-util",
  "hyper",
  "hyper-util",
  "image",
+ "image-dit",
  "image-flow",
  "image-resolver",
  "image-spec",
@@ -2886,6 +2889,7 @@ name = "oxe-silicon-abi"
 version = "0.9.9"
 dependencies = [
  "cc",
+ "kernels-sys",
 ]
 
 [[package]]
@@ -3760,6 +3764,7 @@ dependencies = [
  "oxe-control",
  "oxe-core",
  "oxe-ir",
+ "oxe-mesh",
  "oxe-metal",
  "oxe-supervisor",
  "oxn",

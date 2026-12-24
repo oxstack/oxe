@@ -157,3 +157,48 @@ fn resident_full_abba() {
         psnr(results[0].as_ref().unwrap(), results[1].as_ref().unwrap())
     );
 }
+
+/// Run alone so the device allocation counter measures only this plan.
+/// Log little-endian FP32 digests for comparison with a separate control build.
+#[test]
+#[ignore = "64 full-size resident Klein and VAE cycles on Apple Silicon"]
+fn resident_tile_replay() {
+    use sha2::{Digest, Sha256};
+
+    fn replay(label: &str, mut run: impl FnMut() -> Vec<f32>) {
+        let expected = run();
+        let bytes = allocated_bytes();
+        assert!(expected.iter().all(|x| x.is_finite()));
+        let mut hash = Sha256::new();
+        for value in &expected {
+            hash.update(value.to_le_bytes());
+        }
+        eprintln!("{label} sha256={:x}", hash.finalize());
+        for cycle in 1..=64 {
+            let start = Instant::now();
+            let actual = run();
+            let elapsed = start.elapsed();
+            assert_eq!(allocated_bytes(), bytes, "{label} cycle {cycle}");
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{label} cycle {cycle}"
+            );
+            eprintln!("{label} cycle={cycle} elapsed={elapsed:?} growth=0 B");
+        }
+    }
+
+    {
+        let (src, input) = image_dit::klein_full_fixture();
+        let pool = sched::Pool::new(&[0, 1, 2, 3, 4, 5, 6, 7], Duration::from_millis(2)).unwrap();
+        let mut model = ResidentKlein::from_source(&src, &pool).unwrap();
+        drop(src);
+        replay("Klein", || model.step(&input).unwrap());
+    }
+    let (decoder, z) = image_vae::decoder::synthetic_decoder(1024);
+    let mut decode = decoder.resident_metal().unwrap();
+    replay("VAE", || decode(&z).unwrap());
+}

@@ -194,8 +194,8 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
                 }
                 stage.option = op.taps == 14;
                 stage.op = gpu.win;
-                stage.threads = MTLSizeMake(128, 1, 1);
-                if (stage.op.maxTotalThreadsPerThreadgroup < 128) return nullptr;
+                stage.threads = MTLSizeMake(32, 1, 1);
+                if (stage.op.maxTotalThreadsPerThreadgroup < 32) return nullptr;
                 stage.flagFirst = true;
                 stage.bias = copy(op.bias, n);
                 stage.weights = alloc(16 * k * n * 2);
