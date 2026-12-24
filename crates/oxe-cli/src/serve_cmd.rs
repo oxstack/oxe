@@ -4364,9 +4364,6 @@ fn prepare_model(
     )
     .map_err(|error| format!("models.{id}: {error}"))?;
     let mut arguments: Vec<OsString> = model.arguments.iter().map(OsString::from).collect();
-    if !model.image() && !arguments.iter().any(|v| v == "--slots") {
-        arguments.push("--slots".into());
-    }
     admission::bind_context(&mut arguments, model.context_window)
         .map_err(|error| format!("models.{id}: {error}"))?;
     let port = free_port().map_err(|e| format!("models.{id}: {e}"))?;

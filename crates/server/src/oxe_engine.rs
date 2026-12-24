@@ -1977,7 +1977,14 @@ impl OxeEngine {
             }
             let width = self.turbo_copy.map_or_else(
                 || self.copy_horizon.width(),
-                |r| r.width().min(self.copy_budget),
+                |r| {
+                    // The packed wide-copy kernel is Linux-only. On Apple
+                    // Silicon the 32-row turbo burst lost to two 16-row passes.
+                    let width = r.width().min(self.copy_budget);
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    let width = width.min(16);
+                    width
+                },
             );
             let rows = self
                 .copy_rows
