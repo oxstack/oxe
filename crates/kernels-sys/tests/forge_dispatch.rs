@@ -1,8 +1,20 @@
 #![cfg(all(target_arch = "aarch64", forge_asm))]
 use kernels_sys::{ffi, forge, gemv_lanes_raw, quantize_act, QType};
+
+// Dispatch counters are process-wide, including when both ignored tests run together.
+static DISPATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn counts_since(start: [u64; 7]) -> [u64; 7] {
+    let now = forge::counters();
+    std::array::from_fn(|i| now[i] - start[i])
+}
+
 #[test]
 #[ignore = "run in a fresh process with OXE_FORGE_DISPATCH=on"]
 fn production_shapes() {
+    let _guard = DISPATCH.lock().unwrap();
+    let start = forge::counters();
+    let hits_before = forge::forge_hits();
     assert_eq!(std::env::var("OXE_FORBID_FALLBACK").as_deref(), Ok("1"));
     for ty in [QType::Q4K, QType::Q6K, QType::Q8_0] {
         for (k, n) in [
@@ -138,8 +150,8 @@ fn production_shapes() {
     } else {
         533
     };
-    assert_eq!(forge::counters(), [hits, hits, hits, 0, 0, 0, 0]);
-    assert_eq!(forge::forge_hits(), hits * 3);
+    assert_eq!(counts_since(start), [hits, hits, hits, 0, 0, 0, 0]);
+    assert_eq!(forge::forge_hits() - hits_before, hits * 3);
     assert_eq!(forge::forge_fallbacks(), 0);
     // A scheduler can split a projection into smaller ranges. Make that visible.
     let ty = QType::Q8_0;
@@ -158,12 +170,14 @@ fn production_shapes() {
         );
     }
     assert_eq!(out, [0.; 256]);
-    assert_eq!(forge::counters(), [hits, hits, hits + 1, 0, 0, 0, 0]);
+    assert_eq!(counts_since(start), [hits, hits, hits + 1, 0, 0, 0, 0]);
 }
 
 #[test]
 #[ignore = "fresh process with Forge enabled"]
 fn mixed_quant_reduction_order() {
+    let _guard = DISPATCH.lock().unwrap();
+    let hits_before = forge::forge_hits();
     assert!(forge::multi_enabled());
     let (k, n) = (2048, 256);
     for ty in [QType::Q4K, QType::Q6K, QType::Q8_0] {
@@ -209,7 +223,7 @@ fn mixed_quant_reduction_order() {
     }
     assert_eq!(forge::forge_fallbacks(), 0);
     assert_eq!(
-        forge::forge_hits(),
+        forge::forge_hits() - hits_before,
         3 * if sched::is_snapdragon() {
             16
         } else {
