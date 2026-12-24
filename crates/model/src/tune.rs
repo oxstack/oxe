@@ -21,6 +21,33 @@ fn rotation(llc: usize) -> Option<usize> {
         .checked_mul(ROW * 8)?;
     (llc > 0 && n <= 512 << 20).then_some(n)
 }
+#[cfg(target_os = "macos")]
+fn apple_property(key: &str) -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", key])
+        .output()
+        .ok()?;
+    let value = std::str::from_utf8(&out.stdout).ok()?.trim();
+    (out.status.success() && !value.is_empty()).then(|| value.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn llc(_: usize) -> Option<usize> {
+    // Use the largest reported cluster cache. Avoid one subprocess per CPU.
+    static SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        [
+            "hw.perflevel0.l2cachesize",
+            "hw.perflevel1.l2cachesize",
+            "hw.l3cachesize",
+        ]
+        .into_iter()
+        .filter_map(|key| apple_property(key)?.parse().ok())
+        .max()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn llc(cpu: usize) -> Option<usize> {
     (0..16)
         .filter_map(|i| {
@@ -265,6 +292,9 @@ fn projection_trials(w: &[u8]) -> Result<(usize, usize)> {
     Ok((cap, usize::from(valid[4] && valid[3] && cost[4] < cost[3])))
 }
 fn headroom(bytes: usize) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let available = usize::try_from(sched::available_memory()? / 1024)?;
+    #[cfg(not(target_os = "macos"))]
     let available = fs::read_to_string("/proc/meminfo")?
         .lines()
         .find_map(|line| {
@@ -329,6 +359,13 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH
     ));
+    #[cfg(target_os = "macos")]
+    {
+        hash.update(b"darwin-cluster-v1");
+        hash.update(apple_property("machdep.cpu.brand_string").ok_or("unknown CPU")?);
+        hash.update(apple_property("kern.osrelease").ok_or("unknown OS")?);
+    }
+    #[cfg(not(target_os = "macos"))]
     for line in fs::read_to_string("/proc/cpuinfo")?.lines() {
         if matches!(
             line.split(':').next().unwrap_or("").trim(),

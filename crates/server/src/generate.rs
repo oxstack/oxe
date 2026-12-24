@@ -6923,6 +6923,53 @@ mod v055_ttft_tests {
         assert_eq!(w.engine.n_past(), w.cache.tokens.len());
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires MiniCPM5, DSpark, OXE_EV_DEPTH=1 and OXE_SHADOW_STRICT=on"]
+    fn metal_shadow_and_spec_cost() {
+        let path = std::path::PathBuf::from(std::env::var_os("OXE_TEST_MODEL").unwrap());
+        let draft = std::path::PathBuf::from(std::env::var_os("OXE_TEST_DRAFT").unwrap());
+        let tok = tokenizer::Tokenizer::from_gguf(&path).unwrap();
+        let eng = crate::oxe_engine::OxeEngine::open_head(
+            &path,
+            Some(&draft),
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            None,
+            512,
+            512,
+            15,
+        )
+        .unwrap();
+        let mut w = Worker::new(eng, 2);
+        let prompt = tok.encode("A boat drifted through the fog.", true, true);
+        let mut params = greedy();
+        params.ignore_eos = true;
+        params.n_predict = 64;
+        params.ephemeral = true;
+        params.cache_prompt = false;
+        params.spec_depth = None;
+        assert!(crate::ev_depth::Controller::for_request(&w.engine, &params, false).is_some());
+        let priced = w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
+        params.spec_depth = Some(0);
+        let plain = w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
+        assert_eq!(priced.tokens, plain.tokens);
+        assert_eq!(plain.tokens.len(), 64);
+        eprintln!(
+            "spec_cost ms={} plain ms={}",
+            priced.timings.predicted_ms, plain.timings.predicted_ms
+        );
+        assert!(w.cache.tokens.is_empty());
+        params.spec_depth = None;
+        params.fast_mode =
+            FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless());
+        let before = crate::shadow_strict::status()["rows"].as_u64().unwrap();
+        w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
+        let after = crate::shadow_strict::status();
+        eprintln!("shadow {after}");
+        assert!(after["rows"].as_u64().unwrap() > before);
+        assert!(w.trace_logits.is_none() && w.cache.tokens.is_empty());
+    }
+
     #[test]
     fn shadow_strict_worker_isolation() {
         let tok = synth_tokenizer();

@@ -134,6 +134,9 @@ struct MiniMetalSession {
     bool attach(id<MTLDevice> dev) {
         if (@available(macOS 15.0, *)) {
             if (NSProcessInfo.processInfo.physicalMemory < (36ull<<30)) return false;
+            if (![dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) return false;
+            const auto limit=dev.recommendedMaxWorkingSetSize/100*85;
+            if (weights.length>limit || angles.length>limit-weights.length) return false;
             auto desc=[MTLResidencySetDescriptor new];
             resident=[dev newResidencySetWithDescriptor:desc error:nil];
             if (!resident) return false;
@@ -157,8 +160,13 @@ struct MiniMetalSession {
         if (@available(macOS 15.0, *)) {
             if (resident) {
                 const auto limit=program->device.recommendedMaxWorkingSetSize/100*85;
-                if (next && weights.length+angles.length+next.length>limit) return false;
                 if (kv) [resident removeAllocation:kv];
+                kv=nil;
+                if (next && (weights.length>limit || angles.length>limit-weights.length ||
+                             next.length>limit-weights.length-angles.length)) {
+                    [resident commit];
+                    return false;
+                }
                 if (next) [resident addAllocation:next];
                 [resident commit];
             }

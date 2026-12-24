@@ -45,8 +45,8 @@ struct ImageQueue {
         if (tileMode && !strcmp(tileMode, "on")) {
             kgemm64 = pipeline(@"klein_gemm64");
             if (kgemm64.threadExecutionWidth != 32 || kgemm64.maxTotalThreadsPerThreadgroup < 128) {
-                NSLog(@"Klein 64x64 pipeline unavailable");
-                return;
+                NSLog(@"Klein 64x64 pipeline unavailable, retaining 32x32");
+                kgemm64 = nil;
             }
         }
         kgemm = pipeline(@"klein_gemm");

@@ -7,6 +7,7 @@
 #include "metal_scratch.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -17,16 +18,39 @@ using Buffer=id<MTLBuffer>;
 // The pool owns the R4 set. Each queue may additionally wire its own
 // dense views, but the two sets together must fit the same budget.
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+// The two command queues have independent locks. Charge only the extra
+// views here, since the shared expert pool is already subtracted below.
+struct ViewBudget {
+    inline static std::atomic<uint64_t> active{0};
+    uint64_t held=0;
+    ViewBudget()=default;
+    ViewBudget(const ViewBudget &)=delete;
+    ViewBudget &operator=(const ViewBudget &)=delete;
+    bool claim(uint64_t bytes,uint64_t limit) {
+        if(held || bytes>limit) return false;
+        auto used=active.load();
+        do {
+            if(used>limit-bytes) return false;
+        } while(!active.compare_exchange_weak(used,used+bytes));
+        held=bytes;
+        return true;
+    }
+    void release() {
+        if(held) active.fetch_sub(held);
+        held=0;
+    }
+    ~ViewBudget() { release(); }
+};
 struct WeightSet {
     id<MTLResidencySet> set=nil;
-    uint64_t remaining=0;
+    uint64_t remaining=0,capacity=0;
     explicit WeightSet(id<MTLDevice> dev, id<MTLResidencySet> pool=nil) {
         if(@available(macOS 15.0,*)) {
             if(NSProcessInfo.processInfo.physicalMemory < (36ull<<30)) return;
             if(![dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) return;
             auto limit=dev.recommendedMaxWorkingSetSize/100*85;
             if(pool.allocatedSize>=limit) return;
-            remaining=limit-pool.allocatedSize;
+            capacity=remaining=limit-pool.allocatedSize;
             auto desc=[MTLResidencySetDescriptor new];
             set=[dev newResidencySetWithDescriptor:desc error:nil];
         }
@@ -276,18 +300,17 @@ static bool densePanel8() {
     return enabled;
 }
 
-static bool fuseGdnConv() {
-    static const bool enabled=[] {
-        auto v=std::getenv("OXE_METAL_GDN_CONV_FUSE");
-        return v && !strcmp(v,"on");
-    }();
-    return enabled;
-}
+// Recomputing normalized keys in every recurrence group regresses decode.
+// Keep the shader for the standalone parity test only.
+static constexpr bool fuseGdnConv() { return false; }
 
 struct StepPipelines {
     id<MTLComputePipelineState> slots[std::size(stepNames)]={};
     bool ready=false;
     explicit StepPipelines(id<MTLLibrary> lib) {
+        auto legacy=std::getenv("OXE_METAL_GDN_CONV_FUSE");
+        if(legacy && !strcmp(legacy,"on"))
+            fprintf(stderr,"Qwen4 fused GDN disabled, using separate convolution and recurrence\n");
         for(size_t i=0;i<std::size(stepNames);++i) {
             if(!densePanel8() && i>=size_t(StepOp::step_mm6_8) && i<=size_t(StepOp::step_small_8)) continue;
             if(!fuseGdnConv() && i==size_t(StepOp::step_gdn_conv)) continue;
@@ -431,6 +454,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         // Prefill borrows graph views only until the synchronous fence.
         // Detach on every exit, including failed gathers and GPU errors.
+        ViewBudget prefillBudget;
         struct PrefillResidency {
             id<MTLCommandQueue> queue;
             id<MTLResidencySet> pool, dense;
@@ -468,7 +492,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             auto b=qwen_scratch().view(dev,t,bytes,offset);
             if(!b) b=[dev newBufferWithBytes:t->data length:bytes options:MTLResourceStorageModeShared];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-            views.add(b);
+            if(views.set && !views.add(b)) views.set=nil;
 #endif
             return Arg(b,offset);
         };
@@ -674,7 +698,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 if(!enc) return false;
             }
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-            if(!pool) views.add(arena);
+            if(!pool && views.set && !views.add(arena)) views.set=nil;
 #endif
             if((preview || rows>=1024) && a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) pair(a.shared_gate,a.shared_up,low,up);
             else {
@@ -751,7 +775,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             wired.pool=pool;
             [chain.queue addResidencySet:pool];
         }
-        if(views.set) {
+        if(views.set && prefillBudget.claim(views.capacity-views.remaining,views.capacity)) {
             [views.set commit];
             wired.dense=views.set;
             [chain.queue addResidencySet:views.set];

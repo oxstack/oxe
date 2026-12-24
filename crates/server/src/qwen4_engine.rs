@@ -10951,6 +10951,7 @@ mod tests {
                         engine.set_greedy_request(true, controls);
                         engine.select_decode_mode(controls, false).unwrap();
                         let mut token = seed;
+                        let before = oxe_metal::allocated_bytes();
                         let mut ids = Vec::with_capacity(96);
                         let mut calls = 0;
                         let mut peak = 0;
@@ -10970,6 +10971,8 @@ mod tests {
                             ids.push(token);
                         }
                         let ms = start.elapsed().as_secs_f64() * 1000.;
+                        let growth = oxe_metal::allocated_bytes() as i64 - before as i64;
+                        eprintln!("metal memory case={i} arm={arm} growth={growth}");
                         let generated = ids.len();
                         ids.truncate(64);
                         if reference.is_none() {

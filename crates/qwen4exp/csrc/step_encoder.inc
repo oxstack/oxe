@@ -243,10 +243,12 @@ struct MetalStep {
     // The pool set is shared and immutable. Keep context-specific dense
     // weights in a separate set so they can be released independently.
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    ViewBudget budget;
     id<MTLResidencySet> warmed=nil,resident=nil;
 #else
     static constexpr bool warmed=false,resident=false;
 #endif
+    bool triedResidency=false;
     bool triedAdvance=false;
     void detach() {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
@@ -254,6 +256,8 @@ struct MetalStep {
         warmed=nil;
         if(resident) [queue removeResidencySet:resident];
         resident=nil;
+        budget.release();
+        triedResidency=false;
 #endif
     }
     ~MetalStep() {
@@ -630,7 +634,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             unsigned tile=t->type==GGML_TYPE_BF16 ? group : std::min(group,4u);
             if(t->type==GGML_TYPE_Q6_K && rows==6) tile=6;
             bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
-            if(densePanel8() && rows>4 && rows<=8 &&
+            if(densePanel8() && rows>4 && rows<=8 && tile!=6 &&
                (t->type==GGML_TYPE_Q6_K || t->type==GGML_TYPE_Q8_0)) {
                 start(small ? StepOp::step_small_8 : t->type==GGML_TYPE_Q6_K ?
                       StepOp::step_mm6_8 : StepOp::step_mm8_8,{weight(t),x,y},independent);
@@ -1283,29 +1287,32 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             return v && !strcmp(v,"on");
         }();
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-        if(@available(macOS 15.0,*)) if(!s.resident) {
+        if(@available(macOS 15.0,*)) if(!s.triedResidency) {
+            s.triedResidency=true;
             WeightSet weights(dev,s.warmed);
             if(weights.set) {
-                if(!s.warmed) for(auto &l:s.layers) weights.add(l.arena);
-                for(auto &entry:s.weights) weights.add(entry.second.b);
-                if(requireKv) {
-                    for(auto &layer:s.layers) for(auto &view:layer.cache)
-                        if(view.b && !weights.add(view.b)) {
-                            fprintf(stderr,"Qwen4 Metal KV residency exceeds budget\n");
-                            [prefix waitUntilCompleted];
-                            return false;
-                        }
+                bool fits=true;
+                if(!s.warmed) for(auto &l:s.layers) fits=fits && weights.add(l.arena);
+                for(auto &entry:s.weights) fits=fits && weights.add(entry.second.b);
+                if(requireKv) for(auto &layer:s.layers) for(auto &view:layer.cache)
+                    if(view.b) fits=fits && weights.add(view.b);
+                if(fits && s.budget.claim(weights.capacity-weights.remaining,weights.capacity)) {
+                    [weights.set commit];
+                    [s.queue addResidencySet:weights.set];
+                    s.resident=weights.set;
+                } else {
+                    // Residency is a hint. Keep the tracked Metal command
+                    // and its resources intact even on a full device.
+                    fprintf(stderr,"Qwen4 Metal view budget exhausted, using tracked Metal\n");
                 }
-                [weights.set commit];
-                [s.queue addResidencySet:weights.set];
-                s.resident=weights.set;
             }
         }
 #endif
         if(requireKv && !s.resident) {
-            fprintf(stderr,"Qwen4 Metal KV residency unavailable\n");
-            [prefix waitUntilCompleted];
-            return false;
+            static std::once_flag reported;
+            std::call_once(reported,[] {
+                fprintf(stderr,"Qwen4 KV residency unavailable, retaining Metal dispatch\n");
+            });
         }
         if(!submitStep()) return false;
         double encoded=timing ? elapsed(before)-commit_ms : 0;

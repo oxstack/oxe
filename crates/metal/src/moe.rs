@@ -610,7 +610,10 @@ pub fn attach(engine: &mut Engine<'_>) -> Result<(), String> {
         Ok("0" | "off")
     );
     match install(engine, batch) {
-        Err(reason) if std::env::var_os("OXE_MINI_METAL_DECODE").is_none() => {
+        Err(reason)
+            if std::env::var_os("OXE_MINI_METAL_DECODE").is_none()
+                && std::env::var("OXE_FORBID_FALLBACK").as_deref() != Ok("1") =>
+        {
             eprintln!("MiniCPM5 Metal unavailable ({reason}), using CPU");
             Ok(())
         }

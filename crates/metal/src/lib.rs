@@ -42,6 +42,15 @@ struct Tensor {
     n: u32,
 }
 
+/// Sample process-wide Metal allocations between completed commands.
+pub fn allocated_bytes() -> usize {
+    unsafe extern "C" {
+        fn oxe_mlx_allocated_bytes() -> usize;
+    }
+    // SAFETY: the existing read-only device counter takes no arguments.
+    unsafe { oxe_mlx_allocated_bytes() }
+}
+
 /// Sustained GPU copy traffic (source plus destination) in decimal GB/s.
 pub fn copy_bandwidth_gb_s() -> Option<f64> {
     // SAFETY: No caller-owned memory crosses the FFI boundary. The probe
@@ -579,6 +588,7 @@ pub enum Mode {
     Integer,
     CpuPrefill,
     Overlap,
+    Resident320,
     Fp16Prefill,
     Fp16,
     Bf16,
@@ -601,16 +611,27 @@ pub fn speculative_prompt(
     input: Option<&[u32]>,
 ) -> Result<(), String> {
     use model::dflash::{embed_token_from_weights, DFlash2Model, ExternalLmHead};
-    let capacity = prompt_capacity(input)?;
+    let replay = mode == Mode::Resident320;
+    let count = if replay { 320 } else { 64 };
+    let mut capacity = prompt_capacity(input)?;
+    if replay {
+        let rows = input.map_or(406, <[u32]>::len);
+        capacity = (rows + count + 7).next_multiple_of(64);
+        if capacity > 4096 || std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
+            return Err(
+                "resident replay requires room for 327 rows and a separate CPU audit".into(),
+            );
+        }
+    }
     let cpus = [7, 6, 5, 4, 3, 2, 1, 0];
     let pool = sched::Pool::new(&cpus, Duration::from_micros(50)).map_err(|e| e.to_string())?;
     let model = model::load::open(path, 8, capacity, &Default::default())?;
     let mut graph = Graph::open(&model, mode == Mode::Bf16, capacity)?;
     let gpu_prefill = matches!(
         mode,
-        Mode::Integer | Mode::Fp16Prefill | Mode::Fp16 | Mode::Bf16
+        Mode::Resident320 | Mode::Integer | Mode::Fp16Prefill | Mode::Fp16 | Mode::Bf16
     );
-    let overlap = mode == Mode::Overlap;
+    let overlap = replay || mode == Mode::Overlap;
     graph.integer_prefill = mode == Mode::Integer;
     graph.matrix_verify = matches!(mode, Mode::Fp16 | Mode::Bf16);
     let embed = |tok, out: &mut [f32]| embed_token_from_weights(&model.plan, &model.ws, tok, out);
@@ -644,7 +665,7 @@ pub fn speculative_prompt(
         prompt
     };
     let mut embedding = vec![0.; 3072];
-    let mut result = Vec::with_capacity(65);
+    let mut result = Vec::with_capacity(count + 1);
     let mut cpu = Engine::with_options(
         &model.plan,
         &model.ws,
@@ -728,6 +749,7 @@ pub fn speculative_prompt(
     }
     let now = Instant::now();
     let mut rounds = 0;
+    let mut warm_bytes = None;
     let mut lookahead = Lookahead::default();
     if overlap {
         lookahead.history.extend_slice(&prompt);
@@ -735,7 +757,7 @@ pub fn speculative_prompt(
     let mut prepared: Option<usize> = None;
     let mut copies = 0;
     result.push(anchor);
-    while result.len() < 65 {
+    while result.len() <= count {
         let mut input = [anchor; 8];
         if let Some(index) = prepared {
             let guess = &lookahead.continuations[index];
@@ -762,7 +784,7 @@ pub fn speculative_prompt(
             .zip(&input[1..])
             .take_while(|(a, b)| a == b)
             .count();
-        let advance = (1 + accepted).min(65 - result.len());
+        let advance = (1 + accepted).min(count + 1 - result.len());
         result.extend_from_slice(&ids[..advance]);
         neural.queue_target_features(&features[..advance * FEATURES], pos, advance);
         neural.observe_tokens(&ids[..advance]);
@@ -798,17 +820,42 @@ pub fn speculative_prompt(
         let guess = &lookahead.continuations[advance - 1];
         prepared = (guess.len() == 8 && guess[0] == anchor).then_some(advance - 1);
         rounds += 1;
+        if replay && rounds == 1 {
+            warm_bytes = Some(allocated_bytes());
+        }
     }
     let tg = now.elapsed();
+    if replay {
+        let growth = allocated_bytes() as i64 - warm_bytes.unwrap() as i64;
+        println!("resident verify growth={growth}");
+        // Rebuild the prompt in the same allocation. A stale rejected
+        // suffix must never affect an earlier causal row.
+        let mut plain = graph.prefill(&prompt, None)?.0;
+        if plain != result[0] {
+            return Err("resident replay prefill mismatch".into());
+        }
+        let start = Instant::now();
+        for (i, &expected) in result[1..].iter().enumerate() {
+            plain = graph.run(prompt.len() + i, &[plain], None, None)?[0];
+            if plain != expected {
+                return Err(format!("resident replay mismatch at token {i}"));
+            }
+        }
+        println!(
+            "resident parity={count}/{count} plain={:.2}",
+            count as f64 / start.elapsed().as_secs_f64()
+        );
+    }
     let mut hash = Sha256::new();
     for id in &result {
         hash.update(id.to_le_bytes());
     }
     println!(
-        "PP{}={:.2} TG64={:.2} rounds={rounds} suffix_copies={copies} 65 IDs SHA256={:x}",
+        "PP{}={:.2} TG{count}={:.2} rounds={rounds} suffix_copies={copies} {} IDs SHA256={:x}",
         prompt.len(),
         prompt.len() as f64 / pp.as_secs_f64(),
-        64. / tg.as_secs_f64(),
+        count as f64 / tg.as_secs_f64(),
+        result.len(),
         hash.finalize()
     );
 

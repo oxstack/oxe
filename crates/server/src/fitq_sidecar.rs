@@ -20,6 +20,11 @@ pub fn discover(model: &Path, mode: &str) -> io::Result<Option<Arc<Folder>>> {
         "auto" | "on" => {}
         _ => return Err(invalid()),
     }
+    // A native FITQ checkpoint is already a directory. Its Metal head
+    // consumes the same switch and has no GGUF sidecar to attach.
+    if model.is_dir() {
+        return Ok(None);
+    }
     let dir = model.with_extension("fitq2");
     match dir.symlink_metadata() {
         Err(e) if mode == "auto" && e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -68,4 +73,10 @@ pub fn discover(model: &Path, mode: &str) -> io::Result<Option<Arc<Folder>>> {
         }
     }
     Ok(Some(Arc::new(folder)))
+}
+
+#[test]
+fn native_directory_has_no_gguf_overlay() {
+    assert!(discover(Path::new("."), "on").unwrap().is_none());
+    assert!(discover(Path::new("."), "invalid").is_err());
 }
