@@ -53,5 +53,23 @@ fn production_shapes() {
             }
         }
     }
-    assert_eq!(forge::counters(), [216, 216, 216, 0, 0, 0]);
+    assert_eq!(forge::counters(), [216, 216, 216, 0, 0, 0, 0]);
+    // A scheduler can split a projection into smaller ranges. Make that visible.
+    let ty = QType::Q8_0;
+    let weights = vec![0; 256 * ty.row_bytes(2048)];
+    let act = vec![0; ty.act().bytes(2048)];
+    let mut out = [f32::NAN; 256];
+    // SAFETY: complete packed panels, one activation and 256 writable outputs.
+    unsafe {
+        kernels_sys::gemv_raw(
+            ty,
+            2048,
+            out.as_mut_ptr(),
+            weights.as_ptr(),
+            act.as_ptr(),
+            256,
+        );
+    }
+    assert_eq!(out, [0.; 256]);
+    assert_eq!(forge::counters(), [216, 216, 216, 0, 0, 0, 1]);
 }

@@ -5,12 +5,13 @@ use std::sync::{
     OnceLock,
 };
 pub type Gemv = unsafe extern "C" fn(*mut f32, *const u8, *const u8, i32);
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-/// Q4_K, Q6_K, Q8_0, dense Q4, dense Q6, unsupported.
-pub fn counters() -> [u64; 6] {
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Q4_K, Q6_K, Q8_0, dense Q4, dense Q6, unsupported format/lanes,
+/// and out-of-shape attempts. Retries through another entry point count again.
+pub fn counters() -> [u64; 7] {
     std::array::from_fn(|i| COUNTS[i].load(Relaxed))
 }
-fn eligible(k: usize, n: usize) -> bool {
+fn eligible(k: usize, n: usize, rows: usize) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| match std::env::var("OXE_FORGE_KERNELS").as_deref() {
         Ok("on") => {
@@ -24,10 +25,14 @@ fn eligible(k: usize, n: usize) -> bool {
     }) {
         return false;
     }
-    matches!(
+    let admitted = matches!(
         (k, n),
         (2048, 512 | 1024 | 2048 | 4096 | 8192) | (2560, 10240)
-    )
+    );
+    if !admitted {
+        COUNTS[6].fetch_add(rows as u64, Relaxed);
+    }
+    admitted
 }
 #[cfg(forge_asm)]
 unsafe extern "C" {
@@ -100,7 +105,7 @@ pub(crate) unsafe fn run(
     a: &[*const u8],
     n: usize,
 ) -> bool {
-    if !eligible(k, n) {
+    if !eligible(k, n, y.len()) {
         return false;
     }
     #[cfg(forge_asm)]
@@ -146,7 +151,7 @@ pub(crate) unsafe fn dense(
     a: *const u8,
     y: &mut [f32],
 ) -> bool {
-    if !eligible(b * 256, y.len()) {
+    if !eligible(b * 256, y.len(), 1) {
         return false;
     }
     if bytes == 210 {
@@ -194,7 +199,11 @@ pub(crate) unsafe fn panels(
     y: &[*mut f32],
     n: usize,
 ) -> bool {
-    if !eligible(b * 256, n) || !(1..=8).contains(&a.len()) || a.len() != y.len() {
+    if !eligible(b * 256, n, a.len()) {
+        return false;
+    }
+    if !(1..=8).contains(&a.len()) || a.len() != y.len() {
+        COUNTS[5].fetch_add(a.len() as u64, Relaxed);
         return false;
     }
     type Tile =

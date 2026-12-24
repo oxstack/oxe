@@ -26,7 +26,8 @@ and prompt in four fresh processes with `OXE_FORGE_KERNELS` set to
 `off`, `on`, `on`, `off`. Snapshot `kernels_sys::forge::counters()` around
 the timed region. Require the expected row counts and zero unsupported
 rows. A scheduler that cuts N into smaller ranges may never reach an
-admitted projection. Exclude those runs from the comparison. Existing
+admitted projection. The seventh counter records attempted rows outside
+the shape table, including retries. Exclude those runs from the comparison. Existing
 unrelated paths, including other quantizations, remain available.
 
 Run from the repository root with the AArch64 cross tools available.
