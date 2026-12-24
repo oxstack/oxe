@@ -420,31 +420,34 @@ kernel void win_input(device const half *x,device half *y,constant uint4 &d,
     }
 }
 
-kernel void win_product(device const half *x,device const half *w,device half *y,
-    constant uint4 &d,uint3 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-    uint row=tile.z*4096+tile.y*32+sg/2*16,col=tile.x*32+sg%2*16;
-    simdgroup_float8x8 acc[4];
-    simdgroup_half8x8 a[2][2],b[2][2];
-    for(uint i=0;i<4;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    for(uint base=0;base<d.z;base+=16) {
-        #pragma unroll
-        for(uint load=0;load<2;load++) {
-            uint h=base+load*8;
-            for(uint i=0;i<2;i++) {
-                simdgroup_load(a[load][i],x+(row+8*i)*d.z+h,d.z);
-                simdgroup_load(b[load][i],w+(tile.z*d.z+h)*d.w+col+8*i,d.w);
-            }
+// One SIMD group owns the entire 32 by 32 tile. Each operand
+// fragment feeds four products, halving the loads versus four
+// independent 16 by 16 tiles. Preserve K order for every accumulator.
+template<bool Transpose, typename Output>
+inline void image_tile32(device const half *x,device const half *w,device Output *y,
+                         uint k,uint n,uint2 tile,uint lane) {
+    uint row=tile.y*32,col=tile.x*32;
+    simdgroup_float8x8 acc[16];
+    for(uint i=0;i<16;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint h=0;h<k;h+=8) {
+        simdgroup_half8x8 a[4],b[4];
+        for(uint j=0;j<4;j++) {
+            simdgroup_load(a[j],x+(row+j*8)*k+h,k);
+            if(Transpose) simdgroup_load(b[j],w+(col+j*8)*k+h,k,ulong2(0),true);
+            else simdgroup_load(b[j],w+h*n+col+j*8,n);
         }
-        #pragma unroll
-        for(uint use=0;use<2;use++) {
-            for(uint i=0;i<4;i++)
-                simdgroup_multiply_accumulate(acc[i],a[use][i/2],b[use][i%2],acc[i]);
-        }
+        for(uint i=0;i<16;i++)
+            simdgroup_multiply_accumulate(acc[i],a[i/4],b[i%4],acc[i]);
     }
     uint2 f=image_coords(lane);
-    for(uint i=0;i<4;i++) for(uint e=0;e<2;e++)
-        y[(row+i/2*8+f.x)*d.w+col+i%2*8+f.y+e]=half(acc[i].thread_elements()[e]);
+    for(uint i=0;i<16;i++) for(uint e=0;e<2;e++)
+        y[(row+i/4*8+f.x)*n+col+i%4*8+f.y+e]=Output(acc[i].thread_elements()[e]);
+}
+
+kernel void win_product(device const half *x,device const half *w,device half *y,
+    constant uint4 &d,uint3 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    image_tile32<false>(x+tile.z*4096*d.z,w+tile.z*d.z*d.w,y+tile.z*4096*d.w,
+                        d.z,d.w,tile.xy,lane);
 }
 
 kernel void win_output(device const half *x,constant uint &start,device half *y,
