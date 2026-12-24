@@ -9,6 +9,9 @@ pub(crate) struct HydraController {
     trials: [u32; N],
     full: bool,
     limited_rounds: u8,
+    pub capped_rounds: u64,
+    pub plain_fallbacks: u64,
+    pub reprobes: u64,
 }
 
 impl HydraController {
@@ -99,8 +102,13 @@ impl HydraController {
         self.limited_rounds += 1;
         if self.limited_rounds == 32 {
             self.limited_rounds = 0;
+            self.reprobes = self.reprobes.saturating_add(1);
             limit
         } else {
+            self.capped_rounds = self.capped_rounds.saturating_add(1);
+            if k == 0 {
+                self.plain_fallbacks = self.plain_fallbacks.saturating_add(1);
+            }
             k
         }
     }

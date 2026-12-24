@@ -708,7 +708,8 @@ fn bands<T: Send>(
     stride: usize,
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
-    let Some(team) = pool.filter(|t| t.nthreads() > 1 && data.len() / stride >= 256) else {
+    let Some(team) = pool.filter(|t| stride > 0 && t.nthreads() > 1 && data.len() / stride >= 256)
+    else {
         f(0, data);
         return;
     };
@@ -2110,7 +2111,8 @@ impl Job {
                     cpus.truncate(threads);
                     if cpus.len() > 1 {
                         stages.pool =
-                            sched::DetachedPool::new(&cpus, std::time::Duration::ZERO).ok();
+                            sched::DetachedPool::new(&cpus, std::time::Duration::from_micros(200))
+                                .ok();
                     }
                 }
                 restore(

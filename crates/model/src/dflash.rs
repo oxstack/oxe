@@ -7713,9 +7713,6 @@ impl SpecCostModel {
         has_conf_head: bool,
         fast: bool,
     ) {
-        if !fast && active <= parents.len() {
-            self.hydra.tree(&parents[..active], path);
-        }
         if !has_conf_head || path.is_empty() || active <= 1 {
             return;
         }
@@ -7780,19 +7777,6 @@ impl SpecCostModel {
         cal: f64,
         extra_draft_ms: f64,
     ) -> SelectedTree {
-        // Shared MoE callers with route telemetry have already paid for
-        // the draft. Preserve a probe edge and let the guard skip future launches.
-        let max_verify = if self.novel_ratio_obs > 0
-            && max_verify > 2
-            && !cand.raw_survivals[..cand.len.min(TREE_DP_MAX_CAND)]
-                .iter()
-                .skip(1)
-                .any(|&s| s >= 0.99)
-        {
-            1 + self.hydra.depth(self, max_verify - 1).max(1)
-        } else {
-            max_verify
-        };
         self.select_optimal_subtree_2d_with_npu(cand, max_verify, cal, extra_draft_ms, None)
     }
 
@@ -10694,6 +10678,10 @@ impl DsparkGuard {
         self.cal_plain_pending = false;
     }
 
+    fn clear_probing(&mut self) {
+        self.probing = false;
+    }
+
     fn hydra_width(cost: &mut SpecCostModel, budget: usize, bypass: bool) -> usize {
         if bypass || budget <= 1 {
             return budget;
@@ -12050,6 +12038,7 @@ impl DsparkDriver {
             adaptive || fusion || eng.relax_delta() > 0.,
         );
         if budget == 1 {
+            self.guard.clear_probing();
             self.step_plain(eng, pool, x, out);
             return;
         }
@@ -12333,6 +12322,11 @@ impl DsparkDriver {
             eng.plan.desc.n_layer,
             verify_ms,
         );
+        if !adaptive && !fusion && !fast && active <= tree.parents.len() {
+            self.cost_model
+                .hydra
+                .tree(&tree.parents[..active], &path[..commit_m]);
+        }
         self.cost_model.observe_tree_acceptance_for(
             &tree,
             &path[..commit_m],
@@ -12580,6 +12574,7 @@ impl DsparkDriver {
             adaptive || eng.relax_delta() > 0.,
         );
         if budget == 1 {
+            self.guard.clear_probing();
             self.step_plain(eng, pool, x, out);
             return;
         }
@@ -21451,6 +21446,7 @@ impl DFlash2Driver {
             adaptive || fusion || npu_ready || eng.relax_delta() > 0.,
         );
         if budget == 1 {
+            self.guard.clear_probing();
             self.step_plain(eng, pool, x, out);
             return;
         }
@@ -21989,14 +21985,20 @@ impl DFlash2Driver {
                 verify_ms,
             );
         }
+        let obs_active = if use_loop1_cascade || use_split_loop_strict {
+            n
+        } else {
+            active
+        };
+        if !adaptive && !fusion && !npu_active && !fast && obs_active <= tree.parents.len() {
+            self.cost_model
+                .hydra
+                .tree(&tree.parents[..obs_active], &orig_path[..commit_m]);
+        }
         self.cost_model.observe_tree_acceptance_for(
             &tree,
             &orig_path[..commit_m],
-            if use_loop1_cascade || use_split_loop_strict {
-                n
-            } else {
-                active
-            },
+            obs_active,
             true,
             fast,
         );

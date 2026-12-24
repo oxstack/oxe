@@ -28,15 +28,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let total = measure(&mut r, threads, |t, s| {
         show(&t.name, s);
         if t.id == oxez::Kind::BF16 as u32 {
-            bf16.raw += s.raw;
-            bf16.packed += s.packed;
-            bf16.weights += s.weights;
-            bf16.decoded += s.decoded;
+            bf16.raw = bf16.raw.saturating_add(s.raw);
+            bf16.packed = bf16.packed.saturating_add(s.packed);
+            bf16.weights = bf16.weights.saturating_add(s.weights);
+            bf16.decoded = bf16.decoded.saturating_add(s.decoded);
             bf16.elapsed += s.elapsed;
             bf16.entropy_bits += s.entropy_bits;
         }
-        tensors.raw += s.raw;
-        tensors.packed += s.packed;
+        tensors.raw = tensors.raw.saturating_add(s.raw);
+        tensors.packed = tensors.packed.saturating_add(s.packed);
     })?;
     let tensors = Stats {
         raw: tensors.raw,
