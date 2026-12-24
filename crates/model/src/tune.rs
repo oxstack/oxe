@@ -311,8 +311,8 @@ fn headroom(bytes: usize) -> Result<()> {
     Ok(())
 }
 pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize; 4]> {
-    if !cfg!(target_arch = "aarch64") {
-        return Err("CPU kernel tuning requires ARM64".into());
+    if !cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        return Err("CPU kernel tuning requires Linux ARM64".into());
     }
     if decode.is_empty() || prefill.is_empty() || decode.len().max(prefill.len()) > 128 {
         return Err("invalid tuning teams".into());
@@ -333,7 +333,19 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
     let bytes = rotation(max_llc).ok_or("rotation exceeds tuning budget")?;
     let model = gguf::Gguf::open(path)?;
     let mut hash = Sha256::new();
-    io::copy(&mut io::BufReader::new(model.file()), &mut hash)?;
+    let metadata = model.file().metadata()?;
+    hash.update(metadata.len().to_le_bytes());
+    hash.update(
+        metadata
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    io::copy(
+        &mut model.file().take(model.header.data_offset.min(1 << 20)),
+        &mut hash,
+    )?;
     let digest = hash.finalize_reset();
     hash.update(digest);
     hash.update([
@@ -443,7 +455,7 @@ pub fn overlay_eligible(path: &Path, folder: &fitq::container_v2::Folder) -> Res
     if !std::arch::is_aarch64_feature_detected!("dotprod") {
         return Ok(false);
     }
-    if !cfg!(target_arch = "aarch64") {
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         return Ok(false);
     }
     let cpu = sched::online_allowed_cpus();

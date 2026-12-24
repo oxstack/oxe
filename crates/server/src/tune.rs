@@ -19,7 +19,7 @@ pub fn tune(path: &Path) -> Result<(Pools, usize, bool), Box<dyn std::error::Err
 }
 pub fn automatic(path: &Path, cap: &mut Option<usize>) -> Pools {
     WIDTH.store(0, Ordering::Relaxed);
-    if std::env::var("OXE_AUTO_TUNE").as_deref() == Ok("auto") {
+    if std::env::var("OXE_AUTO_TUNE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("auto")) {
         match tune(path) {
             Ok((p, width, forge)) => {
                 *cap = Some(width);

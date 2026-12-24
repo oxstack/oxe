@@ -31,20 +31,58 @@ fn read(path: &Path, max: u64) -> Result<String> {
 }
 pub fn load(dir: &Path) -> Result<Tokenizer> {
     const N: usize = 248320;
-    let ranks = read(&dir.join("tiktoken.model"), 8 << 20)?;
-    let cfg: serde_json::Value =
-        serde_json::from_str(&read(&dir.join("tokenizer_config.json"), 1 << 20)?)?;
     let map = tokenizer::unicode::byte_to_cpt_table();
+    let mut words = Vec::with_capacity(248044);
+    let cfg: serde_json::Value = if dir.join("tiktoken.model").try_exists()? {
+        let ranks = read(&dir.join("tiktoken.model"), 8 << 20)?;
+        for (i, line) in ranks.lines().enumerate() {
+            let (b, id) = line.split_once(' ').ok_or_else(invalid)?;
+            if i >= 248044 || id.parse::<usize>().ok() != Some(i) || b.len() > 1024 {
+                return Err(invalid());
+            }
+            let bytes = STANDARD.decode(b).map_err(Error::other)?;
+            words.push(bytes.iter().map(|&b| map[b as usize]).collect::<String>());
+        }
+        serde_json::from_str(&read(&dir.join("tokenizer_config.json"), 1 << 20)?)?
+    } else {
+        // Qwen4 byte-level BPE exports use the same rank IDs. Rebuild
+        // native splits below rather than applying a generic HF pre-tokenizer.
+        let json: serde_json::Value =
+            serde_json::from_str(&read(&dir.join("tokenizer.json"), 64 << 20)?)?;
+        let model = &json["model"];
+        let vocab = model["vocab"].as_object().ok_or_else(invalid)?;
+        if model["type"] != "BPE" || vocab.len() != 248044 {
+            return Err(invalid());
+        }
+        let alphabet: HashSet<_> = map.iter().copied().collect();
+        words.resize(vocab.len(), String::new());
+        for (word, id) in vocab {
+            let i = id.as_u64().filter(|&i| i < 248044).ok_or_else(invalid)? as usize;
+            if !words[i].is_empty()
+                || word.is_empty()
+                || word.len() > 1536
+                || !word.chars().all(|c| alphabet.contains(&c))
+            {
+                return Err(invalid());
+            }
+            words[i].clone_from(word);
+        }
+        let mut decoder = serde_json::Map::new();
+        for entry in json["added_tokens"].as_array().ok_or_else(invalid)? {
+            let id = entry["id"]
+                .as_u64()
+                .filter(|i| (248044..N as u64).contains(i))
+                .ok_or_else(invalid)?;
+            if decoder.insert(id.to_string(), entry.clone()).is_some() {
+                return Err(invalid());
+            }
+        }
+        serde_json::json!({"added_tokens_decoder":decoder})
+    };
     let mut tokens = Vec::with_capacity(N);
     let mut seen = HashSet::with_capacity(N);
     let mut merges = Vec::new();
-    for (i, line) in ranks.lines().enumerate() {
-        let (b, id) = line.split_once(' ').ok_or_else(invalid)?;
-        if i >= 248044 || id.parse::<usize>().ok() != Some(i) || b.len() > 1024 {
-            return Err(invalid());
-        }
-        let bytes = STANDARD.decode(b).map_err(Error::other)?;
-        let word: String = bytes.iter().map(|&b| map[b as usize]).collect();
+    for word in words {
         // tiktoken scores a pair by the concatenated byte string's rank.
         // Preserve rank order across all valid splits of that string.
         for (j, _) in word.char_indices().skip(1) {
@@ -111,4 +149,40 @@ pub fn load(dir: &Path) -> Result<Tokenizer> {
         ("tokenizer.chat_template".into(), Meta::Str(CHAT.into())),
     ]);
     Tokenizer::from_metadata(&md).map_err(Error::other)
+}
+
+#[test]
+fn standalone_json_ranks() -> Result<()> {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir()?;
+    let source = dir.path();
+    // A complete byte alphabet and synthetic rank IDs exercise the native
+    // tokenizer without using checkpoint files or loading inference weights.
+    let alphabet = tokenizer::unicode::byte_to_cpt_table();
+    let mut vocab = serde_json::Map::new();
+    for (i, c) in alphabet.iter().enumerate() {
+        vocab.insert(c.to_string(), json!(i));
+    }
+    for i in 256..248044 {
+        vocab.insert(format!("x{i}"), json!(i));
+    }
+    let specials = [
+        (248044, "<|endoftext|>"),
+        (248045, "<|im_start|>"),
+        (248046, "<|im_end|>"),
+        (248068, "<think>"),
+        (248069, "</think>"),
+    ]
+    .map(|(id, content)| json!({"id":id,"content":content,"special":true}));
+    let mut tokenizer = json!({"model":{"type":"BPE"},"added_tokens":specials});
+    tokenizer["model"]["vocab"] = Value::Object(vocab);
+    std::fs::write(
+        source.join("tokenizer.json"),
+        serde_json::to_vec(&tokenizer)?,
+    )?;
+    drop(tokenizer);
+    std::fs::write(source.join("tokenizer_config.json"), "{}")?;
+    let tok = load(source)?;
+    assert_eq!(tok.token_id("</think>"), Some(248069));
+    Ok(())
 }

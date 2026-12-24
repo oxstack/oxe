@@ -143,9 +143,15 @@ impl OxeArcadeView {
                                 && oxe_control::settings::TERMINALS.contains(i)
                         })
                         .map(|(i, name)| {
-                            key(p, *name, self.settings.terminal == i, cx, move |v, _, _| {
-                                let _ = v.save(|s| s.terminal = i);
-                            })
+                            key(
+                                p,
+                                *name,
+                                self.settings.terminal == i,
+                                cx,
+                                move |v, _, cx| {
+                                    v.save(cx, |s| s.terminal = i, |_, _| {});
+                                },
+                            )
                         }),
                 ),
             )
@@ -162,9 +168,15 @@ impl OxeArcadeView {
                 on,
                 cx,
                 move |v, _, cx| {
-                    if v.save(|s| (switch.write)(s, !on)).is_ok() && switch.reload {
-                        v.apply_server_settings(cx);
-                    }
+                    v.save(
+                        cx,
+                        |s| (switch.write)(s, !on),
+                        move |v, cx| {
+                            if switch.reload {
+                                v.apply_server_settings(cx);
+                            }
+                        },
+                    );
                 },
             ))
             .child(explanation(p, switch.info))
@@ -202,9 +214,11 @@ impl OxeArcadeView {
                 self.settings.online_distill == choice,
                 cx,
                 move |v, _, cx| {
-                    if v.save(|s| s.online_distill = choice).is_ok() {
-                        v.apply_server_settings(cx);
-                    }
+                    v.save(
+                        cx,
+                        |s| s.online_distill = choice,
+                        Self::apply_server_settings,
+                    );
                 },
             )
         }));
@@ -239,7 +253,7 @@ impl OxeArcadeView {
                 cx,
                 move |v, _, cx| match updater::save_channel(dev) {
                     Ok(()) => {
-                        v.sync_desktop();
+                        v.sync_desktop(cx);
                         v.check_updates(cx);
                     }
                     Err(e) => v.note = e.to_string(),
@@ -268,7 +282,7 @@ impl OxeArcadeView {
             }))
             .children((!d.checking).then(|| {
                 key(p, "Check for updates", false, cx, |v, _, cx| {
-                    v.sync_desktop();
+                    v.sync_desktop(cx);
                     v.check_updates(cx)
                 })
             }))
@@ -313,10 +327,8 @@ impl OxeArcadeView {
                     .enumerate()
                     .filter(|(i, _)| oxe_control::settings::THEMES.contains(i))
                     .map(|(i, name)| {
-                        key(p, *name, i == self.settings.theme, cx, move |v, _, _| {
-                            if v.save(|s| s.theme = i).is_ok() {
-                                v.p = v.settings.palette();
-                            }
+                        key(p, *name, i == self.settings.theme, cx, move |v, _, cx| {
+                            v.save(cx, |s| s.theme = i, |v, _| v.p = v.settings.palette());
                         })
                     }),
             )
@@ -331,28 +343,34 @@ impl OxeArcadeView {
                 true,
                 cx,
                 |v, _, cx| {
-                    if v.busy.is_some() {
+                    if v.busy.is_some() || v.transfer.as_ref().is_some_and(ActivePull::active) {
                         v.note = "Wait for the current job to finish.".into();
                         return;
                     }
                     match client::endpoint(&v.endpoint.read(cx).value()) {
                         Ok(url) => {
                             let changed = v.settings.endpoint != url;
-                            if v.save(|s| s.endpoint = url).is_err() {
-                                return;
-                            }
-                            if changed {
-                                v.events = None;
-                                v.clear_chat();
-                                v.snapshot = None;
-                                v.advertise = None;
-                                v.model.clear();
-                                v.image_result = None;
-                                v.studio_state = Studio::default();
-                                v.png = None
-                            }
-                            v.overlay = None;
-                            v.refresh(cx)
+                            v.save(
+                                cx,
+                                |s| s.endpoint = url,
+                                move |v, cx| {
+                                    if changed {
+                                        v.reset_composer = true;
+                                        v.render_info.clear();
+                                        v.seed = None;
+                                        v.events = None;
+                                        v.clear_chat();
+                                        v.snapshot = None;
+                                        v.advertise = None;
+                                        v.model.clear();
+                                        v.image_result = None;
+                                        v.studio_state = Studio::default();
+                                        v.png = None
+                                    }
+                                    v.overlay = None;
+                                    v.refresh(cx)
+                                },
+                            );
                         }
                         Err(e) => v.note = e.to_string(),
                     }
@@ -367,8 +385,41 @@ impl OxeArcadeView {
         }
     }
 
-    pub(crate) fn save(&mut self, edit: impl FnOnce(&mut Settings)) -> std::io::Result<()> {
-        commit_settings(&mut self.settings, edit, preferences::save)
-            .inspect_err(|e| self.note = e.to_string())
+    pub(crate) fn save(
+        &mut self,
+        cx: &mut Cx,
+        edit: impl FnOnce(&mut Settings),
+        done: impl FnOnce(&mut Self, &mut Cx) + 'static,
+    ) {
+        if self.saving {
+            self.note = "Saving settings. Try again shortly.".into();
+            return;
+        }
+        self.saving = true;
+        let mut previous = self.settings.clone();
+        let mut next = previous.clone();
+        edit(&mut next);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    commit_settings(&mut previous, |s| *s = next, preferences::save)
+                        .map(|()| previous)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.saving = false;
+                match result {
+                    Ok(mut next) => {
+                        next.dev = v.settings.dev;
+                        v.settings = next;
+                        done(v, cx);
+                    }
+                    Err(e) => v.note = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

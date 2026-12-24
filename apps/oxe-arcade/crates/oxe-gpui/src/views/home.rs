@@ -133,8 +133,8 @@ impl OxeArcadeView {
                         .child(key(p, "Enable at login", true, cx, |v, _, cx| {
                             v.toggle_login(Item::Engine, cx)
                         }))
-                        .child(key(p, "Dismiss", false, cx, |v, _, _| {
-                            let _ = v.save(|s| s.login_hint_dismissed = true);
+                        .child(key(p, "Dismiss", false, cx, |v, _, cx| {
+                            v.save(cx, |s| s.login_hint_dismissed = true, |_, _| {});
                         })),
                 );
             }

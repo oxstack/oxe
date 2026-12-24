@@ -456,6 +456,13 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                 _ => base,
             };
             let separate = chat && (mode == "1m" || launch != base);
+            let child = if separate && alias == *id {
+                format!("{id}:profile-{mode}")
+            } else if separate {
+                alias.clone()
+            } else {
+                id.clone()
+            };
             if separate {
                 let mut sister = m.clone();
                 sister.long_ctx_1m = false;
@@ -467,14 +474,17 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                 sister.fast_mode = false;
                 sister.turbo_mode = false;
                 configure(&mut sister, launch, &hw)?;
-                sisters.push((alias.clone(), sister));
+                if alias == *id {
+                    sister.strict_profile.alias = Some(alias.clone());
+                }
+                sisters.push((child.clone(), sister));
                 match mode {
                     "fast" => m.fast_profile.enabled = Some(false),
                     "turbo" => m.turbo_profile.enabled = Some(false),
                     _ => (),
                 }
             }
-            let child = if separate { alias.clone() } else { id.clone() };
+
             routes.push(Route {
                 alias,
                 base: id.clone(),

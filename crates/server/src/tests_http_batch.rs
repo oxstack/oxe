@@ -596,6 +596,10 @@ fn schema_aliases_strict_precedence_and_metrics() {
         let result: Value =
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(result["timings"]["mode"], "strict", "{response}");
+        if path == "/v1/completions" {
+            assert_eq!(result["object"], "text_completion");
+            assert!(result["choices"][0]["text"].is_string());
+        }
     }
     let _locked = st.lock_worker();
     let metrics = send("GET", "/metrics", "");

@@ -543,11 +543,7 @@ async fn answer<E: Engine>(
     } else if method == "POST"
         && matches!(
             path.as_str(),
-            "/v1/chat/completions"
-                | "/chat/completions"
-                | "/completion"
-                | "/completions"
-                | "/v1/completions"
+            "/v1/chat/completions" | "/chat/completions" | "/completion" | "/completions"
         )
         && schema_request(&body)
     {
@@ -1042,10 +1038,13 @@ async fn try_handle_json_schema_request<E: Engine>(
         let want_logprobs = gp.n_probs > 0;
         let probs_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let probs_sent2 = probs_sent.clone();
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes = sent.clone();
         let res = run_structured_blocking(st, work.clone(), prompt, gp.clone(), move |part| {
             if part.text.is_empty() && part.probs.is_empty() {
                 return true;
             }
+            bytes.fetch_add(part.text.len(), std::sync::atomic::Ordering::Relaxed);
             probs_sent2.fetch_add(part.probs.len(), std::sync::atomic::Ordering::Relaxed);
             let frame = if is_chat {
                 if want_logprobs && !part.probs.is_empty() {
@@ -1077,6 +1076,29 @@ async fn try_handle_json_schema_request<E: Engine>(
                 let sent_n = probs_sent
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .min(r.probs.len());
+                let tail = r
+                    .text
+                    .get(sent.load(std::sync::atomic::Ordering::Relaxed)..)
+                    .unwrap_or_default();
+                if !tail.is_empty() {
+                    let delta = if is_chat {
+                        fast_sse.sse_text_delta("", tail)
+                    } else {
+                        crate::api::sse(&crate::api::completion_partial(
+                            tail,
+                            r.n_decoded,
+                            n_prompt,
+                            &[],
+                            post,
+                        ))
+                    };
+                    if !matches!(
+                        tokio::time::timeout(stall, tx.send(delta)).await,
+                        Ok(Ok(()))
+                    ) {
+                        return;
+                    }
+                }
                 let final_frame = if is_chat {
                     let mut fin = crate::api::chat_chunk(
                         &meta,

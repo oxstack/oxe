@@ -122,6 +122,42 @@ fn joined_logprobs(chunks: &[Json]) -> Json {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn health_is_unavailable_during_drain() {
+    let st = srv(false, &[REPLY; 3], None);
+    st.shutting_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for path in ["/health", "/v1/health"] {
+        assert!(matches!(
+            crate::service::handle(st.clone(), "GET", path, "", &[]).await,
+            Reply::Json(503, _)
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_legacy_stream_matches_whole_reply() {
+    let body = legacy(
+        json!({"max_tokens":16,"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{},"additionalProperties":false}}}}),
+    );
+    let st = srv(false, &[REPLY; 3], None);
+    let (code, full) = call(&st, "/v1/completions", body.clone()).await;
+    assert_eq!(code, 200, "{full}");
+    assert_eq!(full["object"], "text_completion");
+    assert_eq!(full["choices"][0]["text"], "{}");
+    let st = srv(false, &[REPLY; 3], None);
+    let frames = frames(&st, "/v1/completions", merged(body, json!({"stream":true}))).await;
+    assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
+    let rows = chunks(&frames);
+    assert!(rows.iter().all(|c| c["object"] == "text_completion"));
+    assert_eq!(
+        rows.iter()
+            .map(|c| c["choices"][0]["text"].as_str().unwrap())
+            .collect::<String>(),
+        "{}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn legacy_reply_has_the_text_completion_shape() {
     let st = srv(false, &[REPLY; 3], None);
     let (c, r) = call(&st, "/v1/completions", legacy(json!({"max_tokens": 4}))).await;

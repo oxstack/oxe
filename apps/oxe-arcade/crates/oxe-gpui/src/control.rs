@@ -56,6 +56,7 @@ pub fn subscribe(addr: SocketAddr) -> Subscription {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
+            .enable_time()
             .build();
         match runtime {
             Ok(rt) => rt.block_on(futures_lite::future::race(
@@ -63,8 +64,19 @@ pub fn subscribe(addr: SocketAddr) -> Subscription {
                     let _ = stop.recv().await;
                 },
                 async {
-                    if let Err(e) = listen(addr, &tx).await {
-                        let _ = tx.send(Update::Disconnected(e.to_string())).await;
+                    let mut delay = std::time::Duration::from_millis(250);
+                    loop {
+                        let start = std::time::Instant::now();
+                        if let Err(e) = listen(addr, &tx).await
+                            && tx.send(Update::Disconnected(e.to_string())).await.is_err()
+                        {
+                            break;
+                        }
+                        if start.elapsed().as_secs() >= 10 {
+                            delay = std::time::Duration::from_millis(250);
+                        }
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(8));
                     }
                 },
             )),
@@ -83,7 +95,11 @@ async fn listen(addr: SocketAddr, tx: &Sender<Update>) -> Result<()> {
     let socket = tokio::net::TcpStream::connect(addr).await?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(socket)).await?;
     tokio::spawn(connection);
-    let req = Request::builder()
+    let mut req = Request::builder();
+    if let Some(auth) = crate::client::local_auth(&format!("http://{addr}"))? {
+        req = req.header("Authorization", auth);
+    }
+    let req = req
         .uri("/_control/v1/events")
         .header("Host", addr.to_string())
         .header("Accept", "text/event-stream")
@@ -174,6 +190,35 @@ fn dropping_subscription_closes_idle_stream() {
         .unwrap();
     assert!(matches!(sub.updates.recv_blocking(), Ok(Update::Jobs(_))));
     assert!(matches!(sub.updates.recv_blocking(), Ok(Update::Catalog)));
+    // A normal EOF should reconnect and deliver a fresh snapshot.
+    drop(stream);
+    assert!(matches!(
+        sub.updates.recv_blocking(),
+        Ok(Update::Disconnected(_))
+    ));
+    socket.set_nonblocking(true).unwrap();
+    let start = std::time::Instant::now();
+    let mut stream = loop {
+        if let Ok((s, _)) = socket.accept() {
+            break s;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    request.clear();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        request.push(byte[0]);
+    }
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: snapshot\ndata: {}\n\n").unwrap();
+    assert!(matches!(
+        sub.updates.recv_blocking(),
+        Ok(Update::Snapshot(..))
+    ));
     drop(sub);
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
 }
