@@ -10243,6 +10243,11 @@ impl<'a> Engine<'a> {
             }
             ctx.barrier();
         } else {
+            // Count once per failed wave, including non-finite output that
+            // passes RPC status checks. Planned CPU experts are independent.
+            if tid == 0 {
+                npu.record_moe_cpu_retry();
+            }
             if launched && rollback {
                 // SAFETY: same ownership as the snapshot. Join before reusing g.
                 unsafe { pf.x.s(range.clone()).copy_from_slice(pf.g.s(range)) };
@@ -17391,6 +17396,7 @@ mod tests {
                 );
             });
             assert_eq!(pf.npu_moe_unpack_err[0].load(Acquire), poison);
+            assert_eq!(npu.stats().moe_cpu_retries, u64::from(poison));
             // SAFETY: team joined. The retry leaves prior sums for final reduction.
             let x = unsafe { pf.x.s(0..16 * 256) };
             assert!(x.iter().all(|&v| v == if poison { 3.0 } else { 4.0 }));

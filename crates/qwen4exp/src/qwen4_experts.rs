@@ -9734,12 +9734,24 @@ fn streaming_hmx_prefix(
     }
 }
 
+/// Include both scheduling modes in persisted NPU arithmetic identities.
+/// A numeric override applies to both, whereas `stable` pins each separately.
+#[cfg(feature = "npu-prefill")]
+pub fn moe_split_identity(setting: Option<&str>, nth: usize) -> String {
+    format!(
+        "{}/{}",
+        resolve_moe_pct(setting, true, nth),
+        resolve_moe_pct(setting, false, nth)
+    )
+}
+
 #[cfg(feature = "npu-prefill")]
 #[inline]
 fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, nth: usize) -> usize {
-    // Balanced hybrid overlap defaults so 8-core Oryon `PREP_STEAL` & `TAIL` run concurrently
-    // with Hexagon HMX instead of sitting idle. `OXE_NPU_MOE_PCT` (`1..=100`) overrides cleanly.
-    let default_pct = match (overlap, nth <= 8) {
+    // HMX and CPU experts use different arithmetic. Preserve the original
+    // targets unless the caller explicitly requests the eight-worker policy.
+    let fixed = env_val.map(str::trim) == Some("stable");
+    let default_pct = match (overlap, fixed || nth <= 8) {
         (true, true) => 86,
         (true, false) => 80,
         (false, true) => 72,
@@ -14768,7 +14780,7 @@ mod tests {
 
     #[cfg(feature = "npu-prefill")]
     #[test]
-    fn plan_moe_waves_overlap_92_82_deterministic_and_min_np4() {
+    fn plan_moe_waves_checks_hmx_membership_across_widths_and_residency() {
         let gk = oxn::MOE_KIND_LUT4_IQ4_XS;
         let dk = oxn::MOE_KIND_LUT4_IQ4_XS;
         let gate_bytes = oxn::moe_matrix_bytes(gk, FF_EXP as u32, N_EMBD as u32);
@@ -14802,8 +14814,7 @@ mod tests {
 
         // 20 experts x 20 tokens (= 400 pairs) + 5 tiny experts x 2 tokens (= 10 pairs, np < 4).
         // Total pairs = 410.
-        // overlap=true, nth=8 (86% -> target 352): ceil(352/20) = 18 eligible experts (never touches np < 4!).
-        // overlap=true, nth=12 (80% -> target 328): ceil(328/20) = 17 eligible experts (never touches np < 4!).
+        // 86% selects the first 18 experts. The wide default of 80% selects 17.
         let mut pairs: Vec<Vec<(u32, u32)>> = (0..20)
             .map(|e| (0..20u32).map(|t| (t, (e % TOP_K) as u32)).collect())
             .collect();
@@ -14811,7 +14822,11 @@ mod tests {
             pairs.push((0..2u32).map(|t| (t, (e % TOP_K) as u32)).collect());
         }
 
-        // Verify balanced defaults (86, 80, 72, 60) and OXE_NPU_MOE_PCT override helper.
+        // The compatibility default and fixed policy must have distinct
+        // identities exactly when their arithmetic differs.
+        assert_eq!(moe_split_identity(None, 8), "86/72");
+        assert_eq!(moe_split_identity(None, 12), "80/60");
+        assert_eq!(moe_split_identity(Some("75"), 12), "75/75");
         assert_eq!(resolve_moe_pct(None, true, 8), 86);
         assert_eq!(resolve_moe_pct(None, true, 12), 80);
         assert_eq!(resolve_moe_pct(None, false, 8), 72);
@@ -14821,7 +14836,13 @@ mod tests {
         assert_eq!(resolve_moe_pct(Some("150"), false, 12), 100);
         assert_eq!(resolve_moe_pct(Some("bad"), true, 8), 86);
 
-        for (nth, want_n) in [(8usize, 18usize), (12usize, 17usize)] {
+        for nth in [4, 6, 8, 9, 10, 11, 12] {
+            let fixed = Some("stable");
+            assert_eq!(moe_split_identity(fixed, nth), "86/72");
+            let mut ids: Vec<_> = (0..25).rev().collect();
+            let count =
+                streaming_hmx_prefix(&mut ids, &pairs, resolve_moe_pct(fixed, true, nth), 25);
+            assert_eq!(&ids[..count], &(0..18).collect::<Vec<_>>());
             let w_zc = plan_moe_waves(
                 &pairs,
                 &entries_zc,
@@ -14846,17 +14867,15 @@ mod tests {
                 true,
                 true,
             );
-            let n_zc: usize = w_zc.iter().map(|w| w.x_offs.len()).sum();
-            let n_no: usize = w_no.iter().map(|w| w.x_offs.len()).sum();
-            assert_eq!(n_zc, want_n, "nth={nth} overlap pct mismatch");
-            assert_eq!(
-                n_zc, n_no,
-                "nth={nth} HMX membership must not depend on is_npu_zero_copy()"
-            );
-            assert!(
-                n_zc <= 20,
-                "experts with np < 4 must never be dispatched to HMX"
-            );
+            for waves in [w_zc, w_no] {
+                let mut locals: Vec<_> = waves
+                    .iter()
+                    .flat_map(|w| w.locals.iter().copied())
+                    .collect();
+                locals.sort_unstable();
+                let expected = if nth <= 8 { 18 } else { 17 };
+                assert_eq!(locals, (0..expected).collect::<Vec<_>>(), "nth={nth}");
+            }
         }
     }
 
