@@ -1071,7 +1071,15 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             // Keep strict, protected copies and prompt passes on their original route.
             static const bool fixedK=[] {
                 auto v=std::getenv("OXE_METAL_QWEN_FIXED_K");
-                return v && !strcmp(v,"on");
+                return [](const char *v) {
+                if (!v) return false;
+                auto space=[](char c){ return c==' ' || (c>='\t' && c<='\r'); };
+                while (space(*v)) ++v;
+                if ((*v!='o' && *v!='O') || (v[1]!='n' && v[1]!='N')) return false;
+                v+=2;
+                while (space(*v)) ++v;
+                return !*v;
+            }(v);
             }();
             const bool capped=fixedK && rows<=16 && in.tau>0 && (in.minK==6 || in.minK==4);
             const unsigned cap=capped && interior && i>=3 && i<38 ? in.minK : 0;

@@ -116,7 +116,7 @@ fn admission(
     hidden: usize,
     vocab: usize,
 ) -> Result<Budget> {
-    let requested = match setting {
+    let requested = match setting.trim().to_ascii_lowercase().as_str() {
         "auto" => MAX,
         s => s
             .parse::<usize>()

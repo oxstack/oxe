@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #include <initializer_list>
 #include <chrono>
+#include <cstring>
 #include <unistd.h>
 #include "profile.h"
 #include "layer_stream.h"
@@ -45,9 +46,14 @@ struct MiniProgram {
         }
         if (narrow) {
             auto v=std::getenv("OXE_MINI_METAL_PANEL8");
-            if (v && !strcmp(v,"1")) panelWidth=8;
+            auto one=[](const char *s) {
+                if (!s) return false;
+                s+=strspn(s," \t\r\n\v\f");
+                return *s=='1' && !s[1+strspn(s+1," \t\r\n\v\f")];
+            };
+            if (one(v)) panelWidth=8;
             auto spans=std::getenv("OXE_MINI_METAL_SPANS");
-            multi=spans && !strcmp(spans,"1");
+            multi=one(spans);
             options.preprocessorMacros=@{@"MINI_PANEL": @(panelWidth), @"MINI_SPANS": @(unsigned(multi))};
         }
         NSError *error = nil;
@@ -212,7 +218,15 @@ extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, siz
         auto session=new MiniMetalSession{};
         session->flash=flash;
         const char *prune=std::getenv("OXE_MINI_METAL_PRUNE");
-        session->prune=prune && !strcmp(prune,"on");
+        session->prune=[](const char *v) {
+                if (!v) return false;
+                auto space=[](char c){ return c==' ' || (c>='\t' && c<='\r'); };
+                while (space(*v)) ++v;
+                if ((*v!='o' && *v!='O') || (v[1]!='n' && v[1]!='N')) return false;
+                v+=2;
+                while (space(*v)) ++v;
+                return !*v;
+            }(prune);
         session->unretained=unretained;
         session->program=&program;
         session->queue=[program.device newCommandQueue];

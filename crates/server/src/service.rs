@@ -121,6 +121,7 @@ pub struct Config {
 
 pub struct State<E: Engine> {
     pub fitq2: Option<Arc<fitq::container_v2::Folder>>,
+    pub(crate) metrics: crate::metrics::Metrics,
     pub prompt_cache: bool,
     pub cfg: Config,
     safetensors: bool,
@@ -330,6 +331,7 @@ impl<E: Engine> State<E> {
         }
         Ok(State {
             fitq2,
+            metrics: crate::metrics::Metrics::new(worker.engine.kv_row_bytes()),
             prompt_cache: true,
             safetensors: std::path::Path::new(&cfg.model_path).is_dir(),
             diag,
@@ -465,6 +467,14 @@ impl<E: Engine> State<E> {
         })
     }
 
+    fn speculative_enabled(&self) -> bool {
+        self.speculative["active"]
+            .as_str()
+            .is_some_and(|s| s != "none")
+    }
+    pub(crate) fn enter_slot(&self, gp: &GenParams) -> Option<crate::metrics::Lease> {
+        self.metrics.enter(gp, self.speculative_enabled())
+    }
     /// Count a long holder of the worker (see [`State::work`]) until the guard drops.
     pub fn begin_work(&self) -> WorkGuard {
         self.work.fetch_add(1, Ordering::SeqCst);
@@ -504,7 +514,11 @@ impl<E: Engine> State<E> {
     /// Resolve per-request `(fast_mode, echoed_model)` from `body["model"]`, `body["oxe_mode"]`,
     /// `body["oxe_fast"]`, `body["service_tier"]`, and the `X-Oxe-Mode` HTTP header
     /// (`fast` | `turbo` | `strict`).
-    fn resolve_request_mode(&self, body: &Json, header_mode: Option<&str>) -> (FastMode, String) {
+    pub(crate) fn resolve_request_mode(
+        &self,
+        body: &Json,
+        header_mode: Option<&str>,
+    ) -> (FastMode, String) {
         let req_model = body.get("model").and_then(Json::as_str);
         let matched_turbo_alias = self
             .active_turbo_alias()
@@ -539,7 +553,9 @@ impl<E: Engine> State<E> {
             || service_tier_fast
             || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"))
             || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"));
-        let fast_mode = if is_turbo {
+        let fast_mode = if explicit_strict {
+            FastMode::Strict
+        } else if is_turbo {
             FastMode::Turbo(FastConfig::default_turbo())
         } else if is_fast {
             FastMode::NearLossless(FastConfig::default_near_lossless())
@@ -695,7 +711,11 @@ impl<E: Engine> State<E> {
 
     /// Tokenize a `/completion` prompt: string, token array, or mixed array (first string
     /// part gets add_special).
-    fn tokenize_prompt(&self, p: &Json, add_special: bool) -> Result<Vec<Token>, String> {
+    pub(crate) fn tokenize_prompt(
+        &self,
+        p: &Json,
+        add_special: bool,
+    ) -> Result<Vec<Token>, String> {
         match p {
             Json::String(s) => Ok(self.tok.encode(s, add_special, true)),
             Json::Array(a) => {
@@ -1035,6 +1055,24 @@ impl<E: Engine> State<E> {
             .then(|| prompt.len() - t.len())
     }
 
+    pub(crate) fn structured_prompt(
+        &self,
+        b: &Json,
+        gp: &mut GenParams,
+    ) -> Result<(Vec<Token>, String), Reply> {
+        let pc = prepare_chat(self, b)?;
+        let rendered = self.render(&pc, !gp.ephemeral);
+        self.check_tokens(&rendered.tokens).map_err(bad)?;
+        if gp.snap_keep {
+            gp.snap_at = self.snapshot_point(
+                &rendered.tokens,
+                &pc.applied.generation_prompt,
+                pc.inputs.add_generation_prompt,
+            );
+        }
+        Ok((rendered.tokens, pc.applied.prompt))
+    }
+
     /// v0.2.0 H4: the END OF THE LAST MESSAGE in a fed chat prompt, as a token position: the prompt
     /// without the generation prompt the template appends after the last message (the assistant
     /// opener, with `<think>\n` or an empty think block depending on thinking). This is where any
@@ -1139,7 +1177,7 @@ impl<E: Engine> State<E> {
         }
     }
 
-    fn check_tokens(&self, toks: &[Token]) -> Result<(), String> {
+    pub(crate) fn check_tokens(&self, toks: &[Token]) -> Result<(), String> {
         if let Some(t) = toks.iter().find(|&&t| t as usize >= self.n_vocab) {
             return Err(format!("token id {t} out of vocab"));
         }
@@ -1331,7 +1369,7 @@ pub(crate) enum Tenant {
 }
 
 impl Tenant {
-    fn scope<E: Engine>(
+    pub(crate) fn scope<E: Engine>(
         self,
         st: &State<E>,
         session: Option<&str>,
@@ -1465,10 +1503,14 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     api::error_json(501, "This server does not support slots endpoint."),
                 );
             }
-            let busy = st.worker.try_lock().is_err();
+            let count = if st.uses_native_batch() {
+                st.batch.max_seqs()
+            } else {
+                1
+            };
             Reply::Json(
                 200,
-                json!([{"id": 0, "n_ctx": st.n_ctx, "speculative": false, "is_processing": busy}]),
+                st.metrics.slots(count, st.n_ctx, st.speculative_enabled()),
             )
         }
         ("POST", p) if p.starts_with("/slots") => {
@@ -1747,6 +1789,11 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     // Codex P2/P3 review 1: purge the session from every tier, keep what others need
                     let sid = b.get("session").and_then(Json::as_str).ok_or((400, "session scope needs a session id".to_string()))?.to_string();
                     let (freed, ram, legacy, hint) = purge_session(w, &sid)?;
+                    // A session may have populated the default or hinted workspace.
+                    w.engine.clear_cow_scope(&|key| key == sid || match &hint {
+                        Some(h) => crate::state_store::hint_hash(key) == *h,
+                        None => key == crate::workspace_sam::DEFAULT_SCOPE_KEY,
+                    });
                     let s = w.states.as_ref().unwrap();
                     // the echo records of its hint go when no fork of it (same hint) is left
                     let echo_n = match &hint {
@@ -1774,6 +1821,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     let h = crate::state_store::hint_hash(hint);
                     // a session another hint also owns (continued or absorbed across hints) is kept:
                     // only this hint's ownership goes (Manifest::owners)
+                    w.engine.clear_cow_scope(&|key| key == hint);
                     let sids = w.states.as_ref().unwrap().sessions_with_hint(&h);
                     let (mut freed, mut ram, mut legacy, mut purged, mut released) = (0u64, 0usize, 0usize, 0usize, 0usize);
                     for sid in &sids {
@@ -1813,6 +1861,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     // legacy disk stores' entries of this engine (Codex P2/P3 review 3)
                     w.cache.reset(&mut w.engine);
                     let _ = w.cache.drain_parked();
+                    w.engine.clear_cow_pool();
                     w.live_blocks.clear();
                     w.preloaded = None;
                     echo.clear();
@@ -2128,6 +2177,7 @@ pub(crate) async fn run_choices<E: Engine>(
         }
         register_running(&st.running, &st.shutting_down, flag)?;
         let _running = ClearRunning(&st.running);
+        let _slot = st.enter_slot(&gp);
         gp.queue_ms = crate::generate::ms_since(queued);
         let enabled =
             !std::env::var("OXE_QUANTUM_FORK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
@@ -2186,7 +2236,7 @@ pub(crate) async fn run_choices<E: Engine>(
 }
 
 /// Only completed non-streaming requests can bypass the worker.
-async fn run_final<E: Engine>(
+pub(crate) async fn run_final<E: Engine>(
     st: &Arc<State<E>>,
     prompt: Vec<Token>,
     gp: GenParams,
@@ -2205,7 +2255,12 @@ async fn run_final<E: Engine>(
         }
         miss = Some((memo, epoch, key));
     }
-    let result = run_blocking(st.clone(), Arc::new(st.begin_work()), prompt, gp, |_| true).await?;
+    let work = Arc::new(st.begin_work());
+    let result = if gp.json_schema.is_some() {
+        crate::http::run_structured_blocking(st.clone(), work, prompt, gp, |_| true).await?
+    } else {
+        run_blocking(st.clone(), work, prompt, gp, |_| true).await?
+    };
     if let Some((memo, epoch, key)) = miss {
         memo.lock().unwrap().insert(epoch, key, &result);
     }
@@ -2265,6 +2320,7 @@ where
         crate::service::register_running(&st.running, &st.shutting_down, flag)?;
         let r = {
             let _running = ClearRunning(&st.running);
+            let _slot = st.enter_slot(&gp);
             w.generate(&st.tok, &prompt, &gp, &mut on_partial)
         };
         if w.last_resume.0 != "cold" && r.as_ref().is_ok_and(|r| r.timings.preload_ms.is_some()) {
@@ -4161,6 +4217,18 @@ mod v055_idle_tool_call_tests {
         assert_eq!(default_models["data"].as_array().unwrap().len(), 1);
         assert_eq!(default_models["data"][0]["id"], "qwen4-local");
         st_raw.set_turbo_alias(Some("qwen4-local:turbo".into()));
+        for model in ["fast-default-model", "qwen4-local:turbo"] {
+            let mut b = json!({"model":model,"oxe_mode":"strict","oxe_fast":true,"service_tier":"priority"});
+            assert_eq!(
+                st_raw.resolve_request_mode(&b, Some("fast")).0,
+                FastMode::Strict
+            );
+            b["oxe_mode"] = "turbo".into();
+            assert_eq!(
+                st_raw.resolve_request_mode(&b, Some("strict")).0,
+                FastMode::Strict
+            );
+        }
         // State::new must populate the 2-bit token lock tier table on the engine once at startup.
         assert_eq!(
             st_raw.worker.lock().unwrap().engine.token_lock_tiers.len(),

@@ -225,10 +225,10 @@ pub(crate) fn try_batch<E: Engine>(
     if !qwen && !engine.is::<crate::nemo::Nano>() && !engine.is::<OxeEngine>() {
         return Ok(None);
     }
-    w.engine.prepare_decode(FastMode::Strict)?;
-    w.engine.set_distill_mode(FastMode::Strict);
-    w.engine.set_strict_greedy(gp.sampling.temperature == 0.);
-    w.engine.set_decode_mode(FastMode::Strict);
+    let guard = crate::generate::DecodeGuard(w);
+    debug_assert_eq!(gp.fast_mode, FastMode::Strict);
+    guard.0.select_request_decode(gp, false)?;
+    let w = &mut *guard.0;
     let round = Round {
         tok,
         ctx: w.engine.n_ctx(),
@@ -238,6 +238,7 @@ pub(crate) fn try_batch<E: Engine>(
     let mut slots = Vec::with_capacity(params.len());
     for (i, p) in params.iter().enumerate() {
         let req = PendingReq {
+            lease: None,
             hashes: None,
             prompt: prompt.to_vec(),
             gp: p.clone(),

@@ -169,7 +169,7 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 | `OXE_HETERO_PREFILL` | model/src/engine.rs | off (default), on | Opt into history-aware DualPipe staging on eligible Vulkan + HMX prefills. Auto attention leaves HMX for projections. Explicit attention modes and device limits still apply. | experiment |
 | `OXE_FORBID_FALLBACK` | kernels-sys/src/forge.rs | 0 (default), 1 | Fail unsupported Forge projections, Fq3p5 Metal draft fallbacks and automatic FITQ Metal head fallback. Fail MiniCPM5 Metal setup and attempted Qwen4 Metal step failures instead of resuming on CPU. | experiment |
 | `OXE_OXS2_SPECULATOR` | server/src/oxe_engine/advisory.rs | path, unset by default | SHA256-bound advisory L8/L10 head for exclusive target taps and Linux expert prefetch. Turbo updates aggregate token accuracy in the background to gate advisory prefetch. | experiment |
-| `OXE_HYDRA_CALIBRATE` | server/src/oxe_engine/advisory.rs | 1 | Collect layer latency slopes across observed decode widths. Off by default. | experiment |
+| `OXE_HYDRA_CALIBRATE` | server/src/oxe_engine/advisory.rs | 1 or on | Collect layer latency slopes across observed decode widths. Off by default. | experiment |
 | `OXE_MESH_DRAFTER` | server/src/mesh_dispatch.rs | unset or IP and port | Persistent greedy proposal worker for mesh verification. | option |
 | `OXE_MESH_CFG_PEER` | server/src/mesh_dispatch.rs | unset or IP and port | Optional negative CFG worker for mesh dispatch. | option |
 | `OXE_MESH_SECRET` | server/src/mesh_dispatch.rs, oxe-cli/src/mesh_cmd.rs | unset | Shared HMAC secret required at both mesh endpoints. Keep local to each process. | option |

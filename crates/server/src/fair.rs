@@ -338,6 +338,7 @@ pub(crate) fn run_sliced<E: Engine>(
     // queue time: until the generation first holds the worker (the later suspensions are fair_wait_ms)
     gp.queue_ms = crate::generate::ms_since(queued);
     let mut running = Running::set(st, &flag)?;
+    let mut slot = st.enter_slot(gp);
     if gp.ephemeral || gp.token_heal || gp.verify || gp.n_predict == 0 || w.cache.park_budget == 0 {
         return w.generate(&st.tok, prompt, gp, on_partial);
     }
@@ -378,6 +379,7 @@ pub(crate) fn run_sliced<E: Engine>(
         if let Some(pr) = &gp.progress {
             pr.suspended.store(true, Ordering::Relaxed);
         }
+        drop(slot);
         drop(running);
         drop(w);
         fair.rotate(&ticket);
@@ -395,6 +397,7 @@ pub(crate) fn run_sliced<E: Engine>(
             w.generate_abort(run);
             return Err(GenError::Cancelled);
         }
+        slot = st.enter_slot(gp);
         running = match Running::set(st, &flag) {
             Ok(guard) => guard,
             Err(e) => {

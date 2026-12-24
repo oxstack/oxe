@@ -2551,13 +2551,41 @@ fn token_lock_tier(tok: u32, strict_tokens: &[u32], tok_tiers: &[u8]) -> u8 {
     (tok_tiers[bi] >> (((tok as usize) & 3) * 2)) & 3
 }
 
+struct CopyGuard<'a, T, F: Fn(&mut T)> {
+    ctx: &'a mut T,
+    restore: Option<F>,
+}
+impl<T, F: Fn(&mut T)> Drop for CopyGuard<'_, T, F> {
+    fn drop(&mut self) {
+        if let Some(restore) = &self.restore {
+            restore(self.ctx);
+        }
+    }
+}
+
+#[test]
+fn copy_guard_restores_controls_on_early_return() {
+    fn verify(active: &mut bool) -> Result<()> {
+        let guard = CopyGuard {
+            ctx: active,
+            restore: Some(|value: &mut bool| *value = true),
+        };
+        *guard.ctx = false;
+        Err(EngineError("verification failed".into()))?;
+        Ok(())
+    }
+    let mut active = true;
+    assert!(verify(&mut active).is_err());
+    assert!(active);
+}
+
 // A smaller lock steepens the existing top-two taper in both the
 // Two-Wave head and Rust verify walk. Never widen a user's margin.
 fn qwen4_gap_lock(cfg: crate::engine::FastConfig, cap: Option<&str>) -> f32 {
     if !cfg.turbo || cfg.gap_lock != crate::engine::FastConfig::default_turbo().gap_lock {
         return cfg.gap_lock;
     }
-    cap.and_then(|s| s.parse::<f32>().ok())
+    cap.and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|&x| x > 0.0 && x < cfg.gap_lock)
         .unwrap_or(cfg.gap_lock)
 }
@@ -7567,49 +7595,42 @@ impl Qwen4Engine {
         let tv = std::time::Instant::now();
         // A linear Metal copy must use the full target even below the 16-row
         // pruning limit and across `need_all_logits` paths. Restore on errors too.
-        let protect_copy =
-            width == CopyWidth::Metal && used_pl && !is_tree && self.is_fast_mode_active();
-        if protect_copy {
-            self.ctx.set_moe_prune_v2(0., 0., 0, 0, 0);
-            self.ctx.set_qsa_topk(0);
-            self.ctx.set_verify_relax_v2(0., 0., &self.strict_tokens);
-        }
-        let restore_copy = |ctx: &mut GraphCtx,
-                            delta: f32,
-                            gap: f32,
-                            strict: &[u32],
-                            tau: f32,
-                            solo: f32,
-                            min_k: usize,
-                            edge_first: usize,
-                            edge_last: usize,
-                            qsa_top_k: usize| {
-            ctx.set_verify_relax_v2(delta, gap, strict);
-            ctx.set_moe_prune_v2(tau, solo, min_k, edge_first, edge_last);
-            ctx.set_qsa_topk(qsa_top_k);
+        let fast_active = self.is_fast_mode_active();
+        let protect_copy = width == CopyWidth::Metal && used_pl && !is_tree && fast_active;
+        let copy_guard = CopyGuard {
+            ctx: &mut self.ctx,
+            restore: protect_copy.then_some(|ctx: &mut GraphCtx| {
+                ctx.set_verify_relax_v2(
+                    self.fast_relax_delta,
+                    self.fast_gap_lock,
+                    &self.strict_tokens,
+                );
+                ctx.set_moe_prune_v2(
+                    self.fast_moe_prune_tau,
+                    self.fast_moe_prune_tau_solo,
+                    self.fast_moe_min_k,
+                    self.fast_moe_edge_first,
+                    self.fast_moe_edge_last,
+                );
+                ctx.set_qsa_topk(self.fast_qsa_top_k);
+            }),
         };
+        if protect_copy {
+            copy_guard.ctx.set_moe_prune_v2(0., 0., 0, 0, 0);
+            copy_guard.ctx.set_qsa_topk(0);
+            copy_guard
+                .ctx
+                .set_verify_relax_v2(0., 0., &self.strict_tokens);
+        }
         if let Some(draw) = choose.as_deref_mut().filter(|_| rank > 0) {
-            let verified = self.ctx.verify_topk(
+            let verified = copy_guard.ctx.verify_topk(
                 vslice,
                 is_tree.then_some(&parents[..n]),
                 v_threads,
                 rank,
                 &mut self.spec_hbuf,
             );
-            if protect_copy {
-                restore_copy(
-                    &mut self.ctx,
-                    self.fast_relax_delta,
-                    self.fast_gap_lock,
-                    &self.strict_tokens,
-                    self.fast_moe_prune_tau,
-                    self.fast_moe_prune_tau_solo,
-                    self.fast_moe_min_k,
-                    self.fast_moe_edge_first,
-                    self.fast_moe_edge_last,
-                    self.fast_qsa_top_k,
-                );
-            }
+            drop(copy_guard);
             verified.map_err(EngineError)?;
             self.spec_cost
                 .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
@@ -7627,7 +7648,7 @@ impl Qwen4Engine {
         } else if need_all_logits {
             self.spec_lbuf.resize(n * n_vocab, 0.0);
             let verified = if is_tree {
-                self.ctx.verify_tree(
+                copy_guard.ctx.verify_tree(
                     vslice,
                     &parents[..n],
                     v_threads,
@@ -7635,23 +7656,11 @@ impl Qwen4Engine {
                     &mut self.spec_hbuf,
                 )
             } else {
-                self.ctx
+                copy_guard
+                    .ctx
                     .verify(vslice, v_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
             };
-            if protect_copy {
-                restore_copy(
-                    &mut self.ctx,
-                    self.fast_relax_delta,
-                    self.fast_gap_lock,
-                    &self.strict_tokens,
-                    self.fast_moe_prune_tau,
-                    self.fast_moe_prune_tau_solo,
-                    self.fast_moe_min_k,
-                    self.fast_moe_edge_first,
-                    self.fast_moe_edge_last,
-                    self.fast_qsa_top_k,
-                );
-            }
+            drop(copy_guard);
             verified.map_err(EngineError)?;
             if let Some(mean_unique) = self
                 ._experts
@@ -7735,7 +7744,7 @@ impl Qwen4Engine {
         } else {
             #[cfg(feature = "flash-npu")]
             let _npu_lease = {
-                let fast_allowed = self.fast_npu_verify.resolve(1, self.is_fast_mode_active()) > 0;
+                let fast_allowed = self.fast_npu_verify.resolve(1, fast_active) > 0;
                 self._npu
                     .as_deref()
                     .filter(|npu| {
@@ -7746,16 +7755,15 @@ impl Qwen4Engine {
             };
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             // Arm only head witnesses. Hidden and recurrent rows stay complete.
-            self.ctx
-                .arm_verify(&[], protect_copy || !self.is_fast_mode_active());
+            copy_guard.ctx.arm_verify(&[], protect_copy || !fast_active);
             let adaptive =
                 !used_pl && triple.is_none() && !used_vtcm && n <= 16 && self.governor.budget() > 0;
             if adaptive {
-                self.ctx.set_union_budget(self.governor.budget());
+                copy_guard.ctx.set_union_budget(self.governor.budget());
             }
             let mut verify = || {
                 if is_tree {
-                    self.ctx.verify_tree_argmax(
+                    copy_guard.ctx.verify_tree_argmax(
                         vslice,
                         &parents[..n],
                         v_threads,
@@ -7763,8 +7771,12 @@ impl Qwen4Engine {
                         &mut self.spec_hbuf,
                     )
                 } else {
-                    self.ctx
-                        .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
+                    copy_guard.ctx.verify_argmax(
+                        vslice,
+                        v_threads,
+                        &mut am[..n],
+                        &mut self.spec_hbuf,
+                    )
                 }
             };
             let verified = if wide_greedy && self.lookup.sources.overlap {
@@ -7778,22 +7790,9 @@ impl Qwen4Engine {
                 verify()
             };
             if adaptive {
-                pruned = self.ctx.set_union_budget(0);
+                pruned = copy_guard.ctx.set_union_budget(0);
             }
-            if protect_copy {
-                restore_copy(
-                    &mut self.ctx,
-                    self.fast_relax_delta,
-                    self.fast_gap_lock,
-                    &self.strict_tokens,
-                    self.fast_moe_prune_tau,
-                    self.fast_moe_prune_tau_solo,
-                    self.fast_moe_min_k,
-                    self.fast_moe_edge_first,
-                    self.fast_moe_edge_last,
-                    self.fast_qsa_top_k,
-                );
-            }
+            drop(copy_guard);
             self.ctx.set_verify_survival(&[]);
             verified.map_err(EngineError)?;
             if let Some(mean_unique) = self

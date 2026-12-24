@@ -442,6 +442,54 @@ impl OxeArcadeView {
                 }));
             }
             page = page.child(strip);
+            if editing {
+                let mut tools = row().child(key(
+                    p,
+                    if studio.mask.is_some() {
+                        "Replace mask"
+                    } else {
+                        "+ PNG mask"
+                    },
+                    false,
+                    cx,
+                    |v, _, cx| {
+                        let model = v.model.clone();
+                        let paths = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Choose a PNG mask for image 1".into()),
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(Ok(Some(paths))) = paths.await
+                                && let Some(file) = paths.into_iter().next()
+                            {
+                                let _ = this.update(cx, |v, cx| {
+                                    if v.model == model && !v.studio_state.sources.is_empty() {
+                                        v.studio_state.mask = Some(file);
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    },
+                ));
+                if let Some(mask) = &studio.mask {
+                    tools = tools
+                        .child(label(
+                            mask.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                            p.secondary,
+                        ))
+                        .child(key(p, "Remove mask", false, cx, |v, _, _| {
+                            v.studio_state.mask = None
+                        }));
+                }
+                page = page.child(tools);
+            }
             if !studio.history.is_empty() {
                 page = page
                     .child(label("Edit history · newest first", p.secondary))

@@ -739,8 +739,10 @@ async fn budget_and_clear_endpoints() {
     assert!(j["used_bytes"].as_u64().unwrap() > 1);
     let (c, _) = call(&a, "POST", "/state-cache/budget", json!({"bytes": -5})).await;
     assert_eq!(c, 400);
+    a.lock_worker().engine.cow_entries = 1;
     let (c, j) = call(&a, "POST", "/state-cache/clear", json!({"scope": "all"})).await;
     assert_eq!(c, 200, "{j}");
+    assert_eq!(a.lock_worker().engine.cow_entries, 0);
     assert!(j["freed_bytes"].as_u64().unwrap() > 0);
     assert!(files(&dir, ".kv").is_empty() && files(&dir, ".st").is_empty());
     assert!(
