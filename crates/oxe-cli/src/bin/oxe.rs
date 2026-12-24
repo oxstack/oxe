@@ -3008,7 +3008,8 @@ fn pack_turbo(model: &str, hessian: Option<&str>) -> Result<(), String> {
     let compressed = format!("{model}.oxq2z");
     let dir = std::path::Path::new(model)
         .parent()
-        .ok_or("missing directory")?;
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
     for name in [&raw, &compressed] {
         if std::path::Path::new(name).symlink_metadata().is_ok() {
             return Err("turbo sidecar already exists".into());
@@ -3054,8 +3055,12 @@ fn pack_turbo(model: &str, hessian: Option<&str>) -> Result<(), String> {
         if oxez::trellis::unpack(File::open(&z)?, std::io::sink(), size)? != hash {
             return Err(std::io::Error::other("archive mismatch"));
         }
-        std::fs::hard_link(&z, compressed)?;
-        std::fs::hard_link(&archive, raw)
+        std::fs::hard_link(&z, &compressed)?;
+        if let Err(e) = std::fs::hard_link(&archive, &raw) {
+            let _ = std::fs::remove_file(&compressed);
+            return Err(e);
+        }
+        Ok(())
     })()
     .map_err(|e| e.to_string())
 }

@@ -1568,8 +1568,10 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
             // preload is in flight ([`State::work`]) or a request came since; never a timeout. Any
             // other holder of the worker (a status read, budget / clear) is short: wait for it.
             let work = loop {
-                // Register before checking the generation to avoid a lost preemption.
+                // Register eagerly before checking the generation to avoid a lost preemption.
                 let preempted = st.request_started.notified();
+                tokio::pin!(preempted);
+                preempted.as_mut().enable();
                 if st.work.load(Ordering::SeqCst) > 0 || st.reqs.load(Ordering::SeqCst) != req_no {
                     return Reply::Json(200, json!({"status": "busy"}));
                 }
@@ -1607,15 +1609,12 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     Ok(work) => break work,
                     Err(Some(status)) => return Reply::Json(200, json!({"status": status})),
                     Err(None) => {
-                        // Wait on the mutex off the reactor, then recheck admission.
-                        let wait = st.clone();
+                        // Avoid detaching blocking mutex waiters on the Tokio blocking pool;
+                        // wake immediately on preemption or re-probe the short holder shortly.
                         tokio::select! {
+                            biased;
                             _ = preempted => return Reply::Json(200, json!({"status": "busy"})),
-                            result = tokio::task::spawn_blocking(move || drop(wait.lock_worker())) => {
-                                if result.is_err() {
-                                    return Reply::Json(500, api::error_json(500, "worker wait failed"));
-                                }
-                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_micros(200)) => {}
                         }
                     }
                 }
@@ -1629,10 +1628,19 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 // (v0.1.4 FLAKY-PRELOAD-TEST, then PRELOAD-RACE: a preempted short holder outlived
                 // the old 200 ms bound under CPU load).
                 let r = (|| {
-                    if flag.load(Ordering::SeqCst) || st2.reqs.load(Ordering::SeqCst) != req_no {
-                        return ("cancelled", 0, 0.0);
-                    }
-                    let mut w = st2.lock_worker();
+                    let mut w = loop {
+                        if flag.load(Ordering::SeqCst) || st2.reqs.load(Ordering::SeqCst) != req_no
+                        {
+                            return ("cancelled", 0, 0.0);
+                        }
+                        match st2.worker.try_lock() {
+                            Ok(w) => break w,
+                            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                std::thread::sleep(std::time::Duration::from_micros(200));
+                            }
+                        }
+                    };
                     if flag.load(Ordering::SeqCst) || st2.reqs.load(Ordering::SeqCst) != req_no {
                         return ("cancelled", 0, 0.0);
                     }

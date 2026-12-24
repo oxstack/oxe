@@ -154,14 +154,21 @@ self_cell::self_cell! {
 impl Store {
     pub(super) fn open(path: &Path, sha: &str) -> Result<Self> {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        if file.metadata().map_err(|e| e.to_string())?.len() > 6u64 << 30 {
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("expert store must be a regular file".into());
+        }
+        if meta.len() > 6u64 << 30 {
             return Err("oversized expert store".into());
         }
         // Decode to anonymous storage on the sidecar filesystem, never a
         // multi-GiB heap allocation. Verify before exposing the mapping.
         let file = if path.extension().is_some_and(|x| x == "oxq2z") {
-            let mut dst = tempfile::tempfile_in(path.parent().unwrap_or(Path::new(".")))
-                .map_err(|e| e.to_string())?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut dst = tempfile::tempfile_in(parent).map_err(|e| e.to_string())?;
             oxez::trellis::unpack(file, &mut dst, 6u64 << 30).map_err(|e| e.to_string())?;
             dst
         } else {

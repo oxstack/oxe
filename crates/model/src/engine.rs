@@ -2033,6 +2033,8 @@ pub struct Engine<'a> {
     cpm_decode: bool,
     cpm_panel: bool,
     tq4: Option<cpm_tq4::Cache>,
+    tq4_stale: std::sync::atomic::AtomicBool,
+    tq4_tainted: std::sync::atomic::AtomicBool,
     turbo_decode: bool,
     tq_requested: bool,
     /// v0.5.11 batch-aware singleton (`freq[e] == 1`) tail pruning threshold (`0.055` `:fast`, `0.075` `:turbo`).
@@ -3296,6 +3298,8 @@ impl<'a> Engine<'a> {
             cpm_decode: false,
             cpm_panel: true,
             tq4: None,
+            tq4_stale: std::sync::atomic::AtomicBool::new(false),
+            tq4_tainted: std::sync::atomic::AtomicBool::new(false),
             turbo_decode: false,
             tq_requested: opt.kv_type == Some(KvType::Tq4),
             moe_union_budget: 0,
@@ -3406,6 +3410,12 @@ impl<'a> Engine<'a> {
         self.moe_edge_first = cfg.moe_edge_first;
         self.moe_edge_last = cfg.moe_edge_last;
         self.moe_k_mid = cfg.moe_k_mid;
+        // Drop any stale packed KV left behind by `reset()` or a rewind before `cache.start`.
+        if self.tq4_stale.swap(false, AcqRel)
+            || self.tq4.as_ref().is_some_and(|c| self.pos() < c.start)
+        {
+            self.tq4 = None;
+        }
         // Within one turbo generation the native attention kernel can keep
         // updating the packed suffix. Always materialize on a mode boundary.
         if !self.turbo_decode || !cfg.turbo_decode {
@@ -3538,6 +3548,11 @@ impl<'a> Engine<'a> {
     pub fn start_cpm_decode(&mut self) -> Result<(), String> {
         if !self.cpm_shape() || !self.is_fast_mode() {
             return Ok(());
+        }
+        if self.tq4_stale.swap(false, AcqRel)
+            || self.tq4.as_ref().is_some_and(|c| self.pos() < c.start)
+        {
+            self.tq4 = None;
         }
         if self.tq4.is_none()
             && (self.tq_requested || oxe_tq4::enabled() || KvType::from_env()? == KvType::Tq4)
@@ -4661,6 +4676,8 @@ impl<'a> Engine<'a> {
     /// are never weighted (the same invariant `restore_recurrent` relies on), so they are
     /// left as they are. A cold request no longer writes (and makes resident) the whole arena.
     pub fn reset(&self) {
+        self.tq4_stale.store(true, Release);
+        self.tq4_tainted.store(false, Release);
         self.clear_cpm5_draft();
         if self.pld {
             *self.peaks.lock().unwrap() = None;
@@ -5397,7 +5414,11 @@ impl<'a> Engine<'a> {
         &self,
         mut visit: impl FnMut(&[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        if self.tq4.is_some() || self.cpm_decode || self.moe_union_budget > 0 {
+        if self.tq4.is_some()
+            || self.tq4_tainted.load(Acquire)
+            || self.cpm_decode
+            || self.moe_union_budget > 0
+        {
             return Err(std::io::Error::other(
                 "request-local fast KV is not exportable",
             ));
@@ -5462,7 +5483,11 @@ impl<'a> Engine<'a> {
             // SAFETY: plain-old-data slices (u16 / f32) viewed as bytes.
             unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
         }
-        if self.tq4.is_some() || self.cpm_decode || self.moe_union_budget > 0 {
+        if self.tq4.is_some()
+            || self.tq4_tainted.load(Acquire)
+            || self.cpm_decode
+            || self.moe_union_budget > 0
+        {
             return Err(std::io::Error::other(
                 "request-local fast KV is not exportable",
             ));

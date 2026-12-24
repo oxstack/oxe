@@ -7,6 +7,7 @@
 #include <mutex>
 #include <new>
 #ifdef __linux__
+#include <cerrno>
 #include <pthread.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -71,11 +72,27 @@ struct Conversion {
     std::atomic<int> next{0};
     std::atomic<bool> failed{false};
 };
+static bool pwrite_all(int fd, const void *buf, size_t n, off_t off) {
+    const auto *p = static_cast<const uint8_t *>(buf);
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t w = pwrite(fd, p + done, n - done, off + static_cast<off_t>(done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        done += static_cast<size_t>(w);
+    }
+    return true;
+}
+
 static bool convert_tiles(Conversion &job) {
     const int fd = job.fd, rows = job.rows;
     void *memory = job.memory;
     const uint8_t *src = job.src;
     constexpr int tile = 64;
+    if (rows <= 0 || rows % tile != 0) return false;
     struct Tile { High hi[tile * 8]; Low lo[tile * 8]; };
     std::unique_ptr<Tile> t(new (std::nothrow) Tile);
     if (!t) return false;
@@ -96,12 +113,17 @@ static bool convert_tiles(Conversion &job) {
         }
         if (memory) {
             auto *hi = static_cast<High *>(memory);
-            auto *lo = reinterpret_cast<Low *>(hi + rows * 8);
-            std::memcpy(hi + row * 8, t->hi, sizeof(t->hi));
-            std::memcpy(lo + row * 8, t->lo, sizeof(t->lo));
-        } else if (pwrite(fd, t->hi, sizeof(t->hi), row * 8 * sizeof(High)) != sizeof(t->hi) ||
-            pwrite(fd, t->lo, sizeof(t->lo), rows * 8 * sizeof(High) + row * 8 * sizeof(Low)) != sizeof(t->lo))
-            return false;
+            auto *lo = reinterpret_cast<Low *>(hi + static_cast<size_t>(rows) * 8);
+            std::memcpy(hi + static_cast<size_t>(row) * 8, t->hi, sizeof(t->hi));
+            std::memcpy(lo + static_cast<size_t>(row) * 8, t->lo, sizeof(t->lo));
+        } else {
+            const off_t hi_off = static_cast<off_t>(row) * 8 * static_cast<off_t>(sizeof(High));
+            const off_t lo_off = static_cast<off_t>(rows) * 8 * static_cast<off_t>(sizeof(High)) +
+                                 static_cast<off_t>(row) * 8 * static_cast<off_t>(sizeof(Low));
+            if (!pwrite_all(fd, t->hi, sizeof(t->hi), hi_off) ||
+                !pwrite_all(fd, t->lo, sizeof(t->lo), lo_off))
+                return false;
+        }
     }
     return true;
 }
@@ -113,6 +135,7 @@ static void *convert_worker(void *arg) {
 }
 
 static bool convert(int fd, void *memory, const uint8_t *src, int rows) {
+    if (rows <= 0 || rows % 64 != 0) return false;
     Conversion job{fd, memory, src, rows};
     pthread_t workers[7];
     int n = 0;
