@@ -420,6 +420,19 @@ fn first_max(row: &[f32]) -> usize {
     unsafe { ffi::oxe_argmax_first(row.as_ptr(), n) as usize }
 }
 
+/// A greedy Metal burst leaves the logits arena stale. Fail closed for
+/// proposals outside the two returned scores, including ties for second.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn mini_candidate_score([first, next, a, b]: [u32; 4], token: u32) -> f32 {
+    if token == first {
+        f32::from_bits(a)
+    } else if token == next {
+        f32::from_bits(b)
+    } else {
+        f32::NEG_INFINITY
+    }
+}
+
 /// Merge consecutive head slices in vocabulary order. Only a new winner can
 /// require a second scan. Exclude its position, preserving the earlier id on
 /// equal logits (including signed zeros) and ignoring NaNs like the scalar loop.
@@ -3413,12 +3426,9 @@ impl<'a> Engine<'a> {
         } else {
             self.governor.configure("off");
         }
-        // Looped dense models (`num_loops >= 2`, e.g. Nanbeige) run Loop-1
-        // self-speculative cascade in `:fast`/`:turbo`, which is ~5-6x faster
-        // than multi-PD HMX dense verify on small draft batches. Only let
-        // explicit `OXE_NPU_VERIFY=1` override Loop-1 cascade.
-        self.npu_verify_req =
-            cfg.npu_verify && !(self.plan.desc.num_loops >= 2 && cfg.fast_loop1_cascade);
+        // Looped dense verification needs both passes on the same
+        // target, including split waves and exact SAM fallback.
+        self.npu_verify_req = cfg.npu_verify && self.plan.desc.num_loops < 2;
         self.fast_loop1_cascade = cfg.fast_loop1_cascade;
         self.loop1_prune_delta = if cfg.loop1_prune_delta.is_finite() && cfg.loop1_prune_delta > 0.0
         {
@@ -3471,10 +3481,14 @@ impl<'a> Engine<'a> {
             && self.plan.desc.n_expert_used >= 16
     }
 
-    // Exact copy disables token relaxation. A fixed-width copy still
-    // verifies the same expert weights used to generate the continuation.
+    // With relaxation disabled, SAM verifies against all target experts,
+    // including copies discovered inside a pruned neural round.
+    fn pruned_copy(&self) -> bool {
+        self.relax_delta > 0. && self.fixed_router_width()
+    }
+
     fn use_cpm_store(&self, multi_slot: bool, exact_copy: bool) -> bool {
-        self.cpm_decode && !multi_slot && (!exact_copy || self.fixed_router_width())
+        self.cpm_decode && !multi_slot && (!exact_copy || self.pruned_copy())
     }
 
     pub fn oxq3p_active(&self) -> bool {
@@ -3658,6 +3672,7 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")]
         {
             self.plan.desc.n_expert == 0
+                && self.plan.desc.num_loops < 2
                 && self.plan.desc.n_recurrent() == 0
                 && self.trace.is_none()
                 && n_tokens >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
@@ -5716,7 +5731,7 @@ impl<'a> Engine<'a> {
                 self.scratch.hout.raw.at(0..n * 2048),
             )
         };
-        let greedy = self.argmax_scopes.load(Relaxed) != 0 && !self.is_fast_mode();
+        let greedy = self.argmax_scopes.load(Relaxed) != 0;
         let mut top = [[0; 4]; MAX_LANES];
         backend
             .run(MiniBurst {
@@ -5755,6 +5770,17 @@ impl<'a> Engine<'a> {
                     .argmax
                     .at(ln, 0..2)
                     .copy_from_slice(&[best, second]);
+            }
+        }
+        if self.relax_delta > 0. {
+            for (child, &token) in tokens.iter().enumerate().skip(1) {
+                let parent = tree.map_or(child - 1, |t| t.parents[child] as usize);
+                let score = if greedy {
+                    mini_candidate_score(top[parent], token)
+                } else {
+                    logits[parent * 130560 + token as usize]
+                };
+                self.cand_val[child].store(score.to_bits(), Relaxed);
             }
         }
         out
@@ -8182,6 +8208,7 @@ impl<'a> Engine<'a> {
                     self.batch_npu && self.is_fast_mode() && ms.n_seqs >= 2 && active >= min_rows
                 } else {
                     self.plan.desc.n_expert == 0
+                        && self.plan.desc.num_loops < 2
                         && p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws)
                 }
             })
@@ -13525,10 +13552,9 @@ impl<'a> Engine<'a> {
 
     // Only callers that consume the returned active width may truncate.
     fn route_run(&self, tss: &mut [ThreadState], l: usize, run: &Run, tid: usize) -> usize {
-        // A fixed-width replay must use the same per-token routing as
-        // decode. Keep route_all(..., true) available to force full width
-        // for the union planner and for variable-width copy windows.
-        if run.exact_copy && self.fixed_router_width() {
+        // Only a relaxed fixed-width target can reuse pruned routing.
+        // Other copies flow through route_verify at full width.
+        if run.exact_copy && self.pruned_copy() {
             self.route_all(tss, l, false);
             return tss.len();
         }
@@ -18146,6 +18172,10 @@ mod w5c_tests {
         e.cpm_decode = true;
         assert!(e.use_cpm_store(false, false));
         assert!(e.use_cpm_store(false, true));
+        e.relax_delta = 0.;
+        assert!(!e.use_cpm_store(false, true));
+        assert!(!e.pruned_copy());
+        e.relax_delta = cfg.relax_delta;
         assert!(!e.use_cpm_store(true, true));
         assert!(!e.use_cpm_store(true, false));
         e.moe_k_floor = 12;
@@ -18476,6 +18506,14 @@ mod w5c_tests {
             trace: false,
             profile: false,
         }
+    }
+
+    #[test]
+    fn mini_greedy_candidates_use_only_returned_scores() {
+        let top = [9, 3, 1.5f32.to_bits(), (-0.0f32).to_bits()];
+        assert_eq!(mini_candidate_score(top, 9), 1.5);
+        assert_eq!(mini_candidate_score(top, 3).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(mini_candidate_score(top, 1), f32::NEG_INFINITY);
     }
 
     #[test]

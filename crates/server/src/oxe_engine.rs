@@ -533,14 +533,8 @@ impl OxeEngine {
                     verify_nthreads,
                     batch_rows,
                 )?;
-                let drv = DFlash2Driver::new(&mut eng, dmodel, depth)?;
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                let drv = {
-                    let mut drv = drv;
-                    drv.short_dense_verify =
-                        plan.desc.arch == "nanbeige" && oxe_metal::resident_enabled();
-                    drv
-                };
+                let mut drv = DFlash2Driver::new(&mut eng, dmodel, depth)?;
+                drv.short_dense_verify = plan.desc.arch == "nanbeige";
                 eprintln!(
                     "oxe-server: DFlash2 speculative decoding on ({} layers, block {}, depth {}, lanes {}, verify_threads {}, causal={}, sw={}, vocab {}, sam={}, tree={}, 2block={}, taps {:?})",
                     drv.model.cfg.n_layer,
@@ -1585,6 +1579,16 @@ fn try_workspace_sam_bypass(
     scope.try_draft_min_avail(&tail_buf[..tail_len], 6, 4, max_draft, out)
 }
 
+fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::FastModeV2Config {
+    model::engine::FastModeV2Config {
+        fast_vocab_cap: match cfg.fast_vocab_cap {
+            0 if !cfg.turbo => 32_768,
+            cap => cap,
+        },
+        ..model::engine::FastModeV2Config::strict()
+    }
+}
+
 impl OxeEngine {
     fn fixed_dspark_target(&self) -> bool {
         self.dspark.is_some()
@@ -1685,6 +1689,7 @@ impl OxeEngine {
                 *deferred = Some((copy_src, match_len));
                 return false;
             }
+            d.guard.reset_plain_backoff();
             let limit = d.copy_survivals.dspark_copy_limit(
                 copy_src,
                 match_len,
@@ -3382,6 +3387,7 @@ impl Engine for OxeEngine {
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
         if let Some(d) = &mut self.dspark {
             d.tree_budget = Default::default();
+            d.guard.reset_plain_backoff();
         }
         if let Some(d) = &mut self.dflash2 {
             d.tree_budget = Default::default();
@@ -3390,14 +3396,7 @@ impl Engine for OxeEngine {
         self.sam_scope = scope;
     }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
-        // A SAM hit must not switch the router from 14 to 16 experts
-        // halfway through a continuation learned with the fast target.
-        let fixed_copy = request.is_fast() && !request.is_turbo() && self.fixed_dspark_target();
-        let mode = if copy && !fixed_copy {
-            FastMode::Strict
-        } else {
-            request
-        };
+        let mode = if copy { FastMode::Strict } else { request };
         self.set_decode_mode(mode);
         if mode.is_fast() && !mode.is_turbo() {
             if let Err(e) = self.eng.start_cpm_decode() {
@@ -3411,16 +3410,9 @@ impl Engine for OxeEngine {
         // This dense model gains nothing from router pruning. Substitutions
         // broke both short imports and long workspace copies. Bound only the
         // static draft head and retain exact split-loop target decisions.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(cfg) = mode.config() {
-            if cfg.loop1_deferred && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify) {
-                self.configure_fast_mode_v2(model::engine::FastModeV2Config {
-                    fast_vocab_cap: match cfg.fast_vocab_cap {
-                        0 if !cfg.turbo => 32_768,
-                        cap => cap,
-                    },
-                    ..model::engine::FastModeV2Config::strict()
-                });
+            if self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify) {
+                self.configure_fast_mode_v2(nanbeige_decode_config(cfg));
                 return;
             }
         }
@@ -3444,7 +3436,8 @@ impl Engine for OxeEngine {
             }
             FastMode::NearLossless(cfg) => {
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
-                if !cfg.turbo && self.fixed_dspark_target() {
+                let fixed = !cfg.turbo && self.fixed_dspark_target();
+                if fixed {
                     // A relaxed edge before the first SAM match would make a
                     // later exact replay depend on which proposals were used.
                     cfg.relax_delta = 0.;
@@ -3472,6 +3465,13 @@ impl Engine for OxeEngine {
                 v2.fast_loop1_cascade = cfg.loop1_cascade;
                 v2.fast_max_mid_chunks = cfg.fattn_mid_chunks;
                 v2.fast_vocab_cap = cfg.fast_vocab_cap;
+                if fixed {
+                    // A SAM match can arrive inside this round. Keep its
+                    // attention and weight source exact as well as its router.
+                    v2.fast_max_mid_chunks = 0;
+                    v2.npu_verify = false;
+                    v2.allow_oxq3p = false;
+                }
                 self.configure_fast_mode_v2(v2);
             }
         }
@@ -5241,6 +5241,19 @@ HugePages_Total:       0
             15,
             &mut out,
         ));
+    }
+
+    #[test]
+    fn nanbeige_decode_only_caps_draft_vocabulary() {
+        use crate::engine::FastConfig;
+        for (cfg, cap) in [
+            (FastConfig::default_near_lossless(), 32_768),
+            (FastConfig::default_turbo(), 24_576),
+        ] {
+            let mut expected = model::engine::FastModeV2Config::strict();
+            expected.fast_vocab_cap = cap;
+            assert_eq!(nanbeige_decode_config(cfg), expected);
+        }
     }
 
     #[test]

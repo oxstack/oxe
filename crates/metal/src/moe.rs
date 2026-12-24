@@ -717,7 +717,6 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             || b.position > 32768
             || !(128..=32768).contains(&b.context)
             || !(b.context..=65536).contains(&b.stride)
-            || b.end - b.start > 4352
             || b.k.len() != (b.context * 1280).next_multiple_of(8192)
             || b.v.len() != (b.stride * 1280).next_multiple_of(8192)
             || b.hidden.len() != n * 2048

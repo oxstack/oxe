@@ -39,37 +39,45 @@ kernel void draft_attention(device const float4 *query, device const float4 *k,
                             device const half *values, device float *out,
                             constant DraftShape &b, uint row [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float scores[4360], peaks[4], masses[4];
+    // One SIMD group per key, one thread per value component.
+    threadgroup float scores[128], peaks[4], masses[4];
     uint lane=tid%32, group=tid/32, head=row%32/16, h=b.layer*2+head;
     uint prefix=b.end-b.start, count=prefix+b.rows;
     float4 q=query[row*32+lane];
-    for (uint i=group;i<count;i+=4) {
-        float4 key=i<prefix ? float4(keys[(h*b.ctx+b.start+i)*32+lane])
-                            : k[((i-prefix)*2+head)*32+lane];
-        float s=simd_sum(dot(q,key));
-        if (!lane) scores[i]=s*rsqrt(128.f);
+    float peak=-INFINITY, mass=0, sum=0;
+    for (uint base=0;base<count;base+=128) {
+        uint size=min(128u,count-base);
+        for (uint j=group;j<size;j+=4) {
+            uint i=base+j;
+            float4 key=i<prefix ? float4(keys[(h*b.ctx+b.start+i)*32+lane])
+                                : k[((i-prefix)*2+head)*32+lane];
+            float s=simd_sum(dot(q,key));
+            if (!lane) scores[j]=s*rsqrt(128.f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float score=tid<size ? scores[tid] : -INFINITY;
+        float high=simd_max(score);
+        if (!lane) peaks[group]=high;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Rescale both running sums to the new maximum before adding this tile.
+        float next=max(peak,max(max(peaks[0],peaks[1]),max(peaks[2],peaks[3])));
+        float scale=exp(peak-next);
+        peak=next;
+        float weight=exp(score-peak);
+        scores[tid]=weight;
+        float partial=simd_sum(weight);
+        if (!lane) masses[group]=partial;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mass=mass*scale+(masses[0]+masses[1]+masses[2]+masses[3]);
+        sum*=scale;
+        for (uint j=0;j<size;++j) {
+            uint i=base+j;
+            float value=i<prefix ? float(values[(h*128+tid)*b.stride+b.start+i])
+                                 : v[((i-prefix)*2+head)*128+tid];
+            sum=fma(scores[j],value,sum);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float peak=-INFINITY;
-    for (uint i=tid;i<count;i+=128) peak=max(peak,scores[i]);
-    peak=simd_max(peak);
-    if (!lane) peaks[group]=peak;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    peak=max(max(peaks[0],peaks[1]),max(peaks[2],peaks[3]));
-    float mass=0;
-    for (uint i=tid;i<count;i+=128) {
-        scores[i]=exp(scores[i]-peak);
-        mass+=scores[i];
-    }
-    mass=simd_sum(mass);
-    if (!lane) masses[group]=mass;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    mass=masses[0]+masses[1]+masses[2]+masses[3];
-    float sum=0;
-    for (uint i=0;i<prefix;++i)
-        sum=fma(scores[i],float(values[(h*128+tid)*b.stride+b.start+i]),sum);
-    for (uint i=0;i<b.rows;++i)
-        sum=fma(scores[prefix+i],v[(i*2+head)*128+tid],sum);
     out[row*128+tid]=sum/mass;
 }
 

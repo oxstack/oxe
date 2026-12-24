@@ -3633,7 +3633,6 @@ impl DsparkModel {
             && n_dyn == 0
             && n_blk <= 7
             && n_pend <= 9
-            && kv_end_after_pend - metal_start <= 4352
             && self.cfg.rms_eps == 1e-6
             && self.cfg.rope_freq_base == 5_000_000.
             && self.kv.n_ctx >= 128
@@ -10606,6 +10605,7 @@ impl DsparkGuard {
     pub const DENSE_LOW_STREAK_TRIGGER: u32 = 4;
     pub const DENSE_COOLDOWN_TIERS: [u32; 3] = [3, 5, 8];
     const EWMA_ALPHA: f64 = 0.25;
+    const PLAIN_TIERS: [u32; 5] = [4, 8, 16, 32, 64];
 
     pub fn new() -> Self {
         Self::new_for_model(true)
@@ -10660,6 +10660,13 @@ impl DsparkGuard {
         self.plain_cooldown = true;
     }
 
+    /// A new request or a copy match invalidates the previous prose timings.
+    pub fn reset_plain_backoff(&mut self) {
+        if self.plain_cooldown {
+            self.reset();
+        }
+    }
+
     pub fn reset(&mut self) {
         if let Some(window) = &mut self.resident_window {
             window.fill(0.);
@@ -10711,7 +10718,9 @@ impl DsparkGuard {
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
             self.bypass_steps = self.bypass_steps.saturating_add(1);
-            if self.cooldown_remaining == 0 && self.resident_window.is_none() {
+            if self.cooldown_remaining == 0
+                && (self.plain_cooldown || self.resident_window.is_none())
+            {
                 self.probing = true;
             }
             GuardDecision::Cooldown
@@ -10763,8 +10772,13 @@ impl DsparkGuard {
                 // Still hard prose / low-yield -> escalate cooldown tier.
                 self.spec_tps_ewma =
                     (1.0 - Self::EWMA_ALPHA) * self.spec_tps_ewma + Self::EWMA_ALPHA * step_tps;
-                self.cooldown_tier = (self.cooldown_tier + 1).min(self.cooldown_tiers.len() - 1);
-                self.cooldown_remaining = self.cooldown_tiers[self.cooldown_tier];
+                let tiers: &[u32] = if self.plain_cooldown {
+                    &Self::PLAIN_TIERS
+                } else {
+                    &self.cooldown_tiers
+                };
+                self.cooldown_tier = (self.cooldown_tier + 1).min(tiers.len() - 1);
+                self.cooldown_remaining = tiers[self.cooldown_tier];
             }
             return;
         }
@@ -10786,8 +10800,11 @@ impl DsparkGuard {
                 && window.iter().filter(|&&saving| saving < 0.).count() >= 4
                 && window.iter().sum::<f64>() < 0.
             {
-                self.cooldown_remaining = 3;
-                // Start a fresh episode after cooldown, never escalate on one probe.
+                self.cooldown_remaining = if self.plain_cooldown {
+                    Self::PLAIN_TIERS[0]
+                } else {
+                    3
+                };
                 self.obs = 0;
                 window.fill(0.);
             }
@@ -11680,6 +11697,7 @@ impl DsparkDriver {
         match_len: usize,
         out: &mut Vec<u32>,
     ) {
+        self.guard.reset_plain_backoff();
         let k = self.sam_draft_buf.len();
         let n = k + 1;
         let t1 = Instant::now();
@@ -11933,20 +11951,15 @@ impl DsparkDriver {
             && eng.plan.desc.n_recurrent() == 0
             && self.spec_tree.enabled(self.horizon);
         let copy = self.prepare_copy(x, p, sam_k_max, workspace);
-        if copy.is_none_or(|(_, ml)| ml < 8) && self.skip_expensive_draft() {
+        if copy.is_none_or(|(_, ml)| ml < 8 && !self.guard.plain_cooldown)
+            && self.skip_expensive_draft()
+        {
             self.step_plain(eng, pool, x, out);
             return;
         }
-        if let Some((src, match_len)) = copy.filter(|&(_, ml)| ml >= 8 || !self.neural_round()) {
-            // During a plain cooldown, probe an unproven copy with at most
-            // four lanes. Exact, high-confidence edit bursts stay uncapped.
-            if self.guard.plain_cooldown
-                && !self.horizon
-                && self.guard.cooldown_remaining() > 0
-                && !self.copy_survivals.is_high_confidence_exact(src, match_len)
-            {
-                self.sam_draft_buf.truncate(3);
-            }
+        if let Some((src, match_len)) =
+            copy.filter(|&(_, ml)| ml >= 8 || self.guard.plain_cooldown || !self.neural_round())
+        {
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
@@ -12471,11 +12484,15 @@ impl DsparkDriver {
             k_max
         };
         let copy = self.prepare_copy(x, p, sam_max, workspace);
-        if copy.is_none_or(|(_, ml)| ml < 8) && self.skip_expensive_draft() {
+        if copy.is_none_or(|(_, ml)| ml < 8 && !self.guard.plain_cooldown)
+            && self.skip_expensive_draft()
+        {
             self.step_plain(eng, pool, x, out);
             return;
         }
-        if let Some((src, match_len)) = copy.filter(|&(_, ml)| ml >= 8 || !self.neural_round()) {
+        if let Some((src, match_len)) =
+            copy.filter(|&(_, ml)| ml >= 8 || self.guard.plain_cooldown || !self.neural_round())
+        {
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
@@ -20166,7 +20183,6 @@ pub struct DFlash2Driver {
     /// Defer the head until Loop 2, splitting its tail when the cost gate permits.
     pub loop1_deferred: bool,
     pub model: DFlash2Model,
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub short_dense_verify: bool,
     pub depth: usize,
     pub sam_enabled: bool,
@@ -20219,7 +20235,6 @@ impl DFlash2Driver {
         let tap_dim = model.cfg.tap_layers.len() * model.cfg.n_embd;
         let de = model.cfg.n_embd;
         Ok(Self {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             short_dense_verify: false,
             loop1_deferred: false,
             model,
@@ -20995,7 +21010,9 @@ impl DFlash2Driver {
         vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
         self.copy_survivals
             .fill_survivals(source, match_len, k, &mut surv[..n]);
-        let npu_active = eng.npu_dense_verify_active(n);
+        // Looped SAM copies always use the exact CPU target, even with
+        // explicit dense NPU verification enabled for other workloads.
+        let npu_active = eng.plan.desc.num_loops < 2 && eng.npu_dense_verify_active(n);
         let split_wave_a =
             self.try_split_loop_wave_a(eng, p, n, n - 1, None, &surv[..n], npu_active);
         let (a, active, drop_layer) = if let Some(wave_a_m) = split_wave_a {
@@ -21275,7 +21292,6 @@ impl DFlash2Driver {
         let max_verify = eng.speculative_lanes().min(MAX_LANES);
         // A short dense prompt provides little copy history. Avoid paying
         // for wide, mostly rejected trees until the history has grown.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let max_verify = if self.short_dense_verify
             && p < 512
             && !self.horizon
@@ -26127,9 +26143,25 @@ mod tests {
         for _ in 0..4 {
             guard.observe_neural_step(1, 30., 100.);
         }
-        assert_eq!(guard.cooldown_remaining(), 3);
-        guard.reset();
+        assert_eq!(guard.cooldown_remaining(), 4);
+        for delay in [4, 8, 16, 32, 64, 64] {
+            for _ in 0..delay {
+                assert_eq!(guard.decide(), GuardDecision::Cooldown);
+            }
+            assert_eq!(guard.decide(), GuardDecision::RunNeural);
+            guard.observe_neural_step(1, 20., 100.);
+        }
+        guard.reset_plain_backoff();
         assert!(!guard.should_bypass_neural());
+        for _ in 0..8 {
+            guard.observe_neural_step(1, 20., 100.);
+        }
+        for _ in 0..4 {
+            assert!(guard.should_bypass_neural());
+        }
+        guard.observe_neural_step(2, 19., 100.);
+        assert!(!guard.should_bypass_neural());
+        assert_eq!(guard.cooldown_tier, 0);
     }
 
     #[test]
