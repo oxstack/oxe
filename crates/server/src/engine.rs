@@ -350,6 +350,11 @@ pub trait Engine: Send + 'static {
     fn commit_constrained(&mut self, _tree: &crate::json_ff::DecisionTree) -> Result<()> {
         Err(EngineError("unsupported constrained tree".into()))
     }
+    fn thermal_teams(&self) -> bool {
+        false
+    }
+    fn set_thermal_step(&mut self, _step: u8) {}
+
     /// [`Engine::prefill`] for a segment whose logits the caller does not read (every prompt
     /// segment but the last token). Engines may skip the output head; the state afterwards is
     /// the same. Default: plain `prefill`.

@@ -106,6 +106,8 @@ struct Kernel {
 // A FITQ plan's panels share one logical device and one Vulkan queue.
 // Plan serializes all submissions and waits before writing the shared input.
 struct LogicalDevice {
+    // All sibling plans obtain queue zero from this device.
+    queue_lock: std::sync::Mutex<()>,
     #[cfg(feature = "hyperdrive")]
     m2_fitq: bool,
     context: Context,
@@ -140,7 +142,7 @@ struct Queue {
     done: vk::Fence,
 }
 // SAFETY: all mapped addresses belong to this device. One worker owns
-// the whole queue, command buffer and fence. Submission requires &mut self.
+// each command buffer and fence. The owner serializes shared queue access.
 unsafe impl Send for Queue {}
 
 impl Drop for Queue {
@@ -149,7 +151,14 @@ impl Drop for Queue {
         // partial construction and failed submissions use the same teardown.
         unsafe {
             let d = &self.device;
-            let _ = d.device_wait_idle();
+            {
+                let _lock = self
+                    .owner
+                    .queue_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let _ = d.device_wait_idle();
+            }
             #[cfg(all(test, feature = "image"))]
             d.destroy_query_pool(self.stamps, None);
             d.destroy_fence(self.done, None);
@@ -371,6 +380,7 @@ impl Queue {
     ) -> Result<Self, vk::Result> {
         Self::on_device(
             std::sync::Arc::new(LogicalDevice {
+                queue_lock: std::sync::Mutex::new(()),
                 // Queue::init already checked the device ID, API and dot features.
                 // Subsequent output panels inherit the first panel's device.
                 #[cfg(feature = "hyperdrive")]
@@ -791,6 +801,11 @@ impl Queue {
             let d = &self.device;
             let cmds = [cmd];
             let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            let _lock = self
+                .owner
+                .queue_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             d.reset_fences(&[self.done])
                 .and_then(|_| d.queue_submit(self.queue, &submits, self.done))
                 .map_err(|e| format!("mixed submit: {e:?}"))

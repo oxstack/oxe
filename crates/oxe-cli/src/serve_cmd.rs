@@ -73,6 +73,7 @@ GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
 Text defaults to Exact. Images default to Fast. Use MODEL:strict for reference images.
 See oxe models --help for speed, memory and quality trade-offs.
+GET /slots and /metrics read the ready chat engine.
 GET /props and /_local/status expose the catalog and resident state.
 Audio models serve POST /v1/audio/speech and realtime models also serve WS /v1/realtime.
 POST /v1/audio/transcriptions supports fixture signals only.
@@ -829,6 +830,39 @@ async fn handle(
                 }
             }
             json_response(StatusCode::OK, status)
+        }
+        (&Method::GET, path @ ("/slots" | "/metrics")) => {
+            // Observe only the current child. Never start or switch models for a poll.
+            let Some((pid, endpoint)) = host.throughput_endpoint() else {
+                return error_body(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "engine diagnostics unavailable",
+                );
+            };
+            let read = Host::child_get(&endpoint, path, HEALTH_BODY_LIMIT, None);
+            let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(2), read).await else {
+                return error_body(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "engine diagnostics unavailable",
+                );
+            };
+            if host.throughput_endpoint().map(|e| e.0) != Some(pid) {
+                return error_body(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "engine diagnostics unavailable",
+                );
+            }
+            let content_type = if path == "/metrics" {
+                "text/plain; version=0.0.4; charset=utf-8"
+            } else {
+                "application/json"
+            };
+            Response::builder()
+                .header("Content-Type", content_type)
+                .body(Full::new(body).map_err(|e| match e {}).boxed())
+                .unwrap_or_else(|_| {
+                    error_body(StatusCode::INTERNAL_SERVER_ERROR, "invalid response")
+                })
         }
         (&Method::GET, "/props" | "/_local/status") => {
             host.refresh_child_throughput().await;
@@ -4391,6 +4425,9 @@ fn prepare_model(
         "--alias".into(),
         model.strict_profile.alias.as_deref().unwrap_or(id).into(),
     ]);
+    if !model.image() && model.audio_kind().is_none() && !arguments.iter().any(|a| a == "--slots") {
+        arguments.push("--slots".into());
+    }
     if let Some(fa) = model.resolved_fast_alias(id) {
         if !arguments.iter().any(|word| {
             word == "--fast-alias" || word.to_string_lossy().starts_with("--fast-alias=")

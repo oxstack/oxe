@@ -2539,7 +2539,23 @@ impl<E: Engine> Worker<E> {
     // A strict chunk reads the engine while the writer owns only immutable
     // bytes. Join before returning to the generation loop, including on engine
     // error. No second progress write, sweep or session switch can interleave.
-    fn prefill_with_progress<R>(&mut self, p: &GenParams, run: impl FnOnce(&mut E) -> R) -> R {
+    fn prefill_with_progress<R>(
+        &mut self,
+        p: &GenParams,
+        step_down: u8,
+        run: impl FnOnce(&mut E) -> R,
+    ) -> R {
+        let run = |engine: &mut E| {
+            struct ResetStep<'a, E: Engine>(&'a mut E);
+            impl<E: Engine> Drop for ResetStep<'_, E> {
+                fn drop(&mut self) {
+                    self.0.set_thermal_step(0);
+                }
+            }
+            let guard = ResetStep(engine);
+            guard.0.set_thermal_step(step_down);
+            run(guard.0)
+        };
         let n = self.cache.tokens.len();
         if !self.overlap_progress(p) || n < self.progress_mark.saturating_add(self.persist_every) {
             return run(&mut self.engine);
@@ -2698,7 +2714,7 @@ impl<E: Engine> Worker<E> {
         p.note_progress(self.cache.tokens.len(), None);
         let mut pacer = sched::thermal::PrefillPacer::default();
         while i < seg.len() {
-            pacer.before_chunk(|| p.cancelled());
+            let step_down = pacer.team_step(self.engine.thermal_teams(), || p.cancelled());
             if p.cancelled() {
                 self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
@@ -2762,7 +2778,7 @@ impl<E: Engine> Worker<E> {
                     self.engine
                         .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
                 }
-                self.prefill_with_progress(p, |engine| engine.prefill_quiet(chunk))
+                self.prefill_with_progress(p, step_down, |engine| engine.prefill_quiet(chunk))
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
@@ -2824,7 +2840,7 @@ impl<E: Engine> Worker<E> {
         p.note_progress(self.cache.tokens.len(), None);
         let mut pacer = sched::thermal::PrefillPacer::default();
         while i < seg.len() {
-            pacer.before_chunk(|| p.cancelled());
+            let step_down = pacer.team_step(self.engine.thermal_teams(), || p.cancelled());
             if p.cancelled() {
                 self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
@@ -2895,7 +2911,7 @@ impl<E: Engine> Worker<E> {
             {
                 Ok(Some((logits, chunk.len())))
             } else if is_last {
-                self.prefill_with_progress(p, |engine| {
+                self.prefill_with_progress(p, step_down, |engine| {
                     engine
                         .prefill(chunk)
                         .map(|l| Some((l.to_vec(), chunk.len())))
@@ -2908,7 +2924,7 @@ impl<E: Engine> Worker<E> {
                     self.engine
                         .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
                 }
-                self.prefill_with_progress(p, |engine| engine.prefill_quiet(chunk))
+                self.prefill_with_progress(p, step_down, |engine| engine.prefill_quiet(chunk))
                     .map(|()| None)
             };
             #[cfg(feature = "flash")]
@@ -4919,6 +4935,7 @@ impl<E: Engine> Worker<E> {
         let receipt = p.exactness || p.verify;
         let fast = fast && !audit && !receipt;
         Ok(GenRun {
+            thermal: Default::default(),
             telemetry: turn,
             remote: if fast
                 && !p.fast_mode.is_fast()
@@ -5112,7 +5129,17 @@ impl<E: Engine> Worker<E> {
         if run.auto_horizon {
             worker.engine.set_auto_horizon(true);
         }
+        let profile = std::env::var_os("OXE_DSPARK_LOG").map(|_| worker.engine.spec_times());
         let res = worker.gen_steps_inner(tok, p, controls, run, on_partial, want_yield);
+        if let Some((draft, verify)) = profile {
+            let (d, v) = worker.engine.spec_times();
+            eprintln!(
+                "spec profile replay={} draft_us={:.0} verify_us={:.0}",
+                run.prompt_replay,
+                (d - draft) * 1e6,
+                (v - verify) * 1e6
+            );
+        }
         let res = worker.flush_json_tree(run).and(res);
         if run.cur_depth != usize::MAX {
             if run.adaptive.report.mode != "off" {
@@ -5386,6 +5413,9 @@ impl<E: Engine> Worker<E> {
         loop {
             if run.prefill_only {
                 return Ok(true);
+            }
+            if run.spec_q.is_empty() {
+                run.thermal.before_decode(|| p.cancelled());
             }
             // Fast-forward any leading forced JSON structural envelope (e.g. `{"tool":"` at Token #1).
             if let Some(done) = self.run_json_ff_batch(tok, p, run, None, on_partial)? {
@@ -6434,6 +6464,7 @@ fn sse_throughput() {
 /// One generation between its prefill and its end: every local of the decode loop, so the loop can
 /// stop at a token boundary and go on later with exactly the state an uninterrupted loop has.
 pub struct GenRun {
+    thermal: sched::thermal::PrefillPacer,
     telemetry: Turn<'static>,
     tool_sam: Option<Box<crate::tool_sam::ToolSam>>,
     remote: Option<Box<crate::mesh_dispatch::MeshDispatch>>,

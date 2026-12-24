@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import subprocess
 import time
+import threading
 import urllib.request
 
 
@@ -21,12 +22,13 @@ def run(args, arm):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
+    prefill = ",".join(map(str, [4, 5, 6, 7] + list(range(args.prefill_e))))
     cmd = [
         args.server, "--host", "127.0.0.1", "--port", str(port),
         "--alias", "lab", "--fast-alias", "lab:fast", "--turbo-alias", "lab:turbo",
         "--engine", "oxe", "--model", args.target, "--ctx-size", "4352",
         "--ubatch-size", "64", "--no-idle-reprefill",
-        "--oxe-cpus", "4,5,6,7", "--oxe-prefill-cpus", "4,5,6,7",
+        "--oxe-cpus", "4,5,6,7", "--oxe-prefill-cpus", prefill,
     ]
     if arm == "plain":
         cmd.extend(["--spec-type", "none"])
@@ -35,10 +37,12 @@ def run(args, arm):
         cmd.extend(["--draft-model", args.draft, "--spec-type", spec, "--spec-draft-n-max", "7"])
     env = dict(os.environ, OXE_FORGE_DISPATCH="off", OXE_WEIGHTS="file", OXE_THERMAL_PACE="auto")
     env.pop("OXE_FORGE_PROFILE", None)
+    if args.shadow:
+        env["OXE_SHADOW_STRICT"] = "on"
 
-    def request(case, prompt):
+    def request(case, prompt, *, cool=True):
         deadline = time.monotonic() + 180
-        while temperature() > (64500 if case == "4K" else 68500):
+        while cool and temperature() > (64500 if case == "4K" else 68500):
             if time.monotonic() > deadline:
                 raise TimeoutError("cooldown")
             time.sleep(0.1)
@@ -48,17 +52,59 @@ def run(args, arm):
                     stream=False, chat_template_kwargs=dict(enable_thinking=False))
         req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json", "X-Oxe-Session": "wave7"})
-        with urllib.request.urlopen(req, timeout=1200) as response:
-            result = json.load(response)
+        peak = temperature()
+        done = threading.Event()
+
+        # Record busy efficiency CPUs from per-thread execution time. Ignore
+        # tiny scheduling bursts and threads which exit during the sample.
+        efficiency_samples = [0] * 5
+
+        def sample():
+            nonlocal peak
+            previous = {}
+            while not done.wait(0.25):
+                peak = max(peak, temperature())
+                if args.prefill_e:
+                    active = set()
+                    for stat in Path(f"/proc/{server.pid}/task").glob("*/stat"):
+                        try:
+                            fields = stat.read_text().rsplit(")", 1)[1].split()
+                        except FileNotFoundError:
+                            continue
+                        cpu = int(fields[36])
+                        ticks = int(fields[11]) + int(fields[12])
+                        if cpu < 4 and ticks - previous.get(stat, ticks) >= os.sysconf("SC_CLK_TCK") / 10:
+                            active.add(cpu)
+                        previous[stat] = ticks
+                    efficiency_samples[len(active)] += 1
+
+        monitor = threading.Thread(target=sample)
+        monitor.start()
+        start = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=1200) as response:
+                result = json.load(response)
+        finally:
+            elapsed = time.monotonic() - start
+            done.set()
+            monitor.join()
+        status = Path(f"/proc/{server.pid}/status").read_text().splitlines()
+        memory = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in status
+                  if line.startswith(("VmRSS:", "VmHWM:", "VmSwap:", "RssAnon:", "RssFile:"))}
+        with urllib.request.urlopen(url + "/status", timeout=10) as response:
+            shadow = json.load(response)["shadow_strict"]
         choice = result["choices"][0]
         answer = choice["message"]["content"]
         digest = hashlib.sha256(answer.encode()).hexdigest()
-        record = dict(model=args.model, arm=arm, case=case, answer=answer,
+        record = dict(prefill_cpus=prefill, efficiency_samples=efficiency_samples, memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
+                      model=args.model, arm=arm, case=case, answer=answer,
                       finish=choice["finish_reason"], sha256=digest)
-        for key in ("prompt_n", "cache_n", "predicted_n", "prompt_per_second",
+        for key in ("prompt_ms", "predicted_ms", "prompt_n", "cache_n", "predicted_n", "prompt_per_second",
                     "predicted_per_second", "draft_n", "draft_n_accepted"):
             record[key] = result["timings"].get(key)
         print(json.dumps(record), flush=True)
+        if args.shadow and not shadow["rows"]:
+            raise RuntimeError("empty shadow probe")
 
     server = subprocess.Popen(cmd, env=env)
     try:
@@ -71,8 +117,12 @@ def run(args, arm):
                 time.sleep(0.3)
         else:
             raise RuntimeError("server unavailable")
+        if args.shadow:
+            # An ordinary strict prime would leave a nonempty cache and skip the probe.
+            request("shadow", "Return only the word Ready.")
+            return
         request("prime", "Return only the word Ready.")
-        if not args.long:
+        if not (args.long or args.sweep or args.sustained):
             request("prose", "Explain in one short sentence why ice is slippery.")
             request("code", "Write a Rust function double that doubles an i32. Return only the function, no markdown.")
             edit = "Rename inc to add_one. Output only the updated Rust function.\nfn inc(x: i32) -> i32 { x + 1 }"
@@ -91,13 +141,22 @@ def run(args, arm):
             while lo + 1 < hi:
                 mid = (lo + hi) // 2
                 body = json.dumps({"content": inventory(mid)}).encode()
-                with urllib.request.urlopen(url + "/tokenize", body, timeout=10) as response:
+                req = urllib.request.Request(url + "/tokenize", body, {"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=10) as response:
                     size = len(json.load(response)["tokens"])
-                if size <= 4080:
+                if size <= (4120 if args.sustained else 4080):
                     lo = mid
                 else:
                     hi = mid
-            request("4K", inventory(lo))
+            if args.sweep or args.sustained:
+                # No cooldown or cache reuse within or between passes. Record
+                # actual token counts including model-specific chat templates.
+                lengths = (4096,) if args.sustained else (128, 512, 1024, 2048, 4096)
+                for cycle in range(2):
+                    for length in lengths:
+                        request(f"sweep-{cycle}-{length}", inventory(lo * length // 4096), cool=False)
+            else:
+                request("4K", inventory(lo))
     finally:
         if server.poll() is None:
             server.terminate()
@@ -110,11 +169,24 @@ if __name__ == "__main__":
     parser.add_argument("target")
     parser.add_argument("draft")
     parser.add_argument("--server", default="target/release/oxe-server")
+    parser.add_argument("--prefill-e", type=int, choices=(0, 2, 4), default=0,
+                        help="add efficiency cores to the four performance cores during prefill")
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--sustained", action="store_true",
+                       help="two consecutive uncached inventory requests above 4096 tokens")
     group.add_argument("--short", action="store_true")
     group.add_argument("--long", action="store_true")
+    group.add_argument("--shadow", action="store_true",
+                       help="probe relaxed aliases on empty caches and require shadow rows")
+    group.add_argument("--sweep", action="store_true",
+                       help="two uninterrupted variable-length inventory passes per arm")
     parser.add_argument("--arms", nargs="+", choices=["plain", "strict", "fast", "turbo"],
-                        default="plain strict fast turbo turbo fast strict".split())
+                        default=None)
     options = parser.parse_args()
+    if options.arms is None:
+        options.arms = ("fast turbo turbo fast" if options.shadow else
+                        "plain strict fast turbo turbo fast strict").split()
+    if options.shadow and any(arm in ("plain", "strict") for arm in options.arms):
+        parser.error("--shadow requires relaxed arms")
     for mode in options.arms:
         run(options, mode)
