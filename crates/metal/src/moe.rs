@@ -595,7 +595,9 @@ pub fn decode_enabled() -> bool {
     cfg!(feature = "mini-gemv")
         && crate::resident_enabled()
         && !matches!(
-            std::env::var("OXE_MINI_METAL_DECODE").as_deref(),
+            std::env::var("OXE_MINI_METAL_DECODE")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
             Ok("0" | "off")
         )
 }
@@ -606,7 +608,9 @@ pub fn attach(engine: &mut Engine<'_>) -> Result<(), String> {
     }
     // Disabling batched verification keeps each lane on the same backend.
     let batch = !matches!(
-        std::env::var("OXE_MINI_METAL_VERIFY").as_deref(),
+        std::env::var("OXE_MINI_METAL_VERIFY")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
         Ok("0" | "off")
     );
     match install(engine, batch) {
@@ -647,9 +651,14 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     let angles = rotary(plan, engine.n_ctx);
     // Packed spans use standard attention. Select it before deriving the
     // session's state layout so replay uses the same reduction order.
-    let flash = std::env::var("OXE_MINI_METAL_SPANS").as_deref() != Ok("1")
+    let flash = std::env::var("OXE_MINI_METAL_SPANS")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+        != Ok("1")
         && !matches!(
-            std::env::var("OXE_MINI_METAL_FLASH").as_deref(),
+            std::env::var("OXE_MINI_METAL_FLASH")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
             Ok("0" | "off")
         );
     // SAFETY: source and one rotary row per context position are consumed
@@ -662,7 +671,10 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
             angles.as_ptr(),
             model.context,
             flash,
-            std::env::var("OXE_MINI_METAL_UNRETAINED").as_deref() == Ok("on"),
+            std::env::var("OXE_MINI_METAL_UNRETAINED")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+                == Ok("on"),
         )
     };
     if model.session.is_null() {
@@ -670,7 +682,10 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     }
     let session = MiniMetalSession {
         draft: DraftLease::default(),
-        prune: std::env::var("OXE_MINI_METAL_PRUNE").as_deref() == Ok("on"),
+        prune: std::env::var("OXE_MINI_METAL_PRUNE")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+            == Ok("on"),
         model,
         _weights: ws,
         flash,

@@ -629,6 +629,34 @@ pub struct Worker<E: Engine> {
     /// folds `prompt[start..n]` into ONE batched prefill pass when `n - start >= 2`.
     pub strict_t1_tail: bool,
 }
+/// Owns the worker borrow through setup and every fallible decode step.
+pub(crate) struct DecodeGuard<'a, E: Engine>(pub &'a mut Worker<E>);
+impl<E: Engine> Drop for DecodeGuard<'_, E> {
+    fn drop(&mut self) {
+        self.0.reset_decode();
+    }
+}
+impl<E: Engine> Worker<E> {
+    pub(crate) fn reset_decode(&mut self) {
+        let engine = &mut self.engine;
+        engine.set_prompt_replay(false);
+        engine.set_greedy_request(false, FastMode::Strict);
+        engine.set_distill_mode(FastMode::Strict);
+        engine.set_fast_mode(FastMode::Strict);
+    }
+    pub(crate) fn select_request_decode(
+        &mut self,
+        p: &GenParams,
+        copy: bool,
+    ) -> Result<(), GenError> {
+        let engine = &mut self.engine;
+        engine.prepare_decode(p.fast_mode)?;
+        engine.set_distill_mode(p.fast_mode);
+        engine.set_greedy_request(p.sampling.temperature == 0., p.fast_mode);
+        engine.select_decode_mode(p.fast_mode, copy)?;
+        Ok(())
+    }
+}
 
 /// The local live session and its write bookkeeping, held across one ephemeral request.
 struct HeldLocal<S> {
@@ -4965,40 +4993,45 @@ impl<E: Engine> Worker<E> {
         on_partial: &mut dyn FnMut(Partial) -> bool,
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<bool, GenError> {
+        let guard = DecodeGuard(self);
         let controls = if run.greedy && p.fast_mode.is_fast() {
-            self.engine.greedy_controls(
-                tok,
-                &self.cache.tokens[..self.cache.tokens.len().saturating_sub(run.n_decoded)],
-                p.fast_mode,
-            )
+            let prompt_len = guard.0.cache.tokens.len().saturating_sub(run.n_decoded);
+            guard
+                .0
+                .engine
+                .greedy_controls(tok, &guard.0.cache.tokens[..prompt_len], p.fast_mode)
         } else {
             p.fast_mode
         };
         if !run.prefill_only {
-            self.engine.prepare_decode(controls)?;
-            self.engine.set_distill_mode(controls);
-            self.engine
+            guard.0.engine.prepare_decode(controls)?;
+            guard.0.engine.set_distill_mode(controls);
+            guard
+                .0
+                .engine
                 .set_greedy_request(p.sampling.temperature == 0.0, controls);
-            self.engine.set_prompt_replay(run.prompt_replay);
-            self.engine
+            guard.0.engine.set_prompt_replay(run.prompt_replay);
+            guard
+                .0
+                .engine
                 .select_decode_mode(controls, run.copy_until > 0)?;
         }
+        let worker = &mut *guard.0;
         if run.auto_horizon {
-            self.engine.set_auto_horizon(true);
+            worker.engine.set_auto_horizon(true);
         }
-        let res = self.gen_steps_inner(tok, p, controls, run, on_partial, want_yield);
-        let res = self.flush_json_tree(run).and(res);
+        let res = worker.gen_steps_inner(tok, p, controls, run, on_partial, want_yield);
+        let res = worker.flush_json_tree(run).and(res);
         if run.cur_depth != usize::MAX {
             if run.adaptive.report.mode != "off" {
-                self.engine.adaptive_limit(usize::MAX);
+                worker.engine.adaptive_limit(usize::MAX);
             }
-            self.engine.spec_set_depth(run.max_d);
+            worker.engine.spec_set_depth(run.max_d);
             run.cur_depth = usize::MAX;
         }
         if run.auto_horizon {
-            self.engine.set_auto_horizon(false);
+            worker.engine.set_auto_horizon(false);
         }
-        self.engine.set_fast_mode(FastMode::Strict);
         res
     }
 
@@ -8032,5 +8065,24 @@ mod v055_ttft_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn decode_guard_restores_after_selection_error_and_success() {
+    let mut worker = Worker::new(crate::engine::StubEngine::new(128, 32, 1, vec![]), 1);
+    let mut gp = crate::tests::greedy();
+    gp.fast_mode = FastMode::Turbo(crate::engine::FastConfig::default_turbo());
+    for fail in [true, false] {
+        worker.engine.fail_select = fail;
+        {
+            let guard = DecodeGuard(&mut worker);
+            assert_eq!(guard.0.select_request_decode(&gp, false).is_err(), fail);
+            assert!(guard.0.engine.greedy);
+            assert_eq!(guard.0.engine.distill, gp.fast_mode);
+        }
+        assert!(!worker.engine.greedy);
+        assert_eq!(worker.engine.distill, FastMode::Strict);
+        assert_eq!(worker.engine.fast_mode, FastMode::Strict);
     }
 }
