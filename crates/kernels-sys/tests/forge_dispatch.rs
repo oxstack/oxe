@@ -125,8 +125,18 @@ fn production_shapes() {
             }
         }
     }
-    assert_eq!(forge::counters(), [533, 533, 533, 0, 0, 0, 0]);
-    assert_eq!(forge::forge_hits(), 1599);
+    // Apple Linux auto deliberately leaves the thirteen four-row GEMMs
+    // per format to the native runtime.
+    let hits = if cfg!(target_os = "linux")
+        && env!("FORGE_APPLE") == "true"
+        && std::env::var("OXE_FORGE_DISPATCH").as_deref() == Ok("auto")
+    {
+        481
+    } else {
+        533
+    };
+    assert_eq!(forge::counters(), [hits, hits, hits, 0, 0, 0, 0]);
+    assert_eq!(forge::forge_hits(), hits * 3);
     assert_eq!(forge::forge_fallbacks(), 0);
     // A scheduler can split a projection into smaller ranges. Make that visible.
     let ty = QType::Q8_0;
@@ -145,5 +155,5 @@ fn production_shapes() {
         );
     }
     assert_eq!(out, [0.; 256]);
-    assert_eq!(forge::counters(), [533, 533, 534, 0, 0, 0, 0]);
+    assert_eq!(forge::counters(), [hits, hits, hits + 1, 0, 0, 0, 0]);
 }

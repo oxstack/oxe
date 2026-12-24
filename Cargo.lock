@@ -2823,6 +2823,7 @@ version = "0.9.9"
 dependencies = [
  "ash",
  "cc",
+ "fitq",
  "gguf",
  "half",
  "libc",
