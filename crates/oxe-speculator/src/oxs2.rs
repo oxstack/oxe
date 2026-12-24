@@ -22,6 +22,9 @@ impl OwnedModel {
     pub fn vocab(&self) -> usize {
         self.vocab
     }
+    pub fn is_compact(&self) -> bool {
+        compact(&self.bytes)
+    }
     pub fn view(&self) -> Model<'_> {
         Model {
             bytes: &self.bytes,

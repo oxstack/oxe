@@ -85,6 +85,7 @@ fn target_loop(
 use crate::batch::qwen4_driver::{BatchEngine, Chain, ChatState};
 use qwen4exp::fitq_engine::batch::{Chain as FitqChain, Slot};
 enum Op {
+    Slabs(Option<usize>),
     Peer(Option<Box<Slot>>),
     Verify(Vec<FitqChain>),
     Rewind(usize, Vec<u32>),
@@ -94,6 +95,7 @@ enum Op {
     Sample(f64, [f64; 3]),
 }
 enum Output {
+    Slabs(usize),
     Chats(Vec<FitqChain>),
     Ready(bool),
     Row(Vec<f32>),
@@ -699,6 +701,15 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
     // immediately and materialize the bounded suffix only on continuation.
     let mut retained = Vec::new();
     for mut batch in requests {
+        if let Op::Slabs(allowance) = batch.op {
+            if replies
+                .send(Ok(Output::Slabs(session.elastic_slabs(allowance))))
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         if batch.reset {
             retained.clear();
             session.reset();
@@ -732,6 +743,7 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
             let prefill = matches!(batch.op, Op::Prompt | Op::Peer(_));
             let mut execute = |exec: &mut Executor<'_, '_>| -> io::Result<Output> {
                 Ok(match batch.op {
+                    Op::Slabs(_) => unreachable!(),
                     Op::Peer(ref mut state) => {
                         let mut slot = state.take().unwrap_or_else(|| session.new_slot());
                         let row = session.prefill_slot(&mut slot, exec, tokens)?;
@@ -1109,6 +1121,36 @@ impl Engine for Native {
             return Err(stopped());
         };
         Ok(Some((ids, vec![vec![]])))
+    }
+    fn elastic_growth(&self, rows: usize) -> usize {
+        if self.multi {
+            rows.saturating_mul(8960 + 896 * usize::from(self.max_depth > 0))
+        } else {
+            0
+        }
+    }
+    fn elastic_peer_bytes(&self) -> usize {
+        self.ctx
+            .next_multiple_of(2048)
+            .saturating_mul(9856)
+            .saturating_add(256 << 20)
+    }
+    fn elastic_active(&self) -> usize {
+        if self.multi {
+            self.tokens
+                .len()
+                .saturating_mul(8960 + 896 * usize::from(self.max_depth > 0))
+        } else {
+            self.state_size_hint()
+        }
+    }
+    fn elastic_slabs(&mut self, allowance: Option<usize>) -> usize {
+        if self.multi {
+            if let Ok(Output::Slabs(bytes)) = self.request(Op::Slabs(allowance), &[]) {
+                return bytes;
+            }
+        }
+        0
     }
     // Park the replay schedule in RAM. No persistent state_id is advertised.
     fn state_size_hint(&self) -> usize {

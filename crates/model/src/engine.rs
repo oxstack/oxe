@@ -7926,6 +7926,15 @@ impl<'a> Engine<'a> {
         self.max_batch_rows
     }
 
+    /// Maximum rows owned by one independent verification chain.
+    pub fn chain_capacity(&self) -> usize {
+        if self.plan.desc.n_recurrent() == 0 {
+            MAX_LANES
+        } else {
+            MAX_LANES.min(self.n_slots)
+        }
+    }
+
     /// Admission allowance for a future packed run. The new arena replaces the
     /// old one before use. Count the extra rows plus fresh per-worker vectors.
     pub fn packed_growth_bytes(&self) -> usize {

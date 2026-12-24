@@ -1770,6 +1770,11 @@ pub struct FitqQwen4Engine<'a> {
     s: Shape,
 }
 impl<'a> FitqQwen4Engine<'a> {
+    /// Called between batches while the owner has exclusive access to all pagers.
+    pub fn elastic_slabs(&mut self, allowance: Option<usize>) -> usize {
+        self.experts.elastic_slabs(allowance)
+    }
+
     pub fn new(
         v: &'a Views<'_>,
         mode: FitqExpertResidency,

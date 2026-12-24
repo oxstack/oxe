@@ -30,6 +30,11 @@ impl Plan {
     ) -> Result<()> {
         self.weights = self.weights.checked_add(count).ok_or_else(invalid)?;
         check(self.ladders.len() < 262144)?;
+        check(
+            ladder
+                .iter()
+                .all(|&(_, err, _)| err.is_finite() && err >= 0.),
+        )?;
         self.ladders.push((k, name.into(), layer, ladder));
         Ok(())
     }
@@ -74,36 +79,23 @@ impl Plan {
                 "RCO requires at least {minimum} payload bytes (budget {limit})"
             )));
         }
+        // Thousands of independently routed matrices can exhaust the
+        // exact frontier. Bound memory to one pending upgrade per tensor.
+        if self.ladders.len() > 1024
+            && self
+                .ladders
+                .iter()
+                .any(|l| l.3.iter().any(|v| v.2 == Some(CodeId::Fq2)))
+        {
+            return self.upgrade(limit - minimum, last, draft_weight);
+        }
         // Group by input width so one extra bit tracks shared sign storage.
         let mut paths = Vec::new();
         let mut frontier = vec![(0usize, false, 0., 0usize)];
         for (i, (k, name, layer, ladder)) in self.ladders.iter().enumerate() {
             remaining -= ladder.iter().map(|v| v.0).min().ok_or_else(invalid)?;
-            let draft = name.starts_with("drafter.");
-            let last = last[usize::from(draft)];
             let shared = self.ladders.get(i + 1).is_some_and(|next| next.0 == *k);
-            let factor = if [
-                "attn",
-                "attention",
-                "shared",
-                "shexp",
-                "q_proj",
-                "k_proj",
-                "v_proj",
-                "o_proj",
-            ]
-            .iter()
-            .any(|s| name.contains(s))
-            {
-                4.
-            } else {
-                1.
-            } * if *layer >= 0 && (*layer < 2 || *layer >= last - 1) {
-                2.
-            } else {
-                1.
-            };
-            let factor = factor * if draft { draft_weight } else { 1. };
+            let factor = sensitivity(name, *layer, last, draft_weight);
             let mut next = Vec::new();
             for &(used, paid, loss, parent) in &frontier {
                 for &(size, err, code) in ladder {
@@ -147,7 +139,76 @@ impl Plan {
         self.measuring = false;
         Ok(())
     }
+
+    fn upgrade(&mut self, mut slack: usize, last: [i32; 2], draft_weight: f64) -> Result<()> {
+        use std::collections::BinaryHeap;
+        let mut queue = BinaryHeap::new();
+        let mut choices = Vec::with_capacity(self.ladders.len());
+        // Start with the charged minimum, including signs. A promotion
+        // to raw storage never refunds signs, which another tensor may use.
+        let offer = |i: usize, current: usize, room: usize| {
+            let (_, name, layer, ladder) = &self.ladders[i];
+            let (size, loss, code) = ladder[current];
+            let factor = sensitivity(name, *layer, last, draft_weight);
+            ladder
+                .iter()
+                .enumerate()
+                .filter_map(|(j, &(bytes, err, next))| {
+                    let cost = bytes.checked_sub(size)?;
+                    if cost > room || err >= loss || (code.is_none() && next.is_some()) {
+                        return None;
+                    }
+                    let gain = (loss - err) * factor / cost.max(1) as f64;
+                    if !gain.is_finite() || gain <= 0. {
+                        return None;
+                    }
+                    // Positive finite IEEE values sort by unsigned representation.
+                    Some((gain.to_bits(), i, j, cost))
+                })
+                .max()
+        };
+        for (i, (_, _, _, ladder)) in self.ladders.iter().enumerate() {
+            let start = ladder
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, v)| v.0)
+                .ok_or_else(invalid)?
+                .0;
+            choices.push(start);
+            if let Some(item) = offer(i, start, slack) {
+                queue.push(item);
+            }
+        }
+        while let Some((_, i, j, cost)) = queue.pop() {
+            if cost <= slack {
+                slack -= cost;
+                choices[i] = j;
+            }
+            if let Some(item) = offer(i, choices[i], slack) {
+                queue.push(item);
+            }
+        }
+        for ((_, name, _, ladder), j) in self.ladders.drain(..).zip(choices) {
+            check(self.selected.insert(name, ladder[j].2).is_none())?;
+        }
+        self.measuring = false;
+        Ok(())
+    }
 }
+
+fn sensitivity(name: &str, layer: i32, last: [i32; 2], draft_weight: f64) -> f64 {
+    let draft = name.starts_with("drafter.");
+    let edge = layer >= 0 && (layer < 2 || layer >= last[usize::from(draft)] - 1);
+    let mut factor = if protected(name) { 4. } else { 1. };
+    if edge {
+        factor *= 2.;
+    }
+    if draft {
+        factor *= draft_weight;
+    }
+    factor
+}
+
 #[test]
 fn rco_protect_attention() {
     let mut p = Plan::default();
@@ -184,4 +245,75 @@ fn rco_joint_draft_acceptance() {
         .unwrap();
     assert_eq!(plan.selected["drafter.expert"], None);
     assert_eq!(plan.selected["target.expert"], Some(CodeId::Fq3p5));
+}
+
+fn protected(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "attn",
+        "attention",
+        "shared",
+        "shexp",
+        "router",
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+    ]
+    .iter()
+    .any(|tag| lower.contains(tag))
+}
+
+pub(crate) fn codes(name: &str) -> &'static [CodeId] {
+    if protected(name) {
+        &CodeId::RCO[3..]
+    } else if name.contains("expert") || name.contains("_exps.") {
+        &CodeId::RCO
+    } else {
+        &CodeId::PACK
+    }
+}
+
+#[test]
+fn rco_low_budget() {
+    let k = 2048;
+    let count = k * 16;
+    let bytes = |id: CodeId| count / 256 * id.spec().tile_bytes + 16 * 4;
+    for (target, n) in [
+        (2.05, 256),
+        (2.25, 256),
+        (2.50, 256),
+        (2.25, 30720),
+        (2.50, 30720),
+    ] {
+        let mut plan = Plan::default();
+        for i in 0..n {
+            let name = match i {
+                0 => "attn".into(),
+                1 => "shared_expert".into(),
+                _ => format!("layers.12.experts.{i}"),
+            };
+            let ladder = codes(&name)
+                .iter()
+                .map(|&id| (bytes(id), 1. / bytes(id) as f64, Some(id)))
+                .collect();
+            plan.add(&name, 12, k, count, ladder).unwrap();
+        }
+        plan.solve(Budget::Bpw(target)).unwrap();
+        let used = k / 8
+            + plan
+                .selected
+                .values()
+                .map(|id| bytes(id.unwrap()))
+                .sum::<usize>();
+        let bpw = (used * 8) as f64 / plan.weights as f64;
+        eprintln!("matrices={n} target={target} achieved={bpw}");
+        assert!(bpw <= target && bpw > target - 0.002);
+        for name in ["attn", "shared_expert"] {
+            assert!(matches!(
+                plan.selected[name],
+                Some(CodeId::Fq4 | CodeId::Fq6)
+            ));
+        }
+    }
 }

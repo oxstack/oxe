@@ -17,6 +17,7 @@
 
 mod adaptive;
 mod packed;
+mod shared_verify;
 use crate::cache::TaintReuse;
 use crate::engine::{Engine, EngineError, FastMode};
 use crate::generate::{
@@ -189,6 +190,7 @@ impl BatchSpec {
 pub struct BatchCoordinator {
     hasher: Option<oxe_core::prefix_hash::PrefixHasher>,
     packed: bool,
+    shared_verify: bool,
     adaptive: bool,
     #[cfg(feature = "flash")]
     qwen4: bool,
@@ -223,6 +225,7 @@ impl BatchCoordinator {
             qwen4: false,
             hasher: None,
             packed: false,
+            shared_verify: false,
             adaptive: false,
             #[cfg(all(
                 feature = "flash",
@@ -261,6 +264,7 @@ impl BatchCoordinator {
             .unwrap_or(0)
             .min(250);
         batch.packed = std::env::var("OXE_PACKED_PREFILL").as_deref() == Ok("1");
+        batch.shared_verify = crate::adaptive_drafter::mode("OXE_SHARED_VERIFY") == "on";
         batch.adaptive = std::env::var("OXE_ADAPTIVE_BATCH").as_deref() == Ok("1");
         if batch.packed {
             batch.hasher = oxe_core::prefix_hash::PrefixHasher::new().ok();
@@ -1497,7 +1501,7 @@ fn admit_primary_slot<E: Engine>(
     if let Err(e) = w
         .cache
         .prepare_mode(&mut w.engine, req.gp.fast_mode)
-        .and_then(|()| w.engine.admit_request(n, req.gp.n_predict))
+        .and_then(|()| w.admit_elastic(n, req.gp.n_predict))
     {
         let _ = req.done_tx.send(Err(GenError::Engine(e)));
         return Ok(None);
@@ -2305,6 +2309,18 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     ),
                 )
             };
+            if w.elastic_mode == "on" {
+                let growth = already_reserved_kv_bytes.saturating_add(needed_kv_bytes);
+                if !fits(
+                    crate::cow_pool::headroom(),
+                    n_ctx,
+                    already_reserved_kv_bytes,
+                    needed_kv_bytes,
+                ) {
+                    slot_pool.clear();
+                }
+                w.rebalance(growth);
+            }
             if feedback.as_mut().is_some_and(|driver| {
                 !driver.fits(
                     active.len() + staged.len(),
@@ -2529,6 +2545,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         for (active, slot_status) in active.chunks_mut(width).zip(status.chunks_mut(width)) {
             let b = active.len();
             let (sam_cap, neural_cap) = spec.budgets(engine_max_lanes, b);
+            let grants = (st.batch.shared_verify
+                && batch_mode == FastMode::Strict
+                && spec != BatchSpec::Off)
+                .then(|| shared_verify::plan(active, oxe, lanes, n_ctx));
             // Use remainder rows for verified SAM proposals. Always reserve
             // the anchors and base budgets of all later slots in this sweep.
             let mut spare = if spec == BatchSpec::Off { 0 } else { lanes % b };
@@ -2541,7 +2561,9 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 let remaining = usize::try_from(slot.gp.n_predict)
                     .unwrap_or(usize::MAX)
                     .saturating_sub(slot.n_decoded + 1);
-                let cap = (sam_cap + usize::from(spare > 0))
+                let cap = grants
+                    .as_ref()
+                    .map_or(sam_cap + usize::from(spare > 0), |g| g[i])
                     .min(model::engine::MAX_LANES - 1)
                     .min(slot.gp.spec_depth.unwrap_or(usize::MAX))
                     .min(n_ctx.saturating_sub(pos + 1))
@@ -2565,7 +2587,9 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     if draft_buf.is_empty() && oxe.core_engine().speculative_lanes_at(pos, 2) == 2 {
                         draft_buf.extend(hint);
                     }
-                    spare -= draft_buf.len().saturating_sub(sam_cap);
+                    if grants.is_none() {
+                        spare -= draft_buf.len().saturating_sub(sam_cap);
+                    }
                     ends[i + 1] += draft_buf.len();
                     packed[start + 1..ends[i + 1]].copy_from_slice(&draft_buf);
                 }
@@ -3079,6 +3103,81 @@ mod tests {
     use crate::service::Config;
     #[cfg(target_arch = "aarch64")]
     use std::sync::Barrier;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn shared_verify_four_sessions() {
+        let (mut st, dir) = make_minicpm5_state("shared-verify", false, 4);
+        Arc::get_mut(&mut st).unwrap().batch.shared_verify = true;
+        let prompts: Vec<_> = (0..4).map(|i| spec_prompt(i, false, false)).collect();
+        let params = |i: usize| GenParams {
+            n_predict: 24,
+            ignore_eos: true,
+            cache_prompt: false,
+            spec_depth: Some([4, 2, 1, 5][i]),
+            sampling: SamplingParams {
+                temperature: 0.,
+                seed: i as u64,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let serial: Vec<_> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| run_isolated_b1(&st, p, params(i)).tokens)
+            .collect();
+        let elapsed = start.elapsed();
+        for cancel in [None, Some(2)] {
+            let mut w = st.lock_worker();
+            let mut clients = vec![];
+            for (i, p) in prompts.iter().enumerate() {
+                let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
+                let flag = Arc::new(AtomicBool::new(false));
+                let mut gp = params(i);
+                gp.cancel = Some(flag.clone());
+                st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    prompt: p.clone(),
+                    gp,
+                    hashes: None,
+                    queued: Instant::now(),
+                    done_tx,
+                    on_partial: Box::new(move |part| {
+                        if cancel == Some(i) && part.n_decoded >= 5 {
+                            flag.store(true, Ordering::Release);
+                            return false;
+                        }
+                        true
+                    }),
+                    lease: None,
+                });
+                clients.push(rx);
+            }
+            st.batch.pending_count.store(4, Ordering::Release);
+            let start = Instant::now();
+            drive_oxe_batch(&st, &mut w);
+            let packed = start.elapsed();
+            assert_eq!(st.batch.peak_verified.load(Ordering::Relaxed), 4);
+            if cancel.is_none() {
+                eprintln!(
+                    "serial={elapsed:?} packed={packed:?} speedup={} peak_rows={}",
+                    elapsed.as_secs_f64() / packed.as_secs_f64(),
+                    st.batch.peak_rows.load(Ordering::Relaxed)
+                );
+            }
+            for (i, rx) in clients.into_iter().enumerate() {
+                let result = rx.recv().unwrap();
+                if cancel == Some(i) {
+                    assert!(matches!(result, Err(GenError::Cancelled)));
+                } else {
+                    assert_eq!(result.unwrap().tokens, serial[i]);
+                }
+            }
+        }
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     pub(super) fn test_tokenizer(n_vocab: usize, chat: bool) -> Tokenizer {
         use tokenizer::gguf_meta::Meta;

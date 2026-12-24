@@ -169,7 +169,7 @@ impl Live {
                     return;
                 }
             }
-            if self.model.view().is_distilled() {
+            if self.model.is_compact() {
                 return;
             }
             for (i, ids) in y.experts.iter().enumerate() {
