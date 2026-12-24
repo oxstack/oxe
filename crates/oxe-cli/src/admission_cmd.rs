@@ -795,6 +795,21 @@ fn report_with_memory(
         ),
     };
 
+    // Automatic placement must fit the required resident graph even on
+    // machines with enough RAM for a longer CPU context. Preserve pins.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let ctx = if p.ctx.is_none()
+        && ctx > oxe_metal::moe::MAX_DECODE_CONTEXT
+        && g.header.architecture() == Some("minicpm5_moe")
+        && oxe_metal::moe::decode_enabled()
+        && oxe_metal::moe::decode_required()
+    {
+        ctx_source = "MiniCPM5 Metal decode";
+        oxe_metal::moe::MAX_DECODE_CONTEXT
+    } else {
+        ctx
+    };
+
     // MTP depth, as oxe-server resolves it
     let head_path = model::mtp::mtp_head_path(&model, p.mtp_head.as_deref().map(Path::new));
     let model_default = model::mtp::default_mtp_depth(&model, head_path.as_deref());

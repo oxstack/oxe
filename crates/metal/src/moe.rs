@@ -590,6 +590,13 @@ pub(super) fn prompt(
         .map(|(i, _)| i as u32)
 }
 
+pub const MAX_DECODE_CONTEXT: usize = 32_768;
+
+pub fn decode_required() -> bool {
+    std::env::var_os("OXE_MINI_METAL_DECODE").is_some()
+        || std::env::var("OXE_FORBID_FALLBACK").as_deref() == Ok("1")
+}
+
 /// The native session checks unified memory and the working-set limit.
 pub fn decode_enabled() -> bool {
     cfg!(feature = "mini-gemv")
@@ -614,10 +621,7 @@ pub fn attach(engine: &mut Engine<'_>) -> Result<(), String> {
         Ok("0" | "off")
     );
     match install(engine, batch) {
-        Err(reason)
-            if std::env::var_os("OXE_MINI_METAL_DECODE").is_none()
-                && std::env::var("OXE_FORBID_FALLBACK").as_deref() != Ok("1") =>
-        {
+        Err(reason) if !decode_required() => {
             eprintln!("MiniCPM5 Metal unavailable ({reason}), using CPU");
             Ok(())
         }
@@ -626,7 +630,7 @@ pub fn attach(engine: &mut Engine<'_>) -> Result<(), String> {
 }
 
 fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
-    if !cfg!(feature = "mini-gemv") || !(1..=32768).contains(&engine.n_ctx) {
+    if !cfg!(feature = "mini-gemv") || !(1..=MAX_DECODE_CONTEXT).contains(&engine.n_ctx) {
         return Err("MiniCPM5 requires mini-gemv and context <=32768".into());
     }
     let plan = engine.plan;

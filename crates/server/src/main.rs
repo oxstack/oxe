@@ -477,6 +477,7 @@ fn main() {
     let mut flash_quota_weights: Option<String> = None;
     // M3.1 speculative decoding: llama-server's --spec-type draft-mtp / --spec-draft-n-max.
     // None = the model's default (server::oxe_engine::default_mtp_depth)
+    #[cfg(feature = "flash")]
     let mut force_dflash2 = false;
     let mut spec_mtp: Option<bool> = None;
     let mut draft_n_max: Option<usize> = None;
@@ -1008,7 +1009,10 @@ fn main() {
             }
             "--spec-type" => {
                 for t in need(i).split(',') {
-                    force_dflash2 = matches!(t, "draft-dflash" | "draft-dflash2");
+                    #[cfg(feature = "flash")]
+                    {
+                        force_dflash2 = matches!(t, "draft-dflash" | "draft-dflash2");
+                    }
                     match t {
                         "mtp" => {
                             spec_mtp = Some(true);

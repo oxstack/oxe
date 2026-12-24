@@ -999,6 +999,15 @@ enum DsparkWeight {
 }
 
 impl DsparkWeight {
+    fn cpu_fq35(&self) -> bool {
+        match self {
+            Self::Fq(_) => true,
+            #[cfg(target_os = "linux")]
+            Self::Ane { cpu, .. } => cpu.cpu_fq35(),
+            _ => false,
+        }
+    }
+
     fn is_ane(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -1081,6 +1090,16 @@ impl DsparkWeight {
             _ => None,
         }
     }
+}
+
+// The draft GGUF identity does not distinguish CPU repacking. Include
+// actual block projections since unsupported shapes keep ordinary weights.
+fn with_cpu_fq35(mut suffix: String, flags: impl Iterator<Item = bool> + Clone) -> String {
+    if flags.clone().any(|v| v) {
+        suffix.push_str(":cpu-fq35-v1-");
+        suffix.extend(flags.map(|v| if v { '1' } else { '0' }));
+    }
+    suffix
 }
 
 fn kv_projection_suffix(flags: impl Iterator<Item = bool> + Clone) -> String {
@@ -3024,7 +3043,22 @@ impl DsparkModel {
                 .iter()
                 .flat_map(|l| [l.attn_k.is_ane(), l.attn_v.is_ane()]),
         );
-        kv_projection_suffix(flags)
+        let fq = self
+            .layers
+            .iter()
+            .flat_map(|l| {
+                [
+                    &l.attn_q,
+                    &l.attn_k,
+                    &l.attn_v,
+                    &l.attn_out,
+                    &l.ffn_gate,
+                    &l.ffn_up,
+                    &l.ffn_down,
+                ]
+            })
+            .map(DsparkWeight::cpu_fq35);
+        with_cpu_fq35(kv_projection_suffix(flags), fq)
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -17223,7 +17257,24 @@ impl DFlash2Model {
                 .iter()
                 .flat_map(|l| [l.attn_k.is_ane(), l.attn_v.is_ane()]),
         );
-        kv_projection_suffix(flags)
+        let fq = self
+            .layers
+            .iter()
+            .flat_map(|l| {
+                [
+                    &l.attn_q,
+                    &l.attn_k,
+                    &l.attn_v,
+                    &l.attn_out,
+                    &l.ffn_gate,
+                    &l.ffn_up,
+                    &l.ffn_down,
+                    &l.attn_conv_proj,
+                    &l.ffn_conv_proj,
+                ]
+            })
+            .map(DsparkWeight::cpu_fq35);
+        with_cpu_fq35(kv_projection_suffix(flags), fq)
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -22359,6 +22410,10 @@ mod tests {
         assert_eq!(kv_projection_suffix([false; 3].into_iter()), "");
         let k = kv_projection_suffix([false, true, false].into_iter());
         assert!(!k.is_empty());
+        let key = |flags: [bool; 2]| with_cpu_fq35(k.clone(), flags.into_iter());
+        assert_eq!(key([false, false]), k);
+        assert_ne!(key([true, false]), k);
+        assert_ne!(key([true, false]), key([false, true]));
         assert_ne!(k, kv_projection_suffix([false, false, true].into_iter()));
         assert_ne!(k, kv_projection_suffix([true, true, false].into_iter()));
     }
