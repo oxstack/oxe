@@ -4600,6 +4600,17 @@ impl Qwen4Engine {
             || self.dflash2.is_some()
             || self.vdraft.is_some()
         {
+            if self.profile_graph.is_some() {
+                eprintln!(
+                    "Qwen4 single-token catch-up admitted={} resident={} pending={} mtp={} dflash2={} vdraft={}",
+                    self.admission.step,
+                    self._experts.as_ref().is_some_and(|e| e.is_fully_resident()),
+                    self.pending_next_prefill.is_some(),
+                    self.mtp.as_ref().is_some_and(|m| m.synced),
+                    self.dflash2.is_some(),
+                    self.vdraft.is_some()
+                );
+            }
             return self.prefill_inner(&[token], false, winner);
         }
         if token as usize >= self.n_vocab() || self.n_past() >= self.context {

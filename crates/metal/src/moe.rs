@@ -637,10 +637,13 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     model.context = engine.n_ctx as u32;
     let source = source(true);
     let angles = rotary(plan, engine.n_ctx);
-    let flash = !matches!(
-        std::env::var("OXE_MINI_METAL_FLASH").as_deref(),
-        Ok("0" | "off")
-    );
+    // Packed spans use standard attention. Select it before deriving the
+    // session's state layout so replay uses the same reduction order.
+    let flash = std::env::var("OXE_MINI_METAL_SPANS").as_deref() != Ok("1")
+        && !matches!(
+            std::env::var("OXE_MINI_METAL_FLASH").as_deref(),
+            Ok("0" | "off")
+        );
     // SAFETY: source and one rotary row per context position are consumed
     // synchronously. The session borrows the mapped weights through Drop.
     model.session = unsafe {

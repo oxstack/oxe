@@ -3721,7 +3721,7 @@ fn sme_scaled_panels_match_neon() {
         let src = random_rows(q, n, k, &mut rng);
         let mut weights = vec![0; src.len()];
         repack(q, &src, &mut weights, n, k);
-        for m in [8, 12, 16, 20, 32] {
+        for m in [4, 8, 12, 16, 20, 32, 124, 128] {
             let x: Vec<_> = (0..m * k).map(|_| rng.f32() * 2. - 1.).collect();
             let mut activations = mat_act(q.act(), &x, m, k);
             let mut expected = vec![0.; m * n];

@@ -205,7 +205,7 @@ struct MetalStep {
     bool normReady=false;
     std::vector<unsigned> hot;
     ggml_tensor *normHead=nullptr;
-    Buffer replayInput=nil;
+    Buffer replayInput=nil, replayOutput=nil;
     Arg replayWeight;
     unsigned replayRows=0;
     Buffer scratch[24]={}, ple[2]={}, packedQkv=nil;
@@ -251,7 +251,8 @@ bool fg_step_copy_head(MetalStep *s,unsigned row,float *dst) {
         std::lock_guard guard(step_chain().lock);
         auto cmd=[s->queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];
-        auto output=[s->queue.device newBufferWithLength:248320*4 options:MTLResourceStorageModeShared];
+        // The chain lock spans dispatch, completion and the host copy.
+        auto output=s->replayOutput;
         if(!enc || !output) return false;
         auto q=s->normHead->type;
         auto op=q==GGML_TYPE_Q6_K ? StepOp::step_mm6_1 :
@@ -442,6 +443,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             alloc(s.headNorm,5*248320);
             alloc(s.bounds,2*MaxRows*248320);
             if(in.auditHead) alloc(s.sparse,MaxRows*248320);
+            if(in.certHead) alloc(s.replayOutput,248320);
         }
         if(!ok) return false;
         auto path=static_cast<unsigned *>(paths.contents);

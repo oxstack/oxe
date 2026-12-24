@@ -993,7 +993,7 @@ inline float2 head_insert(float2 pair,float v) {
 // for its token, so even nonfinite rows follow exhaustive evaluation.
 kernel void head_cut(device const float2 *bounds,device float *cut,constant uint2 &dims,
                      uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float2 stripe[256];
+    threadgroup float2 stripe[8];
     float2 best=float2(-INFINITY);
     bool valid=true;
     for(uint i=tid;i<dims.x;i+=256) {
@@ -1001,12 +1001,21 @@ kernel void head_cut(device const float2 *bounds,device float *cut,constant uint
         valid &= isfinite(b.y);
         best=head_insert(best,b.x);
     }
-    stripe[tid]=valid ? best : float2(INFINITY);
+    // Merge sorted pairs, retaining duplicate maxima and invalid sentinels.
+    if(!valid) best=float2(INFINITY);
+    for(uint delta=16;delta;delta>>=1) {
+        float2 peer=simd_shuffle_xor(best,delta);
+        best=head_insert(head_insert(best,peer.x),peer.y);
+    }
+    if(tid%32==0) stripe[tid/32]=best;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(!tid) {
-        best=stripe[0];
-        for(uint j=1;j<256;++j) best=head_insert(head_insert(best,stripe[j].x),stripe[j].y);
-        cut[t]=isfinite(best.x) ? (dims.y>1 ? best.y : best.x) : -INFINITY;
+    if(tid<32) {
+        best=tid<8 ? stripe[tid] : float2(-INFINITY);
+        for(uint delta=4;delta;delta>>=1) {
+            float2 peer=simd_shuffle_xor(best,delta);
+            best=head_insert(head_insert(best,peer.x),peer.y);
+        }
+        if(!tid) cut[t]=isfinite(best.x) ? (dims.y>1 ? best.y : best.x) : -INFINITY;
     }
 }
 

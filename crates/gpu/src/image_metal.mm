@@ -219,8 +219,16 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
                 plan->outputCount = m * n;
                 continue;
             }
+            auto pointWeights = [&]() -> id<MTLBuffer> {
+                auto weights = alloc(k * n * sizeof(__fp16));
+                if (weights) {
+                    auto dst = static_cast<__fp16 *>(weights.contents);
+                    for (size_t j = 0; j < k * n; ++j) dst[j] = op.weights[j];
+                }
+                return weights;
+            };
             if (op.taps == 7 || op.taps == 8) {
-                stage.weights = op.taps == 8 ? copy(op.weights, k * n) : plan->bad;
+                stage.weights = op.taps == 8 ? pointWeights() : plan->bad;
                 stage.bias = op.taps == 8 ? copy(op.bias, n) : plan->bad;
                 stage.op = op.taps == 8 ? gpu.point : gpu.mid;
                 stage.grid = op.taps == 8 ? MTLSizeMake(n / 32, m / 32, 1) : MTLSizeMake(m / 8, 1, 1);
@@ -244,10 +252,10 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
                 stage.branch=op.taps;
                 if (op.taps<=3 && !plan->skip) plan->skip=alloc(capacity);
                 if (op.taps!=5 && !plan->skip) return nullptr;
-                stage.weights=op.taps==3 ? copy(op.weights,k*n) : plan->bad;
                 stage.bias=op.taps==3 ? copy(op.bias,n) : plan->bad;
                 if (op.taps == 3 && plan->tiles && halfStorage && m % 32 == 0 && n % 32 == 0 &&
                     k % 16 == 0) {
+                    stage.weights = pointWeights();
                     stage.op = gpu.point;
                     stage.grid = MTLSizeMake(n / 32, m / 32, 1);
                     stage.threads = MTLSizeMake(128, 1, 1);
@@ -256,6 +264,7 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
                         return nullptr;
                     continue;
                 }
+                stage.weights=op.taps==3 ? copy(op.weights,k*n) : plan->bad;
                 stage.op=gpu.branch;
                 stage.grid=MTLSizeMake((m*n+255)/256,1,1);
                 stage.threads=MTLSizeMake(256,1,1);

@@ -6,7 +6,7 @@ fn main() {}
 fn main() -> Result<(), String> {
     use model::engine::{Engine, EngineConfig, EngineOptions, KvType};
     use std::{path::PathBuf, time::Duration};
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let target = PathBuf::from(args.next().ok_or("expected GGUF")?);
     let pool = sched::Pool::new(&[7, 6, 5, 4, 3, 2, 1, 0], Duration::from_micros(50))
         .map_err(|e| e.to_string())?;
@@ -37,6 +37,51 @@ fn main() -> Result<(), String> {
         "enable Metal decode"
     );
     let ids: Vec<_> = (1..=16).map(|i| i * 731).collect();
+    // Replay generated continuations at every verify width. Keep only
+    // one sequence of full logits live and compare the committed KV too.
+    if args.peek().is_some_and(|arg| arg == "--strict-widths") {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for &seed in &ids[1..=5] {
+            eng.reset();
+            let mut token = seed;
+            let mut tokens = vec![];
+            let mut plain = vec![];
+            for _ in 0..64 {
+                tokens.push(token);
+                token = eng.step(&pool, token);
+                hash.update(token.to_le_bytes());
+                plain.push((token, eng.logits().to_vec()));
+            }
+            let mut reference = vec![];
+            eng.write_state(&mut reference).unwrap();
+            for width in 1..=8 {
+                eng.reset();
+                for (block, input) in tokens.chunks(width).enumerate() {
+                    let winners = eng.verify(&pool, input);
+                    for (lane, &actual) in winners[..input.len()].iter().enumerate() {
+                        let (winner, row) = &plain[block * width + lane];
+                        assert_eq!(actual, *winner);
+                        assert_eq!(row.len(), eng.logits_lane(lane).len());
+                        assert!(eng
+                            .logits_lane(lane)
+                            .iter()
+                            .zip(row)
+                            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                    }
+                    eng.commit(input.len());
+                }
+                let mut replay = vec![];
+                eng.write_state(&mut replay).unwrap();
+                assert!(replay == reference);
+            }
+        }
+        println!(
+            "widths 1..=8 each 320/320 logits and KV {:x}",
+            hash.finalize()
+        );
+        return Ok(());
+    }
     let mut reference = Vec::new();
     let state = |engine: &Engine| {
         let mut bytes = Vec::new();

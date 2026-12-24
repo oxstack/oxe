@@ -45,7 +45,10 @@ extern "C" Klein *oxe_klein_new(const char *source, unsigned nd, unsigned ns, bo
             if (op.threadExecutionWidth != 32)
                 return nullptr;
         if (gpu.kgemm.maxTotalThreadsPerThreadgroup < 32 ||
-            gpu.kembed.maxTotalThreadsPerThreadgroup < 128)
+            gpu.kembed.maxTotalThreadsPerThreadgroup < 128 ||
+            gpu.kflash.maxTotalThreadsPerThreadgroup < 128 ||
+            gpu.kres.maxTotalThreadsPerThreadgroup < 256 ||
+            gpu.kgate.maxTotalThreadsPerThreadgroup < 256)
             return nullptr;
         auto p = std::unique_ptr<Klein>(new (std::nothrow) Klein{});
         if (!p)
@@ -118,8 +121,10 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
             [enc setBuffer:w offset:wo atIndex:1];
             [enc setBuffer:y offset:yo atIndex:2];
             [enc setBytes:shape.data() length:16 atIndex:3];
+            size_t threads = (op == g.kres || op == g.kgate) ? 256 :
+                             (op == g.kembed || op == g.kflash) ? 128 : 32;
             [enc dispatchThreadgroups:MTLSizeMake(cols, rows, 1)
-                threadsPerThreadgroup:MTLSizeMake(op == g.kembed ? 128 : 32, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         };
         [enc setBuffer:p->bad offset:0 atIndex:5];
         auto gemm = [&](Buffer x, unsigned wi, Buffer y, size_t m, unsigned k, unsigned n,
@@ -128,7 +133,7 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
                    {k, n, wi < 2 ? InputCount : 0u, wi < 2 ? k * n : 0u}, n / 32, m / 32, off);
         };
         auto residual = [&](size_t start, size_t m, size_t mod, bool add = true) {
-            launch(g.kres, p->projected, p->mods, p->hidden, {unsigned(add)}, m * H / 32, 1, 0,
+            launch(g.kres, p->projected, p->mods, p->hidden, {unsigned(add)}, H / 1024, m, 0,
                    mod * H * 4, start * H * 4);
         };
         auto norm = [&](size_t start, size_t m, size_t mod) {
@@ -140,7 +145,7 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
                    start * 3 * H * 2);
         };
         auto flash = [&](unsigned stride) {
-            launch(g.kflash, p->qkv, p->bad, p->joined, {stride}, N / 8, 24);
+            launch(g.kflash, p->qkv, p->bad, p->joined, {stride}, N / 32, 24);
         };
         gemm(p->input, 0, p->projected, T, 7680, H);
         residual(0, T, 0, false);
@@ -162,7 +167,7 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
                 residual(start, m, s * 6 + 2);
                 norm(start, m, s * 6 + 3);
                 gemm(p->normalized, base + 3, p->projected, m, H, 6 * H);
-                launch(g.kgate, p->projected, p->bad, p->qkv, {6 * H, 0, 3 * H, 0}, m * 3 * H / 32, 1);
+                launch(g.kgate, p->projected, p->bad, p->qkv, {6 * H, 0, 3 * H, 0}, 3 * H / 1024, m);
                 gemm(p->qkv, base + 4, p->projected, m, 3 * H, H);
                 residual(start, m, s * 6 + 5);
             }
@@ -172,8 +177,7 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
             gemm(p->normalized, wi, p->projected, N, H, 9 * H);
             rope(0, N, wi + 1, 9 * H);
             flash(4 * H);
-            launch(g.kgate, p->projected, p->bad, p->joined, {9 * H, 3 * H, 4 * H, H}, N * 3 * H / 32,
-                   1);
+            launch(g.kgate, p->projected, p->bad, p->joined, {9 * H, 3 * H, 4 * H, H}, 3 * H / 1024, N);
             gemm(p->joined, wi + 2, p->projected, N, 4 * H, H);
             residual(0, N, 14);
         }
