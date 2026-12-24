@@ -39,6 +39,8 @@ def command(args, port):
            "--host", "127.0.0.1", "--alias", "visit", "--ctx-size", "8192",
            "--ubatch-size", "2048", "--oxe-npu-prefill", "device",
            "--echo", "off", "--no-idle-reprefill"]
+    if args.prefill is None and args.decode is None:
+        return cmd + (["--draft-model", args.draft, "--draft", "7"] if args.draft else ["--draft", "3"])
     if args.draft:
         return cmd + ["--draft-model", args.draft, "--draft", "7",
                       "--oxe-cpus", team(args.decode), "--oxe-prefill-cpus", team(args.prefill)]
@@ -159,13 +161,15 @@ def main():
     parser.add_argument("--mode", choices=("pair", "strict", "fast", "turbo"), required=True)
     parser.add_argument("--cycles", type=int, choices=range(1, 21), default=1)
     for name in ("prefill", "decode"):
-        parser.add_argument("--" + name, type=int, choices=range(1, 13), default=11)
+        parser.add_argument("--" + name, type=int, choices=range(1, 13))
     probes = parser.add_mutually_exclusive_group()
     probes.add_argument("--quality", action="store_true")
     probes.add_argument("--shadow", action="store_true")
     parser.add_argument("--focus", choices=("edits", "long"),
                         help="Pair diagnostics only. Edits retain prose and code to reset KV.")
     args = parser.parse_args()
+    if (args.prefill is None) != (args.decode is None):
+        parser.error("specify both team widths or neither")
     if args.focus and args.mode != "pair":
         parser.error("focused diagnostics require pair mode")
     if args.shadow and (args.mode not in ("fast", "turbo") or args.cycles != 1):
@@ -176,12 +180,14 @@ def main():
     require(os.environ.get("OXN_ATTENDED") == "1" and
             (group / "memory.max").read_text().strip() == str(26 << 30) and
             (group / "memory.swap.max").read_text().strip() == "0", "use snapdragon_scope.sh")
-    env = dict(os.environ, OXE_FORBID_FALLBACK="1", OXE_NPU_MOE_PCT="stable",
-               OXE_NPU_DENSE_PCT="75", OXE_QWEN4_VERIFY_DECODE_TEAM="1",
-               OXE_NPU_STRICT="1", OXE_PF_TILES="1021", OXE_PREWARM="1",
+    env = dict(os.environ, OXE_FORBID_FALLBACK="1", OXE_NPU_STRICT="1", OXE_PREWARM="1",
                OXE_TRIPLE_AUDIT="1" if args.mode == "pair" else "0",
-               OXE_DSPARK_SAM="0", OXE_WORKSPACE_SAM="0", OXE_SAM_TREE_MIN_MATCH="0",
                OXE_QWEN4_EXPERT_LIMIT_MIB="15360")
+    if args.decode is not None:
+        # Preserve the Round 7 comparison setup for explicit team sweeps.
+        env.update(OXE_NPU_MOE_PCT="stable", OXE_NPU_DENSE_PCT="75",
+                   OXE_QWEN4_VERIFY_DECODE_TEAM="1", OXE_PF_TILES="1021",
+                   OXE_DSPARK_SAM="0", OXE_WORKSPACE_SAM="0", OXE_SAM_TREE_MIN_MATCH="0")
     if args.shadow:
         env["OXE_SHADOW_STRICT"] = "on"
     with socket.socket() as sock:

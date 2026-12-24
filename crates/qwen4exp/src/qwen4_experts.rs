@@ -7022,14 +7022,14 @@ impl Qwen4Experts {
         assigned
     }
 
-    /// Diagnostic only on Linux Oryon. The caller owns a mapped, 64-byte
+    /// Cached rpcmem on Linux Oryon. The caller owns a mapped, 64-byte
     /// aligned range until the device submission or worker barrier.
     #[cfg(feature = "npu-prefill")]
     unsafe fn sync_moe_bank(ptr: *mut u8, bytes: usize) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *ENABLED.get_or_init(|| std::env::var("OXE_QWEN4_SYNC_BANKS").as_deref() == Ok("1"))
+            if *ENABLED.get_or_init(|| std::env::var("OXE_QWEN4_SYNC_BANKS").as_deref() != Ok("0"))
             {
                 debug_assert_eq!(ptr.addr() % 64, 0);
                 for offset in (0..bytes).step_by(64) {

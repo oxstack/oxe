@@ -5966,6 +5966,17 @@ impl OxeEngine {
                 let caller_moe_min_k = cfg.moe_min_k;
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
                 let fixed = !cfg.turbo && self.fixed_dspark_target();
+                // Preserve the router tail on eight-worker device DSpark.
+                // Aggressive pruning loses edit proposals and can exceed
+                // the per-row shadow KL budget even with matching winners.
+                #[cfg(feature = "npu-prefill")]
+                if self.npu_prefill_identity.is_some()
+                    && self.fixed_dspark_target()
+                    && self.pool.nthreads() == 8
+                    && crate::cpu_pools::x1_elite()
+                {
+                    cfg.moe_min_k = cfg.moe_min_k.max(if cfg.turbo { 13 } else { 15 });
+                }
                 if fixed {
                     // A relaxed edge before the first SAM match would make a
                     // later exact replay depend on which proposals were used.
