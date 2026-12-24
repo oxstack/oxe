@@ -1,0 +1,283 @@
+use image_dit::{
+    fast_model::FastModel,
+    model::{DitBackend, ModelInput},
+};
+use oxe_mesh::{
+    fleet::DraftNode,
+    peer::*,
+    real::{self, ModelStage},
+    wire::LayerShardBackend,
+    Result,
+};
+use std::{net::TcpListener, path::Path, time::Duration};
+fn model(path: &str) -> Result<ModelStage> {
+    let p = Path::new(path);
+    ModelStage::open_with_context(p, 0..real::layer_count(p)?, false, 4160)
+}
+fn prefill(stage: &mut ModelStage, ids: &[u32]) -> Result<u32> {
+    stage.rewind(0)?;
+    let mut logits = vec![];
+    for chunk in ids.chunks(16) {
+        logits = stage.tokens(chunk)?
+    }
+    winner(stage, &logits)
+}
+fn winner(stage: &ModelStage, logits: &[f32]) -> Result<u32> {
+    let row = logits
+        .rchunks_exact(stage.vocab())
+        .next()
+        .ok_or("missing logits")?;
+    if !row.iter().all(|x| x.is_finite()) {
+        return Err("invalid logits".into());
+    }
+    Ok(real::winner(row))
+}
+struct Drafter(ModelStage);
+impl Worker for Drafter {
+    fn draft(&mut self, q: &DraftRequest) -> Result<DraftBatch> {
+        let mut token = prefill(&mut self.0, &q.suffix)?;
+        let mut nodes = Vec::new();
+        for parent in 0..q.budget {
+            nodes.push(DraftNode { parent, token });
+            if parent + 1 < q.budget {
+                let logits = self.0.tokens(&[token])?;
+                token = winner(&self.0, &logits)?;
+            }
+        }
+        Ok(DraftBatch { nodes })
+    }
+}
+struct Negative<'a> {
+    net: FastModel<'a>,
+    id: u64,
+    input: ModelInput,
+    sigmas: Vec<f32>,
+}
+impl Worker for Negative<'_> {
+    fn negative(&mut self, step: u32, id: u64, x: TensorSlab) -> Result<TensorSlab> {
+        if id != self.id || x.words.len() != self.input.n_img * 128 {
+            return Err("conditioning mismatch".into());
+        }
+        self.input.timestep = *self.sigmas.get(step as usize).ok_or("unknown step")?;
+        self.input.img = x.values().collect();
+        let slab = pack(x.format, self.net.forward(&self.input));
+        if !slab.values().all(|v| v.is_finite()) {
+            return Err("nonfinite prediction after precision pack".into());
+        }
+        Ok(slab)
+    }
+}
+fn pack(format: Format, values: Vec<f32>) -> TensorSlab {
+    let words = values
+        .into_iter()
+        .map(|v| match format {
+            Format::Fp16 => half::f16::from_f32(v).to_bits(),
+            Format::Bf16 => half::bf16::from_f32(v).to_bits(),
+        })
+        .collect();
+    TensorSlab { format, words }
+}
+fn listen(listener: TcpListener, secret: &[u8], mut worker: impl Worker) -> Result<()> {
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                if let Err(e) = serve(stream, secret, &mut worker) {
+                    eprintln!("mesh session ended ({e})")
+                }
+            }
+            Err(e) => eprintln!("mesh accept error ({e})"),
+        }
+    }
+    Ok(())
+}
+fn floats(path: &str, limit: usize) -> Result<Vec<f32>> {
+    use std::io::Read;
+    let mut b = vec![];
+    std::fs::File::open(path)?
+        .take((limit * 4 + 1) as u64)
+        .read_to_end(&mut b)?;
+    if b.is_empty() || !b.len().is_multiple_of(4) {
+        return Err("invalid f32 input".into());
+    }
+    let v: Vec<_> = b
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|x| f32::from_le_bytes(*x))
+        .collect();
+    if !v.iter().all(|x| x.is_finite()) {
+        return Err("nonfinite input".into());
+    }
+    Ok(v)
+}
+pub fn run(args: &[String]) -> Result<()> {
+    let arg = |name: &str| {
+        args.windows(2)
+            .find(|v| v[0] == name)
+            .map(|v| v[1].as_str())
+            .ok_or_else(|| format!("missing {name}"))
+    };
+    if args.iter().any(|s| s == "--help") {
+        println!("oxe mesh-worker --listen ADDR --model PATH\noxe mesh-worker --listen ADDR --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE\noxe mesh-verify --model PATH --tokens IDS --budget N\noxe mesh-cfg --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE --positive FILE --latent FILE --precision fp16|bf16 --step N --guidance G --output FILE");
+        return Ok(());
+    }
+    if args[0] == "mesh-verify" {
+        let mut dispatch = server::mesh_dispatch::MeshDispatch::from_env()?;
+        let mut target = model(arg("--model")?)?;
+        let ids = arg("--tokens")?
+            .split(',')
+            .map(str::parse)
+            .collect::<std::result::Result<Vec<u32>, _>>()?;
+        let q = DraftRequest {
+            position: ids.len() as u64,
+            suffix: ids,
+            budget: arg("--budget")?.parse()?,
+        };
+        if !(1..=64).contains(&q.budget) || !(1..=4096).contains(&q.position) {
+            return Err("invalid shape".into());
+        }
+        let mut last = None;
+        let result = dispatch.greedy(&q, prefix_hash(&q.suffix), || {
+            let id = if let Some(token) = last {
+                let logits = target.tokens(&[token])?;
+                winner(&target, &logits)?
+            } else {
+                prefill(&mut target, &q.suffix)?
+            };
+            last = Some(id);
+            Ok(id)
+        })?;
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
+    let listener = || -> Result<_> {
+        let secret = std::env::var("OXE_MESH_SECRET")?;
+        if secret.is_empty() {
+            return Err("mesh secret required".into());
+        }
+        Ok((TcpListener::bind(arg("--listen")?)?, secret))
+    };
+    if let Ok(path) = arg("--cfg-model") {
+        let txt = floats(arg("--text")?, 512 * 7680)?;
+        let pe = floats(arg("--pe")?, (512 + 16384) * 256)?;
+        let sigmas = floats(arg("--sigmas")?, 1024)?;
+        if txt.len() != 512 * 7680
+            || !pe.len().is_multiple_of(256)
+            || pe.len() / 256 <= 512
+            || sigmas.iter().any(|x| !(0.0..=1.0).contains(x))
+        {
+            return Err("invalid klein conditioning".into());
+        }
+        let mut input = ModelInput {
+            n_img: pe.len() / 256 - 512,
+            n_txt: 512,
+            img: vec![],
+            txt,
+            timestep: 0.,
+            pe,
+        };
+        let pool = sched::Pool::new(&sched::online_allowed_cpus(), Duration::ZERO)?;
+        let mut net = FastModel::open(Path::new(path), &pool, Default::default())?;
+        if args[0] == "mesh-cfg" {
+            let mut dispatch = server::mesh_dispatch::MeshDispatch::from_env()?;
+            let id = arg("--conditioning")?.parse()?;
+            let step: u32 = arg("--step")?.parse()?;
+            input.timestep = *sigmas.get(step as usize).ok_or("unknown step")?;
+            let guidance: f32 = arg("--guidance")?.parse()?;
+            let format = match arg("--precision")? {
+                "fp16" => Format::Fp16,
+                "bf16" => Format::Bf16,
+                _ => return Err("expected fp16 or bf16".into()),
+            };
+            let latent = pack(format, floats(arg("--latent")?, input.n_img * 128)?);
+            input.img = latent.values().collect();
+            let mut positive = floats(arg("--positive")?, 512 * 7680)?;
+            if input.img.len() != input.n_img * 128
+                || !input.img.iter().all(|v| v.is_finite())
+                || positive.len() != input.txt.len()
+                || !guidance.is_finite()
+            {
+                return Err("invalid CFG inputs".into());
+            }
+            let (result, remote) =
+                dispatch.parallel_cfg(step, id, &latent, guidance, |conditional| {
+                    if conditional {
+                        std::mem::swap(&mut input.txt, &mut positive)
+                    }
+                    let out = pack(format, net.forward(&input));
+                    if conditional {
+                        std::mem::swap(&mut input.txt, &mut positive)
+                    }
+                    out
+                })?;
+            use std::io::Write;
+            let mut output = std::io::BufWriter::new(std::fs::File::create_new(arg("--output")?)?);
+            for x in result {
+                output.write_all(&x.to_le_bytes())?
+            }
+            output.flush()?;
+            eprintln!("remote negative pass = {remote}");
+            return Ok(());
+        }
+        let (listener, secret) = listener()?;
+        listen(
+            listener,
+            secret.as_bytes(),
+            Negative {
+                net,
+                input,
+                id: arg("--conditioning")?.parse()?,
+                sigmas,
+            },
+        )
+    } else {
+        if args[0] == "mesh-cfg" {
+            return Err("missing --cfg-model".into());
+        }
+        let (listener, secret) = listener()?;
+        listen(
+            listener,
+            secret.as_bytes(),
+            Drafter(model(arg("--model")?)?),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn model_round_trip() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("mesh-worker-fixture-{}", std::process::id()));
+        model::testkit::mlx_fixture(&path, "qwen2", 4, true);
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        let addr = l.local_addr()?;
+        let mut target = ModelStage::open_with_context(&path, 0..2, false, 64)?;
+        let worker_path = path.clone();
+        let thread = std::thread::spawn(move || {
+            let mut worker =
+                Drafter(ModelStage::open_with_context(&worker_path, 0..2, false, 64).unwrap());
+            let _ = serve(l.accept().unwrap().0, b"fixture", &mut worker);
+        });
+        let mut peer = MeshDraftPeer::new(addr, b"fixture", Duration::from_secs(3))?;
+        for ids in [[7, 2, 1], [1, 4, 9], [7, 2, 1]] {
+            let q = DraftRequest {
+                suffix: ids.to_vec(),
+                position: 3,
+                budget: 4,
+            };
+            let batch = peer.propose(&q, prefix_hash(&ids))?;
+            let mut expected = prefill(&mut target, &ids)?;
+            assert_eq!(batch.nodes.len(), 4);
+            for node in batch.nodes {
+                assert_eq!(node.token, expected);
+                let row = target.tokens(&[expected])?;
+                expected = winner(&target, &row)?;
+            }
+        }
+        drop(peer);
+        thread.join().unwrap();
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+}

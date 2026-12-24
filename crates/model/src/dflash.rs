@@ -21784,6 +21784,21 @@ impl DFlash2Driver {
                     alive[ln] = true;
                 }
             }
+            // Resolve the confident linear prefix before scheduling any
+            // second-loop layer. A pending entry borrows its hidden row in
+            // x_loop1_buf by index. Never publish a partial cache to commit,
+            // rollback, or the next draft (which consumes Loop-2 taps).
+            let pending_l2 = if eng.greedy_head_only() && !is_tree {
+                PendingL2::plan(&tree.tokens[..n], &l1[..n], eng.loop1_skip_gap(), |id| {
+                    eng.is_strict_token(id) || eng.token_lock_tier(id) >= Engine::TOKEN_LOCK_HARD
+                })
+            } else {
+                PendingL2::default()
+            };
+            if pending_l2.rows > 0 {
+                alive[..pending_l2.rows].fill(true);
+                alive[pending_l2.rows..].fill(false);
+            }
             let ne = eng.plan.desc.n_embd;
             let mut surv_orig = [0usize; MAX_LANES];
             let mut surv_toks = [0u32; MAX_LANES];
@@ -21817,8 +21832,10 @@ impl DFlash2Driver {
             let skip_gap = eng.loop1_skip_head_gap();
             let relaxed = eng.relax_delta() > 0.0;
             let mut head_mask = 0u32;
-            if eng.cfg.logits || skip_gap <= 0.0 {
-                head_mask = (1u32 << n_surv) - 1;
+            if pending_l2.rows > 0 {
+                head_mask = pending_l2.head_mask;
+            } else if eng.cfg.logits || skip_gap <= 0.0 {
+                head_mask = split_loop_lanes_mask(n_surv);
             } else {
                 for s in 0..n_surv {
                     let orig = surv_orig[s];
@@ -21851,12 +21868,16 @@ impl DFlash2Driver {
 
             let surv_is_tree = (1..n_surv).any(|i| surv_parents[i] != (i as i32) - 1);
             let vpool2 = eng.select_verify_team_for(pool, verify_pool, n_surv);
-            let mut g_surv = eng.verify_loop2_only(
+            let mut g_surv = eng.verify_loop2_wave(
                 vpool2,
                 &surv_toks[..n_surv],
                 &self.surv_x_loop1_buf,
                 surv_is_tree.then_some(&surv_parents[..n_surv]),
                 head_mask,
+                None,
+                0,
+                // Rewind all speculative Loop-1 rows on a short flush.
+                (pending_l2.rows > 0).then_some(n),
             );
             for s in 0..n_surv {
                 if head_mask & (1u32 << s) == 0 {
@@ -28330,4 +28351,92 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Logical copy width including the verified anchor. Only a full hit earns
+/// a wider batch. Partial acceptance halves the requested width.
+#[derive(Default)]
+pub struct CopyHorizon(u8);
+impl CopyHorizon {
+    pub fn width(&self) -> usize {
+        8 << self.0
+    }
+    pub fn observe(&mut self, rows: usize, accepted: usize) {
+        if accepted.saturating_add(1) < rows {
+            self.0 = self.0.saturating_sub(1)
+        } else if rows == self.width() {
+            self.0 = (self.0 + 1).min(3)
+        }
+    }
+}
+#[test]
+fn copy_ramp() {
+    let mut h = CopyHorizon::default();
+    for n in [8, 16, 32, 64, 64] {
+        assert_eq!(h.width(), n);
+        h.observe(n, n - 1)
+    }
+    h.observe(64, 17);
+    assert_eq!(h.width(), 32);
+}
+
+/// A contiguous prefix in the existing post-Loop-1 arena. The final entry
+/// may require a real target head. One batched catch-up consumes the queue.
+#[derive(Default, Debug, PartialEq)]
+struct PendingL2 {
+    rows: usize,
+    head_mask: u32,
+}
+impl PendingL2 {
+    fn plan(
+        tokens: &[u32],
+        scores: &[(u32, f32, f32, f32)],
+        tau: f32,
+        hard: impl Fn(u32) -> bool,
+    ) -> Self {
+        let mut q = Self::default();
+        for (i, &(winner, first, second, _)) in scores.iter().take(16).enumerate() {
+            let child = tokens.get(i + 1).copied();
+            let gap = first - second;
+            if !gap.is_finite() || gap < tau || hard(winner) || child.is_some_and(&hard) {
+                if i > 0 {
+                    q.rows += 1;
+                    q.head_mask = 1 << i
+                }
+                break;
+            }
+            q.rows += 1;
+            if child != Some(winner) {
+                break;
+            }
+        }
+        q
+    }
+}
+#[test]
+fn pending_l2_boundaries() {
+    let mut scores = [(7, 5., 1., 0.); 32];
+    let plan = |s: &[_], t: &[u32]| PendingL2::plan(t, s, 3.5, |id| id == 9);
+    let mut t = [7; 32];
+    assert_eq!(plan(&scores, &t).rows, 16);
+    t[4] = 9;
+    assert_eq!(
+        plan(&scores, &t),
+        PendingL2 {
+            rows: 4,
+            head_mask: 8
+        }
+    );
+    t[4] = 8;
+    assert_eq!(
+        plan(&scores, &t),
+        PendingL2 {
+            rows: 4,
+            head_mask: 0
+        }
+    );
+    scores[1].0 = 9;
+    assert_eq!(plan(&scores, &t).head_mask, 2);
+    scores[0].1 = f32::NAN;
+    assert_eq!(plan(&scores, &t).rows, 0);
 }

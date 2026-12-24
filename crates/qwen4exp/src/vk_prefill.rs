@@ -13,7 +13,7 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
     use gguf::{GgmlType, TensorInfo};
@@ -614,80 +614,7 @@ mod imp {
         bs_off_bytes: u32,
     }
 
-    #[derive(Default)]
-    #[repr(align(128))]
-    struct CacheLine<T>(T);
-
-    #[derive(Default)]
-    struct SpinBarrier {
-        count: CacheLine<AtomicU32>,
-        gen: CacheLine<AtomicU32>,
-        waiters: CacheLine<AtomicU32>,
-    }
-
-    impl SpinBarrier {
-        #[inline]
-        fn wait(&self, nth: usize) {
-            if nth <= 1 {
-                return;
-            }
-            let g = self.gen.0.load(Ordering::Acquire);
-            if self.count.0.fetch_add(1, Ordering::AcqRel) as usize + 1 == nth {
-                self.count.0.store(0, Ordering::Relaxed);
-                self.gen.0.store(g.wrapping_add(1), Ordering::SeqCst);
-                #[cfg(target_os = "linux")]
-                if self.waiters.0.load(Ordering::SeqCst) > 0 {
-                    unsafe {
-                        libc::syscall(
-                            libc::SYS_futex,
-                            &self.gen.0 as *const AtomicU32,
-                            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-                            i32::MAX,
-                            std::ptr::null::<libc::timespec>(),
-                            std::ptr::null::<u32>(),
-                            0i32,
-                        );
-                    }
-                }
-            } else {
-                let mut spins = 0u32;
-                while self.gen.0.load(Ordering::Acquire) == g {
-                    if spins < 256 {
-                        spins += 1;
-                        std::hint::spin_loop();
-                    } else {
-                        #[cfg(target_os = "linux")]
-                        {
-                            self.waiters.0.fetch_add(1, Ordering::SeqCst);
-                            if self.gen.0.load(Ordering::SeqCst) == g {
-                                unsafe {
-                                    libc::syscall(
-                                        libc::SYS_futex,
-                                        &self.gen.0 as *const AtomicU32,
-                                        libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-                                        g,
-                                        std::ptr::null::<libc::timespec>(),
-                                        std::ptr::null::<u32>(),
-                                        0i32,
-                                    );
-                                }
-                            }
-                            self.waiters.0.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            if spins < 2048 {
-                                spins += 1;
-                                std::thread::yield_now();
-                            } else {
-                                std::thread::sleep(std::time::Duration::from_micros(20));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    use sched::WorkerBarrier;
 
     #[derive(Default)]
     struct MtState {
@@ -886,7 +813,7 @@ mod imp {
         linears: HashMap<String, VkLinear>,
         uploads: Vec<Arc<Upload>>,
         indices: HashMap<String, usize>,
-        bar: SpinBarrier,
+        bar: WorkerBarrier,
         mt: UnsafeCell<MtState>,
         failed: AtomicBool,
         calls: AtomicU64,
@@ -1340,7 +1267,7 @@ mod imp {
                 linears: HashMap::new(),
                 uploads: Vec::new(),
                 indices: HashMap::new(),
-                bar: SpinBarrier::default(),
+                bar: WorkerBarrier::default(),
                 mt: UnsafeCell::new(MtState::default()),
                 failed: AtomicBool::new(false),
                 calls: AtomicU64::new(0),

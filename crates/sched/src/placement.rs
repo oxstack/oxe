@@ -277,6 +277,27 @@ pub fn cluster_strided_cpus(cpus: &[usize]) -> Vec<usize> {
     )
 }
 
+/// Static chunks should finish together. On heterogeneous Apple Linux
+/// hosts select the highest capacity CPUs within the calling affinity.
+pub fn compute_cpus() -> Vec<usize> {
+    let allowed = crate::online_allowed_cpus();
+    #[cfg(target_os = "linux")]
+    if crate::is_apple_silicon() {
+        if let Ok(data) = read_cpu_tree(Path::new("/sys/devices/system/cpu")) {
+            if let Ok(pool) = select_with_stride(
+                &data,
+                None,
+                Some(&allowed),
+                allowed.len(),
+                cluster_stride_enabled(),
+            ) {
+                return pool.cpus;
+            }
+        }
+    }
+    cluster_strided_cpus(&allowed)
+}
+
 /// Choose the CPUs for one pool from injected platform data.
 ///
 /// `requested` is an explicit user list (`--oxe-cpus`) in the user's order, or `None` for auto

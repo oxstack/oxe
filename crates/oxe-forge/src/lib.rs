@@ -3,6 +3,7 @@
 mod arm;
 mod metal;
 mod pack;
+pub mod production;
 pub use arm::emit_arm;
 pub use metal::emit_metal;
 pub use pack::{pack_activations, pack_weights};

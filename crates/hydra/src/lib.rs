@@ -20,8 +20,8 @@ pub struct Forest {
 }
 #[derive(Clone, Debug)]
 pub struct Curve {
-    /// Microseconds for widths 1..=33, excluding the costs below.
-    pub width: [f64; 33],
+    /// Microseconds for widths 1..=65, excluding the costs below.
+    pub width: [f64; 65],
     pub expert: f64,
     pub fork: f64,
     pub kv: f64,
@@ -96,7 +96,7 @@ impl Forest {
             || layer >= self.root.len()
             || layer <= live.completed
             || live.unique.len() != self.root.len()
-            || live.active.len() > 32
+            || live.active.len() > 64
             || live.active.iter().any(|&i| i >= self.nodes.len())
             || !valid_cost(live.micros)
         {
@@ -105,7 +105,7 @@ impl Forest {
         self.grow(c, live.active.len(), Some(live), layer)
     }
     fn grow(&self, c: &Curve, limit: usize, live: Option<&Plan>, layer: usize) -> Result<Plan> {
-        if limit > 32 {
+        if limit > 64 {
             return Err("width exceeds curve");
         }
         let remaining = (self.root.len() - layer) as f64 / self.root.len() as f64;
@@ -202,5 +202,97 @@ impl Forest {
             plan.unique[..layer].copy_from_slice(&old.unique[..layer])
         }
         Ok(plan)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HydraMode {
+    #[default]
+    Strict,
+    Fast,
+    Turbo,
+}
+
+impl Forest {
+    /// Use calibrated unconditional survival probabilities. This changes planning
+    /// only. Token locks and actual acceptance remain the verifier's responsibility.
+    pub fn with_survival(&self, mode: HydraMode, mass: &[f64], layer: usize) -> Result<Self> {
+        if self.nodes.len() > 1024 {
+            return Err("forest bounds");
+        }
+        if mode == HydraMode::Strict {
+            return Ok(self.clone());
+        }
+        if mass.len() != self.nodes.len() {
+            return Err("mass shape");
+        }
+        let mut best = vec![0f64; mass.len() + 1];
+        let mut sums = best.clone();
+        for (i, b) in self.nodes.iter().enumerate() {
+            if b.parent.is_some_and(|p| p >= i) || !valid_cost(mass[i]) {
+                return Err("invalid edge");
+            }
+            let p = b.parent.map_or(0, |p| p + 1);
+            sums[p] += mass[i];
+            if sums[p] > b.parent.map_or(1., |p| mass[p]) + 1e-12 {
+                return Err("inconsistent reach probabilities");
+            }
+            best[p] = best[p].max(mass[i]);
+        }
+        let mut f = self.clone();
+        for (i, b) in self.nodes.iter().enumerate() {
+            let cut = mode == HydraMode::Turbo
+                && layer == 6
+                && mass[i] < 0.08 * best[b.parent.map_or(0, |p| p + 1)];
+            f.nodes[i].mass = if cut || b.parent.is_some_and(|p| f.nodes[p].mass == 0.) {
+                0.
+            } else {
+                mass[i]
+            };
+        }
+        Ok(f)
+    }
+}
+
+#[test]
+fn turbo_cut_and_full_width() {
+    let f = Forest {
+        root: vec![vec![]; 8],
+        nodes: (0..64)
+            .map(|i| Branch {
+                parent: None,
+                token: i,
+                mass: 1. / 64.,
+                routes: vec![vec![]; 8],
+            })
+            .collect(),
+    };
+    let c = Curve {
+        width: [1.; 65],
+        expert: 0.,
+        kv: 0.,
+        fork: 0.,
+    };
+    let p = f.plan(&c, 64).unwrap();
+    assert_eq!(p.active.len(), 64);
+    let mut m = [0.001; 64];
+    m[0] = 0.9;
+    assert_eq!(
+        f.with_survival(HydraMode::Strict, &m, 6)
+            .unwrap()
+            .plan(&c, 64)
+            .unwrap(),
+        p
+    );
+    for (mode, n) in [(HydraMode::Fast, 64), (HydraMode::Turbo, 1)] {
+        assert_eq!(
+            f.with_survival(mode, &m, 6)
+                .unwrap()
+                .prune(&c, &p, 6)
+                .unwrap()
+                .active
+                .len(),
+            n
+        );
     }
 }

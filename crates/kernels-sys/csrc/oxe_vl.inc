@@ -107,28 +107,29 @@ extern "C" void oxe_w14_q4_base(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q6_base(int, float *, const void *, const void *, int);
 #endif
 extern "C" bool oxe_w6_split_quant();
-static inline bool oxe_apple_silicon() {
-    static const bool found = [] {
+// Resolve once for native callers too (including the standalone VL harness).
+static bool oxe_apple_silicon() {
+    static const bool apple = [] {
 #if defined(__APPLE__) && defined(__aarch64__)
         return true;
 #elif defined(__linux__) && defined(__aarch64__)
         auto *info = std::fopen("/proc/cpuinfo", "r");
         if (!info) return false;
         char line[256];
-        unsigned id = 0;
-        bool all_apple = false;
+        unsigned id;
+        bool found = false;
         while (std::fgets(line, sizeof line, info)) {
             if (std::sscanf(line, "CPU implementer : %x", &id) != 1) continue;
-            all_apple = (id == 0x61);
-            if (!all_apple) break;
+            found = id == 0x61;
+            if (!found) break;
         }
         std::fclose(info);
-        return all_apple;
+        return found;
 #else
         return false;
 #endif
     }();
-    return found;
+    return apple;
 }
 extern "C" bool oxe_w14_range() {
 #ifdef __APPLE__
@@ -137,10 +138,8 @@ extern "C" bool oxe_w14_range() {
 #else
     static const bool enabled = [] {
         const char *value = std::getenv("OXE_W14_RANGE");
-        if (value) return std::strcmp(value, "off") != 0;
-        // Apple Silicon on Linux (implementer 0x61) must use temporal ldp and
-        // apple_q6 kernels rather than Oryon non-temporal streaming w14 slices.
-        return !oxe_apple_silicon();
+        if (oxe_apple_silicon()) return value && std::strcmp(value, "on") == 0;
+        return !value || std::strcmp(value, "off") != 0;
     }();
     return enabled;
 #endif

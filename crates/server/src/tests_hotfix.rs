@@ -783,3 +783,37 @@ async fn silicon_status_keeps_health_and_throughput() {
         }
     }
 }
+
+#[test]
+fn send_frame_wakes_when_receiver_returns_capacity() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (ready, start) = std::sync::mpsc::sync_channel(0);
+    let sender = std::thread::spawn(move || {
+        for i in 0..31 {
+            tx.blocking_send("full".to_owned()).unwrap();
+            ready.send(()).unwrap();
+            assert!(crate::service::send_frame(
+                &tx,
+                i.to_string(),
+                Duration::from_secs(5),
+            ));
+        }
+    });
+    let mut delays = Vec::new();
+    for i in 0..31 {
+        start.recv().unwrap();
+        // Give the sender time to park on the full queue.
+        std::thread::sleep(Duration::from_millis(1));
+        let t = Instant::now();
+        assert_eq!(rx.blocking_recv().unwrap(), "full");
+        let frame = rx.blocking_recv().unwrap();
+        delays.push(t.elapsed());
+        assert_eq!(frame, i.to_string());
+    }
+    sender.join().unwrap();
+    delays.sort_unstable();
+    eprintln!(
+        "send_frame median capacity return to receive {:?}",
+        delays[15]
+    );
+}

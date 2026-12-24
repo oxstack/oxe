@@ -181,7 +181,7 @@ impl CompactSam {
                 continue;
             }
             let ep = end as usize;
-            let n = self.avail_after(tail, ep, cap.min(24));
+            let n = self.avail_after(tail, ep, cap.min(63));
             if n == 0 {
                 continue;
             }

@@ -1,4 +1,4 @@
-//! Direct SPIR-V 1.6 compute emitter. IDs below 52 are the fixed module ABI.
+//! Direct SPIR-V 1.6 compute emitter. IDs below 53 are the fixed module ABI.
 //! All offsets inside the scratch arena count binary32 elements.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ pub(super) const VECTOR: u32 = 101;
 const U: Id = 2;
 const F: Id = 3;
 const BOOL: Id = 4;
+const INPUT_VIEW: Id = 52;
 const COUNTER_VIEW: Id = 48;
 const W: Id = 20;
 const UP: Id = 21;
@@ -17,8 +18,9 @@ const DATA: Id = 22;
 const KV: Id = 23;
 pub(super) const VERIFY: u32 = 64;
 pub(super) const BATCH: u32 = 512;
-pub(super) const CTX: u32 = 2560;
+pub(super) const CTX: u32 = if cfg!(feature = "jit-4k") { 4096 } else { 2560 };
 pub(super) const IDS: u32 = 0;
+pub(super) const DECODE_SUBGROUPS: u32 = 4;
 pub(super) const X: u32 = CTX;
 pub(super) const Y: u32 = X + 3072 * BATCH;
 pub(super) const Q: u32 = Y + 3072 * BATCH;
@@ -36,6 +38,9 @@ pub(super) const SCORES: u32 = R + 3072 * BATCH;
 pub(super) const PICKS: u32 = SCORES + 160 * BATCH;
 // At most one partially occupied tile per expert.
 const COUNTS: u32 = PICKS + 32 * BATCH;
+// Dense Nanbeige has no expert router. Its unused counters precede
+// the optional tap arena and are disjoint from winner output at X.
+pub(super) const REPLAY_POSITION: u32 = COUNTS;
 const STARTS: u32 = COUNTS + 160;
 const TILES: u32 = STARTS + 161;
 const RANKS: u32 = TILES + 160 + BATCH * 2;
@@ -96,11 +101,23 @@ pub(super) enum Op {
     Pack8(u32),
     Pack16(u32, u32),
     Capture(u32, u32, u32),
+    Winners,
     Clear,
     Bucket(u32),
     Gather,
     Route(u32, bool),
 }
+impl Op {
+    // Only these passes in the dense greedy graph depend on the
+    // absolute position. Keep all other pipelines shared across widths.
+    pub(super) fn replay_position(self) -> bool {
+        matches!(
+            self,
+            Self::Embed(..) | Self::Quant { .. } | Self::Rope { .. } | Self::Attend { .. }
+        )
+    }
+}
+
 // Core instruction numbers from the SPIR-V binary grammar. Keep them
 // distinct from result IDs and GLSL.std.450 extended instruction numbers.
 #[repr(u32)]
@@ -185,6 +202,7 @@ fn inst(dst: &mut Vec<u32>, op: Spv, args: &[u32]) {
 struct Shader {
     decode_rows: u32,
     narrow: bool,
+    replay: bool,
     fp16_kv: bool,
     fp16_prompt: bool,
     width: u32,
@@ -291,6 +309,9 @@ impl Shader {
         self.emit(Spv::Store, &[self.ptr(DATA, self.plus(i, base)), v])
     }
     fn push(&self, i: u32) -> Id {
+        if self.replay && i == 0 {
+            return self.index(REPLAY_POSITION, self.u(0));
+        }
         self.val(
             Spv::Load,
             U,
@@ -625,6 +646,37 @@ impl Shader {
             &vec![self.f(0.); STRIPS * rows as usize],
             |block, acc| {
                 let c = self.add(self.times(block, stride), self.times(lane, 16));
+                if self.narrow {
+                    // M=1 uses 16 aligned floats per lane. Finish each dot
+                    // before unpacking the next strip, including paired up.
+                    let base = self.div(self.plus(self.add(self.times(input, k), c), src), 4);
+                    let x = [0, 1, 2, 3].map(|j| {
+                        let ptr = self.val(
+                            Spv::AccessChain,
+                            36,
+                            &[INPUT_VIEW, self.u(0), self.plus(base, j)],
+                        );
+                        let v = self.val(Spv::Load, 32, &[ptr]);
+                        [0, 1, 2, 3].map(|i| {
+                            self.val(
+                                Spv::Bitcast,
+                                F,
+                                &[self.val(Spv::CompositeExtract, U, &[v, i])],
+                            )
+                        })
+                    });
+                    return (0..STRIPS as u32)
+                        .map(|j| {
+                            let wi = self.add(self.times(self.plus(col, j % channels), k), c);
+                            let (scale, w) = self.vector_codes(37 + j / channels, wi, fmt);
+                            let dot = w
+                                .into_iter()
+                                .zip(x.into_iter().flatten())
+                                .fold(self.f(0.), |sum, (v, a)| self.sum(sum, self.mul(v, a)));
+                            self.sum(acc[j as usize], self.mul(dot, scale))
+                        })
+                        .collect();
+                }
                 let weights: [_; STRIPS] = std::array::from_fn(|j| {
                     let j = j as u32;
                     let wi = self.add(self.times(self.plus(col, j % channels), k), c);
@@ -840,6 +892,11 @@ impl Shader {
                 ..
             } => {
                 if self.narrow {
+                    let lane = self.val(Spv::Load, U, &[29]);
+                    let col = self.add(
+                        self.times(col, DECODE_SUBGROUPS),
+                        self.val(Spv::Load, U, &[39]),
+                    );
                     self.decode::<2>(op, col, row, z, lane)
                 } else {
                     self.decode::<4>(op, col, row, z, lane)
@@ -1492,6 +1549,42 @@ impl Shader {
                     self.put(A, i, out);
                 }
             }
+            Op::Winners => {
+                // One subgroup per 256 logits. Inverted IEEE total order
+                // gives +0 priority over -0. Invalid values sort first so
+                // the host rejects the whole block even on a losing tile.
+                let start = self.add(self.times(row, 166144), self.times(col, 256));
+                let mut best = self.u(u32::MAX);
+                let mut id = self.u(0);
+                let mut nonzero = self.u(0);
+                for j in 0..256 / width {
+                    let i = self.plus(lane, j * width);
+                    let v = self.get(LOGITS, self.add(start, i));
+                    let bits = self.val(Spv::Bitcast, U, &[v]);
+                    let mag = self.bits(bits, self.u(0), 31);
+                    let finite = self.val(Spv::ULessThan, BOOL, &[mag, self.u(0x7f800000)]);
+                    let positive = self.val(Spv::ULessThan, BOOL, &[bits, self.u(0x80000000)]);
+                    let inv = self.val(Spv::BitwiseXor, U, &[bits, self.u(0x7fffffff)]);
+                    let key = self.val(Spv::Select, U, &[positive, inv, bits]);
+                    let key = self.val(Spv::Select, U, &[finite, key, self.u(0)]);
+                    let better = self.val(Spv::ULessThan, BOOL, &[key, best]);
+                    id = self.val(Spv::Select, U, &[better, i, id]);
+                    best = self.val(Spv::Select, U, &[better, key, best]);
+                    let zero = self.val(Spv::IEqual, BOOL, &[mag, self.u(0)]);
+                    nonzero = self.val(Spv::Select, U, &[zero, nonzero, self.u(1)]);
+                }
+                let win = self.val(Spv::GroupNonUniformUMin, U, &[self.u(3), 0, best]);
+                let tied = self.val(Spv::IEqual, BOOL, &[win, best]);
+                let candidate = self.val(Spv::Select, U, &[tied, id, self.u(256)]);
+                let pick = self.val(Spv::GroupNonUniformUMin, U, &[self.u(3), 0, candidate]);
+                let count = self.val(Spv::GroupNonUniformIAdd, U, &[self.u(3), 0, nonzero]);
+                self.leader(lane, || {
+                    let dst = self.times(self.add(self.times(row, 649), col), 3);
+                    self.put(X, dst, self.get(LOGITS, self.add(start, pick)));
+                    self.put(X + 1, dst, self.float(self.add(self.times(col, 256), pick)));
+                    self.put(X + 2, dst, self.float(count));
+                });
+            }
             Op::Clear => self.emit(
                 Spv::Store,
                 &[self.ptr(COUNTER_VIEW, self.plus(linear, COUNTS)), self.u(0)],
@@ -1614,14 +1707,16 @@ pub(super) fn emit(
     fp16_prompt: bool,
     decode_rows: u32,
     narrow: bool,
+    replay: bool,
 ) -> Vec<u32> {
     let s = Shader {
         decode_rows,
         narrow,
+        replay,
         fp16_kv,
         fp16_prompt,
         width,
-        next: Cell::new(52),
+        next: Cell::new(53),
         constants: RefCell::default(),
         body: RefCell::default(),
         block: Cell::new(31),
@@ -1675,7 +1770,11 @@ pub(super) fn emit(
     );
     e(Spv::MemoryModel, &[0, if coop { 3 } else { 1 }]);
     let mut interface = vec![5, 30, 0x6e69616d, 0, 20, 21, 22, 23, 24, 25, 26, 37, 38];
-    let multi = matches!(op, Op::Norm { .. });
+    if narrow {
+        interface.push(INPUT_VIEW);
+    }
+    let norm = matches!(op, Op::Norm { .. });
+    let multi = narrow || norm;
     let counters = matches!(op, Op::Clear | Op::Bucket(_) | Op::Route(_, true));
     if counters {
         interface.push(COUNTER_VIEW);
@@ -1683,17 +1782,29 @@ pub(super) fn emit(
     if multi {
         interface.extend([29, 39]);
     }
-    if coop || multi || matches!(op, Op::Pack8(_)) {
+    if coop || norm || matches!(op, Op::Pack8(_)) {
         interface.push(46);
     }
     e(Spv::EntryPoint, &interface);
     e(
         Spv::ExecutionMode,
-        &[30, 17, if multi { 128 } else { width }, 1, 1],
+        &[
+            30,
+            17,
+            if narrow {
+                width * DECODE_SUBGROUPS
+            } else if norm {
+                128
+            } else {
+                width
+            },
+            1,
+            1,
+        ],
     );
     // Bindings 0 and 1 each expose scalar and aligned uvec4 views.
     // Bindings 2 and 3 are scratch and KV. Push constants carry the
-    // absolute token position, skipped head rows and layer KV offset.
+    // absolute position, skipped head rows and layer KV offset.
     for id in [7, 8] {
         e(Spv::Decorate, &[id, 6, 4]);
     }
@@ -1711,6 +1822,10 @@ pub(super) fn emit(
     if counters {
         e(Spv::Decorate, &[COUNTER_VIEW, 34, 0]);
         e(Spv::Decorate, &[COUNTER_VIEW, 33, 2]);
+    }
+    if narrow {
+        e(Spv::Decorate, &[INPUT_VIEW, 34, 0]);
+        e(Spv::Decorate, &[INPUT_VIEW, 33, 2]);
     }
     e(Spv::Decorate, &[33, 6, 16]);
     e(Spv::Decorate, &[34, 2]);
@@ -1748,6 +1863,9 @@ pub(super) fn emit(
     e(Spv::TypeStruct, &[34, 33]);
     e(Spv::TypePointer, &[35, 12, 34]);
     e(Spv::TypePointer, &[36, 12, 32]);
+    if narrow {
+        e(Spv::Variable, &[35, INPUT_VIEW, 12]);
+    }
     e(Spv::Variable, &[35, 37, 12]);
     e(Spv::Variable, &[35, 38, 12]);
     if counters {
@@ -1784,7 +1902,7 @@ pub(super) fn emit(
         }
         e(Spv::ConstantComposite, &[42, 47, nil]);
     }
-    if coop || multi || matches!(op, Op::Pack8(_)) {
+    if coop || norm || matches!(op, Op::Pack8(_)) {
         e(
             Spv::TypeArray,
             &[
@@ -1831,6 +1949,7 @@ mod tests {
                     kv: 2,
                     gated: true,
                 },
+                Op::Winners,
                 Op::Clear,
                 Op::Bucket(32),
                 Op::Gather,
@@ -2012,9 +2131,12 @@ mod tests {
                     let shapes = [(rows, false)]
                         .into_iter()
                         .chain((1..=8).filter(|_| m2).map(|m| (m, m == 1)));
-                    for (rows, narrow) in shapes {
-                        let words = emit(op, width, half, half, rows, narrow);
-                        assert_eq!(words, emit(op, width, half, half, rows, narrow));
+                    for (rows, narrow, replay) in shapes
+                        .map(|(m, n)| (m, n, false))
+                        .chain((width == 32 && op.replay_position()).then_some((1, false, true)))
+                    {
+                        let words = emit(op, width, half, half, rows, narrow, replay);
+                        assert_eq!(words, emit(op, width, half, half, rows, narrow, replay));
                         if validator {
                             let mut child = Command::new("spirv-val")
                                 .args(["--target-env", "vulkan1.3", "-"])

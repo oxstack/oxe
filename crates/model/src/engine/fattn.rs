@@ -177,7 +177,7 @@ pub struct FaScratch {
     sparse_kvh: usize,
     sparse_chunks: Vec<usize>,
     sparse_scores: Vec<f32>,
-    /// v0.5.15 Quest `4×64` sub-page query dequantization scratch.
+    /// v0.5.15 Quest `8×32` sub-page query dequantization scratch.
     quest_q_deq: Vec<f32>,
 }
 
@@ -215,7 +215,7 @@ pub struct Fa {
     pub out: *mut f32,
     pub out_ls: usize,
     /// v0.5.11 zero-RAM Sink256 + Local768 + Top-Chunk landmark sparse attention cap:
-    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates when `pos0 >= 4096`.
+    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates at 4096 in fast or 1024 in turbo.
     pub fast_max_mid_chunks: usize,
 }
 // SAFETY: plain pointers into buffers whose ownership rules the callers uphold (see `chunks`).
@@ -811,7 +811,7 @@ pub struct FaQ8 {
     pub out: *mut f32,
     pub out_ls: usize,
     /// v0.5.11 zero-RAM Sink256 + Local768 + Top-Chunk landmark sparse attention cap:
-    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates when `pos0 >= 4096`.
+    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates at 4096 in fast or 1024 in turbo.
     pub fast_max_mid_chunks: usize,
 }
 // SAFETY: plain pointers into buffers whose ownership rules the callers uphold.
@@ -892,7 +892,7 @@ impl FaQ8 {
     }
 
     /// Populate `scr.sparse_chunks` with `[0, top_mid..., nch-3, nch-2, nch-1]` for Q8_0 KV head
-    /// `kvh` using Quest `4×64` sub-page `(k_min, k_max)` bounding-box upper-bound recall
+    /// `kvh` using Quest `8×32` sub-page `(k_min, k_max)` bounding-box upper-bound recall
     /// (always pinning chunk 0 `pos < 4` sinks + last 3 recency chunks).
     ///
     /// # Safety
@@ -1066,7 +1066,7 @@ impl FaQ8 {
     }
 
     /// [`Self::chunks_stats_tree_pv`] with optional `:fast` / `:turbo` Rank #6 Long-Context
-    /// acceleration: [`QuestSubPageIndex`] (`4×64` sub-page bounding-box top-K recall replacing
+    /// acceleration: [`QuestSubPageIndex`] (`8×32` sub-page bounding-box top-K recall replacing
     /// naive stride-128 landmarks) and [`DuoLayerMask`] (Retrieval vs Streaming `sink + local`
     /// head split).
     ///
@@ -1486,8 +1486,22 @@ impl FaQ8 {
     }
 }
 
+pub(super) const fn sparse_start(mid: usize) -> usize {
+    if mid == 1 {
+        1024
+    } else {
+        4096
+    }
+}
+#[test]
+fn turbo_sparse_boundary() {
+    assert!(!sparse_enabled(1023, 1, 8));
+    assert!(sparse_enabled(1024, 1, 8));
+    assert!(!sparse_enabled(1024, 2, 8));
+    assert!(!sparse_enabled(4096, 0, 8));
+}
 pub(super) fn sparse_enabled(pos0: usize, mid: usize, chunks: usize) -> bool {
-    pos0 >= 4096 && mid > 0 && chunks > mid.saturating_add(4)
+    pos0 >= sparse_start(mid) && mid > 0 && chunks > mid.saturating_add(4)
 }
 
 #[cfg(test)]
@@ -2220,7 +2234,7 @@ mod tests {
 
     /// Rank #6 Long-Context Proof (16K Needle-in-a-Haystack at non-stride-128 `pos = 4,137`):
     /// - Naive stride-128 landmarks MISS the needle (`cos << 0.5`).
-    /// - Quest `4×64` sub-page bounding boxes RECALL the needle with 100% accuracy (`cos >= 0.9999`),
+    /// - Quest `8×32` sub-page bounding boxes RECALL the needle with 100% accuracy (`cos >= 0.9999`),
     ///   pinning chunk 0 (`pos < 4` sinks) + last 3 recency chunks, bit-invariant across threads.
     /// - DuoAttention splits Retrieval (`kvh 0`) vs Streaming (`kvh 1`, sink + local 1024 only)
     ///   in `:fast` while `:strict` (`fast_max_mid_chunks = 0`) stays 100% bit-identical even if
@@ -2342,7 +2356,7 @@ mod tests {
             }
         }
 
-        // Build Quest `4×64` sub-page bounding-box index directly from the Q8_0 K cache.
+        // Build Quest `8×32` sub-page bounding-box index directly from the Q8_0 K cache.
         let mut quest_idx = QuestSubPageIndex::new(nkv, hd, n_ctx);
         unsafe { quest_idx.sync_from_q8_cache(k8.as_ptr(), n_ctx, 0, pos0) };
 
@@ -2458,7 +2472,7 @@ mod tests {
             ":strict MUST remain 100% bit-identical even when Quest & DuoAttention masks are attached"
         );
 
-        // 3. `:fast` Naive Stride-128 vs `:fast` Quest 4×64 Sub-Page Bounding Boxes!
+        // 3. `:fast` Naive Stride-128 vs `:fast` Quest 8×32 Sub-Page Bounding Boxes!
         let out_stride = run(2, PvMode::Fast, None, None, 4);
         let out_quest_1 = run(2, PvMode::Fast, Some(&quest_idx), None, 1);
         let out_quest_4 = run(2, PvMode::Fast, Some(&quest_idx), None, 4);

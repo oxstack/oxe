@@ -148,7 +148,7 @@ mod imp {
     use std::cell::UnsafeCell;
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::OnceLock;
 
     pub const QSA_HEAD_D: usize = 256;
@@ -4235,80 +4235,7 @@ mod imp {
         last_used: u64,
     }
 
-    #[derive(Default)]
-    #[repr(align(128))]
-    struct CacheLine<T>(T);
-
-    #[derive(Default)]
-    struct SpinBarrier {
-        count: CacheLine<AtomicU32>,
-        gen: CacheLine<AtomicU32>,
-        waiters: CacheLine<AtomicU32>,
-    }
-
-    impl SpinBarrier {
-        #[inline]
-        fn wait(&self, nth: usize) {
-            if nth <= 1 {
-                return;
-            }
-            let g = self.gen.0.load(Ordering::Acquire);
-            if self.count.0.fetch_add(1, Ordering::AcqRel) as usize + 1 == nth {
-                self.count.0.store(0, Ordering::Relaxed);
-                self.gen.0.store(g.wrapping_add(1), Ordering::SeqCst);
-                #[cfg(target_os = "linux")]
-                if self.waiters.0.load(Ordering::SeqCst) > 0 {
-                    unsafe {
-                        libc::syscall(
-                            libc::SYS_futex,
-                            &self.gen.0 as *const AtomicU32,
-                            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-                            i32::MAX,
-                            std::ptr::null::<libc::timespec>(),
-                            std::ptr::null::<u32>(),
-                            0i32,
-                        );
-                    }
-                }
-            } else {
-                let mut spins = 0u32;
-                while self.gen.0.load(Ordering::Acquire) == g {
-                    if spins < 256 {
-                        spins += 1;
-                        std::hint::spin_loop();
-                    } else {
-                        #[cfg(target_os = "linux")]
-                        {
-                            self.waiters.0.fetch_add(1, Ordering::SeqCst);
-                            if self.gen.0.load(Ordering::SeqCst) == g {
-                                unsafe {
-                                    libc::syscall(
-                                        libc::SYS_futex,
-                                        &self.gen.0 as *const AtomicU32,
-                                        libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-                                        g,
-                                        std::ptr::null::<libc::timespec>(),
-                                        std::ptr::null::<u32>(),
-                                        0i32,
-                                    );
-                                }
-                            }
-                            self.waiters.0.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            if spins < 2048 {
-                                spins += 1;
-                                std::thread::yield_now();
-                            } else {
-                                std::thread::sleep(std::time::Duration::from_micros(20));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    use sched::WorkerBarrier;
 
     #[derive(Clone, Copy, Default)]
     struct KvSyncCache {
@@ -4554,7 +4481,7 @@ mod imp {
         cb: VkCommandBuffer,
         fence: VkFence,
         union_scratch: UnsafeCell<Vec<UnionWorkerScratch>>,
-        bar: SpinBarrier,
+        bar: WorkerBarrier,
         mt: UnsafeCell<MtQsaState>,
         failed: AtomicBool,
         in_flight: AtomicBool,
@@ -5129,7 +5056,7 @@ mod imp {
                 cb,
                 fence,
                 union_scratch: UnsafeCell::new(Vec::new()),
-                bar: SpinBarrier::default(),
+                bar: WorkerBarrier::default(),
                 mt: UnsafeCell::new(MtQsaState::default()),
                 failed: AtomicBool::new(false),
                 in_flight: AtomicBool::new(false),
@@ -6134,7 +6061,7 @@ mod imp {
         ///   - Submit compute command buffer on `ith == 0` and return immediately.
         ///
         /// Barrier discipline: NEVER reads mutable `failed`/`in_flight` state before the first
-        /// `self.bar.wait(nth)`, eliminating any `SpinBarrier` early-return deadlock hazard.
+        /// `self.bar.wait(nth)`, eliminating any `WorkerBarrier` early-return deadlock hazard.
         #[allow(clippy::too_many_arguments)]
         unsafe fn submit_ggml_inner(
             &self,
@@ -7719,8 +7646,8 @@ mod imp {
                 );
             }
 
-            // 3. SpinBarrier error-path deadlock test: trigger `failed=true` and verify all 8 threads
-            //    exit cleanly with `rc = 1` (never hanging in `SpinBarrier`).
+            // 3. WorkerBarrier error-path deadlock test: trigger `failed=true` and verify all 8 threads
+            //    exit cleanly with `rc = 1` (never hanging in `WorkerBarrier`).
             eng.failed.store(true, Ordering::Release);
             let eng_ref: &Qwen4VkQsa = &eng;
             let q_addr = q.as_ptr() as usize;

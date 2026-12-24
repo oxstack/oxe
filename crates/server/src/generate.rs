@@ -3,10 +3,7 @@
 //! UTF-8 hold-back, n_probs, timings.
 
 use crate::cache::{PrefixCache, TaintReuse};
-use crate::engine::{
-    token_lock_tier, Engine, EngineError, FastMode, TOKEN_LOCK_HARD, TOKEN_LOCK_NORMAL,
-    TOKEN_LOCK_TIGHT,
-};
+use crate::engine::{token_lock_tier, Engine, EngineError, FastMode};
 use crate::sampling::{token_prob, top_probs, Sampler, SamplingParams};
 use crate::telemetry::Turn;
 use std::time::Instant;
@@ -357,163 +354,9 @@ impl Default for GenParams {
     }
 }
 
-/// Collect token IDs that must remain strictly locked (`delta = 0.0`) under `FastMode::NearLossless`:
-/// `eos` / `eot` / EOG tokens plus `<|im_end|>`, `<|endoftext|>`, `<think>`, `</think>`,
-/// `<tool_call>`, and `</tool_call>` when present in the tokenizer vocabulary.
-pub fn collect_strict_tokens(tok: &Tokenizer) -> Vec<u32> {
-    let mut ids = Vec::new();
-    if let Some(eos) = tok.eos {
-        ids.push(eos);
-    }
-    if let Some(eot) = tok.eot {
-        ids.push(eot);
-    }
-    ids.extend_from_slice(tok.eog_tokens());
-    for name in [
-        "<|im_end|>",
-        "<|endoftext|>",
-        "<think>",
-        "</think>",
-        "<tool_call>",
-        "</tool_call>",
-    ] {
-        if let Some(id) = tok.token_id(name) {
-            ids.push(id);
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
-/// Build the 2-bit packed token lock tier table (`ceil(n_vocab / 4)` bytes, <= 64 KiB for a 256K
-/// vocabulary) once at startup in `<2 ms`.
-///
-/// Packing: 4 tokens per byte, LSB-first (`tier = (table[id >> 2] >> ((id & 3) * 2)) & 0x03`):
-/// - `0` (`TOKEN_LOCK_HARD`): EOG/EOS/special/control tokens, any token containing ASCII digits
-///   `0-9`, operators `=+-*/<>!&|^%~`, structural delimiters `{}[]():;,"'`, or logical/control
-///   keywords `not`/`no`/`never`/`true`/`false`/`null`/`None`/`return`/`break`.
-/// - `1` (`TOKEN_LOCK_TIGHT`): identifiers with `_`, CamelCase, or capitalized tokens.
-/// - `2` (`TOKEN_LOCK_NORMAL`): lowercase prose / whitespace.
-pub fn build_token_lock_tiers(tok: &Tokenizer) -> Vec<u8> {
-    let n_vocab = tok.n_vocab();
-    let mut table = vec![0u8; n_vocab.div_ceil(4)];
-    let strict = collect_strict_tokens(tok);
-    let is_spm = tok.pre_type() == tokenizer::PreType::Spm;
-    let mut buf: Vec<u8> = Vec::with_capacity(64);
-
-    for id in 0..n_vocab as u32 {
-        let tier = if strict.binary_search(&id).is_ok() || tok.is_eog(id) {
-            TOKEN_LOCK_HARD
-        } else {
-            let a = tok.token_attr(id);
-            if (a
-                & (tokenizer::attr::CONTROL
-                    | tokenizer::attr::USER_DEFINED
-                    | tokenizer::attr::UNKNOWN))
-                != 0
-            {
-                TOKEN_LOCK_HARD
-            } else if let Some(raw) = tok.token_text(id) {
-                buf.clear();
-                if (a & tokenizer::attr::NORMAL) != 0 {
-                    if is_spm {
-                        for c in raw.chars() {
-                            if c == '\u{2581}' {
-                                buf.push(b' ');
-                            } else {
-                                let mut tmp = [0u8; 4];
-                                buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
-                            }
-                        }
-                    } else {
-                        for c in raw.chars() {
-                            if let Some(b) = tokenizer::unicode::cpt_to_byte(c) {
-                                buf.push(b);
-                            } else {
-                                let mut tmp = [0u8; 4];
-                                buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
-                            }
-                        }
-                    }
-                } else {
-                    buf.extend_from_slice(raw.as_bytes());
-                }
-                classify_token_piece_tier(&buf)
-            } else {
-                TOKEN_LOCK_NORMAL
-            }
-        };
-        let byte_idx = (id as usize) >> 2;
-        let shift = ((id as usize) & 3) * 2;
-        table[byte_idx] |= (tier & 0x03) << shift;
-    }
-    table
-}
-
-#[inline]
-fn classify_token_piece_tier(piece: &[u8]) -> u8 {
-    let mut has_tight = false;
-    for &b in piece {
-        match b {
-            // Hard-lock digits and logic/comparison operators (numbers, boolean/equality logic,
-            // and assignments must never drift even under :turbo).
-            b'0'..=b'9' | b'=' | b'<' | b'>' | b'!' | b'&' | b'|' => return TOKEN_LOCK_HARD,
-            // Tight-lock high-frequency punctuation/delimiters, identifiers, and capitalized tokens
-            // so they get conservative 0.35x margin without fragmenting speculative chains.
-            b'+'
-            | b'-'
-            | b'*'
-            | b'/'
-            | b'^'
-            | b'%'
-            | b'~'
-            | b'{'
-            | b'}'
-            | b'['
-            | b']'
-            | b'('
-            | b')'
-            | b':'
-            | b';'
-            | b','
-            | b'"'
-            | b'\''
-            | b'_'
-            | b'A'..=b'Z' => has_tight = true,
-            _ => {}
-        }
-    }
-    // Hard-lock logical/control keywords (trimmed of leading/trailing ASCII whitespace) so
-    // relaxed acceptance can never invert meaning (`not`/`true`/`false`) or control flow.
-    let trimmed = piece.trim_ascii();
-    if trimmed.windows(2).any(|pair| pair == b"::") {
-        return TOKEN_LOCK_HARD;
-    }
-    if trimmed.len() <= 6
-        && (trimmed.eq_ignore_ascii_case(b"not")
-            || trimmed.eq_ignore_ascii_case(b"no")
-            || trimmed.eq_ignore_ascii_case(b"never")
-            || trimmed.eq_ignore_ascii_case(b"true")
-            || trimmed.eq_ignore_ascii_case(b"false")
-            || trimmed.eq_ignore_ascii_case(b"null")
-            || trimmed.eq_ignore_ascii_case(b"none")
-            || trimmed.eq_ignore_ascii_case(b"return")
-            || trimmed.eq_ignore_ascii_case(b"use")
-            || trimmed.eq_ignore_ascii_case(b"import")
-            || trimmed.eq_ignore_ascii_case(b"from")
-            || trimmed.eq_ignore_ascii_case(b"std")
-            || trimmed.eq_ignore_ascii_case(b"crate")
-            || trimmed.eq_ignore_ascii_case(b"break"))
-    {
-        return TOKEN_LOCK_HARD;
-    }
-    if has_tight {
-        TOKEN_LOCK_TIGHT
-    } else {
-        TOKEN_LOCK_NORMAL
-    }
-}
+#[cfg(test)]
+use tokenizer::locks::classify_token_piece_tier;
+pub use tokenizer::locks::{build_token_lock_tiers, collect_strict_tokens};
 
 /// Read the 2-bit token lock tier for `id` from a table produced by [`build_token_lock_tiers`].
 pub fn token_lock_tier_of(tiers: &[u8], id: u32) -> u8 {
@@ -6398,7 +6241,7 @@ impl GenRun {
             }
             NextRow::Argmax(g) => self.next_tok = Some(g),
             NextRow::Sampled(g, r) => {
-                self.logits = r;
+                engine.recycle_logits(std::mem::replace(&mut self.logits, r));
                 self.next_tok = Some(g);
             }
         }

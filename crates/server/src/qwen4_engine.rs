@@ -3328,6 +3328,7 @@ pub struct Qwen4Engine {
     pending_next_prefill: Option<Vec<u32>>,
     lookup: PromptLookup,
     spec_lbuf: Vec<f32>,
+    logit_pool: crate::engine::LogitPool,
     spec_hbuf: Vec<f32>,
     spec_win: SpecRewindWindow,
     adaptive_limit: usize,
@@ -4319,6 +4320,7 @@ impl Qwen4Engine {
             mtp,
             dflash2,
             spec_lbuf: Vec::new(),
+            logit_pool: Default::default(),
             spec_hbuf: Vec::new(),
             spec_win: SpecRewindWindow::new(),
             adaptive_limit: usize::MAX,
@@ -6521,7 +6523,7 @@ impl Qwen4Engine {
         Ok(Some((extra, commit_m, argmaxes)))
     }
 
-    fn sampled_rows(&self, m: usize, retain_logits: bool) -> Vec<Vec<f32>> {
+    fn sampled_rows(&mut self, m: usize, retain_logits: bool) -> Vec<Vec<f32>> {
         let vocab = self.logits.len();
         (0..m)
             .map(|i| {
@@ -6529,7 +6531,8 @@ impl Qwen4Engine {
                     return Vec::new();
                 }
                 let lane = self.spec_win.node_at(i);
-                self.spec_lbuf[lane * vocab..(lane + 1) * vocab].to_vec()
+                self.logit_pool
+                    .copy(&self.spec_lbuf[lane * vocab..(lane + 1) * vocab])
             })
             .collect()
     }
@@ -8519,6 +8522,9 @@ impl Engine for Qwen4Engine {
         Ok(Some((out, rows)))
     }
 
+    fn recycle_logits(&mut self, row: Vec<f32>) {
+        self.logit_pool.recycle(row)
+    }
     fn decode_sampled_tree(
         &mut self,
         token: u32,
@@ -10353,18 +10359,20 @@ mod tests {
         let source = (0..32)
             .map(|i| format!("fn offset_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
             .collect::<String>();
-        let prompts = [
+        let mut prompts = [
             "A boat drifted through the fog. At the far end of the lake,".to_owned(),
             "/// Find the first duplicate.\nfn duplicate(xs: &[u32]) -> Option<usize> {".to_owned(),
             format!("Refactor to use checked addition.\n{source}\nRewrite offset_3."),
             format!("Refactor to use checked addition.\n{source}\nRewrite offset_7."),
-            format!("Explain this code.\n{source}\n{source}"),
+            source.repeat(7),
         ]
         .map(|s| tokenizer.encode(&s, true, true));
+        prompts[4].truncate(4096);
+        assert_eq!(prompts[4].len(), 4096);
         let run = |spec: bool| {
             let mut engine = Qwen4Engine::open_with_dflash(
                 path,
-                2048,
+                5120,
                 8,
                 8,
                 if spec { 5 } else { 0 },
@@ -10377,9 +10385,20 @@ mod tests {
             .unwrap();
             assert!(engine.use_metal_steps());
             let mut next = 0;
-            let outputs = prompts.each_ref().map(|prompt| {
+            let outputs = [0, 1, 2, 3, 4].map(|index| {
+                let prompt = &prompts[index];
                 engine.reset();
-                let mut token = crate::sampling::argmax(engine.prefill(prompt).unwrap());
+                let tail = if index == 3 {
+                    assert_eq!(prompts[2][..512], prompt[..512]);
+                    engine.prefill(&prompt[..512]).unwrap();
+                    let saved = engine.snapshot().unwrap();
+                    engine.prefill(&prompts[2][512..]).unwrap();
+                    engine.restore(&saved).unwrap();
+                    &prompt[512..]
+                } else {
+                    &prompt[..]
+                };
+                let mut token = crate::sampling::argmax(engine.prefill(tail).unwrap());
                 let mut ids = vec![token];
                 let start = std::time::Instant::now();
                 while ids.len() < 64 {

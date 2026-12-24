@@ -114,7 +114,7 @@ pub unsafe fn packed<const ROWS: usize>(
                     single
                 };
                 #[cfg(target_os = "linux")]
-                let single = if code == 4 && ROWS == 512 {
+                let single = if code == 4 && ROWS == 512 && crate::wave14_range() {
                     oxe_w13_gu4
                 } else {
                     single

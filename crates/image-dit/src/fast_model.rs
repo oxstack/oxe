@@ -177,6 +177,44 @@ impl<T> SyncPtr<T> {
     }
 }
 
+// Return bounded temporary storage to the executing worker. Ownership is
+// moved out of TLS so nested calls never alias or hold a RefCell borrow.
+struct JobScratch<T: 'static> {
+    buf: Vec<T>,
+    slot: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>,
+}
+impl<T: Default> JobScratch<T> {
+    fn take(slot: &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>, n: usize) -> Self {
+        let mut buf = slot.take();
+        buf.clear();
+        buf.resize_with(n, T::default);
+        Self { buf, slot }
+    }
+}
+impl<T> std::ops::Deref for JobScratch<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> {
+        &self.buf
+    }
+}
+impl<T> std::ops::DerefMut for JobScratch<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.buf
+    }
+}
+impl<T> Drop for JobScratch<T> {
+    fn drop(&mut self) {
+        if self.buf.capacity() * std::mem::size_of::<T>() <= 2 << 20 {
+            self.slot.set(std::mem::take(&mut self.buf));
+        }
+    }
+}
+thread_local! {
+    static TILE_BUF:std::cell::Cell<Vec<f32>>=const{std::cell::Cell::new(Vec::new())};
+    static ROW_BUF:std::cell::Cell<Vec<f32>>=const{std::cell::Cell::new(Vec::new())};
+    static CODES_BUF:std::cell::Cell<Vec<u8>>=const{std::cell::Cell::new(Vec::new())};
+}
+
 fn balanced_panel(n: usize, cap: usize) -> usize {
     if n <= cap {
         n
@@ -403,8 +441,8 @@ fn run_units<F>(
     let share = Share::new(ul.units.len(), (groups - g_lo).div_ceil(bg));
     pool.run_job(&|_ctx| {
         let t_me = Instant::now();
-        let mut block_buf: Vec<f32> = Vec::new();
-        let mut vals = vec![0.0f32; scratch_len];
+        let mut block_buf = JobScratch::take(&TILE_BUF, 0);
+        let mut vals = JobScratch::take(&ROW_BUF, scratch_len);
         share.work(|u, b| {
             let unit = &ul.units[u];
             let nr = unit.rg.len() * G;
@@ -481,7 +519,7 @@ fn run_plain<F>(
     let share = Share::new(row_groups.div_ceil(rb), (groups - g_lo).div_ceil(bg));
     pool.run_job(&|_ctx| {
         let t_me = Instant::now();
-        let mut block_buf: Vec<f32> = Vec::new();
+        let mut block_buf = JobScratch::take(&TILE_BUF, 0);
         share.work(|o, b| {
             let (r0, r1) = (o * rb, ((o + 1) * rb).min(row_groups));
             let nr = (r1 - r0) * G;
@@ -631,7 +669,7 @@ fn pack_rows(
     let packed = Packed::zeroed(n, k, chunk);
     let plan = even_split(n.div_ceil(G), pool.nthreads());
     pool.run_job(&|ctx| {
-        let mut values = vec![0.; k];
+        let mut values = JobScratch::take(&TILE_BUF, k);
         for group in plan[ctx.tid].clone() {
             for v in group * G..n.min((group + 1) * G) {
                 let r = perm.map_or(v, |p| p[v] as usize);
@@ -697,9 +735,9 @@ fn norm_mod_quant(
     let t_run = Instant::now();
     let plan = even_split(n.div_ceil(G), pool.nthreads());
     pool.run_job(&|ctx| {
-        let mut buf = vec![0.0f32; h];
+        let mut buf = JobScratch::take(&TILE_BUF, h);
         #[cfg(target_arch = "aarch64")]
-        let mut odd = vec![0.; h];
+        let mut odd = JobScratch::take(&ROW_BUF, h);
         for g in plan[ctx.tid].clone() {
             #[cfg(target_arch = "aarch64")]
             if let Some(a) = dst
@@ -815,6 +853,10 @@ struct AttnStore {
 
 impl AttnStore {
     fn new(heads: usize, hd: usize, n: usize, prec: AttnPrec) -> AttnStore {
+        Self::allocate(heads, hd, n, prec, true)
+    }
+
+    fn allocate(heads: usize, hd: usize, n: usize, prec: AttnPrec, allow_gpu: bool) -> AttnStore {
         let n_pad = n.div_ceil(G) * G;
         let nsteps = n_pad / G;
         let float = if prec.is_float() {
@@ -830,7 +872,12 @@ impl AttnStore {
                 sv: AlignedBytes::zeroed(n_pad * 4),
             })
             .collect();
-        let gpu = if hd == 128 && heads.len() == 24 && n == 4608 && oxe_gpu::image::enabled() {
+        let gpu = if allow_gpu
+            && hd == 128
+            && heads.len() == 24
+            && n == 4608
+            && oxe_gpu::image::enabled()
+        {
             match std::env::var("OXE_KLEIN_VULKAN_ATTN").as_deref() {
                 Ok(p @ ("f16" | "f32")) => {
                     Some((AlignedBytes::zeroed(3 * 24 * n * 128 * 4), p == "f16"))
@@ -1049,7 +1096,8 @@ fn attention(pool: &Workers, store: &mut AttnStore, key_chunk: usize, out: &mut 
     }
     let (n, n_pad, hd, nsteps) = (store.n, store.n_pad, store.hd, store.nsteps);
     let h = store.heads.len() * hd;
-    assert_eq!(out.len(), n * h);
+    let queries = out.len() / h;
+    assert!(queries <= n && out.len() == queries * h);
     // Bound temporary scores to 54 MiB. A failed panel invalidates the
     // entire batch before any CPU worker consumes its results.
     const ROWS: usize = 128;
@@ -1073,16 +1121,16 @@ fn attention(pool: &Workers, store: &mut AttnStore, key_chunk: usize, out: &mut 
             eprintln!("Klein QK peak={peak:?}");
         }
     }
-    let groups = n_pad / G;
+    let groups = queries.div_ceil(G);
     let out_ptr = SyncPtr(out.as_mut_ptr());
     let kc_max = key_chunk.min(n_pad);
     // a step = QB query groups of one head (work-shared like the linears: see `Share`)
     const QB: usize = 4;
     let share = Share::new(store.heads.len(), groups.div_ceil(QB));
     pool.run_job(&|_ctx| {
-        let mut scores = vec![0.0f32; G * kc_max];
-        let mut pcodes = vec![0u8; (kc_max / G) * 64];
-        let mut o = vec![0.0f32; G * hd];
+        let mut scores = JobScratch::take(&TILE_BUF, G * kc_max);
+        let mut pcodes = JobScratch::take(&CODES_BUF, (kc_max / G) * 64);
+        let mut o = JobScratch::take(&ROW_BUF, G * hd);
         let ones = [1.0f32; G];
         share.work(|head, qb| {
             let hs = &store.heads[head];
@@ -1174,7 +1222,7 @@ fn attention(pool: &Workers, store: &mut AttnStore, key_chunk: usize, out: &mut 
                 }
                 for qi in 0..G {
                     let t = g * G + qi;
-                    if t >= n {
+                    if t >= queries {
                         break;
                     }
                     let inv = (1.0 / l[qi]) as f32;
@@ -1195,8 +1243,9 @@ fn attention(pool: &Workers, store: &mut AttnStore, key_chunk: usize, out: &mut 
 fn attention_float(pool: &Workers, fs: &FloatStore, hd: usize, key_chunk: usize, out: &mut [f32]) {
     let n = fs.n();
     let h = fs.heads() * hd;
-    assert_eq!(out.len(), n * h);
-    let groups = n.div_ceil(G);
+    let queries = out.len() / h;
+    assert!(queries <= n && out.len() == queries * h);
+    let groups = queries.div_ceil(G);
     let out_ptr = SyncPtr(out.as_mut_ptr());
     const QB: usize = 4;
     let share = Share::new(fs.heads(), groups.div_ceil(QB));
@@ -1205,6 +1254,9 @@ fn attention_float(pool: &Workers, fs: &FloatStore, hd: usize, key_chunk: usize,
         share.work(|head, qb| {
             for g in qb * QB..((qb + 1) * QB).min(groups) {
                 fs.attend(head, g, key_chunk, &mut sc, |t, row| {
+                    if t >= queries {
+                        return;
+                    }
                     // SAFETY: (head, query group) is delivered exactly once: these columns of row t are ours.
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(out_ptr.get().add(t * h + head * hd), hd)
@@ -2151,7 +2203,7 @@ impl<'p> FastModel<'p> {
         if self.metal {
             let w = ul.w.as_ref().ok_or("missing packed weights")?;
             let result = metal_linear(self.pool, act, w, n)?;
-            let mut vals = vec![0.; scratch_len];
+            let mut vals = JobScratch::take(&ROW_BUF, scratch_len);
             for (t, row) in result.chunks_exact(w.n()).enumerate() {
                 for unit in &ul.units {
                     sink(
@@ -2344,8 +2396,8 @@ impl<'p> FastModel<'p> {
         let busy_max = AtomicU64::new(0);
         self.pool.run_job(&|pc| {
             let t_me = Instant::now();
-            let mut block = vec![0.0f32; TILE * max_nr];
-            let mut vals = vec![0.0f32; scratch_len];
+            let mut block = JobScratch::take(&TILE_BUF, TILE * max_nr);
+            let mut vals = JobScratch::take(&ROW_BUF, scratch_len);
             let (mut nonfinite, mut max_abs) = (0u64, 0.0f32);
             for rt in split[pc.tid].clone() {
                 // real tokens of this row tile (the rest is padding and is not delivered)
@@ -2419,9 +2471,9 @@ impl<'p> FastModel<'p> {
         let busy_max = AtomicU64::new(0);
         self.pool.run_job(&|pc| {
             let t_me = Instant::now();
-            let mut block = vec![0.0f32; TILE * pw];
+            let mut block = JobScratch::take(&TILE_BUF, TILE * pw);
             // the whole rows of the audited tokens, assembled from the pieces (audit only)
-            let mut full = vec![0.0f32; if audit.is_some() { TILE * o } else { 0 }];
+            let mut full = JobScratch::take(&ROW_BUF, if audit.is_some() { TILE * o } else { 0 });
             let (mut nonfinite, mut max_abs) = (0u64, 0.0f32);
             for rt in split[pc.tid].clone() {
                 let rows = (n - TILE * rt).min(TILE);
@@ -2487,8 +2539,8 @@ impl<'p> FastModel<'p> {
         let busy_max = AtomicU64::new(0);
         self.pool.run_job(&|pc| {
             let t_me = Instant::now();
-            let mut row = vec![0.0f32; max_nr];
-            let mut vals = vec![0.0f32; scratch_len];
+            let mut row = JobScratch::take(&TILE_BUF, max_nr);
+            let mut vals = JobScratch::take(&ROW_BUF, scratch_len);
             let (mut nonfinite, mut max_abs) = (0u64, 0.0f32);
             for t in split[pc.tid].clone() {
                 let xrow = audit_row(audit, t);
@@ -2545,7 +2597,7 @@ impl<'p> FastModel<'p> {
         let busy_max = AtomicU64::new(0);
         self.pool.run_job(&|pc| {
             let t_me = Instant::now();
-            let mut row = vec![0.0f32; o];
+            let mut row = JobScratch::take(&TILE_BUF, o);
             let (mut nonfinite, mut max_abs) = (0u64, 0.0f32);
             for t in split[pc.tid].clone() {
                 // SAFETY: as in `deliver_units`.
@@ -3115,6 +3167,16 @@ impl FastModel<'_> {
         Ok(m.apply_tokens(self.pool, x, n))
     }
     fn try_forward(&mut self, input: &ModelInput) -> Result<Vec<f32>, &'static str> {
+        self.forward_rows(input, None)
+    }
+
+    /// Session-local stores retain the clean suffix of every block. Text
+    /// and the live image prefix overwrite their rows on each call.
+    fn forward_rows(
+        &mut self,
+        input: &ModelInput,
+        mut layers: Option<&mut [AttnStore]>,
+    ) -> Result<Vec<f32>, &'static str> {
         let (h, hd) = (self.hidden, self.hd);
         let (n_img, n_txt) = (input.n_img, input.n_txt);
         let n = n_img + n_txt;
@@ -3197,6 +3259,11 @@ impl FastModel<'_> {
                 return Ok(vec![0.0; n_img * self.final_lin.rows]);
             }
 
+            let sparse = layers.is_some();
+            let store = match layers.as_deref_mut() {
+                Some(v) => &mut v[index],
+                None => &mut store,
+            };
             self.stream_qkv(
                 &db.txt,
                 &txt,
@@ -3205,7 +3272,7 @@ impl FastModel<'_> {
                 &m_txt[..h],
                 &m_txt[h..2 * h],
                 &input.pe,
-                &store,
+                store,
             )?;
             self.stream_qkv(
                 &db.img,
@@ -3215,12 +3282,13 @@ impl FastModel<'_> {
                 &m_img[..h],
                 &m_img[h..2 * h],
                 &input.pe,
-                &store,
+                store,
             )?;
 
             let ta = Instant::now();
-            store.qk_panel = !store.metal_only && index < chunk && oxe_gpu::image::enabled();
-            let projected = self.image_attention(&mut store, &mut attn, Some(db))?;
+            store.qk_panel =
+                !sparse && !store.metal_only && index < chunk && oxe_gpu::image::enabled();
+            let projected = self.image_attention(store, &mut attn, Some(db))?;
             store.qk_panel = false;
             times.attention += ta.elapsed().as_secs_f64();
 
@@ -3251,7 +3319,10 @@ impl FastModel<'_> {
                 &input.pe,
                 &m_single,
                 &mut times.attention,
-                &mut store,
+                match layers.as_deref_mut() {
+                    Some(v) => &mut v[self.doubles.len() + idx],
+                    None => &mut store,
+                },
                 &mut attn,
                 &mut gated,
             )?;
@@ -3590,6 +3661,42 @@ mod tests {
             Some((Box::new(oxn::emu::Emu::new(8 << 20, 1)), ncfg)),
         )
         .unwrap()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn roi_live_queries_reuse_clean_keys_and_values() {
+        let cpus = sched::online_allowed_cpus();
+        let pool = Pool::new(&cpus[..cpus.len().min(2)], Duration::ZERO).unwrap();
+        let src = tiny_source();
+        for attn_prec in [AttnPrec::F32, AttnPrec::Int8] {
+            let mut model = FastModel::from_source(
+                &src,
+                &pool,
+                FastConfig {
+                    chunk1: 32,
+                    chunk2: 32,
+                    attn_prec,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let input = |n: usize| ModelInput {
+                n_img: n,
+                n_txt: 1,
+                timestep: 0.6,
+                img: (0..n * 128).map(|i| (i % 37) as f32 / 37.).collect(),
+                txt: vec![-0.125; 64],
+                pe: [1., 0., 0., 1.].repeat((n + 1) * 16),
+            };
+            let expected = model.forward(&input(17));
+            assert!(model.roi_session(17, 1, 1).is_none());
+            let mut roi = model.roi_session(17, 1, 4 << 20).unwrap();
+            assert!(roi.forward(&input(3)).is_err());
+            assert_eq!(roi.forward(&input(17)).unwrap(), expected);
+            assert_eq!(roi.forward(&input(3)).unwrap(), expected[..384]);
+            assert_eq!(roi.forward(&input(17)).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -3961,5 +4068,93 @@ mod temporal_tests {
     #[ignore = "release timing"]
     fn temporal_benchmark() {
         check(1 << 20);
+    }
+}
+
+/// One edit, one model and one fixed patch order. The session cannot escape
+/// into the ordinary full-image scratch or another prompt.
+pub struct RoiSession<'m, 'p> {
+    model: &'m mut FastModel<'p>,
+    layers: Vec<AttnStore>,
+    full: usize,
+    text: usize,
+    ready: bool,
+}
+impl<'p> FastModel<'p> {
+    pub fn valid_edit_shape(
+        &self,
+        images: usize,
+        text: usize,
+        img_len: usize,
+        txt_len: usize,
+        pe_len: usize,
+    ) -> bool {
+        text > 0
+            && images > 0
+            && self.img_in.k == self.final_lin.rows
+            && images.checked_mul(self.img_in.k) == Some(img_len)
+            && text.checked_mul(self.txt_in.k) == Some(txt_len)
+            && images
+                .checked_add(text)
+                .and_then(|n| n.checked_mul(self.hd))
+                .and_then(|v| v.checked_mul(2))
+                == Some(pe_len)
+    }
+    pub fn roi_session(
+        &mut self,
+        images: usize,
+        text: usize,
+        budget: usize,
+    ) -> Option<RoiSession<'_, 'p>> {
+        let n = images.checked_add(text)?;
+        let blocks = self.doubles.len() + self.singles.len();
+        // Includes alignment, scales and a full Q plane even though only KV is reused.
+        let bytes = n
+            .checked_next_multiple_of(G)?
+            .checked_mul(self.hidden)?
+            .checked_mul(blocks)?
+            .checked_mul(if self.cfg.attn_prec.is_float() { 16 } else { 6 })?;
+        if images == 0
+            || blocks == 0
+            || bytes > budget.min(1536 << 20)
+            || self.npu.is_some()
+            || self.first_block.is_some()
+        {
+            return None;
+        }
+        let layers = (0..blocks)
+            .map(|_| AttnStore::allocate(self.heads, self.hd, n, self.cfg.attn_prec, false))
+            .collect();
+        Some(RoiSession {
+            model: self,
+            layers,
+            full: images,
+            text,
+            ready: false,
+        })
+    }
+}
+impl RoiSession<'_, '_> {
+    pub fn forward(&mut self, input: &ModelInput) -> Result<Vec<f32>, &'static str> {
+        if !self.model.valid_edit_shape(
+            input.n_img,
+            input.n_txt,
+            input.img.len(),
+            input.txt.len(),
+            input.pe.len(),
+        ) || input.n_txt != self.text
+            || input.n_img == 0
+            || input.n_img > self.full
+            || (!self.ready && input.n_img != self.full)
+        {
+            return Err("ROI requires a full initial refresh");
+        }
+        self.ready = false;
+        let result = self.model.forward_rows(input, Some(&mut self.layers))?;
+        if self.model.cancelled() {
+            return Err("image job cancelled");
+        }
+        self.ready = true;
+        Ok(result)
     }
 }
