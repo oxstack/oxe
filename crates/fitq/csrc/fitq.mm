@@ -41,11 +41,11 @@ struct FitqQueue {
         };
         head=pipeline(@"fitq_head",128);
         dense=pipeline(@"fq35_dense1",32);
+        quad=pipeline(@"fq35_dense4",32);
         panel=pipeline(@"fq35_matrix1",128);
         wide=pipeline(@"fq35_matrix2",128);
         const char *mode=std::getenv("OXE_METAL_DENSE8");
         dense8=mode && !strcmp(mode,"on");
-        quad=pipeline(dense8 ? @"fq35_quad" : @"fq35_dense4",32);
         if (dense8) {
             for(unsigned i=2;i<8;++i) {
                 if(i==4) continue;

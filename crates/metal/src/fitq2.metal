@@ -60,7 +60,7 @@ inline float4 fq35_finish(float4 z, device const float4 *scales, device const uc
 
 // Each lane reuses one register load of sixteen activations for four
 // output rows. One SIMD group owns the entire inverse FWHT-128.
-template<uint Width,bool Quad=false>
+template<uint Width>
 kernel void fq35_dense(device const uint *w, device const A8Block *acts,
                        device const float4 *scales, device const uchar *signs,
                        device float4 *out, constant uint *dims,
@@ -78,32 +78,7 @@ kernel void fq35_dense(device const uint *w, device const A8Block *acts,
                                ((v.y&65535)<<8)|(v.z>>24),v.z&0xffffffu);
             uint4 fine=*((device const packed_uint4 *)(tile+12+r));
             uint prev=tile[start ? start-1 : 11];
-            if (Quad) {
-                // Two output channels by four tokens. Consume each expanded
-                // pair immediately, keeping only four packed dot products live.
-                uint4 a[4];
-                for(uint t=0;t<4;t++)
-                    a[t]=*((device const packed_uint4 *)(acts[b*4+t].q+4*j));
-                for(uint c=0;c<4;c+=2) {
-                    uint4 x=fq35(prev,states[c],fine[c]);
-                    uint4 y=fq35(states[c],states[c+1],fine[c+1]);
-                    prev=states[c+1];
-                    uint4 dots[4]={};
-                    for(uint i=0;i<4;i++) {
-                        uint4 pair=uint4(as_type<uchar4>(x[i]))
-                            +(uint4(as_type<uchar4>(y[i]))<<16)-0x150015u;
-                        for(uint t=0;t<4;t++)
-                            dots[t]+=pair*uint4(int4(as_type<char4>(a[t][i])));
-                    }
-                    for(uint t=0;t<4;t++) {
-                        // Eight signed products per half. Bias before widening
-                        // so negative low halves cannot borrow from high halves.
-                        uint2 z=dots[t].xy+dots[t].zw+32768u;
-                        sums[t][c]+=int(z.x&65535u)+int(z.y&65535u)-65536;
-                        sums[t][c+1]+=(int(z.x)>>16)+(int(z.y)>>16);
-                    }
-                }
-            } else if (Width==4) {
+            if (Width==4) {
                 // Pack two centered columns into one modular uint MAD.
                 // Each half sums eight products (8*128*21 <= 21504).
                 // Bias the low sum before extraction to cancel its borrow
@@ -164,7 +139,6 @@ FQ_ROWS(5)
 FQ_ROWS(6)
 FQ_ROWS(7)
 #undef FQ_ROWS
-template [[host_name("fq35_quad")]] kernel void fq35_dense<4,true>(device const uint *,device const A8Block *,device const float4 *,device const uchar *,device float4 *,constant uint *,uint2,uint);
 
 // Four 8-channel fragments share an A8 panel. Integer inputs are exact
 // in half and every partial dot is integral and below 128*128*42 < 2^24.

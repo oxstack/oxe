@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! CPU pool calibration. Profiles can only select prefixes of the legal
 //! default teams supplied by the placement policy.
+// Match the single-row witness on Apple Silicon. The ordinary dense
+// four-row kernel can accumulate Q4_K minima in a different order.
+#[cfg(target_os = "macos")]
+use kernels_sys::gemm_mmid_raw as calibration_gemm;
+#[cfg(not(target_os = "macos"))]
+use kernels_sys::gemm_raw as calibration_gemm;
 use kernels_sys::{gemv, quantize_act, repack, QType};
 use sha2::{Digest, Sha256};
 use std::{
@@ -167,7 +173,7 @@ fn measure(weights: &[u8], team: &[usize], width: usize) -> Result<usize> {
                                 // SAFETY: chunks are disjoint four-row slabs, n is a
                                 // multiple of eight, and w has at least n full Q4_K rows.
                                 unsafe {
-                                    kernels_sys::gemm_raw(
+                                    calibration_gemm(
                                         ty,
                                         K,
                                         y.as_mut_ptr(),
@@ -361,7 +367,7 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
     ));
     #[cfg(target_os = "macos")]
     {
-        hash.update(b"darwin-cluster-v1");
+        hash.update(b"darwin-cluster-v2");
         hash.update(apple_property("machdep.cpu.brand_string").ok_or("unknown CPU")?);
         hash.update(apple_property("kern.osrelease").ok_or("unknown OS")?);
     }
@@ -438,6 +444,14 @@ fn tune_verify_panels() {
     let mut w = vec![0; raw.len()];
     repack(QType::Q4K, &raw, &mut w, 264, K);
     assert!(matches!(projection_trials(&w).unwrap().0, 4 | 8 | 16));
+    #[cfg(target_os = "macos")]
+    {
+        let team = sched::online_allowed_cpus();
+        let team = &team[..team.len().min(2)];
+        for width in [1, 4] {
+            assert!(choices(team.len()).contains(&measure(&w, team, width).unwrap()));
+        }
+    }
 }
 pub fn install_forge(on: bool) {
     kernels_sys::forge::use_tuned_q4(on)
