@@ -831,39 +831,6 @@ async fn handle(
             }
             json_response(StatusCode::OK, status)
         }
-        (&Method::GET, path @ ("/slots" | "/metrics")) => {
-            // Observe only the current child. Never start or switch models for a poll.
-            let Some((pid, endpoint)) = host.throughput_endpoint() else {
-                return error_body(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "engine diagnostics unavailable",
-                );
-            };
-            let read = Host::child_get(&endpoint, path, HEALTH_BODY_LIMIT, None);
-            let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(2), read).await else {
-                return error_body(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "engine diagnostics unavailable",
-                );
-            };
-            if host.throughput_endpoint().map(|e| e.0) != Some(pid) {
-                return error_body(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "engine diagnostics unavailable",
-                );
-            }
-            let content_type = if path == "/metrics" {
-                "text/plain; version=0.0.4; charset=utf-8"
-            } else {
-                "application/json"
-            };
-            Response::builder()
-                .header("Content-Type", content_type)
-                .body(Full::new(body).map_err(|e| match e {}).boxed())
-                .unwrap_or_else(|_| {
-                    error_body(StatusCode::INTERNAL_SERVER_ERROR, "invalid response")
-                })
-        }
         (&Method::GET, "/props" | "/_local/status") => {
             host.refresh_child_throughput().await;
             json_response(StatusCode::OK, host.discovery())
