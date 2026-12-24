@@ -838,21 +838,20 @@ impl OxeEngine {
             }
             core
         };
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let metal_chain = eng.mini_metal_active()
-            && mtp.is_none()
-            && dspark.is_none()
-            && dflash2.is_none()
-            && nanbeige_spec.is_none()
-            && !triforce
-            && std::env::var("OXE_METAL_CHAIN").as_deref() == Ok("on");
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let metal_chain = false;
         Ok(OxeEngine {
-            metal_chain,
             #[cfg(test)]
             http_states: None,
             n_vocab: plan.desc.n_vocab,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_chain: eng.mini_metal_active()
+                && mtp.is_none()
+                && dspark.is_none()
+                && dflash2.is_none()
+                && nanbeige_spec.is_none()
+                && !triforce
+                && std::env::var("OXE_METAL_CHAIN").as_deref() == Ok("on"),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            metal_chain: false,
             cow_pool: crate::cow_pool::Pool::new(),
             kv_growth: None,
             eng,
