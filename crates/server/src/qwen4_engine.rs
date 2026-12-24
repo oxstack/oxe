@@ -3295,6 +3295,7 @@ pub struct Qwen4Engine {
     context: usize,
     threads: usize,
     threads_verify: usize,
+    threads_prompt: usize,
     // Upper bound on useful greedy verification positions in this request.
     verify_end: usize,
     threads_batch: usize,
@@ -3417,6 +3418,34 @@ fn exact_route_target(tau: f32, solo: f32, qsa: usize, union: bool, w4a8: bool, 
 
 type TreeChoice<'a> = &'a mut dyn FnMut(usize, &[f32], Option<u32>) -> u32;
 type SpecCycle = (Vec<u32>, usize, Vec<u32>);
+
+// The persistent executor dispatches the first N lanes. Keep the full
+// allocation for speculative verification, drafting and MTP catch-up.
+fn prompt_width(enabled: bool, decode: usize, batch: usize, cpus: &[usize]) -> usize {
+    if enabled
+        && matches!(decode, 11 | 12)
+        && batch == decode
+        && cpus.starts_with(&[4, 8, 1, 5, 9, 2, 6, 10])
+    {
+        8
+    } else {
+        batch
+    }
+}
+
+#[test]
+fn quiet_prompt_requires_wide_quiet_executor() {
+    let team = [4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 0];
+    for n in [11, 12] {
+        assert_eq!(prompt_width(true, n, n, &team[..n]), 8);
+        assert_eq!(prompt_width(false, n, n, &team[..n]), n);
+    }
+    assert_eq!(prompt_width(true, 12, 10, &team), 10);
+    assert_eq!(
+        prompt_width(true, 12, 12, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        12
+    );
+}
 
 impl Qwen4Engine {
     #[cfg(feature = "flash-npu")]
@@ -3998,7 +4027,14 @@ impl Qwen4Engine {
         } else {
             None
         };
-        eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{threads_batch},{threads_batch}) compute_cpus={:?} dflash2_cpus={:?}",
+        let threads_prompt = prompt_width(
+            matches!(effective_npu_mode, Some("device" | "auto"))
+                && std::env::var("OXE_QWEN4_QUIET_PREFILL").as_deref() == Ok("1"),
+            threads,
+            threads_batch,
+            ctx.executor_cpus(),
+        );
+        eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{threads_batch},{threads_prompt}) compute_cpus={:?} dflash2_cpus={:?}",
             ctx.executor_cpus(), dflash2.as_ref().map_or(&[][..], |df| df.pool.cpus()));
         #[cfg(target_os = "linux")]
         {
@@ -4111,6 +4147,9 @@ impl Qwen4Engine {
             0
         };
         let mut tag = admission.tag(kv_v_q4, mtp.is_some());
+        if threads_prompt != threads_batch {
+            tag.push_str(&format!(":prompt-team={threads_prompt}"));
+        }
         #[cfg(feature = "flash-npu")]
         if effective_npu_mode.is_some() && experts.is_some() {
             let setting = std::env::var("OXE_NPU_MOE_PCT").ok();
@@ -4118,7 +4157,7 @@ impl Qwen4Engine {
             tag.push_str(&format!(
                 ":hmx-moe={}:{}",
                 split(threads),
-                split(threads_batch)
+                split(threads_prompt)
             ));
         }
         if lab {
@@ -4226,6 +4265,7 @@ impl Qwen4Engine {
             context,
             threads,
             threads_verify: threads_batch,
+            threads_prompt,
             verify_end: context,
             threads_batch,
             logits: vec![0.; qwen4exp::model::N_VOCAB],
@@ -4780,7 +4820,7 @@ impl Qwen4Engine {
         }
         self.logits_dirty_row = None;
         let ids = tokens.iter().map(|&t| t as i32).collect::<Vec<_>>();
-        let n_threads = active_threads(ids.len(), self.threads, self.threads_batch);
+        let n_threads = active_threads(ids.len(), self.threads, self.threads_prompt);
         #[cfg(feature = "flash-npu")]
         let _npu_lease = self._npu.as_deref().map(|n| {
             let stream_tokens = if tokens.len() >= qwen4exp::npu_prefill::PREFILL_STREAM_MIN

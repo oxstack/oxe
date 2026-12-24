@@ -10686,8 +10686,19 @@ impl DsparkGuard {
         if bypass || budget <= 1 {
             return budget;
         }
+        static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let mode = MODE
+            .get_or_init(|| std::env::var("OXE_DSPARK_HYDRA").ok())
+            .as_deref();
+        if mode == Some("off") {
+            return budget;
+        }
         let k = cost.hydra.depth(cost, budget - 1);
-        1 + cost.hydra.probe(k, budget - 1)
+        let width = 1 + cost.hydra.probe(k, budget - 1);
+        if mode == Some("trace") {
+            eprintln!("dspark-hydra: budget={budget} width={width}");
+        }
+        width
     }
 
     /// Track consecutive anchor-only neural/hybrid rounds for the independent

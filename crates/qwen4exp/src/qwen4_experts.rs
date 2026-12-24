@@ -9750,8 +9750,12 @@ pub fn moe_split_identity(setting: Option<&str>, nth: usize) -> String {
 fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, nth: usize) -> usize {
     // HMX and CPU experts use different arithmetic. Preserve the original
     // targets unless the caller explicitly requests the eight-worker policy.
-    let fixed = env_val.map(str::trim) == Some("stable");
-    let default_pct = match (overlap, fixed || nth <= 8) {
+    let fixed = match env_val.map(str::trim) {
+        Some("stable") => true,
+        Some("wide") => false,
+        _ => nth <= 8,
+    };
+    let default_pct = match (overlap, fixed) {
         (true, true) => 86,
         (true, false) => 80,
         (false, true) => 72,
@@ -14825,6 +14829,7 @@ mod tests {
         // The compatibility default and fixed policy must have distinct
         // identities exactly when their arithmetic differs.
         assert_eq!(moe_split_identity(None, 8), "86/72");
+        assert_eq!(moe_split_identity(Some("wide"), 8), "80/60");
         assert_eq!(moe_split_identity(None, 12), "80/60");
         assert_eq!(moe_split_identity(Some("75"), 12), "75/75");
         assert_eq!(resolve_moe_pct(None, true, 8), 86);
