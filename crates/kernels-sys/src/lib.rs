@@ -1082,7 +1082,7 @@ pub unsafe fn gemv_expert_1lane_raw(
     nc: usize,
 ) {
     #[cfg(draft_asm)]
-    if unsafe { try_gemv_expert_1lane(ty, k, out, w, a, nc) } {
+    if !forge::multi_enabled() && unsafe { try_gemv_expert_1lane(ty, k, out, w, a, nc) } {
         return;
     }
     unsafe { gemv_1lane_raw(ty, k, out, w, a, nc) }
@@ -1148,7 +1148,7 @@ pub unsafe fn gemv_1lane_raw(
     nc: usize,
 ) {
     debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
-    if forge::run(ty, k, &[out], w, &[a], nc) {
+    if forge::multi_enabled() && forge::run(ty, k, &[out], w, &[a], nc) {
         return;
     }
     #[cfg(draft_asm)]
@@ -1225,6 +1225,11 @@ pub unsafe fn gemm_raw(
     nc: usize,
 ) {
     debug_assert!(nr % 4 == 0 && nc % ty.nr() == 0 && k % ty.qk() == 0);
+    #[cfg(forge_asm)]
+    // SAFETY: the generated leaf uses the same buffers and stride as the reference.
+    if unsafe { forge::gemm(ty, k, s, bs, w, a, nr, nc) } {
+        return;
+    }
     let (k, nr, nc) = (k as c_int, nr as c_int, nc as c_int);
     match ty {
         QType::Q3K => ffi::ggml_gemm_q3_K_8x8_q8_K(k, s, bs, w, a, nr, nc),
@@ -1263,6 +1268,13 @@ pub unsafe fn gemm_tile_raw(
     nc: usize,
 ) {
     debug_assert!(nr % 4 == 0 && nc % ty.nr() == 0 && k % ty.qk() == 0);
+    #[cfg(forge_asm)]
+    // SAFETY: same complete four-row groups as gemm_raw.
+    if matches!(ty, QType::Q4K | QType::Q6K | QType::Q8_0)
+        && unsafe { forge::gemm(ty, k, s, bs, w, a, nr, nc) }
+    {
+        return;
+    }
     match ty {
         QType::Q4K => ffi::oxe_pf_gemm_q4_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
         QType::Q5K => ffi::oxe_pf_gemm_q5_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),

@@ -33,6 +33,14 @@ static void *produce(void *ctx) {
 int main(void) {
   OxeTeam *team = oxe_team_create(5);
   CHECK(team);
+  OxeLayer stage = {1, 1, 2, 2};
+  float data[11] = {1, 1, 1, 2, 1, 0, 3, 4};
+  CHECK(oxe_team_layer(NULL, &stage, data, 11) == OXE_INVALID);
+  CHECK(oxe_team_layer(team, NULL, data, 11) == OXE_INVALID);
+  CHECK(oxe_team_layer(team, &stage, NULL, 11) == OXE_INVALID);
+  CHECK(oxe_team_layer(team, &stage, data, 10) == OXE_INVALID);
+  CHECK(oxe_team_layer(team, &stage, data, 11) == 0);
+  CHECK(data[9] > 3.99f && data[10] > 5.99f);
   unsigned r = UINT32_MAX - 37;
   ring.write_idx = ring.read_idx = r;
   pthread_t producer;

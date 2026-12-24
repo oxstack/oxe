@@ -9513,6 +9513,17 @@ impl<'a> Engine<'a> {
         } else {
             1
         };
+        // Prefer the generated packed kernel before delta and sidecar shortcuts.
+        // Keep alternate weight layouts and partial panels on their own paths.
+        if vl && kernels_sys::forge::multi_enabled() && n<=vl_max && !rows.is_empty()
+            && matches!(w.qtype(),QType::Q4K|QType::Q6K|QType::Q8_0)
+            && rows.len().is_multiple_of(w.qtype().nr())
+            // SAFETY: as in the full-width path below, each output owns a
+            // complete row range and each activation covers K columns.
+            && unsafe{kernels_sys::gemv_lanes_raw(w.qtype(),w.k,&outs[..n],w.rows_ptr(e,rows.start),&acts[..n],rows.len())}
+        {
+            return;
+        }
         // Only compare siblings of this projection (same layer, expert and rows).
         // SAFETY: same input/output contract as the lane GEMV immediately below.
         if self.exact_delta

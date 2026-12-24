@@ -10,6 +10,11 @@ fn main() {
     };
     c.arg("-march=armv8.2-a+dotprod")
         .arg(std::env::args().nth(3).unwrap());
+    if macho {
+        let mut mm=std::process::Command::new(std::env::var("CXX").unwrap());
+        mm.args(["-mcpu=apple-m1","-ffp-contract=off"]);
+        production::emit_gemm(".".as_ref(),std::env::args().nth(1).unwrap().as_ref(),mm);
+    }
     production::emit(
         ".".as_ref(),
         std::env::args().nth(1).unwrap().as_ref(),

@@ -2239,6 +2239,7 @@ dependencies = [
  "oxe-ane",
  "oxe-gpu",
  "oxe-safetensors",
+ "oxe-silicon-abi",
  "oxe-tq4",
  "oxez",
  "oxn",
@@ -2822,6 +2823,7 @@ version = "0.9.9"
 dependencies = [
  "ash",
  "cc",
+ "fitq",
  "gguf",
  "half",
  "libc",
@@ -2892,6 +2894,7 @@ version = "0.9.9"
 dependencies = [
  "cc",
  "kernels-sys",
+ "sched",
 ]
 
 [[package]]

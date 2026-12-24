@@ -614,7 +614,7 @@ impl ChatChunkFast {
     /// Format a text and/or reasoning delta chunk directly as an SSE frame without `serde_json::Value`.
     pub fn sse_text_delta(&self, reasoning: &str, content: &str) -> String {
         let mut out =
-            String::with_capacity(72 + reasoning.len() + content.len() + self.suffix.len());
+            String::with_capacity(108 + reasoning.len() + content.len() + self.suffix.len());
         out.push_str("data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{");
         if !reasoning.is_empty() {
             out.push_str("\"reasoning_content\":");

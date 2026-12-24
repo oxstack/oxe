@@ -4899,6 +4899,7 @@ impl<E: Engine> Worker<E> {
             seeded_tail: 0,
             dec: StreamDecoder::default(),
             generated: String::new(),
+            burst_clock: Default::default(),
             n_sent: 0,
             tokens: Vec::new(),
             probs_all: Vec::new(),
@@ -4976,8 +4977,10 @@ impl<E: Engine> Worker<E> {
         }
         let res = self.gen_steps_inner(tok, p, run, on_partial, want_yield);
         let res = self.flush_json_tree(run).and(res);
-        if run.adaptive.report.mode != "off" && run.cur_depth != usize::MAX {
-            self.engine.adaptive_limit(usize::MAX);
+        if run.cur_depth != usize::MAX {
+            if run.adaptive.report.mode != "off" {
+                self.engine.adaptive_limit(usize::MAX);
+            }
             self.engine.spec_set_depth(run.max_d);
             run.cur_depth = usize::MAX;
         }
@@ -5476,13 +5479,17 @@ impl<E: Engine> Worker<E> {
             // accumulate consecutive verified tokens into `run.generated[run.n_sent..]` and emit
             // one `Partial` per verify step (never delaying token #1, stop strings, EOG, logprobs,
             // limits, cancellation, or split UTF-8 boundaries).
-            let coalesce_more = !incomplete
-                && has_next
-                && send
-                && p.n_probs == 0
-                && run.n_decoded > 1
-                && !p.cancelled()
-                && run.spec_q.front().is_some_and(|&(want, _)| want == t);
+            let ready = run.spec_q.front().is_some_and(|&(want, _)| want == t);
+            let coalesce_more = run.burst_clock.hold(
+                Instant::now(),
+                ready
+                    && !incomplete
+                    && has_next
+                    && send
+                    && p.n_probs == 0
+                    && run.n_decoded > 1
+                    && !p.cancelled(),
+            );
             let flush_incomplete_end = incomplete && !has_next && run.n_sent < run.generated.len();
             if (!incomplete && !coalesce_more) || flush_incomplete_end {
                 let text = if send {
@@ -5584,6 +5591,14 @@ impl<E: Engine> Worker<E> {
                         }
                     }
                     depth = depth.min(self.engine.spec_budget(p.n_predict, run.n_decoded));
+                    // A successful neural block already supplies the bonus winner.
+                    // Bound the last greedy round before setting the draft depth.
+                    if run.greedy
+                        && p.fast_mode.is_fast()
+                        && self.engine.neural_copy_rounds().is_some()
+                    {
+                        depth = depth.min(neural_tail_budget(p.n_predict, run.n_decoded));
+                    }
                     depth = run.adaptive.cap(depth);
                     let adaptive = run.adaptive.report.mode != "off";
                     let costs = adaptive.then(|| self.engine.spec_times());
@@ -5592,6 +5607,14 @@ impl<E: Engine> Worker<E> {
                             .adaptive_limit(if adaptive { depth } else { usize::MAX });
                         self.engine.spec_set_depth(depth);
                         run.cur_depth = depth;
+                    }
+                    if p.fast_mode.is_turbo() && run.greedy {
+                        self.engine.set_copy_budget(
+                            usize::try_from(p.n_predict)
+                                .unwrap_or(usize::MAX)
+                                .saturating_sub(run.n_decoded)
+                                .min(n_ctx.saturating_sub(self.engine.n_past())),
+                        );
                     }
                     let drafted0 = self.engine.spec_counters().0;
                     // A forced thinking delimiter can override a future draw.
@@ -6104,6 +6127,10 @@ impl<E: Engine> Worker<E> {
     }
 }
 
+fn neural_tail_budget(predict: i64, decoded: usize) -> usize {
+    usize::try_from(predict).map_or(usize::MAX, |n| n.saturating_sub(decoded).saturating_sub(1))
+}
+
 const COPY_PROBE: usize = 16;
 
 // A wide DSpark router can spend more than 64 tokens explaining an edit
@@ -6136,6 +6163,78 @@ fn echoes_prompt(cache: &[Token], generated: &[Token]) -> bool {
 // DSpark only benefits on small edits after substantial prefix reuse.
 fn edit_candidate(cached: usize, prompt: usize) -> bool {
     cached >= 256 && (1..=32).contains(&prompt.saturating_sub(cached))
+}
+
+/// Only hold already-verified, immediately drainable tokens. No sleeps,
+/// pending timer task or buffering across a model evaluation.
+#[derive(Default)]
+struct BurstClock {
+    last: Option<Instant>,
+    start: Option<Instant>,
+}
+impl BurstClock {
+    fn hold(&mut self, now: Instant, ready: bool) -> bool {
+        let fast = self
+            .last
+            .replace(now)
+            .is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(10));
+        if ready
+            && fast
+            && now.duration_since(*self.start.get_or_insert(now))
+                < std::time::Duration::from_millis(8)
+        {
+            return true;
+        }
+        self.start = None;
+        false
+    }
+}
+#[test]
+fn sse_deadline() {
+    let mut clock = BurstClock::default();
+    let now = Instant::now();
+    for (ms, ready, hold) in [
+        (0, true, false),
+        (10, true, true),
+        (17, true, true),
+        (18, true, false),
+        (19, true, true),
+        (20, false, false),
+        (31, true, false),
+    ] {
+        assert_eq!(
+            clock.hold(now + std::time::Duration::from_millis(ms), ready),
+            hold
+        );
+    }
+}
+#[test]
+#[ignore = "SSE formatting microbenchmark"]
+fn sse_throughput() {
+    let format = crate::api::ChatChunkFast::new(&crate::api::ChatMeta {
+        id: "id".into(),
+        model: "test".into(),
+        created: 0,
+        fingerprint: "fp".into(),
+    });
+    for width in [1, 16] {
+        let mut clock = BurstClock::default();
+        let mut text = String::with_capacity(128);
+        let mut frames = 0;
+        let start = Instant::now();
+        for i in 1..=1_000_000 {
+            text.push_str(" word");
+            if !clock.hold(Instant::now(), i % width != 0) {
+                std::hint::black_box(format.sse_text_delta("", &text));
+                text.clear();
+                frames += 1;
+            }
+        }
+        println!(
+            "width {width}, frames {frames}, tokens/s {:.0}",
+            1e6 / start.elapsed().as_secs_f64()
+        );
+    }
 }
 
 /// One generation between its prefill and its end: every local of the decode loop, so the loop can
@@ -6184,6 +6283,7 @@ pub struct GenRun {
     seeded_tail: usize,
     dec: StreamDecoder,
     generated: String,
+    burst_clock: BurstClock,
     n_sent: usize,
     tokens: Vec<Token>,
     probs_all: Vec<TokenProbs>,
@@ -6625,6 +6725,15 @@ mod v055_ttft_tests {
             &[1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6]
         ));
         assert!(!echoes_prompt(&echo, &[]));
+    }
+
+    #[test]
+    fn neural_tail_reserves_bonus_without_limiting_open_ended_requests() {
+        assert_eq!(neural_tail_budget(32, 24), 7);
+        assert_eq!(neural_tail_budget(32, 29), 2);
+        assert_eq!(neural_tail_budget(32, 31), 0);
+        assert_eq!(neural_tail_budget(32, 32), 0);
+        assert_eq!(neural_tail_budget(-1, 99), usize::MAX);
     }
 
     #[test]
