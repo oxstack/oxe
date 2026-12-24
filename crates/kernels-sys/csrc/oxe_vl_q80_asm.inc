@@ -330,6 +330,12 @@ static __attribute__((noinline)) void oxe_w14_q80_pairs(
 static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     if (n < QK8_0) return oxe_vl_zero(s, nl, nc/4*4);
 #ifdef KERNELS_SYS_WAVE14
+#ifdef __linux__
+    // On M2, amortize the paired tile over long row scans. Short strips
+    // retain the direct reader so they need no activation staging.
+    if (nl == 7 && nc >= 2048 && nc % 4 == 0 && n >= 512 && n <= 4096 && oxe_m2_linux())
+        return oxe_vl_q80_run<4>(n, s, vx, vy, nl, nc);
+#endif
     if (nc > 0 && nc % 4 == 0 && nl >= 1 && nl <= 8 && (n > 4096 || nl == 7)) {
         static constexpr Q80Stream *stream[] = {
             oxe_w14_q80_1lane, oxe_w14_q80_2lane, oxe_w14_q80_3lane, oxe_w14_q80_4lane,

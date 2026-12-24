@@ -59,6 +59,12 @@ static void oxe_vl_q5_decode(int n, float *s, const void *vx, const void *vy, in
     if constexpr (!Fused) {
         if (oxe_w14_dense(n, nc)) return oxe_w14_q5(n, s, vx, vy, nc);
     }
+#ifdef __linux__
+    if constexpr (Fused) {
+        if (nc >= 256 && nc % 8 == 0 && n >= 512 && n <= 4096 && oxe_m2_linux())
+            return oxe_w14_q5_fused(n, s, vx, vy, nc);
+    }
+#endif
 #endif
     const uint8x16_t gather[] = {
         {0,1,2,3,4,5,6,7,12,13,14,15,16,17,18,19},

@@ -33,12 +33,12 @@ inline thread_local bool fuse_three_way = false;
 struct FuseBarrier {
     // 2-level hierarchical spin barrier tuned for 12-core Snapdragon X Elite (3 x 4-core Oryon clusters):
     //   - nth <= 4: single flat atomic counter.
-    //   - nth >  4: groups of up to 4 reduce on a dedicated 64 B cache-line slot,
+    //   - nth >  4: groups of up to 4 reduce on a dedicated 128 B cache-line slot,
     //               only cluster leaders arrive at the global counter, then one release store wakes all.
     static constexpr int CLUSTER_SZ = 4;
     static constexpr int MAX_CLUSTERS = 8; // up to 32 threads hierarchically; falls back to flat above
 
-    struct alignas(64) ClusterSlot {
+    struct alignas(128) ClusterSlot {
         std::atomic<int> arrived{0};
     };
 

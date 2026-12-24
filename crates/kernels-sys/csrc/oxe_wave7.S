@@ -22,12 +22,16 @@
 .if \m >= 4
     \op 3,11,3,11,19
 .endif
-.if \m >= 6
+.if \m >= 5
     \op 4,12,4,12,20
+.endif
+.if \m >= 6
     \op 5,13,5,13,21
 .endif
-.if \m == 8
+.if \m >= 7
     \op 6,14,6,14,22
+.endif
+.if \m == 8
     \op 7,15,7,15,23
 .endif
 .endm
@@ -336,7 +340,6 @@ w7_kernel oxe_w7_q6_m2_mm,6,2,1
 w7_kernel oxe_w7_q6_m3_dot,6,3,0
 w7_kernel oxe_w7_q6_m4_dot,6,4,0
 w7_kernel oxe_w7_q6_m4_mm,6,4,1
-w7_kernel oxe_w7_q6_m8_dot,6,8,0
 w7_kernel oxe_w7_q6_m8_mm,6,8,1
 
 // Single-lane decode uses the same packed weight traversal. Set up the
@@ -419,7 +422,18 @@ w7_kernel oxe_w7_single,6,1,0
     movi v\i\().4s,#0
     add x\p,x\p,#4
 .endm
+// For up to eight lanes v0..7 hold integer sums and v16..23 stay live
+// across K. Use v8..10 for inputs, dots and scales in this layout.
 .macro wide_q6 i,p
+.if W7REG
+    ldr q8,[x\p],#16
+    movi v9.4s,#0
+    sdot v9.4s,v24.16b,v8.4b[0]
+    sdot v9.4s,v25.16b,v8.4b[1]
+    sdot v9.4s,v26.16b,v8.4b[2]
+    sdot v9.4s,v27.16b,v8.4b[3]
+    mla v\i\().4s,v9.4s,v10.4s
+.else
     ldr q16,[x\p],#16
     movi v17.4s,#0
     sdot v17.4s,v24.16b,v16.4b[0]
@@ -427,16 +441,21 @@ w7_kernel oxe_w7_single,6,1,0
     sdot v17.4s,v26.16b,v16.4b[2]
     sdot v17.4s,v27.16b,v16.4b[3]
     mla v\i\().4s,v17.4s,v18.4s
+.endif
 .endm
-.macro wide_q6_end i,p
+.macro wide_q6_end i,p,a=0,b=0,s=16
     sub x6,x\p,#260
     ld1r {v24.4s},[x6]
+.if !W7REG
     ldr q16,[sp,#(128+16*\i)]
+.endif
     scvtf v\i\().4s,v\i\().4s
     fmul v24.4s,v29.4s,v24.4s
     fmul v24.4s,v24.4s,v\i\().4s
-    fadd v16.4s,v16.4s,v24.4s
+    fadd v\s\().4s,v\s\().4s,v24.4s
+.if !W7REG
     str q16,[sp,#(128+16*\i)]
+.endif
     add x\p,x\p,#32
 .endm
 // Reuse the same per-token scale for all four group pairs and the
@@ -607,9 +626,15 @@ entry \name
     w7_codes 25,29
     w7_codes 26,30
     w7_codes 27,31
+.if W7REG
+    ldr s10,[x17,#(4*G)]
+    sxtl v10.8h,v10.8b
+    sxtl v10.4s,v10.4h
+.else
     ldr s18,[x17,#(4*G)]
     sxtl v18.8h,v18.8b
     sxtl v18.4s,v18.4h
+.endif
     wide_each wide_q6
 .set G,G+1
 .endr
@@ -618,7 +643,11 @@ entry \name
     b.ne 3b
     ldr d29,[x17]
     fcvtl v29.4s,v29.4h
+.if W7REG
+    w7_each wide_q6_end,\m
+.else
     wide_each wide_q6_end
+.endif
 .else
     add x0,x0,#80
 .if !W7REG
@@ -631,9 +660,13 @@ entry \name
     ld1 {v24.s}[2],[x10]
     ld1 {v24.s}[3],[x11]
     ld1 {v28.s}[0],[x12]
+.if \m >= 6
     ld1 {v28.s}[1],[x13]
+.endif
 .if \m > 6
     ld1 {v28.s}[2],[x14]
+.endif
+.if \m >= 8
     ld1 {v28.s}[3],[x15]
 .endif
 .if \m > 8
@@ -747,11 +780,16 @@ entry \name
 .endif
 finish \name
 .endm
+wide16 oxe_w7_q4_m5_dot,4,5,1
+wide16 oxe_w7_q4_m7_dot,4,7,1
 wide16 oxe_w7_q4_m6_dot,4,6,1
 wide16 oxe_w7_q4_m10_dot,4,10
 wide16 oxe_w7_q4_m12_dot,4,12
 wide16 oxe_w7_q4_m14_dot,4,14
 wide16 oxe_w7_q4_m16_dot,4,16
+wide16 oxe_w7_q6_m5_dot,6,5,1
+wide16 oxe_w7_q6_m7_dot,6,7,1
+wide16 oxe_w7_q6_m8_dot,6,8,1
 wide16 oxe_w7_q6_m6_dot,6,6
 wide16 oxe_w7_q6_m10_dot,6,10
 wide16 oxe_w7_q6_m12_dot,6,12

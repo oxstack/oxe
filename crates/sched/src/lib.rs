@@ -9,7 +9,7 @@
 //!   (including the caller) and ends with one full barrier (the join), which is counted.
 //! - Idle workers spin on the epoch for `idle_spin` and then sleep on a futex, so an idle
 //!   server costs nothing; long barrier waits also yield and park.
-//! - `Barrier` is a centralised sense-reversing barrier on cache-line-padded atomics. The
+//! - `Barrier` is a sense-reversing barrier on cache-line-padded atomics. The
 //!   last arriver bumps an episode counter, so barriers/token is measured, not assumed.
 
 #[cfg(target_os = "linux")]
@@ -51,10 +51,11 @@ struct Arrival {
     episodes: AtomicU64,
 }
 
-/// Centralised sense-reversing spin barrier for a fixed team size.
+/// Sense-reversing spin barrier for a fixed team size.
 pub struct Barrier {
     n: u32,
     arrival: Padded<Arrival>,
+    clusters: [Padded<AtomicU32>; 3],
     sense: Padded<AtomicU32>,
 }
 
@@ -112,6 +113,7 @@ impl Barrier {
         Barrier {
             n: n as u32,
             arrival: Padded::default(),
+            clusters: Default::default(),
             sense: Padded::default(),
         }
     }
@@ -124,11 +126,28 @@ impl Barrier {
     /// starts at 0 and must only be used with this barrier.
     #[inline]
     pub fn wait(&self, local_sense: &mut u32) {
-        self.wait_with_spins(local_sense, ACTIVE_SPINS, 1024, true);
+        self.wait_with_spins(local_sense, ACTIVE_SPINS, 1024, true, None);
+    }
+
+    // Pool phases have fixed worker indices. Public wait and the pool join
+    // have no cluster membership and continue to use the full quorum.
+    fn cluster(&self, tid: usize) -> Option<(&AtomicU32, u32)> {
+        if !(6..=12).contains(&self.n) {
+            return None;
+        }
+        let index = tid / 4;
+        Some((&self.clusters[index], (self.n - 4 * index as u32).min(4)))
     }
 
     #[inline]
-    fn wait_with_spins(&self, local_sense: &mut u32, spins: u32, polling: u32, yield_first: bool) {
+    fn wait_with_spins(
+        &self,
+        local_sense: &mut u32,
+        spins: u32,
+        polling: u32,
+        yield_first: bool,
+        cluster: Option<(&AtomicU32, u32)>,
+    ) {
         let s = *local_sense ^ 1;
         *local_sense = s;
         if self.n == 1 {
@@ -137,7 +156,18 @@ impl Barrier {
         }
         // AcqRel: release this thread's writes before the barrier; the last arriver
         // acquires everyone's and republishes them with the sense swap below.
-        if self.arrival.arrived.fetch_add(1, AcqRel) + 1 == self.n {
+        // The last local arrival carries the group's writes to the global
+        // counter. Reset before publishing so the next phase cannot race it.
+        let (leader, quorum) = if let Some((local, size)) = cluster {
+            let last = local.fetch_add(1, AcqRel) + 1 == size;
+            if last {
+                local.store(0, Relaxed);
+            }
+            (last, self.n.div_ceil(4))
+        } else {
+            (true, self.n)
+        };
+        if leader && self.arrival.arrived.fetch_add(1, AcqRel) + 1 == quorum {
             self.arrival.arrived.store(0, Relaxed);
             self.arrival.episodes.fetch_add(1, Relaxed);
             if self.sense.swap(s, Release) & PARKED != 0 {
@@ -198,6 +228,7 @@ pub struct Ctx<'a> {
     pub tid: usize,
     pub nthreads: usize,
     barrier: &'a Barrier,
+    cluster: Option<(&'a AtomicU32, u32)>,
     sense: &'a mut u32,
     short_phases: bool,
 }
@@ -208,7 +239,8 @@ impl Ctx<'_> {
         if self.short_phases {
             self.short_phase_barrier();
         } else {
-            self.barrier.wait(self.sense);
+            self.barrier
+                .wait_with_spins(self.sense, ACTIVE_SPINS, 1024, true, self.cluster);
         }
     }
 
@@ -231,7 +263,7 @@ impl Ctx<'_> {
                 .unwrap_or(SHORT_PHASE_SPINS)
         });
         self.barrier
-            .wait_with_spins(self.sense, spins, spins, false);
+            .wait_with_spins(self.sense, spins, spins, false, self.cluster);
     }
 }
 
@@ -560,6 +592,7 @@ impl Pool {
                     tid: ctx.tid,
                     nthreads: active,
                     barrier: &barrier,
+                    cluster: barrier.cluster(ctx.tid),
                     sense: &mut sense,
                     short_phases: ctx.short_phases,
                 });
@@ -628,6 +661,7 @@ fn run_job(sh: &Shared, tid: usize, sense: &mut u32) {
         tid,
         nthreads: sh.n,
         barrier: &sh.barrier,
+        cluster: sh.barrier.cluster(tid),
         sense,
         short_phases: false,
     };

@@ -4476,42 +4476,22 @@ impl DsparkModel {
                         };
                         let down_input = if let Some((g, u)) = fused {
                             const TILES: usize = 32;
-                            const LANES: usize = 7;
                             const BLOCK_BYTES: usize = 292;
-                            const TILE_BYTES: usize = (LANES * BLOCK_BYTES).next_multiple_of(64);
-                            const ROW_BYTES: usize = TILES * BLOCK_BYTES;
-                            let staged = swiglu_ptr.next_multiple_of(64) as *mut u8;
                             let packed = act4_ptr.next_multiple_of(64) as *mut u8;
                             for tile in TILES * tid / nth..TILES * (tid + 1) / nth {
-                                // SAFETY: this worker owns complete cache lines of the
-                                // temporary SwiGLU storage and disjoint gate/up scratch.
-                                // The live Q8_K inputs are in act1.
+                                // SAFETY: gu7 writes one disjoint 292-byte block at this
+                                // K offset in each of seven 9344-byte down-input rows.
+                                // Inputs stay in act1 and each tile has private scratch.
                                 unsafe {
                                     let offset = tile * 256 * QType::Q4K.row_bytes(2048);
-                                    kernels_sys::draft::gu7_strided(
+                                    kernels_sys::draft::gu7(
                                         g.as_ptr().add(offset),
                                         u.as_ptr().add(offset),
                                         act1_ptr as *const u8,
-                                        staged.add(tile * TILE_BYTES),
-                                        (gate_ptr as *mut f32).add(tile * LANES * 256),
-                                        (up_ptr as *mut f32).add(tile * LANES * 256),
-                                        BLOCK_BYTES,
+                                        packed.add(tile * BLOCK_BYTES),
+                                        (gate_ptr as *mut f32).add(tile * 7 * 256),
+                                        (up_ptr as *mut f32).add(tile * 7 * 256),
                                     );
-                                }
-                            }
-                            ctx.barrier();
-                            for lane in (tid..LANES).step_by(nth) {
-                                for tile in 0..TILES {
-                                    // SAFETY: all staged tiles were published at the barrier.
-                                    // This worker owns one cache-line-aligned packed row,
-                                    // and both preallocated buffers cover all seven rows.
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            staged.add(tile * TILE_BYTES + lane * BLOCK_BYTES),
-                                            packed.add(lane * ROW_BYTES + tile * BLOCK_BYTES),
-                                            BLOCK_BYTES,
-                                        );
-                                    }
                                 }
                             }
                             packed as usize

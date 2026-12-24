@@ -102,6 +102,7 @@ extern "C" void oxe_w14_q4(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q5(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q6(int, float *, const void *, const void *, int);
 #ifdef __linux__
+extern "C" void oxe_w14_q5_fused(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q4_base(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q6_base(int, float *, const void *, const void *, int);
 #endif
