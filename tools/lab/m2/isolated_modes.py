@@ -79,8 +79,25 @@ def run(args, arm):
             request("cold", edit)
             request("warm", edit)
         if not args.short:
-            request("4K", "Read this repeated word list. " + "apple " * 4040 +
-                    "Reply with only the repeated word.")
+            # Keep complete inventory records and leave room for the chat template.
+            items = ["cups", "bowls", "plates", "forks", "spoons", "bottles", "mugs"]
+            records = [f"Box {i} contains {i * 17 % 89 + 1} {items[i % len(items)]} on shelf {i % 41}."
+                       for i in range(1, 513)]
+            def inventory(count):
+                return ("Read this inventory.\n" + "\n".join(records[:count]) +
+                        "\nThe final box contains a compass.\n\n"
+                        "What is inside the final box? Answer with one word only.")
+            lo, hi = 0, len(records)
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                body = json.dumps({"content": inventory(mid)}).encode()
+                with urllib.request.urlopen(url + "/tokenize", body, timeout=10) as response:
+                    size = len(json.load(response)["tokens"])
+                if size <= 4080:
+                    lo = mid
+                else:
+                    hi = mid
+            request("4K", inventory(lo))
     finally:
         if server.poll() is None:
             server.terminate()
