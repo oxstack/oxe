@@ -1,3 +1,10 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "oxe_engine.h"
 #include <math.h>
 #include <pthread.h>
@@ -20,6 +27,7 @@ struct OxeTeam {
   OxeBurstRing *ring;
   const OxeCommand *plan;
   float *data;
+  const OxeLayer *layer;
   OxeGemv gemv;
 };
 static void spin(void) {
@@ -29,20 +37,79 @@ static void spin(void) {
   __asm__ volatile("pause");
 #endif
 }
-// Each parent acquires at most two child subtrees. Root publishes the
-// combined writes. No lane can finish the next phase without its siblings.
+#define PARKED (1u << 31)
+static void publish(unsigned *word, unsigned value) {
+  unsigned old = __atomic_exchange_n(word, value & ~PARKED, __ATOMIC_RELEASE);
+#ifdef __linux__
+  if (old & PARKED)
+    syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+#else
+  (void)old;
+#endif
+}
+static void wait_phase(unsigned *word, unsigned goal) {
+  unsigned spins = 0;
+  for (;;) {
+    unsigned v = LOAD(*word);
+    if ((v & ~PARKED) == (goal & ~PARKED))
+      return;
+#ifdef __linux__
+    if (++spins > 2048) {
+      unsigned parked = v | PARKED;
+      if (__atomic_compare_exchange_n(word, &v, parked, 0, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED))
+        syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, parked, NULL, NULL, 0);
+      continue;
+    }
+#else
+    (void)spins;
+#endif
+    spin();
+  }
+}
+// Cluster leaders gather local arrivals before publishing to lane zero.
 static void barrier(Lane *l) {
   OxeTeam *t = l->team;
-  unsigned p = ++l->phase;
-  for (unsigned i = 2 * l->id + 1; i <= 2 * l->id + 2 && i < t->count; i++)
-    while (LOAD(t->lanes[i].arrived) != p)
-      spin();
-  if (!l->id)
-    STORE(t->release, p);
-  else {
-    STORE(l->arrived, p);
-    while (LOAD(t->release) != p)
-      spin();
+  unsigned p = ++l->phase, group = t->layer ? t->layer->cluster : 4;
+  if (l->id % group == 0) {
+    for (unsigned i = l->id + 1; i < l->id + group && i < t->count; i++)
+      wait_phase(&t->lanes[i].arrived, p);
+  }
+  if (!l->id) {
+    for (unsigned i = group; i < t->count; i += group)
+      wait_phase(&t->lanes[i].arrived, p);
+    publish(&t->release, p);
+  } else {
+    publish(&l->arrived, p);
+    wait_phase(&t->release, p);
+  }
+}
+static void layer(Lane *l) {
+  OxeTeam *t = l->team;
+  const OxeLayer *c = t->layer;
+  size_t m = c->rows, k = c->k, n = c->n;
+  float *x = t->data, *scale = x + m * k, *w = scale + k, *rot = w + k * n,
+        *res = rot + m * n, *norm = res + m * n, *dst = norm + m * k;
+  for (size_t r = l->id; r < m; r += t->count) {
+    float sum = 0;
+    for (size_t i = r * k; i < (r + 1) * k; i++)
+      sum += x[i] * x[i];
+    float inv = 1.f / sqrtf(sum / k + 1e-5f);
+    for (size_t j = 0; j < k; j++)
+      norm[r * k + j] = x[r * k + j] * inv * scale[j];
+  }
+  if (t->count > 1)
+    barrier(l);
+  // Each lane owns complete rotary pairs through the residual store.
+  for (size_t i = 2 * l->id; i < m * n; i += 2 * t->count) {
+    float a = 0, b = 0;
+    const float *row = norm + (i / n) * k, *weight = w + (i % n) * k;
+    for (size_t j = 0; j < k; j++) {
+      a += row[j] * weight[j];
+      b += row[j] * weight[k + j];
+    }
+    dst[i] = (a * rot[i] - b * rot[i + 1]) + res[i];
+    dst[i + 1] = (a * rot[i + 1] + b * rot[i]) + res[i + 1];
   }
 }
 static void emit(OxeTeam *t) {
@@ -131,20 +198,22 @@ static void *worker(void *arg) {
   OxeTeam *t = l->team;
   unsigned seen = 0;
   for (;;) {
-    while (LOAD(t->epoch) == seen)
-      spin();
+    wait_phase(&t->epoch, seen + 1);
     seen++;
     if (t->quit)
       return NULL;
-    run(l);
-    STORE(l->arrived, ++l->phase);
+    if (t->layer)
+      layer(l);
+    else
+      run(l);
+    publish(&l->arrived, ++l->phase);
   }
 }
 void oxe_team_destroy(OxeTeam *t) {
   if (!t)
     return;
   t->quit = 1;
-  STORE(t->epoch, LOAD(t->epoch) + 1);
+  publish(&t->epoch, LOAD(t->epoch) + 1);
   for (unsigned i = 1; i < t->count; i++)
     pthread_join(t->lanes[i].thread, NULL);
   free(t);
@@ -194,11 +263,32 @@ int oxe_team_run(OxeTeam *t, OxeBurstRing *r, const OxeCommand *p, unsigned len,
   t->token = 0;
   t->status = 0;
   t->gemv = gemv;
-  STORE(t->epoch, LOAD(t->epoch) + 1);
+  publish(&t->epoch, LOAD(t->epoch) + 1);
   run(t->lanes);
   unsigned done = ++t->lanes[0].phase;
   for (unsigned i = 1; i < t->count; i++)
-    while (LOAD(t->lanes[i].arrived) != done)
-      spin();
+    wait_phase(&t->lanes[i].arrived, done);
   return LOAD(r->stop_flag) ? OXE_CANCELLED : 0;
+}
+
+int oxe_team_layer(OxeTeam *t, const OxeLayer *c, float *data, size_t words) {
+  if (!t || !c || !data || !c->rows || c->rows > 16 || !c->k || !c->n ||
+      (c->n & 1) || !c->cluster || c->cluster > MAX_TEAM)
+    return OXE_INVALID;
+  size_t m = c->rows, k = c->k, n = c->n;
+  if (words > PTRDIFF_MAX / sizeof(float) || k > words / (2 * m + 1))
+    return OXE_INVALID;
+  size_t left = words - k * (2 * m + 1);
+  if (n > left / (k + 3 * m))
+    return OXE_INVALID;
+  OxeLayer plan = *c;
+  t->layer = &plan;
+  t->data = data;
+  publish(&t->epoch, LOAD(t->epoch) + 1);
+  layer(t->lanes);
+  unsigned done = ++t->lanes[0].phase;
+  for (unsigned i = 1; i < t->count; i++)
+    wait_phase(&t->lanes[i].arrived, done);
+  t->layer = NULL;
+  return 0;
 }

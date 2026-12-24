@@ -1,4 +1,4 @@
-//! A team owns spinning workers until dropped. Keep its lifetime bounded to
+//! A team owns persistent workers until dropped. Keep its lifetime bounded to
 //! active decoding. Offsets count f32 words, including packed Q8_0 storage.
 use crate::{OxeBurstRing, Producer, INVALID};
 use std::ffi::c_void;
@@ -149,6 +149,30 @@ impl Drop for Team {
         unsafe { oxe_team_destroy(self.ptr) }
     }
 }
+/// Reusable RMSNorm, projection, rotary and residual tape. Arena layout
+/// follows oxe_engine.h. The final rows*n words of the required span are output.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Layer {
+    pub rows: u32,
+    pub k: u32,
+    pub n: u32,
+    pub cluster: u32,
+}
+unsafe extern "C" {
+    fn oxe_team_layer(team: *mut c_void, plan: *const Layer, data: *mut f32, words: usize) -> i32;
+}
+impl Team {
+    pub fn layer(&mut self, plan: &Layer, data: &mut [f32]) -> Result<(), i32> {
+        // SAFETY: exclusive team and arena, lengths checked before dispatch.
+        // All participating workers finish before either borrow expires.
+        match unsafe { oxe_team_layer(self.ptr, plan, data.as_mut_ptr(), data.len()) } {
+            0 => Ok(()),
+            e => Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

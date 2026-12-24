@@ -687,3 +687,21 @@ kernel void mini_matrix(device const uchar *w, device const float *x, device flo
 MATRIX_OP(4)
 MATRIX_OP(6)
 #undef MATRIX_OP
+
+// One thread publishes only the live prefix. After a stop, already encoded
+// ticks use a safe embedding and write only to the uncommitted KV suffix.
+kernel void mini_chain(device const uint *record, device uint *state,
+                       constant uint *stops) {
+    if (state[2]) return;
+    uint id=record[0];
+    if (record[5] || id>=130560 || record[6]!=130560) {
+        state[2]=2;
+        state[0]=0;
+        return;
+    }
+    state[0]=id;
+    state[3+state[1]]=id;
+    state[1]++;
+    for (uint i=0;i<stops[0];++i)
+        if (id==stops[1+i]) state[2]=1;
+}

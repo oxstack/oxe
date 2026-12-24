@@ -11,36 +11,155 @@ static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub fn counters() -> [u64; 7] {
     std::array::from_fn(|i| COUNTS[i].load(Relaxed))
 }
-fn enabled(value: Option<&str>, built: bool) -> bool {
+pub fn forge_hits() -> u64 {
+    counters()[..5].iter().sum()
+}
+pub fn forge_fallbacks() -> u64 {
+    counters()[5..].iter().sum()
+}
+
+fn detected_profile() -> bool {
+    if !cfg!(forge_asm) {
+        return false;
+    }
+    let apple = option_env!("FORGE_APPLE") == Some("true");
+    if cfg!(target_os = "macos") {
+        return apple;
+    }
+    std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| matches_cpu(&info, apple))
+}
+fn matches_cpu(info: &str, apple: bool) -> bool {
+    let mut saw_core = false;
+    let mut saw_impl = false;
+    let mut saw_part = false;
+    let mut saw_feat = false;
+    let mut ok_core = true;
+    for line in info.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "processor" => {
+                if saw_core && (!ok_core || !saw_impl || !saw_feat || (!apple && !saw_part)) {
+                    return false;
+                }
+                saw_core = true;
+                saw_impl = false;
+                saw_part = false;
+                saw_feat = false;
+                ok_core = true;
+            }
+            "CPU implementer" => {
+                saw_impl = true;
+                ok_core &= if apple { val == "0x61" } else { val == "0x51" };
+            }
+            "CPU part" => {
+                saw_part = true;
+                if !apple {
+                    ok_core &= matches!(val, "0x001" | "0x002");
+                }
+            }
+            "Features" => {
+                saw_feat = true;
+                let mut has_dp = false;
+                let mut has_i8mm = false;
+                for tok in val.split_whitespace() {
+                    if tok == "asimddp" {
+                        has_dp = true;
+                    } else if tok == "i8mm" {
+                        has_i8mm = true;
+                    }
+                }
+                ok_core &= has_dp && (apple || has_i8mm);
+            }
+            _ => {}
+        }
+    }
+    saw_core && ok_core && saw_impl && saw_feat && (apple || saw_part)
+}
+
+#[test]
+fn apple_auto_requires_dotprod_on_every_core() {
+    let dp = "processor: 0\nCPU implementer: 0x61\nFeatures: asimd asimddp\n";
+    assert!(matches_cpu(dp, true));
+    assert!(!matches_cpu(
+        &format!("{dp}processor: 1\nCPU implementer: 0x61\nFeatures: asimd\n"),
+        true
+    ));
+    let oryon = "processor: 0\nCPU implementer: 0x51\nCPU part: 0x001\nFeatures: asimddp";
+    assert!(!matches_cpu(oryon, false));
+    assert!(matches_cpu(&format!("{oryon} i8mm"), false));
+    assert!(!matches_cpu(oryon, true));
+}
+/// Process-wide policy, resolved once before choosing packed projection paths.
+#[inline]
+pub fn enabled() -> bool {
+    policy().gemv
+}
+/// Generated pairs reread each panel for every pair of verify lanes.
+/// Keep native weight-sharing paths and dedicated decode kernels on Apple Linux.
+#[inline]
+pub fn multi_enabled() -> bool {
+    policy().multi
+}
+#[derive(Clone, Copy, Default)]
+struct Policy {
+    gemv: bool,
+    multi: bool,
+}
+fn parse_policy(value: Option<&str>, built: bool, auto_ok: bool, linux_apple: bool) -> Policy {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("on") if built => true,
-        Some("off") | None => false,
+        Some("auto") => Policy {
+            gemv: auto_ok,
+            multi: auto_ok && !linux_apple,
+        },
         Some("on") => {
-            eprintln!("Forge disabled: requires ARM64 assembly");
-            false
+            if !built {
+                panic!("Forge requires an ARM64 assembly build")
+            }
+            Policy {
+                gemv: true,
+                multi: true,
+            }
         }
-        _ => {
-            eprintln!("Forge disabled: OXE_FORGE_KERNELS expects on or off");
-            false
-        }
+        Some("off") | None => Policy::default(),
+        _ => panic!("OXE_FORGE_DISPATCH expects off, auto or on"),
     }
 }
 #[test]
-fn forge_setting() {
+fn forge_setting_trims_and_lowercases() {
     for v in [" on ", " ON "] {
-        assert!(enabled(Some(v), true));
+        let p = parse_policy(Some(v), true, false, false);
+        assert!(p.gemv && p.multi);
     }
-    assert!(!enabled(Some("bad"), true));
-    assert!(!enabled(Some("on"), false));
+    let auto = parse_policy(Some(" Auto "), true, true, true);
+    assert!(auto.gemv && !auto.multi);
+    let off = parse_policy(Some(" OFF "), true, true, false);
+    assert!(!off.gemv && !off.multi);
+}
+// Linux forge_mm.S targets I8MM even in Apple builds.
+// Cache both choices together so a later environment change cannot widen them.
+fn policy() -> Policy {
+    static ON: OnceLock<Policy> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = match std::env::var("OXE_FORGE_DISPATCH") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => std::env::var("OXE_FORGE_KERNELS").ok(),
+            Err(_) => panic!("OXE_FORGE_DISPATCH expects off, auto or on"),
+        };
+        let linux_apple = cfg!(target_os = "linux") && option_env!("FORGE_APPLE") == Some("true");
+        parse_policy(
+            raw.as_deref(),
+            cfg!(forge_asm),
+            detected_profile(),
+            linux_apple,
+        )
+    })
 }
 fn eligible(k: usize, n: usize, n_align: usize, rows: usize) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| {
-        enabled(
-            std::env::var("OXE_FORGE_KERNELS").ok().as_deref(),
-            cfg!(forge_asm),
-        )
-    }) {
+    if !enabled() {
         return false;
     }
     let admitted = matches!(k, 512 | 2048 | 2560 | 3072 | 4096 | 6144 | 8192 | 10752)
@@ -65,6 +184,7 @@ type Tile =
     unsafe extern "C" fn(*const u8, *const *const u8, *const *mut f32, usize, usize, *const u8);
 #[cfg(forge_asm)]
 struct Leaves {
+    mm: [unsafe extern "C" fn(*mut f32, usize, *const u8, *const u8, i32, i32); 3],
     single: [Gemv; 3],
     pair: [unsafe extern "C" fn(*mut f32, *const u8, *const u8, i32, *mut f32, *const u8); 3],
     dense: [unsafe extern "C" fn(*const u8, *const u8, *mut f32, usize, usize); 2],
@@ -75,6 +195,12 @@ fn leaves(k: usize) -> Option<Leaves> {
     macro_rules! family {
         ($k:literal) => {{
             unsafe extern "C" {
+                #[link_name=concat!("forge_mm4_",stringify!($k))]
+                fn mm4(s: *mut f32, bs: usize, w: *const u8, a: *const u8, nr: i32, nc: i32);
+                #[link_name=concat!("forge_mm6_",stringify!($k))]
+                fn mm6(s: *mut f32, bs: usize, w: *const u8, a: *const u8, nr: i32, nc: i32);
+                #[link_name=concat!("forge_mm8_",stringify!($k))]
+                fn mm8(s: *mut f32, bs: usize, w: *const u8, a: *const u8, nr: i32, nc: i32);
                 #[link_name=concat!("forge_q4_",stringify!($k))]
                 fn q4(y: *mut f32, w: *const u8, a: *const u8, n: i32);
                 #[link_name=concat!("forge_q4_pair_",stringify!($k))]
@@ -186,6 +312,7 @@ fn leaves(k: usize) -> Option<Leaves> {
                 );
             }
             Leaves {
+                mm: [mm4, mm6, mm8],
                 single: [q4, q6, q8],
                 pair: [q4_pair, q6_pair, q8_pair],
                 dense: [dense4, dense6],
@@ -206,6 +333,9 @@ pub(crate) unsafe fn run(
     a: &[*const u8],
     n: usize,
 ) -> bool {
+    if y.len() != 1 && !multi_enabled() {
+        return false;
+    }
     let n_align = match ty {
         QType::Q4K | QType::Q6K => 8,
         _ => 4,
@@ -214,7 +344,7 @@ pub(crate) unsafe fn run(
         return false;
     }
     #[cfg(forge_asm)]
-    if (1..=8).contains(&y.len()) && y.len() == a.len() {
+    if (1..=crate::VL_PANEL_MAX_LANES).contains(&y.len()) && y.len() == a.len() {
         let id = match ty {
             QType::Q4K if n.is_multiple_of(8) => 0,
             QType::Q6K if n.is_multiple_of(8) => 1,
@@ -291,10 +421,10 @@ pub(crate) unsafe fn panels(
     y: &[*mut f32],
     n: usize,
 ) -> bool {
-    if !eligible(b * 256, n, 4, a.len()) {
+    if !multi_enabled() || !eligible(b * 256, n, 4, a.len()) {
         return false;
     }
-    if !(1..=8).contains(&a.len()) || a.len() != y.len() {
+    if !(1..=crate::VL_PANEL_MAX_LANES).contains(&a.len()) || a.len() != y.len() {
         miss(5, a.len());
         return false;
     }
@@ -304,5 +434,54 @@ pub(crate) unsafe fn panels(
         unsafe { kernels[act.len() - 1](w, act.as_ptr(), out.as_ptr(), b, n / 4, std::ptr::null()) }
     }
     COUNTS[if q4 { 3 } else { 4 }].fetch_add(a.len() as u64, Relaxed);
+    true
+}
+
+#[cfg(forge_asm)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn gemm(
+    ty: QType,
+    k: usize,
+    s: *mut f32,
+    bs: usize,
+    w: *const u8,
+    a: *const u8,
+    nr: usize,
+    nc: usize,
+) -> bool {
+    if !multi_enabled() {
+        return false;
+    }
+    // On macOS I8MM-capable silicon (M4+), forge_mm.S is built for baseline M1
+    // dotprod; keep native smmla in oxe_ggml_cpp active instead of downgrading.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::arch::is_aarch64_feature_detected!("i8mm") {
+        return false;
+    }
+    if nr == 0 || nr > i32::MAX as usize || !nr.is_multiple_of(4) {
+        if enabled() {
+            miss(5, nr);
+        }
+        return false;
+    }
+    let n_align = match ty {
+        QType::Q4K | QType::Q6K => 8,
+        _ => 4,
+    };
+    if !eligible(k, nc, n_align, nr) {
+        return false;
+    }
+    let index = match ty {
+        QType::Q4K if nc.is_multiple_of(8) => 0,
+        QType::Q6K if nc.is_multiple_of(8) => 1,
+        QType::Q8_0 => 2,
+        _ => {
+            miss(5, nr);
+            return false;
+        }
+    };
+    // SAFETY: gemm_raw guarantees complete four-row groups and packed panels.
+    unsafe { (leaves(k).unwrap().mm[index])(s, bs, w, a, nr as i32, nc as i32) };
+    COUNTS[index].fetch_add(nr as u64, Relaxed);
     true
 }

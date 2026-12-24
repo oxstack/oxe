@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #include <initializer_list>
 #include <chrono>
+#include <cstring>
 #include <unistd.h>
 #include "profile.h"
 #include "layer_stream.h"
@@ -20,7 +21,7 @@ struct MiniProgram {
     unsigned gemvBase=0;
     enum Gemv { Linear4, Linear6, Router, Routes, Pair, Down4, Down6,
                 DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, Argmax, ResAdd, SharedRouter, Qkv, Merge, Flash, FlashMerge, DraftRotate, DraftAttention, DraftTop, DraftTile, DraftStripes,
-                Verify45, Verify46, Verify47, Verify65, Verify66, Verify67, DraftWide, Matrix4, Matrix6, GemvCount };
+                Verify45, Verify46, Verify47, Verify65, Verify66, Verify67, DraftWide, Matrix4, Matrix6, Chain, GemvCount };
     unsigned linearOp(unsigned q,unsigned rows) const {
         if (rows>=5 && rows<=7) return gemvBase+(q==4 ? Verify45 : Verify65)+(rows-5);
         return gemvBase+(q==4 ? Linear4 : Linear6);
@@ -74,7 +75,7 @@ struct MiniProgram {
                     @"narrow_pair", @"narrow_down4", @"narrow_down6", @"direct_routes",
                     @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"winner", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention", @"draft_top64", @"draft_tile", @"draft_stripes",
                     @"mini_verify_4_5", @"mini_verify_4_6", @"mini_verify_4_7",
-                    @"mini_verify_6_5", @"mini_verify_6_6", @"mini_verify_6_7", @"draft_wide", @"mini_matrix4", @"mini_matrix6"]];
+                    @"mini_verify_6_5", @"mini_verify_6_6", @"mini_verify_6_7", @"draft_wide", @"mini_matrix4", @"mini_matrix6", @"mini_chain"]];
             if (names.count!=gemvBase+GemvCount) return;
         }
 #endif
@@ -127,7 +128,7 @@ extern "C" void oxe_mini_prepare(const char *source) {
 struct MiniMetalSession {
     const MiniProgram *program;
     id<MTLCommandQueue> queue;
-    Buffer weights, angles, kv, scratch[24];
+    Buffer chain, weights, angles, kv, scratch[24];
     MiniProfile profile;
     bool flash=false, unretained=false, prune=false;
     struct MiniDsparkSession { Buffer buffers[12]; } draft;
@@ -205,6 +206,8 @@ struct Mini {
     MiniPath path;
     const MiniSpan *spans;
     uint32_t matrix, routed_k;
+    uint32_t ticks, stops[17];
+    uint32_t *chain_out;
 };
 
 // Encode one routed probe, cold prompt or resident target burst using checked offsets.
@@ -214,13 +217,28 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                               uint32_t rows, double *seconds, const Mini *model) {
     @autoreleasepool {
         auto session=model ? model->session : nullptr;
-        if (!rows || rows>(session ? 16u : 4096u) || (down!=4 && down!=6)) return false;
+        if (!rows || rows>(session ? 16u : 8192u) || (down!=4 && down!=6)) return false;
 #ifndef MINI_GEMV
         if (session) return false;
 #endif
+        const unsigned ticks=session && model->ticks ? model->ticks : 1;
+        const bool chaining=session && model->ticks;
+        if (chaining) {
+            if (ticks>8 || rows!=1 || model->stops[0]>16 || !model->ids || !model->chain_out ||
+                !model->top || model->spans || model->taps || model->matrix || model->path.first ||
+                model->path.base>model->context || ticks>model->context-model->path.base ||
+                model->path.positions[0]!=model->path.base ||
+                model->path.masks[0]!=1) return false;
+            if (!session->chain)
+                session->chain=[session->program->device newBufferWithLength:44 options:MTLResourceStorageModeShared];
+            if (!session->chain) return false;
+            memset(session->chain.contents,0,44);
+            memcpy(session->chain.contents,model->ids,4);
+        }
         auto &program=session ? *session->program : mini_program(source,!model);
         if (!program.ops) return false;
         auto device=program.device;
+        if (rows>4096 && (!model || device.recommendedMaxWorkingSetSize < (24ull<<30))) return false;
         const bool streaming=model && !session && rows>=512 && MetalLayerStream::enabled();
         MetalLayerStream stream;
         Buffer arena=session ? session->weights : (streaming ? nil : mini_weights(device,mapping,bytes));
@@ -354,7 +372,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #endif
         for (unsigned run = 0; run < warmup + (model || !seconds ? 1u : 3u); ++run) {
             if (!session) memset(counts.contents, 0, counts.length);
-            auto probe=session ? &session->profile : nullptr;
+            auto probe=session && !chaining ? &session->profile : nullptr;
             if (probe) probe->count=0;
             auto stamp=[&]() {
                 using namespace std::chrono;
@@ -504,12 +522,13 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (!model) {
                 for (unsigned i=0;i<(run<warmup ? repeats : 1);++i)
                     routed(x, offset, down, 0);
-            } else {
+            } else for (unsigned tick=0;tick<ticks;++tick) {
 #ifdef MINI_GEMV
                 if (session) {
                     bind(program.gemvBase+MiniProgram::Embed,{arena});
                     [enc setBufferOffset:model->embedding atIndex:0];
-                    [enc setBytes:model->ids length:rows*4 atIndex:1];
+                    if (chaining) [enc setBuffer:session->chain offset:0 atIndex:1];
+                    else [enc setBytes:model->ids length:rows*4 atIndex:1];
                     [enc setBuffer:x offset:0 atIndex:2];
                     send(64,rows);
                 }
@@ -568,6 +587,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #ifdef MINI_GEMV
                     if (session && rows==1) {
                         MiniPath path=model->path;
+                        path.base+=tick; path.positions[0]+=tick;
                         path.layer=l;
                         bind(program.gemvBase+MiniProgram::Qkv,{x,arena,arena,arena,arena,arena,query,b,kv,rope});
                         [enc setBufferOffset:w[0] atIndex:1];
@@ -620,6 +640,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                             unsigned limit=0;
                             for (unsigned start=0,i=0;start<rows;++i) {
                                 auto path=model->path;
+                                path.base+=tick; path.positions[0]+=tick;
                                 path.layer=l;
                                 Buffer bank=kv;
                                 unsigned n=rows;
@@ -658,6 +679,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         } else
                         for (unsigned start=0, i=0; start<rows; ++i) {
                             MiniPath path=model->path;
+                            path.base+=tick; path.positions[0]+=tick;
                             path.layer=l;
                             const unsigned n=model->spans ? model->spans[i].rows : rows;
                             Buffer bank=model->spans ? banks[i] : kv;
@@ -818,6 +840,11 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     const unsigned vocab=130560;
                     [enc setBytes:&vocab length:4 atIndex:2];
                     send(rows,1,256);
+                    if (chaining) {
+                        bind(program.gemvBase+MiniProgram::Chain,{prob,session->chain});
+                        [enc setBytes:model->stops length:sizeof(model->stops) atIndex:2];
+                        send(1,1,1);
+                    }
                 }
 #endif
                 rows = promptRows; // CPU gate overlap below still covers all rows.
@@ -853,9 +880,19 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             [cmd waitUntilCompleted];
             if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
             if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted) return false;
+            if (chaining && session->profile.wall)
+                fprintf(stderr,"chain ticks=%u allocated=%zu gpu_ms=%.5f start=%.9f end=%.9f\n",
+                        ticks,device.currentAllocatedSize,1000*(cmd.GPUEndTime-cmd.GPUStartTime),
+                        cmd.GPUStartTime,cmd.GPUEndTime);
             if (probe) probe->report(cmd,model->path.base,submit-start,submitted-submit,stamp()-submitted);
             timer.report(cmd, names, promptRows);
             if (seconds && run>=warmup) seconds[run-warmup] = cmd.GPUEndTime - cmd.GPUStartTime;
+        }
+        if (chaining) {
+            const auto *state=static_cast<const uint32_t *>(session->chain.contents);
+            if (!state[1] || state[1]>ticks || state[2]>1) return false;
+            memcpy(model->chain_out,state,44);
+            return true;
         }
         if (model) {
             if (session && model->top) {
@@ -928,7 +965,7 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
                 [enc dispatchThreadgroups:MTLSizeMake(n/(8*groups),1,1)
                     threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
             };
-            if (rows==1 && n==130560) {
+            if (rows==1 && (n==130560 || n==65536)) {
                 for (unsigned rep=0;rep<16;++rep) encode(ref,0,1);
             }
             if (draft) {
@@ -946,8 +983,8 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
                 auto data=static_cast<const uint32_t *>(y.contents);
                 for (unsigned i=rows*n;i<16*n;++i) if (data[i]!=UINT32_MAX) return false;
             }
-            if (rows==1 && n==130560)
-                fprintf(stderr,"Q6_K head %.1f GB/s (18 dispatches)\n",18.*bytes/1e9/(cmd.GPUEndTime-cmd.GPUStartTime));
+            if (rows==1 && (n==130560 || n==65536))
+                fprintf(stderr,"Q%u_K N=%u %.1f GB/s (18 dispatches)\n",q,n,18.*bytes/1e9/(cmd.GPUEndTime-cmd.GPUStartTime));
         }
         memcpy(output,y.contents,16*n*4);
         return true;

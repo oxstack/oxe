@@ -10,13 +10,15 @@ fn main() -> Result<(), String> {
     let target = PathBuf::from(args.next().ok_or("expected GGUF")?);
     let pool = sched::Pool::new(&[7, 6, 5, 4, 3, 2, 1, 0], Duration::from_micros(50))
         .map_err(|e| e.to_string())?;
-    let model = model::load::open(&target, 8, 4352, &Default::default())?;
+    let long = args.peek().is_some_and(|a| a == "--long");
+    let ctx = if long { 8448 } else { 4352 };
+    let model = model::load::open(&target, 8, ctx, &Default::default())?;
     let make = || {
         Engine::with_options(
             &model.plan,
             &model.ws,
             EngineConfig {
-                n_ctx: 4352,
+                n_ctx: ctx,
                 logits: true,
                 trace: false,
                 profile: false,
@@ -29,7 +31,10 @@ fn main() -> Result<(), String> {
         )
     };
     let mut eng = make()?;
-    eng.set_hidden_tap(&[1, 7, 13, 19, 25]);
+    let chain = args.peek().is_some_and(|arg| arg == "--chain");
+    if !chain && !long {
+        eng.set_hidden_tap(&[1, 7, 13, 19, 25]);
+    }
     oxe_metal::moe::attach(&mut eng)?;
     assert_ne!(
         eng.state_layout(),
@@ -37,6 +42,90 @@ fn main() -> Result<(), String> {
         "enable Metal decode"
     );
     let ids: Vec<_> = (1..=16).map(|i| i * 731).collect();
+    unsafe extern "C" {
+        fn oxe_mlx_allocated_bytes() -> usize;
+    }
+    // SAFETY: process-wide read-only Metal counter with no arguments.
+    let allocated = || unsafe { oxe_mlx_allocated_bytes() };
+    if long {
+        use sha2::{Digest, Sha256};
+        for n in [4096, 8192, 8192, 4096] {
+            eng.reset();
+            let input: Vec<_> = (0..n).map(|i| ids[i % 16]).collect();
+            let before = allocated();
+            let start = std::time::Instant::now();
+            let token = oxe_metal::resident_prompt(&mut eng, &input)
+                .ok_or("long resident prefill unavailable")?;
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            let mut hash = Sha256::new();
+            for v in eng.logits() {
+                assert!(v.is_finite());
+                hash.update(v.to_le_bytes());
+            }
+            eng.write_state(&mut hash).unwrap();
+            println!(
+                "rows={n} token={token} ms={ms:.3} bytes={} sha256={:x}",
+                allocated() as i64 - before as i64,
+                hash.finalize()
+            );
+        }
+        return Ok(());
+    }
+    if chain {
+        eng.mini_chain(ids[0], 8, &[])?.ok_or("chain unavailable")?;
+        let baseline = allocated();
+        for &seed in &ids[1..=5] {
+            let mut reference = None;
+            for width in [1, 8, 8, 1] {
+                eng.reset();
+                let mut winners = Vec::with_capacity(64);
+                let now = std::time::Instant::now();
+                while winners.len() < 64 {
+                    let token = winners.last().copied().unwrap_or(seed);
+                    if width == 1 {
+                        let _head = eng.argmax_head_scope();
+                        winners.push(eng.step(&pool, token));
+                    } else {
+                        winners.extend(
+                            eng.mini_chain(token, width, &[])?
+                                .ok_or("chain unavailable")?,
+                        );
+                    }
+                }
+                let ms = now.elapsed().as_secs_f64() * 1000.;
+                let mut state = vec![];
+                eng.write_state(&mut state).unwrap();
+                if let Some((tokens, kv)) = &reference {
+                    assert_eq!(&winners, tokens);
+                    assert!(&state == kv);
+                } else {
+                    reference = Some((winners, state));
+                }
+                assert_eq!(baseline, allocated());
+                println!("seed={seed} width={width} ms={ms:.3} growth=0");
+            }
+            let (tokens, _) = reference.unwrap();
+            eng.reset();
+            assert_eq!(
+                eng.mini_chain(seed, 8, &[tokens[0]])?
+                    .ok_or("chain unavailable")?,
+                tokens[..1]
+            );
+            assert_eq!(eng.pos(), 1);
+            assert_eq!(
+                eng.mini_chain(tokens[0], 8, &[])?
+                    .ok_or("chain unavailable")?,
+                tokens[1..9]
+            );
+            eng.commit(2);
+            assert_eq!(
+                eng.mini_chain(tokens[2], 8, &[])?
+                    .ok_or("chain unavailable")?,
+                tokens[3..11]
+            );
+        }
+        return Ok(());
+    }
     // Replay generated continuations at every verify width. Keep only
     // one sequence of full logits live and compare the committed KV too.
     if args.peek().is_some_and(|arg| arg == "--strict-widths") {
@@ -82,11 +171,6 @@ fn main() -> Result<(), String> {
         );
         return Ok(());
     }
-    unsafe extern "C" {
-        fn oxe_mlx_allocated_bytes() -> usize;
-    }
-    // SAFETY: process-wide read-only Metal counter with no arguments.
-    let allocated = || unsafe { oxe_mlx_allocated_bytes() };
     if args.peek().is_some_and(|arg| arg == "--copy-abba") {
         use model::{dflash::SuffixAutomaton, engine::FastModeV2Config};
         use std::time::Instant;

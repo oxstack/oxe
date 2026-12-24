@@ -372,6 +372,25 @@ pub trait Engine: Send + 'static {
         self.clear_cow_pool();
     }
 
+    /// Tighten controls before the first greedy step on sensitive inputs.
+    fn greedy_controls(
+        &self,
+        _tok: &tokenizer::Tokenizer,
+        _prompt: &[u32],
+        requested: FastMode,
+    ) -> FastMode {
+        requested
+    }
+
+    fn strict_chain(
+        &mut self,
+        _token: u32,
+        _ticks: usize,
+        _stops: &[u32],
+    ) -> Result<Option<VerifiedBlock>> {
+        Ok(None)
+    }
+
     /// Request policy stays fixed even when copy verification temporarily
     /// switches to strict or sampling falls back to lazy row verification.
     fn set_greedy_request(&mut self, greedy: bool, mode: FastMode) {
@@ -406,6 +425,8 @@ pub trait Engine: Send + 'static {
     fn prepare_decode(&self, _mode: FastMode) -> Result<()> {
         Ok(())
     }
+    /// Remaining decode and context allowance including the anchor.
+    fn set_copy_budget(&mut self, _rows: usize) {}
     /// Copy probes tighten verification without changing the request identity.
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
         self.set_decode_mode(if copy { FastMode::Strict } else { request });

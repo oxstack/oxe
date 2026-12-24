@@ -1374,7 +1374,7 @@ impl<'a> JsonScanner<'a> {
                 &raw_key[1..raw_key.len() - 1]
             };
             let is_model = key == "model";
-            self.explicit |= key == "oxe_mode";
+            let is_oxe_mode = key == "oxe_mode";
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err("expected `:` after object key".into());
@@ -1388,6 +1388,16 @@ impl<'a> JsonScanner<'a> {
                 } else {
                     self.skip_value(1)?;
                     model = None;
+                }
+            } else if is_oxe_mode {
+                if self.peek() == Some(b'"') {
+                    let (raw_val, val_esc) = self.scan_string_slice()?;
+                    let decoded = decode_json_string(raw_val, val_esc)?;
+                    if !decoded.trim().is_empty() {
+                        self.explicit = true;
+                    }
+                } else {
+                    self.skip_value(1)?;
                 }
             } else {
                 self.skip_value(1)?;

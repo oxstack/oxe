@@ -1778,6 +1778,8 @@ pub struct MiniSlot<'b> {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[non_exhaustive]
 pub struct MiniBurst<'b> {
+    /// Horizon, stop IDs, and GPU state (next ID, count, status, eight winners).
+    pub chain: Option<(usize, &'b [u32], &'b mut [u32; 11])>,
     /// Match the single-token projection order when checking a copied span.
     pub exact_copy: bool,
     /// Request-local permission for approximate verification. Packed slots stay strict.
@@ -2606,7 +2608,12 @@ fn vl_l2_chunk(w: &WeightRef) -> usize {
 pub fn metal_prompt_rows(arch: &str, rows: usize) -> bool {
     match arch {
         "nanbeige" => (32..=4096).contains(&rows),
-        "minicpm5_moe" => (128..=4096).contains(&rows),
+        "minicpm5_moe" => (128..=if cfg!(feature = "mini-long-prefill") {
+            8192
+        } else {
+            4096
+        })
+            .contains(&rows),
         _ => false,
     }
 }
@@ -2617,7 +2624,11 @@ fn metal_cold_prompt_bounds() {
         assert!(!metal_prompt_rows(arch, min - 1));
         assert!(metal_prompt_rows(arch, min));
         assert!(metal_prompt_rows(arch, 4096));
-        assert!(!metal_prompt_rows(arch, 4097));
+        assert_eq!(
+            metal_prompt_rows(arch, 4097),
+            arch == "minicpm5_moe" && cfg!(feature = "mini-long-prefill")
+        );
+        assert!(!metal_prompt_rows(arch, 8193));
     }
     assert!(!metal_prompt_rows("other", 256));
 }
@@ -5849,12 +5860,55 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    /// Submit one bounded greedy command. Commit only its live prefix.
+    /// A streaming consumer can shrink that commit before the next step.
+    pub fn mini_chain(
+        &mut self,
+        token: u32,
+        ticks: usize,
+        stops: &[u32],
+    ) -> Result<Option<Vec<u32>>, String> {
+        let pos = self.pos();
+        if self.mini.is_none()
+            || self.is_fast_mode()
+            || self.shared_prefix
+            || !self.hidden_tap_layers().is_empty()
+            || token >= 130560
+            || !(1..=8).contains(&ticks)
+            || ticks > self.n_ctx.saturating_sub(pos)
+            || stops.len() > 16
+        {
+            return Ok(None);
+        }
+        let _head = self.argmax_head_scope();
+        self.note_kv(pos + ticks);
+        let mut state = [0; 11];
+        if let Err(err) = self.mini_verify(Some((ticks, stops, &mut state)), &[token], None, true) {
+            self.zero_v(pos, pos + ticks);
+            return Err(err);
+        }
+        let count = state[1] as usize;
+        if !(1..=ticks).contains(&count) || state[3..3 + count].iter().any(|&id| id >= 130560) {
+            self.zero_v(pos, pos + ticks);
+            return Err("invalid resident chain result".into());
+        }
+        self.pend[0].store(pos, Relaxed);
+        self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
+        self.pend[2].store(ticks, Relaxed);
+        self.pend[3].store(0, Relaxed);
+        self.governor.pending.store(false, Relaxed);
+        self.commit(count);
+        Ok(Some(state[3..3 + count].to_vec()))
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn mini_verify(
         &self,
+        chain: Option<(usize, &[u32], &mut [u32; 11])>,
         tokens: &[u32],
         tree: Option<&fattn::TreeSpec>,
         exact_copy: bool,
-    ) -> [u32; MAX_LANES] {
+    ) -> Result<[u32; MAX_LANES], String> {
         let mut backend = self.mini.as_ref().unwrap().lock().unwrap();
         let n = tokens.len();
         let mut masks = [0; MAX_LANES];
@@ -5881,24 +5935,29 @@ impl<'a> Engine<'a> {
         let greedy = self.argmax_scopes.load(Relaxed) != 0;
         let mut top = [[0; 4]; MAX_LANES];
         let (relaxed, routed_k) = self.mini_verify_mode(exact_copy);
-        backend
-            .run(MiniBurst {
-                exact_copy,
-                relaxed,
-                routed_k,
-                slots: &mut [],
-                top: greedy.then_some(&mut top[..n]),
-                tokens,
-                masks: &masks[..n],
-                pos_ids: &pos_ids[..n],
-                base,
-                stride: self.v_stride,
-                kv,
-                logits,
-                taps,
-                hidden,
-            })
-            .expect("resident MiniCPM5 command failed");
+        let chaining = chain.is_some();
+        backend.run(MiniBurst {
+            chain,
+            exact_copy,
+            relaxed,
+            routed_k,
+            slots: &mut [],
+            top: greedy.then_some(&mut top[..n]),
+            tokens,
+            masks: &masks[..n],
+            pos_ids: &pos_ids[..n],
+            base,
+            stride: self.v_stride,
+            kv,
+            logits,
+            taps,
+            hidden,
+        })?;
+        // Chain records are consumed directly. Neither the last speculative
+        // hidden row nor its scores describe the committed stop position.
+        if chaining {
+            return Ok([u32::MAX; MAX_LANES]);
+        }
         self.last_run_nthreads.store(1, Relaxed);
         self.last_verify_drop_layer.store(28, Relaxed);
         let mut out = [u32::MAX; MAX_LANES];
@@ -5934,7 +5993,7 @@ impl<'a> Engine<'a> {
                 self.cand_val[child].store(score.to_bits(), Relaxed);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Lend a fresh KV arena to a synchronous prompt executor.
@@ -7659,7 +7718,11 @@ impl<'a> Engine<'a> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.mini.is_some() {
             self.governor.pending.store(false, Relaxed);
-            return (self.mini_verify(tokens, spec.as_ref(), exact_copy), n);
+            return (
+                self.mini_verify(None, tokens, spec.as_ref(), exact_copy)
+                    .expect("resident MiniCPM5 command failed"),
+                n,
+            );
         }
         for ln in 0..n {
             self.rope_init(ln, pos + spec.as_ref().map_or(ln, |s| s.depth[ln] as usize));
@@ -8180,6 +8243,7 @@ impl<'a> Engine<'a> {
                 .get_mut()
                 .unwrap()
                 .run(MiniBurst {
+                    chain: None,
                     exact_copy: false,
                     relaxed: false,
                     routed_k: 0,
@@ -9513,6 +9577,17 @@ impl<'a> Engine<'a> {
         } else {
             1
         };
+        // Prefer the generated packed kernel before delta and sidecar shortcuts.
+        // Keep alternate weight layouts and partial panels on their own paths.
+        if vl && kernels_sys::forge::multi_enabled() && n<=vl_max && !rows.is_empty()
+            && matches!(w.qtype(),QType::Q4K|QType::Q6K|QType::Q8_0)
+            && rows.len().is_multiple_of(w.qtype().nr())
+            // SAFETY: as in the full-width path below, each output owns a
+            // complete row range and each activation covers K columns.
+            && unsafe{kernels_sys::gemv_lanes_raw(w.qtype(),w.k,&outs[..n],w.rows_ptr(e,rows.start),&acts[..n],rows.len())}
+        {
+            return;
+        }
         // Only compare siblings of this projection (same layer, expert and rows).
         // SAFETY: same input/output contract as the lane GEMV immediately below.
         if self.exact_delta
