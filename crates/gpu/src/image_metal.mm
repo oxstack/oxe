@@ -9,13 +9,23 @@ struct ImageQueue {
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> conv, gemm, tile, norm, normStats, normApply, small, large, halo, branch, attention, mid,
         point, win, transform, inverse;
-    id<MTLComputePipelineState> kgemm, kembed, knorm, kres, krope, kgate, kflash;
+    id<MTLComputePipelineState> kgemm, kgemm64, kembed, knorm, kres, krope, kgate, kflash;
     explicit ImageQueue(const char *src) {
         device = MTLCreateSystemDefaultDevice();
         if (!device.hasUnifiedMemory)
             return;
         auto options = [MTLCompileOptions new];
-        options.mathMode = MTLMathModeSafe;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (@available(macOS 15.0, *)) {
+            options.mathMode = MTLMathModeSafe;
+        } else
+#endif
+        {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            options.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
         NSError *err = nil;
         auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:src]
                                         options:options
@@ -31,6 +41,14 @@ struct ImageQueue {
         inverse = pipeline(@"win_output");
         win = pipeline(@"win_product");
         kembed = pipeline(@"klein_embed");
+        const char *tileMode = std::getenv("OXE_METAL_KLEIN64");
+        if (tileMode && !strcmp(tileMode, "on")) {
+            kgemm64 = pipeline(@"klein_gemm64");
+            if (kgemm64.threadExecutionWidth != 32 || kgemm64.maxTotalThreadsPerThreadgroup < 128) {
+                NSLog(@"Klein 64x64 pipeline unavailable");
+                return;
+            }
+        }
         kgemm = pipeline(@"klein_gemm");
         knorm = pipeline(@"klein_norm");
         kres = pipeline(@"klein_residual");

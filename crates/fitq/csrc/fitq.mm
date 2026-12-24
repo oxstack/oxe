@@ -8,6 +8,8 @@ struct FitqQueue {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> head, top, dense, quad, panel, wide;
+    id<MTLComputePipelineState> narrow[8]={};
+    bool dense8=false;
     explicit FitqQueue(const char *source) {
         device=MTLCreateSystemDefaultDevice();
         if (!device.hasUnifiedMemory) return;
@@ -42,6 +44,15 @@ struct FitqQueue {
         quad=pipeline(@"fq35_dense4",32);
         panel=pipeline(@"fq35_matrix1",128);
         wide=pipeline(@"fq35_matrix2",128);
+        const char *mode=std::getenv("OXE_METAL_DENSE8");
+        dense8=mode && !strcmp(mode,"on");
+        if (dense8) {
+            for(unsigned i=2;i<8;++i) {
+                if(i==4) continue;
+                narrow[i]=pipeline([NSString stringWithFormat:@"fq35_dense%u",i],32);
+                if(!narrow[i]) return;
+            }
+        }
         top=pipeline(@"fitq_finish",256);
         if (head && top && dense && quad && panel && wide)
             queue=[device newCommandQueue];
@@ -98,6 +109,13 @@ extern "C" bool oxe_fitq_head(Head *h, const void *acts, uint32_t rows, bool gre
         if (!enc) return false;
         auto fast=rows==1 ? gpu.dense : rows==4 ? gpu.quad : rows==8 ? gpu.panel : gpu.wide;
         bool shared=!greedy && h->format==1 && (rows==1 || rows==4 || rows==8 || rows==16);
+        // Compile-time row widths retain a single decode of each packed
+        // weight. The greedy top-two reduction uses its own head path.
+        const bool narrow=gpu.dense8 && !greedy && h->format==1 && rows>=2 && rows<8 && rows!=4;
+        if (narrow) {
+            shared=true;
+            fast=gpu.narrow[rows];
+        }
         if (shared && !fast) { [enc endEncoding]; return false; }
         [enc setComputePipelineState:(shared ? fast : gpu.head)];
         [enc setBuffer:h->w offset:h->offset atIndex:0];
@@ -111,7 +129,7 @@ extern "C" bool oxe_fitq_head(Head *h, const void *acts, uint32_t rows, bool gre
         for (unsigned i=0;i<(benchmark ? 18u : 1u);++i)
             if (shared)
                 [enc dispatchThreadgroups:MTLSizeMake(h->n/128,1,1)
-                     threadsPerThreadgroup:MTLSizeMake(rows<=4 ? 32 : 128,1,1)];
+                     threadsPerThreadgroup:MTLSizeMake((narrow || rows<=4) ? 32 : 128,1,1)];
             else [enc dispatchThreadgroups:MTLSizeMake((h->n+511)/512,rows,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         if (greedy) {
             [enc setComputePipelineState:gpu.top];

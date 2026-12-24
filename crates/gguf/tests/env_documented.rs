@@ -165,6 +165,8 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
         "qwen4exp/csrc/chain.mm",
         "qwen4exp/csrc/step_encoder.inc",
         "metal/src/moe.mm",
+        "gpu/src/image_metal.mm",
+        "fitq/csrc/fitq.mm",
         "nemoexp/csrc/nemo_metal.mm",
         "../npu/oxn/host/oxn_host.c",
     ] {

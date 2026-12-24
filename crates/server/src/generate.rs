@@ -4087,6 +4087,8 @@ impl<E: Engine> Worker<E> {
         p: &GenParams,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<GenResult, GenError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _activity = oxe_metal::InferenceActivity::begin();
         let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let n_ctx = self.engine.n_ctx();
         if prompt.is_empty() {
@@ -4225,6 +4227,8 @@ impl<E: Engine> Worker<E> {
         sr: &mut SlicedRun<E::Snapshot>,
         mut want: impl FnMut() -> bool,
     ) -> Result<(), GenError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _activity = oxe_metal::InferenceActivity::begin();
         let _qos = sr
             .held
             .is_some()
@@ -4348,6 +4352,8 @@ impl<E: Engine> Worker<E> {
         on_partial: &mut dyn FnMut(Partial) -> bool,
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<Option<GenResult>, GenError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _activity = oxe_metal::InferenceActivity::begin();
         let _qos = sr.first_qos.take().unwrap_or_else(|| {
             sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US)
         });

@@ -418,9 +418,13 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             return v && !strcmp(v,"host");
         }();
         const auto schedule=stepSchedule();
-        const bool serial=schedule==StepSchedule::Serial;
+        static const bool disableConcurrency=[] {
+            auto mode=std::getenv("OXE_METAL_CONC");
+            return mode && !strcmp(mode,"off");
+        }();
+        const bool serial=schedule==StepSchedule::Serial || disableConcurrency;
         const bool fuse=schedule!=StepSchedule::Default;
-        const bool single=serial || schedule==StepSchedule::Single;
+        const bool single=schedule==StepSchedule::Serial || schedule==StepSchedule::Single;
         const bool timing=host || profile;
         using Clock=std::chrono::steady_clock;
         auto before=timing ? Clock::now() : Clock::time_point{};
@@ -626,6 +630,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             unsigned tile=t->type==GGML_TYPE_BF16 ? group : std::min(group,4u);
             if(t->type==GGML_TYPE_Q6_K && rows==6) tile=6;
             bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
+            if(densePanel8() && rows>4 && rows<=8 &&
+               (t->type==GGML_TYPE_Q6_K || t->type==GGML_TYPE_Q8_0)) {
+                start(small ? StepOp::step_small_8 : t->type==GGML_TYPE_Q6_K ?
+                      StepOp::step_mm6_8 : StepOp::step_mm8_8,{weight(t),x,y},independent);
+                bytes(3,dims,16);
+                send(1,dims[1]/(small ? 1 : 2));
+                return;
+            }
             const unsigned tiles=(rows+tile-1)/tile;
             bool grouped=t->type==GGML_TYPE_Q6_K && rows>=8;
             static constexpr StepOp dense4[][4]={
@@ -913,14 +925,20 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                         dense(a.z,mixed,wide,true);
                     }
                     stage(Conv);
-                    start(StepOp::recurrent_conv,{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
-                    // The first threadgroup sees three preceding columns.
-                    send(64,rows);
+                    // Gates only read mixed, so they can overlap QKV and Z.
+                    // History already lives in the disjoint next bank.
+                    if(!fuseGdnConv()) {
+                        start(StepOp::recurrent_conv,{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
+                        send(64,rows);
+                    }
                     start(recurrentGates(a),{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate},true);
                     send(32,rows);
                     auto &prior=s.live ? old : b;
                     stage(Gdn);
-                    start(StepOp::step_gdn,{q,b.key,v,b.gate,advanced ? l.advanced : l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
+                    if(fuseGdnConv())
+                        start(StepOp::step_gdn_conv,{b.conv,weight(a.conv),b.key,b.gate,advanced ? l.advanced : l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
+                    else
+                        start(StepOp::step_gdn,{q,b.key,v,b.gate,advanced ? l.advanced : l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
                     bytes(11,gdnSpan,8); send(64,32);
                     stage(Norm);
                     start(StepOp::recurrent_norm,{norm,weight(a.g_norm),wide}); send(rows*32);
@@ -1260,18 +1278,35 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             [prefix waitUntilCompleted];
             return false;
         }
+        static const bool requireKv=[] {
+            auto v=std::getenv("OXE_METAL_RESIDENT_KV");
+            return v && !strcmp(v,"on");
+        }();
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-        if(!s.resident) {
+        if(@available(macOS 15.0,*)) if(!s.resident) {
             WeightSet weights(dev,s.warmed);
             if(weights.set) {
                 if(!s.warmed) for(auto &l:s.layers) weights.add(l.arena);
                 for(auto &entry:s.weights) weights.add(entry.second.b);
+                if(requireKv) {
+                    for(auto &layer:s.layers) for(auto &view:layer.cache)
+                        if(view.b && !weights.add(view.b)) {
+                            fprintf(stderr,"Qwen4 Metal KV residency exceeds budget\n");
+                            [prefix waitUntilCompleted];
+                            return false;
+                        }
+                }
                 [weights.set commit];
                 [s.queue addResidencySet:weights.set];
                 s.resident=weights.set;
             }
         }
 #endif
+        if(requireKv && !s.resident) {
+            fprintf(stderr,"Qwen4 Metal KV residency unavailable\n");
+            [prefix waitUntilCompleted];
+            return false;
+        }
         if(!submitStep()) return false;
         double encoded=timing ? elapsed(before)-commit_ms : 0;
         auto submittedAt=host ? Clock::now() : before;

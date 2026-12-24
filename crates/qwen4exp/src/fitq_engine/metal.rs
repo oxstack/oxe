@@ -312,6 +312,12 @@ fn metal_fitq_tail_ties_and_invalid() {
 
 #[test]
 #[ignore = "requires Apple GPU"]
+fn metal_fitq_irregular_panels() {
+    check_head(CodeId::Fq3p5, 2048, 2048, &[2, 3, 5, 6, 7], 1);
+}
+
+#[test]
+#[ignore = "requires Apple GPU"]
 fn metal_fitq_35() {
     for code in [CodeId::Fq3p5, CodeId::T3p5] {
         check_head(code, 2048, 65536, &[1, 4, 8, 16], 5);

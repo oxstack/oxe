@@ -295,7 +295,9 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             for(auto buf:args) [enc setBuffer:buf offset:0 atIndex:i++];
             unsigned dims[]={a,b};
             [enc setBytes:dims length:8 atIndex:i];
-            if([name isEqualToString:@"step_indices"])
+            if([name isEqualToString:@"recurrent_conv"])
+                [enc dispatchThreadgroups:MTLSizeMake(64,b,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            else if([name isEqualToString:@"step_indices"])
                 [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
             else if([name isEqualToString:@"qsa_pool"] || [name isEqualToString:@"qsa_tail"]) {
                 unsigned groups=[name isEqualToString:@"qsa_tail"] ? 32 : (a%4+b)/4;
@@ -617,6 +619,25 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             auto bytes=static_cast<char *>(data.contents);
             assert(!memcmp(bytes+4096*4,bytes+8192*4,4096*4));
         }
+        // Compare both the result and all journal entries, including a fork.
+        auto conv=buffer(28*8192),weights=buffer(4*8192),journal=buffer(25*2048);
+        auto changes=buffer(25*4096);
+        for(auto data:{conv,weights}) {
+            auto x=static_cast<float *>(data.contents);
+            for(unsigned i=0;i<data.length/4;++i)
+                x[i]=(int(rng()%2001)-1000)*.0001f;
+        }
+        for(unsigned n:{3u,1u,2u,4u,5u,6u,7u,8u,16u,25u}) {
+            run(@"recurrent_conv",{conv,weights,conv,q,k,v,paths},0,n);
+            run(@"step_gdn",{q,k,v,g,state,y,delta,k,delta,g,paths},0,n);
+            run(@"step_gdn_conv",{conv,weights,journal,g,state,expected,changes,k,delta,g,paths},0,n);
+            assert(!memcmp(journal.contents,k.contents,n*2048*4));
+            assert(!memcmp(expected.contents,y.contents,n*4096*4));
+            assert(!memcmp(changes.contents,delta.contents,n*4096*4));
+            path[52]=2;
+            path[54]=1;
+        }
+        puts("GDN register convolution matched keys, deltas and output");
         // A continuation can finish an old pool and overwrite the same
         // ring slots. Compare both outputs to a single contiguous stream.
         for(unsigned base:{32,33,34,35}) for(unsigned rows:{24,26,54,127,128}) {

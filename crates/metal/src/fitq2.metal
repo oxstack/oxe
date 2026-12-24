@@ -132,7 +132,12 @@ kernel void fq35_dense(device const uint *w, device const A8Block *acts,
 }
 #define FQ_ROWS(W) template [[host_name("fq35_dense" #W)]] kernel void fq35_dense<W>(device const uint *,device const A8Block *,device const float4 *,device const uchar *,device float4 *,constant uint *,uint2,uint);
 FQ_ROWS(1)
+FQ_ROWS(2)
+FQ_ROWS(3)
 FQ_ROWS(4)
+FQ_ROWS(5)
+FQ_ROWS(6)
+FQ_ROWS(7)
 #undef FQ_ROWS
 
 // Four 8-channel fragments share an A8 panel. Integer inputs are exact

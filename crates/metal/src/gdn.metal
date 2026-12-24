@@ -202,13 +202,34 @@ kernel void step_advance(device const float *state, device const float *key,
     for(uint i=0;i<8;++i) next[offset+i*16]=s[i];
 }
 
-kernel void step_gdn(device const float *q, device const float *k,
+// Preserve the four contiguous channels per SIMD lane used by recurrent_conv.
+// Recompute fork keys locally. A different SIMD group may still be publishing
+// the journal for the next command, so it cannot serve as a fork input.
+inline float step_tap(device const float *x, device const float4 *w,
+                      device const StepPath *path, uint ch) {
+    float4 a;
+    for(uint h=0;h<4;++h) a[h]=x[path->tap(3,3-h)*8192+ch];
+    float z=dot(a,w[ch]);
+    return z*(1.f/(1.f+exp(-z)));
+}
+inline float4 step_unit(device const float *x,device const float4 *w,
+                        device const StepPath *path,uint base) {
+    float4 v;
+    for(uint i=0;i<4;++i) v[i]=step_tap(x,w,path,base+i);
+    return v*rsqrt(simd_sum(dot(v,v))+1.e-6f);
+}
+inline float step_component(float4 v,uint j) {
+    return simd_shuffle(v,ushort(j/4))[j%4];
+}
+
+template<bool Fused>
+inline void step_update(device const float *q, device const float *k,
                      device const float *v, device const float2 *gate,
                      device float *state, device float *out, device float *delta,
                      device const float *oldK, device const float *oldDelta,
                      device const float2 *oldGate, device const StepPath *paths, constant uint2 &span,
-                     uint2 tile [[threadgroup_position_in_grid]],
-                     uint lane [[thread_index_in_simdgroup]]) {
+                     device const float *x,device const float4 *w,device float *journal,uint2 tile,
+                     uint lane) {
     uint h=tile.y, row=2*tile.x+lane/16, col=lane%16;
     state+=(h*128+row)*128+col;
     float s[8];
@@ -223,30 +244,66 @@ kernel void step_gdn(device const float *q, device const float *k,
         // Contiguous children inherit the register state. At a fork,
         // replay only the ancestors from the immutable verification base.
         auto path=paths+t;
+        uint base=h%16*128+lane*4;
+        float4 q4=0,k4=0;
+        if(Fused) {
+            q4=step_unit(x,w,path,base);
+            k4=step_unit(x,w,path,2048+base);
+            if(!tile.x && h<16) *(device float4 *)(journal+t*2048+base)=k4;
+        }
         if(t && path->node[path->depth-1]!=t-1) {
             simdgroup_barrier(mem_flags::mem_device);
             for(uint i=0;i<8;++i) s[i]=state[i*16];
             for(uint a=0;a<path->depth;++a) {
                 uint u=path->node[a], j=(u*16+h%16)*128+col;
                 float d=delta[(u*32+h)*128+row], decay=gate[u*32+h].x;
-                for(uint i=0;i<8;++i) s[i]=fma(k[j+i*16],d,s[i]*decay);
+                float4 ancestor=0;
+                if(Fused) ancestor=step_unit(x,w,paths+u,2048+base);
+                for(uint i=0;i<8;++i) {
+                    float key=Fused ? step_component(ancestor,col+i*16) : k[j+i*16];
+                    s[i]=fma(key,d,s[i]*decay);
+                }
             }
         }
         uint j=(t*16+h%16)*128+col, r=(t*32+h)*128+row;
         float2 g=gate[t*32+h];
-        float sum=0;
+        float keys[8],sum=0;
         for(uint i=0;i<8;++i) {
             s[i]*=g.x;
-            sum=fma(s[i],k[j+i*16],sum);
+            keys[i]=Fused ? step_component(k4,col+i*16) : k[j+i*16];
+            sum=fma(s[i],keys[i],sum);
         }
-        float d=(v[r]-gdn_reduce(sum))*g.y;
+        float value=Fused ? step_tap(x,w,path,4096+h*128+row) : v[r];
+        float d=(value-gdn_reduce(sum))*g.y;
         float y=0;
         for(uint i=0;i<8;++i) {
-            s[i]=fma(k[j+i*16],d,s[i]);
-            y=fma(s[i],q[j+i*16],y);
+            s[i]=fma(keys[i],d,s[i]);
+            y=fma(s[i],Fused ? step_component(q4,col+i*16) : q[j+i*16],y);
         }
         y=gdn_reduce(y);
         if(!col) { delta[r]=d; out[r]=y*0.08838834764831845f; }
     }
+}
+
+kernel void step_gdn(device const float *q, device const float *k,
+                     device const float *v, device const float2 *gate,
+                     device float *state, device float *out, device float *delta,
+                     device const float *oldK, device const float *oldDelta,
+                     device const float2 *oldGate, device const StepPath *paths, constant uint2 &span,
+                     uint2 tile [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    step_update<false>(q,k,v,gate,state,out,delta,oldK,oldDelta,oldGate,paths,span,
+                       q,nullptr,out,tile,lane);
+}
+
+kernel void step_gdn_conv(device const float *x, device const float4 *w,
+                     device float *journal, device const float2 *gate,
+                     device float *state, device float *out, device float *delta,
+                     device const float *oldK, device const float *oldDelta,
+                     device const float2 *oldGate, device const StepPath *paths, constant uint2 &span,
+                     uint2 tile [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    step_update<true>(x,x,x,gate,state,out,delta,oldK,oldDelta,oldGate,paths,span,
+                      x,w,journal,tile,lane);
 }
 #endif

@@ -609,6 +609,17 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Uint(0, u32::MAX as u64),
     ),
     ("OXE_QWEN4_PLE_PACKED", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_METAL_CONC", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_METAL_RESIDENT_KV", Kind::Word(&["off", "on"])),
+    ("OXE_METAL_ACTIVITY", Kind::Word(&["off", "on"])),
+    ("OXE_METAL_GPU_CHAIN", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_METAL_GDN_CONV_FUSE", Kind::Word(&["off", "on"])),
+    ("OXE_METAL_DENSE8", Kind::Word(&["off", "on"])),
+    ("OXE_METAL_KLEIN64", Kind::Word(&["off", "on"])),
+    (
+        "OXE_MTP_EARLY_STOP",
+        Kind::Word(&["off", "auto", "on", "low", "medium", "high"]),
+    ),
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     (
         "OXE_METAL_STEP_PROFILE",

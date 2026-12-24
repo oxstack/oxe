@@ -240,14 +240,14 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(shared_act) X(shared_scale) X(step_advance) X(step_argmax) X(step_topk_stripe) X(step_topk_merge) X(step_down2) X(step_down3)\
     X(step_down4) X(step_down42) X(step_down_one) X(step_down_small) X(step_embedding)\
     X(step_quad4) X(step_quad23) X(step_short4) X(step_short23) X(step_expert2) X(step_expert23) X(step_expert3) X(step_expert4) X(step_expert42)\
-    X(step_expert5) X(step_gate5) X(step_gdn) X(step_hc_1) X(step_hc_2) X(step_hc_3)\
+    X(step_expert5) X(step_gate5) X(step_gdn) X(step_gdn_conv) X(step_hc_1) X(step_hc_2) X(step_hc_3)\
     X(step_hc_4) X(step_hc_6) X(step_history) X(step_indices) X(step_max_stripe) X(step_mm17_1)\
     X(step_mm17_13) X(step_mm17_2) X(step_mm17_3) X(step_mm17_4) X(step_mm17_8) X(step_mm3_1)\
     X(step_mm3_16) X(step_mm3_2) X(step_mm3_25) X(step_mm3_3) X(step_mm3_4) X(step_mm3_8)\
     X(step_mm40_1) X(step_mm40_16) X(step_mm40_2) X(step_mm40_25) X(step_mm40_3) X(step_mm40_4)\
     X(step_mm40_8) X(step_mm4_1) X(step_mm4_16) X(step_mm4_2) X(step_mm4_25) X(step_mm4_3)\
     X(step_mm4_4) X(step_mm4_8) X(step_mm5_1) X(step_mm5_2) X(step_mm5_3) X(step_mm5_4)\
-    X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm8_1)\
+    X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm6_8) X(step_mm8_8) X(step_small_8) X(step_mm8_1)\
     X(step_mm8_2) X(step_mm8_3) X(step_mm8_4) X(step_ple) X(step_ple_bf16) X(step_pool)\
     X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qk) X(step_qkv) X(step_pv) X(step_raise_1)\
     X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_choose_pruned) X(step_scores4)\
@@ -268,11 +268,29 @@ static constexpr const char *stepNames[]={STEP_KERNELS(STEP_NAME)};
 static_assert(std::size(stepNames)==size_t(StepOp::Count));
 static constexpr const char *stepName(StepOp op) { return stepNames[size_t(op)]; }
 
+static bool densePanel8() {
+    static const bool enabled=[] {
+        auto v=std::getenv("OXE_METAL_DENSE8");
+        return v && !strcmp(v,"on");
+    }();
+    return enabled;
+}
+
+static bool fuseGdnConv() {
+    static const bool enabled=[] {
+        auto v=std::getenv("OXE_METAL_GDN_CONV_FUSE");
+        return v && !strcmp(v,"on");
+    }();
+    return enabled;
+}
+
 struct StepPipelines {
     id<MTLComputePipelineState> slots[std::size(stepNames)]={};
     bool ready=false;
     explicit StepPipelines(id<MTLLibrary> lib) {
         for(size_t i=0;i<std::size(stepNames);++i) {
+            if(!densePanel8() && i>=size_t(StepOp::step_mm6_8) && i<=size_t(StepOp::step_small_8)) continue;
+            if(!fuseGdnConv() && i==size_t(StepOp::step_gdn_conv)) continue;
             if(!batchQsaEnabled() && i>=size_t(StepOp::step_qsa5_8) && i<=size_t(StepOp::step_qsa17_25)) continue;
             if(i==size_t(StepOp::step_expert_norm) && stepSchedule()==StepSchedule::Default) continue;
             if(!moeTilesEnabled() && i>=size_t(StepOp::step_quad4) && i<=size_t(StepOp::step_short23)) continue;

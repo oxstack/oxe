@@ -7195,6 +7195,16 @@ impl Qwen4Engine {
                 (k_chain, false)
             };
             let calibrate = metal_steps && sampler.is_none() && choose.is_none();
+            let margin = if calibrate {
+                match std::env::var("OXE_MTP_EARLY_STOP").as_deref() {
+                    Ok("low") => Some([0.6, 1.4]),
+                    Ok("on" | "medium") => Some([1.0, 2.2]),
+                    Ok("high") => Some([1.4, 2.8]),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let mut second_branch = None;
 
             // Step 1: Build the backbone chain (0..k_chain) using fast cached `slots[0]`
@@ -7342,6 +7352,14 @@ impl Qwen4Engine {
                     n_nodes += 1;
                     max_tree_depth = i + 1;
                     continue;
+                }
+                // The common softmax denominator cancels in the logit gap.
+                // Only trim greedy proposals, before adding siblings or nodes.
+                if let Some(thresholds) = margin {
+                    let gap = probs_i[0].ln() - probs_i[1].ln();
+                    if gap.is_nan() || gap < thresholds[usize::from(i > 0)] {
+                        break;
+                    }
                 }
                 let (bin, p0_step) = if calibrate {
                     self.spec_cost.metal_hits.estimate(i, probs_i[0])
@@ -11001,6 +11019,7 @@ mod tests {
                 );
             }
         }
+        let _activity = oxe_metal::InferenceActivity::begin();
         let target = std::env::var_os("OXE_TEST_MODEL").unwrap();
         let path = Path::new(&target);
         let tok = tokenizer::Tokenizer::from_gguf(path).unwrap();
