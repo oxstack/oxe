@@ -647,7 +647,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                                 bind(base+MiniProgram::Flash,{query,bank,scores});
                                 if (start) [enc setBufferOffset:start*4096*4 atIndex:0];
                                 [enc setBytes:&path length:sizeof(path) atIndex:3];
-                                send((path.base+path.first+n+255)/256,n*8,256);
+                                send((path.base+path.first+n+255)/256,n*4,256);
                                 bind(base+MiniProgram::FlashMerge,{scores,b,context});
                                 if (start) [enc setBufferOffset:start*4096*4 atIndex:1];
                                 if (start) [enc setBufferOffset:start*4096*4 atIndex:2];
