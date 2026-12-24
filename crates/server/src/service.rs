@@ -308,10 +308,17 @@ impl<E: Engine> State<E> {
             fair.set_quantum_ms(0);
         }
         let mode = std::env::var("OXE_FITQ2").unwrap_or_else(|_| "off".into());
-        let fitq2 = crate::fitq_sidecar::discover(cfg.model_path.as_ref(), &mode)
+        let mut fitq2 = crate::fitq_sidecar::discover(cfg.model_path.as_ref(), &mode)
             .map_err(|e| e.to_string())?;
         if let Some(folder) = &fitq2 {
-            worker.engine.attach_fitq2(folder.clone())?;
+            if let Err(err) = worker.engine.attach_fitq2(folder.clone()) {
+                if mode.trim().eq_ignore_ascii_case("auto") {
+                    eprintln!("oxe: skipping auto FITQ2 sidecar: {err}");
+                    fitq2 = None;
+                } else {
+                    return Err(err);
+                }
+            }
         }
         Ok(State {
             fitq2,

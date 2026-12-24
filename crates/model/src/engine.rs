@@ -9229,6 +9229,7 @@ impl<'a> Engine<'a> {
             return Err("FITQ2 requires ARM64".into());
         }
         let mut up = vec![None; self.plan.desc.n_layer];
+        let mut attached = 0usize;
         for (l, slot) in up.iter_mut().enumerate() {
             let name = format!("blk.{l}.ffn_up.weight");
             if let Some(p) = folder.plan(&name) {
@@ -9247,7 +9248,11 @@ impl<'a> Engine<'a> {
                     .projection(&name)
                     .map_err(|e| e.to_string())?;
                 *slot = Some((index, name));
+                attached += 1;
             }
+        }
+        if attached == 0 {
+            return Err("FITQ2 archive has no compatible dense FFN up projections".into());
         }
         self.fitq2 = Some(FitqOverlay { folder, up });
         Ok(())
@@ -15515,7 +15520,9 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if let Some(up) = overlay {
+        if let Some(up) = overlay
+            .filter(|_| !tss.is_empty() && rows.start.is_multiple_of(16) && n.is_multiple_of(16))
+        {
             use fitq::{activation::Activation128, cpu::Backend};
             self.mv_xn_lanes(tss, &wg, 0, rows.clone(), |_, ts| ts.g.as_mut_ptr());
             let k = up.plan.k;
@@ -15537,13 +15544,19 @@ impl<'a> Engine<'a> {
             let signs = vec![0; k / 8];
             let result = Activation128::prepare_rows(&x, k, Some(&signs), &mut a)
                 .and_then(|()| up.project_range(rows.start, n, &a, &mut output, Backend::Auto));
-            if result.is_ok() {
+            if let Err(err) = result {
+                fitq::counters::record_fallback();
+                assert!(
+                    !std::env::var("OXE_FORBID_FALLBACK")
+                        .ok()
+                        .is_some_and(|v| v.trim() == "1"),
+                    "OXE_FORBID_FALLBACK=1: FITQ2 dense FFN fallback triggered: {err}"
+                );
+                self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
+            } else {
                 for (ts, y) in tss.iter_mut().zip(output.chunks_exact(n)) {
                     ts.u[..n].copy_from_slice(y)
                 }
-            } else {
-                fitq::counters::record_fallback();
-                self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
             }
         } else {
             self.mv_xn_pair(

@@ -196,7 +196,7 @@ mod arm {
                         let q = reference::decode(code, &w[off..][..c.tile_bytes], 256).unwrap();
                         for (j, row) in dot.iter_mut().enumerate() {
                             let x = &a[b * 16 + j].q[phase * 16..];
-                            for (d, y) in row.iter_mut().zip(q.chunks_exact(16)) {
+                            for (d, y) in row.iter_mut().zip(q.as_chunks::<16>().0.iter()) {
                                 *d += y
                                     .iter()
                                     .zip(x)
@@ -214,7 +214,9 @@ mod arm {
             }
             for t in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
                 let batch: Vec<_> = a
-                    .chunks_exact(16)
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
                     .flat_map(|x| x[..t].iter().copied())
                     .collect();
                 let mut out = vec![0.; t * n];
