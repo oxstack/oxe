@@ -10,6 +10,7 @@ pub(super) struct Route {
     pub mode: &'static str,
     pub launch: LaunchProfile,
     pub bank_bytes: u64,
+    pub vision: bool,
     pub fitq_weights: Option<u64>,
 }
 
@@ -481,6 +482,10 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                 mode,
                 launch,
                 bank_bytes: hw.bank_bytes(launch),
+                vision: hw.fitq.as_ref().is_some_and(|c| c.vision_bytes > 0)
+                    || m.arguments
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "--mmproj" | "--multimodal")),
                 fitq_weights,
             });
         }

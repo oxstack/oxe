@@ -510,6 +510,33 @@ pub fn ideogram46_with_precision(
     }
     Ok(taps)
 }
+/// Check the same frame used by the encoder, without loading weights.
+pub fn check_framed_token_budget(path: &Path, user: &str, edit: bool) -> Result<usize, String> {
+    let tok =
+        tokenizer::Tokenizer::from_gguf(path).map_err(|_| "cannot load conditioning tokenizer")?;
+    ideogram_tokens(&tok, user, edit).map(|tokens| tokens.len())
+}
+
+#[test]
+fn framed_budget_includes_template() {
+    struct Bytes;
+    impl prompt::Tokenize for Bytes {
+        fn encode_piece(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![0; text.len()])
+        }
+    }
+    for edit in [false, true] {
+        let overhead = ideogram_tokens(&Bytes, "", edit).unwrap().len();
+        let limit = 2048 - overhead;
+        assert_eq!(
+            ideogram_tokens(&Bytes, &"a".repeat(limit), edit)
+                .unwrap()
+                .len(),
+            2048
+        );
+        assert!(ideogram_tokens(&Bytes, &"a".repeat(limit + 1), edit).is_err());
+    }
+}
 fn ideogram_tokens(tok: &dyn prompt::Tokenize, user: &str, edit: bool) -> Result<Vec<u32>, String> {
     let suffix = if edit { "" } else { "<|im_start|>assistant\n" };
     let tokens = tok.encode_piece(&format!("<|im_start|>user\n{user}<|im_end|>\n{suffix}"))?;

@@ -152,6 +152,10 @@ model="{root}/image.json"
         for arch in ("z-image-turbo", "flux1-schnell", "flux1-dev"):
             invalid = request(gen, dict(job, model=arch + ":strict", size="2048x2048"), status=400)
             assert "4096 patches" in invalid["error"]["message"]
+        oversized = json.dumps({"high_level_description": "a " * 2200,
+                                "compositional_deconstruction": {"background": "a", "elements": []}})
+        rejected = request(gen, {"model": "ideogram:strict", "caption": oversized}, status=400)
+        assert "2048" in rejected["error"]["message"]
         cold = request(gen, job)
         raw = png(cold, "fast")
         assert cold["oxe"]["stage_cache"][0]["hit"] is False
@@ -166,6 +170,22 @@ model="{root}/image.json"
         png(request(gen, dict(job, model="enabled")), "fast")
         strict = png(request(gen, dict(job, model="art:strict")), "strict")
         assert png(request(gen, dict(job, model="reference")), "strict") == strict
+        fixed = dict(job, model="art:strict")
+        assert png(request(gen, dict(fixed, magic_prompt="off")), "strict") == strict
+        fallback = request(gen, dict(fixed, magic_prompt="on"))
+        assert png(fallback, "strict") == strict
+        assert fallback["oxe"]["magic_prompt"]["status"] == "fallback"
+        assert fallback["data"][0]["revised_prompt"] == fixed["prompt"]
+        assert fallback["oxe"]["timings"]["magic_prompt_ms"] >= 0
+        request(gen, dict(fixed, caption="{}"), status=400)
+        caption = json.dumps({"high_level_description": "東京", "compositional_deconstruction":
+                              {"background": "sky", "elements": []}})
+        supplied = request(gen, dict(fixed, caption=caption, magic_prompt="on"))
+        assert supplied["oxe"]["magic_prompt"]["verified"]
+        replay = supplied["data"][0]["revised_prompt"]
+        assert "東京" in replay
+        assert "東京" not in json.dumps(supplied["oxe"]["decision"], ensure_ascii=False)
+        assert png(request(gen, dict(fixed, prompt=replay, magic_prompt="off")), "strict") == png(supplied, "strict")
         ref = base64.b64encode(raw).decode()
         request(edit, dict(job, image=ref, images=[ref]), status=400)
         request(edit, dict(job, images=[{"image_url": "https://example.invalid/ref.png"}]), status=400)

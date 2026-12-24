@@ -140,6 +140,59 @@ with urllib.request.urlopen(req, timeout=7200) as response:
 pathlib.Path("green.png").write_bytes(base64.b64decode(result["data"][0]["b64_json"]))
 ```
 
+## Local Magic Prompt for Ideogram 4.6
+
+Start `oxe serve` with an Ideogram model and a local chat model. Preview the effective prompt without starting the image worker, or expand during generation or editing.
+
+```sh
+oxe image prompt art --prompt 'A sign reading 東京' --size 16:9 --json
+oxe image prompt art --prompt 'Change the sky to dusk' --image scene.png
+oxe image generate art:strict 'A sign reading 東京' sign.png 16:9 --magic-prompt auto --magic-prompt-seed 7 --seed 17
+oxe image edit art:strict 'Change the sky to dusk' dusk.png --image scene.png --magic-prompt on
+oxe image generate art:strict --caption-file sign.json --output sign.png --seed 17
+oxe image edit art:strict --caption-file dusk.json --image scene.png --output dusk.png
+```
+
+Both image routes accept these fields in JSON. Edits also accept them in multipart forms.
+
+- `magic_prompt` defaults to `"off"`, which sends the original prompt unchanged. Both `"auto"` and `"on"` request best-effort local expansion. The preview command defaults to `"on"`. It prints the effective text or the full response with `--json`.
+- `magic_prompt_seed` defaults to zero and controls chat sampling independently of image `seed`.
+- `caption` is a JSON **string** containing one structured caption. A valid caption replaces `prompt` and bypasses expansion even when enabled. You can omit `prompt` in this case. Invalid explicit captions return HTTP 400 unless the request separately supplies a plain `fallback_prompt`. Use `--caption-file` for a UTF-8 file containing the object itself.
+
+The supervisor tries local vision candidates first. Edit references are sent only to a child reporting vision support, as thumbnails with a maximum side of 1024 pixels. Current text-only children rewrite the instruction without seeing images. The supervisor contacts private loopback ports only and releases chat before image admission. A standalone image worker has no chat provider. Missing providers, timeout or invalid model output leave the original prompt intact. The optional `--adapter-inventory` switch on `tools/prepare_ideogram46.py` reports missing local LoRA files. Native adapter loading is unavailable.
+
+The response includes `oxe.magic_prompt` with `status` (`off`, `supplied`, `expanded` or `fallback`), `provider`, `verified` and a fallback `reason` when applicable. See `oxe.timings.magic_prompt_ms` for preparation time. After verification or attempted expansion each item includes `data[i].revised_prompt`, including the original text on fallback. To replay, send that exact string as `prompt`, omit `caption`, set `magic_prompt` to `"off"` and reuse the same model, backend, mode, steps, size, references, mask and snapback. Use the returned `oxe.seed` for the batch or add the zero-based item index for one output.
+
+### Generation caption for sign.json
+
+```json
+{
+  "high_level_description": "A railway sign at dusk",
+  "compositional_deconstruction": {
+    "background": "A violet sky",
+    "elements": [
+      {"type":"text","bbox":[250,100,700,900],"text":"東京","desc":"White lettering","color_palette":["#FFFFFF"]}
+    ]
+  }
+}
+```
+
+Keep key order and literal UTF-8 lettering. Explicit boxes are `[ymin,xmin,ymax,xmax]` with increasing coordinates in 0–1000. Generated captions lose `aspect_ratio` and boxes and have element keys reordered before verification. An optional `style_description` uses `aesthetics, lighting, photo, medium` or `aesthetics, lighting, medium, art_style`, followed by optional `color_palette`. Use uppercase #RRGGBB entries, up to 16 for style and five per element. The verifier checks the compact caption against the 2048-token limit including the generation or edit framing.
+
+### Edit caption for dusk.json
+
+```json
+{
+  "instruction_caption": {
+    "high_level_instruction": "Change the sky to dusk",
+    "content_change_instructions": [{"type":"background_variation","desc":"Make the sky violet"}],
+    "content_that_stay_the_same": [{"type":"object_reference","desc":"Keep the sign and lettering"}],
+    "style_change_instructions": [],
+    "style_that_stay_the_same": []
+  }
+}
+```
+
 ## Repeating an image request
 
 After a successful response, `oxe serve` can keep one image worker for up to 30 idle seconds or the configured `idle_unload_seconds`, whichever is shorter. A chat or audio lease, model or manifest change, memory pressure, reload or shutdown reclaims the worker. A disconnected or failed job also releases it. Keep weights immutable during a request.
@@ -204,7 +257,7 @@ print(turn(f"The tool saved {asset}. Write the README Markdown to embed it."))
 - Send 1–4 sequential outputs. Each uses seed + index. Generation defaults to 512². Specify `2k` (2048²), `4k` (4096²) or `WIDTHxHEIGHT` such as `1024x1024`, `2560x1440` or `3840x2160`. Each side must be 256–4096 pixels and divisible by 16. The longer side can be at most six times the shorter. Both routes accept `user`, `quality` and `style` (`natural` or `vivid`) for SDK compatibility. These fields have no effect on inference. Output is PNG via `b64_json`. Local oxe does not host image URLs. Prompts allow 16 KiB and up to 2048 framed Ideogram tokens.
 - Ratio presets use `1:1` (1024×1024), `16:9` (1280×720), `9:16` (720×1280), `4:5` (896×1120), `5:4` (1120×896), `3:2` (1248×832) and `21:9` (1456×624). Other positive integer `A:B` ratios up to 6:1 fit a 1024² pixel budget on a 16-pixel grid.
 - Ideogram accepts 1–4 PNG/JPEG files in arrival order. Repeat CLI `--image` or multipart `image` / `image[]`. In JSON send one field, either `image` (string or array) or `images` (array of strings or objects with one `image_url` or `b64_json` key). Use inline base64 or PNG/JPEG base64 data URLs. HTTP never loads paths or downloads URLs. The request limit is 32 MiB including up to 20 MiB of reference files.
-- Each original is limited to 8192 pixels per side and 20 million pixels. References scale down to the 4096² area budget, then round each side down to a multiple of 32. Encoded sides must be 256–4096 with at most 6:1 aspect and 20,480 combined 32×32 patches. Omit `size` or use `auto` to infer at the first snapped size and restore its original dimensions with bicubic resizing. Aligned images skip resizing. Snapback defaults on for matching delivered dimensions. A matching alpha PNG mask up to 4 MiB protects opaque pixels of the original first reference. Transparent pixels allow edits.
+- Each original is limited to 8192 pixels per side and 20 million pixels. References scale down to the 4096² area budget and a maximum side of 4096, then round each side down to a multiple of 32. Encoded sides must be 256–4096 with at most 6:1 aspect and 20,480 combined 32×32 patches. Omit `size` or use `auto` to infer at the first snapped size and restore its original dimensions with bicubic resizing. Aligned images skip resizing. Snapback defaults on for matching delivered dimensions. A matching alpha PNG mask up to 4 MiB protects opaque pixels of the original first reference. Transparent pixels allow edits.
 - Check `capabilities` on image entries in `/v1/models` for `edit`, `max_references`, `max_side`, `max_pixels` and `presets`. Responses retain `created` and `data[].b64_json`. The `oxe` object reports delivered `width` and `height`, initial `seed`, `mode`, `reference_cache_hits` and `timings` in milliseconds. Ideogram packs references once for all samples. Up to 64 MiB of spare stage memory can retain packed rows across requests, including reordered edits. Pressure can disable retention.
 
 ## Memory planning

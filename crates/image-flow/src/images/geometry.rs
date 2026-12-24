@@ -54,7 +54,10 @@ impl ReferenceGeometry {
         if w.max(h) > SOURCE_SIDE || w.min(h) == 0 || w * h > SOURCE_PIXELS {
             return Err("reference exceeds decoder limits".into());
         }
-        let scale = (f64::from(PIXELS) / f64::from(w * h)).sqrt().min(1.);
+        let scale = (f64::from(PIXELS) / f64::from(w * h))
+            .sqrt()
+            .min(4096. / f64::from(w.max(h)))
+            .min(1.);
         let snap = |side| (f64::from(side) * scale) as u32 / 32 * 32;
         let encoded = (snap(w), snap(h));
         if !valid(encoded) {
@@ -151,6 +154,8 @@ mod tests {
             ((1000, 750), (992, 736)),
             ((1920, 1080), (1920, 1056)),
             ((4400, 4400), (4096, 4096)),
+            ((5120, 3200), (4096, 2560)),
+            ((6000, 3000), (4096, 2048)),
         ] {
             let g = ReferenceGeometry::new(src).unwrap();
             assert_eq!(g.encoded, grid);
