@@ -8,6 +8,60 @@ pub struct MeshDispatch {
     pub cfg: Option<MeshCfgPeer>,
 }
 impl MeshDispatch {
+    /// Serving requires separate consent to expose prompt tokens over OXF1.
+    pub(crate) fn serving_draft() -> Option<Box<Self>> {
+        if env::var("OXE_MESH_SERVE_DRAFT").as_deref() != Ok("1") {
+            return None;
+        }
+        let peer = env::var("OXE_MESH_DRAFTER").ok()?.parse().ok()?;
+        let secret = env::var("OXE_MESH_SECRET").ok()?;
+        let draft = MeshDraftPeer::new(peer, secret.as_bytes(), Duration::from_millis(250)).ok()?;
+        Some(Box::new(Self {
+            draft: Some(draft),
+            cfg: None,
+        }))
+    }
+
+    /// Select a single candidate path. Only the local linear verifier commits it.
+    pub(crate) fn block(
+        &mut self,
+        prefix: &[u32],
+        anchor: u32,
+        budget: usize,
+        vocab: usize,
+    ) -> Option<Vec<u32>> {
+        if prefix.len() >= 4096 || budget == 0 {
+            return None;
+        }
+        let mut suffix = prefix.to_vec();
+        suffix.push(anchor);
+        let hash = prefix_hash(&suffix);
+        let q = DraftRequest {
+            position: suffix.len() as u64,
+            suffix,
+            budget: budget.min(24) as u32,
+        };
+        let batch = match self.draft.as_mut()?.propose(&q, hash) {
+            Ok(b) => b,
+            Err(_) => {
+                self.draft = None;
+                return None;
+            }
+        };
+        let mut block = vec![anchor];
+        let mut parent = 0;
+        for (i, node) in batch.nodes.iter().enumerate() {
+            if node.parent == parent {
+                if node.token as usize >= vocab {
+                    self.draft = None;
+                    return None;
+                }
+                block.push(node.token);
+                parent = (i + 1) as u32;
+            }
+        }
+        (block.len() > 1).then_some(block)
+    }
     pub fn from_env() -> Result<Self> {
         let secret = env::var("OXE_MESH_SECRET").unwrap_or_default();
         let draft = env::var("OXE_MESH_DRAFTER")
@@ -113,6 +167,7 @@ mod tests {
             budget: 2,
         };
         let hash = prefix_hash(&q.suffix);
+        assert_eq!(dispatch.block(&[], 1, 2, 8), Some(vec![1, 4, 7]));
         let mut target = [4, 5].into_iter();
         assert_eq!(
             dispatch.greedy(&q, hash, || Ok(target.next().unwrap()))?,

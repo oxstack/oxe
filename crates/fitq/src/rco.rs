@@ -28,8 +28,13 @@ impl Plan {
         count: usize,
         ladder: Ladder,
     ) -> Result<()> {
+        check(
+            self.ladders.len() < 262144
+                && ladder
+                    .iter()
+                    .all(|&(_, err, _)| err.is_finite() && err >= 0.),
+        )?;
         self.weights = self.weights.checked_add(count).ok_or_else(invalid)?;
-        check(self.ladders.len() < 262144)?;
         self.ladders.push((k, name.into(), layer, ladder));
         Ok(())
     }
@@ -155,7 +160,7 @@ impl Plan {
                     }
                     let gain = (loss - err) * factor / cost.max(1) as f64;
                     // Positive IEEE values sort by unsigned representation.
-                    Some((gain.to_bits(), i, j, cost))
+                    (gain.is_finite() && gain > 0.).then_some((gain.to_bits(), i, j, cost))
                 })
                 .max()
         };
@@ -240,6 +245,7 @@ fn rco_joint_draft_acceptance() {
 }
 
 fn protected(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
     [
         "attn",
         "attention",
@@ -307,4 +313,14 @@ fn rco_low_budget() {
             ));
         }
     }
+}
+
+#[test]
+fn reject_bad_distortion_before_charging_weights() {
+    let mut plan = Plan::default();
+    for err in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.] {
+        assert!(plan.add("x", 0, 128, 256, vec![(16, err, None)]).is_err());
+    }
+    assert_eq!(plan.weights, 0);
+    assert!(protected("blk.3.Q_Proj"));
 }

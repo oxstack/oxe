@@ -5,6 +5,7 @@ impl OxeArcadeView {
         let p = self.p;
         let (state, color) = self.status();
         let local = self.local();
+        let live = self.cockpit.as_ref().map_or(local, |c| &c.status);
         let (ram, ratio) = memory(local);
         let hero = if self.model.is_empty() {
             if self.busy == Some("Connecting") {
@@ -200,18 +201,19 @@ impl OxeArcadeView {
                     .child(label(residency(local), NIGHT.secondary))
                     .children(accelerator_status(local).map(|s| label(s, NIGHT.secondary)))
                     .children(hexagon_status(local).map(|s| label(s, NIGHT.secondary)))
-                    .children(throughput_status(local).map(|text| {
-                        let color = match throughput(local)["phase"].as_str() {
+                    .children(self.cockpit.as_ref().map(|c| label(c.load.clone(), CYAN)))
+                    .children(throughput_status(live).map(|text| {
+                        let color = match throughput(live)["phase"].as_str() {
                             Some("prefill") => CYAN,
                             Some("decode") => AMBER,
                             _ => NIGHT.secondary,
                         };
                         label(text, color)
                     }))
-                    .children(roof_gauge(local).map(|(text, ratio)| {
+                    .children(roof_gauge(live).map(|(text, ratio)| {
                         col().child(label(text, CYAN)).child(meter(ratio, CYAN))
                     }))
-                    .children(prefill_progress(local).map(|progress| meter(progress, CYAN))),
+                    .children(prefill_progress(live).map(|progress| meter(progress, CYAN))),
             ),
         )
         .child(keys)

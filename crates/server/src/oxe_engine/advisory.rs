@@ -1,6 +1,6 @@
 //! Advisory only. No candidate from this sidecar enters target acceptance.
 use super::Core;
-use oxe_speculator::oxs2::{OwnedModel, Taps, LIMIT, WIDTH};
+use oxe_speculator::oxs2::{project, OwnedModel, Taps, LIMIT, WIDTH};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 // Two 32-bit counts per batch. Only aggregate accuracy crosses threads.
@@ -169,7 +169,7 @@ impl Live {
                     return;
                 }
             }
-            if self.bytes[39] & 128 != 0 {
+            if self.model.view().is_distilled() {
                 return;
             }
             for (i, ids) in y.experts.iter().enumerate() {

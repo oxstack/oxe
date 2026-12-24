@@ -202,6 +202,7 @@ pub(super) fn call(
     let out = a.output.ok_or("missing output")?;
     let bytes = if a.stream == Some(true) {
         body["stream"] = json!(true);
+        body["partial_images"] = json!(3);
         let response = server
             .http
             .post(format!("{}/v1/{path}", server.base))

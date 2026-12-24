@@ -247,7 +247,7 @@ impl Sampling<'_> {
         } else {
             self.graph
         };
-        let ctx = self
+        let mut ctx = self
             .graph
             .prepare(self.weights, text, refs, grids, self.grid)?;
         let mut z = crate::noise::gaussian(seed, h * w * 128);
@@ -264,6 +264,39 @@ impl Sampling<'_> {
             Cache::default()
         };
         let threshold = if short_schedule { 0.13 } else { self.threshold };
+        if let Some(r) = roi.as_ref().filter(|r| r.explicit) {
+            graph.restrict_outputs(&mut ctx, &r.active)?;
+            let rows: Vec<_> = r
+                .active
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &active)| active.then_some(i))
+                .collect();
+            let mut packed = Vec::with_capacity(rows.len() * 128);
+            for &i in &rows {
+                packed.extend_from_slice(&z[i * 128..][..128]);
+            }
+            for (step, t) in schedule(w * 16, h * 16, self.steps)?.windows(2).enumerate() {
+                state.pruned += r.active.len() - rows.len();
+                if !rows.is_empty() {
+                    let v = graph.velocity(self.weights, &ctx, &packed, t[0], None)?;
+                    if v.len() != packed.len() {
+                        return Err("edit velocity shape".into());
+                    }
+                    for (a, b) in packed.iter_mut().zip(v) {
+                        *a += b * (t[1] - t[0]);
+                        if !a.is_finite() {
+                            return Err("non-finite edit latent".into());
+                        }
+                    }
+                    for (&i, row) in rows.iter().zip(packed.as_chunks::<128>().0) {
+                        z[i * 128..][..128].copy_from_slice(row);
+                    }
+                }
+                observe(step + 1, &z);
+            }
+            return Ok((z, state));
+        }
         for (i, t) in schedule(w * 16, h * 16, self.steps)?.windows(2).enumerate() {
             let is_refresh = roi.is_some() && i == self.steps / 2;
             let limit = if !is_refresh && i >= 2 && i + 2 < self.steps {

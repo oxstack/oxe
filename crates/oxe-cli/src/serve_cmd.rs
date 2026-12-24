@@ -92,13 +92,14 @@ pub fn image(args: &[String]) -> Result<(), String> {
         .filter(|s| matches!(*s, "prompt" | "generate" | "edit"));
     let preview = command == Some("prompt");
     let args = &args[usize::from(command.is_some())..];
+    let mut preview_path = None;
     let mut as_json = false;
     let mut prompt = None;
     let mut size = None;
     let mut output = None;
     let mut options = json!({});
     let usage =
-        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL (PROMPT | --caption-file FILE) OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--progress]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
+        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL (PROMPT | --caption-file FILE) OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--mask PNG] [--progress] [--preview FILE.png]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
     let mut api_key_file: Option<String> = None;
     let mut listen = "127.0.0.1:8090".to_string();
     let mut images = Vec::new();
@@ -110,6 +111,16 @@ pub fn image(args: &[String]) -> Result<(), String> {
             "-h" | "--help" => {
                 println!("{usage}");
                 return Ok(());
+            }
+            "--preview" if !preview => {
+                i += 1;
+                preview_path = Some(
+                    args.get(i)
+                        .ok_or("--preview requires an output PNG path")?
+                        .as_str(),
+                );
+                options["stream"] = json!(true);
+                options["partial_images"] = json!(3);
             }
             "--progress" if !preview => {
                 options["stream"] = json!(true);
@@ -151,12 +162,17 @@ pub fn image(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            "--image" => {
+            flag @ ("--image" | "--mask") => {
                 use base64::{engine::general_purpose::STANDARD, Engine};
                 use std::io::Read;
                 i += 1;
-                let path = args.get(i).ok_or("--image requires a PNG or JPEG file")?;
-                if images.len() == 4 {
+                let path = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} requires a file"))?;
+                if flag == "--mask" && (preview || options.get("mask").is_some()) {
+                    return Err("supply one alpha mask for an image edit".into());
+                }
+                if flag == "--image" && images.len() == 4 {
                     return Err("at most four references".into());
                 }
                 let mut bytes = Vec::new();
@@ -166,7 +182,11 @@ pub fn image(args: &[String]) -> Result<(), String> {
                 remaining = remaining
                     .checked_sub(bytes.len() as u64)
                     .ok_or("references exceed 20 MiB")?;
-                images.push(STANDARD.encode(bytes));
+                if flag == "--mask" {
+                    options["mask"] = json!(STANDARD.encode(bytes));
+                } else {
+                    images.push(STANDARD.encode(bytes));
+                }
             }
             "--api-key-file" => {
                 i += 1;
@@ -208,6 +228,12 @@ pub fn image(args: &[String]) -> Result<(), String> {
         || (command == Some("generate") && !images.is_empty())
     {
         return Err(usage.into());
+    }
+    if options.get("mask").is_some() && images.is_empty() {
+        return Err("--mask needs an --image canvas".into());
+    }
+    if preview_path.is_some() && preview_path == output {
+        return Err("choose distinct preview and final PNG paths".into());
     }
     let keys = client_auth::load_keys(api_key_file, "oxe image")?;
     let mut body = options;
@@ -267,6 +293,31 @@ pub fn image(args: &[String]) -> Result<(), String> {
                         event["stage"].as_str()
                     {
                         eprintln!("{stage}")
+                    }
+                }
+                Some("image_generation.partial_image" | "image_edit.partial_image") => {
+                    if let Some(path) = preview_path {
+                        use base64::{engine::general_purpose::STANDARD, Engine};
+                        let bytes = STANDARD
+                            .decode(
+                                event["b64_json"]
+                                    .as_str()
+                                    .filter(|v| v.len() <= 2 << 20)
+                                    .ok_or("missing preview")?,
+                            )
+                            .map_err(|_| "invalid preview")?;
+                        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                            || bytes.len() < 24
+                            || bytes[16..24]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .any(|w| !(1..=512).contains(&u32::from_be_bytes(*w)))
+                        {
+                            return Err("invalid preview dimensions".into());
+                        }
+                        std::fs::write(path, bytes)
+                            .map_err(|e| format!("cannot save preview: {e}"))?;
                     }
                 }
                 Some("image_generation.completed" | "image_edit.completed") => {
@@ -739,6 +790,20 @@ async fn handle(
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
         }
+        (&Method::GET, path @ ("/metrics" | "/slots")) => {
+            let Some(bytes) = host.sample_child(path).await else {
+                return error_body(StatusCode::SERVICE_UNAVAILABLE, "no ready inference worker");
+            };
+            let content = if path == "/slots" {
+                "application/json"
+            } else {
+                "text/plain; version=0.0.4; charset=utf-8"
+            };
+            Response::builder()
+                .header("Content-Type", content)
+                .body(Full::new(bytes).boxed())
+                .unwrap()
+        }
         (&Method::GET, "/status" | "/v1/status") => {
             host.refresh_child_throughput().await;
             let mut status = host.health_body();
@@ -749,6 +814,15 @@ async fn handle(
             }
             status["active_backend"] = discovery["active_backend"].take();
             status["mesh_peers"] = host.attach_mesh(&mut status);
+            if let Some(mut sample) = host
+                .sample_child("/status")
+                .await
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            {
+                for field in ["elastic_memory", "tuned_width"] {
+                    status[field] = sample[field].take();
+                }
+            }
             json_response(StatusCode::OK, status)
         }
         (&Method::GET, "/props" | "/_local/status") => {
@@ -3674,6 +3748,16 @@ impl Host {
         });
     }
 
+    async fn sample_child(&self, path: &str) -> Option<Bytes> {
+        let (pid, endpoint) = self.throughput_endpoint()?;
+        let body = tokio::time::timeout(
+            Duration::from_millis(300),
+            Self::child_get(&endpoint, path, 128 << 10, None),
+        )
+        .await
+        .ok()??;
+        (self.throughput_endpoint()?.0 == pid).then_some(body)
+    }
     async fn refresh_child_throughput(&self) -> bool {
         tokio::time::timeout(Duration::from_millis(300), async {
             let _probe = self.throughput_probe.lock().await;
@@ -4245,6 +4329,9 @@ fn prepare_model(
     )
     .map_err(|error| format!("models.{id}: {error}"))?;
     let mut arguments: Vec<OsString> = model.arguments.iter().map(OsString::from).collect();
+    if !model.image() && !arguments.iter().any(|v| v == "--slots") {
+        arguments.push("--slots".into());
+    }
     admission::bind_context(&mut arguments, model.context_window)
         .map_err(|error| format!("models.{id}: {error}"))?;
     let port = free_port().map_err(|e| format!("models.{id}: {e}"))?;

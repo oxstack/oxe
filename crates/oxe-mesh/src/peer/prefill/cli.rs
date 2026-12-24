@@ -20,6 +20,12 @@ pub struct Shard {
     pub format: Option<Format>,
 }
 impl Worker for Shard {
+    fn end_session(&mut self) {
+        // The next authenticated request must also pass rewind before use.
+        if self.stage.rewind(0).is_err() {
+            eprintln!("mesh shard failed to reset");
+        }
+    }
     fn prefill_v2(&mut self, tag: crate::fleet::Tag, c: prefill::Chunk) -> Result<Vec<f32>> {
         let s = c.shape;
         if self.format.is_some()

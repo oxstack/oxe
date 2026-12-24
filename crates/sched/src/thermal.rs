@@ -36,6 +36,16 @@ pub struct PrefillPacer {
     hot: bool,
 }
 
+static PACING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn pacing_workers() -> usize {
+    PACING.load(std::sync::atomic::Ordering::Relaxed)
+}
+struct Waiting;
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        PACING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn thermal_pauses() -> u64 {
     PAUSES.load(std::sync::atomic::Ordering::Relaxed)
@@ -63,6 +73,8 @@ impl PrefillPacer {
                 if cancelled() {
                     return false;
                 }
+                PACING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _waiting = Waiting;
                 for _ in 0..5 {
                     std::thread::sleep(Duration::from_millis(10));
                     if cancelled() {

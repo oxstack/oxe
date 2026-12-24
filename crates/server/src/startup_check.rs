@@ -264,6 +264,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_FORGE_KERNELS", Kind::Word(&["on", "off"])),
     ("OXE_DRAFT_QUANT", Kind::Word(&["off", "fq3p5"])),
     ("OXE_FITQ2", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_MESH_SERVE_DRAFT", Kind::Bool01),
     ("OXE_MESH_TRANSPORT", Kind::Word(&["tcp", "quic"])),
     ("OXE_EXPERT_SLRU", Kind::Bool01),
     ("OXE_HETERO_PREFILL", Kind::Word(&["off", "on"])),

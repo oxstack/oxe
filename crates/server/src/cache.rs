@@ -1893,17 +1893,18 @@ impl<S> PrefixCache<S> {
     pub(crate) fn elastic_entries(&self, limit: usize) -> Vec<crate::memory_governor::Entry> {
         let sessions = || self.radix.nodes.iter().flatten().flat_map(|n| &n.sessions);
         let recent = sessions().map(|s| s.used).max().unwrap_or(0);
-        sessions()
-            .filter(|s| !s.pinned)
-            .take(limit)
-            .map(|s| crate::memory_governor::Entry {
-                id: Some(s.id),
-                bytes: s.own_bytes(),
-                reuse: 1. / (1. + recent.saturating_sub(s.used) as f64),
-                // Approximate replay at 1k tokens/s. Shared blocks are charged once.
-                saved_ms: s.tokens.len() as f64,
-            })
-            .collect()
+        crate::memory_governor::cheapest(
+            sessions()
+                .filter(|s| !s.pinned)
+                .map(|s| crate::memory_governor::Entry {
+                    id: Some(s.id),
+                    bytes: s.own_bytes(),
+                    reuse: 1. / (1. + recent.saturating_sub(s.used) as f64),
+                    // Approximate replay at 1k tokens/s. Shared blocks are charged once.
+                    saved_ms: s.tokens.len() as f64,
+                }),
+            limit,
+        )
     }
     pub(crate) fn reclaim_session(&mut self, id: u64) {
         let found = self.radix.nodes.iter().flatten().find_map(|n| {

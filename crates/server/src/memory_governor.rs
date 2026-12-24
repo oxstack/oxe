@@ -1,13 +1,13 @@
 //! Request-boundary reclaim. Physical headroom already excludes resident
 //! weights and active allocations. Never credit swap or pending disk writes.
 use crate::{engine::Engine, generate::Worker};
+use arc_swap::ArcSwap;
 use serde_json::{json, Value};
-use std::sync::Mutex;
 
-pub(crate) type Report = std::sync::Arc<Mutex<Value>>;
+pub(crate) type Report = std::sync::Arc<ArcSwap<Value>>;
 
 pub(crate) fn report(mode: &str) -> Report {
-    std::sync::Arc::new(Mutex::new(json!({"mode":mode})))
+    std::sync::Arc::new(ArcSwap::from_pointee(json!({"mode":mode})))
 }
 
 #[derive(Clone, Copy)]
@@ -25,7 +25,7 @@ impl Entry {
 
 const LIMIT: usize = 256;
 fn victims(entries: &mut [Entry], mut deficit: usize) -> &[Entry] {
-    entries.sort_unstable_by(|a, b| a.density().total_cmp(&b.density()).then(a.id.cmp(&b.id)));
+    entries.sort_unstable_by(rank);
     let mut count = 0;
     for e in entries.iter().take(LIMIT) {
         if deficit == 0 {
@@ -45,10 +45,8 @@ impl<E: Engine> Worker<E> {
     ) -> crate::engine::Result<()> {
         if self.elastic_mode == "on" {
             let ctx = self.engine.n_ctx();
-            let rows = prompt
-                .saturating_add(usize::try_from(predict).unwrap_or(ctx))
-                .min(ctx)
-                .saturating_sub(self.engine.n_past());
+            // A different prompt can invalidate the entire resident prefix.
+            let rows = target_rows(prompt, predict, ctx);
             let growth = self.engine.elastic_growth(rows);
             self.rebalance(growth);
             // Re-read physical headroom after reclamation. Queued disk I/O,
@@ -104,10 +102,12 @@ impl<E: Engine> Worker<E> {
             self.spill_sessions();
         }
         let parked = self.cache.parked_bytes();
-        *self.elastic_report.lock().unwrap() = json!({"mode":"on","active_bytes":active,"parked_bytes":parked,
+        self.elastic_report.store(std::sync::Arc::new(
+            json!({"mode":"on","active_bytes":active,"parked_bytes":parked,
             "prefix_bytes_within_parked":self.cache.prefix_bytes(),"expert_slab_bytes":slabs,
             "headroom_bytes":reserve,"free_before_bytes":free,"growth_bytes":growth,
-            "swap_budget_bytes":0,"parked_reclaimed_bytes":before.saturating_sub(parked)});
+            "swap_budget_bytes":0,"parked_reclaimed_bytes":before.saturating_sub(parked)}),
+        ));
     }
 }
 
@@ -186,4 +186,50 @@ fn memory_governor_taint_safe_spill() {
         assert_eq!(cache.parked_bytes(), 0);
         assert_eq!(cache.spilled.len(), usize::from(!tainted));
     }
+}
+
+fn target_rows(prompt: usize, predict: i64, ctx: usize) -> usize {
+    prompt
+        .saturating_add(usize::try_from(predict).unwrap_or(ctx))
+        .min(ctx)
+}
+fn rank(a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    a.density().total_cmp(&b.density()).then(a.id.cmp(&b.id))
+}
+/// Keep the globally cheapest candidates with at most two batches of scratch.
+pub(crate) fn cheapest(entries: impl Iterator<Item = Entry>, limit: usize) -> Vec<Entry> {
+    let n = limit.min(LIMIT);
+    let mut batch = Vec::with_capacity(2 * n);
+    if n == 0 {
+        return batch;
+    }
+    for e in entries.filter(|e| e.bytes > 0) {
+        batch.push(e);
+        if batch.len() == 2 * n {
+            batch.select_nth_unstable_by(n, rank);
+            batch.truncate(n);
+        }
+    }
+    if batch.len() > n {
+        batch.select_nth_unstable_by(n, rank);
+        batch.truncate(n);
+    }
+    batch
+}
+#[test]
+fn admission_and_late_victims() {
+    assert_eq!(target_rows(50000, 4000, 200000), 54000);
+    assert_eq!(target_rows(usize::MAX, -1, 4096), 4096);
+    let mut set = cheapest(
+        (0..1025).map(|i| Entry {
+            id: Some(i),
+            bytes: usize::from(i >= 300),
+            reuse: 1.,
+            saved_ms: (1025 - i) as f64,
+        }),
+        LIMIT,
+    );
+    assert_eq!(set.len(), LIMIT);
+    assert_eq!(victims(&mut set, 1)[0].id, Some(1024));
+    assert!(set.iter().all(|e| e.id.unwrap() >= 769));
 }

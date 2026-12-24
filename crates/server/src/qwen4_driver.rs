@@ -378,8 +378,9 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     limits.0 = limit.saturating_sub(b) / greedy.max(1);
                 }
                 limits.1 = limits.1.min(w.engine.neural_depth());
-                let mut chains: Vec<_> = if w.engine.ragged() && limits.0 > 0 {
-                    let grants = st.batch.shared_verify.then(|| {
+                let share = shared_rows(st.batch.shared_verify, st.batch.spec, limit, b);
+                let mut chains: Vec<_> = if w.engine.ragged() && (limits.0 > 0 || share) {
+                    let grants = share.then(|| {
                         let demand: Vec<_> = primary
                             .iter()
                             .map(|s| (s, pos))
@@ -855,5 +856,24 @@ mod tests {
                 assert_eq!(actual, hashes);
             }
         }
+    }
+}
+
+fn shared_rows(enabled: bool, spec: BatchSpec, limit: usize, b: usize) -> bool {
+    enabled && spec != BatchSpec::Off && limit > b
+}
+#[test]
+fn ragged_spare_rows() {
+    for b in 13..=16 {
+        assert!(shared_rows(true, BatchSpec::On, 25, b));
+        assert!(!shared_rows(true, BatchSpec::Off, 25, b));
+        assert!(!shared_rows(false, BatchSpec::On, 25, b));
+        assert!(!shared_rows(true, BatchSpec::On, b, b));
+        assert_eq!(
+            shared_verify::distribute(&vec![16; b], 25)
+                .iter()
+                .sum::<usize>(),
+            25 - b
+        );
     }
 }

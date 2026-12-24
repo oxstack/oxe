@@ -16,6 +16,8 @@ pub(crate) struct Metrics {
     requests: AtomicU64,
     accepted: AtomicU64,
     drafted: AtomicU64,
+    rounds: AtomicU64,
+    verified: AtomicU64,
     hits: AtomicU64,
     bytes: AtomicU64,
 }
@@ -33,6 +35,8 @@ impl Metrics {
             requests: 0.into(),
             accepted: 0.into(),
             drafted: 0.into(),
+            rounds: 0.into(),
+            verified: 0.into(),
             hits: 0.into(),
             bytes: 0.into(),
         }
@@ -63,6 +67,8 @@ impl Metrics {
         }
         self.accepted.fetch_add(t.draft_n_accepted, Relaxed);
         self.drafted.fetch_add(t.draft_n, Relaxed);
+        self.rounds.fetch_add(t.adaptive.rounds, Relaxed);
+        self.verified.fetch_add(t.adaptive.accepted, Relaxed);
         if t.cache_n > 0 {
             self.hits.fetch_add(1, Relaxed);
             self.bytes
@@ -87,6 +93,33 @@ impl Metrics {
         slots.into()
     }
 
+    pub fn render_with_memory(&self, memory: &serde_json::Value) -> String {
+        let mut out = self.render();
+        for field in [
+            "active_bytes",
+            "parked_bytes",
+            "expert_slab_bytes",
+            "growth_bytes",
+            "headroom_bytes",
+            "free_before_bytes",
+            "parked_reclaimed_bytes",
+        ] {
+            if let Some(bytes) = memory[field].as_u64() {
+                writeln!(
+                    out,
+                    "# TYPE oxe_elastic_{field} gauge\noxe_elastic_{field} {bytes}"
+                )
+                .unwrap();
+            }
+        }
+        writeln!(
+            out,
+            "# TYPE oxe_thermal_pacing gauge\noxe_thermal_pacing {}",
+            sched::thermal::pacing_workers()
+        )
+        .unwrap();
+        out
+    }
     pub fn render(&self) -> String {
         let active = self.slots.iter().filter(|s| s.load(Relaxed) != 0).count();
         let mut out = format!("# TYPE oxe_active_slots gauge\noxe_active_slots {active}\n");
@@ -94,6 +127,8 @@ impl Metrics {
             ("requests", self.requests.load(Relaxed)),
             ("speculative_accepted", self.accepted.load(Relaxed)),
             ("speculative_drafted", self.drafted.load(Relaxed)),
+            ("verification_rounds", self.rounds.load(Relaxed)),
+            ("verification_accepted", self.verified.load(Relaxed)),
             ("kv_cache_hits", self.hits.load(Relaxed)),
             ("kv_cache_reused_bytes", self.bytes.load(Relaxed)),
             ("thermal_pauses", sched::thermal::thermal_pauses()),
@@ -128,8 +163,9 @@ fn prometheus_and_slot_lifetimes() {
         },
         false,
     );
-    let body = m.render();
+    let body = m.render_with_memory(&serde_json::json!({"parked_bytes":4096}));
     for line in [
+        "oxe_elastic_parked_bytes 4096",
         "oxe_active_slots 1",
         "oxe_requests_total 1",
         "oxe_speculative_drafted_total 4",

@@ -23,6 +23,7 @@ pub enum Event {
     ReasoningDelta(String, u128),
     Timings(Json),
     Wave(Vec<f32>),
+    Preview(Vec<u8>),
     Image(Vec<u8>, String, Option<String>),
     Denoising(u64, u64),
     Progress(String),
@@ -347,6 +348,25 @@ fn image_stream(reader: impl Read, tx: &Sender<Event>) -> Result<Json> {
                 {
                     tx.send_blocking(Event::Denoising(k, n))?
                 }
+            }
+            Some("image_generation.partial_image" | "image_edit.partial_image") => {
+                let bytes = STANDARD.decode(
+                    event["b64_json"]
+                        .as_str()
+                        .filter(|v| v.len() <= 2 << 20)
+                        .ok_or("Missing preview")?,
+                )?;
+                if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                    || bytes.len() < 24
+                    || bytes[16..24]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|w| !(1..=512).contains(&u32::from_be_bytes(*w)))
+                {
+                    return Err("Invalid preview dimensions".into());
+                }
+                tx.send_blocking(Event::Preview(bytes))?;
             }
             Some("image_generation.completed" | "image_edit.completed") => return Ok(event),
             Some("error") => return Err("Image inference failed".into()),
@@ -945,5 +965,114 @@ mod http_tests {
         let edits = &worker.join().unwrap()[1];
         assert!(edits.get("source_path").is_none());
         assert_eq!(edits["image"][0], STANDARD.encode(png));
+    }
+}
+
+#[derive(Default, PartialEq)]
+pub struct Cockpit {
+    pub status: Json,
+    pub load: String,
+    pub verification: String,
+    pub acceptance: Option<f32>,
+}
+impl Cockpit {
+    fn sample(status: Json, slots: Json, metrics: &str) -> Self {
+        let counter = |key: &str| {
+            metrics
+                .lines()
+                .filter_map(|l| l.split_once(' '))
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, v)| v.parse::<u64>().ok())
+        };
+        let ratio = |a, b| {
+            let n = counter(b)?;
+            (n > 0).then_some(counter(a)? as f32 / n as f32)
+        };
+        let acceptance = ratio(
+            "oxe_speculative_accepted_total",
+            "oxe_speculative_drafted_total",
+        );
+        let depth = ratio(
+            "oxe_verification_accepted_total",
+            "oxe_verification_rounds_total",
+        );
+        let percent = acceptance.map_or("—".into(), |r| format!("{:.1}%", 100. * r));
+        let depth = depth.map_or("—".into(), |r| format!("{r:.2}"));
+        let verification = format!("Accepted {percent}   ·   Verified tokens/round {depth}");
+        let slots = slots.as_array().map_or("—".into(), |rows| {
+            format!(
+                "{}/{}",
+                rows.iter().filter(|v| v["is_processing"] == true).count(),
+                rows.len()
+            )
+        });
+        let thermal = counter("oxe_thermal_pauses_total").map_or("—".into(), |v| v.to_string());
+        let pacing = match counter("oxe_thermal_pacing") {
+            Some(0) => "idle",
+            Some(_) => "active",
+            None => "—",
+        };
+        let mem = &status["elastic_memory"];
+        let parked = mem["parked_bytes"]
+            .as_u64()
+            .map_or(String::new(), |v| format!(" · {} MiB parked", v >> 20));
+        let tune = status["tuned_width"]
+            .as_u64()
+            .map_or("—".into(), |n| format!("width {n}"));
+        let mode = mem["mode"].as_str().unwrap_or("—");
+        let load = format!(
+            "Slots {slots}   ·   Thermal pacing {pacing} ({thermal} pauses)   ·   Elastic {mode}{parked}   ·   Tune {tune}"
+        );
+        Self {
+            status,
+            load,
+            verification,
+            acceptance,
+        }
+    }
+}
+
+pub fn cockpit(base: &str) -> Result<Cockpit> {
+    let base = endpoint(base)?;
+    let http = agent(2);
+    let end = Instant::now() + Duration::from_secs(2);
+    let get = |path: &str| get_json_until(&http, &format!("{base}{path}"), Some(end));
+    let status = get("/status")?;
+    let slots = get("/slots").unwrap_or_default();
+    let metrics = http
+        .get(format!("{base}/metrics"))
+        .config()
+        .timeout_global(Some(Duration::from_secs(2)))
+        .build()
+        .call()
+        .and_then(|mut r| r.body_mut().with_config().limit(128 << 10).read_to_string())
+        .unwrap_or_default();
+    Ok(Cockpit::sample(status, slots, &metrics))
+}
+#[test]
+fn cockpit_denominators() {
+    let c = Cockpit::sample(
+        json!({"elastic_memory":{"mode":"on","parked_bytes":1048576}}),
+        json!([{"is_processing":true},{}]),
+        "oxe_speculative_accepted_total 3\noxe_speculative_drafted_total 4\noxe_verification_rounds_total 0\n",
+    );
+    assert_eq!(c.acceptance, Some(0.75));
+    assert!(c.load.contains("1/2") && c.load.contains("1 MiB"));
+    assert!(c.verification.ends_with('—'));
+}
+
+#[test]
+fn preview_does_not_complete_a_job() {
+    let (tx, rx) = async_channel::bounded(2);
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(512u32.to_be_bytes());
+    png.extend(512u32.to_be_bytes());
+    for kind in ["image_edit", "image_generation"] {
+        let data = format!(
+            "data: {}\r\n\r\n",
+            json!({"type":format!("{kind}.partial_image"),"b64_json":STANDARD.encode(&png)})
+        );
+        assert!(image_stream(data.as_bytes(), &tx).is_err());
+        assert!(matches!(rx.try_recv(),Ok(Event::Preview(frame)) if frame==png));
     }
 }

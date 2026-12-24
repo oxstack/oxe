@@ -45,13 +45,36 @@ fn pipeline_v2(args: &[String], path: &Path) -> Result<()> {
     };
     let (tag, _) = pipeline_tag(args)?;
     let secret = std::env::var("OXE_MESH_SECRET")?;
-    let cuts = get("--bounds")?
-        .split(',')
-        .map(str::parse)
-        .collect::<std::result::Result<Vec<u32>, _>>()?;
-    let links = cli::connect(args, get("--peers")?, &cuts, secret.as_bytes())?;
-    let stream = links.stream;
     let total = real::layer_count(path)?;
+    let cuts = if args.iter().any(|v| v == "--placement") {
+        use std::io::Read;
+        if args.iter().any(|v| v == "--bounds") {
+            return Err("choose --placement or --bounds".into());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(get("--placement")?)?
+            .take(131073)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 131072 {
+            return Err("placement exceeds 128 KiB".into());
+        }
+        let plan: oxe_mesh::partition::Placement = serde_json::from_slice(&bytes)?;
+        if plan.layers.len() != total || plan.context != real::CONTEXT as u64 {
+            return Err("placement must cover the model and its 512-token stage context".into());
+        }
+        let cuts = plan.cuts()?;
+        eprintln!("mesh boundaries {cuts:?}");
+        cuts.to_vec()
+    } else {
+        get("--bounds")?
+            .split(',')
+            .take(10)
+            .map(str::parse)
+            .collect::<std::result::Result<Vec<u32>, _>>()?
+    };
+    if !(2..=9).contains(&cuts.len()) || cuts.windows(2).any(|w| w[0] >= w[1]) {
+        return Err("expected increasing layer cuts".into());
+    }
     let end = cuts[cuts.len() - 1] as usize;
     let chunk = get("--chunk").unwrap_or("16").parse::<usize>()?;
     if cuts[0] == 0 || end >= total || !(1..=16).contains(&chunk) {
@@ -74,6 +97,20 @@ fn pipeline_v2(args: &[String], path: &Path) -> Result<()> {
         return Err("invalid prefill schedule".into());
     }
     let width = u32::try_from(first.hidden_width())?;
+    let peers = get("--peers")?;
+    let links = match cli::connect(args, peers, &cuts, secret.as_bytes()) {
+        Ok(l) => l,
+        Err(e) if e.is::<std::io::Error>() || e.is::<tokio::time::error::Elapsed>() => {
+            drop(first);
+            drop(last);
+            eprintln!("mesh unavailable ({e}), replaying locally");
+            let mut local = ModelStage::open(path, 0..total, false)?;
+            println!("{}", prefill(&mut local, &ids)?);
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let stream = links.stream;
     let mut chunks = ids.chunks(chunk);
     let mut next = None;
     let result = stream.run(
@@ -238,6 +275,54 @@ fn floats(path: &str, limit: usize) -> Result<Vec<f32>> {
     }
     Ok(v)
 }
+
+struct IdeogramBranch {
+    graph: image_dit::ideogram46::Graph,
+    weights: image_flow::ideogram46::Shards,
+    negative: image_dit::ideogram46::Context,
+    sigmas: Vec<f32>,
+    id: u64,
+}
+impl IdeogramBranch {
+    fn evaluate(
+        &self,
+        ctx: &image_dit::ideogram46::Context,
+        step: u32,
+        x: &TensorSlab,
+    ) -> Result<TensorSlab> {
+        let sigma = *self.sigmas.get(step as usize).ok_or("unknown CFG step")?;
+        let y = self.graph.velocity(
+            &self.weights,
+            ctx,
+            &x.values().collect::<Vec<_>>(),
+            sigma,
+            None,
+        )?;
+        let y = pack(x.format, y);
+        if !y.values().all(f32::is_finite) {
+            return Err("nonfinite Ideogram prediction".into());
+        }
+        Ok(y)
+    }
+}
+impl Worker for IdeogramBranch {
+    fn negative(&mut self, step: u32, id: u64, x: TensorSlab) -> Result<TensorSlab> {
+        if self.id != id {
+            return Err("conditioning mismatch".into());
+        }
+        self.evaluate(&self.negative, step, &x)
+    }
+}
+fn save_prediction(path: &str, result: Vec<f32>, remote: bool) -> Result<()> {
+    use std::io::Write;
+    let mut output = std::io::BufWriter::new(std::fs::File::create_new(path)?);
+    for x in result {
+        output.write_all(&x.to_le_bytes())?
+    }
+    output.flush()?;
+    eprintln!("remote negative pass = {remote}");
+    Ok(())
+}
 pub fn run(args: &[String]) -> Result<()> {
     let arg = |name: &str| {
         args.windows(2)
@@ -246,7 +331,7 @@ pub fn run(args: &[String]) -> Result<()> {
             .ok_or_else(|| format!("missing {name}"))
     };
     if args.iter().any(|s| s == "--help") {
-        println!("oxe mesh-pipeline --model PATH --bounds A,B,C,D --peers ADDR,ADDR,ADDR --tokens IDS [identity flags]\noxe mesh-worker --layers A..B --listen ADDR --model PATH [identity flags]\nA8 transport: --transport tcp|quic (QUIC needs --key FILE and worker --pin ID or pipeline --peers ID@ADDR,...)\nIdentity flags: --session N --epoch N --taint N --backend N --kv-layout N --arithmetic N --precision fp16|bf16|a8 (experimental a8 takes one or more peers, one extra boundary and --chunk 1..16)\noxe mesh-worker --listen ADDR --model PATH\noxe mesh-worker --listen ADDR --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE\noxe mesh-verify --model PATH --tokens IDS --budget N\noxe mesh-cfg --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE --positive FILE --latent FILE --precision fp16|bf16 --step N --guidance G --output FILE");
+        println!("oxe mesh [worker|pipeline|verify|cfg] accepts the same options as the commands below.\noxe mesh-pipeline --model PATH --bounds A,B,C,D --peers ADDR,ADDR,ADDR --tokens IDS [identity flags]\noxe mesh-worker --layers A..B --listen ADDR --model PATH [identity flags]\nA8 accepts --placement FILE instead of --bounds for four hosts.\nA8 transport: --transport tcp|quic (QUIC needs --key FILE and worker --pin ID or pipeline --peers ID@ADDR,...)\nIdentity flags: --session N --epoch N --taint N --backend N --kv-layout N --arithmetic N --precision fp16|bf16|a8 (Mesh v3 exact A8 with raw FP32 escapes takes one or more peers, one extra boundary and --chunk 1..16)\noxe mesh-worker --listen ADDR --model PATH\noxe mesh-worker --listen ADDR --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE\noxe mesh-verify --model PATH --tokens IDS --budget N\nFor Ideogram 4.6 replace --pe FILE with --ideogram-grid HxW (latent tiles).\noxe mesh-cfg --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE --positive FILE --latent FILE --precision fp16|bf16 --step N --guidance G --output FILE");
         return Ok(());
     }
     if cli::quic_requested(args)?
@@ -295,6 +380,69 @@ pub fn run(args: &[String]) -> Result<()> {
         Ok((TcpListener::bind(arg("--listen")?)?, secret))
     };
     if let Ok(path) = arg("--cfg-model") {
+        if args.iter().any(|v| v == "--ideogram-grid") {
+            let (h, w) = arg("--ideogram-grid")?
+                .split_once('x')
+                .ok_or("expected latent grid HxW")?;
+            let grid = (h.parse::<usize>()?, w.parse::<usize>()?);
+            if !(1..=128).contains(&grid.0) || !(1..=128).contains(&grid.1) {
+                return Err("expected 1..128 tiles per axis".into());
+            }
+            let graph = image_dit::ideogram46::Graph::native(sched::online_allowed_cpus().len());
+            let weights = image_flow::ideogram46::Shards::open(Path::new(path))?;
+            let sigmas = floats(arg("--sigmas")?, 64)?;
+            if sigmas.iter().any(|s| !(0.0..=1.0).contains(s)) {
+                return Err("invalid schedule".into());
+            }
+            let id = arg("--conditioning")?.parse()?;
+            let negative = graph.prepare(
+                &weights,
+                floats(arg("--text")?, 512 * 53248)?,
+                &[],
+                &[],
+                grid,
+            )?;
+            let model = IdeogramBranch {
+                graph,
+                weights,
+                negative,
+                sigmas,
+                id,
+            };
+            if args[0] == "mesh-worker" {
+                let (listener, secret) = listener()?;
+                return listen(listener, secret.as_bytes(), model);
+            }
+            let step = arg("--step")?.parse()?;
+            let format = match arg("--precision")? {
+                "fp16" => Format::Fp16,
+                "bf16" => Format::Bf16,
+                _ => return Err("expected fp16 or bf16".into()),
+            };
+            let len = grid.0 * grid.1 * 128;
+            let latent = pack(format, floats(arg("--latent")?, len)?);
+            if latent.words.len() != len || !latent.values().all(f32::is_finite) {
+                return Err("invalid Ideogram latent".into());
+            }
+            let positive = model.graph.prepare(
+                &model.weights,
+                floats(arg("--positive")?, 512 * 53248)?,
+                &[],
+                &[],
+                grid,
+            )?;
+            let mut dispatch = server::mesh_dispatch::MeshDispatch::from_env()?;
+            let (out, used) = try_cfg(
+                dispatch.cfg.as_mut(),
+                step,
+                id,
+                &latent,
+                arg("--guidance")?.parse()?,
+                || model.evaluate(&positive, step, &latent),
+                || model.evaluate(&model.negative, step, &latent),
+            )?;
+            return save_prediction(arg("--output")?, out, used);
+        }
         let txt = floats(arg("--text")?, 512 * 7680)?;
         let pe = floats(arg("--pe")?, (512 + 16384) * 256)?;
         let sigmas = floats(arg("--sigmas")?, 1024)?;
@@ -347,14 +495,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     }
                     out
                 })?;
-            use std::io::Write;
-            let mut output = std::io::BufWriter::new(std::fs::File::create_new(arg("--output")?)?);
-            for x in result {
-                output.write_all(&x.to_le_bytes())?
-            }
-            output.flush()?;
-            eprintln!("remote negative pass = {remote}");
-            return Ok(());
+            return save_prediction(arg("--output")?, result, remote);
         }
         let (listener, secret) = listener()?;
         listen(

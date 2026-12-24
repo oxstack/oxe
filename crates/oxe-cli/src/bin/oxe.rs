@@ -3881,6 +3881,19 @@ fn main() {
                 };
                 return result.unwrap_or_else(|e| die(&e));
             }
+            Some("mesh") => {
+                let command = match raw.get(1).map(String::as_str) {
+                    Some(cmd @ ("worker" | "pipeline" | "cfg" | "verify")) => format!("mesh-{cmd}"),
+                    None | Some("-h" | "--help") => {
+                        return mesh_cmd::run(&["--help".into()])
+                            .unwrap_or_else(|e| die(&e.to_string()))
+                    }
+                    _ => die("expected oxe mesh worker, pipeline, cfg or verify"),
+                };
+                let mut args = vec![command];
+                args.extend(raw.iter().skip(2).cloned());
+                return mesh_cmd::run(&args).unwrap_or_else(|e| die(&format!("mesh error {e}")));
+            }
             Some("mesh-worker" | "mesh-verify" | "mesh-cfg" | "mesh-pipeline") => {
                 return mesh_cmd::run(&raw).unwrap_or_else(|e| die(&format!("mesh error {e}")))
             }
