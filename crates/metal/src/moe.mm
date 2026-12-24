@@ -20,7 +20,7 @@ struct MiniProgram {
     unsigned gemvBase=0;
     enum Gemv { Linear4, Linear6, Router, Routes, Pair, Down4, Down6,
                 DirectRoutes, DirectPair, DirectDown4, DirectDown6, Embed, Append, Scores, Softmax, Values, SinglePair, Argmax, ResAdd, SharedRouter, Qkv, Merge, Flash, FlashMerge, DraftRotate, DraftAttention, DraftTop, DraftTile, DraftStripes,
-                Verify45, Verify46, Verify47, Verify65, Verify66, Verify67, DraftWide, GemvCount };
+                Verify45, Verify46, Verify47, Verify65, Verify66, Verify67, DraftWide, Matrix4, Matrix6, GemvCount };
     unsigned linearOp(unsigned q,unsigned rows) const {
         if (rows>=5 && rows<=7) return gemvBase+(q==4 ? Verify45 : Verify65)+(rows-5);
         return gemvBase+(q==4 ? Linear4 : Linear6);
@@ -59,7 +59,7 @@ struct MiniProgram {
                     @"narrow_pair", @"narrow_down4", @"narrow_down6", @"direct_routes",
                     @"direct_pair", @"direct_down4", @"direct_down6", @"mini_embed", @"mini_append", @"mini_scores", @"mini_softmax", @"mini_values", @"mini_single_pair", @"winner", @"mini_linear4_resadd", @"mini_shared_router", @"mini_qkv", @"mini_merge", @"mini_flash_decode", @"mini_flash_merge", @"draft_rotate", @"draft_attention", @"draft_top64", @"draft_tile", @"draft_stripes",
                     @"mini_verify_4_5", @"mini_verify_4_6", @"mini_verify_4_7",
-                    @"mini_verify_6_5", @"mini_verify_6_6", @"mini_verify_6_7", @"draft_wide"]];
+                    @"mini_verify_6_5", @"mini_verify_6_6", @"mini_verify_6_7", @"draft_wide", @"mini_matrix4", @"mini_matrix6"]];
             if (names.count!=gemvBase+GemvCount) return;
         }
 #endif
@@ -179,6 +179,7 @@ struct Mini {
     uint32_t *top;
     MiniPath path;
     const MiniSpan *spans;
+    uint32_t relaxed;
 };
 
 // Encode one routed probe, cold prompt or resident target burst using checked offsets.
@@ -495,10 +496,11 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #endif
                     ) {
                         uint32_t shape[]={width,channels,rows};
-                        bind(program.linearOp(q,rows),{arena,inputRows,dest});
+                        const bool matrix=session && model->relaxed && rows>=6;
+                        bind(matrix ? program.gemvBase+(q==4 ? MiniProgram::Matrix4 : MiniProgram::Matrix6) : program.linearOp(q,rows),{arena,inputRows,dest});
                         [enc setBufferOffset:weight atIndex:0];
                         [enc setBytes:shape length:sizeof(shape) atIndex:3];
-                        send(channels/32,1,128);
+                        send(channels/32,matrix ? (rows+7)/8 : 1,128);
                         return;
                     }
 #endif
