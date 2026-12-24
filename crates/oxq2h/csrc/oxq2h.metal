@@ -138,8 +138,8 @@ kernel void oxq2h_pack(device const Block *x, device const float *initial, devic
                 }
                 for (uint j = 0; j < 4; j++) {
                     bits |= ids[j] << (6 * j);
-                    chosen.v[j] = best[j] == INFINITY ? float4(0) :
-                                  (vq ? float4(book[ids[j]]) : syav(ids[j]));
+                    chosen.v[j] = vq ? float4(book[ids[j]])
+                                     : (best[j] == INFINITY ? float4(0) : syav(ids[j]));
                 }
             }
             for (uint j = 0; j < 4; j++) {
