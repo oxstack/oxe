@@ -4,7 +4,7 @@
 // The final unpaired activation is broadcast into both halves for SDOT.
 .macro narrow_dot p,a,b,c,d
 .if \p < pairs
-    ldp q12,q14,[x11],32
+    ldp q12,q14,[x11,#(32*(kstep*pairs+\p))]
 .if odd && (\p == pairs-1)
     sdot v\a\().4s,v8.16b,v12.16b
     sdot v\b\().4s,v9.16b,v14.16b
@@ -71,6 +71,15 @@
 .macro wide4 name,np,tail
     wide_begin \name,\np,\tail
     adr x17,Lq4_tables
+    // Two pairs leave v4..7 and v24..27 free across the four subblocks.
+    // Keep scale indices and the nibble mask out of the dot chains.
+.if pairs <= 2
+    ldp q4,q5,[x17,#48]
+    ldp q6,q7,[x17,#80]
+    ldr q24,[x17]
+    ldp q25,q26,[x17,#16]
+    movi v27.16b,#15
+.endif
 1:  mov x10,#0
 2:  mov x11,x1
     mov x12,x2
@@ -81,15 +90,20 @@
     movi v1.4s,#0
     movi v2.4s,#0
     movi v3.4s,#0
+.if pairs > 2
     movi v4.4s,#0
     movi v5.4s,#0
     movi v6.4s,#0
     movi v7.4s,#0
+.endif
 3:  add x0,x14,#32
     add x9,x14,#128
     add x9,x9,x10,lsl #5
     add x16,x14,x10,lsl #3
     prfm pldl1keep,[x14,#2304]
+    prfm pldl1keep,[x14,#2560]
+    prfm pldl1keep,[x14,#2816]
+    prfm pldl1keep,[x14,#3072]
     // v28..31 are free through three pairs. Hoist both row
     // products for the first two pairs across the four steps.
 .if pairs <= 3
@@ -133,19 +147,28 @@
     movi v30.4s,#0
     movi v31.4s,#0
 .endif
+    // Independent load addresses for all four K steps.
+    .set kstep,0
     .rept 4
+    ldp q9,q11,[x9,#(64*kstep)]
+.if pairs <= 2
+    and v8.16b,v9.16b,v27.16b
+    and v10.16b,v11.16b,v27.16b
+.else
     movi v14.16b,#15
-    ldp q9,q11,[x9]
-    add x9,x9,#64
     and v8.16b,v9.16b,v14.16b
     and v10.16b,v11.16b,v14.16b
+.endif
     ushr v9.16b,v9.16b,#4
     ushr v11.16b,v11.16b,#4
     narrow_dot 0,16,17,18,19
     narrow_dot 1,20,21,22,23
     narrow_dot 2,24,25,26,27
     narrow_dot 3,28,29,30,31
+    .set kstep,kstep+1
     .endr
+    add x9,x9,#256
+    add x11,x11,#(128*pairs)
 
 .if odd
 .if pairs == 1
@@ -161,14 +184,24 @@
     // Two scale records. Gather four scales and four minima from each.
     ldr q8,[x0],#16
     ldr d9,[x0],#8
+.if pairs <= 2
+    tbl v10.16b,{v8.16b,v9.16b},v24.16b
+.else
     ldr q10,[x17]
     tbl v10.16b,{v8.16b,v9.16b},v10.16b
+.endif
     cbnz x10,5f
     movi v11.16b,#63
     and v11.16b,v10.16b,v11.16b
     b 6f
-5:  ldp q11,q12,[x17,#16]
+5:
+.if pairs <= 2
+    tbl v11.16b,{v8.16b,v9.16b},v25.16b
+    mov v12.16b,v26.16b
+.else
+    ldp q11,q12,[x17,#16]
     tbl v11.16b,{v8.16b,v9.16b},v11.16b
+.endif
     ushr v10.16b,v10.16b,#6
     ushl v11.16b,v11.16b,v12.16b
     sli v11.16b,v10.16b,#4
@@ -184,10 +217,18 @@
     zip1 v10.4h,v10.4h,v10.4h
     fcvtl v10.4s,v10.4h
 .endif
+.if pairs <= 2
+    tbl v8.16b,{v11.16b},v4.16b
+.else
     ldr q14,[x17,#48]
     tbl v8.16b,{v11.16b},v14.16b
+.endif
+.if pairs <= 2
+    tbl v9.16b,{v11.16b},v5.16b
+.else
     ldr q14,[x17,#64]
     tbl v9.16b,{v11.16b},v14.16b
+.endif
 .if pairs <= 3
     narrow_fold 0,16,17,0,28
     narrow_fold 1,20,21,2,30
@@ -203,10 +244,18 @@
     zip2 v10.4h,v10.4h,v10.4h
     fcvtl v10.4s,v10.4h
 .endif
+.if pairs <= 2
+    tbl v8.16b,{v11.16b},v6.16b
+.else
     ldr q14,[x17,#80]
     tbl v8.16b,{v11.16b},v14.16b
+.endif
+.if pairs <= 2
+    tbl v9.16b,{v11.16b},v7.16b
+.else
     ldr q14,[x17,#96]
     tbl v9.16b,{v11.16b},v14.16b
+.endif
 .if pairs <= 3
     narrow_fold 0,18,19,1,29
     narrow_fold 1,22,23,3,31

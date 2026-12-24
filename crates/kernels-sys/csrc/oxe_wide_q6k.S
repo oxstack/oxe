@@ -98,22 +98,19 @@
     unpack6 \sb,19,7,23
     ldr s24,[x13,#(half6*64+8*\sb)]
     ldr s25,[x13,#(half6*64+8*\sb+32)]
-    zip1 v24.8b,v24.8b,v24.8b
-    zip1 v25.8b,v25.8b,v25.8b
-    sshll v24.8h,v24.8b,#0
-    sshll v25.8h,v25.8b,#0
-    sshll v30.4s,v24.4h,#0
-    sshll2 v31.4s,v24.8h,#0
-    sshll v28.4s,v25.4h,#0
-    sshll2 v29.4s,v25.8h,#0
+    // Broadcast each signed scale into the high byte of two lanes.
+    tbl v30.16b,{v24.16b},v14.16b
+    tbl v31.16b,{v24.16b},v15.16b
+    tbl v28.16b,{v25.16b},v14.16b
+    tbl v29.16b,{v25.16b},v15.16b
+    sshr v30.4s,v30.4s,#24
+    sshr v31.4s,v31.4s,#24
+    sshr v28.4s,v28.4s,#24
+    sshr v29.4s,v29.4s,#24
     q6pair 0,8,9,\ptr
     q6pair 1,10,11,\ptr
 
-.if (\sb & 1)
-    add \ptr,\ptr,#(192*pairs)
-.else
-    add \ptr,\ptr,#(64*pairs)
-.endif
+    add \ptr,\ptr,#(256*pairs)
 .endm
 
 .macro fold6 p,a,b
@@ -139,6 +136,10 @@
 
 .macro wide6 name,np,tail
     wide_begin \name,\np,\tail
+    movi v14.16b,#1
+    movi v15.16b,#2
+    mov v14.d[0],xzr
+    add v15.16b,v15.16b,v14.16b
     sub sp,sp,#(64*pairs)
 1:  clear6
 
@@ -149,8 +150,7 @@
     mov x14,x0
     mov w3,w4
     mov x17,#0
-3:  mov x16,sp
-    prefetch6
+3:  prefetch6
 
 6:  mov x11,x7
     add x9,x14,#144
@@ -160,14 +160,18 @@
     add x13,x13,x17,lsl #2
 
     .set first,1
-    add x15,x11,#(128*pairs)
+    // Four independent activation streams. Interleave 0/2 and 1/3
+    // so the upper plane stays live until its second use.
+    add x15,x7,#(128*pairs)
+    add x0,x7,#(64*pairs)
+    add x16,x7,#(192*pairs)
     .set half6,0
     .rept 2
     step6 0,x11
     .set first,0
     step6 2,x15
-    step6 1,x11
-    step6 3,x15
+    step6 1,x0
+    step6 3,x16
     .set half6,1
     .endr
     ldr d16,[x14,x17,lsl #3]
@@ -175,9 +179,10 @@
     zip1 v16.4h,v16.4h,v16.4h
     fcvtl v17.4s,v17.4h
     fcvtl v16.4s,v16.4h
+    mov x16,sp
+    add x16,x16,x17,lsl #(4+pairs)
     fold6 0,8,9
     fold6 1,10,11
-    add x16,x16,#(32*pairs)
 
     eor x17,x17,#1
     cbnz x17,6b

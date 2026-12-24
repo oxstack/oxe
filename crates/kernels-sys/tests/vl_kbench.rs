@@ -405,3 +405,43 @@ fn padded_lane_outputs() {
         }
     }
 }
+
+/// Run with KERNELS_SYS_REQUIRE_WIDE in the differential build. The shim
+/// traps if a supported panel misses assembly, even if it returns success.
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn verify_native_panels() {
+    use kernels_sys::{gemv_q4k_lanes_raw, gemv_q6k_lanes_raw};
+    let mut rng = Lcg(401);
+    for ty in [QType::Q4K, QType::Q6K] {
+        let kernel = match ty {
+            QType::Q4K => gemv_q4k_lanes_raw,
+            _ => gemv_q6k_lanes_raw,
+        };
+        for k in [512, 1536, 2048, 2560, 3072, 4096, 6144, 7168, 8192, 10752] {
+            // A worker's panel, including an incomplete final row group.
+            let w = weights(ty, 24, k, &mut rng);
+            let a = acts(ty, k, 128, &mut rng);
+            let inputs: Vec<_> = a.iter().map(|v| v.as_ptr()).collect();
+            let mut reference = vec![[0f32; 24]; a.len()];
+            for (dst, &input) in reference.iter_mut().zip(&inputs) {
+                // SAFETY: three packed groups and a full activation.
+                unsafe { gemv_raw(ty, k, dst.as_mut_ptr(), w.as_ptr(), input, 24) };
+            }
+            for t in (1..=16).chain([17, 31, 64, 127, 128]) {
+                for (rows, stride) in [(24, 24), (21, 29)] {
+                    let mut y = vec![f32::NAN; t * stride];
+                    let out: Vec<_> = y.chunks_mut(stride).map(|v| v.as_mut_ptr()).collect();
+                    // SAFETY: disjoint outputs and weights padded through row 24.
+                    assert!(unsafe { kernel(k, &out, w.as_ptr(), &inputs[..t], rows) });
+                    for (got, want) in y.chunks(stride).zip(&reference) {
+                        assert!(got[rows..].iter().all(|v| v.is_nan()));
+                        for j in 0..rows {
+                            assert_eq!(got[j].to_bits(), want[j].to_bits(), "{ty:?} K={k} M={t}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
