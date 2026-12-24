@@ -210,7 +210,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
         || w.sessions.is_some()
         || w.ledger.is_some()
         || (model::engine::pf_group() == 0 && model::engine::pf_group_thresholds().1 != 0);
-    while let Some(mut first) = st.batch.pop_pending() {
+    while let Some(mut first) = pop_active(st) {
         if serial || !supported(&first, ctx) || !w.engine.continuous_http() {
             first.gp.queue_ms = ms_since(first.queued);
             let result = w.generate(&st.tok, &first.prompt, &first.gp, &mut *first.on_partial);
@@ -258,7 +258,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     w.engine.chat_fits(2 + peers.len(), history, shared)
                 });
                 if fits {
-                    let mut req = st.batch.pop_pending().expect("single queue consumer");
+                    let mut req = pop_active(st).expect("single queue consumer");
                     req.gp.queue_ms = ms_since(req.queued);
                     let splits = cold_splits(w.msg_split, w.strict_t1_tail, &req);
                     match w.engine.new_chat() {
@@ -823,6 +823,7 @@ mod tests {
                 gp.sampling.repetition_penalty = 1.;
                 gp.n_probs = 1;
                 st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    lease: None,
                     hashes: None,
                     prompt,
                     gp,

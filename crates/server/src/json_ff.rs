@@ -3711,6 +3711,10 @@ mod tests {
         );
         md.insert("tokenizer.ggml.eot_token_id".into(), Meta::Int(eot_id));
         md.insert("tokenizer.ggml.eos_token_id".into(), Meta::Int(eot_id));
+        md.insert(
+            "tokenizer.chat_template".into(),
+            Meta::Str("{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}".into()),
+        );
         Tokenizer::from_metadata(&md).expect("build synthetic tokenizer")
     }
 

@@ -82,6 +82,7 @@ pub(super) fn run<E: Engine>(
             if let Err(e) = result {
                 planner.cancel(i);
                 let (lane, _) = pending[i].take().unwrap();
+                recycle(pool, lane.slot);
                 let _ = lane.req.done_tx.send(Err(e));
             }
         }

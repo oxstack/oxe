@@ -259,8 +259,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_LAN_BUSY_POLL_US", Kind::Uint(0, 100)),
     ("OXE_FORGE_DISPATCH", Kind::Word(&["off", "auto", "on"])),
     ("OXE_FORBID_FALLBACK", Kind::Bool01),
-    ("OXE_HYDRA_CALIBRATE", Kind::Bool01),
     ("OXE_OXS2_SPECULATOR", Kind::Any),
+    ("OXE_HYDRA_CALIBRATE", Kind::Word(&["0", "1", "off", "on"])),
     ("OXE_FORGE_KERNELS", Kind::Word(&["on", "off"])),
     ("OXE_DRAFT_QUANT", Kind::Word(&["off", "fq3p5"])),
     ("OXE_FITQ2", Kind::Word(&["off", "auto", "on"])),
@@ -831,12 +831,32 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_MTP_DRAFT_VOCAB", Kind::Any),
     ("OXE_SERVER_LEGACY", Kind::Any),
     ("OXE_KV", Kind::Any),
+    (
+        "OXE_QWEN4_MAX_SLOTS",
+        Kind::Word(&["auto", "1", "2", "3", "4", "5", "6", "7", "8"]),
+    ),
+    (
+        "OXE_QWEN4_TURBO_GAP_LOCK",
+        Kind::Check(|s| {
+            let max = crate::engine::FastConfig::default_turbo().gap_lock;
+            if s.parse::<f32>().is_ok_and(|x| x > 0. && x < max) {
+                Ok(())
+            } else {
+                Err(format!("expected a positive gap below {max}"))
+            }
+        }),
+    ),
+    ("OXE_COHORT_KV", Kind::Word(&["0", "1", "auto"])),
+    ("OXE_LLM_VULKAN", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_NEMO_EARLY_SLAB_IO", Kind::Word(&["0", "1", "auto"])),
+    ("OXE_VDRAFT_ASYNC", Kind::Bool01),
+    ("OXE_MINI_METAL_DSPARK", Kind::Word(&["on", "off", "0"])),
+    ("OXE_MINI_METAL_FLASH", Kind::Word(&["on", "off", "0"])),
     // tests, benches and build scripts (never read by a serving process; listed so they are not "unknown")
     ("OXE_ADAPTIVE_MOE_SPEC", Kind::Any),
     ("OXE_ANE_IMAGE_FFN", Kind::Bool01),
     ("OXE_ANE_PREFILL", Kind::Bool01),
     ("OXE_ATTN_F16_FUSED", Kind::Word(&["auto", "on", "off"])),
-    ("OXE_COHORT_KV", Kind::Word(&["0", "1", "auto"])),
     ("OXE_CONSTRAINED_ROWS", Kind::Uint(0, 2048)),
     ("OXE_CONSTRAINED_TREE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_CPM5_FUSED_NORM", Kind::Word(&["on", "off"])),
@@ -862,14 +882,11 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_KLEIN_FULL_HMX", Kind::Any),
     ("OXE_KLEIN_WEIGHT_OUTER", Kind::Any),
     ("OXE_KV8_PV_MODE", Kind::Any),
-    ("OXE_LLM_VULKAN", Kind::Word(&["auto", "on", "off"])),
     ("OXE_LOWRANK_COLD_EXPERTS", Kind::Any),
     ("OXE_M2_ANE_DRAFT", Kind::Bool01),
     ("OXE_METAL_CERT_HEAD", Kind::Word(&["on", "off"])),
     ("OXE_METAL_ROUTED", Kind::Bool01),
     ("OXE_METAL_TOPK", Kind::Bool01),
-    ("OXE_MINI_METAL_DSPARK", Kind::Word(&["on", "off", "0"])),
-    ("OXE_MINI_METAL_FLASH", Kind::Word(&["on", "off", "0"])),
     ("OXE_MINI_WARM_DENSE", Kind::Bool01),
     ("OXE_MOE_CLUSTER_LOCAL", Kind::Word(&["on", "off"])),
     ("OXE_MOE_CLUSTER_STEAL", Kind::Any),
@@ -877,7 +894,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_MOE_SPEC_CORE", Kind::Uint(12, 16)),
     ("OXE_MOE_SPLIT_WAVE2", Kind::Word(&["auto", "on", "off"])),
     ("OXE_NEMO_CYCLE_COPY", Kind::Any),
-    ("OXE_NEMO_EARLY_SLAB_IO", Kind::Word(&["0", "1", "auto"])),
     ("OXE_NEMO_FLEET_OWNERSHIP", Kind::Any),
     ("OXE_NEMO_FLEET_STAGGER", Kind::Bool01),
     ("OXE_NEMO_HOT_SLABS", Kind::Bool01),
@@ -903,11 +919,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_PLD_PLUS", Kind::Word(&["on", "off"])),
     ("OXE_Q4K_PAIR", Kind::Word(&["on", "off"])),
     ("OXE_QSA_PROGRESSIVE", Kind::Bool01),
-    ("OXE_QWEN4_MAX_SLOTS", Kind::Any),
-    ("OXE_QWEN4_TURBO_GAP_LOCK", Kind::Any),
     ("OXE_REPOSAM", Kind::Word(&["on", "off"])),
     ("OXE_TRIPLE_GPU", Kind::Word(&["auto", "staged", "f16"])),
-    ("OXE_VDRAFT_ASYNC", Kind::Bool01),
     ("OXN_ATTENDED", Kind::Any),
     ("OXN_DEVICE_SESSIONS", Kind::Uint(1, 8)),
     ("OXN_DOORBELL", Kind::Word(&["auto", "off", "on"])),
@@ -920,12 +933,32 @@ const KNOWN: &[(&str, Kind)] = &[
 /// Direct server credentials, cache identity overrides, build and test controls
 /// are recognized for diagnostics but never inherited by supervised engines.
 const LOCAL: &[&str] = &[
+    "OXE_ASM_KERNELS",
+    "OXE_AUDIO_EXCLUSIVE",
+    "OXE_CHANNEL",
+    "OXE_CLANG_THINLTO",
+    "OXE_CLUSTER_GATE_URL",
+    "OXE_CLUSTER_IROH_KEY",
+    "OXE_CLUSTER_IROH_LOCAL",
+    "OXE_CLUSTER_JOIN_KEY_FILE",
+    "OXE_CLUSTER_RELAY_URL",
+    "OXE_C_TARGET_CPU",
+    "OXE_FORGE_PROFILE",
+    "OXE_MODELS_DIR",
+    "OXE_MODEL_DIR",
+    "OXE_QSA_REPLAY",
+    "OXE_TEST_QWEN4_REPLAY",
+    "OXE_UPDATE_BASE_URL",
+    "OXE_UPDATE_CHANNEL",
+    "OXE_VULKAN_QWEN_STEP",
+    "OXE_WITH_MODEL",
+    "OXN_W13A_CHECK_REF",
+    "OXN_W13A_DUMP_REF",
     "OXE_MESH_SECRET",
     "OXE_MESH_DRAFTER",
     "OXE_MESH_CFG_PEER",
     "OXE_API_KEY",
     "OXE_API_KEY_FILE",
-    "OXE_FORGE_PROFILE",
     "OXE_FUZZ_RECORDING",
     "OXE_GIT_COMMIT",
     "OXE_INT8_GEMM_CFLAGS",
@@ -1659,6 +1692,34 @@ fn known_environment_keys_are_unique() {
     let mut keys = std::collections::HashSet::new();
     for &(key, _) in KNOWN {
         assert!(keys.insert(key), "duplicate setting {key}");
+    }
+    for &key in LOCAL {
+        assert!(keys.insert(key), "duplicate setting {key}");
+        let report = check_env(&[(key.into(), "test".into())]);
+        assert!(
+            report.warnings.is_empty() && report.errors.is_empty(),
+            "{key}"
+        );
+    }
+    for key in [
+        "OXE_HYDRA_CALIBRATE",
+        "OXE_MINI_METAL_PRUNE",
+        "OXE_METAL_QWEN_FIXED_K",
+        "OXE_FORGE_KERNELS",
+    ] {
+        for raw in [" on ", " ON "] {
+            assert!(
+                check_env(&[(key.into(), raw.into())]).errors.is_empty(),
+                "{key}"
+            );
+        }
+    }
+    for (key, bad) in [
+        ("OXE_QWEN4_MAX_SLOTS", "9"),
+        ("OXE_QWEN4_TURBO_GAP_LOCK", "NaN"),
+        ("OXE_QWEN4_TURBO_GAP_LOCK", "4.5"),
+    ] {
+        assert!(!check_env(&[(key.into(), bad.into())]).errors.is_empty());
     }
     for value in ["auto", "0", "1"] {
         assert!(check_env(&[("OXE_NPU_MOE_YCOL".into(), value.into())])
