@@ -202,9 +202,12 @@ pub(super) fn call(
     let out = a.output.ok_or("missing output")?;
     let bytes = if a.stream == Some(true) {
         body["stream"] = json!(true);
-        let response = server
-            .http
-            .post(format!("{}/v1/{path}", server.base))
+        body["partial_images"] = json!(3);
+        let mut req = server.http.post(format!("{}/v1/{path}", server.base));
+        if let Some(key) = &server.bearer {
+            req = req.header("Authorization", key.as_str());
+        }
+        let response = req
             .config()
             .http_status_as_error(false)
             .build()
@@ -488,6 +491,12 @@ fn read_events(
                 let metadata = item["oxe"].take();
                 return serde_json::to_vec(&json!({"data":[item],"oxe":metadata}))
                     .map_err(|e| e.to_string());
+            }
+            Some("error") => {
+                return Err(event["error"]["message"]
+                    .as_str()
+                    .unwrap_or("image inference failed")
+                    .to_owned())
             }
             Some("oxe.image.progress") => {}
             _ => return Err("image stream failed".into()),

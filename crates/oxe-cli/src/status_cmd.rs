@@ -217,6 +217,7 @@ fn throughput_line(throughput: &ThroughputTelemetry) -> Option<String> {
 
 fn watch_status(addr: SocketAddr, json: bool) -> Result<(), String> {
     let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .proxy(None)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(3)))
@@ -310,6 +311,7 @@ fn read_status_event(reader: &mut impl BufRead) -> Result<Option<Value>, String>
 
 fn control_get(addr: SocketAddr, route: &str) -> Result<Value, String> {
     let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(3)))

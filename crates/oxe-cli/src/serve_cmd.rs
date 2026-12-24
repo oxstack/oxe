@@ -92,13 +92,14 @@ pub fn image(args: &[String]) -> Result<(), String> {
         .filter(|s| matches!(*s, "prompt" | "generate" | "edit"));
     let preview = command == Some("prompt");
     let args = &args[usize::from(command.is_some())..];
+    let mut preview_path = None;
     let mut as_json = false;
     let mut prompt = None;
     let mut size = None;
     let mut output = None;
     let mut options = json!({});
     let usage =
-        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL (PROMPT | --caption-file FILE) OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--progress]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
+        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL (PROMPT | --caption-file FILE) OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--mask PNG] [--progress] [--preview FILE.png]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
     let mut api_key_file: Option<String> = None;
     let mut listen = "127.0.0.1:8090".to_string();
     let mut images = Vec::new();
@@ -110,6 +111,16 @@ pub fn image(args: &[String]) -> Result<(), String> {
             "-h" | "--help" => {
                 println!("{usage}");
                 return Ok(());
+            }
+            "--preview" if !preview => {
+                i += 1;
+                preview_path = Some(
+                    args.get(i)
+                        .ok_or("--preview requires an output PNG path")?
+                        .as_str(),
+                );
+                options["stream"] = json!(true);
+                options["partial_images"] = json!(3);
             }
             "--progress" if !preview => {
                 options["stream"] = json!(true);
@@ -151,12 +162,17 @@ pub fn image(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            "--image" => {
+            flag @ ("--image" | "--mask") => {
                 use base64::{engine::general_purpose::STANDARD, Engine};
                 use std::io::Read;
                 i += 1;
-                let path = args.get(i).ok_or("--image requires a PNG or JPEG file")?;
-                if images.len() == 4 {
+                let path = args
+                    .get(i)
+                    .ok_or_else(|| format!("{flag} requires a file"))?;
+                if flag == "--mask" && (preview || options.get("mask").is_some()) {
+                    return Err("supply one alpha mask for an image edit".into());
+                }
+                if flag == "--image" && images.len() == 4 {
                     return Err("at most four references".into());
                 }
                 let mut bytes = Vec::new();
@@ -166,7 +182,11 @@ pub fn image(args: &[String]) -> Result<(), String> {
                 remaining = remaining
                     .checked_sub(bytes.len() as u64)
                     .ok_or("references exceed 20 MiB")?;
-                images.push(STANDARD.encode(bytes));
+                if flag == "--mask" {
+                    options["mask"] = json!(STANDARD.encode(bytes));
+                } else {
+                    images.push(STANDARD.encode(bytes));
+                }
             }
             "--api-key-file" => {
                 i += 1;
@@ -208,6 +228,12 @@ pub fn image(args: &[String]) -> Result<(), String> {
         || (command == Some("generate") && !images.is_empty())
     {
         return Err(usage.into());
+    }
+    if options.get("mask").is_some() && images.is_empty() {
+        return Err("--mask needs an --image canvas".into());
+    }
+    if preview_path.is_some() && preview_path == output {
+        return Err("choose distinct preview and final PNG paths".into());
     }
     let keys = client_auth::load_keys(api_key_file, "oxe image")?;
     let mut body = options;
@@ -269,6 +295,31 @@ pub fn image(args: &[String]) -> Result<(), String> {
                         eprintln!("{stage}")
                     }
                 }
+                Some("image_generation.partial_image" | "image_edit.partial_image") => {
+                    if let Some(path) = preview_path {
+                        use base64::{engine::general_purpose::STANDARD, Engine};
+                        let bytes = STANDARD
+                            .decode(
+                                event["b64_json"]
+                                    .as_str()
+                                    .filter(|v| v.len() <= 2 << 20)
+                                    .ok_or("missing preview")?,
+                            )
+                            .map_err(|_| "invalid preview")?;
+                        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                            || bytes.len() < 24
+                            || bytes[16..24]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .any(|w| !(1..=512).contains(&u32::from_be_bytes(*w)))
+                        {
+                            return Err("invalid preview dimensions".into());
+                        }
+                        std::fs::write(path, bytes)
+                            .map_err(|e| format!("cannot save preview: {e}"))?;
+                    }
+                }
                 Some("image_generation.completed" | "image_edit.completed") => {
                     use base64::{engine::general_purpose::STANDARD, Engine};
                     let png = STANDARD
@@ -279,7 +330,12 @@ pub fn image(args: &[String]) -> Result<(), String> {
                     }
                     return std::fs::write(output.ok_or(usage)?, png).map_err(|e| e.to_string());
                 }
-                Some("error") => return Err("image inference failed".into()),
+                Some("error") => {
+                    return Err(event["error"]["message"]
+                        .as_str()
+                        .unwrap_or("image inference failed")
+                        .to_owned())
+                }
                 _ => {}
             }
         }
@@ -739,6 +795,20 @@ async fn handle(
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
         }
+        (&Method::GET, path @ ("/metrics" | "/slots")) => {
+            let Some(bytes) = host.sample_child(path).await else {
+                return error_body(StatusCode::SERVICE_UNAVAILABLE, "no ready inference worker");
+            };
+            let content = if path == "/slots" {
+                "application/json"
+            } else {
+                "text/plain; version=0.0.4; charset=utf-8"
+            };
+            Response::builder()
+                .header("Content-Type", content)
+                .body(Full::new(bytes).boxed())
+                .unwrap()
+        }
         (&Method::GET, "/status" | "/v1/status") => {
             host.refresh_child_throughput().await;
             let mut status = host.health_body();
@@ -749,6 +819,15 @@ async fn handle(
             }
             status["active_backend"] = discovery["active_backend"].take();
             status["mesh_peers"] = host.attach_mesh(&mut status);
+            if let Some(mut sample) = host
+                .sample_child("/status")
+                .await
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            {
+                for field in ["elastic_memory", "tuned_width", "shadow_strict"] {
+                    status[field] = sample[field].take();
+                }
+            }
             json_response(StatusCode::OK, status)
         }
         (&Method::GET, "/props" | "/_local/status") => {
@@ -764,6 +843,18 @@ async fn handle(
                 return busy_response(messages);
             };
             audio(request, host).await
+        }
+        (&Method::GET, path) if path.starts_with("/v1/models/") => {
+            let id = &path["/v1/models/".len()..];
+            let mut catalog = host.models_body();
+            if let Some(row) = catalog["data"]
+                .as_array_mut()
+                .and_then(|rows| rows.iter_mut().find(|v| v["id"] == id))
+            {
+                json_response(StatusCode::OK, row.take())
+            } else {
+                error_body(StatusCode::NOT_FOUND, "unknown model")
+            }
         }
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
             let mut catalog = host.models_body();
@@ -2833,13 +2924,31 @@ impl Host {
         }
         for (id, route) in launches {
             let model = &cfg.models[id];
+            let mut worker_env = base_environment.clone();
+            let authorized = if model.image() {
+                worker_env.remove("OXE_MESH_DRAFTER");
+                worker_env.contains_key("OXE_MESH_CFG_PEER")
+            } else {
+                worker_env.remove("OXE_MESH_CFG_PEER");
+                worker_env
+                    .get("OXE_MESH_SERVE_DRAFT")
+                    .is_some_and(|s| s == "1")
+                    && worker_env.contains_key("OXE_MESH_DRAFTER")
+            };
+            if authorized {
+                if let Some(secret) = lookup("OXE_MESH_SECRET") {
+                    worker_env.insert("OXE_MESH_SECRET".into(), secret);
+                }
+            } else {
+                worker_env.remove("OXE_MESH_SECRET");
+            }
             let (model, endpoint, auth) = prepare_model(
                 id,
                 model,
                 image_bytes.get(id).copied(),
                 route,
                 &binary,
-                &base_environment,
+                &worker_env,
                 &run_dir,
                 cfg.startup_timeout_seconds,
             )?;
@@ -3674,6 +3783,16 @@ impl Host {
         });
     }
 
+    async fn sample_child(&self, path: &str) -> Option<Bytes> {
+        let (pid, endpoint) = self.throughput_endpoint()?;
+        let body = tokio::time::timeout(
+            Duration::from_millis(300),
+            Self::child_get(&endpoint, path, 128 << 10, None),
+        )
+        .await
+        .ok()??;
+        (self.throughput_endpoint()?.0 == pid).then_some(body)
+    }
     async fn refresh_child_throughput(&self) -> bool {
         tokio::time::timeout(Duration::from_millis(300), async {
             let _probe = self.throughput_probe.lock().await;
@@ -4245,6 +4364,9 @@ fn prepare_model(
     )
     .map_err(|error| format!("models.{id}: {error}"))?;
     let mut arguments: Vec<OsString> = model.arguments.iter().map(OsString::from).collect();
+    if !model.image() && !arguments.iter().any(|v| v == "--slots") {
+        arguments.push("--slots".into());
+    }
     admission::bind_context(&mut arguments, model.context_window)
         .map_err(|error| format!("models.{id}: {error}"))?;
     let port = free_port().map_err(|e| format!("models.{id}: {e}"))?;
@@ -4318,6 +4440,7 @@ fn prepare_model(
         ));
     }
     inject_npu_env_if_needed(
+        model.image(),
         &model.arguments,
         &mut child_environment,
         model::dflash::probe_npu_device,
@@ -4472,6 +4595,7 @@ fn fail(message: &str) -> ! {
 /// `DSP_LIBRARY_PATH`) for child processes configured with `--oxe-npu-prefill auto|device*`,
 /// strictly respecting any user override already present in `child_env`.
 fn inject_npu_env_if_needed(
+    image: bool,
     arguments: &[String],
     child_env: &mut BTreeMap<OsString, OsString>,
     probe: impl FnOnce() -> Option<model::dflash::NpuDeviceInfo>,
@@ -4484,7 +4608,7 @@ fn inject_npu_env_if_needed(
         npu_mode.as_deref(),
         Some("auto") | Some("device") | Some("device:w8") | Some("device:fp16")
     );
-    if !wants_device {
+    if !image && !wants_device {
         return;
     }
     if let Some(info) = probe() {
@@ -4831,9 +4955,13 @@ mod tests {
             })
         };
 
+        let mut image = BTreeMap::new();
+        inject_npu_env_if_needed(true, &[], &mut image, fake_info);
+        assert_eq!(image[std::ffi::OsStr::new("OXN_ATTENDED")], "1");
         // 1. `--oxe-npu-prefill auto` with NPU present injects defaults.
         let mut env = BTreeMap::new();
         inject_npu_env_if_needed(
+            false,
             &["--oxe-npu-prefill".into(), "auto".into()],
             &mut env,
             fake_info,
@@ -4865,6 +4993,7 @@ mod tests {
             OsString::from("/custom/dsp"),
         );
         inject_npu_env_if_needed(
+            false,
             &["--oxe-npu-prefill".into(), "auto".into()],
             &mut env_ov,
             fake_info,
@@ -4885,6 +5014,7 @@ mod tests {
         // 3. Missing NPU hardware -> clean CPU-only fallback (no env injected).
         let mut env_none = BTreeMap::new();
         inject_npu_env_if_needed(
+            false,
             &["--oxe-npu-prefill".into(), "auto".into()],
             &mut env_none,
             || None,
@@ -4893,7 +5023,12 @@ mod tests {
 
         // 4. CPU-only model args -> probe not needed, no env injected.
         let mut env_cpu = BTreeMap::new();
-        inject_npu_env_if_needed(&["--engine".into(), "oxe".into()], &mut env_cpu, fake_info);
+        inject_npu_env_if_needed(
+            false,
+            &["--engine".into(), "oxe".into()],
+            &mut env_cpu,
+            fake_info,
+        );
         assert!(env_cpu.is_empty());
     }
 
@@ -4945,6 +5080,30 @@ margin_bytes = 1
     }
 
     #[test]
+    fn mesh_secret_only_reaches_opted_in_draft_worker() {
+        for enabled in ["0", "1"] {
+            let host = super::Host::with_child_env(long_context_config(), None, |key| {
+                Some(
+                    match key {
+                        "OXE_MESH_SERVE_DRAFT" => enabled,
+                        "OXE_MESH_DRAFTER" | "OXE_MESH_CFG_PEER" => "127.0.0.1:7890",
+                        "OXE_MESH_SECRET" => "test-only",
+                        _ => return None,
+                    }
+                    .to_string(),
+                )
+            })
+            .unwrap();
+            let env = &host.models["demo"].config.environment;
+            assert_eq!(
+                env.contains_key(std::ffi::OsStr::new("OXE_MESH_SECRET")),
+                enabled == "1"
+            );
+            assert!(!env.contains_key(std::ffi::OsStr::new("OXE_MESH_CFG_PEER")));
+            assert!(!host.base_environment.contains_key("OXE_MESH_SECRET"));
+        }
+    }
+    #[test]
     fn documented_runtime_environment_survives_scrubbing() {
         let host = super::Host::with_child_env(long_context_config(), None, |key| {
             (key.starts_with("OX")
@@ -4967,7 +5126,7 @@ margin_bytes = 1
             assert_eq!(host.base_environment.get(key), Some(&value), "{key}");
             // The stub must not activate the Qwen-only pager. Admission
             // resolves this one switch separately for each model.
-            if key != "OXE_QWEN4_NVME_KV" {
+            if key != "OXE_QWEN4_NVME_KV" && key != "OXE_MESH_CFG_PEER" {
                 assert_eq!(
                     env.get(std::ffi::OsStr::new(key)).and_then(|v| v.to_str()),
                     Some(value.as_str()),
@@ -4994,8 +5153,6 @@ margin_bytes = 1
                         | "OXE_CHANNEL"
                         | "OXE_CLUSTER_GATE_URL"
                         | "OXE_MESH_SECRET"
-                        | "OXE_MESH_DRAFTER"
-                        | "OXE_MESH_CFG_PEER"
                         | "OXE_CLUSTER_IROH_KEY"
                         | "OXE_CLUSTER_IROH_LOCAL"
                         | "OXE_CLUSTER_JOIN_KEY_FILE"

@@ -1192,6 +1192,29 @@ impl Graph {
         }
         Ok(())
     }
+    /// Restrict the output grid before even the first projection. Keep text,
+    /// references and the original spatial phases. The context is job-local.
+    pub fn restrict_outputs(&self, ctx: &mut Context, active: &[bool]) -> Result<()> {
+        let stride = self.d / self.heads / 2;
+        let prefix = ctx.prefix.len() / self.d;
+        if ctx.d != self.d
+            || active.len() != ctx.outputs
+            || ctx.rope.len() != (prefix + ctx.outputs) * stride
+        {
+            return Err("invalid edit grid".into());
+        }
+        let mut kept = prefix;
+        for (i, &live) in active.iter().enumerate() {
+            if live {
+                let at = (prefix + i) * stride;
+                ctx.rope.copy_within(at..at + stride, kept * stride);
+                kept += 1;
+            }
+        }
+        ctx.rope.truncate(kept * stride);
+        ctx.outputs = kept - prefix;
+        Ok(())
+    }
     pub fn velocity(
         &self,
         w: &dyn Weights,

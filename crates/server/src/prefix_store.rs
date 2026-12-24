@@ -771,7 +771,7 @@ impl PrefixStore {
                 let _ = record_access(
                     &self.dir,
                     &self.identity,
-                    &mut self.entries.lock().unwrap(),
+                    &mut self.entries.lock().unwrap_or_else(|p| p.into_inner()),
                     &key,
                 );
                 Ok(Loaded {

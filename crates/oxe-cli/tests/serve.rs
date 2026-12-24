@@ -653,6 +653,7 @@ fn health_and_models_list_every_configured_model() {
     let rows = value["data"].as_array().unwrap();
     let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["other", "other:fast", "tiny", "tiny:fast"]);
+    assert_eq!(read_local(fixture.listen, "/v1/models/tiny:fast"), rows[3]);
     for row in rows {
         // `context_length` is the OpenRouter-style spelling clients like ox and Claude Code read;
         // without it they assume a 1M window. `context_window` and `max_output` stay as well.

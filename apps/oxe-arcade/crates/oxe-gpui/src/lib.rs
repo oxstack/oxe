@@ -330,6 +330,7 @@ fn reference_limit(model: &Json) -> usize {
 }
 #[derive(Default)]
 struct Studio {
+    preview: Option<Arc<Image>>,
     sources: Vec<Source>,
     mask: Option<std::path::PathBuf>,
     history: Vec<Arc<Image>>,
@@ -416,6 +417,7 @@ pub struct OxeArcadeView {
     page: Page,
     overlay: Option<Overlay>,
     mode: Mode,
+    cockpit: Option<client::Cockpit>,
     snapshot: Option<Snapshot>,
     advertise: Option<AdvertiseDraft>,
     status_revision: u64,
@@ -502,6 +504,7 @@ impl OxeArcadeView {
             shutdowns: Vec::new(),
             events: None,
             chat: Chat::default(),
+            cockpit: None,
             snapshot: None,
             advertise: None,
             status_revision: 0,
@@ -601,6 +604,37 @@ impl OxeArcadeView {
             }
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let Ok(url) = this.update(cx, |v, _| {
+                    (v.snapshot.is_some() && matches!(v.page, Page::Home | Page::Playground))
+                        .then(|| v.settings.endpoint.clone())
+                }) else {
+                    break;
+                };
+                let Some(url) = url else { continue };
+                let base = url.clone();
+                let data = cx
+                    .background_executor()
+                    .spawn(async move { client::cockpit(&base).ok() })
+                    .await;
+                if this
+                    .update(cx, |v, cx| {
+                        if v.settings.endpoint == url && v.cockpit != data {
+                            v.cockpit = data;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         view.refresh(cx);
         view
     }
@@ -679,6 +713,8 @@ impl OxeArcadeView {
         self.chat.request = None;
         self.busy = None;
         self.wave.clear();
+        self.studio_state.preview = None;
+        self.studio_state.progress = None;
         self.note = "Stopped".into();
     }
     fn supports_edit(&self) -> bool {
@@ -1043,6 +1079,8 @@ impl OxeArcadeView {
                 }
             }
             let _ = this.update(cx, |v, cx| {
+                v.studio_state.preview = None;
+                v.studio_state.progress = None;
                 v.busy = None;
                 v.chat.request = None;
                 v.wave.clear();
@@ -1144,7 +1182,7 @@ impl OxeArcadeView {
                     p.message = msg;
                     return;
                 }
-                if self.busy == Some("Generating") {
+                if self.busy == Some("Generating") && self.chat.empty_response() {
                     self.chat.turns.pop();
                     self.chat.retry = self
                         .chat
@@ -1194,8 +1232,12 @@ impl OxeArcadeView {
             }
             Event::Timings(t) => self.chat.timings = t,
             Event::Wave(samples) => self.wave = samples,
+            Event::Preview(png) => {
+                self.studio_state.preview = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+            }
             Event::Denoising(k, n) => self.studio_state.progress = Some((k, n)),
             Event::Image(png, summary, caption) => {
+                self.studio_state.preview = None;
                 self.studio_state.caption = caption;
                 self.studio_state.expanded = false;
                 self.studio_state.progress = None;
@@ -1335,7 +1377,7 @@ impl OxeArcadeView {
                 } else {
                     ASPECTS[self.aspect].into()
                 };
-                let mut body = json!({"model":route,"prompt":prompt,"size":size,"stream":true,"oxe_progress":true,"response_format":"b64_json","output_format":"png"});
+                let mut body = json!({"model":route,"prompt":prompt,"size":size,"stream":true,"partial_images":3,"oxe_progress":true,"response_format":"b64_json","output_format":"png"});
                 if self.supports_magic() {
                     body["magic_prompt"] = json!(MAGIC[self.studio_state.magic])
                 }

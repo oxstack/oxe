@@ -170,7 +170,7 @@ impl Job {
     }
     pub fn worker_body(&self) -> Vec<u8> {
         let mut request = json!({
-            "model":self.model,"prompt":self.prompt,"magic_prompt":"off",
+            "model":self.model,"prompt":self.prompt,"magic_prompt":"off","oxe_mesh_cfg":self.oxe_mesh_cfg,
             "stream":self.stream,"partial_images":self.partial_images,"oxe_progress":self.oxe_progress,"seed":self.seed,"n":self.n,"steps":self.steps,"size":self.size
         });
         if self.is_edit() {

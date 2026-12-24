@@ -191,7 +191,7 @@ impl Pipeline<'_> {
         let decoder_key = (Stamp::read(self.vae)?, "flux1", fast);
         let request_decoder = RequestDecoder::new(decoder_key.clone(), || load_decoder(self.vae));
         let observe = |i, z: &[f32]| {
-            job.step(i, sample.steps, || {
+            job.step(i, sample.steps, None, || {
                 let dec = request_decoder.preview(stages, cancel)?;
                 crate::declarative::decode_preview(dec, z, height, width, threads)
             })

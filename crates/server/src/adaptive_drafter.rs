@@ -32,7 +32,7 @@ impl Report {
         self.throttles += other.throttles;
     }
     pub fn publish(&self) {
-        if self.rounds > 0 {
+        if self.rounds > 0 && self.mode != "off" {
             TOTALS.lock().unwrap_or_else(|e| e.into_inner()).add(self);
         }
     }
@@ -72,12 +72,15 @@ impl Controller {
     }
 
     pub fn observe(&mut self, drafted: u64, used: usize, limit: usize) {
-        if drafted == 0 || self.report.mode == "off" {
+        if drafted == 0 {
             return;
         }
         let accepted = drafted.min(used as u64);
         self.report.rounds += 1;
         self.report.accepted += accepted;
+        if self.report.mode == "off" {
+            return;
+        }
         let sample = accepted as f64 / drafted as f64;
         let ewma = self
             .acceptance

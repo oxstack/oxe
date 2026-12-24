@@ -420,7 +420,9 @@ async fn answer<E: Engine>(
     if method == "GET" && path == "/metrics" {
         return Response::builder()
             .header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-            .body(RBody::Full(Some(Bytes::from(st.metrics.render()))))
+            .body(RBody::Full(Some(Bytes::from(
+                st.metrics.render_with_memory(&st.elastic_report.load()),
+            ))))
             .unwrap();
     }
     if method == "GET" && path == "/_control/v1/decisions" {

@@ -798,6 +798,7 @@ pub fn check(a: Agent, expected: Option<&Options>, live: bool) -> Result<Report>
 fn check_live(options: &Options) -> Result<()> {
     let addr = endpoint(&options.url)?;
     let client = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(3)))

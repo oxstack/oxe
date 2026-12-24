@@ -120,15 +120,15 @@ pub struct Config {
 }
 
 pub struct State<E: Engine> {
-    pub fitq2: Option<Arc<fitq::container_v2::Folder>>,
     pub(crate) metrics: crate::metrics::Metrics,
+    pub fitq2: Option<Arc<fitq::container_v2::Folder>>,
     pub prompt_cache: bool,
     pub cfg: Config,
     safetensors: bool,
     pub tok: Arc<Tokenizer>,
     pub tmpl: Option<ChatTemplate>,
     pub worker: Mutex<Worker<E>>,
-    elastic_report: crate::memory_governor::Report,
+    pub(crate) elastic_report: crate::memory_governor::Report,
     pub n_ctx: usize,
     pub n_vocab: usize,
     /// token ids that open a user message in the rendered prompt (ChatML `<|im_start|>user`;
@@ -331,8 +331,8 @@ impl<E: Engine> State<E> {
             }
         }
         Ok(State {
-            fitq2,
             metrics: crate::metrics::Metrics::new(worker.engine.kv_row_bytes()),
+            fitq2,
             prompt_cache: true,
             safetensors: std::path::Path::new(&cfg.model_path).is_dir(),
             diag,
@@ -1420,7 +1420,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
     match (method, path) {
         ("GET", "/metrics") => Reply::Json(
             200,
-            json!({"shadow_strict":crate::shadow_strict::status(),"elastic_memory":st.elastic_report.lock().unwrap_or_else(|e| e.into_inner()).clone()}),
+            json!({"shadow_strict":crate::shadow_strict::status(),"elastic_memory":st.elastic_report.load().as_ref().clone()}),
         ),
         ("GET", "/health") | ("GET", "/v1/health") | ("GET", "/v1/status") | ("GET", "/status") => {
             let quantum = st.fair.quantum();
@@ -1429,12 +1429,9 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if matches!(path, "/v1/status" | "/status") {
+                health["tuned_width"] = json!(crate::tune::installed_width());
                 health["shadow_strict"] = crate::shadow_strict::status();
-                health["elastic_memory"] = st
-                    .elastic_report
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                health["elastic_memory"] = st.elastic_report.load().as_ref().clone();
                 if let Some(fields) = health["throughput"]["silicon"].as_object().cloned() {
                     health.as_object_mut().unwrap().extend(fields);
                 }

@@ -389,3 +389,40 @@ fn redirect_is_a_tool_error() {
         "{reply}"
     );
 }
+
+#[test]
+fn local_bearer_preserves_http_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let key = tempfile::NamedTempFile::new().unwrap();
+    fs::write(key.path(), "test-token\n").unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let headers: Vec<_> = BufReader::new(&stream)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|s| !s.is_empty())
+            .collect();
+        assert!(headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case("authorization: bearer test-token")));
+        let body = r#"{"error":{"message":"busy, retry later"}}"#;
+        write!(stream,"HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    });
+    let mut child = mcp()
+        .env("OXE_API_KEY_FILE", key.path())
+        .args(["--endpoint", &url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oxe_list_models"}})
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    worker.join().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("busy, retry later"));
+}
