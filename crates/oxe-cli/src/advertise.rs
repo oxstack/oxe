@@ -221,20 +221,21 @@ fn snapshot(live: &LiveHost) -> Result<AdvertiseConfigResponse, String> {
         .map(|(id, m)| describe(id, m, &caps, installed))
         .collect::<Result<_, _>>()?;
     models.sort_by_key(|m| m.kind != "chat");
-    let recommended_client_model =
-        cfg.recommended_model
-            .or_else(|| host.recommended())
-            .filter(|alias| {
-                models.iter().any(|m| {
-                    m.advertised
-                        && m.kind == "chat"
-                        && ["strict", "fast"].iter().any(|&mode| {
-                            m.variants
-                                .get(mode)
-                                .is_some_and(|v| v.enabled && v.alias == *alias)
-                        })
+    let selectable = |alias: &String| {
+        models.iter().any(|m| {
+            m.advertised
+                && m.kind == "chat"
+                && ["strict", "fast"].iter().any(|&mode| {
+                    m.variants
+                        .get(mode)
+                        .is_some_and(|v| v.enabled && v.alias == *alias)
                 })
-            });
+        })
+    };
+    let recommended_client_model = cfg
+        .recommended_model
+        .filter(selectable)
+        .or_else(|| host.recommended().filter(selectable));
     Ok(AdvertiseConfigResponse {
         needs_reload: live.pending_reload.load(Ordering::Acquire),
         revision: models_cmd::revision(text.as_bytes()),
@@ -242,6 +243,36 @@ fn snapshot(live: &LiveHost) -> Result<AdvertiseConfigResponse, String> {
         models,
         recommended_client_model,
     })
+}
+
+#[test]
+fn legacy_turbo_default_falls_back_to_the_live_text_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.toml");
+    let file = std::env::current_exe().unwrap();
+    let text = format!(
+        r#"
+binary = {file:?}
+recommended_model = "demo:turbo"
+[models.demo]
+model = {file:?}
+arguments = ["--engine", "stub"]
+context_window = 4096
+max_output = 1024
+turbo_mode = true
+[models.demo.allocation_budget]
+kv_bytes_per_position = 1024
+scratch_bytes = 0
+mtp_state_bytes = 0
+margin_bytes = 1
+"#
+    );
+    std::fs::write(&path, &text).unwrap();
+    let host = Host::new(Config::parse(&path, &text).unwrap()).unwrap();
+    let expected = host.recommended();
+    assert_eq!(expected.as_deref(), Some("demo"));
+    let live = LiveHost::new(Arc::new(host));
+    assert_eq!(snapshot(&live).unwrap().recommended_client_model, expected);
 }
 
 #[test]

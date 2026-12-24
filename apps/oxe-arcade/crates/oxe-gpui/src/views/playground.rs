@@ -1,5 +1,28 @@
 use super::*;
 
+fn copy_text(turn: &Json) -> Option<&str> {
+    ["content", "reasoning_content"]
+        .into_iter()
+        .find_map(|key| turn[key].as_str().filter(|s| !s.is_empty()))
+}
+
+#[cfg(test)]
+#[test]
+fn copy_prefers_the_answer_and_preserves_reasoning_only_turns() {
+    assert_eq!(
+        copy_text(&json!({"content":"", "reasoning_content":""})),
+        None
+    );
+    assert_eq!(
+        copy_text(&json!({"content":"", "reasoning_content":"why"})),
+        Some("why")
+    );
+    assert_eq!(
+        copy_text(&json!({"content":"yes", "reasoning_content":"why"})),
+        Some("yes")
+    );
+}
+
 impl OxeArcadeView {
     pub(super) fn chat(&self, height: Pixels, cx: &Cx) -> Div {
         let p = self.p;
@@ -30,7 +53,7 @@ impl OxeArcadeView {
                                 if user { "YOU" } else { "OXA" },
                                 if user { p.muted } else { p.accent },
                             ))
-                            .child(
+                            .children(copy_text(turn).map(|_| {
                                 key_id(
                                     p,
                                     ("copy-turn", index),
@@ -38,11 +61,8 @@ impl OxeArcadeView {
                                     false,
                                     cx,
                                     move |v, _, cx| {
-                                        if let Some(text) = v
-                                            .chat
-                                            .turns
-                                            .get(index)
-                                            .and_then(|t| t["content"].as_str())
+                                        if let Some(text) =
+                                            v.chat.turns.get(index).and_then(copy_text)
                                         {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 text.to_owned(),
@@ -52,8 +72,8 @@ impl OxeArcadeView {
                                     },
                                 )
                                 .py_1()
-                                .text_size(px(12.)),
-                            ),
+                                .text_size(px(12.))
+                            })),
                     )
                     .children(
                         turn["reasoning_content"]

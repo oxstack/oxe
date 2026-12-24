@@ -194,7 +194,9 @@ fn linux_entry(item: Item, exe: &Path, addr: SocketAddr) -> Result<String> {
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"")
                 .replace('$', "\\$")
-                .replace('`', "\\`");
+                .replace('`', "\\`")
+                // Desktop Entry string unescaping runs before Exec argument unquoting.
+                .replace('\\', "\\\\");
             format!(
                 "# {MARK}\n[Desktop Entry]\nType=Application\nName=OXE Arcade\nExec=\"{escaped}\"\nTerminal=false\n"
             )
@@ -580,12 +582,11 @@ mod tests {
 }
 
 #[test]
-fn desktop_exec_escapes_special_characters_once() {
+fn desktop_exec_escapes_both_string_and_argument_layers() {
     let exe = Path::new(r#"/tmp/a"$`\b"#);
     let entry = linux_entry(Arcade, exe, "127.0.0.1:8090".parse().unwrap()).unwrap();
-    assert!(
-        entry
-            .lines()
-            .any(|line| line == r#"Exec="/tmp/a\"\$\`\\b""#)
+    assert_eq!(
+        entry.lines().find(|line| line.starts_with("Exec=")),
+        Some(r#"Exec="/tmp/a\\"\\$\\`\\\\b""#)
     );
 }

@@ -142,28 +142,26 @@ impl Drop for Engine {
         let Some(mut child) = self.0.take() else {
             return;
         };
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
-        }
-        let result = std::process::Command::new("/bin/kill")
-            .arg("-TERM")
-            .arg(child.id().to_string())
-            .status();
-        if result.is_ok_and(|s| s.success()) {
-            let deadline = Instant::now() + Duration::from_secs(2);
+        std::thread::spawn(move || {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            // Keep supervising even if the TERM command fails.
+            let _ = std::process::Command::new("/bin/kill")
+                .arg("-TERM")
+                .arg(child.id().to_string())
+                .status();
+            // Allow the supervisor its full eight seconds for NPU and image workers.
+            let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 if !matches!(child.try_wait(), Ok(None)) {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            // Even a killed child may be stuck in a kernel driver. Reap off the UI thread.
-            if child.kill().is_ok() {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-        }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
     }
 }
 
@@ -1380,7 +1378,7 @@ fn unresponsive_listener_gets_a_bounded_shutdown_grace() {
         time::{Duration, Instant},
     };
     let mut child = std::process::Command::new("/bin/sh")
-        .args(["-c", "trap '' TERM; echo ready; exec sleep 10"])
+        .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -1388,7 +1386,8 @@ fn unresponsive_listener_gets_a_bounded_shutdown_grace() {
     assert_eq!(lines.next().unwrap().unwrap(), "ready");
     let start = Instant::now();
     drop(Engine(Some(child)));
-    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert!(start.elapsed() < Duration::from_secs(2));
     assert!(lines.next().is_none());
-    assert!(start.elapsed() < Duration::from_secs(8));
+    assert!(start.elapsed() >= Duration::from_secs(10));
+    assert!(start.elapsed() < Duration::from_secs(20));
 }
