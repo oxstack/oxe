@@ -126,8 +126,37 @@ fn line(reader: &mut impl BufRead) -> Result<Option<String>, String> {
     Ok((n != 0).then_some(buf))
 }
 
+fn is_loopback_endpoint(base: &str) -> bool {
+    let rest = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .unwrap_or(base);
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.is_empty() {
+        return false;
+    }
+    if let Ok(addr) = authority.parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn chat(base: &str, model: &str, prompt: Option<String>) -> Result<(), String> {
-    let keys = oxe_supervisor::client_auth::load_keys(None, "oxe run")?;
+    let keys = if is_loopback_endpoint(base) {
+        oxe_supervisor::client_auth::load_keys(None, "oxe run")?
+    } else {
+        Vec::new()
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(std::time::Duration::from_secs(10)))
         .timeout_per_read(Some(std::time::Duration::from_secs(300)))
