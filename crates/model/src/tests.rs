@@ -4791,3 +4791,190 @@ fn fixed_work_decode_dispatch_budget() {
         "eight decode steps used {episodes} barrier episodes"
     );
 }
+
+#[test]
+#[cfg_attr(not(target_arch = "aarch64"), ignore = "requires ARM kernels")]
+fn wave7_teacher_replay() -> Result<(), Box<dyn std::error::Error>> {
+    use oxe_speculator::oxs2::{distill, project, Model, Trace, WIDTH};
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("teacher.gguf");
+    transformer_layers("llama", true, false, false, 12).write(&path);
+    let digest = Sha256::digest(std::fs::read(&path)?).into();
+    let loaded = crate::load::open(
+        &path,
+        1,
+        128,
+        &LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            ..Default::default()
+        },
+    )?;
+    let pool = sched::Pool::new(&[0], Duration::from_micros(50))?;
+    let build = || {
+        Engine::new(
+            &loaded.plan,
+            &loaded.ws,
+            EngineConfig {
+                n_ctx: 128,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+        )
+    };
+    let plain = build()?;
+    let mut engine = build()?;
+    engine.set_hidden_tap(&[8, 10]);
+    let mut taps = [[[0; WIDTH]; 2]; 4];
+    let mut rows = Vec::new();
+    for token in 3..11 {
+        assert_eq!(plain.step(&pool, token), engine.step(&pool, token));
+        assert!(plain
+            .logits()
+            .iter()
+            .zip(engine.logits())
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let row = engine.tapped_lane(0);
+        let (a, b) = row.split_at(row.len() / 2);
+        taps.rotate_left(1);
+        taps[3] = [project(a), project(b)];
+        rows.push(Trace {
+            taps,
+            logits: engine.logits().to_vec(),
+            start: token == 3,
+        });
+    }
+    let bytes = distill(digest, &rows, 4)?;
+    let model = Model::load(&bytes, &digest)?;
+    assert_eq!(model.vocab_size(), 64);
+    assert!(model.horizons(&taps)?.iter().all(|&id| id < 64));
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn mixed_quant_native_gguf() {
+    use kernels_sys::{forge, gemm_raw, gemv, gemv_lanes_raw, interleave_rows4_raw};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.gguf");
+    let mut writer = GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    writer.str("general.architecture", "fixture");
+    for id in [10, 11, 12, 14, 16, 17, 18, 19, 21, 22] {
+        writer.tensor(
+            &format!("blk.{id}.ffn_up.weight"),
+            &[512, 16],
+            GgmlType(id),
+            id as u64,
+        );
+    }
+    writer.write(&path);
+    let g = gguf::Gguf::open(&path).unwrap();
+    let misses = forge::forge_fallbacks();
+    assert_eq!(g.header.tensors.len(), 10);
+    for t in &g.header.tensors {
+        let q = crate::desc::qtype(t.ty).unwrap();
+        let data = g.tensor_data(t);
+        let mut w = vec![0; data.len()];
+        kernels_sys::repack(q, data, &mut w, 16, 512);
+        let mut a = vec![vec![0; q.act().bytes(512)]; 4];
+        let mut gold = [[0f32; 16]; 4];
+        for (i, row) in a.iter_mut().enumerate() {
+            let x: [f32; 512] = std::array::from_fn(|j| ((i * 37 + j * 11) % 71) as f32 - 35.);
+            quantize_act(q.act(), &x, row);
+            gemv(q, 512, &mut gold[i], &w, row);
+            assert!(gold[i].iter().all(|x| x.is_finite()));
+            assert!(gold[i].iter().any(|&x| x != 0.));
+            if q.row_major() {
+                let mut decoded = [0.; 512];
+                kernels_sys::dequantize_row(q, data, &mut decoded);
+                let mut sum = 0.;
+                for (x, b) in decoded
+                    .as_chunks::<256>()
+                    .0
+                    .iter()
+                    .zip(row.as_chunks::<292>().0)
+                {
+                    let scale = f32::from_le_bytes(b[..4].try_into().unwrap()) as f64;
+                    for (&v, &y) in x.iter().zip(&b[4..260]) {
+                        sum += v as f64 * scale * y as i8 as f64;
+                    }
+                }
+                assert!(
+                    (gold[i][0] as f64 - sum).abs() < 0.001 * sum.abs().max(1.),
+                    "{q:?}"
+                );
+            }
+        }
+        let mut out = [[0f32; 16]; 4];
+        let acts: [_; 4] = std::array::from_fn(|i| a[i].as_ptr());
+        let dst = out.each_mut().map(|r| r.as_mut_ptr());
+        // SAFETY: four distinct full outputs, four Q8_K rows and two complete weight panels.
+        assert!(unsafe { gemv_lanes_raw(q, 512, &dst, w.as_ptr(), &acts, 16) });
+        assert_eq!(
+            gold.map(|r| r.map(f32::to_bits)),
+            out.map(|r| r.map(f32::to_bits))
+        );
+        if q.row_major() {
+            let mut inter = vec![0; 4 * a[0].len()];
+            out.fill([f32::NAN; 16]);
+            // SAFETY: exactly four complete rows, interleaved into an equally sized
+            // buffer, and the contiguous destination spans 4*16 elements.
+            unsafe {
+                interleave_rows4_raw(q.act(), &acts, inter.as_mut_ptr(), 512);
+                gemm_raw(
+                    q,
+                    512,
+                    out.as_mut_ptr().cast(),
+                    16,
+                    w.as_ptr(),
+                    inter.as_ptr(),
+                    4,
+                    16,
+                );
+            }
+            assert_eq!(
+                gold.map(|r| r.map(f32::to_bits)),
+                out.map(|r| r.map(f32::to_bits))
+            );
+        }
+    }
+    assert_eq!(forge::forge_fallbacks(), misses);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn mixed_quant_native_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.gguf");
+    let mut model = mini_writer(false, 512, 2, 256);
+    let mut formats = [11, 14, 10, 16, 17, 18, 19, 21, 22, 12].into_iter().cycle();
+    for (i, (name, shape, ty, data)) in model.tensors.iter_mut().enumerate() {
+        if !name.ends_with("_exps.weight") && name != "token_embd.weight" && name != "output.weight"
+        {
+            continue;
+        }
+        *ty = GgmlType(formats.next().unwrap());
+        let q = crate::desc::qtype(*ty).unwrap();
+        *data = rng_bytes(
+            shape.iter().product::<u64>() as usize / 256 * q.block_bytes(),
+            i as u64 + 1,
+        );
+        fix_scales(q, data);
+    }
+    model.write(&path);
+    let mut opt = mini_opts(dir.path());
+    opt.sha_from_env = false;
+    let (ids, rows, _) = run_mini(&path, &opt, 1, 4);
+    let (again, replay, _) = run_mini(&path, &opt, 2, 4);
+    assert_eq!(ids, again);
+    for (a, b) in rows.iter().zip(&replay) {
+        assert!(a.iter().all(|v| v.is_finite()));
+        assert!(same_bits(a, b));
+    }
+}

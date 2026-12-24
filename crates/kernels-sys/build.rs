@@ -106,6 +106,7 @@ fn main() {
     c1.include(&vendor)
         .include(&generated)
         .file(csrc.join("oxe_quants.c"))
+        .file(csrc.join("oxe_mixed.c"))
         .file(csrc.join("oxe_cohort_kv.c"))
         .file(csrc.join("oxe_exact_delta.c"))
         .flag("-std=gnu11")

@@ -1,6 +1,6 @@
 //! Advisory only. No candidate from this sidecar enters target acceptance.
 use super::Core;
-use oxe_speculator::oxs2::{OwnedModel, Taps, LIMIT, WIDTH};
+use oxe_speculator::oxs2::{project, OwnedModel, Taps, LIMIT, WIDTH};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 // Two 32-bit counts per batch. Only aggregate accuracy crosses threads.
@@ -169,19 +169,14 @@ impl Live {
                     return;
                 }
             }
+            if self.model.is_compact() {
+                return;
+            }
             for (i, ids) in y.experts.iter().enumerate() {
                 eng.prefetch_forecast(i + 1, ids)
             }
         }
     }
-}
-fn project(x: &[f32]) -> [i8; WIDTH] {
-    let mut row = [0f32; WIDTH];
-    for (i, &v) in x.iter().enumerate() {
-        row[i % WIDTH] += v;
-    }
-    let peak = row.iter().fold(f32::MIN_POSITIVE, |s, v| s.max(v.abs()));
-    row.map(|v| (v / peak * 127.).round() as i8)
 }
 #[test]
 fn projection() {

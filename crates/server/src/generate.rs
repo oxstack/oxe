@@ -493,6 +493,9 @@ impl From<EngineError> for GenError {
 
 /// Owns the engine and its prefix cache; one generation at a time.
 pub struct Worker<E: Engine> {
+    pub(crate) elastic_report: crate::memory_governor::Report,
+    pub(crate) elastic_mode: &'static str,
+    shadow: crate::shadow_strict::Monitor,
     pub(crate) adaptive_mode: &'static str,
     pub engine: E,
     pub cache: PrefixCache<E::Snapshot>,
@@ -1326,7 +1329,11 @@ impl<E: Engine> Worker<E> {
         let turns = 4.min(max_snapshots.saturating_sub(4));
         let mut cache = PrefixCache::new(max_snapshots);
         cache.max_turn = turns;
+        let elastic_mode = crate::adaptive_drafter::mode("OXE_ELASTIC_MEM");
         Worker {
+            elastic_report: crate::memory_governor::report(elastic_mode),
+            elastic_mode,
+            shadow: crate::shadow_strict::Monitor::new(),
             adaptive_mode: crate::adaptive_drafter::mode("OXE_ADAPTIVE_DRAFTER"),
             engine,
             cache,
@@ -2104,6 +2111,7 @@ impl<E: Engine> Worker<E> {
             hint: hint.map(crate::state_store::hint_hash).or(old_hint),
             owners,
             created: prev.as_ref().map_or(now, |m| m.created),
+            access_seq: 0,
             atime: now,
             n_tokens: n,
             blocks: self.live_blocks.clone(),
@@ -2355,6 +2363,7 @@ impl<E: Engine> Worker<E> {
             hint: hint.map(crate::state_store::hint_hash).or(old_hint),
             owners,
             created: prev.as_ref().map_or(now, |m| m.created),
+            access_seq: 0,
             atime: now,
             n_tokens: n,
             blocks: live,
@@ -2948,7 +2957,7 @@ impl<E: Engine> Worker<E> {
     }
 
     /// Write parked sessions evicted from RAM to the session cache.
-    fn spill_sessions(&mut self) {
+    pub(crate) fn spill_sessions(&mut self) {
         let out = std::mem::take(&mut self.cache.spilled);
         if !self.legacy_writes || self.engine.state_id().is_none() {
             return; // store-depth: the state store holds them (the park write put them there)
@@ -4023,7 +4032,7 @@ impl<E: Engine> Worker<E> {
         let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         self.cache
             .prepare_mode(&mut self.engine, FastMode::Strict)?;
-        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.admit_elastic(prompt.len(), p.n_predict)?;
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);
         self.engine.set_sam_scope(None);
@@ -4113,6 +4122,70 @@ impl<E: Engine> Worker<E> {
         p: &GenParams,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<GenResult, GenError> {
+        let n_ctx = self.engine.n_ctx();
+        // Use the normal ephemeral lifecycle for both probes. No partial
+        // output, cache writes or request sampler state cross this boundary.
+        if p.fast_mode.is_fast() && !prompt.is_empty() && !p.verify && !p.exactness {
+            if !self.shadow.stopped
+                && self.cache.tokens.is_empty()
+                && p.sampling.temperature == 0.
+                && self.trace_logits.is_none()
+                && self.engine.n_vocab() <= 262144
+                && prompt.len() <= 128
+                && prompt.len() + 4 < n_ctx
+                && !p.cancelled()
+                && self.shadow.due()
+            {
+                let mut probe = |mode: FastMode| {
+                    let mut q = GenParams {
+                        fast_mode: mode,
+                        n_predict: 4,
+                        n_probs: 1,
+                        ephemeral: true,
+                        cache_prompt: false,
+                        spec_depth: if mode.is_fast() {
+                            p.spec_depth
+                        } else {
+                            Some(0)
+                        },
+                        cancel: p.cancel.clone(),
+                        ..Default::default()
+                    };
+                    q.sampling.temperature = 0.;
+                    self.trace_logits = Some(Vec::new());
+                    let result = self.generate_once(tok, prompt, &q, &mut |_| true);
+                    let rows = self.trace_logits.take().unwrap_or_default();
+                    result.map(|r| crate::shadow_strict::Probe {
+                        tokens: r.tokens,
+                        rows,
+                        ms: r.timings.predicted_ms,
+                    })
+                };
+                let pair = probe(FastMode::Strict).and_then(|a| probe(p.fast_mode).map(|b| (a, b)));
+
+                if let Ok((a, b)) = pair {
+                    self.shadow.observe(&a, &b);
+                } else if !p.cancelled() {
+                    self.shadow.stopped = true;
+                }
+            }
+            if self.shadow.stopped {
+                let strict = GenParams {
+                    fast_mode: FastMode::Strict,
+                    ..p.clone()
+                };
+                return self.generate_once(tok, prompt, &strict, on_partial);
+            }
+        }
+        self.generate_once(tok, prompt, p, on_partial)
+    }
+    fn generate_once(
+        &mut self,
+        tok: &Tokenizer,
+        prompt: &[Token],
+        p: &GenParams,
+        on_partial: &mut dyn FnMut(Partial) -> bool,
+    ) -> Result<GenResult, GenError> {
         let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let n_ctx = self.engine.n_ctx();
         if prompt.is_empty() {
@@ -4124,7 +4197,7 @@ impl<E: Engine> Worker<E> {
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
         self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
-        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.admit_elastic(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
@@ -4229,7 +4302,7 @@ impl<E: Engine> Worker<E> {
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
         self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
-        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.admit_elastic(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);
@@ -5630,9 +5703,9 @@ impl<E: Engine> Worker<E> {
                             }
                         }
                     }
-                    if let Some(ev) = &run.ev {
+                    if let Some(ev) = &mut run.ev {
                         if depth > 0 {
-                            depth = ev.choose(depth, self.engine.n_past());
+                            depth = ev.priced(depth, self.engine.n_past(), &self.engine);
                         }
                     }
                     depth = depth.min(self.engine.spec_budget(p.n_predict, run.n_decoded));
@@ -5757,14 +5830,15 @@ impl<E: Engine> Worker<E> {
                             run.dg.engine(lap(&mut run.tk), run.n_decoded);
                         }
                     } else {
-                        let spec = if run.spec_ok && popped.is_none() && depth > 0 {
-                            let measurement = run.ev.as_ref().map(|_| {
-                                (
-                                    self.engine.n_past(),
-                                    self.engine.neural_copy_rounds(),
-                                    Instant::now(),
-                                )
-                            });
+                        let proposing = run.spec_ok && popped.is_none() && depth > 0;
+                        let measurement = run.ev.as_ref().filter(|_| proposing).map(|_| {
+                            (
+                                self.engine.n_past(),
+                                self.engine.neural_copy_rounds(),
+                                Instant::now(),
+                            )
+                        });
+                        let spec = if proposing {
                             let copy_before = if run.fast && p.fast_mode.is_fast() {
                                 self.engine.neural_copy_rounds()
                             } else {
@@ -5920,6 +5994,7 @@ impl<E: Engine> Worker<E> {
                         } else {
                             None
                         };
+                        let plain = (run.ev.is_some() && spec.is_none()).then(Instant::now);
                         match spec {
                             Some((extra, rows)) => {
                                 let mut rows = rows.into_iter();
@@ -5981,6 +6056,21 @@ impl<E: Engine> Worker<E> {
                                 if diag {
                                     run.dg.copy_ms += lap(&mut run.tk);
                                 }
+                            }
+                        }
+                        if let (Some(ev), Some(start)) = (&mut run.ev, plain) {
+                            ev.plain(start.elapsed().as_secs_f64() * 1000.);
+                            // A driver that declined to propose still consumed
+                            // time. Charge it to the requested width as well.
+                            if let Some((past, before, begin)) = measurement {
+                                ev.observe(
+                                    past,
+                                    before != self.engine.neural_copy_rounds(),
+                                    depth,
+                                    0,
+                                    0,
+                                    begin.elapsed().as_secs_f64() * 1000.,
+                                );
                             }
                         }
                     }
@@ -6868,6 +6958,35 @@ mod v055_ttft_tests {
         assert_eq!(w.engine.n_past(), w.cache.tokens.len());
     }
 
+    #[test]
+    fn shadow_strict_worker_isolation() {
+        let tok = synth_tokenizer();
+        let mut w = Worker::new(
+            StubEngine::new(4096, tok.n_vocab(), tok.eos.unwrap(), vec![10, 11, 12, 13]),
+            4,
+        );
+        w.shadow.mode = "on";
+        let mut p = greedy();
+        p.fast_mode = FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless());
+        let mut emitted = Vec::new();
+        let result = w
+            .generate(&tok, &[20, 21], &p, &mut |part| {
+                emitted.push(part.token);
+                true
+            })
+            .unwrap();
+        assert_eq!(result.tokens, vec![10, 11, 12, 13]);
+        assert!(emitted.len() <= 4);
+        assert!(w.trace_logits.is_none());
+        assert_eq!(w.engine.fast_mode, FastMode::Strict);
+        assert!(w.engine.decode_fast_modes.len() >= 9);
+        w.shadow.stopped = true;
+        let n = w.engine.decode_fast_modes.len();
+        w.generate(&tok, &[22, 23], &p, &mut |_| true).unwrap();
+        assert!(w.engine.decode_fast_modes[n..]
+            .iter()
+            .all(|m| *m == FastMode::Strict));
+    }
     #[test]
     fn agent_boundary_survives_short_tool_hops_and_repeated_edits() {
         assert_eq!(

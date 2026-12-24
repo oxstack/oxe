@@ -220,6 +220,12 @@ pub struct PrefixHit {
 }
 
 pub trait Engine: Send + 'static {
+    fn attach_fitq2(
+        &mut self,
+        _folder: std::sync::Arc<fitq::container_v2::Folder>,
+    ) -> std::result::Result<(), String> {
+        Err("FITQ2 GGUF overlay unsupported by selected engine".into())
+    }
     /// Opaque saved state at one position (recurrent state + position; KV is kept in place).
     type Snapshot: Send + 'static;
 
@@ -481,6 +487,18 @@ pub trait Engine: Send + 'static {
         drop(old);
         self.snapshot()
     }
+    fn elastic_growth(&self, rows: usize) -> usize {
+        rows.saturating_mul(self.kv_row_bytes())
+    }
+    fn elastic_peer_bytes(&self) -> usize {
+        self.n_ctx().saturating_mul(self.kv_row_bytes())
+    }
+    fn elastic_active(&self) -> usize {
+        self.state_size_hint()
+    }
+    fn elastic_slabs(&mut self, _allowance: Option<usize>) -> usize {
+        0
+    }
     /// Bytes [`Engine::save_state`] will write (capacity hint; 0 = unknown).
     fn state_size_hint(&self) -> usize {
         0
@@ -636,6 +654,11 @@ pub trait Engine: Send + 'static {
     /// caller's business: it simply does not call `decode_spec` (the MTP state stays in sync
     /// through `decode`).
     fn spec_set_depth(&mut self, _depth: usize) {}
+    /// Incremental verification milliseconds above one target token.
+    fn spec_marginal_ms(&self, depth: usize) -> f64 {
+        let _ = depth;
+        0.
+    }
     /// Cumulative seconds in draft and target verification.
     fn spec_times(&self) -> (f64, f64) {
         (0., 0.)

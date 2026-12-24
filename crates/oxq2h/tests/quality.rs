@@ -325,3 +325,11 @@ fn cpm31_native_panel() {
         );
     }
 }
+
+#[test]
+fn routed_gate_checks_worst_row() {
+    let native = [1., -1., 2., -2.];
+    assert_eq!(oxq2h::layer_kl(&native, &native, 2).unwrap(), 0.);
+    assert!(oxq2h::layer_kl(&native, &[1., -1., -2., 2.], 2).unwrap() > 0.01);
+    assert!(oxq2h::layer_kl(&native, &[f32::NAN; 4], 2).is_err());
+}

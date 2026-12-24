@@ -932,6 +932,7 @@ impl Drop for ThpBytes {
 
 /// Dense matrix weight stored either as repacked `Q8_0_4x8` / `Q4_K_8x8` (2 MiB THP-backed) or BF16.
 enum DsparkWeight {
+    Fq(fitq::pack::Packed),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     Paired {
         panel: kernels_sys::ordered::Bfloat,
@@ -972,6 +973,7 @@ impl DsparkWeight {
     #[inline]
     fn k(&self) -> usize {
         match self {
+            Self::Fq(p) => p.k,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Paired { k, .. } => *k,
             #[cfg(target_os = "linux")]
@@ -983,6 +985,7 @@ impl DsparkWeight {
     #[inline]
     fn act_type(&self) -> Option<ActType> {
         match self {
+            Self::Fq(_) => None,
             #[cfg(target_os = "linux")]
             Self::Ane { cpu, .. } => cpu.act_type(),
             DsparkWeight::Packed { ty, .. } => Some(ty.act()),
@@ -994,6 +997,7 @@ impl DsparkWeight {
 
     fn bytes(&self) -> usize {
         match self {
+            Self::Fq(p) => p.streams.len() + p.scales.len() * 4,
             #[cfg(target_os = "linux")]
             Self::Ane {
                 cpu, projection, ..
@@ -2411,7 +2415,13 @@ impl DsparkModel {
             .map(|name| tensor(name))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let nth = load_threads.clamp(1, dense_tis.len().max(1));
+        // FITQ already parallelizes row stripes. Only expand one matrix
+        // at a time to bound transient FP32 memory during draft loading.
+        let nth = if fq_draft_enabled() {
+            1
+        } else {
+            load_threads.clamp(1, dense_tis.len().max(1))
+        };
         let mut dense_out: Vec<Option<Result<DsparkWeight, String>>> =
             (0..dense_tis.len()).map(|_| None).collect();
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -13275,6 +13285,59 @@ unsafe fn matmul_dspark_in_job(
             }
             (r0, r1)
         }
+        DsparkWeight::Fq(p) => {
+            use fitq::{activation::Activation128, cpu::Backend};
+            let tiles = p.scales.len() / 16;
+            let r0 = tid * tiles / nth * 16;
+            let r1 = (tid + 1) * tiles / nth * 16;
+            if r0 == r1 {
+                return (r0, r1);
+            }
+            // Reuse one worker-local activation batch and a bounded output
+            // strip. The native kernel scans each strip once for up to 16 tokens.
+            thread_local! {
+                static SCRATCH:std::cell::RefCell<(Vec<Activation128>,Vec<f32>)>=Default::default();
+            }
+            static SIGNS: [u8; 8192] = [0; 8192];
+            SCRATCH.with_borrow_mut(|(a, y)| {
+                for first in (0..m).step_by(16) {
+                    let count = (m - first).min(16);
+                    a.resize(
+                        count * (p.k / 128),
+                        Activation128 {
+                            q: [0; 128],
+                            scale: 1.,
+                            sum: 0,
+                        },
+                    );
+                    // SAFETY: the job publishes m contiguous K-wide inputs.
+                    let x = std::slice::from_raw_parts(x_ptr.add(first * p.k), count * p.k);
+                    let valid =
+                        Activation128::prepare_rows(x, p.k, Some(&SIGNS[..p.k / 8]), a).is_ok();
+                    for start in (r0..r1).step_by(2048) {
+                        let width = (r1 - start).min(2048);
+                        y.resize(count * width, 0.);
+                        if !valid
+                            || p.projection()
+                                .project_range(start, width, a, y, Backend::Auto)
+                                .is_err()
+                        {
+                            y.fill(0.);
+                        }
+                        for (t, row) in y.chunks_exact(width).enumerate() {
+                            // SAFETY: tile boundaries partition the caller's
+                            // destination columns. No other worker writes them.
+                            std::slice::from_raw_parts_mut(
+                                out_ptr.add((first + t) * out_stride + col_off + start),
+                                width,
+                            )
+                            .copy_from_slice(row);
+                        }
+                    }
+                }
+            });
+            (r0, r1)
+        }
         DsparkWeight::Bf16 { data, k, rows } => {
             let r0 = tid * (*rows) / nth;
             let r1 = (tid + 1) * (*rows) / nth;
@@ -14842,6 +14905,17 @@ fn compute_bf16_row_norms(w: &[u16], rows: usize, rank: usize, nth: usize) -> Bo
     norms
 }
 
+fn fq_draft_enabled() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("dotprod")
+            && std::env::var("OXE_DRAFT_QUANT").as_deref() == Ok("fq3p5")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
 fn load_dense_weight(
     g: &Gguf,
     ti: &TensorInfo,
@@ -14881,6 +14955,47 @@ fn load_cpu_weight(g: &Gguf, ti: &TensorInfo, quant: DsparkQuant) -> Result<Dspa
     let rows = ti.shape[1] as usize;
     let src = g.tensor_data(ti);
 
+    if fq_draft_enabled()
+        && ti.name.starts_with("blk.")
+        && rows > 0
+        && rows.is_multiple_of(16)
+        && k > 0
+        && k.is_multiple_of(128)
+        && k <= 65536
+        && k.checked_mul(rows).is_some_and(|n| n <= 1 << 26)
+        && (matches!(ti.ty, GgmlType(30) | GgmlType::F32)
+            || qtype(ti.ty).is_some_and(|q| k.is_multiple_of(q.qk())))
+    {
+        let weights = if let Some(q) = qtype(ti.ty) {
+            let rb = q.row_bytes(k);
+            if src.len() != rb * rows {
+                return Err("draft tensor length".into());
+            }
+            let mut w = vec![0.; rows * k];
+            for (input, output) in src.chunks_exact(rb).zip(w.chunks_exact_mut(k)) {
+                kernels_sys::dequantize_row(q, input, output);
+            }
+            w
+        } else if ti.ty == GgmlType::F32 {
+            src.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_le_bytes(*v))
+                .collect()
+        } else {
+            src.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| bf16_to_f32_scalar(u16::from_le_bytes(*v)))
+                .collect()
+        };
+        if weights.len() != k * rows {
+            return Err("draft tensor shape".into());
+        }
+        return fitq::pack::encode(&weights, k, fitq::code::CodeId::Fq3p5, None)
+            .map(DsparkWeight::Fq)
+            .map_err(|e| e.to_string());
+    }
     if let Some(q) = qtype(ti.ty) {
         if rows % q.nr() == 0 && k % q.qk() == 0 {
             let mut packed = ThpBytes::zeroed(rows * q.row_bytes(k));
@@ -15001,7 +15116,7 @@ fn load_dense_weight_par(
     if oxe_ane::enabled() {
         return load_dense_weight(g, ti, quant);
     }
-    if nth <= 1 || ti.shape.len() != 2 {
+    if fq_draft_enabled() || nth <= 1 || ti.shape.len() != 2 {
         return load_dense_weight(g, ti, quant);
     }
     let k = ti.shape[0] as usize;
@@ -26774,6 +26889,74 @@ mod tests {
         assert!(cm.calibration_factor_for(true, false) < 0.95);
     }
 
+    #[test]
+    fn fq3p5_strict_walk() {
+        use fitq::{code::CodeId, reference, rotation};
+        let mut seed = 42u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32) as f32 / 2147483648.
+        };
+        let target: Vec<_> = (0..2048).map(|_| random()).collect();
+        let id = CodeId::Fq3p5;
+        let p = fitq::pack::encode(&target, 128, id, None).unwrap();
+        let mut draft = vec![0f64; target.len()];
+        for (j, tile) in p.streams.chunks_exact(id.spec().tile_bytes).enumerate() {
+            for (i, q) in reference::decode(id, tile, 256)
+                .unwrap()
+                .into_iter()
+                .enumerate()
+            {
+                draft[i / 16 * 128 + j * 16 + i % 16] =
+                    reference::weight(id, q, id.spec().unit, p.scales[i / 16]) as f64;
+            }
+        }
+        rotation::unrotate(&mut draft, 128, (128, &[0; 16]), (1, &[])).unwrap();
+        let draft: Vec<_> = draft.into_iter().map(|v| v as f32).collect();
+        let mut tree = DsparkTreeDraft::root_only(1);
+        tree.len = 2;
+        tree.parents[1] = 0;
+        let mut rejected = 0;
+        for _ in 0..128 {
+            let x: [f32; 128] = std::array::from_fn(|_| random());
+            let logits = |w: &[f32]| {
+                w.as_chunks::<128>()
+                    .0
+                    .iter()
+                    .map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum::<f32>())
+                    .collect::<Vec<_>>()
+            };
+            let winner = |y: &[f32]| {
+                y.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0 as u32
+            };
+            let plain = logits(&target);
+            tree.tokens[1] = winner(&logits(&draft));
+            let verified = logits(&target);
+            assert!(verified
+                .iter()
+                .zip(&plain)
+                .all(|(v, p)| v.to_bits() == p.to_bits()));
+            let mut emitted = vec![];
+            tree.walk_path(
+                &[winner(&verified), 7],
+                &mut [0; MAX_LANES],
+                &mut emitted,
+                None,
+            );
+            rejected += usize::from(tree.tokens[1] != winner(&plain));
+            assert_eq!(emitted[0], winner(&plain));
+            assert_eq!(
+                emitted.len(),
+                if tree.tokens[1] == emitted[0] { 2 } else { 1 }
+            );
+        }
+        assert!((1..128).contains(&rejected));
+        eprintln!("strict proposals=128 rejected={rejected}");
+    }
     #[test]
     fn v0511_q2k_draft_lm_head_accuracy_bytes_and_strict_parity() {
         // Verify Q2_K draft LM head quantizer + NEON SDOT/scalar matvec accuracy & 1.71x byte reduction vs Q4_K.

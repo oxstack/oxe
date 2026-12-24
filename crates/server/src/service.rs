@@ -120,6 +120,7 @@ pub struct Config {
 }
 
 pub struct State<E: Engine> {
+    pub fitq2: Option<Arc<fitq::container_v2::Folder>>,
     pub(crate) metrics: crate::metrics::Metrics,
     pub prompt_cache: bool,
     pub cfg: Config,
@@ -127,6 +128,7 @@ pub struct State<E: Engine> {
     pub tok: Arc<Tokenizer>,
     pub tmpl: Option<ChatTemplate>,
     pub worker: Mutex<Worker<E>>,
+    elastic_report: crate::memory_governor::Report,
     pub n_ctx: usize,
     pub n_vocab: usize,
     /// token ids that open a user message in the rendered prompt (ChatML `<|im_start|>user`;
@@ -307,7 +309,29 @@ impl<E: Engine> State<E> {
         } else if batch.handles_engine::<E>() && batch.is_explicit() && !fair.is_explicit() {
             fair.set_quantum_ms(0);
         }
+        let mode = std::env::var("OXE_FITQ2").unwrap_or_else(|_| "off".into());
+        let mut fitq2 = crate::fitq_sidecar::discover(cfg.model_path.as_ref(), &mode)
+            .map_err(|e| e.to_string())?;
+        if mode == "auto"
+            && std::env::var("OXE_AUTO_TUNE").as_deref() == Ok("auto")
+            && fitq2.as_ref().is_some_and(|f| {
+                !model::tune::overlay_eligible(cfg.model_path.as_ref(), f).unwrap_or(false)
+            })
+        {
+            fitq2 = None;
+        }
+        if let Some(folder) = &fitq2 {
+            if let Err(err) = worker.engine.attach_fitq2(folder.clone()) {
+                if mode.trim().eq_ignore_ascii_case("auto") {
+                    eprintln!("oxe: skipping auto FITQ2 sidecar: {err}");
+                    fitq2 = None;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
         Ok(State {
+            fitq2,
             metrics: crate::metrics::Metrics::new(worker.engine.kv_row_bytes()),
             prompt_cache: true,
             safetensors: std::path::Path::new(&cfg.model_path).is_dir(),
@@ -316,6 +340,7 @@ impl<E: Engine> State<E> {
             tok: Arc::new(tok),
             tmpl,
             persist_owner: worker.persist_owner.clone(),
+            elastic_report: worker.elastic_report.clone(),
             worker: Mutex::new(worker),
             n_ctx,
             n_vocab,
@@ -671,6 +696,8 @@ impl<E: Engine> State<E> {
             "eos_token": self.tmpl.as_ref().map(|t| t.eos_token.clone()).unwrap_or_default(),
             "build_info": self.cfg.fingerprint,
             "is_sleeping": false,
+            "fitq2_attached":self.fitq2.is_some(),
+            "fitq_scalar_fallbacks":fitq::counters::scalar_fallbacks(),
             "engine_status": self.cfg.engine_status.clone().unwrap_or(Json::Null),
             // v0.2.0: the request hints this server implements (a client sends H4 / H6 only when listed)
             // `sampling`: the OpenAI sampler fields this server applies (others are refused or ignored)
@@ -1391,6 +1418,10 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
         serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON body: {e}")))
     };
     match (method, path) {
+        ("GET", "/metrics") => Reply::Json(
+            200,
+            json!({"shadow_strict":crate::shadow_strict::status(),"elastic_memory":st.elastic_report.lock().unwrap_or_else(|e| e.into_inner()).clone()}),
+        ),
         ("GET", "/health") | ("GET", "/v1/health") | ("GET", "/v1/status") | ("GET", "/status") => {
             let quantum = st.fair.quantum();
             let mut health = json!({"status":"ok",
@@ -1398,6 +1429,12 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if matches!(path, "/v1/status" | "/status") {
+                health["shadow_strict"] = crate::shadow_strict::status();
+                health["elastic_memory"] = st
+                    .elastic_report
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 if let Some(fields) = health["throughput"]["silicon"].as_object().cloned() {
                     health.as_object_mut().unwrap().extend(fields);
                 }

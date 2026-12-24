@@ -593,6 +593,7 @@ impl BudgetUnion {
 }
 
 struct ThreadState {
+    dense_fitq: fitq::activation::DenseScratch,
     xin: Vec<f32>,
     xn: Vec<f32>,
     acts: Acts,
@@ -1619,6 +1620,7 @@ impl ScratchShape {
             .max(ff_row)
             .max(mtp_width);
         ThreadState {
+            dense_fitq: Default::default(),
             xin: vec![0.0; d.n_embd],
             xn: vec![0.0; d.n_embd],
             acts: Acts::new(wide),
@@ -1845,8 +1847,14 @@ impl std::ops::Deref for LaneScore {
     }
 }
 
+struct FitqOverlay {
+    folder: std::sync::Arc<fitq::container_v2::Folder>,
+    up: Vec<Option<(usize, String)>>,
+}
+
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
+    fitq2: Option<FitqOverlay>,
     router_high: std::collections::HashMap<usize, std::sync::Arc<Vec<u16>>>,
     pld: bool,
     peaks: std::sync::Mutex<Option<(usize, [i32; 3])>>,
@@ -1993,6 +2001,8 @@ pub struct Engine<'a> {
     /// Optional explicit override for DualPipe (`OXE_DUAL_MICROBATCH`) used by tests.
     #[cfg(feature = "npu-prefill")]
     dual_microbatch: Option<bool>,
+    #[cfg(feature = "npu-prefill")]
+    hetero_prefill: bool,
     /// DEC-PB: step [3] kernel of the tiled f16 decode / verify attention (bit-identical)
     attn_out: AttnOut,
     /// T=1 `AttnCore + AttnOut` fusion (`OXE_ATTN_OUT_FUSED=1|0`, default ON): merges attention
@@ -2106,6 +2116,7 @@ pub struct Engine<'a> {
     #[cfg(feature = "npu-device")]
     cpm5_draft: Option<cpm5_vdraft::Draft>,
     calibration: Option<std::sync::Mutex<Vec<hydra::LayerCost>>>,
+    moments: Option<std::sync::Mutex<Vec<oxq2h_cpm5::Moments>>>,
     hidden_tap: HiddenTap,
     conv_len_all: usize,
     ssm_len_all: usize,
@@ -3268,6 +3279,8 @@ impl<'a> Engine<'a> {
                 .unwrap_or(true),
             #[cfg(feature = "npu-prefill")]
             dual_microbatch: None,
+            #[cfg(feature = "npu-prefill")]
+            hetero_prefill: std::env::var("OXE_HETERO_PREFILL").as_deref() == Ok("on"),
             attn_out: match std::env::var("OXE_ATTN_OUT") {
                 Ok(_) => AttnOut::from_env(),
                 Err(_) if d.arch == "nanbeige" && !kv.packed_v() => {
@@ -3326,6 +3339,7 @@ impl<'a> Engine<'a> {
             pend_parents: std::array::from_fn(|_| AtomicI32::new(-1)),
             last_verify_drop_layer: AtomicUsize::new(plan.desc.n_layer),
             relax_delta: 0.0,
+            fitq2: None,
             gap_lock: 0.0,
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
@@ -3376,6 +3390,7 @@ impl<'a> Engine<'a> {
             #[cfg(feature = "npu-device")]
             cpm5_draft: None,
             calibration: None,
+            moments: None,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
             conv_len_all: n_rec * conv_len,
             ssm_len_all: n_rec * ssm_len,
@@ -6286,7 +6301,7 @@ impl<'a> Engine<'a> {
             self.plan.desc.n_layer
         ]));
     }
-    pub(crate) fn hydra_slope_us(&self) -> Option<f64> {
+    pub fn hydra_slope_us(&self) -> Option<f64> {
         let layers = self
             .calibration
             .as_ref()?
@@ -7911,6 +7926,15 @@ impl<'a> Engine<'a> {
         self.max_batch_rows
     }
 
+    /// Maximum rows owned by one independent verification chain.
+    pub fn chain_capacity(&self) -> usize {
+        if self.plan.desc.n_recurrent() == 0 {
+            MAX_LANES
+        } else {
+            MAX_LANES.min(self.n_slots)
+        }
+    }
+
     /// Admission allowance for a future packed run. The new arena replaces the
     /// old one before use. Count the extra rows plus fresh per-worker vectors.
     pub fn packed_growth_bytes(&self) -> usize {
@@ -9268,9 +9292,75 @@ impl<'a> Engine<'a> {
         ts.acts.ok[0] = true;
     }
 
+    pub fn attach_fitq2(
+        &mut self,
+        folder: std::sync::Arc<fitq::container_v2::Folder>,
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "aarch64")]
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return Err("FITQ2 requires dotprod".into());
+        }
+        if !cfg!(target_arch = "aarch64") {
+            return Err("FITQ2 requires ARM64".into());
+        }
+        let mut up = vec![None; self.plan.desc.n_layer];
+        let mut attached = 0usize;
+        for (l, slot) in up.iter_mut().enumerate() {
+            let name = format!("blk.{l}.ffn_up.weight");
+            if let Some(p) = folder.plan(&name) {
+                if p.k != self.plan.desc.n_embd
+                    || p.n != self.plan.desc.ff_dense
+                    || p.k > 131072
+                    || !p.k.is_multiple_of(128)
+                    || p.n.checked_mul(p.k).is_none_or(|v| v > 1 << 26)
+                {
+                    return Err("incompatible FITQ2 dense projection".into());
+                }
+                let index = folder.shard_for(&name).ok_or("missing FITQ2 record")?;
+                folder
+                    .mapped(index)
+                    .ok_or("missing FITQ2 shard")?
+                    .projection(&name)
+                    .map_err(|e| e.to_string())?;
+                *slot = Some((index, name));
+                attached += 1;
+            }
+        }
+        if attached == 0 {
+            return Err("FITQ2 archive has no compatible dense FFN up projections".into());
+        }
+        let d = &self.plan.desc;
+        let per_worker = 16 * (d.n_embd / 128 * 136 + d.ff_dense * 4);
+        if per_worker
+            .checked_mul(self.threads.len())
+            .is_none_or(|b| b > 128 << 20)
+        {
+            return Err("FITQ2 scratch exceeds 128 MiB".into());
+        }
+        for worker in &mut self.threads {
+            worker.get_mut()[0].dense_fitq =
+                fitq::activation::DenseScratch::new(d.n_embd, d.ff_dense)
+                    .map_err(|e| e.to_string())?;
+        }
+        self.fitq2 = Some(FitqOverlay { folder, up });
+        Ok(())
+    }
+    fn fast_up(&self, l: usize, lanes: usize) -> Option<fitq::cpu::Projection<'_>> {
+        let overlay = self.fitq2.as_ref()?;
+        // Fixed-target speculative replay can retain router pruning with zero relaxation.
+        if self.relax_delta <= 0. || lanes > 16 || !self.cpu_projection_available() {
+            return None;
+        }
+        let (index, name) = overlay.up.get(l)?.as_ref()?;
+        overlay.folder.mapped(*index)?.projection(name).ok()
+    }
+
     // The mixer publishes its projection without the residual only when
     // every worker will consume it into private xin before the dense down.
     fn defer_dense_add(&self, l: usize, lanes: usize) -> bool {
+        if self.fast_up(l, lanes).is_some() {
+            return false;
+        }
         #[cfg(feature = "npu-prefill")]
         if self.plan.desc.arch == "minicpm5_moe" && self.verifying_on_npu.load(Relaxed) {
             return false;
@@ -14176,8 +14266,7 @@ impl<'a> Engine<'a> {
         users: &[(usize, usize)],
         store: Option<&oxq2h_cpm5::Store>,
     ) {
-        if let Some(store) = store {
-            let expert = store.expert(l, e);
+        if let Some(expert) = store.and_then(|s| s.expert(l, e)) {
             let mut input = std::mem::take(&mut tss[0].cpm_input);
             for group in users.chunks(8) {
                 input.clear();
@@ -14610,6 +14699,14 @@ impl<'a> Engine<'a> {
         let nt = ctx.nthreads;
         let width = self.route_run(tss, l, run, tid);
         let tss = &mut tss[..width];
+        if let Some(capture) = &self.moments {
+            if tid == 0 && (1..=27).contains(&l) {
+                let mut layers = capture.lock().unwrap();
+                for ts in tss.iter() {
+                    layers[l - 1].observe(ts, ne);
+                }
+            }
+        }
         if tid == 0 {
             if let Some(ms) = run.multi_slot {
                 ms.observe_routes(tss, l);
@@ -15426,7 +15523,8 @@ impl<'a> Engine<'a> {
             self.wave5_norm(tss, wid, true, [f.gate, f.up, f.down]);
             return;
         }
-        let fused = matches!(&self.layer(l).ffn, Ffn::Dense(f)
+        let fused = self.fast_up(l, tss.len()).is_none()
+            && matches!(&self.layer(l).ffn, Ffn::Dense(f)
             if self.only_q8k(self.w(f.gate)) && self.only_q8k(self.w(f.up)));
         let done = if fused {
             self.norm_lanes(tss, wid, true)
@@ -15473,7 +15571,8 @@ impl<'a> Engine<'a> {
         };
         let (wg, wu) = (*self.w(f.gate), *self.w(f.up));
         let n = rows.len();
-        if let Some(sidecar) = &self.ws.sidecar {
+        let overlay = self.fast_up(l, tss.len());
+        if let (None, Some(sidecar)) = (&overlay, &self.ws.sidecar) {
             let lanes = tss.len();
             if self.only_q8k(&wg)
                 && self.only_q8k(&wu)
@@ -15509,14 +15608,39 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.mv_xn_pair(
-            tss,
-            &wg,
-            &wu,
-            rows.clone(),
-            |_, ts| ts.g.as_mut_ptr(),
-            |_, ts| ts.u.as_mut_ptr(),
-        );
+        if let Some(up) = overlay
+            .filter(|_| !tss.is_empty() && rows.start.is_multiple_of(16) && n.is_multiple_of(16))
+        {
+            self.mv_xn_lanes(tss, &wg, 0, rows.clone(), |_, ts| ts.g.as_mut_ptr());
+            let mut scratch = std::mem::take(&mut tss[0].dense_fitq);
+            match scratch.project(&up, rows.start, n, tss.iter().map(|ts| ts.xn.as_slice())) {
+                Err(err) => {
+                    fitq::counters::record_fallback();
+                    assert!(
+                        !std::env::var("OXE_FORBID_FALLBACK")
+                            .ok()
+                            .is_some_and(|v| v.trim() == "1"),
+                        "OXE_FORBID_FALLBACK=1: FITQ2 dense FFN fallback triggered: {err}"
+                    );
+                    self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
+                }
+                Ok(output) => {
+                    for (ts, y) in tss.iter_mut().zip(output.chunks_exact(n)) {
+                        ts.u[..n].copy_from_slice(y)
+                    }
+                }
+            }
+            tss[0].dense_fitq = scratch;
+        } else {
+            self.mv_xn_pair(
+                tss,
+                &wg,
+                &wu,
+                rows.clone(),
+                |_, ts| ts.g.as_mut_ptr(),
+                |_, ts| ts.u.as_mut_ptr(),
+            );
+        }
         let at = self.w(f.down).qtype().act();
         let blk = at.bytes(QK_K);
         for (ln, ts) in tss.iter_mut().enumerate() {

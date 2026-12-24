@@ -3151,7 +3151,27 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")]
         let npu_attn_active = self.npu_prefill.as_ref().is_some_and(|p| p.attn_enabled());
         #[cfg(feature = "npu-prefill")]
-        let dual_na = compute_dual_na(&d.arch, n, p0, vk_active, self.npu_prefill.as_ref());
+        let dual_na = (|| {
+            if !self.hetero_prefill || !vk_active {
+                return None;
+            }
+            let p = self.npu_prefill.as_ref()?;
+            let dense = d.arch == "nanbeige";
+            let slots = sched::hetero::plan(n, p0, dense)?;
+            let (a, b) = (slots.first, slots.second);
+            let fits = if dense {
+                p.dense_dual_fits(a, b)
+            } else {
+                d.arch == "minicpm5_moe"
+                    && p.moe_enabled()
+                    && n <= p.max_rows()
+                    && a.min(b) >= p.min_rows()
+                    && a.max(b) <= p.out_bytes() / 16384
+                    && (!p.attn_enabled() || a.max(b) <= p.act_bytes() / 16384)
+            };
+            fits.then_some(a)
+        })()
+        .unwrap_or_else(|| compute_dual_na(&d.arch, n, p0, vk_active, self.npu_prefill.as_ref()));
         #[cfg(feature = "npu-prefill")]
         let dual_ok = {
             let env_on = self.dual_microbatch.unwrap_or_else(|| {
@@ -11177,6 +11197,11 @@ impl<'a> Engine<'a> {
         let is_dense_ffn = matches!(lt.ffn, Ffn::Dense(_));
         let attn_v2 = npu.supports_attn_v2();
         let mode = npu.attn_mode();
+        // Reserve HMX for projection/FFN and keep attention on Vulkan
+        // plus the Oryon tail. Explicit backend choices take precedence.
+        if self.hetero_prefill && vk_dual && mode == crate::npu_prefill::NpuAttnMode::Auto {
+            return DualAttnPlan::Legacy;
+        }
         let want_hybrid = match mode {
             crate::npu_prefill::NpuAttnMode::Off => return DualAttnPlan::Legacy,
             crate::npu_prefill::NpuAttnMode::Only => false,
