@@ -244,6 +244,17 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                             bytes.saturating_add(history_bytes(ctx, s.gp.n_probs))
                         });
                     let shared = peers.iter().map(|(_, c)| c.cohort_credit()).sum();
+                    if w.elastic_mode == "on"
+                        && !w.engine.chat_fits(2 + peers.len(), history, shared)
+                    {
+                        w.rebalance(
+                            history.saturating_add(
+                                w.engine
+                                    .elastic_peer_bytes()
+                                    .saturating_mul(2 + peers.len()),
+                            ),
+                        );
+                    }
                     w.engine.chat_fits(2 + peers.len(), history, shared)
                 });
                 if fits {
@@ -368,14 +379,42 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                 }
                 limits.1 = limits.1.min(w.engine.neural_depth());
                 let mut chains: Vec<_> = if w.engine.ragged() && limits.0 > 0 {
+                    let grants = st.batch.shared_verify.then(|| {
+                        let demand: Vec<_> = primary
+                            .iter()
+                            .map(|s| (s, pos))
+                            .chain(peers.iter().map(|(s, c)| (s, c.pos())))
+                            .map(|(s, p)| {
+                                if s.greedy_spec_ok() && !s.gp.cancelled() {
+                                    s.gp.spec_depth
+                                        .unwrap_or(16)
+                                        .min(16)
+                                        .min(ctx.saturating_sub(p + 1))
+                                        .min(
+                                            usize::try_from(s.gp.n_predict)
+                                                .unwrap_or(usize::MAX)
+                                                .saturating_sub(s.n_decoded + 1),
+                                        )
+                                } else {
+                                    0
+                                }
+                            })
+                            .collect();
+                        shared_verify::distribute(&demand, limit)
+                    });
                     primary
                         .iter_mut()
-                        .map(|s| propose(s, pos, ctx, limits))
-                        .chain(
-                            peers
-                                .iter_mut()
-                                .map(|(s, c)| propose(s, c.pos(), ctx, limits)),
-                        )
+                        .map(|s| (s, pos))
+                        .chain(peers.iter_mut().map(|(s, c)| (s, c.pos())))
+                        .enumerate()
+                        .map(|(i, (s, p))| {
+                            propose(
+                                s,
+                                p,
+                                ctx,
+                                (grants.as_ref().map_or(limits.0, |g| g[i]), limits.1),
+                            )
+                        })
                         .collect()
                 } else {
                     vec![]

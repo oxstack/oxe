@@ -485,6 +485,18 @@ pub trait Engine: Send + 'static {
         drop(old);
         self.snapshot()
     }
+    fn elastic_growth(&self, rows: usize) -> usize {
+        rows.saturating_mul(self.kv_row_bytes())
+    }
+    fn elastic_peer_bytes(&self) -> usize {
+        self.n_ctx().saturating_mul(self.kv_row_bytes())
+    }
+    fn elastic_active(&self) -> usize {
+        self.state_size_hint()
+    }
+    fn elastic_slabs(&mut self, _allowance: Option<usize>) -> usize {
+        0
+    }
     /// Bytes [`Engine::save_state`] will write (capacity hint; 0 = unknown).
     fn state_size_hint(&self) -> usize {
         0

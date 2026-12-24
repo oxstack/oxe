@@ -27,6 +27,8 @@ impl PageAdmission {
 #[derive(Debug)]
 pub struct PageRelease {
     pub traffic: Traffic,
+    /// Resident bounds for this immutable prefix.
+    pub directory_bytes: usize,
     /// Exclusive cumulative row ends in the caller's K and V buffers.
     pub lane_ends: Vec<usize>,
     pub staged_pages: usize,
@@ -150,6 +152,7 @@ impl QsaKvPager {
             }
         }
         Ok(PageRelease {
+            directory_bytes: prefix.directory_bytes(),
             traffic,
             lane_ends,
             staged_pages: staged.pages.len(),

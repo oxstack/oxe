@@ -32,6 +32,7 @@ mod hot_session;
 pub mod http;
 mod hypic;
 mod memo;
+mod memory_governor;
 pub mod mesh_dispatch;
 mod metrics;
 pub mod mlx;

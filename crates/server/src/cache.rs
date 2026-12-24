@@ -1111,6 +1111,16 @@ impl<S> RadixPrefixCache<S> {
             }
         }
         let (nid, idx, _, _) = victim?;
+        self.remove_session(nid, idx, allow_pinned, protected)
+    }
+
+    fn remove_session(
+        &mut self,
+        nid: RadixNodeId,
+        idx: usize,
+        allow_pinned: bool,
+        protected: &[RadixNodeId],
+    ) -> Option<(Vec<u32>, Option<Vec<u8>>)> {
         let sess = self.node_mut(nid).sessions.remove(idx);
         if allow_pinned && nid != 0 {
             // Unpin orphaned blocks if forced eviction (e.g. budget=0 or fair slicing reserve)
@@ -1858,6 +1868,60 @@ impl<S> PrefixCache<S> {
     /// Token counts of the parked sessions (most recently used last).
     pub fn parked_lengths(&self) -> Vec<usize> {
         self.radix.parked_lengths()
+    }
+
+    pub(crate) fn prefix_bytes(&self) -> usize {
+        self.radix
+            .nodes
+            .iter()
+            .flatten()
+            .filter_map(|n| n.kv_block.as_ref())
+            .map(|b| b.len())
+            .sum()
+    }
+    pub(crate) fn reclaim_orphans(&mut self, need: usize, limit: usize) -> usize {
+        let before = self.parked_bytes();
+        for _ in 0..limit {
+            if before.saturating_sub(self.parked_bytes()) >= need
+                || !self.radix.evict_one_orphan_block(false)
+            {
+                break;
+            }
+        }
+        before.saturating_sub(self.parked_bytes())
+    }
+    pub(crate) fn elastic_entries(&self, limit: usize) -> Vec<crate::memory_governor::Entry> {
+        let sessions = || self.radix.nodes.iter().flatten().flat_map(|n| &n.sessions);
+        let recent = sessions().map(|s| s.used).max().unwrap_or(0);
+        sessions()
+            .filter(|s| !s.pinned)
+            .take(limit)
+            .map(|s| crate::memory_governor::Entry {
+                id: Some(s.id),
+                bytes: s.own_bytes(),
+                reuse: 1. / (1. + recent.saturating_sub(s.used) as f64),
+                // Approximate replay at 1k tokens/s. Shared blocks are charged once.
+                saved_ms: s.tokens.len() as f64,
+            })
+            .collect()
+    }
+    pub(crate) fn reclaim_session(&mut self, id: u64) {
+        let found = self.radix.nodes.iter().flatten().find_map(|n| {
+            n.sessions
+                .iter()
+                .position(|s| s.id == id && !s.pinned)
+                .map(|i| (n.id, i))
+        });
+        if let Some((n, i)) = found {
+            if let Some((tokens, state)) = self.radix.remove_session(n, i, false, &[]) {
+                self.stats.park_evictions += 1;
+                if self.spill {
+                    if let Some(state) = state {
+                        self.spilled.push((tokens, state));
+                    }
+                }
+            }
+        }
     }
 
     pub fn parked_bytes(&self) -> usize {

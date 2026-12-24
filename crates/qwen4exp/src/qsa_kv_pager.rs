@@ -361,6 +361,16 @@ pub struct QsaRamBudget {
 }
 
 impl QsaRamBudget {
+    /// Add one immutable, borrowed-key directory per QSA layer. The
+    /// underlying keys are already included in the pager's indexer cost.
+    pub fn with_exact_directories(&self) -> Option<usize> {
+        let per_layer = crate::qsa_shared_scan::qsa_exact_prune::ExactPrefix::directory_charge(
+            self.n_ctx / QWEN4_KPOOL,
+        )?;
+        self.total_ram_bytes
+            .checked_add(per_layer.checked_mul(self.n_layers)?)
+    }
+
     /// Exact Indexer-K RAM bytes (`pk_l` `[IDX_D, n_ctx/KPOOL + 1]` F16 + `ik_tail` `[IDX_D, IK_RING]` F16).
     pub fn exact_indexer_k_bytes(n_layers: usize, n_ctx: usize) -> usize {
         let pk_rows = (n_ctx / QWEN4_KPOOL) + 1;

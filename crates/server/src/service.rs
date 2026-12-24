@@ -128,6 +128,7 @@ pub struct State<E: Engine> {
     pub tok: Arc<Tokenizer>,
     pub tmpl: Option<ChatTemplate>,
     pub worker: Mutex<Worker<E>>,
+    elastic_report: crate::memory_governor::Report,
     pub n_ctx: usize,
     pub n_vocab: usize,
     /// token ids that open a user message in the rendered prompt (ChatML `<|im_start|>user`;
@@ -339,6 +340,7 @@ impl<E: Engine> State<E> {
             tok: Arc::new(tok),
             tmpl,
             persist_owner: worker.persist_owner.clone(),
+            elastic_report: worker.elastic_report.clone(),
             worker: Mutex::new(worker),
             n_ctx,
             n_vocab,
@@ -1416,9 +1418,10 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
         serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON body: {e}")))
     };
     match (method, path) {
-        ("GET", "/metrics") => {
-            Reply::Json(200, json!({"shadow_strict":crate::shadow_strict::status()}))
-        }
+        ("GET", "/metrics") => Reply::Json(
+            200,
+            json!({"shadow_strict":crate::shadow_strict::status(),"elastic_memory":st.elastic_report.lock().unwrap().clone()}),
+        ),
         ("GET", "/health") | ("GET", "/v1/health") | ("GET", "/v1/status") | ("GET", "/status") => {
             let quantum = st.fair.quantum();
             let mut health = json!({"status":"ok",
@@ -1427,6 +1430,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if matches!(path, "/v1/status" | "/status") {
                 health["shadow_strict"] = crate::shadow_strict::status();
+                health["elastic_memory"] = st.elastic_report.lock().unwrap().clone();
                 if let Some(fields) = health["throughput"]["silicon"].as_object().cloned() {
                     health.as_object_mut().unwrap().extend(fields);
                 }
