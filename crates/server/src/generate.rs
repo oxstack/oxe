@@ -4300,9 +4300,9 @@ impl<E: Engine> Worker<E> {
         if prompt.len() >= n_ctx {
             return Err(GenError::ExceedContext(prompt.len(), n_ctx));
         }
-        if p.ephemeral || p.verify {
+        if p.ephemeral || p.verify || p.token_heal {
             return Err(GenError::Engine(EngineError(
-                "ephemeral and verification requests cannot be sliced".into(),
+                "ephemeral, verification and token healing requests cannot be sliced".into(),
             )));
         }
         p.check_exactness(prompt.len())

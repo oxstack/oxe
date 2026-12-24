@@ -237,6 +237,7 @@ fn route_badge(row: &Json) -> &'static str {
 
 #[derive(Default)]
 struct Desktop {
+    revision: u64,
     background: bool,
     login: bool,
     terminal_installed: bool,
@@ -436,6 +437,7 @@ pub struct OxeArcadeView {
     thinking: bool,
     aspect: usize,
     render_info: String,
+    saving: bool,
     reset_composer: bool,
 
     image_pointer: Entity<InputState>,
@@ -473,6 +475,7 @@ impl OxeArcadeView {
             thinking: false,
             aspect: 0,
             render_info: String::new(),
+            saving: false,
             reset_composer: false,
             fleet: Fleet::default(),
             mesh: input("oxe://… or http://IP:port", String::new()),
@@ -557,6 +560,11 @@ impl OxeArcadeView {
                 && !key.modifiers.alt
                 && !key.modifiers.shift
             {
+                if v.overlay == Some(Overlay::Pair)
+                    && matches!(key.key.as_str(), "1" | "2" | "3" | "4" | ",")
+                {
+                    v.join_key.update(cx, |s, cx| s.set_value("", w, cx));
+                }
                 match key.key.as_str() {
                     "1" => v.open(Page::Home, cx),
                     "2" => v.open(Page::Models, cx),
@@ -574,10 +582,15 @@ impl OxeArcadeView {
         .detach();
         cx.observe_window_activation(window, |v, w, cx| {
             if !w.is_window_active() {
-                v.fleet.polling = None;
+                if v.overlay != Some(Overlay::Pair) {
+                    v.fleet.polling = None;
+                }
                 return;
             }
-            v.sync_desktop();
+            v.sync_desktop(cx);
+            if v.overlay == Some(Overlay::Pair) {
+                v.discover_master(cx);
+            }
             cx.notify();
             if v.overlay.is_none() && matches!(v.page, Page::Home | Page::Fleet) {
                 v.refresh(cx);
@@ -744,7 +757,7 @@ impl OxeArcadeView {
                         }
                         cx.notify();
                     }
-                    v.page == Page::Fleet
+                    v.page == Page::Fleet || v.overlay == Some(Overlay::Pair)
                 }) else {
                     break;
                 };
@@ -861,7 +874,7 @@ impl OxeArcadeView {
         let Some(addr) = control::address(&self.settings.endpoint) else {
             return;
         };
-        if self.desktop.is_some() && Item::Engine.enabled() && autostart::configured(addr) {
+        if self.desktop.as_ref().is_some_and(|d| d.background) && autostart::configured(addr) {
             self.wait_for_engine(addr, true, cx);
             return;
         }
@@ -908,10 +921,14 @@ impl OxeArcadeView {
     fn listen(&mut self, addr: std::net::SocketAddr, cx: &mut Context<Self>) {
         let sub = control::subscribe(addr);
         self.events = Some(cx.spawn(async move |this, cx| {
+            let mut reconnecting = false;
             while let Ok(update) = sub.updates.recv().await {
+                let restored = reconnecting && matches!(update, control::Update::Snapshot(..));
+                reconnecting = matches!(update, control::Update::Disconnected(_))
+                    || (reconnecting && !restored);
                 // Serialize refreshes with this subscription. Switching endpoints
                 // drops the task, so an old response cannot replace the new catalog.
-                if matches!(update, control::Update::Catalog) {
+                if restored || matches!(update, control::Update::Catalog) {
                     let refresh = this
                         .read_with(cx, |v, _| {
                             v.snapshot.as_ref().is_some_and(|s| s.advertise_config)
@@ -954,7 +971,9 @@ impl OxeArcadeView {
                     {
                         break;
                     }
-                    continue;
+                    if !restored {
+                        continue;
+                    }
                 }
                 if this
                     .update(cx, |v, cx| {
@@ -963,6 +982,9 @@ impl OxeArcadeView {
                         };
                         match update {
                             control::Update::Snapshot(local, jobs) => {
+                                if restored && v.note.starts_with("Control stream disconnected") {
+                                    v.note.clear();
+                                }
                                 v.status_revision = v.status_revision.wrapping_add(1);
                                 s.local = local;
                                 s.jobs = jobs;
@@ -974,12 +996,9 @@ impl OxeArcadeView {
                             }
                             control::Update::Jobs(jobs) => s.jobs = jobs,
                             control::Update::Disconnected(e) => {
-                                v.snapshot = None;
-                                v.advertise = None;
-                                v.model.clear();
-                                v.note = format!(
-                                    "Control stream disconnected ({e}). Refresh to reconnect."
-                                );
+                                s.local = Json::Null;
+                                v.note =
+                                    format!("Control stream disconnected ({e}). Reconnecting…");
                             }
                         }
                         cx.notify()
@@ -1050,10 +1069,19 @@ impl OxeArcadeView {
         cx: &mut Context<Self>,
         f: impl FnOnce(&async_channel::Sender<Event>) -> client::Result<()> + Send + 'static,
     ) {
+        self.start_job(Some(label), cx, f)
+    }
+    fn start_job(
+        &mut self,
+        label: Option<&'static str>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&async_channel::Sender<Event>) -> client::Result<()> + Send + 'static,
+    ) {
         if self.busy.is_some() {
             return;
         }
-        self.busy = Some(label);
+        let pulling = label.is_none();
+        self.busy = label;
         self.note.clear();
         let (tx, rx) = async_channel::bounded(32);
         std::thread::spawn(move || {
@@ -1070,7 +1098,14 @@ impl OxeArcadeView {
                 }
                 if this
                     .update(cx, |view, cx| {
-                        view.receive(event, cx);
+                        if pulling && let Event::Failed(msg) = event {
+                            if let Some(p) = &mut view.transfer {
+                                p.phase = Phase::Failed;
+                                p.message = msg;
+                            }
+                        } else {
+                            view.receive(event, cx);
+                        }
                         cx.notify()
                     })
                     .is_err()
@@ -1079,6 +1114,20 @@ impl OxeArcadeView {
                 }
             }
             let _ = this.update(cx, |v, cx| {
+                if pulling {
+                    if let Some(event) = follow_up {
+                        if v.busy.is_some() {
+                            if let Some(p) = &mut v.transfer {
+                                p.phase = Phase::NeedsReload;
+                                p.message = "Registered. Reload when idle.".into();
+                            }
+                        } else {
+                            v.receive(event, cx);
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 v.studio_state.preview = None;
                 v.studio_state.progress = None;
                 v.busy = None;
@@ -1090,7 +1139,7 @@ impl OxeArcadeView {
                 cx.notify()
             });
         });
-        if self.generating() {
+        if !pulling && self.generating() {
             self.chat.generation = Some(callbacks);
         } else {
             callbacks.detach();
@@ -1172,13 +1221,9 @@ impl OxeArcadeView {
             Event::Unloaded(_, Err(message)) => self.note = message,
             Event::Failed(msg) => {
                 if let Some(p) = &mut self.transfer
-                    && p.active()
+                    && p.phase == Phase::Reloading
                 {
-                    p.phase = if p.phase == Phase::Reloading {
-                        Phase::NeedsReload
-                    } else {
-                        Phase::Failed
-                    };
+                    p.phase = Phase::NeedsReload;
                     p.message = msg;
                     return;
                 }
@@ -1254,7 +1299,13 @@ impl OxeArcadeView {
         self.snapshot
             .iter()
             .flat_map(|s| &s.models)
-            .find(|r| r["id"] == self.model)
+            .find(|r| {
+                if self.mode == Mode::Create {
+                    r["base_id"] == self.model && r["mode"] == QUALITY[self.quality]
+                } else {
+                    r["id"] == self.model
+                }
+            })
             .unwrap_or(&Json::Null)
     }
     fn local(&self) -> &Json {
@@ -1293,11 +1344,7 @@ impl OxeArcadeView {
         let transfer = ActivePull::new(spec.clone(), dry);
         let cancel = transfer.cancel.clone();
         self.transfer = Some(transfer);
-        self.work(
-            if dry { "Inspecting" } else { "Downloading" },
-            cx,
-            move |tx| client::pull(&spec, dry, cancel, tx),
-        )
+        self.start_job(None, cx, move |tx| client::pull(&spec, dry, cancel, tx))
     }
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
@@ -1434,6 +1481,7 @@ impl OxeArcadeView {
             return;
         }
         self.image_pending = true;
+        let endpoint = self.settings.endpoint.clone();
         self.image_result = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1444,6 +1492,17 @@ impl OxeArcadeView {
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.image_pending = false;
+                if endpoint != v.settings.endpoint {
+                    cx.notify();
+                    return;
+                }
+                if register && result.is_ok() {
+                    if v.busy.is_none() {
+                        v.reload_catalog(cx);
+                    } else {
+                        v.note = "Registered. Reload the catalog when idle.".into();
+                    }
+                }
                 v.image_result = Some((source, result.unwrap_or_else(|e| json!({"next_step": e}))));
                 cx.notify()
             });

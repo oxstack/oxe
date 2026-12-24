@@ -103,7 +103,7 @@ impl OxeArcadeView {
     }
     pub(crate) fn show_settings(&mut self, cx: &mut Cx) {
         self.agent_action(None, cx);
-        self.sync_desktop();
+        self.sync_desktop(cx);
         self.cli_on_path = terminal::on_path();
         self.cli_binary = terminal::resolve_sibling_oxe();
         self.overlay = Some(Overlay::Settings);

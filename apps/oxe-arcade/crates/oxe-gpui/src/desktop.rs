@@ -5,17 +5,39 @@ impl OxeArcadeView {
     pub fn standalone(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new(window, cx);
         view.desktop = Some(Desktop::default());
-        view.sync_desktop();
+        view.sync_desktop(cx);
         if view.settings.auto_check {
             view.check_updates(cx);
         }
         view
     }
-    pub(super) fn sync_desktop(&mut self) {
+    pub(super) fn sync_desktop(&mut self, cx: &mut Context<Self>) {
         let Some(d) = &mut self.desktop else { return };
-        d.background = Item::Engine.enabled();
-        d.login = Item::Arcade.enabled();
-        d.terminal_installed = cli_path::installed();
+        d.revision = d.revision.wrapping_add(1);
+        let revision = d.revision;
+        cx.spawn(async move |this, cx| {
+            let (background, login, terminal) = cx
+                .background_executor()
+                .spawn(async {
+                    (
+                        Item::Engine.enabled(),
+                        Item::Arcade.enabled(),
+                        cli_path::installed(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(d) = &mut v.desktop
+                    && d.revision == revision
+                {
+                    d.background = background;
+                    d.login = login;
+                    d.terminal_installed = terminal;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         let channel = updater::channel();
         d.channel_valid = channel.is_ok();
         match channel {
@@ -37,7 +59,7 @@ impl OxeArcadeView {
             return;
         }
         self.busy = Some("Changing Terminal settings");
-        let enable = !cli_path::installed();
+        let enable = !self.desktop.as_ref().is_some_and(|d| d.terminal_installed);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -45,7 +67,7 @@ impl OxeArcadeView {
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.busy = None;
-                v.sync_desktop();
+                v.sync_desktop(cx);
                 v.note = result.err().map(|e| e.to_string()).unwrap_or_default();
                 cx.notify();
             });
@@ -135,7 +157,12 @@ impl OxeArcadeView {
             return;
         }
         let addr = control::address(&self.settings.endpoint);
-        let enable = !item.enabled();
+        let d = self.desktop.as_mut().unwrap();
+        d.revision = d.revision.wrapping_add(1);
+        let enable = !match item {
+            Item::Engine => d.background,
+            Item::Arcade => d.login,
+        };
         self.busy = Some("Changing login settings");
         let mut child = if item == Item::Engine && enable {
             self.engine.take()
@@ -163,7 +190,7 @@ impl OxeArcadeView {
                             Item::Arcade => d.login = enable,
                             Item::Engine => {
                                 d.background = enable;
-                                let _ = v.save(|s| s.login_hint_dismissed = true);
+                                v.save(cx, |s| s.login_hint_dismissed = true, |_, _| {});
                                 if enable && let Some(addr) = addr {
                                     v.snapshot = None;
                                     v.wait_for_engine(addr, false, cx);

@@ -249,7 +249,8 @@ pub(super) fn schedule<E: Engine>(
     };
     let epoch = {
         let mut s = ft.slot.lock().unwrap();
-        if s.busy
+        if st.shutting_down.load(Ordering::SeqCst)
+            || s.busy
             || s.ready.is_some()
             || s.issued.strong_count() != 0
             || st.reqs.load(Ordering::SeqCst) != req
@@ -265,8 +266,11 @@ pub(super) fn schedule<E: Engine>(
     tokio::task::spawn_blocking(move || {
         let _work = work;
         let ft = st.future_turn.as_ref().unwrap();
-        let cancelled =
-            || st.reqs.load(Ordering::SeqCst) != req || ft.slot.lock().unwrap().epoch != epoch;
+        let cancelled = || {
+            st.shutting_down.load(Ordering::SeqCst)
+                || st.reqs.load(Ordering::SeqCst) != req
+                || ft.slot.lock().unwrap().epoch != epoch
+        };
         let build = || {
             if cancelled() {
                 return None;

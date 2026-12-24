@@ -1552,6 +1552,13 @@ fn main() {
         session_ram = Some(0);
         idle_reprefill = false;
     }
+    let turbo_alias = turbo_alias.or_else(|| {
+        (!no_fast_alias
+            && !model_name.ends_with(":fast")
+            && !model_name.ends_with(":strict")
+            && !model_name.ends_with(":turbo"))
+        .then(|| format!("{model_name}:turbo"))
+    });
     let fast_alias = if no_fast_alias {
         None
     } else {
@@ -3066,6 +3073,7 @@ fn serve<E: Engine>(
         st_term
             .shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        st_term.interrupt_future_turn(true);
         for f in [
             &st_term.running,
             &st_term.idle,

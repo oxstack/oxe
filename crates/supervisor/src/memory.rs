@@ -169,10 +169,17 @@ fn image_headroom_in(proc_root: &Path, cgroup_root: &Path) -> io::Result<u64> {
         26 << 30
     });
     let groups = fs::read_to_string(proc_root.join("self/cgroup"))?;
-    let relative = groups
-        .lines()
-        .find_map(|s| s.strip_prefix("0::/"))
-        .ok_or_else(invalid)?;
+    let Some(relative) = groups.lines().find_map(|s| s.strip_prefix("0::/")) else {
+        // A v1 hierarchy has no unified memory.max. Retain the host reserve.
+        if groups.lines().any(|line| {
+            line.split_once(':').is_some_and(|(id, rest)| {
+                id.parse::<u32>().is_ok_and(|n| n > 0) && rest.contains(":/")
+            })
+        }) {
+            return Ok(free);
+        }
+        return Err(invalid());
+    };
     let mut group = cgroup_root.to_path_buf();
     // On bare-metal hosts the mount root has no memory.max; inside a cgroup
     // namespace (`0::/`) it holds the container's limit and must be enforced.
@@ -190,6 +197,19 @@ fn image_headroom_in(proc_root: &Path, cgroup_root: &Path) -> io::Result<u64> {
 mod tests {
     use super::*;
     use crate::fake::TestEnv;
+    #[test]
+    fn image_headroom_falls_back_on_legacy_hierarchy() {
+        let env = TestEnv::new();
+        env.write("work/proc/self/cgroup", "5:memory:/test\n");
+        env.write(
+            "work/proc/meminfo",
+            "MemTotal: 16000000 kB\nMemAvailable: 8388608 kB\n",
+        );
+        assert_eq!(
+            image_headroom_in(&env.work().join("proc"), &env.work().join("cgroup")).unwrap(),
+            7 << 30
+        );
+    }
     #[test]
     fn image_headroom_respects_cgroup_mount_root_limit() {
         let env = TestEnv::new();

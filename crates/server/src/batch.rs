@@ -2525,7 +2525,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         // Conservative mode invariant: resolve the strictest FastMode across all active slots
         // (`Strict` > `Fast` > `Turbo`) so no peer receives more aggressive approximation.
         let batch_mode = resolve_conservative_batch_mode(&active);
-        oxe.set_fast_mode(batch_mode);
+        oxe.set_decode_mode(batch_mode);
         if batch_mode.is_fast() {
             for s in &mut active {
                 if s.fast_taint_pos.is_none() {
@@ -2572,10 +2572,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 packed[start] = anchor;
                 ends[i + 1] = start + 1;
                 let hint = slot.sibling_hint.take();
-                if slot.greedy_spec_ok()
-                    && (slot.gp.fast_mode == FastMode::Strict || batch_mode.is_fast())
-                    && cap > 0
-                {
+                if slot.greedy_spec_ok() && cap > 0 {
                     oxe.propose_bounded_drafts(
                         slot.draft_mut(),
                         anchor,

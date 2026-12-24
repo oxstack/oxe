@@ -169,6 +169,15 @@ fn reload_host(live: &LiveHost, mut next: Host, saved: bool) -> Response<ServeBo
     // Requests pin their generation through admission and streaming. Never
     // launch a second supervisor alongside an active or queued turn.
     next.jobs = current.jobs.clone();
+    if let Some(worker) = current.mesh_worker.get() {
+        if !worker.matches_catalog(&next.cfg) {
+            return error_body(
+                StatusCode::CONFLICT,
+                "restart required to replace the mesh GGUF model",
+            );
+        }
+        let _ = next.mesh_worker.set(worker.clone());
+    }
     let previous = std::mem::replace(&mut *current, Arc::new(next));
     let mut old = match Arc::try_unwrap(previous) {
         Ok(host) => host,
@@ -205,6 +214,7 @@ fn reload_host(live: &LiveHost, mut next: Host, saved: bool) -> Response<ServeBo
         std::mem::swap(&mut old.models, &mut next.models);
         std::mem::swap(&mut old.routes, &mut next.routes);
         std::mem::swap(&mut old.public, &mut next.public);
+        std::mem::swap(&mut old.editable_images, &mut next.editable_images);
         std::mem::swap(&mut old.declarative_images, &mut next.declarative_images);
         std::mem::swap(&mut old.endpoints, &mut next.endpoints);
         std::mem::swap(&mut old.auths, &mut next.auths);
