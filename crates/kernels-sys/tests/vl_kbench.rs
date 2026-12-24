@@ -343,7 +343,17 @@ fn wide_snapshot() {
     );
     let mut r = Lcg(891);
     for ty in [QType::Q4K, QType::Q5K, QType::Q6K] {
-        for k in [512, 2048, 4096, 8192, 10240] {
+        // Include Nanbeige's QKV, attention output and FFN down widths.
+        // The last two exercise the large-K activation staging path.
+        let extra: &[usize] = if ty == QType::Q6K {
+            &[3072, 6144, 10752]
+        } else {
+            &[]
+        };
+        for k in [512, 2048, 4096, 8192, 10240]
+            .into_iter()
+            .chain(extra.iter().copied())
+        {
             let mut w = weights(ty, 8192, k, &mut r);
             // Each packed group starts with eight FP16 deltas and,
             // for Q4/Q5, eight minima. Vary exponents and mantissas so
