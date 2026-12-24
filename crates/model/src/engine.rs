@@ -13830,21 +13830,21 @@ impl<'a> Engine<'a> {
             let s = ops::sum(&ts.w[..k_eff])
                 .min(f32::INFINITY)
                 .max(6.103515625e-5);
-            // High-fanout MoE layers (k >= 16, e.g. MiniCPM5) suffer variance blowup
-            // under full L1 renormalization when pruned aggressively; sqrt(orig_sum / s)
-            // preserves L2 output variance across pruned experts.
-            let ratio = if d.expert_weights_norm {
-                1.0 / s
+            if d.expert_weights_norm {
+                // Normalized routers must retain unit mass after pruning.
+                for x in &mut ts.w[..k_eff] {
+                    *x /= s;
+                }
             } else {
-                orig_sum / s
-            };
-            let scale = if k >= 16 && orig_sum > s {
-                ratio.max(1.0).sqrt()
-            } else {
-                ratio
-            };
-            for x in &mut ts.w[..k_eff] {
-                *x *= scale;
+                let ratio = orig_sum / s;
+                let scale = if k >= 16 && orig_sum > s {
+                    ratio.sqrt()
+                } else {
+                    ratio
+                };
+                for x in &mut ts.w[..k_eff] {
+                    *x *= scale;
+                }
             }
         }
         ts.k_eff = k_eff;
@@ -21544,6 +21544,17 @@ mod w5c_tests {
             eng.set_fast_config(0.0, 0.0, 0, false);
             {
                 let all = unsafe { &mut *eng.threads[0].get() };
+                // Dropping 36% of normalized mass requires full renormalization.
+                // Square-root scaling would leave only 80% of the target mass.
+                assert!(d.expert_weights_norm);
+                all[0].w[..10].fill(0.064);
+                eng.route_finalize(&mut all[0], 1.0, 16, 10);
+                let expected = if d.expert_weights_scale == 0.0 {
+                    1.0
+                } else {
+                    d.expert_weights_scale
+                };
+                assert!((all[0].w[..10].iter().sum::<f32>() - expected).abs() < 1e-5);
                 eng.route(&mut all[0], moe_l, 0);
                 assert_eq!(all[0].k_eff, 16);
             }

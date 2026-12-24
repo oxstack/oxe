@@ -131,3 +131,5 @@ Each benchmark service used `OXN_ATTENDED=1`, `MemoryMax=26G` (27917287424 bytes
 | Qwen4 chat | 19861442560 | 0 | 506640 / 506640 |
 
 Both live Hexagon tests passed, covering queue headroom and column-major MoE capability. The Linux scheduler suite passed 60 tests. Eleven Adreno tests passed. The expert barrier wrap test, emulated failure latch test, server placement and mode tests, environment documentation and scrubbing tests, record-step test, formatting, default Clippy and device-feature server Clippy passed. Cargo used offline, locked resolution throughout. The tree scan found no SDK material or secrets.
+
+The later merge with `cc95167a` and the review correction to normalized pruned routes have no physical timing claims here. Normalized routers divide by the surviving sum. The added test drops 36% of the mass and checks the full target sum after scaling. Square-root rescaling is confined to unnormalized high-fanout routes that actually lost mass. Both targeted pruning tests passed.
