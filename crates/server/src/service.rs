@@ -3698,6 +3698,7 @@ async fn chat_completion<E: Engine>(
         let rows_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rows_seen2 = rows_seen.clone();
         let partial_blocks = blocks.clone();
+        let logprobs = gp.n_probs != 0;
         let error_frame = move |v: Json| {
             if messages {
                 anthropic::stream_error(
@@ -3718,8 +3719,8 @@ async fn chat_completion<E: Engine>(
             {
                 return false;
             }
-            rows_seen2.fetch_add(p.probs.len(), Ordering::Relaxed);
             if !p.probs.is_empty() {
+                rows_seen2.fetch_add(p.probs.len(), Ordering::Relaxed);
                 pend2.lock().unwrap().extend(p.probs);
             }
             let diffs = s2.lock().unwrap().feed(&p.text, false);
@@ -3728,7 +3729,9 @@ async fn chat_completion<E: Engine>(
                     for d in ds {
                         let frame = if let Some(blocks) = &partial_blocks {
                             blocks.lock().unwrap().delta(&d)
-                        } else if d.tool_call_index.is_none() && pend2.lock().unwrap().is_empty() {
+                        } else if d.tool_call_index.is_none()
+                            && (!logprobs || pend2.lock().unwrap().is_empty())
+                        {
                             // Zero-Value fast-path SSE formatter for text/reasoning deltas.
                             fast_sse2.sse_text_delta(&d.reasoning_content_delta, &d.content_delta)
                         } else {

@@ -56,3 +56,6 @@ pub fn resident_target(
         .saturating_sub(1536 << 20);
     oxe_gpu::resident::Resident::open(&file, budget, compact)
 }
+pub use hydra::CopyRamp;
+pub use kernels_sys::forge::{forge_fallbacks, forge_hits};
+pub use oxe_silicon_abi::engine::{Layer as LayerTape, Team as LayerTeam};

@@ -13,3 +13,6 @@ forge = ["dep:kernels-sys"]
 
 [dependencies]
 kernels-sys = { path = "../kernels-sys", optional = true }
+
+[dev-dependencies]
+sched = { path = "../sched" }

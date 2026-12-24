@@ -329,8 +329,16 @@ fn simultaneous_scoped_copies_and_prefix_probe() {
     scope.observe_tokens(&history);
     lookup.extend(&[60, 61, 62, 63, 64, 90, 91, 92, 93]);
     lookup.extend(&history[..63]);
-    let get =
-        |scope| lookup.native_copies(lookup.toks.len(), 64, 24, scope, &Default::default(), false);
+    let get = |scope| {
+        lookup.native_copies(
+            lookup.toks.len(),
+            64,
+            24,
+            scope,
+            &Default::default(),
+            super::CopyWidth::Standard,
+        )
+    };
     let both = get(Some(&scope));
     assert_eq!(both[0].as_ref().unwrap().tokens[0], 90);
     assert_eq!(both[1].as_ref().unwrap().tokens, [65, 66, 67, 68]);

@@ -34,6 +34,12 @@ uvec4 decode(uint base, uint r) {
 #if B == 8
     uint prev = wordAt(base+((r+15)&15)), cur = wordAt(base+r);
     uvec4 x = uvec4((prev<<8)|(cur>>24), (prev<<16)|(cur>>16), (prev<<24)|(cur>>8), cur);
+#elif B == 6 && F == 2
+    // Fq3p5 advances six bits per step. Four steps span one 24-bit
+    // window, so two adjacent windows cover every history in this lane.
+    uint prev = windowAt(base,(r*4+63)&63), cur = windowAt(base,r*4+3);
+    uvec4 x = uvec4((prev<<6)|(cur>>18), (prev<<12)|(cur>>12),
+                    (prev<<18)|(cur>>6), cur) & 0xffffffu;
 #else
     uvec4 x = uvec4(windowAt(base,r*4),windowAt(base,r*4+1),
                     windowAt(base,r*4+2),windowAt(base,r*4+3));

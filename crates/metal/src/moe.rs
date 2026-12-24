@@ -349,6 +349,9 @@ struct Mini {
     spans: *const MiniSpan,
     matrix: u32,
     routed_k: u32,
+    ticks: u32,
+    stops: [u32; 17],
+    chain_out: *mut u32,
 }
 
 pub(super) type Inject<'a> = &'a mut dyn FnMut(&[f32]);
@@ -434,6 +437,9 @@ fn layout(plan: &model::plan::Plan, ws: &model::weights::WeightStore) -> Option<
         spans: std::ptr::null(),
         matrix: 0,
         routed_k: 16,
+        ticks: 0,
+        stops: [0; 17],
+        chain_out: std::ptr::null_mut(),
     };
     let q4 = Some(QType::Q4K);
     for (l, layer) in plan.layers.iter().enumerate() {
@@ -884,6 +890,27 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
         } else {
             16
         };
+        m.ticks = 0;
+        m.chain_out = std::ptr::null_mut();
+        if let Some((ticks, stops, out)) = b.chain {
+            if n != 1
+                || packed
+                || relaxed
+                || !b.taps.is_empty()
+                || b.top.is_none()
+                || b.pos_ids[0] != b.base as u32
+                || b.masks[0] != 1
+                || !(1..=8).contains(&ticks)
+                || ticks > ctx - b.base
+                || stops.len() > 16
+            {
+                return Err("invalid MiniCPM5 chain".into());
+            }
+            m.ticks = ticks as u32;
+            m.stops[0] = stops.len() as u32;
+            m.stops[1..1 + stops.len()].copy_from_slice(stops);
+            m.chain_out = out.as_mut_ptr();
+        }
         m.stride = b.stride as u32;
         m.kv = b.kv.as_mut_ptr();
         let width = if self.batch || packed { 16 } else { 1 };
@@ -1052,6 +1079,33 @@ pub fn probe_linear(path: &Path) -> Result<(), String> {
 
 #[cfg(all(test, feature = "mini-gemv"))]
 mod narrow_tests {
+    #[test]
+    #[ignore = "requires Apple GPU"]
+    fn linear_bandwidth() {
+        let source = source(true);
+        let x = activations(16 * 2048);
+        let mut y = vec![0.; 16 * 65536];
+        for q in [4, 6, 6, 4] {
+            let w = vec![0x33u8; 65536 * 8 * if q == 4 { 144 } else { 210 }];
+            // SAFETY: complete 2048 by 65536 packed matrix, 16 input and
+            // output rows. The synchronous probe retains no pointers.
+            assert!(unsafe {
+                oxe_mini_linear_probe(
+                    source.as_ptr(),
+                    w.as_ptr(),
+                    w.len(),
+                    q,
+                    2048,
+                    65536,
+                    x.as_ptr(),
+                    y.as_mut_ptr(),
+                    false,
+                )
+            });
+            assert!(y.iter().all(|v| v.is_finite()));
+        }
+    }
+
     use super::*;
 
     #[test]

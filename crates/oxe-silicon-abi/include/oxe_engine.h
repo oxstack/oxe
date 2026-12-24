@@ -22,3 +22,9 @@ void oxe_team_destroy(OxeTeam *);
    return. A forged command requires the matching Q8_0x4 leaf. */
 int oxe_team_run(OxeTeam *, OxeBurstRing *, const OxeCommand *, unsigned,
                  unsigned, float *, OxeGemv);
+
+/* One contiguous f32 arena in this order: input[M,K], norm[K], matrix[N,K],
+   rotary[M,N] (cos,sin pairs), residual[M,N], scratch[M,K], output[M,N].
+   Cluster size groups consecutive team lanes for barrier fan-in. */
+typedef struct { uint32_t rows, k, n, cluster; } OxeLayer;
+int oxe_team_layer(OxeTeam *, const OxeLayer *, float *, size_t words);
