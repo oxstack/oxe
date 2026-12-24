@@ -3750,7 +3750,12 @@ impl Qwen4Experts {
                 bank_budget,
             )
         } else {
-            let budget = free_for_experts.min(total_sidecar_bytes);
+            let orphaned_dma = npu_opt
+                .map_or(0, |n| n.mapped_bytes())
+                .saturating_sub(before) as u64;
+            let budget = free_for_experts
+                .saturating_sub(orphaned_dma)
+                .min(total_sidecar_bytes);
             let quota =
                 residency::benchmark_limit(((budget as usize) / sum_slot).clamp(32, EXPERTS));
             let cache_bytes = quota * sum_slot;

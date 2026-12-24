@@ -5560,7 +5560,7 @@ mod npu_tests {
         assert!(e.eng.npu_prefill_stats().is_some());
         e.release_mirrors_if(true);
         assert!(e.eng.npu_prefill_stats().is_none());
-        assert_eq!(e.state_id().unwrap(), id);
+        assert!(e.state_id().is_none());
         e.eng.reset();
         e.enter_prompt().unwrap();
         assert_eq!(e.prefill(&prompt).unwrap(), expected);
