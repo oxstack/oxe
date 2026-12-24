@@ -7994,7 +7994,7 @@ impl Engine for Qwen4Engine {
             self._model.restore_dense(&weights).map_err(EngineError)?;
             let dense_ms = dense_start.elapsed().as_secs_f64() * 1000.;
             #[cfg(feature = "flash-npu")]
-            let npu = if let Some((mode, mtp, qsa, moe, dense)) = &self.npu_profile {
+            let npu = if let Some((mode, mtp, ..)) = &self.npu_profile {
                 let n = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
                     &weights,
                     mode,
@@ -8002,19 +8002,11 @@ impl Engine for Qwen4Engine {
                     *mtp,
                 )
                 .map_err(EngineError)?;
-                if (
-                    n.qsa_attn_identity(),
-                    n.moe_w4a8_active(),
-                    n.w8a8_identity(),
-                ) != (*qsa, *moe, *dense)
-                {
-                    return Err(EngineError("Qwen4 accelerator profile changed".into()));
-                }
                 Some(n)
             } else {
                 None
             };
-            self._experts = Some(
+            let experts = Some(
                 Self::open_experts(
                     &mut self.ctx,
                     &weights,
@@ -8025,6 +8017,20 @@ impl Engine for Qwen4Engine {
                 )
                 .map_err(EngineError)?,
             );
+            // Routed arithmetic is finalized by expert admission. Check
+            // before publishing either object, while experts drop first.
+            #[cfg(feature = "flash-npu")]
+            if let (Some(n), Some((_, _, qsa, moe, dense))) = (&npu, &self.npu_profile) {
+                if (
+                    n.qsa_attn_identity(),
+                    n.moe_w4a8_active(),
+                    n.w8a8_identity(),
+                ) != (*qsa, *moe, *dense)
+                {
+                    return Err(EngineError("Qwen4 accelerator profile changed".into()));
+                }
+            }
+            self._experts = experts;
             #[cfg(feature = "flash-npu")]
             {
                 self._npu = npu;

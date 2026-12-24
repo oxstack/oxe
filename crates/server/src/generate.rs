@@ -1707,6 +1707,9 @@ impl<E: Engine> Worker<E> {
         n_cached: usize,
         sam_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
     ) -> usize {
+        if self.engine.state_id().is_none() {
+            return n_cached;
+        }
         let st = if sessions {
             self.sessions.as_ref()
         } else {
@@ -1760,6 +1763,9 @@ impl<E: Engine> Worker<E> {
         n_cached: usize,
         agent: Option<(&GenParams, f64)>,
     ) -> (Vec<RestoreSrc>, Option<crate::state_store::Plan>) {
+        if self.engine.state_id().is_none() {
+            return (Vec::new(), None);
+        }
         let lim = prompt.len() - 1;
         let rb = self.engine.kv_row_bytes().max(1) as f64;
         let restore =
@@ -1841,6 +1847,9 @@ impl<E: Engine> Worker<E> {
         sam_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
         mut initial_plan: Option<crate::state_store::Plan>,
     ) -> usize {
+        if self.engine.state_id().is_none() {
+            return n_cached;
+        }
         if self.engine.kv_row_bytes() == 0 || self.states.as_ref().is_none_or(|s| s.budget == 0) {
             return n_cached;
         }
@@ -1922,6 +1931,9 @@ impl<E: Engine> Worker<E> {
         mode: PersistMode,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> PersistReport {
+        if self.engine.state_id().is_none() {
+            return PersistReport::default();
+        }
         use crate::state_store::{chain, snap_key, thin_max, Manifest, SnapRef, BLOCK};
         let mut rep = PersistReport::default();
         let rb = self.engine.kv_row_bytes();
@@ -2244,6 +2256,7 @@ impl<E: Engine> Worker<E> {
     /// nothing to stage; the caller then runs [`Worker::persist_states`] on the lock (nothing new,
     /// only optional snapshots left, more than `STAGE_MAX_BLOCKS` new blocks, a refused write).
     pub fn stage_persist(&mut self, hint: Option<&str>) -> Option<crate::state_store::Staged> {
+        self.engine.state_id()?;
         use crate::state_store::{
             chain, snap_key, thin_max, Manifest, SnapRef, Staged, BLOCK, STAGE_MAX_BLOCKS,
         };
@@ -2369,6 +2382,10 @@ impl<E: Engine> Worker<E> {
         hint: Option<&str>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> PersistReport {
+        if self.engine.state_id().is_none() {
+            s.release();
+            return PersistReport::default();
+        }
         let mut rep = PersistReport::default();
         let Some(st) = self.states.as_mut() else {
             s.release();
@@ -2835,7 +2852,7 @@ impl<E: Engine> Worker<E> {
     /// Write parked sessions evicted from RAM to the session cache.
     fn spill_sessions(&mut self) {
         let out = std::mem::take(&mut self.cache.spilled);
-        if !self.legacy_writes {
+        if !self.legacy_writes || self.engine.state_id().is_none() {
             return; // store-depth: the state store holds them (the park write put them there)
         }
         if let Some(st) = &mut self.sessions {
@@ -2855,6 +2872,9 @@ impl<E: Engine> Worker<E> {
     /// session through the session-cache lookup. Off unless `--park-disk-min-bytes` and
     /// `--session-cache` are set. Returns the number of entries written.
     pub(crate) fn park_large_with_taint(&mut self, prompt: &[Token], reuse: TaintReuse) -> usize {
+        if self.engine.state_id().is_none() {
+            return 0;
+        }
         if self.cache.park_disk_min == 0 || self.sessions.is_none() || !self.legacy_writes {
             return 0;
         }
@@ -2904,6 +2924,9 @@ impl<E: Engine> Worker<E> {
     /// Stream the engine's current state to the session cache as the entry for `tokens`
     /// (skipped below the store's minimum or when present). True when written.
     fn stream_session(&mut self, tokens: &[Token]) -> bool {
+        if self.engine.state_id().is_none() {
+            return false;
+        }
         let Some(st) = self.sessions.as_mut() else {
             return false;
         };
@@ -2928,6 +2951,9 @@ impl<E: Engine> Worker<E> {
     /// after a reload. Writes one entry at a time (bounded memory). Leaves the engine reset.
     /// Returns the number of entries written.
     pub fn persist_sessions(&mut self) -> usize {
+        if self.engine.state_id().is_none() {
+            return 0;
+        }
         if self.sessions.is_none() {
             return 0;
         }
@@ -2999,6 +3025,7 @@ impl<E: Engine> Worker<E> {
     /// (its chain and snapshot key match: the same check a disk lookup makes) so `prepare` sees it
     /// as the live session; otherwise drop it (reset). Returns the preload's ms when adopted.
     fn adopt_preloaded(&mut self, prompt: &[Token], cache_prompt: bool) -> Option<f64> {
+        self.engine.state_id()?;
         let pre = self.preloaded.take()?;
         let st = self.states.as_ref();
         let pos = pre.plan.snap.pos;
@@ -3036,6 +3063,9 @@ impl<E: Engine> Worker<E> {
         hint: Option<&str>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> (&'static str, usize, f64) {
+        if self.engine.state_id().is_none() {
+            return ("off", 0, 0.0);
+        }
         if !self.cache.tokens.is_empty() || self.preloaded.is_some() {
             return ("live", self.cache.tokens.len(), 0.0);
         }
@@ -3582,7 +3612,11 @@ impl<E: Engine> Worker<E> {
                 && !p.ephemeral
                 && self.cache.strict_taint_pos().is_none_or(|t| pos <= t)
             {
-                if let Some(st) = &mut self.store {
+                if let Some(st) = self
+                    .store
+                    .as_mut()
+                    .filter(|_| self.engine.state_id().is_some())
+                {
                     if pos >= st.min_tokens && !st.contains(&prompt[..pos]) {
                         // FLASH-PREFIX-2: no state buffer while memory is short (checked BEFORE it is built)
                         let hint = self.engine.state_size_hint() as u64;
@@ -3680,6 +3714,9 @@ impl<E: Engine> Worker<E> {
     /// Returns the wall time (ms) the write took on the request path (0 when nothing ran); the
     /// request reports it in `timings.ckpt_ms` (issue #584).
     fn park_to_states(&mut self, prompt: &[Token], p: &GenParams) -> f64 {
+        if self.engine.state_id().is_none() {
+            return 0.0;
+        }
         if !self.park_write
             || !p.cache_prompt
             || !(self.state_dirty || self.snaps_pending)
@@ -6555,6 +6592,36 @@ mod v055_ttft_tests {
         let mut tiny_hist = prompt2.clone();
         tiny_hist.extend(230u32..240u32); // only 10 new tokens (< 64)
         assert_eq!(w.prefill_idle(&tiny_hist, &gp_idle).unwrap(), 0);
+    }
+
+    #[test]
+    fn pressure_fallback_disables_open_prefix_and_session_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = synth_tokenizer();
+        let mut w = Worker::new(
+            StubEngine::new(4096, tok.n_vocab(), tok.eos.unwrap(), vec![10, 11]),
+            12,
+        );
+        let id = w.engine.state_id().unwrap();
+        w.store = Some(PrefixStore::open(dir.path(), id, 1 << 24, 32).unwrap());
+        w.msg_split = true;
+        let prompt: Vec<u32> = (20..100).collect();
+        let mut gp = greedy();
+        gp.first_user = Some(48);
+        gp.msg_starts = vec![0, 48];
+        w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        w.store.as_mut().unwrap().flush();
+        assert!(w.store.as_ref().unwrap().contains(&prompt[..48]));
+        w.cache.reset(&mut w.engine);
+        w.engine.pressure_fallback = true;
+        assert_eq!(w.load_stored(false, &prompt, 0, None), 0);
+        let other: Vec<u32> = (110..190).collect();
+        w.generate(&tok, &other, &gp, &mut |_| true).unwrap();
+        assert!(!w.store.as_ref().unwrap().contains(&other[..48]));
+        w.sessions = w.store.take();
+        w.legacy_writes = true;
+        assert_eq!(w.load_stored(true, &prompt, 0, None), 0);
+        assert_eq!(w.persist_sessions(), 0);
     }
 
     #[test]

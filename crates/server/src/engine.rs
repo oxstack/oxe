@@ -690,6 +690,8 @@ pub trait Engine: Send + 'static {
 /// has something to show). It records every call so tests can check the prefix cache.
 pub struct StubEngine {
     #[cfg(test)]
+    pub pressure_fallback: bool,
+    #[cfg(test)]
     pub resident_calls: Option<usize>,
     #[cfg(test)]
     pub resumed: Option<(usize, i64)>,
@@ -768,6 +770,8 @@ impl StubEngine {
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
             released_accelerators: 0,
+            #[cfg(test)]
+            pressure_fallback: false,
             #[cfg(test)]
             resident_calls: None,
             #[cfg(test)]
@@ -931,6 +935,10 @@ impl Engine for StubEngine {
         }))
     }
     fn state_id(&self) -> Option<String> {
+        #[cfg(test)]
+        if self.pressure_fallback {
+            return None;
+        }
         Some(format!("stub vocab={}", self.n_vocab))
     }
     fn save_state(&mut self, w: &mut dyn std::io::Write) -> Result<()> {
