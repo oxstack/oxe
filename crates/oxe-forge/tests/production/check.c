@@ -4,25 +4,27 @@
   void forge_q6_##k(float *, const void *, const void *, int);                 \
   void forge_q8_##k(float *, const void *, const void *, int);                 \
   void forge_dense4_##k(void *, void *, float *, size_t, size_t);              \
-  void forge_dense6_##k(void *, void *, float *, size_t, size_t);
-void forge_q4_pair_2048(float *, const void *, const void *, int, float *,
-                        const void *);
-void forge_q4_pair_2560(float *, const void *, const void *, int, float *,
-                        const void *);
-void forge_q6_pair_2048(float *, const void *, const void *, int, float *,
-                        const void *);
-void forge_q6_pair_2560(float *, const void *, const void *, int, float *,
-                        const void *);
-void forge_q8_pair_2048(float *, const void *, const void *, int, float *,
-                        const void *);
-void forge_q8_pair_2560(float *, const void *, const void *, int, float *,
-                        const void *);
-DECL(2048)
-DECL(2560)
+  void forge_dense6_##k(void *, void *, float *, size_t, size_t);              \
+  void forge_q4_pair_##k(float *, const void *, const void *, int, float *,    \
+                         const void *);                                        \
+  void forge_q6_pair_##k(float *, const void *, const void *, int, float *,    \
+                         const void *);                                        \
+  void forge_q8_pair_##k(float *, const void *, const void *, int, float *,    \
+                         const void *);
+#define ALL(F) F(512) F(2048) F(2560) F(3072) F(4096) F(6144) F(8192) F(10752)
+ALL(DECL)
 void oxe_w6_dense4(void *, void *, float *, size_t, size_t);
 void oxe_w6_dense6(void *, void *, float *, size_t, size_t);
-#define PICK(name) (k == 2048 ? forge_##name##_2048 : forge_##name##_2560)
-static unsigned char weights[30 << 20], acts[4096];
+#define PICK(name)                                                             \
+  (k == 512    ? forge_##name##_512                                            \
+   : k == 2048 ? forge_##name##_2048                                           \
+   : k == 2560 ? forge_##name##_2560                                           \
+   : k == 3072 ? forge_##name##_3072                                           \
+   : k == 4096 ? forge_##name##_4096                                           \
+   : k == 6144 ? forge_##name##_6144                                           \
+   : k == 8192 ? forge_##name##_8192                                           \
+               : forge_##name##_10752)
+static unsigned char weights[120 << 20], acts[16384];
 static float ref[10248], got[10248];
 static unsigned seed = 42;
 static void fill(unsigned char *p, int len) {
@@ -31,34 +33,24 @@ static void fill(unsigned char *p, int len) {
 }
 typedef void (*tile)(void *, void **, float **, size_t, size_t, void *);
 void oxe_w7_single(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q4_2048_m1(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q4_2048_m2(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q4_2048_m3(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q4_2048_m4(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q4_2560_m1(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q4_2560_m2(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q4_2560_m3(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q4_2560_m4(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q6_2048_m1(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q6_2048_m2(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q6_2048_m3(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q6_2048_m4(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q6_2560_m1(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q6_2560_m2(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q6_2560_m3(void *, void **, float **, size_t, size_t, void *);
-void forge_v2_q6_2560_m4(void *, void **, float **, size_t, size_t, void *);
-static tile leaves[] = {
-    forge_v2_q4_2048_m1, forge_v2_q4_2048_m2, forge_v2_q4_2048_m3,
-    forge_v2_q4_2048_m4, forge_v2_q4_2560_m1, forge_v2_q4_2560_m2,
-    forge_v2_q4_2560_m3, forge_v2_q4_2560_m4, forge_v2_q6_2048_m1,
-    forge_v2_q6_2048_m2, forge_v2_q6_2048_m3, forge_v2_q6_2048_m4,
-    forge_v2_q6_2560_m1, forge_v2_q6_2560_m2, forge_v2_q6_2560_m3,
-    forge_v2_q6_2560_m4};
+#define TILE(q, k, m)                                                          \
+  void forge_v2_q##q##_##k##_m##m(void *, void **, float **, size_t, size_t,   \
+                                  void *);
+#define ROWS(q, k) TILE(q, k, 1) TILE(q, k, 2) TILE(q, k, 3) TILE(q, k, 4)
+#define BOTH(k) ROWS(4, k) ROWS(6, k)
+ALL(BOTH)
+#undef TILE
+#define TILE(q, k, m) forge_v2_q##q##_##k##_m##m,
+static tile leaves[] = {ALL(BOTH)};
 int main(void) {
-  int sizes[] = {512, 1024, 2048, 4096, 8192, 10240};
+  int sizes[] = {512, 1024, 2048, 4096, 8192, 10240,
+                 512, 512,  512,  512,  512,  512};
+  int ks[] = {2048, 2048, 2048, 2048, 2048, 2560,
+              512,  3072, 4096, 6144, 8192, 10752};
+  int ids[] = {1, 1, 1, 1, 1, 2, 0, 3, 4, 5, 6, 7};
   for (int t = 0; t < 5; t++)
-    for (int z = 0; z < 6; z++) {
-      int n = sizes[z], k = z == 5 ? 2560 : 2048, b = k / (t == 2 ? 32 : 256);
+    for (int z = 0; z < 12; z++) {
+      int n = sizes[z], k = ks[z], b = k / (t == 2 ? 32 : 256);
       int stride = ((int[]){1152, 1680, 136, 592, 1096})[t],
           panels = n / (t < 2 ? 8 : 4);
       for (int lane = 0; lane < 8; lane++) {
@@ -98,7 +90,7 @@ int main(void) {
           if (memcmp(o, r, n * 4))
             return 2;
           static float second[10240], gold[10240];
-          static unsigned char a2[4096];
+          static unsigned char a2[16384];
           memcpy(a2, a, b * (t == 2 ? 34 : 292));
           a2[10] ^= 127;
           (t == 0   ? ggml_gemv_q4_K_8x8_q8_K
@@ -121,8 +113,8 @@ int main(void) {
     }
 
   for (int t = 0; t < 2; t++)
-    for (int z = 0; z < 6; z++) {
-      int n = sizes[z], b = z == 5 ? 10 : 8, stride = t ? 840 : 592;
+    for (int z = 0; z < 12; z++) {
+      int n = sizes[z], b = ks[z] / 256, stride = t ? 840 : 592;
       unsigned char *w = weights + 4;
       fill(w, n / 4 * b * stride);
       for (int j = 0; j < n / 4 * b; j++)
@@ -130,7 +122,7 @@ int main(void) {
           uint16_t d = 0xabcd;
           memcpy(w + j * stride + 64 + 2 * i, &d, 2);
         }
-      static unsigned char act[4][292 * 10];
+      static unsigned char act[4][292 * 42];
       static float expected[4][10240], actual[4][10240];
       void *a[4];
       float *y[4];
@@ -148,7 +140,7 @@ int main(void) {
         else
           oxe_w6_dense4(w, a[i], base, b, n / 4);
         memset(actual, 0, sizeof(actual));
-        leaves[t * 8 + (b == 10 ? 4 : 0) + i](w, a, y, b, n / 4, NULL);
+        leaves[ids[z] * 8 + t * 4 + i](w, a, y, b, n / 4, NULL);
         for (int j = 0; j <= i; j++)
           if (memcmp(expected[j], y[j], 4 * n)) {
             printf("panel mismatch t=%d n=%d m=%d row=%d\n", t, n, i + 1, j);
@@ -156,5 +148,5 @@ int main(void) {
           }
       }
     }
-  puts("648 bitwise row comparisons passed");
+  puts("1296 bitwise row comparisons passed");
 }

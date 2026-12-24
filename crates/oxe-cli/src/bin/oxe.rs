@@ -3691,8 +3691,8 @@ fn main() {
                 };
                 return result.unwrap_or_else(|e| die(&e));
             }
-            Some("mesh-worker" | "mesh-verify" | "mesh-cfg") => {
-                return mesh_cmd::run(&raw).unwrap_or_else(|e| die(&format!("mesh error {e}")));
+            Some("mesh-worker" | "mesh-verify" | "mesh-cfg" | "mesh-pipeline") => {
+                return mesh_cmd::run(&raw).unwrap_or_else(|e| die(&format!("mesh error {e}")))
             }
             Some("cluster") => {
                 return cluster_cmd::run(&raw[1..])

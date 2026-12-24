@@ -35,7 +35,7 @@ pub fn pack_activations(s: KernelSpec, x: &[u8], out: &mut [u8]) -> Result<(), &
     Ok(())
 }
 
-/// Input is N complete rows. Output requires 48 (Q4_K) or 80 (Q8_0)
+/// Input is N complete rows. Output requires 48 (Q4_K) or 80 (Q6_K or Q8_0)
 /// bytes per column pair per 32 values. Discard output on error.
 pub fn pack_weights(s: KernelSpec, w: &[u8], out: &mut [u8]) -> Result<(), &'static str> {
     let g = groups(s)?;
@@ -44,7 +44,11 @@ pub fn pack_weights(s: KernelSpec, w: &[u8], out: &mut [u8]) -> Result<(), &'sta
         return Err("partial Q4_K block");
     }
     let width = if q4 { 16 } else { 32 };
-    let row = if q4 { g / 8 * 144 } else { g * 34 };
+    let row = match s.quant {
+        QuantFmt::Q4K => g / 8 * 144,
+        QuantFmt::Q6K => g / 8 * 210,
+        _ => g * 34,
+    };
     let pitch = width * 2 + 16;
     let n = s.n as usize;
     if w.len() != row * n || out.len() != pitch * g * (n / 2) {
@@ -56,6 +60,22 @@ pub fn pack_weights(s: KernelSpec, w: &[u8], out: &mut [u8]) -> Result<(), &'sta
             let offset = (c / 2 * g + j) * pitch;
             let dst = &mut out[offset..offset + pitch];
             let values = &mut dst[lane * width..(lane + 1) * width];
+            if s.quant == QuantFmt::Q6K {
+                let block = &src[j / 8 * 210..][..210];
+                let group = j % 8;
+                for (i, value) in values.iter_mut().enumerate() {
+                    let low = block[group / 4 * 64 + group % 2 * 32 + i] >> (4 * ((group / 2) % 2));
+                    let high = block[128 + group / 4 * 32 + i] >> (2 * (group % 4));
+                    *value = ((low & 15) | ((high & 3) << 4)).wrapping_sub(32);
+                }
+                dst[64 + lane * 4..][..4].copy_from_slice(&scale(&block[208..])?.to_le_bytes());
+                for half in 0..2 {
+                    let sc = block[192 + group * 2 + half] as i8;
+                    dst[72 + lane * 4 + half * 2..][..2]
+                        .copy_from_slice(&i16::from(sc).to_le_bytes());
+                }
+                continue;
+            }
             let (d, min) = if q4 {
                 let block = &src[j / 8 * 144..][..144];
                 let scales = &block[4..16];
@@ -137,5 +157,36 @@ mod tests {
         assert_eq!(a[32], 255);
         assert_eq!(&a[68..72], &1f32.to_le_bytes());
         assert!(pack_activations(s, &x, &mut a[1..]).is_err());
+    }
+}
+
+#[test]
+fn q6_subgroups() {
+    let mut w = [0u8; 420];
+    for block in w.as_chunks_mut::<210>().0 {
+        block[..128].fill(0x21);
+        block[128..192].fill(0b11_10_01_00);
+        block[192..208].fill(0xfe);
+        block[208..].copy_from_slice(&0x3c00u16.to_le_bytes());
+    }
+    let mut out = [0; 640];
+    pack_weights(
+        KernelSpec {
+            quant: QuantFmt::Q6K,
+            target: SiliconTarget::SnapdragonOryon,
+            m: 1,
+            n: 2,
+            k: 256,
+            has_bias: false,
+            fused_epilogue: false,
+            activation_stationary: true,
+        },
+        &w,
+        &mut out,
+    )
+    .unwrap();
+    for (j, p) in out.as_chunks::<80>().0.iter().enumerate() {
+        assert_eq!(p[0] as i8, [-31, -15, 2, 18][j % 4]);
+        assert_eq!(&p[72..74], &(-2i16).to_le_bytes());
     }
 }

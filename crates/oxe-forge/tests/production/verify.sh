@@ -10,14 +10,11 @@ v=vendor/ggml-subset
 rustc --edition=2021 "$test/generate.rs" -o "$dir/gen"
 profile=${1:-oryon}
 contract=-ffp-contract=off
-if [[ $profile == oryon ]] && ! "$CXX" --version | grep -qi clang; then
+if ! "$CXX" --version | grep -qi clang; then
     contract=-ffp-contract=fast
 fi
 "$dir/gen" "$dir" "$profile" "$contract"
-# Exercise the Apple prefetch profile with ELF symbol spelling on Linux.
-if [[ $profile == apple ]]; then
-    sed -i 's/_forge_/forge_/g' "$dir/dense.S"
-fi
+export OXE_FORBID_FALLBACK=1
 flags=(-O3 -DNDEBUG "$contract" -march=armv8.2-a+dotprod -I"$v" -I"$v/generated")
 "$CXX" "${flags[@]}" -ffunction-sections -c "$v/generated/repack_subset.cpp" -o "$dir/ref.o"
 { head -n 21 crates/kernels-sys/csrc/prefill_glue.S; cat crates/kernels-sys/csrc/oxe_wave6_dense.S; } > "$dir/ref.S"

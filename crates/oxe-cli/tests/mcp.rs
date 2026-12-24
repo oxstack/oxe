@@ -46,13 +46,15 @@ fn rejects_remote_and_prints_config_without_writing() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
-static PNG: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+static PNG: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| fixture_png(1024));
+static PREVIEW: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| fixture_png(512));
+fn fixture_png(width: u32) -> Vec<u8> {
     let mut buf = std::io::Cursor::new(Vec::new());
-    image::RgbImage::new(1024, 512)
+    image::RgbImage::new(width, width / 2)
         .write_to(&mut buf, image::ImageFormat::Png)
         .unwrap();
     buf.into_inner()
-});
+}
 const WAV: &[u8] = b"RIFF\x04\0\0\0WAVE";
 
 fn mock(listener: TcpListener) {
@@ -109,7 +111,14 @@ fn mock(listener: TcpListener) {
                     assert_eq!(a["seed"],7);
                     assert_eq!(a["size"],"512x512");
                 }
-                json!({"data":[{"b64_json":STANDARD.encode(&*PNG)}],"oxe":{"seed":7}}).to_string().into_bytes()
+                if a["stream"] == true {
+                    assert!(a["mask"].is_string());
+                    let preview=json!({"type":"image_edit.partial_image","b64_json":STANDARD.encode(&*PREVIEW)});
+                    let reply=json!({"type":"image_edit.completed","b64_json":STANDARD.encode(&*PNG),"oxe":{"seed":7}});
+                    format!("data: {preview}\n\ndata: {reply}\n\n").into_bytes()
+                } else {
+                    json!({"data":[{"b64_json":STANDARD.encode(&*PNG)}],"oxe":{"seed":7}}).to_string().into_bytes()
+                }
             }
             "/v1/audio/speech"=>if a["response_format"]=="wav"{WAV.to_vec()}else{vec![1,2]},
             _=>{
@@ -153,6 +162,13 @@ fn stdio_tool_session() {
         )
         .unwrap();
         let reply: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+        let reply = if params["arguments"]["stream"] == true {
+            assert_eq!(reply["method"], "notifications/oxe/image_preview");
+            assert_eq!(reply["params"]["data"], STANDARD.encode(&*PREVIEW));
+            serde_json::from_str(&output.next().unwrap().unwrap()).unwrap()
+        } else {
+            reply
+        };
         assert_eq!(reply["id"], "one");
         if method == "initialize" {
             writeln!(
@@ -162,7 +178,7 @@ fn stdio_tool_session() {
             )
             .unwrap();
         }
-        reply["result"].clone()
+        reply.get("error").unwrap_or(&reply["result"]).clone()
     };
     assert_eq!(
         rpc("initialize", json!({"protocolVersion":"2025-06-18"}))["protocolVersion"],
@@ -174,7 +190,7 @@ fn stdio_tool_session() {
             .as_array()
             .unwrap()
             .len(),
-        7
+        9
     );
     let prompts = rpc("prompts/list", json!({}));
     assert_eq!(prompts["prompts"].as_array().unwrap().len(), 4);
@@ -239,9 +255,16 @@ fn stdio_tool_session() {
         "b.png",
     );
     assert_eq!(fs::read(path.join("b.png")).unwrap(), *PNG);
+    assert_eq!(
+        call(
+            "inpaint",
+            json!({"model":"art:turbo","prompt":"edit","image":"a.png","output":"reject.png"})
+        )["code"],
+        -32602
+    );
     let edit = call(
-        "oxe_edit_image",
-        json!({"model":"art","prompt":"edit","output":"chain.png","images":["b.png","a.png"],"snapback":false,"steps":8,"preview":false}),
+        "inpaint",
+        json!({"model":"art:turbo","stream":true,"mask":"a.png","prompt":"edit","output":"chain.png","images":["b.png","a.png"],"snapback":false,"steps":8,"preview":false}),
     );
     assert_eq!(edit["content"].as_array().unwrap().len(), 1);
     assert_eq!(

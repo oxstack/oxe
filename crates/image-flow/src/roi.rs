@@ -258,3 +258,54 @@ fn rgb_composite_has_zero_background_drift() {
         .restore_background(&mut source, &decoded, usize::MAX)
         .is_err());
 }
+
+/// Dirty output rows for the reference-conditioned Ideogram graph. Infer
+/// the highest-energy eighth on the first pass if no alpha mask was supplied.
+pub(crate) struct Regions {
+    pub active: Vec<bool>,
+    alpha: Vec<f32>,
+    pub width: usize,
+}
+impl Regions {
+    pub fn new(width: usize, mask: Option<Vec<bool>>) -> Result<Self, String> {
+        let mut r = Self {
+            width,
+            active: Vec::new(),
+            alpha: Vec::new(),
+        };
+        if let Some(m) = mask {
+            r.expand(&m)?;
+        }
+        Ok(r)
+    }
+    fn expand(&mut self, mask: &[bool]) -> Result<(), String> {
+        let alpha = Plan::new(mask, self.width, 1)?.alpha;
+        self.active = alpha.iter().map(|&a| a > 0.).collect();
+        self.alpha = alpha;
+        Ok(())
+    }
+    pub fn alpha(&self) -> &[f32] {
+        &self.alpha
+    }
+    pub fn select(&mut self, v: &[f32]) -> Result<(), String> {
+        if self.active.is_empty() {
+            let mut energies: Vec<_> = v
+                .as_chunks::<128>()
+                .0
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (i, row.iter().map(|x| x * x).sum::<f32>()))
+                .collect();
+            energies.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut dirty = vec![false; energies.len()];
+            for &(i, _) in &energies[..energies.len().div_ceil(8)] {
+                dirty[i] = true;
+            }
+            self.expand(&dirty)?;
+        }
+        if self.active.len() * 128 != v.len() {
+            return Err("ROI shape mismatch".into());
+        }
+        Ok(())
+    }
+}

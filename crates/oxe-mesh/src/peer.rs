@@ -38,7 +38,7 @@ impl TensorSlab {
         }
         Ok(bytes)
     }
-    fn decode(b: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(b: &[u8]) -> Result<Self> {
         if b.len() < 3 || b.len() > LIMIT + 1 || b.len().is_multiple_of(2) {
             return Err("invalid slab".into());
         }
@@ -150,6 +150,7 @@ impl Link {
         read(&mut self.io, &mut header, end)?;
         let size = u32::from_le_bytes(header[5..9].try_into()?) as usize;
         let cap = match (client, header[4]) {
+            (false, 7) | (true, 8) => LIMIT + 25,
             (false, 1) => 12 + 4096 * 4,
             (true, 2) => 64 * 8,
             (false, 4) | (true, 5) => LIMIT + 14,
@@ -205,7 +206,19 @@ fn valid_batch(b: &DraftBatch, budget: u32) -> bool {
             .enumerate()
             .all(|(i, n)| n.parent as usize <= i)
 }
+mod pipeline;
+pub use pipeline::*;
 pub trait Worker {
+    /// Invoked once per connection strictly after mutual HMAC authentication succeeds.
+    fn on_authenticated(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The worker must match the complete logical tag and shard before execution.
+    fn forward(&mut self, _: Tag, _: &HiddenSlab) -> Result<TensorSlab> {
+        Err("shard unavailable".into())
+    }
+
     fn draft(&mut self, _: &DraftRequest) -> Result<DraftBatch> {
         Err("draft unavailable".into())
     }
@@ -218,10 +231,22 @@ const BACKOFF: Duration = Duration::from_secs(5);
 
 pub fn serve(io: TcpStream, secret: &[u8], worker: &mut impl Worker) -> Result<()> {
     let mut link = Link::new(io, &key(secret)?, false, Instant::now() + HANDSHAKE)?;
+    worker.on_authenticated()?;
     loop {
         link.seq = link.seq.checked_add(1).ok_or("sequence exhausted")?;
         let (tag, msg) = link.receive(false, Instant::now() + IDLE)?;
         let reply = match msg {
+            Frame::Forward(mut s) => {
+                let logical = Tag {
+                    epoch: s.epoch,
+                    ..tag
+                };
+                s.validate(logical)?;
+                let result = worker.forward(logical, &s)?;
+                s.check_result(&result)?;
+                s.hidden = result;
+                Frame::Forwarded(s)
+            }
             Frame::Draft(q) => {
                 validate(&q)?;
                 if tag.session != prefix_hash(&q.suffix) {
@@ -274,13 +299,13 @@ impl Peer {
             }
             self.backoff_until = None;
         }
-        let res = self.exchange_inner(frame, hash);
+        let res = self.exchange_inner(frame, hash, None);
         if res.is_err() {
             self.backoff_until = Some(Instant::now() + BACKOFF);
         }
         res
     }
-    fn exchange_inner(&mut self, frame: Frame, hash: u64) -> Result<Frame> {
+    fn exchange_inner(&mut self, frame: Frame, hash: u64, logical: Option<Tag>) -> Result<Frame> {
         let end = Instant::now() + self.timeout;
         let mut link = match self.link.take() {
             Some(s) => s,
@@ -302,6 +327,10 @@ impl Peer {
             },
             fast_taint_pos: u64::MAX,
         };
+        let tag = logical.map_or(tag, |t| Tag {
+            epoch: link.seq,
+            ..t
+        });
         link.send(frame, tag, end)?;
         let (echo, reply) = link.receive(true, end)?;
         if echo != tag {

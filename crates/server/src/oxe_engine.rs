@@ -48,7 +48,19 @@ struct Handoff {
     depth: usize,
 }
 
+mod advisory;
+impl OxeEngine {
+    pub fn quest_sync_count(&self) -> usize {
+        self.eng.quest_sync_count()
+    }
+    pub fn hydra_marginals(&self) -> Option<Vec<Option<f64>>> {
+        self.eng
+            .layer_costs()
+            .map(|layers| layers.iter().map(|c| c.marginal_us()).collect())
+    }
+}
 pub struct OxeEngine {
+    advisory: Option<Box<advisory::Live>>,
     #[cfg(test)]
     pub(crate) http_states: Option<std::collections::BTreeMap<u64, Vec<u8>>>,
     eng: Core<'static>,
@@ -837,7 +849,10 @@ impl OxeEngine {
             }
             core
         };
+        let mut eng = eng;
+        let advisory = advisory::Live::open(model, &mut eng)?;
         Ok(OxeEngine {
+            advisory,
             #[cfg(test)]
             http_states: None,
             n_vocab: plan.desc.n_vocab,
@@ -3681,6 +3696,9 @@ impl Engine for OxeEngine {
         self.configure_token_lock_tiers(&remapped);
     }
     fn reset(&mut self) {
+        if let Some(a) = &mut self.advisory {
+            a.reset();
+        }
         self.eng.detach_prefix();
         self.ws_last_step = None;
         if self.sam_scope.is_some() {
@@ -3877,6 +3895,13 @@ impl Engine for OxeEngine {
                 }
             }
         }
+        if let Some(a) = &mut self.advisory {
+            if tokens.len() == 1 {
+                a.commit(&self.eng, tokens[0]);
+            } else {
+                a.reset();
+            }
+        }
         self.observe_sam_scope(tokens);
         #[cfg(feature = "npu-prefill")]
         self.log_npu_prefill();
@@ -3916,6 +3941,13 @@ impl Engine for OxeEngine {
             target_prompt(&mut self.eng, team, tokens, self.ubatch, true);
             if let Some(d) = &mut self.nanbeige_spec {
                 d.observe_prefill(p0, tokens);
+            }
+        }
+        if let Some(a) = &mut self.advisory {
+            if tokens.len() == 1 {
+                a.commit(&self.eng, tokens[0]);
+            } else {
+                a.reset();
             }
         }
         self.observe_sam_scope(tokens);
@@ -3984,6 +4016,9 @@ impl Engine for OxeEngine {
                 .map_or(0, |d| self.eng.pos() * (d.kv_row_bytes() + 4))
     }
     fn restore(&mut self, s: &OxeSnapshot) -> Result<()> {
+        if let Some(a) = &mut self.advisory {
+            a.reset();
+        }
         let decoded;
         let rec = match &s.rec {
             RecurrentPoint::Raw(r) => r,
@@ -4548,6 +4583,9 @@ impl Engine for OxeEngine {
                 None => self.eng.step(&self.pool, token),
             }
         };
+        if let Some(a) = &mut self.advisory {
+            a.commit(&self.eng, token);
+        }
         self.observe_sam_scope(&[token]);
         Ok(next)
     }

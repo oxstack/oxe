@@ -589,6 +589,15 @@ pub fn transformer_fixture(
 }
 
 pub(crate) fn transformer_writer(arch: &str, tied: bool, moe: bool, windowed: bool) -> GgufWriter {
+    transformer_layers(arch, tied, moe, windowed, 2)
+}
+pub fn transformer_layers(
+    arch: &str,
+    tied: bool,
+    moe: bool,
+    windowed: bool,
+    layers: u32,
+) -> GgufWriter {
     let mut w = GgufWriter {
         kv: vec![],
         n_kv: 0,
@@ -628,7 +637,7 @@ pub(crate) fn transformer_writer(arch: &str, tied: bool, moe: bool, windowed: bo
     w.kv.extend(64u64.to_le_bytes());
     w.kv.extend([0u8; 64 * 4]);
     for (key, value) in [
-        ("block_count", 2),
+        ("block_count", layers),
         ("context_length", 512),
         ("embedding_length", 32),
         ("attention.head_count", 2),
@@ -699,7 +708,7 @@ pub(crate) fn transformer_writer(arch: &str, tied: bool, moe: bool, windowed: bo
         add("output.weight", &[32, 64]);
     }
     add("output_norm.weight", &[32]);
-    for l in 0..2 {
+    for l in 0..layers {
         let mut t = |name: &str, shape: &[u64]| add(&format!("blk.{l}.{name}"), shape);
         for name in ["attn_norm.weight", "ffn_norm.weight"] {
             t(name, &[32]);
@@ -756,10 +765,20 @@ pub(crate) fn mlx_fixture_with_bias(
     split: bool,
     bias: bool,
 ) {
+    mlx_fixture_layers(dir, arch, bits, split, bias, 2)
+}
+pub fn mlx_fixture_layers(
+    dir: &std::path::Path,
+    arch: &str,
+    bits: usize,
+    split: bool,
+    bias: bool,
+    layers: usize,
+) {
     use serde_json::json;
     use std::fs::write;
     std::fs::create_dir_all(dir).unwrap();
-    write(dir.join("config.json"),json!({"model_type":arch,"num_experts":4,"num_experts_per_tok":3,"moe_intermediate_size":64,"hidden_size":64,"intermediate_size":64,"vocab_size":64,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"max_position_embeddings":128,"quantization_config":{"bits":bits,"group_size":64},"tie_word_embeddings":true,"eos_token_id":63}).to_string()).unwrap();
+    write(dir.join("config.json"),json!({"model_type":arch,"num_experts":4,"num_experts_per_tok":3,"moe_intermediate_size":64,"hidden_size":64,"intermediate_size":64,"vocab_size":64,"num_hidden_layers":layers,"num_attention_heads":2,"num_key_value_heads":1,"max_position_embeddings":128,"quantization_config":{"bits":bits,"group_size":64},"tie_word_embeddings":true,"eos_token_id":63}).to_string()).unwrap();
     let pattern = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
     let tokenizer = json!({
         "pre_tokenizer": {"type":"Sequence", "pretokenizers":[
@@ -776,7 +795,7 @@ pub(crate) fn mlx_fixture_with_bias(
     };
     vector("model.norm.weight".into(), 64, 1.);
     let mut matrices = vec![("model.embed_tokens".to_owned(), 64)];
-    for l in 0..2 {
+    for l in 0..layers {
         let p = format!("model.layers.{l}");
         for name in ["input", "post_attention"] {
             vector(format!("{p}.{name}_layernorm.weight"), 64, 1.);

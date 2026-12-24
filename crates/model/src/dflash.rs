@@ -7464,6 +7464,9 @@ impl SpecCostModel {
         self.c_tok = best_params.2;
     }
 
+    pub(crate) fn measured_width(&self, m: usize) -> bool {
+        self.verify_obs[m] > 0
+    }
     /// Estimate verify latency `V(M, 0)` (ms) for linear chain batch size `M = k + 1` (`1..=16`).
     #[inline]
     pub fn predict_verify_ms(&self, m: usize) -> f64 {
@@ -10682,11 +10685,13 @@ impl DsparkGuard {
         self.probing = false;
     }
 
-    fn hydra_width(cost: &mut SpecCostModel, budget: usize, bypass: bool) -> usize {
+    fn hydra_width(eng: &Engine, cost: &mut SpecCostModel, budget: usize, bypass: bool) -> usize {
         if bypass || budget <= 1 {
             return budget;
         }
-        let k = cost.hydra.depth(cost, budget - 1);
+        let k = cost
+            .hydra
+            .calibrated_depth(cost, budget - 1, eng.hydra_slope_us());
         1 + cost.hydra.probe(k, budget - 1)
     }
 
@@ -12033,6 +12038,7 @@ impl DsparkDriver {
         }
 
         let budget = DsparkGuard::hydra_width(
+            eng,
             &mut self.cost_model,
             budget,
             adaptive || fusion || eng.relax_delta() > 0.,
@@ -12569,6 +12575,7 @@ impl DsparkDriver {
         }
 
         let budget = DsparkGuard::hydra_width(
+            eng,
             &mut self.cost_model,
             budget,
             adaptive || eng.relax_delta() > 0.,
@@ -21441,6 +21448,7 @@ impl DFlash2Driver {
         }
 
         let budget = DsparkGuard::hydra_width(
+            eng,
             &mut self.cost_model,
             budget,
             adaptive || fusion || npu_ready || eng.relax_delta() > 0.,

@@ -296,3 +296,43 @@ fn turbo_cut_and_full_width() {
         );
     }
 }
+
+/// Online latency regression per layer. A single observed width cannot
+/// distinguish fixed cost from marginal cost.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct LayerCost {
+    n: u64,
+    width: f64,
+    us: f64,
+    variance: f64,
+    covariance: f64,
+}
+impl LayerCost {
+    pub fn observe(&mut self, width: usize, elapsed: std::time::Duration) {
+        let x = width as f64;
+        let y = elapsed.as_secs_f64() * 1e6;
+        self.n += 1;
+        let dx = x - self.width;
+        self.width += dx / self.n as f64;
+        self.us += (y - self.us) / self.n as f64;
+        self.variance += dx * (x - self.width);
+        self.covariance += dx * (y - self.us);
+    }
+    pub fn marginal_us(&self) -> Option<f64> {
+        (self.variance > 0.).then(|| (self.covariance / self.variance).max(0.))
+    }
+    pub fn samples(&self) -> u64 {
+        self.n
+    }
+}
+#[test]
+fn marginal_excludes_fixed_cost() {
+    let mut c = LayerCost::default();
+    for width in [1, 1, 4, 2] {
+        c.observe(
+            width,
+            std::time::Duration::from_micros(12 + 5 * width as u64),
+        );
+    }
+    assert!((c.marginal_us().unwrap() - 5.).abs() < 1e-9)
+}
