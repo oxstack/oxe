@@ -347,6 +347,7 @@ struct Mini {
     top: *mut [u32; 4],
     path: MiniPath,
     spans: *const MiniSpan,
+    relaxed: u32,
 }
 
 pub(super) type Inject<'a> = &'a mut dyn FnMut(&[f32]);
@@ -430,6 +431,7 @@ fn layout(plan: &model::plan::Plan, ws: &model::weights::WeightStore) -> Option<
         top: std::ptr::null_mut(),
         path: MiniPath::default(),
         spans: std::ptr::null(),
+        relaxed: 0,
     };
     let q4 = Some(QType::Q4K);
     for (l, layer) in plan.layers.iter().enumerate() {
@@ -862,6 +864,7 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
         {
             return Err("invalid MiniCPM5 Metal burst".into());
         }
+        m.relaxed = u32::from(b.relaxed && !packed);
         m.stride = b.stride as u32;
         m.kv = b.kv.as_mut_ptr();
         let width = if self.batch || packed { 16 } else { 1 };

@@ -247,7 +247,7 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
                 stage.weights=op.taps==3 ? copy(op.weights,k*n) : plan->bad;
                 stage.bias=op.taps==3 ? copy(op.bias,n) : plan->bad;
                 if (op.taps == 3 && plan->tiles && halfStorage && m % 32 == 0 && n % 32 == 0 &&
-                    k % 8 == 0) {
+                    k % 16 == 0) {
                     stage.op = gpu.point;
                     stage.grid = MTLSizeMake(n / 32, m / 32, 1);
                     stage.threads = MTLSizeMake(128, 1, 1);

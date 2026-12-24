@@ -201,7 +201,7 @@ struct MetalStep {
     StepProfile profile;
     LayerBuffers layers[40];
     std::map<ggml_tensor *,Arg> weights;
-    Buffer headNorm=nil, bounds=nil, sparse=nil;
+    Buffer headNorm=nil, bounds=nil, sparse=nil, taps=nil;
     bool normReady=false;
     std::vector<unsigned> hot;
     ggml_tensor *normHead=nullptr;
@@ -420,6 +420,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(slot>=24) { ok=false; return nil; }
             return alloc(s.scratch[slot++],words);
         };
+        // Fixed capacity for all verify widths and up to eight tapped layers.
+        if(in.tapCount) {
+            if(in.tapCount>8 || !in.taps || in.chats) return false;
+            alloc(s.taps,MaxRows*8*2048);
+        }
         auto res=tmp(25*8192),wide=tmp(25*8192),norm=tmp(25*8192),mixed=tmp(25*2048);
         auto inj=tmp(25*4),out=tmp(25*2048),q=tmp(25*2048),v=tmp(25*4096);
         auto low=tmp(25*512),up=tmp(25*512),scale=tmp(25),proj=tmp(25*8*2048);
@@ -746,6 +751,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             stage(Norm);
             mix(a.norm[0],a.down[0],a.up[0],a.inject[0],false);
+            auto capture=[&](Buffer src) {
+                if(a.tap<0 || unsigned(a.tap)>=in.tapCount) return;
+                unsigned dims[]={0,in.tapCount,unsigned(a.tap),in.tapMode};
+                start(StepOp::tap_rows,{src,s.taps});
+                bytes(2,dims,sizeof(dims));
+                flat(rows*512);
+            };
+            if(in.tapMode) capture(mixed);
             auto packed=s.packedQkv;
             if(in.chats && !a.query) {
                 stage(GdnQkv);
@@ -1028,6 +1041,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     start(StepOp::expert_post,{res,proj,picks,out,scale,inj}); flat(rows*512);
                 }
             }
+            if(!in.tapMode) capture(res);
         }
         stage(Norm);
         mix(in.norm,in.down,in.up,nullptr,false);
@@ -1250,6 +1264,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ready) s.advance=pipes[StepOp::step_advance];
             if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
         }
+        if(in.tapCount) memcpy(in.taps,fp(s.taps),size_t(rows)*in.tapCount*2048*sizeof(float));
         result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents),in.relaxed || (in.certHead && rows>1) ? fp(low) : nullptr};
         return true;
     }
