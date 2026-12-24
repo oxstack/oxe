@@ -286,9 +286,63 @@ kernel void step_scores4(device const float4 *x,device const float4 *w,device fl
 // contiguous. A token visits an expert at most once, hence <=25 entries.
 struct StepTile { uint offset, count, route[25]; };
 // One SIMD group per token selects the experts in ranked order.
+// One SIMD group per token. Publish the survivors of the relative
+// cutoff before counting cross-token reuse for the singleton pass.
+inline void step_prune(thread Pick *best,threadgroup uint *ids,constant float *policy,
+                       uint routes,uint row,uint lane) {
+    uint floorK=uint(policy[2]);
+    if(!lane) {
+        uint n=8;
+        while(n>(floorK ? floorK : 6u) && best[n-1].weight<policy[0]*best[0].weight)
+            best[--n].weight=0;
+        if(n<8) {
+            float total=0;
+            for(uint i=0;i<n;++i) total+=best[i].weight;
+            for(uint i=0;i<n;++i) best[i].weight/=total;
+        }
+        for(uint i=0;i<8;++i) ids[row*8+i]=best[i].weight ? best[i].expert : UINT_MAX;
+    }
+    if(policy[1]<=0) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!lane) {
+        uint active=0;
+        for(uint i=0;i<8;++i) active+=uint(best[i].weight>0);
+        uint before=active;
+        for(uint i=8;i>1 && active>(floorK ? floorK : 3u);) {
+            thread Pick &p=best[--i];
+            if(p.weight==0 || p.weight>=policy[1]) continue;
+            uint hits=0;
+            for(uint j=0;j<routes;++j) hits+=uint(ids[j]==p.expert);
+            if(hits==1) { p.weight=0; --active; }
+        }
+        if(active<before) {
+            float total=0;
+            for(uint i=0;i<8;++i) total+=best[i].weight;
+            for(uint i=0;i<8;++i) best[i].weight/=total;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Wider decode batches retain the general tile builder. Exclude removed
+// experts from the counts as well as the scatter so ranks stay dense.
+kernel void step_choose_pruned(device const float *scores,device Pick *picks,device atomic_uint *counts,
+                               constant float *policy,constant uint &routes,
+                               uint row [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint ids[128];
+    Pick best[8];
+    expert_top8(scores,row,lane,best);
+    step_prune(best,ids,policy,routes,row,lane);
+    if(!lane) for(uint i=0;i<8;++i) {
+        auto p=best[i];
+        if(p.weight!=0) p.rank=atomic_fetch_add_explicit(counts+p.expert,1,memory_order_relaxed);
+        picks[row*8+i]=p;
+    }
+}
+
 kernel void step_route(device const float *scores,device Pick *picks,
                        device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
-                       uint row [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+                       constant float *policy,uint row [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
 #ifdef QWEN_MOE_TILES
     threadgroup uint ids[64];
 #else
@@ -296,9 +350,10 @@ kernel void step_route(device const float *scores,device Pick *picks,
 #endif
     Pick best8[8];
     expert_top8(scores,row,lane,best8);
+    if(policy[0]>0 || policy[1]>0) step_prune(best8,ids,policy,routes,row,lane);
     if(!lane) for(uint i=0;i<8;++i) {
         uint r=row*8+i;
-        ids[r]=best8[i].expert;
+        ids[r]=best8[i].weight ? best8[i].expert : UINT_MAX;
         best8[i].rank=r;
         picks[r]=best8[i];
     }
@@ -316,7 +371,7 @@ kernel void step_route(device const float *scores,device Pick *picks,
                                   lane+32<routes && hi==e ? bit : 0));
         if(lane==i) hits=mask;
     }
-    uint first=lane<8 && (hits.x ? ctz(hits.x) : 32+ctz(hits.y))==row*8+lane;
+    uint first=lane<8 && ids[row*8+lane]!=UINT_MAX && (hits.x ? ctz(hits.x) : 32+ctz(hits.y))==row*8+lane;
     uint slot=simd_prefix_exclusive_sum(first);
     uint count=simd_sum(first);
     if(!lane) sizes[row]=count;
@@ -338,7 +393,7 @@ kernel void step_route(device const float *scores,device Pick *picks,
 #else
     if(row) return;
     uint expert=ids[min(lane,routes-1)];
-    uint first=lane<routes;
+    uint first=lane<routes && expert!=UINT_MAX;
     for(uint i=0;i<routes;++i) if(i<lane && ids[i]==expert) first=0;
     uint slot=simd_prefix_exclusive_sum(first);
     uint count=simd_sum(first);
@@ -386,6 +441,7 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
     }
     for(uint i=tid;i<routes;i+=256) {
         Pick p=picks[i];
+        if(p.weight==0) continue;
         tiles[start[p.expert]+p.rank/25].route[p.rank%25]=i;
         picks[i].rank=i;
     }
@@ -742,6 +798,7 @@ kernel void step_argmax(device const float *x,device uint *ids,device const uint
                         uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float best[8];
     threadgroup uint index[8];
+    auto logits=x;
     x+=t*dims.x;
     uint id=partial[t*256+tid];
     float v=id==UINT_MAX ? -INFINITY : x[id];
@@ -753,7 +810,7 @@ kernel void step_argmax(device const float *x,device uint *ids,device const uint
         for(uint i=0;i<8;++i)
             if(best[i]>v || (best[i]==v && index[i]<id)) { v=best[i]; id=index[i]; }
         ids[t]=id;
-        watched[t]=t+1<dims.y ? x[tokens[t+1]] : -INFINITY;
+        watched[t]=!dims.y && t ? logits[tokens[t]] : t+1<dims.y ? x[tokens[t+1]] : -INFINITY;
     }
 }
 kernel void step_reset(device uint *counts,uint i [[thread_position_in_grid]]) { counts[i]=0; }
@@ -820,12 +877,14 @@ kernel void step_down_one(device const uchar *arena,device const float4 *x,
     // Project four consecutive channels per expert. After the SIMD
     // reduction each lane in the first group updates one stream/channel.
     threadgroup float4 values[8];
-    auto w=arena+map[picks[group].expert]+2*bytes;
-    uint routes[1]={group};
-    float2 sums[1][2]={};
-    step_down_sums<1>(w,x,row*4,lane,routes,sums);
-    float4 result=simd_sum(float4(sums[0][0],sums[0][1]));
-    if(!lane) values[group]=result;
+    if(picks[group].weight!=0) {
+        auto w=arena+map[picks[group].expert]+2*bytes;
+        uint routes[1]={group};
+        float2 sums[1][2]={};
+        step_down_sums<1>(w,x,row*4,lane,routes,sums);
+        float4 result=simd_sum(float4(sums[0][0],sums[0][1]));
+        if(!lane) values[group]=result;
+    } else if(!lane) values[group]=0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(!group && lane<16) {
         uint channel=row*4+lane%4, stream=lane/4;

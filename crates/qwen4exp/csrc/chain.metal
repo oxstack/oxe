@@ -245,7 +245,7 @@ kernel void expert_post(device float4 *res,device const float4 *out,device const
     float4 v=0;
     for(uint j=0;j<8;++j) {
         Pick p=picks[t*8+j];
-        v+=out[p.rank*512+i%512]*p.weight;
+        if(p.weight!=0) v+=out[p.rank*512+i%512]*p.weight;
     }
     v+=shared[i]*scales[t];
     for(uint j=0;j<4;++j) res[(t*4+j)*512+i%512]+=v*inject[t*4+j];
@@ -263,7 +263,7 @@ kernel void step_expert_norm(device float4 *res,device const float4 *out,device 
         float4 v=0;
         for(uint k=0;k<8;++k) {
             Pick p=picks[t*8+k];
-            v+=out[p.rank*512+j]*p.weight;
+            if(p.weight!=0) v+=out[p.rank*512+j]*p.weight;
         }
         update[j]=v+shared[t*512+j]*scales[t];
     }

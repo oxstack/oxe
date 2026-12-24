@@ -479,7 +479,16 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             alloc(s.packedQkv,25*8192);
             if(!ok) return false;
         }
-        memcpy(tokens.contents,in.tokens,rows*4);
+        if(in.relaxed) {
+            // Address the child's token in its parent's complete logit row.
+            auto offsets=static_cast<unsigned *>(tokens.contents);
+            offsets[0]=0;
+            for(unsigned t=1;t<rows;++t) {
+                unsigned parent=in.parents ? unsigned(in.parents[t]) : t-1;
+                if(parent>=t) return false;
+                offsets[t]=parent*248320+in.tokens[t];
+            }
+        } else memcpy(tokens.contents,in.tokens,rows*4);
         // Queue residency must not extend a borrowed arena's lifetime
         // through another context's command buffers.
         if(!s.queue) s.queue=[dev newCommandQueue];
@@ -944,11 +953,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             start(StepOp::shared_scale,{mixed,weight(a.shared_scale),scale},true); send(rows);
             stage(Router);
             const bool compact=rows<=4 || shortMoe;
+            const bool interior=i>=in.edgeFirst && 39-i>=in.edgeLast;
+            const float prune[]={interior ? in.tau : 0.f,interior && rows>1 ? in.solo : 0.f,
+                                 float(std::min(in.minK,8u))};
             if(compact) {
                 start(StepOp::step_route,{low,picks,tiles});
+                bytes(6,prune,sizeof(prune));
             } else {
                 start(StepOp::step_reset,{counts},true); flat(256);
-                start(StepOp::expert_choose,{low,picks,counts}); send(rows);
+                if(prune[0]>0 || prune[1]>0) {
+                    start(StepOp::step_choose_pruned,{low,picks,counts});
+                    bytes(3,prune,sizeof(prune)); bytes(4,&routes,4);
+                    send(1,1,rows*32);
+                } else {
+                    start(StepOp::expert_choose,{low,picks,counts}); send(rows);
+                }
                 start(StepOp::step_tiles,{picks,counts,tiles});
             }
             bytes(3,e.offsets,sizeof(e.offsets));
@@ -1019,7 +1038,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             Arg output(logits,first*248320*4);
             dense(in.head,Arg(mixed,first*2048*4),output,false,n);
             stage(Argmax);
-            unsigned dims[]={248320,rows-first};
+            unsigned dims[]={248320,in.relaxed ? 0u : rows-first};
             start(StepOp::step_max_stripe,{output,scores}); bytes(2,dims,4); send(256,n);
             start(StepOp::step_argmax,{output,Arg(ids,first*4),Arg(tokens,first*4),Arg(watch,first*4)});
             bytes(4,dims,8);
@@ -1038,6 +1057,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bytes(2,&in.sampleK,4); send(rows);
         }
         unsigned dims[]={248320,rows};
+        if(in.relaxed) {
+            start(StepOp::head_second,{logits,ids,low});
+            bytes(3,dims,4); send(rows,1,256);
+        }
         if(screening) {
             auto sparse=in.auditHead ? s.sparse : logits;
             auto winners=in.auditHead ? counts : ids;
@@ -1227,7 +1250,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ready) s.advance=pipes[StepOp::step_advance];
             if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
         }
-        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents),in.certHead && rows>1 ? fp(low) : nullptr};
+        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents),in.relaxed || (in.certHead && rows>1) ? fp(low) : nullptr};
         return true;
     }
 }

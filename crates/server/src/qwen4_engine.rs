@@ -4568,6 +4568,59 @@ impl Qwen4Engine {
                 .is_some_and(|e| e.is_fully_resident())
     }
 
+    fn decode_winner(&mut self, token: i32, threads: usize) -> Result<u32> {
+        if let Some(id) = self
+            .ctx
+            .decode_head_argmax(token, threads, &mut self.logits)
+            .map_err(EngineError)?
+        {
+            self.logits_dirty_row = Some(0);
+            Ok(id)
+        } else {
+            Ok(crate::sampling::argmax(&self.logits))
+        }
+    }
+
+    fn decode_one(&mut self, token: u32, winner: Option<&mut u32>) -> Result<()> {
+        // Observers that consume hidden rows need the full catch-up path.
+        if !self.use_metal_steps()
+            || self.pending_next_prefill.is_some()
+            || self.mtp.as_ref().is_some_and(|m| m.synced)
+            || self.dflash2.is_some()
+            || self.vdraft.is_some()
+        {
+            return self.prefill_inner(&[token], false, winner);
+        }
+        if token as usize >= self.n_vocab() || self.n_past() >= self.context {
+            return Err(EngineError("invalid Qwen4 token or context extent".into()));
+        }
+        self.bind_lookup();
+        let _pause = self
+            ._experts
+            .as_ref()
+            .unwrap()
+            .pause_for_resident_prefill()
+            .map_err(EngineError)?;
+        self.spec_win.invalidate();
+        self.logits_dirty_row = None;
+        let threads = active_threads(1, self.threads, self.threads_batch);
+        let start = std::time::Instant::now();
+        if let Some(out) = winner {
+            *out = self.decode_winner(token as i32, threads)?;
+        } else {
+            self.ctx
+                .decode(&[token as i32], threads, &mut self.logits, None)
+                .map_err(EngineError)?;
+        }
+        self.spec_cost
+            .observe_verify(1, start.elapsed().as_secs_f64() * 1e3);
+        if !self.pending_history {
+            self.lookup.extend(&[token]);
+        }
+        self.observe_workspace_sam(&[token]);
+        Ok(())
+    }
+
     fn prefill_inner(
         &mut self,
         tokens: &[u32],
@@ -4799,7 +4852,9 @@ impl Qwen4Engine {
                 }
                 if !quiet {
                     self.ctx.release_prefill_scratch();
-                    self._model.release_cold_mmap_pages();
+                    if tokens.len() >= 32 {
+                        self._model.release_cold_mmap_pages();
+                    }
                 }
                 #[cfg(feature = "flash-npu")]
                 drop(_npu_lease);
@@ -4823,16 +4878,7 @@ impl Qwen4Engine {
                 self.ctx.commit(1).map_err(EngineError)?;
                 self.logits_dirty_row = Some(0);
             } else if let Some(out) = winner.as_deref_mut() {
-                if let Some(id) = self
-                    .ctx
-                    .decode_head_argmax(ids[0], n_threads, &mut self.logits)
-                    .map_err(EngineError)?
-                {
-                    self.logits_dirty_row = Some(0);
-                    *out = id;
-                } else {
-                    *out = crate::sampling::argmax(&self.logits);
-                }
+                *out = self.decode_winner(ids[0], n_threads)?;
             } else {
                 if ids.len() == 1 && self.vdraft.as_ref().is_some_and(|d| d.enabled()) {
                     self.spec_hbuf.resize(self.ctx.h_dim(), 0.);
@@ -4890,7 +4936,9 @@ impl Qwen4Engine {
         }
         if !quiet {
             self.ctx.release_prefill_scratch();
-            self._model.release_cold_mmap_pages();
+            if tokens.len() >= 32 {
+                self._model.release_cold_mmap_pages();
+            }
         }
         if !self.pending_history {
             self.lookup.extend(tokens);
@@ -8162,12 +8210,7 @@ impl Engine for Qwen4Engine {
         // A resident Metal head reads its original packed weights even when
         // the CPU plane repack is unavailable. Draft observers need full rows.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let metal_head = {
-            static CERT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            self.strict_greedy
-                && *CERT.get_or_init(|| std::env::var("OXE_METAL_CERT_HEAD").as_deref() == Ok("on"))
-                && self.use_metal_steps()
-        };
+        let metal_head = self.strict_greedy && self.use_metal_steps();
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let metal_head = false;
         if self.vdraft.as_ref().is_some_and(|d| d.enabled())
@@ -8176,7 +8219,7 @@ impl Engine for Qwen4Engine {
             return self.decode(token).map(crate::sampling::argmax);
         }
         let mut winner = 0;
-        self.prefill_inner(&[token], false, Some(&mut winner))?;
+        self.decode_one(token, Some(&mut winner))?;
         if let Some(req) = self.extent.as_mut() {
             req.start();
             req.commit(1, &[0], &[]);
@@ -8184,7 +8227,7 @@ impl Engine for Qwen4Engine {
         Ok(winner)
     }
     fn decode(&mut self, token: u32) -> Result<&[f32]> {
-        self.prefill_inner(&[token], false, None)?;
+        self.decode_one(token, None)?;
         if let Some(d) = self.vdraft.as_mut().filter(|d| d.enabled()) {
             d.stage(token, &self.spec_hbuf, &self.logits);
             d.settle(self.ctx.pos());
@@ -10238,6 +10281,68 @@ mod tests {
         native.reset();
         native.prefill_quiet(&prompt).unwrap();
         assert!(capture(&native) == rows);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires OXE_MODEL_QWEN4 and resident Metal"]
+    fn native_metal_relaxed_tree_scores() {
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open(Path::new(&path), 512, 8, 8).unwrap();
+        engine.prefill(&(42..196).collect::<Vec<_>>()).unwrap();
+        assert!(engine.use_metal_steps());
+        engine.set_strict_greedy(true);
+        let (prefix, state) = engine.ctx.save_compact().unwrap();
+        let vocab = engine.logits.len();
+        let mut row = vec![0.; vocab];
+        let mut hidden = vec![0.; 16 * engine.ctx.h_dim()];
+        let mut winners = [0; 16];
+        let tokens: Vec<i32> = (196..212).collect();
+        let parents = [-1, 0, 0, 2, 1, 1, 4, 6, 2, 4, 7, 5, 9, 8, 12, 12];
+        for n in [1, 4, 8, 16] {
+            let mut control = Vec::new();
+            for (delta, tau, solo, edges) in [
+                (0., 0., 0., 0),
+                (1., 0., 0., 0),
+                (1., 1., 1., 20),
+                (1., 1., 1., 2),
+            ] {
+                engine.ctx.load_compact(&prefix, &state).unwrap();
+                engine.ctx.set_verify_relax_v2(delta, 1., &[]);
+                engine.ctx.set_moe_prune_v2(tau, solo, 3, edges, edges);
+                engine
+                    .ctx
+                    .verify_tree_argmax(&tokens[..n], &parents[..n], 8, &mut winners, &mut hidden)
+                    .unwrap();
+                assert_ne!(engine.ctx.metal_step_widths() & (1 << n), 0);
+                let mut changed = false;
+                for (i, &id) in winners[..n].iter().enumerate() {
+                    engine.ctx.verify_copy_logits_row(i, &mut row).unwrap();
+                    assert!(row.iter().all(|x| x.is_finite()));
+                    if delta == 0. {
+                        control.extend_from_slice(&row);
+                        continue;
+                    }
+                    changed |= row != control[i * vocab..(i + 1) * vocab];
+                    assert_eq!(id as u32, crate::sampling::argmax(&row));
+                    assert_eq!(engine.ctx.verify_max_val(i), row[id as usize]);
+                    let second = row
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j != id as usize)
+                        .map(|(_, &x)| x)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    assert_eq!(engine.ctx.verify_second_val(i), second);
+                    for j in 1..n {
+                        if parents[j] == i as i32 {
+                            assert_eq!(engine.ctx.verify_cand_val(j), row[tokens[j] as usize]);
+                        }
+                    }
+                }
+                assert_eq!(changed, tau > 0. && edges < 20);
+                engine.ctx.commit_tree(&[0]).unwrap();
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

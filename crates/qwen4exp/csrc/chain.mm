@@ -45,15 +45,14 @@ struct Arg {
     size_t offset;
     Arg(Buffer buf=nil,size_t off=0):b(buf),offset(off){}
 };
-// "auto" isolates the shape-gated attention schedule. Keep it opt-in
-// until end-to-end decode wins on both sampled and greedy workloads.
-// "1" retains the combined attention and hyperconnection experiment.
+// "auto" isolates the shape-gated attention schedule. The default
+// combines attention tiles and the hyperconnection schedule.
 enum class StepTiles { Off, Attention, All };
 static StepTiles stepTiles() {
     static const auto mode=[] {
         const char *v=std::getenv("OXE_METAL_STEP_TILES");
         if(v && !strcmp(v,"auto")) return StepTiles::Attention;
-        return v && !strcmp(v,"1") ? StepTiles::All : StepTiles::Off;
+        return !v || !strcmp(v,"1") ? StepTiles::All : StepTiles::Off;
     }();
     return mode;
 }
@@ -81,7 +80,7 @@ static StepSchedule stepSchedule() {
 static bool batchQsaEnabled() {
     static const bool enabled=[] {
         auto v=std::getenv("OXE_METAL_BATCH_QSA");
-        return v && !strcmp(v,"1");
+        return !v || !strcmp(v,"1");
     }();
     return enabled;
 }
@@ -249,7 +248,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm8_1)\
     X(step_mm8_2) X(step_mm8_3) X(step_mm8_4) X(step_ple) X(step_ple_bf16) X(step_pool)\
     X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qk) X(step_qkv) X(step_pv) X(step_raise_1)\
-    X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_scores4)\
+    X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_choose_pruned) X(step_scores4)\
     X(step_shared_1) X(step_shared_2) X(step_shared_3) X(step_shared_4) X(step_shared_6)\
     X(step_small_1) X(step_small_2) X(step_small_3) X(step_small_4) X(step_tail) X(step_tiles)\
     X(step_qsa5_8) X(step_qsa5_16) X(step_qsa5_25)\
@@ -284,7 +283,8 @@ struct StepPipelines {
                 return;
             }
             auto pipe=[lib.device newComputePipelineStateWithFunction:fn error:nil];
-            if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<256) {
+            unsigned required=i==size_t(StepOp::step_choose_pruned) ? 512 : 256;
+            if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<required) {
                 fprintf(stderr,"Qwen4 Metal step unavailable pipeline %s\n",stepNames[i]);
                 return;
             }
