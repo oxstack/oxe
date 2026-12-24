@@ -116,7 +116,7 @@ pub struct OxeEngine {
     prefer_workspace: bool,
     fast_replay: bool,
     // Per-request baseline. Driver counters can span multiple prompts.
-    short_draft_start: Option<(u64, u64, u64)>,
+    short_draft_start: Option<ShortDraft>,
     /// End of a fully accepted workspace burst in this request.
     copy_end: Option<usize>,
     copy_horizon: model::dflash::CopyHorizon,
@@ -1748,6 +1748,16 @@ fn prefer_workspace_replay(
     m2: impl FnOnce() -> bool,
 ) -> bool {
     replay && dense && pos < 256 && m2()
+}
+
+#[derive(Clone, Copy)]
+enum ShortDraft {
+    Single,
+    Probe {
+        offered: u64,
+        accepted: u64,
+        copies: u64,
+    },
 }
 
 // Back off only after at least two typical neural rounds. A successful
@@ -3741,18 +3751,32 @@ impl Engine for OxeEngine {
     fn set_greedy_request(&mut self, greedy: bool, mode: FastMode) {
         self.set_strict_greedy(greedy && !mode.is_fast());
         self.short_draft_start = None;
-        if greedy
-            && mode.is_fast()
-            && self.eng.pos() < 256
-            && is_linux_m2()
-            && ((!mode.is_turbo() && self.fixed_dspark_target())
-                || (mode.is_turbo() && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify)))
-        {
-            let (offered, accepted) = self.spec_counters();
-            self.short_draft_start = self
-                .neural_copy_rounds()
-                .map(|copies| (offered, accepted, copies));
+        if !greedy || !mode.is_fast() || self.eng.pos() >= 256 || !is_linux_m2() {
+            return;
         }
+        if self.fixed_dspark_target() {
+            // A cold union of expert rows can evict the next token's weights.
+            // DSpark step_plain still updates draft features and SAM history.
+            let w = self.eng.weights();
+            if w.info.backing == "file"
+                && model::weights::mem_available_bytes()
+                    .is_some_and(|free| free < w.arena.len() as u64)
+            {
+                self.short_draft_start = Some(ShortDraft::Single);
+                return;
+            }
+            if mode.is_turbo() {
+                return;
+            }
+        } else if !mode.is_turbo() || !self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify) {
+            return;
+        }
+        let (offered, accepted) = self.spec_counters();
+        self.short_draft_start = self.neural_copy_rounds().map(|copies| ShortDraft::Probe {
+            offered,
+            accepted,
+            copies,
+        });
     }
     fn set_prompt_replay(&mut self, replay: bool) {
         if replay {
@@ -5013,10 +5037,19 @@ impl Engine for OxeEngine {
         }))
     }
     fn spec_budget(&self, _predict: i64, _decoded: usize) -> usize {
-        let Some((offered, accepted, copies)) = self.short_draft_start else {
+        if self.eng.pos() >= 256 {
             return usize::MAX;
+        }
+        let (offered, accepted, copies) = match self.short_draft_start {
+            None => return usize::MAX,
+            Some(ShortDraft::Single) => return 0,
+            Some(ShortDraft::Probe {
+                offered,
+                accepted,
+                copies,
+            }) => (offered, accepted, copies),
         };
-        if self.eng.pos() >= 256 || self.neural_copy_rounds() != Some(copies) {
+        if self.neural_copy_rounds() != Some(copies) {
             return usize::MAX;
         }
         let (n, a) = self.spec_counters();
