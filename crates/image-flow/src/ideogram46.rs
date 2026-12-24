@@ -230,6 +230,16 @@ impl Sampling<'_> {
         grids: &[(usize, usize)],
         seed: u64,
     ) -> Result<(Vec<f32>, Cache), String> {
+        self.run_observed(text, refs, grids, seed, |_, _| {})
+    }
+    pub(crate) fn run_observed(
+        &self,
+        text: Vec<f32>,
+        refs: &[f32],
+        grids: &[(usize, usize)],
+        seed: u64,
+        mut observe: impl FnMut(usize, &[f32]),
+    ) -> Result<(Vec<f32>, Cache), String> {
         let (h, w) = self.grid;
         let graph = if self.threshold >= 0.03 {
             self.graph.accelerated(self.threshold > 0.05)
@@ -283,6 +293,7 @@ impl Sampling<'_> {
             if !z.iter().all(|x| x.is_finite()) {
                 return Err("non-finite latent".into());
             }
+            observe(i + 1, &z);
         }
         Ok((z, state))
     }

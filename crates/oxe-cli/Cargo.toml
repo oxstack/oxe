@@ -24,6 +24,7 @@ nix = { version = "0.30", features = ["user"] }
 oxe-ane = { path = "../oxe-ane" }
 server = {path="../server"}
 image-flow = {path="../image-flow"}
+image = { version = "0.25", default-features = false, features = ["png"] }
 image-resolver = { path = "../image-resolver" }
 gguf = { path = "../gguf" }
 kernels-sys = { path = "../kernels-sys" }

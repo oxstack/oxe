@@ -65,26 +65,26 @@ pub fn run(args: &[String]) -> Result<()> {
     serve(io::stdin().lock(), io::stdout().lock(), &server).map_err(|e| e.to_string())
 }
 
+#[path = "mcp_images.rs"]
+mod visual;
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name":name, "description":description,
+        "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
+    })
+}
+
 fn tools() -> Value {
     let string = json!({"type":"string","minLength":1});
     let model = json!({"type":"string","description":"Exact installed route ID from oxe_list_models, including any mode suffix"});
     let output = json!({"type":"string","description":"New filename in the MCP working directory, no path separators"});
-    let image = json!({"model":model,"prompt":string,"size":string,"seed":{"type":"integer","minimum":0},"output":output});
-    let mut edit = image.clone();
-    edit["image"] =
-        json!({"type":"string","description":"PNG or JPEG filename in the MCP working directory"});
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({
-            "name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
-        })
-    };
-    json!([
+    let mut list=json!([
         tool("oxe_list_models","List installed routes, capabilities, memory fit where reported and optional Home Fleet nodes.",json!({}),&[]),
-        tool("oxe_generate_image","Generate a local PNG with Klein or Ideogram. Select :strict, :fast or :turbo via model.",image,&["model","prompt","output"]),
-        tool("oxe_edit_image","Edit a local reference with an edit-capable image model. Saves PNG.",edit,&["model","prompt","image","output"]),
         tool("oxe_speak","Synthesize local S2-Pro speech. Use .wav (default) or .pcm.",json!({"model":model,"input":string,"voice":string,"format":{"type":"string","enum":["wav","pcm"]},"output":output}),&["model","input","output"]),
-        tool("oxe_local_chat","Ask an installed strict local text model. Returns the assistant text.",json!({"model":model,"prompt":string,"max_tokens":{"type":"integer","minimum":1,"maximum":8192}}),&["model","prompt"])
-    ])
+        tool("oxe_chat","Ask an installed strict local text model. Returns the assistant text.",json!({"model":model,"prompt":string,"max_tokens":{"type":"integer","minimum":1,"maximum":8192}}),&["model","prompt"])
+    ]);
+    list.as_array_mut().unwrap().extend(visual::definitions());
+    list
 }
 
 fn filename(name: &str, extensions: &[&str]) -> Result<()> {
@@ -116,7 +116,7 @@ fn new_output(name: &str, extension: &str) -> Result<()> {
     }
 }
 
-fn reference(name: &str) -> Result<String> {
+fn reference(name: &str, remaining: &mut u64, mask: bool) -> Result<String> {
     filename(name, &["png", "jpg", "jpeg"])?;
     let file = OpenOptions::new()
         .read(true)
@@ -126,27 +126,26 @@ fn reference(name: &str) -> Result<String> {
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err("expected a regular image".into());
     }
-    const MAX: u64 = 20 << 20;
+    let max = *remaining;
     let mut bytes = Vec::new();
-    file.take(MAX + 1)
+    file.take(max + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() > MAX as usize
-        || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff"))
+    if bytes.len() > max as usize
+        || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !mask && bytes.starts_with(b"\xff\xd8\xff"))
     {
         return Err("expected PNG or JPEG up to 20 MiB".into());
     }
+    *remaining -= bytes.len() as u64;
     Ok(STANDARD.encode(bytes))
 }
 
-fn save(name: &str, bytes: &[u8], model: &Value, metadata: &Value) -> Result<Value> {
+fn save(name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(".").map_err(|e| e.to_string())?;
     file.write_all(bytes).map_err(|e| e.to_string())?;
     file.persist_noclobber(name)
         .map_err(|e| e.error.to_string())?;
-    Ok(
-        json!({"path":std::env::current_dir().map_err(|e|e.to_string())?.join(name),"model":model,"bytes":bytes.len(),"metadata":metadata}),
-    )
+    Ok(())
 }
 
 struct Server {
@@ -239,7 +238,7 @@ impl Server {
                 }
                 Ok(catalog)
             }
-            "oxe_local_chat" => {
+            "oxe_chat" => {
                 let catalog = self.get("/v1/models")?;
                 if !catalog["data"].as_array().is_some_and(|rows| {
                     rows.iter().any(|r| {
@@ -287,42 +286,10 @@ impl Server {
                 {
                     return Err("invalid audio response".into());
                 }
-                save(output, &bytes, model, &json!({"format":format}))
-            }
-            "oxe_generate_image" | "oxe_edit_image" => {
-                new_output(output, "png")?;
-                let mut body = json!({"model":model,"prompt":a["prompt"],"response_format":"b64_json","output_format":"png"});
-                for key in ["size", "seed"] {
-                    if let Some(v) = a.get(key) {
-                        body[key] = v.clone()
-                    }
-                }
-                let path = if name == "oxe_edit_image" {
-                    body["image"] = json!([reference(a["image"].as_str().unwrap_or_default())?]);
-                    "images/edits"
-                } else {
-                    "images/generations"
-                };
-                let bytes = self.post(path, body, 96 << 20)?;
-                #[derive(Deserialize)]
-                struct Image<'a> {
-                    b64_json: &'a str,
-                }
-                #[derive(Deserialize)]
-                struct Reply<'a> {
-                    #[serde(borrow)]
-                    data: [Image<'a>; 1],
-                    #[serde(default)]
-                    oxe: Value,
-                }
-                let reply: Reply = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                let png = STANDARD
-                    .decode(reply.data[0].b64_json)
-                    .map_err(|_| "invalid base64")?;
-                if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    return Err("invalid PNG response".into());
-                }
-                save(output, &png, model, &reply.oxe)
+                save(output, &bytes)?;
+                Ok(
+                    json!({"path":output,"output_path":output,"model":model,"bytes":bytes.len(),"metadata":{"format":format}}),
+                )
             }
             _ => Err("unknown tool".into()),
         }
@@ -354,13 +321,23 @@ fn dispatch(server: &Server, request: Value) -> Option<Value> {
                 Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => v,
                 _ => PROTOCOL,
             };
-            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"oxe","version":crate::build_version()}})
+            json!({"protocolVersion":version,"capabilities":{"tools":{},"prompts":{}},"serverInfo":{"name":"oxe","version":crate::build_version()}})
         }
         "ping" => json!({}),
+        "prompts/list" => visual::prompts(),
+        "prompts/get" => match visual::prompt(params) {
+            Some(v) => v,
+            None => return invalid(),
+        },
         "tools/list" => json!({"tools":tools()}),
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
                 return invalid();
+            };
+            let name = if name == "oxe_local_chat" {
+                "oxe_chat"
+            } else {
+                name
             };
             let definitions = tools();
             let Some(tool) = definitions.as_array()?.iter().find(|t| t["name"] == name) else {
@@ -380,18 +357,30 @@ fn dispatch(server: &Server, request: Value) -> Option<Value> {
                     |(key, v)| match schema["properties"][key]["type"].as_str() {
                         Some("string") => v.as_str().is_none_or(|s| s.trim().is_empty()),
                         Some("integer") => !v.is_u64(),
+                        Some("boolean") => !v.is_boolean(),
+                        Some("array") => !v.is_array(),
                         _ => true,
                     },
                 )
             {
                 return invalid();
             }
-            let (failed, text) = match server.call(name, args) {
-                Ok(Value::String(text)) => (false, text),
-                Ok(value) => (false, value.to_string()),
-                Err(message) => (true, message),
+            let result = match name {
+                "oxe_generate_image"
+                | "oxe_edit_image"
+                | "oxe_magic_prompt"
+                | "oxe_list_image_models" => visual::call(server, name, args),
+                _ => server.call(name, args).map(|v| {
+                    let text = match v {
+                        Value::String(s) => s,
+                        _ => v.to_string(),
+                    };
+                    json!({"content":[{"type":"text","text":text}],"isError":false})
+                }),
             };
-            json!({"content":[{"type":"text","text":text}],"isError":failed})
+            result.unwrap_or_else(
+                |message| json!({"content":[{"type":"text","text":message}],"isError":true}),
+            )
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };

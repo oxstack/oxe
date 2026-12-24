@@ -89,6 +89,12 @@ impl<'de> Deserialize<'de> for Files {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Fields {
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    partial_images: usize,
+    #[serde(default)]
+    oxe_progress: bool,
     model: String,
     #[serde(default)]
     magic_prompt: magic::Mode,
@@ -128,7 +134,19 @@ impl Reference {
     }
 }
 
+pub enum ImageEvent {
+    Stage(&'static str),
+    Step { current: usize, total: usize },
+    Preview { index: usize, png: Vec<u8> },
+    Completed(Value),
+    Failed,
+}
+
 pub struct Job {
+    pub stream: bool,
+    partial_images: usize,
+    oxe_progress: bool,
+    pub events: Option<Box<dyn Fn(ImageEvent) + Send + Sync>>,
     pub model: String,
     magic_prompt: magic::Mode,
     magic_seed: u64,
@@ -200,10 +218,12 @@ fn multipart(ct: &str, body: &[u8]) -> Result<Fields> {
             }
             let text = std::str::from_utf8(bytes).map_err(|_| "invalid field")?;
             match name {
-                "n" | "steps" | "seed" | "magic_prompt_seed" => {
+                "partial_images" | "n" | "steps" | "seed" | "magic_prompt_seed" => {
                     json!(text.parse::<u64>().map_err(|_| "invalid integer")?)
                 }
-                "snapback" => json!(text.parse::<bool>().map_err(|_| "invalid snapback")?),
+                "stream" | "oxe_progress" | "snapback" => {
+                    json!(text.parse::<bool>().map_err(|_| "invalid boolean")?)
+                }
                 _ => json!(text),
             }
         };
@@ -299,6 +319,9 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
     ) {
         return Err("unsupported quality".into());
     }
+    if f.partial_images > 3 {
+        return Err("partial_images must be 0..3".into());
+    }
     let n = f.n.unwrap_or(1);
     if !(1..=4).contains(&n) || f.steps.is_some_and(|s| !(1..=32).contains(&s)) {
         return Err("expected n 1..4 and steps 1..32".into());
@@ -347,6 +370,10 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
         }
     }
     Ok(Job {
+        stream: f.stream,
+        partial_images: f.partial_images,
+        oxe_progress: f.oxe_progress,
+        events: None,
         model: f.model,
         prompt: f.prompt,
         size: f.size,
@@ -777,6 +804,38 @@ impl image_dit::ideogram46::Weights for Interruptible<'_> {
     }
 }
 impl Job {
+    fn emit(&self, event: ImageEvent) {
+        if let Some(send) = &self.events {
+            send(event)
+        }
+    }
+    fn stage(&self, name: &'static str) {
+        if self.oxe_progress {
+            self.emit(ImageEvent::Stage(name))
+        }
+    }
+    fn previews(&self) -> bool {
+        self.stream && self.partial_images > 0 && self.width * self.height <= 1024 * 1024
+    }
+    fn step(&self, current: usize, total: usize, decode: impl FnOnce() -> Result<Rgb>) {
+        if self.oxe_progress {
+            self.emit(ImageEvent::Step { current, total })
+        }
+        if !self.previews() || self.events.is_none() || current == total {
+            return;
+        }
+        let count = self.partial_images.min(total - 1);
+        let index = current * (count + 1) / total;
+        if index > (current - 1) * (count + 1) / total {
+            if let Ok(png) = decode().and_then(|rgb| image_vae::png::encode_png(&rgb)) {
+                self.emit(ImageEvent::Preview {
+                    index: index - 1,
+                    png,
+                })
+            }
+        }
+    }
+
     /// Public resolution bucket for route metadata.
     pub fn shape_bucket(&self) -> u64 {
         (self.width as u64) << 32 | self.height as u64
@@ -860,10 +919,14 @@ impl Job {
         // stripes plus packed weights, or one panel of DiT activations,
         // FP16 weights and FP32 output. The shared queue replaces incompatible kernels.
         let (vae_scratch, dit_scratch) = image_dit::ideogram46::vulkan_scratch(mode == "strict");
-        Ok(base
-            .max(decode + vae_scratch)
-            .max(encode)
-            .max(dit + dit_scratch))
+        Ok(base.max(decode + vae_scratch).max(encode).max(
+            dit + dit_scratch
+                + if self.previews() && !matches!(manifest, Manifest::Klein { .. }) {
+                    decode + vae_scratch
+                } else {
+                    0
+                },
+        ))
     }
 
     pub fn validate(&self, manifest: &Manifest, mode: &str) -> Result<()> {
@@ -943,6 +1006,7 @@ impl Job {
         let (width, height) = (self.width, self.height);
         let grid = (height / 16, width / 16);
         let count = grid.0 * grid.1;
+        self.stage("conditioning");
         let steps = self.sample_steps(manifest, mode);
         let threshold = match mode {
             "fast" => 0.03,
@@ -1260,7 +1324,34 @@ impl Job {
                                 steps,
                                 threshold,
                             }
-                            .run(text, &packed, &grids, seed)?;
+                            .run_observed(
+                                text,
+                                &packed,
+                                &grids,
+                                seed,
+                                |current, z| {
+                                    self.step(current, steps, || {
+                                        let decoder = image_vae::VaeDecoder::from_safetensors(
+                                            &SafeTensors::streamed(vae)?,
+                                            32,
+                                        )?
+                                        .with_cancel(cancel.clone());
+                                        if !decoder.fits_flux2_budget() {
+                                            return Err("VAE shape".into());
+                                        }
+                                        let planes = decoder.decode(
+                                            &stats.unpack(z),
+                                            128,
+                                            grid.0,
+                                            grid.1,
+                                            threads,
+                                        )?;
+                                        Ok(image_vae::parallel_rgb(
+                                            &planes, height, width, threads, true,
+                                        ))
+                                    })
+                                },
+                            )?;
                             stages.events.last_mut().unwrap()["sample_ms"] =
                                 json!(sampling.elapsed().as_secs_f64() * 1000.);
                             if let Some(mut hmx) = accelerated {
@@ -1313,6 +1404,7 @@ impl Job {
                     rejected += cache.rejected;
                     drift = cache.last_relative_l1;
                     drop(cache);
+                    self.stage("decoding");
                     let key = (vae_stamp, "ideogram", packed_cpu);
                     let dec = stages
                         .decoder(key.clone(), || {
@@ -1849,12 +1941,28 @@ impl Job {
                         .ctx;
                     let (z, cache) = Sampling {
                         graph: miniature(2),
-                        weights: &Fixture,
+                        weights: &Interruptible {
+                            backend: &Fixture,
+                            cancel,
+                        },
                         grid,
                         steps,
                         threshold,
                     }
-                    .run(text, &packed, &grids, seed)?;
+                    .run_observed(
+                        text,
+                        &packed,
+                        &grids,
+                        seed,
+                        |current, _| {
+                            if self.oxe_progress {
+                                self.emit(ImageEvent::Step {
+                                    current,
+                                    total: steps,
+                                })
+                            }
+                        },
+                    )?;
                     skips += cache.skips;
                     frozen += cache.frozen;
                     pruned += cache.pruned;
@@ -1876,6 +1984,7 @@ impl Job {
             if let Some(src) = &original {
                 restore(&mut rgb, src, mask.as_ref(), self.snapback)
             }
+            self.stage("encoding");
             let png = std::time::Instant::now();
             data.push(json!({"b64_json":STANDARD.encode(image_vae::png::encode_png(&rgb)?)}));
             png_time += png.elapsed();
@@ -2239,5 +2348,22 @@ mod edit_tests {
             decode(&first_png(&serde_json::to_vec(&result).unwrap()).unwrap()).unwrap(),
             src
         );
+    }
+}
+
+#[test]
+fn intermediate_decodes_are_opt_in() {
+    for (stream, partial, expected) in [(false, 3, 0), (true, 0, 0), (true, 3, 3)] {
+        let body = json!({"model":"art","prompt":"sky","stream":stream,"partial_images":partial});
+        let mut job = parse("application/json", body.to_string().as_bytes(), false).unwrap();
+        job.events = Some(Box::new(|_| {}));
+        let mut calls = 0;
+        for current in 1..=8 {
+            job.step(current, 8, || {
+                calls += 1;
+                Err("test".into())
+            });
+        }
+        assert_eq!(calls, expected)
     }
 }
