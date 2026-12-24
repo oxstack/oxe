@@ -309,7 +309,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn dispatch(server: &Server, request: Value) -> Option<Value> {
+fn dispatch(server: &Server, request: Value, output: &mut dyn Write) -> Option<Value> {
     let id = &request["id"];
     if request["jsonrpc"] != "2.0"
         || !request["method"].is_string()
@@ -377,8 +377,15 @@ fn dispatch(server: &Server, request: Value) -> Option<Value> {
             let result = match name {
                 "oxe_generate_image"
                 | "oxe_edit_image"
+                | "edit_image"
+                | "inpaint"
                 | "oxe_magic_prompt"
-                | "oxe_list_image_models" => visual::call(server, name, args),
+                | "oxe_list_image_models" => visual::call(server, name, args, &mut |png| {
+                    let notification = json!({"jsonrpc":"2.0","method":"notifications/oxe/image_preview","params":{"requestId":id,"mimeType":"image/png","data":png}});
+                    writeln!(output, "{notification}")
+                        .and_then(|_| output.flush())
+                        .map_err(|e| e.to_string())
+                }),
                 _ => server.call(name, args).map(|v| {
                     let text = match v {
                         Value::String(s) => s,
@@ -413,7 +420,7 @@ fn serve(mut input: impl BufRead, mut output: impl Write, server: &Server) -> io
             }
             error(&Value::Null, -32600, "Request too large")
         } else if let Ok(request) = serde_json::from_slice(&line) {
-            let Some(reply) = dispatch(server, request) else {
+            let Some(reply) = dispatch(server, request, &mut output) else {
                 continue;
             };
             reply

@@ -21,7 +21,7 @@ pub(super) fn prompt(params: &Value) -> Option<Value> {
     Some(json!({"messages":[{"role":"user","content":{"type":"text","text":text}}]}))
 }
 
-pub(super) fn definitions() -> [Value; 4] {
+pub(super) fn definitions() -> [Value; 6] {
     let string = json!({"type":"string","minLength":1});
     let refs = json!({"type":"array","items":string,"minItems":1,"maxItems":4});
     let mut props = json!({"model":string,"prompt":string,"size":string,"seed":{"type":"integer","minimum":0},"caption":string});
@@ -29,6 +29,7 @@ pub(super) fn definitions() -> [Value; 4] {
     magic["images"] = refs.clone();
     props["output"] = json!({"type":"string","description":"New PNG filename in the workspace, no path separators"});
     props["steps"] = json!({"type":"integer","minimum":1,"maximum":32});
+    props["stream"] = json!({"type":"boolean","description":"Send step previews through notifications/oxe/image_preview"});
     props["preview"] = json!({"type":"boolean","default":true});
     props["magic_prompt"] = json!({"type":"string","enum":["off","auto","on"]});
     props["quality"] =
@@ -49,7 +50,17 @@ pub(super) fn definitions() -> [Value; 4] {
         props, required,
     );
     edit["inputSchema"]["oneOf"] = json!([{"required":["image"]},{"required":["images"]}]);
+    let mut alias = edit.clone();
+    alias["name"] = json!("edit_image");
+    let mut paint = edit.clone();
+    paint["name"] = json!("inpaint");
+    paint["inputSchema"]["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("mask"));
     [
+        alias,
+        paint,
         tool(
             "oxe_list_image_models",
             "Discover installed image routes, modes, sizes and editing capabilities.",
@@ -80,6 +91,7 @@ struct Args {
     quality: Option<String>,
     caption: Option<String>,
     preview: Option<bool>,
+    stream: Option<bool>,
     image: Option<String>,
     images: Option<Vec<String>>,
     mask: Option<String>,
@@ -120,7 +132,12 @@ fn image_models(server: &Server) -> Result<Value> {
     Ok(result(catalog))
 }
 
-pub(super) fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
+pub(super) fn call(
+    server: &Server,
+    name: &str,
+    args: &Value,
+    notify: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<Value> {
     if name == "oxe_list_image_models" {
         return image_models(server);
     }
@@ -138,8 +155,11 @@ pub(super) fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
         return Err("invalid generation options".into());
     }
     let magic = name == "oxe_magic_prompt";
+    if name == "inpaint" && a.mask.is_none() {
+        return Err("inpaint requires a PNG mask".into());
+    }
     let files = match (a.image, a.images) {
-        (None, None) if name != "oxe_edit_image" => vec![],
+        (None, None) if !matches!(name, "oxe_edit_image" | "edit_image" | "inpaint") => vec![],
         (Some(f), None) => vec![f],
         (None, Some(v)) if (1..=4).contains(&v.len()) => v,
         _ => return Err("choose exactly one image or 1..4 images".into()),
@@ -180,7 +200,28 @@ pub(super) fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
         "images/edits"
     };
     let out = a.output.ok_or("missing output")?;
-    let bytes = server.post(path, body, 96 << 20)?;
+    let bytes = if a.stream == Some(true) {
+        body["stream"] = json!(true);
+        let response = server
+            .http
+            .post(format!("{}/v1/{path}", server.base))
+            .content_type("application/json")
+            .send(body.to_string())
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err("image stream failed".into());
+        }
+        let mut reader = std::io::BufReader::new(
+            response
+                .into_body()
+                .into_with_config()
+                .limit(96 << 20)
+                .reader(),
+        );
+        read_events(&mut reader, notify)?
+    } else {
+        server.post(path, body, 96 << 20)?
+    };
     #[derive(Deserialize)]
     struct Item<'a> {
         b64_json: &'a str,
@@ -391,4 +432,42 @@ fn large_rgba_preview_keeps_aspect_and_alpha() {
     assert_eq!(size, json!({"width":768,"height":384}));
     assert_eq!(thumb.dimensions(), (768, 384));
     assert_eq!(thumb.get_pixel(767, 383).0, [17, 32, 64, 128]);
+}
+
+fn read_events(
+    reader: &mut impl BufRead,
+    notify: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            return Err("incomplete image stream".into());
+        }
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        let event: Value = serde_json::from_str(data).map_err(|_| "invalid image event")?;
+        match event["type"].as_str() {
+            Some("image_edit.partial_image" | "image_generation.partial_image") => {
+                let png = event["b64_json"]
+                    .as_str()
+                    .filter(|s| s.len() <= 2 << 20)
+                    .ok_or("invalid preview")?;
+                let (w, h) = png_dimensions(&STANDARD.decode(png).map_err(|_| "invalid preview")?)?;
+                if w > 512 || h > 512 {
+                    return Err("oversized preview".into());
+                }
+                notify(png)?;
+            }
+            Some("image_edit.completed" | "image_generation.completed") => {
+                let mut item = event;
+                let metadata = item["oxe"].take();
+                return serde_json::to_vec(&json!({"data":[item],"oxe":metadata}))
+                    .map_err(|e| e.to_string());
+            }
+            Some("oxe.image.progress") => {}
+            _ => return Err("image stream failed".into()),
+        }
+    }
 }

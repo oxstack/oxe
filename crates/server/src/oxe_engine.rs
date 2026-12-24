@@ -48,7 +48,19 @@ struct Handoff {
     depth: usize,
 }
 
+mod advisory;
+impl OxeEngine {
+    pub fn quest_sync_count(&self) -> usize {
+        self.eng.quest_sync_count()
+    }
+    pub fn hydra_marginals(&self) -> Option<Vec<Option<f64>>> {
+        self.eng
+            .layer_costs()
+            .map(|layers| layers.iter().map(|c| c.marginal_us()).collect())
+    }
+}
 pub struct OxeEngine {
+    advisory: Option<Box<advisory::Live>>,
     #[cfg(test)]
     pub(crate) http_states: Option<std::collections::BTreeMap<u64, Vec<u8>>>,
     eng: Core<'static>,
@@ -837,7 +849,10 @@ impl OxeEngine {
             }
             core
         };
+        let mut eng = eng;
+        let advisory = advisory::Live::open(model, &mut eng)?;
         Ok(OxeEngine {
+            advisory,
             #[cfg(test)]
             http_states: None,
             n_vocab: plan.desc.n_vocab,
@@ -3626,6 +3641,7 @@ impl Engine for OxeEngine {
                 self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
             }
             FastMode::NearLossless(cfg) => {
+                let caller_moe_min_k = cfg.moe_min_k;
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
                 let fixed = !cfg.turbo && self.fixed_dspark_target();
                 if fixed {
@@ -3650,6 +3666,10 @@ impl Engine for OxeEngine {
                     v2.moe_k_mid = cfg.moe_min_k;
                     v2.moe_k_floor = cfg.moe_min_k;
                 }
+                // Opt-in OXE_MINI_METAL_PRUNE=on uses L2-rescaled K=10 (:fast) /
+                // K=8 (:turbo) for default configs, while honoring fixed DSpark
+                // exact-replay mode and any explicit caller moe_min_k floor.
+                v2.mini_metal_k = resolve_mini_metal_k(v2.mini_metal_k, caller_moe_min_k, fixed);
                 v2.moe_edge_first = cfg.moe_edge_first;
                 v2.moe_edge_last = cfg.moe_edge_last;
                 v2.npu_verify = cfg.npu_verify;
@@ -3690,6 +3710,9 @@ impl Engine for OxeEngine {
         self.configure_token_lock_tiers(&remapped);
     }
     fn reset(&mut self) {
+        if let Some(a) = &mut self.advisory {
+            a.reset();
+        }
         self.eng.detach_prefix();
         self.ws_last_step = None;
         if self.sam_scope.is_some() {
@@ -3886,6 +3909,13 @@ impl Engine for OxeEngine {
                 }
             }
         }
+        if let Some(a) = &mut self.advisory {
+            if tokens.len() == 1 {
+                a.commit(&self.eng, tokens[0]);
+            } else {
+                a.reset();
+            }
+        }
         self.observe_sam_scope(tokens);
         #[cfg(feature = "npu-prefill")]
         self.log_npu_prefill();
@@ -3925,6 +3955,13 @@ impl Engine for OxeEngine {
             target_prompt(&mut self.eng, team, tokens, self.ubatch, true);
             if let Some(d) = &mut self.nanbeige_spec {
                 d.observe_prefill(p0, tokens);
+            }
+        }
+        if let Some(a) = &mut self.advisory {
+            if tokens.len() == 1 {
+                a.commit(&self.eng, tokens[0]);
+            } else {
+                a.reset();
             }
         }
         self.observe_sam_scope(tokens);
@@ -3993,6 +4030,9 @@ impl Engine for OxeEngine {
                 .map_or(0, |d| self.eng.pos() * (d.kv_row_bytes() + 4))
     }
     fn restore(&mut self, s: &OxeSnapshot) -> Result<()> {
+        if let Some(a) = &mut self.advisory {
+            a.reset();
+        }
         let decoded;
         let rec = match &s.rec {
             RecurrentPoint::Raw(r) => r,
@@ -4557,6 +4597,9 @@ impl Engine for OxeEngine {
                 None => self.eng.step(&self.pool, token),
             }
         };
+        if let Some(a) = &mut self.advisory {
+            a.commit(&self.eng, token);
+        }
         self.observe_sam_scope(&[token]);
         Ok(next)
     }
@@ -5770,6 +5813,37 @@ mod npu_tests {
 #[cfg(all(test, target_arch = "aarch64"))]
 #[path = "tests_sampled_tree.rs"]
 mod tests_sampled_tree;
+
+#[inline]
+fn resolve_mini_metal_k(base_k: u8, caller_moe_min_k: usize, fixed: bool) -> u8 {
+    if fixed || (caller_moe_min_k > 0 && caller_moe_min_k > usize::from(base_k)) {
+        0
+    } else {
+        base_k
+    }
+}
+
+#[cfg(test)]
+mod tests_mini_metal_k {
+    use super::resolve_mini_metal_k;
+    use crate::engine::FastConfig;
+
+    #[test]
+    fn resolve_mini_metal_k_honors_caller_floor_and_fixed_mode() {
+        assert_eq!(
+            resolve_mini_metal_k(10, FastConfig::default_near_lossless().moe_min_k, false),
+            10
+        );
+        assert_eq!(
+            resolve_mini_metal_k(8, FastConfig::default_turbo().moe_min_k, false),
+            8
+        );
+        assert_eq!(resolve_mini_metal_k(10, 0, true), 0);
+        assert_eq!(resolve_mini_metal_k(10, 12, false), 0);
+        assert_eq!(resolve_mini_metal_k(8, 11, false), 0);
+        assert_eq!(resolve_mini_metal_k(8, 8, false), 8);
+    }
+}
 
 #[cfg(all(test, target_arch = "aarch64"))]
 #[path = "tests_horizon.rs"]

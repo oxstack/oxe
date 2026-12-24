@@ -88,6 +88,8 @@ pub enum Frame {
     Feedback(MeshVerifyFeedback),
     Split(MeshCfgSplitRequest),
     Latent(MeshCfgLatentResponse),
+    Forward(crate::peer::HiddenSlab),
+    Forwarded(crate::peer::HiddenSlab),
     Cancel,
 }
 #[derive(Clone, Copy)]
@@ -185,6 +187,21 @@ impl Frame {
                 b.extend(&r.prediction);
                 5
             }
+            Self::Forward(s) | Self::Forwarded(s) => {
+                b.extend(s.epoch.to_le_bytes());
+                b.extend(s.position.to_le_bytes());
+                b.extend(s.start.to_le_bytes());
+                b.extend(s.end.to_le_bytes());
+                b.push(s.hidden.format as u8);
+                for w in &s.hidden.words {
+                    b.extend(w.to_le_bytes());
+                }
+                if matches!(self, Self::Forward(_)) {
+                    7
+                } else {
+                    8
+                }
+            }
             Self::Cancel => 6,
         };
         b[4] = kind;
@@ -239,6 +256,20 @@ impl Frame {
                 branch: branch(&mut body)?,
                 prediction: body.to_vec(),
             }),
+            7 | 8 => {
+                let slab = crate::peer::HiddenSlab {
+                    epoch: u64::from_le_bytes(take(&mut body)?),
+                    position: u64::from_le_bytes(take(&mut body)?),
+                    start: word(&mut body)?,
+                    end: word(&mut body)?,
+                    hidden: crate::peer::TensorSlab::decode(body)?,
+                };
+                if kind == 7 {
+                    Self::Forward(slab)
+                } else {
+                    Self::Forwarded(slab)
+                }
+            }
             6 => Self::Cancel,
             _ => return Err("unknown kind".into()),
         })

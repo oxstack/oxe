@@ -11,7 +11,7 @@ static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub fn counters() -> [u64; 7] {
     std::array::from_fn(|i| COUNTS[i].load(Relaxed))
 }
-fn eligible(k: usize, n: usize, rows: usize) -> bool {
+fn eligible(k: usize, n: usize, n_align: usize, rows: usize) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| match std::env::var("OXE_FORGE_KERNELS").as_deref() {
         Ok("on") => {
@@ -25,75 +25,158 @@ fn eligible(k: usize, n: usize, rows: usize) -> bool {
     }) {
         return false;
     }
-    let admitted = matches!(
-        (k, n),
-        (2048, 512 | 1024 | 2048 | 4096 | 8192) | (2560, 10240)
-    );
+    let admitted = matches!(k, 512 | 2048 | 2560 | 3072 | 4096 | 6144 | 8192 | 10752)
+        && n > 0
+        && n <= i32::MAX as usize
+        && n.is_multiple_of(n_align);
     if !admitted {
-        COUNTS[6].fetch_add(rows as u64, Relaxed);
+        miss(6, rows);
     }
     admitted
 }
+fn miss(i: usize, rows: usize) {
+    COUNTS[i].fetch_add(rows as u64, Relaxed);
+    static FORBID: OnceLock<bool> = OnceLock::new();
+    assert!(
+        !*FORBID.get_or_init(|| std::env::var("OXE_FORBID_FALLBACK").as_deref() == Ok("1")),
+        "unsupported Forge projection"
+    );
+}
 #[cfg(forge_asm)]
-unsafe extern "C" {
-    fn forge_q4_pair_2048(
-        y: *mut f32,
-        w: *const u8,
-        a: *const u8,
-        n: i32,
-        y2: *mut f32,
-        a2: *const u8,
-    );
-    fn forge_q4_pair_2560(
-        y: *mut f32,
-        w: *const u8,
-        a: *const u8,
-        n: i32,
-        y2: *mut f32,
-        a2: *const u8,
-    );
-    fn forge_q6_pair_2048(
-        y: *mut f32,
-        w: *const u8,
-        a: *const u8,
-        n: i32,
-        y2: *mut f32,
-        a2: *const u8,
-    );
-    fn forge_q6_pair_2560(
-        y: *mut f32,
-        w: *const u8,
-        a: *const u8,
-        n: i32,
-        y2: *mut f32,
-        a2: *const u8,
-    );
-    fn forge_q8_pair_2048(
-        y: *mut f32,
-        w: *const u8,
-        a: *const u8,
-        n: i32,
-        y2: *mut f32,
-        a2: *const u8,
-    );
-    fn forge_q8_pair_2560(
-        y: *mut f32,
-        w: *const u8,
-        a: *const u8,
-        n: i32,
-        y2: *mut f32,
-        a2: *const u8,
-    );
-    fn forge_q4_2048(y: *mut f32, w: *const u8, a: *const u8, n: i32);
-    fn forge_q4_2560(y: *mut f32, w: *const u8, a: *const u8, n: i32);
-    fn forge_q6_2048(y: *mut f32, w: *const u8, a: *const u8, n: i32);
-    fn forge_q6_2560(y: *mut f32, w: *const u8, a: *const u8, n: i32);
-    fn forge_q8_2048(y: *mut f32, w: *const u8, a: *const u8, n: i32);
-    fn forge_q8_2560(y: *mut f32, w: *const u8, a: *const u8, n: i32);
-    fn forge_dense4_2048(w: *const u8, a: *const u8, y: *mut f32, b: usize, p: usize);
-    fn forge_dense4_2560(w: *const u8, a: *const u8, y: *mut f32, b: usize, p: usize);
-    fn forge_dense6_2048(w: *const u8, a: *const u8, y: *mut f32, b: usize, p: usize);
-    fn forge_dense6_2560(w: *const u8, a: *const u8, y: *mut f32, b: usize, p: usize);
+type Tile =
+    unsafe extern "C" fn(*const u8, *const *const u8, *const *mut f32, usize, usize, *const u8);
+#[cfg(forge_asm)]
+struct Leaves {
+    single: [Gemv; 3],
+    pair: [unsafe extern "C" fn(*mut f32, *const u8, *const u8, i32, *mut f32, *const u8); 3],
+    dense: [unsafe extern "C" fn(*const u8, *const u8, *mut f32, usize, usize); 2],
+    panels: [[Tile; 4]; 2],
+}
+#[cfg(forge_asm)]
+fn leaves(k: usize) -> Option<Leaves> {
+    macro_rules! family {
+        ($k:literal) => {{
+            unsafe extern "C" {
+                #[link_name=concat!("forge_q4_",stringify!($k))]
+                fn q4(y: *mut f32, w: *const u8, a: *const u8, n: i32);
+                #[link_name=concat!("forge_q4_pair_",stringify!($k))]
+                fn q4_pair(
+                    y: *mut f32,
+                    w: *const u8,
+                    a: *const u8,
+                    n: i32,
+                    z: *mut f32,
+                    b: *const u8,
+                );
+                #[link_name=concat!("forge_dense4_",stringify!($k))]
+                fn dense4(w: *const u8, a: *const u8, y: *mut f32, b: usize, n: usize);
+                #[link_name=concat!("forge_v2_q4_",stringify!($k),"_m1")]
+                fn q4m1(
+                    w: *const u8,
+                    a: *const *const u8,
+                    y: *const *mut f32,
+                    b: usize,
+                    n: usize,
+                    p: *const u8,
+                );
+                #[link_name=concat!("forge_v2_q4_",stringify!($k),"_m2")]
+                fn q4m2(
+                    w: *const u8,
+                    a: *const *const u8,
+                    y: *const *mut f32,
+                    b: usize,
+                    n: usize,
+                    p: *const u8,
+                );
+                #[link_name=concat!("forge_v2_q4_",stringify!($k),"_m3")]
+                fn q4m3(
+                    w: *const u8,
+                    a: *const *const u8,
+                    y: *const *mut f32,
+                    b: usize,
+                    n: usize,
+                    p: *const u8,
+                );
+                #[link_name=concat!("forge_v2_q4_",stringify!($k),"_m4")]
+                fn q4m4(
+                    w: *const u8,
+                    a: *const *const u8,
+                    y: *const *mut f32,
+                    b: usize,
+                    n: usize,
+                    p: *const u8,
+                );
+                #[link_name=concat!("forge_q6_",stringify!($k))]
+                fn q6(y: *mut f32, w: *const u8, a: *const u8, n: i32);
+                #[link_name=concat!("forge_q6_pair_",stringify!($k))]
+                fn q6_pair(
+                    y: *mut f32,
+                    w: *const u8,
+                    a: *const u8,
+                    n: i32,
+                    z: *mut f32,
+                    b: *const u8,
+                );
+                #[link_name=concat!("forge_dense6_",stringify!($k))]
+                fn dense6(w: *const u8, a: *const u8, y: *mut f32, b: usize, n: usize);
+                #[link_name=concat!("forge_v2_q6_",stringify!($k),"_m1")]
+                fn q6m1(
+                    w: *const u8,
+                    a: *const *const u8,
+                    y: *const *mut f32,
+                    b: usize,
+                    n: usize,
+                    p: *const u8,
+                );
+                #[link_name=concat!("forge_v2_q6_",stringify!($k),"_m2")]
+                fn q6m2(
+                    w: *const u8,
+                    a: *const *const u8,
+                    y: *const *mut f32,
+                    b: usize,
+                    n: usize,
+                    p: *const u8,
+                );
+                #[link_name=concat!("forge_v2_q6_",stringify!($k),"_m3")]
+                fn q6m3(
+                    w: *const u8,
+                    a: *const *const u8,
+                    y: *const *mut f32,
+                    b: usize,
+                    n: usize,
+                    p: *const u8,
+                );
+                #[link_name=concat!("forge_v2_q6_",stringify!($k),"_m4")]
+                fn q6m4(
+                    w: *const u8,
+                    a: *const *const u8,
+                    y: *const *mut f32,
+                    b: usize,
+                    n: usize,
+                    p: *const u8,
+                );
+                #[link_name=concat!("forge_q8_",stringify!($k))]
+                fn q8(y: *mut f32, w: *const u8, a: *const u8, n: i32);
+                #[link_name=concat!("forge_q8_pair_",stringify!($k))]
+                fn q8_pair(
+                    y: *mut f32,
+                    w: *const u8,
+                    a: *const u8,
+                    n: i32,
+                    z: *mut f32,
+                    b: *const u8,
+                );
+            }
+            Leaves {
+                single: [q4, q6, q8],
+                pair: [q4_pair, q6_pair, q8_pair],
+                dense: [dense4, dense6],
+                panels: [[q4m1, q4m2, q4m3, q4m4], [q6m1, q6m2, q6m3, q6m4]],
+            }
+        }};
+    }
+    macro_rules! select {($($k:literal),*)=>{match k {$($k=>Some(family!($k)),)* _=>None}}}
+    select!(512, 2048, 2560, 3072, 4096, 6144, 8192, 10752)
 }
 // SAFETY: caller provides the same packed spans required by gemv_lanes_raw.
 #[cfg_attr(not(forge_asm), allow(unused_variables))]
@@ -105,31 +188,27 @@ pub(crate) unsafe fn run(
     a: &[*const u8],
     n: usize,
 ) -> bool {
-    if !eligible(k, n, y.len()) {
+    let n_align = match ty {
+        QType::Q4K | QType::Q6K => 8,
+        _ => 4,
+    };
+    if !eligible(k, n, n_align, y.len()) {
         return false;
     }
     #[cfg(forge_asm)]
     if (1..=8).contains(&y.len()) && y.len() == a.len() {
-        let (id, f): (usize, Gemv) = match (ty, k) {
-            (QType::Q4K, 2048) => (0, forge_q4_2048),
-            (QType::Q4K, _) => (0, forge_q4_2560),
-            (QType::Q6K, 2048) => (1, forge_q6_2048),
-            (QType::Q6K, _) => (1, forge_q6_2560),
-            (QType::Q8_0, 2048) => (2, forge_q8_2048),
-            (QType::Q8_0, _) => (2, forge_q8_2560),
+        let id = match ty {
+            QType::Q4K if n.is_multiple_of(8) => 0,
+            QType::Q6K if n.is_multiple_of(8) => 1,
+            QType::Q8_0 => 2,
             _ => {
-                COUNTS[5].fetch_add(y.len() as u64, Relaxed);
+                miss(5, y.len());
                 return false;
             }
         };
-        let pair = match (id, k) {
-            (0, 2048) => forge_q4_pair_2048,
-            (0, _) => forge_q4_pair_2560,
-            (1, 2048) => forge_q6_pair_2048,
-            (1, _) => forge_q6_pair_2560,
-            (_, 2048) => forge_q8_pair_2048,
-            (_, _) => forge_q8_pair_2560,
-        };
+        let table = leaves(k).unwrap();
+        let f = table.single[id];
+        let pair = table.pair[id];
         for (out, act) in y.as_chunks::<2>().0.iter().zip(a.as_chunks::<2>().0) {
             unsafe { pair(out[0], w, act[0], n as i32, out[1], act[1]) }
         }
@@ -140,7 +219,7 @@ pub(crate) unsafe fn run(
         COUNTS[id].fetch_add(y.len() as u64, Relaxed);
         return true;
     }
-    COUNTS[5].fetch_add(y.len() as u64, Relaxed);
+    miss(5, y.len());
     false
 }
 #[cfg(forge_asm)]
@@ -151,20 +230,17 @@ pub(crate) unsafe fn dense(
     a: *const u8,
     y: &mut [f32],
 ) -> bool {
-    if !eligible(b * 256, y.len(), 1) {
+    if !eligible(b * 256, y.len(), 4, 1) {
         return false;
     }
     if bytes == 210 {
         // SAFETY: complete compact Q6 panels, one validated row.
         return unsafe { panels(false, b, w, &[a], &[y.as_mut_ptr()], y.len()) };
     }
-    let f = match (bytes, b) {
-        (148, 8) => forge_dense4_2048,
-        (148, 10) => forge_dense4_2560,
-        (274, 8) => forge_dense6_2048,
-        (274, 10) => forge_dense6_2560,
+    let f = match bytes {
+        148 | 274 => leaves(b * 256).unwrap().dense[usize::from(bytes == 274)],
         _ => {
-            COUNTS[5].fetch_add(1, Relaxed);
+            miss(5, 1);
             return false;
         }
     };
@@ -178,10 +254,8 @@ pub(crate) unsafe fn dense(
 /// complete activation, weight and output spans before entering the leaf.
 pub fn burst_q8(k: usize) -> Option<Gemv> {
     #[cfg(forge_asm)]
-    match k {
-        2048 => Some(forge_q8_2048),
-        2560 => Some(forge_q8_2560),
-        _ => None,
+    {
+        leaves(k).map(|t| t.single[2])
     }
     #[cfg(not(forge_asm))]
     {
@@ -199,48 +273,14 @@ pub(crate) unsafe fn panels(
     y: &[*mut f32],
     n: usize,
 ) -> bool {
-    if !eligible(b * 256, n, a.len()) {
+    if !eligible(b * 256, n, 4, a.len()) {
         return false;
     }
     if !(1..=8).contains(&a.len()) || a.len() != y.len() {
-        COUNTS[5].fetch_add(a.len() as u64, Relaxed);
+        miss(5, a.len());
         return false;
     }
-    type Tile =
-        unsafe extern "C" fn(*const u8, *const *const u8, *const *mut f32, usize, usize, *const u8);
-    macro_rules! tiles{
-      ($($name:ident),+)=>{{
-        unsafe extern "C" {$(fn $name(w:*const u8,a:*const *const u8,y:*const *mut f32,b:usize,n:usize,p:*const u8);)+}
-        [$($name as Tile),+]
-      }}
-    }
-    let kernels = match (q4, b) {
-        (true, 8) => tiles!(
-            forge_v2_q4_2048_m1,
-            forge_v2_q4_2048_m2,
-            forge_v2_q4_2048_m3,
-            forge_v2_q4_2048_m4
-        ),
-        (false, 8) => tiles!(
-            forge_v2_q6_2048_m1,
-            forge_v2_q6_2048_m2,
-            forge_v2_q6_2048_m3,
-            forge_v2_q6_2048_m4
-        ),
-        (true, 10) => tiles!(
-            forge_v2_q4_2560_m1,
-            forge_v2_q4_2560_m2,
-            forge_v2_q4_2560_m3,
-            forge_v2_q4_2560_m4
-        ),
-        (false, 10) => tiles!(
-            forge_v2_q6_2560_m1,
-            forge_v2_q6_2560_m2,
-            forge_v2_q6_2560_m3,
-            forge_v2_q6_2560_m4
-        ),
-        _ => unreachable!(),
-    };
+    let kernels = leaves(b * 256).unwrap().panels[usize::from(!q4)];
     for (act, out) in a.chunks(4).zip(y.chunks(4)) {
         // SAFETY: wave5 validates all v2 panel, activation, and output lengths.
         unsafe { kernels[act.len() - 1](w, act.as_ptr(), out.as_ptr(), b, n / 4, std::ptr::null()) }

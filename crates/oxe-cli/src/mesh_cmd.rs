@@ -32,6 +32,104 @@ fn winner(stage: &ModelStage, logits: &[f32]) -> Result<u32> {
     }
     Ok(real::winner(row))
 }
+/// A single session per connection. A dropped link invalidates every
+/// tentative row, including a previously successful hop in a failed chain.
+struct Shard {
+    stage: ModelStage,
+    tag: oxe_mesh::fleet::Tag,
+    format: Format,
+}
+impl Worker for Shard {
+    fn on_authenticated(&mut self) -> Result<()> {
+        self.stage.rewind(0)
+    }
+
+    fn forward(&mut self, tag: oxe_mesh::fleet::Tag, q: &HiddenSlab) -> Result<TensorSlab> {
+        let range = self.stage.memory().layers;
+        if self.tag != tag
+            || self.format != q.hidden.format
+            || range != (q.start as usize..q.end as usize)
+            || q.position != self.stage.pos() as u64
+            || q.hidden.words.len() != self.stage.hidden_width()
+        {
+            return Err("pipeline identity, range, width or position mismatch".into());
+        }
+        let y = self.stage.hidden(q.hidden.values().collect())?;
+        Ok(pack(self.format, y))
+    }
+}
+fn pipeline_tag(args: &[String]) -> Result<(oxe_mesh::fleet::Tag, Format)> {
+    use oxe_mesh::fleet::{BackendIdentity, Tag};
+    let get = |key: &str| {
+        args.windows(2)
+            .find(|a| a[0] == key)
+            .map(|a| a[1].as_str())
+            .ok_or_else(|| format!("missing {key}"))
+    };
+    let tag = Tag {
+        session: get("--session")?.parse()?,
+        epoch: get("--epoch")?.parse()?,
+        identity: BackendIdentity {
+            backend: get("--backend")?.parse()?,
+            kv_layout: get("--kv-layout")?.parse()?,
+            arithmetic: get("--arithmetic")?.parse()?,
+        },
+        fast_taint_pos: get("--taint")?.parse()?,
+    };
+    let precision = match get("--precision")? {
+        "fp16" => Format::Fp16,
+        "bf16" => Format::Bf16,
+        _ => return Err("invalid precision".into()),
+    };
+    Ok((tag, precision))
+}
+fn pipeline(args: &[String], path: &Path) -> Result<()> {
+    let arg = |key: &str| {
+        args.windows(2)
+            .find(|a| a[0] == key)
+            .map(|a| a[1].as_str())
+            .ok_or_else(|| format!("missing {key}"))
+    };
+    let (tag, format) = pipeline_tag(args)?;
+    let secret = std::env::var("OXE_MESH_SECRET")?;
+    let total = real::layer_count(path)?;
+    let bounds: [u32; 4] = arg("--bounds")?
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| "expected four layer boundaries")?;
+    if bounds[0] == 0 || bounds[3] as usize >= total || !bounds.windows(2).all(|p| p[0] < p[1]) {
+        return Err("invalid cuts".into());
+    }
+    let addrs = arg("--peers")?
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| "expected three addresses")?;
+    let mut chain = Pipeline::connect(addrs, secret.as_bytes(), Duration::from_secs(10))?;
+    let mut first = ModelStage::open(path, 0..bounds[0] as usize, false)?;
+    let mut last = ModelStage::open(path, bounds[3] as usize..total, false)?;
+    if !first.single_pass() || !last.single_pass() {
+        return Err("looped stage unsupported".into());
+    }
+    let mut next = None;
+    for (i, t) in arg("--tokens")?.split(',').enumerate() {
+        let id: u32 = t.parse()?;
+        if i >= real::CONTEXT || id as usize >= first.vocab() {
+            return Err("invalid pipeline input".into());
+        }
+        let x = pack(format, first.tokens(&[id])?);
+        let (y, _) = chain.run(tag, bounds, i as u64, &x, &Default::default(), |_| {
+            Err("pipeline unavailable, replay on a fresh target".into())
+        })?;
+        let logits = last.hidden(y.values().collect())?;
+        next = Some(winner(&last, &logits)?);
+    }
+    println!("{}", next.ok_or("empty prompt")?);
+    Ok(())
+}
 struct Drafter(ModelStage);
 impl Worker for Drafter {
     fn draft(&mut self, q: &DraftRequest) -> Result<DraftBatch> {
@@ -118,8 +216,11 @@ pub fn run(args: &[String]) -> Result<()> {
             .ok_or_else(|| format!("missing {name}"))
     };
     if args.iter().any(|s| s == "--help") {
-        println!("oxe mesh-worker --listen ADDR --model PATH\noxe mesh-worker --listen ADDR --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE\noxe mesh-verify --model PATH --tokens IDS --budget N\noxe mesh-cfg --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE --positive FILE --latent FILE --precision fp16|bf16 --step N --guidance G --output FILE");
+        println!("oxe mesh-pipeline --model PATH --bounds A,B,C,D --peers ADDR,ADDR,ADDR --tokens IDS [identity flags]\noxe mesh-worker --layers A..B --listen ADDR --model PATH [identity flags]\nIdentity flags: --session N --epoch N --taint N --backend N --kv-layout N --arithmetic N --precision fp16|bf16\noxe mesh-worker --listen ADDR --model PATH\noxe mesh-worker --listen ADDR --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE\noxe mesh-verify --model PATH --tokens IDS --budget N\noxe mesh-cfg --cfg-model PATH --conditioning ID --text FILE --pe FILE --sigmas FILE --positive FILE --latent FILE --precision fp16|bf16 --step N --guidance G --output FILE");
         return Ok(());
+    }
+    if args[0] == "mesh-pipeline" {
+        return pipeline(args, Path::new(arg("--model")?));
     }
     if args[0] == "mesh-verify" {
         let mut dispatch = server::mesh_dispatch::MeshDispatch::from_env()?;
@@ -235,6 +336,22 @@ pub fn run(args: &[String]) -> Result<()> {
             return Err("missing --cfg-model".into());
         }
         let (listener, secret) = listener()?;
+        if args.iter().any(|s| s == "--layers") {
+            let (start, end) = arg("--layers")?
+                .split_once("..")
+                .ok_or("expected START..END")?;
+            let range = start.parse::<usize>()?..end.parse::<usize>()?;
+            let path = Path::new(arg("--model")?);
+            if range.start == 0 || range.is_empty() || range.end >= real::layer_count(path)? {
+                return Err("expected interior layers".into());
+            }
+            let (tag, format) = pipeline_tag(args)?;
+            let stage = ModelStage::open(path, range, false)?;
+            if !stage.single_pass() {
+                return Err("looped stage unsupported".into());
+            }
+            return listen(listener, secret.as_bytes(), Shard { stage, tag, format });
+        }
         listen(
             listener,
             secret.as_bytes(),
@@ -246,6 +363,67 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shard_chain_matches_local_rounding() -> Result<()> {
+        use oxe_mesh::fleet::{BackendIdentity, Tag};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        model::testkit::mlx_fixture_layers(path, "qwen2", 4, true, false, 5);
+        let tag = Tag {
+            session: 5,
+            epoch: 11,
+            identity: BackendIdentity {
+                backend: 3,
+                kv_layout: 4,
+                arithmetic: 6,
+            },
+            fast_taint_pos: 12,
+        };
+        for format in [Format::Fp16, Format::Bf16] {
+            let mut handles = vec![];
+            let mut peers = vec![];
+            let mut local = vec![];
+            for l in 1..4 {
+                let listener = TcpListener::bind("127.0.0.1:0")?;
+                peers.push(listener.local_addr()?);
+                let stage = ModelStage::open_with_context(path, l..l + 1, false, 64)?;
+                local.push(ModelStage::open_with_context(path, l..l + 1, false, 64)?);
+                handles.push(std::thread::spawn(move || {
+                    let _ = serve(
+                        listener.accept().unwrap().0,
+                        b"fixture",
+                        &mut Shard { stage, tag, format },
+                    );
+                }));
+            }
+            let mut chain = Pipeline::connect(
+                peers.try_into().unwrap(),
+                b"fixture",
+                Duration::from_secs(3),
+            )?;
+            let mut first = ModelStage::open_with_context(path, 0..1, false, 64)?;
+            let mut last = ModelStage::open_with_context(path, 4..5, false, 64)?;
+            for i in 0..3 {
+                let x = pack(format, first.tokens(&[i + 1])?);
+                let (y, used) =
+                    chain.run(tag, [1, 2, 3, 4], i as u64, &x, &Default::default(), |_| {
+                        Err("unexpected fallback".into())
+                    })?;
+                assert!(used);
+                let mut expected = x;
+                for stage in &mut local {
+                    expected = pack(format, stage.hidden(expected.values().collect())?);
+                }
+                assert_eq!(expected, y);
+                assert_eq!(last.hidden(y.values().collect())?.len(), 64);
+            }
+            drop(chain);
+            for h in handles {
+                h.join().unwrap()
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn model_round_trip() -> Result<()> {
         let path = std::env::temp_dir().join(format!("mesh-worker-fixture-{}", std::process::id()));

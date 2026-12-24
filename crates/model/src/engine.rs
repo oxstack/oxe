@@ -716,6 +716,8 @@ pub struct FastModeV2Config {
     /// Permit the optional planar sidecar only in the fast preset.
     pub allow_oxq3p: bool,
     pub adaptive_verify: bool,
+    /// Candidate width for opt-in MiniCPM5 Metal routing. Zero keeps all experts.
+    pub mini_metal_k: u8,
     /// Base logit margin delta for Gap12-adaptive relaxed speculative acceptance (`0.0` = strict).
     pub relax_delta: f32,
     /// Logit gap threshold (`pred_val - second_val >= gap_lock`) above which target tokens lock
@@ -767,6 +769,7 @@ impl FastModeV2Config {
             moe_min_k: 0,
             moe_edge_first: 0,
             moe_edge_last: 0,
+            mini_metal_k: 0,
             moe_k_mid: 0,
             moe_union_budget: 0,
             moe_budget_lane_floor: 0,
@@ -793,6 +796,7 @@ impl FastModeV2Config {
             moe_min_k: 8,
             moe_edge_first: 3,
             moe_edge_last: 2,
+            mini_metal_k: 10,
             moe_k_mid: 8,
             moe_union_budget: 20,
             moe_budget_lane_floor: 4,
@@ -819,6 +823,7 @@ impl FastModeV2Config {
             moe_min_k: 6,
             moe_edge_first: 3,
             moe_edge_last: 2,
+            mini_metal_k: 8,
             moe_k_mid: 6,
             moe_union_budget: 0,
             moe_budget_lane_floor: 0,
@@ -1776,8 +1781,12 @@ pub struct MiniSlot<'b> {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[non_exhaustive]
 pub struct MiniBurst<'b> {
+    /// Match the single-token projection order when checking a copied span.
+    pub exact_copy: bool,
     /// Request-local permission for approximate verification. Packed slots stay strict.
     pub relaxed: bool,
+    /// Only single-sequence relaxed decode/verify can request a narrower router.
+    pub routed_k: u8,
     /// Empty for a single sequence. Otherwise masks restart at each slot
     /// and these mappings replace the single base and KV fields.
     pub slots: &'b mut [MiniSlot<'b>],
@@ -1795,9 +1804,26 @@ pub struct MiniBurst<'b> {
     pub hidden: &'b mut [f32],
 }
 
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+fn append_mini_metal_state_tag(kv: &mut String, split_attention: bool, pruned_routes: bool) {
+    kv.push_str(" decode=mini-metal-f16-kt-vt-v1");
+    if split_attention {
+        kv.push_str("-split256-v1");
+    }
+    if pruned_routes {
+        kv.push_str("-prune-k10-k8-e3-2-v1");
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub trait MiniBackend: Send {
     fn split_attention(&self) -> bool {
+        false
+    }
+    fn pruned_routes(&self) -> bool {
         false
     }
     /// # Safety
@@ -2028,6 +2054,7 @@ pub struct Engine<'a> {
     /// kept at full `k`.
     moe_edge_first: usize,
     moe_edge_last: usize,
+    mini_metal_k: u8,
     /// v0.5.11 target active experts on middle MoE layers (`0` = disabled; `8` `:fast`, `6` `:turbo`).
     moe_k_mid: usize,
     moe_union_budget: usize,
@@ -2071,6 +2098,7 @@ pub struct Engine<'a> {
     duo_mask: Option<long_ctx::DuoAttentionMask>,
     /// Lazy page bounds for sparse fast KV8 attention or opt-in F16 self-drafts.
     quest_index: RwLock<Option<long_ctx::QuestEngineIndex>>,
+    quest_sync_count: AtomicUsize,
     quest_synced_pos: AtomicUsize,
     quest_dirty_from: AtomicUsize,
     /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
@@ -2078,6 +2106,7 @@ pub struct Engine<'a> {
     mtp: Option<MtpRt<'a>>,
     #[cfg(feature = "npu-device")]
     cpm5_draft: Option<cpm5_vdraft::Draft>,
+    calibration: Option<std::sync::Mutex<Vec<hydra::LayerCost>>>,
     hidden_tap: HiddenTap,
     conv_len_all: usize,
     ssm_len_all: usize,
@@ -3297,6 +3326,7 @@ impl<'a> Engine<'a> {
             moe_edge_first: 0,
             moe_edge_last: 0,
             moe_k_mid: 0,
+            mini_metal_k: 0,
             cpm_store: None,
             cpm_decode: false,
             cpm_panel: true,
@@ -3328,6 +3358,7 @@ impl<'a> Engine<'a> {
             fast_vocab_cap: 0,
             duo_mask: long_ctx::DuoAttentionMask::from_env(n_att, d.n_head_kv),
             quest_index: RwLock::new(None),
+            quest_sync_count: AtomicUsize::new(0),
             quest_synced_pos: AtomicUsize::new(0),
             quest_dirty_from: AtomicUsize::new(usize::MAX),
             cand_val: std::array::from_fn(|_| {
@@ -3336,6 +3367,7 @@ impl<'a> Engine<'a> {
             mtp,
             #[cfg(feature = "npu-device")]
             cpm5_draft: None,
+            calibration: None,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
             conv_len_all: n_rec * conv_len,
             ssm_len_all: n_rec * ssm_len,
@@ -3413,6 +3445,15 @@ impl<'a> Engine<'a> {
         self.moe_edge_first = cfg.moe_edge_first;
         self.moe_edge_last = cfg.moe_edge_last;
         self.moe_k_mid = cfg.moe_k_mid;
+        self.mini_metal_k = if self.relax_delta > 0.0
+            && self.moe_prune_tau > 0.0
+            && cfg.moe_edge_first <= 3
+            && cfg.moe_edge_last <= 2
+        {
+            cfg.mini_metal_k
+        } else {
+            0
+        };
         // Drop any stale packed KV left behind by `reset()` or a rewind before `cache.start`.
         if self.tq4_stale.swap(false, AcqRel)
             || self.tq4.as_ref().is_some_and(|c| self.pos() < c.start)
@@ -3682,6 +3723,11 @@ impl<'a> Engine<'a> {
             });
         }
         self.quest_synced_pos.store(pos, Release);
+        self.quest_sync_count.fetch_add(1, Relaxed);
+    }
+
+    pub fn quest_sync_count(&self) -> usize {
+        self.quest_sync_count.load(Relaxed)
     }
 
     /// Set the packed 2-bit per-token lock tier table (4 tokens/byte, 64 KiB for 256K vocab):
@@ -5385,10 +5431,8 @@ impl<'a> Engine<'a> {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(backend) = &self.mini {
-            kv.push_str(" decode=mini-metal-f16-kt-vt-v1");
-            if backend.lock().unwrap().split_attention() {
-                kv.push_str("-split256-v1");
-            }
+            let guard = backend.lock().unwrap();
+            append_mini_metal_state_tag(&mut kv, guard.split_attention(), guard.pruned_routes());
         }
         if d.rope_attn_factor != 1. {
             kv.push_str(&format!(" rope_attn={}", d.rope_attn_factor));
@@ -5798,8 +5842,26 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    #[inline]
+    fn mini_verify_mode(&self, exact_copy: bool) -> (bool, u8) {
+        if exact_copy {
+            (false, 0)
+        } else {
+            (self.is_fast_mode(), self.mini_metal_k)
+        }
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn mini_verify(&self, tokens: &[u32], tree: Option<&fattn::TreeSpec>) -> [u32; MAX_LANES] {
+    fn mini_verify(
+        &self,
+        tokens: &[u32],
+        tree: Option<&fattn::TreeSpec>,
+        exact_copy: bool,
+    ) -> [u32; MAX_LANES] {
         let mut backend = self.mini.as_ref().unwrap().lock().unwrap();
         let n = tokens.len();
         let mut masks = [0; MAX_LANES];
@@ -5825,9 +5887,12 @@ impl<'a> Engine<'a> {
         };
         let greedy = self.argmax_scopes.load(Relaxed) != 0;
         let mut top = [[0; 4]; MAX_LANES];
+        let (relaxed, routed_k) = self.mini_verify_mode(exact_copy);
         backend
             .run(MiniBurst {
-                relaxed: self.is_fast_mode(),
+                exact_copy,
+                relaxed,
+                routed_k,
                 slots: &mut [],
                 top: greedy.then_some(&mut top[..n]),
                 tokens,
@@ -6153,6 +6218,56 @@ impl<'a> Engine<'a> {
         self.ws
     }
 
+    /// Whether this engine can host exclusive `OXS2` L8/L10 advisory taps.
+    /// Fixed-tap resident backends (such as MiniCPM5 Metal) must be rejected.
+    pub fn supports_advisory_taps(&self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            return false;
+        }
+        self.plan.desc.n_layer > 10 && self.hidden_tap_layers().is_empty()
+    }
+
+    pub fn enable_calibration(&mut self) {
+        self.calibration = Some(std::sync::Mutex::new(vec![
+            hydra::LayerCost::default();
+            self.plan.desc.n_layer
+        ]));
+    }
+    pub(crate) fn hydra_slope_us(&self) -> Option<f64> {
+        let layers = self
+            .calibration
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        layers
+            .iter()
+            .map(|c| {
+                if c.samples() >= 8 {
+                    c.marginal_us()
+                } else {
+                    None
+                }
+            })
+            .sum()
+    }
+    pub fn layer_costs(&self) -> Option<Vec<hydra::LayerCost>> {
+        self.calibration
+            .as_ref()
+            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+    pub fn prefetch_forecast(&self, layer: usize, ids: &[u16]) {
+        #[cfg(target_os = "linux")]
+        if layer < self.plan.desc.n_layer
+            && matches!(self.layer(layer).ffn, crate::plan::Ffn::Moe(_))
+        {
+            for &id in ids {
+                self.hint_routed_expert(layer, id as usize);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (layer, ids);
+    }
     /// Configure the optional multi-layer hidden-state tap (0-based post-layer residual `x2`
     /// indices, in output concatenation order). On looped transformers (`num_loops >= 2`, e.g.
     /// `Arch::Nanbeige`), indices are unrolled layer indices `loop_idx * n_blocks + block_idx`
@@ -7393,7 +7508,7 @@ impl<'a> Engine<'a> {
             self.verifying_on_npu
                 .store(self.verify_on_npu(&run), Relaxed);
             pool.run_job(&|ctx| {
-                self.thread_run::<true>(
+                self.thread_run::<true, false>(
                     ctx,
                     &run,
                     input,
@@ -7551,7 +7666,7 @@ impl<'a> Engine<'a> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.mini.is_some() {
             self.governor.pending.store(false, Relaxed);
-            return (self.mini_verify(tokens, spec.as_ref()), n);
+            return (self.mini_verify(tokens, spec.as_ref(), exact_copy), n);
         }
         for ln in 0..n {
             self.rope_init(ln, pos + spec.as_ref().map_or(ln, |s| s.depth[ln] as usize));
@@ -8072,7 +8187,9 @@ impl<'a> Engine<'a> {
                 .get_mut()
                 .unwrap()
                 .run(MiniBurst {
+                    exact_copy: false,
                     relaxed: false,
+                    routed_k: 0,
                     slots: &mut slots,
                     top: None,
                     tokens: &toks_buf[..n],
@@ -8368,8 +8485,16 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")]
         self.verifying_on_npu
             .store(copy_pf.is_some() || self.verify_on_npu(run), Relaxed);
+        // Select once per dispatch. The default phase loop has no clock,
+        // lock or per-phase calibration branch.
+        let execute = if self.calibration.is_some() {
+            Self::thread_run::<false, true>
+        } else {
+            Self::thread_run::<false, false>
+        };
         pool.run_job(&|ctx: &mut Ctx| {
-            self.thread_run::<false>(
+            execute(
+                self,
                 ctx,
                 run,
                 &[],
@@ -8431,7 +8556,7 @@ impl<'a> Engine<'a> {
                 .is_some_and(|p| p.resident_copy_ready(self.plan.desc.n_expert))
     }
 
-    fn thread_run<const SHARD: bool>(
+    fn thread_run<const SHARD: bool, const CALIBRATE: bool>(
         &self,
         ctx: &mut Ctx,
         run: &Run,
@@ -8467,6 +8592,26 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
+        let mut calibration = self
+            .calibration
+            .as_ref()
+            .filter(|_| {
+                CALIBRATE
+                    && tid == 0
+                    && !SHARD
+                    && !run.mtp
+                    && run.head_mask != 0
+                    && run.start_at_layer.is_none()
+                    && run.stop_after_layer.is_none()
+            })
+            .map(|_| {
+                (
+                    Vec::<(usize, usize, std::time::Duration)>::with_capacity(
+                        self.plan.desc.n_layer,
+                    ),
+                    None::<(usize, usize, std::time::Instant)>,
+                )
+            });
         let started = observer.map(|_| ticks()).unwrap_or_default();
         let sample = observer.is_some() && all[0].prof.tokens.is_multiple_of(32);
         let mut spans = sample.then(Prof::default);
@@ -8541,6 +8686,16 @@ impl<'a> Engine<'a> {
                 }
             }
             let tss = &mut all[..active];
+            if let Some((samples, last)) = &mut calibration {
+                if last.is_none_or(|(l, _, _)| l != phase.layer) || phase.kind == PhaseKind::Head {
+                    if let Some((layer, width, start)) = last.take() {
+                        samples.push((layer, width, start.elapsed()));
+                    }
+                    if phase.kind != PhaseKind::Head {
+                        *last = Some((phase.layer, active, std::time::Instant::now()));
+                    }
+                }
+            }
             let t0 = if prof || sample { ticks() } else { 0 };
             let w = &phase.work[tid];
             let l = phase.layer;
@@ -8901,6 +9056,19 @@ impl<'a> Engine<'a> {
                 s.phase_wait[k] += ticks() - t1;
             } else if phase.barrier_after {
                 ctx.barrier();
+            }
+        }
+        if let Some((mut samples, last)) = calibration {
+            if let Some((layer, width, start)) = last {
+                samples.push((layer, width, start.elapsed()));
+            }
+            if let Some(lock) = &self.calibration {
+                let mut costs = lock.lock().unwrap_or_else(|e| e.into_inner());
+                for (layer, width, dur) in samples {
+                    if let Some(c) = costs.get_mut(layer) {
+                        c.observe(width, dur);
+                    }
+                }
             }
         }
         if let Some(record) = observer {
@@ -18370,6 +18538,36 @@ mod w5c_tests {
         e.set_attn_fused(false);
         e.attn_tiled = true;
         e.attn_fused_ch = 512;
+        // Reconfiguration must clear eligibility for the optional Metal
+        // router before a strict replay or an exact-copy request.
+        for (mut candidate, width) in [
+            (FastModeV2Config::fast(), 10),
+            (FastModeV2Config::turbo(), 8),
+        ] {
+            e.set_fast_config_v2(candidate);
+            assert_eq!(e.mini_metal_k, width);
+            assert_eq!(e.mini_verify_mode(false), (true, width));
+            assert_eq!(e.mini_verify_mode(true), (false, 0));
+            e.set_fast_config_v2(FastModeV2Config::strict());
+            assert_eq!(e.mini_metal_k, 0);
+            assert_eq!(e.mini_verify_mode(false), (false, 0));
+            candidate.moe_edge_first = 4;
+            e.set_fast_config_v2(candidate);
+            assert_eq!(e.mini_metal_k, 0);
+            candidate.moe_edge_first = 3;
+            candidate.relax_delta = 0.;
+            e.set_fast_config_v2(candidate);
+            assert_eq!(e.mini_metal_k, 0);
+        }
+        let mut s_plain = String::from("kv=f16");
+        append_mini_metal_state_tag(&mut s_plain, false, false);
+        let mut s_pruned = String::from("kv=f16");
+        append_mini_metal_state_tag(&mut s_pruned, false, true);
+        assert_ne!(s_plain, s_pruned);
+        assert!(s_pruned.ends_with("-prune-k10-k8-e3-2-v1"));
+        let mut s_both = String::from("kv=f16");
+        append_mini_metal_state_tag(&mut s_both, true, true);
+        assert!(s_both.ends_with("-split256-v1-prune-k10-k8-e3-2-v1"));
         let mut cfg = FastModeV2Config::fast();
         cfg.moe_k_mid = 14;
         cfg.moe_k_floor = 14;

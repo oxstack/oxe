@@ -111,6 +111,8 @@ pub fn directory(r: &mut (impl Read + Seek)) -> io::Result<Vec<Tensor>> {
         let offset = num::<_, 8>(r)?;
         if weights == 0
             || offset % align != 0
+            || (id == 20 && !row.is_multiple_of(32))
+            || (matches!(id, 13 | 23) && !row.is_multiple_of(256))
             || Kind::from_ggml(id).is_some_and(|k| !row.is_multiple_of(k.weights() as u64))
         {
             return Err(invalid());
@@ -141,6 +143,9 @@ pub fn directory(r: &mut (impl Read + Seek)) -> io::Result<Vec<Tensor>> {
                 0 | 26 => t.weights.checked_mul(4),
                 1 | 25 => t.weights.checked_mul(2),
                 24 => Some(t.weights),
+                13 => (t.weights / 256).checked_mul(176), // Q5_K
+                20 => (t.weights / 32).checked_mul(18),   // IQ4_NL
+                23 => (t.weights / 256).checked_mul(136), // IQ4_XS
                 27 | 28 => t.weights.checked_mul(8),
                 _ => Some(extent),
             }
@@ -160,6 +165,8 @@ pub struct Stats {
     pub weights: u64,
     pub decoded: u64,
     pub elapsed: Duration,
+    /// Includes scanned passthrough tensors. Only decoded bytes count towards throughput.
+    pub scanned: u64,
     pub entropy_bits: f64,
 }
 impl Stats {
@@ -198,13 +205,14 @@ pub fn measure(
             packed: t.size,
             ..Stats::default()
         };
+        let mut histogram = [0u64; 256];
         if let Some(k) = Kind::from_ggml(t.id) {
             r.seek(SeekFrom::Start(t.offset))?;
             s.packed = 0;
             let page = k.page_blocks() * k.bytes();
             let mut buf =
                 vec![0; (page * threads * 2).min(usize::try_from(t.size).unwrap_or(usize::MAX))];
-            let mut histogram = [0u64; 256];
+
             while s.decoded < t.size {
                 let n = (t.size - s.decoded).min(buf.len() as u64) as usize;
                 let data = &mut buf[..n];
@@ -259,6 +267,21 @@ pub fn measure(
                 s.elapsed += start.elapsed();
                 s.decoded += n as u64;
             }
+            s.scanned = s.decoded;
+        } else if matches!(t.id, 13 | 20 | 23) {
+            r.seek(SeekFrom::Start(t.offset))?;
+            let mut buf = vec![0; 256 * 1024];
+            while s.scanned < t.size {
+                let n = (t.size - s.scanned).min(buf.len() as u64) as usize;
+                r.read_exact(&mut buf[..n])?;
+                for &b in &buf[..n] {
+                    histogram[b as usize] += 1;
+                }
+                s.scanned += n as u64;
+            }
+        }
+        if s.scanned > 0 {
+            total.scanned += s.scanned;
             s.entropy_bits = histogram
                 .iter()
                 .filter(|&&x| x != 0)

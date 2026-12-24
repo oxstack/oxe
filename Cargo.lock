@@ -2963,6 +2963,7 @@ dependencies = [
  "cc",
  "crc32fast",
  "half",
+ "oxez",
 ]
 
 [[package]]
@@ -3758,6 +3759,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "image-flow",
  "libc",
  "model",
@@ -3768,6 +3770,7 @@ dependencies = [
  "oxe-ir",
  "oxe-mesh",
  "oxe-metal",
+ "oxe-speculator",
  "oxe-supervisor",
  "oxn",
  "oxw",

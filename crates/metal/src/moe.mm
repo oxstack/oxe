@@ -31,8 +31,18 @@ struct MiniProgram {
     MiniProgram(const char *source, bool narrow) {
         device = MTLCreateSystemDefaultDevice();
         auto options = [MTLCompileOptions new];
-        options.mathMode = MTLMathModeSafe;
-        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (@available(macOS 15.0, *)) {
+            options.mathMode = MTLMathModeSafe;
+            options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else
+#endif
+        {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            options.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
         if (narrow) {
             auto v=std::getenv("OXE_MINI_METAL_PANEL8");
             if (v && !strcmp(v,"1")) panelWidth=8;
@@ -114,7 +124,7 @@ struct MiniMetalSession {
     id<MTLCommandQueue> queue;
     Buffer weights, angles, kv, scratch[24];
     MiniProfile profile;
-    bool flash=false, unretained=false;
+    bool flash=false, unretained=false, prune=false;
     struct MiniDsparkSession { Buffer buffers[12]; } draft;
 };
 
@@ -135,6 +145,8 @@ extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, siz
         if ((program.multi && flash) || !program.ops || !context || context>32768) return nullptr;
         auto session=new MiniMetalSession{};
         session->flash=flash;
+        const char *prune=std::getenv("OXE_MINI_METAL_PRUNE");
+        session->prune=prune && !strcmp(prune,"on");
         session->unretained=unretained;
         session->program=&program;
         session->queue=[program.device newCommandQueue];
@@ -179,7 +191,7 @@ struct Mini {
     uint32_t *top;
     MiniPath path;
     const MiniSpan *spans;
-    uint32_t relaxed;
+    uint32_t matrix, routed_k;
 };
 
 // Encode one routed probe, cold prompt or resident target burst using checked offsets.
@@ -400,10 +412,15 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     [enc setBufferOffset:off[0] atIndex:1];
                     send(session ? 224 : 160,rows);
                     const bool direct=rows==1;
+                    // Protect both ends of the model. A packed slot or prompt always uses all routes.
+                    const unsigned keep=session && session->prune && !model->spans &&
+                        layer>=3 && layer<26 && (model->routed_k==8 || model->routed_k==10)
+                        ? model->routed_k : 16;
                     if (direct) {
                         bind(base+MiniProgram::DirectRoutes,{prob,arena,routes});
                         [enc setBufferOffset:off[1] atIndex:1];
                         [enc setBytes:&scale length:4 atIndex:3];
+                        [enc setBytes:&keep length:4 atIndex:4];
                         send(1);
                     } else {
                         bind(base+MiniProgram::Routes,{prob,arena,routes,counts,starts,experts,tokens});
@@ -411,6 +428,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         [enc setBytes:&scale length:4 atIndex:7];
                         [enc setBytes:&rows length:4 atIndex:8];
                         [enc setBytes:&sharedCount length:4 atIndex:9];
+                        [enc setBytes:&keep length:4 atIndex:10];
                         send(1,1,256);
                     }
                     auto projectExpert = [&](unsigned op, Buffer src, Buffer dst) {
@@ -423,7 +441,10 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     auto dispatchExperts = [&](unsigned n, unsigned args) {
                         // Two SIMD groups per threadgroup, eight outputs each.
                         // Keep the indirect grids in narrow_routes in sync.
-                        if (direct) send(n/16,16+(session && n==2048),64);
+                        if (direct) {
+                            [enc setBytes:&keep length:4 atIndex:5];
+                            send(n/16,keep+(session && n==2048),64);
+                        }
                         else [enc dispatchThreadgroupsWithIndirectBuffer:starts indirectBufferOffset:args*4
                                   threadsPerThreadgroup:MTLSizeMake(64,1,1)];
                     };
@@ -496,7 +517,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
 #endif
                     ) {
                         uint32_t shape[]={width,channels,rows};
-                        const bool matrix=session && model->relaxed && rows>=6;
+                        const bool matrix=session && model->matrix && rows>=6;
                         bind(matrix ? program.gemvBase+(q==4 ? MiniProgram::Matrix4 : MiniProgram::Matrix6) : program.linearOp(q,rows),{arena,inputRows,dest});
                         [enc setBufferOffset:weight atIndex:0];
                         [enc setBytes:shape length:sizeof(shape) atIndex:3];

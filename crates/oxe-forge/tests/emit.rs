@@ -88,7 +88,11 @@ fn panels(s: KernelSpec) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
                 w.extend(dw(c, g).to_le_bytes())
             }
             for c in pair..pair + 2 {
-                w.extend(min(c, g).to_le_bytes())
+                if s.quant == QuantFmt::Q6K {
+                    w.extend([2, 0, 253, 255]);
+                } else {
+                    w.extend(min(c, g).to_le_bytes())
+                }
             }
         }
     }
@@ -96,7 +100,19 @@ fn panels(s: KernelSpec) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         for c in 0..s.n {
             let mut result = 0f32;
             for g in 0..groups {
-                let dot: i32 = (0..32).map(|i| x(r, g, i) * b(c, g, i)).sum();
+                let dot: i32 = (0..32)
+                    .map(|i| {
+                        x(r, g, i)
+                            * b(c, g, i)
+                            * if s.quant != QuantFmt::Q6K {
+                                1
+                            } else if i < 16 {
+                                2
+                            } else {
+                                -3
+                            }
+                    })
+                    .sum();
                 let sum: i32 = (0..32).map(|i| x(r, g, i)).sum();
                 let mut z = dot as f32 * dw(c, g);
                 if q4 {
@@ -126,17 +142,23 @@ fn arm_shapes() {
         SiliconTarget::SnapdragonOryon,
         SiliconTarget::AppleM2Avalanche,
     ] {
-        for quant in [QuantFmt::Q4K, QuantFmt::Q8_0] {
+        for quant in [QuantFmt::Q4K, QuantFmt::Q6K, QuantFmt::Q8_0] {
             for m in 1..=8 {
                 let s = spec(target, quant, m);
                 let (src, p) = emit_arm(s).unwrap();
-                assert!(src.contains(if target == SiliconTarget::SnapdragonOryon {
-                    "smmla "
-                } else {
-                    "sdot "
-                }));
+                assert!(src.contains(
+                    if target == SiliconTarget::SnapdragonOryon && quant != QuantFmt::Q6K {
+                        "smmla "
+                    } else {
+                        "sdot "
+                    }
+                ));
                 assert!(!src.contains("sp") && p.registers <= 24);
-                assert!(src.contains("ldnp") && src.contains("prfm pldl1strm"));
+                if target == SiliconTarget::SnapdragonOryon {
+                    assert!(src.contains("ldnp") && src.contains("prfm pldl1strm"));
+                } else {
+                    assert!(!src.contains("ldnp") && src.contains("prfm pldl1keep"));
+                }
             }
         }
     }
@@ -165,7 +187,7 @@ fn execute() {
         SiliconTarget::SnapdragonOryon,
         SiliconTarget::AppleM2Avalanche,
     ] {
-        for quant in [QuantFmt::Q4K, QuantFmt::Q8_0] {
+        for quant in [QuantFmt::Q4K, QuantFmt::Q6K, QuantFmt::Q8_0] {
             for m in 1..=8 {
                 let s = spec(target, quant, m);
                 let (mut src, _) = emit_arm(s).unwrap();

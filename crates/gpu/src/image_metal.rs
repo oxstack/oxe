@@ -792,6 +792,45 @@ mod batch_tests {
     }
     #[test]
     #[ignore = "requires Apple GPU"]
+    fn vector_norm_matches_fused_groups() {
+        // Repeat the same sixteen groups twice. Each half must have the
+        // exact ordered reductions and FP16 rounding of the fused path.
+        for k in [128, 256, 512] {
+            let pixels = 128 * 129;
+            let input: Vec<_> = (0..pixels * (k / 2))
+                .map(|i| ((i * 73 % 997) as f32 - 498.) / 256.)
+                .collect();
+            let doubled: Vec<_> = input
+                .chunks_exact(k / 2)
+                .flat_map(|row| row.iter().chain(row).copied())
+                .collect();
+            for plain in [false, true] {
+                let run = |channels, groups, x: &[f32]| {
+                    let gain: Vec<_> = (0..channels).map(|i| (i % 16) as f32 / 8.).collect();
+                    let bias: Vec<_> = (0..channels).map(|i| (i % 32) as f32 / 16. - 1.).collect();
+                    let (gain, bias) = (&gain[..], &bias[..]);
+                    let stage = if plain {
+                        Stage::Norm { gain, bias, groups }
+                    } else {
+                        Stage::NormSilu { gain, bias, groups }
+                    };
+                    let mut plan = Batch::new([128, 129, channels], &[stage], true).unwrap();
+                    plan.run(x).unwrap();
+                    plan.read().unwrap()
+                };
+                let fused = run(k / 2, 16, &input);
+                let split = run(k, 32, &doubled);
+                for (row, reference) in split.chunks_exact(k).zip(fused.chunks_exact(k / 2)) {
+                    for (i, value) in row.iter().enumerate() {
+                        assert_eq!(value.to_bits(), reference[i % (k / 2)].to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Apple GPU"]
     fn large_tiles_and_failure_recovery() {
         let data = |n: usize| {
             (0..n)

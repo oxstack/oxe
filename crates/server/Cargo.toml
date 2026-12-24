@@ -14,6 +14,8 @@ path = "src/main.rs"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dependencies]
+sha2.workspace = true
+oxe-speculator = { path = "../oxe-speculator" }
 oxe-mesh = { path = "../oxe-mesh" }
 oxe-core = { path = "../oxe-core" }
 oxe-ir = { path = "../oxe-ir" }
@@ -52,9 +54,9 @@ toml_edit = "0.25"
 oxe-metal = { path = "../metal" }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { version = "1.54.1", features = ["test-util"] }
 nemoexp = { path = "../nemoexp", features = ["testkit"] }
-sha2.workspace = true
 model = { path = "../model", features = ["testkit"] }
 
 [features]
