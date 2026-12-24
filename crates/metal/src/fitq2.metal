@@ -78,27 +78,53 @@ kernel void fq35_dense(device const uint *w, device const A8Block *acts,
                                ((v.y&65535)<<8)|(v.z>>24),v.z&0xffffffu);
             uint4 fine=*((device const packed_uint4 *)(tile+12+r));
             uint prev=tile[start ? start-1 : 11];
-            uint4 packed[4];
-            for (uint c=0;c<4;++c) {
-                packed[c]=fq35(prev,states[c],fine[c]);
-                prev=states[c];
-            }
-            for(uint t=0;t<Width;t++) {
-                device const A8Block &act=acts[b*Width+t];
-                uint4 a=*((device const packed_uint4 *)(act.q+4*j));
+            if (Width==4) {
+                // Pack two centered columns into one modular uint MAD.
+                // Each half sums eight products (8*128*21 <= 21504).
+                // Bias the low sum before extraction to cancel its borrow
+                // from the high half, then widen both before combining.
+                uint4 packed[2][4];
+                for (uint c=0;c<2;++c) {
+                    uint4 x=fq35(prev,states[2*c],fine[2*c]);
+                    uint4 y=fq35(states[2*c],states[2*c+1],fine[2*c+1]);
+                    prev=states[2*c+1];
+                    for(uint i=0;i<4;i++)
+                        packed[c][i]=uint4(as_type<uchar4>(x[i]))+(uint4(as_type<uchar4>(y[i]))<<16)-0x150015u;
+                }
+                for(uint t=0;t<Width;t++) {
+                    uint4 a=*((device const packed_uint4 *)(acts[b*Width+t].q+4*j));
+                    for (uint c=0;c<2;++c) {
+                        uint4 acc=0;
+                        for (uint i=0;i<4;++i)
+                            acc+=packed[c][i]*uint4(int4(as_type<char4>(a[i])));
+                        uint2 z=acc.xy+acc.zw+32768u;
+                        sums[t][2*c]+=int(z.x&65535u)+int(z.y&65535u)-65536;
+                        sums[t][2*c+1]+=(int(z.x)>>16)+(int(z.y)>>16);
+                    }
+                }
+            } else {
+                uint4 packed[4];
                 for (uint c=0;c<4;++c) {
-                    // Each component sums four products, bounded by
-                    // 4 * 128 * 42 = 21504. Widen before the horizontal sum.
-                    short4 acc=0;
-                    for (uint i=0;i<4;++i)
-                        acc+=short4(as_type<char4>(a[i]))*short4(as_type<uchar4>(packed[c][i]));
-                    sums[t][c]+=int(acc.x)+acc.y+acc.z+acc.w;
+                    packed[c]=fq35(prev,states[c],fine[c]);
+                    prev=states[c];
+                }
+                for(uint t=0;t<Width;t++) {
+                    device const A8Block &act=acts[b*Width+t];
+                    uint4 a=*((device const packed_uint4 *)(act.q+4*j));
+                    for (uint c=0;c<4;++c) {
+                        // Each component sums four products, bounded by
+                        // 4 * 128 * 42 = 21504. Widen before the horizontal sum.
+                        short4 acc=0;
+                        for (uint i=0;i<4;++i)
+                            acc+=short4(as_type<char4>(a[i]))*short4(as_type<uchar4>(packed[c][i]));
+                        sums[t][c]+=int(acc.x)+acc.y+acc.z+acc.w;
+                    }
                 }
             }
         }
         for(uint t=0;t<Width;t++) {
             device const A8Block &act=acts[b*Width+t];
-            result[t]+=float4(sums[t]-21*act.sum)*act.scale;
+            result[t]+=float4(sums[t]-(Width==4 ? 0 : 21*act.sum))*act.scale;
         }
     }
     for(uint t=0;t<Width;t++)

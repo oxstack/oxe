@@ -974,6 +974,7 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
                 auto begin=std::chrono::steady_clock::now();
                 auto timed=[queue commandBuffer];
                 enc=[timed computeCommandEncoder];
+                if (!enc) return false;
                 [enc setBuffer:w offset:0 atIndex:0];
                 for (unsigned rep=0;rep<18;++rep) encode(y,0,rows);
                 [enc endEncoding];

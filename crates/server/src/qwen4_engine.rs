@@ -10889,6 +10889,17 @@ mod tests {
                     engine.set_greedy_request(false, FastMode::Strict);
                     engine.set_fast_mode(FastMode::Strict);
                     engine.reset();
+                    if only.is_none() && i == 3 {
+                        let start = std::time::Instant::now();
+                        let cold = engine.prefill(prompt).unwrap();
+                        eprintln!(
+                            "cold edit rows={} ms={:.3}",
+                            prompt.len(),
+                            start.elapsed().as_secs_f64() * 1000.
+                        );
+                        assert!(cold.iter().all(|v| v.is_finite()));
+                        engine.reset();
+                    }
                     let tail = if i == 3 {
                         assert_eq!(prompts[2][..512], prompt[..512]);
                         engine.prefill(&prompt[..512]).unwrap();
@@ -10899,7 +10910,13 @@ mod tests {
                     } else {
                         prompt.as_slice()
                     };
+                    let start = std::time::Instant::now();
                     let seed = crate::sampling::argmax(engine.prefill(tail).unwrap());
+                    eprintln!(
+                        "prefill case={i} rows={} ms={:.3}",
+                        tail.len(),
+                        start.elapsed().as_secs_f64() * 1000.
+                    );
                     let saved = engine.snapshot().unwrap();
                     let mut reference = None;
                     let arms = [0, 1, 2, 3, 3, 2, 1, 0];

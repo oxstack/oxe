@@ -443,7 +443,7 @@ fn metal_fitq_routed() {
     )
     .unwrap();
     assert!(db.is_finite());
-    for tile in weights.chunks_exact_mut(112) {
+    for tile in weights.as_chunks_mut::<112>().0 {
         tile.copy_from_slice(&packed);
     }
     let bind = |scale: f32| {

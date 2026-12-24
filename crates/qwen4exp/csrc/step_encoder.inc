@@ -753,7 +753,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             [enc endEncoding];
             return false;
         }
+        // Each route pins its complete union before issuing disjoint fills.
+        // Encode the expert kernels and next attention while the host copies.
+        // Drain before submitting their first consumer, including on errors
+        // so no worker can outlive the borrowed mapping or the shared arena.
+        struct RouteFills {
+            dispatch_group_t group;
+            bool pending=false;
+            void drain() {
+                if(pending) dispatch_group_wait(group,DISPATCH_TIME_FOREVER);
+                pending=false;
+            }
+            ~RouteFills() { drain(); }
+        } fills{bounded ? dispatch_group_create() : nullptr};
         auto submitStep=[&]() {
+            fills.drain();
             auto ready=timing ? Clock::now() : before;
             if(!prefix) {
                 if(!bounded && split!=1 && !in.table && !ple.gather(ple.context,fp(emb))) return false;
@@ -1068,6 +1082,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 // the expert ID. Submit independent shared work immediately.
                 [enc endEncoding];
                 auto route=cmd;
+                fills.drain();
                 [route commit];
                 submitted=true;
                 cmd=[s.queue commandBuffer];
@@ -1096,12 +1111,19 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                         s.spill+=n;
                         for(unsigned j=0;j<n;++j) map[tile[j*27]]=j;
                         for(unsigned id=0;id<256;++id) if(needed[id])
-                            memcpy(static_cast<char *>(arena.contents)+map[id]*e.slot,
+                            memcpy(static_cast<char *>(arena.contents)+size_t(map[id])*e.slot,
                                    source+e.offsets[id],e.slot);
                     } else {
                         auto dest=static_cast<char *>(arena.contents);
                         ok=s.cache[i].prepare(capacity,needed,map,[&](unsigned id,unsigned slot) {
-                            memcpy(dest+slot*e.slot,source+e.offsets[id],e.slot);
+                            size_t length=e.slot;
+                            auto from=source+e.offsets[id];
+                            auto to=dest+size_t(slot)*length;
+                            fills.pending=true;
+                            dispatch_group_async(fills.group,
+                                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                                    memcpy(to,from,length);
+                                });
                         });
                     }
                     if(ok) {

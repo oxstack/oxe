@@ -143,6 +143,17 @@ impl Draft {
         })
     }
 
+    pub(super) fn fallback(reason: &str) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        eprintln!("Fq3p5 draft CPU fallback #{count} ({reason})");
+        assert!(
+            std::env::var("OXE_FORBID_FALLBACK").as_deref() != Ok("1"),
+            "Fq3p5 draft fallback forbidden"
+        );
+    }
+
     pub(super) fn project(&mut self, x: &[f32], y: &mut [f32]) -> std::io::Result<()> {
         for (input, out) in x
             .chunks(16 * self.plan.k)
@@ -154,12 +165,16 @@ impl Draft {
                 .binding
                 .with_dependent_mut(|_, head| head.submit(acts, false));
             match result {
-                Ok(bits) => {
+                Ok(bits)
+                    if bits.len() == out.len()
+                        && bits.iter().all(|&b| f32::from_bits(b).is_finite()) =>
+                {
                     for (v, b) in out.iter_mut().zip(bits) {
                         *v = f32::from_bits(b);
                     }
                 }
-                Err(_) => {
+                _ => {
+                    Self::fallback("Metal dispatch failed or invalid output");
                     let matrix = Projection {
                         plan: self.plan,
                         weights: &self.binding.borrow_owner()[..self.plan.bytes()?],

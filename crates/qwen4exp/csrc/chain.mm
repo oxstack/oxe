@@ -22,6 +22,7 @@ struct WeightSet {
     uint64_t remaining=0;
     explicit WeightSet(id<MTLDevice> dev, id<MTLResidencySet> pool=nil) {
         if(@available(macOS 15.0,*)) {
+            if(NSProcessInfo.processInfo.physicalMemory < (36ull<<30)) return;
             if(![dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) return;
             auto limit=dev.recommendedMaxWorkingSetSize/100*85;
             if(pool.allocatedSize>=limit) return;

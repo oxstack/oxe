@@ -26,14 +26,24 @@ struct FitqQueue {
         auto lib=[device newLibraryWithSource:[NSString stringWithUTF8String:source]
                                      options:options error:&error];
         if (!lib) { NSLog(@"FITQ Metal: %@",error); return; }
-        head=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fitq_head"] error:&error];
-        dense=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fq35_dense1"] error:&error];
-        quad=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fq35_dense4"] error:&error];
-        panel=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fq35_matrix1"] error:&error];
-        wide=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fq35_matrix2"] error:&error];
-        top=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fitq_finish"] error:&error];
-        if (head.threadExecutionWidth==32 && top.threadExecutionWidth==32 &&
-            head.maxTotalThreadsPerThreadgroup>=128 && top.maxTotalThreadsPerThreadgroup>=256)
+        auto pipeline=[&](NSString *name,NSUInteger threads) -> id<MTLComputePipelineState> {
+            auto fn=[lib newFunctionWithName:name];
+            NSError *failure=nil;
+            auto state=fn ? [device newComputePipelineStateWithFunction:fn error:&failure] : nil;
+            if (!state || state.threadExecutionWidth!=32 ||
+                state.maxTotalThreadsPerThreadgroup<threads) {
+                NSLog(@"FITQ Metal pipeline %@ unavailable or incompatible: %@",name,failure);
+                return nil;
+            }
+            return state;
+        };
+        head=pipeline(@"fitq_head",128);
+        dense=pipeline(@"fq35_dense1",32);
+        quad=pipeline(@"fq35_dense4",32);
+        panel=pipeline(@"fq35_matrix1",128);
+        wide=pipeline(@"fq35_matrix2",128);
+        top=pipeline(@"fitq_finish",256);
+        if (head && top && dense && quad && panel && wide)
             queue=[device newCommandQueue];
     }
 };
@@ -87,8 +97,8 @@ extern "C" bool oxe_fitq_head(Head *h, const void *acts, uint32_t rows, bool gre
         auto enc=[cmd computeCommandEncoder];
         if (!enc) return false;
         auto fast=rows==1 ? gpu.dense : rows==4 ? gpu.quad : rows==8 ? gpu.panel : gpu.wide;
-        bool shared=!greedy && h->format==1 && (rows==1 || rows==4 || rows==8 || rows==16)
-                    && fast.threadExecutionWidth==32 && fast.maxTotalThreadsPerThreadgroup>=128;
+        bool shared=!greedy && h->format==1 && (rows==1 || rows==4 || rows==8 || rows==16);
+        if (shared && !fast) { [enc endEncoding]; return false; }
         [enc setComputePipelineState:(shared ? fast : gpu.head)];
         [enc setBuffer:h->w offset:h->offset atIndex:0];
         [enc setBuffer:h->a offset:0 atIndex:1];

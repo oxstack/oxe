@@ -13263,6 +13263,7 @@ unsafe fn matmul_dspark_in_job(
                     return (0, *rows);
                 }
             }
+            fq35::Draft::fallback("unsupported shape or projection failure");
             matmul_dspark_in_job(
                 0, 1, cpu, x_ptr, act4_ptr, act1_ptr, out_ptr, out_stride, col_off, m, m4, rem,
             )
@@ -14960,7 +14961,8 @@ fn compute_bf16_row_norms(w: &[u16], rows: usize, rank: usize, nth: usize) -> Bo
 fn fq_draft_enabled() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        std::arch::is_aarch64_feature_detected!("dotprod")
+        !cfg!(target_os = "macos")
+            && std::arch::is_aarch64_feature_detected!("dotprod")
             && std::env::var("OXE_DRAFT_QUANT").as_deref() == Ok("fq3p5")
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -15177,7 +15179,10 @@ fn load_dense_weight_par(
     if oxe_ane::enabled() {
         return load_dense_weight(g, ti, quant);
     }
-    if fq_draft_enabled() || nth <= 1 || ti.shape.len() != 2 || (ti.name.ends_with(".attn_output.weight") && draft_fq35())
+    if fq_draft_enabled()
+        || nth <= 1
+        || ti.shape.len() != 2
+        || (ti.name.ends_with(".attn_output.weight") && draft_fq35())
     {
         return load_dense_weight(g, ti, quant);
     }

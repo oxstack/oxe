@@ -10892,6 +10892,7 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
                 || pool.hot_n != 0
                 || pool.map.len() != 256
                 || pool.slot != g.slot
+                || !g.slot.is_multiple_of(4)
                 || g.slot != g.gate_bytes * 2 + g.down_bytes
                 || pool.map.iter().any(|&v| !(0..256).contains(&v))
             {
