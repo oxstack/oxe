@@ -2612,7 +2612,12 @@ mod tests {
             let mut tmp = vec![0.; 16 * k];
             for (panel, src) in data.chunks_exact(16 * k / 256 * 210).enumerate() {
                 for (row, blocks) in tmp.chunks_exact_mut(k).zip(src.chunks_exact(k / 256 * 210)) {
-                    for (dst, b) in row.chunks_exact_mut(256).zip(blocks.chunks_exact(210)) {
+                    for (dst, b) in row
+                        .as_chunks_mut::<256>()
+                        .0
+                        .iter_mut()
+                        .zip(blocks.as_chunks::<210>().0)
+                    {
                         let d = half::f16::from_le_bytes([b[208], b[209]]).to_f32();
                         for (i, x) in dst.iter_mut().enumerate() {
                             let h = i / 128;
