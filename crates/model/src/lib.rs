@@ -19,6 +19,7 @@ pub mod fitq_minicpm5;
 /// Long-context fused-attention numeric reference (bench / tests only: `oxe fused-ref`).
 #[cfg(any(test, feature = "f32-reference"))]
 pub mod fused_ref;
+mod hydra_policy;
 #[cfg(feature = "hyperdrive")]
 mod hyperdrive;
 #[cfg(feature = "hyperdrive")]

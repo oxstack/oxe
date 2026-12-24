@@ -1447,32 +1447,62 @@ pub struct PackedKlein {
 // Request-local only. A hit consumes the delta so it cannot be chained.
 #[derive(Default)]
 struct FirstBlock {
+    steps: usize,
+    step: usize,
+    hits: usize,
     limit: f32,
     anchor: Vec<f32>,
     delta: Vec<f32>,
 }
 impl FirstBlock {
-    fn reuse(&mut self, x: &mut [f32]) -> bool {
-        if self.delta.len() == x.len() && self.anchor.len() == x.len() {
-            let (mut diff, mut norm) = (0f64, 0f64);
-            for (&a, &b) in self.anchor.iter().zip(x.iter()) {
-                diff += (a - b).abs() as f64;
-                norm += a.abs() as f64;
-            }
-            let drift = diff / norm;
+    fn scheduled(mode: &str, steps: usize) -> Option<Self> {
+        let limit = match mode {
+            "fast" => 0.03,
+            "turbo" => 0.09,
+            _ => return None,
+        };
+        (4..=32).contains(&steps).then_some(Self {
+            limit,
+            steps,
+            ..Default::default()
+        })
+    }
+
+    fn reuse(&mut self, x: &mut Vec<f32>) -> bool {
+        self.step = self.step.saturating_add(1);
+        if self.step >= self.steps {
+            self.delta.clear();
+            self.anchor.clear();
+            return false;
+        }
+        if self.step > 1 && self.delta.len() == x.len() && self.anchor.len() == x.len() {
+            let drift = crate::ideogram46::relative_l2(&self.anchor, x);
             let hit = drift.is_finite() && drift < f64::from(self.limit);
             if std::env::var("OXE_IMAGE_PROFILE").as_deref() == Ok("1") {
                 eprintln!("image klein_first_block_drift={drift} reused={hit}");
             }
             if hit {
-                for (v, d) in x.iter_mut().zip(self.delta.drain(..)) {
-                    *v += d;
+                // Form and validate the prediction in the consumed buffer.
+                // Only exchange ownership after the entire result is finite.
+                let mut max_bits = 0;
+                for (v, &input) in self.delta.iter_mut().zip(x.iter()) {
+                    *v += input;
+                    max_bits = max_bits.max(v.abs().to_bits());
                 }
-                self.anchor.clear();
-                return true;
+                if max_bits < f32::INFINITY.to_bits() {
+                    self.hits += 1;
+                    std::mem::swap(x, &mut self.delta);
+                    self.anchor.clear();
+                    self.delta.clear();
+                    return true;
+                }
             }
         }
         self.anchor.clear();
+        // A final full evaluation cannot consume another residual.
+        if self.step + 1 == self.steps {
+            return false;
+        }
         self.anchor.extend_from_slice(x);
         false
     }
@@ -2916,6 +2946,18 @@ impl<'p> FastModel<'p> {
 }
 
 impl FastModel<'_> {
+    /// Reset request state, including on a strict rebind. The existing
+    /// three-step experiment retains its explicit calibration switch.
+    pub fn temporal_cache(&mut self, mode: &str, steps: usize) {
+        self.first_block = FirstBlock::scheduled(mode, steps);
+        if mode == "turbo" && steps == 3 {
+            self.enable_first_block_cache();
+        }
+    }
+    pub fn temporal_hits(&self) -> usize {
+        self.first_block.as_ref().map_or(0, |c| c.hits)
+    }
+
     /// Enable one-step residual reuse for a fresh three-step turbo request.
     pub fn enable_first_block_cache(&mut self) {
         self.first_block = std::env::var("OXE_KLEIN_FBC")
@@ -2923,6 +2965,7 @@ impl FastModel<'_> {
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.)
             .map(|limit| FirstBlock {
+                steps: 3,
                 limit,
                 ..Default::default()
             });
@@ -3277,20 +3320,21 @@ mod tests {
     #[test]
     fn first_block_requires_finite_drift_and_consumes_each_delta_once() {
         let mut c = FirstBlock {
+            steps: 8,
             limit: 0.1,
             ..Default::default()
         };
-        assert!(!c.reuse(&mut [1., 2.]));
+        assert!(!c.reuse(&mut vec![1., 2.]));
         c.finish(&[3., 1.]);
-        let mut x = [1.125, 2.];
+        let mut x = vec![1.125, 2.];
         assert!(c.reuse(&mut x));
         assert_eq!(x, [3.125, 1.]);
         c.finish(&x);
         assert!(!c.reuse(&mut x));
         c.finish(&x);
-        assert!(!c.reuse(&mut [10., 20.]));
+        assert!(!c.reuse(&mut vec![10., 20.]));
         c.finish(&x);
-        assert!(!c.reuse(&mut [f32::NAN, 20.]));
+        assert!(!c.reuse(&mut vec![f32::NAN, 20.]));
     }
 
     #[test]
@@ -3788,3 +3832,78 @@ mod tests {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod resident;
+
+#[cfg(test)]
+mod temporal_tests {
+    use super::FirstBlock;
+
+    // A deterministic residual trunk. Each of 19 layers uses one
+    // multiply-add per element, with a neighbour crossing each row seam.
+    fn trace(mode: &str, steps: usize, n: usize) -> (Vec<f32>, usize) {
+        let mut cache = FirstBlock::scheduled(mode, steps);
+        let mut z: Vec<_> = (0..n).map(|i| 0.5 + (i % 1024) as f32 / 1024.).collect();
+        for step in 0..steps {
+            let mut x = z.clone();
+            let hit = cache.as_mut().is_some_and(|c| c.reuse(&mut x));
+            if hit {
+                assert!(step > 0 && step + 1 < steps);
+            } else {
+                for layer in 0..19 {
+                    let mut prev = x[n - 1];
+                    let scale = 0.002 + 0.00001 * (step + layer) as f32;
+                    for v in &mut x {
+                        let next = *v;
+                        *v += prev * scale;
+                        prev = next;
+                    }
+                }
+            }
+            if let Some(c) = cache.as_mut() {
+                c.finish(&x);
+            }
+            for (v, y) in z.iter_mut().zip(x) {
+                *v += 0.1 * (y - *v);
+            }
+        }
+        (z, cache.map_or(0, |c| c.hits))
+    }
+
+    fn check(n: usize) {
+        for steps in [4, 8] {
+            let start = std::time::Instant::now();
+            let (reference, _) = trace("off", steps, n);
+            let plain = start.elapsed();
+            let (strict, hits) = trace("strict", steps, n);
+            assert_eq!(hits, 0);
+            assert!(reference
+                .iter()
+                .zip(strict)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            for mode in ["fast", "turbo"] {
+                let start = std::time::Instant::now();
+                let (got, hits) = trace(mode, steps, n);
+                let cached = start.elapsed();
+                let relative = crate::ideogram46::relative_l2(&reference, &got);
+                let mse = reference
+                    .iter()
+                    .zip(got)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum::<f64>()
+                    / n as f64;
+                let psnr = 10. * (4. / mse).log10();
+                eprintln!("{mode} steps={steps} skipped={} FLOPs={} relative={relative:.6} PSNR={psnr:.2}dB reference={plain:?} cached={cached:?}",hits,hits*19*2*n);
+                assert_eq!(hits, steps / 2 - 1);
+                assert!(relative < 0.001 && psnr > 65.);
+            }
+        }
+    }
+    #[test]
+    fn temporal_quality() {
+        check(4096);
+    }
+    #[test]
+    #[ignore = "release timing"]
+    fn temporal_benchmark() {
+        check(1 << 20);
+    }
+}

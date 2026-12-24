@@ -6050,6 +6050,7 @@ pub const ECOSPEC_MAX_CHAIN_NOVEL_RATIO: f64 = 0.90;
 /// novel-token prose branches). For dense models (`E == 0`, e.g. Nanbeige4.3-3B), `c_exp = 0`.
 #[derive(Clone, Debug)]
 pub struct SpecCostModel {
+    hydra: crate::hydra_policy::HydraController,
     /// EWMA neural draft time (ms).
     pub draft_ms: f64,
     draft_obs: u32,
@@ -6475,6 +6476,7 @@ impl SpecCostModel {
             cal_pred_sum_fast: 24.0,
             cal_acc_sum_fast: 24.0,
             slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
+            hydra: Default::default(),
             slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
@@ -6527,6 +6529,7 @@ impl SpecCostModel {
             cal_pred_sum_fast: 24.0,
             cal_acc_sum_fast: 24.0,
             slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
+            hydra: Default::default(),
             slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
@@ -6595,6 +6598,7 @@ impl SpecCostModel {
             cal_pred_sum_fast: 24.0,
             cal_acc_sum_fast: 24.0,
             slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
+            hydra: Default::default(),
             slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
@@ -6608,6 +6612,7 @@ impl SpecCostModel {
     /// long-context attention does not poison short-context decode, while hardware `draft_ms`
     /// and `sibling_alpha` remain preserved.
     pub fn reset_session(&mut self, reset_verify_for_ctx_drop: bool) {
+        self.hydra = Default::default();
         self.cal_pred_sum = 24.0;
         self.cal_acc_sum = 24.0;
         self.slot_succ = [0.75; SPEC_TREE_MAX_VERIFY];
@@ -7728,6 +7733,9 @@ impl SpecCostModel {
         has_conf_head: bool,
         fast: bool,
     ) {
+        if !fast && active <= parents.len() {
+            self.hydra.tree(&parents[..active], path);
+        }
         if !has_conf_head || path.is_empty() || active <= 1 {
             return;
         }
@@ -7792,6 +7800,19 @@ impl SpecCostModel {
         cal: f64,
         extra_draft_ms: f64,
     ) -> SelectedTree {
+        // Shared MoE callers with route telemetry have already paid for
+        // the draft. Preserve a probe edge and let the guard skip future launches.
+        let max_verify = if self.novel_ratio_obs > 0
+            && max_verify > 2
+            && !cand.raw_survivals[..cand.len.min(TREE_DP_MAX_CAND)]
+                .iter()
+                .skip(1)
+                .any(|&s| s >= 0.99)
+        {
+            1 + self.hydra.depth(self, max_verify - 1).max(1)
+        } else {
+            max_verify
+        };
         self.select_optimal_subtree_2d_with_npu(cand, max_verify, cal, extra_draft_ms, None)
     }
 
@@ -10693,6 +10714,14 @@ impl DsparkGuard {
         self.cal_plain_pending = false;
     }
 
+    fn hydra_width(cost: &mut SpecCostModel, budget: usize, bypass: bool) -> usize {
+        if bypass || budget <= 1 {
+            return budget;
+        }
+        let k = cost.hydra.depth(cost, budget - 1);
+        1 + cost.hydra.probe(k, budget - 1)
+    }
+
     /// Track consecutive anchor-only neural/hybrid rounds for the independent
     /// horizon bypass controller without touching timing or EWMA calibration.
     pub fn observe_horizon_miss(&mut self, missed: bool) {
@@ -12035,6 +12064,17 @@ impl DsparkDriver {
             }
         }
 
+        let budget = DsparkGuard::hydra_width(
+            &mut self.cost_model,
+            budget,
+            adaptive || fusion || eng.relax_delta() > 0.,
+        );
+        if budget == 1 {
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
+        let k_max = k_max.min(budget - 1);
+
         // Arm 3: `NeuralPlusHints` (fused single-job Tree-DSpark + cheap hints + Sequoia 2D Tree-DP).
         let copyro_arm = if query_copyro_seed(
             &self.sam,
@@ -12554,6 +12594,21 @@ impl DsparkDriver {
             }
         }
 
+        let budget = DsparkGuard::hydra_width(
+            &mut self.cost_model,
+            budget,
+            adaptive || eng.relax_delta() > 0.,
+        );
+        if budget == 1 {
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
+        let k_max = if budget == SPEC_TREE_MAX_VERIFY {
+            k_max
+        } else {
+            k_max.min(budget - 1)
+        };
+
         // 2. Neural fused single-job draft_block (also lazily flushes pending_taps!).
         let t0 = Instant::now();
         let inner_thresh = if self.use_optimal_stop && !adaptive {
@@ -12655,6 +12710,9 @@ impl DsparkDriver {
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         self.cost_model.observe_verify(k + 1, verify_ms);
+        if !adaptive && !fast {
+            self.cost_model.hydra.observe(k, a);
+        }
         self.cost_model
             .observe_acceptance_for(&confs, a, self.model.conf_proj_w.is_some(), fast);
 
@@ -21406,6 +21464,17 @@ impl DFlash2Driver {
                 // bypass neural drafting with uncalibrated 2-token hint trees during `RunNeural`.
             }
         }
+
+        let budget = DsparkGuard::hydra_width(
+            &mut self.cost_model,
+            budget,
+            adaptive || fusion || npu_ready || eng.relax_delta() > 0.,
+        );
+        if budget == 1 {
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
+        let k_max = k_max.min(budget - 1);
 
         // Arm 3: `NeuralPlusHints` (single-job DFlash2 draft + cheap hints + Sequoia 2D Tree-DP).
         let embd_ref = *eng.weights().get(eng.plan.embd);
