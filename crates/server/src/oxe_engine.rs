@@ -1747,6 +1747,16 @@ fn prefer_workspace_replay(
     replay && dense && pos < 256 && m2()
 }
 
+// A rejected dense copy costs a full target pass. Probe short edits with
+// eight rows, retaining the ordinary ramp after a complete first match.
+fn dense_copy_width(width: usize, pos: usize, locked: bool, m2: impl FnOnce() -> bool) -> usize {
+    if !locked && pos < 256 && m2() {
+        width.min(8)
+    } else {
+        width
+    }
+}
+
 fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::FastModeV2Config {
     let cascade = cfg.loop1_cascade && !cfg.loop1_deferred;
     model::engine::FastModeV2Config {
@@ -2020,7 +2030,7 @@ impl OxeEngine {
             }
             let width = self.turbo_copy.map_or_else(
                 || self.copy_horizon.width(),
-                |r| r.width().min(self.copy_budget),
+                |r| dense_copy_width(r.width(), p, locked, is_linux_m2).min(self.copy_budget),
             );
             let rows = self
                 .copy_rows
@@ -5642,6 +5652,15 @@ HugePages_Total:       0
         assert!(!prefer_workspace_replay(true, false, 69, || true));
         assert!(!prefer_workspace_replay(true, true, 256, || true));
         assert!(!prefer_workspace_replay(true, true, 69, || false));
+    }
+
+    #[test]
+    fn short_m2_copy_probes_respect_budget_and_recovery() {
+        assert_eq!(dense_copy_width(16, 69, false, || true), 8);
+        assert_eq!(dense_copy_width(4, 69, false, || true), 4);
+        assert_eq!(dense_copy_width(16, 69, true, || true), 16);
+        assert_eq!(dense_copy_width(16, 256, false, || true), 16);
+        assert_eq!(dense_copy_width(16, 69, false, || false), 16);
     }
 
     #[test]

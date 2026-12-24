@@ -78,6 +78,12 @@ def run(args, arm):
                         previous[stat] = ticks
                     efficiency_samples[len(active)] += 1
 
+        def major_faults():
+            # Field 12 follows the parenthesized comm, which may contain spaces.
+            stat = Path(f"/proc/{server.pid}/stat").read_text()
+            return int(stat.rsplit(")", 1)[1].split()[9])
+
+        initial_faults = major_faults()
         monitor = threading.Thread(target=sample)
         monitor.start()
         start = time.monotonic()
@@ -96,7 +102,8 @@ def run(args, arm):
         choice = result["choices"][0]
         answer = choice["message"]["content"]
         digest = hashlib.sha256(answer.encode()).hexdigest()
-        record = dict(prefill_cpus=prefill, efficiency_samples=efficiency_samples, memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
+        record = dict(major_faults=major_faults() - initial_faults,
+                      prefill_cpus=prefill, efficiency_samples=efficiency_samples, memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
                       model=args.model, arm=arm, case=case, answer=answer,
                       finish=choice["finish_reason"], sha256=digest)
         for key in ("prompt_ms", "predicted_ms", "prompt_n", "cache_n", "predicted_n", "prompt_per_second",
