@@ -24,5 +24,6 @@ model = { path = "../model" }
 tokenizer = { path = "../tokenizer" }
 
 [dev-dependencies]
+tempfile = "3"
 model = { path = "../model", features = ["testkit"] }
 tokio = { version = "1", features = ["net", "test-util"] }

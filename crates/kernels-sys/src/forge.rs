@@ -326,7 +326,9 @@ pub(crate) unsafe fn run(
         QType::Q4K | QType::Q6K => 8,
         _ => 4,
     };
-    if !eligible(k, n, n_align, y.len()) {
+    let tuned =
+        y.len() == 1 && tuned_q4(ty, k) && n > 0 && n.is_multiple_of(8) && i32::try_from(n).is_ok();
+    if !tuned && !eligible(k, n, n_align, y.len()) {
         return false;
     }
     #[cfg(forge_asm)]
@@ -470,4 +472,25 @@ pub(crate) unsafe fn gemm(
     unsafe { (leaves(k).unwrap().mm[index])(s, bs, w, a, nr as i32, nc as i32) };
     COUNTS[index].fetch_add(nr as u64, Relaxed);
     true
+}
+
+/// Only the single-lane, 2048-column Q4_K leaf is admitted by the tuner.
+/// Explicit operator settings always take precedence.
+static TUNED_Q4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn q4_trial() -> Option<Gemv> {
+    #[cfg(forge_asm)]
+    if std::env::var_os("OXE_FORGE_DISPATCH").is_none()
+        && std::env::var_os("OXE_FORGE_KERNELS").is_none()
+        && detected_profile()
+    {
+        return Some(leaves(2048)?.single[0]);
+    }
+    None
+}
+pub fn use_tuned_q4(on: bool) {
+    TUNED_Q4.store(on && q4_trial().is_some(), Relaxed);
+}
+#[inline]
+pub(crate) fn tuned_q4(ty: QType, k: usize) -> bool {
+    ty == QType::Q4K && k == 2048 && TUNED_Q4.load(Relaxed)
 }

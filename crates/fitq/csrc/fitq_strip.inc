@@ -46,6 +46,20 @@ STRIP:
 #endif
  ldrsw x14,[x8,x9,lsl #2]
  add x14,x8,x14
+#ifndef PACKED_MM
+ // Fq3p5 ABI index 3. Other codecs retain their original frame.
+ cmp w4,#3
+ b.ne 8f
+ cmp x3,#4
+ b.lo 8f
+ stp d8,d9,[sp,#-64]!
+ stp d10,d11,[sp,#16]
+ stp d12,d13,[sp,#32]
+ stp d14,d15,[sp,#48]
+ adr x14,Lfq_init
+ adr x12,Lfq_add
+8:
+#endif
  stp x14,x12,[x29,#112]
  adr x27,Ldispatch
  ldrsw x8,[x27,w4,uxtw #2]
@@ -287,6 +301,14 @@ Lnext_block:
  ldp d8,d9,[sp],#64
 1:
  add sp,sp,#2048
+#else
+ cmp sp,x29
+ b.eq 8f
+ ldp d10,d11,[sp,#16]
+ ldp d12,d13,[sp,#32]
+ ldp d14,d15,[sp,#48]
+ ldp d8,d9,[sp],#64
+8:
 #endif
  ldp x19,x20,[sp,#16]
  ldp x21,x22,[sp,#32]

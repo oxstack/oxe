@@ -1122,6 +1122,13 @@ pub fn role(t: &TensorInfo, desc: &ModelDesc) -> Role {
 /// Is this a matmul weight the kernel set can run, and with which kernel?
 pub fn qtype(ty: GgmlType) -> Option<kernels_sys::QType> {
     match ty {
+        GgmlType::Q2_K => Some(kernels_sys::QType::Q2K),
+        GgmlType::IQ2_XXS => Some(kernels_sys::QType::Iq2Xxs),
+        GgmlType::IQ2_XS => Some(kernels_sys::QType::Iq2Xs),
+        GgmlType::IQ3_XXS => Some(kernels_sys::QType::Iq3Xxs),
+        GgmlType::IQ1_S => Some(kernels_sys::QType::Iq1S),
+        GgmlType::IQ3_S => Some(kernels_sys::QType::Iq3S),
+        GgmlType::IQ2_S => Some(kernels_sys::QType::Iq2S),
         GgmlType::Q3_K => Some(kernels_sys::QType::Q3K),
         GgmlType::Q4_K => Some(kernels_sys::QType::Q4K),
         GgmlType::Q5_K => Some(kernels_sys::QType::Q5K),

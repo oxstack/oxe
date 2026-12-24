@@ -129,6 +129,7 @@ pub struct Packed {
     pub streams: Vec<u8>,
     pub k: usize,
     pub sqnr: f64,
+    pub kl: f64,
 }
 /// Diagonal is expressed in the rotated input basis.
 pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Packed> {
@@ -154,7 +155,7 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
     let n = w.len() / k;
     let mut scales = Vec::with_capacity(n);
     let mut streams = vec![0; w.len() / 256 * c.tile_bytes];
-    let (mut power, mut error) = (0f64, 0f64);
+    let (mut power, mut error, mut kl) = (0f64, 0f64, 0f64);
     // Each worker owns a row stripe. Bound rotated scratch to 32 MiB and
     // reduce in source order so promotion does not depend on core count.
     let jobs = std::thread::available_parallelism()
@@ -170,6 +171,7 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
         }
         power += stripe.power;
         error += stripe.error;
+        kl += stripe.kl;
     };
     for (batch, rows) in w.chunks(k * 16 * jobs).enumerate() {
         if jobs == 1 {
@@ -195,6 +197,7 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
         k,
         scales,
         streams,
+        kl: kl / (w.len() / 16) as f64,
         sqnr: 10. * (power.max(1e-200) / error.max(1e-200)).log10(),
     })
 }
@@ -204,12 +207,13 @@ struct Stripe {
     streams: Vec<u8>,
     power: f64,
     error: f64,
+    kl: f64,
 }
 fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Stripe> {
     let c = id.spec();
     let mut scales = Vec::with_capacity(16);
     let mut streams = Vec::with_capacity(k / 16 * c.tile_bytes);
-    let (mut power, mut error) = (0., 0.);
+    let (mut power, mut error, mut kl);
 
     let mut rotated: Vec<_> = block.iter().map(|&x| x as f64).collect();
     rotation::hadamard(&mut rotated, 128)?;
@@ -222,26 +226,101 @@ fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Resu
             *x /= scale as f64 * c.unit as f64;
         }
     }
-    for j in (0..k).step_by(16) {
-        let target = std::array::from_fn(|i| rotated[i / 16 * k + j + i % 16]);
-        // Restore physical row units before scoring against the diagonal.
-        let weights = std::array::from_fn(|i| {
-            (scales[i / 16] as f64).powi(2) * h.map_or(1., |d| d[j + i % 16] as f64)
-        });
-        let bytes = tile(c, &target, &weights);
-        streams.extend_from_slice(&bytes);
-        for (i, q) in reference::decode(id, &bytes, 256)?.into_iter().enumerate() {
-            let u = scales[i / 16] as f64 * c.unit as f64;
-            power += (target[i] * u).powi(2);
-            error += ((target[i] + c.centre as f64 - q as f64) * u).powi(2);
+    // Alternate trellis selection and weighted least squares in physical units.
+    // Preserve the original pair if either reconstruction or KL regresses.
+    let physical: Vec<_> = rotated
+        .iter()
+        .enumerate()
+        .map(|(i, x)| x * scales[i / k] as f64 * c.unit as f64)
+        .collect();
+    let mut best = None;
+    let mut best_loss = f64::INFINITY;
+    let mut best_kl = f64::INFINITY;
+    for pass in 0..3 {
+        let mut xy = [0.; 16];
+        let mut yy = [0.; 16];
+        let mut loss = 0.;
+        let mut weighted_kl = 0.;
+        streams.clear();
+        power = 0.;
+        error = 0.;
+        kl = 0.;
+        for j in (0..k).step_by(16) {
+            let target = std::array::from_fn(|i| rotated[i / 16 * k + j + i % 16]);
+            // Restore physical row units before scoring against the diagonal.
+            let weights = std::array::from_fn(|i| {
+                (scales[i / 16] as f64).powi(2) * h.map_or(1., |d| d[j + i % 16] as f64)
+            });
+            let bytes = tile(c, &target, &weights);
+            streams.extend_from_slice(&bytes);
+            let decoded = reference::decode(id, &bytes, 256)?;
+            // Mean KL across rotated one-hot inputs within each 16-row stripe.
+            for col in 0..16 {
+                let logits = |reconstructed: bool| {
+                    let mut v: [f64; 16] = std::array::from_fn(|row| {
+                        let i = row * 16 + col;
+                        let y = if reconstructed {
+                            decoded[i] as f64 - c.centre as f64
+                        } else {
+                            target[i]
+                        };
+                        y * scales[row] as f64 * c.unit as f64
+                    });
+                    let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    for x in &mut v {
+                        *x -= max
+                    }
+                    let z = v.iter().map(|x| x.exp()).sum::<f64>().ln();
+                    v.map(|x| x - z)
+                };
+                let divergence = logits(false)
+                    .into_iter()
+                    .zip(logits(true))
+                    .map(|(a, b)| a.exp() * (a - b))
+                    .sum::<f64>()
+                    .max(0.);
+                kl += divergence;
+                weighted_kl += divergence * h.map_or(1., |d| d[j + col] as f64);
+            }
+            for (i, q) in decoded.into_iter().enumerate() {
+                let row = i / 16;
+                let col = j + i % 16;
+                let weight = h.map_or(1., |d| d[col] as f64);
+                let x = physical[row * k + col];
+                let y = (q as f64 - c.centre as f64) * c.unit as f64;
+                xy[row] += weight * x * y;
+                yy[row] += weight * y * y;
+                loss += weight * (x - scales[row] as f64 * y).powi(2);
+                let u = scales[i / 16] as f64 * c.unit as f64;
+                power += (target[i] * u).powi(2);
+                error += ((target[i] + c.centre as f64 - q as f64) * u).powi(2);
+            }
+        }
+        if loss <= best_loss && weighted_kl <= best_kl {
+            best_loss = loss;
+            best_kl = weighted_kl;
+            best = Some(Stripe {
+                scales: scales.clone(),
+                streams: streams.clone(),
+                power,
+                error,
+                kl,
+            });
+        }
+        if pass == 2 || h.is_none() {
+            break;
+        }
+        for r in 0..16 {
+            let scale = (xy[r] / yy[r]) as f32;
+            if scale.is_finite() && scale >= f32::MIN_POSITIVE {
+                scales[r] = scale;
+            }
+            for col in 0..k {
+                rotated[r * k + col] = physical[r * k + col] / (scales[r] as f64 * c.unit as f64);
+            }
         }
     }
-    Ok(Stripe {
-        scales,
-        streams,
-        power,
-        error,
-    })
+    best.ok_or_else(invalid)
 }
 const BASE: usize = 256 << 10;
 struct Pending {
@@ -255,10 +334,7 @@ struct Pending {
 static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 fn sync_dir(dir: &Path) -> Result<()> {
-    if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
+    fs::File::open(dir)?.sync_all()
 }
 
 pub struct Writer<'a> {
@@ -267,6 +343,8 @@ pub struct Writer<'a> {
     committed: bool,
     root: Value,
     pending: Option<Pending>,
+    gate: Option<f64>,
+    plan: crate::rco::Plan,
 }
 impl Drop for Writer<'_> {
     fn drop(&mut self) {
@@ -371,6 +449,33 @@ impl Writer<'_> {
         self.root["tensors"][name] = r;
         Ok(())
     }
+    /// Sidecars reference all untouched bytes in the immutable source GGUF.
+    pub fn sidecar(&mut self, digest: &str, gate: f64) -> Result<()> {
+        check(gate.is_finite() && digest.len() == 64)?;
+        self.gate = Some(gate);
+        self.root["meta"]["source_sha256"] = json!(digest);
+        self.root["meta"]["sqnr_gate_db"] = json!(gate);
+        self.root["meta"]["quality"] = json!({});
+        // A digest record keeps even an all-original overlay a valid v2 folder.
+        self.add(
+            "fitq_source",
+            json!({"kind":"exact","dtype":"U8","shape":[64],"layer":-1,"role":"core"}),
+            &[("data", "U8", vec![64], digest.as_bytes())],
+        )
+    }
+    pub fn original(&mut self, name: &str) -> Result<()> {
+        check(self.gate.is_some() && name.len() <= 512)?;
+        let q = &mut self.root["meta"]["quality"];
+        check(q.get(name).is_none() && q.as_object().is_some_and(|m| m.len() < 65536))?;
+        q[name] = json!({"source":"gguf","sqnr_db":null,"kl":null});
+        Ok(())
+    }
+    pub fn start_rco(&mut self) {
+        self.plan.measuring = true;
+    }
+    pub fn solve_rco(&mut self, budget: crate::rco::Budget) -> Result<()> {
+        self.plan.solve(budget)
+    }
     pub fn tensor(
         &mut self,
         name: &str,
@@ -380,6 +485,9 @@ impl Writer<'_> {
         h: Option<&[f32]>,
     ) -> Result<()> {
         check(dims.len() <= 64 && !dims.contains(&0) && bytes(dt, &dims)? == raw.len())?;
+        if self.gate.is_some() {
+            self.original(name)?;
+        }
         let layer = name
             .split('.')
             .skip_while(|s| !matches!(*s, "layers" | "blk"))
@@ -401,8 +509,16 @@ impl Writer<'_> {
         ]
         .iter()
         .any(|s| name.to_ascii_lowercase().contains(s));
+        let selected = self.plan.selected.get(name).copied();
+        let mut ladder = vec![(raw.len(), 0., None)];
+        let protected = self.plan.measuring
+            && (name.contains("lm_head")
+                || name == "output.weight"
+                || name == "drafter.output.weight");
         if let &[n, k] = dims.as_slice() {
             if !keep
+                && !protected
+                && selected != Some(None)
                 && n.is_multiple_of(16)
                 && k.is_multiple_of(128)
                 && k <= 131072
@@ -418,9 +534,24 @@ impl Writer<'_> {
                     })
                     .collect();
                 for id in [CodeId::Fq3p5, CodeId::Fq4, CodeId::Fq6] {
+                    if selected.is_some_and(|c| c != Some(id)) {
+                        continue;
+                    }
                     let p = encode(&w, k, id, h)?;
+                    if self.plan.measuring {
+                        let loss = (p.kl + 10f64.powf(-p.sqnr / 10.)) * (n * k) as f64;
+                        check(loss.is_finite())?;
+                        ladder.push((p.streams.len() + 4 * n, loss, Some(id)));
+                        continue;
+                    }
                     eprintln!("{name} {} SQNR {:.4} dB", id.name(), p.sqnr);
-                    if p.sqnr < 22. {
+                    if let Some(gate) = self.gate {
+                        let packed = p.sqnr >= gate;
+                        self.root["meta"]["quality"][name] = json!({"source":if packed{"fq3p5"}else{"gguf"},"sqnr_db":p.sqnr,"kl":p.kl});
+                        if !packed {
+                            return Ok(());
+                        }
+                    } else if selected.is_none() && p.sqnr < 22. {
                         continue;
                     }
                     let signs = format!("fitq_signs.{k}");
@@ -432,6 +563,18 @@ impl Writer<'_> {
                 }
             }
         }
+        if self.gate.is_some() {
+            return Ok(());
+        }
+        if self.plan.measuring {
+            let count = dims
+                .iter()
+                .try_fold(1usize, |a, &b| a.checked_mul(b))
+                .ok_or_else(invalid)?;
+            return self
+                .plan
+                .add(name, layer, *dims.last().unwrap_or(&0), count, ladder);
+        }
         self.add(
             name,
             json!({"kind":"exact","dtype":dt,"shape":dims,"layer":layer,"role":"core"}),
@@ -441,6 +584,14 @@ impl Writer<'_> {
 }
 /// Convert an immutable safetensors file. Publish the manifest last.
 pub fn pack_file(model: &Path, hessian: Option<&Path>, out: &Path) -> Result<()> {
+    pack_budget(model, hessian, out, None)
+}
+pub fn pack_budget(
+    model: &Path,
+    hessian: Option<&Path>,
+    out: &Path,
+    budget: Option<crate::rco::Budget>,
+) -> Result<()> {
     let data = map(model)?;
     let base = usize::try_from(u64::from_le_bytes(
         data.get(..8).ok_or_else(invalid)?.try_into().unwrap(),
@@ -474,17 +625,27 @@ pub fn pack_file(model: &Path, hessian: Option<&Path>, out: &Path) -> Result<()>
         tensors.push((num(&offsets[0])?, num(&offsets[1])?, name, t));
     }
     tensors.sort_by_key(|v| v.0);
-    let mut pos = 0;
-    for (start, end, name, t) in tensors {
-        let dt = string(&t["dtype"])?;
-        let dims = shape(&t["shape"])?;
-        check(
-            start == pos && end <= body.len() && end.checked_sub(start) == Some(bytes(dt, &dims)?),
-        )?;
-        writer.tensor(name, dt, dims, &body[start..end], diag.as_deref())?;
-        pos = end;
+    if budget.is_some() {
+        writer.start_rco();
     }
-    check(pos == body.len())?;
+    for pass in 0..=usize::from(budget.is_some()) {
+        let mut pos = 0;
+        for &(start, end, name, t) in &tensors {
+            let dt = string(&t["dtype"])?;
+            let dims = shape(&t["shape"])?;
+            check(
+                start == pos
+                    && end <= body.len()
+                    && end.checked_sub(start) == Some(bytes(dt, &dims)?),
+            )?;
+            writer.tensor(name, dt, dims, &body[start..end], diag.as_deref())?;
+            pos = end;
+        }
+        check(pos == body.len())?;
+        if let Some(b) = budget.filter(|_| pass == 0) {
+            writer.solve_rco(b)?;
+        }
+    }
     writer.finish()
 }
 impl<'a> Writer<'a> {
@@ -529,12 +690,15 @@ impl<'a> Writer<'a> {
             stage,
             committed: false,
             pending: None,
+            gate: None,
+            plan: Default::default(),
             root: json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"names":{"layers":"model.layers","head":"lm_head","embedding":"model.embed_tokens","experts":"experts"},"snapshot":"2.0","a8_block_size":128,"shards":[],"tensor_sha256":{}},"tensors":{}}),
         })
     }
     pub fn finish(mut self) -> Result<()> {
+        check(!self.plan.measuring)?;
         self.flush()?;
-        let mut root = self.root.clone();
+        let mut root = self.root.take();
         root["meta"]["weights_sha256"] = json!(identity(&root, true)?);
         root["meta"]["signature"] = json!("0".repeat(64));
         root["meta"]["signature"] = json!(sha(canon(&root).as_bytes()));
@@ -651,6 +815,7 @@ mod tests {
         let a = score(None);
         let b = score(Some(&h));
         assert!(b.0 > a.0 && b.1 < a.1);
+        assert!(b.0 > 25.32 && b.1 < 0.000500);
     }
     #[test]
     fn sharded_retention_and_rejection() {
@@ -743,6 +908,21 @@ mod tests {
         buf.extend(fixture().into_iter().flat_map(f32::to_le_bytes));
         buf.extend(1f32.to_le_bytes());
         fs::write(&src, buf).unwrap();
+        let constrained = dir.path().join("constrained");
+        assert!(pack_budget(&src, None, &constrained, Some(crate::rco::Budget::Bpw(2.5))).is_err());
+        assert!(!constrained.exists());
+        pack_budget(&src, None, &constrained, Some(crate::rco::Budget::Bpw(4.))).unwrap();
+        let budgeted = crate::container_v2::Folder::open(&constrained).unwrap();
+        assert_eq!(
+            budgeted
+                .load(0)
+                .unwrap()
+                .projection("model.layers.0.q_proj.weight")
+                .unwrap()
+                .plan
+                .code,
+            CodeId::Fq3p5
+        );
         pack_file(&src, None, &out).unwrap();
         let f = crate::container_v2::Folder::open(&out).unwrap();
         assert_eq!(f.a8_block_size(), Some(128));

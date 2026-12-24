@@ -1164,6 +1164,78 @@ mod v055_prefix_sam_tests {
     use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
 
     #[test]
+    fn logical_lru_process_restart() {
+        const PHASE: &str = "FITQ_TEST_PREFIX_PHASE";
+        if let Ok(phase) = std::env::var(PHASE) {
+            assert!(matches!(phase.as_str(), "seed" | "two" | "one"));
+            let dir = std::env::current_dir().unwrap();
+            let id = "bounded".to_string();
+            // Stale files from a previous process with this PID cannot block publication.
+            if phase == "seed" {
+                let path = order_path(&dir, &id);
+                std::fs::write(
+                    path.with_extension(format!("lru.{}.pending", std::process::id())),
+                    b"stale",
+                )
+                .unwrap();
+                std::fs::write(
+                    path.with_extension(format!("lru.{}.0.pending", std::process::id())),
+                    b"stale",
+                )
+                .unwrap();
+            }
+            let hot = dir.join(format!("{}.bin", entry_key(&id, &[1; 32])));
+            let capacity = if phase == "seed" {
+                1 << 24
+            } else {
+                hot.metadata().unwrap().len() * if phase == "two" { 2 } else { 1 }
+            };
+            let server = crate::tests_state::server(
+                &dir.join("snapshots"),
+                vec![],
+                crate::tests_state::ident("fixture", "strict"),
+                1 << 24,
+            );
+            let mut worker = server.worker.lock().unwrap();
+            let crate::generate::Worker { store, engine, .. } = &mut *worker;
+            let store = store.insert(PrefixStore::open(&dir, id, capacity, 16).unwrap());
+            if phase == "seed" {
+                for i in 1..=3 {
+                    engine.reset();
+                    engine.prefill(&[i; 32]).unwrap();
+                    store.save_async(vec![i; 32], engine.save_state_vec().unwrap());
+                    store.flush();
+                }
+                for i in [1, 2] {
+                    store.load(engine, &[i; 32], 32).unwrap();
+                }
+            } else {
+                assert_eq!(store.contains(&[1; 32]), phase == "two");
+                assert!(store.contains(&[2; 32]));
+                assert!(!store.contains(&[3; 32]));
+            }
+            std::fs::write(dir.join(phase), b"ok").unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for phase in ["seed", "two", "one"] {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(dir.path())
+                .args([
+                    "--exact",
+                    concat!(module_path!(), "::logical_lru_process_restart")
+                        .split_once("::")
+                        .unwrap()
+                        .1
+                ])
+                .env(PHASE, phase)
+                .status()
+                .unwrap()
+                .success());
+            assert!(dir.path().join(phase).is_file());
+        }
+    }
+    #[test]
     fn logical_lru_survives_restart() {
         let dir = std::env::temp_dir().join(format!("oxe-lru-{}", std::process::id()));
         let id = "order".to_string();

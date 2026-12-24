@@ -19,6 +19,43 @@ mod aarch64 {
         }
     }
 
+    #[test]
+    fn dense_fitq_zero_alloc_reduction_order() {
+        let x: Vec<f32> = (0..16 * 256)
+            .map(|i| ((i * 13 + i / 31) % 113) as f32 - 55.)
+            .collect();
+        let packed = fitq::pack::encode(&x, 256, fitq::code::CodeId::Fq3p5, None).unwrap();
+        let up = packed.projection();
+        let mut scratch = fitq::activation::DenseScratch::new(256, 16).unwrap();
+        let mut single = Vec::new();
+        for row in x.as_chunks::<256>().0 {
+            single.extend_from_slice(
+                scratch
+                    .project(&up, 0, 16, std::iter::once(row.as_slice()))
+                    .unwrap(),
+            );
+        }
+        for lanes in [1, 4, 8, 16] {
+            let before = ALLOCATIONS.with(|n| n.get());
+            let out = scratch
+                .project(
+                    &up,
+                    0,
+                    16,
+                    x[..lanes * 256]
+                        .as_chunks::<256>()
+                        .0
+                        .iter()
+                        .map(|r| r.as_slice()),
+                )
+                .unwrap();
+            assert_eq!(before, ALLOCATIONS.with(|n| n.get()));
+            assert!(out
+                .iter()
+                .zip(&single)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeMap, fs, time::Duration};

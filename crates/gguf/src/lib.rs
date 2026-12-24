@@ -37,6 +37,13 @@ impl GgmlType {
     pub const F32: GgmlType = GgmlType(0);
     pub const F16: GgmlType = GgmlType(1);
     pub const Q8_0: GgmlType = GgmlType(8);
+    pub const Q2_K: GgmlType = GgmlType(10);
+    pub const IQ2_XXS: GgmlType = GgmlType(16);
+    pub const IQ2_XS: GgmlType = GgmlType(17);
+    pub const IQ3_XXS: GgmlType = GgmlType(18);
+    pub const IQ1_S: GgmlType = GgmlType(19);
+    pub const IQ3_S: GgmlType = GgmlType(21);
+    pub const IQ2_S: GgmlType = GgmlType(22);
     pub const Q3_K: GgmlType = GgmlType(11);
     pub const Q4_K: GgmlType = GgmlType(12);
     pub const Q5_K: GgmlType = GgmlType(13);
