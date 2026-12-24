@@ -153,6 +153,10 @@ extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, siz
     }
 }
 
+extern "C" bool oxe_mini_pruned_routes(const MiniMetalSession *session) {
+    return session->prune;
+}
+
 extern "C" void oxe_mini_unbind(MiniMetalSession *session) {
     session->kv=nil;
 }
@@ -831,7 +835,16 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             [cmd waitUntilCompleted];
             if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
             if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted) return false;
-            if (probe) probe->report(cmd,model->path.base,submit-start,submitted-submit,stamp()-submitted);
+            if (probe && probe->wall) {
+                const double waited=stamp()-submitted;
+                // Only target submissions advance this clock. A DSpark draft
+                // between targets contributes to the interval, as does host work.
+                if (probe->previousEnd && cmd.GPUStartTime>0)
+                    fprintf(stderr,"mini_interval_ms pos=%u gap=%.6f\n",model->path.base,
+                            (cmd.GPUStartTime-probe->previousEnd)*1000);
+                probe->previousEnd=cmd.GPUEndTime;
+                probe->report(cmd,model->path.base,submit-start,submitted-submit,waited);
+            }
             timer.report(cmd, names, promptRows);
             if (seconds && run>=warmup) seconds[run-warmup] = cmd.GPUEndTime - cmd.GPUStartTime;
         }

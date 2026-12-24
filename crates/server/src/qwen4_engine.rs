@@ -10547,6 +10547,168 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires resident Qwen4 weights on Metal"]
+    fn native_metal_strict_320() {
+        let target = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp(Path::new(&target), 512, 8, 8, 3, &[]).unwrap();
+        assert!(engine.use_metal_steps());
+        let vocab = engine.logits.len();
+        let mut rows = vec![f32::NAN; 16 * vocab];
+        let mut hidden = vec![f32::NAN; 16 * engine.ctx.h_dim()];
+        // Only one 64-token reference stays live. Compare exact bits,
+        // including signed zero, then export both KV and recurrent state.
+        for seed in [1462, 2193, 2924, 3655, 4386] {
+            engine.reset();
+            engine.set_fast_mode(FastMode::Strict);
+            let mut token = crate::sampling::argmax(engine.prefill(&[seed]).unwrap());
+            let (prefix, anchor) = engine.ctx.save_compact().unwrap();
+            let mut ids = Vec::with_capacity(64);
+            let mut reference = Vec::with_capacity(64 * vocab);
+            for _ in 0..64 {
+                ids.push(token as i32);
+                let logits = engine.decode(token).unwrap();
+                assert!(logits.iter().all(|v| v.is_finite()));
+                reference.extend(logits.iter().map(|v| v.to_bits()));
+                token = crate::sampling::argmax(logits);
+            }
+            let state = engine.ctx.save_compact().unwrap();
+            for width in [8, 16] {
+                engine.ctx.load_compact(&prefix, &anchor).unwrap();
+                for (block, expected) in ids
+                    .chunks_exact(width)
+                    .zip(reference.chunks_exact(width * vocab))
+                {
+                    let actual = &mut rows[..expected.len()];
+                    actual.fill(f32::NAN);
+                    engine.ctx.verify(block, 8, actual, &mut hidden).unwrap();
+                    assert!(
+                        actual.iter().zip(expected).all(|(a, b)| a.to_bits() == *b),
+                        "logits seed={seed} width={width}"
+                    );
+                    engine.ctx.commit(width).unwrap();
+                }
+                assert_ne!(engine.ctx.metal_step_widths() & (1 << width), 0);
+                assert!(
+                    engine.ctx.save_compact().unwrap() == state,
+                    "state seed={seed} width={width}"
+                );
+            }
+        }
+        eprintln!("320/320 strict full logits and compact state at widths 8 and 16");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires resident Qwen4 weights on Metal"]
+    fn native_metal_copy_abba() {
+        use crate::engine::FastConfig;
+        let target = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let path = Path::new(&target);
+        let tokenizer = tokenizer::Tokenizer::from_gguf(path).unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp(path, 5120, 8, 8, 3, &[]).unwrap();
+        assert!(engine.use_metal_steps());
+        engine.set_strict_tokens(&crate::generate::collect_strict_tokens(&tokenizer));
+        engine.set_token_lock_tiers(&crate::generate::build_token_lock_tiers(&tokenizer));
+        let prompts = metal_route_prompts(&tokenizer);
+        for (i, prompt) in prompts.iter().enumerate() {
+            if !matches!(i, 0 | 1 | 3 | 4) {
+                continue;
+            }
+            engine.set_strict_greedy(false);
+            engine.set_fast_mode(FastMode::Strict);
+            engine.reset();
+            let seed = if i == 3 {
+                assert_eq!(&prompts[2][..512], &prompt[..512]);
+                engine.prefill(&prompt[..512]).unwrap();
+                let saved = engine.snapshot().unwrap();
+                engine.prefill(&prompts[2][512..]).unwrap();
+                engine.restore(&saved).unwrap();
+                crate::sampling::argmax(engine.prefill(&prompt[512..]).unwrap())
+            } else {
+                crate::sampling::argmax(engine.prefill(prompt).unwrap())
+            };
+            let saved = engine.snapshot().unwrap();
+            for (label, mode) in [
+                ("strict", FastMode::Strict),
+                (
+                    "fast",
+                    FastMode::NearLossless(FastConfig::default_near_lossless()),
+                ),
+                ("turbo", FastMode::NearLossless(FastConfig::default_turbo())),
+            ] {
+                let mut baseline = None;
+                for speculative in [false, true, true, false] {
+                    engine.set_strict_greedy(false);
+                    engine.set_fast_mode(FastMode::Strict);
+                    engine.restore(&saved).unwrap();
+                    engine.resume_request(prompt.len(), 64);
+                    engine.set_fast_mode(mode);
+                    engine.set_strict_greedy(true);
+                    let mut token = seed;
+                    let mut ids = Vec::with_capacity(64);
+                    let mut calls = 0;
+                    let start = std::time::Instant::now();
+                    while ids.len() < 64 {
+                        calls += 1;
+                        let result = if speculative {
+                            engine.decode_spec_argmax(token).unwrap()
+                        } else {
+                            None
+                        };
+                        if let Some((extra, winners)) = result {
+                            ids.extend(extra);
+                            token = *winners.last().unwrap();
+                        } else {
+                            token = engine.decode_argmax(token).unwrap();
+                        }
+                        ids.push(token);
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(ids.len(), 64);
+                    let reference = baseline.get_or_insert_with(|| ids.clone());
+                    eprintln!("copy case={i} {label} spec={speculative} calls={calls} ms={ms:.3} equal={}", *reference==ids);
+                    if label == "strict" {
+                        assert_eq!(*reference, ids);
+                    }
+                }
+                // Replay a known continuation to isolate the cost of verification
+                // at perfect acceptance. No lookup or draft time in this measurement.
+                if i == 4 && label == "strict" {
+                    let ids = baseline.unwrap();
+                    let input: Vec<_> = std::iter::once(seed)
+                        .chain(ids.iter().copied())
+                        .take(64)
+                        .map(|t| t as i32)
+                        .collect();
+                    let mut hidden = vec![0.; engine.ctx.h_dim() * 25];
+                    let mut winners = [0i32; 64];
+                    let mut state = None;
+                    for wide in [16, 25] {
+                        for width in [1, wide, wide, 1] {
+                            engine.restore(&saved).unwrap();
+                            let start = std::time::Instant::now();
+                            for (block, out) in input.chunks(width).zip(winners.chunks_mut(width)) {
+                                engine
+                                    .ctx
+                                    .verify_argmax(block, 8, out, &mut hidden)
+                                    .unwrap();
+                                engine.ctx.commit(block.len()).unwrap();
+                            }
+                            let ms = start.elapsed().as_secs_f64() * 1000.;
+                            assert_ne!(engine.ctx.metal_step_widths() & (1 << width), 0);
+                            assert!(winners.iter().zip(&ids).all(|(&a, &b)| a as u32 == b));
+                            let bytes = engine.ctx.save_recurrent();
+                            assert!(*state.get_or_insert_with(|| bytes.clone()) == bytes);
+                            eprintln!("perfect width={width} ms={ms:.3}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires resident Qwen4 weights on Metal"]

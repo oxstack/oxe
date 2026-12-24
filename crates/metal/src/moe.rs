@@ -85,6 +85,7 @@ unsafe extern "C" {
         top: *mut u32,
     ) -> bool;
     fn oxe_mini_unbind(session: *mut c_void);
+    fn oxe_mini_pruned_routes(session: *const c_void) -> bool;
     fn oxe_mini_free(session: *mut c_void);
     fn oxe_mini_prepare(source: *const u8);
     fn oxe_moe_probe(
@@ -731,7 +732,8 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
     }
 
     fn pruned_routes(&self) -> bool {
-        self.prune
+        // SAFETY: the session lives through Drop and its routing policy is immutable.
+        unsafe { oxe_mini_pruned_routes(self.model.session) }
     }
 
     unsafe fn draft(&mut self, mut b: model::dflash::MiniDraft<'_>) -> bool {

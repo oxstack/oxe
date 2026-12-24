@@ -54,6 +54,7 @@ struct MiniProfile {
     Stage stages[capacity];
     unsigned count=0;
     bool wall=false;
+    double previousEnd=0;
 
     void prepare(id<MTLDevice> device) {
         const char *mode=getenv(PROFILE_ENV);

@@ -37,10 +37,22 @@ fn main() -> Result<(), String> {
         "enable Metal decode"
     );
     let ids: Vec<_> = (1..=16).map(|i| i * 731).collect();
+    unsafe extern "C" {
+        fn oxe_mlx_allocated_bytes() -> usize;
+    }
+    // SAFETY: process-wide read-only Metal counter with no arguments.
+    let allocated = || unsafe { oxe_mlx_allocated_bytes() };
     // Replay generated continuations at every verify width. Keep only
     // one sequence of full logits live and compare the committed KV too.
     if args.peek().is_some_and(|arg| arg == "--strict-widths") {
         use sha2::{Digest, Sha256};
+        let layout = eng.state_layout();
+        if let Ok(setting) = std::env::var("OXE_MINI_METAL_PRUNE") {
+            assert_eq!(layout.contains("-prune-k10-k8-e3-2-v1"), setting == "on");
+        }
+        // Warm the fixed scratch and the KV view before taking a baseline.
+        eng.step(&pool, ids[0]);
+        let bytes = allocated();
         let mut hash = Sha256::new();
         for &seed in &ids[1..=5] {
             eng.reset();
@@ -53,6 +65,7 @@ fn main() -> Result<(), String> {
                 hash.update(token.to_le_bytes());
                 plain.push((token, eng.logits().to_vec()));
             }
+            assert_eq!(allocated(), bytes, "single-token growth at seed {seed}");
             let mut reference = vec![];
             eng.write_state(&mut reference).unwrap();
             for width in 1..=16 {
@@ -74,19 +87,15 @@ fn main() -> Result<(), String> {
                 let mut replay = vec![];
                 eng.write_state(&mut replay).unwrap();
                 assert!(replay == reference);
+                assert_eq!(allocated(), bytes, "growth at seed {seed}, width {width}");
             }
         }
         println!(
-            "widths 1..=16 each 320/320 logits and KV {:x}",
+            "widths 1..=16 each 320/320 logits and KV {:x} growth=0 layout={layout}",
             hash.finalize()
         );
         return Ok(());
     }
-    unsafe extern "C" {
-        fn oxe_mlx_allocated_bytes() -> usize;
-    }
-    // SAFETY: process-wide read-only Metal counter with no arguments.
-    let allocated = || unsafe { oxe_mlx_allocated_bytes() };
     if args.peek().is_some_and(|arg| arg == "--copy-abba") {
         use model::{dflash::SuffixAutomaton, engine::FastModeV2Config};
         use std::time::Instant;

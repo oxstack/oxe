@@ -199,6 +199,7 @@ void export_history(ggml_tensor *hist,Buffer b,unsigned n,unsigned accepted) {
 }
 struct MetalStep {
     StepProfile profile;
+    double previousEnd=0;
     LayerBuffers layers[40];
     std::map<ggml_tensor *,Arg> weights;
     Buffer headNorm=nil, bounds=nil, sparse=nil, taps=nil;
@@ -1145,6 +1146,13 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             fprintf(stderr,"Qwen4 Metal step failed: %s\n",cmd.error.localizedDescription.UTF8String);
             for(unsigned i=0;i<streams;++i) states[i]->live=false;
             return false;
+        }
+        if(host || profile) {
+            // Distinct from the gap between prefix and suffix within a step.
+            double first=prefix ? prefix.GPUStartTime : cmd.GPUStartTime;
+            if(s.previousEnd && first>0)
+                fprintf(stderr,"metal_step_interval_ms rows=%u gap=%.6f\n",rows,(first-s.previousEnd)*1000);
+            s.previousEnd=cmd.GPUEndTime;
         }
         if(host) {
             double gpu=(cmd.GPUEndTime-(prefix ? prefix.GPUStartTime : cmd.GPUStartTime))*1000;
