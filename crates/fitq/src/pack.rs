@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Offline encoder for input-major FITQ 2.0 projections.
+pub use crate::cyclic::fq35;
 use crate::{
     check,
     code::{CodeId, CodeSpec, K0, K1},

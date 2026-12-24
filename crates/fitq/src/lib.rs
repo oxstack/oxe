@@ -5,6 +5,7 @@ pub mod code;
 pub mod container_v1;
 pub mod container_v2;
 pub mod cpu;
+mod cyclic;
 pub mod descriptor;
 pub mod mmap_vq;
 pub mod pack;

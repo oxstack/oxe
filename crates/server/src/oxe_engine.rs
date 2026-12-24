@@ -83,6 +83,7 @@ pub struct OxeEngine {
     mtp_id: Option<String>,
     /// MTP depth the engine was built for (verify lanes - 1); per-request depths are <= this
     mtp_max_depth: usize,
+    metal_chain: bool,
     triforce_depth: usize,
     quest_counters: (u64, u64),
     #[cfg(feature = "npu-prefill")]
@@ -859,6 +860,16 @@ impl OxeEngine {
             #[cfg(test)]
             http_states: None,
             n_vocab: plan.desc.n_vocab,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_chain: eng.mini_metal_active()
+                && mtp.is_none()
+                && dspark.is_none()
+                && dflash2.is_none()
+                && nanbeige_spec.is_none()
+                && !triforce
+                && std::env::var("OXE_METAL_CHAIN").as_deref() == Ok("on"),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            metal_chain: false,
             cow_pool: crate::cow_pool::Pool::new(),
             kv_growth: None,
             eng,
@@ -4820,8 +4831,45 @@ impl Engine for OxeEngine {
             1
         }
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn strict_chain(
+        &mut self,
+        token: u32,
+        ticks: usize,
+        stops: &[u32],
+    ) -> Result<Option<crate::engine::VerifiedBlock>> {
+        if !self.metal_chain || ticks < 2 {
+            return Ok(None);
+        }
+        let base = self.eng.pos();
+        let ticks = ticks.min(8).min(self.eng.n_ctx.saturating_sub(base));
+        if ticks < 2 {
+            return Ok(None);
+        }
+        self.ensure_kv(base + ticks)?;
+        let Some(winners) = self
+            .eng
+            .mini_chain(token, ticks, stops)
+            .map_err(EngineError)?
+        else {
+            return Ok(None);
+        };
+        let extra = winners[..winners.len() - 1].to_vec();
+        self.ws_last_step = Some((base, winners.len()));
+        self.observe_sam_scope(&[token]);
+        self.observe_sam_scope(&extra);
+        Ok(Some(crate::engine::VerifiedBlock {
+            extra,
+            winners,
+            rows: vec![],
+        }))
+    }
     fn spec_max_depth(&self) -> usize {
-        self.mtp_max_depth
+        if self.metal_chain {
+            7
+        } else {
+            self.mtp_max_depth
+        }
     }
     fn spec_fallback(&self) -> Option<String> {
         self.spec_fallback.clone()
